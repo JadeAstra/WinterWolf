@@ -1,0 +1,102 @@
+// needs windows: it draws into a window, never shown
+// WinterWerewolf's frame (jadegate-plan.html, part E1): a Game in a window never shown, stepped by
+// a clock of the test's own, fed input as its window would be.
+import Jade.*
+import WinterWerewolf.*
+
+val second = 1000000000
+var t = 7 * second
+val window = NativeWindow("frame", 80, 60, scale = 1)
+val game = Game(window = window, now = { t }, settings = Settings())
+var steps = 0
+var drawn = 0
+var lastBlend = -1.0
+var heldAt : List<int> = []
+var tapped = 0
+game.onStep = {
+  steps += 1
+  if (game.input.keys.isDown(KeyCode.d)) { heldAt.add(steps) }
+  if (game.input.keys.wasPressed(KeyCode.space)) { tapped += 1 }
+}
+game.onDraw = { canvas, blend ->
+  drawn += 1
+  lastBlend = blend
+  canvas.color = Color(10, 200, 30)
+  canvas.fillRect(10, 10, 20, 20)
+}
+
+// The first frame starts the clock: drawn, no step.
+game.frame()
+println(steps, drawn, lastBlend)                         // expect: 0 1 0.0
+// A twentieth of a second: three steps, then one picture.
+t += second / 20
+game.frame()
+println(steps, drawn, game.clock.steps)                  // expect: 3 2 3
+// A hundredth more: none due, the picture between two steps.
+t += second / 100
+game.frame()
+println(steps, drawn, "%.2f".format(lastBlend))          // expect: 3 3 0.60
+val picture = window.snapshot()
+println(picture.get(15, 15) == Color(10, 200, 30), picture.get(50, 50) == Color.black)   // expect: true true
+
+// Keys come through the window: D held through one frame (one step, the fourth), let go before the
+// next frame's two; Space tapped between frames.
+window.send(RawInput.KeyDown(KeyCode.d, Modifiers.none))
+window.send(RawInput.KeyDown(KeyCode.space, Modifiers.none))
+window.send(RawInput.KeyUp(KeyCode.space, Modifiers.none))
+t += second / 50
+game.frame()
+window.send(RawInput.KeyUp(KeyCode.d, Modifiers.none))
+t += second / 50
+game.frame()
+println(steps, heldAt, tapped)                           // expect: 6 [4] 1
+
+// The window in the background: no steps, and none owed after.
+window.send(RawInput.Focus(false))
+t += second
+game.frame()
+println(steps, game.stepping)                            // expect: 6 false
+window.send(RawInput.Focus(true))
+t += second / 20
+game.frame()
+println(steps, game.stepping)                            // expect: 9 true
+game.pauseWhenUnfocused = false
+window.send(RawInput.Focus(false))
+t += second / 20
+game.frame()
+println(steps)                                           // expect: 12
+window.send(RawInput.Focus(true))
+
+// Paused by the game: frames still drawn.
+game.paused = true
+val before = drawn
+t += second / 20
+game.frame()
+println(steps, drawn - before, game.stepping)            // expect: 12 1 false
+game.paused = false
+
+// F11 goes to the input where the game takes it for itself.
+game.fullscreenKeys = false
+window.send(RawInput.KeyDown(KeyCode.f11, Modifiers.none))
+t += second / 50
+game.frame()
+println(game.input.keys.wasPressed(KeyCode.f11), game.fullscreen)   // expect: true false
+
+// The counts, over a second of frames 60 a second (the frame before ends the count going on).
+t += second
+game.frame()
+for (i in 1..61) {
+  t += second / 60
+  game.frame()
+}
+println(Math.round(game.framesPerSecond), Math.round(game.stepsPerSecondNow))   // expect: 60 60
+
+// quit() ends it: onQuit once, the window closed, no more steps.
+var quits = 0
+game.onQuit = { quits += 1 }
+val stepsBefore = steps
+game.quit()
+game.quit()
+t += second
+game.frame()
+println(quits, window.isOpen, steps == stepsBefore, game.isRunning)   // expect: 1 false true false

@@ -1,0 +1,98 @@
+// A game's settings, kept between runs (WinterWerewolf, part E1): its keys as the player has bound
+// them, full screen or not, and whatever else the game puts here, in one JSON file in the folder
+// the system keeps for programs' settings: %APPDATA%\<name>\settings.json on Windows,
+// $XDG_CONFIG_HOME/<name>/settings.json on Linux (~/.config/<name> where that is not set).
+//
+//   game.settings["volume"] = 0.8
+//   val volume = game.settings.number("volume", 1.0)
+//   game.settings.save()
+//
+// Values are what JSON holds: null, bool, int, float, string, and lists and maps of them. A file
+// that cannot be read (written by hand, cut short) is kept beside the new one as
+// settings.unreadable.json, and the game starts from its defaults.
+class Settings {
+  // Where they are kept; null for nowhere (a test's, or a game that keeps none).
+  val file : FilePath?
+  private val values : Map<string, any?> = {:}
+  // Whether anything has changed since they were read or last saved.
+  var changed = false
+    private set
+  // What went wrong reading the file, or null.
+  var problem : string? = null
+    private set
+
+  fun init(file : FilePath? = null) {
+    this.file = file
+    val f = file
+    if (f == null or !f.exists()) { return }
+    try {
+      val read = Json.read<any?>(f.readText())
+      if (read is Map) {
+        for (key in read.keys) { values[key as string] = read[key] }
+      } else {
+        throw JsonParseException("not an object of settings")
+      }
+    } catch (e : Exception) {
+      problem = "${f}: ${e.message}"
+      try { f.moveTo(f.parent!!.resolve("settings.unreadable.json"), overwrite = true) } catch (e2 : IOException) {}
+    }
+  }
+
+  static {
+    // The folder the system keeps for a program of that name's settings.
+    fun folderFor(name : string) : FilePath {
+      val env = Program.environment
+      if (FilePath.separator == "\\") {
+        val appData = env["APPDATA"]
+        return appData != null ? FilePath(appData).resolve(name) : FilePath.home.resolve("AppData").resolve("Roaming").resolve(name)
+      }
+      val config = env["XDG_CONFIG_HOME"]
+      return (config != null and config != "" ? FilePath(config) : FilePath.home.resolve(".config")).resolve(name)
+    }
+    // The settings of the program running, by its name (Program.name: its file's, unless set).
+    fun forProgram() : Settings => Settings(Settings.folderFor(Program.name).resolve("settings.json"))
+  }
+
+  op [](key : string) : any? => values[key]
+  op []=(key : string, value : any?) {
+    if ((key in values.keys) and values[key] == value) { return }
+    values[key] = value
+    changed = true
+  }
+  view fun contains(key : string) : bool => (key in values.keys)
+  fun remove(key : string) {
+    if (!(key in values.keys)) { return }
+    values.remove(key)
+    changed = true
+  }
+  val keys : List<string>
+    get() => values.keys.toList()
+
+  // A value of a kind, or `otherwise` where there is none of it.
+  fun bool(key : string, otherwise : bool = false) : bool {
+    val v = values[key]
+    return v is bool ? v : otherwise
+  }
+  fun number(key : string, otherwise : float = 0.0) : float {
+    val v = values[key]
+    return v is int ? v.toFloat() : (v is float ? v : otherwise)
+  }
+  fun text(key : string, otherwise : string = "") : string {
+    val v = values[key]
+    return v is string ? v : otherwise
+  }
+
+  // Writes them to the file, its folder made where there is none: written whole to a file beside
+  // it and moved over it, so that a game stopped halfway leaves the old settings, not half of the new.
+  fun save() throws IOException {
+    val f = file
+    if (f == null) { return }
+    f.parent!!.mkdir()
+    val fresh = f.parent!!.resolve("settings.json.new")
+    fresh.writeText(Json.write(values, indent = 2) + "\n")
+    fresh.moveTo(f, overwrite = true)
+    changed = false
+  }
+
+  override fun toString() : string => "Settings(${file ?: "kept nowhere"})"
+}

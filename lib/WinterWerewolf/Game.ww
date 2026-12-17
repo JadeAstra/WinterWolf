@@ -1,0 +1,271 @@
+import Jade.*
+
+// ---- import WinterWerewolf: making games (jadegate-plan.html, part E1) ----
+//
+//   import Jade.*
+//   import WinterWerewolf.*
+//
+//   val game = Game("Dodge", 1280, 720)
+//   var x = 640.0
+//   var lastX = x
+//   game.run(
+//     step = {
+//       lastX = x
+//       if (game.input.keys.isDown(KeyCode.d)) { x += 300 * game.clock.stepSeconds }
+//     },
+//     draw = { canvas, blend ->
+//       canvas.color = Color.white
+//       canvas.fillOval(lastX + (x - lastX) * blend - 10, 350, 20, 20)
+//     })
+//
+// The engine is a library the game calls (the plan's question 13): the game keeps its own state in
+// its own objects and changes it in `step`, which runs a fixed number of times a second of game
+// time (60 unless told), and shows it in `draw`, which runs once a frame, as often as the screen
+// shows pictures. `blend` is how far the time is between the last step and the next, so that a
+// game drawn faster than it steps can draw things between where they were and where they are.
+//
+// What Game does for it: a window, windowed or full screen (F11 or Alt+Enter, unless the game
+// says not); the steps paced by a StepClock; the frames paced by the screen, where showing a
+// picture waits for it (Windows), or by a precise wait where it does not (Linux); the keyboard and
+// the mouse as they are now (Input); pausing while the window is in the background, unless told
+// not; and counts of how it is going (framesPerSecond, stepMillis, drawMillis).
+
+class Game {
+  val window : NativeWindow
+  val clock : StepClock
+  val input = Input()
+  // What the game keeps between runs: the player's bindings and full screen are kept here as the
+  // game ends, with whatever the game itself puts here.
+  val settings : Settings
+  private var wantFullscreen = false
+  // Steps are not run while the window does not have the keyboard: the player has gone to
+  // another program. False for a game that goes on regardless (a server's view, a simulation).
+  var pauseWhenUnfocused = true
+  // F11, and Alt with Enter, put the window in and out of full screen.
+  var fullscreenKeys = true
+  // The most frames a second to draw; 0 for as many as the screen shows. Steps are not affected.
+  var maxFrameRate = 0.0
+  // What the window is filled with before draw is called; null to leave it as draw finds it.
+  var background : Color? = Color.black
+  // Called when the window's close button is pressed; true to end the game (the default: it ends).
+  var onCloseRequest : () -> bool = { true }
+  // Called once as the game ends, by quit() or the window's closing.
+  var onQuit : () -> unit = {}
+
+  private val now : () -> int
+  // What a step does, and what a frame draws (run sets them).
+  var onStep : () -> unit = {}
+  var onDraw : (Canvas, float) -> unit = { canvas, blend -> }
+  // Runs once a frame while no steps are (paused, or the window in the background), the input
+  // brought up to date first as for a step: for a pause menu, which has to see keys pressed.
+  var whilePaused : () -> unit = {}
+  private var running = false
+  private var ended = false
+  private var userPaused = false
+  private var frameStart = 0
+  // The counts: frames drawn and time taken over the last second or so.
+  private var countFrom = 0
+  private var counting = false
+  private var countFrames = 0
+  private var countSteps = 0
+  private var stepNanos = 0
+  private var drawNanos = 0
+
+  // Frames drawn a second, steps run a second, and the time each took in milliseconds, over the
+  // last whole second.
+  var framesPerSecond = 0.0
+    private set
+  var stepsPerSecondNow = 0.0
+    private set
+  var stepMillis = 0.0
+    private set
+  var drawMillis = 0.0
+    private set
+  // Frames drawn since the game began.
+  var frames = 0
+    private set
+
+  // A game in a window of `width` by `height` layout units, stepped `stepsPerSecond` times a second;
+  // full screen if `fullscreen` says, or if it was when the game last ended. `settings`: where they
+  // are kept, the program's own folder for settings unless given (Settings.forProgram). `window`
+  // and `now` are for tests: a window never shown, and a clock of the test's own.
+  fun init(title : string = "Game", width : int = 1280, height : int = 720, stepsPerSecond : int = 60, fullscreen : bool? = null,
+           resizable : bool = true, settings : Settings? = null, window : NativeWindow? = null, now : (() -> int)? = null) {
+    this.window = window ?: NativeWindow(title, width, height, resizable)
+    this.clock = StepClock(stepsPerSecond)
+    this.now = now ?: { Native.nanoTime() }
+    this.settings = settings ?: Settings.forProgram()
+    val kept = this.settings["bindings"]
+    if (kept is Map) {
+      for (name in kept.keys) {
+        val texts = kept[name]
+        if (name is string and texts is List) { input.keptBindings[name] = texts.filter { it is string }.map { it as string } }
+      }
+    }
+    wantFullscreen = fullscreen ?: this.settings.bool("fullscreen")
+    if (wantFullscreen) { this.window.fullscreen = true }
+    this.window.onInput = { event -> take(event) }
+    this.window.onCloseRequest = {
+      if (onCloseRequest()) { quit() }
+    }
+    // While an edge is dragged the window is drawn at every size it passes through.
+    this.window.onResize = { w, h ->
+      if (running) { draw() }
+    }
+  }
+
+  // Full screen, or windowed.
+  var fullscreen : bool
+    get() => window.fullscreen
+    set(on) {
+      wantFullscreen = on
+      window.fullscreen = on
+    }
+
+  // Paused by the game (a menu is open): no steps, while frames are still drawn.
+  var paused : bool
+    get() => userPaused
+    set(on) { userPaused = on }
+
+  // Whether steps are being run now: not while paused, nor while the window is in the background
+  // (pauseWhenUnfocused).
+  val stepping : bool
+    get() => !clock.paused
+
+  val width : int
+    get() => window.width
+  val height : int
+    get() => window.height
+
+  // Shows the window and runs the game: `step` as often as the clock says, `draw` once a frame,
+  // until quit() or the window's closing. It returns at once; the frames come through the event
+  // loop, as a window's events do, after the script's own code has finished.
+  fun run(step : (() -> unit)? = null, draw : ((Canvas, float) -> unit)? = null) {
+    if (step != null) { onStep = step }
+    if (draw != null) { onDraw = draw }
+    running = true
+    window.show()
+    clock.start(now())
+    countFrom = now()
+    counting = true
+    EventLoop.after(Duration(0)) { loop() }
+  }
+
+  // Ends the game: the window closes, and with nothing else going on the program ends.
+  fun quit() {
+    if (ended) { return }
+    ended = true
+    running = false
+    onQuit()
+    try {
+      saveSettings()
+    } catch (e : IOException) {
+      printError("the game's settings could not be saved: ${e.message}")
+    }
+    window.close()
+  }
+
+  // Keeps the player's bindings (those not as the game made them) and full screen in the settings,
+  // and writes them where anything has changed. quit() does this.
+  fun saveSettings() throws IOException {
+    val keep = input.bindingsToKeep()
+    if (keep.isEmpty()) { settings.remove("bindings") } else { settings["bindings"] = keep }
+    if (wantFullscreen) { settings["fullscreen"] = true } else { settings.remove("fullscreen") }
+    if (settings.changed) { settings.save() }
+  }
+
+  val isRunning : bool
+    get() => running
+
+  private fun loop() {
+    if (!running) { return }
+    frame()
+    if (!running) { return }                    // a step or draw has ended the game
+    pace()
+    // The next frame as a timer due now, not a job posted: the loop runs every job posted before any
+    // timer, so frames posted one after another would keep the game's own timers from ever running.
+    EventLoop.after(Duration(0)) { loop() }
+  }
+
+  // One frame: the steps that are due, then the picture. run() calls it again and again; a test
+  // calls it itself, with a clock of its own, and run() not called.
+  fun frame() {
+    val t = now()
+    frameStart = t
+    if (!counting) {
+      counting = true
+      countFrom = t
+    }
+    clock.paused = userPaused or (pauseWhenUnfocused and !input.focused)
+    val due = clock.advance(t)
+    if (clock.paused and !ended) {
+      input.beginStep()
+      whilePaused()
+    }
+    var i = 0
+    while (i < due and !ended) {
+      input.beginStep()
+      onStep()
+      i += 1
+    }
+    val stepped = now()
+    stepNanos += stepped - t
+    countSteps += due
+    draw()
+    frames += 1
+    countFrames += 1
+    val counted = now() - countFrom
+    if (counted >= 1000000000) {
+      framesPerSecond = countFrames * 1000000000.0 / counted
+      stepsPerSecondNow = countSteps * 1000000000.0 / counted
+      stepMillis = countSteps > 0 ? stepNanos / 1000000.0 / countSteps : 0.0
+      drawMillis = drawNanos / 1000000.0 / countFrames
+      countFrom = now()
+      countFrames = 0
+      countSteps = 0
+      stepNanos = 0
+      drawNanos = 0
+    }
+  }
+
+  private fun draw() {
+    if (!window.isOpen) { return }
+    val canvas = window.canvas()
+    val fill = background
+    if (fill != null) {
+      canvas.color = fill
+      canvas.fillRect(0, 0, canvas.width, canvas.height)
+    }
+    val began = now()
+    onDraw(canvas, clock.blend)
+    Native.flush()                            // the drawing sent to the graphics card is counted too
+    drawNanos += now() - began
+    if (!ended) { window.present() }         // draw may have ended the game; showing it waits for the screen
+  }
+
+  // Waits for the next frame's time. Where showing a picture waits for the screen it paces the
+  // frames itself; this wait is then a floor, three quarters of a frame, for when it does not (a
+  // window minimised is shown at once). Where it does not wait, a whole frame.
+  private fun pace() {
+    val screen = window.refreshRate
+    var rate = screen > 0 ? screen : 60.0
+    if (maxFrameRate > 0 and maxFrameRate < rate) { rate = maxFrameRate }
+    val frameNanos = 1000000000.0 / rate
+    val waits = window.presentWaits and maxFrameRate <= 0
+    Native.waitUntil(frameStart + (waits ? frameNanos * 0.75 : frameNanos).toInt())
+  }
+
+  private fun take(event : view RawInput) {
+    // Back to the front: assets changed meanwhile (in another program) are read again.
+    if (event is RawInput.Focus and event.focused) { Assets.reloadChanged() }
+    if (fullscreenKeys and event is RawInput.KeyDown and !event.repeat) {
+      if (event.key == KeyCode.f11 or (event.key == KeyCode.enter and event.mods.alt)) {
+        fullscreen = !fullscreen
+        return
+      }
+    }
+    input.feed(event)
+  }
+
+  override fun toString() : string => "Game(${window.title})"
+}

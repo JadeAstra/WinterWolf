@@ -1,0 +1,177 @@
+// needs windows: a game made with settings of its own, in a window never shown
+// WinterWerewolf's actions (jadegate-plan.html, part E1): bindings of keys, mouse buttons and pads,
+// sticks made of four actions, binding again by listening, and the settings that keep them.
+import Jade.*
+import WinterWerewolf.*
+
+val none = Modifiers.none
+var readings : List<PadReading> = []
+fun pad(buttons : view List<PadButton>, axes : view List<float> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) : PadReading {
+  var bits = 0
+  for (b in buttons) { bits = bits | (1 << b.ordinal) }
+  return PadReading(0, true, "Test pad", bits, axes, false)
+}
+val input = Input()
+input.readPads = { readings }
+fun step() {
+  input.beginStep()
+}
+
+// -- Bindings: text and back, labels --
+
+val all = [Binding.key(KeyCode.w), Binding.key(KeyCode.digit7), Binding.key(KeyCode.pageUp), Binding.mouse(PointerButton.right),
+           Binding.pad(PadButton.leftShoulder), Binding.padAxis(PadAxis.leftY, false), Binding.padAxis(PadAxis.rightTrigger)]
+println(all.map { it.text })              // expect: ["key:w", "key:digit7", "key:pageUp", "mouse:right", "pad:leftShoulder", "padAxis:leftY-", "padAxis:rightTrigger+"]
+println(all.map { Binding.parse(it.text) == it }.all { it })                   // expect: true
+println(all.map { it.label() })           // expect: ["W", "7", "Page up", "Right mouse button", "Pad left shoulder", "Left stick up", "Right trigger"]
+println(Binding.parse("key:nothing"), Binding.parse("pad:"), Binding.parse("padAxis:leftX"), Binding.parse("w"))   // expect: null null null null
+// The layout's letter, once the key has been pressed: Q's place on a French keyboard prints A.
+input.feed(RawInput.KeyDown(KeyCode.q, none, letter = "A"))
+input.feed(RawInput.KeyUp(KeyCode.q, none))
+println(Binding.key(KeyCode.q).label(input), Binding.key(KeyCode.w).label(input))  // expect: A W
+
+// -- Actions --
+
+val fire = input.action("fire", [Binding.key(KeyCode.space), Binding.mouse(PointerButton.left), Binding.pad(PadButton.south)])
+val move = input.stick("move", Binding.wasd + Binding.leftStick)
+println(move.actions.map { it.name }, move.left.bindings.map { it.text })     // expect: ["move.left", "move.right", "move.up", "move.down"] ["key:a", "padAxis:leftX-"]
+step()
+println(fire.isDown, fire.wasPressed, move.x, move.y)                         // expect: false false 0.0 0.0
+
+input.feed(RawInput.KeyDown(KeyCode.space, none))
+step()
+println(fire.isDown, fire.wasPressed, fire.value)                             // expect: true true 1.0
+step()
+println(fire.isDown, fire.wasPressed)                                         // expect: true false
+// Space let go while the mouse's left button holds it down: still down, not released.
+input.feed(RawInput.PointerDown(10, 10, PointerButton.left, none))
+input.feed(RawInput.KeyUp(KeyCode.space, none))
+step()
+println(fire.isDown, fire.wasReleased)                                        // expect: true false
+input.feed(RawInput.PointerUp(10, 10, PointerButton.left, none))
+step()
+println(fire.isDown, fire.wasReleased)                                        // expect: false true
+
+// The pad: its button, and its stick for moving; keys and stick together come to at most 1 long.
+readings = [pad([PadButton.south], [0.0, -1.0, 0.0, 0.0, 0.0, 0.0])]
+step()
+println(fire.wasPressed, move.x, move.y, move.up.value)                       // expect: true 0.0 -1.0 1.0
+input.feed(RawInput.KeyDown(KeyCode.d, none))
+step()
+println("%.3f %.3f %.3f".format(move.x, move.y, move.magnitude))              // expect: 0.707 -0.707 1.000
+readings = [pad([], [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])]
+input.feed(RawInput.KeyUp(KeyCode.d, none))
+step()
+// Half a lean is below the threshold for down, and still moves half.
+readings = [pad([], [0.6, 0.0, 0.0, 0.0, 0.0, 0.0])]
+step()
+println("%.2f".format(move.x), move.right.isDown)                            // expect: 0.50 false
+readings = [pad([], [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])]
+step()
+// An action that reads only the pad in place 1.
+fire.pad = 1
+readings = [pad([PadButton.south])]
+step()
+println(fire.isDown)                                                          // expect: false
+fire.pad = null
+step()
+println(fire.isDown)                                                          // expect: true
+readings = []
+step()
+try {
+  input.action("fire", [])
+} catch (e : IllegalArgumentException) {
+  println(e.message)                                                          // expect: there is an action called 'fire' already
+}
+
+// -- Binding again --
+
+var bound : List<string> = []
+input.listen { b -> bound.add(b?.text ?: "none") }
+println(input.listening)                                                      // expect: true
+// While listening nothing sets an action off.
+input.feed(RawInput.KeyDown(KeyCode.f, none))
+step()
+println(bound, input.listening, fire.isDown)                                  // expect: ["key:f"] false false
+fire.bindings[0] = Binding.parse(bound[0])!!
+// The key that was pressed to bind is held off until let go.
+step()
+println(fire.isDown)                                                          // expect: false
+input.feed(RawInput.KeyUp(KeyCode.f, none))
+step()
+input.feed(RawInput.KeyDown(KeyCode.f, none))
+step()
+println(fire.isDown, fire.wasPressed)                                         // expect: true true
+input.feed(RawInput.KeyUp(KeyCode.f, none))
+step()
+// A pad's stick pushed well over binds as that stick's direction; Escape binds nothing.
+input.listen { b -> bound.add(b?.text ?: "none") }
+readings = [pad([], [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])]
+step()
+readings = [pad([], [0.0, 0.0, -0.9, 0.0, 0.0, 0.0])]
+step()
+input.listen { b -> bound.add(b?.text ?: "none") }
+input.feed(RawInput.KeyDown(KeyCode.escape, none))
+step()
+println(bound)                                                                // expect: ["key:f", "padAxis:rightX-", "none"]
+input.feed(RawInput.KeyUp(KeyCode.escape, none))
+readings = []
+step()
+
+// -- Keeping them --
+
+println(input.bindingsToKeep())                                               // expect: {"fire": ["key:f", "mouse:left", "pad:south"]}
+move.up.bindings.add(Binding.key(KeyCode.up))
+println(input.bindingsToKeep().keys)                                          // expect: {"fire", "move.up"}
+move.up.reset()
+fire.reset()
+println(input.bindingsToKeep())                                               // expect: {}
+
+// Settings in a folder of the test's own: written, read back, a bad file set aside.
+val folder = FilePath.createTempDirectory("werewolf")
+val file = folder.resolve("game").resolve("settings.json")
+val settings = Settings(file)
+println(settings.changed, settings.keys)                                      // expect: false []
+settings["volume"] = 0.5
+settings["name"] = "Ash"
+println(settings.changed, settings.number("volume"), settings.text("name"), settings.bool("missing", true))   // expect: true 0.5 Ash true
+settings.save()
+println(settings.changed, file.exists())                                      // expect: false true
+settings["volume"] = 0.5
+println(settings.changed)                                                     // expect: false
+val again = Settings(file)
+println(again.keys, again.number("volume"), again.problem)                    // expect: ["volume", "name"] 0.5 null
+file.writeText("{ not json")
+val bad = Settings(file)
+println(bad.keys, bad.problem != null, folder.resolve("game").resolve("settings.unreadable.json").exists(), file.exists())   // expect: [] true true false
+
+// A game keeps the bindings as it ends, and the next one made with the same settings takes them.
+val window = NativeWindow("actions", 40, 30, scale = 1)
+val first = Game(window = window, settings = Settings(file))
+val jump = first.input.action("jump", [Binding.key(KeyCode.space)])
+jump.bindings[0] = Binding.key(KeyCode.j)
+first.quit()
+println(Json.read<any?>(file.readText()))                                     // expect: {"bindings": {"jump": ["key:j"]}}
+val second = Game(window = NativeWindow("actions", 40, 30, scale = 1), settings = Settings(file))
+val jumpAgain = second.input.action("jump", [Binding.key(KeyCode.space)])
+println(jumpAgain.bindings, jumpAgain.defaults)                               // expect: [Binding(key:j)] [Binding(key:space)]
+jumpAgain.reset()
+second.quit()
+println(Json.read<any?>(file.readText()))                                     // expect: {}
+folder.deleteRecursively()
+
+// A game in a sandbox: no controllers, no full screen, its settings in the sandbox's own files.
+println(Sandbox.run {
+  val boxed = Game("boxed", 80, 60)
+  val leap = boxed.input.action("leap", [Binding.key(KeyCode.space), Binding.pad(PadButton.south)])
+  var steps = 0
+  boxed.onStep = { steps += 1 }
+  boxed.pauseWhenUnfocused = false
+  boxed.fullscreen = true
+  boxed.frame()
+  Native.waitUntil(Native.nanoTime() + 50000000)
+  boxed.frame()
+  leap.bindings[0] = Binding.key(KeyCode.j)
+  boxed.quit()
+  "${steps > 0} ${boxed.fullscreen} ${boxed.input.pad} " + Settings.forProgram()["bindings"]
+})                                                                            // expect: true false null {"leap": ["key:j", "pad:south"]}

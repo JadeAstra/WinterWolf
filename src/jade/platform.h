@@ -172,6 +172,15 @@ public:
     virtual int frameState() const { return 0; }
     // `x`, `y` (for Menu): device pixels from the outer corner.
     virtual void frameAction(FrameAction action, int x, int y) { (void)action; (void)x; (void)y; }
+
+    // For a game's frame (WinterWerewolf, part E1). Full screen: the window over the whole of the
+    // screen it is on, with nothing of a frame, or back as it was. How often that screen shows a
+    // new picture, in times a second; 0 where it cannot be told. Whether swapBuffers() waits for
+    // that (Windows: yes; Wayland: no, a hidden window would wait for ever there), so that a game
+    // paces itself where it does not.
+    virtual void setFullscreen(bool on) { (void)on; }
+    virtual double refreshRate() const { return 0; }
+    virtual bool swapWaits() const { return false; }
 };
 
 class Platform {
@@ -195,6 +204,9 @@ public:
     virtual void waitEvents(int64_t millis) = 0;
     // Ends a waitEvents() going on in the pumping thread. May be called from any thread.
     virtual void wake() = 0;
+    // Waits for an event, or wake(), until the steady clock (std::chrono::steady_clock) reads
+    // `nanos`: to the fraction of a millisecond, as a game's frame is paced (WinterWerewolf).
+    virtual void waitUntil(int64_t nanos) = 0;
     // While the system runs a loop of its own (an edge or the title bar being dragged), it
     // calls this now and then so that the program's timers go on.
     std::function<void()> onIdle;

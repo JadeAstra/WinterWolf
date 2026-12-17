@@ -16,6 +16,7 @@
 
 #include <cstdlib>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <map>
 
@@ -408,6 +409,43 @@ public:
     bool makeCurrent() override;
     void swapBuffers() override { SwapBuffers(dc); }
 
+    // Full screen: no frame, over the whole of the screen the window is on (its monitor's
+    // rectangle, the task bar's place too), which Windows then shows without composing it with
+    // anything else. Its place and style are kept, and given back when it ends.
+    bool fullscreen = false;
+    WINDOWPLACEMENT placement = {sizeof(WINDOWPLACEMENT)};
+    void setFullscreen(bool on) override {
+        if (on == fullscreen) return;
+        const LONG_PTR shown = visible() ? WS_VISIBLE : 0;
+        if (on) {
+            MONITORINFO screen = {sizeof screen};
+            if (!GetWindowPlacement(hwnd, &placement) || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &screen)) return;
+            fullscreen = true;
+            SetWindowLongPtrW(hwnd, GWL_STYLE, static_cast<LONG_PTR>(WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS) | shown);
+            const RECT& r = screen.rcMonitor;
+            SetWindowPos(hwnd, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        } else {
+            fullscreen = false;
+            SetWindowLongPtrW(hwnd, GWL_STYLE, static_cast<LONG_PTR>(style) | shown);
+            SetWindowPlacement(hwnd, &placement);
+            SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        }
+    }
+    int frameState() const override { return fullscreen ? kFullscreen : (IsZoomed(hwnd) ? kMaximized : 0); }
+    // The rate the screen the window is mostly on is set to; Windows gives it in whole times a
+    // second (59 for 59.94), and 0 or 1 for "the hardware's own", which is told as 0.
+    double refreshRate() const override {
+        MONITORINFOEXW screen = {};
+        screen.cbSize = sizeof screen;
+        if (!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &screen)) return 0;
+        DEVMODEW mode = {};
+        mode.dmSize = sizeof mode;
+        if (!EnumDisplaySettingsW(screen.szDevice, ENUM_CURRENT_SETTINGS, &mode)) return 0;
+        return mode.dmDisplayFrequency > 1 ? static_cast<double>(mode.dmDisplayFrequency) : 0;
+    }
+    // The context is made with wglSwapIntervalEXT(1): SwapBuffers waits for the screen.
+    bool swapWaits() const override { return true; }
+
     LRESULT handle(UINT message, WPARAM wParam, LPARAM lParam);
 };
 
@@ -570,6 +608,28 @@ public:
         MsgWaitForMultipleObjectsEx(0, nullptr, limit, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
     }
     void wake() override { PostThreadMessageW(thread, WM_NULL, 0, 0); }
+    // A waitable timer of high resolution (Windows 10 1803 on), which keeps to a fraction of a
+    // millisecond where a plain wait keeps to the system's tick (15.6 ms unless a program has
+    // asked for less); an ordinary one where it cannot be made.
+    HANDLE frameTimer = nullptr;
+    bool frameTimerMade = false;
+    void waitUntil(int64_t nanos) override {
+        const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        const int64_t left = nanos - now;
+        if (left <= 0) return;
+        if (!frameTimerMade) {
+            frameTimerMade = true;
+            frameTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+            if (frameTimer == nullptr) frameTimer = CreateWaitableTimerW(nullptr, TRUE, nullptr);
+        }
+        LARGE_INTEGER due;
+        due.QuadPart = -std::max<int64_t>(left / 100, 1);  // from now, in 100 ns
+        if (frameTimer == nullptr || !SetWaitableTimer(frameTimer, &due, 0, nullptr, nullptr, FALSE)) {
+            waitEvents((left + 999999) / 1000000);
+            return;
+        }
+        MsgWaitForMultipleObjectsEx(1, &frameTimer, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    }
 
     bool chooseFile(int kind, const std::string& title, const std::vector<std::pair<std::string, std::string>>& filters, const std::string& startDir,
                     const std::string& name, PlatformWindow* owner, std::string& path, std::string& error) override;

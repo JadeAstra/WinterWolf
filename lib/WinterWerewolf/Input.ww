@@ -1,0 +1,439 @@
+import Jade.*
+
+// What the keyboard, the mouse and the controllers are doing, asked for as they are now
+// (WinterWerewolf, part E1), where a window's toolkit is told of each thing as it happens; and the
+// game's actions, which the player binds to whichever of them they like.
+//
+//   if (input.keys.isDown(KeyCode.w)) { ship.thrust() }
+//   if (input.keys.wasPressed(KeyCode.space)) { ship.fire() }
+//   ship.aimAt(input.mouse.x, input.mouse.y)
+//
+// It is asked by the game's steps, not by its frames: a key pressed is seen as pressed by the
+// next step, however many frames are drawn before it, and by that step alone. A key pressed and
+// let go again between two steps (a quick tap, on a slow machine) is still seen: pressed, and down
+// for that one step. Keys are by where they are on the keyboard (KeyCode), as WASD is wanted on a
+// French keyboard's ZQSD.
+//
+// Controllers are by place (input.pads, 8 of them; input.pad the first plugged in), their buttons
+// by where they are (PadButton.south is A on one maker's, cross on another's). Better than asking
+// for keys is asking for actions, made once with the bindings the game starts with:
+//
+//   val jump = input.action("jump", [Binding.key(KeyCode.space), Binding.pad(PadButton.south)])
+//   val move = input.stick("move", Binding.wasd + Binding.leftStick)
+//   if (jump.wasPressed) { ... }
+//   ship.x += move.x * speed
+//
+// input.listen { binding -> ... } takes the next key, button or push of a stick as a new binding;
+// Game keeps the bindings that differ from the game's own in its Settings, for the next time.
+
+// Presses and releases of a set of buttons, between one step and the next.
+class ButtonState {
+  private val down : List<bool>
+  private val presses : List<int>
+  private val releases : List<int>
+  private val pressedNow : List<bool>
+  private val releasedNow : List<bool>
+  private val downNow : List<bool>
+
+  fun init(count : int) {
+    down = List(count) { false }
+    presses = List(count) { 0 }
+    releases = List(count) { 0 }
+    pressedNow = List(count) { false }
+    releasedNow = List(count) { false }
+    downNow = List(count) { false }
+  }
+
+  // Held as this step began, or pressed since the step before (a tap between two steps is down for
+  // that one). What a step sees holds still while it runs, whatever comes in meanwhile.
+  view fun isDown(i : int) : bool => downNow[i]
+  view fun wasPressed(i : int) : bool => pressedNow[i]
+  view fun wasReleased(i : int) : bool => releasedNow[i]
+
+  internal fun press(i : int) {
+    if (down[i]) { return }       // a key repeating is not pressed again
+    down[i] = true
+    presses[i] += 1
+  }
+  internal fun release(i : int) {
+    if (!down[i]) { return }
+    down[i] = false
+    releases[i] += 1
+  }
+  // All let go: the window has lost the keyboard, and will not be told of releases.
+  internal fun releaseAll() {
+    for (i in 0..<down.size) { release(i) }
+  }
+  internal fun beginStep() {
+    for (i in 0..<down.size) {
+      pressedNow[i] = presses[i] > 0
+      downNow[i] = down[i] or presses[i] > 0
+      releasedNow[i] = releases[i] > 0
+      presses[i] = 0
+      releases[i] = 0
+    }
+  }
+}
+
+// The keyboard, by keys' places.
+class Keyboard {
+  private val state = ButtonState(KeyCode.entries.size)
+  private val letters : List<string?> = List(KeyCode.entries.size) { null }
+  private var typedSoFar = ""
+  // What was typed since the step before, after the keyboard's layout and any composing: for a
+  // name or a line of chat.
+  var typed = ""
+    private set
+
+  view fun isDown(key : KeyCode) : bool => state.isDown(key.ordinal)
+  view fun wasPressed(key : KeyCode) : bool => state.wasPressed(key.ordinal)
+  view fun wasReleased(key : KeyCode) : bool => state.wasReleased(key.ordinal)
+  // The keys down now, or pressed since the step before.
+  val down : List<KeyCode>
+    get() => KeyCode.entries.filter { isDown(it) }
+  // Either shift, control or alt key down.
+  val shift : bool
+    get() => isDown(KeyCode.shiftLeft) or isDown(KeyCode.shiftRight)
+  val control : bool
+    get() => isDown(KeyCode.controlLeft) or isDown(KeyCode.controlRight)
+  val alt : bool
+    get() => isDown(KeyCode.altLeft) or isDown(KeyCode.altRight)
+
+  // What the keyboard's layout prints on a key (upper case: "A", "Ö"), once it has been pressed;
+  // null before, and for keys that print nothing.
+  view fun letterOf(key : KeyCode) : string? => letters[key.ordinal]
+
+  internal fun keyDown(key : KeyCode, letter : string? = null) {
+    state.press(key.ordinal)
+    if (letter != null) { letters[key.ordinal] = letter }
+  }
+  internal fun keyUp(key : KeyCode) {
+    state.release(key.ordinal)
+  }
+  internal fun type(text : string) {
+    typedSoFar += text
+  }
+  internal fun releaseAll() {
+    state.releaseAll()
+  }
+  internal fun beginStep() {
+    state.beginStep()
+    typed = typedSoFar
+    typedSoFar = ""
+  }
+}
+
+// The mouse, over the game's window. Places are in the window's layout units from its top left
+// corner, as everything Jade draws is.
+class Mouse {
+  private val buttons = ButtonState(PointerButton.entries.size)
+  private var moveX = 0.0
+  private var moveY = 0.0
+  private var wheelSoFarX = 0.0
+  private var wheelSoFarY = 0.0
+  // Where it is, or was last over the window.
+  var x = 0.0
+    private set
+  var y = 0.0
+    private set
+  // How far it moved since the step before, also where the pointer is locked (CursorMode.locked:
+  // hidden, held in place, each movement still told), as a view is turned by it.
+  var dx = 0.0
+    private set
+  var dy = 0.0
+    private set
+  // How far the wheel turned since the step before: one notch is 1, up and left positive.
+  var wheelX = 0.0
+    private set
+  var wheelY = 0.0
+    private set
+  // Whether it is over the window.
+  var inside = false
+    private set
+
+  view fun isDown(button : PointerButton) : bool => buttons.isDown(button.ordinal)
+  view fun wasPressed(button : PointerButton) : bool => buttons.wasPressed(button.ordinal)
+  view fun wasReleased(button : PointerButton) : bool => buttons.wasReleased(button.ordinal)
+
+  internal fun moved(x : float, y : float, dx : float, dy : float) {
+    this.x = x
+    this.y = y
+    moveX += dx
+    moveY += dy
+    inside = true
+  }
+  internal fun pressed(button : PointerButton, x : float, y : float) {
+    this.x = x
+    this.y = y
+    buttons.press(button.ordinal)
+  }
+  internal fun released(button : PointerButton, x : float, y : float) {
+    this.x = x
+    this.y = y
+    buttons.release(button.ordinal)
+  }
+  internal fun wheeled(dx : float, dy : float) {
+    wheelSoFarX += dx
+    wheelSoFarY += dy
+  }
+  internal fun hover(over : bool) {
+    inside = over
+  }
+  internal fun releaseAll() {
+    buttons.releaseAll()
+  }
+  internal fun beginStep() {
+    buttons.beginStep()
+    dx = moveX
+    dy = moveY
+    wheelX = wheelSoFarX
+    wheelY = wheelSoFarY
+    moveX = 0.0
+    moveY = 0.0
+    wheelSoFarX = 0.0
+    wheelSoFarY = 0.0
+  }
+}
+
+// A game controller in one of Gamepads' places, read once a step: its buttons with presses and
+// releases as the keyboard's keys have, its sticks with a dead zone taken off.
+class Pad {
+  val place : int
+  // Whether a pad is in the place, its name as the system gives it, and whether it can shake.
+  var connected = false
+    private set
+  var name = ""
+    private set
+  var canRumble = false
+    private set
+  // How far a stick may lean and still count as at rest, 0 to 1: a stick worn or knocked does not
+  // quite come back to the middle. Taken off around the middle, so that a stick pushed a little
+  // past it moves a little, and all the way still moves all the way. The triggers have their own.
+  var deadZone = 0.2
+  var triggerDeadZone = 0.05
+  private val buttons = ButtonState(PadButton.entries.size)
+  private val raw = List(6) { 0.0 }
+  private val axes = List(6) { 0.0 }
+  private val before = List(6) { 0.0 }
+
+  fun init(place : int) {
+    this.place = place
+  }
+
+  view fun isDown(button : PadButton) : bool => buttons.isDown(button.ordinal)
+  view fun wasPressed(button : PadButton) : bool => buttons.wasPressed(button.ordinal)
+  view fun wasReleased(button : PadButton) : bool => buttons.wasReleased(button.ordinal)
+  // A stick from -1 to 1 (right and down positive) or a trigger from 0 to 1, the dead zone taken off.
+  view fun axis(axis : PadAxis) : float => axes[axis.ordinal]
+  // As the pad gave it.
+  view fun rawAxis(axis : PadAxis) : float => raw[axis.ordinal]
+  // Whether a stick or trigger has been pushed past `past` this step, having been short of it the
+  // step before: 1 the positive way, -1 the negative, 0 not.
+  view fun pushed(axis : PadAxis, past : float = 0.6) : int {
+    val now = axes[axis.ordinal]
+    val was = before[axis.ordinal]
+    if (now >= past and was < past) { return 1 }
+    if (now <= -past and was > -past) { return -1 }
+    return 0
+  }
+
+  // Shakes it: the low (heavy) and high (light) motors from 0 to 1, for `seconds`.
+  fun rumble(low : float, high : float, seconds : float = 0.2) {
+    if (connected) { Gamepads.rumble(place, low, high, Duration((seconds * 1000000000).toInt())) }
+  }
+
+  // Takes in the place's reading for the step about to run.
+  internal fun take(reading : PadReading?) {
+    val on = reading != null and reading!!.connected
+    if (!on) {
+      if (connected) {
+        buttons.releaseAll()
+        for (i in 0..<6) {
+          raw[i] = 0.0
+          axes[i] = 0.0
+        }
+      }
+      connected = false
+      buttons.beginStep()
+      return
+    }
+    val r = reading!!
+    connected = true
+    name = r.name
+    canRumble = r.canRumble
+    for (b in PadButton.entries) {
+      if (r.isDown(b)) { buttons.press(b.ordinal) } else { buttons.release(b.ordinal) }
+    }
+    buttons.beginStep()
+    for (i in 0..<6) {
+      before[i] = axes[i]
+      raw[i] = r.axes[i]
+    }
+    stick(0)
+    stick(2)
+    axes[4] = trigger(raw[4])
+    axes[5] = trigger(raw[5])
+  }
+
+  // A stick's two axes, the dead zone taken off around the middle (radially: the direction kept).
+  private fun stick(at : int) {
+    val x = raw[at]
+    val y = raw[at + 1]
+    val length = Math.sqrt(x * x + y * y)
+    if (length <= deadZone or length == 0.0) {
+      axes[at] = 0.0
+      axes[at + 1] = 0.0
+      return
+    }
+    val scaled = Math.min((length - deadZone) / (1 - deadZone), 1.0) / length
+    axes[at] = x * scaled
+    axes[at + 1] = y * scaled
+  }
+  private fun trigger(v : float) : float => v <= triggerDeadZone ? 0.0 : Math.min((v - triggerDeadZone) / (1 - triggerDeadZone), 1.0)
+
+  override fun toString() : string => connected ? "Pad($place, $name)" : "Pad($place, none)"
+}
+
+// Everything a game asks of its player's hands: the keyboard and the mouse, fed by its window, and
+// the game controllers, read as each step begins.
+class Input {
+  val keys = Keyboard()
+  val mouse = Mouse()
+  // One for each of Gamepads' places, connected or not.
+  val pads : List<Pad> = List(Gamepads.places) { Pad(it) }
+  // Where the pads are read from: the system's (a test gives its own).
+  var readPads : () -> List<PadReading> = { Gamepads.read() }
+  // Whether the game's window has the keyboard. Losing it lets go of every key and button, since
+  // the window is not told of their release.
+  var focused = true
+    private set
+
+  // The first pad connected, or null: for a game of one player.
+  val pad : Pad?
+    get() => pads.firstOrNull { it.connected }
+
+  // ---- Actions ----
+
+  // Every action made, in the order made.
+  val actions : List<Action> = []
+  val sticks : List<Stick> = []
+  // Bindings kept from before (the settings' "bindings", as bindingsToKeep() gave them): an action
+  // made with a name here takes these in place of its defaults.
+  var keptBindings : Map<string, List<string>> = {:}
+  private var listener : ((Binding?) -> unit)? = null
+  // The binding just taken by listen(): it sets nothing off until let go, so that the press that
+  // bound it does not also set off the action it was bound to.
+  private var heldOff : Binding? = null
+
+  // An action bound to `bindings`, unless the player bound it otherwise before (keptBindings).
+  fun action(name : string, bindings : view List<Binding>) : Action {
+    if (actions.any { it.name == name }) { throw IllegalArgumentException("there is an action called '$name' already") }
+    val made = Action(name, bindings)
+    val kept = keptBindings[name]
+    if (kept != null) {
+      made.bindings.clear()
+      for (text in kept!!) {
+        val b = Binding.parse(text)
+        if (b != null) { made.bindings.add(b!!) }
+      }
+    }
+    actions.add(made)
+    return made
+  }
+  // A stick of four actions, "name.left", "name.right", "name.up" and "name.down", each bound to
+  // every fourth of `bindings`, which come in that order: Binding.wasd + Binding.leftStick.
+  fun stick(name : string, bindings : view List<Binding>) : Stick {
+    fun every(from : int) : List<Binding> => (from..<bindings.size).filter { (it - from) % 4 == 0 }.map { bindings[it] }
+    val made = Stick(name, action("$name.left", every(0)), action("$name.right", every(1)), action("$name.up", every(2)), action("$name.down", every(3)))
+    sticks.add(made)
+    return made
+  }
+  // The action of that name, or null.
+  fun actionNamed(name : string) : Action? => actions.firstOrNull { it.name == name }
+
+  // The actions bound otherwise than the game made them, as the settings keep them: by name, each
+  // binding's text.
+  fun bindingsToKeep() : Map<string, List<string>> {
+    val keep : Map<string, List<string>> = {:}
+    for (a in actions) {
+      if (a.bindings != a.defaults) { keep[a.name] = a.bindings.map { it.text } }
+    }
+    return keep
+  }
+
+  // Waits for the player to press something, and hands it to `onBound` as a binding: the next key,
+  // mouse button or pad button pressed, or pad stick or trigger pushed well over. Escape hands it
+  // null (the player has changed their mind). Meanwhile no action is set off, and the one pressed
+  // to bind is held off until let go.
+  fun listen(onBound : (Binding?) -> unit) {
+    listener = onBound
+  }
+  val listening : bool
+    get() => listener != null
+  fun stopListening() {
+    listener = null
+  }
+
+  private fun heard() : Binding? {
+    for (key in KeyCode.entries) {
+      if (keys.wasPressed(key)) { return Binding.key(key) }
+    }
+    for (button in PointerButton.entries) {
+      if (mouse.wasPressed(button)) { return Binding.mouse(button) }
+    }
+    for (p in pads) {
+      if (!p.connected) { continue }
+      for (button in PadButton.entries) {
+        if (p.wasPressed(button)) { return Binding.pad(button) }
+      }
+      for (axis in PadAxis.entries) {
+        val way = p.pushed(axis)
+        if (way != 0) { return Binding.padAxis(axis, way > 0) }
+      }
+    }
+    return null
+  }
+
+  // Takes in one thing the window was told (Game does this for its window; a test feeds its own).
+  fun feed(event : view RawInput) {
+    when (event) {
+      is RawInput.KeyDown -> keys.keyDown(event.key, event.letter)
+      is RawInput.KeyUp -> keys.keyUp(event.key)
+      is RawInput.Text -> keys.type(event.text)
+      is RawInput.PointerMove -> mouse.moved(event.x.toFloat(), event.y.toFloat(), event.dx.toFloat(), event.dy.toFloat())
+      is RawInput.PointerDown -> mouse.pressed(event.button, event.x.toFloat(), event.y.toFloat())
+      is RawInput.PointerUp -> mouse.released(event.button, event.x.toFloat(), event.y.toFloat())
+      is RawInput.Wheel -> mouse.wheeled(event.dx.toFloat(), event.dy.toFloat())
+      is RawInput.Hover -> mouse.hover(event.inside)
+      is RawInput.Focus -> {
+        focused = event.focused
+        if (!event.focused) {
+          keys.releaseAll()
+          mouse.releaseAll()
+        }
+      }
+      else -> {}
+    }
+  }
+
+  // What has come in since the step before becomes what this step sees: called before each step.
+  // The pads are read now.
+  fun beginStep() {
+    keys.beginStep()
+    mouse.beginStep()
+    val readings = readPads()
+    for (pad in pads) { pad.take(pad.place < readings.size ? readings[pad.place] : null) }
+    val l = listener
+    if (l != null) {
+      val got = keys.wasPressed(KeyCode.escape) ? null : heard()
+      if (got != null or keys.wasPressed(KeyCode.escape)) {
+        listener = null
+        heldOff = got
+        l(got)
+      }
+    }
+    val held = heldOff
+    if (held != null and l == null and held.value(this, null) == 0.0) { heldOff = null }
+    for (a in actions) { a.update(this, listening or l != null, heldOff) }
+  }
+}

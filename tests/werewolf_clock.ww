@@ -1,0 +1,109 @@
+// WinterWerewolf's step clock and input state (jadegate-plan.html, part E1), with no window: the
+// clock fed times of the test's own, the input fed made-up events.
+import Jade.*
+import WinterWerewolf.*
+
+val second = 1000000000
+
+// -- The clock --
+
+val clock = StepClock(60)
+println(clock.advance(5 * second), clock.steps)                 // expect: 0 0
+// Exactly 60 steps in each second, never drifting: 16,666,666.67 ns each.
+var total = 0
+for (i in 1..600) { total += clock.advance(5 * second + i * second / 600) }
+println(total, clock.steps, clock.time)                          // expect: 60 60 1.0
+for (i in 1..3600) { total += clock.advance(6 * second + i * second / 60) }
+println(total, clock.dropped)                                    // expect: 3660 0.0
+// Half a step on: none due, the blend a half. (A sixtieth of a second is not a whole number of
+// nanoseconds: times here are those that are, a hundredth, a twentieth.)
+println(clock.advance(66 * second + second / 120), "%.3f".format(clock.blend))   // expect: 0 0.500
+println(clock.advance(66 * second + second / 20))                // expect: 3
+
+// A frame a whole second late: at most maxStepsPerFrame, the rest dropped.
+val late = StepClock(60)
+late.start(0)
+println(late.advance(second), late.steps, late.dropped)          // expect: 8 8 0.8666666666666667
+println(late.advance(second + second / 50), late.blend)          // expect: 1 0.2
+
+// Paused: nothing due, and nothing owed afterwards.
+val pausing = StepClock(60)
+pausing.start(0)
+pausing.paused = true
+println(pausing.advance(10 * second))                            // expect: 0
+pausing.paused = false
+println(pausing.advance(10 * second + second / 20))              // expect: 3
+
+// Half speed: a step for each two sixtieths.
+val slow = StepClock(60)
+slow.start(0)
+slow.timeScale = 0.5
+println(slow.advance(second / 10), slow.advance(second / 5))     // expect: 3 3
+
+// 50 steps a second.
+val fifty = StepClock(50)
+fifty.start(0)
+println(fifty.advance(second), fifty.stepSeconds)                // expect: 8 0.02
+fifty.maxStepsPerFrame = 100
+println(fifty.advance(2 * second), fifty.steps)                  // expect: 50 58
+try {
+  StepClock(0)
+} catch (e : IllegalArgumentException) {
+  println(e.message)                                             // expect: steps a second must be more than 0, not 0
+}
+
+// -- The keyboard --
+
+val input = Input()
+val none = Modifiers.none
+input.feed(RawInput.KeyDown(KeyCode.w, none))
+println(input.keys.isDown(KeyCode.w), input.keys.wasPressed(KeyCode.w))      // expect: false false
+input.beginStep()
+println(input.keys.isDown(KeyCode.w), input.keys.wasPressed(KeyCode.w))      // expect: true true
+input.feed(RawInput.KeyDown(KeyCode.w, none, repeat = true))                 // a repeat is not another press
+input.beginStep()
+println(input.keys.isDown(KeyCode.w), input.keys.wasPressed(KeyCode.w))      // expect: true false
+input.feed(RawInput.KeyUp(KeyCode.w, none))
+input.beginStep()
+println(input.keys.isDown(KeyCode.w), input.keys.wasReleased(KeyCode.w))     // expect: false true
+input.beginStep()
+println(input.keys.wasReleased(KeyCode.w))                                   // expect: false
+
+// A tap between two steps: pressed and down for one step, released too.
+input.feed(RawInput.KeyDown(KeyCode.space, none))
+input.feed(RawInput.KeyUp(KeyCode.space, none))
+input.beginStep()
+println(input.keys.isDown(KeyCode.space), input.keys.wasPressed(KeyCode.space), input.keys.wasReleased(KeyCode.space))  // expect: true true true
+input.beginStep()
+println(input.keys.isDown(KeyCode.space), input.keys.wasPressed(KeyCode.space))   // expect: false false
+
+// Shift either side; the keys down; text typed.
+input.feed(RawInput.KeyDown(KeyCode.shiftRight, none))
+input.feed(RawInput.KeyDown(KeyCode.a, none))
+input.feed(RawInput.Text("A"))
+input.feed(RawInput.Text("é"))
+input.beginStep()
+println(input.keys.shift, input.keys.control, input.keys.down, input.keys.typed)   // expect: true false [a, shiftRight] Aé
+input.beginStep()
+println(input.keys.typed == "")                                             // expect: true
+
+// Losing the keyboard lets go of everything.
+input.feed(RawInput.Focus(false))
+input.beginStep()
+println(input.focused, input.keys.down, input.keys.wasReleased(KeyCode.a))  // expect: false [] true
+input.feed(RawInput.Focus(true))
+
+// -- The mouse --
+
+input.feed(RawInput.PointerMove(100, 50, 3, 4, setOf(), none))
+input.feed(RawInput.PointerMove(110, 55, 10, 5, setOf(), none))
+input.feed(RawInput.PointerDown(110, 55, PointerButton.left, none))
+input.feed(RawInput.Wheel(110, 55, 0, -2, none))
+input.beginStep()
+val m = input.mouse
+println(m.x, m.y, m.dx, m.dy, m.wheelY, m.inside)                           // expect: 110.0 55.0 13.0 9.0 -2.0 true
+println(m.isDown(PointerButton.left), m.wasPressed(PointerButton.left), m.isDown(PointerButton.right))  // expect: true true false
+input.feed(RawInput.PointerUp(120, 60, PointerButton.left, none))
+input.feed(RawInput.Hover(false))
+input.beginStep()
+println(m.x, m.dx, m.wheelY, m.wasReleased(PointerButton.left), m.inside)   // expect: 120.0 0.0 0.0 true false

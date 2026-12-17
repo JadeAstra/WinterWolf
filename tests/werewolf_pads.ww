@@ -1,0 +1,64 @@
+// WinterWerewolf's game controllers (jadegate-plan.html, part E1), fed readings of the test's own:
+// presses and releases a step at a time, the dead zones, a pad going and coming back.
+import Jade.*
+import WinterWerewolf.*
+
+var readings : List<PadReading> = []
+fun reading(place : int, buttons : view List<PadButton>, axes : view List<float> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) : PadReading {
+  var bits = 0
+  for (b in buttons) { bits = bits | (1 << b.ordinal) }
+  return PadReading(place, true, "Test pad", bits, axes, false)
+}
+val input = Input()
+input.readPads = { readings }
+
+// Nothing connected.
+input.beginStep()
+println(input.pad, input.pads.size, input.pads.count { it.connected })    // expect: null 8 0
+
+// A pad in place 1, south held.
+readings = [PadReading(0, false, "", 0, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], false), reading(1, [PadButton.south])]
+input.beginStep()
+val pad = input.pad!!
+println(pad, pad.place, pad.isDown(PadButton.south), pad.wasPressed(PadButton.south), pad.isDown(PadButton.east))   // expect: Pad(1, Test pad) 1 true true false
+input.beginStep()
+println(pad.isDown(PadButton.south), pad.wasPressed(PadButton.south))     // expect: true false
+readings = [reading(1, [PadButton.east, PadButton.up])]
+readings.add(0, PadReading(0, false, "", 0, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], false))
+input.beginStep()
+println(pad.wasReleased(PadButton.south), pad.wasPressed(PadButton.east), pad.isDown(PadButton.up))   // expect: true true true
+
+// The sticks: inside the dead zone nothing; beyond it scaled so that all the way is still 1, the
+// direction kept.
+fun sticks(lx : float, ly : float, rt : float) {
+  readings[1] = reading(1, [], [lx, ly, 0.0, 0.0, 0.0, rt])
+  input.beginStep()
+}
+sticks(0.15, -0.1, 0.03)
+println(pad.axis(PadAxis.leftX), pad.axis(PadAxis.leftY), pad.axis(PadAxis.rightTrigger), pad.rawAxis(PadAxis.leftX))   // expect: 0.0 0.0 0.0 0.15
+sticks(1.0, 0.0, 1.0)
+println(pad.axis(PadAxis.leftX), pad.axis(PadAxis.rightTrigger))           // expect: 1.0 1.0
+sticks(0.0, 0.6, 0.525)
+println("%.3f %.3f".format(pad.axis(PadAxis.leftY), pad.axis(PadAxis.rightTrigger)))   // expect: 0.500 0.500
+sticks(0.6, 0.8, 0.0)
+println("%.3f %.3f".format(pad.axis(PadAxis.leftX), pad.axis(PadAxis.leftY)))   // expect: 0.600 0.800
+pad.deadZone = 0.0
+sticks(0.15, -0.1, 0.0)
+println(pad.axis(PadAxis.leftX), pad.axis(PadAxis.leftY))                  // expect: 0.15 -0.1
+
+// Unplugged: everything let go, not connected; plugged back in, a fresh press.
+readings[1] = reading(1, [PadButton.start])
+input.beginStep()
+readings[1] = PadReading(1, false, "", 0, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], false)
+input.beginStep()
+println(pad.connected, input.pad, pad.wasReleased(PadButton.start), pad.axis(PadAxis.leftX))   // expect: false null true 0.0
+readings[1] = reading(1, [PadButton.start])
+input.beginStep()
+println(pad.connected, pad.wasPressed(PadButton.start))                    // expect: true true
+// Fewer readings than places: the rest are not connected.
+readings = []
+input.beginStep()
+println(input.pad)                                                         // expect: null
+
+// In a sandbox, which reads no controllers: every place empty, rumbling nothing.
+println(Sandbox.run { val r = Gamepads.read(); Gamepads.rumble(0, 1.0, 1.0, 100.milliseconds); "${r.size} ${r.filter { it.connected }.size}" })   // expect: 8 0

@@ -28,6 +28,7 @@
 
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cerrno>
 #include <thread>
 #include <algorithm>
@@ -488,6 +489,17 @@ public:
     bool makeCurrent() override;
     void swapBuffers() override;
 
+    // Full screen (WinterWerewolf): asked of the compositor, which says so in the next configure
+    // (state), when the bar and shadow go. The screens the window is on (wl_surface's enter and
+    // leave), for the rate the first of them shows pictures at.
+    void setFullscreen(bool on) override {
+        if (toplevel == nullptr) return;
+        if (on) xdg_toplevel_set_fullscreen(toplevel, nullptr);
+        else xdg_toplevel_unset_fullscreen(toplevel);
+    }
+    std::vector<wl_output*> onOutputs;
+    double refreshRate() const override;
+
     // The limits in the compositor's units; a window not resizable held at its size.
     void applyLimits() {
         if (toplevel == nullptr) return;
@@ -603,6 +615,7 @@ public:
         wl_output* output;
         uint32_t name;
         int scale;
+        int refresh = 0;               // the current mode's, in thousandths of a time a second
     };
     std::vector<Output> outputs;
     int wakeFd = -1;
@@ -672,9 +685,13 @@ public:
     // Events handled (pump, with the runtime's lock held), and waited for (wait, without it:
     // only waiting, nothing handled), as the runtime's event loop asks.
     void pump();
-    void wait(int64_t millis);
+    void wait(int64_t nanos);  // -1: for as long as it takes
     void pumpEvents() override { pump(); }
-    void waitEvents(int64_t millis) override { wait(millis); }
+    void waitEvents(int64_t millis) override { wait(millis < 0 ? -1 : millis * 1000000); }
+    void waitUntil(int64_t nanos) override {
+        const int64_t left = nanos - std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (left > 0) wait(left);
+    }
     void wake() override {
         const uint64_t one = 1;
         if (write(wakeFd, &one, sizeof one) < 0) {
@@ -824,9 +841,16 @@ void onOutputScale(void* data, wl_output* output, int32_t factor) {
     for (auto& o : p.outputs)
         if (o.output == output) o.scale = std::max(1, factor);
 }
+// A screen's mode: the rate of the current one.
+void onOutputMode(void* data, wl_output* output, uint32_t flags, int32_t, int32_t, int32_t refresh) {
+    if ((flags & WL_OUTPUT_MODE_CURRENT) == 0) return;
+    auto& p = *static_cast<LinuxPlatform*>(data);
+    for (auto& o : p.outputs)
+        if (o.output == output) o.refresh = std::max(0, refresh);
+}
 const wl_output_listener outputListener = {
     [](void*, wl_output*, int32_t, int32_t, int32_t, int32_t, int32_t, const char*, const char*, int32_t) {},
-    [](void*, wl_output*, uint32_t, int32_t, int32_t, int32_t) {},
+    onOutputMode,
     [](void*, wl_output*) {},
     onOutputScale,
     [](void*, wl_output*, const char*) {},
@@ -839,9 +863,14 @@ void onSurfaceScale(void* data, wl_surface*, int32_t factor) {
     auto* w = static_cast<LinuxWindow*>(data);
     if (w->platform.fractionalScales == nullptr) w->scaleChanged(std::max(1, factor));
 }
+void onSurfaceEnter(void* data, wl_surface*, wl_output* output) { static_cast<LinuxWindow*>(data)->onOutputs.push_back(output); }
+void onSurfaceLeave(void* data, wl_surface*, wl_output* output) {
+    auto& on = static_cast<LinuxWindow*>(data)->onOutputs;
+    on.erase(std::remove(on.begin(), on.end(), output), on.end());
+}
 const wl_surface_listener surfaceListener = {
-    [](void*, wl_surface*, wl_output*) {},
-    [](void*, wl_surface*, wl_output*) {},
+    onSurfaceEnter,
+    onSurfaceLeave,
     onSurfaceScale,
     [](void*, wl_surface*, uint32_t) {},
 };
@@ -1598,7 +1627,7 @@ void LinuxPlatform::pump() {
 // queue, handled by the next pump), wake(), a held key's next repeat, or `millis` (-1: as long as
 // it takes). Nothing is handled here: the runtime waits with its lock let go, and a handler run
 // without it left the lock held for good (2026-11-16, KDE: the window stopped answering).
-void LinuxPlatform::wait(int64_t millis) {
+void LinuxPlatform::wait(int64_t nanos) {
     at("wait: waiting for events (poll)");
     struct Out {
         ~Out() { at("the program (between events)"); }
@@ -1608,13 +1637,15 @@ void LinuxPlatform::wait(int64_t millis) {
         if (w->configurePending) return;
     if (wl_display_prepare_read(display) != 0) return;  // events read already, for the pump
     wl_display_flush(display);
-    int64_t limit = millis;
+    int64_t limit = nanos;
     if (repeating != 0) {
-        const int64_t until = std::max<int64_t>(0, repeatAt - nowMillis());
+        const int64_t until = std::max<int64_t>(0, repeatAt - nowMillis()) * 1000000;
         limit = limit < 0 ? until : std::min(limit, until);
     }
     pollfd fds[2] = {{wl_display_get_fd(display), POLLIN, 0}, {wakeFd, POLLIN, 0}};
-    const int ready = poll(fds, 2, limit < 0 ? -1 : static_cast<int>(std::min<int64_t>(limit, 0x7FFFFFFF)));
+    // ppoll, to the nanosecond: a game's frame is paced by this wait (WinterWerewolf).
+    const timespec span = {static_cast<time_t>(limit / 1000000000), static_cast<long>(limit % 1000000000)};
+    const int ready = ppoll(fds, 2, limit < 0 ? nullptr : &span, nullptr);
     if (ready > 0 && (fds[0].revents & POLLIN) != 0) wl_display_read_events(display);
     else wl_display_cancel_read(display);
     if (ready > 0 && (fds[1].revents & POLLIN) != 0) {
@@ -2089,6 +2120,16 @@ void LinuxWindow::postForTest(const std::string& what) {
 }
 
 bool LinuxWindow::makeCurrent() { return platform.use(shown && eglSurface != EGL_NO_SURFACE ? eglSurface : EGL_NO_SURFACE); }
+
+// The rate of the first screen the window is on; before it is on one, the fastest of them all.
+double LinuxWindow::refreshRate() const {
+    int best = 0;
+    for (const auto& o : platform.outputs) {
+        if (!onOutputs.empty() && o.output == onOutputs.front()) return o.refresh / 1000.0;
+        best = std::max(best, o.refresh);
+    }
+    return best / 1000.0;
+}
 
 // The picture shown, at once. Not paced by the compositor's frame callbacks: the toolkit paces its
 // animations by its own timer, and in a slow virtual machine KDE's callbacks came later than 50

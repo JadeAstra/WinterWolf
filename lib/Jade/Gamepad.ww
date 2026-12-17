@@ -1,0 +1,62 @@
+// Game controllers (WinterWerewolf, part E1), for any program: what each one connected is doing,
+// read when asked. XInput on Windows (Xbox controllers, and the many made to look like one);
+// evdev on Linux (any the kernel takes for a gamepad: Xbox's and PlayStation's among them, read
+// from /dev/input, which a desktop session may read).
+//
+//   for (pad in Gamepads.read()) {
+//     if (pad.connected and pad.isDown(PadButton.south)) { println("${pad.name}: A or cross") }
+//   }
+//
+// A pad keeps its place (0 to Gamepads.places - 1) while it stays connected; a pad connected
+// takes the first free place. On Windows XInput has four places, and a place left empty is looked
+// at again once a second, so a pad plugged in is found within one.
+
+// The buttons by where they are, as on every maker's pad alike: south is Xbox's A and
+// PlayStation's cross, east B and circle, west X and square, north Y and triangle. `guide` is
+// the maker's button in the middle (not on Windows, which keeps it for itself); up, down, left
+// and right the pad's cross.
+enum PadButton { south, east, west, north, back, start, guide, leftStick, rightStick, leftShoulder, rightShoulder, up, down, left, right }
+
+// The sticks from -1 to 1, right and down positive, as the screen's places go; the triggers from 0
+// (let go) to 1 (pressed all the way). As the pad gives them: no dead zone taken off.
+enum PadAxis { leftX, leftY, rightX, rightY, leftTrigger, rightTrigger }
+
+// One place's reading.
+class PadReading(val place : int, val connected : bool, val name : string, val buttons : int, val axes : view List<float>, val canRumble : bool) {
+  view fun isDown(button : PadButton) : bool => buttons & (1 << button.ordinal) != 0
+  view fun axis(axis : PadAxis) : float => axes[axis.ordinal]
+  override fun toString() : string => connected ? "PadReading($place, $name)" : "PadReading($place, none)"
+}
+
+object Gamepads {
+  // How many places there are.
+  val places = 8
+
+  // What is in each place now, read from the system: a reading for every place, those with no pad
+  // not connected. In a sandbox, which reads none of the system's controllers, every place empty.
+  fun read() : List<PadReading> {
+    val readings : List<PadReading> = []
+    if (Sandbox.current != null) {
+      for (place in 0..<places) { readings.add(PadReading(place, false, "", 0, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], false)) }
+      return readings
+    }
+    val raw = __jade.pads()
+    for (place in 0..<places) {
+      val at = place * 10
+      val axes : List<float> = []
+      for (i in 0..<6) { axes.add(raw[at + 3 + i] as float) }
+      readings.add(PadReading(place, raw[at] as bool, (raw[at + 1] as string?) ?: "", raw[at + 2] as int, axes, raw[at + 9] as bool))
+    }
+    return readings
+  }
+
+  // Shakes the pad in `place` for `duration`: the low motor (the heavy one, on the left) and the
+  // high (the light one, on the right) from 0 to 1 each. Nothing where it has none, or in a sandbox.
+  fun rumble(place : int, low : float, high : float, duration : Duration) {
+    if (Sandbox.current != null) { return }
+    val millis = duration.inWholeMilliseconds
+    __jade.padRumble(place, low, high, millis)
+    // XInput has no length: the motors run until told otherwise.
+    if (millis > 0 and (low > 0 or high > 0)) { EventLoop.after(duration) { __jade.padRumble(place, 0.0, 0.0, 0) } }
+  }
+}

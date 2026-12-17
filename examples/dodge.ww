@@ -1,0 +1,212 @@
+// Dodge: a small game on WinterWerewolf (jadegate-plan.html, part E1). Keep clear of the falling
+// blocks. Move with WASD, the arrow keys or a controller's left stick; dash toward the pointer with
+// the left mouse button, or the way you are moving with a controller's south button (A, cross) or
+// Space. Escape or Start opens the menu, where every action can be bound again: the bindings are
+// kept for the next time. F11 or Alt+Enter is full screen.
+//
+// The game's state is its own objects, changed only in `step`, 60 times a second of game time
+// whatever the screen's rate; `draw` shows it once a frame, each thing drawn between where it was
+// the step before and where it is now (`blend`), so that it moves smoothly at 144 pictures a second
+// too. It asks its actions, never the keys, so it plays the same however the player binds them.
+import Jade.*
+import WinterWerewolf.*
+
+val game = Game("Dodge", 960, 640)
+val input = game.input
+val move = input.stick("move", Binding.wasd + Binding.arrows + Binding.leftStick + Binding.dpad)
+val dash = input.action("dash", [Binding.mouse(PointerButton.left), Binding.pad(PadButton.south), Binding.key(KeyCode.space)])
+val menu = input.action("menu", [Binding.key(KeyCode.escape), Binding.pad(PadButton.start)])
+val again = input.action("again", [Binding.key(KeyCode.enter), Binding.pad(PadButton.south)])
+
+class Falling(var x : float, var y : float, val size : float, val speed : float) {
+  var lastY = y
+}
+
+var x = 480.0
+var y = 560.0
+var lastX = x
+var lastY = y
+var dashX = 0.0
+var dashY = 0.0
+var dashLeft = 0
+var facingX = 0.0
+var facingY = -1.0
+val blocks : List<Falling> = []
+var survived = 0
+var best = game.settings.number("best").toInt()
+var hit = false
+var seed = 12345
+
+// A small random generator of the game's own, so that a game is the same from the same seed.
+fun random() : float {
+  seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+  return seed / 2147483648.0
+}
+
+fun restart() {
+  x = game.width / 2.0
+  y = game.height - 80.0
+  lastX = x
+  lastY = y
+  blocks.clear()
+  survived = 0
+  hit = false
+  dashLeft = 0
+}
+
+fun startDash(towardX : float, towardY : float) {
+  val d = Math.sqrt(towardX * towardX + towardY * towardY)
+  if (d < 0.001 or dashLeft > 0) { return }
+  dashX = towardX / d * 1400
+  dashY = towardY / d * 1400
+  dashLeft = 9
+}
+
+// ---- The menu: every action, bound again by choosing it and pressing what is to set it off ----
+
+val rows = input.actions.filter { it != menu }
+var chosen = 0
+var waitingFor : Action? = null
+var menuOpen = false
+
+fun openMenu() {
+  menuOpen = true
+  game.paused = true
+}
+
+// While the menu is open the game is paused: this runs once a frame instead of steps. The menu is
+// worked by the keys and the pad's cross directly, so that it cannot be bound out of reach.
+fun menuStep() {
+  if (!menuOpen or input.listening) { return }
+  val keys = input.keys
+  val pad = input.pad
+  fun pressed(key : KeyCode, button : PadButton) : bool => keys.wasPressed(key) or (pad != null and pad!!.wasPressed(button))
+  if (pressed(KeyCode.up, PadButton.up)) { chosen = (chosen + rows.size - 1) % rows.size }
+  if (pressed(KeyCode.down, PadButton.down)) { chosen = (chosen + 1) % rows.size }
+  if (pressed(KeyCode.enter, PadButton.south)) {
+    val action = rows[chosen]
+    waitingFor = action
+    input.listen { binding ->
+      waitingFor = null
+      if (binding != null) {
+        action.bindings.remove(binding)
+        action.bindings.add(0, binding)
+        if (action.bindings.size > 4) { action.bindings.removeAt(4) }
+      }
+    }
+    return
+  }
+  if (pressed(KeyCode.backspace, PadButton.west)) { rows[chosen].reset() }
+  if (pressed(KeyCode.escape, PadButton.start) or (pad != null and pad!!.wasPressed(PadButton.east))) {
+    menuOpen = false
+    game.paused = false
+  }
+}
+game.whilePaused = { menuStep() }
+
+fun step() {
+  if (menu.wasPressed) {
+    openMenu()
+    return
+  }
+  if (hit) {
+    if (again.wasPressed) { restart() }
+    return
+  }
+  val dt = game.clock.stepSeconds
+  lastX = x
+  lastY = y
+  for (b in blocks) { b.lastY = b.y }
+
+  x += move.x * 320 * dt
+  y += move.y * 320 * dt
+  if (move.magnitude > 0.2) {
+    facingX = move.x
+    facingY = move.y
+  }
+  if (dash.wasPressed) {
+    // The mouse dashes toward the pointer; a controller or a key the way the player faces.
+    if (input.mouse.wasPressed(PointerButton.left)) { startDash(input.mouse.x - x, input.mouse.y - y) } else { startDash(facingX, facingY) }
+  }
+  if (dashLeft > 0) {
+    x += dashX * dt
+    y += dashY * dt
+    dashLeft -= 1
+  }
+  x = Math.max(12.0, Math.min(x, game.width - 12.0))
+  y = Math.max(12.0, Math.min(y, game.height - 12.0))
+
+  // More blocks, faster, the longer it goes on.
+  survived += 1
+  if (random() < 0.02 + survived / 60.0 * 0.002) {
+    val size = 20 + random() * 40
+    blocks.add(Falling(random() * (game.width - size), -size, size, 120 + random() * 160 + survived / 60.0 * 4))
+  }
+  for (b in blocks) { b.y += b.speed * dt }
+  blocks.removeIf { it.y > game.height + 10 }
+  for (b in blocks) {
+    val nx = Math.max(b.x, Math.min(x, b.x + b.size))
+    val ny = Math.max(b.y, Math.min(y, b.y + b.size))
+    if (!hit and (nx - x) * (nx - x) + (ny - y) * (ny - y) < 12 * 12) {
+      hit = true
+      input.pad?.rumble(0.8, 0.4, 0.3)
+      if (survived > best) {
+        best = survived
+        game.settings["best"] = best
+      }
+    }
+  }
+}
+
+// ---- Drawing ----
+
+val small = Font(Font.sansSerif, 13)
+val middle = Font(Font.sansSerif, 16)
+val large = Font(Font.sansSerif, 28, bold = true)
+
+fun drawMenu(canvas : Canvas) {
+  val left = game.width / 2 - 300
+  val top = 90
+  canvas.color = Color(13, 17, 23, 230)
+  canvas.fillRect(left - 20, top - 50, 640, 70 + rows.size * 30 + 70)
+  canvas.color = Color(0xC9D1D9)
+  canvas.font = large
+  canvas.drawString("Controls", left, top)
+  canvas.font = middle
+  for (i in rows.indices) {
+    val action = rows[i]
+    val at = top + 40 + i * 30
+    if (i == chosen) {
+      canvas.color = Color(0x1F6FEB)
+      canvas.fillRect(left - 8, at - 20, 616, 28)
+    }
+    canvas.color = Color(0xC9D1D9)
+    canvas.drawString(action.name, left, at)
+    val bound = action === waitingFor ? "press what is to set it off (Escape: as it was)" : action.bindings.map { it.label(input) }.join(", ")
+    canvas.drawString(bound, left + 170, at)
+  }
+  canvas.font = small
+  canvas.drawString("Up and down choose; Enter or A binds again; Backspace or X puts back the game's own;", left, top + 40 + rows.size * 30 + 10)
+  canvas.drawString("Escape, Start or B goes back. The bindings are kept for the next time.", left, top + 40 + rows.size * 30 + 28)
+}
+
+fun draw(canvas : Canvas, blend : float) {
+  fun between(from : float, to : float) : float => from + (to - from) * blend
+  canvas.color = Color(0xE05A4E)
+  for (b in blocks) { canvas.fillRect(b.x, between(b.lastY, b.y), b.size, b.size) }
+  canvas.color = hit ? Color(0x777777) : Color(0x5AC8FA)
+  canvas.fillOval(between(lastX, x) - 12, between(lastY, y) - 12, 24, 24)
+
+  canvas.color = Color(0xC9D1D9)
+  canvas.font = small
+  canvas.drawString("time %.1f s   best %.1f s".format(survived / 60.0, best / 60.0), 12, 22)
+  val device = input.pad?.name ?: "no controller"
+  canvas.drawString("%.0f frames a second, %.0f steps a second, step %.2f ms, draw %.2f ms; %s".format(game.framesPerSecond, game.stepsPerSecondNow, game.stepMillis, game.drawMillis, device), 12, game.height - 12)
+  canvas.font = large
+  if (hit and !menuOpen) { canvas.drawString("Hit. " + again.bindings[0].label(input) + " to go again.", game.width / 2 - 160, game.height / 2) }
+  if (menuOpen) { drawMenu(canvas) }
+}
+
+game.background = Color(0x161B22)
+restart()
+game.run(step = { step() }, draw = { canvas, blend -> draw(canvas, blend) })

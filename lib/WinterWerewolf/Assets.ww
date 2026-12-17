@@ -1,0 +1,98 @@
+import Jade.*
+
+// A game's pictures, data and other files, loaded by name (WinterWerewolf, part E1). They are the
+// program's resources (Program.resource): the folder `resources` beside its main file while it runs
+// from its source, packed into what `ww build` makes, which then needs nothing beside it.
+//
+//   val ship = Assets.picture("ships/scout.png")      // on the graphics card, for drawing often
+//   canvas.drawPicture(ship, x, y)
+//   val waves = Assets.json("waves.json")
+//
+// Each is loaded once and kept; asking again gives the same one. While the game runs from its
+// source a file changed is read again by reloadChanged(), which Game calls as its window comes back
+// to the front: edit a picture in another program, go back to the game, and it shows the new one.
+// Names are the resources' own: '/' between folders, capitals as they are.
+
+// What an asset asked for and not there is.
+class AssetNotFoundException(val name : string) : IOException("no asset named '$name' (the program's resources folder, or what `ww build` packed)")
+
+object Assets {
+  private val bytesKept : Map<string, Bytes> = {:}
+  private val imagesKept : Map<string, Image> = {:}
+  private val picturesKept : Map<string, Surface> = {:}
+  private val stamps : Map<string, int> = {:}
+
+  // The file's bytes.
+  fun bytes(name : string) : Bytes throws IOException {
+    val kept = bytesKept[name]
+    if (kept != null) { return kept!! }
+    val read = Program.resource(name)
+    if (read == null) { throw AssetNotFoundException(name) }
+    bytesKept[name] = read!!
+    stamps[name] = stamp(name)
+    return read!!
+  }
+  // The file as text (UTF-8).
+  fun text(name : string) : string throws IOException => bytes(name).decodeToString()
+  // The file read as JSON, as plain values (Json.read).
+  fun json(name : string) : any? throws IOException | JsonParseException => Json.read<any?>(text(name))
+  // The file as a picture in memory, its pixels the program's to read: PNG, JPEG, GIF, BMP or WebP.
+  fun image(name : string) : Image throws IOException {
+    val kept = imagesKept[name]
+    if (kept != null) { return kept!! }
+    val made = Image.load(bytes(name))
+    imagesKept[name] = made
+    return made
+  }
+  // The picture on the graphics card, for drawing again and again (canvas.drawPicture).
+  fun picture(name : string) : Surface throws IOException {
+    val kept = picturesKept[name]
+    if (kept != null) { return kept!! }
+    val made = Surface.of(image(name))
+    picturesKept[name] = made
+    return made
+  }
+
+  // Whether there is an asset of that name.
+  fun exists(name : string) : bool throws IOException => (name in bytesKept.keys) or Program.resource(name) != null
+  // The names of all the assets, sorted; those under a folder with `under` ("ships/").
+  fun names(under : string = "") : List<string> throws IOException => Program.resourceNames.filter { it.startsWith(under) }
+
+  // Forgets every asset kept, to be loaded again when next asked for; pictures on the graphics card
+  // are let go of.
+  fun clear() {
+    for (p in picturesKept.values) { p.dispose() }
+    bytesKept.clear()
+    imagesKept.clear()
+    picturesKept.clear()
+    stamps.clear()
+  }
+
+  // Forgets the assets whose files have changed since they were read, so that they are read again
+  // when next asked for, and gives their names. Nothing while the resources are packed (a built
+  // program's do not change).
+  fun reloadChanged() : List<string> {
+    if (__resourcesPacked()) { return [] }
+    val changed : List<string> = []
+    for (name in stamps.keys.toList()) {
+      if (stamp(name) != stamps[name]) { changed.add(name) }
+    }
+    for (name in changed) {
+      bytesKept.remove(name)
+      imagesKept.remove(name)
+      picturesKept.remove(name)?.dispose()
+      stamps.remove(name)
+    }
+    return changed
+  }
+
+  // When the file was last changed, in nanoseconds; 0 where it is packed or cannot be told.
+  private fun stamp(name : string) : int {
+    if (__resourcesPacked()) { return 0 }
+    val folder = __resourceFolder()
+    if (folder == null) { return 0 }
+    var at = FilePath(folder!! as string)
+    for (part in name.split("/")) { at = at.resolve(part) }
+    return at.lastModified()?.epochNanoseconds ?: 0
+  }
+}

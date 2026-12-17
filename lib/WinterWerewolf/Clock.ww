@@ -1,0 +1,87 @@
+// The clock a game's rules run by (WinterWerewolf, part E1): steps of one fixed length, as many
+// as the time that has really passed holds, whatever rate the frames are drawn at. A game stepped
+// 60 times a second behaves the same on a screen of 60, 144 or 240 pictures a second, and the
+// same on a machine too slow to draw 60: it draws less often, and steps as often as ever.
+//
+//   val clock = StepClock(60)
+//   clock.start(Native.nanoTime())
+//   ...each frame:
+//   repeat(clock.advance(Native.nanoTime())) { world.step(clock.stepSeconds) }
+//   draw(world, clock.blend)              // how far into the next step the time is, 0 to 1
+//
+// The time is kept in whole nanoseconds times the steps a second, so that steps never drift from
+// the clock however long the game runs: a step is 1,000,000,000 of these, and 60 a second come
+// out as exactly 60 in each second, not 16,666,666 nanoseconds each.
+class StepClock {
+  // How many steps a second of game time holds.
+  val stepsPerSecond : int
+  // The most steps one frame may take. Where a frame comes later than that (the machine was
+  // busy, the window was dragged, the program was stopped in a debugger) the time beyond is
+  // dropped: the game runs slower for a moment rather than stepping ever more to catch up.
+  var maxStepsPerFrame = 8
+  // How fast game time runs against the clock: 0.5 half speed, 2 twice. Steps stay as long.
+  var timeScale = 1.0
+  // Paused, no steps are due however much time passes, and none is owed when it goes on.
+  var paused = false
+  // The steps taken since start(), and the time beyond the last of them in the units above.
+  var steps = 0
+    private set
+  // The time dropped in all, in seconds of game time (maxStepsPerFrame): how far behind the
+  // clock the game has fallen.
+  var dropped = 0.0
+    private set
+  private var last = 0
+  private var started = false
+  private var banked = 0
+
+  fun init(stepsPerSecond : int = 60) {
+    if (stepsPerSecond <= 0) { throw IllegalArgumentException("steps a second must be more than 0, not $stepsPerSecond") }
+    this.stepsPerSecond = stepsPerSecond
+  }
+
+  // The length of a step, in seconds: what a game's rules move things by.
+  val stepSeconds : float
+    get() => 1.0 / stepsPerSecond
+
+  // Seconds of game time stepped since start().
+  val time : float
+    get() => steps / stepsPerSecond.toFloat()
+
+  // How far the time is into the step that comes next, from 0 up to (not reaching) 1: a picture
+  // drawn between two steps puts things that far from where the last step left them toward where
+  // the next will, so that movement is smooth on a screen faster than the steps.
+  val blend : float
+    get() => banked / 1000000000.0
+
+  // Starts the clock at `now` (nanoseconds, as Native.nanoTime gives): no step is due yet.
+  fun start(now : int) {
+    last = now
+    started = true
+    banked = 0
+  }
+
+  // How many steps are due by `now`, counted as taken: the caller runs that many. A clock not yet
+  // started starts here.
+  fun advance(now : int) : int {
+    if (!started) {
+      start(now)
+      return 0
+    }
+    var passed = now - last
+    last = now
+    if (paused or passed <= 0) { return 0 }
+    if (timeScale != 1.0) { passed = (passed * Math.max(timeScale, 0.0)).toInt() }
+    banked += passed * stepsPerSecond
+    var due = banked / 1000000000
+    if (due > maxStepsPerFrame) {
+      dropped += (due - maxStepsPerFrame) / stepsPerSecond.toFloat()
+      banked -= (due - maxStepsPerFrame) * 1000000000
+      due = maxStepsPerFrame
+    }
+    banked -= due * 1000000000
+    steps += due
+    return due
+  }
+
+  override fun toString() : string => "StepClock($stepsPerSecond a second, $steps steps)"
+}

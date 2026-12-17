@@ -22,6 +22,7 @@
 #include "../sandbox.h"
 #include "../vm.h"
 #include "platform.h"
+#include "gamepad.h"
 #include "portal.h"
 #include "render.h"
 #include "../text/shapes.h"
@@ -840,6 +841,50 @@ void registerJade(VM& vm) {
             LockReleased released(vm);
             native->swapBuffers();
         }
+        return Value::null();
+    });
+    // ---- Game controllers (gamepad.h) ----
+    // pads(): for each of the places, ten values: connected, its name (null where not), the
+    // buttons held (bit 1 << PadButton's place), the six axes, whether it can rumble.
+    def("pads", 0, 0, [](VM& vm, int, Value*) -> Value {
+        std::vector<jade::PadState> pads;
+        jade::padsPoll(pads);
+        ObjList* list = newList(vm);
+        TempRoot keep(vm, Value::object(list));
+        for (const jade::PadState& pad : pads) {
+            list->values().push_back(Value::boolean(pad.connected));
+            list->values().push_back(pad.connected ? vm.str(pad.name) : Value::null());
+            list->values().push_back(Value::integer(pad.buttons));
+            for (float a : pad.axes) list->values().push_back(Value::number(a));
+            list->values().push_back(Value::boolean(pad.canRumble));
+        }
+        return Value::object(list);
+    });
+    // padRumble(place, low, high, millis): its motors, 0 to 1 each.
+    def("padRumble", 4, 4, [](VM& vm, int, Value* args) -> Value {
+        jade::padRumble(vm.toInt32(args[0], "place"), static_cast<float>(num(vm, args[1])), static_cast<float>(num(vm, args[2])), vm.toInt32(args[3], "millis"));
+        return Value::null();
+    });
+    // ---- A game's frame (WinterWerewolf, part E1) ----
+    // windowFullscreen(window, on): over the whole of its screen, or back as it was.
+    def("windowFullscreen", 2, 2, [](VM& vm, int, Value* args) -> Value {
+        windowOf(vm, args[0]).native->setFullscreen(args[1].truthy());
+        return done();
+    });
+    // [times a second its screen shows a picture (0: not known), whether showing one waits for that,
+    // the state the system says it has (1 maximised, 2 full screen, 4 tiled, 8 active)].
+    def("windowPacing", 1, 1, [](VM& vm, int, Value* args) -> Value {
+        Window& window = windowOf(vm, args[0]);
+        return pairOf(vm, {Value::number(window.native->refreshRate()), Value::boolean(window.native->swapWaits()),
+                           Value::integer(window.native->frameState())});
+    });
+    // waitUntil(nanos): waits for the system's events, or until Native.nanoTime reads `nanos`, to a
+    // fraction of a millisecond; the program's other threads run meanwhile.
+    def("waitUntil", 1, 1, [](VM& vm, int, Value* args) -> Value {
+        const int64_t until = vm.toInt(args[0], "time");
+        Platform& platform = need(vm).platform();
+        LockReleased waiting(vm);
+        platform.waitUntil(until);
         return Value::null();
     });
     // windowDarkFrame(window, dark): the system's title bar dark or light, with the program's theme.

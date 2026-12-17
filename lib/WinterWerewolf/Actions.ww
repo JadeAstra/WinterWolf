@@ -1,0 +1,202 @@
+import Jade.*
+
+// Actions (WinterWerewolf, part E1): what the player means ("fire", "jump", "move"), each set off
+// by any of its bindings, keys, mouse buttons, pad buttons and pad sticks alike, which the player
+// may change and the game keeps in its settings.
+//
+//   val fire = game.input.action("fire", [Binding.key(KeyCode.space), Binding.mouse(PointerButton.left), Binding.pad(PadButton.south)])
+//   val move = game.input.stick("move", Binding.wasd + Binding.leftStick)
+//   ...in a step:
+//   if (fire.wasPressed) { shoot() }
+//   ship.x += move.x * speed
+//
+//   game.input.listen { binding -> if (binding != null) { fire.bindings[0] = binding } }   // "press a key for fire"
+//
+// The game asks the action, never the keys, and so works the same however the player has bound it.
+
+enum BindingKind { key, mouse, pad, padAxis }
+
+// One thing that can set an action off: a key (by its place), a mouse button, a pad button, or a
+// pad's stick or trigger pushed one way.
+class Binding(val kind : BindingKind, val code : int, val positive : bool = true) {
+  static {
+    fun key(key : KeyCode) : Binding => Binding(BindingKind.key, key.ordinal)
+    fun mouse(button : PointerButton) : Binding => Binding(BindingKind.mouse, button.ordinal)
+    fun pad(button : PadButton) : Binding => Binding(BindingKind.pad, button.ordinal)
+    // A stick pushed one way (leftX positive: right; leftY positive: down), or a trigger pressed.
+    fun padAxis(axis : PadAxis, positive : bool = true) : Binding => Binding(BindingKind.padAxis, axis.ordinal, positive)
+
+    // The four directions in a stick's order (left, right, up, down), for Input.stick.
+    val wasd : List<Binding> = [Binding.key(KeyCode.a), Binding.key(KeyCode.d), Binding.key(KeyCode.w), Binding.key(KeyCode.s)]
+    val arrows : List<Binding> = [Binding.key(KeyCode.left), Binding.key(KeyCode.right), Binding.key(KeyCode.up), Binding.key(KeyCode.down)]
+    val dpad : List<Binding> = [Binding.pad(PadButton.left), Binding.pad(PadButton.right), Binding.pad(PadButton.up), Binding.pad(PadButton.down)]
+    val leftStick : List<Binding> = [Binding.padAxis(PadAxis.leftX, false), Binding.padAxis(PadAxis.leftX), Binding.padAxis(PadAxis.leftY, false), Binding.padAxis(PadAxis.leftY)]
+    val rightStick : List<Binding> = [Binding.padAxis(PadAxis.rightX, false), Binding.padAxis(PadAxis.rightX), Binding.padAxis(PadAxis.rightY, false), Binding.padAxis(PadAxis.rightY)]
+
+    // The binding a text names, as `text` writes it ("key:w", "mouse:left", "pad:south",
+    // "padAxis:leftX+"), or null where it names none.
+    fun parse(text : string) : Binding? {
+      val colon = text.indexOf(":")
+      if (colon < 0) { return null }
+      val kind = text[0..<colon]
+      val rest = text[colon + 1..]
+      if (kind == "key") {
+        val k = KeyCode.named(rest)
+        return k == KeyCode.unknown and rest != "unknown" ? null : Binding.key(k)
+      }
+      if (kind == "mouse") {
+        val b = PointerButton.entries.firstOrNull { it.name == rest }
+        return b == null ? null : Binding.mouse(b!!)
+      }
+      if (kind == "pad") {
+        val b = PadButton.entries.firstOrNull { it.name == rest }
+        return b == null ? null : Binding.pad(b!!)
+      }
+      if (kind == "padAxis" and rest.size > 1) {
+        val sign = rest[rest.size - 1..]
+        val a = PadAxis.entries.firstOrNull { it.name == rest[0..<rest.size - 1] }
+        return a == null or (sign != "+" and sign != "-") ? null : Binding.padAxis(a!!, sign == "+")
+      }
+      return null
+    }
+
+    // "pageUp" as "Page up".
+    private fun words(name : string) : string {
+      var out = ""
+      for (c in name) {
+        if (c.isUpperCase() or (c.isDigit() and out != "" and !out[out.size - 1].isDigit())) { out += " " + c.lower() } else { out += c }
+      }
+      return out[0..<1].upper() + out[1..]
+    }
+  }
+
+  // As it is kept in the settings: parse reads it back.
+  val text : string
+    get() => when (kind) {
+      BindingKind.key -> "key:" + KeyCode.entries[code].name
+      BindingKind.mouse -> "mouse:" + PointerButton.entries[code].name
+      BindingKind.pad -> "pad:" + PadButton.entries[code].name
+      BindingKind.padAxis -> "padAxis:" + PadAxis.entries[code].name + (positive ? "+" : "-")
+    }
+
+  // As a menu shows it: "W" (or what the keyboard's layout prints there, once it has been pressed),
+  // "Left mouse button", "Pad south", "Left stick right".
+  fun label(input : Input? = null) : string {
+    when (kind) {
+      BindingKind.key -> {
+        val key = KeyCode.entries[code]
+        val letter = input?.keys?.letterOf(key)
+        if (letter != null) { return letter!! }
+        return key.name.size == 1 ? key.name.upper() : (key.name.startsWith("digit") ? key.name[5..] : Binding.words(key.name))
+      }
+      BindingKind.mouse -> return Binding.words(PointerButton.entries[code].name) + " mouse button"
+      BindingKind.pad -> return "Pad " + Binding.words(PadButton.entries[code].name).lower()
+      BindingKind.padAxis -> {
+        val axis = PadAxis.entries[code]
+        if (axis == PadAxis.leftTrigger) { return "Left trigger" }
+        if (axis == PadAxis.rightTrigger) { return "Right trigger" }
+        val stick = axis == PadAxis.leftX or axis == PadAxis.leftY ? "Left stick " : "Right stick "
+        val across = axis == PadAxis.leftX or axis == PadAxis.rightX
+        return stick + (across ? (positive ? "right" : "left") : (positive ? "down" : "up"))
+      }
+    }
+  }
+
+  // How far it is set off now, 0 to 1: a key or button 0 or 1; a stick as far as it leans that way.
+  // `pad`: the pad's place to read, or null for every pad connected.
+  view fun value(input : view Input, pad : int?) : float {
+    when (kind) {
+      BindingKind.key -> return input.keys.isDown(KeyCode.entries[code]) ? 1.0 : 0.0
+      BindingKind.mouse -> return input.mouse.isDown(PointerButton.entries[code]) ? 1.0 : 0.0
+      else -> {
+        var most = 0.0
+        for (p in input.pads) {
+          if (!p.connected or (pad != null and p.place != pad)) { continue }
+          val v = kind == BindingKind.pad ? (p.isDown(PadButton.entries[code]) ? 1.0 : 0.0) : (positive ? 1.0 : -1.0) * p.axis(PadAxis.entries[code])
+          if (v > most) { most = v }
+        }
+        return most
+      }
+    }
+  }
+
+  op ==(other : any?) : bool => other is Binding and other.kind == kind and other.code == code and other.positive == positive
+  fun hashCode() : int => (kind.ordinal * 1000 + code) * 2 + (positive ? 1 : 0)
+  override fun toString() : string => "Binding($text)"
+}
+
+// What the player means, set off by any of its bindings. Asked of in steps: down while any binding
+// is set off past `threshold`, pressed in the step it went down, released in the step it came up.
+class Action {
+  val name : string
+  // What it is bound to as the game made it, and as it is now (the player's to change).
+  val defaults : view List<Binding>
+  val bindings : List<Binding>
+  // How far a stick has to lean for the action to be down.
+  var threshold = 0.5
+  // The pad it reads, by its place; null for any pad connected.
+  var pad : int? = null
+  // As far as its bindings set it off this step, 0 to 1 (the most of them).
+  var value = 0.0
+    private set
+  var isDown = false
+    private set
+  var wasPressed = false
+    private set
+  var wasReleased = false
+    private set
+
+  fun init(name : string, defaults : view List<Binding>) {
+    this.name = name
+    this.defaults = defaults.toList()
+    this.bindings = defaults.toList()
+  }
+
+  // Its bindings as the game made them.
+  fun reset() {
+    bindings.clear()
+    bindings.addAll(defaults)
+  }
+
+  // Takes in the step's input. `quiet`: nothing counts (the input is listening for a binding).
+  // `heldOff`: a binding that does not count (the one just taken, until it is let go).
+  internal fun update(input : view Input, quiet : bool, heldOff : Binding?) {
+    var v = 0.0
+    if (!quiet) {
+      for (b in bindings) {
+        if (heldOff == null or b != heldOff) { v = Math.max(v, b.value(input, pad)) }
+      }
+    }
+    val down = v >= threshold and v > 0.0
+    wasPressed = down and !isDown
+    wasReleased = !down and isDown
+    isDown = down
+    value = v
+  }
+
+  override fun toString() : string => "Action($name)"
+}
+
+// Two axes from four actions, as a character is moved: x from left (-1) to right (1), y from up (-1)
+// to down (1), at most 1 long, so that moving across does not go faster.
+class Stick(val name : string, val left : Action, val right : Action, val up : Action, val down : Action) {
+  val x : float
+    get() => along()[0]
+  val y : float
+    get() => along()[1]
+  // How far it leans, 0 to 1.
+  val magnitude : float
+    get() {
+      val a = along()
+      return Math.sqrt(a[0] * a[0] + a[1] * a[1])
+    }
+  private fun along() : List<float> {
+    val x = right.value - left.value
+    val y = down.value - up.value
+    val l = Math.sqrt(x * x + y * y)
+    return l > 1.0 ? [x / l, y / l] : [x, y]
+  }
+  val actions : List<Action>
+    get() => [left, right, up, down]
+  override fun toString() : string => "Stick($name)"
+}
