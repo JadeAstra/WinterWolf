@@ -1106,7 +1106,8 @@ void VM::defineNative(const std::string& name, int minArgs, int maxArgs, NativeF
 
 void VM::defineMethod(BuiltinType type, const std::string& name, int minArgs, int maxArgs, NativeMethodFn fn) {
     methods_[static_cast<int>(type)][intern(name)] = NativeMethod{name, minArgs, maxArgs, fn, {}};
-    static_assert(static_cast<int>(BuiltinType::String) == native::kBuiltinString && static_cast<int>(BuiltinType::List) == native::kBuiltinList);
+    static_assert(static_cast<int>(BuiltinType::String) == native::kBuiltinString && static_cast<int>(BuiltinType::List) == native::kBuiltinList &&
+                  static_cast<int>(BuiltinType::Bytes) == native::kBuiltinBytes);
     native::noteBuiltinMethod(static_cast<int>(type), name);  // (for a region: a call on a string that reaches C++ alone, 0.9.50297)
 }
 
@@ -8056,7 +8057,9 @@ void publishCounted(VM* by, const VM* asker, FunctionProto& f, RegionCounts* cou
     for (uint32_t at : old) writeRunWord(by, asker, f, at, ownOf(f.run.data(), at));
     const TailFn enter = TailTable::nativeEntry();
     for (const FunctionProto::NativeRegion& r : made) writeRunWord(by, asker, f, r.head, enter);
-    counted->runs[counted->at.size() + 1] = 0;  // (where it runs on, it leaves at its next time round)
+    // (Where it runs on, it leaves at its next time round: on every core, 0.9.50321, loopbackc leaving at a 3. A 0 before, which the first
+    // to come by took for its own ask, and the rest counted on.)
+    counted->runs[counted->at.size() + 1] = 3;
 }
 // A build's regions made (into the code batch open, the builder's), and published once they can run.
 std::vector<FunctionProto::NativeRegion> makeBuild(Build& b) {
@@ -8213,26 +8216,24 @@ private:
 
 // What the program holds now, for `f`'s regions (on this core).
 std::unique_ptr<NativeSeen> VM::seenForRegions(const FunctionProto& f, const Value* base, const Value* top) {
-    auto seen = takeNativeSeen(f, base, static_cast<int>(top - base), globals_.data(), globals_.size(), &VM::noMemberForRegion, this);
+    // What the frame's closure captures (2026-12-04): a captured local function a region calls itself, as one in a slot (the call checks
+    // its prototype, CallInfo::byProto); and since 0.9.50321 any object, followed as a global the function reads is, so that a lambda's
+    // loop calls what a captured set, bytes or list has as a local's would (JadeProbe's scan, `bytes.parallelChunks { }`). The frame
+    // the slots are of, the newest such.
+    std::vector<Value> captured;
+    for (int k = frameCount_ - 1; k >= 0 && k >= frameCount_ - 4; k--) {
+        const CallFrame& at = frames_[static_cast<size_t>(k)];
+        if (at.base != base) continue;
+        if (at.closure != nullptr && at.closure->proto == &f)
+            for (const ObjUpvalue* cell : at.closure->upvalues) captured.push_back(cell != nullptr && cell->location != nullptr ? *cell->location : Value{});
+        break;
+    }
+    auto seen = takeNativeSeen(f, base, static_cast<int>(top - base), globals_.data(), globals_.size(), &VM::noMemberForRegion, this, captured.data(), captured.size());
     // Each global's declared type, for a global written in native code (setg, 2026-12-07).
     if (seen != nullptr) {
         seen->globalTypes.resize(globalTypes_.size());
         for (size_t k = 0; k < globalTypes_.size(); k++) seen->globalTypes[k] = globalTypes_[k].type;
     }
-    // What the frame's closure captures (2026-12-04): a captured local function a region calls itself, as
-    // one in a slot (the call checks its prototype, CallInfo::byProto). The frame the slots are of, the newest such.
-    if (seen != nullptr)
-        for (int k = frameCount_ - 1; k >= 0 && k >= frameCount_ - 4; k--) {
-            const CallFrame& at = frames_[static_cast<size_t>(k)];
-            if (at.base != base) continue;
-            if (at.closure != nullptr && at.closure->proto == &f)
-                for (const ObjUpvalue* cell : at.closure->upvalues) {
-                    const Value v = cell != nullptr && cell->location != nullptr ? *cell->location : Value{};
-                    seen->upvalues.push_back(v);
-                    if (v.kind == ValueKind::Obj && v.as.obj != nullptr) seen->roots.push_back(v);
-                }
-            break;
-        }
     return seen;
 }
 
@@ -8879,7 +8880,10 @@ bool VM::callNativeForRegion(void* vm, const void* call, void* base) noexcept {
         // (A string's built-in method, 0.9.50297: as invoke calls it, the receiver still a string and the method the first any call on a string
         // reaches; no argument an object but a string, so that it runs no WinterWolf code (a toString, a lambda) and nothing goes to an
         // extension's form. Strings change in no way, so where it throws the VM's call again does nothing twice.)
-        if (!(receiver.isString() || receiver.isObjType(ObjType::List)) || self.coreId_ != 0 || self.pendingEnums_ != 0 ||
+        // (Or one of Bytes' number readers, 0.9.50321: JadeProbe's `bytes.uint32(i)`, in a loop a parallel section's cores run. It makes no
+        // object and runs no WinterWolf code, so on any core, as the VM's own call there is; where it throws, the VM's call throws again.)
+        const bool bytesRead = c.bytesRead && receiver.isObjType(ObjType::Bytes);
+        if (!(receiver.isString() || receiver.isObjType(ObjType::List) || bytesRead) || (self.coreId_ != 0 && !bytesRead) || self.pendingEnums_ != 0 ||
             self.pendingTypeArgs_ != nullptr || !self.pendingDestination_.isNull())
             return false;
         // (A list's few, 0.9.50297: sort, sorted, reverse, reversed, contains, indexOf, lastIndexOf, which the region alone calls so: every

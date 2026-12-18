@@ -1,0 +1,104 @@
+// What a lambda captures, known to native code (0.9.50321, JadeProbe's driver scan): a loop over a Range a parameter holds (iteri
+// going through the range as the VM does, every kind of range), Bytes' number readers called from native code (a read past
+// the end the VM's, which throws), a set, a list, a map, bytes and an object of a class a lambda captures (each step checking
+// what the variable holds as it runs, the variable changed partway), an object's own `add`, and `x in s` read in either order
+// where neither side runs anything, in the order written where one does.
+
+// A range a parameter holds, gone through by `for`: each kind.
+fun total(r : Range) : int {
+  var s = 0
+  var n = 0
+  for i in r {
+    s += i * (n % 3 + 1)
+    n += 1
+  }
+  return s * 1000 + n
+}
+
+println(total(0 ..< 5000))
+// expect: 24993339000
+println(total(-300 .. 300))
+// expect: 100601
+println(total(7 ..< 7000 step 3))
+// expect: 16330988331
+println(total(5000 downTo -5))
+// expect: 25001643006
+println(total(900 downTo 0 step 7))
+// expect: 116014129
+println(total(10 ..< 10))
+// expect: 0
+var ranges = 0
+for k in 0 ..< 200 { ranges += total(k ..< k * 3) % 1000 }
+println(ranges)
+// expect: 39800
+
+// Bytes' readers called from native code, each of them, in a loop over a Range a lambda is given.
+val data = Bytes(4096)
+for i in 0 ..< data.size { data[i] = ((i * 37 + 11) % 256).toByte() }
+var readSum = 0
+val reads = { r : Range ->
+  for i in r {
+    readSum += data.int16(i) + data.uint16(i) + data.int32(i) + data.uint32(i) + (data.int64(i) % 1000003)
+    readSum += (data.float32(i) == data.float32(i) ? 1 : 0) + (data.float64(i) < 0.0 ? 2 : 3)  // (NaN is no number it equals)
+  }
+}
+reads(0 ..< data.size - 8)
+println(readSum)
+// expect: 8778007836164
+// A read past the end: the VM's, which throws, the loop's sum as far as it got.
+var partial = 0
+try {
+  val past = { r : Range -> for i in r { partial += data.uint32(i) % 10 } }
+  past(4000 ..< 4096)
+} catch (e : IndexOutOfBoundsException) {
+  println("past the end, ${partial}")
+}
+// expect: past the end, 411
+
+// The scan's own shape: bytes, a set and an object of a class captured, the bytes split between the cores.
+fun scan(bytes : Bytes, wanted : Set<int>) : List<int> {
+  val hits = SharedSet<int>()
+  val last = bytes.size - 4
+  bytes.parallelChunks { positions ->
+    for i in positions {
+      if (i <= last) {
+        val word = bytes.uint32(i)
+        if (word in wanted) { hits.add(word) }
+      }
+    }
+  }
+  return hits.toSet().toList().sorted()
+}
+val image = Bytes(1 << 20)
+for i in 0 ..< image.size { image[i] = ((i * 7 + (i >> 9)) % 251).toByte() }
+val wanted : Set<int> = (0 ..< 4000).map { image.uint32(it * 251) }.toSet()
+var found = 0
+for round in 0 ..< 6 { found += scan(image, wanted).size }
+println(found)
+// expect: 1524
+
+// Captured variables changed partway: another set, and a list for another; each step checks what it holds as it runs.
+var bag = [1, 2, 3].toSet()
+var row = [9, 8]
+var inBag = 0
+val count = { r : Range -> for i in r { if (i in bag) { inBag += 1 }; if (i in row) { inBag += 100 } } }
+for k in 0 ..< 300 {
+  if (k == 100) { bag = [4, 5, 6, 7].toSet() }
+  if (k == 200) { row = [0] }
+  count(0 ..< 10)
+}
+println(inBag)
+// expect: 51100
+
+// `x in s` with neither side running anything: the same answer whichever is read first.
+val letters = "kestrel".toSet()
+var hit = 0
+for c in "the quick brown fox jumps over the lazy dog" { if (c in letters) { hit += 1 } }
+println(hit)
+// expect: 10
+// One that runs code: the value first, then the container, as written.
+var order = ""
+fun value() : int { order += "v"; return 2 }
+fun container() : Set<int> { order += "c"; return [1, 2].toSet() }
+println("${value() in container()} ${order}")
+// expect: true vc

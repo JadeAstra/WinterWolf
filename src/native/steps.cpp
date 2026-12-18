@@ -1193,6 +1193,31 @@ INLINE bool wholeItem(const Slot& s, int64_t index, Frame base, int64_t& out) {
     }
 #define IDXW_A(a, ...) I_B(IDXW_B, a)
 I_A(IDXW_A, x)
+// One of Bytes' whole-number readers in place (0.9.50321, JadeProbe's `bytes.uint32(i)`): ia = the ww_ki & 15 bytes (2, 4 or 8) at ic, least
+// significant first, signed where ww_ki & 16, as the VM's readNumber reads them. Anything but bytes, or a position they do not hold so
+// many bytes at, the VM's call, which throws. Read on any core, as the VM's own call reads (bytes never change their size).
+INLINE bool bytesWhole(const Slot& s, int64_t index, int64_t how, int64_t& out) {
+    if (s.kind != kKindObj || s.p[kObjType] != kTypeBytes) return false;
+    const uint8_t* const first = word<const uint8_t*>(s.p + kBytesData);
+    const int64_t size = word<const uint8_t*>(s.p + kBytesData + 8) - first;
+    const int64_t width = how & 15;
+    if (index < 0 || index > size - width) return false;
+    const uint8_t* const at = first + index;
+    if (width == 2) out = (how & 16) != 0 ? static_cast<int64_t>(word<int16_t>(at)) : static_cast<int64_t>(word<uint16_t>(at));
+    else if (width == 4) out = (how & 16) != 0 ? static_cast<int64_t>(word<int32_t>(at)) : static_cast<int64_t>(word<uint32_t>(at));
+    else if (width == 8) out = word<int64_t>(at);
+    else return false;
+    return true;
+}
+#define RDBW_B(c, a)                                                            \
+    STENCIL(rdbw_##a##_##c) {                                                   \
+        int64_t v;                                                              \
+        if (!bytesWhole((*slotAt(base)), i##c, ww_ki, v)) EXIT;                 \
+        i##a = v;                                                               \
+        NEXT;                                                                   \
+    }
+#define RDBW_A(a, ...) I_B(RDBW_B, a)
+I_A(RDBW_A, x)
 #define IDXWK(a, ...)                                                           \
     STENCIL(idxwk_##a) {                                                        \
         int64_t v;                                                              \
@@ -2764,9 +2789,14 @@ STENCIL(cntadd) {
 STENCIL(loopbackc) {
     uint64_t* const rounds = reinterpret_cast<uint64_t*>(ww_ki);
     if (*ctxAttention(base) != 0) EXIT;
-    if (++rounds[0] >= kCountedRounds && rounds[1] == 0) {
-        rounds[1] = 2;  // (left for the counts: the VM has it made again)
-        EXIT;
+    if (++rounds[0] >= kCountedRounds) {
+        if (rounds[1] == 0) {
+            rounds[1] = 2;  // (left for the counts: the VM has it made again)
+            EXIT;
+        }
+        // (Made again, 0.9.50321: every core still here leaves, to go into the new region. Before, only the first to come by did, and a
+        // parallel section's other pieces counted on, each step a write to the same words from every core: JadeProbe's scan.)
+        if (rounds[1] == 3) EXIT;
     }
     JUMP;
 }
@@ -3290,11 +3320,31 @@ INLINE const uint8_t* packedIterator(const Slot& s, uint8_t store, Frame base, u
         NEXT;                                                                   \
     }
 F_W(ITERF, x)
+// (Or a range's next number, 0.9.50321, as the VM's IterNext gives it: JadeProbe's `for i in positions` of a parallelChunks piece, the VM's
+// each time round before. WW_RANGE_ITEMS_VM=1: the VM's, as before, regions.cpp choosing iterv.)
+INLINE uint8_t* rangeIterator(const Slot& s) {
+    if (s.kind != kKindObj || s.p[kObjType] != kTypeIterator) return nullptr;
+    const Slot& source = *reinterpret_cast<const Slot*>(s.p + kIterSource);
+    return source.kind == kKindObj && source.p[kObjType] == kTypeRange ? const_cast<uint8_t*>(s.p) : nullptr;
+}
 #define ITERI(a, ...)                                                           \
     STENCIL(iteri_##a) {                                                        \
         uint8_t* it;                                                            \
         const uint8_t* pack = packedIterator((*slotAt(base)), kStoreInts, base, it); \
-        if (pack == nullptr) EXIT;                                              \
+        if (pack == nullptr) {                                                  \
+            uint8_t* const r = rangeIterator((*slotAt(base)));                  \
+            if (r == nullptr) EXIT;                                             \
+            const int64_t left = word<int64_t>(r + kIterRemaining);             \
+            if (left <= 0) JUMP;                                                \
+            const int64_t at = word<int64_t>(r + kIterNextValue);               \
+            const uint8_t* const range = word<const uint8_t*>(r + kIterSource + 8); \
+            const int64_t then = static_cast<int64_t>(static_cast<uint64_t>(at) + word<uint64_t>(range + kRangeStep)); \
+            const int64_t fewer = left - 1;                                     \
+            std::memcpy(r + kIterRemaining, &fewer, 8);                         \
+            std::memcpy(r + kIterNextValue, &then, 8);                          \
+            i##a = at;                                                          \
+            NEXT;                                                               \
+        }                                                                       \
         const uint64_t index = word<uint64_t>(it + kIterIndex);                 \
         if (index >= word<uint64_t>(pack + kPackCount)) JUMP;                   \
         i##a = word<int64_t>(word<const uint8_t*>(pack + kPackBlock) + index * 8); \

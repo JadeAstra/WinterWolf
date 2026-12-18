@@ -442,6 +442,7 @@ struct NativeStaticCall {
     // the method's, slot `receiver` the string; `type` the type TAG_COLLECTION right after keeps, where one does (the result typed as it
     // types it). cls and fn null.
     bool builtin = false;
+    bool bytesRead = false;  // (one of Bytes' number readers, 0.9.50321, found as the region was made: no name compared at each call)
     const void* type = nullptr;
     // Or text made as the VM makes it (0.9.50297, strings' build): 1 `x[0] + x[1]`, one of them a string (R_ADD's); 2 BUILD_STRING of the
     // argc parts; 3 and 4 a slice of the string in slot `receiver` by the ints x[0] and x[1], the end left out (3, `..<`) or in (4, `..`),
@@ -613,7 +614,12 @@ inline uint8_t staticFunReplaced = 0;
 // string reaches C++ alone (0.9.50297, callnat's built-in form): under a lock (native.cpp), as a region may be made on another thread.
 void noteBuiltinMethod(int type, std::string_view name);
 bool builtinMethodNamed(int type, std::string_view name);
-inline constexpr int kBuiltinString = 0, kBuiltinList = 1;  // BuiltinType::String, ::List (static_assert in vm.cpp)
+inline constexpr int kBuiltinString = 0, kBuiltinList = 1, kBuiltinBytes = 4;  // BuiltinType::String, ::List, ::Bytes (static_assert in vm.cpp)
+// Whether `name` is one of Bytes' number readers (int16, uint16, int32, uint32, float32, int64, float64, 0.9.50321): no object made, no
+// WinterWolf code run, an int or a float given, and so callable from native code on any core.
+inline bool bytesReader(std::string_view name) {
+    return name == "int16" || name == "uint16" || name == "int32" || name == "uint32" || name == "float32" || name == "int64" || name == "float64";
+}
 // CallInfo::kinds of a parameter of type Number (0.9.50277: Font.width's and Font.engineAt's `scale`): an int or a float, no ValueKind.
 inline constexpr uint8_t kKindNumber = 0xFE;
 // A place of a call's table (CallInfo::table): what ncall's CallInfo holds of one callee.

@@ -1286,9 +1286,11 @@ struct NativeSeen {
 };
 // What the program holds, taken for `f`'s regions: `frame`, the call's `frameSlots` live slots;
 // the VM's globals; `noMember` asks the VM (`vm`) whether a bare name is a member of an object.
+// `upvalues`: what the frame's closure captures, its `upvalueCount` variables as they hold now (0.9.50321), followed as the globals the
+// function reads are.
 using NoMemberFn = bool (*)(const void* vm, const FunctionProto& f, const ObjString* name, const Value& receiver);
 extern std::unique_ptr<NativeSeen> (*takeNativeSeen)(const FunctionProto& f, const Value* frame, int frameSlots, const Value* globals, size_t globalCount,
-                                                     NoMemberFn noMember, const void* vm);
+                                                     NoMemberFn noMember, const void* vm, const Value* upvalues, size_t upvalueCount);
 // The regions of the loop starting at `head` in `run` are added to `made`, from what the
 // program held as they were asked for (`seen`: the frame's slots say what its lists hold, a
 // guess the regions check). Reads nothing the program may change meanwhile.

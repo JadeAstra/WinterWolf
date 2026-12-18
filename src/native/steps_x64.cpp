@@ -1749,13 +1749,18 @@ STEP(loopback) {
 // word named; the region's own loop's (loopbackc) leaving once for the counts, past
 // kCountedRounds, while the word after is 0 (see the stencils').
 STEP(loopbackc) {
+    const int ask = e.label();
     attention(e, p);
     e.movRef(kScratch, Ref{RefKind::RegionRounds, static_cast<uint64_t>(st.ki)});
     e.incMem(at(kScratch));
     e.aluMemImm(Enc::Cmp, at(kScratch), static_cast<int32_t>(Lay::kCountedRounds));
     e.jump(B, region(st.jump));
     e.aluMemImm(Enc::Cmp, at(kScratch, 8), 0);
-    e.jump(NE, region(st.jump));
+    e.jump(E, local(ask));
+    e.aluMemImm(Enc::Cmp, at(kScratch, 8), 3);  // (made again: every core still here leaves, as steps.cpp's)
+    e.jump(E, exit());
+    e.jump(region(st.jump));
+    e.bind(ask);
     e.storeImm32(at(kScratch, 8), 2);
     e.jump(exit());
     return false;
@@ -2472,6 +2477,31 @@ bool listWhole(Encoder& e, const Step& st, const EmitPlace& p, const Index& ix) 
     callStep(e, st, p);
     return true;
 }
+// ia = one of Bytes' whole-number readers at ic (as steps.cpp's rdbw): bytes, and the position holding st.ki & 15 bytes, or out.
+STEP(rdbw) {
+    const int64_t width = st.ki & 15;
+    if (width != 2 && width != 4 && width != 8) {
+        callStep(e, st, p);
+        return true;
+    }
+    const Reg ix = I(st, 1);
+    objectOf(e, st, Lay::kTypeBytes, exit());
+    e.load(kScratch2, at(kScratch, Lay::kBytesData + 8));
+    e.load(kScratch, at(kScratch, Lay::kBytesData));
+    e.alu(Enc::Sub, kScratch2, kScratch);
+    e.test(ix, ix);
+    e.jump(S, exit());
+    e.aluImm(Enc::Sub, kScratch2, static_cast<int32_t>(width));  // (the last position that holds them: below 0 where none does)
+    e.alu(Enc::Cmp, ix, kScratch2);
+    e.jump(G, exit());
+    const Mem m = at(kScratch, ix, 1);
+    const Reg a = I(st, 0);
+    const bool sign = (st.ki & 16) != 0;
+    if (width == 2) sign ? e.loadSWord16(a, m) : e.loadWord16(a, m);
+    else if (width == 4) sign ? e.loadSDword(a, m) : e.load32(a, m);
+    else e.load(a, m);
+    return true;
+}
 STEP(idxw) { return listWhole(e, st, p, byReg(I(st, 1))); }
 STEP(idxwk) { return listWhole(e, st, p, byK(st.ki)); }
 // Whole number item ic = ia: into a packed list of ints, none null, its core's own and not frozen,
@@ -2534,13 +2564,16 @@ STEP(sizew) {
 // The next item of a for over a packed list of floats (ints), none null, into fa (ia); to the
 // jump's target where there are no more. The list not the one lent to the section.
 bool iterPacked(Encoder& e, const Step& st, const EmitPlace& p, uint8_t store) {
+    // (Ints: or a range's next number, 0.9.50321, as steps.cpp's iteri.)
+    const int range = e.label();
+    const bool ints = store == Lay::kStoreInts;
     objectOf(e, st, Lay::kTypeIterator, exit());
     e.movqToXmm(xmm(13), kScratch);  // the iterator
     e.cmpByteImm(at(kScratch, Lay::kIterSource), Lay::kKindObj);
     e.jump(NE, exit());
     e.load(kScratch, at(kScratch, Lay::kIterSource + 8));
     e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeList);
-    e.jump(NE, exit());
+    e.jump(NE, ints ? local(range) : exit());
     e.aluLoad(Enc::Cmp, kScratch, contextAt(p, offsetof(RegionContext, band)));
     e.jump(E, exit());
     packOf(e, store, exit());
@@ -2553,6 +2586,19 @@ bool iterPacked(Encoder& e, const Step& st, const EmitPlace& p, uint8_t store) {
     else e.load(I(st, 0), at(kScratch, kScratch2, 8));
     e.movqFromXmm(kScratch, xmm(13));
     e.incMem(at(kScratch, Lay::kIterIndex));
+    if (ints) {
+        e.jump(next());
+        e.bind(range);
+        e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeRange);
+        e.jump(NE, exit());
+        e.movqFromXmm(kScratch2, xmm(13));
+        e.aluMemImm(Enc::Cmp, at(kScratch2, Lay::kIterRemaining), 0);
+        e.jump(LE, region(st.jump));
+        e.aluMemImm(Enc::Sub, at(kScratch2, Lay::kIterRemaining), 1);
+        e.load(I(st, 0), at(kScratch2, Lay::kIterNextValue));
+        e.load(kScratch, at(kScratch, Lay::kRangeStep));
+        e.aluStore(Enc::Add, at(kScratch2, Lay::kIterNextValue), kScratch);
+    }
     return true;
 }
 STEP(iterf) { return iterPacked(e, st, p, Lay::kStoreFloats); }
@@ -2767,6 +2813,17 @@ STEP(getg) {
     e.cmpByteImm(at(kScratch, g), Lay::kKindUndefined);
     e.jump(E, exit());
     e.loadupd(xmm(14), at(kScratch, g));
+    e.storeupd(slotAt(st.slot2), xmm(14));
+    return true;
+}
+// Slot ww_slot2 = the variable the function captures as its upvalue ww_ki (as steps.cpp's getuv; 0.9.50321, a call of the C++ step
+// before, four in each round of JadeProbe's scan).
+STEP(getuv) {
+    if (st.ki < 0 || st.ki > INT32_MAX / 8 - 1) throw std::runtime_error("native code: a captured variable too far for an instruction to reach");
+    e.load(kScratch, contextAt(p, offsetof(RegionContext, upvalues)));
+    e.load(kScratch, at(kScratch, static_cast<int32_t>(st.ki * 8)));
+    e.load(kScratch, at(kScratch, Lay::kUpvalueLocation));
+    e.loadupd(xmm(14), at(kScratch, 0));
     e.storeupd(slotAt(st.slot2), xmm(14));
     return true;
 }
@@ -3753,7 +3810,7 @@ constexpr Family kFamilies[] = {
     {"ctxsf", ctxsf}, {"ctxsi", ctxsi}, {"cvtfi", cvtfi}, {"cvtif", cvtif}, {"deci", deci}, {"divf", divf},
     {"divfk", divfk}, {"divfkr", divfkr}, {"divi", divi}, {"divik", divik}, {"dstb", dstb}, {"dstf", dstf}, {"dsti", dsti}, {"eqchk", eqchk}, {"eqff", eqff}, {"eqfk", eqfk},
     {"eqii", eqii}, {"eqik", eqik}, {"fitsv", fitsv}, {"floori", floori}, {"geff", geff}, {"gefk", gefk}, {"geii", geii}, {"geik", geik},
-    {"getg", getg}, {"getpf", getpf}, {"getpi", getpi}, {"getpv", getpv}, {"gtff", gtff}, {"gtfk", gtfk},
+    {"getg", getg}, {"getpf", getpf}, {"getpi", getpi}, {"getpv", getpv}, {"getuv", getuv}, {"gtff", gtff}, {"gtfk", gtfk},
     {"gtii", gtii}, {"gtik", gtik}, {"hashstr", hashstr}, {"hgetpf", hgetpf}, {"hgetpi", hgetpi}, {"hgetpv", hgetpv}, {"hidxbool", hidxbool},
     {"hidxf", hidxf}, {"hidxfk", hidxfk}, {"hidxn16s", hidxn16s}, {"hidxn16u", hidxn16u}, {"hidxn32s", hidxn32s},
     {"hidxn32u", hidxn32u}, {"hidxnk16s", hidxnk16s}, {"hidxnk16u", hidxnk16u}, {"hidxnk32s", hidxnk32s},
@@ -3782,7 +3839,7 @@ constexpr Family kFamilies[] = {
     {"muli", muli}, {"mulik", mulik}, {"mulikr", mulikr}, {"ncall", ncall}, {"ncallv", ncallv}, {"negf", negf}, {"negi", negi}, {"nleft", nleft}, {"noflag", noflag},
     {"notflag", notflag}, {"notnull", notnull}, {"nullslot", nullslot}, {"numf", numf}, {"objcls", objcls}, {"ori", ori}, {"orik", orik},
     {"packb", packb}, {"poisonslot", poisonslot}, {"popcnti", popcnti}, {"pushf", pushf}, {"pushi", pushi}, {"pusho", pusho}, {"rcntae", rcntae},
-    {"rcntai", rcntai}, {"rcntde", rcntde}, {"rcntdi", rcntdi}, {"ret", ret}, {"roundi", roundi},
+    {"rcntai", rcntai}, {"rcntde", rcntde}, {"rcntdi", rcntdi}, {"rdbw", rdbw}, {"ret", ret}, {"roundi", roundi},
     {"safepoint", safepoint}, {"sameobj", sameobj}, {"setf", setf}, {"setfalse", setfalse}, {"setfk", setfk}, {"setik", setik},
     {"setnull", setnull}, {"setobj", setobj}, {"setpc", setpc}, {"setpf", setpf}, {"setpi", setpi}, {"setpv", setpv}, {"settrue", settrue}, {"setvpb", setvpb}, {"setvpf", setvpf}, {"setvpi", setvpi}, {"setwb", setwb}, {"setwi", setwi},
     {"shli", shli}, {"shlik", shlik}, {"shri", shri}, {"shrik", shrik}, {"sizew", sizew}, {"slotk", slotk}, {"sqrtf", sqrtf},

@@ -144,6 +144,9 @@ static_assert(offsetof(ObjIterator, source) == L::kIterSource && offsetof(ObjIte
                   offsetof(ObjIterator, end) == L::kIterEnd && offsetof(ObjIterator, stop) == L::kIterStop &&
                   sizeof(ObjIterator::index) == 8 && static_cast<int>(ObjType::Iterator) == L::kTypeIterator,
               "layout.h: an iterator");
+static_assert(offsetof(ObjIterator, nextValue) == L::kIterNextValue && offsetof(ObjIterator, remaining) == L::kIterRemaining && offsetof(ObjRange, step) == L::kRangeStep &&
+                  static_cast<int>(ObjType::Range) == L::kTypeRange,
+              "layout.h: an iterator over a range");
 static_assert(offsetof(ObjInstance, shape) == L::kInstShape && sizeof(ObjInstance) == L::kInstData &&
                   static_cast<int>(ObjType::Instance) == L::kTypeInstance,
               "layout.h: an object of a class");
@@ -714,6 +717,9 @@ struct CheckObjects {
     ObjList floats, ints, nullableInts, values;
     ObjBytes bytes;
     ObjIterator overFloats{Value::object(&floats)}, overInts{Value::object(&ints)}, overValues{Value::object(&values)};
+    // (And an iterator over a range, 0.9.50321: iteri's range form.)
+    ObjRange range{-3, 40, 7, false};
+    ObjIterator overRange{Value::object(&range)};
     CheckObjects() {
         for (ObjList* l : {&floats, &ints, &nullableInts}) {
             l->pack = std::make_unique<PackedItems>();
@@ -743,6 +749,8 @@ struct CheckObjects {
         overFloats.index = static_cast<size_t>(shape % 3 == 0 ? 0 : shape % 3 == 1 ? 7 : 8);
         overInts.index = static_cast<size_t>(shape % 2 == 0 ? 3 : 8);
         overValues.index = static_cast<size_t>(shape % 2 == 0 ? 5 : 8);
+        overRange.nextValue = 4 + shape;
+        overRange.remaining = shape % 3;  // (none left, one, two)
     }
     // What a step may have changed.
     std::vector<uint8_t> state() const {
@@ -756,6 +764,8 @@ struct CheckObjects {
         out.push_back(static_cast<uint8_t>(overFloats.index));
         out.push_back(static_cast<uint8_t>(overInts.index));
         out.push_back(static_cast<uint8_t>(overValues.index));
+        out.push_back(static_cast<uint8_t>(overRange.nextValue));
+        out.push_back(static_cast<uint8_t>(overRange.remaining));
         for (const Value& v : values.values()) out.push_back(static_cast<uint8_t>(v.as.i));
         return out;
     }
@@ -817,6 +827,7 @@ std::vector<std::pair<Value, Value>> stepSlotKinds() {
             {Value::object(&o.nullableInts), Value::object(&o.floats)},
             {Value::object(&o.values), Value::number(1.0)},
             {Value::object(&o.overValues), Value::integer(2)},
+            {Value::object(&o.overRange), Value::integer(4)},
             {Value::object(reinterpret_cast<Obj*>(fakeObject)), Value::integer(3)},
             {smallValue(0x8877665544332211ull), Value::number(4.0)}};
 }
@@ -850,6 +861,18 @@ bool noRoom(void*, const void*) noexcept { return false; }
 int noKey(const void*, const void*, void*) noexcept { return -1; }
 int noSet(void*, const void*, const void*, const void*) noexcept { return -1; }
 volatile uint8_t stepFlag = 0;
+// Captured variables' cells for getuv (0.9.50321): four, each holding another int, so that the wrong one read shows.
+const void* const* checkUpvalues() {
+    static Value held[4] = {Value::integer(11), Value::integer(-22), Value::integer(33), Value::integer(1ll << 40)};
+    alignas(16) static uint8_t cells[4][32] = {};
+    static const void* table[4] = {};
+    for (int k = 0; k < 4; k++) {
+        Value* const at = &held[k];
+        std::memcpy(cells[k] + layout::kUpvalueLocation, &at, sizeof at);
+        table[k] = cells[k];
+    }
+    return table;
+}
 
 StepOutcome runStep(void* code, const std::vector<Value>& frame, uint64_t* words, bool flag) {
     std::vector<Value> slots = frame;
@@ -857,6 +880,7 @@ StepOutcome runStep(void* code, const std::vector<Value>& frame, uint64_t* words
     c = RegionContext{};
     c.attention = &stepFlag;
     c.globals = zeroWords;
+    c.upvalues = checkUpvalues();
     static const RegionShared shared = [] {
         RegionShared r = noShared();
         r.makeBox = &noBox;
@@ -939,7 +963,9 @@ std::string checkEmittedSteps(size_t* compared) {
             const bool divides = family == "divi" || family == "modi";
             const bool counts = family == "count" || family == "loopbackc" || family == "loopbackn";
             std::vector<int64_t> ks{0};
-            if (family == "divik" || family == "modik") ks.assign(std::begin(divisors), std::end(divisors));
+            if (family == "getuv") ks = {0, 1, 2, 3};  // (checkUpvalues' four)
+            else if (family == "rdbw") ks = {2, 4, 8, 2 | 16, 4 | 16};  // (each reader: its width, and signed)
+            else if (family == "divik" || family == "modik") ks.assign(std::begin(divisors), std::end(divisors));
             else if (family == "shlik" || family == "shrik" || family == "ushrik") ks.assign(std::begin(shifts), std::end(shifts));
             else if (family.rfind("home", 0) == 0) ks = {0, 5, 31};
             else if (usesK) ks.assign(std::begin(constants), std::end(constants));
@@ -1054,7 +1080,7 @@ std::string checkEmittedSteps(size_t* compared) {
                     for (const bool flag : {false, true}) {
                         if (flag && input != 0) continue;
                         wordsE[0] = wordsC[0] = 999;
-                        wordsE[1] = wordsC[1] = static_cast<uint64_t>(input & 1);
+                        wordsE[1] = wordsC[1] = static_cast<uint64_t>(input % 3 == 2 ? 3 : input & 1);  // (3: made again, 0.9.50321)
                         heldShape = input + combo;
                         StepOutcome e = runStep(c.emitted, frame, wordsE, flag);
                         StepOutcome s = runStep(c.copied, frame, wordsC, flag);

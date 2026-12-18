@@ -1400,7 +1400,7 @@ void (*makeNativeRegions)(FunctionProto& f, const NativeSeen& seen, uint32_t hea
 std::vector<FunctionProto*> (*takeNativeBodyWaiters)(FunctionProto& f) = nullptr;
 bool (*fillNativeCallTable)(const void* call, uint16_t callId) = nullptr;
 std::unique_ptr<NativeSeen> (*takeNativeSeen)(const FunctionProto& f, const Value* frame, int frameSlots, const Value* globals, size_t globalCount, NoMemberFn noMember,
-                                              const void* vm) = nullptr;
+                                              const void* vm, const Value* upvalues, size_t upvalueCount) = nullptr;
 void (*dropNativeBuildsOf)(const std::vector<std::unique_ptr<FunctionProto>>& owned) = nullptr;
 
 void runLater(FunctionProto& f) {

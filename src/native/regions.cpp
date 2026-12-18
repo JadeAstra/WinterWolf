@@ -4762,8 +4762,13 @@ struct Region {
                     const bool onList = !onText && ((seenThere != nullptr && seenThere->isObjType(ObjType::List)) || (rf != nullptr && rf->list)) &&
                                         (called == "sort" || called == "sorted" || called == "reverse" || called == "reversed" || called == "contains" ||
                                          called == "indexOf" || called == "lastIndexOf");
-                    if ((onText || onList) && (rk.bits == kEntry || inMemory(rk)) && receiver < 256 && a < 256 &&
-                        native::builtinMethodNamed(onText ? native::kBuiltinString : native::kBuiltinList, called)) {
+                    // (Or one of Bytes' number readers, 0.9.50321: JadeProbe's `bytes.uint32(i)`, the VM's call each time round before, which kept its
+                    // scan's loop out of native code; on any core, a parallel section's too. WW_BYTES_READERS_VM=1: as before.)
+                    static const bool bytesReadersVm = std::getenv("WW_BYTES_READERS_VM") != nullptr;
+                    const bool onBytes = !onText && !onList && !bytesReadersVm && seenThere != nullptr && seenThere->isObjType(ObjType::Bytes) &&
+                                         native::bytesReader(called);
+                    if ((onText || onList || onBytes) && (rk.bits == kEntry || inMemory(rk)) && receiver < 256 && a < 256 &&
+                        native::builtinMethodNamed(onText ? native::kBuiltinString : onList ? native::kBuiltinList : native::kBuiltinBytes, called)) {
                         const size_t next = static_cast<size_t>(c.i) + 1;
                         uint64_t kept = 0;
                         if (next < ins.size() && ins[next].op == Op::TagCollection) {
@@ -4771,8 +4776,26 @@ struct Region {
                             if (f.caches != nullptr && cache < static_cast<int>(f.cacheCount)) kept = f.caches[static_cast<size_t>(cache)].load(std::memory_order_acquire);
                             if (kept != 0 && !Value::object(reinterpret_cast<Obj*>(static_cast<uintptr_t>(kept))).isObjType(ObjType::TypeInfo)) kept = 0;
                         }
+                        // (A whole-number reader with its one argument, the position, an int (0.9.50321): the bytes read in place, rdbw, which checks
+                        // the object is bytes and the number fits, anything else out to the VM's call, which throws past the end. By callnat before,
+                        // C++ at each, which on JadeProbe's scan cost more than the VM's own loop. WW_BYTES_IN_PLACE_VM=1: callnat, as before.)
+                        static const bool bytesInPlaceVm = std::getenv("WW_BYTES_IN_PLACE_VM") != nullptr;
+                        const int width = called == "int16" || called == "uint16" ? 2 : called == "int32" || called == "uint32" ? 4 : called == "int64" ? 8 : 0;
+                        if (onBytes && !bytesInPlaceVm && width != 0 && argc == 1 && (flags & 1) == 0) {
+                            const Reg index = c.read(u8(x, 6), CI, true);
+                            const Reg dst{a, CI};
+                            LOp& l = c.op("rdbw", {dst, index}, {index}, {dst});
+                            l.slot = receiver;
+                            l.ki = width | (called[0] == 'i' ? 16 : 0);
+                            c.leaves(l);
+                            c.write(a, K{kInt});
+                            s.top = u8(x, 2);
+                            c.fall(s);
+                            return;
+                        }
                         auto* const call = new native::NativeStaticCall;
                         call->builtin = true;
+                        call->bytesRead = onBytes;
                         call->name = name.as.obj;
                         call->type = reinterpret_cast<const void*>(static_cast<uintptr_t>(kept));
                         call->receiver = receiver;
@@ -4950,7 +4973,11 @@ struct Region {
                         return;
                     }
                 }
-                if (argc != 1 || !name.isObjType(ObjType::String) || asString(name)->utf8() != "add") {
+                // (An object of a class's `add`, 0.9.50321, its own method, called as any other: JadeProbe's `hits.add(word)` of a SharedSet, which the
+                // steps below took for a list's, a miss at each hit, the region dropped once those were many. WW_ADD_ON_OBJECTS_VM=1: as before.)
+                static const bool addOnObjectsVm = std::getenv("WW_ADD_ON_OBJECTS_VM") != nullptr;
+                const Value* const addedTo = addOnObjectsVm ? nullptr : valueSeen(s, c.objectSlot(u8(x, 1)));
+                if (argc != 1 || !name.isObjType(ObjType::String) || asString(name)->utf8() != "add" || (addedTo != nullptr && addedTo->isObjType(ObjType::Instance))) {
                     planInvoke(s, registerCall(x, 22, 18, true), x, c.i, name);  // (a method the SSA tier may call itself: part 6)
                     afterCall(x, c.i);
                     island();
@@ -5177,6 +5204,22 @@ struct Region {
                     moved.fact = under.fact;
                     s.kinds[top - 2] = over;
                     s.kinds[top - 1] = moved;
+                    if (s.flag == top - 1 || s.flag == top - 2) s.flag = -1;
+                    c.fall(s);
+                    return;
+                }
+                // And the other way round (0.9.50321): a value in memory over a copy of another slot (`word in wanted` in a lambda, the set a
+                // variable the lambda captures, R_GET_UPVALUE's, pushed over the key for the call; JadeProbe's scan): the value copied down,
+                // the copy's kind moved up. WW_SWAP_MEMORY_VM=1: the VM's, as before.
+                if (!swapMemoryVm && top >= 2 && copyOnly(under) && under.src != top - 2 && under.src != top - 1 && (over.bits == kEntry || inMemory(over))) {
+                    c.writeMemory(top - 2);
+                    LOp& l = c.op("copyslot");
+                    l.slot = top - 2;
+                    l.slot2 = top - 1;
+                    K moved{kMem};
+                    moved.fact = over.fact;
+                    s.kinds[top - 1] = under;
+                    s.kinds[top - 2] = moved;
                     if (s.flag == top - 1 || s.flag == top - 2) s.flag = -1;
                     c.fall(s);
                     return;
@@ -5556,8 +5599,15 @@ struct Region {
                 l.ki = u16(x, 2);
                 // A function the variable held as the region was made (2026-12-04: a captured local function called
                 // in a loop, Snippy's module-level `def`s): a guess the call's check makes (CallInfo::byProto).
+                // (And since 0.9.50321 a set, a map, a list, bytes, a string or an object of a class it held: what the steps on it guess, as of a local's
+                // (`wanted.contains(word)`, `bytes[i]`, `hits.add(word)` of a SharedSet in JadeProbe's `bytes.parallelChunks { }`, the VM's each time round before, which kept the loop out of
+                // native code). Each step on it checks what it holds as it runs. WW_CAPTURED_VALUES_VM=1: as before.)
+                static const bool capturedValuesVm = std::getenv("WW_CAPTURED_VALUES_VM") != nullptr;
                 if (seen != nullptr && u16(x, 2) < seen->upvalues.size())
-                    if (const Value& held = seen->upvalues[u16(x, 2)]; held.isObjType(ObjType::Closure))
+                    if (const Value& held = seen->upvalues[u16(x, 2)];
+                        held.isObjType(ObjType::Closure) ||
+                        (!capturedValuesVm && (held.isObjType(ObjType::Set) || held.isObjType(ObjType::Map) || held.isObjType(ObjType::List) ||
+                                               held.isObjType(ObjType::Bytes) || held.isString() || held.isObjType(ObjType::Instance))))
                         noteFact(s, a, [&](Fact& known) {
                             known = Fact{};
                             known.hasObject = true;
@@ -6197,6 +6247,14 @@ struct Region {
                 }
                 int cls = useClass(c.i, top, top + 1);
                 if (cls < 0) cls = useClass(c.i, top, top + 1, 0, true);
+                // (A range's numbers, 0.9.50321: ints whatever is done with them, iteri going through the range as the VM does. JadeProbe's
+                // `for i in positions` of a parallelChunks piece, `i` given to `bytes.uint32(i)`, guessed as nothing and iterv chosen, which
+                // knows lists alone: out at once each time it was gone into. WW_RANGE_ITEMS_VM=1: as before.)
+                static const bool rangeItemsVm = std::getenv("WW_RANGE_ITEMS_VM") != nullptr;
+                if (const Value* const iter = frameAt(it); !rangeItemsVm && iter != nullptr && iter->isObjType(ObjType::Iterator)) {
+                    const Value* const source = sourceOf(*iter);
+                    if (source != nullptr && source->isObjType(ObjType::Range)) cls = CI;
+                }
                 // A list the frame's iterator goes through whose items are no such numbers (2026-11-16: a
                 // List<string> whose items are used as keys): read as values (iterv), not guessed.
                 if (const Value* const iter = frameAt(it); cls >= 0 && iter != nullptr && iter->isObjType(ObjType::Iterator)) {
@@ -12758,10 +12816,17 @@ struct Region {
     // one (what never ran, nothing).
     std::vector<bool> mayBeSkipped() const {
         std::vector<bool> out(ins.size(), false);
+        // (The run code's jumps too, as jumpedTo finds them (0.9.50321): R_JUMP_IF_FALSE's and the compares', missed before, so that a call
+        // behind `if (word in wanted)` was weighed as made each round, JadeProbe's scan refused once its bytes were read in place.
+        // WW_SKIPPED_STACK_ONLY=1: the stack instructions' alone, as before.)
+        static const bool stackOnly = std::getenv("WW_SKIPPED_STACK_ONLY") != nullptr;
         for (size_t k = 0; k < ins.size(); k++) {
-            const int t = targetOperand(ins[k].op);
-            if (t <= 0) continue;
-            auto to = index.find(static_cast<uint32_t>(i32(ins[k], t - 1)));
+            const Ins& x = ins[k];
+            int at = targetOperand(x.op) - 1;
+            if (!stackOnly && x.op == Op::RJumpIfFalse) at = 2;
+            else if (!stackOnly && ((x.op >= Op::RJumpLtSS && x.op <= Op::RJumpEqSK) || (x.op >= Op::RJumpLtISS && x.op <= Op::RJumpEqFSK))) at = 3;
+            if (at < 0) continue;
+            auto to = index.find(static_cast<uint32_t>(i32(x, at)));
             if (to == index.end() || to->second <= static_cast<int>(k) + 1) continue;
             for (int i = static_cast<int>(k) + 1; i < to->second; i++) out[static_cast<size_t>(i)] = true;
         }
@@ -14629,7 +14694,7 @@ constexpr size_t kSeenObjects = 4096;
 constexpr int kSeenDepth = 12;
 
 std::unique_ptr<NativeSeen> takeSeen(const FunctionProto& f, const Value* frame, int frameSlots, const Value* globals, size_t globalCount,
-                                     NoMemberFn noMember, const void* vm) {
+                                     NoMemberFn noMember, const void* vm, const Value* upvalues, size_t upvalueCount) {
     auto made = std::make_unique<NativeSeen>();
     const auto started = std::chrono::steady_clock::now();
     NativeSeen& s = *made;
@@ -14798,6 +14863,14 @@ std::unique_ptr<NativeSeen> takeSeen(const FunctionProto& f, const Value* frame,
     }
     for (const int k : read)
         if (static_cast<size_t>(k) < globalCount) follow(globals[k], 0);
+    // What the closure captures (0.9.50321), each kept and followed as a global the function reads is: a lambda's loop knows a captured
+    // list, set or bytes as it knows a local (RGetUpvalue).
+    s.upvalues.assign(upvalues, upvalues + upvalueCount);
+    for (size_t k = 0; k < upvalueCount; k++) {
+        const Value& v = upvalues[k];
+        if (v.kind == ValueKind::Obj && v.as.obj != nullptr) s.roots.push_back(v);
+        follow(v, 0);
+    }
     // Whether each bare name is no member of the object the function runs on (noMemberHere).
     if (noMember != nullptr && live > 0 && (frame[0].isObjType(ObjType::Instance) || frame[0].isObjType(ObjType::Value))) {
         keep(frame[0].as.obj);

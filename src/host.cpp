@@ -197,7 +197,27 @@ public:
         std::ifstream in(toPath(path), std::ios::binary);
         if (!in) return whyNotOpened(toPath(path), false);
         try {
-            data.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            // Read at its size in one go, then on to its end in pieces: one whose size cannot be told (a pipe), or that grows, still read
+            // whole (0.9.50321: a character at a time through istreambuf_iterator before, JadeProbe's scan of 250 driver images half of
+            // its main thread's time in it).
+            data.clear();
+            std::streamoff size = -1;
+            if (in.seekg(0, std::ios::end)) {
+                size = in.tellg();
+                in.seekg(0, std::ios::beg);
+            }
+            if (!in) {
+                in.clear();
+                size = -1;
+            }
+            if (size > 0) {
+                data.resize(static_cast<size_t>(size));
+                in.read(data.data(), static_cast<std::streamsize>(size));
+                data.resize(static_cast<size_t>(in.gcount()));
+            }
+            char piece[65536];
+            while (in && (in.read(piece, sizeof piece), in.gcount() > 0)) data.append(piece, static_cast<size_t>(in.gcount()));
+            if (in.bad()) return std::make_error_code(std::errc::io_error);
         } catch (const std::exception&) {
             return std::make_error_code(std::errc::io_error);
         }

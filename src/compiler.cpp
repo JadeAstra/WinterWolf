@@ -2367,6 +2367,22 @@ private:
 
     // A variable of a function around `state`, as an upvalue of it; for a member of an
     // anonymous object's class, as a capture of the object (see ObjectBuild).
+    // Whether working out `e` runs nothing of the program's and reads what nothing else run meanwhile could change (0.9.50321, `x in s`'s
+    // order): a literal, or a local of the function's own; and where `captured`, a variable the function captures as well.
+    bool readsNothing(const Expr& e, bool captured) {
+        if (e.kind == ExprKind::Literal) return true;
+        if (e.kind != ExprKind::Name) return false;
+        const std::string& name = static_cast<const NameExpr&>(e).name;
+        VarInfo info;
+        if (const int at = resolveLocal(fs_, name, e, info); at >= 0) return fs_->locals[static_cast<size_t>(at)].place < 0;
+        if (!captured) return false;
+        // (Not within an anonymous object's member: what it captures is added to the object as it is read.)
+        for (const FunctionState* around = fs_; around != nullptr; around = around->enclosing)
+            if (around->object != nullptr) return false;
+        const int upvalue = resolveUpvalue(fs_, name, e, info);
+        return upvalue != -1 && !isCaptureMark(upvalue);
+    }
+
     int resolveUpvalue(FunctionState* state, const std::string& name, const Node& at, VarInfo& info) {
         info = VarInfo{};
         if (state->enclosing == nullptr || inlineBodies_.count(state->owner) != 0) return -1;
@@ -8246,10 +8262,20 @@ private:
             case ExprKind::In: {
                 // container.contains(value), with the value worked out first as it is written.
                 const auto& e = static_cast<const InExpr&>(expr);
-                compileExpr(*e.value);
-                compileExpr(*e.container);
-                line_ = e.line;
-                emit(Op::Swap);
+                // (The container first where neither runs anything of the program's, so that which comes first cannot matter (0.9.50321):
+                // the value a literal or a local, the container a local or a variable the function captures. Read so, the call takes them
+                // in its own order, with no SWAP, which native code could not do where both were in memory: `word in wanted` in a
+                // lambda, JadeProbe's scan.)
+                if (readsNothing(*e.value, false) && readsNothing(*e.container, true)) {
+                    compileExpr(*e.container);
+                    compileExpr(*e.value);
+                    line_ = e.line;
+                } else {
+                    compileExpr(*e.value);
+                    compileExpr(*e.container);
+                    line_ = e.line;
+                    emit(Op::Swap);
+                }
                 emit(Op::Invoke, stringConstant("contains"));
                 emitByte(1);
                 if (e.negated) emit(Op::Not);
