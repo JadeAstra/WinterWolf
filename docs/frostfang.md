@@ -1,12 +1,12 @@
-# Games: WinterWerewolf
+# Games: Frostfang
 
-`import WinterWerewolf.*` is a library for games: the game calls it, and keeps its own state
+`import Frostfang.*` is a library for games: the game calls it, and keeps its own state
 in its own objects. Its plan is `plans/jadegate-plan.html` (parts E0 to E7, then JadeGate on
 it); what is here is part E1, the frame. `examples/dodge.ww` is a small game made on it.
 
 ```ww
 import Jade.*
-import WinterWerewolf.*
+import Frostfang.*
 
 val game = Game("Ship", 1280, 720)
 val move = game.input.stick("move", Binding.wasd + Binding.leftStick)

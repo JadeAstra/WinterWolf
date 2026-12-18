@@ -4,7 +4,7 @@ ww has a debugger: breakpoints, stepping over, into and out of functions, the st
 stopped thread, and the values of its locals and what they hold. An editor drives it through the
 Debug Adapter Protocol, the one VS Code and most other editors speak: `ww dap` is the adapter,
 and `editors/vscode` is a small VS Code extension that starts it. It was made for games
-(WinterWerewolf part E1, `plans/jadegate-plan.html`), and works for any program.
+(Frostfang part E1, `plans/jadegate-plan.html`), and works for any program.
 
 ## In VS Code
 
@@ -52,7 +52,7 @@ in the Debug Console.
 - **Steps** go from line to line of the program's own files. The standard library's own code
   is passed through: a step into `println` goes on to the program's next line, and a step into
   `list.map { ... }` stops in the lambda. Library files written in WinterWolf, such as
-  WinterWerewolf and Jade, can be stepped into and given breakpoints like the program's own.
+  Frostfang and Jade, can be stepped into and given breakpoints like the program's own.
 - **Threads** each stop on their own. When one stops, the others stop as they reach their next
   instruction: in a game, the frame waits.
 - **Speed.** A program under the debugger runs without native code and checks each

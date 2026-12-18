@@ -1,4 +1,4 @@
-// Game controllers (WinterWerewolf, part E1): what each one connected is doing, asked for when the
+// Game controllers (Frostfang, part E1): what each one connected is doing, asked for when the
 // game wants it. XInput on Windows (the Xbox controllers, and the many made to look like one to
 // Windows); evdev on Linux (/dev/input/event*: any the kernel takes for a gamepad, Xbox's and
 // PlayStation's among them). The buttons are named by where they are, as on every maker's pad

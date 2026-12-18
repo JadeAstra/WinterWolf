@@ -1,4 +1,4 @@
-// The debugger's side in the program debugged (WinterWerewolf part E1): see debug.h.
+// The debugger's side in the program debugged (Frostfang part E1): see debug.h.
 //
 // Each instruction of a program run under `ww debug` goes by VM::debugStep, which compares the
 // instruction's marks (FunctionProto::debugMarks, made here) with what is wanted now (`want`);

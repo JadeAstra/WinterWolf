@@ -1,6 +1,6 @@
 #pragma once
 
-// The debugger's side in the program debugged (WinterWerewolf part E1; plans/jadegate-plan.html,
+// The debugger's side in the program debugged (Frostfang part E1; plans/jadegate-plan.html,
 // question 8): `ww debug --connect <socket> <file>` runs the file with every instruction going by
 // VM::debugStep, which stops the thread where a breakpoint is, where a step ends, or where a pause
 // is asked for. What drives it is `ww dap` (lib/Debugger), the Debug Adapter Protocol's side an

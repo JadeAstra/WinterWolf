@@ -813,7 +813,7 @@ struct FunctionProto {
     // its run code is the one instruction Translate. Null once translated.
     const Program* untranslated = nullptr;
     std::vector<int> runLines;
-    // Under the debugger (`ww debug`, src/debug.cpp; WinterWerewolf part E1), and only then: its
+    // Under the debugger (`ww debug`, src/debug.cpp; Frostfang part E1), and only then: its
     // locals by name, each with its slot and the stack code it is declared over (`start` to `end`
     // of `code`, UINT32_MAX to the end), as the compiler had them; and for each byte of `run`, what
     // the debugger stops at there (debug.cpp's marks). Neither is written out.

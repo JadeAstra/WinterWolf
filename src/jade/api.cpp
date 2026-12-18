@@ -865,7 +865,7 @@ void registerJade(VM& vm) {
         jade::padRumble(vm.toInt32(args[0], "place"), static_cast<float>(num(vm, args[1])), static_cast<float>(num(vm, args[2])), vm.toInt32(args[3], "millis"));
         return Value::null();
     });
-    // ---- A game's frame (WinterWerewolf, part E1) ----
+    // ---- A game's frame (Frostfang, part E1) ----
     // windowFullscreen(window, on): over the whole of its screen, or back as it was.
     def("windowFullscreen", 2, 2, [](VM& vm, int, Value* args) -> Value {
         windowOf(vm, args[0]).native->setFullscreen(args[1].truthy());

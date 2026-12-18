@@ -489,7 +489,7 @@ public:
     bool makeCurrent() override;
     void swapBuffers() override;
 
-    // Full screen (WinterWerewolf): asked of the compositor, which says so in the next configure
+    // Full screen (Frostfang): asked of the compositor, which says so in the next configure
     // (state), when the bar and shadow go. The screens the window is on (wl_surface's enter and
     // leave), for the rate the first of them shows pictures at.
     void setFullscreen(bool on) override {
@@ -1643,7 +1643,7 @@ void LinuxPlatform::wait(int64_t nanos) {
         limit = limit < 0 ? until : std::min(limit, until);
     }
     pollfd fds[2] = {{wl_display_get_fd(display), POLLIN, 0}, {wakeFd, POLLIN, 0}};
-    // ppoll, to the nanosecond: a game's frame is paced by this wait (WinterWerewolf).
+    // ppoll, to the nanosecond: a game's frame is paced by this wait (Frostfang).
     const timespec span = {static_cast<time_t>(limit / 1000000000), static_cast<long>(limit % 1000000000)};
     const int ready = ppoll(fds, 2, limit < 0 ? nullptr : &span, nullptr);
     if (ready > 0 && (fds[0].revents & POLLIN) != 0) wl_display_read_events(display);

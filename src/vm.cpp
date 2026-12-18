@@ -4,7 +4,7 @@
 
 #include "builtins.h"  // addOverflows and the like (D27)
 #include "profile.h"  // ww --profile
-#include "debug.h"  // ww debug (WinterWerewolf part E1)
+#include "debug.h"  // ww debug (Frostfang part E1)
 
 #include <algorithm>
 #include <chrono>

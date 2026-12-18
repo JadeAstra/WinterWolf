@@ -283,7 +283,7 @@ account must be able to read (most desktops let the person at the machine). A wi
 `fullscreen` covers its screen without a frame and puts it back as it was; `refreshRate` is its
 screen's rate, and `presentWaits` whether `present()` waits for the screen (on Windows it does;
 on Wayland a program paces itself, with `Native.waitUntil(nanos)`). A game need not use these
-itself: WinterWerewolf does (`docs/winterwerewolf.md`). A sandbox reads no controllers and shows
+itself: Frostfang does (`docs/frostfang.md`). A sandbox reads no controllers and shows
 no window full screen.
 
 **File dialogs.** `Jade.fileDialog.open(title, filters) { path -> }`, `save(title,
