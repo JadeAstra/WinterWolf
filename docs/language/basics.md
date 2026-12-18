@@ -280,7 +280,9 @@ may change it; one that only reads is declared on a view receiver (`fun <T> view
 
 **Is it open?** `is` and `as` check the type alone, and what they give may only be read
 (D194): `x is List<int>` is true for any list of ints, a frozen one too, and `x as List<int>`
-gives a name that reads it. Whether it can be changed is asked apart:
+gives a name that reads it. A `*` stands for any type, null too: `x is Map<*, *>` is true for
+any map, the `Map<string, any?>` that `Json.read` makes as well. Whether it can be changed is
+asked apart:
 
 ```ww
 if (x is List<int>) { println(x.size) }            // any list of ints; read it

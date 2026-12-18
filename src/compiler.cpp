@@ -3874,7 +3874,13 @@ private:
         const std::string spelt = builtinSpelling(t.name);
         const bool noClass = (spelt == "unit" || spelt == "nothing") &&
                              !(session_.checker != nullptr && session_.checker->namesOwnClass(t));
-        if (t.star || !t.present() || t.name == "any" || noClass) {
+        // A star is of anything, null too: `is Map<*, *>` fits the Map<string, any?> Json.read makes.
+        if (t.star) {
+            if (!t.nullable) shape += '?';
+            shape += 'a';
+            return;
+        }
+        if (!t.present() || t.name == "any" || noClass) {
             shape += 'a';
             return;
         }
