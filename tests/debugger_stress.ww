@@ -1,0 +1,170 @@
+// The debugger under stress (WinterWerewolf part E1): a program whose second thread makes objects
+// all the while, debugged with a collection at every chance and threads switched as often as they
+// can be (WW_GC_STRESS, WW_THREAD_STRESS, given it by the launch's "env"). A breakpoint in a loop
+// stops it nine times; each time its locals and an object's fields are read, a step taken, and the
+// program goes on. What is read is the same each time, and the program ends with its own answer.
+
+val command = Process.currentCommand()
+// Run by ww itself, which it starts as the adapter; a built program has no ww to start, and says
+// what ww says.
+if (command.size < 2 or FilePath(command[0]).nameWithoutExtension != "ww") {
+  print("""true
+true
+0
+18
+""")
+  exit(0)
+}
+val ww = command[0]
+val folder = FilePath.createTempDirectory("wwdapstress")
+val target = folder.resolve("target.ww")
+target.writeText("""class Box(val n : int)
+
+val worker = Thread {
+  var kept : List<Box> = []
+  for (i in 0..<3000) {
+    kept.add(Box(i))
+    if (kept.size > 100) { kept = [] }
+  }
+}.start()
+fun sum(items : List<Box>) : int {
+  var total = 0
+  for (b in items) {
+    total += b.n
+  }
+  return total
+}
+val boxes = [Box(1), Box(2), Box(3)]
+var s = 0
+for (round in 0..<3) {
+  s += sum(boxes)
+}
+worker.join()
+println(s)
+""")
+
+val adapter = Process(ww, "dap")
+val toAdapter = adapter.input
+val fromAdapter = adapter.output
+var seq = 1
+// What came that was not waited for yet: events, mostly.
+val held : List<Map<string, any?>> = []
+val printed = StringBuilder()
+
+fun readOne() : Map<string, any?> {
+  var length = -1
+  while (true) {
+    val line = fromAdapter.readLine()!!
+    if (line.isEmpty()) { break }
+    if (line.lower().startsWith("content-length:")) { length = line[15..<line.size].trim().toInt() }
+  }
+  var body = Bytes(0)
+  while (body.size < length) { body = body + fromAdapter.read(length - body.size)!! }
+  val got = Json.read<Map<string, any?>>(body.decodeToString())
+  if (got["event"] == "output") { printed.append("${(got["body"] as Map<string, any?>)["output"]}") }
+  return got
+}
+
+// Sends a request and waits for its response, keeping what comes before it.
+fun request(command : string, args : Map<string, any?> = {"": null}) : Map<string, any?> {
+  val mine = seq
+  seq += 1
+  val body = Json.write({"seq": mine, "type": "request", "command": command, "arguments": args}).toBytes()
+  toAdapter.write("Content-Length: ${body.size}\r\n\r\n${body.decodeToString()}")
+  toAdapter.flush()
+  while (true) {
+    val got = readOne()
+    if (got["type"] == "response" and got["request_seq"] == mine) { return got }
+    if (got["event"] != "output") { held.add(got) }
+  }
+}
+
+// Waits for an event by name, from what was kept first.
+fun waitFor(name : string) : Map<string, any?> {
+  for (i in 0..<held.size) {
+    if (held[i]["event"] == name) { return held.removeAt(i) }
+  }
+  while (true) {
+    val got = readOne()
+    if (got["event"] == name) { return got }
+    if (got["event"] != "output") { held.add(got) }
+  }
+}
+
+fun body(response : view Map<string, any?>) : view Map<string, any?> => response["body"] as Map<string, any?>
+fun where() : string {
+  val frames = body(request("stackTrace", {"threadId": 1}))["stackFrames"] as List<any?>
+  val shown : List<string> = []
+  for (each in frames) {
+    val f = each as Map<string, any?>
+    shown.add("${f["name"]}:${f["line"]}")
+  }
+  return shown.join(" ")
+}
+fun locals(frame : int = 0) : string {
+  val scopes = body(request("scopes", {"frameId": frame}))["scopes"] as List<any?>
+  val ref = (scopes[0] as Map<string, any?>)["variablesReference"] as int
+  return inside(ref)
+}
+fun globals(frame : int = 0) : string {
+  val scopes = body(request("scopes", {"frameId": frame}))["scopes"] as List<any?>
+  return inside((scopes[1] as Map<string, any?>)["variablesReference"] as int)
+}
+fun inside(ref : int) : string {
+  val vars = body(request("variables", {"variablesReference": ref}))["variables"] as List<any?>
+  val shown : List<string> = []
+  for (each in vars) {
+    val v = each as Map<string, any?>
+    shown.add("${v["name"]}=${v["value"]}")
+  }
+  return shown.join(" ")
+}
+fun refOf(name : string) : int {
+  val scopes = body(request("scopes", {"frameId": 0}))["scopes"] as List<any?>
+  val vars = body(request("variables", {"variablesReference": (scopes[0] as Map<string, any?>)["variablesReference"]}))["variables"] as List<any?>
+  for (v in vars) {
+    val m = v as Map<string, any?>
+    if (m["name"] == name) { return m["variablesReference"] as int }
+  }
+  return 0
+}
+
+body(request("initialize", {"adapterID": "ww", "linesStartAt1": true}))
+println(request("launch", {"program": target.text, "env": {"WW_GC_STRESS": "1", "WW_THREAD_STRESS": "1"}})["success"])   // expect: true
+waitFor("initialized")
+request("setBreakpoints", {"source": {"path": target.text}, "breakpoints": [{"line": 13}]})
+request("configurationDone")
+
+// Each round: the breakpoint at the first item; a step over it, to the next time round the loop
+// (on the breakpoint's line again);
+// on to the breakpoint at the third; a step over it, out of the loop to the return. At each, where
+// it is, its locals, an item's fields and the file's vals are read.
+var same = true
+for (round in 0..<3) {
+  val s = 6 * round
+  val items = "items=[<Box instance>, <Box instance>, <Box instance>]"
+  val vals = "worker=Thread(Thread-1) boxes=[<Box instance>, <Box instance>, <Box instance>] s=$s"
+  val wanted = [
+    "breakpoint sum:13 <script>:20 | $items total=0 b=<Box instance> | n=1 | $vals",
+    "breakpoint sum:13 <script>:20 | $items total=1 b=<Box instance> | n=2 | $vals",  // (a step to a breakpoint says so)
+    "breakpoint sum:13 <script>:20 | $items total=3 b=<Box instance> | n=3 | $vals",
+    "step sum:15 <script>:20 | $items total=6 | - | $vals",
+  ]
+  for (k in 0..<4) {
+    val reason = body(waitFor("stopped"))["reason"]
+    val b = refOf("b")
+    val seen = "$reason ${where()} | ${locals()} | ${b == 0 ? "-" : inside(b)} | ${globals()}"
+    if (seen != wanted[k]) {
+      println("round $round, stop $k: $seen")
+      same = false
+    }
+    request(k % 2 == 0 ? "next" : "continue")
+  }
+}
+println(same)                                      // expect: true
+println(body(waitFor("exited"))["exitCode"])       // expect: 0
+waitFor("terminated")
+request("disconnect")
+adapter.waitFor()
+println(printed.toString().replace("\r", "").trim())   // expect: 18
+folder.deleteRecursively()

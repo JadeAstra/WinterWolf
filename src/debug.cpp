@@ -250,6 +250,7 @@ struct Step {
     int depth = 0;
     const FunctionProto* proto = nullptr;
     int line = 0;
+    size_t at = 0;  // the instruction it was at (run code): one at or before it again is the line come to again, round a loop
 };
 
 struct State {
@@ -732,6 +733,7 @@ void stopHere(VM& vm, CallFrame* frame, size_t at, const char* reason, std::uniq
                 next.depth = depth;
                 next.proto = proto;
                 next.line = line;
+                next.at = at;
             }
             answer(id, "");
             hold.lock();
@@ -793,7 +795,7 @@ void stopHere(VM& vm, CallFrame* frame, size_t at, const char* reason, std::uniq
     s.stopped = false;
     s.step = next;
     stepFrames = next.kind == Step::None ? -1 : depth;
-    s.from = Step{Step::None, me, depth, proto, line};
+    s.from = Step{Step::None, me, depth, proto, line, at};
     s.fromOn = s.connected;
     wantNow(s);
     s.changed.notify_all();
@@ -895,7 +897,7 @@ void at(VM& vm, CallFrame* frame, size_t at) {
     // Where the thread went on from, a line it does not stop at again until it leaves it.
     bool stillThere = false;
     if (s.fromOn && s.from.thread == me) {
-        stillThere = depth == s.from.depth && &f == s.from.proto && line == s.from.line;
+        stillThere = depth == s.from.depth && &f == s.from.proto && line == s.from.line && at > s.from.at;
         if (lineStart && !stillThere) {
             s.fromOn = false;
             wantNow(s);
@@ -915,7 +917,7 @@ void at(VM& vm, CallFrame* frame, size_t at) {
             // the line that called it still to run.
             reason = "step";
         } else if (lineStart) {
-            const bool moved = !(depth == s.step.depth && &f == s.step.proto && line == s.step.line);
+            const bool moved = !(depth == s.step.depth && &f == s.step.proto && line == s.step.line && at > s.step.at);
             if (moved && (s.step.kind == Step::In || (s.step.kind == Step::Over && depth == s.step.depth))) reason = "step";
         }
     }

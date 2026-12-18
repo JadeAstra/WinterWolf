@@ -164,7 +164,9 @@ bool regionsOn = [] {
 }();
 }  // namespace
 
-bool enabled() { return regionsOn && available(); }
+// (None under the debugger, `ww debug`: every instruction there goes by VM::debugStep, which a
+// region's way in written over an instruction's word would pass by.)
+bool enabled() { return regionsOn && available() && !ww::debugging; }
 
 namespace {
 // What this processor has past x86-64's least (SSE2), as cpuid says (as src/crypto/common.cpp

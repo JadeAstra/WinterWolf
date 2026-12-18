@@ -477,7 +477,8 @@ const HelpEntry kHelp[] = {
      "Speaks the Debug Adapter Protocol on standard input and output, as an editor (VS Code) starts a debugger: its\n"
      "launch runs a program with ww debug, stopping at breakpoints, stepping, and showing the stack and the values of\n"
      "its variables (lib/Debugger, docs/debugger.md). A launch names the program (\"program\") and may give it\n"
-     "arguments (\"args\"), a folder to run in (\"cwd\") and stop at its start (\"stopOnEntry\")."},
+     "arguments (\"args\"), a folder to run in (\"cwd\"), environment variables (\"env\") and stop at its start\n"
+     "(\"stopOnEntry\")."},
     {"debug", "", 0, "ww debug --connect <socket> <file> [args...]", "ww debug --connect <socket> <file>", "run a program under the debugger (ww dap starts it)",
      "Runs the file under the debugger that listens at the Unix domain socket named: it waits for its breakpoints,\n"
      "then runs with no native code, every instruction looked at first, stopping where it is told to. ww dap starts\n"
@@ -1898,6 +1899,12 @@ int dispatch(const std::vector<std::string>& given) {
             std::cerr << "ww: usage: ww debug --connect <socket> <file> [args...] (ww dap starts it)\n";
             return kExitUsage;
         }
+#if !WW_TAIL_CALLS
+        // (The debugger goes by each instruction's word, VM::debugStep: a build without tail calls
+        // has none to go by.)
+        std::cerr << "ww: debug: this build of ww has no debugger (it is made with tail calls, as Clang builds ww)\n";
+        return kExitUsage;
+#endif
         debugging = true;
         std::string why;
         if (!debug::connect(args[2], why)) {

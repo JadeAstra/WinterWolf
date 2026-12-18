@@ -30,12 +30,14 @@ A `launch.json` says more. Each field but `program` may be left out:
   "program": "${workspaceFolder}/examples/dodge.ww",
   "args": ["--level", "2"],
   "cwd": "${workspaceFolder}",
+  "env": { "DODGE_LEVEL": "2" },
   "stopOnEntry": false
 }
 ```
 
 `args` are what the program gets as `Program.arguments`. `cwd` is the folder it runs in, by
-default the program's own. `stopOnEntry` stops it at its first line. `ww` names the ww to run
+default the program's own. `env` sets environment variables for it (null unsets one).
+`stopOnEntry` stops it at its first line. `ww` names the ww to run
 the program on, by default the one running the adapter. The program's output and errors show
 in the Debug Console.
 
