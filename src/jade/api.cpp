@@ -24,6 +24,7 @@
 #include "platform.h"
 #include "portal.h"
 #include "render.h"
+#include "shared.h"
 #include "../text/shapes.h"
 
 #include "../section_window.h"  // last: this file's own code goes in its section (D161)
@@ -1334,5 +1335,16 @@ void registerJade(VM& vm) {
     vm.defineGlobal("__jade", Value::object(lib));
     vm.markNotParallel("__jade", {"nanos"});
 }
+
+namespace jade {
+
+Renderer& drawingRenderer(VM& vm) { return need(vm); }
+
+int drawingSurface(VM& vm, Value picture, bool write) {
+    surfaceNeeded(vm, need(vm), picture, write);
+    return surfaceOf(vm, picture, write);
+}
+
+}  // namespace jade
 
 }  // namespace ww

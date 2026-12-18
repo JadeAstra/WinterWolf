@@ -93,6 +93,133 @@ whole beside the old file and moved over it; a file that cannot be read is set a
 `settings.unreadable.json` (`problem` says why). `Settings(file)` keeps them elsewhere, and
 `Settings()` nowhere (tests).
 
+## Drawing for games
+
+A game draws in `draw` on the canvas it is given, with the canvas's own shapes, text and pictures
+as any Jade program does, and with what part E2 adds: a camera, sprites, marks by the ten thousand
+and shaders of its own. They are drawn by the graphics card among the canvas's own calls, in the
+order drawn.
+
+```ww
+val camera = Camera2D()
+val stars = Marks()                                     // dots, unless told otherwise
+for (i in 0..<50000) { stars.add(rnd() * 8000, rnd() * 8000, 2.0, Color.white) }
+val ship = Sprite(Assets.picture("ship.png"), pivotX = 0.4)
+
+game.run(step = {
+  camera.follow(x, y, 3.0, game.clock.stepSeconds)
+}, draw = { canvas, blend ->
+  val view = View2D(canvas, camera, time = game.clock.time)
+  view.shade(sky, camera.x - 4000, camera.y - 4000, 8000, 8000)
+  view.marks(stars)
+  view.sprite(ship, x, y, angle = heading)
+  view.inWorld { c -> c.drawString("home", 0, 0) }      // the canvas's own, in the world's units
+  canvas.drawString("score $score", 12, 24)             // and on the screen, as ever
+})
+```
+
+**`View2D(canvas, camera, time)`** is made each frame: what is drawn through it is in the world's
+units and lands where the camera shows it. Without a camera it draws in the canvas's own units, for
+what stays on the screen. `visible` is the box of the world it shows, for leaving out what cannot be
+seen. Sprites, marks and shaders are drawn on a window's canvas or a `Surface`'s, on the graphics
+card; an `Image`'s canvas, in memory, has none of them.
+
+**`Camera2D`** looks at the point (`x`, `y`) of the world, `zoom` times as large as on the screen,
+turned by `angle`. `follow(x, y, rate, seconds)` eases towards a point, the same however often it
+is called; `zoomAt(factor, sx, sy, width, height)` zooms keeping the point under the pointer where
+it is; `pan(dx, dy)` moves with a drag; `toWorld` and `toScreen` convert points for a view of a
+size.
+
+**`Sprite(picture, ...)`** is an `Image` or a `Surface`, or a part of one given in its pixels, drawn
+`width` by `height` units (its pixels unless given), turned about its pivot (a fraction of its size
+from its top left corner, the middle unless given). `view.sprite(sprite, x, y, angle, scale, tint,
+alpha, flipX, flipY)` draws one; sprites go to the card in batches with the canvas's own shapes.
+`SpriteSheet(picture, frameWidth, frameHeight)` cuts a picture into frames, `sheet[i]` going round
+and `sheet.at(seconds, perSecond)` for an animation. A part of a picture is read only within
+itself, so the frames of a sheet never show their neighbours at their edges.
+
+**`Marks`** are many small squares drawn in one call: stars, sparks, bullets, the dots of a map.
+Each is `size` units a side at (`x`, `y`), turned by `angle`, in its own colour, with a `frame`.
+They look like a round dot (`Marks()`), a square (`MarkLook.square`), a picture or one frame of a
+sheet tinted by the mark's colour (`Marks(picture = sheet, columns = 4, rows = 2)`), or a shader of
+the game's own (`Marks(shader = Shader(source, forMarks = true))`). `add`, `clear`, `setPosition`,
+`move` and the rest change them; `data` holds them, six numbers to a mark (x, y, size, angle,
+colour as 0xAARRGGBB, frame), for a game that moves all of them each frame. `blend = Blend.add`
+adds their light together, for glows and exhaust; `alpha` makes all of them see-through.
+
+**`GraphicsCard.finish()`** waits until the card has drawn all it has been given, for measuring
+how long drawing takes.
+
+On intel's GeForce RTX 3060, 50,000 marks moved by the game and drawn over a shader filling 1920 by
+1080 take 5.8 ms a frame, 4.8 of them the game moving the marks (part E2's gate; a frame at 60 a
+second is 16.7 ms).
+
+## Shaders
+
+A shader says what colour each pixel of a rectangle (`view.shade(shader, x, y, w, h, alpha,
+blend)`) or of each mark is, worked out by the graphics card. It is written in a subset of GLSL
+3.30, kept narrow so that it can be turned into another card's language when Frostfang draws on
+one (the plan's question 5). The game writes `vec4 shade()`, giving the colour of one pixel, not
+multiplied by its alpha, and declares the uniforms it sets:
+
+```ww
+val glow = Shader("""
+  uniform vec3 tint;
+  uniform vec3 suns[8];
+  vec4 shade() {
+    float d = length(uv - 0.5) * 2.0;
+    return vec4(tint, (1.0 - d) * (0.8 + 0.2 * sin(time * 3.0)));
+  }
+""")
+glow["tint"] = Color(0xFFCC66)
+glow["suns"] = sunsAsNumbers       // a List<float>, three numbers a sun
+```
+
+What `shade()` is given:
+
+| name | what it is |
+|---|---|
+| `uv` | where in the rectangle or mark: (0, 0) at its top left corner, (1, 1) at the opposite one |
+| `local` | the same in units |
+| `size` | its size in units |
+| `pixel` | the pixel drawn, from the top left corner of the picture drawn on |
+| `pixelsPerUnit` | how many pixels a unit is across, here |
+| `time` | seconds, as the view gives it |
+| `color`, `frame` | the mark's own (marks only) |
+| `straight(c)` | a colour read from a picture with `texture()`, which keeps colours multiplied by their alpha, as it is |
+
+A uniform is set by name with `shader[name] = value`: a number or a bool; a `Color` (a `vec3` takes
+its red, green and blue, a `vec4` its alpha too, each from 0 to 1); a list of numbers or of Colors
+for an array or a matrix (a matrix by columns, as GLSL's); an `Image` or a `Surface` for a
+`sampler2D` (at most 8 a shader). What is set stays until it is set again. `uniforms` lists them
+and `typeOf(name)` gives one's type; a uniform declared and never used is left out by the card's
+driver, and setting it is an error that says so.
+
+**The subset.** Everything of GLSL 3.30's fragment shaders but what follows, which Frostfang refuses
+with the line it is on before the card sees the shader:
+
+- the preprocessor (`#define`, `#if` and the rest);
+- declarations of inputs and outputs (`in`, `out` outside a function's parameters, `layout`,
+  `flat` and the other ways of passing values), of precision (`highp` and its kind) and of structs;
+- `switch`;
+- unsigned and double types, matrices that are not square, samplers other than `sampler2D`;
+  uniforms of `ivec` and `bvec` types (ints and bools are kept to single values and arrays of them);
+- names starting `gl_` (`pixel` stands for `gl_FragCoord.xy`) or `ff_` (Frostfang's own), and
+  names with `__` in them;
+- these functions: `texelFetch` and the forms of `texture` with a level, offset, projection or
+  gradient (`texture` and `textureSize` are in), `inverse`, `outerProduct`, `matrixCompMult`, `modf`,
+  `frexp`, `ldexp`, `fma`, `roundEven`, the bit functions (`floatBitsToInt`, `bitCount` and their
+  kind) and the packing ones (`packUnorm2x16` and their kind), `interpolateAt...` and `noise1` to
+  `noise4`.
+
+What is left is the arithmetic of floats, ints, bools and their vectors, square matrices, arrays,
+functions of the shader's own, `if`, `for`, `while`, `do`, `break`, `continue`, `return` and
+`discard`, and GLSL's other functions (`sin`, `mix`, `smoothstep`, `length`, `dFdx`, `fwidth`...).
+The driver checks the rest and its words come back in the error.
+
+A sandbox makes no shaders: the card runs them beyond a sandbox's limits. It draws sprites and
+marks with their own looks, on its own pictures.
+
 ## Assets
 
 `Assets` loads the program's resources by name (the folder `resources` beside the main file,
@@ -116,4 +243,4 @@ let the person at the machine).
 
 A game runs in a sandbox as anywhere, on the sandbox's screen and clock: no controllers are
 read (every place empty), the window is never full screen, and the settings are in the
-sandbox's own files.
+sandbox's own files. It makes no shaders of its own (above).

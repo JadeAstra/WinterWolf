@@ -1,0 +1,183 @@
+import Jade.*
+
+// Drawing for games (Frostfang, part E2): sprites, marks and shaders, drawn on a canvas through a
+// camera, among the canvas's own shapes and text, in the order drawn.
+//
+//   game.run(draw = { canvas, blend ->
+//     val view = View2D(canvas, camera, time = game.clock.time)
+//     view.shade(sky, camera.x - 2000, camera.y - 2000, 4000, 4000)      // a shader of the game's own
+//     view.marks(stars)                                                  // fifty thousand at once
+//     view.sprite(ship, x, y, angle = heading)                           // a picture, turned
+//     view.inWorld { c -> c.drawString("home", 0, 0) }                   // the canvas's own, in the world
+//     canvas.drawString("score $score", 12, 24)                          // and on the screen as ever
+//   })
+//
+// A view without a camera draws in the canvas's own units, for what stays on the screen.
+
+// A picture, or a part of it, as a game draws it: `width` by `height` units (its pixels unless
+// given), turned about its pivot, a point given as a fraction of its size from its top left corner
+// (the middle unless given).
+class Sprite {
+  val picture : Drawable
+  // The part of the picture, in its pixels.
+  val sourceX : float
+  val sourceY : float
+  val sourceWidth : float
+  val sourceHeight : float
+  // Its size in units.
+  val width : float
+  val height : float
+  val pivotX : float
+  val pivotY : float
+
+  fun init(picture : Drawable, sourceX : Number = 0, sourceY : Number = 0, sourceWidth : Number? = null, sourceHeight : Number? = null,
+           width : Number? = null, height : Number? = null, pivotX : Number = 0.5, pivotY : Number = 0.5) {
+    this.picture = picture
+    val (pw, ph) = Sprite.pixelsOf(picture)
+    this.sourceX = sourceX.toFloat()
+    this.sourceY = sourceY.toFloat()
+    this.sourceWidth = (sourceWidth ?: pw - this.sourceX).toFloat()
+    this.sourceHeight = (sourceHeight ?: ph - this.sourceY).toFloat()
+    val unitsPerPixel = picture.width.toFloat() / pw
+    this.width = (width ?: this.sourceWidth * unitsPerPixel).toFloat()
+    this.height = (height ?: this.sourceHeight * unitsPerPixel).toFloat()
+    this.pivotX = pivotX.toFloat()
+    this.pivotY = pivotY.toFloat()
+  }
+
+  static {
+    // A picture's size in its own pixels: a Surface's on the card, an Image's.
+    fun pixelsOf(picture : Drawable) : Pair<int, int> => picture is Surface ? Pair(picture.deviceWidth, picture.deviceHeight) : Pair(picture.width, picture.height)
+  }
+
+  // The same part of the picture, another size or pivot.
+  fun sized(width : Number, height : Number) : Sprite => Sprite(picture, sourceX, sourceY, sourceWidth, sourceHeight, width, height, pivotX, pivotY)
+  fun pivoted(pivotX : Number, pivotY : Number) : Sprite => Sprite(picture, sourceX, sourceY, sourceWidth, sourceHeight, width, height, pivotX, pivotY)
+}
+
+// A picture holding frames of the same size in rows, left to right and then down: an animation, or
+// the tiles of a map.
+class SpriteSheet {
+  val picture : Drawable
+  val frameWidth : int
+  val frameHeight : int
+  val columns : int
+  val rows : int
+  private val frames : List<Sprite> = []
+
+  // Frames `frameWidth` by `frameHeight` pixels, as many as fit; `pivotX` and `pivotY` as Sprite's.
+  fun init(picture : Drawable, frameWidth : int, frameHeight : int, pivotX : Number = 0.5, pivotY : Number = 0.5) {
+    this.picture = picture
+    this.frameWidth = frameWidth
+    this.frameHeight = frameHeight
+    val (pw, ph) = Sprite.pixelsOf(picture)
+    if (frameWidth < 1 or frameHeight < 1 or frameWidth > pw or frameHeight > ph) {
+      throw IllegalArgumentException("frames of $frameWidth by $frameHeight do not fit a picture of $pw by $ph")
+    }
+    columns = pw / frameWidth
+    rows = ph / frameHeight
+    for (row in 0..<rows) {
+      for (column in 0..<columns) { frames.add(Sprite(picture, column * frameWidth, row * frameHeight, frameWidth, frameHeight, pivotX = pivotX, pivotY = pivotY)) }
+    }
+  }
+
+  val count : int
+    get() => frames.size
+  // Frame `i`, counting on from the last back to the first (an animation goes round).
+  op [](i : int) : Sprite => frames[((i % frames.size) + frames.size) % frames.size]
+  // The frame at `seconds` into an animation of `perSecond` frames a second, round and round.
+  fun at(seconds : Number, perSecond : Number) : Sprite => this[Math.floor(seconds.toFloat() * perSecond.toFloat()).toInt()]
+}
+
+// A canvas seen through a camera: what is drawn here is in the world's units and lands where the
+// camera shows it, among what the canvas draws of its own, in the order drawn. Made for each frame
+// (it is a few numbers); `time` is what shaders are given.
+class View2D {
+  val canvas : Canvas
+  val camera : Camera2D?
+  var time : float
+  // From the world (or the canvas's units, with no camera) to the canvas's units, and to its pixels.
+  val transform : Transform
+  private val toPixels : Transform
+  private val native : NativeCanvas?
+
+  fun init(canvas : Canvas, camera : Camera2D? = null, time : Number = 0.0) {
+    this.canvas = canvas
+    this.camera = camera
+    this.time = time.toFloat()
+    transform = camera == null ? canvas.transform : camera.transform(canvas.width, canvas.height).then(canvas.transform)
+    toPixels = camera == null ? canvas.deviceTransform : camera.transform(canvas.width, canvas.height).then(canvas.deviceTransform)
+    native = canvas is NativeCanvas ? canvas : null
+  }
+
+  // What the camera shows of the world (all of the canvas with no camera), for leaving out what
+  // cannot be seen.
+  val visible : WorldBox
+    get() {
+      if (camera != null) { return camera.visible(canvas.width, canvas.height) }
+      return WorldBox(0.0, 0.0, canvas.width.toFloat(), canvas.height.toFloat())
+    }
+
+  private fun ready() : NativeCanvas {
+    val n = native
+    if (n == null) { throw IllegalStateException("sprites, marks and shaders are drawn on a window's or a Surface's canvas, on the graphics card") }
+    n.useForDrawing()
+    return n
+  }
+
+  // A sprite with its pivot at (x, y), turned by `angle` (radians, clockwise) about it, `scale` times
+  // its size, mirrored across or down as told, its colours multiplied by `tint`, see-through by `alpha`.
+  fun sprite(sprite : Sprite, x : Number, y : Number, angle : Number = 0.0, scale : Number = 1.0, tint : Color = Color.white, alpha : Number = 1.0,
+             flipX : bool = false, flipY : bool = false) {
+    ready()
+    val m = toPixels
+    if (Frostfang2D.sentTransform != m) {
+      __frostfang.spriteTransform(m.scaleX, m.shearY, m.shearX, m.scaleY, m.translateX, m.translateY)
+      Frostfang2D.sentTransform = m
+    }
+    val s = scale.toFloat()
+    val a = Math.round(tint.alpha * Math.min(1.0, Math.max(0.0, alpha.toFloat()))).toInt()
+    __frostfang.sprite(Pictures.cardOf(sprite.picture), sprite.sourceX, sprite.sourceY, sprite.sourceWidth, sprite.sourceHeight, x, y,
+                       flipX ? -sprite.width * s : sprite.width * s, flipY ? -sprite.height * s : sprite.height * s, sprite.pivotX, sprite.pivotY,
+                       angle, (a << 24) | (tint.argb & 0xFFFFFF))
+  }
+
+  // All of the marks.
+  fun marks(marks : Marks) {
+    ready()
+    marks.drawThrough(toPixels, time)
+  }
+
+  // A shader of the game's own over the rectangle (x, y, w, h), see-through by `alpha`, laid over
+  // what is there or added to it.
+  fun shade(shader : Shader, x : Number, y : Number, w : Number, h : Number, alpha : Number = 1.0, blend : Blend = Blend.over) {
+    if (shader.forMarks) { throw IllegalArgumentException("a shader made for marks draws marks: view.marks(Marks(shader = it))") }
+    ready()
+    val m = toPixels
+    __frostfang.shaderDraw(shader.nativeHandle, x, y, w, h, time, alpha, blend == Blend.add ? 1 : 0, m.scaleX, m.shearY, m.shearX, m.scaleY, m.translateX, m.translateY)
+  }
+
+  // Draws with the canvas's own calls in the world's units: shapes, text, pictures. The canvas's
+  // transform is put back after.
+  fun inWorld(draw : (Canvas) -> unit) {
+    val kept = canvas.transform
+    canvas.transform = transform
+    try { draw(canvas) } finally { canvas.transform = kept }
+  }
+}
+
+// What the sprites drawn last were drawn through, so that it is sent again only when it changes.
+internal class Frostfang2D {
+  static {
+    var sentTransform : Transform? = null
+  }
+}
+
+// The graphics card as a game may ask of it.
+class GraphicsCard {
+  static {
+    // Waits until the card has drawn everything it has been given: for measuring how long drawing
+    // takes (a frame otherwise goes on while the card draws the last).
+    fun finish() { __frostfang.finish() }
+  }
+}

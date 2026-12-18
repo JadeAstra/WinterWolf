@@ -83,6 +83,12 @@ public:
     // Another surface, or a part of it, drawn into a rectangle, as see-through as `alpha` says.
     void image(int source, float srcLeft, float srcTop, float srcRight, float srcBottom, float left, float top, float right, float bottom, float alpha);
 
+    // A picture, or a part of it (u0, v0 to u1, v1, from 0 to 1 across it), turned and tinted: Frostfang's
+    // sprites. Its middle at (cx, cy), half its size (hx, hy) along its own two axes, the first of
+    // which points along (ax, ay), a unit vector; `tint` (0xRRGGBBAA, not multiplied by its alpha)
+    // multiplies its colours, white leaving them as they are.
+    void sprite(int source, float u0, float v0, float u1, float v1, float cx, float cy, float hx, float hy, float ax, float ay, uint32_t tint);
+
     // Pixels in memory (red, green, blue, alpha, not multiplied by alpha), `w` by `h`, laid over
     // the target at (left, top), pixel for pixel; with `clear`, what is there cleared by their
     // alpha instead, as Java's Clear composite (N3).
@@ -90,6 +96,17 @@ public:
 
     // Sends what has been drawn so far to the card.
     void flush();
+
+    // Drawing of the caller's own with OpenGL, among the renderer's (Frostfang's marks and shaders):
+    // what has been drawn so far goes to the card first; then the target's framebuffer is bound, the
+    // viewport is all of it, and nothing lands outside the clip (a scissor). Null, with nothing done,
+    // if there is no target. endOwn() puts back what the renderer's own drawing needs; the caller
+    // leaves blending as it found it (colours multiplied by their alpha, laid over).
+    Surface* beginOwn();
+    void endOwn();
+    // Where drawing goes now, and the rectangle it is kept to: left, top, right, bottom in pixels.
+    int target() const { return target_; }
+    const float* clip() const { return clip_; }
     // Draws a surface into a window. It shows once the window's buffers are swapped, which
     // waits for the screen's next refresh: the caller does that, and may let other threads
     // run meanwhile. False if there was nothing to draw. `frame`, where the program draws the

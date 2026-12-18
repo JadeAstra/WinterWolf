@@ -12,6 +12,8 @@
 
 namespace ww {
 
+void registerFrostfangDrawing(VM& vm, ObjClass* lib);  // draw.cpp
+
 void registerFrostfang(VM& vm) {
     ObjClass* lib = vm.alloc<ObjClass>(vm.intern("frostfang"));
     auto def = [&](const char* name, int minArgs, int maxArgs, NativeFn fn) {
@@ -42,7 +44,11 @@ void registerFrostfang(VM& vm) {
         return Value::null();
     });
 
+    // ---- Drawing for games: sprites, marks and shaders (draw.cpp) ----
+    registerFrostfangDrawing(vm, lib);
+
     vm.defineGlobal("__frostfang", Value::object(lib));
+    vm.markNotParallel("__frostfang");
 }
 
 }  // namespace ww

@@ -1,0 +1,124 @@
+import Jade.*
+
+// Marks (Frostfang, part E2): many small things drawn together, tens of thousands of them in one
+// call to the graphics card: stars, sparks, bullets, the dots of a map. Each is a square, `size`
+// units a side, at (x, y), turned by `angle`, in its own colour, drawn in one look: a round dot, a
+// square, a picture (or one frame of a sheet of them, tinted by the mark's colour), or a shader of the
+// game's own (Shader(source, forMarks = true)).
+//
+//   val stars = Marks()                                  // dots
+//   for (i in 0..<50000) { stars.add(random.nextFloat() * 4000, random.nextFloat() * 4000, 2.0, Color.white) }
+//   view.marks(stars)                                    // all of them, through the view's camera
+//
+//   val sparks = Marks(picture = sheet, columns = 4, rows = 1, blend = Blend.add)
+//   sparks.add(x, y, 12.0, Color(0xFFAA33), angle, frame = 2)
+//
+// They are kept as numbers, six to a mark, in `data` (x, y, size, angle, colour as 0xAARRGGBB,
+// frame), which a game may change in place as it likes (set, move) and which the card gets whole
+// each time they are drawn: a game moving every mark every frame does it here.
+
+// How what is drawn is laid over what is there: over it, as paint is, or added to it, as light is.
+enum Blend { over, add }
+
+// The looks marks have of their own.
+enum MarkLook { dot, square, picture, shader }
+
+class Marks {
+  // Six numbers a mark: x, y, size, angle, colour (0xAARRGGBB), frame.
+  val data : List<float> = []
+  val look : MarkLook
+  // The picture of a picture's marks, and how many frames it holds across and down.
+  val picture : Drawable?
+  val columns : int
+  val rows : int
+  // The shader of a shader's marks.
+  val shader : Shader?
+  var blend : Blend
+  // How see-through all of them are, from 0 (not drawn) to 1.
+  var alpha = 1.0
+  private var buffer : any? = null
+  private var lookHandle : any? = null  // Frostfang's own shader for the look, its picture set
+
+  // Marks of a look (a dot unless a picture or shader is given).
+  fun init(look : MarkLook? = null, picture : Drawable? = null, columns : int = 1, rows : int = 1, shader : Shader? = null, blend : Blend = Blend.over) {
+    this.look = look ?: (shader != null ? MarkLook.shader : (picture != null ? MarkLook.picture : MarkLook.dot))
+    this.picture = picture
+    this.columns = columns
+    this.rows = rows
+    this.shader = shader
+    this.blend = blend
+    if (this.look == MarkLook.picture and picture == null) { throw IllegalArgumentException("marks with the picture look need a picture") }
+    if (this.look == MarkLook.shader) {
+      if (shader == null) { throw IllegalArgumentException("marks with the shader look need a shader") }
+      if (!shader.forMarks) { throw IllegalArgumentException("marks need a shader made for marks: Shader(source, forMarks = true)") }
+    }
+    if (columns < 1 or rows < 1) { throw IllegalArgumentException("a sheet has at least one frame across and down") }
+  }
+
+  // How many marks there are.
+  val count : int
+    get() => data.size / 6
+
+  // Adds a mark; its number is the count before.
+  fun add(x : Number, y : Number, size : Number, color : Color = Color.white, angle : Number = 0.0, frame : int = 0) {
+    data.add(x.toFloat())
+    data.add(y.toFloat())
+    data.add(size.toFloat())
+    data.add(angle.toFloat())
+    data.add(color.argb.toFloat())
+    data.add(frame.toFloat())
+  }
+  // Takes every mark away (keeping the room they took, for marks made again each frame).
+  fun clear() { data.clear() }
+
+  // Where mark `i` is, and the rest of it, read and changed.
+  fun x(i : int) : float => data[i * 6]
+  fun y(i : int) : float => data[i * 6 + 1]
+  fun setPosition(i : int, x : Number, y : Number) {
+    data[i * 6] = x.toFloat()
+    data[i * 6 + 1] = y.toFloat()
+  }
+  fun move(i : int, dx : Number, dy : Number) {
+    data[i * 6] = data[i * 6] + dx.toFloat()
+    data[i * 6 + 1] = data[i * 6 + 1] + dy.toFloat()
+  }
+  fun setSize(i : int, size : Number) { data[i * 6 + 2] = size.toFloat() }
+  fun setAngle(i : int, angle : Number) { data[i * 6 + 3] = angle.toFloat() }
+  fun setColor(i : int, color : Color) { data[i * 6 + 4] = color.argb.toFloat() }
+  fun setFrame(i : int, frame : int) { data[i * 6 + 5] = frame.toFloat() }
+
+  // Draws them through the transform m (to the pixels of the canvas Jade draws on now): View2D does.
+  internal fun drawThrough(m : Transform, time : float) {
+    if (buffer == null) { buffer = __frostfang.marksMake() }
+    __frostfang.marksDraw(buffer, shaderNow(), data, count, time, alpha, blend == Blend.add ? 1 : 0,
+                          m.scaleX, m.shearY, m.shearX, m.scaleY, m.translateX, m.translateY)
+  }
+
+  private fun shaderNow() : any {
+    if (look == MarkLook.shader) { return shader!!.nativeHandle }
+    var h = lookHandle
+    if (h == null) {
+      h = __frostfang.marksLook(look == MarkLook.dot ? 0 : (look == MarkLook.square ? 1 : 2))
+      if (look == MarkLook.picture) {
+        // Its uniforms, three values each: name, type, length; picture and frames are all it has.
+        val uniforms = __frostfang.shaderUniforms(h) as List<any?>
+        var i = 0
+        while (i < uniforms.size) {
+          if (uniforms[i] == "picture") { __frostfang.shaderSet(h, i / 3, Pictures.cardOf(picture)) }
+          if (uniforms[i] == "frames") { __frostfang.shaderSet(h, i / 3, [columns.toFloat(), rows.toFloat()]) }
+          i += 3
+        }
+      }
+      lookHandle = h
+    }
+    return h!!
+  }
+
+  // Lets go of what the card keeps for them now, rather than when they are no longer used.
+  fun dispose() {
+    if (buffer != null) { __frostfang.dispose(buffer) }
+    buffer = null
+    if (lookHandle != null) { __frostfang.dispose(lookHandle) }
+    lookHandle = null
+  }
+}

@@ -105,6 +105,17 @@ struct GlApi {
     void(APIENTRY* DeleteShader)(GLuint);
     void(APIENTRY* BlitFramebuffer)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
     void(APIENTRY* BlendFuncSeparate)(GLenum, GLenum, GLenum, GLenum);
+    // For the shaders of programs' own (Frostfang).
+    void(APIENTRY* GetProgramInfoLog)(GLuint, GLsizei, GLsizei*, char*);
+    void(APIENTRY* GetActiveUniform)(GLuint, GLuint, GLsizei, GLsizei*, GLint*, GLenum*, char*);
+    void(APIENTRY* Uniform1fv)(GLint, GLsizei, const GLfloat*);
+    void(APIENTRY* Uniform2fv)(GLint, GLsizei, const GLfloat*);
+    void(APIENTRY* Uniform3fv)(GLint, GLsizei, const GLfloat*);
+    void(APIENTRY* Uniform4fv)(GLint, GLsizei, const GLfloat*);
+    void(APIENTRY* Uniform1iv)(GLint, GLsizei, const GLint*);
+    void(APIENTRY* UniformMatrix2fv)(GLint, GLsizei, GLboolean, const GLfloat*);
+    void(APIENTRY* UniformMatrix3fv)(GLint, GLsizei, GLboolean, const GLfloat*);
+    void(APIENTRY* UniformMatrix4fv)(GLint, GLsizei, GLboolean, const GLfloat*);
 #ifdef WW_GL_TABLE_1_1
     // OpenGL 1.1's, which Windows' own library gives by name and elsewhere are fetched too.
     void(APIENTRY* PixelStorei)(GLenum, GLint);
@@ -124,6 +135,7 @@ struct GlApi {
     void(APIENTRY* ReadPixels)(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void*);
     void(APIENTRY* GetIntegerv)(GLenum, GLint*);
     const GLubyte*(APIENTRY* GetString)(GLenum);
+    void(APIENTRY* Finish)();
 #endif
 };
 
@@ -147,6 +159,7 @@ extern GlApi gl;
 #define glReadPixels ::ww::jade::gl.ReadPixels
 #define glGetIntegerv ::ww::jade::gl.GetIntegerv
 #define glGetString ::ww::jade::gl.GetString
+#define glFinish ::ww::jade::gl.Finish
 #endif
 
 // Fills `gl` through a function that finds an OpenGL function by name (the window system's

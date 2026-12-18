@@ -1,0 +1,239 @@
+// Drift: a small game on Frostfang's drawing for games (jadegate-plan.html, part E2). Fly a small
+// ship through fifty thousand stars and gather the glowing orbs before the time runs out. Turn with
+// A and D, the left and right arrows or a controller's left stick; thrust with W, the up arrow or a
+// controller's south button (A, cross). The wheel zooms in and out at the pointer; F11 or Alt+Enter is
+// full screen, Enter starts again.
+//
+// What it shows of part E2: a camera that follows the ship and zooms at the pointer (Camera2D); the
+// sky behind as a shader of the game's own, filling the window (Shader, view.shade); the stars as
+// fifty thousand marks drawn in one call (Marks), the orbs as marks drawn by a shader of the game's
+// own, the ship's exhaust as marks whose light adds up (Blend.add); and the ship as a sprite, turned
+// (Sprite, view.sprite), with the canvas's own text over it all.
+import Jade.*
+import Frostfang.*
+
+val game = Game("Drift", 1280, 720)
+val input = game.input
+val turn = input.stick("turn", Binding.wasd + Binding.arrows + Binding.leftStick + Binding.dpad)
+val thrust = input.action("thrust", [Binding.key(KeyCode.w), Binding.key(KeyCode.up), Binding.pad(PadButton.south)])
+val again = input.action("again", [Binding.key(KeyCode.enter), Binding.pad(PadButton.start)])
+
+val worldSize = 8000.0
+var seed = 2026
+fun random() : float {
+  seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+  return seed / 2147483648.0
+}
+
+// ---- The stars: fifty thousand, made once ----
+
+val stars = Marks()
+for (i in 0..<50000) {
+  val warm = random()
+  val c = warm < 0.2 ? Color(255, 210, 170) : (warm < 0.4 ? Color(170, 200, 255) : Color(235, 235, 255))
+  stars.add(random() * worldSize, random() * worldSize, 2.0 + random() * random() * 7.0, Color(c.red, c.green, c.blue, 120 + (random() * 135).toInt()))
+}
+
+// ---- The sky: a shader filling the window, drifting slowly as the camera moves ----
+
+val sky = Shader("""
+uniform vec2 camera;
+uniform vec3 glow;
+float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float noise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), u.x), mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x), u.y);
+}
+float clouds(vec2 p) {
+  float total = 0.0;
+  float part = 0.5;
+  for (int i = 0; i < 5; i++) {
+    total += noise(p) * part;
+    p *= 2.03;
+    part *= 0.5;
+  }
+  return total;
+}
+vec4 shade() {
+  vec2 p = (local + camera * 0.08) / 420.0;
+  float c = clouds(p + vec2(time * 0.01, 0.0));
+  float d = clouds(p * 1.7 - vec2(0.0, time * 0.013));
+  vec3 color = vec3(0.01, 0.015, 0.04) + glow * pow(c, 3.0) * 1.6 + vec3(0.25, 0.05, 0.2) * pow(d, 4.0);
+  return vec4(color, 1.0);
+}
+""")
+sky["glow"] = Color(40, 90, 170)
+
+// ---- The orbs: marks drawn by a shader of the game's own, each pulsing in its own time ----
+
+val orbLook = Shader("""
+vec4 shade() {
+  float d = length(uv - 0.5) * 2.0;
+  float pulse = 0.75 + 0.25 * sin(time * 3.0 + frame * 1.7);
+  float core = smoothstep(0.35, 0.0, d);
+  float halo = pow(max(0.0, 1.0 - d), 2.5) * pulse;
+  return vec4(mix(color.rgb, vec3(1.0), core), max(core, halo * 0.8));
+}
+""", forMarks = true)
+val orbs = Marks(shader = orbLook, blend = Blend.add)
+class Orb(val x : float, val y : float, val tint : Color, var taken : bool = false)
+val orbList : List<Orb> = []
+
+// ---- The ship: a sprite made from a picture drawn once ----
+
+val shipPicture = Image(48, 48)
+run {
+  val c = shipPicture.canvas()
+  c.color = Color(220, 230, 245)
+  c.fill(Path().moveTo(46, 24).lineTo(6, 6).lineTo(14, 24).lineTo(6, 42).close())
+  c.color = Color(90, 170, 255)
+  c.fill(Path().moveTo(30, 24).lineTo(16, 17).lineTo(16, 31).close())
+}
+val ship = Sprite(shipPicture, width = 36, height = 36, pivotX = 0.45)
+
+// ---- The exhaust: short-lived marks whose light adds up ----
+
+val exhaust = Marks(blend = Blend.add)
+class Puff(var x : float, var y : float, val vx : float, val vy : float, var life : float)
+val puffs : List<Puff> = []
+
+// ---- The game's state ----
+
+val camera = Camera2D(worldSize / 2, worldSize / 2, 1.0)
+var x = worldSize / 2
+var y = worldSize / 2
+var lastX = x
+var lastY = y
+var vx = 0.0
+var vy = 0.0
+var angle = -Math.pi / 2
+var lastAngle = angle
+var score = 0
+var timeLeft = 0
+var spare = 0  // whole seconds left when every orb was gathered
+var best = game.settings.number("best").toInt()
+val roundSteps = 90 * 60
+
+fun restart() {
+  x = worldSize / 2
+  y = worldSize / 2
+  lastX = x
+  lastY = y
+  vx = 0.0
+  vy = 0.0
+  score = 0
+  spare = 0
+  timeLeft = roundSteps
+  orbList.clear()
+  val tints = [Color(255, 170, 60), Color(90, 220, 255), Color(170, 120, 255), Color(120, 255, 150)]
+  for (i in 0..<40) {
+    val a = random() * Math.pi * 2
+    val r = 300 + random() * 2600
+    orbList.add(Orb(x + Math.cos(a) * r, y + Math.sin(a) * r, tints[i % tints.size]))
+  }
+}
+restart()
+
+fun step() {
+  val dt = game.clock.stepSeconds
+  lastX = x
+  lastY = y
+  lastAngle = angle
+  for (p in puffs) {
+    p.x += p.vx * dt
+    p.y += p.vy * dt
+    p.life -= dt
+  }
+  puffs.removeIf { it.life <= 0.0 }
+  if (timeLeft == 0) {
+    if (again.wasPressed) { restart() }
+    vx *= 0.98
+    vy *= 0.98
+  } else {
+    timeLeft -= 1
+    angle += turn.x * 3.2 * dt
+    if (thrust.isDown) {
+      vx += Math.cos(angle) * 520 * dt
+      vy += Math.sin(angle) * 520 * dt
+      for (k in 0..<3) {
+        val spread = (random() - 0.5) * 0.6
+        val back = angle + Math.pi + spread
+        puffs.add(Puff(x - Math.cos(angle) * 14, y - Math.sin(angle) * 14, vx + Math.cos(back) * 260, vy + Math.sin(back) * 260, 0.35 + random() * 0.25))
+      }
+    }
+  }
+  vx *= 0.992
+  vy *= 0.992
+  x += vx * dt
+  y += vy * dt
+  // The edge of the world turns the ship back.
+  if (x < 0.0 or x > worldSize) { vx = -vx * 0.5 }
+  if (y < 0.0 or y > worldSize) { vy = -vy * 0.5 }
+  x = Math.max(0.0, Math.min(worldSize, x))
+  y = Math.max(0.0, Math.min(worldSize, y))
+  if (timeLeft > 0) {
+    for (o in orbList) {
+      if (!o.taken and (o.x - x) * (o.x - x) + (o.y - y) * (o.y - y) < 40 * 40) {
+        o.taken = true
+        score += 1
+        input.pad?.rumble(0.3, 0.2, 0.1)
+      }
+    }
+    if (timeLeft == 0 or orbList.all { it.taken }) {
+      spare = timeLeft / 60
+      timeLeft = 0
+      if (score > best) {
+        best = score
+        game.settings["best"] = best
+      }
+    }
+  }
+  camera.follow(x, y, 3.0, dt)
+  // The wheel zooms at the pointer.
+  if (input.mouse.wheelY != 0.0) { camera.zoomAt(Math.pow(1.15, input.mouse.wheelY), input.mouse.x, input.mouse.y, game.width, game.height) }
+}
+
+// ---- Drawing ----
+
+val small = Font(Font.sansSerif, 13)
+val large = Font(Font.sansSerif, 26, bold = true)
+
+fun draw(canvas : Canvas, blend : float) {
+  val time = game.clock.time + blend * game.clock.stepSeconds
+  // The sky, in the window's own units, under everything.
+  val screen = View2D(canvas, time = time)
+  sky["camera"] = [camera.x * camera.zoom, camera.y * camera.zoom]
+  screen.shade(sky, 0, 0, game.width, game.height)
+
+  // The world, through the camera.
+  val world = View2D(canvas, camera, time = time)
+  world.marks(stars)
+  orbs.clear()
+  for ((i, o) in orbList.withIndex()) {
+    if (!o.taken) { orbs.add(o.x, o.y, 56.0, o.tint, frame = i) }
+  }
+  world.marks(orbs)
+  exhaust.clear()
+  for (p in puffs) {
+    val k = Math.min(1.0, p.life / 0.5)
+    exhaust.add(p.x, p.y, 6.0 + (1.0 - k) * 14.0, Color(255, (140 + 100 * k).toInt(), (60 * k).toInt(), (200 * k).toInt()))
+  }
+  world.marks(exhaust)
+  world.sprite(ship, lastX + (x - lastX) * blend, lastY + (y - lastY) * blend, angle = lastAngle + (angle - lastAngle) * blend)
+
+  // The canvas's own text, on the screen.
+  canvas.color = Color(201, 209, 217)
+  canvas.font = small
+  canvas.drawString("orbs %d of %d   time %d s   best %d".format(score, orbList.size, (timeLeft + 59) / 60, best), 12, 22)
+  canvas.drawString("%.0f frames a second, draw %.2f ms, %d marks; %s".format(game.framesPerSecond, game.drawMillis, stars.count + orbs.count + exhaust.count,
+                    Native.describe()), 12, game.height - 12)
+  if (timeLeft == 0) {
+    canvas.font = large
+    val words = score == orbList.size ? "Every orb, with %d s to spare. Enter to go again.".format(spare) : "%d orbs. Enter to go again.".format(score)
+    canvas.drawString(words, game.width / 2 - 220, game.height / 2)
+  }
+}
+
+game.run(step = { step() }, draw = { canvas, blend -> draw(canvas, blend) })

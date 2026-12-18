@@ -1,0 +1,302 @@
+// needs windows: it draws on the graphics card, into pictures off the screen
+// Frostfang's drawing for games (jadegate-plan.html, part E2): sprites, a 2D camera, shaders of
+// the game's own and marks, drawn into Surfaces and read back.
+import Jade.*
+import Frostfang.*
+
+fun fresh(w : int = 64, h : int = 64) : Surface {
+  val s = Surface(w, h)
+  val c = s.canvas()
+  c.color = Color.black
+  c.fillRect(0, 0, w, h)
+  return s
+}
+fun solid(w : int, h : int, color : Color) : Image {
+  val img = Image(w, h)
+  val c = img.canvas()
+  c.color = color
+  c.fillRect(0, 0, w, h)
+  return img
+}
+fun near(a : Color, b : Color, by : int = 2) : bool =>
+  Math.abs(a.red - b.red) <= by and Math.abs(a.green - b.green) <= by and Math.abs(a.blue - b.blue) <= by and Math.abs(a.alpha - b.alpha) <= by
+fun tried(f : () -> unit) : string {
+  try { f() } catch (e : Exception) { return e.message ?: "" }
+  return "no error"
+}
+
+val red = Color(255, 0, 0)
+val green = Color(0, 255, 0)
+val blue = Color(0, 0, 255)
+val white = Color.white
+val black = Color.black
+
+// ---- Sprites ----
+
+// At its size times two, its middle at (16, 16): 8 to 24 each way.
+var s = fresh()
+View2D(s.canvas()).sprite(Sprite(solid(8, 8, red)), 16, 16, scale = 2.0)
+var px = s.toImage()
+println(px[9, 9] == red, px[23, 23] == red, px[7, 16] == black, px[24, 24] == black)   // expect: true true true true
+
+// Turned a quarter: 20 by 4 becomes 4 across and 20 down, about its middle.
+s = fresh()
+View2D(s.canvas()).sprite(Sprite(solid(20, 4, white)), 40, 40, angle = Math.pi / 2)
+px = s.toImage()
+println(px[40, 31] == white, px[40, 48] == white, px[31, 40] == black, px[48, 40] == black)   // expect: true true true true
+
+// Its pivot at its top left corner: (0, 0) to (6, 6).
+s = fresh()
+View2D(s.canvas()).sprite(Sprite(solid(6, 6, white), pivotX = 0, pivotY = 0), 0, 0)
+px = s.toImage()
+println(px[0, 0] == white, px[5, 5] == white, px[6, 6] == black)   // expect: true true true
+
+// Mirrored across: a picture red on the left, blue on the right, the other way round.
+val halves = Image(8, 4)
+val hc = halves.canvas()
+hc.color = red
+hc.fillRect(0, 0, 4, 4)
+hc.color = blue
+hc.fillRect(4, 0, 4, 4)
+s = fresh()
+val v = View2D(s.canvas())
+v.sprite(Sprite(halves), 16, 16, scale = 4.0)
+v.sprite(Sprite(halves), 48, 48, scale = 4.0, flipX = true)
+px = s.toImage()
+println(px[6, 16] == red, px[26, 16] == blue, px[38, 48] == blue, px[58, 48] == red)   // expect: true true true true
+
+// A part of a picture: its right half alone.
+s = fresh()
+View2D(s.canvas()).sprite(Sprite(halves, 4, 0, 4, 4), 32, 32, scale = 4.0)
+px = s.toImage()
+println(px[32, 32] == blue, px[25, 32] == blue, px[23, 32] == black)   // expect: true true true
+
+// Tinted, and half see-through over black.
+s = fresh()
+val tv = View2D(s.canvas())
+tv.sprite(Sprite(solid(8, 8, white)), 16, 16, tint = Color(255, 128, 0))
+tv.sprite(Sprite(solid(8, 8, white)), 48, 16, tint = red, alpha = 0.5)
+px = s.toImage()
+println(near(px[16, 16], Color(255, 128, 0)), near(px[48, 16], Color(128, 0, 0)))   // expect: true true
+
+// A Surface as the picture, drawn into another.
+val tile = fresh(10, 10)
+val tileCanvas = tile.canvas()
+tileCanvas.color = green
+tileCanvas.fillRect(0, 0, 10, 10)
+s = fresh()
+View2D(s.canvas()).sprite(Sprite(tile), 32, 32)
+px = s.toImage()
+println(px[32, 32] == green, px[28, 28] == green, px[26, 26] == black)   // expect: true true true
+
+// A sheet of frames, and the frame at a time into an animation going round.
+val strip = Image(12, 4)
+val sc = strip.canvas()
+for ((i, c) in [red, green, blue].withIndex()) {
+  sc.color = c
+  sc.fillRect(i * 4, 0, 4, 4)
+}
+val sheet = SpriteSheet(strip, 4, 4)
+println(sheet.count, sheet.columns, sheet.rows)   // expect: 3 3 1
+s = fresh()
+View2D(s.canvas()).sprite(sheet.at(1.2, 2), 32, 32, scale = 4.0)   // the third frame, 2.4 frames in
+px = s.toImage()
+println(px[32, 32] == blue, sheet[-1].sourceX, sheet[4].sourceX)   // expect: true 8.0 4.0
+println(tried { SpriteSheet(strip, 20, 4) })   // expect: frames of 20 by 4 do not fit a picture of 12 by 4
+
+// ---- The camera ----
+
+val camera = Camera2D(100, 100, 2.0)
+s = fresh()
+View2D(s.canvas(), camera).sprite(Sprite(solid(4, 4, white)), 100, 100)   // 8 by 8 at the middle
+px = s.toImage()
+println(px[28, 28] == white, px[35, 35] == white, px[27, 27] == black, px[36, 36] == black)   // expect: true true true true
+println(camera.toScreen(100, 100, 64, 64), camera.toScreen(110, 95, 64, 64))   // expect: Pair(first=32.0, second=32.0) Pair(first=52.0, second=22.0)
+println(camera.toWorld(52, 22, 64, 64))   // expect: Pair(first=110.0, second=95.0)
+camera.angle = Math.pi / 2
+val (tx, ty) = camera.toScreen(110, 100, 64, 64)
+println(Math.round(tx), Math.round(ty))   // expect: 32 12
+camera.angle = 0.0
+// Zooming at a point keeps what is under it there.
+camera.zoomAt(2.0, 10, 50, 64, 64)
+val (bx, by) = camera.toWorld(10, 50, 64, 64)
+println(camera.zoom, "%.3f %.3f".format(bx, by))   // expect: 4.0 89.000 109.000
+camera.zoomBy(1000)
+println(camera.zoom)   // expect: 64.0
+camera.zoom = 2.0
+camera.x = 0.0
+camera.y = 0.0
+camera.pan(10, -4)   // the world goes with the pointer
+println(camera.x, camera.y)   // expect: -5.0 2.0
+camera.follow(100, 0, 4.0, 1.0)
+println("%.2f".format(camera.x))   // expect: 98.08
+val seen = Camera2D(0, 0, 2.0).visible(64, 32)
+println(seen.left, seen.top, seen.right, seen.bottom, seen.contains(15, 7), seen.contains(17, 0), seen.contains(17, 0, 1.0))   // expect: -16.0 -8.0 16.0 8.0 true false true
+// The canvas's own, in the world's units.
+s = fresh()
+val wv = View2D(s.canvas(), Camera2D(100, 100, 2.0))
+wv.inWorld { c ->
+  c.color = green
+  c.fillRect(90, 90, 5, 5)   // 12 to 22 on the screen
+}
+px = s.toImage()
+println(px[12, 12] == green, px[21, 21] == green, px[22, 22] == black, s.canvas().transform.isIdentity)   // expect: true true true true
+
+// ---- Shaders ----
+
+val flat = Shader("""
+uniform vec3 tint;
+uniform float strength;
+vec4 shade() { return vec4(tint * strength, 1.0); }
+""")
+println(flat.uniforms, flat.typeOf("tint"), flat.typeOf("nothing"))   // expect: ["strength", "tint"] vec3 null
+flat["tint"] = Color(0, 255, 0)
+flat["strength"] = 0.5
+s = fresh()
+View2D(s.canvas()).shade(flat, 8, 8, 16, 16)
+px = s.toImage()
+println(near(px[8, 8], Color(0, 128, 0)), near(px[23, 23], Color(0, 128, 0)), px[24, 24] == black, px[7, 7] == black)   // expect: true true true true
+
+// uv across the rectangle, local in units, and the alpha a pixel is given.
+val ramp = Shader("vec4 shade() { return vec4(uv.x, local.y / size.y, 0.0, 0.5); }")
+s = fresh()
+View2D(s.canvas()).shade(ramp, 0, 0, 64, 64)
+px = s.toImage()
+println(px[0, 0].red <= 2, px[63, 0].red >= 125, px[0, 63].green >= 125, px[32, 32].blue)   // expect: true true true 0
+
+// Arrays and a vec4 from Colors, a picture read through a sampler.
+val many = Shader("""
+uniform vec4 colors[3];
+uniform sampler2D picture;
+vec4 shade() {
+  if (uv.y < 0.5) return colors[int(uv.x * 3.0)];
+  return straight(texture(picture, uv));
+}
+""")
+many["colors"] = [red, green, blue]
+many["picture"] = halves
+s = fresh()
+View2D(s.canvas()).shade(many, 0, 0, 60, 64)
+px = s.toImage()
+println(px[5, 5] == red, px[30, 5] == green, px[55, 5] == blue, px[5, 60] == red, px[55, 60] == blue)   // expect: true true true true true
+
+// time, as the view gives it.
+val clock = Shader("vec4 shade() { return vec4(time / 10.0, 0.0, 0.0, 1.0); }")
+s = fresh()
+View2D(s.canvas(), time = 5.0).shade(clock, 0, 0, 64, 64)
+println(near(s.toImage()[3, 3], Color(128, 0, 0)))   // expect: true
+
+// Through a transform: turned, the rectangle turns with it.
+s = fresh()
+val turned = s.canvas()
+turned.translate(32, 32)
+turned.rotate(Math.pi / 4)
+View2D(turned).shade(flat, -10, -10, 20, 20)
+px = s.toImage()
+println(near(px[32, 19], Color(0, 128, 0)), px[20, 20] == black)   // expect: true true
+
+// Drawn in order with the canvas's own: a rectangle over part of a shader's.
+s = fresh()
+val oc = s.canvas()
+View2D(oc).shade(flat, 0, 0, 64, 64)
+oc.color = red
+oc.fillRect(0, 0, 32, 64)
+View2D(oc).shade(flat, 0, 0, 16, 16, blend = Blend.add)
+px = s.toImage()
+println(px[40, 40] == Color(0, 128, 0) or near(px[40, 40], Color(0, 128, 0)), px[20, 20] == red, near(px[8, 8], Color(255, 128, 0)))   // expect: true true true
+
+// What is set wrongly, and what goes outside the subset.
+println(tried { flat["glow"] = 1.0 })   // expect: the shader has no uniform glow (it has strength, tint); one declared and never used is left out
+println(tried { many["colors"] = [1.0, 2.0] })   // expect: colors is a vec4[3]: 4 numbers each, up to 12, not 2
+println(tried { flat["strength"] = "a lot" })   // expect: a uniform is set to a number, a bool, a Color, a list of them, or a picture, not a lot
+println(tried { flat["strength"] = red })   // expect: a Color sets a vec3 or a vec4, not a float
+println(tried { Shader("#define X 1\nvec4 shade() { return vec4(1.0); }") })   // expect: line 1 of the shader: the preprocessor (#) is not in Frostfang's subset of GLSL
+println(tried { Shader("vec4 shade() {\n  return vec4(gl_FragCoord.x);\n}") })   // expect: line 2 of the shader: gl_FragCoord: names starting gl_ are GLSL's own, not in the subset (pixel is gl_FragCoord.xy)
+println(tried { Shader("struct S { float a; };\nvec4 shade() { return vec4(1.0); }") })   // expect: line 1 of the shader: struct is not in Frostfang's subset of GLSL
+println(tried { Shader("uniform sampler2D p;\nvec4 shade() { return texelFetch (p, ivec2(0), 0); }") })   // expect: line 2 of the shader: texelFetch() is not in Frostfang's subset of GLSL
+println(tried { Shader("in vec2 where;\nvec4 shade() { return vec4(1.0); }") })   // expect: line 1 of the shader: in: a shader declares no inputs or outputs of its own; what it is given is uv, local, size, pixel, time, and it gives its colour by returning it from shade()
+println(tried { Shader("vec4 colour() { return vec4(1.0); }") })   // expect: a shader defines vec4 shade(), which gives the colour of a pixel
+println(tried { Shader("float ff_x;\nvec4 shade() { return vec4(1.0); }") })   // expect: line 1 of the shader: ff_x: names starting ff_ are Frostfang's own
+println(tried { Shader("uniform ivec2 cell;\nvec4 shade() { return vec4(float(cell.x)); }") })   // expect: the shader does not compile: the uniform cell is a ivec2, which is not in Frostfang's subset of GLSL (float, vec2, vec3, vec4, int, bool, mat2, mat3, mat4, sampler2D)
+println(tried { Shader("vec4 shade() { return vec3(1.0); }") }.startsWith("the shader does not compile: "))   // expect: true
+// A comment may say anything.
+println(Shader("// #define and gl_ and struct, in words\n/* texelFetch( */ vec4 shade() { return vec4(1.0); }").uniforms)   // expect: []
+
+// ---- Marks ----
+
+// Dots and squares, their edges smoothed, their middles their own colour.
+val dots = Marks()
+dots.add(16, 16, 10.0, red)
+dots.add(48, 16, 10.0, green)
+val squares = Marks(look = MarkLook.square)
+squares.add(16, 48, 10.0, blue)
+squares.add(48, 48, 10.0, white, angle = Math.pi / 4)
+s = fresh()
+val mv = View2D(s.canvas())
+mv.marks(dots)
+mv.marks(squares)
+px = s.toImage()
+println(px[16, 16] == red, px[48, 16] == green, px[16, 48] == blue, px[48, 48] == white)   // expect: true true true true
+println(px[11, 11] == black, px[12, 44] == blue, px[43, 43] == black, px[48, 42] == white)   // expect: true true true true
+println(dots.count, dots.x(1), dots.y(1))   // expect: 2 48.0 16.0
+dots.move(1, 0, 32)
+dots.setColor(0, white)
+s = fresh()
+View2D(s.canvas()).marks(dots)
+px = s.toImage()
+println(px[16, 16] == white, px[48, 48] == green, px[48, 16] == black)   // expect: true true true
+
+// A sheet of frames, each mark tinted by its colour.
+val sprites = Marks(picture = strip, columns = 3)
+sprites.add(16, 32, 12.0, white, frame = 1)
+sprites.add(48, 32, 12.0, Color(255, 255, 255, 128), frame = 2)
+s = fresh()
+View2D(s.canvas()).marks(sprites)
+px = s.toImage()
+println(px[16, 32] == green, near(px[48, 32], Color(0, 0, 128)))   // expect: true true
+
+// Added together, as light is.
+val light = Marks(look = MarkLook.square, blend = Blend.add)
+light.add(30, 32, 20.0, Color(100, 0, 0))
+light.add(34, 32, 20.0, Color(100, 0, 0))
+s = fresh()
+View2D(s.canvas()).marks(light)
+px = s.toImage()
+println(near(px[32, 32], Color(200, 0, 0)), near(px[22, 32], Color(100, 0, 0)))   // expect: true true
+
+// A shader of the game's own for marks: its colour and frame, through a camera.
+val rings = Shader("vec4 shade() { float d = length(uv - 0.5); return vec4(color.rgb * (frame + 1.0) / 2.0, d < 0.5 ? 1.0 : 0.0); }", forMarks = true)
+val ringMarks = Marks(shader = rings)
+ringMarks.add(100, 100, 8.0, white, frame = 0)
+ringMarks.add(110, 100, 8.0, white, frame = 1)
+s = fresh()
+View2D(s.canvas(), Camera2D(105, 100, 2.0)).marks(ringMarks)
+px = s.toImage()
+println(near(px[22, 32], Color(128, 128, 128)), px[42, 32] == white, px[32, 32] == black)   // expect: true true true
+
+// Many: every one drawn.
+val crowd = Marks(look = MarkLook.square)
+for (y in 0..<64) {
+  for (x in 0..<64) { crowd.add(x + 0.5, y + 0.5, 1.0, Color(x * 4, y * 4, 0)) }
+}
+s = fresh()
+View2D(s.canvas()).marks(crowd)
+px = s.toImage()
+println(crowd.count, px[10, 20] == Color(40, 80, 0), px[63, 63] == Color(252, 252, 0))   // expect: 4096 true true
+
+println(tried { Marks(shader = flat) })   // expect: marks need a shader made for marks: Shader(source, forMarks = true)
+println(tried { Marks(look = MarkLook.picture) })   // expect: marks with the picture look need a picture
+println(tried { View2D(fresh().canvas()).shade(rings, 0, 0, 4, 4) })   // expect: a shader made for marks draws marks: view.marks(Marks(shader = it))
+
+// ---- Where they can be drawn, and letting go ----
+
+println(tried { View2D(solid(4, 4, red).canvas()).marks(dots) })   // expect: sprites, marks and shaders are drawn on a window's or a Surface's canvas, on the graphics card
+val gone = Shader("vec4 shade() { return vec4(1.0); }")
+gone.dispose()
+println(tried { View2D(fresh().canvas()).shade(gone, 0, 0, 4, 4) })   // expect: the shader has been disposed of
+dots.dispose()
+s = fresh()
+View2D(s.canvas()).marks(dots)   // made again as it is drawn
+println(s.toImage()[16, 16] == white)   // expect: true
+GraphicsCard.finish()
+println("done")   // expect: done

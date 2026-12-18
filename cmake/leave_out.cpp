@@ -279,6 +279,9 @@ int main(int argc, char** argv) {
         for (const std::string& symbol : o.needs) {
             auto found = definedIn.find(symbol);
             if (own.count(symbol) || found == definedIn.end() || found->second == o.part) continue;
+            // Frostfang's C++ draws through Jade's (src/frostfang/draw.cpp): a program keeps Jade's
+            // window and text engine whenever it keeps Frostfang (command.cpp, as it builds one).
+            if (parts[o.part] == ".wwq" && parts[found->second] == ".wwt") continue;
             std::fprintf(stderr, "leave_out: %s (%s) needs %s of %s, which a built program may be without\n", o.from.filename().string().c_str(),
                          parts[o.part].c_str(), symbol.c_str(), parts[found->second].c_str());
             return 1;

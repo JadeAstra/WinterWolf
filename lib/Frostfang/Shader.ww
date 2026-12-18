@@ -1,0 +1,230 @@
+import Jade.*
+
+// A shader of the game's own (Frostfang, part E2): what colour each pixel of a rectangle, or of
+// each mark, is, worked out by the graphics card. It is written in a subset of GLSL 3.30 (the plan's
+// question 5), kept narrow so that it can be turned into another card's language when Frostfang
+// draws on one (docs/frostfang.md, "Shaders"). The game writes `vec4 shade()`, which gives the colour
+// of one pixel, not multiplied by its alpha, and declares the uniforms it sets:
+//
+//   val glow = Shader("""
+//     uniform vec3 tint;
+//     vec4 shade() {
+//       float d = length(uv - 0.5) * 2.0;
+//       return vec4(tint, (1.0 - d) * (0.8 + 0.2 * sin(time * 3.0)));
+//     }
+//   """)
+//   glow["tint"] = Color(0xFFCC66)
+//   view.shade(glow, x - 50, y - 50, 100, 100)
+//
+// What shade() is given: uv (where in the rectangle or mark, (0, 0) at its top left corner and
+// (1, 1) at the opposite one), local (the same in units), size (its size in units), pixel (the pixel
+// drawn, from the top left corner of the picture drawn on), pixelsPerUnit, time (as the view gives
+// it), and for marks color and frame (the mark's own). straight(c) gives the colour read from a
+// picture (texture(), which keeps colours multiplied by their alpha) as it is.
+//
+// A uniform is set by name: a number or bool; a Color (a vec3 takes its red, green and blue, a vec4
+// its alpha too, from 0 to 1); a list of numbers or of Colors for an array or a matrix (a matrix by
+// columns, as GLSL's); a picture (an Image or a Surface) for a sampler2D. What is set stays until it
+// is set again. A sandbox makes no shaders: the card runs them beyond a sandbox's limits.
+
+class Shader {
+  // Whether it draws marks (Marks), not rectangles.
+  val forMarks : bool
+  // What was written, as given.
+  val source : string
+  private val handle : any
+  private val names : List<string> = []
+  private val types : List<string> = []
+  private val lengths : List<int> = []
+
+  // A shader from its source; `forMarks` for one that draws marks. An IllegalArgumentException if it
+  // goes outside the subset, with where, or if the card's driver will not take it, with its words.
+  fun init(source : string, forMarks : bool = false) {
+    this.source = source
+    this.forMarks = forMarks
+    ShaderSubset.check(source, forMarks)
+    handle = __frostfang.shaderMake(forMarks, source)
+    readUniforms()
+  }
+
+  private fun readUniforms() {
+    val list = __frostfang.shaderUniforms(handle) as List<any?>
+    var i = 0
+    while (i < list.size) {
+      names.add(list[i] as string)
+      types.add(list[i + 1] as string)
+      lengths.add(list[i + 2] as int)
+      i += 3
+    }
+  }
+
+  internal val nativeHandle : any
+    get() => handle
+
+  // The uniforms the shader declares and uses (one declared and never used is left out by the
+  // card's driver), by name, in alphabetical order (drivers list them each in its own).
+  val uniforms : List<string>
+    get() => names.sorted()
+  // A uniform's type as GLSL writes it, "vec3" or "sampler2D"; null for one it does not have.
+  fun typeOf(name : string) : string? {
+    val at = names.indexOf(name)
+    return at < 0 ? null : types[at]
+  }
+
+  // Sets a uniform. An IllegalArgumentException for a name it does not have, or a value that does
+  // not fit its type.
+  op []=(name : string, value : any?) {
+    val at = names.indexOf(name)
+    if (at < 0) {
+      throw IllegalArgumentException("the shader has no uniform $name" + (names.isEmpty() ? "" : " (it has ${uniforms.join(", ")})") +
+                                     "; one declared and never used is left out")
+    }
+    val type = types[at]
+    if (type == "sampler2D") {
+      __frostfang.shaderSet(handle, at, value == null ? null : Pictures.cardOf(value))
+      return
+    }
+    __frostfang.shaderSet(handle, at, numbersFor(type, value))
+  }
+
+  private fun numbersFor(type : string, value : any?) : any? {
+    if (value is Color) { return colorNumbers(type, value) }
+    if (value is List) {
+      if (value.isNotEmpty() and value[0] is Color) {
+        val out : List<float> = []
+        for (c in value) { out.addAll(colorNumbers(type, c as Color)) }
+        return out
+      }
+      return value
+    }
+    if (value is Number or value is bool) { return value }
+    throw IllegalArgumentException("a uniform is set to a number, a bool, a Color, a list of them, or a picture, not $value")
+  }
+
+  private fun colorNumbers(type : string, c : Color) : List<float> {
+    if (type == "vec3") { return [c.red / 255.0, c.green / 255.0, c.blue / 255.0] }
+    if (type == "vec4") { return [c.red / 255.0, c.green / 255.0, c.blue / 255.0, c.alpha / 255.0] }
+    throw IllegalArgumentException("a Color sets a vec3 or a vec4, not a $type")
+  }
+
+  // Lets go of it on the card now, rather than when it is no longer used.
+  fun dispose() { __frostfang.dispose(handle) }
+}
+
+// Pictures as the native layer draws from them: a Surface by its handle, an Image by its copy on the
+// card (made or brought up to date as it is asked for).
+internal class Pictures {
+  static {
+    fun cardOf(picture : any?) : any {
+      if (picture is Surface) { return picture.handle }
+      if (picture is Image) {
+        val card = __jade.imageCard(picture)
+        if (card == null) { throw IllegalArgumentException("an image with no pixels cannot be drawn from") }
+        return card
+      }
+      throw IllegalArgumentException("a picture is an Image or a Surface, not $picture")
+    }
+  }
+}
+
+// Frostfang's subset of GLSL 3.30, checked before the card sees a shader (docs/frostfang.md,
+// "Shaders"). What it leaves out, a second drawing back end (Metal's language, for Apple's machines
+// and others) would not have, or Frostfang gives in its own way: the preprocessor; declarations of
+// inputs, outputs, structs and precision; names starting gl_ (pixel stands for gl_FragCoord) or ff_
+// (Frostfang's own); switch; and the functions listed in `refused`. The driver checks the rest.
+internal class ShaderSubset {
+  static {
+    // Words of GLSL left out of the subset.
+    val refusedWords : Set<string> = [
+      "attribute", "varying", "layout", "centroid", "flat", "smooth", "noperspective", "patch", "sample", "subroutine", "invariant", "precise",
+      "precision", "highp", "mediump", "lowp", "struct", "switch", "case", "default", "uint", "uvec2", "uvec3", "uvec4", "double", "dvec2", "dvec3",
+      "dvec4", "dmat2", "dmat3", "dmat4", "mat2x2", "mat2x3", "mat2x4", "mat3x2", "mat3x3", "mat3x4", "mat4x2", "mat4x3", "mat4x4", "sampler1D",
+      "sampler3D", "samplerCube", "sampler1DShadow", "sampler2DShadow", "samplerCubeShadow", "sampler1DArray", "sampler2DArray",
+      "sampler1DArrayShadow", "sampler2DArrayShadow", "isampler1D", "isampler2D", "isampler3D", "isamplerCube", "usampler1D", "usampler2D",
+      "usampler3D", "usamplerCube", "sampler2DRect", "samplerBuffer", "sampler2DMS", "sampler2DMSArray", "buffer", "shared", "coherent",
+      "volatile", "restrict", "readonly", "writeonly", "atomic_uint", "image2D", "common", "partition", "active", "asm", "class", "union",
+      "enum", "typedef", "template", "this", "packed", "resource", "goto", "inline", "noinline", "public", "static", "extern", "external",
+      "interface", "long", "short", "half", "fixed", "unsigned", "superp", "input", "output", "hvec2", "hvec3", "hvec4", "fvec2", "fvec3", "fvec4",
+      "sizeof", "cast", "namespace", "using", "row_major"
+    ].toSet()
+    // GLSL's functions left out of the subset.
+    val refused : Set<string> = [
+      "textureLod", "textureProj", "textureOffset", "texelFetch", "texelFetchOffset", "textureProjOffset", "textureLodOffset", "textureProjLod",
+      "textureProjLodOffset", "textureGrad", "textureGradOffset", "textureProjGrad", "textureProjGradOffset", "texture1D", "texture2D", "texture3D",
+      "textureCube", "shadow1D", "shadow2D", "floatBitsToInt", "floatBitsToUint", "intBitsToFloat", "uintBitsToFloat", "packUnorm2x16",
+      "packSnorm2x16", "packUnorm4x8", "packSnorm4x8", "unpackUnorm2x16", "unpackSnorm2x16", "unpackUnorm4x8", "unpackSnorm4x8", "packHalf2x16",
+      "unpackHalf2x16", "packDouble2x32", "unpackDouble2x32", "uaddCarry", "usubBorrow", "umulExtended", "imulExtended", "bitfieldExtract",
+      "bitfieldInsert", "bitfieldReverse", "bitCount", "findLSB", "findMSB", "inverse", "outerProduct", "matrixCompMult", "modf", "frexp", "ldexp",
+      "fma", "roundEven", "interpolateAtCentroid", "interpolateAtSample", "interpolateAtOffset", "noise1", "noise2", "noise3", "noise4",
+      "EmitVertex", "EndPrimitive", "barrier", "memoryBarrier"
+    ].toSet()
+
+    fun check(source : string, forMarks : bool) {
+      val n = source.size
+      var i = 0
+      var line = 1
+      var depth = 0          // inside how many braces
+      var parens = 0         // inside how many brackets ( )
+      var sawShade = false
+      var last = ""          // the word before, for `vec4 shade(`
+      var beforeLast = ""
+      val refuse = { what : string -> throw IllegalArgumentException("line $line of the shader: $what") }
+      while (i < n) {
+        val c = source[i]
+        if (c == '\n') {
+          line += 1
+          i += 1
+          continue
+        }
+        if (c == ' ' or c == '\t' or c == '\r') {
+          i += 1
+          continue
+        }
+        if (c == '/' and i + 1 < n and source[i + 1] == '/') {
+          while (i < n and source[i] != '\n') { i += 1 }
+          continue
+        }
+        if (c == '/' and i + 1 < n and source[i + 1] == '*') {
+          i += 2
+          while (i < n and !(source[i] == '*' and i + 1 < n and source[i + 1] == '/')) {
+            if (source[i] == '\n') { line += 1 }
+            i += 1
+          }
+          if (i >= n) { refuse("a comment /* is never closed") }
+          i += 2
+          continue
+        }
+        if (c == '#') { refuse("the preprocessor (#) is not in Frostfang's subset of GLSL") }
+        if (c.isLetter() or c == '_') {
+          val start = i
+          while (i < n and (source[i].isLetterOrDigit() or source[i] == '_')) { i += 1 }
+          val word = source[start..<i]
+          if (word.startsWith("gl_")) { refuse("$word: names starting gl_ are GLSL's own, not in the subset (pixel is gl_FragCoord.xy)") }
+          if (word.startsWith("ff_")) { refuse("$word: names starting ff_ are Frostfang's own") }
+          if (word.contains("__")) { refuse("$word: names with __ in them are kept by GLSL") }
+          if (refusedWords.contains(word)) { refuse("$word is not in Frostfang's subset of GLSL") }
+          if ((word == "in" or word == "out" or word == "inout") and parens == 0) {
+            refuse("$word: a shader declares no inputs or outputs of its own; what it is given is uv, local, size, pixel, time" + (forMarks ? ", color, frame" : "") +
+                   ", and it gives its colour by returning it from shade()")
+          }
+          if (word == "uniform" and depth > 0) { refuse("uniforms are declared outside functions") }
+          // A call: an opening bracket after the word, past any spaces.
+          var j = i
+          while (j < n and (source[j] == ' ' or source[j] == '\t')) { j += 1 }
+          if (j < n and source[j] == '(' and refused.contains(word)) { refuse("$word() is not in Frostfang's subset of GLSL") }
+          if (word == "shade" and last == "vec4" and depth == 0 and j < n and source[j] == '(') { sawShade = true }
+          beforeLast = last
+          last = word
+          continue
+        }
+        if (c == '{') { depth += 1 }
+        else if (c == '}') { depth -= 1 }
+        else if (c == '(') { parens += 1 }
+        else if (c == ')') { parens -= 1 }
+        last = ""
+        i += 1
+      }
+      if (!sawShade) { throw IllegalArgumentException("a shader defines vec4 shade(), which gives the colour of a pixel") }
+    }
+  }
+}

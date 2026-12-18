@@ -1,0 +1,76 @@
+// Frostfang part E2's gate (jadegate-plan.html): 50,000 marks moved by the game and drawn over a
+// shader filling 1920 by 1080, each frame; the time a frame takes, split into the game's moving of
+// the marks, the drawing calls, and the card's drawing. On intel: 5.7 ms a frame (0.9.50326).
+import Jade.*
+import Frostfang.*
+val width = 1920
+val height = 1080
+val surface = Surface(width, height)
+var seed = 7
+fun rnd() : float {
+  seed = (seed * 1103515245 + 12345) % 2147483648
+  return seed / 2147483648.0
+}
+val stars = Marks()
+val vx : List<float> = []
+val vy : List<float> = []
+for (i in 0..<50000) {
+  stars.add(rnd() * width, rnd() * height, 1.0 + rnd() * 3.0, Color(200 + (rnd() * 56).toInt(), 200 + (rnd() * 56).toInt(), 255, 255))
+  vx.add(rnd() * 2.0 - 1.0)
+  vy.add(rnd() * 2.0 - 1.0)
+}
+val sky = Shader("""
+uniform vec3 suns[8];
+vec4 shade() {
+  vec3 c = vec3(0.02, 0.03, 0.08) + vec3(0.05, 0.02, 0.1) * (sin(uv.x * 10.0 + time) * cos(uv.y * 7.0 - time * 0.5) * 0.5 + 0.5);
+  for (int i = 0; i < 8; i++) {
+    float d = distance(local, suns[i].xy);
+    c += vec3(1.0, 0.8, 0.5) * suns[i].z / (d * d + 1.0);
+  }
+  return vec4(c, 1.0);
+}
+""")
+val suns : List<float> = []
+for (i in 0..<8) {
+  suns.add(rnd() * width)
+  suns.add(rnd() * height)
+  suns.add(200.0 + rnd() * 800)
+}
+sky["suns"] = suns
+
+fun frame(n : int) : List<float> {
+  val t0 = Native.nanoTime()
+  val data = stars.data
+  for (i in 0..<50000) {
+    val at = i * 6
+    var x = data[at] + vx[i]
+    var y = data[at + 1] + vy[i]
+    if (x < 0.0) { x += width }
+    if (x >= width) { x -= width }
+    if (y < 0.0) { y += height }
+    if (y >= height) { y -= height }
+    data[at] = x
+    data[at + 1] = y
+  }
+  val t1 = Native.nanoTime()
+  val canvas = surface.canvas()
+  val view = View2D(canvas, time = n / 60.0)
+  view.shade(sky, 0, 0, width, height)
+  view.marks(stars)
+  val t2 = Native.nanoTime()
+  GraphicsCard.finish()
+  val t3 = Native.nanoTime()
+  return [(t1 - t0) / 1e6, (t2 - t1) / 1e6, (t3 - t2) / 1e6, (t3 - t0) / 1e6]
+}
+
+for (i in 0..<30) { frame(i) }
+val sums = [0.0, 0.0, 0.0, 0.0]
+var worst = 0.0
+val frames = 120
+for (i in 0..<frames) {
+  val f = frame(30 + i)
+  for (k in 0..<4) { sums[k] = sums[k] + f[k] }
+  worst = Math.max(worst, f[3])
+}
+println("gate: 50000 marks + full-screen shader at ${width}x$height: moving %.2f ms, drawing calls %.2f ms, card %.2f ms, frame %.2f ms (worst %.2f); %s".format(
+  sums[0] / frames, sums[1] / frames, sums[2] / frames, sums[3] / frames, worst, Native.describe()))

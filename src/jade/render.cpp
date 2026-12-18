@@ -28,6 +28,7 @@ uniform vec2 uTarget;
 uniform float uFlip;
 out vec2 vLocal;
 out vec2 vUv;
+flat out vec4 vUvBox;
 out vec4 vColor;
 flat out vec2 vHalf;
 flat out vec4 vClip;
@@ -40,6 +41,7 @@ void main() {
     vLocal = local;
     vHalf = aRect.zw;
     vUv = mix(aUv.xy, aUv.zw, corner * 0.5 + 0.5);
+    vUvBox = aUv;
     vColor = aColor;
     vClip = aClip;
     vParams = vec3(aShape.z, aShape.w, aExtra.x);
@@ -49,6 +51,7 @@ void main() {
 const char* const kFragmentSource = R"(#version 330 core
 in vec2 vLocal;
 in vec2 vUv;
+flat in vec4 vUvBox;
 in vec4 vColor;
 flat in vec2 vHalf;
 flat in vec4 vClip;
@@ -83,8 +86,16 @@ void main() {
         frag = color * clamp(0.5 - d, 0.0, 1.0);
     } else if (kind < 3.5) {
         frag = color * texture(uTex, vUv).r;
-    } else {
+    } else if (kind < 4.5) {
         frag = texture(uTex, vUv) * vColor.a;
+    } else {
+        // A picture tinted (Frostfang's sprites): its colours, already multiplied by its alpha,
+        // multiplied by the tint's.
+        // Read within its part of the picture: half a pixel in from the part's edges, so that a
+        // frame of a sheet never takes in its neighbour's colour.
+        vec2 halfTexel = 0.5 / vec2(textureSize(uTex, 0));
+        vec2 at = clamp(vUv, min(vUvBox.xy, vUvBox.zw) + halfTexel, max(vUvBox.xy, vUvBox.zw) - halfTexel);
+        frag = texture(uTex, at) * vec4(vColor.rgb, 1.0) * vColor.a;
     }
 })";
 
@@ -716,6 +727,19 @@ void Renderer::image(int source, float srcLeft, float srcTop, float srcRight, fl
     made.v1 = srcBottom / static_cast<float>(from->height);
 }
 
+void Renderer::sprite(int source, float u0, float v0, float u1, float v1, float cx, float cy, float hx, float hy, float ax, float ay, uint32_t tint) {
+    Surface* from = surface(source);
+    if (from == nullptr || source == target_ || !(hx > 0) || !(hy > 0)) return;
+    push(cx, cy, hx, hy, 5, 0, 0, 0, tint, from->texture);
+    Instance& made = batch_.back();
+    made.ax = ax;
+    made.ay = ay;
+    made.u0 = u0;
+    made.v0 = v0;
+    made.u1 = u1;
+    made.v1 = v1;
+}
+
 void Renderer::pixels(const uint8_t* rgba, int w, int h, int left, int top, bool clear) {
     if (w <= 0 || h <= 0 || surface(target_) == nullptr) return;
     // As the card blends: colours multiplied by their alpha.
@@ -816,6 +840,28 @@ void Renderer::flush() {
         glDeleteTextures(static_cast<GLsizei>(temporaries_.size()), temporaries_.data());
         temporaries_.clear();
     }
+}
+
+Surface* Renderer::beginOwn() {
+    flush();
+    Surface* s = surface(target_);
+    if (s == nullptr) return nullptr;
+    gl.BindFramebuffer(kFramebuffer, s->framebuffer);
+    glViewport(0, 0, s->width, s->height);
+    const int left = std::max(0, static_cast<int>(clip_[0])), top = std::max(0, static_cast<int>(clip_[1]));
+    const int right = std::min(s->width, static_cast<int>(clip_[2])), bottom = std::min(s->height, static_cast<int>(clip_[3]));
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(left, top, std::max(0, right - left), std::max(0, bottom - top));
+    return s;
+}
+
+void Renderer::endOwn() {
+    glDisable(GL_SCISSOR_TEST);
+    gl.BindFramebuffer(kFramebuffer, 0);
+    gl.BindVertexArray(0);
+    gl.UseProgram(0);
+    gl.ActiveTexture(kTexture0);
+    glBindTexture(GL_TEXTURE_2D, 0);
 }
 
 bool Renderer::present(int id, PlatformWindow& window, int frameId) {

@@ -1,0 +1,101 @@
+// A 2D camera (Frostfang, part E2): which part of a game's world a view shows. The world is in
+// units of the game's own, y growing downwards as the screen's does; the camera looks at a point of
+// it, `zoom` times as large as one unit is on the screen, turned by `angle`.
+//
+//   val camera = Camera2D()
+//   camera.follow(ship.x, ship.y, 4.0, game.clock.stepSeconds)    // eases towards the ship each step
+//   camera.zoomAt(1.1, mouseX, mouseY, game.width, game.height)   // nearer, the point under the mouse kept
+//   val view = View2D(canvas, camera)                             // draws the world through it
+//   val (wx, wy) = camera.toWorld(mouseX, mouseY, game.width, game.height)
+//
+// What it shows depends on the size of what it is drawn on, so the conversions take that size (a
+// canvas's, in its units): the camera's point is at its middle.
+
+class Camera2D {
+  // The point of the world at the middle of the view.
+  var x = 0.0
+  var y = 0.0
+  // How many units of the screen one unit of the world is: above 1 nearer, below 1 farther away.
+  var zoom = 1.0
+  // How far the view is turned, in radians: the world turns the other way on the screen.
+  var angle = 0.0
+  // The nearest and farthest zoom may go, by zoomAt and zoomBy.
+  var nearest = 64.0
+  var farthest = 1.0 / 64.0
+
+  fun init(x : Number = 0.0, y : Number = 0.0, zoom : Number = 1.0) {
+    this.x = x.toFloat()
+    this.y = y.toFloat()
+    this.zoom = zoom.toFloat()
+  }
+
+  // From the world to the units of a view `width` by `height`.
+  view fun transform(width : Number, height : Number) : Transform =>
+    Transform.translation(width.toFloat() / 2, height.toFloat() / 2).rotate(-angle).scale(zoom).translate(-x, -y)
+
+  // Where a point of the world is on a view `width` by `height`.
+  view fun toScreen(wx : Number, wy : Number, width : Number, height : Number) : Pair<float, float> => transform(width, height).apply(wx, wy)
+  // Which point of the world is at (sx, sy) on a view `width` by `height`.
+  view fun toWorld(sx : Number, sy : Number, width : Number, height : Number) : Pair<float, float> => transform(width, height).inverse().apply(sx, sy)
+
+  // The part of the world a view `width` by `height` shows, as the smallest box round it (larger
+  // than what shows when the camera is turned): for leaving out what cannot be seen.
+  view fun visible(width : Number, height : Number) : WorldBox {
+    val back = transform(width, height).inverse()
+    val w = width.toFloat()
+    val h = height.toFloat()
+    val (ax, ay) = back.apply(0, 0)
+    val (bx, by) = back.apply(w, 0)
+    val (cx, cy) = back.apply(0, h)
+    val (dx, dy) = back.apply(w, h)
+    return WorldBox(Math.min(Math.min(ax, bx), Math.min(cx, dx)), Math.min(Math.min(ay, by), Math.min(cy, dy)),
+                    Math.max(Math.max(ax, bx), Math.max(cx, dx)), Math.max(Math.max(ay, by), Math.max(cy, dy)))
+  }
+
+  // Moves towards (tx, ty) for `seconds`: `rate` is how quickly, the part of the way left that is
+  // covered each second being 1 - e^-rate (4 covers 98% in a second). The same however often it is
+  // called: call it from a step.
+  fun follow(tx : Number, ty : Number, rate : Number, seconds : Number) {
+    val k = 1.0 - Math.exp(-rate.toFloat() * seconds.toFloat())
+    x += (tx.toFloat() - x) * k
+    y += (ty.toFloat() - y) * k
+  }
+
+  // Zooms by `factor` (2 twice as near), keeping the point of the world at (sx, sy) on a view
+  // `width` by `height` where it is: zooming at the mouse.
+  fun zoomAt(factor : Number, sx : Number, sy : Number, width : Number, height : Number) {
+    val (wx, wy) = toWorld(sx, sy, width, height)
+    zoomBy(factor)
+    val (nx, ny) = toWorld(sx, sy, width, height)
+    x += wx - nx
+    y += wy - ny
+  }
+  // Zooms by `factor` about the middle of the view.
+  fun zoomBy(factor : Number) {
+    zoom = Math.min(nearest, Math.max(farthest, zoom * factor.toFloat()))
+  }
+  // Moves the view by (dx, dy) units of the screen, as a drag does: the world goes with the pointer.
+  fun pan(dx : Number, dy : Number) {
+    val c = Math.cos(angle)
+    val s = Math.sin(angle)
+    val ux = dx.toFloat() / zoom
+    val uy = dy.toFloat() / zoom
+    x -= ux * c - uy * s
+    y -= ux * s + uy * c
+  }
+
+  override fun toString() : string => "Camera2D(at $x, $y, zoom $zoom, angle $angle)"
+}
+
+// A box of the world, from (left, top) to (right, bottom).
+value WorldBox(val left : float, val top : float, val right : float, val bottom : float) {
+  val width : float
+    get() => right - left
+  val height : float
+    get() => bottom - top
+  // Whether the point is in it, or within `margin` of it.
+  fun contains(x : Number, y : Number, margin : Number = 0.0) : bool {
+    val m = margin.toFloat()
+    return x >= left - m and x <= right + m and y >= top - m and y <= bottom + m
+  }
+}

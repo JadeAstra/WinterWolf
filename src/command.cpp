@@ -1269,7 +1269,9 @@ int buildFile(const std::string& path, std::string outPath, bool asExecutable, b
     if (!scripts) stripPrelude(image);  // the program carries its own compiled copy of what it uses
     std::vector<std::string> unneeded;
     if (!scripts) unneeded = {".wwc", ".wws"};
-    if (!scripts && !namesGlobal(session.program, {"__jade", "__text"})) unneeded.push_back(".wwt");
+    // Frostfang's C++ draws through Jade's (src/frostfang/draw.cpp), so a program that keeps it keeps
+    // Jade's too (cmake/leave_out.cpp lets .wwq use .wwt alone).
+    if (!scripts && !namesGlobal(session.program, {"__jade", "__text", "__frostfang"})) unneeded.push_back(".wwt");
     // Tensor's code, WebP's, Crypto's and the names of characters, the same way.
     if (!scripts && !namesGlobal(session.program, {"__tensor"})) unneeded.push_back(".wwm");
     if (!scripts && !namesGlobal(session.program, {"__webp"})) unneeded.push_back(".wwp");

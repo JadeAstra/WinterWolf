@@ -58,6 +58,16 @@ bool loadGl(void* (*find)(const char* name), const char*& missing) {
     fetch(gl.DeleteShader, "glDeleteShader");
     fetch(gl.BlitFramebuffer, "glBlitFramebuffer");
     fetch(gl.BlendFuncSeparate, "glBlendFuncSeparate");
+    fetch(gl.GetProgramInfoLog, "glGetProgramInfoLog");
+    fetch(gl.GetActiveUniform, "glGetActiveUniform");
+    fetch(gl.Uniform1fv, "glUniform1fv");
+    fetch(gl.Uniform2fv, "glUniform2fv");
+    fetch(gl.Uniform3fv, "glUniform3fv");
+    fetch(gl.Uniform4fv, "glUniform4fv");
+    fetch(gl.Uniform1iv, "glUniform1iv");
+    fetch(gl.UniformMatrix2fv, "glUniformMatrix2fv");
+    fetch(gl.UniformMatrix3fv, "glUniformMatrix3fv");
+    fetch(gl.UniformMatrix4fv, "glUniformMatrix4fv");
 #ifdef WW_GL_TABLE_1_1
     fetch(gl.PixelStorei, "glPixelStorei");
     fetch(gl.TexImage2D, "glTexImage2D");
@@ -76,6 +86,7 @@ bool loadGl(void* (*find)(const char* name), const char*& missing) {
     fetch(gl.ReadPixels, "glReadPixels");
     fetch(gl.GetIntegerv, "glGetIntegerv");
     fetch(gl.GetString, "glGetString");
+    fetch(gl.Finish, "glFinish");
 #endif
     return complete;
 }
