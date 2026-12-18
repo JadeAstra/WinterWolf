@@ -10,9 +10,9 @@
 #include <string>
 #include <vector>
 
-namespace ww::jade {
+namespace ww::frostfang {
 
-// The buttons, in the order of Jade's PadButton; a pad's `buttons` has bit 1 << the place for each held.
+// The buttons, in the order of Frostfang's PadButton; a pad's `buttons` has bit 1 << the place for each held.
 enum class PadButton : int {
     South, East, West, North, Back, Start, Guide, LeftStick, RightStick, LeftShoulder, RightShoulder, Up, Down, Left, Right,
 };
@@ -37,4 +37,4 @@ void padsPoll(std::vector<PadState>& pads);
 // (Linux; on Windows until told again: the caller stops it).
 void padRumble(int place, float low, float high, int millis);
 
-}  // namespace ww::jade
+}  // namespace ww::frostfang

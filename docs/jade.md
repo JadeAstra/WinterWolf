@@ -273,18 +273,12 @@ windows are not shown (a `HiddenWindowOpener`), the icon is not shown either, an
 is kept on the sandbox's screen (`SandboxDisplay.trayIcons`, `notifications`). There a test does
 what the user would: `icon.click()`, `icon.choose("Recent/notes.txt")`, `notification.click()`.
 
-**Controllers and full screen.** `Gamepads.read()` gives a `PadReading` for each of 8 places,
-plugged in or not: `connected`, `name`, `isDown(PadButton.south)` and `axis(PadAxis.leftX)`
-(sticks -1 to 1, up negative; triggers 0 to 1). Buttons are named by where they are (`south` is A
-on an Xbox pad, cross on a PlayStation one), the d-pad as `up`, `down`, `left` and `right`.
-`Gamepads.rumble(place, low, high, duration)` shakes one that can (`canRumble`). On Windows they
-are XInput's; on Linux the event devices (`/dev/input/event*`) that are pads, which the user's
-account must be able to read (most desktops let the person at the machine). A window's
+**Full screen.** (Game controllers are Frostfang's, which comes with ff.exe:
+`docs/frostfang.md`.) A window's
 `fullscreen` covers its screen without a frame and puts it back as it was; `refreshRate` is its
 screen's rate, and `presentWaits` whether `present()` waits for the screen (on Windows it does;
 on Wayland a program paces itself, with `Native.waitUntil(nanos)`). A game need not use these
-itself: Frostfang does (`docs/frostfang.md`). A sandbox reads no controllers and shows
-no window full screen.
+itself: Frostfang does (`docs/frostfang.md`). A sandbox shows no window full screen.
 
 **File dialogs.** `Jade.fileDialog.open(title, filters) { path -> }`, `save(title,
 suggestedName, filters) { }` and `chooseDirectory(title) { }` return at once and give the path

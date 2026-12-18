@@ -22,7 +22,6 @@
 #include "../sandbox.h"
 #include "../vm.h"
 #include "platform.h"
-#include "gamepad.h"
 #include "portal.h"
 #include "render.h"
 #include "../text/shapes.h"
@@ -843,29 +842,8 @@ void registerJade(VM& vm) {
         }
         return Value::null();
     });
-    // ---- Game controllers (gamepad.h) ----
-    // pads(): for each of the places, ten values: connected, its name (null where not), the
-    // buttons held (bit 1 << PadButton's place), the six axes, whether it can rumble.
-    def("pads", 0, 0, [](VM& vm, int, Value*) -> Value {
-        std::vector<jade::PadState> pads;
-        jade::padsPoll(pads);
-        ObjList* list = newList(vm);
-        TempRoot keep(vm, Value::object(list));
-        for (const jade::PadState& pad : pads) {
-            list->values().push_back(Value::boolean(pad.connected));
-            list->values().push_back(pad.connected ? vm.str(pad.name) : Value::null());
-            list->values().push_back(Value::integer(pad.buttons));
-            for (float a : pad.axes) list->values().push_back(Value::number(a));
-            list->values().push_back(Value::boolean(pad.canRumble));
-        }
-        return Value::object(list);
-    });
-    // padRumble(place, low, high, millis): its motors, 0 to 1 each.
-    def("padRumble", 4, 4, [](VM& vm, int, Value* args) -> Value {
-        jade::padRumble(vm.toInt32(args[0], "place"), static_cast<float>(num(vm, args[1])), static_cast<float>(num(vm, args[2])), vm.toInt32(args[3], "millis"));
-        return Value::null();
-    });
-    // ---- A game's frame (Frostfang, part E1) ----
+    // (Game controllers are Frostfang's: src/frostfang/api.cpp, in ff.exe alone.)
+    // ---- A game's frame (Frostfang, part E1): full screen and pacing, for any program ----
     // windowFullscreen(window, on): over the whole of its screen, or back as it was.
     def("windowFullscreen", 2, 2, [](VM& vm, int, Value* args) -> Value {
         windowOf(vm, args[0]).native->setFullscreen(args[1].truthy());

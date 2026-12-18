@@ -82,6 +82,20 @@ const char* partsEnd();
 bool addressInFile(const void* at);
 #endif
 bool cryptoCodePresent();  // __crypto, import Crypto's primitives
+// Frostfang (plans/frostfang-plan.html, part F0): linked into ff.exe alone, true there and false in
+// ww.exe (src/frostfang/linked.cpp, src/frostfang_absent.cpp); and whether its part (.wwq) is in
+// this file, which it is not in ww.exe, nor in a program ff builds that names none of it.
+extern const bool kFrostfangLinked;
+bool frostfangCodePresent();
+// The libraries ww carries beyond lib/'s own (embed_lib.cmake): in ff.exe, Frostfang's; none in ww.exe.
+struct LibraryPack {
+    const unsigned char* source = nullptr;
+    const size_t* ends = nullptr;
+    const char* const* names = nullptr;
+    size_t count = 0;
+    const char* hash = "";
+};
+bool extraLibrary(LibraryPack& pack);
 // How many ForeignCallback slots this executable has: 1,024 in ww, and in a built program those its
 // ForeignCallback.slots asked for (256, 512 or 1,024), or none where it makes no callback.
 int foreignCallbackSlotsPresent();

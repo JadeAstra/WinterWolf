@@ -1794,6 +1794,9 @@ void registerBuiltins(VM& vm) {
         // Windows belong to the main program: a worker has none.
         if (!vm.isWorker()) registerJade(vm);
     }
+    // Frostfang's, in ff.exe alone (plans/frostfang-plan.html, part F0): game controllers, for the
+    // main program, as Jade's were.
+    if (frostfangCodePresent() && !vm.isWorker()) registerFrostfang(vm);
 
     // For parallel sections: which methods change what they are called on, and which
     // built-in functions wait, or work on something the whole program has one of.

@@ -41,4 +41,4 @@ if not exist "%B%\CMakeCache.txt" (
   cmake -S "%~dp0." -B "%B%" -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_CXX_COMPILER=%LLVM%\clang-cl.exe" "-DCMAKE_LINKER=%LLVM%\lld-link.exe" "-DCMAKE_AR=%LLVM%\llvm-lib.exe" "-DCMAKE_MT=%LLVM%\llvm-mt.exe" || exit /b 1
 )
 cmake --build "%B%" || exit /b 1
-echo Built "%B%\ww.exe".
+echo Built "%B%\ww.exe" and "%B%\ff.exe".

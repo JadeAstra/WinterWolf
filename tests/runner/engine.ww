@@ -210,6 +210,15 @@ class Options {
   // Whether the tests run quick (above).
   fun quick() : bool => setting == Setting.gcStress and !full
 
+  // ff (plans/frostfang-plan.html, part F0): ww with Frostfang added, beside the ww tested, which
+  // a check of a file that imports Frostfang runs under. Null where there is none: those are passed over.
+  fun ff() : FilePath? {
+    val folder = ww.absolute.parent
+    if (folder == null) { return null }
+    val f = FilePath(folder, onWindows ? "ff.exe" : "ff")
+    return f.exists() ? f : null
+  }
+
   // Whether the ww tested is the sanitizer's build.
   fun sanitized() : bool {
     val folder = ww.absolute.parent
@@ -231,6 +240,8 @@ class Item(val kind : Kind, val name : string, val path : FilePath?) {
   // Ended by a run stopping (the user's, or at the first failure) before it had its say: what it
   // gave from then on is not counted, and it shows as not run unless it had already failed.
   internal var cut = false
+  // A file that imports Frostfang, run under ff (Options.ff).
+  internal var frostfang = false
 
   // The labels that failed.
   val failed : view List<string>
@@ -635,6 +646,14 @@ class Suite(val options : Options) {
     item.cut = false
     item.results.clear()
     item.note = ""
+    val path = item.path
+    item.frostfang = path != null and path.name.endsWith(".ww") and path.readText().contains("import Frostfang")
+    if (item.frostfang and options.ff() == null) {
+      item.status = Status.skipped
+      item.note = "Frostfang's, and no ff beside the ww tested"
+      onChange(item)
+      return
+    }
     if (item.kind == Kind.file or item.kind == Kind.checker or item.kind == Kind.testing) {
       val text = item.path!!.readText()
       val why = marker(text, "// windows only: ")
@@ -709,7 +728,7 @@ class Suite(val options : Options) {
     val err = FilePath(dir, "err-$stamp.txt")
     val inFile = FilePath(dir, "in-$stamp.txt")
     if (input != null) { inFile.writeText(input) }
-    val command : List<string> = [(program ?: options.ww).text]
+    val command : List<string> = [(program ?: (item != null and item.frostfang ? options.ff()!! : options.ww)).text]
     command.addAll(arguments)
     // Each check and everything it starts held to limits together (2026-11-20, after a test that
     // started itself again and again ran the machine out of memory): past one, it is ended whole.
@@ -1055,10 +1074,10 @@ class Suite(val options : Options) {
     // Not those that compile code into themselves (Compiler.compile, Compiler.run): such a program is never kept,
     // so it would time the second run without the kept program. Nor those that import Snippy's runtime, whose
     // lines the budgets do not count (2026-12-04: tests/native_parallel_copies.ww, a translated program, added
-    // 700 ms to the first run).
-    val sources : List<FilePath> = wwFiles(t).filter { !it.name.startsWith("error_") and !it.readText().contains("// expect compile error") and !it.readText().contains("Compiler.compile") and !it.readText().contains("Compiler.run") and !it.readText().contains("import Snippy.Runtime") }.toList()
+    // 700 ms to the first run). Nor Frostfang's, which ww has none of (ff's: plans/frostfang-plan.html, part F0).
+    val sources : List<FilePath> = wwFiles(t).filter { !it.name.startsWith("error_") and !it.readText().contains("// expect compile error") and !it.readText().contains("Compiler.compile") and !it.readText().contains("Compiler.run") and !it.readText().contains("import Snippy.Runtime") and !it.readText().contains("import Frostfang") }.toList()
     val examples = wwFiles(FilePath(t, "../examples"))
-    sources.addAll(examples.filter { !it.name.startsWith("bounce_worker") })
+    sources.addAll(examples.filter { !it.name.startsWith("bounce_worker") and !it.readText().contains("import Frostfang") })
     val folders = t.list().filter { it.isDirectory() and it.name !in ["check", "testing", "shell", "runner"] }
     val partOf : Map<string, string> = {:}    // each file's name, and its part
     val parts : List<string> = []

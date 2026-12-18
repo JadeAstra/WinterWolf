@@ -980,6 +980,10 @@ void prepare(VM& vm, const std::shared_ptr<ScriptHost>& host, bool safe) {
     if (!vm.hasBuiltin("__jade"))
         vm.absentGlobals["__jade"] = safe ? VM::Absent{Thrown::SecurityException, "a safe script has no windows, screen or clipboard: it draws through what its api gives it"}
                                           : VM::Absent{Thrown::IllegalStateException, "a script has no windows, screen or clipboard, as a worker has none: the program draws"};
+    // Nor Frostfang's game controllers (ff alone; plans/frostfang-plan.html, part F0).
+    if (!vm.hasBuiltin("__frostfang"))
+        vm.absentGlobals["__frostfang"] = safe ? VM::Absent{Thrown::SecurityException, "a safe script reads no game controllers: the program does"}
+                                               : VM::Absent{Thrown::IllegalStateException, "a script reads no game controllers, as a worker reads none: the program does"};
 }
 
 // The program's function for a script's print, kept from the collector for as long as the

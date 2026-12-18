@@ -15,6 +15,11 @@ This finds Visual Studio's clang-cl and lld-link, configures with the CMake and 
 with Visual Studio, and produces `build\ww.exe`, which carries the standard library and `lib`
 inside itself. Microsoft's own compiler (`cl.exe`) does not build ww.
 
+Beside it the build makes `build\ff.exe` (`build/ff` on Linux): all of ww.exe, and Frostfang, the
+library for games and 3D (`docs/frostfang.md`), which ww.exe has none of. A program that imports
+Frostfang runs and is built with ff; any other runs under either, and `ff build` makes it the size
+`ww build` does. The test runner runs Frostfang's tests under the ff beside the ww it tests.
+
 Linux with Clang 19 or later (GCC builds it too), CMake and Ninja:
 
 ```

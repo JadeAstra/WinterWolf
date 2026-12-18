@@ -141,7 +141,7 @@ std::string startupCodeIn(const std::vector<std::string>& names) {
     // Any of the parts (cmake/left_out.ld puts them together, the compiler side's last).
     (void)names;
     const char* first = nullptr;
-    for (const char* name : {".wwt", ".wwp", ".wwy", ".wwm", ".wwn", ".wwf", ".wwg", ".wwh", ".wwc"}) {
+    for (const char* name : {".wwt", ".wwp", ".wwq", ".wwy", ".wwm", ".wwn", ".wwf", ".wwg", ".wwh", ".wwc"}) {
         const char* start = partStart(name);
         if (start != nullptr && (first == nullptr || start < first)) first = start;
     }
@@ -251,9 +251,9 @@ std::string checkMaps(const std::string& wwMap, const std::string& withPartsMap,
     for (const auto& [symbol, number] : ww.sectionOf)
         for (const char* name : {"?name@unicode@ww@@", "?codeNamed@unicode@ww@@", "?namedSequence@unicode@ww@@"})
             if (symbol.compare(0, std::strlen(name), name) == 0) entries.push_back(symbol);
-    entries.insert(entries.end(), {"?registerJade@ww@@YAXAEAVVM@1@@Z", "?registerText@ww@@YAXAEAVVM@1@@Z", "?foreignSlots1@ww@@YAXPEAPEBX@Z", "?foreignSlots2@ww@@YAXPEAPEBX@Z", "?foreignSlots3@ww@@YAXPEAPEBX@Z"});
+    entries.insert(entries.end(), {"?registerJade@ww@@YAXAEAVVM@1@@Z", "?registerFrostfang@ww@@YAXAEAVVM@1@@Z", "?registerText@ww@@YAXAEAVVM@1@@Z", "?foreignSlots1@ww@@YAXPEAPEBX@Z", "?foreignSlots2@ww@@YAXPEAPEBX@Z", "?foreignSlots3@ww@@YAXPEAPEBX@Z"});
     if (std::string wrong = check(withParts, {".wwc", ".wws"}, {}); !wrong.empty()) return wrong;
-    return check(plain, {".wwc", ".wws", ".wwm", ".wwp", ".wwn", ".wwf", ".wwg", ".wwh", ".wwy", ".wwt"}, entries);
+    return check(plain, {".wwc", ".wws", ".wwm", ".wwp", ".wwn", ".wwf", ".wwg", ".wwh", ".wwy", ".wwt", ".wwq"}, entries);
 }
 
 // Leaves the bytes of the named sections out of an executable's image (M6.5 part 5, D161):
@@ -393,7 +393,7 @@ bool leaveOutSections(std::string& image, const std::vector<std::string>& names)
         for (unsigned i = 0; i < header->e_shnum; i++) {
             if (names.sh_offset + sections[i].sh_name >= image.size()) continue;
             const std::string name = image.c_str() + names.sh_offset + sections[i].sh_name;
-            if (name != ".wwt" && name != ".wwp" && name != ".wwy" && name != ".wwm" && name != ".wwn" && name != ".wwf" && name != ".wwg" && name != ".wwh" && name != ".wwc") continue;
+            if (name != ".wwt" && name != ".wwp" && name != ".wwq" && name != ".wwy" && name != ".wwm" && name != ".wwn" && name != ".wwf" && name != ".wwg" && name != ".wwh" && name != ".wwc") continue;
             const bool unneeded = std::find(leaving.begin(), leaving.end(), name) != leaving.end();
             parts.push_back({sections[i].sh_offset, sections[i].sh_offset + sections[i].sh_size, unneeded});
         }
@@ -643,19 +643,30 @@ int helpOn(const std::string& asked) {
     return kExitUsage;
 }
 
+// The libraries this executable carries: lib/'s own, and in ff.exe Frostfang's beside them
+// (plans/frostfang-plan.html, part F0; run.h, extraLibrary).
+static std::vector<LibraryPack> libraryPacks() {
+    std::vector<LibraryPack> packs{LibraryPack{kLibSource, kLibFileEnds, kLibFileNames, kLibFileCount, kLibHash}};
+    LibraryPack extra;
+    if (extraLibrary(extra)) packs.push_back(extra);
+    return packs;
+}
+
 // The files of the libraries ww.exe carries written under `folder` (Jade/Block.ww and so on),
 // each as it was in lib/ when ww was built; false where one could not be written.
 bool writeLibraryFiles(const std::filesystem::path& folder) {
     namespace fs = std::filesystem;
     std::error_code ec;
-    size_t from = 0;
-    for (size_t i = 0; i < kLibFileCount; i++) {
-        const fs::path file = folder / fs::u8path(kLibFileNames[i]);
-        fs::create_directories(file.parent_path(), ec);
-        std::ofstream out(file, std::ios::binary | std::ios::trunc);
-        out.write(reinterpret_cast<const char*>(kLibSource + from), static_cast<std::streamsize>(kLibFileEnds[i] - from));
-        if (!out) return false;
-        from = kLibFileEnds[i];
+    for (const LibraryPack& pack : libraryPacks()) {
+        size_t from = 0;
+        for (size_t i = 0; i < pack.count; i++) {
+            const fs::path file = folder / fs::u8path(pack.names[i]);
+            fs::create_directories(file.parent_path(), ec);
+            std::ofstream out(file, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(pack.source + from), static_cast<std::streamsize>(pack.ends[i] - from));
+            if (!out) return false;
+            from = pack.ends[i];
+        }
     }
     return true;
 }
@@ -663,11 +674,12 @@ bool writeLibraryFiles(const std::filesystem::path& folder) {
 // The names of the libraries ww.exe carries: the folders directly inside lib/ (Jade).
 std::vector<std::string> builtInLibraryNames() {
     std::vector<std::string> names;
-    for (size_t i = 0; i < kLibFileCount; i++) {
-        const std::string path = kLibFileNames[i];
-        const std::string top = path.substr(0, path.find('/'));
-        if (std::find(names.begin(), names.end(), top) == names.end()) names.push_back(top);
-    }
+    for (const LibraryPack& pack : libraryPacks())
+        for (size_t i = 0; i < pack.count; i++) {
+            const std::string path = pack.names[i];
+            const std::string top = path.substr(0, path.find('/'));
+            if (std::find(names.begin(), names.end(), top) == names.end()) names.push_back(top);
+        }
     return names;
 }
 
@@ -784,7 +796,10 @@ std::string builtInLibraries() {
         std::error_code ec;
         const fs::path root = cacheRootFolder();
         if (root.empty() || kLibFileCount == 0) return {};
-        const std::string name = "lib-" + std::string(kLibHash).substr(0, 16);
+        // Named by the hash of all it holds: ff.exe's, with Frostfang's too, is not ww.exe's.
+        std::string hash;
+        for (const LibraryPack& pack : libraryPacks()) hash += pack.hash;
+        const std::string name = "lib-" + (hash.size() > 64 ? hash.substr(0, 8) + hash.substr(64, 8) : hash.substr(0, 16));
         const fs::path dir = root / name;
         if (fs::exists(dir / ".whole", ec)) return dir.string();
 #ifdef _WIN32
@@ -796,7 +811,7 @@ std::string builtInLibraries() {
         fs::remove_all(temporary, ec);
         fs::create_directories(temporary, ec);
         bool written = !ec && writeLibraryFiles(temporary);
-        if (written) written = static_cast<bool>(std::ofstream(temporary / ".whole", std::ios::binary) << kLibHash);
+        if (written) written = static_cast<bool>(std::ofstream(temporary / ".whole", std::ios::binary) << hash);
         // (Tried again for a while: on Windows a scanner looking at the files just written may
         // hold the folder a moment, and the move fails though nothing is wrong.)
         for (int attempt = 0; written && attempt < 40; ++attempt) {
@@ -1259,6 +1274,8 @@ int buildFile(const std::string& path, std::string outPath, bool asExecutable, b
     if (!scripts && !namesGlobal(session.program, {"__tensor"})) unneeded.push_back(".wwm");
     if (!scripts && !namesGlobal(session.program, {"__webp"})) unneeded.push_back(".wwp");
     if (!scripts && !namesGlobal(session.program, {"__crypto"})) unneeded.push_back(".wwy");
+    // Frostfang's C++, in a program ff builds (plans/frostfang-plan.html, part F0); ww.exe has none.
+    if (!scripts && !namesGlobal(session.program, {"__frostfang"})) unneeded.push_back(".wwq");
     if (!scripts && !namesGlobal(session.program, {"charNamed", "unicodeNamedSequence"}) && !usesText(session.program, "unicodeName"))
         unneeded.push_back(".wwn");
     // ForeignCallback's slots: none where the program makes no callback, else the first 256, and
@@ -1867,7 +1884,8 @@ int dispatch(const std::vector<std::string>& given) {
         return kExitUsage;
     }
     if (command == "--version" || command == "-v") {
-        std::cout << "ww " WW_VERSION "\n";
+        // ff.exe says ff (plans/frostfang-plan.html, part F0), and Frostfang among its libraries.
+        std::cout << (kFrostfangLinked ? "ff " : "ww ") << WW_VERSION "\n";
         // Each library ww carries, and where a program takes it from: a lib folder beside ww
         // that has one is used in its place (libraryPaths), which is said, so that a copy left
         // there is never used unawares.
@@ -2007,7 +2025,7 @@ int dispatch(const std::vector<std::string>& given) {
     if (command == "--check-sections" && args.size() == 4) {
         // The build's check of what a built program leaves out (D161): nothing of it runs as the
         // program starts, and nothing a built program keeps is made there (the link maps).
-        std::string wrong = startupCodeIn({".wwc", ".wws", ".wwm", ".wwp", ".wwn", ".wwf", ".wwg", ".wwh", ".wwy", ".wwt"});
+        std::string wrong = startupCodeIn({".wwc", ".wws", ".wwm", ".wwp", ".wwn", ".wwf", ".wwg", ".wwh", ".wwy", ".wwt", ".wwq"});
         if (wrong.empty()) wrong = checkMaps(args[1], args[2], args[3]);
         if (wrong.empty()) return 0;
         std::cerr << "ww: " << wrong << "\n";

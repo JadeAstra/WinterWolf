@@ -26,6 +26,7 @@
 extern "C" {
 extern const char __ww_part_wwt[] __attribute__((weak, visibility("hidden")));
 extern const char __ww_part_wwp[] __attribute__((weak, visibility("hidden")));
+extern const char __ww_part_wwq[] __attribute__((weak, visibility("hidden")));
 extern const char __ww_part_wwy[] __attribute__((weak, visibility("hidden")));
 extern const char __ww_part_wwm[] __attribute__((weak, visibility("hidden")));
 extern const char __ww_part_wwn[] __attribute__((weak, visibility("hidden")));
@@ -43,6 +44,7 @@ namespace ww {
 const char* partStart(const std::string& name) {
     if (name == ".wwt") return __ww_part_wwt;
     if (name == ".wwp") return __ww_part_wwp;
+    if (name == ".wwq") return __ww_part_wwq;
     if (name == ".wwy") return __ww_part_wwy;
     if (name == ".wwm") return __ww_part_wwm;
     if (name == ".wwn") return __ww_part_wwn;
@@ -317,6 +319,9 @@ bool tensorCodePresent() { return sectionPresent(".wwm"); }
 bool webpCodePresent() { return sectionPresent(".wwp"); }
 bool characterNamesPresent() { return sectionPresent(".wwn"); }
 bool cryptoCodePresent() { return sectionPresent(".wwy"); }
+// (Asked of ww.exe too, which has no .wwq at all: a section a file lacks counts as present, as it
+// does in a ww built without parts, so whether Frostfang is linked is asked first.)
+bool frostfangCodePresent() { return kFrostfangLinked && sectionPresent(".wwq"); }
 int foreignCallbackSlotsPresent() {
     if (!sectionPresent(".wwf")) return 0;
     if (!sectionPresent(".wwg")) return 256;

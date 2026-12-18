@@ -21,10 +21,27 @@
 #include "parser.h"
 #include "vm.h"
 #include "debug.h"
+#include "run.h"
 
 #include "section_compiler.h"  // last: this file's own code goes in its section (D161)
 
 namespace ww {
+
+namespace {
+// A module not found: where it is Frostfang's, under ww.exe, which has none of it, it
+// says where it is (plans/frostfang-plan.html, question 5).
+std::string moduleNotFound(const std::string& path) {
+    std::string said = "cannot find module '" + path + "'";
+    if (!kFrostfangLinked && (path == "Frostfang" || path.rfind("Frostfang.", 0) == 0)) {
+#ifdef _WIN32
+        said += ": Frostfang comes with ff.exe, for games and 3D apps; ww.exe has none of it";
+#else
+        said += ": Frostfang comes with ff, for games and 3D apps; ww has none of it";
+#endif
+    }
+    return said;
+}
+}  // namespace
 
 namespace fs = std::filesystem;
 
@@ -10860,7 +10877,7 @@ void CompilerSession::gather(const std::string& key, const std::string& name, co
         // A module not found is said here, before anything is checked (2026-11-18): passed over,
         // every name it would have given was reported missing first, page after page, and the
         // cause only after them, as compiling reached the import.
-        if (!findImport(s.path, directory, name, found, folder)) throw CompileError(name, s.line, s.col, "cannot find module '" + s.path + "'");
+        if (!findImport(s.path, directory, name, found, folder)) throw CompileError(name, s.line, s.col, moduleNotFound(s.path));
         if (std::string clash = importClash(s.path, directory, name); !clash.empty()) throw CompileError(name, s.line, s.col, clash);
         if (!importAllowed(found))
             throw CompileError(name, s.line, s.col, "a safe script imports only files of its own folder and the libraries ww carries, not '" + s.path + "'");
@@ -11800,7 +11817,7 @@ Namespace* CompilerSession::importModule(const std::string& path, const std::str
     std::string found;
     bool folder = false;
     if (!findImport(path, fromDirectory, file, found, folder))
-        throw CompileError(file, at.line, at.col, "cannot find module '" + path + "'");
+        throw CompileError(file, at.line, at.col, moduleNotFound(path));
     if (std::string clash = importClash(path, fromDirectory, file); !clash.empty()) throw CompileError(file, at.line, at.col, clash);
     if (!importAllowed(found))
         throw CompileError(file, at.line, at.col, "a safe script imports only files of its own folder and the libraries ww carries, not '" + path + "'");

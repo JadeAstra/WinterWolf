@@ -9,7 +9,9 @@
 #include <cstring>
 
 #if defined(_WIN32)
-#include "gl.h"  // brings in windows.h
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #include <xinput.h>
 #elif defined(__linux__)
 #include <dirent.h>
@@ -20,9 +22,9 @@
 #include <cerrno>
 #endif
 
-#include "../section_window.h"  // last: this file's own code goes in its section (D161)
+#include "../section_frostfang.h"  // last: this file's own code goes in its section (D161)
 
-namespace ww::jade {
+namespace ww::frostfang {
 
 namespace {
 
@@ -141,7 +143,13 @@ struct Device {
     PadState state;
     int effect = -1;
 };
-std::vector<Device*> devices;
+// Made at first use and never destroyed: a destructor run at exit is code of Frostfang's section,
+// which a program ff builds without Frostfang leaves out (plans/frostfang-plan.html, part F0; on
+// Linux a global vector's destructor crashed hello as it ended).
+std::vector<Device*>& devices() {
+    static auto* list = new std::vector<Device*>();
+    return *list;
+}
 int64_t scannedAt = 0;
 void key(Device& d, int code, bool down);
 void axis(Device& d, int code, int value);
@@ -188,7 +196,7 @@ void openPad(const std::string& path) {
     d->state.connected = true;
     // The first free place.
     bool taken[kPadPlaces] = {};
-    for (Device* other : devices) taken[other->place] = true;
+    for (Device* other : devices()) taken[other->place] = true;
     for (int i = 0; i < kPadPlaces && d->place < 0; i++)
         if (!taken[i]) d->place = i;
     if (d->place < 0) {
@@ -205,7 +213,7 @@ void openPad(const std::string& path) {
         if (bit(held, code)) key(*d, code, true);
     for (int code = 0; code < ABS_CNT; code++)
         if (d->hasAbs[code]) axis(*d, code, d->abs[code].value);
-    devices.push_back(d);
+    devices().push_back(d);
 }
 
 void scan() {
@@ -215,7 +223,7 @@ void scan() {
         if (std::strncmp(entry->d_name, "event", 5) != 0) continue;
         const std::string path = std::string("/dev/input/") + entry->d_name;
         bool known = false;
-        for (Device* d : devices) known = known || d->path == path;
+        for (Device* d : devices()) known = known || d->path == path;
         if (!known) openPad(path);
     }
     closedir(dir);
@@ -276,8 +284,8 @@ void padsPoll(std::vector<PadState>& pads) {
         scannedAt = now;
         scan();
     }
-    for (size_t i = 0; i < devices.size();) {
-        Device& d = *devices[i];
+    for (size_t i = 0; i < devices().size();) {
+        Device& d = *devices()[i];
         input_event events[64];
         bool gone = false;
         for (;;) {
@@ -293,8 +301,8 @@ void padsPoll(std::vector<PadState>& pads) {
         }
         if (gone) {
             close(d.fd);
-            delete devices[i];
-            devices.erase(devices.begin() + static_cast<std::ptrdiff_t>(i));
+            delete devices()[i];
+            devices().erase(devices().begin() + static_cast<std::ptrdiff_t>(i));
             continue;
         }
         pads[d.place] = d.state;
@@ -303,7 +311,7 @@ void padsPoll(std::vector<PadState>& pads) {
 }
 
 void padRumble(int place, float low, float high, int millis) {
-    for (Device* d : devices) {
+    for (Device* d : devices()) {
         if (d->place != place || !d->state.canRumble) continue;
         ff_effect effect = {};
         effect.type = FF_RUMBLE;
@@ -329,4 +337,4 @@ void padRumble(int, float, float, int) {}
 
 #endif
 
-}  // namespace ww::jade
+}  // namespace ww::frostfang

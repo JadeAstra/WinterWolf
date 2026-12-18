@@ -4,6 +4,13 @@
 in its own objects. Its plan is `plans/jadegate-plan.html` (parts E0 to E7, then JadeGate on
 it); what is here is part E1, the frame. `examples/dodge.ww` is a small game made on it.
 
+**Frostfang comes with ff.exe** (`ff` on Linux), not ww.exe: most programs are not games, and ww
+carries none of it (`plans/frostfang-plan.html`). ff.exe is all of ww.exe with Frostfang added, and
+takes the same commands: `ff dodge.ww`, `ff build dodge.ww --exe`, `ff test`, `ff dap`. Under ww.exe,
+`import Frostfang` says where it is. A game built with `ff build` keeps only the parts of
+Frostfang it uses; a program built with ff.exe that names none of it is as small as one built with
+ww.exe.
+
 ```ww
 import Jade.*
 import Frostfang.*
@@ -57,7 +64,7 @@ everything.
 - `input.mouse`: `x`, `y`, `dx`, `dy`, wheel, buttons.
 - `input.pads`, 8 places (`input.pad`, the first plugged in): buttons by place (`PadButton.south`
   is A or cross), sticks with a round dead zone (`deadZone`, 0.2), triggers, `rumble(low, high,
-  seconds)`. XInput on Windows, the event devices on Linux (Jade's `Gamepads`).
+  seconds)`. XInput on Windows, the event devices on Linux (`Gamepads`, below).
 
 ## Actions and binding again
 
@@ -93,6 +100,17 @@ packed into what `ww build` makes): `bytes`, `text`, `json`, `image` (pixels to 
 `picture` (on the graphics card, to draw often), each loaded once and kept. `names(under)` lists
 them. While the game runs from its source, files changed are read again when its window comes
 back to the front (`reloadChanged()`), so a picture edited in another program shows at once.
+
+## Controllers
+
+`input.pads` is built on `Gamepads`, which a program may read itself. `Gamepads.read()` gives a
+`PadReading` for each of 8 places, plugged in or not: `connected`, `name`,
+`isDown(PadButton.south)` and `axis(PadAxis.leftX)` (sticks -1 to 1, up negative; triggers 0 to
+1). Buttons are named by where they are (`south` is A on an Xbox pad, cross on a PlayStation one),
+the d-pad as `up`, `down`, `left` and `right`. `Gamepads.rumble(place, low, high, duration)` shakes
+one that can (`canRumble`). On Windows they are XInput's; on Linux the event devices
+(`/dev/input/event*`) that are pads, which the user's account must be able to read (most desktops
+let the person at the machine).
 
 ## In a sandbox
 

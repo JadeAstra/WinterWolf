@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.20)
 # M3.5 is 0.3.5, M4 is 0.4.0, M5 is 0.5.0, M6 is 0.6.0, M6.5 is 0.6.5, M6.6 is 0.6.6, M6.6.2 is
 # 0.6.6.2, M6.7 is 0.6.7, M7 is 0.7.0, M8 is 0.8.0, M9.5 (native code, plans/native-plan.html) is 0.9.5.
 # Between milestones each minor build counts up after it (the user, 2026-11-17): 0.9.5001, 0.9.5002...
-project(WinterWolf VERSION 0.9.50322 LANGUAGES CXX)
+project(WinterWolf VERSION 0.9.50323 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -32,9 +32,29 @@ add_custom_command(
 # The libraries that come with WinterWolf (lib/: Jade) are carried inside ww.exe too
 # (2026-11-18), so that a lone ww.exe runs a program that imports them; a lib folder beside it,
 # where there is one, is looked in first (src/command.cpp, libraryPaths).
-file(GLOB_RECURSE WW_LIB RELATIVE "${CMAKE_SOURCE_DIR}/lib" CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/lib/*")
-list(SORT WW_LIB)
+# Frostfang's (lib/Frostfang) is carried by ff.exe alone, beside them (plans/frostfang-plan.html,
+# part F0): ww.exe has none of it.
+file(GLOB_RECURSE WW_LIB_ALL RELATIVE "${CMAKE_SOURCE_DIR}/lib" CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/lib/*")
+list(SORT WW_LIB_ALL)
+set(WW_LIB)
+set(FF_LIB)
+foreach(file ${WW_LIB_ALL})
+  if(file MATCHES "^Frostfang/")
+    list(APPEND FF_LIB ${file})
+  else()
+    list(APPEND WW_LIB ${file})
+  endif()
+endforeach()
 string(REPLACE ";" "|" WW_LIB_ARG "${WW_LIB}")
+string(REPLACE ";" "|" FF_LIB_ARG "${FF_LIB}")
+list(TRANSFORM FF_LIB PREPEND "${CMAKE_SOURCE_DIR}/lib/" OUTPUT_VARIABLE FF_LIB_FILES)
+add_custom_command(
+  OUTPUT "${CMAKE_BINARY_DIR}/ff_lib_source.cpp"
+  COMMAND ${CMAKE_COMMAND} "-DOUT=${CMAKE_BINARY_DIR}/ff_lib_source.cpp" "-DROOT=${CMAKE_SOURCE_DIR}/lib" "-DFILES=${FF_LIB_ARG}" -DEXTRA=ON
+          -P "${CMAKE_SOURCE_DIR}/cmake/embed_lib.cmake"
+  DEPENDS ${FF_LIB_FILES} "${CMAKE_SOURCE_DIR}/cmake/embed_lib.cmake"
+  COMMENT "Packing Frostfang's library, for ff.exe"
+  VERBATIM)
 list(TRANSFORM WW_LIB PREPEND "${CMAKE_SOURCE_DIR}/lib/" OUTPUT_VARIABLE WW_LIB_FILES)
 add_custom_command(
   OUTPUT "${CMAKE_BINARY_DIR}/lib_source.cpp"
@@ -126,7 +146,6 @@ add_library(ww_window OBJECT
   src/jade/gl.cpp
   src/jade/render.cpp
   src/jade/api.cpp
-  src/jade/gamepad.cpp
   src/text/face.cpp
   src/text/cff.cpp
   src/text/variation.cpp
@@ -139,6 +158,18 @@ add_library(ww_window OBJECT
   src/text/shapes.cpp
   src/text/api.cpp
   src/image/png.cpp
+)
+# Frostfang (plans/frostfang-plan.html, part F0), in ff.exe alone: its C++, in a section of its own
+# (src/section_frostfang.h) that ff build leaves out of a program naming none of it; and what makes
+# ff.exe ff, with Frostfang's library carried beside lib/'s own (src/frostfang/linked.cpp). ww.exe
+# links src/frostfang_absent.cpp in their place.
+add_library(ff_engine OBJECT
+  src/frostfang/gamepad.cpp
+  src/frostfang/api.cpp
+)
+add_library(ff_lib OBJECT
+  "${CMAKE_BINARY_DIR}/ff_lib_source.cpp"
+  src/frostfang/linked.cpp
 )
 add_library(ww_compiler OBJECT
   "${CMAKE_BINARY_DIR}/std_source.cpp"
@@ -156,7 +187,7 @@ add_library(ww_compiler OBJECT
   src/doc.cpp
   src/native/x64_check.cpp
 )
-set(WW_PARTS ww ww_core ww_tensor ww_webp ww_names ww_slots1 ww_slots2 ww_slots3 ww_crypto ww_window ww_compiler ww_proof ww_proof_plain)
+set(WW_PARTS ww ff ww_core ww_tensor ww_webp ww_names ww_slots1 ww_slots2 ww_slots3 ww_crypto ww_window ww_compiler ff_engine ff_lib ww_proof ww_proof_plain)
 # Jade's windows on Linux (plans/linux-gui-plan.html): Wayland, talked to directly, as Win32 is on
 # Windows. ww is linked with none of the system's libraries for it (wayland-client, wayland-egl,
 # EGL, xkbcommon): src/jade/platform_linux.cpp opens them as the first window is made, so ww runs
@@ -267,6 +298,8 @@ endif()
 # link, after the parts its templates may be shared with, and in a run of the tool of its own.
 # Not with a sanitizer, which has each file do something as the program starts.
 set(WW_PART_OBJECTS)
+set(WW_COMPILER_OBJECTS)
+set(FF_PART_OBJECTS)  # Frostfang's, ff.exe's alone (plans/frostfang-plan.html, part F0)
 string(TOUPPER "CMAKE_CXX_FLAGS_${CMAKE_BUILD_TYPE}" flags)
 string(CONCAT flags "${CMAKE_CXX_FLAGS} " "${${flags}}")
 set(ww_leave_out_here OFF)
@@ -280,8 +313,9 @@ endif()
 if(ww_leave_out_here)
   add_executable(ww_leave_out cmake/leave_out.cpp)
   set_target_properties(ww_leave_out PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/proof")
-  foreach(run "ww_tensor|.wwm;ww_webp|.wwp;ww_names|.wwn;ww_slots1|.wwf;ww_slots2|.wwg;ww_slots3|.wwh;ww_crypto|.wwy;ww_window|.wwt" "ww_compiler|.wwc")
+  foreach(run "ww_tensor|.wwm;ww_webp|.wwp;ww_names|.wwn;ww_slots1|.wwf;ww_slots2|.wwg;ww_slots3|.wwh;ww_crypto|.wwy;ww_window|.wwt;ff_engine|.wwq" "ww_compiler|.wwc")
     set(made)
+    set(madeFf)
     set(kept)
     set(arguments)
     set(needs)
@@ -302,28 +336,43 @@ if(ww_leave_out_here)
       get_target_property(sources ${part} SOURCES)
       foreach(source ${sources})
         get_filename_component(name ${source} NAME)
-        list(APPEND made "${CMAKE_BINARY_DIR}/left_out/${section}-${number}-${name}${CMAKE_CXX_OUTPUT_EXTENSION}")
+        if(part STREQUAL "ff_engine")
+          list(APPEND madeFf "${CMAKE_BINARY_DIR}/left_out/${section}-${number}-${name}${CMAKE_CXX_OUTPUT_EXTENSION}")
+        else()
+          list(APPEND made "${CMAKE_BINARY_DIR}/left_out/${section}-${number}-${name}${CMAKE_CXX_OUTPUT_EXTENSION}")
+        endif()
         math(EXPR number "${number} + 1")
       endforeach()
     endforeach()
-    add_custom_command(OUTPUT ${made}
+    add_custom_command(OUTPUT ${made} ${madeFf}
       COMMAND ww_leave_out ${kept} "${CMAKE_BINARY_DIR}/left_out" ${arguments}
       DEPENDS ww_leave_out ${needs}
       COMMENT "Putting what a built program can be without in sections of its own"
       COMMAND_EXPAND_LISTS VERBATIM)
-    set_source_files_properties(${made} PROPERTIES EXTERNAL_OBJECT ON GENERATED ON)
-    list(APPEND WW_PART_OBJECTS ${made})
+    set_source_files_properties(${made} ${madeFf} PROPERTIES EXTERNAL_OBJECT ON GENERATED ON)
+    if(run MATCHES "^ww_compiler")
+      list(APPEND WW_COMPILER_OBJECTS ${made})
+    else()
+      list(APPEND WW_PART_OBJECTS ${made})
+      list(APPEND FF_PART_OBJECTS ${madeFf})
+    endif()
   endforeach()
 else()
-  foreach(part ww_tensor ww_webp ww_names ww_slots1 ww_slots2 ww_slots3 ww_crypto ww_window ww_compiler)
+  foreach(part ww_tensor ww_webp ww_names ww_slots1 ww_slots2 ww_slots3 ww_crypto ww_window)
     list(APPEND WW_PART_OBJECTS $<TARGET_OBJECTS:${part}>)
   endforeach()
+  set(WW_COMPILER_OBJECTS $<TARGET_OBJECTS:ww_compiler>)
+  set(FF_PART_OBJECTS $<TARGET_OBJECTS:ff_engine>)
 endif()
 # The core's objects first: what it and a part both make is the core's, which every program keeps.
-add_executable(ww src/main.cpp $<TARGET_OBJECTS:ww_core> ${WW_PART_OBJECTS})
+# ff.exe (plans/frostfang-plan.html, part F0): all of ww.exe, and Frostfang's part and library.
+add_executable(ww src/main.cpp src/frostfang_absent.cpp $<TARGET_OBJECTS:ww_core> ${WW_PART_OBJECTS} ${WW_COMPILER_OBJECTS})
+add_executable(ff src/main.cpp $<TARGET_OBJECTS:ww_core> ${WW_PART_OBJECTS} ${FF_PART_OBJECTS} ${WW_COMPILER_OBJECTS} $<TARGET_OBJECTS:ff_lib>)
 if(ww_leave_out_here AND NOT MSVC)
-  target_link_options(ww PRIVATE "LINKER:-T,${CMAKE_SOURCE_DIR}/cmake/left_out.ld")
-  set_property(TARGET ww APPEND PROPERTY LINK_DEPENDS "${CMAKE_SOURCE_DIR}/cmake/left_out.ld")
+  foreach(linked ww ff)
+    target_link_options(${linked} PRIVATE "LINKER:-T,${CMAKE_SOURCE_DIR}/cmake/left_out.ld")
+    set_property(TARGET ${linked} APPEND PROPERTY LINK_DEPENDS "${CMAKE_SOURCE_DIR}/cmake/left_out.ld")
+  endforeach()
 endif()
 
 # The proof that what a built program keeps needs nothing left out of it: the core and the
@@ -332,8 +381,9 @@ endif()
 # link if anything kept names what is left out. Neither is shipped.
 add_executable(ww_proof src/proof_main.cpp $<TARGET_OBJECTS:ww_core> $<TARGET_OBJECTS:ww_tensor> $<TARGET_OBJECTS:ww_webp>
                $<TARGET_OBJECTS:ww_names> $<TARGET_OBJECTS:ww_slots1>
-               $<TARGET_OBJECTS:ww_slots2> $<TARGET_OBJECTS:ww_slots3> $<TARGET_OBJECTS:ww_crypto> $<TARGET_OBJECTS:ww_window>)
-add_executable(ww_proof_plain src/proof_main.cpp src/parts_absent.cpp src/window_absent.cpp $<TARGET_OBJECTS:ww_core>)
+               $<TARGET_OBJECTS:ww_slots2> $<TARGET_OBJECTS:ww_slots3> $<TARGET_OBJECTS:ww_crypto> $<TARGET_OBJECTS:ww_window>
+               $<TARGET_OBJECTS:ff_engine> $<TARGET_OBJECTS:ff_lib>)
+add_executable(ww_proof_plain src/proof_main.cpp src/parts_absent.cpp src/window_absent.cpp src/frostfang_absent.cpp $<TARGET_OBJECTS:ww_core>)
 foreach(proof ww_proof ww_proof_plain)
   set_target_properties(${proof} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/proof")
 endforeach()
@@ -341,7 +391,7 @@ foreach(part ${WW_PARTS})
   target_compile_definitions(${part} PRIVATE WW_VERSION="${PROJECT_VERSION}")
 endforeach()
 if(WIN32)
-  foreach(linked ww ww_proof ww_proof_plain)
+  foreach(linked ww ff ww_proof ww_proof_plain)
     target_link_libraries(${linked} PRIVATE opengl32 ws2_32 bcrypt crypt32 shell32 ole32 iphlpapi)
   endforeach()
   # __HrLoadAllImportsForDll, which the native layer calls whether or not the program
@@ -386,14 +436,18 @@ if(MSVC)
     target_compile_definitions(${part} PRIVATE _DISABLE_VECTOR_ANNOTATION _DISABLE_STRING_ANNOTATION)
   endforeach()
   # The parser and compiler recurse over nested source; give them room.
-  target_link_options(ww PRIVATE /STACK:16777216)
+  foreach(linked ww ff)
+    target_link_options(${linked} PRIVATE /STACK:16777216)
+  endforeach()
   # OpenGL, the shell and IP Helper (Dns.servers) are loaded when first used, not when ww
   # starts: loading opengl32.dll costs about 57 ms, which every script paid, window or not. A
   # delay-loaded DLL whose functions take float arguments is loaded whole before any is called
   # (__HrLoadAllImportsForDll): lld-link's stub for a first call can lose the second float
   # argument (src/jade/platform_win.cpp, WinPlatform::start).
-  target_link_libraries(ww PRIVATE delayimp)
-  target_link_options(ww PRIVATE /DELAYLOAD:opengl32.dll /DELAYLOAD:shell32.dll /DELAYLOAD:ole32.dll /DELAYLOAD:iphlpapi.dll)
+  foreach(linked ww ff)
+    target_link_libraries(${linked} PRIVATE delayimp)
+    target_link_options(${linked} PRIVATE /DELAYLOAD:opengl32.dll /DELAYLOAD:shell32.dll /DELAYLOAD:ole32.dll /DELAYLOAD:iphlpapi.dll)
+  endforeach()
 else()
   foreach(part ${WW_PARTS})
     target_compile_options(${part} PRIVATE -Wall -Wextra)
@@ -411,34 +465,40 @@ endif()
 # The check of what a built program leaves out (D161): nothing of it runs as the program starts,
 # and every function the proofs need is in ww.exe in a section a built program keeps.
 if(MSVC)
-  foreach(linked ww ww_proof ww_proof_plain)
+  foreach(linked ww ff ww_proof ww_proof_plain)
     target_link_options(${linked} PRIVATE "/MAP:$<TARGET_FILE_DIR:${linked}>/${linked}.map")
   endforeach()
   if(ww_runs_here)
-    add_custom_target(ww_check_sections ALL
-      COMMAND $<TARGET_FILE:ww> --check-sections "$<TARGET_FILE_DIR:ww>/ww.map"
-              "$<TARGET_FILE_DIR:ww_proof>/ww_proof.map" "$<TARGET_FILE_DIR:ww_proof_plain>/ww_proof_plain.map"
-      DEPENDS ww ww_proof ww_proof_plain
-      COMMENT "Checking what a built program leaves out"
-      VERBATIM)
+    foreach(checked ww ff)
+      add_custom_target(${checked}_check_sections ALL
+        COMMAND $<TARGET_FILE:${checked}> --check-sections "$<TARGET_FILE_DIR:${checked}>/${checked}.map"
+                "$<TARGET_FILE_DIR:ww_proof>/ww_proof.map" "$<TARGET_FILE_DIR:ww_proof_plain>/ww_proof_plain.map"
+        DEPENDS ${checked} ww_proof ww_proof_plain
+        COMMENT "Checking what a program ${checked} builds leaves out"
+        VERBATIM)
+    endforeach()
   endif()
 elseif(ww_leave_out_here AND ww_runs_here)
   # On Linux: nothing of the parts runs as the program starts, and they are where `ww build` cuts
   # them (the end of the code's segment); the proofs' links say the rest.
-  add_custom_target(ww_check_sections ALL
-    COMMAND $<TARGET_FILE:ww> --check-sections
-    DEPENDS ww ww_proof ww_proof_plain
-    COMMENT "Checking what a built program leaves out"
-    VERBATIM)
+  foreach(checked ww ff)
+    add_custom_target(${checked}_check_sections ALL
+      COMMAND $<TARGET_FILE:${checked}> --check-sections
+      DEPENDS ${checked} ww_proof ww_proof_plain
+      COMMENT "Checking what a program ${checked} builds leaves out"
+      VERBATIM)
+  endforeach()
 endif()
 
 # The standard library, compiled once as the build's last step and attached to ww.exe, so
 # that no script compiles it or checks it again (D145). Off, ww compiles it at each start.
 option(WW_ATTACH_PRELUDE "Attach the compiled standard library to ww.exe" ${ww_runs_here})
 if(WW_ATTACH_PRELUDE)
-  add_custom_command(TARGET ww POST_BUILD
-    COMMAND $<TARGET_FILE:ww> --attach-prelude $<TARGET_FILE_DIR:ww>/ww-attached.exe
-    COMMAND ${CMAKE_COMMAND} -E rename $<TARGET_FILE_DIR:ww>/ww-attached.exe $<TARGET_FILE:ww>
-    COMMENT "Attaching the compiled standard library"
-    VERBATIM)
+  foreach(linked ww ff)
+    add_custom_command(TARGET ${linked} POST_BUILD
+      COMMAND $<TARGET_FILE:${linked}> --attach-prelude $<TARGET_FILE_DIR:${linked}>/${linked}-attached.exe
+      COMMAND ${CMAKE_COMMAND} -E rename $<TARGET_FILE_DIR:${linked}>/${linked}-attached.exe $<TARGET_FILE:${linked}>
+      COMMENT "Attaching the compiled standard library to ${linked}"
+      VERBATIM)
+  endforeach()
 endif()
