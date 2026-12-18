@@ -8,6 +8,7 @@
 
 #include <charconv>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <functional>
@@ -1077,16 +1078,55 @@ struct StoreHeld {
     Store& store;
 };
 
-// A pool's lists handed to the store, each whole (blocks of 16 bytes and more: a batch needs two words).
+// A list is set aside whole as a segment once it has this many blocks, about 16 KB, so that no
+// batch in the store is more (o-thread-cost). Taken whole, a batch went with
+// the one thread that needed a block of its size first, however few it then used, and every other
+// thread that wanted one while it had it cut new memory: a thread that has handed back its result
+// still has its lists until its very last step, so each thread started cut a few new blocks, and
+// one batch of 64-byte blocks reached 42 MB. Splitting batches as they were taken walked every
+// block once more: 10% slower at making small objects, 17% at strings, on intel. Counted as blocks
+// are given, a list is cut with nothing walked.
+constexpr uint32_t sealAt(size_t k) { return k == 0 ? UINT32_MAX : static_cast<uint32_t>(std::max<size_t>(4, 16384 / (k << 4))); }
+constexpr auto kSealAt = [] {
+    std::array<uint32_t, kClasses> at{};
+    for (size_t k = 0; k < kClasses; k++) at[k] = sealAt(k);
+    return at;
+}();
+
+// A segment's count of blocks (at least as many as it has) kept in its second block's second
+// word, where it has one: free, and the next block taken from it.
+inline void writeCount(Batch* b, uint32_t count) noexcept {
+    if (b->next != nullptr) reinterpret_cast<Batch*>(b->next)->nextBatch = reinterpret_cast<Batch*>(static_cast<uintptr_t>(count));
+}
+inline uint32_t readCount(const Batch* b) noexcept {
+    return b->next == nullptr ? 1u : static_cast<uint32_t>(reinterpret_cast<uintptr_t>(reinterpret_cast<const Batch*>(b->next)->nextBatch));
+}
+
+// A list set aside as a segment of its pool (blocks of 16 bytes and more: a batch needs two words).
+inline void seal(Pool& p, size_t k) noexcept {
+    auto* b = reinterpret_cast<Batch*>(p.free[k]);
+    writeCount(b, p.given[k]);
+    b->nextBatch = reinterpret_cast<Batch*>(p.sealed[k]);
+    p.sealed[k] = reinterpret_cast<FreeBlock*>(b);
+    p.free[k] = nullptr;
+    p.given[k] = 0;
+}
+
+// A pool's lists and segments handed to the store (blocks of 16 bytes and more): its segments as
+// they are, its list as one more, each at most kSealAt's blocks. The segments are joined
+// to the store's batches at their last, found before the store is held.
 void share(Pool& p) noexcept {
     for (size_t k = 1; k < kClasses; k++) {
-        auto* b = reinterpret_cast<Batch*>(p.free[k]);
-        if (b == nullptr) continue;
-        p.free[k] = nullptr;
+        if (p.free[k] != nullptr) seal(p, k);
+        auto* first = reinterpret_cast<Batch*>(p.sealed[k]);
+        if (first == nullptr) continue;
+        p.sealed[k] = nullptr;
+        Batch* last = first;
+        while (last->nextBatch != nullptr) last = last->nextBatch;
         Store& s = stores[k];
         StoreHeld hold(s);
-        b->nextBatch = s.batches;
-        s.batches = b;
+        last->nextBatch = s.batches;
+        s.batches = first;
     }
 }
 
@@ -1179,11 +1219,21 @@ void* take(size_t size) {
     Pool& p = ownPool();
     if (FreeBlock* block = p.free[k]) {
         p.free[k] = block->next;
+        p.given[k]--;
         return block;
     }
-    // Blocks handed over (shareFreed), before new memory.
+    // This pool's own segments, then blocks handed over (shareFreed), before new memory. Its count
+    // starts again here: native code takes from the list without counting.
+    p.given[k] = 0;
     if (k != 0) {
-        if (FreeBlock* block = takeBatch(k)) {
+        FreeBlock* block = p.sealed[k];
+        if (block != nullptr) {
+            p.sealed[k] = reinterpret_cast<FreeBlock*>(reinterpret_cast<Batch*>(block)->nextBatch);
+        } else {
+            block = takeBatch(k);
+        }
+        if (block != nullptr) {
+            p.given[k] = readCount(reinterpret_cast<Batch*>(block)) - 1;
             p.free[k] = block->next;
             return block;
         }
@@ -1195,6 +1245,7 @@ void* take(size_t size) {
             auto* rest = reinterpret_cast<FreeBlock*>(p.cut);
             rest->next = p.free[1];
             p.free[1] = rest;
+            p.given[1]++;
             p.cut += 16;
         }
         auto* chunk = static_cast<uint8_t*>(std::malloc(kChunk));  // 16-byte aligned, as malloc's are
@@ -1223,6 +1274,7 @@ void give(void* p, size_t size) noexcept {
     auto* block = static_cast<FreeBlock*>(p);
     block->next = own.free[k];
     own.free[k] = block;
+    if (++own.given[k] >= kSealAt[k]) seal(own, k);
 #endif
 }
 

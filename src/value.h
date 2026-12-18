@@ -77,6 +77,11 @@ struct Pool {
     uint8_t* cut = nullptr;
     uint8_t* cutEnd = nullptr;
     Pool* nextOrphan = nullptr;
+    // After the fields native code reads: each list's full segments set aside (give), each a batch
+    // as the store's (value.cpp), and the blocks on each list, counted as they are given and taken
+    // (native code takes without counting: at least as many as are on it).
+    FreeBlock* sealed[kClasses] = {};
+    uint32_t given[kClasses] = {};
 };
 // This thread's pool (made where it has none); null in the builds where every object is the system's (ASan).
 Pool* threadPool();
