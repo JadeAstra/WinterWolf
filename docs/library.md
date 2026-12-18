@@ -22,6 +22,9 @@ is an environment variable's value, or null where it is not set (on Windows, wha
 case of its name, as the system has it); `Program.processId` is its own process id and
 `System.hostName` the computer's name. In a sandbox there are no variables, the id is 1 and
 the computer is called `sandbox`.
+`Program.output` and `Program.errors` are its output and errors as Writers, and `Program.input` its
+standard input as a Reader, read as bytes come (`read(count)`) or a line at a time; it reads ahead,
+so a program reads its input by it or by `input()`, not both. In a sandbox it is at its end.
 
 **The machine:** `System` says what belongs to the machine rather than the program:
 `System.os` (`OperatingSystem.windows`, `linux` or `macos`), `System.architecture`

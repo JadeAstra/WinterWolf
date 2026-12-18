@@ -20,6 +20,7 @@
 
 #include "parser.h"
 #include "vm.h"
+#include "debug.h"
 
 #include "section_compiler.h"  // last: this file's own code goes in its section (D161)
 
@@ -90,6 +91,8 @@ struct Local {
     bool alias = false;
     // The frame's place its value is kept in (M6.7 step 6, D149); -1 for none.
     int place = -1;
+    // Its line in its function's FunctionProto::debugLocals, under the debugger; -1 for none.
+    int debugIndex = -1;
 };
 
 // What an initializer is certain to evaluate to: a TypeId, kStaticNull, or 0 if only
@@ -439,8 +442,20 @@ struct FunctionState {
     void add(Local local) {
         local.slot = slotTop++;
         local.owner = owner;
+        debugNamed(local);
         locals.push_back(std::move(local));
     }
+    // Under the debugger, a local named for it from here on: not its hidden ones ("" and "(...)"),
+    // nor those of an inline function's body copied in from elsewhere (debugHidden).
+    void debugNamed(Local& local) {
+        if (debugging && !debugHidden && proto != nullptr && !local.name.empty() && local.name[0] != '(') {
+            local.debugIndex = static_cast<int>(proto->debugLocals.size());
+            proto->debugLocals.push_back(FunctionProto::DebugLocal{local.name, local.slot, static_cast<uint32_t>(proto->code.size())});
+        }
+    }
+    // The code being compiled is an inline function's body, its lines the call's (lineFixed_): its
+    // locals are not the debugger's to show, though a lambda's given in the call are.
+    bool debugHidden = false;
 
     int scopeDepth = 0;
     LoopState* loop = nullptr;
@@ -612,6 +627,9 @@ class ModuleCompiler {
 public:
     ModuleCompiler(CompilerSession& session, std::string file, std::string directory, Namespace* ns, std::string fileKey)
         : session_(session), file_(std::move(file)), directory_(std::move(directory)), ns_(ns), fileKey_(std::move(fileKey)), homeFile_(fileKey_) {
+        // Under the debugger its functions say the whole path of their file, as an editor's
+        // breakpoints do: a name alone may be another folder's file's too.
+        if (debugging && !fileKey_.empty() && fileKey_[0] != '<') file_ = fileKey_;
         session_.fileNames_[fileKey_] = file_;
     }
 
@@ -1253,6 +1271,7 @@ private:
         frame_ = s.frame;
         fs_->owner = s.owner;
         lineFixed_ = s.lineFixed;
+        fs_->debugHidden = s.lineFixed >= 0;
         inlinedBody_ = s.inlinedBody;
         noteRights();
     }
@@ -1290,6 +1309,7 @@ private:
         named.slot = slot;
         named.owner = fs_->owner;
         named.alias = true;
+        fs_->debugNamed(named);
         fs_->locals.push_back(std::move(named));
     }
 
@@ -2284,6 +2304,7 @@ private:
         fs_->scopeDepth--;
         std::vector<Local>& locals = fs_->locals;
         while (!locals.empty() && locals.back().depth > fs_->scopeDepth) {
+            endDebugLocal(locals.back());
             if (!locals.back().alias) {
                 emit(locals.back().isCaptured ? Op::CloseUpvalue : Op::Pop);
                 fs_->slotTop--;
@@ -2293,6 +2314,12 @@ private:
     }
 
     int slotOf(int local) const { return fs_->locals[static_cast<size_t>(local)].slot; }
+
+    // Where a local's name stops being the debugger's: here, as its scope ends.
+    void endDebugLocal(const Local& local) {
+        if (local.debugIndex >= 0 && fs_->proto != nullptr && static_cast<size_t>(local.debugIndex) < fs_->proto->debugLocals.size())
+            fs_->proto->debugLocals[static_cast<size_t>(local.debugIndex)].end = static_cast<uint32_t>(code().size());
+    }
 
     // Adds a local whose value is (or is about to be) on top of the stack. Returns its place
     // among the function's locals; slotOf() gives the stack slot.
@@ -8404,6 +8431,7 @@ private:
         std::vector<Local>& locals = fs_->locals;
         int count = 0;
         while (!locals.empty() && locals.back().depth > fs_->scopeDepth) {
+            endDebugLocal(locals.back());
             if (!locals.back().alias) {
                 fs_->slotTop--;
                 count++;
@@ -10067,6 +10095,16 @@ void CompilerSession::planReuse() {
     for (const auto& [file, directory] : directoryOf_)
         // Not a worker's script, nor a script's units (<script>, <contract>...): only files are kept.
         if (inFolders.count(file) == 0 && file.rfind("<", 0) != 0) units.emplace_back("file:" + file, std::vector<std::string>{file});
+    // Under the debugger, the program's own files (those in the main file's folder or below it) are
+    // compiled again, with their locals' names (FunctionProto::debugLocals), which no kept unit has.
+    if (debugging && !mainKey_.empty()) {
+        const std::string folder = std::filesystem::path(mainKey_).parent_path().string();
+        std::erase_if(units, [&](const auto& unit) {
+            for (const std::string& file : unit.second)
+                if (file.rfind(folder, 0) == 0) return true;
+            return false;
+        });
+    }
     // Each unit's kept entry read first, a few at a time: reading a file takes the system a while,
     // and 276 of them one after another were about 15 ms of a start after a one-line change
     // (2026-11-09). Then each planned, in order, by this thread alone.
@@ -10487,6 +10525,8 @@ void CompilerSession::predeclare(Namespace& ns, const std::string& fileKey, cons
         entry.isProperty = property;
         if (fn != nullptr) entry.firstSignature = signatureText(*fn);
         if (fn != nullptr) entry.keys = {formKey(*fn)};
+        // Under the debugger, a file's vals and vars are shown with its frames.
+        if (debugging && at.kind == StmtKind::Var && !fileKey.empty() && fileKey[0] != '<') debug::noteGlobal(fileKey, name, entry.slot);
         entry.returnType = 0;
         if (fn != nullptr && !shell) {
             const TypeAnnotation& result = fn->returnType;

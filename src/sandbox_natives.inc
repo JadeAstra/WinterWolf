@@ -413,6 +413,7 @@
 {"io.socketTimeout", SandboxClass::Inside, "the sandbox's own sockets only"},
 {"io.spawn", SandboxClass::Refused, "start the system's programs"},
 {"io.standard", SandboxClass::Harmless, ""},
+{"io.standardInput", SandboxClass::Inside, "a sandbox's standard input is empty, as input() reads it"},
 {"io.sync", SandboxClass::Inside, "the sandbox's own streams only: a RandomAccessFile on its files"},
 {"io.write", SandboxClass::Inside, "the sandbox's own streams only, and the program's own output"},
 {"io.writeAt", SandboxClass::Inside, "the sandbox's own streams only: a RandomAccessFile on its files"},

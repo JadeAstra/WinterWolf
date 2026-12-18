@@ -24,6 +24,7 @@
 #include "run.h"
 #include "vm.h"
 #include "profile.h"
+#include "debug.h"
 #include "native/native.h"
 #include "native/arm64.h"
 #include "native/x64.h"
@@ -31,6 +32,7 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#include <fcntl.h>
 #include <io.h>
 #include <windows.h>
 #else
@@ -471,6 +473,15 @@ const HelpEntry kHelp[] = {
      "and picture out.png. They are one to a line in the file, or between semicolons after -e. Each is written out\n"
      "with what it found; one that cannot be done says why and ends the program with exit code 1. Jade's Driver\n"
      "does them (lib/Jade/Drive.ww), and a test can use one itself."},
+    {"dap", "", 0, "ww dap", "ww dap", "the debugger, for an editor: the Debug Adapter Protocol on standard input and output",
+     "Speaks the Debug Adapter Protocol on standard input and output, as an editor (VS Code) starts a debugger: its\n"
+     "launch runs a program with ww debug, stopping at breakpoints, stepping, and showing the stack and the values of\n"
+     "its variables (lib/Debugger, docs/debugger.md). A launch names the program (\"program\") and may give it\n"
+     "arguments (\"args\"), a folder to run in (\"cwd\") and stop at its start (\"stopOnEntry\")."},
+    {"debug", "", 0, "ww debug --connect <socket> <file> [args...]", "ww debug --connect <socket> <file>", "run a program under the debugger (ww dap starts it)",
+     "Runs the file under the debugger that listens at the Unix domain socket named: it waits for its breakpoints,\n"
+     "then runs with no native code, every instruction looked at first, stopping where it is told to. ww dap starts\n"
+     "it, and is what an editor talks to."},
     {"build", "", 0, "ww build <file> [-o <out>] [--exe] [--windowed] [--icon <file.ico>]", "ww build <file> [options]", "compile a source file to a bytecode file or a program",
      "Compiles the file and what it imports. By itself, into a bytecode file (<file>.wwc), which ww runs; with --exe,\n"
      "--windowed or --icon, or -o naming an .exe, into a program of its own, which runs with no ww: it carries what\n"
@@ -950,7 +961,7 @@ int loadProgram(const std::string& path, VM& vm, CompilerSession*& session, Prog
             readProgram(*programOwner, vm, data);
             program = programOwner.get();
             session = nullptr;
-        } else if (std::string kept; timed(compileTimes.cacheCheck, [&] { return cachedProgram(path, kept, builtInLibraries(), librariesKey()); }) &&
+        } else if (std::string kept; !debugging && timed(compileTimes.cacheCheck, [&] { return cachedProgram(path, kept, builtInLibraries(), librariesKey()); }) &&
                                       timed(compileTimes.cacheRead, [&] { return loadKept(vm, kept, programOwner); })) {
             // Nothing it was made from has changed since it was kept: it starts at once (D145).
             program = programOwner.get();
@@ -977,7 +988,8 @@ int loadProgram(const std::string& path, VM& vm, CompilerSession*& session, Prog
             const Program* made = program;
             // One that compiles code into itself is kept with what it was compiled from (above).
             if (namesGlobal(*made, {"Compiler"}, true)) session->keepSourcesIn(session->program);
-            keepProgram(path, session->sourcesRead(), session->foldersRead(), [made] {
+            // (Not one compiled for the debugger, its own files compiled again for it.)
+            if (!debugging) keepProgram(path, session->sourcesRead(), session->foldersRead(), [made] {
                 std::ostringstream image;
                 writeProgram(*made, image);
                 return image.str();
@@ -1877,6 +1889,48 @@ int dispatch(const std::vector<std::string>& given) {
             return kExitUsage;
         }
         return runFile(args[1], std::vector<std::string>(args.begin() + 2, args.end()));
+    }
+
+    if (command == "debug") {
+        // ww debug --connect <socket> <file> [args...]: started by ww dap, which listens at the
+        // socket (src/debug.cpp). The program waits there for its breakpoints, then runs.
+        if (args.size() < 4 || args[1] != "--connect") {
+            std::cerr << "ww: usage: ww debug --connect <socket> <file> [args...] (ww dap starts it)\n";
+            return kExitUsage;
+        }
+        debugging = true;
+        std::string why;
+        if (!debug::connect(args[2], why)) {
+            std::cerr << "ww: debug: " << why << "\n";
+            return kExitUsage;
+        }
+        const int code = runFile(args[3], std::vector<std::string>(args.begin() + 4, args.end()));
+        debug::ended(code);
+        return code;
+    }
+
+    if (command == "dap") {
+        // The Debug Adapter Protocol's side, on standard input and output, for an editor
+        // (lib/Debugger): a program of the libraries ww carries, compiled as it starts.
+        VM vm;
+        vm.scriptArgs = std::vector<std::string>(args.begin() + 1, args.end());
+        CompilerSession session(vm);
+        session.libraryPaths = libraryPaths();
+        int module;
+        try {
+            module = session.compileSource("import Debugger.*\nDebugAdapter.serve()\n", "<dap>", ".");
+        } catch (const CompileError& e) {
+            std::cerr << e.format() << "\n";
+            return kExitCompileError;
+        }
+#ifdef _WIN32
+        // The protocol counts bytes: its line ends go out as written, not made \r\n.
+        std::cout.flush();
+        _setmode(_fileno(stdout), _O_BINARY);
+#endif
+        vm.load(session.program);
+        setSelfCommand({executablePath().string(), "dap"});
+        return runProgram(vm, session.program, module);
     }
 
     if (command == "drive") {

@@ -182,6 +182,7 @@
 {"__io.socketTimeout", "*"},
 {"__io.spawn", "*"},
 {"__io.standard", ""},
+{"__io.standardInput", ""},
 {"__io.sync", "*"},
 {"__io.write", "*"},
 {"__io.writeAt", "*"},

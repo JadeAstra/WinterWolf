@@ -2851,6 +2851,31 @@ void registerIo(VM& vm) {
         return Value::integer(which == 1 ? kStandardOutput : kStandardError);
     });
 
+    // standardInput(): the program's standard input as a stream of its own, for a Reader that
+    // reads it byte by byte (Program.input; a debug adapter's messages say how many bytes they
+    // are). A copy of the system's handle: closing it leaves the program's. In a sandbox, one at
+    // its end, as input() reads there.
+    def("standardInput", 0, 0, [](VM& vm, int, Value*) -> Value {
+        auto made = std::make_shared<Stream>(Stream::Kind::Pipe);
+        if (vm.currentHost().isSandbox()) {
+            made->ended = true;
+            return Value::integer(keep(vm, std::move(made)));
+        }
+#ifdef _WIN32
+        HANDLE own = INVALID_HANDLE_VALUE;
+        const HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+        if (in == nullptr || in == INVALID_HANDLE_VALUE ||
+            !DuplicateHandle(GetCurrentProcess(), in, GetCurrentProcess(), &own, 0, FALSE, DUPLICATE_SAME_ACCESS))
+            made->ended = true;
+        else
+            made->handle = own;
+#else
+        made->fd = ::dup(0);
+        if (made->fd < 0) made->ended = true;
+#endif
+        return Value::integer(keep(vm, std::move(made)));
+    });
+
     // ---- Processes ----
 
     // spawn(command, directory, input, output, error, environment, limits): starts a program. Gives

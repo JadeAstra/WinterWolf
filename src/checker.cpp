@@ -14596,6 +14596,9 @@ bool Checker::inlineCall(const Node& call, InlineCall& out) const {
     }
     const FuncInfo* f = found->second.fn;
     if (f->decl == nullptr || f->unit == nullptr) return false;
+    // Under the debugger a small function is called, not put in place: it has a frame of its own
+    // to stop in, with its parameters and `this` (an inline one is still put in place).
+    if (debugging && found->second.automatic) return false;
     out.fn = f->decl;
     out.paramOf = found->second.paramOf;
     out.fileKey = f->unit->fileKey;

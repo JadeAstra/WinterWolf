@@ -4,6 +4,7 @@
 
 #include "builtins.h"  // addOverflows and the like (D27)
 #include "profile.h"  // ww --profile
+#include "debug.h"  // ww debug (WinterWerewolf part E1)
 
 #include <algorithm>
 #include <chrono>
@@ -6738,12 +6739,27 @@ struct TailTable {
     static TailFn nativeFirstEntry() { return &VM::nativeFirst; }
     static TailFn nativeCallEntry() { return &VM::nativeCall; }
     static TailFn nativeReturnEntry() { return &VM::nativeReturn; }
+    static TailFn debugEntry() { return &VM::debugStep; }
 };
 namespace {
 // Writes into run code each instruction's function (D160), as the code is made: the functions,
 // unlike run()'s labels, are known before anything runs, so nothing is left to the loop.
 void addressCode(FunctionProto& f) {
     const TailFn* const table = TailTable::get();
+    if (debugging) {
+        // Under the debugger, every instruction goes by debugStep, which knows its own by its
+        // opcode; no native code is made, so no word says nativeFirst or the like.
+        const TailFn step = TailTable::debugEntry();
+        for (size_t at = 0; at < f.run.size();) {
+            const char* name = nullptr;
+            const size_t size = runSize(f.run, at + kThreaded, name);
+            std::memcpy(f.run.data() + at, &step, kThreaded);
+            at += kThreaded + size;
+        }
+        debug::marksMade(f);
+        f.addressed.done.store(true, std::memory_order_release);
+        return;
+    }
     for (size_t at = 0; at < f.run.size();) {
         const char* name = nullptr;
         const size_t size = runSize(f.run, at + kThreaded, name);
@@ -9201,6 +9217,25 @@ WW_TAIL_FN int VM::nativeCall(WW_TAIL_PARAMS) {
     const TailFn to_ = TailTable::get()[static_cast<size_t>(opAt(ip + kThreaded))];
     sp_ = sp;
     frame->ip = ip += kThreaded + kOpBytes;
+    [[clang::musttail]] return (this->*to_)(WW_TAIL_ARGS);
+}
+
+// Under the debugger (addressCode), each instruction's function: where the instruction is marked
+// for what the debugger wants now (debug::want: a breakpoint, a line's start while stepping,
+// anything while a pause is asked for), the debugger looks, and may stop the thread there; the
+// marks made again first where the breakpoints changed since they were made. Then the
+// instruction's own function, as its opcode says.
+WW_TAIL_FN int VM::debugStep(WW_TAIL_PARAMS) {
+    FunctionProto& f = *const_cast<FunctionProto*>(frame->closure->proto);
+    const size_t at = static_cast<size_t>(ip - code) - (kThreaded + kOpBytes);
+    if (std::atomic_ref<uint32_t>(f.debugVersion).load(std::memory_order_relaxed) != debug::version.load(std::memory_order_relaxed)) [[unlikely]]
+        debug::marksMade(f);
+    if ((std::atomic_ref<uint8_t>(f.debugMarks[at]).load(std::memory_order_relaxed) & debug::want.load(std::memory_order_relaxed)) != 0) [[unlikely]] {
+        sp_ = sp;
+        debug::at(*this, frame, at);
+    }
+    const TailFn to_ = TailTable::get()[static_cast<size_t>(opAt(ip - kOpBytes))];
+    sp_ = sp;
     [[clang::musttail]] return (this->*to_)(WW_TAIL_ARGS);
 }
 

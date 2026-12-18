@@ -1753,6 +1753,8 @@ private:
     // and the lock is not handed to another thread.
     int keyCalls_ = 0;
     friend struct KeyCall;
+    // The debugger (src/debug.cpp), which reads a stopped thread's frames and values.
+    friend struct DebugAccess;
     // FIELD_DESTINATION's place (vm.cpp), for the loop in every build and for native code.
     static Value fieldDestinationOf(const Value& obj, const ObjString* name) noexcept;
 #if WW_TAIL_CALLS
@@ -1775,6 +1777,9 @@ private:
     // return, where the frame holds what its locals are.
     WW_TAIL_FN int nativeCall(WW_TAIL_PARAMS);
     WW_TAIL_FN int nativeReturn(WW_TAIL_PARAMS);
+    // Under the debugger (`ww debug`, src/debug.cpp), every instruction's function: what the
+    // debugger stops at looked at first (debug::at, where it is marked), then the instruction's own.
+    WW_TAIL_FN int debugStep(WW_TAIL_PARAMS);
     // A value of a value type in a box, made for a region (RegionContext::makeBox): its bytes
     // zero; null where a collection is due (the region leaves the making to the VM).
     static void* boxForRegion(void* vm, const void* cls);

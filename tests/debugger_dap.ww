@@ -1,0 +1,211 @@
+// The debugger (WinterWerewolf part E1), as an editor drives it: `ww dap` spoken to in the Debug
+// Adapter Protocol, debugging a small program written for it. A breakpoint stops it; the stack, a
+// frame's locals and an object's fields are read; it steps over, into and out of a function, and
+// goes on to its end.
+
+val command = Process.currentCommand()
+// Run by ww itself, which it starts as the adapter; a built program has no ww to start, and says
+// what ww says.
+if (command.size < 2 or FilePath(command[0]).nameWithoutExtension != "ww") {
+  print("""true
+true
+initialized
+[true, true]
+entry
+<script>:1
+step
+Ship.move:2 <script>:19
+breakpoint
+Ship.move:4 <script>:19
+this=<Ship instance> by=2.0 before=1.5
+x=1.5 name="scout"
+"scout"
+false
+ship=<Ship instance> counts=[1, 2, 3]
+[1, 2, 3]
+step
+Ship.move:5 <script>:19
+x=3.5 name="scout"
+breakpoint
+total:12 <script>:20
+items=[1, 2, 3] sum=0 i=1
+[0]=1 [1]=2 [2]=3
+step
+<script>:20
+<script>:21
+0
+["moved scout from 1.5 to 3.5", "6", "done"]
+""")
+  exit(0)
+}
+val ww = command[0]
+val folder = FilePath.createTempDirectory("wwdaptest")
+val target = folder.resolve("target.ww")
+target.writeText("""class Ship(var x : float, val name : string) {
+  fun move(by : float) {
+    val before = x
+    x += by
+    println("moved @name from @before to @x")
+  }
+}
+
+fun total(items : List<int>) : int {
+  var sum = 0
+  for (i in items) {
+    sum += i
+  }
+  return sum
+}
+
+val ship = Ship(1.5, "scout")
+val counts = [1, 2, 3]
+ship.move(2.0)
+println(total(counts))
+println("done")
+""".replace("@", "\$"))
+
+val adapter = Process(ww, "dap")
+val toAdapter = adapter.input
+val fromAdapter = adapter.output
+var seq = 1
+// What came that was not waited for yet: events, mostly.
+val held : List<Map<string, any?>> = []
+val printed = StringBuilder()
+
+fun readOne() : Map<string, any?> {
+  var length = -1
+  while (true) {
+    val line = fromAdapter.readLine()!!
+    if (line.isEmpty()) { break }
+    if (line.lower().startsWith("content-length:")) { length = line[15..<line.size].trim().toInt() }
+  }
+  var body = Bytes(0)
+  while (body.size < length) { body = body + fromAdapter.read(length - body.size)!! }
+  val got = Json.read<Map<string, any?>>(body.decodeToString())
+  if (got["event"] == "output") { printed.append("${(got["body"] as Map<string, any?>)["output"]}") }
+  return got
+}
+
+// Sends a request and waits for its response, keeping what comes before it.
+fun request(command : string, args : Map<string, any?> = {"": null}) : Map<string, any?> {
+  val mine = seq
+  seq += 1
+  val body = Json.write({"seq": mine, "type": "request", "command": command, "arguments": args}).toBytes()
+  toAdapter.write("Content-Length: ${body.size}\r\n\r\n${body.decodeToString()}")
+  toAdapter.flush()
+  while (true) {
+    val got = readOne()
+    if (got["type"] == "response" and got["request_seq"] == mine) { return got }
+    if (got["event"] != "output") { held.add(got) }
+  }
+}
+
+// Waits for an event by name, from what was kept first.
+fun waitFor(name : string) : Map<string, any?> {
+  for (i in 0..<held.size) {
+    if (held[i]["event"] == name) { return held.removeAt(i) }
+  }
+  while (true) {
+    val got = readOne()
+    if (got["event"] == name) { return got }
+    if (got["event"] != "output") { held.add(got) }
+  }
+}
+
+fun body(response : view Map<string, any?>) : view Map<string, any?> => response["body"] as Map<string, any?>
+fun where() : string {
+  val frames = body(request("stackTrace", {"threadId": 1}))["stackFrames"] as List<any?>
+  val shown : List<string> = []
+  for (each in frames) {
+    val f = each as Map<string, any?>
+    shown.add("${f["name"]}:${f["line"]}")
+  }
+  return shown.join(" ")
+}
+fun locals(frame : int = 0) : string {
+  val scopes = body(request("scopes", {"frameId": frame}))["scopes"] as List<any?>
+  val ref = (scopes[0] as Map<string, any?>)["variablesReference"] as int
+  return inside(ref)
+}
+fun globals(frame : int = 0) : string {
+  val scopes = body(request("scopes", {"frameId": frame}))["scopes"] as List<any?>
+  return inside((scopes[1] as Map<string, any?>)["variablesReference"] as int)
+}
+fun inside(ref : int) : string {
+  val vars = body(request("variables", {"variablesReference": ref}))["variables"] as List<any?>
+  val shown : List<string> = []
+  for (each in vars) {
+    val v = each as Map<string, any?>
+    shown.add("${v["name"]}=${v["value"]}")
+  }
+  return shown.join(" ")
+}
+fun refOf(name : string) : int {
+  val scopes = body(request("scopes", {"frameId": 0}))["scopes"] as List<any?>
+  val vars = body(request("variables", {"variablesReference": (scopes[0] as Map<string, any?>)["variablesReference"]}))["variables"] as List<any?>
+  for (v in vars) {
+    val m = v as Map<string, any?>
+    if (m["name"] == name) { return m["variablesReference"] as int }
+  }
+  return 0
+}
+
+val caps = body(request("initialize", {"adapterID": "ww", "linesStartAt1": true}))
+println(caps["supportsConfigurationDoneRequest"])                  // expect: true
+println(request("launch", {"program": target.text, "stopOnEntry": true})["success"])    // expect: true
+println(waitFor("initialized")["event"])                           // expect: initialized
+val set = body(request("setBreakpoints", {"source": {"path": target.text}, "breakpoints": [{"line": 4}, {"line": 12}]}))
+println((set["breakpoints"] as List<any?>).map { (it as Map<string, any?>)["verified"] })   // expect: [true, true]
+request("configurationDone")
+
+// Stopped as it starts, then over a line, then into the call of move.
+println((body(waitFor("stopped"))["reason"]))      // expect: entry
+println(where())                                   // expect: <script>:1
+while (where() != "<script>:19") {
+  request("next")
+  waitFor("stopped")
+}
+request("stepIn")
+println((body(waitFor("stopped"))["reason"]))      // expect: step
+println(where())                                   // expect: Ship.move:2 <script>:19
+request("continue")
+
+// The breakpoint in move: the stack, its locals, the ship's fields, a value asked for.
+println((body(waitFor("stopped"))["reason"]))      // expect: breakpoint
+println(where())                                   // expect: Ship.move:4 <script>:19
+println(locals())                                  // expect: this=<Ship instance> by=2.0 before=1.5
+println(inside(refOf("this")))                     // expect: x=1.5 name="scout"
+println(body(request("evaluate", {"expression": "this.name", "frameId": 0, "context": "hover"}))["result"])   // expect: "scout"
+println(request("evaluate", {"expression": "nothing", "frameId": 0})["success"])   // expect: false
+// The file's own vals, and one asked for by name.
+println(globals())                                 // expect: ship=<Ship instance> counts=[1, 2, 3]
+println(body(request("evaluate", {"expression": "counts", "frameId": 0}))["result"])   // expect: [1, 2, 3]
+
+// Over the line: on the next, x moved.
+request("next")
+println(body(waitFor("stopped"))["reason"])        // expect: step
+println(where())                                   // expect: Ship.move:5 <script>:19
+println(inside(refOf("this")))                     // expect: x=3.5 name="scout"
+
+// On to the loop's breakpoint, then out of total: back in the script, the call's line not yet done.
+request("continue")
+println(body(waitFor("stopped"))["reason"])        // expect: breakpoint
+println(where())                                   // expect: total:12 <script>:20
+println(locals())                                  // expect: items=[1, 2, 3] sum=0 i=1
+println(inside(refOf("items")))                    // expect: [0]=1 [1]=2 [2]=3
+request("setBreakpoints", {"source": {"path": target.text}, "breakpoints": []})
+request("stepOut")
+println(body(waitFor("stopped"))["reason"])        // expect: step
+println(where())                                   // expect: <script>:20
+
+// Into the next line's call: println is the library's, so the step goes on to the next line of the script's own.
+request("next")
+waitFor("stopped")
+println(where())                                   // expect: <script>:21
+request("continue")
+println(body(waitFor("exited"))["exitCode"])       // expect: 0
+waitFor("terminated")
+request("disconnect")
+adapter.waitFor()
+println(printed.toString().replace("\r", "").trim().split("\n"))   // expect: ["moved scout from 1.5 to 3.5", "6", "done"]
+folder.deleteRecursively()

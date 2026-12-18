@@ -813,6 +813,18 @@ struct FunctionProto {
     // its run code is the one instruction Translate. Null once translated.
     const Program* untranslated = nullptr;
     std::vector<int> runLines;
+    // Under the debugger (`ww debug`, src/debug.cpp; WinterWerewolf part E1), and only then: its
+    // locals by name, each with its slot and the stack code it is declared over (`start` to `end`
+    // of `code`, UINT32_MAX to the end), as the compiler had them; and for each byte of `run`, what
+    // the debugger stops at there (debug.cpp's marks). Neither is written out.
+    struct DebugLocal {
+        std::string name;
+        int slot = 0;
+        uint32_t start = 0, end = UINT32_MAX;
+    };
+    std::vector<DebugLocal> debugLocals;
+    std::vector<uint8_t> debugMarks;
+    uint32_t debugVersion = 0;  // the breakpoints' version its marks were made for (debug::version)
     struct RunRights {
         uint32_t start, end;  // a range of `run`
         uint32_t which;       // the rights it has, in `rights`
@@ -1179,6 +1191,11 @@ size_t operandBytes(Op op);
 // Where the VM's instructions are functions (vm.cpp, M6.7), what writes each one's address into
 // run code as it is made; null where they are known only once the VM runs.
 extern void (*writeRunAddresses)(FunctionProto& f);
+// Whether this process runs its program under the debugger (`ww debug`, src/debug.cpp): set once,
+// before anything is compiled. Functions are then compiled with their locals' names
+// (FunctionProto::debugLocals), run with no native code, and every instruction goes by the
+// debugger first (VM::debugStep).
+extern bool debugging;
 // Native code (src/native/regions.cpp, M9.5), null where ww has none. As a function's run code
 // is finished, before its addresses are written: where its loops start (FunctionProto::
 // nativeHeads), true where it has any. The first time one of them starts (VM::nativeFirst):

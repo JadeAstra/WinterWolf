@@ -1,0 +1,345 @@
+// The debugger's adapter (WinterWerewolf part E1): what an editor such as VS Code talks to, in the
+// Debug Adapter Protocol, to debug a WinterWolf program. `ww dap` runs it, on its standard input
+// and output; docs/debugger.md says how an editor starts it.
+//
+// It starts the program as `ww debug --connect <socket> <program> <args>`, on a Unix domain socket
+// of its own, and passes on what the editor asks in the debugger's own line protocol (src/debug.h):
+// one JSON object a line each way, each command with an "id" its answer carries, events without.
+// What the program prints comes to the editor as its output.
+//
+//   editor --DAP over stdin/stdout--> ww dap --one line each--> ww debug (the program)
+//
+// The protocol's numbers: the program's threads by the numbers it gives them; a stack's frames by
+// their place on it, 0 the innermost, as long as the thread stays stopped; a frame's locals as
+// kScopes + its place, its file's vals and vars as kGlobals + its place; any other value's insides
+// by the number the program gave it.
+
+object DebugAdapter {
+  // A frame's locals, as the editor asks for them: kScopes + the frame's place; the vals and vars
+  // of its file, kGlobals + its place.
+  private const kScopes = 0x40000000
+  private const kGlobals = 0x30000000
+
+  private val toEditor = Lock()
+  private var seq = 1
+  private var program : Process? = null
+  private var agent : Socket? = null
+  private var folder : FilePath? = null
+  private val answers = Channel<Map<string, any?>>.unbounded()
+  private var nextId = 1
+  private var stopOnEntry = false
+  private var entered = false
+  private var ended = false
+  private var threads : Map<int, string> = {1: "main"}
+
+  // Serves the editor until it disconnects: what `ww dap` runs.
+  suspend fun serve() throws IOException | JsonParseException {
+    val input = Program.input
+    while (true) {
+      val message = readMessage(input)
+      if (message == null) { break }
+      try {
+        if (!handle(message)) { break }
+      } catch (e : Exception) {
+        respond(message, false, null, e.message ?: "$e")
+      }
+    }
+    finish()
+  }
+
+  // ---- The editor's side ----
+
+  // The next message from the editor: a header of lines, Content-Length among them, an empty
+  // line, then that many bytes of JSON. Null at the end of the input.
+  private fun readMessage(input : Reader) : Map<string, any?>? throws IOException | JsonParseException {
+    var length = -1
+    while (true) {
+      val line = input.readLine()
+      if (line == null) { return null }
+      if (line.isEmpty()) {
+        if (length >= 0) { break }
+        continue
+      }
+      val colon = line.indexOf(":")
+      if (colon > 0 and line[0..<colon].trim().lower() == "content-length") { length = line[colon + 1..<line.size].trim().toInt() }
+    }
+    var body = Bytes(0)
+    while (body.size < length) {
+      val part = input.read(length - body.size)
+      if (part == null) { return null }
+      body = body + part
+    }
+    return Json.read<Map<string, any?>>(body.decodeToString())
+  }
+
+  private fun send(message : Map<string, any?>) {
+    toEditor.useKey {
+      message["seq"] = seq
+      seq += 1
+      val body = Json.write(message).toBytes()
+      val out = Program.output
+      out.write("Content-Length: ${body.size}\r\n\r\n")
+      out.write(body.decodeToString())
+      out.flush()
+    }
+  }
+
+  private fun respond(request : Map<string, any?>, success : bool, body : Map<string, any?>? = null, message : string? = null) {
+    val response : Map<string, any?> = {"type": "response", "request_seq": request["seq"], "success": success, "command": request["command"]}
+    if (body != null) { response["body"] = body }
+    if (message != null) { response["message"] = message }
+    send(response)
+  }
+
+  private fun event(name : string, body : Map<string, any?>? = null) {
+    val message : Map<string, any?> = {"type": "event", "event": name}
+    if (body != null) { message["body"] = body }
+    send(message)
+  }
+
+  // What the program printed, as the editor's output.
+  private fun output(category : string, text : string) {
+    event("output", {"category": category, "output": text})
+  }
+
+  // One request; false once the editor is done with the adapter.
+  private suspend fun handle(request : Map<string, any?>) : bool throws IOException {
+    if (request["type"] != "request") { return true }
+    val command = request["command"] as string
+    var args : view Map<string, any?> = {"": null}
+    if (request["arguments"] is Map<string, any?>) { args = request["arguments"] as Map<string, any?> }
+    when (command) {
+      "initialize" -> {
+        respond(request, true, {
+          "supportsConfigurationDoneRequest": true,
+          "supportsEvaluateForHovers": true,
+          "supportsTerminateRequest": true,
+        })
+      }
+      "launch" -> {
+        launch(args)
+        respond(request, true)
+        // Ready for the breakpoints now that there is a program to give them to.
+        event("initialized")
+      }
+      "setBreakpoints" -> {
+        val source = args["source"] as Map<string, any?>
+        val path = "${source["path"]}"
+        val lines : List<int> = []
+        if (args["breakpoints"] is List<any?>) {
+          for (each in args["breakpoints"] as List<any?>) { lines.add((each as Map<string, any?>)["line"] as int) }
+        } else if (args["lines"] is List<any?>) {
+          for (each in args["lines"] as List<any?>) { lines.add(each as int) }
+        }
+        if (agent != null) { ask({"cmd": "breakpoints", "source": path, "lines": lines}) }
+        val shown : List<any?> = []
+        for (line in lines) { shown.add({"verified": agent != null, "line": line}) }
+        respond(request, true, {"breakpoints": shown})
+      }
+      "setExceptionBreakpoints" -> respond(request, true, {"breakpoints": []})
+      "configurationDone" -> {
+        if (agent != null) {
+          if (stopOnEntry) { ask({"cmd": "pause"}) }
+          ask({"cmd": "run"})
+        }
+        respond(request, true)
+      }
+      "threads" -> {
+        val shown : List<any?> = []
+        for (id in threads.keys.toList().sorted()) { shown.add({"id": id, "name": threads[id]}) }
+        respond(request, true, {"threads": shown})
+      }
+      "stackTrace" -> {
+        val got = ask({"cmd": "stack"})
+        val frames : List<any?> = []
+        if (got["frames"] is List<any?>) {
+          for (each in got["frames"] as List<any?>) {
+            val f = each as Map<string, any?>
+            val shown : Map<string, any?> = {"id": f["id"], "name": f["name"], "line": f["line"], "column": 1}
+            val source = "${f["source"]}"
+            if (!source.startsWith("<")) {
+              shown["source"] = {"name": FilePath(source).name, "path": source}
+            } else {
+              shown["presentationHint"] = "subtle"
+            }
+            frames.add(shown)
+          }
+        }
+        respond(request, true, {"stackFrames": frames, "totalFrames": frames.size})
+      }
+      "scopes" -> {
+        val frame = args["frameId"] as int
+        respond(request, true, {"scopes": [
+          {"name": "Locals", "presentationHint": "locals", "variablesReference": kScopes + frame, "expensive": false},
+          {"name": "Globals", "variablesReference": kGlobals + frame, "expensive": false},
+        ]})
+      }
+      "variables" -> {
+        val ref = args["variablesReference"] as int
+        val got = ref >= kScopes  ? ask({"cmd": "variables", "frame": ref - kScopes})
+                : ref >= kGlobals ? ask({"cmd": "globals", "frame": ref - kGlobals})
+                                  : ask({"cmd": "children", "ref": ref})
+        val shown : List<any?> = []
+        if (got["variables"] is List<any?>) {
+          for (each in got["variables"] as List<any?>) {
+            val v = each as Map<string, any?>
+            shown.add({"name": v["name"], "value": v["value"], "type": v["type"], "variablesReference": v["ref"]})
+          }
+        }
+        respond(request, true, {"variables": shown})
+      }
+      "evaluate" -> {
+        if (args["frameId"] == null) {
+          respond(request, false, null, "values are read while the program is stopped")
+        } else {
+          val got = ask({"cmd": "evaluate", "frame": args["frameId"], "expression": args["expression"]})
+          if (got["error"] != null) {
+            respond(request, false, null, "${got["error"]}")
+          } else {
+            val v = got["result"] as Map<string, any?>
+            respond(request, true, {"result": v["value"], "type": v["type"], "variablesReference": v["ref"]})
+          }
+        }
+      }
+      "continue" -> {
+        ask({"cmd": "continue"})
+        respond(request, true, {"allThreadsContinued": true})
+      }
+      "next" -> step(request, "next")
+      "stepIn" -> step(request, "stepIn")
+      "stepOut" -> step(request, "stepOut")
+      "pause" -> {
+        ask({"cmd": "pause"})
+        respond(request, true)
+      }
+      "disconnect", "terminate" -> {
+        respond(request, true)
+        return false
+      }
+      else -> respond(request, false, null, "'$command' is not something this debugger does")
+    }
+    return true
+  }
+
+  private suspend fun step(request : Map<string, any?>, how : string) throws IOException {
+    ask({"cmd": how})
+    respond(request, true)
+  }
+
+  // ---- The program's side ----
+
+  // Starts the program under `ww debug`, and waits for it to connect.
+  private fun launch(args : view Map<string, any?>) throws IOException {
+    val path = args["program"]
+    if (path == null) { throw IllegalArgumentException("launch needs \"program\": the .ww file to run") }
+    val programFile = FilePath("$path").absolute
+    stopOnEntry = args["stopOnEntry"] == true
+    val ww = args["ww"] != null ? "${args["ww"]}" : Process.currentCommand()[0]
+    val words : List<string> = [ww]
+    val debugging = args["noDebug"] != true
+    var server : ServerSocket? = null
+    if (debugging) {
+      val made = FilePath.createTempDirectory("wwdap")
+      folder = made
+      val socketPath = made.resolve("debug")
+      server = ServerSocket(socketPath)
+      words.addAll(["debug", "--connect", socketPath.text])
+    }
+    words.add(programFile.text)
+    if (args["args"] is List<any?>) {
+      for (each in args["args"] as List<any?>) { words.add("$each") }
+    }
+    val directory = args["cwd"] != null ? "${args["cwd"]}" : "${programFile.parent ?: FilePath(".")}"
+    val started = Process(words, directory = directory, input = Stream.discard)
+    program = started
+    forward(started.output, "stdout")
+    forward(started.error, "stderr")
+    Thread {
+      var code = -1
+      try { code = started.waitFor() } catch (e : IOException) {}
+      // Its output read to the end first, then the end told.
+      Thread.sleep(50.milliseconds)
+      try { programEnded(code) } catch (e : IOException) {}
+    }.start()
+    if (server != null) {
+      val connection = server.accept()
+      server.close()
+      agent = connection
+      Thread { listen(connection) }.start()
+    }
+  }
+
+  // What the program writes, to the editor as it comes, a line at a time where there are lines.
+  private fun forward(from : Reader, category : string) {
+    Thread {
+      try {
+        while (true) {
+          val part = from.read(4096)
+          if (part == null) { break }
+          output(category, part.decodeToString())
+        }
+      } catch (e : IOException) {}
+    }.start()
+  }
+
+  // The program's lines: answers to the asker, events to the editor.
+  private suspend fun listen(connection : Socket) {
+    try {
+      while (true) {
+        val line = connection.reader.readLine()
+        if (line == null) { break }
+        val got = Json.read<Map<string, any?>>(line)
+        if (got["id"] != null) {
+          answers.send(got)
+          continue
+        }
+        when (got["event"]) {
+          "stopped" -> {
+            val thread = got["thread"] as int
+            if (!(thread in threads.keys)) { threads[thread] = "thread $thread" }
+            var reason = "${got["reason"]}"
+            if (stopOnEntry and !entered and reason == "pause") { reason = "entry" }
+            entered = true
+            event("stopped", {"reason": reason, "threadId": thread, "allThreadsStopped": true})
+          }
+          "exited" -> programEnded(got["code"] as int)
+          else -> {}
+        }
+      }
+    } catch (e : IOException | JsonParseException) {}
+    // Gone: nothing more will be answered.
+    answers.send({"id": -1, "error": "the program has ended"})
+  }
+
+  // Asks the program and waits for its answer.
+  private suspend fun ask(command : Map<string, any?>) : Map<string, any?> throws IOException {
+    val connection = agent
+    if (connection == null) { return {"error": "no program is running"} }
+    val id = nextId
+    nextId += 1
+    command["id"] = id
+    connection.writer.write(Json.write(command) + "\n")
+    connection.writer.flush()
+    while (true) {
+      val got = answers.receive()
+      if (got["id"] == id or got["id"] == -1) { return got }
+    }
+  }
+
+  private fun programEnded(code : int) {
+    toEditor.useKey {
+      if (ended) { return }
+      ended = true
+    }
+    event("exited", {"exitCode": code})
+    event("terminated")
+  }
+
+  // The editor is done: the program ended with it, the socket's folder gone.
+  private fun finish() {
+    val running = program
+    if (running != null and running.isAlive) { running.kill() }
+    try { agent?.close() } catch (e : IOException) {}
+    folder?.deleteRecursively()
+  }
+}
