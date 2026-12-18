@@ -1,0 +1,29 @@
+// Objects one thread makes and another's collection frees come back to the thread that made them
+// (value.h, objectMemory: 2026-12-18, the test hub grew to 39 GB): a thread making strings while the
+// main thread collects again and again, in a program held to 400 MB, which it stays well within.
+// Before, every block freed went on the main thread's lists and the other thread cut new memory
+// for ever: past 400 MB within seconds.
+val arguments = Program.arguments
+if (arguments.size > 0 and arguments[0] == "--child") {
+  val stop = Atomic(false)
+  val rounds = Atomic(0)
+  val side = thread {
+    var n = 0
+    while (!stop.get()) {
+      val parts : List<string> = []
+      for (i in 0..<200) { parts.add("line $i of $n") }
+      n += 1
+      rounds.set(n)
+    }
+  }
+  val started = clock()
+  while (clock() - started < 6.0) { Program.collectGarbage() }
+  stop.set(true)
+  side.get()
+  println(rounds.get() > 10)
+} else {
+  val p = Process.run(Process.currentCommand() + ["--child"], limits = ProcessLimits(memory = 400 * 1024 * 1024), timeout = 60.seconds)
+  println(p.output.trim())                // expect: true
+  println(p.limitReached)                 // expect: null
+  println(p.exitCode)                     // expect: 0
+}

@@ -1054,6 +1054,51 @@ namespace {
 
 constexpr size_t kChunk = 256 * 1024;      // the memory new blocks are cut from, taken at a time
 
+// The store of the lists threads handed over (shareFreed), for each size: each a batch, its blocks
+// linked by `next`, the batches linked by their first block's second word. Taken from only when a
+// list is empty, so making and freeing blocks costs what it did. Behind a lock that needs no
+// constructor, as orphansLock.
+struct Batch {
+    FreeBlock* next;  // FreeBlock's own: the next block of the batch
+    Batch* nextBatch;
+};
+struct Store {
+    std::atomic_flag lock = ATOMIC_FLAG_INIT;
+    Batch* batches = nullptr;
+};
+constinit Store stores[kClasses];
+
+struct StoreHeld {
+    explicit StoreHeld(Store& s) : store(s) {
+        while (store.lock.test_and_set(std::memory_order_acquire)) {
+        }
+    }
+    ~StoreHeld() { store.lock.clear(std::memory_order_release); }
+    Store& store;
+};
+
+// A pool's lists handed to the store, each whole (blocks of 16 bytes and more: a batch needs two words).
+void share(Pool& p) noexcept {
+    for (size_t k = 1; k < kClasses; k++) {
+        auto* b = reinterpret_cast<Batch*>(p.free[k]);
+        if (b == nullptr) continue;
+        p.free[k] = nullptr;
+        Store& s = stores[k];
+        StoreHeld hold(s);
+        b->nextBatch = s.batches;
+        s.batches = b;
+    }
+}
+
+// A batch from the store, or null where it has none.
+FreeBlock* takeBatch(size_t k) noexcept {
+    Store& s = stores[k];
+    StoreHeld hold(s);
+    Batch* b = s.batches;
+    if (b != nullptr) s.batches = b->nextBatch;
+    return reinterpret_cast<FreeBlock*>(b);
+}
+
 // A thread's lists, and what is left of its chunk. Never freed: when its thread ends it is
 // handed to the next thread that wants one, with all that is on it. Made with malloc, as is
 // all the pool's own memory: every `new` in the program comes here, so the pool may not use one.
@@ -1077,6 +1122,7 @@ thread_local Pool* pool = nullptr;  // trivial, so that it may be read at any ti
 struct PoolRelease {
     ~PoolRelease() {
         if (pool == nullptr) return;
+        share(*pool);
         OrphansHeld hold;
         pool->nextOrphan = orphans;
         orphans = pool;
@@ -1106,6 +1152,12 @@ Pool& ownPool() {
 
 }  // namespace
 
+void shareFreed() noexcept {
+#ifndef WW_OBJECT_HEAP
+    if (pool != nullptr) share(*pool);
+#endif
+}
+
 Pool* threadPool() {
 #ifdef WW_OBJECT_HEAP
     return nullptr;
@@ -1128,6 +1180,13 @@ void* take(size_t size) {
     if (FreeBlock* block = p.free[k]) {
         p.free[k] = block->next;
         return block;
+    }
+    // Blocks handed over (shareFreed), before new memory.
+    if (k != 0) {
+        if (FreeBlock* block = takeBatch(k)) {
+            p.free[k] = block->next;
+            return block;
+        }
     }
     const size_t bytes = k << 4;
     if (static_cast<size_t>(p.cutEnd - p.cut) < bytes) {

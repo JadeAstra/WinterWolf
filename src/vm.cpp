@@ -10758,6 +10758,8 @@ void VM::collectGarbage() {
 
     releaseUnreachedBlocks();
     sweep();
+    // What the sweep freed went on this thread's lists, whichever thread made it: handed to all.
+    objectMemory::shareFreed();
     bytesAllocated_ = liveBytes_;
     nextGC_ = gcStress_ ? 0 : std::max(liveBytes_ * 2, kMinHeap);
     // A script's heap limit (limitMemory): passed where what is live is past it; else the next

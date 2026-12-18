@@ -49,7 +49,11 @@ constexpr uint32_t kMaxValueBytes = 65536;
 // The memory objects are made in: blocks of up to 512 bytes from free lists kept on each
 // thread, a list for each multiple of 16, where the system's heap takes 25 to 50 ns a block;
 // larger ones from the heap. A block freed on another thread than it was made on joins that
-// thread's list. Under the address sanitizer every block is the heap's, so that it sees them.
+// thread's list. After each collection, which frees every thread's objects on the thread that
+// collects, and when a thread ends, its lists go whole to a store all threads take from before
+// they cut new memory (2026-12-18: a thread that made objects and seldom collected never had its
+// blocks back and cut new ones for ever; the test hub, with a thread for each run, grew to 39 GB).
+// Under the address sanitizer every block is the heap's, so that it sees them.
 namespace objectMemory {
 void* take(size_t size);
 void give(void* p, size_t size) noexcept;
@@ -57,6 +61,9 @@ void give(void* p, size_t size) noexcept;
 // front of the object, where its delete finds it.
 void* takeSized(size_t size);
 void giveSized(void* p) noexcept;
+// This thread's lists handed whole to the store, for any thread to take from (VM::sweep, after a
+// collection; and as a thread ends).
+void shareFreed() noexcept;
 // A thread's blocks (emitter plan part 11: native code takes them as take does, where it makes an object
 // itself): its lists of free blocks, one for each size up to kLargest (16 bytes apart), and what is left of
 // its chunk. Never freed: when its thread ends it is handed to the next thread that wants one.
