@@ -1,8 +1,9 @@
 // Drift: a small game on Frostfang's drawing for games (jadegate-plan.html, part E2). Fly a small
 // ship through fifty thousand stars and gather the glowing orbs before the time runs out. Turn with
 // A and D, the left and right arrows or a controller's left stick; thrust with W, the up arrow or a
-// controller's south button (A, cross). The wheel zooms in and out at the pointer; F11 or Alt+Enter is
-// full screen, Enter starts again.
+// controller's south button (A, cross). Or by the mouse: a click and the ship faces the pointer, its
+// engine running while the button is held, until a key or the controller is used. The wheel zooms in
+// and out at the pointer; F11 or Alt+Enter is full screen, Enter (or a click, by the mouse) starts again.
 //
 // What it shows of part E2: a camera that follows the ship and zooms at the pointer (Camera2D); the
 // sky behind as a shader of the game's own, filling the window (Shader, view.shade); the stars as
@@ -20,6 +21,10 @@ val input = game.input
 val turn = input.stick("turn", Binding.wasd + Binding.arrows + Binding.leftStick + Binding.dpad)
 val thrust = input.action("thrust", [Binding.key(KeyCode.w), Binding.key(KeyCode.up), Binding.pad(PadButton.south)])
 val again = input.action("again", [Binding.key(KeyCode.enter), Binding.pad(PadButton.start)])
+// How fast the ship turns, by keys, stick or mouse: radians a second.
+val turnRate = 3.2
+// Flown by the mouse since a click, until a key is pressed or the controller is used.
+var byMouse = false
 
 val worldSize = 8000.0
 var seed = 2026
@@ -189,8 +194,17 @@ fun restart() {
 }
 restart()
 
+// Whether a key was pressed, or the controller used, since the step before.
+fun keysOrPad() : bool {
+  if (KeyCode.entries.any { input.keys.wasPressed(it) }) { return true }
+  val pad = input.pad ?: return false
+  return PadButton.entries.any { pad.wasPressed(it) } or Math.abs(pad.axis(PadAxis.leftX)) > 0.0 or Math.abs(pad.axis(PadAxis.leftY)) > 0.0
+}
+
 fun step() {
   val dt = game.clock.stepSeconds
+  if (input.mouse.wasPressed(PointerButton.left) and input.mouse.inside) { byMouse = true }
+  if (keysOrPad()) { byMouse = false }
   lastX = x
   lastY = y
   lastAngle = angle
@@ -203,14 +217,27 @@ fun step() {
   puffs.removeIf { it.life <= 0.0 }
   if (timeLeft == 0) {
     engineOn = false
-    if (again.wasPressed) { restart() }
+    if (again.wasPressed or (byMouse and input.mouse.wasPressed(PointerButton.left))) { restart() }
     vx *= 0.98
     vy *= 0.98
   } else {
     timeLeft -= 1
-    angle += turn.x * 3.2 * dt
-    engineOn = thrust.isDown
-    if (thrust.isDown) {
+    var thrusting = thrust.isDown
+    if (byMouse) {
+      // Turned toward the pointer, the short way round, no faster than by the keys.
+      val (wx, wy) = camera.toWorld(input.mouse.x, input.mouse.y, game.width, game.height)
+      if (Math.abs(wx - x) + Math.abs(wy - y) > 4.0) {
+        var off = Math.atan2(wy - y, wx - x) - angle
+        off -= Math.floor((off + Math.pi) / (2 * Math.pi)) * 2 * Math.pi
+        val most = turnRate * dt
+        angle += Math.max(-most, Math.min(most, off))
+      }
+      thrusting = input.mouse.isDown(PointerButton.left)
+    } else {
+      angle += turn.x * turnRate * dt
+    }
+    engineOn = thrusting
+    if (thrusting) {
       vx += Math.cos(angle) * 520 * dt
       vy += Math.sin(angle) * 520 * dt
       for (k in 0..<3) {
@@ -300,7 +327,8 @@ fun draw(canvas : Canvas, blend : float) {
                     Native.describe()), 12, game.height - 12)
   if (timeLeft == 0) {
     canvas.font = large
-    val words = score == orbList.size ? "Every orb, with %d s to spare. Enter to go again.".format(spare) : "%d orbs. Enter to go again.".format(score)
+    val how = byMouse ? "Click to go again." : "Enter to go again."
+    val words = score == orbList.size ? "Every orb, with %d s to spare. %s".format(spare, how) : "%d orbs. %s".format(score, how)
     canvas.drawString(words, game.width / 2 - 220, game.height / 2)
   }
 }
