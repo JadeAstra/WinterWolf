@@ -1,0 +1,353 @@
+import Frostfang.*
+
+// Frostfang's sound (plans/jadegate-plan.html, part E6): sounds played and mixed, placed in the
+// world, WAV and Ogg Vorbis (read by a decoder of our own), on WASAPI on Windows and PulseAudio
+// (or PipeWire) on Linux. `import Frostfang.Sound.*`; a game built with none of it is built without
+// its code.
+//
+//   val coin = Sound.asset("coin.wav")                   // decoded once, kept
+//   coin.play()                                          // as it is
+//   coin.play(volume = 0.5, pitch = 1.2, pan = -0.3)     // softer, higher, to the left
+//   val boom = Sound.asset("boom.ogg").playAt(x, y)      // heard from where the listener is
+//   Listener.place(ship.x, ship.y)                       // each step: where the world is heard from
+//   val song = Sound.music("theme.ogg").play(loop = true, bus = Bus.music)
+//   song.fadeOut(2.0)
+//
+// A Sound is samples to play: decoded into memory (a WAV, a short Ogg), or Ogg Vorbis read as it
+// plays (music: a song of three minutes is its file's size, not 60 MB). Playing one gives a Voice,
+// which can be made louder, softer, higher or lower, moved, paused and stopped while it plays; up
+// to 256 play at once, and one asked for past them is not played (its voice says so). Voices go
+// through a Bus: Bus.music and Bus.effects, inside Bus.master, and buses a game makes; a bus's
+// volume and pause are all its voices'.
+//
+// The sound is mixed on a thread of its own, the sound card's, a block every 10 ms or so: nothing
+// here waits for it, and it never waits for the program. What is asked is heard within a block.
+
+// Samples to play.
+class Sound {
+  internal val handle : any
+  // One or two (mono, stereo).
+  val channels : int
+  // Samples a second.
+  val rate : int
+  // Frames: samples of all its channels at one time.
+  val frames : int
+  // Read as it plays (Ogg Vorbis, for music), rather than decoded into memory.
+  val streamed : bool
+  // Where a loop goes back to, and where it ends, in frames, where the file says (an Ogg's
+  // LOOPSTART and LOOPLENGTH or LOOPEND comments, as games' music often has); 0 and its end if not.
+  val loopStart : int
+  val loopEnd : int
+
+  internal fun init(handle : any, channels : int, rate : int, frames : int, streamed : bool, loopStart : int, loopEnd : int) {
+    this.handle = handle
+    this.channels = channels
+    this.rate = rate
+    this.frames = frames
+    this.streamed = streamed
+    this.loopStart = loopStart
+    this.loopEnd = loopEnd
+  }
+
+  // How long it is.
+  val seconds : float
+    get() => frames.toFloat() / rate
+
+  static {
+    // A WAV or Ogg Vorbis file's sound, told apart by how it begins. An Ogg is decoded now unless
+    // `stream` (then read as it plays); left unsaid, one of 20 seconds or more is streamed.
+    fun load(bytes : Bytes, stream : bool? = null) : Sound throws IllegalArgumentException {
+      if (bytes.size >= 12 and bytes[0 ..< 4].decodeToString() == "RIFF" and bytes[8 ..< 12].decodeToString() == "WAVE") {
+        return Wav.read(bytes)
+      }
+      if (bytes.size >= 4 and bytes[0 ..< 4].decodeToString() == "OggS") {
+        var streaming = stream ?: false
+        if (stream == null) {
+          val probe = Sound.fromOgg(bytes, true)
+          streaming = probe.frames < 0 or probe.seconds >= 20.0
+          if (streaming) { return probe }
+        }
+        return Sound.fromOgg(bytes, streaming)
+      }
+      throw IllegalArgumentException("not a sound Frostfang reads (a WAV or an Ogg Vorbis file)")
+    }
+    // A sound made of numbers from -1 to 1, `channels` to a frame (left first), `rate` a second.
+    fun ofSamples(samples : List<float>, rate : int = 48000, channels : int = 1) : Sound {
+      val handle = __ffsound.fromSamples(samples, channels, rate)
+      return Sound(handle, channels, rate, samples.size / channels, false, 0, samples.size / channels)
+    }
+    // The program's resource of that name (Assets), decoded, loaded once and kept.
+    fun asset(name : string) : Sound throws IOException | IllegalArgumentException {
+      val kept = Sounds.kept[name]
+      if (kept != null) { return kept!! }
+      val made = Sound.load(Assets.bytes(name), false)
+      Sounds.kept[name] = made
+      return made
+    }
+    // The program's resource of that name, read as it plays (music), loaded once and kept.
+    fun music(name : string) : Sound throws IOException | IllegalArgumentException {
+      val kept = Sounds.streams[name]
+      if (kept != null) { return kept!! }
+      val bytes = Assets.bytes(name)
+      val made = bytes.size >= 4 and bytes[0 ..< 4].decodeToString() == "OggS" ? Sound.fromOgg(bytes, true) : Sound.load(bytes)
+      Sounds.streams[name] = made
+      return made
+    }
+    internal fun fromOgg(bytes : Bytes, stream : bool) : Sound {
+      val r = __ffsound.fromOgg(bytes, stream) as List<any?>
+      val frames = r[3] as int
+      val loopStart = r[5] as int
+      val loopEnd = r[6] as int
+      return Sound(r[0]!!, r[1] as int, r[2] as int, frames, r[4] as bool, loopStart < 0 ? 0 : loopStart, loopEnd < 0 ? frames : loopEnd)
+    }
+  }
+
+  // Plays it: `volume` from 0 (silent; above 1 louder), `pan` from -1 (left) to 1 (right),
+  // `pitch` the speed it plays at (2 an octave higher and twice as fast; 1/16 to 16), `loop`ing
+  // until stopped (from loopStart to loopEnd), through `bus`; `paused`, to begin with resume().
+  fun play(volume : Number = 1.0, pan : Number = 0.0, pitch : Number = 1.0, loop : bool = false, bus : Bus? = null, paused : bool = false) : Voice {
+    val voice = __ffsound.play(handle, (bus ?: Bus.effects).number, volume.toFloat(), pan.toFloat(), pitch.toFloat(), loop, loopStart,
+      loopEnd == frames ? -1 : loopEnd, paused, false, 0.0, 0.0, 0.0, 1.0, 2.0) as int
+    return Voice(voice, this, false)
+  }
+
+  // Plays it at (x, y, z) in the world, heard from the Listener: at full volume within `near` of
+  // it, fading to nothing at `far`, to the side it is on. In the world's units (a 2D game's
+  // pixels, say); z is 0 in a 2D game.
+  fun playAt(x : Number, y : Number, z : Number = 0.0, volume : Number = 1.0, pitch : Number = 1.0, loop : bool = false, near : Number = 100.0,
+             far : Number = 1000.0, bus : Bus? = null, paused : bool = false) : Voice {
+    val voice = __ffsound.play(handle, (bus ?: Bus.effects).number, volume.toFloat(), 0.0, pitch.toFloat(), loop, loopStart,
+      loopEnd == frames ? -1 : loopEnd, paused, true, x.toFloat(), y.toFloat(), z.toFloat(), near.toFloat(), far.toFloat()) as int
+    return Voice(voice, this, true)
+  }
+
+  // Its samples, `channels` to a frame (a streamed sound's decoded for this).
+  fun samples() : List<float> {
+    val out : List<float> = []
+    for (s in __ffsound.samples(handle) as List<any?>) { out.add(s as float) }
+    return out
+  }
+
+  override fun toString() : string => "Sound(${channels == 1 ? "mono" : "stereo"}, $rate Hz, ${Math.round(seconds * 1000.0) / 1000.0} s${streamed ? ", streamed" : ""})"
+}
+
+// A sound playing.
+class Voice {
+  // Its number in the mixer, -1 where it was never played (256 were playing).
+  internal val number : int
+  // What it plays.
+  val sound : Sound
+  // Placed in the world (Sound.playAt).
+  val placed : bool
+  private var volumeNow = 1.0
+  private var panNow = 0.0
+  private var pitchNow = 1.0
+
+  internal fun init(number : int, sound : Sound, placed : bool) {
+    this.number = number
+    this.sound = sound
+    this.placed = placed
+  }
+
+  // Whether it is still playing (or paused): not ended, stopped, or never played.
+  val isPlaying : bool
+    get() => number >= 0 and (__ffsound.state(number) as int) != 0
+  val isPaused : bool
+    get() => number >= 0 and (__ffsound.state(number) as int) == 2
+  // Where in its sound it is, in seconds.
+  val position : float
+    get() => number < 0 ? 0.0 : __ffsound.seconds(number) as float
+
+  // Its volume, at once (smoothed over a block, so it does not click).
+  var volume : float
+    get() => volumeNow
+    set(v) {
+      volumeNow = v
+      if (number >= 0) { __ffsound.volume(number, v, 0.0, false) }
+    }
+  // Its balance, -1 (left) to 1 (right); for a placed voice, added to where it is heard.
+  var pan : float
+    get() => panNow
+    set(v) {
+      panNow = v
+      if (number >= 0) { __ffsound.pan(number, v) }
+    }
+  // The speed it plays at: 2 an octave higher, 0.5 an octave lower.
+  var pitch : float
+    get() => pitchNow
+    set(v) {
+      pitchNow = v
+      if (number >= 0) { __ffsound.pitch(number, v) }
+    }
+
+  // To `volume` over `seconds`.
+  fun fadeTo(volume : Number, seconds : Number) {
+    volumeNow = volume.toFloat()
+    if (number >= 0) { __ffsound.volume(number, volume.toFloat(), seconds.toFloat(), false) }
+  }
+  // Down to nothing over `seconds`, then stopped.
+  fun fadeOut(seconds : Number) {
+    volumeNow = 0.0
+    if (number >= 0) { __ffsound.volume(number, 0.0, seconds.toFloat(), true) }
+  }
+  // Moves a placed voice in the world.
+  fun moveTo(x : Number, y : Number, z : Number = 0.0) {
+    if (number >= 0) { __ffsound.place(number, x.toFloat(), y.toFloat(), z.toFloat()) }
+  }
+  // Within `near` at full volume, nothing from `far`.
+  fun heardWithin(near : Number, far : Number) {
+    if (number >= 0) { __ffsound.range(number, near.toFloat(), far.toFloat()) }
+  }
+  fun pause() {
+    if (number >= 0) { __ffsound.pause(number, true) }
+  }
+  fun resume() {
+    if (number >= 0) { __ffsound.pause(number, false) }
+  }
+  // Stops it (over 5 ms, which does not click).
+  fun stop() {
+    if (number >= 0) { __ffsound.stop(number) }
+  }
+}
+
+// Voices that go together, with a volume and a pause of their own: music, effects, a menu's
+// sounds. Inside one another, the master bus holding all.
+class Bus {
+  internal val number : int
+  val name : string
+  private var volumeNow = 1.0
+
+  // A bus inside `parent` (Bus.master unless said).
+  fun init(name : string, parent : Bus? = null) {
+    this.name = name
+    if (name == "master") {
+      number = 0
+    } else {
+      val made = __ffsound.busMake((parent ?: Bus.master).number) as int
+      if (made < 0) { throw IllegalStateException("there are 30 buses already, which is all there can be") }
+      number = made
+    }
+  }
+
+  static {
+    // All the sound.
+    val master = Bus("master")
+    // Music, made louder or softer apart from the rest (a game's settings).
+    val music = Bus("music")
+    // All else: what Sound.play goes through unless told.
+    val effects = Bus("effects")
+  }
+
+  // Its volume, and so its voices'.
+  var volume : float
+    get() => volumeNow
+    set(v) {
+      volumeNow = v
+      __ffsound.busVolume(number, v, 0.0)
+    }
+  fun fadeTo(volume : Number, seconds : Number) {
+    volumeNow = volume.toFloat()
+    __ffsound.busVolume(number, volume.toFloat(), seconds.toFloat())
+  }
+  // Pauses all its voices (a game paused): they go on where they were at resume().
+  fun pause() { __ffsound.busPause(number, true) }
+  fun resume() { __ffsound.busPause(number, false) }
+
+  override fun toString() : string => "Bus($name)"
+}
+
+// Where the world is heard from: a 2D game's camera or player, a 3D game's head.
+object Listener {
+  // At (x, y) of a 2D world, turned by `angle` (radians, as the camera is): its right the world's
+  // +x when 0.
+  fun place(x : Number, y : Number, angle : Number = 0.0) {
+    val a = angle.toFloat()
+    __ffsound.listener(x.toFloat(), y.toFloat(), 0.0, Math.cos(a), Math.sin(a), 0.0)
+  }
+  // At (x, y, z) of a 3D world, its right the unit vector (rightX, rightY, rightZ).
+  fun place3D(x : Number, y : Number, z : Number, rightX : Number, rightY : Number, rightZ : Number) {
+    __ffsound.listener(x.toFloat(), y.toFloat(), z.toFloat(), rightX.toFloat(), rightY.toFloat(), rightZ.toFloat())
+  }
+}
+
+// The sound card, and how the mixing goes.
+object Audio {
+  // Opens the sound card now, rather than as the first sound plays (which then waits a moment).
+  fun start() { __ffsound.start() }
+  // "device" (a sound card), "silent" (none there, or a sandbox: mixed at the card's pace all the
+  // same, heard by no one), "offline" (mixed only by render()), or "" (not yet started).
+  val mode : string
+    get() => info()[0] as string
+  // The sound card's name, or why there is none.
+  val device : string
+    get() => info()[1] as string
+  // The samples a second it mixes at: the card's own.
+  val rate : int
+    get() => info()[2] as int
+  // How many voices are playing.
+  val voices : int
+    get() => info()[4] as int
+  // The part of each block's time spent mixing it, from 0 (none) to 1 (all, and then too slow):
+  // the average, and the most of late.
+  val load : float
+    get() {
+      val i = info()
+      return (i[7] as float) > 0.0 ? (i[5] as float) / (i[7] as float) : 0.0
+    }
+  val peakLoad : float
+    get() {
+      val i = info()
+      return (i[7] as float) > 0.0 ? (i[6] as float) / (i[7] as float) : 0.0
+    }
+  // No sound card: the mix is made only by render(), at 48,000 frames a second. For tests and for
+  // writing a game's sound to a file. Before any sound has played; whether it is so.
+  fun offline() : bool => __ffsound.offline() as bool
+  // The next `frames` frames mixed, two numbers a frame (left, right), offline only.
+  fun render(frames : int) : List<float> {
+    val out : List<float> = []
+    for (s in __ffsound.render(frames) as List<any?>) { out.add(s as float) }
+    return out
+  }
+  private view fun info() : view List<any?> => __ffsound.info() as List<any?>
+}
+
+// The sounds Sound.asset and Sound.music have loaded.
+internal object Sounds {
+  val kept : Map<string, Sound> = {:}
+  val streams : Map<string, Sound> = {:}
+}
+
+// A WAV file's header, read here; its samples are made floats by __ffsound.
+internal object Wav {
+  fun read(bytes : Bytes) : Sound throws IllegalArgumentException {
+    var at = 12
+    var encoding = 0
+    var channels = 0
+    var rate = 0
+    var bits = 0
+    var dataAt = -1
+    var dataLength = 0
+    while (at + 8 <= bytes.size) {
+      val id = bytes[at ..< at + 4].decodeToString()
+      val size = bytes.uint32(at + 4)
+      val body = at + 8
+      if (id == "fmt " and body + 16 <= bytes.size) {
+        encoding = bytes.uint16(body)
+        channels = bytes.uint16(body + 2)
+        rate = bytes.uint32(body + 4)
+        bits = bytes.uint16(body + 14)
+        // WAVE_FORMAT_EXTENSIBLE: the encoding is its sub-format's first two bytes.
+        if (encoding == 0xFFFE and size >= 40 and body + 26 <= bytes.size) { encoding = bytes.uint16(body + 24) }
+      } else if (id == "data") {
+        dataAt = body
+        dataLength = Math.min(size, bytes.size - body)
+      }
+      at = body + size + size % 2
+    }
+    if (channels == 0) { throw IllegalArgumentException("the WAV file has no format (fmt) chunk") }
+    if (dataAt < 0) { throw IllegalArgumentException("the WAV file has no samples (data) chunk") }
+    val r = __ffsound.fromPcm(bytes, dataAt, dataLength, encoding, bits, channels, rate) as List<any?>
+    val frames = r[1] as int
+    return Sound(r[0]!!, channels, rate, frames, false, 0, frames)
+  }
+}

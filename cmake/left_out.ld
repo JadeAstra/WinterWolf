@@ -3,7 +3,7 @@
    .fini, each in a section of its own from a page's start. `ww build` cuts the parts a program
    needs none of from the end of that segment, so they are in the order programs keep them: the
    window first (every Jade program), then WebP (Jade reads it), Frostfang's C++ (in ff alone,
-   every game; plans/frostfang-plan.html, part F0), Crypto, Tensor, the names of
+   every game; plans/frostfang-plan.html, part F0), its sound (games that play any), Crypto, Tensor, the names of
    characters, ForeignCallback's slots (the first 256, the next 256, the last 512), and the compiler
    side last (only a program that compiles as it runs keeps it).
    Each part's start is a symbol run.cpp and command.cpp look for; __ww_parts_end ends them all.
@@ -13,6 +13,7 @@ SECTIONS
   .wwt ALIGN(CONSTANT(MAXPAGESIZE)) : { PROVIDE_HIDDEN(__ww_part_wwt = .); *(.wwt) }
   .wwp ALIGN(CONSTANT(MAXPAGESIZE)) : { PROVIDE_HIDDEN(__ww_part_wwp = .); *(.wwp) }
   .wwq ALIGN(CONSTANT(MAXPAGESIZE)) : { PROVIDE_HIDDEN(__ww_part_wwq = .); *(.wwq) }
+  .wwa ALIGN(CONSTANT(MAXPAGESIZE)) : { PROVIDE_HIDDEN(__ww_part_wwa = .); *(.wwa) }
   .wwy ALIGN(CONSTANT(MAXPAGESIZE)) : { PROVIDE_HIDDEN(__ww_part_wwy = .); *(.wwy) }
   .wwm ALIGN(CONSTANT(MAXPAGESIZE)) : { PROVIDE_HIDDEN(__ww_part_wwm = .); *(.wwm) }
   .wwn ALIGN(CONSTANT(MAXPAGESIZE)) : { PROVIDE_HIDDEN(__ww_part_wwn = .); *(.wwn) }

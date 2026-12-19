@@ -2,7 +2,8 @@
 
 `import Frostfang.*` is a library for games: the game calls it, and keeps its own state
 in its own objects. Its plan is `plans/jadegate-plan.html` (parts E0 to E7, then JadeGate on
-it); what is here is part E1, the frame. `examples/dodge.ww` is a small game made on it.
+it); what is here is parts E1 (the frame), E2 (drawing for games) and E6 (sound). `examples/dodge.ww`
+and `examples/drift.ww` are small games made on it.
 
 **Frostfang comes with ff.exe** (`ff` on Linux), not ww.exe: most programs are not games, and ww
 carries none of it (`plans/frostfang-plan.html`). ff.exe is all of ww.exe with Frostfang added, and
@@ -228,6 +229,68 @@ packed into what `ww build` makes): `bytes`, `text`, `json`, `image` (pixels to 
 them. While the game runs from its source, files changed are read again when its window comes
 back to the front (`reloadChanged()`), so a picture edited in another program shows at once.
 
+## Sound
+
+`import Frostfang.Sound.*` plays sounds and music, mixed on a thread of their own, through the
+sound card (WASAPI on Windows; PulseAudio on Linux, which PipeWire also serves). A game loads a
+`Sound` and plays it; each playing of it is a `Voice`, changed while it plays.
+
+```ww
+import Frostfang.Sound.*
+
+val coin = Sound.asset("coin.wav")                // decoded once and kept
+val song = Sound.music("theme.ogg")               // read as it plays
+song.play(loop = true, bus = Bus.music)
+
+val v = coin.play(volume = 0.8, pan = -0.5, pitch = 1.2)
+v.fadeOut(0.3)
+
+Listener.place(ship.x, ship.y)                    // heard from here
+val hum = engineSound.playAt(orb.x, orb.y, loop = true, near = 60, far = 700)
+```
+
+**Sounds.** `Sound.load(bytes)` reads WAV (8, 16, 24 and 32-bit samples, 32 and 64-bit floating,
+the extensible kind too) and Ogg Vorbis, with a decoder of Frostfang's own that gives the same
+samples as Xiph's within the last bit. `Sound.asset(name)` and `Sound.music(name)` load the program's
+resources (Assets); an Ogg sound 20 seconds or longer, or one loaded as music, is decoded as it
+plays rather than all at once (`streamed`), so a long piece costs little memory. `Sound.ofSamples`
+makes one from numbers, and `samples()` gives them back. A sound has one or two channels, at any
+rate; the mixer reads it at the card's.
+
+**Voices.** `play(volume, pan, pitch, loop, bus, paused)` gives a `Voice`: `volume`, `pan` (-1 left
+to 1 right) and `pitch` (2 an octave up, read between samples) may be set while it plays, and change
+smoothly over the mixer's next block, so without a click. `fadeTo(volume, seconds)`,
+`fadeOut(seconds)` (then it stops), `pause()`, `resume()`, `stop()`; `isPlaying`, `isPaused` and
+`position` (seconds into the sound). A looping Ogg sound loops where its comments say
+(`LOOPSTART`, with `LOOPLENGTH` or `LOOPEND`, in frames, as many games' tools write them), from its
+start to its end otherwise. 256 voices play at once; past that `play` gives a voice already ended.
+
+**Buses.** Every voice plays through a `Bus`: `Bus.effects` unless told, `Bus.music`, or a bus of
+the game's own (`Bus("menu", Bus.music)`). Each has its `volume`, `fadeTo`, `pause` and `resume`,
+which reach every voice on it and on the buses under it; `Bus.master` is all of them, so a game's
+menu can pause the world's sounds and keep its own.
+
+**Placed in the world.** `playAt(x, y, z, ..., near, far)` plays a sound at a place, heard from the
+`Listener`: at full volume within `near`, fading to nothing at `far`, and from the side it is on
+(wholly from one side only beyond `near`, so a sound close by is heard from both).
+`Listener.place(x, y, angle)` puts the listener at a place in a 2D game, its right along `angle`
+(0: along x); `place3D` gives a 3D game's place and the listener's right. `moveTo` moves a voice.
+
+**Made of numbers.** `Synth` makes samples for a game with no sound files: `tone(frequency, seconds,
+Wave.square, ...)` with a rise, a fall and a slide, `noise(seconds, smooth)`, `silence` to add notes
+into (`add`, at a time and a side), and `note(semitones)` for the frequency of a note. Drift and
+Dodge (`examples/`) make all their sound so, music too, as they start.
+
+**The card.** `Audio.start()` opens it (playing does, the first time). `Audio.mode` is `"device"`,
+`"silent"` (no card, or none that works: mixed at a card's pace all the same; the default card is
+looked for again every few seconds, and a card plugged in or chosen is taken up while playing), or
+`"offline"`. `Audio.device` names the card, `Audio.rate` its rate, `Audio.voices` the voices playing,
+`Audio.load` and `Audio.peakLoad` the part of each block's time spent mixing it (64 voices, pitched
+and placed, take about 0.6% of one core). `Audio.offline()`, before anything plays, mixes only when
+`Audio.render(frames)` asks, and gives the samples, for tests.
+
+A game in a sandbox plays its sounds as anywhere, on a bus no one hears.
+
 ## Controllers
 
 `input.pads` is built on `Gamepads`, which a program may read itself. `Gamepads.read()` gives a
@@ -243,4 +306,5 @@ let the person at the machine).
 
 A game runs in a sandbox as anywhere, on the sandbox's screen and clock: no controllers are
 read (every place empty), the window is never full screen, and the settings are in the
-sandbox's own files. It makes no shaders of its own (above).
+sandbox's own files. It makes no shaders of its own, and its sounds play on a bus no one hears
+(above).

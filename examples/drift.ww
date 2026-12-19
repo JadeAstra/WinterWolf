@@ -8,9 +8,12 @@
 // sky behind as a shader of the game's own, filling the window (Shader, view.shade); the stars as
 // fifty thousand marks drawn in one call (Marks), the orbs as marks drawn by a shader of the game's
 // own, the ship's exhaust as marks whose light adds up (Blend.add); and the ship as a sprite, turned
-// (Sprite, view.sprite), with the canvas's own text over it all.
+// (Sprite, view.sprite), with the canvas's own text over it all. Its sound (part E6) is made of numbers
+// when it starts (Synth): music on its own bus, an engine that rises as the ship thrusts, a chime for
+// each orb, and each orb humming its own note where it is, heard from the ship's side as it nears.
 import Jade.*
 import Frostfang.*
+import Frostfang.Sound.*
 
 val game = Game("Drift", 1280, 720)
 val input = game.input
@@ -78,7 +81,9 @@ vec4 shade() {
 }
 """, forMarks = true)
 val orbs = Marks(shader = orbLook, blend = Blend.add)
-class Orb(val x : float, val y : float, val tint : Color, var taken : bool = false)
+class Orb(val x : float, val y : float, val tint : Color, var taken : bool = false) {
+  var hum : Voice? = null
+}
 val orbList : List<Orb> = []
 
 // ---- The ship: a sprite made from a picture drawn once ----
@@ -98,6 +103,51 @@ val ship = Sprite(shipPicture, width = 36, height = 36, pivotX = 0.45)
 val exhaust = Marks(blend = Blend.add)
 class Puff(var x : float, var y : float, val vx : float, val vy : float, var life : float)
 val puffs : List<Puff> = []
+
+// ---- Sound and music, made of numbers (Frostfang.Sound, part E6) ----
+
+// Everything at a third of full, the game's own level: its sounds and music are mixed under it.
+Bus.master.volume = 0.33
+
+// The engine: a rumble of noise, looped, louder while thrusting.
+val engineSound = Sound.ofSamples(Synth.noise(1.0, volume = 0.5, smooth = 0.93, attack = 0.0, release = 0.0))
+val engine = engineSound.play(volume = 0.0, loop = true)
+var engineOn = false
+// Each orb hums its own note where it is, heard as the ship nears it, from its side; a note a
+// whole number of hertz loops without a seam over one second.
+val hums = [220, 277, 330, 392].map { Sound.ofSamples(Synth.tone(it, 1.0, Wave.sine, volume = 0.5, attack = 0.0, release = 0.0)) }
+// An orb gathered: a chime, higher for each one in a round.
+val chime = Sound.ofSamples(Synth.tone(Synth.note(15), 0.6, Wave.triangle, volume = 0.45, decay = 7.0))
+val sparkle = Sound.ofSamples(Synth.tone(Synth.note(22), 0.4, Wave.sine, volume = 0.25, decay = 9.0))
+// The round over: three notes down, or up for a new best.
+fun fanfare(steps : List<int>) : Sound {
+  val out = Synth.silence(1.2)
+  for (i in 0..<steps.size) { Synth.add(out, Synth.tone(Synth.note(steps[i]), 0.5, Wave.square, volume = 0.18, decay = 4.0), at = i * 0.16) }
+  return Sound.ofSamples(out)
+}
+val overSound = fanfare([7, 3, -2])
+val bestSound = fanfare([3, 7, 10, 15])
+// The music: sixteen seconds, looped: four chords held soft, and a rising pattern over them,
+// put left and right in turn. At 24,000 frames a second, which is plenty for it and quicker made.
+val musicRate = 24000
+val music = run {
+  val song = Synth.silence(16.0, channels = 2, rate = musicRate)
+  val chords = [[-12, -9, -5], [-16, -12, -9], [-9, -5, -2], [-14, -10, -7]]   // A minor, F, C, G
+  for (c in 0..<4) {
+    for (n in chords[c]) {
+      Synth.add(song, Synth.tone(Synth.note(n - 12), 4.0, Wave.triangle, volume = 0.07, attack = 0.6, release = 0.8, rate = musicRate),
+        at = c * 4.0, channels = 2, rate = musicRate)
+    }
+    for (k in 0..<16) {
+      val n = chords[c][k % 3] + (k / 3 % 2) * 12
+      Synth.add(song, Synth.tone(Synth.note(n), 0.3, Wave.sine, volume = 0.09, decay = 6.0, rate = musicRate),
+        at = c * 4.0 + k * 0.25, channels = 2, pan = k % 2 == 0 ? -0.5 : 0.5, rate = musicRate)
+    }
+  }
+  Sound.ofSamples(song, musicRate, 2)
+}
+Bus.music.volume = 0.6
+music.play(loop = true, bus = Bus.music)
 
 // ---- The game's state ----
 
@@ -126,12 +176,15 @@ fun restart() {
   score = 0
   spare = 0
   timeLeft = roundSteps
+  for (o in orbList) { o.hum?.stop() }
   orbList.clear()
   val tints = [Color(255, 170, 60), Color(90, 220, 255), Color(170, 120, 255), Color(120, 255, 150)]
   for (i in 0..<40) {
     val a = random() * Math.pi * 2
     val r = 300 + random() * 2600
-    orbList.add(Orb(x + Math.cos(a) * r, y + Math.sin(a) * r, tints[i % tints.size]))
+    val orb = Orb(x + Math.cos(a) * r, y + Math.sin(a) * r, tints[i % tints.size])
+    orb.hum = hums[i % hums.size].playAt(orb.x, orb.y, volume = 0.35, loop = true, near = 60, far = 700)
+    orbList.add(orb)
   }
 }
 restart()
@@ -148,12 +201,14 @@ fun step() {
   }
   puffs.removeIf { it.life <= 0.0 }
   if (timeLeft == 0) {
+    engineOn = false
     if (again.wasPressed) { restart() }
     vx *= 0.98
     vy *= 0.98
   } else {
     timeLeft -= 1
     angle += turn.x * 3.2 * dt
+    engineOn = thrust.isDown
     if (thrust.isDown) {
       vx += Math.cos(angle) * 520 * dt
       vy += Math.sin(angle) * 520 * dt
@@ -178,19 +233,29 @@ fun step() {
       if (!o.taken and (o.x - x) * (o.x - x) + (o.y - y) * (o.y - y) < 40 * 40) {
         o.taken = true
         score += 1
+        o.hum?.fadeOut(0.05)
+        chime.play(pitch = Math.pow(2.0, (score % 13) / 12.0), pan = 0.0)
+        sparkle.play(pitch = Math.pow(2.0, (score % 13) / 12.0), volume = 0.8)
         input.pad?.rumble(0.3, 0.2, 0.1)
       }
     }
     if (timeLeft == 0 or orbList.all { it.taken }) {
       spare = timeLeft / 60
       timeLeft = 0
+      val newBest = score > best
       if (score > best) {
         best = score
         game.settings["best"] = best
       }
+      (newBest ? bestSound : overSound).play()
+      for (o in orbList) { o.hum?.fadeOut(0.5) }
     }
   }
   camera.follow(x, y, 3.0, dt)
+  // Heard from the ship: the engine louder while it thrusts, a little higher the faster it goes.
+  Listener.place(x, y)
+  engine.fadeTo(engineOn ? 0.5 : 0.0, engineOn ? 0.05 : 0.25)
+  engine.pitch = 0.8 + Math.min(0.6, Math.sqrt(vx * vx + vy * vy) / 1500.0)
   // The wheel zooms at the pointer.
   if (input.mouse.wheelY != 0.0) { camera.zoomAt(Math.pow(1.15, input.mouse.wheelY), input.mouse.x, input.mouse.y, game.width, game.height) }
 }

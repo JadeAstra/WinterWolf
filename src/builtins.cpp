@@ -1797,6 +1797,8 @@ void registerBuiltins(VM& vm) {
     // Frostfang's, in ff.exe alone (plans/frostfang-plan.html, part F0): game controllers, for the
     // main program, as Jade's were.
     if (frostfangCodePresent() && !vm.isWorker()) registerFrostfang(vm);
+    // And its sound (part E6), a part of its own.
+    if (frostfangSoundPresent() && !vm.isWorker()) registerFrostfangSound(vm);
 
     // For parallel sections: which methods change what they are called on, and which
     // built-in functions wait, or work on something the whole program has one of.

@@ -1,0 +1,107 @@
+// Sounds made of numbers (Frostfang, part E6), for a game with no sound files yet, or none at
+// all: tones of a wave, noise, and notes added together into music. Each gives samples, numbers
+// from -1 to 1, which Sound.ofSamples makes a sound to play.
+//
+//   val coin = Sound.ofSamples(Synth.tone(988, 0.08, Wave.square, volume = 0.3) + Synth.tone(1319, 0.3, Wave.square, volume = 0.3, decay = 8))
+//   val wind = Sound.ofSamples(Synth.noise(2.0, smooth = 0.95))
+//
+//   val song = Synth.silence(16.0, channels = 2)          // music: notes added into it
+//   Synth.add(song, Synth.tone(220, 0.5, Wave.triangle, decay = 3), at = 0.0, channels = 2, pan = -0.3)
+
+// The shape of a tone's wave: smooth (sine), soft (triangle), hollow (square), bright (saw).
+enum Wave { sine, triangle, square, saw }
+
+object Synth {
+  private var seed = 22222
+
+  // A tone of `frequency` Hz, `seconds` long, sliding to `slideTo` Hz where given: rising to
+  // `volume` over `attack` seconds, falling by `decay` (its volume times e^-decay a second), and
+  // to nothing over its last `release` seconds, so that it begins and ends without a click.
+  fun tone(frequency : Number, seconds : Number, wave : Wave = Wave.sine, volume : Number = 0.5, attack : Number = 0.005, release : Number = 0.02,
+           decay : Number = 0.0, slideTo : Number? = null, rate : int = 48000) : List<float> {
+    val n = Math.max(1, (seconds.toFloat() * rate).toInt())
+    val out : List<float> = []
+    val f0 = frequency.toFloat()
+    val f1 = (slideTo ?: frequency).toFloat()
+    val v = volume.toFloat()
+    val a = attack.toFloat()
+    val r = release.toFloat()
+    val d = decay.toFloat()
+    val total = n.toFloat() / rate
+    var phase = 0.0
+    for (i in 0..<n) {
+      val t = i.toFloat() / rate
+      val f = f0 + (f1 - f0) * (t / total)
+      phase += f / rate
+      phase -= Math.floor(phase)
+      val w = when (wave) {
+        Wave.sine -> Math.sin(phase * 2.0 * Math.pi)
+        Wave.triangle -> 1.0 - 4.0 * Math.abs(phase - 0.5)
+        Wave.square -> phase < 0.5 ? 0.8 : -0.8
+        Wave.saw -> 2.0 * phase - 1.0
+      }
+      out.add(w * v * envelope(t, total, a, r, d))
+    }
+    return out
+  }
+
+  // Noise `seconds` long: white where `smooth` is 0, a rumble as it nears 1 (each sample that
+  // much of the one before). Its volume shaped as a tone's.
+  fun noise(seconds : Number, volume : Number = 0.5, smooth : Number = 0.0, attack : Number = 0.005, release : Number = 0.02, decay : Number = 0.0,
+            rate : int = 48000) : List<float> {
+    val n = Math.max(1, (seconds.toFloat() * rate).toInt())
+    val out : List<float> = []
+    val s = Math.max(0.0, Math.min(0.999, smooth.toFloat()))
+    // Made louder as it is made smoother, which takes its loudness away.
+    val gain = volume.toFloat() * Math.sqrt((1.0 + s) / (1.0 - s))
+    val total = n.toFloat() / rate
+    var last = 0.0
+    for (i in 0..<n) {
+      seed = (seed * 1103515245 + 12345) % 2147483648
+      val white = seed.toFloat() / 1073741824.0 - 1.0
+      last = last * s + white * (1.0 - s)
+      out.add(last * gain * envelope(i.toFloat() / rate, total, attack.toFloat(), release.toFloat(), decay.toFloat()))
+    }
+    return out
+  }
+
+  // `seconds` of nothing, `channels` to a frame: music's start, notes added into it.
+  fun silence(seconds : Number, channels : int = 1, rate : int = 48000) : List<float> {
+    val out : List<float> = []
+    for (i in 0..<(seconds.toFloat() * rate).toInt() * channels) { out.add(0.0) }
+    return out
+  }
+
+  // Adds mono `samples` into `into` from `at` seconds on, `channels` to its frame (2: put to the
+  // `pan` side, -1 left to 1 right), `volume` times; what runs past its end is left out.
+  fun add(into : List<float>, samples : List<float>, at : Number, channels : int = 1, pan : Number = 0.0, volume : Number = 1.0, rate : int = 48000) {
+    val first = (at.toFloat() * rate).toInt()
+    val v = volume.toFloat()
+    val p = Math.max(-1.0, Math.min(1.0, pan.toFloat()))
+    val left = v * Math.min(1.0, 1.0 - p)
+    val right = v * Math.min(1.0, 1.0 + p)
+    val frames = into.size / channels
+    for (i in 0..<samples.size) {
+      val f = first + i
+      if (f >= frames) { break }
+      if (f < 0) { continue }
+      if (channels == 1) {
+        into[f] += samples[i] * v
+      } else {
+        into[f * 2] += samples[i] * left
+        into[f * 2 + 1] += samples[i] * right
+      }
+    }
+  }
+
+  // The frequency of a note, counted in semitones from A above middle C (440 Hz): 3 is C, -9 is
+  // middle C, 12 an octave up.
+  fun note(semitones : Number) : float => 440.0 * Math.pow(2.0, semitones.toFloat() / 12.0)
+
+  private fun envelope(t : float, total : float, attack : float, release : float, decay : float) : float {
+    var e = attack > 0.0 ? Math.min(1.0, t / attack) : 1.0
+    if (decay > 0.0) { e *= Math.exp(-decay * t) }
+    if (release > 0.0 and t > total - release) { e *= Math.max(0.0, (total - t) / release) }
+    return e
+  }
+}

@@ -8,8 +8,11 @@
 // whatever the screen's rate; `draw` shows it once a frame, each thing drawn between where it was
 // the step before and where it is now (`blend`), so that it moves smoothly at 144 pictures a second
 // too. It asks its actions, never the keys, so it plays the same however the player binds them.
+// Its sound (part E6) is made of numbers when it starts (Synth): music that quickens as the game goes
+// on and pauses with the menu, a rush for a dash, a crash, and each block ticking from where it falls.
 import Jade.*
 import Frostfang.*
+import Frostfang.Sound.*
 
 val game = Game("Dodge", 960, 640)
 val input = game.input
@@ -43,6 +46,43 @@ fun random() : float {
   return seed / 2147483648.0
 }
 
+// ---- Sound and music, made of numbers (Frostfang.Sound, part E6) ----
+
+// Everything at a third of full, the game's own level: its sounds and music are mixed under it.
+Bus.master.volume = 0.33
+
+// A dash: a rush of noise sliding away; hit: a low thud with a crash over it.
+val whoosh = Sound.ofSamples(Synth.noise(0.25, volume = 0.35, smooth = 0.6, attack = 0.02, decay = 10.0))
+val crash = run {
+  val out = Synth.tone(90, 0.6, Wave.sine, volume = 0.7, decay = 6.0, slideTo = 40)
+  Synth.add(out, Synth.noise(0.5, volume = 0.4, smooth = 0.3, decay = 9.0), at = 0.0)
+  Sound.ofSamples(out)
+}
+// A block gone past the bottom: a soft tick from where it fell, heard from the player.
+val tick = Sound.ofSamples(Synth.tone(Synth.note(-5), 0.12, Wave.triangle, volume = 0.25, decay = 30.0))
+// The music: eight seconds looped, a pulsing bass under a short tune, played a little faster the
+// longer the player lasts.
+val musicRate = 24000
+val music = run {
+  val song = Synth.silence(8.0, channels = 2, rate = musicRate)
+  val bass = [-21, -21, -24, -19]          // C, C, A, D: a bar each
+  val melody = [3, 7, 10, 7, 12, 10, 7, 5]   // a note each half second
+  for (bar in 0..<4) {
+    for (k in 0..<8) {
+      Synth.add(song, Synth.tone(Synth.note(bass[bar]), 0.22, Wave.saw, volume = 0.08, decay = 8.0, rate = musicRate),
+        at = bar * 2.0 + k * 0.25, channels = 2, rate = musicRate)
+    }
+  }
+  for (i in 0..<16) {
+    if (i % 4 == 3) { continue }
+    Synth.add(song, Synth.tone(Synth.note(melody[i % 8] - 12), 0.4, Wave.square, volume = 0.05, decay = 4.0, rate = musicRate),
+      at = i * 0.5, channels = 2, pan = i % 2 == 0 ? -0.3 : 0.3, rate = musicRate)
+  }
+  Sound.ofSamples(song, musicRate, 2)
+}
+Bus.music.volume = 0.6
+val tune = music.play(loop = true, bus = Bus.music)
+
 fun restart() {
   x = game.width / 2.0
   y = game.height - 80.0
@@ -52,6 +92,8 @@ fun restart() {
   survived = 0
   hit = false
   dashLeft = 0
+  tune.pitch = 1.0
+  Bus.music.fadeTo(0.6, 0.3)
 }
 
 fun startDash(towardX : float, towardY : float) {
@@ -60,6 +102,7 @@ fun startDash(towardX : float, towardY : float) {
   dashX = towardX / d * 1400
   dashY = towardY / d * 1400
   dashLeft = 9
+  whoosh.play(pan = Math.max(-1.0, Math.min(1.0, towardX / d)))
 }
 
 // ---- The menu: every action, bound again by choosing it and pressing what is to set it off ----
@@ -71,6 +114,7 @@ var menuOpen = false
 
 fun openMenu() {
   menuOpen = true
+  Bus.music.pause()
   game.paused = true
 }
 
@@ -100,6 +144,7 @@ fun menuStep() {
   if (pressed(KeyCode.escape, PadButton.start) or (pad != null and pad!!.wasPressed(PadButton.east))) {
     menuOpen = false
     game.paused = false
+    Bus.music.resume()
   }
 }
 game.whilePaused = { menuStep() }
@@ -138,17 +183,24 @@ fun step() {
 
   // More blocks, faster, the longer it goes on.
   survived += 1
+  tune.pitch = Math.min(1.25, 1.0 + survived / 60.0 * 0.004)
+  Listener.place(x, y)
   if (random() < 0.02 + survived / 60.0 * 0.002) {
     val size = 20 + random() * 40
     blocks.add(Falling(random() * (game.width - size), -size, size, 120 + random() * 160 + survived / 60.0 * 4))
   }
   for (b in blocks) { b.y += b.speed * dt }
+  for (b in blocks) {
+    if (b.y > game.height + 10) { tick.playAt(b.x + b.size / 2, game.height, volume = b.size / 60, pitch = 60 / b.size, near = 80, far = 1400) }
+  }
   blocks.removeIf { it.y > game.height + 10 }
   for (b in blocks) {
     val nx = Math.max(b.x, Math.min(x, b.x + b.size))
     val ny = Math.max(b.y, Math.min(y, b.y + b.size))
     if (!hit and (nx - x) * (nx - x) + (ny - y) * (ny - y) < 12 * 12) {
       hit = true
+      crash.play()
+      Bus.music.fadeTo(0.15, 0.4)
       input.pad?.rumble(0.8, 0.4, 0.3)
       if (survived > best) {
         best = survived

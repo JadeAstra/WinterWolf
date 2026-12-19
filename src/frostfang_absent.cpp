@@ -11,6 +11,7 @@ namespace ww {
 
 const bool kFrostfangLinked = false;
 void registerFrostfang(VM&) { std::abort(); }  // never called: frostfangCodePresent() is false
+void registerFrostfangSound(VM&) { std::abort(); }  // nor this: frostfangSoundPresent() is false
 bool extraLibrary(LibraryPack&) { return false; }
 
 }  // namespace ww

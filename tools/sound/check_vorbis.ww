@@ -1,0 +1,63 @@
+// Frostfang's Vorbis decoder checked against Xiph's (oggdec), sample by sample: each Ogg file of
+// tests/data/sound decoded by both (oggdec's answers made by make_test_sounds.sh into <folder>),
+// Frostfang's floats made 16-bit as oggdec makes them (times 32,768, rounded, clipped).
+//
+//   ff tools/sound/check_vorbis.ww <folder with the .ref.wav files> [--answers]
+//
+// With --answers it also writes tests/data/sound/answers.json, what tests/frostfang_sound.ww checks
+// against where oggdec is not there: for each file its samples, and for each 1,024 of them oggdec's
+// sum and largest size (16-bit).
+import Frostfang.Sound.*
+
+val refs = FilePath(Program.arguments[0])
+val writing = "--answers" in Program.arguments
+val answers : Map<string, any?> = {:}
+val here = FilePath(Process.currentCommand()[1]).absolute.parent!!.parent!!.parent!!
+var bad = 0
+for (file in FilePath(here, "tests/data/sound").list().sortedBy { it.name }) {
+  if (!file.name.endsWith(".ogg")) { continue }
+  val sound = Sound.load(file.readBytes(), false)
+  val ours = sound.samples()
+  val ref = FilePath(refs, file.name.replace(".ogg", ".ref.wav")).readBytes()
+  // oggdec's WAV: a 44-byte header, then 16-bit samples.
+  val count = (ref.size - 44) / 2
+  var worst = 0
+  var off = 0
+  var firstOff = -1
+  for (i in 0..<Math.min(count, ours.size)) {
+    val mine = Math.max(-32768, Math.min(32767, Math.floor(ours[i] * 32768.0 + 0.5).toInt()))
+    val theirs = ref.int16(44 + i * 2)
+    val d = Math.abs(mine - theirs)
+    if (d > worst) { worst = d }
+    if (d > 0) {
+      off += 1
+      if (firstOff < 0) { firstOff = i }
+    }
+  }
+  if (writing) {
+    val sums : List<int> = []
+    val peaks : List<int> = []
+    var at = 0
+    while (at < count) {
+      var sum = 0
+      var peak = 0
+      for (i in at..<Math.min(count, at + 1024)) {
+        val v = ref.int16(44 + i * 2)
+        sum += v
+        if (Math.abs(v) > peak) { peak = Math.abs(v) }
+      }
+      sums.add(sum)
+      peaks.add(peak)
+      at += 1024
+    }
+    answers[file.name] = {"samples": count, "channels": sound.channels, "rate": sound.rate, "sums": sums, "peaks": peaks}
+  }
+  val same = count == ours.size and worst <= 1
+  if (!same) { bad += 1 }
+  println("${file.name}: ${sound} — ${ours.size} samples (oggdec ${count}), ${off} differ, by at most ${worst}${firstOff >= 0 ? ", first at ${firstOff}" : ""} ${same ? "SAME" : "DIFFERENT"}")
+}
+if (writing) {
+  FilePath(here, "tests/data/sound/answers.json").writeText(Json.write(answers))
+  println("wrote tests/data/sound/answers.json")
+}
+exit(bad == 0 ? 0 : 1)

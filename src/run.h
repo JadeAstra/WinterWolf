@@ -87,6 +87,8 @@ bool cryptoCodePresent();  // __crypto, import Crypto's primitives
 // this file, which it is not in ww.exe, nor in a program ff builds that names none of it.
 extern const bool kFrostfangLinked;
 bool frostfangCodePresent();
+// Frostfang's sound (.wwa; jadegate-plan.html, part E6), likewise: a game that plays none is without it.
+bool frostfangSoundPresent();
 // The libraries ww carries beyond lib/'s own (embed_lib.cmake): in ff.exe, Frostfang's; none in ww.exe.
 struct LibraryPack {
     const unsigned char* source = nullptr;

@@ -1,0 +1,335 @@
+// Frostfang's sound (plans/jadegate-plan.html, part E6), mixed offline (no sound card), so that
+// what is heard can be read back sample by sample: WAV files of every kind read, Ogg Vorbis decoded
+// as Xiph's decoder decodes it (tests/data/sound/answers.json, made by tools/sound), streamed and
+// looped, voices pitched, panned, faded and stopped, buses, sounds placed in the world, the limit of
+// voices, and what is not a sound.
+import Frostfang.Sound.*
+
+println(Audio.offline(), Audio.mode, Audio.rate)
+
+fun r3(x : float) : float => Math.round(x * 1000.0) / 1000.0
+
+// ---- WAV files of every kind ----
+// A WAV of `frames` frames of `channels`, its samples written by `put` (bytes from `at`).
+fun wav(encoding : int, bits : int, channels : int, frames : int, put : (Bytes, int, int) -> unit, extensible : bool = false) : Bytes {
+  val width = bits / 8
+  val fmt = extensible ? 40 : 16
+  val data = frames * channels * width
+  val b = Bytes(12 + 8 + fmt + 8 + data)
+  "RIFF".toBytes().copyInto(b, 0, 0, 4)
+  b.putInt32(4, b.size - 8)
+  "WAVEfmt ".toBytes().copyInto(b, 8, 0, 8)
+  b.putInt32(16, fmt)
+  b.putInt16(20, extensible ? -2 : encoding)  // 0xFFFE, WAVE_FORMAT_EXTENSIBLE
+  b.putInt16(22, channels)
+  b.putInt32(24, 8000)
+  b.putInt32(28, 8000 * channels * width)
+  b.putInt16(32, channels * width)
+  b.putInt16(34, bits)
+  if (extensible) {
+    b.putInt16(36, 22)
+    b.putInt16(38, bits)
+    b.putInt32(40, 3)
+    b.putInt16(44, encoding)  // the sub-format's first two bytes
+  }
+  val dataAt = 20 + fmt
+  "data".toBytes().copyInto(b, dataAt, 0, 4)
+  b.putInt32(dataAt + 4, data)
+  for (i in 0..<frames * channels) { put(b, dataAt + 8 + i * width, i) }
+  return b
+}
+// The samples -1, -0.5, 0, 0.5 as each kind writes them.
+val values = [-1.0, -0.5, 0.0, 0.5]
+val kinds : List<Pair<string, Bytes>> = [
+  Pair("8-bit", wav(1, 8, 1, 4, { b, at, i -> b[at] = (Math.round(values[i] * 128.0) + 128).toByte() })),
+  Pair("16-bit", wav(1, 16, 1, 4, { b, at, i -> b.putInt16(at, Math.round(values[i] * 32768.0)) })),
+  Pair("24-bit", wav(1, 24, 1, 4, { b, at, i ->
+    val v = Math.round(values[i] * 8388608.0)
+    b[at] = (v & 255).toByte()
+    b[at + 1] = ((v >> 8) & 255).toByte()
+    b[at + 2] = ((v >> 16) & 255).toByte()
+  })),
+  Pair("32-bit", wav(1, 32, 1, 4, { b, at, i -> b.putInt32(at, Math.round(values[i] * 2147483648.0)) })),
+  Pair("32-bit float", wav(3, 32, 1, 4, { b, at, i -> b.putFloat32(at, values[i]) })),
+  Pair("64-bit float", wav(3, 64, 1, 4, { b, at, i -> b.putFloat64(at, values[i]) })),
+  Pair("16-bit extensible", wav(1, 16, 1, 4, { b, at, i -> b.putInt16(at, Math.round(values[i] * 32768.0)) }, true)),
+  Pair("16-bit stereo", wav(1, 16, 2, 2, { b, at, i -> b.putInt16(at, Math.round(values[i] * 32768.0)) }))
+]
+for (k in kinds) {
+  val s = Sound.load(k.second)
+  println(k.first, s, s.frames, s.samples().map { r3(it) })
+}
+// expect: true offline 48000
+// expect: 8-bit Sound(mono, 8000 Hz, 0.001 s) 4 [-1.0, -0.5, 0.0, 0.5]
+// expect: 16-bit Sound(mono, 8000 Hz, 0.001 s) 4 [-1.0, -0.5, 0.0, 0.5]
+// expect: 24-bit Sound(mono, 8000 Hz, 0.001 s) 4 [-1.0, -0.5, 0.0, 0.5]
+// expect: 32-bit Sound(mono, 8000 Hz, 0.001 s) 4 [-1.0, -0.5, 0.0, 0.5]
+// expect: 32-bit float Sound(mono, 8000 Hz, 0.001 s) 4 [-1.0, -0.5, 0.0, 0.5]
+// expect: 64-bit float Sound(mono, 8000 Hz, 0.001 s) 4 [-1.0, -0.5, 0.0, 0.5]
+// expect: 16-bit extensible Sound(mono, 8000 Hz, 0.001 s) 4 [-1.0, -0.5, 0.0, 0.5]
+// expect: 16-bit stereo Sound(stereo, 8000 Hz, 0.0 s) 2 [-1.0, -0.5, 0.0, 0.5]
+
+// What is not a sound, or not one read here.
+fun tryLoad(what : string, b : Bytes) {
+  try {
+    Sound.load(b)
+    println(what, "loaded")
+  } catch (e : IllegalArgumentException) {
+    println(what + ":", e.message)
+  }
+}
+tryLoad("text", "hello, this is not a sound".toBytes())
+val noData = wav(1, 16, 1, 4, { b, at, i -> b.putInt16(at, 0) })
+"junk".toBytes().copyInto(noData, 36, 0, 4)
+tryLoad("no data", noData)
+tryLoad("three channels", wav(1, 16, 3, 2, { b, at, i -> b.putInt16(at, 0) }))
+tryLoad("12-bit", wav(1, 12, 1, 4, { b, at, i -> }))
+// expect: text: not a sound Frostfang reads (a WAV or an Ogg Vorbis file)
+// expect: no data: the WAV file has no samples (data) chunk
+// expect: three channels: a sound of 3 channels: Frostfang plays one or two
+// expect: 12-bit: WAV samples of 12 bits, encoding 1, which are not read (8, 16, 24 or 32 bits whole, 32 or 64 floating)
+
+// ---- Ogg Vorbis, as Xiph's decoder decodes it ----
+// Each file's samples made 16-bit as oggdec makes them, against oggdec's own: for each 1,024 of
+// them the sum (within one a sample) and the largest (within one).
+val soundDir = FilePath("data/sound")   // tests run in tests/
+val answers = Json.read(FilePath(soundDir, "answers.json").readText()) as Map<string, any?>
+for (name in answers.keys.sorted()) {
+  val a = answers[name] as Map<string, any?>
+  val sound = Sound.load(FilePath(soundDir, name).readBytes(), false)
+  val ours = sound.samples()
+  val sums = a["sums"] as List<any?>
+  val peaks = a["peaks"] as List<any?>
+  var worstSum = 0
+  var worstPeak = 0
+  var block = 0
+  var at = 0
+  while (at < ours.size) {
+    var sum = 0
+    var peak = 0
+    for (i in at..<Math.min(ours.size, at + 1024)) {
+      val v = Math.max(-32768, Math.min(32767, Math.floor(ours[i] * 32768.0 + 0.5).toInt()))
+      sum += v
+      if (Math.abs(v) > peak) { peak = Math.abs(v) }
+    }
+    worstSum = Math.max(worstSum, Math.abs(sum - (sums[block] as int)))
+    worstPeak = Math.max(worstPeak, Math.abs(peak - (peaks[block] as int)))
+    block += 1
+    at += 1024
+  }
+  val same = ours.size == (a["samples"] as int) and worstSum <= 1024 and worstPeak <= 1
+  println(name, sound, same ? "as oggdec" : "NOT as oggdec: ${ours.size} samples of ${a["samples"]}, sums off by $worstSum, peaks by $worstPeak")
+}
+// expect: clicks-q2.ogg Sound(mono, 22050 Hz, 1.0 s) as oggdec
+// expect: loop-q4.ogg Sound(stereo, 48000 Hz, 2.0 s) as oggdec
+// expect: tones-q-1.ogg Sound(stereo, 44100 Hz, 1.5 s) as oggdec
+// expect: tones-q10.ogg Sound(stereo, 44100 Hz, 1.5 s) as oggdec
+// expect: tones-q3.ogg Sound(stereo, 44100 Hz, 1.5 s) as oggdec
+// expect: voice-q0.ogg Sound(mono, 8000 Hz, 1.0 s) as oggdec
+
+// A damaged file: a byte changed, which its page's checksum finds.
+val damaged = FilePath(soundDir, "voice-q0.ogg").readBytes()
+damaged[2000] = (damaged[2000].toInt() ^ 0x55).toByte()
+tryLoad("damaged", damaged)
+tryLoad("cut short", FilePath(soundDir, "voice-q0.ogg").readBytes()[0 ..< 3000])
+// expect: damaged: the Ogg file is damaged at byte 58 (a page's checksum is wrong)
+// expect: cut short: the Ogg file ends inside a page (it was cut short)
+
+// ---- Streamed, and looped where the file says ----
+val loopBytes = FilePath(soundDir, "loop-q4.ogg").readBytes()
+val decoded = Sound.load(loopBytes, false)
+val streamed = Sound.load(loopBytes, true)
+println(streamed, streamed.loopStart, streamed.loopEnd, Sound.load(loopBytes).streamed)
+// Played looping for 5 s each (past two loops), they give the same frames; frame 72,000 + k is
+// frame 24,000 + k again.
+fun differences(x : List<float>, y : List<float>) : int {
+  var n = 0
+  for (i in 0..<Math.min(x.size, y.size)) {
+    if (x[i] != y[i]) { n += 1 }
+  }
+  return n + Math.abs(x.size - y.size)
+}
+val va = decoded.play(loop = true)
+val ra = Audio.render(48000 * 5)
+va.stop()
+Audio.render(480)
+val vb = streamed.play(loop = true)
+val rb = Audio.render(48000 * 5)
+vb.stop()
+Audio.render(480)
+val loopSamples = decoded.samples()
+println(differences(ra, rb), ra[2 * 72005] == loopSamples[2 * 24005], ra[2 * 120007 + 1] == loopSamples[2 * 24007 + 1])
+// expect: Sound(stereo, 48000 Hz, 2.0 s, streamed) 24000 72000 false
+// expect: 0 true true
+
+// ---- Voices ----
+// A tone of 1 kHz, a tenth of a second, at 48,000.
+val tone : List<float> = []
+for (i in 0..<4800) { tone.add(Math.sin(2.0 * Math.pi * 1000.0 * i / 48000.0) * 0.5) }
+val beep = Sound.ofSamples(tone)
+// Frame 12 is the tone's top (0.5): as it is, both sides.
+var v = beep.play()
+var out = Audio.render(480)
+println(v.isPlaying, r3(out[24]), r3(out[25]))
+v.stop()
+Audio.render(480)
+println(v.isPlaying)
+// Balance: the side it is towards at full level, the other falling.
+for (p in [-1.0, -0.5, 0.0, 0.5, 1.0]) {
+  v = beep.play(pan = p)
+  out = Audio.render(480)
+  v.stop()
+  Audio.render(480)
+  println("pan", p, r3(out[24]), r3(out[25]))
+}
+// expect: true 0.5 0.5
+// expect: false
+// expect: pan -1.0 0.5 0.0
+// expect: pan -0.5 0.5 0.271
+// expect: pan 0.0 0.5 0.5
+// expect: pan 0.5 0.271 0.5
+// expect: pan 1.0 0.0 0.5
+
+// Volume and pitch: half as loud; twice as fast (ends at half its time), read between samples.
+v = beep.play(volume = 0.5)
+out = Audio.render(480)
+v.stop()
+Audio.render(480)
+v = beep.play(pitch = 2.0)
+val fast = Audio.render(2400)
+println(r3(out[24]), r3(fast[12]), v.isPlaying, r3(v.position))
+Audio.render(480)
+println(v.isPlaying)
+v = beep.play(pitch = 0.5)
+val slow = Audio.render(480)
+v.stop()
+Audio.render(480)
+// Frame 1 of the slow one is halfway between the tone's frames 0 and 1.
+println(r3(slow[2]), r3((tone[0] + tone[1]) / 2.0))
+// expect: 0.25 0.5 false 0.1
+// expect: false
+// expect: 0.033 0.033
+
+// A sound past its end: not looping, it ends; position and state.
+v = beep.play()
+Audio.render(4800)
+println(v.isPlaying, v.isPaused)
+// Paused: no sound, and on where it was at resume.
+v = beep.play(paused = true)
+out = Audio.render(480)
+println(v.isPlaying, v.isPaused, r3(out[24]), r3(v.position))
+v.resume()
+out = Audio.render(480)
+println(v.isPaused, r3(out[24]), r3(v.position))
+v.pause()
+Audio.render(480)
+println(r3(v.position))
+v.stop()
+Audio.render(480)
+println(v.isPlaying)
+// expect: false false
+// expect: true true 0.0 0.0
+// expect: false 0.5 0.01
+// expect: 0.01
+// expect: false
+
+// Fading: a held tone of 0.5 from full to nothing over 0.2 s: half way at 0.1 s, then stopped.
+val held : List<float> = []
+for (i in 0..<48000) { held.add(0.5) }
+val level = Sound.ofSamples(held)
+v = level.play(loop = true)
+Audio.render(480)
+v.fadeOut(0.2)
+out = Audio.render(4800)
+println(r3(out[2 * 4799]), v.isPlaying)
+Audio.render(5280)
+println(v.isPlaying)
+v = level.play(loop = true, volume = 0.0)
+v.fadeTo(1.0, 0.1)
+out = Audio.render(4800)
+println(r3(out[2 * 2399]), r3(out[2 * 4799]), v.volume)
+v.stop()
+Audio.render(480)
+// expect: 0.25 true
+// expect: false
+// expect: 0.25 0.5 1.0
+
+// ---- Buses ----
+v = level.play(loop = true)
+Bus.effects.volume = 0.5
+out = Audio.render(960)
+println(Bus.effects, r3(out[2 * 959]))
+Bus.effects.volume = 1.0
+val menu = Bus("menu", Bus.music)
+Bus.music.volume = 0.5
+menu.volume = 0.5
+val w = level.play(loop = true, bus = menu)
+out = Audio.render(960)
+println(menu, r3(out[2 * 959]))
+Bus.master.pause()
+val p1 = v.position
+out = Audio.render(960)
+println(r3(out[2 * 959]), v.position == p1, v.isPlaying)
+Bus.master.resume()
+out = Audio.render(960)
+println(r3(out[2 * 959]), v.position > p1)
+v.stop()
+w.stop()
+Bus.music.volume = 1.0
+Audio.render(480)
+// expect: Bus(effects) 0.25
+// expect: Bus(menu) 0.625
+// expect: 0.0 true true
+// expect: 0.625 true
+
+// ---- Placed in the world ----
+// Heard from (0, 0): within `near` at full volume, then fading to nothing at `far`, to its side.
+Listener.place(0, 0)
+for (x in [0, 50, 100, 550, 1000, -550]) {
+  v = level.playAt(x, 0, loop = true, near = 100, far = 1000)
+  out = Audio.render(960)
+  v.stop()
+  Audio.render(480)
+  println("at", x, r3(out[2 * 959]), r3(out[2 * 959 + 1]))
+}
+// Moved while playing; the listener turned half round, so that +x is on its left.
+v = level.playAt(550, 0, loop = true, near = 100, far = 1000)
+Audio.render(960)
+v.moveTo(100, 0)
+out = Audio.render(960)
+println("moved", r3(out[2 * 959]), r3(out[2 * 959 + 1]))
+Listener.place(0, 0, Math.pi)
+out = Audio.render(960)
+println("turned", r3(out[2 * 959]), r3(out[2 * 959 + 1]))
+v.stop()
+Listener.place(0, 0)
+Audio.render(480)
+// expect: at 0 0.5 0.5
+// expect: at 50 0.271 0.5
+// expect: at 100 0.0 0.5
+// expect: at 550 0.0 0.125
+// expect: at 1000 0.0 0.0
+// expect: at -550 0.125 0.0
+// expect: moved 0.0 0.5
+// expect: turned 0.5 0.0
+
+// ---- 256 voices at most ----
+val many = (0..<257).map { level.play(volume = 0.001, loop = true) }
+Audio.render(480)
+println(many.count { it.isPlaying }, many[256].isPlaying, Audio.voices)
+for (m in many) { m.stop() }
+Audio.render(480)
+println(Audio.voices)
+// expect: 256 false 256
+// expect: 0
+
+// ---- In a sandbox: its sounds play, on a bus heard by no one ----
+println(Sandbox.run {
+  val v = level.play(loop = true)
+  val out = Audio.render(960)
+  val playing = v.isPlaying
+  v.stop()
+  Audio.render(480)
+  "$playing ${out[1918]} ${out[1919]}"
+})
+// expect: true 0.0 0.0

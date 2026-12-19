@@ -141,7 +141,7 @@ std::string startupCodeIn(const std::vector<std::string>& names) {
     // Any of the parts (cmake/left_out.ld puts them together, the compiler side's last).
     (void)names;
     const char* first = nullptr;
-    for (const char* name : {".wwt", ".wwp", ".wwq", ".wwy", ".wwm", ".wwn", ".wwf", ".wwg", ".wwh", ".wwc"}) {
+    for (const char* name : {".wwt", ".wwp", ".wwq", ".wwa", ".wwy", ".wwm", ".wwn", ".wwf", ".wwg", ".wwh", ".wwc"}) {
         const char* start = partStart(name);
         if (start != nullptr && (first == nullptr || start < first)) first = start;
     }
@@ -251,9 +251,9 @@ std::string checkMaps(const std::string& wwMap, const std::string& withPartsMap,
     for (const auto& [symbol, number] : ww.sectionOf)
         for (const char* name : {"?name@unicode@ww@@", "?codeNamed@unicode@ww@@", "?namedSequence@unicode@ww@@"})
             if (symbol.compare(0, std::strlen(name), name) == 0) entries.push_back(symbol);
-    entries.insert(entries.end(), {"?registerJade@ww@@YAXAEAVVM@1@@Z", "?registerFrostfang@ww@@YAXAEAVVM@1@@Z", "?registerText@ww@@YAXAEAVVM@1@@Z", "?foreignSlots1@ww@@YAXPEAPEBX@Z", "?foreignSlots2@ww@@YAXPEAPEBX@Z", "?foreignSlots3@ww@@YAXPEAPEBX@Z"});
+    entries.insert(entries.end(), {"?registerJade@ww@@YAXAEAVVM@1@@Z", "?registerFrostfang@ww@@YAXAEAVVM@1@@Z", "?registerFrostfangSound@ww@@YAXAEAVVM@1@@Z", "?registerText@ww@@YAXAEAVVM@1@@Z", "?foreignSlots1@ww@@YAXPEAPEBX@Z", "?foreignSlots2@ww@@YAXPEAPEBX@Z", "?foreignSlots3@ww@@YAXPEAPEBX@Z"});
     if (std::string wrong = check(withParts, {".wwc", ".wws"}, {}); !wrong.empty()) return wrong;
-    return check(plain, {".wwc", ".wws", ".wwm", ".wwp", ".wwn", ".wwf", ".wwg", ".wwh", ".wwy", ".wwt", ".wwq"}, entries);
+    return check(plain, {".wwc", ".wws", ".wwm", ".wwp", ".wwn", ".wwf", ".wwg", ".wwh", ".wwy", ".wwt", ".wwq", ".wwa"}, entries);
 }
 
 // Leaves the bytes of the named sections out of an executable's image (M6.5 part 5, D161):
@@ -393,7 +393,7 @@ bool leaveOutSections(std::string& image, const std::vector<std::string>& names)
         for (unsigned i = 0; i < header->e_shnum; i++) {
             if (names.sh_offset + sections[i].sh_name >= image.size()) continue;
             const std::string name = image.c_str() + names.sh_offset + sections[i].sh_name;
-            if (name != ".wwt" && name != ".wwp" && name != ".wwq" && name != ".wwy" && name != ".wwm" && name != ".wwn" && name != ".wwf" && name != ".wwg" && name != ".wwh" && name != ".wwc") continue;
+            if (name != ".wwt" && name != ".wwp" && name != ".wwq" && name != ".wwa" && name != ".wwy" && name != ".wwm" && name != ".wwn" && name != ".wwf" && name != ".wwg" && name != ".wwh" && name != ".wwc") continue;
             const bool unneeded = std::find(leaving.begin(), leaving.end(), name) != leaving.end();
             parts.push_back({sections[i].sh_offset, sections[i].sh_offset + sections[i].sh_size, unneeded});
         }
@@ -1278,6 +1278,8 @@ int buildFile(const std::string& path, std::string outPath, bool asExecutable, b
     if (!scripts && !namesGlobal(session.program, {"__crypto"})) unneeded.push_back(".wwy");
     // Frostfang's C++, in a program ff builds (plans/frostfang-plan.html, part F0); ww.exe has none.
     if (!scripts && !namesGlobal(session.program, {"__frostfang"})) unneeded.push_back(".wwq");
+    // Its sound (jadegate-plan.html, part E6), a part of its own: a game that plays none is without it.
+    if (!scripts && !namesGlobal(session.program, {"__ffsound"})) unneeded.push_back(".wwa");
     if (!scripts && !namesGlobal(session.program, {"charNamed", "unicodeNamedSequence"}) && !usesText(session.program, "unicodeName"))
         unneeded.push_back(".wwn");
     // ForeignCallback's slots: none where the program makes no callback, else the first 256, and
@@ -2027,7 +2029,7 @@ int dispatch(const std::vector<std::string>& given) {
     if (command == "--check-sections" && args.size() == 4) {
         // The build's check of what a built program leaves out (D161): nothing of it runs as the
         // program starts, and nothing a built program keeps is made there (the link maps).
-        std::string wrong = startupCodeIn({".wwc", ".wws", ".wwm", ".wwp", ".wwn", ".wwf", ".wwg", ".wwh", ".wwy", ".wwt", ".wwq"});
+        std::string wrong = startupCodeIn({".wwc", ".wws", ".wwm", ".wwp", ".wwn", ".wwf", ".wwg", ".wwh", ".wwy", ".wwt", ".wwq", ".wwa"});
         if (wrong.empty()) wrong = checkMaps(args[1], args[2], args[3]);
         if (wrong.empty()) return 0;
         std::cerr << "ww: " << wrong << "\n";

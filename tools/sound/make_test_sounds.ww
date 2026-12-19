@@ -1,0 +1,126 @@
+// Frostfang's sound tests' files (plans/jadegate-plan.html, part E6): signals made here, written as
+// WAV files into a folder, which tools/sound/make_test_sounds.sh then has Xiph's encoder (oggenc)
+// make into the Ogg Vorbis files of tests/data/sound, and Xiph's decoder (oggdec) decode as the
+// answers Frostfang's decoder is checked against.
+//
+//   ww tools/sound/make_test_sounds.ww <folder>
+//
+// Each signal is made to reach a part of Vorbis: tones held (long blocks), clicks and bursts of
+// noise (short blocks among long ones), silence (channels with no floor), two channels alike and
+// unlike (coupling), a sweep up to high notes, rates from 8,000 to 48,000.
+
+if (Program.arguments.size != 1) {
+  println("usage: ww tools/sound/make_test_sounds.ww <folder>")
+  exit(2)
+}
+val folder = FilePath(Program.arguments[0])
+folder.mkdir()
+
+// A WAV of 16-bit samples, `channels` to a frame.
+fun writeWav(name : string, samples : List<float>, rate : int, channels : int) {
+  val data = samples.size * 2
+  val b = Bytes(44 + data)
+  "RIFF".toBytes().copyInto(b, 0, 0, "RIFF".size)
+  b.putInt32(4, 36 + data)
+  "WAVEfmt ".toBytes().copyInto(b, 8, 0, "WAVEfmt ".size)
+  b.putInt32(16, 16)
+  b.putInt16(20, 1)
+  b.putInt16(22, channels)
+  b.putInt32(24, rate)
+  b.putInt32(28, rate * channels * 2)
+  b.putInt16(32, channels * 2)
+  b.putInt16(34, 16)
+  "data".toBytes().copyInto(b, 36, 0, "data".size)
+  b.putInt32(40, data)
+  for (i in 0..<samples.size) {
+    val s = Math.round(Math.max(-1.0, Math.min(1.0, samples[i])) * 32767.0)
+    b.putInt16(44 + i * 2, s)
+  }
+  FilePath(folder, name + ".wav").writeBytes(b)
+  println("$name.wav: ${samples.size / channels} frames, $channels channels, $rate Hz")
+}
+
+// Noise the same every time.
+var seed = 12345
+fun noise() : float {
+  seed = (seed * 1103515245 + 12345) % 2147483648
+  return seed.toFloat() / 1073741824.0 - 1.0
+}
+val tau = 2.0 * Math.pi
+
+// Tones held, the two channels unlike: a chord on the left, a sweep from 200 Hz to 12 kHz on the
+// right, 1.5 s at 44,100.
+run {
+  val rate = 44100
+  val n = rate * 3 / 2
+  val out : List<float> = []
+  var phase = 0.0
+  for (i in 0..<n) {
+    val t = i.toFloat() / rate
+    val left = 0.3 * Math.sin(tau * 220.0 * t) + 0.2 * Math.sin(tau * 277.18 * t) + 0.15 * Math.sin(tau * 329.63 * t)
+    val f = 200.0 * Math.pow(60.0, t / 1.5)
+    phase += tau * f / rate
+    val right = 0.4 * Math.sin(phase) * Math.min(1.0, t * 8.0)
+    out.add(left)
+    out.add(right)
+  }
+  writeWav("tones", out, rate, 2)
+}
+
+// Clicks, bursts of noise and silence, one channel at 22,050: short blocks among long ones, and
+// blocks with nothing in them.
+run {
+  val rate = 22050
+  val n = rate
+  val out : List<float> = []
+  for (i in 0..<n) {
+    val t = i.toFloat() / rate
+    var v = 0.0
+    if (t < 0.25) { v = 0.25 * Math.sin(tau * 440.0 * t) }
+    if (i % 2205 == 0 and t < 0.6) { v += 0.9 }
+    if (t >= 0.3 and t < 0.45) { v += 0.5 * noise() }
+    if (t >= 0.6 and t < 0.75) { v = 0.0 }
+    if (t >= 0.75) { v = 0.6 * noise() * Math.exp(-(t - 0.75) * 12.0) + 0.2 * Math.sin(tau * 1500.0 * t) }
+    out.add(v)
+  }
+  writeWav("clicks", out, rate, 1)
+}
+
+// Music to loop, the two channels nearly alike (coupling at its most), 2 s at 48,000: notes of a
+// scale, each struck and fading.
+run {
+  val rate = 48000
+  val n = rate * 2
+  val notes = [261.63, 293.66, 329.63, 349.23, 392.0, 440.0, 493.88, 523.25]
+  val out : List<float> = []
+  for (i in 0..<n) {
+    val t = i.toFloat() / rate
+    val k = (t * 4.0).toInt()
+    val since = t - k / 4.0
+    val f = notes[k % notes.size]
+    val v = 0.45 * Math.sin(tau * f * t) * Math.exp(-since * 6.0) + 0.1 * Math.sin(tau * f * 2.0 * t) * Math.exp(-since * 9.0)
+    out.add(v)
+    out.add(v * 0.9 + 0.05 * Math.sin(tau * 110.0 * t))
+  }
+  writeWav("loop", out, rate, 2)
+}
+
+// Low, at 8,000: speech-like, a buzz through moving formants.
+run {
+  val rate = 8000
+  val n = rate
+  val out : List<float> = []
+  for (i in 0..<n) {
+    val t = i.toFloat() / rate
+    val pitch = 120.0 + 30.0 * Math.sin(tau * 2.0 * t)
+    var buzz = 0.0
+    for (h in 1..12) {
+      val f = pitch * h
+      val formant = Math.exp(-Math.pow((f - (500.0 + 300.0 * Math.sin(tau * 1.5 * t))) / 200.0, 2.0)) +
+        0.6 * Math.exp(-Math.pow((f - 1500.0) / 300.0, 2.0))
+      buzz += formant * Math.sin(tau * f * t) / h
+    }
+    out.add(0.5 * buzz)
+  }
+  writeWav("voice", out, rate, 1)
+}

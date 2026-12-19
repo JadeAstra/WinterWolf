@@ -2244,5 +2244,6 @@ void setSelfCommand(std::vector<std::string> command);
 // The native layer of the Jade library (lib/Jade): windows, events and drawing. jade/api.cpp.
 void registerJade(VM& vm);
 void registerFrostfang(VM& vm);  // ff.exe alone (src/frostfang/api.cpp)
+void registerFrostfangSound(VM& vm);  // ff.exe alone (src/frostfang/sound/api.cpp)
 
 }  // namespace ww

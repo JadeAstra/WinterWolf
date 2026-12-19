@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.20)
 # M3.5 is 0.3.5, M4 is 0.4.0, M5 is 0.5.0, M6 is 0.6.0, M6.5 is 0.6.5, M6.6 is 0.6.6, M6.6.2 is
 # 0.6.6.2, M6.7 is 0.6.7, M7 is 0.7.0, M8 is 0.8.0, M9.5 (native code, plans/native-plan.html) is 0.9.5.
 # Between milestones each minor build counts up after it (the user, 2026-11-17): 0.9.5001, 0.9.5002...
-project(WinterWolf VERSION 0.9.50327 LANGUAGES CXX)
+project(WinterWolf VERSION 0.9.50328 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -168,6 +168,14 @@ add_library(ff_engine OBJECT
   src/frostfang/api.cpp
   src/frostfang/draw.cpp
 )
+# Its sound (jadegate-plan.html, part E6), a part of its own (.wwa, src/section_ffsound.h): a game
+# that plays none is built without it.
+add_library(ff_sound OBJECT
+  src/frostfang/sound/mixer.cpp
+  src/frostfang/sound/device.cpp
+  src/frostfang/sound/vorbis.cpp
+  src/frostfang/sound/api.cpp
+)
 add_library(ff_lib OBJECT
   "${CMAKE_BINARY_DIR}/ff_lib_source.cpp"
   src/frostfang/linked.cpp
@@ -188,7 +196,7 @@ add_library(ww_compiler OBJECT
   src/doc.cpp
   src/native/x64_check.cpp
 )
-set(WW_PARTS ww ff ww_core ww_tensor ww_webp ww_names ww_slots1 ww_slots2 ww_slots3 ww_crypto ww_window ww_compiler ff_engine ff_lib ww_proof ww_proof_plain)
+set(WW_PARTS ww ff ww_core ww_tensor ww_webp ww_names ww_slots1 ww_slots2 ww_slots3 ww_crypto ww_window ww_compiler ff_engine ff_sound ff_lib ww_proof ww_proof_plain)
 # Jade's windows on Linux (plans/linux-gui-plan.html): Wayland, talked to directly, as Win32 is on
 # Windows. ww is linked with none of the system's libraries for it (wayland-client, wayland-egl,
 # EGL, xkbcommon): src/jade/platform_linux.cpp opens them as the first window is made, so ww runs
@@ -314,7 +322,7 @@ endif()
 if(ww_leave_out_here)
   add_executable(ww_leave_out cmake/leave_out.cpp)
   set_target_properties(ww_leave_out PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/proof")
-  foreach(run "ww_tensor|.wwm;ww_webp|.wwp;ww_names|.wwn;ww_slots1|.wwf;ww_slots2|.wwg;ww_slots3|.wwh;ww_crypto|.wwy;ww_window|.wwt;ff_engine|.wwq" "ww_compiler|.wwc")
+  foreach(run "ww_tensor|.wwm;ww_webp|.wwp;ww_names|.wwn;ww_slots1|.wwf;ww_slots2|.wwg;ww_slots3|.wwh;ww_crypto|.wwy;ww_window|.wwt;ff_engine|.wwq;ff_sound|.wwa" "ww_compiler|.wwc")
     set(made)
     set(madeFf)
     set(kept)
@@ -337,7 +345,7 @@ if(ww_leave_out_here)
       get_target_property(sources ${part} SOURCES)
       foreach(source ${sources})
         get_filename_component(name ${source} NAME)
-        if(part STREQUAL "ff_engine")
+        if(part MATCHES "^ff_")
           list(APPEND madeFf "${CMAKE_BINARY_DIR}/left_out/${section}-${number}-${name}${CMAKE_CXX_OUTPUT_EXTENSION}")
         else()
           list(APPEND made "${CMAKE_BINARY_DIR}/left_out/${section}-${number}-${name}${CMAKE_CXX_OUTPUT_EXTENSION}")
@@ -363,7 +371,7 @@ else()
     list(APPEND WW_PART_OBJECTS $<TARGET_OBJECTS:${part}>)
   endforeach()
   set(WW_COMPILER_OBJECTS $<TARGET_OBJECTS:ww_compiler>)
-  set(FF_PART_OBJECTS $<TARGET_OBJECTS:ff_engine>)
+  set(FF_PART_OBJECTS $<TARGET_OBJECTS:ff_engine> $<TARGET_OBJECTS:ff_sound>)
 endif()
 # The core's objects first: what it and a part both make is the core's, which every program keeps.
 # ff.exe (plans/frostfang-plan.html, part F0): all of ww.exe, and Frostfang's part and library.
@@ -383,7 +391,7 @@ endif()
 add_executable(ww_proof src/proof_main.cpp $<TARGET_OBJECTS:ww_core> $<TARGET_OBJECTS:ww_tensor> $<TARGET_OBJECTS:ww_webp>
                $<TARGET_OBJECTS:ww_names> $<TARGET_OBJECTS:ww_slots1>
                $<TARGET_OBJECTS:ww_slots2> $<TARGET_OBJECTS:ww_slots3> $<TARGET_OBJECTS:ww_crypto> $<TARGET_OBJECTS:ww_window>
-               $<TARGET_OBJECTS:ff_engine> $<TARGET_OBJECTS:ff_lib>)
+               $<TARGET_OBJECTS:ff_engine> $<TARGET_OBJECTS:ff_sound> $<TARGET_OBJECTS:ff_lib>)
 add_executable(ww_proof_plain src/proof_main.cpp src/parts_absent.cpp src/window_absent.cpp src/frostfang_absent.cpp $<TARGET_OBJECTS:ww_core>)
 foreach(proof ww_proof ww_proof_plain)
   set_target_properties(${proof} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/proof")
