@@ -311,11 +311,23 @@ bool canFlow(const Region& r, int callIns, const Region& body, const void* call)
                 if (frameSlots().count(st.stem) != 0 && (st.slot == k || (readsSlot2(st.stem) && st.slot2 == k)) && !checkSettled(st.stem, written)) return true;
         return false;
     };
+    // And read in memory by a way out's stores (a copy of it, `copyslot`, a GET_LOCAL's push of it at a way out to the VM):
+    // put in place as the caller's code, the constant is in a register alone until nleft writes it in the callee's frame,
+    // which comes after the stores, so the copy took what the slot held before (2026-12-19: Drift's `o.hum?.fadeOut(0.05)`,
+    // Voice.fadeOut leaving at `seconds.toFloat()` with seconds null). Not put in place so: the call's step (inl) writes it first.
+    auto exitsReadInMemory = [&](int k) {
+        for (const Instruction& x : body.ins)
+            for (const Exit& e : x.exits)
+                for (const Step& st : e.stores)
+                    if ((st.stem == "storew" || readsSlot2(st.stem)) && st.slot2 == k) return true;
+        return false;
+    };
     // A constant argument: an int or a float, its register set where the body starts, its slot not read in memory.
     for (int k = 1; k <= c.argc; k++) {
         if ((c.flags & (1 << (k - 1))) == 0) continue;
         const Value& v = static_cast<const Value*>(c.constants)[c.x[k - 1]];
-        if ((!v.isFloat() && !v.isInt()) || bodyReadsInMemory(k)) return no("a constant argument neither an int nor a float, or read in memory");
+        if ((!v.isFloat() && !v.isInt()) || bodyReadsInMemory(k) || exitsReadInMemory(k))
+            return no("a constant argument neither an int nor a float, or read in memory");
     }
     for (const Step& st : out.stores) {
         for (const Reg& g : st.uses)

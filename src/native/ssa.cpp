@@ -853,7 +853,8 @@ std::string list(const Graph& g) {
         const FrameState& fs = g.states[s];
         out += "  s" + std::to_string(s) + ": to " + std::to_string(fs.exit->at) + " top " + std::to_string(fs.exit->top) + (fs.exit->miss ? " (a miss)" : "") + ":";
         for (size_t k = 0; k < fs.uses.size(); k++) {
-            out += " " + fs.exit->stores[k].stem + "@" + std::to_string(fs.exit->stores[k].slot);
+            out += " " + fs.exit->stores[k].stem + "@" + std::to_string(fs.exit->stores[k].slot) +
+                   (fs.exit->stores[k].stem == "copyslot" ? "<" + std::to_string(fs.exit->stores[k].slot2) : std::string());
             for (int v : fs.uses[k]) out += " v" + std::to_string(v);
         }
         out += "\n";
