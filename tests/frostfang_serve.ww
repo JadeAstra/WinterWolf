@@ -25,6 +25,21 @@ game.run(step = { if (game.input.keys.wasPressed(KeyCode.escape)) { game.quit() 
          })
 """)
 
+// A game of much text, the same every frame but for a count: its letters are the same bytes in the
+// buffer they are drawn from, frame after frame, and only the count's need go to the page.
+folder.resolve("text.ww").writeText($$"""
+import Jade.*
+import Frostfang.*
+val game = Game("text", 640, 400)
+var count = 0
+game.run(step = { }, draw = { canvas, blend ->
+  canvas.color = Color.white
+  for (i in 0..<40) { canvas.drawString("line $i of the same text, drawn every frame", 10, 12 + i * 9) }
+  count += 1
+  canvas.drawString("frame $count", 500, 20)
+})
+""")
+
 // One game for every browser: each viewer's window is titled with what the game knows of them.
 folder.resolve("shared.ww").writeText($$"""
 import Jade.*
@@ -114,6 +129,7 @@ class Page {
   val lock = Lock()
   var frames = 0
   var calls = 0
+  var largestLately = 0   // the largest frame since this was last set to 0
   var wellEnded = true
   var title = ""
   var closed = false
@@ -144,6 +160,7 @@ class Page {
             lock.useKey {
               frames += 1
               calls += d!!.size
+              largestLately = Math.max(largestLately, d!!.size)
               if (d!![d!!.size - 1].toInt() != 40) { wellEnded = false }   // each frame ends with its presenting
             }
             if (far > 0) { lock.useKey { due.add(Pair(clock() + far, number)) } } else { socket.send(drawn(number)) }
@@ -172,7 +189,7 @@ val command = Process.currentCommand()
 if (command.size >= 2 and FilePath(command[0]).nameWithoutExtension == "ff") {
   served()
 } else {
-  print("true\n200 true true\ntrue\n200 text/javascript; charset=utf-8 true\ntrue true\ntrue\ntrue true\ntrue true\ntrue\ntrue\ntrue false\naway paused / focused stepping\n1013 true false\n200 true\ntrue\nfar: more than 30 frames a second\n200 true true false\n200 true 404\ntrue\ntrue\nviewer 1 of 1 / viewer 2 of 2\nviewer 2 left, 1 here\nviewer 1 of 1\nnewer 1 of 1\n")
+  print("true\n200 true true\ntrue\n200 text/javascript; charset=utf-8 true\ntrue true\ntrue\ntrue true\ntrue true\ntrue\ntrue\ntrue false\naway paused / focused stepping\n1013 true false\n200 true\ntrue\nfar: more than 30 frames a second\ntext: each frame under 10 KB\n200 true true false\n200 true 404\ntrue\ntrue\nviewer 1 of 1 / viewer 2 of 2\nviewer 2 left, 1 here\nviewer 1 of 1\nnewer 1 of 1\n")
 }
 
 suspend fun served() {
@@ -268,6 +285,19 @@ suspend fun served() {
   println(farCount > 60 ? "far: more than 30 frames a second" : "far: $farCount frames in 2 s")   // expect: far: more than 30 frames a second
   far.socket.close()
   (farServer[0] as Process).kill()
+
+  // ---- Only what has changed in a buffer is sent: a page of much text, a count changing in it ----
+  // Sent whole, each frame would be some 90 KB (76 bytes a letter).
+  val textServer = serve("text.ww")
+  val texts = Page(textServer[1] as int)
+  texts.until("frames") { it.frames >= 10 }
+  texts.lock.useKey { texts.largestLately = 0 }
+  val textFrom = texts.lock.useKey { texts.frames }
+  texts.until("more frames") { it.frames >= textFrom + 20 }
+  val largest = texts.lock.useKey { texts.largestLately }
+  println(largest < 10000 ? "text: each frame under 10 KB" : "text: a frame of $largest bytes")   // expect: text: each frame under 10 KB
+  texts.socket.close()
+  (textServer[0] as Process).kill()
 
   // ---- A folder of games: each at /name, a page of them at / ----
   val site = folder.resolve("site")

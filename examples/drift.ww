@@ -1,11 +1,12 @@
 // Drift: a small game on Frostfang's drawing for games (jadegate-plan.html, part E2). Fly a small
 // ship through fifty thousand stars and gather the glowing orbs before the time runs out, while red
 // raiders, flown as the ship is, gather them too. Raiders and players go by the same rules: each orb
-// a ship holds orbits it, and takes a shot for it, put back somewhere at random; a raider hit with
-// none is ended, a player sent far off. Each orb taken brings a raider more, hunting the ship that
-// took it (that ship gone, the next it sees). A raider knows only what it sees, within three shots'
-// reach: its target in sight, it closes in and fires; not, it gathers the orbs it sees, and explores
-// for more, and with every orb taken it hunts any ship it sees, exploring for one.
+// a ship holds orbits it, and takes a shot for it, dropped near (within two shots' reach) for the
+// winner to gather; a raider hit with none is ended, a player sent far off. Each orb taken brings a
+// raider more, hunting the ship that took it (that ship gone, the next it sees). A raider knows only
+// what it sees, within three shots' reach: its target in sight, it closes in and fires; not, it
+// gathers the orbs it sees, and explores for more, and with every orb taken it hunts any ship it
+// sees, exploring for one.
 // Turn with A and D, the left and right arrows or a controller's left stick; thrust with W, the up
 // arrow or a controller's south button (A, cross); fire with Space, the right button or the west
 // button (X, square). Each orb taken, and each raider ended, is ten seconds more. Or
@@ -18,8 +19,9 @@
 // A ship that kills another (hits it holding no orbs) wins one more of its highest stat (one at
 // random of those level highest); a raider brought by an orb taken has the stats of the ship that
 // took it, one at random a die's roll (d6) more, and one at random (the same, it may be) a roll
-// less. Each orb a ship holds adds 5 to one of its stats, at random, for as long as it holds it: a
-// raider it brings has its stats without them. A ship that dies loses one of a stat, at random.
+// less. Each orb a ship holds adds 5 to the stat its colour shows, for as long as it holds it (fire
+// rate red, turn blue, speed green, acceleration gold, 25 of each): a raider it brings has its stats
+// without them. A ship that dies loses one of a stat, at random.
 // Every ship has a name of its own; at the top right, a table names the ship best in each stat, a
 // player's or a raider's, and under it the five holding the most orbs.
 //
@@ -100,18 +102,30 @@ val dark = Shader("vec4 shade() { return vec4(0.0, 0.0, 0.0, 1.0); }")
 
 // ---- The orbs: marks drawn by a shader of the game's own, each pulsing in its own time ----
 
+// Each orb pulses, and a four-pointed sparkle turns over it and twinkles, each in its own time.
 val orbLook = Shader("""
 vec4 shade() {
-  float d = length(uv - 0.5) * 2.0;
-  float pulse = 0.75 + 0.25 * sin(time * 3.0 + frame * 1.7);
-  float core = smoothstep(0.35, 0.0, d);
-  float halo = pow(max(0.0, 1.0 - d), 2.5) * pulse;
-  return vec4(mix(color.rgb, vec3(1.0), core), max(core, halo * 0.8));
+  vec2 p = uv - 0.5;
+  float d = length(p) * 2.0;
+  float pulse = 0.8 + 0.2 * sin(time * 3.0 + frame * 1.7);
+  float core = smoothstep(0.3, 0.0, d);
+  float halo = pow(max(0.0, 1.0 - d), 2.0) * pulse;
+  float a = time * 0.8 + frame * 0.9;
+  vec2 q = vec2(cos(a) * p.x - sin(a) * p.y, sin(a) * p.x + cos(a) * p.y);
+  float rays = max(0.0, 1.0 - abs(q.x) * 40.0) * max(0.0, 1.0 - abs(q.y) * 2.2) + max(0.0, 1.0 - abs(q.y) * 40.0) * max(0.0, 1.0 - abs(q.x) * 2.2);
+  float twinkle = pow(0.5 + 0.5 * sin(time * 5.0 + frame * 2.3), 3.0);
+  float spark = rays * twinkle;
+  return vec4(mix(color.rgb, vec3(1.0), min(1.0, core + spark * 0.7)), min(1.0, max(core, halo) + spark));
 }
 """, forMarks = true)
 val orbs = Marks(shader = orbLook, blend = Blend.add)
-class Orb(var x : float, var y : float, val tint : Color, val note : int, var taken : bool = false) {
+// An orb adds to one stat, shown by its colour: fire rate red, turn blue, speed green, acceleration
+// gold. A quarter of the orbs for each.
+val statTints = [Color(255, 95, 70), Color(80, 200, 255), Color(110, 255, 140), Color(255, 210, 70)]
+class Orb(var x : float, var y : float, val stat : int, var taken : bool = false) {
   var hum : Voice? = null
+  val tint : Color
+    get() => statTints[stat]
 }
 val orbList : List<Orb> = []
 
@@ -223,7 +237,6 @@ val shotMarks = Marks(blend = Blend.add)
 val timeBonus = 10
 // Round each ship, a light in orbit for each orb it holds, each orbit its own: seen by every player.
 val rings = Marks(blend = Blend.add)
-val orbitTints = [Color(255, 170, 60), Color(90, 220, 255), Color(170, 120, 255), Color(120, 255, 150)]
 val pew = Sound.ofSamples(Synth.tone(Synth.note(26), 0.1, Wave.triangle, volume = 0.22, decay = 30.0))
 val boom = Sound.ofSamples(Synth.noise(0.5, volume = 0.6, smooth = 0.8, attack = 0.0, release = 0.45))
 // A hit: a low thump. A raider's shot: a short high zap, heard from where it was fired.
@@ -354,12 +367,11 @@ fun restart() {
   }
   for (o in orbList) { o.hum?.stop() }
   orbList.clear()
-  val tints = [Color(255, 170, 60), Color(90, 220, 255), Color(170, 120, 255), Color(120, 255, 150)]
   for (i in 0..<orbCount) {
     val a = random() * Math.pi * 2
     val r = 300 + random() * 10400
-    val orb = Orb(middle + Math.cos(a) * r, middle + Math.sin(a) * r, tints[i % tints.size], i % hums.size)
-    orb.hum = hums[orb.note].playAt(orb.x, orb.y, volume = 0.35, loop = true, near = 60, far = 700)
+    val orb = Orb(middle + Math.cos(a) * r, middle + Math.sin(a) * r, i % statTints.size)
+    orb.hum = hums[orb.stat].playAt(orb.x, orb.y, volume = 0.35, loop = true, near = 60, far = 700)
     orbList.add(orb)
   }
   raiders.clear()
@@ -415,17 +427,18 @@ fun addRaider(fromX : float, fromY : float, target : int, from : Ship?) {
   raiders.add(raider)
 }
 
-// A taken orb put back somewhere at random, away from (fromX, fromY), humming again.
-fun putBack(fromX : float, fromY : float) {
-  val taken = orbList.filter { it.taken }
+// An orb of stat `stat` dropped by a ship hit at (fromX, fromY): taken orbs of that colour, one put
+// back near it, within twice a shot's reach, for the ship that hit it to gather; humming again.
+fun putBack(fromX : float, fromY : float, stat : int) {
+  val taken = orbList.filter { it.taken and it.stat == stat }
   if (taken.isEmpty()) { return }
   val o = taken[(random() * taken.size).toInt() % taken.size]
-  val (ox, oy) = somewhereFrom(fromX, fromY, 700.0, 12000.0)
+  val (ox, oy) = somewhereFrom(fromX, fromY, 100.0, 2 * fireRange)
   o.x = ox
   o.y = oy
   o.taken = false
   o.hum?.stop()
-  o.hum = hums[o.note].playAt(o.x, o.y, volume = 0.35, loop = true, near = 60, far = 700)
+  o.hum = hums[o.stat].playAt(o.x, o.y, volume = 0.35, loop = true, near = 60, far = 700)
 }
 
 // Every ship: the players', then the raiders'.
@@ -488,9 +501,9 @@ fun near(ax : float, ay : float, bx : float, by : float, within : float) : bool 
 fun hit(s : Ship, fromX : float, fromY : float, push : float, by : int) {
   s.hurt = 1.5
   if (s.held() > 0) {
-    // An orb lost, one at random, and what it added with it.
-    s.boosts.removeAt(Math.min(s.boosts.size - 1, (random() * s.boosts.size).toInt()))
-    putBack(s.x, s.y)
+    // An orb lost, one at random, and what it added with it, dropped near.
+    val lost = s.boosts.removeAt(Math.min(s.boosts.size - 1, (random() * s.boosts.size).toInt()))
+    putBack(s.x, s.y, lost)
     val dx = s.x - fromX
     val dy = s.y - fromY
     val d = Math.max(1.0, Math.sqrt(dx * dx + dy * dy))
@@ -565,7 +578,7 @@ fun coast(s : Ship, dt : float) {
   for (o in orbList) {
     if (!o.taken and near(o.x, o.y, s.x, s.y, 40.0)) {
       o.taken = true
-      val which = anyStat()
+      val which = o.stat
       s.boosts.add(which)
       o.hum?.fadeOut(0.05)
       addRaider(s.x, s.y, s.id, s)
@@ -764,8 +777,34 @@ fun stepPlayer(p : Player, dt : float) {
   if (p.gainedShown > 0.0) { p.gainedShown -= dt }
 }
 
+// The longest the game went without a step in the last second, in milliseconds (a step is due every
+// 1/60 s, and a frame's steps come together), shown at the foot; one over 100 ms is told on the
+// error stream (ff serve's log), with what the game held then, to find what holds a game up.
+var lastStepAt = 0
+var longestGap = 0
+var longestShown = 0
+var gapsFrom = 0
+
+fun noteGap() {
+  val at = Native.nanoTime()
+  if (lastStepAt > 0) {
+    val gap = (at - lastStepAt) / 1000000
+    longestGap = Math.max(longestGap, gap)
+    if (gap > 100) {
+      try { Program.errors.println("drift: %d ms without a step at %s, %d raiders, %d shots".format(gap, Instant.now(), raiders.size, bullets.size)) } catch (e : IOException) { }
+    }
+  }
+  lastStepAt = at
+  if (at - gapsFrom > 1000000000) {
+    longestShown = longestGap
+    longestGap = 0
+    gapsFrom = at
+  }
+}
+
 fun step() {
   val dt = game.clock.stepSeconds
+  noteGap()
   updatePause()
   for (p in puffs) {
     p.x += p.vx * dt
@@ -827,16 +866,16 @@ fun centred(canvas : Canvas, text : string, font : Font, width : int, y : int) {
   canvas.drawString(text, (width - font.width(text, 1)) / 2, y + font.ascent(1) / 2)
 }
 
-// Round a ship at (px, py), `count` lights in orbit, one for each orb it holds.
-fun orbits(px : float, py : float, count : int, time : float) {
-  for (k in 0..<count) {
+// Round a ship at (px, py), a light in orbit for each orb it holds, in the colour of its stat.
+fun orbits(px : float, py : float, held : view List<int>, time : float) {
+  for (k in 0..<held.size) {
     // Each orbit an ellipse of its own size, tilt, speed and way round, the light a bright head
     // and a fainter one just behind it.
     val radius = 30.0 + (k % 6) * 7.0
     val squash = 0.45 + (k * 0.37 % 1.0) * 0.5
     val tilt = k * 2.39996
     val speed = (1.6 + (k * 0.61 % 1.0) * 1.6) * (k % 2 == 0 ? 1.0 : -1.0)
-    val tint = orbitTints[k % orbitTints.size]
+    val tint = statTints[held[k]]
     for (behind in 0..<2) {
       val t = time * speed + k * 1.7 - behind * 0.18 * speed
       val ox = Math.cos(t) * radius
@@ -934,7 +973,7 @@ fun draw(canvas : Canvas, blend : float, viewer : Viewer) {
   // larger than a screen (each puff and ship anywhere in it, sent, made a frame of some 60 KB).
   orbs.clear()
   for ((i, o) in orbList.withIndex()) {
-    if (!o.taken and inSight(box, o.x, o.y, 60.0)) { orbs.add(o.x, o.y, 56.0, o.tint, frame = i) }
+    if (!o.taken and inSight(box, o.x, o.y, 80.0)) { orbs.add(o.x, o.y, 76.0, o.tint, frame = i) }
   }
   world.marks(orbs)
   exhaust.clear()
@@ -970,7 +1009,7 @@ fun draw(canvas : Canvas, blend : float, viewer : Viewer) {
     val sy = s.drawnY(blend)
     if (!inSight(box, sx, sy, 80.0)) { continue }       // the ship and its orbits' widest
     world.sprite(s === me ? ship : raiderSprite, sx, sy, angle = s.drawnAngle(blend))
-    orbits(sx, sy, s.held(), time)
+    orbits(sx, sy, s.boosts, time)
   }
   world.marks(rings)
 
@@ -995,7 +1034,7 @@ fun draw(canvas : Canvas, blend : float, viewer : Viewer) {
     canvas.color = Color(201, 209, 217)
   }
   bestShips(canvas, width, me)
-  canvas.drawString("%.0f frames a second, step %.2f ms, draw %.2f ms, %d marks; %s".format(game.framesPerSecond, game.stepMillis, game.drawMillis, stars.count + orbs.count + exhaust.count,
+  canvas.drawString("%.0f frames a second, step %.2f ms, draw %.2f ms, longest gap %d ms, %d marks; %s".format(game.framesPerSecond, game.stepMillis, game.drawMillis, longestShown, stars.count + orbs.count + exhaust.count,
                     Native.describe()), 12, height - 12)
   // The last five seconds, counted down large, each number fading as its second goes.
   if (!over and timed and timeLeft <= 5 * 60) {
@@ -1024,5 +1063,8 @@ game.left { viewer ->
   players.removeIf { it.viewer === viewer }
   if (players.size == 1) { players[0].bonusShown = 0.0 }
 }
-game.whilePaused = { updatePause() }
+game.whilePaused = {
+  lastStepAt = 0          // a pause is not a hold-up
+  updatePause()
+}
 game.run(step = { step() }, drawFor = { canvas, blend, viewer -> draw(canvas, blend, viewer) })

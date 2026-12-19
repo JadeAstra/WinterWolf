@@ -118,6 +118,7 @@ val __serveScript = $$"""
 
   // ---- Drawing: the frames' calls, made by WebGL2 ----
   var textures = new Map(), buffers = new Map(), shaders = new Map(), programs = new Map(), arrays = new Map(), framebuffers = new Map();
+  var held = new Map();  // each buffer's bytes, as last given it, for the changes sent to them
   var arrayBuffer = null, program = null;
   function shaderSource(source) {
     // GLSL 3.30 as Frostfang's subset writes it is GLSL ES 3.00 with precisions said.
@@ -204,8 +205,26 @@ val __serveScript = $$"""
           break;
         }
         case 10: { // a buffer's bytes
-          var id = u32(), n = u32(), b = buffers.get(id), data = bytes(n);
+          var id = u32(), n = u32(), b = buffers.get(id), data = bytes(n).slice();
           if (!b) break;
+          held.set(id, data);
+          gl.bindBuffer(gl.ARRAY_BUFFER, b);
+          gl.bufferData(gl.ARRAY_BUFFER, data, gl.STREAM_DRAW);
+          gl.bindBuffer(gl.ARRAY_BUFFER, arrayBuffer);
+          break;
+        }
+        case 35: { // what has changed in a buffer's bytes: runs of them, the rest as held
+          var id = u32(), n = u32(), runs = u32(), b = buffers.get(id), was = held.get(id) || new Uint8Array(0);
+          var data = new Uint8Array(n), place = 0;
+          data.set(was.length > n ? was.subarray(0, n) : was);
+          for (var k = 0; k < runs; k++) {
+            place += u32();
+            var count = u32();
+            data.set(bytes(count), place);
+            place += count;
+          }
+          if (!b) break;
+          held.set(id, data);
           gl.bindBuffer(gl.ARRAY_BUFFER, b);
           gl.bufferData(gl.ARRAY_BUFFER, data, gl.STREAM_DRAW);
           gl.bindBuffer(gl.ARRAY_BUFFER, arrayBuffer);
@@ -225,6 +244,7 @@ val __serveScript = $$"""
           var o = table ? table.get(id) : null;
           if (!o) break;
           table.delete(id);
+          if (kind === 1) held.delete(id);
           if (kind === 0) gl.deleteFramebuffer(o);
           else if (kind === 1) gl.deleteBuffer(o);
           else if (kind === 2) gl.deleteVertexArray(o);

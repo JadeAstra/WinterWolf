@@ -109,6 +109,7 @@ struct Framebuffer {
 struct Viewer {
     Out out;
     std::map<GLuint, uint64_t> buffers;  // the version of each buffer its page holds
+    std::map<GLuint, std::string> held;  // and its bytes, so that only what changes need be sent
 };
 
 struct Recorder {
@@ -518,13 +519,59 @@ void APIENTRY vertexAttribDivisor(GLuint index, GLuint divisor) {
     r.call.u32(divisor);
     r.toAll();
 }
+// A buffer's bytes, to a viewer. Where the page holds the buffer already, only the runs of bytes that
+// differ from what it holds go, when they are at most half of them: a game's text, drawn the same
+// frame after frame, is the same bytes in its buffer (76 a letter), and Drift's, some 800 letters,
+// was sent whole every frame for a number changed in it, 60 KB of a frame's 64.
 void sendBuffer(Viewer& v, GLuint id, const Buffer& b) {
     Out& o = v.out;
+    const uint8_t* now = b.bytes.data();
+    const size_t n = b.written;
+    std::string& was = v.held[id];
+    v.buffers[id] = b.version;
+    if (!was.empty() && n > 0) {
+        const auto* old = reinterpret_cast<const uint8_t*>(was.data());
+        const size_t common = std::min(n, was.size());
+        auto same = [&](size_t i) { return i < common && now[i] == old[i]; };
+        Out runs;
+        uint32_t count = 0;
+        size_t changed = 0, i = 0, from = 0;  // from: where the last run ended
+        while (i < n && changed <= n / 2) {
+            if (same(i)) {
+                i++;
+                continue;
+            }
+            // A run of changed bytes, taking in a gap of fewer than 16 unchanged ones between two.
+            size_t end = i + 1;
+            for (;;) {
+                while (end < n && !same(end)) end++;
+                size_t gap = end;
+                while (gap < n && same(gap) && gap - end < 16) gap++;
+                if (gap == n || gap - end >= 16) break;
+                end = gap;
+            }
+            runs.u32(static_cast<uint32_t>(i - from));
+            runs.u32(static_cast<uint32_t>(end - i));
+            runs.raw(now + i, end - i);
+            changed += end - i;
+            count++;
+            from = i = end;
+        }
+        if (changed <= n / 2) {
+            o.u8(opBufferChange);
+            o.u32(id);
+            o.u32(static_cast<uint32_t>(n));
+            o.u32(count);
+            o.raw(runs.bytes.data(), runs.bytes.size());
+            was.assign(reinterpret_cast<const char*>(now), n);
+            return;
+        }
+    }
     o.u8(opBufferContent);
     o.u32(id);
-    o.u32(static_cast<uint32_t>(b.written));
-    o.raw(b.bytes.data(), b.written);
-    v.buffers[id] = b.version;
+    o.u32(static_cast<uint32_t>(n));
+    o.raw(now, n);
+    was.assign(reinterpret_cast<const char*>(now), n);
 }
 void APIENTRY drawArraysInstanced(GLenum mode, GLint first, GLsizei count, GLsizei instances) {
     Recorder& r = rec();
@@ -600,7 +647,10 @@ void APIENTRY deleteFramebuffers(GLsizei n, const GLuint* ids) {
 void APIENTRY deleteBuffers(GLsizei n, const GLuint* ids) {
     for (GLsizei i = 0; i < n; i++) {
         if (ids[i] == 0 || rec().buffers.erase(ids[i]) == 0) continue;
-        for (auto& [id, v] : rec().viewers) v.buffers.erase(ids[i]);
+        for (auto& [id, v] : rec().viewers) {
+            v.buffers.erase(ids[i]);
+            v.held.erase(ids[i]);
+        }
         deleted(1, ids[i]);
     }
 }
