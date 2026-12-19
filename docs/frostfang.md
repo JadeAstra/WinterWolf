@@ -48,8 +48,8 @@ loop. Each frame runs the steps that are due, then draws once:
   (`Native.waitUntil`). `maxFrameRate` caps it below the screen's rate.
 - **Full screen**: `game.fullscreen`, and F11 or Alt+Enter while `fullscreenKeys` is on. It is
   kept in the settings.
-- While the window is not in front the game pauses (`pauseWhenUnfocused`); while paused,
-  `whilePaused` runs each frame in place of the steps (a menu).
+- While the window is not in front the game pauses (`pauseWhenUnfocused`), and its sound with it
+  (`pauseSound`); while paused, `whilePaused` runs each frame in place of the steps (a menu).
 - `framesPerSecond`, `stepsPerSecondNow`, `stepMillis` and `drawMillis` are counted each second.
 - `quit()` ends it: `onQuit` runs, the settings are saved if they changed, the window closes.
   Closing the window asks `onCloseRequest` first.
