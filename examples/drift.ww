@@ -1,9 +1,32 @@
 // Drift: a small game on Frostfang's drawing for games (jadegate-plan.html, part E2). Fly a small
-// ship through fifty thousand stars and gather the glowing orbs before the time runs out. Turn with
-// A and D, the left and right arrows or a controller's left stick; thrust with W, the up arrow or a
-// controller's south button (A, cross). Or by the mouse: a click and the ship faces the pointer, its
-// engine running while the button is held, until a key or the controller is used. The wheel zooms in
-// and out at the pointer; F11 or Alt+Enter is full screen, Enter (or a click, by the mouse) starts again.
+// ship through fifty thousand stars and gather the glowing orbs before the time runs out, while red
+// raiders, flown as the ship is, gather them too. Raiders and players go by the same rules: each orb
+// a ship holds orbits it, and takes a shot for it, put back somewhere at random; a raider hit with
+// none is ended, a player sent far off. Each orb taken brings a raider more, hunting the ship that
+// took it (that ship gone, the next it sees). A raider knows only what it sees, within three shots'
+// reach: its target in sight, it closes in and fires; not, it gathers the orbs it sees, and explores
+// for more, and with every orb taken it hunts any ship it sees, exploring for one.
+// Turn with A and D, the left and right arrows or a controller's left stick; thrust with W, the up
+// arrow or a controller's south button (A, cross); fire with Space, the right button or the west
+// button (X, square). Each orb taken, and each raider ended, is ten seconds more. Or
+// by the mouse: a click and the ship faces the pointer, its engine running while the button is held,
+// until a key or the controller is used. The wheel zooms in and out at the pointer; F11 or Alt+Enter
+// is full screen, Enter (or a click, by the mouse) starts again. The last five seconds are counted
+// down large; with the window in the background the round waits, Paused over it.
+//
+// Every ship has four stats, fire rate, turn rate, speed and acceleration, 50 each to begin with.
+// A ship that kills another (hits it holding no orbs) wins one more of its highest stat (one at
+// random of those level highest); a raider brought by an orb taken has the stats of the ship that
+// took it, one at random a die's roll (d6) more, and one at random (the same, it may be) a roll
+// less. Each orb a ship holds adds 5 to one of its stats, at random, for as long as it holds it: a
+// raider it brings has its stats without them. A ship that dies loses one of a stat, at random.
+// Every ship has a name of its own; at the top right, a table names the ship best in each stat, a
+// player's or a raider's.
+//
+// Served (ff serve), every browser after the first joins the same game as a player more. While more
+// than one plays the time waits, out of sight, and a round ends when the players hold every orb; each sees
+// the others' ships in red, as the raiders', and every ship with a light in orbit for each orb it
+// holds. Every shot hits any ship but its own, a player's or a raider's, by the same rules.
 //
 // What it shows of part E2: a camera that follows the ship and zooms at the pointer (Camera2D); the
 // sky behind as a shader of the game's own, filling the window (Shader, view.shade); the stars as
@@ -17,16 +40,13 @@ import Frostfang.*
 import Frostfang.Sound.*
 
 val game = Game("Drift", 1280, 720)
-val input = game.input
-val turn = input.stick("turn", Binding.wasd + Binding.arrows + Binding.leftStick + Binding.dpad)
-val thrust = input.action("thrust", [Binding.key(KeyCode.w), Binding.key(KeyCode.up), Binding.pad(PadButton.south)])
-val again = input.action("again", [Binding.key(KeyCode.enter), Binding.pad(PadButton.start)])
-// How fast the ship turns, by keys, stick or mouse: radians a second.
+// How fast a ship turns, by keys, stick or mouse: radians a second.
 val turnRate = 3.2
-// Flown by the mouse since a click, until a key is pressed or the controller is used.
-var byMouse = false
 
-val worldSize = 8000.0
+val worldSize = 32000.0
+// The stars are made for a square this wide, and laid over the world again and again, four by four.
+val starTile = 8000.0
+val orbCount = 100
 var seed = 2026
 fun random() : float {
   seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
@@ -39,7 +59,7 @@ val stars = Marks()
 for (i in 0..<50000) {
   val warm = random()
   val c = warm < 0.2 ? Color(255, 210, 170) : (warm < 0.4 ? Color(170, 200, 255) : Color(235, 235, 255))
-  stars.add(random() * worldSize, random() * worldSize, 2.0 + random() * random() * 7.0, Color(c.red, c.green, c.blue, 120 + (random() * 135).toInt()))
+  stars.add(random() * starTile, random() * starTile, 2.0 + random() * random() * 7.0, Color(c.red, c.green, c.blue, 120 + (random() * 135).toInt()))
 }
 
 // ---- The sky: a shader filling the window, drifting slowly as the camera moves ----
@@ -86,27 +106,131 @@ vec4 shade() {
 }
 """, forMarks = true)
 val orbs = Marks(shader = orbLook, blend = Blend.add)
-class Orb(val x : float, val y : float, val tint : Color, var taken : bool = false) {
+class Orb(var x : float, var y : float, val tint : Color, val note : int, var taken : bool = false) {
   var hum : Voice? = null
 }
 val orbList : List<Orb> = []
 
 // ---- The ship: a sprite made from a picture drawn once ----
 
-val shipPicture = Image(48, 48)
-run {
-  val c = shipPicture.canvas()
-  c.color = Color(220, 230, 245)
+fun shipImage(body : Color, cockpit : Color) : Image {
+  val picture = Image(48, 48)
+  val c = picture.canvas()
+  c.color = body
   c.fill(Path().moveTo(46, 24).lineTo(6, 6).lineTo(14, 24).lineTo(6, 42).close())
-  c.color = Color(90, 170, 255)
+  c.color = cockpit
   c.fill(Path().moveTo(30, 24).lineTo(16, 17).lineTo(16, 31).close())
+  return picture
 }
-val ship = Sprite(shipPicture, width = 36, height = 36, pivotX = 0.45)
+val ship = Sprite(shipImage(Color(220, 230, 245), Color(90, 170, 255)), width = 36, height = 36, pivotX = 0.45)
+
+// ---- The ships: the players' and the raiders', flown by the same rules ----
+
+val raiderSprite = Sprite(shipImage(Color(235, 75, 65), Color(255, 190, 90)), width = 36, height = 36, pivotX = 0.45)
+// A ship, a player's or a raider's: where it is and goes, the orbs it holds (each takes a shot for
+// it, and goes somewhere at random), and a moment's grace after a hit, blinking. Players and raiders
+// are numbered alike, from 1.
+class Ship(var x : float, var y : float, var angle : float, val id : int, val name : string) {
+  var lastX = x
+  var lastY = y
+  var lastAngle = angle
+  var vx = 0.0
+  var vy = 0.0
+  var hurt = 0.0
+  var thrusting = false
+  var gone = false
+  // Its own stats, in the order of statNames: 50 each to begin with, the ship as it always was.
+  val stats : List<int> = [50, 50, 50, 50]
+  // The orbs it holds: for each, the stat it adds orbBoost to, which goes with the orb.
+  val boosts : List<int> = []
+
+  // How many orbs it holds.
+  fun held() : int => boosts.size
+  // How much the orbs it holds add to stat `k`, and the stat with them.
+  fun boostOf(k : int) : int => orbBoost * boosts.count { it == k }
+  fun stat(k : int) : int => stats[k] + boostOf(k)
+
+  // Each stat as a share of the 50 every ship begins with: shots come that much more often, it
+  // turns and thrusts that much faster, and is held back that much less (its top speed higher).
+  fun fireRate() : float => stat(0) / 50.0
+  fun turning() : float => stat(1) / 50.0
+  fun speed() : float => stat(2) / 50.0
+  fun acceleration() : float => stat(3) / 50.0
+
+  // Stat `which` changed by `by`, never below 1.
+  fun change(which : int, by : int) {
+    stats[which] = Math.max(1, stats[which] + by)
+  }
+
+  // Put at (px, py), still, facing the way given.
+  fun place(px : float, py : float, facing : float) {
+    x = px
+    y = py
+    lastX = px
+    lastY = py
+    vx = 0.0
+    vy = 0.0
+    angle = facing
+    lastAngle = facing
+  }
+
+  // Where it is drawn, between the step before and this one.
+  fun drawnX(blend : float) : float => lastX + (x - lastX) * blend
+  fun drawnY(blend : float) : float => lastY + (y - lastY) * blend
+  fun drawnAngle(blend : float) : float => lastAngle + (angle - lastAngle) * blend
+}
+var nextShip = 1
+// What each orb held adds to a stat, one at random, as long as it is held.
+val orbBoost = 5
+val statNames = ["fire", "turn", "speed", "acceleration"]
+// A roll of a six-sided die, and a stat picked at random.
+fun d6() : int => Math.min(6, 1 + (random() * 6).toInt())
+fun anyStat() : int => Math.min(statNames.size - 1, (random() * statNames.size).toInt())
+
+// A raider: a ship the game flies, hunting the ship numbered `target` (0: none yet).
+class Raider(x : float, y : float, angle : float, id : int, var target : int, name : string) : Ship(x, y, angle, id, name) {
+  var reload = 0.0
+  // Where it is exploring to, with no orb in sight and its target far off, and for how long more.
+  var wanderX = x
+  var wanderY = y
+  var wanderTime = 0.0
+}
+val raiders : List<Raider> = []
+// Their engines a little weaker than a player's: flown well, a ship can get away.
+val raiderThrust = 420.0
+// Raiders come for each orb taken, a player's or a raider's; there are never more than this.
+val mostRaiders = 60
+// A shot, and the ship that fired it: it hits any other ship it meets.
+class Bullet(var x : float, var y : float, val vx : float, val vy : float, var life : float, val owner : int) {
+  var lastX = x
+  var lastY = y
+}
+val bullets : List<Bullet> = []
+val bulletSpeed = 1100.0
+// A raider fires only with its target within ten of a ship's lengths (a ship is drawn 36 long).
+val fireRange = 10 * 36.0
+// How far a raider sees, ships and orbs alike: three times as far as it fires. It knows of nothing
+// farther, and explores to find it.
+val fightRange = 3 * fireRange
+val bulletMarks = Marks(blend = Blend.add)
+val shotMarks = Marks(blend = Blend.add)
+// Each orb a player takes, and each raider it ends, gives the round this many seconds more, "+10 s"
+// shown by the time a moment.
+val timeBonus = 10
+// Round each ship, a light in orbit for each orb it holds, each orbit its own: seen by every player.
+val rings = Marks(blend = Blend.add)
+val orbitTints = [Color(255, 170, 60), Color(90, 220, 255), Color(170, 120, 255), Color(120, 255, 150)]
+val pew = Sound.ofSamples(Synth.tone(Synth.note(26), 0.1, Wave.triangle, volume = 0.22, decay = 30.0))
+val boom = Sound.ofSamples(Synth.noise(0.5, volume = 0.6, smooth = 0.8, attack = 0.0, release = 0.45))
+// A hit: a low thump. A raider's shot: a short high zap, heard from where it was fired.
+val thump = Sound.ofSamples(Synth.tone(Synth.note(-27), 0.35, Wave.square, volume = 0.4, decay = 10.0))
+val zap = Sound.ofSamples(Synth.tone(Synth.note(19), 0.12, Wave.square, volume = 0.25, decay = 28.0))
 
 // ---- The exhaust: short-lived marks whose light adds up ----
 
 val exhaust = Marks(blend = Blend.add)
-class Puff(var x : float, var y : float, val vx : float, val vy : float, var life : float)
+// Exhaust and sparks: a raider's (owner 0) or a player's (its number), red but for the viewer's own.
+class Puff(var x : float, var y : float, val vx : float, val vy : float, var life : float, val owner : int = 0)
 val puffs : List<Puff> = []
 
 // ---- Sound and music, made of numbers (Frostfang.Sound, part E6) ----
@@ -117,7 +241,6 @@ Bus.master.volume = 0.33
 // The engine: a rumble of noise, looped, louder while thrusting.
 val engineSound = Sound.ofSamples(Synth.noise(1.0, volume = 0.5, smooth = 0.93, attack = 0.0, release = 0.0))
 val engine = engineSound.play(volume = 0.0, loop = true)
-var engineOn = false
 // Each orb hums its own note where it is, heard as the ship nears it, from its side; a note a
 // whole number of hertz loops without a seam over one second.
 val hums = [220, 277, 330, 392].map { Sound.ofSamples(Synth.tone(it, 1.0, Wave.sine, volume = 0.5, attack = 0.0, release = 0.0)) }
@@ -154,158 +277,636 @@ val music = run {
 Bus.music.volume = 0.6
 music.play(loop = true, bus = Bus.music)
 
-// ---- The game's state ----
+// ---- The players: one for each browser on the game (served), or the window's one ----
 
-val camera = Camera2D(worldSize / 2, worldSize / 2, 1.0)
-var x = worldSize / 2
-var y = worldSize / 2
-var lastX = x
-var lastY = y
-var vx = 0.0
-var vy = 0.0
-var angle = -Math.pi / 2
-var lastAngle = angle
-var score = 0
+class Player(val viewer : Viewer, id : int) : Ship(worldSize / 2, worldSize / 2, -Math.pi / 2, id, newName()) {
+  val input = viewer.input
+  val turn = input.stick("turn", Binding.wasd + Binding.arrows + Binding.leftStick + Binding.dpad)
+  val thrust = input.action("thrust", [Binding.key(KeyCode.w), Binding.key(KeyCode.up), Binding.pad(PadButton.south)])
+  val again = input.action("again", [Binding.key(KeyCode.enter), Binding.pad(PadButton.start)])
+  val fire = input.action("fire", [Binding.key(KeyCode.space), Binding.mouse(PointerButton.right), Binding.pad(PadButton.west)])
+  val camera = Camera2D(worldSize / 2, worldSize / 2, 1.0)
+  var shotReload = 0.0
+  var bonusShown = 0.0
+  // A stat just won ("+1 turn", "+5 speed"), shown beside the stats a moment.
+  var gained = ""
+  var gainedShown = 0.0
+  // Flown by the mouse since a click, until a key is pressed or the controller is used.
+  var byMouse = false
+
+  // Put there, and its camera with it.
+  override fun place(px : float, py : float, facing : float) {
+    super.place(px, py, facing)
+    camera.x = px
+    camera.y = py
+  }
+
+  // Whether a key was pressed, or the controller used, since the step before.
+  fun keysOrPad() : bool {
+    for (k in KeyCode.entries) {
+      if (input.keys.wasPressed(k)) { return true }
+    }
+    val pad = input.pad ?: return false
+    for (b in PadButton.entries) {
+      if (pad.wasPressed(b)) { return true }
+    }
+    return Math.abs(pad.axis(PadAxis.leftX)) > 0.0 or Math.abs(pad.axis(PadAxis.leftY)) > 0.0
+  }
+}
+val players : List<Player> = []
+
+// ---- The round ----
+
 var timeLeft = 0
+var over = false
 var spare = 0  // whole seconds left when every orb was gathered
 var best = game.settings.number("best").toInt()
 val roundSteps = 90 * 60
+// The time counts down, and is shown, only while one plays: with more it waits, out of sight.
+val timed : bool
+  get() => players.size <= 1
+
+// Somewhere at random from (fromX, fromY), between near and far away, inside the world.
+fun somewhereFrom(fromX : float, fromY : float, near : float, far : float) : Pair<float, float> {
+  val a = random() * Math.pi * 2
+  val r = near + random() * (far - near)
+  return Pair(Math.max(100.0, Math.min(worldSize - 100, fromX + Math.cos(a) * r)), Math.max(100.0, Math.min(worldSize - 100, fromY + Math.sin(a) * r)))
+}
 
 fun restart() {
-  x = worldSize / 2
-  y = worldSize / 2
-  lastX = x
-  lastY = y
-  vx = 0.0
-  vy = 0.0
-  score = 0
-  spare = 0
   timeLeft = roundSteps
+  over = false
+  spare = 0
+  val middle = worldSize / 2
+  for ((i, p) in players.withIndex()) {
+    // The first in the middle, the others round it.
+    val (px, py) = i == 0 ? Pair(middle, middle) : somewhereFrom(middle, middle, 250.0, 500.0)
+    p.place(px, py, -Math.pi / 2)
+    p.boosts.clear()
+    p.hurt = 0.0
+    p.bonusShown = 0.0
+    p.gainedShown = 0.0
+    for (k in 0..<p.stats.size) { p.stats[k] = 50 }
+  }
   for (o in orbList) { o.hum?.stop() }
   orbList.clear()
   val tints = [Color(255, 170, 60), Color(90, 220, 255), Color(170, 120, 255), Color(120, 255, 150)]
-  for (i in 0..<40) {
+  for (i in 0..<orbCount) {
     val a = random() * Math.pi * 2
-    val r = 300 + random() * 2600
-    val orb = Orb(x + Math.cos(a) * r, y + Math.sin(a) * r, tints[i % tints.size])
-    orb.hum = hums[i % hums.size].playAt(orb.x, orb.y, volume = 0.35, loop = true, near = 60, far = 700)
+    val r = 300 + random() * 10400
+    val orb = Orb(middle + Math.cos(a) * r, middle + Math.sin(a) * r, tints[i % tints.size], i % hums.size)
+    orb.hum = hums[orb.note].playAt(orb.x, orb.y, volume = 0.35, loop = true, near = 60, far = 700)
     orbList.add(orb)
   }
+  raiders.clear()
+  // The players keep theirs.
+  namesTaken.clear()
+  for (p in players) { namesTaken.add(p.name) }
+  bullets.clear()
+  addRaider(middle, middle, players.isEmpty() ? 0 : players[0].id, null)
 }
-restart()
 
-// Whether a key was pressed, or the controller used, since the step before.
-fun keysOrPad() : bool {
-  if (KeyCode.entries.any { input.keys.wasPressed(it) }) { return true }
-  val pad = input.pad ?: return false
-  return PadButton.entries.any { pad.wasPressed(it) } or Math.abs(pad.axis(PadAxis.leftX)) > 0.0 or Math.abs(pad.axis(PadAxis.leftY)) > 0.0
+// A browser come to the game: a player more, near the middle, in the round as it is.
+fun join(viewer : Viewer) {
+  val p = Player(viewer, nextShip)
+  nextShip += 1
+  val middle = worldSize / 2
+  val (px, py) = players.isEmpty() ? Pair(middle, middle) : somewhereFrom(middle, middle, 250.0, 500.0)
+  p.place(px, py, -Math.pi / 2)
+  players.add(p)
+}
+
+// Every ship's name, a player's or a raider's, each a front and a back, no two the same in a round
+// (once all are taken, a number after).
+val nameFronts = ["Vex", "Kor", "Zan", "Mor", "Rax", "Tal", "Gri", "Sko", "Var", "Dru", "Nyx", "Kel", "Ost", "Brak", "Hel", "Jor"]
+val nameBacks = ["ik", "ana", "oth", "us", "ix", "era", "ul", "ane", "or", "is", "ek", "ath", "yn", "ova", "ur", "ime"]
+val namesTaken : Set<string> = Set()
+fun newName() : string {
+  for (tries in 0..<40) {
+    val name = nameFronts[(random() * nameFronts.size).toInt() % nameFronts.size] + nameBacks[(random() * nameBacks.size).toInt() % nameBacks.size]
+    if (namesTaken.add(name)) { return name }
+  }
+  var n = 2
+  while (true) {
+    val name = nameFronts[(random() * nameFronts.size).toInt() % nameFronts.size] + nameBacks[(random() * nameBacks.size).toInt() % nameBacks.size] + " " + n
+    if (namesTaken.add(name)) { return name }
+    n += 1
+  }
+}
+
+// A raider more, far from (fromX, fromY), hunting the ship numbered `target`: one to begin with,
+// and one for each orb taken, hunting the ship that took it. Brought by a ship, it has that ship's
+// stats, one at random a die's roll more and one at random (the same, it may be) a roll less.
+fun addRaider(fromX : float, fromY : float, target : int, from : Ship?) {
+  if (raiders.count { !it.gone } >= mostRaiders) { return }
+  val (rx, ry) = somewhereFrom(fromX, fromY, 1600.0, 3400.0)
+  val raider = Raider(rx, ry, Math.atan2(fromY - ry, fromX - rx), nextShip, target, newName())
+  nextShip += 1
+  if (from != null) {
+    for (k in 0..<raider.stats.size) { raider.stats[k] = from!!.stats[k] }
+    raider.change(anyStat(), d6())
+    raider.change(anyStat(), -d6())
+  }
+  raider.reload = 1.0 + random() * 2.0
+  raiders.add(raider)
+}
+
+// A taken orb put back somewhere at random, away from (fromX, fromY), humming again.
+fun putBack(fromX : float, fromY : float) {
+  val taken = orbList.filter { it.taken }
+  if (taken.isEmpty()) { return }
+  val o = taken[(random() * taken.size).toInt() % taken.size]
+  val (ox, oy) = somewhereFrom(fromX, fromY, 700.0, 12000.0)
+  o.x = ox
+  o.y = oy
+  o.taken = false
+  o.hum?.stop()
+  o.hum = hums[o.note].playAt(o.x, o.y, volume = 0.35, loop = true, near = 60, far = 700)
+}
+
+// Every ship: the players', then the raiders'.
+fun allShips() : List<Ship> {
+  val all : List<Ship> = []
+  all.addAll(players)
+  all.addAll(raiders)
+  return all
+}
+
+// The ship numbered `id`, a player's or a raider's still flying, or null.
+fun shipNumbered(id : int) : Ship? {
+  for (p in players) {
+    if (p.id == id) { return p }
+  }
+  for (r in raiders) {
+    if (r.id == id and !r.gone) { return r }
+  }
+  return null
+}
+
+// The ship nearest (px, py) within `within` of it, other than `besides`, a player's or a raider's,
+// or null with none.
+fun nearestShip(px : float, py : float, besides : Ship, within : float) : Ship? {
+  var found : Ship? = null
+  var least = within * within
+  for (s in allShips()) {
+    if (s === besides or s.gone) { continue }
+    val d = (s.x - px) * (s.x - px) + (s.y - py) * (s.y - py)
+    if (d < least) {
+      found = s
+      least = d
+    }
+  }
+  return found
+}
+
+// The orb left nearest (px, py) within `within` of it, or null with none.
+fun nearestOrb(px : float, py : float, within : float) : Orb? {
+  var found : Orb? = null
+  var least = within * within
+  for (o in orbList) {
+    if (o.taken) { continue }
+    val d = (o.x - px) * (o.x - px) + (o.y - py) * (o.y - py)
+    if (d < least) {
+      found = o
+      least = d
+    }
+  }
+  return found
+}
+
+// Two points nearer than `within`.
+fun near(ax : float, ay : float, bx : float, by : float, within : float) : bool => (ax - bx) * (ax - bx) + (ay - by) * (ay - by) < within * within
+
+// A ship hit, by a shot or a raider flying into it, `by` the ship that did it. Holding orbs, it gives
+// one up, put somewhere at random, and is thrown; holding none, a player's ship is sent far off, as a
+// raider comes, and a raider is ended, in a burst (a player who ends one wins the round more time).
+// Then a moment's grace.
+fun hit(s : Ship, fromX : float, fromY : float, push : float, by : int) {
+  s.hurt = 1.5
+  if (s.held() > 0) {
+    // An orb lost, one at random, and what it added with it.
+    s.boosts.removeAt(Math.min(s.boosts.size - 1, (random() * s.boosts.size).toInt()))
+    putBack(s.x, s.y)
+    val dx = s.x - fromX
+    val dy = s.y - fromY
+    val d = Math.max(1.0, Math.sqrt(dx * dx + dy * dy))
+    s.vx += dx / d * push
+    s.vy += dy / d * push
+  } else if (s is Player) {
+    reward(by, s)
+    // Dying costs it one of a stat, at random.
+    val lost = anyStat()
+    s.change(lost, -1)
+    s.gained = "-1 " + statNames[lost]
+    s.gainedShown = 2.0
+    val (px, py) = somewhereFrom(fromX, fromY, 1600.0, 3400.0)
+    s.place(px, py, Math.atan2(fromY - py, fromX - px))
+  } else {
+    reward(by, s)
+    s.gone = true
+    for (k in 0..<40) {
+      val a = random() * Math.pi * 2
+      val v = 60 + random() * 380
+      puffs.add(Puff(s.x, s.y, s.vx * 0.3 + Math.cos(a) * v, s.vy * 0.3 + Math.sin(a) * v, 0.4 + random() * 0.6, s.id))
+    }
+    boom.playAt(s.x, s.y, volume = 0.9, near = 150, far = 2000)
+    val shooter = players.firstOrNull { it.id == by }
+    if (shooter != null) {
+      timeLeft += timeBonus * 60
+      shooter!!.bonusShown = 1.2
+    }
+    return
+  }
+  if (s is Player) {
+    thump.play(volume = 0.9)
+    s.input.pad?.rumble(0.8, 0.8, 0.25)
+  } else {
+    thump.playAt(s.x, s.y, volume = 0.6, near = 150, far = 1500)
+  }
+}
+
+// A ship killed (hit holding no orbs) by the ship numbered `by`: that ship has one more of the
+// killed ship's highest stat (of those level highest, one at random).
+fun reward(by : int, killed : Ship) {
+  val killer = shipNumbered(by) ?: return
+  var top = 0
+  for (v in killed.stats) { top = Math.max(top, v) }
+  val highest : List<int> = []
+  for (k in 0..<killed.stats.size) {
+    if (killed.stats[k] == top) { highest.add(k) }
+  }
+  val which = highest[Math.min(highest.size - 1, (random() * highest.size).toInt())]
+  killer!!.change(which, 1)
+  if (killer is Player) {
+    killer.gained = "+1 " + statNames[which]
+    killer.gainedShown = 2.0
+  }
+}
+
+// A ship's own part of a step: it coasts, the edge of the world turns it back, and it gathers the
+// orbs it meets; each orb taken brings a raider more, hunting it.
+fun coast(s : Ship, dt : float) {
+  // Held back a little each step, less the faster the ship (0.992 kept at 50).
+  val keep = 1.0 - 0.008 / s.speed()
+  s.vx *= keep
+  s.vy *= keep
+  s.x += s.vx * dt
+  s.y += s.vy * dt
+  if (s.x < 0.0 or s.x > worldSize) { s.vx = -s.vx * 0.5 }
+  if (s.y < 0.0 or s.y > worldSize) { s.vy = -s.vy * 0.5 }
+  s.x = Math.max(0.0, Math.min(worldSize, s.x))
+  s.y = Math.max(0.0, Math.min(worldSize, s.y))
+  if (s.hurt > 0.0) { s.hurt -= dt }
+  if (over) { return }
+  for (o in orbList) {
+    if (!o.taken and near(o.x, o.y, s.x, s.y, 40.0)) {
+      o.taken = true
+      val which = anyStat()
+      s.boosts.add(which)
+      o.hum?.fadeOut(0.05)
+      addRaider(s.x, s.y, s.id, s)
+      if (s is Player) {
+        timeLeft += timeBonus * 60
+        s.bonusShown = 1.2
+        s.gained = "+%d %s".format(orbBoost, statNames[which])
+        s.gainedShown = 2.0
+        chime.play(pitch = Math.pow(2.0, (s.held() % 13) / 12.0), pan = 0.0)
+        sparkle.play(pitch = Math.pow(2.0, (s.held() % 13) / 12.0), volume = 0.8)
+        s.input.pad?.rumble(0.3, 0.2, 0.1)
+      }
+    }
+  }
+}
+
+// A shot fired by ship s, from its nose.
+fun shoot(s : Ship) {
+  val nx = Math.cos(s.angle)
+  val ny = Math.sin(s.angle)
+  bullets.add(Bullet(s.x + nx * 20, s.y + ny * 20, s.vx + nx * bulletSpeed, s.vy + ny * bulletSpeed, 1.6, s.id))
+}
+
+// The raiders fly as the ships do, turning no faster and thrusting the same way. Each hunts the
+// ship that brought it (that one gone, ended or left, the next it sees), knowing only what is within
+// three shots' reach: its target in sight, it aims where it will be when a shot gets there, closes in
+// and fires once close; not, it gathers the orbs it sees, and with none to see explores. With every
+// orb taken it hunts any ship it sees. They keep a little apart.
+fun moveRaiders(dt : float) {
+  for (r in raiders.toList()) {
+    if (r.gone) { continue }
+    r.lastX = r.x
+    r.lastY = r.y
+    r.lastAngle = r.angle
+    r.thrusting = false
+    r.reload -= dt
+    // It knows only what it sees. Its target gone, the nearest ship it sees is its target, or, seeing
+    // none, the first it comes to.
+    var target = shipNumbered(r.target)
+    if (target == null or target === r) {
+      target = nearestShip(r.x, r.y, r, fightRange)
+      r.target = target == null ? 0 : target!!.id
+    }
+    if (!over) {
+      // Its target in sight, it hunts it. Not, it flies for the nearest orb it sees; with every orb
+      // taken, it hunts any ship it sees, to win orbs back; seeing nothing, it explores: to somewhere
+      // at random, and on.
+      var prey : Ship? = target != null and near(target!!.x, target!!.y, r.x, r.y, fightRange) ? target : null
+      val orb = prey == null ? nearestOrb(r.x, r.y, fightRange) : null
+      if (prey == null and orb == null and orbList.all { it.taken }) { prey = nearestShip(r.x, r.y, r, fightRange) }
+      val hunting = prey != null
+      var d = 0.0
+      var ax = 0.0
+      var ay = 0.0
+      if (hunting) {
+        val t = prey!!
+        val dx = t.x - r.x
+        val dy = t.y - r.y
+        d = Math.max(1.0, Math.sqrt(dx * dx + dy * dy))
+        val lead = d / bulletSpeed
+        ax = dx + (t.vx - r.vx) * lead
+        ay = dy + (t.vy - r.vy) * lead
+      } else if (orb != null) {
+        ax = orb!!.x - r.x
+        ay = orb!!.y - r.y
+      } else {
+        r.wanderTime -= dt
+        if (r.wanderTime <= 0.0 or near(r.x, r.y, r.wanderX, r.wanderY, 150.0)) {
+          val (wx, wy) = somewhereFrom(r.x, r.y, 800.0, 2500.0)
+          r.wanderX = wx
+          r.wanderY = wy
+          r.wanderTime = 6.0 + random() * 6.0
+        }
+        ax = r.wanderX - r.x
+        ay = r.wanderY - r.y
+      }
+      var off = Math.atan2(ay, ax) - r.angle
+      off -= Math.floor((off + Math.pi) / (2 * Math.pi)) * 2 * Math.pi
+      val most = turnRate * r.turning() * dt
+      r.angle += Math.max(-most, Math.min(most, off))
+      if (Math.abs(off) < 0.7 and (!hunting or d > fireRange * 0.7)) { r.thrusting = true }
+      if (hunting and Math.abs(off) < 0.12 and d < fireRange and r.reload <= 0.0) {
+        r.reload = (0.9 + random() * 0.8) / r.fireRate()
+        shoot(r)
+        zap.playAt(r.x, r.y, volume = 0.5, near = 120, far = 1600)
+      }
+      for (o in raiders) {
+        if (o === r or o.gone) { continue }
+        val ox = r.x - o.x
+        val oy = r.y - o.y
+        val od = ox * ox + oy * oy
+        if (od < 160 * 160 and od > 0.0) {
+          val s = Math.sqrt(od)
+          r.vx += ox / s * 300 * dt
+          r.vy += oy / s * 300 * dt
+        }
+      }
+    }
+    if (r.thrusting) {
+      r.vx += Math.cos(r.angle) * raiderThrust * r.acceleration() * dt
+      r.vy += Math.sin(r.angle) * raiderThrust * r.acceleration() * dt
+      val back = r.angle + Math.pi + (random() - 0.5) * 0.6
+      puffs.add(Puff(r.x - Math.cos(r.angle) * 14, r.y - Math.sin(r.angle) * 14, r.vx + Math.cos(back) * 260, r.vy + Math.sin(back) * 260, 0.3 + random() * 0.2, r.id))
+    }
+    coast(r, dt)
+    // Flying into a player hits it.
+    if (!over) {
+      for (p in players) {
+        if (p.hurt <= 0.0 and near(r.x, r.y, p.x, p.y, 30.0)) {
+          val dx = p.x - r.x
+          val dy = p.y - r.y
+          val d = Math.max(1.0, Math.sqrt(dx * dx + dy * dy))
+          hit(p, r.x, r.y, 420.0, r.id)
+          r.vx -= dx / d * 420
+          r.vy -= dy / d * 420
+        }
+      }
+    }
+  }
+}
+
+// The shots fly; each that meets a ship other than its own hits it.
+fun moveBullets(dt : float) {
+  for (b in bullets) {
+    b.lastX = b.x
+    b.lastY = b.y
+    b.x += b.vx * dt
+    b.y += b.vy * dt
+    b.life -= dt
+    if (over or b.life <= 0.0) { continue }
+    for (s in allShips()) {
+      if (b.life > 0.0 and s.id != b.owner and !s.gone and s.hurt <= 0.0 and near(b.x, b.y, s.x, s.y, s is Player ? 22.0 : 26.0)) {
+        hit(s, b.x - b.vx * dt, b.y - b.vy * dt, 200.0, b.owner)
+        b.life = 0.0
+      }
+    }
+  }
+  bullets.removeIf { it.life <= 0.0 }
+  raiders.removeIf { it.gone }
+}
+
+// Shared by several browsers, the game pauses only while there is one player and its page is in
+// the background (Game pauses a game of one window itself).
+fun updatePause() {
+  if (game.shared) { game.paused = players.size == 1 and !players[0].input.focused }
+}
+
+// One player's part of a step: its controls, then its ship as every ship goes.
+fun stepPlayer(p : Player, dt : float) {
+  val input = p.input
+  if (input.mouse.wasPressed(PointerButton.left) and input.mouse.inside) { p.byMouse = true }
+  if (p.keysOrPad()) { p.byMouse = false }
+  p.lastX = p.x
+  p.lastY = p.y
+  p.lastAngle = p.angle
+  p.camera.beginStep()
+  p.thrusting = false
+  if (over) {
+    if (p.again.wasPressed or (p.byMouse and input.mouse.wasPressed(PointerButton.left))) { restart() }
+    p.vx *= 0.98
+    p.vy *= 0.98
+  } else {
+    var thrusting = p.thrust.isDown
+    if (p.byMouse) {
+      // Turned toward the pointer, the short way round, no faster than by the keys.
+      val (wx, wy) = p.camera.toWorld(input.mouse.x, input.mouse.y, p.viewer.window.width, p.viewer.window.height)
+      if (Math.abs(wx - p.x) + Math.abs(wy - p.y) > 4.0) {
+        var off = Math.atan2(wy - p.y, wx - p.x) - p.angle
+        off -= Math.floor((off + Math.pi) / (2 * Math.pi)) * 2 * Math.pi
+        val most = turnRate * p.turning() * dt
+        p.angle += Math.max(-most, Math.min(most, off))
+      }
+      thrusting = input.mouse.isDown(PointerButton.left)
+    } else {
+      p.angle += p.turn.x * turnRate * p.turning() * dt
+    }
+    p.thrusting = thrusting
+    p.shotReload -= dt
+    if (p.fire.isDown and p.shotReload <= 0.0) {
+      p.shotReload = 0.25 / p.fireRate()
+      shoot(p)
+      pew.playAt(p.x, p.y, volume = 0.8, near = 200, far = 2000)
+    }
+    if (thrusting) {
+      p.vx += Math.cos(p.angle) * 520 * p.acceleration() * dt
+      p.vy += Math.sin(p.angle) * 520 * p.acceleration() * dt
+      for (k in 0..<3) {
+        val spread = (random() - 0.5) * 0.6
+        val back = p.angle + Math.pi + spread
+        puffs.add(Puff(p.x - Math.cos(p.angle) * 14, p.y - Math.sin(p.angle) * 14, p.vx + Math.cos(back) * 260, p.vy + Math.sin(back) * 260, 0.35 + random() * 0.25, p.id))
+      }
+    }
+  }
+  coast(p, dt)
+  if (p.bonusShown > 0.0) { p.bonusShown -= dt }
+  if (p.gainedShown > 0.0) { p.gainedShown -= dt }
 }
 
 fun step() {
   val dt = game.clock.stepSeconds
-  if (input.mouse.wasPressed(PointerButton.left) and input.mouse.inside) { byMouse = true }
-  if (keysOrPad()) { byMouse = false }
-  lastX = x
-  lastY = y
-  lastAngle = angle
-  camera.beginStep()
+  updatePause()
   for (p in puffs) {
     p.x += p.vx * dt
     p.y += p.vy * dt
     p.life -= dt
   }
   puffs.removeIf { it.life <= 0.0 }
-  if (timeLeft == 0) {
-    engineOn = false
-    if (again.wasPressed or (byMouse and input.mouse.wasPressed(PointerButton.left))) { restart() }
-    vx *= 0.98
-    vy *= 0.98
-  } else {
-    timeLeft -= 1
-    var thrusting = thrust.isDown
-    if (byMouse) {
-      // Turned toward the pointer, the short way round, no faster than by the keys.
-      val (wx, wy) = camera.toWorld(input.mouse.x, input.mouse.y, game.width, game.height)
-      if (Math.abs(wx - x) + Math.abs(wy - y) > 4.0) {
-        var off = Math.atan2(wy - y, wx - x) - angle
-        off -= Math.floor((off + Math.pi) / (2 * Math.pi)) * 2 * Math.pi
-        val most = turnRate * dt
-        angle += Math.max(-most, Math.min(most, off))
-      }
-      thrusting = input.mouse.isDown(PointerButton.left)
-    } else {
-      angle += turn.x * turnRate * dt
+  if (!over and timed) { timeLeft -= 1 }
+  for (p in players.toList()) { stepPlayer(p, dt) }
+  moveRaiders(dt)
+  moveBullets(dt)
+  // Over when the time is up (one playing), or when the players hold every orb between them: orbs a
+  // raider holds are still to be won back.
+  var playersHold = 0
+  for (p in players) { playersHold += p.held() }
+  if (!over and ((timed and timeLeft <= 0) or playersHold == orbList.size)) {
+    over = true
+    spare = Math.max(0, timeLeft) / 60
+    timeLeft = Math.max(0, timeLeft)
+    var top = 0
+    for (p in players) { top = Math.max(top, p.held()) }
+    val newBest = top > best
+    if (newBest) {
+      best = top
+      game.settings["best"] = best
     }
-    engineOn = thrusting
-    if (thrusting) {
-      vx += Math.cos(angle) * 520 * dt
-      vy += Math.sin(angle) * 520 * dt
-      for (k in 0..<3) {
-        val spread = (random() - 0.5) * 0.6
-        val back = angle + Math.pi + spread
-        puffs.add(Puff(x - Math.cos(angle) * 14, y - Math.sin(angle) * 14, vx + Math.cos(back) * 260, vy + Math.sin(back) * 260, 0.35 + random() * 0.25))
-      }
-    }
+    (newBest ? bestSound : overSound).play()
+    for (o in orbList) { o.hum?.fadeOut(0.5) }
   }
-  vx *= 0.992
-  vy *= 0.992
-  x += vx * dt
-  y += vy * dt
-  // The edge of the world turns the ship back.
-  if (x < 0.0 or x > worldSize) { vx = -vx * 0.5 }
-  if (y < 0.0 or y > worldSize) { vy = -vy * 0.5 }
-  x = Math.max(0.0, Math.min(worldSize, x))
-  y = Math.max(0.0, Math.min(worldSize, y))
-  if (timeLeft > 0) {
-    for (o in orbList) {
-      if (!o.taken and (o.x - x) * (o.x - x) + (o.y - y) * (o.y - y) < 40 * 40) {
-        o.taken = true
-        score += 1
-        o.hum?.fadeOut(0.05)
-        chime.play(pitch = Math.pow(2.0, (score % 13) / 12.0), pan = 0.0)
-        sparkle.play(pitch = Math.pow(2.0, (score % 13) / 12.0), volume = 0.8)
-        input.pad?.rumble(0.3, 0.2, 0.1)
-      }
-    }
-    if (timeLeft == 0 or orbList.all { it.taken }) {
-      spare = timeLeft / 60
-      timeLeft = 0
-      val newBest = score > best
-      if (score > best) {
-        best = score
-        game.settings["best"] = best
-      }
-      (newBest ? bestSound : overSound).play()
-      for (o in orbList) { o.hum?.fadeOut(0.5) }
-    }
+  for (p in players) {
+    val w = p.viewer.window.width
+    val h = p.viewer.window.height
+    p.camera.follow(p.x, p.y, 3.0, dt)
+    p.camera.keep(p.x, p.y, w, h)      // at speed and zoomed in, easing alone would lose it
+    // The wheel zooms at the pointer.
+    if (p.input.mouse.wheelY != 0.0) { p.camera.zoomAt(Math.pow(1.15, p.input.mouse.wheelY), p.input.mouse.x, p.input.mouse.y, w, h) }
   }
-  camera.follow(x, y, 3.0, dt)
-  camera.keep(x, y, game.width, game.height)      // at speed and zoomed in, easing alone would lose it
-  // Heard from the ship: the engine louder while it thrusts, a little higher the faster it goes.
-  Listener.place(x, y)
-  engine.fadeTo(engineOn ? 0.5 : 0.0, engineOn ? 0.05 : 0.25)
-  engine.pitch = 0.8 + Math.min(0.6, Math.sqrt(vx * vx + vy * vy) / 1500.0)
-  // The wheel zooms at the pointer.
-  if (input.mouse.wheelY != 0.0) { camera.zoomAt(Math.pow(1.15, input.mouse.wheelY), input.mouse.x, input.mouse.y, game.width, game.height) }
+  // Heard from the first player's ship (every page hears the one sound): the engine louder while it
+  // thrusts, a little higher the faster it goes.
+  val first = players.firstOrNull()
+  if (first != null) {
+    val f = first!!
+    Listener.place(f.x, f.y)
+    engine.fadeTo(f.thrusting ? 0.5 : 0.0, f.thrusting ? 0.05 : 0.25)
+    engine.pitch = 0.8 + Math.min(0.6, Math.sqrt(f.vx * f.vx + f.vy * f.vy) / 1500.0)
+  }
 }
 
 // ---- Drawing ----
 
 val small = Font(Font.sansSerif, 13)
 val large = Font(Font.sansSerif, 26, bold = true)
+val huge = Font(Font.sansSerif, 160, bold = true)
+val pausedFont = Font(Font.sansSerif, 64, bold = true)
 
-fun draw(canvas : Canvas, blend : float) {
+// A line of text across the middle of a window `width` wide, its middle at y.
+fun centred(canvas : Canvas, text : string, font : Font, width : int, y : int) {
+  canvas.font = font
+  canvas.drawString(text, (width - font.width(text, 1)) / 2, y + font.ascent(1) / 2)
+}
+
+// Round a ship at (px, py), `count` lights in orbit, one for each orb it holds.
+fun orbits(px : float, py : float, count : int, time : float) {
+  for (k in 0..<count) {
+    // Each orbit an ellipse of its own size, tilt, speed and way round, the light a bright head
+    // and a fainter one just behind it.
+    val radius = 30.0 + (k % 6) * 7.0
+    val squash = 0.45 + (k * 0.37 % 1.0) * 0.5
+    val tilt = k * 2.39996
+    val speed = (1.6 + (k * 0.61 % 1.0) * 1.6) * (k % 2 == 0 ? 1.0 : -1.0)
+    val tint = orbitTints[k % orbitTints.size]
+    for (behind in 0..<2) {
+      val t = time * speed + k * 1.7 - behind * 0.18 * speed
+      val ox = Math.cos(t) * radius
+      val oy = Math.sin(t) * radius * squash
+      rings.add(px + ox * Math.cos(tilt) - oy * Math.sin(tilt), py + ox * Math.sin(tilt) + oy * Math.cos(tilt), behind == 0 ? 7.0 : 5.0,
+                Color(tint.red, tint.green, tint.blue, behind == 0 ? 255 : 110))
+    }
+  }
+}
+
+// At the top right, the ship best in each stat (with what its orbs add), a player's or a raider's:
+// its name and the stat, the viewer's own shown as theirs.
+fun bestShips(canvas : Canvas, width : int, me : Player) {
+  val labels = ["best fire rate", "best turn", "best speed", "best acceleration"]
+  val rows : List<List<string>> = []
+  val kinds : List<int> = []          // 0 a raider, 1 another player, 2 the viewer
+  for (k in 0..<statNames.size) {
+    var best : Ship? = null
+    for (s in allShips()) {
+      if (!s.gone and (best == null or s.stat(k) > best!!.stat(k))) { best = s }
+    }
+    val b = best!!
+    rows.add([labels[k], b === me ? "${b.name} (you)" : b.name, "${b.stat(k)}"])
+    kinds.add(b === me ? 2 : (b is Player ? 1 : 0))
+  }
+  // Three columns, the last right-aligned, the table against the window's right edge.
+  val gap = 12
+  val w0 = rows.map { small.width(it[0], 1) }.max()
+  val w1 = rows.map { small.width(it[1], 1) }.max()
+  val w2 = Math.max(small.width("000", 1), rows.map { small.width(it[2], 1) }.max())
+  val left = width - 12 - (w0 + w1 + w2 + 2 * gap)
+  canvas.color = Color(0, 0, 0, 110)
+  canvas.fillRect(left - 8, 6, w0 + w1 + w2 + 2 * gap + 16, 22 + rows.size * 18)
+  canvas.color = Color(255, 140, 120)
+  canvas.drawString("raiders %d".format(raiders.count { !it.gone }), left, 22)
+  for ((i, row) in rows.withIndex()) {
+    val y = 40 + i * 18
+    canvas.color = Color(170, 178, 190)
+    canvas.drawString(row[0], left, y)
+    canvas.color = kinds[i] == 2 ? Color(150, 210, 255) : (kinds[i] == 1 ? Color(255, 235, 150) : Color(255, 200, 180))
+    canvas.drawString(row[1], left + w0 + gap, y)
+    canvas.color = Color(235, 235, 255)
+    canvas.drawString(row[2], left + w0 + w1 + 2 * gap + w2 - small.width(row[2], 1), y)
+  }
+  canvas.color = Color(201, 209, 217)
+}
+
+// What one viewer sees: its own ship in white, every other in red, the other players' as the
+// raiders', and round every ship a light in orbit for each orb it holds.
+fun draw(canvas : Canvas, blend : float, viewer : Viewer) {
+  val me = players.firstOrNull { it.viewer === viewer } ?: return
+  val width = viewer.window.width
+  val height = viewer.window.height
   val time = game.clock.time + blend * game.clock.stepSeconds
   // The sky, in the window's own units, under everything.
   val screen = View2D(canvas, time = time)
   // The camera moves in steps; drawn between them, as the ship is (it would shake if not).
-  val seen = camera.between(blend)
+  val seen = me.camera.between(blend)
   sky["camera"] = [seen.x * seen.zoom, seen.y * seen.zoom]
-  screen.shade(sky, 0, 0, game.width, game.height)
+  screen.shade(sky, 0, 0, width, height)
 
   // The world, through the camera.
   val world = View2D(canvas, seen, time = time)
-  world.marks(stars)
+  // The stars, one tile of them drawn for each part of the world in sight, through the camera
+  // moved by as much as that tile is.
+  val box = seen.visible(width, height)
+  val tiles = (worldSize / starTile).toInt()
+  for (ty in Math.max(0, Math.floor(box.top / starTile).toInt())..Math.min(tiles - 1, Math.floor(box.bottom / starTile).toInt())) {
+    for (tx in Math.max(0, Math.floor(box.left / starTile).toInt())..Math.min(tiles - 1, Math.floor(box.right / starTile).toInt())) {
+      val shifted = Camera2D(seen.x - tx * starTile, seen.y - ty * starTile, seen.zoom)
+      shifted.angle = seen.angle
+      View2D(canvas, shifted, time = time).marks(stars)
+    }
+  }
   orbs.clear()
   for ((i, o) in orbList.withIndex()) {
     if (!o.taken) { orbs.add(o.x, o.y, 56.0, o.tint, frame = i) }
@@ -314,23 +915,87 @@ fun draw(canvas : Canvas, blend : float) {
   exhaust.clear()
   for (p in puffs) {
     val k = Math.min(1.0, p.life / 0.5)
-    exhaust.add(p.x, p.y, 6.0 + (1.0 - k) * 14.0, Color(255, (140 + 100 * k).toInt(), (60 * k).toInt(), (200 * k).toInt()))
+    val warm = p.owner != me.id ? Color(255, (60 + 60 * k).toInt(), (40 * k).toInt(), (200 * k).toInt()) : Color(255, (140 + 100 * k).toInt(), (60 * k).toInt(), (200 * k).toInt())
+    exhaust.add(p.x, p.y, 6.0 + (1.0 - k) * 14.0, warm)
   }
   world.marks(exhaust)
-  world.sprite(ship, lastX + (x - lastX) * blend, lastY + (y - lastY) * blend, angle = lastAngle + (angle - lastAngle) * blend)
+  // Each shot a bright head and a fainter tail along its way: the viewer's own blue, the rest red.
+  bulletMarks.clear()
+  shotMarks.clear()
+  for (b in bullets) {
+    val bx = b.lastX + (b.x - b.lastX) * blend
+    val by = b.lastY + (b.y - b.lastY) * blend
+    if (b.owner == me.id) {
+      shotMarks.add(bx - b.vx * 0.012, by - b.vy * 0.012, 7.0, Color(80, 170, 255, 140))
+      shotMarks.add(bx, by, 9.0, Color(210, 240, 255, 255))
+    } else {
+      bulletMarks.add(bx - b.vx * 0.012, by - b.vy * 0.012, 7.0, Color(255, 90, 60, 140))
+      bulletMarks.add(bx, by, 9.0, Color(255, 230, 180, 255))
+    }
+  }
+  world.marks(bulletMarks)
+  world.marks(shotMarks)
+  rings.clear()
+  for (s in allShips()) {
+    // Blinking while just hit.
+    if (s.hurt > 0.0 and (s.hurt * 10).toInt() % 2 == 1) { continue }
+    val sx = s.drawnX(blend)
+    val sy = s.drawnY(blend)
+    world.sprite(s === me ? ship : raiderSprite, sx, sy, angle = s.drawnAngle(blend))
+    orbits(sx, sy, s.held(), time)
+  }
+  world.marks(rings)
 
   // The canvas's own text, on the screen.
   canvas.color = Color(201, 209, 217)
   canvas.font = small
-  canvas.drawString("orbs %d of %d   time %d s   best %d".format(score, orbList.size, (timeLeft + 59) / 60, best), 12, 22)
+  val status = me.name + "   " + (timed ? "orbs %d of %d   time %d s   best %d".format(me.held(), orbList.size, (timeLeft + 59) / 60, best) : "orbs %d of %d   %d players   best %d".format(me.held(), orbList.size, players.size, best))
+  canvas.drawString(status, 12, 22)
+  if (me.bonusShown > 0.0 and timed) {
+    canvas.color = Color(120, 255, 150, (255 * Math.min(1.0, me.bonusShown)).toInt())
+    canvas.drawString("+%d s".format(timeBonus), 22 + small.width(status, 1), 22)
+    canvas.color = Color(201, 209, 217)
+  }
+  // The viewer's own stats under it, and a stat just won beside them.
+  // Each with what its orbs add, where they add any: "turn 55 (+10)".
+  val statLine = (0..<statNames.size).map { k -> me.boostOf(k) > 0 ? "%s %d (+%d)".format(statNames[k], me.stat(k), me.boostOf(k)) : "%s %d".format(statNames[k], me.stat(k)) }.join("   ")
+  canvas.drawString(statLine, 12, 40)
+  if (me.gainedShown > 0.0) {
+    val fade = (255 * Math.min(1.0, me.gainedShown)).toInt()
+    canvas.color = me.gained.startsWith("-") ? Color(255, 120, 100, fade) : Color(120, 255, 150, fade)
+    canvas.drawString(me.gained, 22 + small.width(statLine, 1), 40)
+    canvas.color = Color(201, 209, 217)
+  }
+  bestShips(canvas, width, me)
   canvas.drawString("%.0f frames a second, draw %.2f ms, %d marks; %s".format(game.framesPerSecond, game.drawMillis, stars.count + orbs.count + exhaust.count,
-                    Native.describe()), 12, game.height - 12)
-  if (timeLeft == 0) {
-    canvas.font = large
-    val how = byMouse ? "Click to go again." : "Enter to go again."
-    val words = score == orbList.size ? "Every orb, with %d s to spare. %s".format(spare, how) : "%d orbs. %s".format(score, how)
-    canvas.drawString(words, game.width / 2 - 220, game.height / 2)
+                    Native.describe()), 12, height - 12)
+  // The last five seconds, counted down large, each number fading as its second goes.
+  if (!over and timed and timeLeft <= 5 * 60) {
+    val left = (timeLeft - 1) % 60 + 1          // steps left of this second: 60 down to 1
+    canvas.color = Color(255, 200, 120, 60 + left * 3)
+    centred(canvas, "%d".format((timeLeft + 59) / 60), huge, width, height / 3)   // above the ship, which is in the middle
+  }
+  // Paused while the window is in the background: the round waits, and says so.
+  if (!over and !game.stepping) {
+    canvas.color = Color(0, 0, 0, 140)
+    canvas.fillRect(0, 0, width, height)
+    canvas.color = Color(235, 235, 255)
+    centred(canvas, "Paused", pausedFont, width, height / 2)
+  }
+  if (over) {
+    canvas.color = Color(235, 235, 255)
+    val how = me.byMouse ? "Click to go again." : "Enter to go again."
+    val words = me.held() == orbList.size ? "Every orb, with %d s to spare. %s".format(spare, how) : "%d orbs. %s".format(me.held(), how)
+    centred(canvas, words, large, width, height / 2 - 60)
   }
 }
 
-game.run(step = { step() }, draw = { canvas, blend -> draw(canvas, blend) })
+restart()
+
+game.served { viewer -> join(viewer) }
+game.left { viewer ->
+  players.removeIf { it.viewer === viewer }
+  if (players.size == 1) { players[0].bonusShown = 0.0 }
+}
+game.whilePaused = { updatePause() }
+game.run(step = { step() }, drawFor = { canvas, blend, viewer -> draw(canvas, blend, viewer) })
