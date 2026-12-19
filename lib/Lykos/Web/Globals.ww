@@ -175,7 +175,7 @@ class JsPerformance(proto : JsObject?) : JsEventTarget(proto) {
   fun timeOf(v : any?) : float {
     if (v is string) { return markTime(v as string) }
     val f = jsToFloat(jsToNumber(v))
-    if (f < 0.0) { jsWebThrow(jsRealm.typeErrorProto, "The value of \"time\" is out of range. It must be >= 0. Received " + jsInspect(v), "ERR_OUT_OF_RANGE") }
+    if (f < 0.0) { jsInvalidTimestamp(v) }
     return f
   }
 
@@ -191,8 +191,15 @@ class JsPerformance(proto : JsObject?) : JsEventTarget(proto) {
 }
 
 var jsPerformanceEntryProto : JsObject? = null
+// The global performance, whatever a script has put in its place.
+var jsThePerformance : JsPerformance? = null
 var jsPerformanceMarkProto : JsObject? = null
 var jsPerformanceMeasureProto : JsObject? = null
+
+// A time before the time origin, as Node words it.
+fun jsInvalidTimestamp(v : any?) : nothing {
+  jsWebThrow(jsRealm.typeErrorProto, jsToString(v) + " is not a valid timestamp", "ERR_PERFORMANCE_INVALID_TIMESTAMP")
+}
 
 // A mark's detail: a clone of what was given (structuredClone's), or null.
 fun jsEntryDetail(options : any?) : any? {
@@ -205,12 +212,14 @@ fun jsNewMark(proto : JsObject, a : List<any?>) : JsPerformanceEntry {
   if (a.isEmpty()) { jsWebMissing("name") }
   val name = jsToString(jsArg(a, 0))
   val options = jsArg(a, 1)
+  // A dictionary: an object, or nothing (undefined or null).
+  if (options !== jsUndefined and options !== null and !(options is JsObject)) { jsWebArgType("options", "of type object", options) }
   var start = jsPerformanceNow()
   if (options is JsObject) {
     val s = (options as JsObject).getProp("startTime", options)
     if (s !== jsUndefined) {
       start = jsToFloat(jsToNumber(s))
-      if (start < 0.0) { jsWebThrow(jsRealm.typeErrorProto, "The value of \"startTime\" is out of range. It must be >= 0. Received " + jsInspect(s), "ERR_OUT_OF_RANGE") }
+      if (start < 0.0) { jsInvalidTimestamp(s) }
     }
   }
   val e = JsPerformanceEntry(proto, name, "mark", start, 0.0)
@@ -280,6 +289,7 @@ fun jsInstallPerformance(r : JsRealm) {
     val p = perf(t)
     val e = jsNewMark(pmp, a)
     p.entries.add(e)
+    jsObserveEntry(e)
     e
   })
   jsWebMethod(pp, "measure", 1, { t, a, n ->
@@ -290,11 +300,21 @@ fun jsInstallPerformance(r : JsRealm) {
     var start = 0.0
     var end = jsPerformanceNow()
     var detail : any? = null
-    if (second is JsObject) {
-      val o = second as JsObject
-      val s = o.getProp("start", o)
-      val en = o.getProp("end", o)
-      val du = o.getProp("duration", o)
+    // Options: an object with any of start, end, duration and detail; an object with none of
+    // them is as no start given.
+    val o = second is JsObject ? second as JsObject : null
+    val s = o == null ? jsUndefined : o!!.getProp("start", o)
+    val en = o == null ? jsUndefined : o!!.getProp("end", o)
+    val du = o == null ? jsUndefined : o!!.getProp("duration", o)
+    val dt = o == null ? jsUndefined : o!!.getProp("detail", o)
+    if (s !== jsUndefined or en !== jsUndefined or du !== jsUndefined or dt !== jsUndefined) {
+      // Options given, an end mark may not be, nor all three times.
+      if (jsArg(a, 2) !== jsUndefined) {
+        jsWebThrow(jsRealm.typeErrorProto, "endMark must not be specified", "ERR_PERFORMANCE_MEASURE_INVALID_OPTIONS")
+      }
+      if (s !== jsUndefined and en !== jsUndefined and du !== jsUndefined) {
+        jsWebThrow(jsRealm.typeErrorProto, "Must not have options.start, options.end, and options.duration specified", "ERR_PERFORMANCE_MEASURE_INVALID_OPTIONS")
+      }
       detail = jsEntryDetail(o)
       if (s !== jsUndefined) { start = p.timeOf(s) }
       if (en !== jsUndefined) {
@@ -304,13 +324,14 @@ fun jsInstallPerformance(r : JsRealm) {
         end = start + jsToFloat(jsToNumber(du))
       }
     } else {
-      if (second !== jsUndefined) { start = p.timeOf(second) }
+      if (second !== jsUndefined and o == null) { start = p.timeOf(second) }
       val third = jsArg(a, 2)
       if (third !== jsUndefined) { end = p.timeOf(third) }
     }
     val e = JsPerformanceEntry(pmsp, name, "measure", start, end - start)
     e.detail = detail
     p.entries.add(e)
+    jsObserveEntry(e)
     e
   })
   jsWebMethod(pp, "clearMarks", 0, { t, a, n ->
@@ -340,5 +361,164 @@ fun jsInstallPerformance(r : JsRealm) {
     jsObjectOf(jsShapeOf(["timeOrigin"]), [jsNum(jsPerformanceOrigin)])
   })
   pp.defineOwn(jsSymToStringTag, jsDataDesc("Performance", jsConfigurable))
-  r.global.defineOwn("performance", jsDataDesc(JsPerformance(pp), jsWritable | jsConfigurable | jsEnumerable))
+  // An accessor, as Node's and a window's ([Replaceable]): a value set in its place.
+  val thePerformance = JsPerformance(pp)
+  jsThePerformance = thePerformance
+  jsWebGetter(r.global, "performance", { t, a, n -> thePerformance }, { t, a, n ->
+    r.global.defineOwn("performance", jsDataDesc(jsArg(a, 0), jsWritable | jsConfigurable | jsEnumerable))
+    jsUndefined
+  })
+  jsInstallPerformanceObserver(r)
+}
+
+// ---- PerformanceObserver ----
+
+// The entry types a PerformanceObserver may watch here: those performance makes.
+val jsObservedTypes = ["mark", "measure"]
+
+// An observer (Performance Timeline's 5.1): the entry types it watches, as observe's entryTypes
+// gave them (mode 1) or one type at a time (mode 2), and the entries waiting for its callback.
+class JsPerformanceObserver(proto : JsObject?, val callback : any?) : JsObject(proto) {
+  var mode = 0
+  val types : List<string> = []
+  val waiting : List<JsPerformanceEntry> = []
+  var queued = false
+
+  override view fun className() : string => "PerformanceObserver"
+}
+
+// What an observer's callback is given: the entries, by their start times.
+class JsPerformanceEntryList(proto : JsObject?, val entries : List<JsPerformanceEntry>) : JsObject(proto) {
+  override view fun className() : string => "PerformanceObserverEntryList"
+}
+
+// The observers watching, in the order they began to.
+val jsPerformanceObservers : List<JsPerformanceObserver> = []
+var jsPerformanceEntryListProto : JsObject? = null
+
+// An entry performance made: given to each observer of its type, whose callback is called in a
+// task of its own soon (the timeline's "queue a PerformanceEntry").
+fun jsObserveEntry(e : JsPerformanceEntry) {
+  for o in jsPerformanceObservers.toList() {
+    if (!(e.entryType in o.types)) { continue }
+    o.waiting.add(e)
+    jsQueueObserver(o)
+  }
+}
+
+fun jsQueueObserver(o : JsPerformanceObserver) {
+  if (o.queued) { return }
+  o.queued = true
+  EventLoop.after(0.milliseconds) {
+    o.queued = false
+    if (!o.waiting.isEmpty()) {
+      val list = JsPerformanceEntryList(jsPerformanceEntryListProto, o.waiting.toList())
+      o.waiting.clear()
+      try {
+        jsCall(o.callback, o, [list, o])
+      } catch (t : Throwable) {
+        jsReportUncaught(jsCaught(t))
+      }
+    }
+  }
+}
+
+// Entries listed as getEntries and the rest give them: an array, by start time.
+fun jsEntriesListed(entries : view List<JsPerformanceEntry>, keep : (JsPerformanceEntry) -> bool) : any? {
+  val chosen = entries.filter(keep)
+  chosen.sortBy { it.startTime }
+  return jsNewArray(chosen.map { it as any? })
+}
+
+fun jsInstallPerformanceObserver(r : JsRealm) {
+  val op = JsObject(r.objectProto)
+  val ctor = jsWebConstructor(r, "PerformanceObserver", 1, op, { t, a, n ->
+    if (n === jsUndefined) { jsThrowType("Class constructor PerformanceObserver cannot be invoked without 'new'") }
+    val cb = jsArg(a, 0)
+    if (!jsIsCallable(cb)) { jsWebArgType("callback", "of type function", cb) }
+    JsPerformanceObserver(jsProtoFrom(n, op), cb)
+  })
+  val me = { t : any? -> t is JsPerformanceObserver ? t as JsPerformanceObserver : jsWebIllegal("PerformanceObserver") }
+  jsWebMethod(op, "observe", 0, { t, a, n ->
+    val o = me(t)
+    val options = jsArg(a, 0)
+    if (options !== jsUndefined and options !== null and !(options is JsObject)) { jsWebArgType("options", "of type object", options) }
+    val opts = options is JsObject ? options as JsObject : null
+    val entryTypes = opts == null ? jsUndefined : opts!!.getProp("entryTypes", opts)
+    val type = opts == null ? jsUndefined : opts!!.getProp("type", opts)
+    val buffered = opts != null and jsTruthy(opts!!.getProp("buffered", opts))
+    // Node's words.
+    if (entryTypes === jsUndefined and type === jsUndefined) { jsWebMissing2("options.entryTypes", "options.type") }
+    if (entryTypes !== jsUndefined and type !== jsUndefined) {
+      jsWebThrow(jsRealm.typeErrorProto, "The property 'options.entryTypes' options.entryTypes can not set with options.type together. Received " + jsInspect(entryTypes),
+                 "ERR_INVALID_ARG_VALUE")
+    }
+    val mode = entryTypes !== jsUndefined ? 1 : 2
+    if (o.mode != 0 and o.mode != mode) {
+      jsThrowDom("PerformanceObserver can not change to " + (mode == 1 ? "multiple observations" : "single observation"), "InvalidModificationError")
+    }
+    if (mode == 1) {
+      // A sequence<DOMString>: each of an iterable's values as a string; those not watched here left out.
+      val wanted : List<string> = []
+      jsIterate(entryTypes) { v ->
+        val s = jsToString(v)
+        if (s in jsObservedTypes and !(s in wanted)) { wanted.add(s) }
+        true
+      }
+      // None watched here: nothing done (a browser warns on its console).
+      if (!wanted.isEmpty()) {
+        o.mode = 1
+        o.types.clear()
+        o.types.addAll(wanted)
+      }
+    } else if (jsToString(type) in jsObservedTypes) {
+      val s = jsToString(type)
+      o.mode = 2
+      if (!(s in o.types)) { o.types.add(s) }
+      if (buffered) {
+        for e in jsThePerformance!!.entries {
+          if (e.entryType == s) { o.waiting.add(e) }
+        }
+        if (!o.waiting.isEmpty()) { jsQueueObserver(o) }
+      }
+    }
+    if (o.mode != 0 and !(o in jsPerformanceObservers)) { jsPerformanceObservers.add(o) }
+    jsUndefined
+  })
+  jsWebMethod(op, "disconnect", 0, { t, a, n ->
+    val o = me(t)
+    jsPerformanceObservers.remove(o)
+    o.waiting.clear()
+    o.types.clear()
+    o.mode = 0
+    jsUndefined
+  })
+  jsWebMethod(op, "takeRecords", 0, { t, a, n ->
+    val o = me(t)
+    val taken = jsNewArray(o.waiting.map { it as any? })
+    o.waiting.clear()
+    taken
+  })
+  jsWebGetter(ctor, "supportedEntryTypes", { t, a, n -> jsSetIntegrity(jsNewArray(jsObservedTypes.map { it as any? }), true) })
+  op.defineOwn(jsSymToStringTag, jsDataDesc("PerformanceObserver", jsConfigurable))
+
+  val lp = JsObject(r.objectProto)
+  jsPerformanceEntryListProto = lp
+  jsWebConstructor(r, "PerformanceObserverEntryList", 0, lp, { t, a, n -> jsWebThrow(jsRealm.typeErrorProto, "Illegal constructor", "ERR_ILLEGAL_CONSTRUCTOR") })
+  val list = { t : any? -> t is JsPerformanceEntryList ? (t as JsPerformanceEntryList).entries : jsWebIllegal("PerformanceObserverEntryList") }
+  jsWebMethod(lp, "getEntries", 0, { t, a, n -> jsEntriesListed(list(t)) { true } })
+  jsWebMethod(lp, "getEntriesByType", 1, { t, a, n ->
+    val l = list(t)
+    if (a.isEmpty()) { jsWebMissing("type") }
+    val type = jsToString(jsArg(a, 0))
+    jsEntriesListed(l) { it.entryType == type }
+  })
+  jsWebMethod(lp, "getEntriesByName", 1, { t, a, n ->
+    val l = list(t)
+    if (a.isEmpty()) { jsWebMissing("name") }
+    val name = jsToString(jsArg(a, 0))
+    val type = jsArg(a, 1)
+    jsEntriesListed(l) { it.name == name and (type === jsUndefined or it.entryType == jsToString(type)) }
+  })
+  lp.defineOwn(jsSymToStringTag, jsDataDesc("PerformanceObserverEntryList", jsConfigurable))
 }

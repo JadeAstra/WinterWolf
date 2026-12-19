@@ -69,7 +69,8 @@ What browsers and Node share: `console`, `setTimeout`, `setInterval`, `queueMicr
 `structuredClone`, `TextEncoder` and `TextDecoder`, `URL` and `URLSearchParams`, `fetch` with
 `Headers`, `Request` and `Response`, `crypto.getRandomValues`, `atob` and `btoa`, `Event`,
 `CustomEvent` and `EventTarget`, `AbortController` and `AbortSignal` (with `AbortSignal.timeout`
-and `any`, and fetch's `signal`), `navigator`, and `performance` with marks and measures. What
+and `any`, and fetch's `signal`), `navigator`, and `performance` with marks and measures and
+`PerformanceObserver`. What
 only a page has (`window`, `location`, `localStorage`, `XMLHttpRequest`, `requestAnimationFrame`,
 a document) comes with pages.
 
@@ -99,18 +100,24 @@ page.stop()
   (pushState and replaceState, hashchange and popstate), `localStorage` and `sessionStorage`,
   `XMLHttpRequest`, `requestAnimationFrame` and `requestIdleCallback`, `matchMedia`, `screen`,
   `innerWidth` and `devicePixelRatio`, `alert`, `confirm`, `prompt` and `open`, `postMessage`,
-  and `reportError`. Timers give numbers, as a browser's do, and there is no `process`.
+  and `reportError`; `event` is the event a listener runs for. Timers give numbers, as a browser's
+  do, and there is no `process`. `location` is as the HTML Standard makes it: its members its own
+  and fixed, its prototype not to be changed.
 - **The network.** `fetch` and `XMLHttpRequest` go through `PageHost.fetch`, which by default is
   the program's own HTTP client. Before a request reaches it, the page's rules of origin are
   kept as a browser keeps them: its own origin freely, another's only where that one allows it
-  by CORS, asked first with a preflight where a browser asks.
+  by CORS, asked first with a preflight where a browser asks. What a browser keeps a page's
+  request from saying (`Origin`, `Cookie`, `Host`, a `Sec-` or `Proxy-` name and the rest) never
+  reaches the host, and a `no-cors` request carries only the four headers any origin may be sent.
+  An XMLHttpRequest's `data:` URL, like fetch's, is read in the page.
 - **Storage.** `localStorage` starts as `PageHost.stored` gives it and goes to `PageHost.store`
   after each task that changed it, up to 5,000,000 characters. `sessionStorage` lasts as long as
-  the Page.
+  the Page. A page makes `StorageEvent`s of its own; none is fired, as a page is the only one of
+  its origin.
 - **Errors.** What no code of the page catches is the window's `error` event (`onerror`
   returning true cancels it), with the script's URL and line, a SyntaxError's too. Then it goes
   to `PageHost.error`, and the page goes on. A rejection no code handles is an
-  `unhandledrejection` event first.
+  `unhandledrejection` event first, and one handled after that a `rejectionhandled` event.
 - **eval.** A page's scripts have `eval` and `new Function`, as pages count on them. Their code is
   as safe as the rest: it reaches no files. A ScriptVM of the program's own does this when made
   with `compiles = true`.
@@ -120,6 +127,19 @@ page.stop()
   events bubble. tests/lykos_page.ww has a small one, in which a click bubbles from a button
   through the document to the window. `page.send(kind, data)` hands that code something of the
   host's (a click it saw), and its `jsPageSend` hands the host something back (`PageHost.received`).
+
+### The web platform's tests
+
+`tools/lykos/wpt.ww` runs the web platform's tests for what pages give (tests/remote/wpt, fetched
+by `tools/tests/fetch.ww`), each test in a page of its own, in a sandbox, as every test of
+downloaded code is run here. A page here has no document (that is the host's), so a test that
+reaches for one is counted apart, as is one that needs WPT's own server (its Python handlers).
+
+```
+ww tools/lykos/wpt.ww                    every test, counted by folder
+ww tools/lykos/wpt.ww --only xhr --list 20
+ww tools/lykos/wpt.ww --show dom/abort/event.any.js
+```
 
 ## Where it differs
 
@@ -142,8 +162,14 @@ page.stop()
   browsers have it; Node runs them in the order they were added. `Event.prototype` has the phase
   constants (`AT_TARGET` and the rest) as browsers' does; Node's has them only on `Event`.
 - `navigator` says `[object Navigator]`, as a browser's does, and its `userAgent` is `Lykos`.
-  `performance.toJSON()` gives only `timeOrigin`.
+  `performance.toJSON()` gives only `timeOrigin`. `PerformanceObserver.supportedEntryTypes` is
+  `mark` and `measure`, the entries performance makes here; Node lists its own kinds too.
 - `AbortSignal.timeout` keeps a program going until it fires; Node's does not.
+- A Request keeps the `mode`, `credentials`, `cache`, `referrer` and the rest it is given, as
+  Node's does, but they change nothing of how it is fetched; a page sends no cookies. A bad one
+  says "Request constructor: ..." where Node says "undefined: ...".
+- `new Headers(record)` passes over a symbol key that is not enumerable, as WebIDL and browsers
+  do; Node refuses it.
 - In a page, a failed fetch says `Failed to fetch`, as a browser says it, and its `cause` says
   why; an error event's column is 0, as stacks carry no columns.
 - A name a WinterWolf library does not have is an error of ww's compiler, whose column counts in

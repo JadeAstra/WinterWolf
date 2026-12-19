@@ -168,9 +168,37 @@ fun jsPageReportRejection(p : JsPromise) {
     e.timeStamp = jsPerformanceNow()
     e.promise = p
     e.reason = p.result
-    if (jsDispatch(target!!, e)) { jsPageHostError(text) }
+    val notHandled = jsDispatch(target!!, e)
+    // Still unhandled after its event (no listener took it): a handler added later fires rejectionhandled.
+    if (!p.isHandled) { jsPageReported.add(p) }
+    if (notHandled) { jsPageHostError(text) }
   } catch (t : Throwable) {
     jsPageHostError(text)
+  }
+}
+
+// The rejections reported (the HTML Standard's outstanding rejected promises), each until handled.
+val jsPageReported : List<JsPromise> = []
+
+// A reported rejection handled: a task later, the window's rejectionhandled event.
+fun jsPageRejectionHandled(p : JsPromise) {
+  val at = jsPageReported.indexOfFirst { it === p }
+  if (at < 0) { return }
+  jsPageReported.removeAt(at)
+  val target = jsGlobalTarget
+  if (target === null) { return }
+  EventLoop.post {
+    try {
+      val e = JsPromiseRejectionEvent(jsRejectionEventProto)
+      e.type = "rejectionhandled"
+      e.isTrusted = true
+      e.timeStamp = jsPerformanceNow()
+      e.promise = p
+      e.reason = p.result
+      jsDispatch(target!!, e)
+    } catch (x : Throwable) {
+      jsPageReportError(jsCaught(x))
+    }
   }
 }
 
@@ -226,12 +254,14 @@ var jsMessageEventProto : JsObject? = null
 
 // An event class of the window's: its constructor (an Event's, then `init` for its own members
 // from the init dictionary), its getters, its tag.
+// `needsInit`: an init dictionary with a member it must have (PromiseRejectionEvent's promise).
 fun jsEventClass(r : JsRealm, name : string, make : (JsObject) -> JsEvent, init : (JsEvent, JsObject) -> unit,
-                 getters : Map<string, (JsEvent) -> any?>) : JsObject {
+                 getters : Map<string, (JsEvent) -> any?>, needsInit : bool = false) : JsObject {
   val p = JsObject(jsEventProto)
-  val ctor = jsWebConstructor(r, name, 1, p, { t, a, n ->
+  val ctor = jsWebConstructor(r, name, needsInit ? 2 : 1, p, { t, a, n ->
     if (n === jsUndefined) { jsThrowType("Class constructor " + name + " cannot be invoked without 'new'") }
     if (a.isEmpty()) { jsWebMissing("type") }
+    if (needsInit and a.size < 2) { jsThrowType("Failed to construct '" + name + "': 2 arguments required, but only 1 present.") }
     val e = make(jsProtoFrom(n, p))
     jsInitEvent(e, a)
     val o = jsArg(a, 1)
@@ -273,8 +303,11 @@ fun jsInstallWindowEvents(r : JsRealm) {
   jsRejectionEventProto = jsEventClass(r, "PromiseRejectionEvent", { p -> JsPromiseRejectionEvent(p) }, { e, o ->
     val x = e as JsPromiseRejectionEvent
     x.promise = o.getProp("promise", o)
+    if (x.promise === jsUndefined) {
+      jsThrowType("Failed to construct 'PromiseRejectionEvent': Failed to read the 'promise' property from 'PromiseRejectionEventInit': Required member is undefined.")
+    }
     x.reason = o.getProp("reason", o)
-  }, {"promise": { e -> (e as JsPromiseRejectionEvent).promise }, "reason": { e -> (e as JsPromiseRejectionEvent).reason }})
+  }, {"promise": { e -> (e as JsPromiseRejectionEvent).promise }, "reason": { e -> (e as JsPromiseRejectionEvent).reason }}, true)
   jsProgressEventProto = jsEventClass(r, "ProgressEvent", { p -> JsProgressEvent(p) }, { e, o ->
     val x = e as JsProgressEvent
     x.lengthComputable = jsTruthy(o.getProp("lengthComputable", o))
@@ -457,12 +490,13 @@ fun jsInstallStorage(r : JsRealm, local : view List<string>, session : view List
   jsWebMethod(sp, "key", 1, { t, a, n ->
     val s = me(t)
     if (a.isEmpty()) { jsWebMissing("index") }
-    val i = jsToFloat(jsToNumber(jsArg(a, 0)))
-    if (i.isNaN() or i < 0.0 or i >= s.items.size.toFloat()) { return@jsWebMethod null }
+    // An unsigned long, as WebIDL converts one: 2 ** 32 is 0.
+    val i = jsToUint32(jsArg(a, 0))
+    if (i >= s.items.size) { return@jsWebMethod null }
     var k = 0
     var found : string? = null
     for key in s.items.keys {
-      if (k == i.floor().toInt()) {
+      if (k == i) {
         found = key
         break
       }
@@ -499,7 +533,79 @@ fun jsInstallStorage(r : JsRealm, local : view List<string>, session : view List
   s.load(session)
   r.global.defineOwn("localStorage", jsDataDesc(l, jsEnumerable | jsConfigurable))
   r.global.defineOwn("sessionStorage", jsDataDesc(s, jsEnumerable | jsConfigurable))
+  jsInstallStorageEvent(r)
   return [l, s]
+}
+
+// StorageEvent: what another window of the origin's changing its storage fires (HTML's 11.2.1).
+// A page here is the only one of its origin, so none is fired; a page makes its own.
+class JsStorageEvent(proto : JsObject?) : JsEvent(proto) {
+  var key : string? = null
+  var oldValue : string? = null
+  var newValue : string? = null
+  var url = ""
+  var storageArea : JsStorage? = null
+
+  override view fun className() : string => "StorageEvent"
+}
+
+// A DOMString? member or argument: null and undefined (an absent one) null, else its string.
+fun jsNullableString(v : any?) : string? => v === null or v === jsUndefined ? null : jsToString(v)
+
+// A Storage? member or argument: a Storage, or null; anything else a TypeError.
+fun jsStorageOrNull(v : any?, what : string) : JsStorage? {
+  if (v === null or v === jsUndefined) { return null }
+  if (v is JsStorage) { return v as JsStorage }
+  jsThrowType("Failed to execute '" + what + "': parameter is not of type 'Storage'.")
+}
+
+fun jsInstallStorageEvent(r : JsRealm) {
+  val eventCtor = r.global.getProp("Event", r.global) as JsObject
+  val eventProto = eventCtor.getProp("prototype", eventCtor) as JsObject
+  val p = JsObject(eventProto)
+  val ctor = jsWebConstructor(r, "StorageEvent", 1, p, { t, a, n ->
+    if (n === jsUndefined) { jsThrowType("Failed to construct 'StorageEvent': Please use the 'new' operator, this DOM object constructor cannot be called as a function.") }
+    if (a.isEmpty()) { jsThrowType("Failed to construct 'StorageEvent': 1 argument required, but only 0 present.") }
+    val e = JsStorageEvent(jsProtoFrom(n, p))
+    jsInitEvent(e, a)
+    val init = jsArg(a, 1)
+    if (init is JsObject) {
+      val o = init as JsObject
+      e.key = jsNullableString(o.getProp("key", o))
+      e.oldValue = jsNullableString(o.getProp("oldValue", o))
+      e.newValue = jsNullableString(o.getProp("newValue", o))
+      val u = o.getProp("url", o)
+      e.url = u === jsUndefined ? "" : jsToString(u)
+      e.storageArea = jsStorageOrNull(o.getProp("storageArea", o), "StorageEvent")
+    }
+    e
+  })
+  ctor.setProto(eventCtor)
+  val me = { t : any? -> t is JsStorageEvent ? t as JsStorageEvent : jsWebIllegal("StorageEvent") }
+  jsWebGetter(p, "key", { t, a, n -> me(t).key })
+  jsWebGetter(p, "oldValue", { t, a, n -> me(t).oldValue })
+  jsWebGetter(p, "newValue", { t, a, n -> me(t).newValue })
+  jsWebGetter(p, "url", { t, a, n -> me(t).url })
+  jsWebGetter(p, "storageArea", { t, a, n -> me(t).storageArea })
+  // initStorageEvent(type, bubbles, cancelable, key, oldValue, newValue, url, storageArea): as
+  // initEvent, nothing while it is being dispatched.
+  jsWebMethod(p, "initStorageEvent", 1, { t, a, n ->
+    val e = me(t)
+    if (a.isEmpty()) { jsThrowType("Failed to execute 'initStorageEvent' on 'StorageEvent': 1 argument required, but only 0 present.") }
+    if (!e.dispatching) {
+      e.type = jsToString(jsArg(a, 0))
+      e.bubbles = jsTruthy(jsArg(a, 1))
+      e.cancelable = jsTruthy(jsArg(a, 2))
+      e.key = jsNullableString(jsArg(a, 3))
+      e.oldValue = jsNullableString(jsArg(a, 4))
+      e.newValue = jsNullableString(jsArg(a, 5))
+      val u = jsArg(a, 6)
+      e.url = u === jsUndefined ? "" : jsToString(u)
+      e.storageArea = jsStorageOrNull(jsArg(a, 7), "initStorageEvent")
+    }
+    jsUndefined
+  })
+  p.defineOwn(jsSymToStringTag, jsDataDesc("StorageEvent", jsConfigurable))
 }
 
 // ---- The network ----
@@ -535,6 +641,35 @@ fun jsPageNetwork(method : string, url : string, headers : view List<string>, bo
   }
 }
 
+// An XMLHttpRequest's request: a data: URL read here, as fetch reads one (a moment later where
+// not sync, as a network's answer comes), anything else the host's.
+fun jsXhrNetwork(method : string, url : string, headers : view List<string>, body : Bytes?, sync : bool, done : (JsPageResponse?, string?) -> unit) {
+  val u = jsUrlParse(url, null, null, -1)
+  if (u === null or u!!.scheme != "data") {
+    jsPageNetwork(method, url, headers, body, sync, done)
+    return
+  }
+  val data = jsDataUrl(u!!)
+  val answer = { ->
+    if (data === null) {
+      done(null, "the data URL could not be read")
+    } else {
+      done(JsPageResponse(200, "OK", url, ["Content-Type", data!![0] as string], method == "HEAD" ? Bytes(0) : data!![1] as Bytes), null)
+    }
+  }
+  if (sync) {
+    answer()
+  } else {
+    EventLoop.after(0.milliseconds) {
+      try {
+        answer()
+      } catch (e : Throwable) {
+        jsReportUncaught(jsCaught(e))
+      }
+    }
+  }
+}
+
 // The host's answer to a request that was not sync.
 fun jsPageDelivered(id : int, list : view List<any?>) {
   if (!(id in jsPagePending.keys)) { return }
@@ -549,6 +684,8 @@ fun jsPageDelivered(id : int, list : view List<any?>) {
 fun jsPageFetch(request : JsRequest, settle : (bool, any?) -> unit) {
   val headers : List<string> = []
   for p in request.headers.list {
+    // What a page may not say never reaches its host, however it was put there.
+    if (jsForbiddenRequestHeader(p.name, p.value)) { continue }
     headers.add(p.name)
     headers.add(p.value)
   }
@@ -581,10 +718,6 @@ fun jsPageFetch(request : JsRequest, settle : (bool, any?) -> unit) {
 
 // ---- XMLHttpRequest ----
 
-val jsForbiddenRequestHeaders = ["accept-charset", "accept-encoding", "access-control-request-headers", "access-control-request-method",
-  "connection", "content-length", "cookie", "cookie2", "date", "dnt", "expect", "host", "keep-alive", "origin", "referer", "te",
-  "trailer", "transfer-encoding", "upgrade", "via"]
-
 class JsXhr(proto : JsObject?, val upload : JsEventTarget) : JsEventTarget(proto) {
   var state = 0
   var method = "GET"
@@ -602,6 +735,8 @@ class JsXhr(proto : JsObject?, val upload : JsEventTarget) : JsEventTarget(proto
   var body : Bytes? = null
   var mimeOverride : string? = null
   var generation = 0
+  // A body being sent whose upload has not ended: an abort fires the upload's events first.
+  var uploading = false
   var jsonDone = false
   var json : any? = null
 
@@ -631,6 +766,7 @@ class JsXhr(proto : JsObject?, val upload : JsEventTarget) : JsEventTarget(proto
   fun failed(type : string, hadUpload : bool) {
     reset()
     sent = false
+    uploading = false
     ready(4)
     if (hadUpload) {
       jsDispatch(upload, jsProgress(type, 0.0, 0.0, false))
@@ -640,26 +776,35 @@ class JsXhr(proto : JsObject?, val upload : JsEventTarget) : JsEventTarget(proto
     jsDispatch(this, jsProgress("loadend", 0.0, 0.0, false))
   }
 
+  // A listener that calls abort() or open() ends this request's events (its generation moves on).
   fun received(got : JsPageResponse, hadUpload : bool) {
+    val mine = generation
     status = got.status
     statusText = got.statusText
     responseUrl = got.url
     responseHeaders = got.headers
-    sent = false
     if (hadUpload) {
+      uploading = false
       jsDispatch(upload, jsProgress("progress", 0.0, 0.0, false))
       jsDispatch(upload, jsProgress("load", 0.0, 0.0, false))
       jsDispatch(upload, jsProgress("loadend", 0.0, 0.0, false))
+      if (generation != mine) { return }
     }
     if (async) {
       ready(2)
+      if (generation != mine) { return }
       body = got.body
       ready(3)
+      if (generation != mine) { return }
       progress("progress")
+      if (generation != mine) { return }
     }
     body = got.body
+    sent = false
     ready(4)
+    if (generation != mine) { return }
     progress("load")
+    if (generation != mine) { return }
     progress("loadend")
   }
 
@@ -821,7 +966,7 @@ fun jsInstallXhr(r : JsRealm) {
     val name = jsHeaderName(jsByteString(jsArg(a, 0)), "XMLHttpRequest.setRequestHeader")
     val value = jsHeaderValue(jsByteString(jsArg(a, 1)), "XMLHttpRequest.setRequestHeader")
     val low = name.lower()
-    if (low in jsForbiddenRequestHeaders or low.startsWith("proxy-") or low.startsWith("sec-")) { return@jsWebMethod jsUndefined }
+    if (jsForbiddenRequestHeader(low, value)) { return@jsWebMethod jsUndefined }
     for p in x.requestHeaders {
       if (p.name.lower() == low) {
         p.value = p.value + ", " + value
@@ -876,10 +1021,11 @@ fun jsInstallXhr(r : JsRealm) {
     }
     val hadUpload = body !== null and x.async
     x.sent = true
+    x.uploading = hadUpload
     val generation = x.generation
     if (!x.async) {
       var failure : string? = null
-      jsPageNetwork(x.method, x.url, headers, body, true, { got, error ->
+      jsXhrNetwork(x.method, x.url, headers, body, true, { got, error ->
         if (got === null) {
           failure = error ?: "network error"
         } else {
@@ -906,7 +1052,7 @@ fun jsInstallXhr(r : JsRealm) {
         }
       }
     }
-    jsPageNetwork(x.method, x.url, headers, body, false, { got, error ->
+    jsXhrNetwork(x.method, x.url, headers, body, false, { got, error ->
       if (x.sent and x.generation == generation) {
         if (got === null) { x.failed("error", hadUpload) } else { x.received(got!!, hadUpload) }
       }
@@ -916,8 +1062,9 @@ fun jsInstallXhr(r : JsRealm) {
   jsWebMethod(xp, "abort", 0, { t, a, n ->
     val x = me(t)
     x.generation += 1
-    if (x.sent and x.state >= 1 and x.state <= 3) {
-      x.failed("abort", false)
+    // Opened and sent, or with its headers or body coming: the request error steps.
+    if ((x.state == 1 and x.sent) or x.state == 2 or x.state == 3) {
+      x.failed("abort", x.uploading)
     }
     if (x.state == 4) {
       x.state = 0
@@ -1020,8 +1167,10 @@ fun jsInstallHistory(r : JsRealm) : JsHistory {
     val state = jsClone(jsArg(a, 0), {:})
     var u = jsPageUrl.copy()
     val given = jsArg(a, 2)
-    if (given !== jsUndefined and given !== null) {
-      u = jsPageResolve(given, what + "' on 'History")
+    // An empty URL keeps the page's as it is, its fragment too (the HTML Standard since whatwg/html#9343).
+    val text = given === jsUndefined or given === null ? "" : jsWebUsv(given)
+    if (text != "") {
+      u = jsPageResolve(text, what + "' on 'History")
       if (u.origin() != jsPageUrl.origin()) {
         jsThrowDom("Failed to execute '" + what + "' on 'History': A history state object with URL '" + u.href() +
                    "' cannot be created in a document with origin '" + jsPageOrigin + "' and URL '" + jsPageUrl.href() + "'.", "SecurityError")
@@ -1100,8 +1249,12 @@ fun jsFireHashChange(old : string, now : string) {
 
 // ---- Location ----
 
+// As WebIDL's [LegacyUnforgeable] and the HTML Standard have a Location: its members its own and
+// fixed, its prototype not to be changed, and no way to stop it taking more.
 class JsLocation(proto : JsObject?) : JsObject(proto) {
   override view fun className() : string => "Location"
+  override fun setProto(p : JsObject?) : bool => p === proto
+  override fun preventExtensions() : bool => false
 }
 
 fun jsInstallLocation(r : JsRealm, history : JsHistory) : JsLocation {
@@ -1197,7 +1350,19 @@ fun jsInstallLocation(r : JsRealm, history : JsHistory) : JsLocation {
     jsPageUrl.href()
   })
   lp.defineOwn(jsSymToStringTag, jsDataDesc("Location", jsConfigurable))
-  return JsLocation(lp)
+  // Every member moved from the prototype onto the object, not configurable; and valueOf and
+  // Symbol.toPrimitive put there fixed, as the HTML Standard makes a Location.
+  val location = JsLocation(lp)
+  for k in lp.ownKeys() {
+    if (k == "constructor" or k === jsSymToStringTag) { continue }
+    val d = lp.getOwn(k!!)!!
+    d.configurable = false
+    location.defineOwn(k!!, d)
+    lp.deleteOwn(k!!)
+  }
+  location.defineOwn("valueOf", jsDataDesc(r.objectProto.getProp("valueOf", r.objectProto), 0))
+  location.defineOwn(jsSymToPrimitive, jsDataDesc(jsUndefined, 0))
+  return location
 }
 
 // ---- The window ----
@@ -1218,6 +1383,7 @@ fun jsWindowStart(url : string, local : view List<string>, session : view List<s
   jsPageSetUrl(u!!)
   jsPageOrigin = u!!.origin()
   jsFetchTransport = { request, settle -> jsPageFetch(request, settle) }
+  jsRequestsGuarded = true
   jsFetchFailedText = "Failed to fetch"  // Chrome's words (its cause, why, is ww's)
   for i in 0..<view.size {
     if (i < jsViewport.size) { jsViewport[i] = view[i] }
@@ -1231,6 +1397,7 @@ fun jsWindowStart(url : string, local : view List<string>, session : view List<s
   g.deleteOwn("clearImmediate")
   jsUncaughtHook = { v -> jsPageReportError(v) }
   jsUnhandledHook = { p -> jsPageReportRejection(p) }
+  jsHandledLaterHook = { p -> jsPageRejectionHandled(p) }
   jsListenerError = { v -> jsPageReportError(v) }
 
   // The global object the window: Window.prototype, then EventTarget.prototype.
@@ -1254,6 +1421,11 @@ fun jsWindowStart(url : string, local : view List<string>, session : view List<s
   g.defineOwn("opener", jsDataDesc(null, jsWritable | jsEnumerable | jsConfigurable))
   g.defineOwn("frameElement", jsDataDesc(null, jsWritable | jsEnumerable | jsConfigurable))
   g.defineOwn("origin", jsDataDesc(jsPageOrigin, jsWritable | jsEnumerable | jsConfigurable))
+  // window.event: the event a listener runs for, until a script puts something in its place.
+  jsWebGetter(g, "event", { t, a, n -> jsCurrentEvent }, { t, a, n ->
+    g.defineOwn("event", jsDataDesc(jsArg(a, 0), jsWritable | jsEnumerable | jsConfigurable))
+    jsUndefined
+  })
   val secure = u!!.scheme == "https" or u!!.host == "localhost" or u!!.host == "127.0.0.1" or u!!.scheme == "file"
   g.defineOwn("isSecureContext", jsDataDesc(secure, jsEnumerable | jsConfigurable))
   g.defineOwn("crossOriginIsolated", jsDataDesc(false, jsEnumerable | jsConfigurable))

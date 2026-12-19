@@ -183,6 +183,9 @@ fun jsDispatch(target : JsEventTarget, e : JsEvent) : bool {
   return !e.canceled
 }
 
+// The event whose listener runs (a page's window.event), undefined between them.
+var jsCurrentEvent : any? = jsUndefined
+
 // The listeners of `t` for this phase: capture ones, or the others.
 fun jsInvokeListeners(t : JsEventTarget, e : JsEvent, phase : int, capture : bool) {
   if (e.stopped) { return }
@@ -195,6 +198,8 @@ fun jsInvokeListeners(t : JsEventTarget, e : JsEvent, phase : int, capture : boo
     if (l.removed or l.type != e.type or l.capture != capture) { continue }
     if (l.once) { t.removeListener(l) }
     e.inPassive = l.passive
+    val outer = jsCurrentEvent
+    jsCurrentEvent = e
     try {
       val cb = l.callback
       if (l.isHandler) {
@@ -214,6 +219,7 @@ fun jsInvokeListeners(t : JsEventTarget, e : JsEvent, phase : int, capture : boo
     } catch (x : Throwable) {
       jsReportListenerError(jsCaught(x))
     }
+    jsCurrentEvent = outer
     e.inPassive = false
     if (e.stoppedNow) { break }
   }
@@ -227,16 +233,18 @@ fun jsEventHandlerAttribute(proto : JsObject, name : string, type : string, me :
   })
 }
 
-// The `options` of addEventListener and removeEventListener: [capture, once, passive, signal].
+// The `options` of addEventListener: [capture, once, passive, signal], read in Node's order.
 fun jsListenerOptions(v : any?) : List<any?> {
   if (v is JsObject) {
     val o = v as JsObject
+    val once = jsTruthy(o.getProp("once", o))
+    val capture = jsTruthy(o.getProp("capture", o))
+    val passive = jsTruthy(o.getProp("passive", o))
     val signal = o.getProp("signal", o)
     if (signal !== jsUndefined and !(signal is JsAbortSignal)) {
       jsWebThrow(jsRealm.typeErrorProto, "The \"options.signal\" property must be an instance of AbortSignal. Received " + jsReceivedText(signal), "ERR_INVALID_ARG_TYPE")
     }
-    return [jsTruthy(o.getProp("capture", o)), jsTruthy(o.getProp("once", o)), jsTruthy(o.getProp("passive", o)),
-            signal === jsUndefined ? null : signal]
+    return [capture, once, passive, signal === jsUndefined ? null : signal]
   }
   return [jsTruthy(v), false, false, null]
 }
@@ -343,9 +351,10 @@ fun jsInstallEvents(r : JsRealm) {
     if (a.size < 2) { jsWebMissing2("type", "listener") }
     val type = jsToString(jsArg(a, 0))
     val cb = jsArg(a, 1)
+    // The options read first, a null listener's too, as Node and the DOM Standard read them.
+    val o = jsListenerOptions(jsArg(a, 2))
     if (cb === null or cb === jsUndefined) { return@jsWebMethod jsUndefined }
     if (!(cb is JsObject)) { jsWebArgType("listener", "an instance of EventListener", cb) }
-    val o = jsListenerOptions(jsArg(a, 2))
     val capture = o[0] as bool
     val signal = o[3]
     if (signal is JsAbortSignal and (signal as JsAbortSignal).aborted) { return@jsWebMethod jsUndefined }
@@ -360,8 +369,10 @@ fun jsInstallEvents(r : JsRealm) {
   jsWebMethod(tp, "removeEventListener", 2, { t, a, n ->
     val et = target(t)
     if (a.size < 2) { jsWebMissing2("type", "listener") }
-    val o = jsListenerOptions(jsArg(a, 2))
-    val l = et.findListener(jsToString(jsArg(a, 0)), jsArg(a, 1), o[0] as bool)
+    // Only capture read from its options.
+    val options = jsArg(a, 2)
+    val capture = options is JsObject ? jsTruthy((options as JsObject).getProp("capture", options)) : jsTruthy(options)
+    val l = et.findListener(jsToString(jsArg(a, 0)), jsArg(a, 1), capture)
     if (l !== null) { et.removeListener(l!!) }
     jsUndefined
   })

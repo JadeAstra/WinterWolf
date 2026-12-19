@@ -12,7 +12,14 @@
 // test reads an archive (tools/lykos/test262.ww reads test262), so the test runner does not wait
 // for one.
 //
-//   ww tools/tests/fetch.ww            download what is missing or wrong
+// Some folders of a repository too big to download whole (the web platform's tests) are listed
+// under "lists": a file kept beside this one names each file, "<git object name> <size> <path>"
+// a line, made from GitHub's trees of a fixed commit; each is downloaded from `base` and its path
+// and checked against its git object name (the SHA-1 of "blob <size>", a zero byte and the file,
+// as git names it). The folder then holds `.fetched` with the list's SHA-256, and no file the list
+// does not name; as for an archive, no suite test waits for one.
+//
+//   ww tools/tests/fetch.ww           download what is missing or wrong
 //   ww tools/tests/fetch.ww --check    only say what is missing or wrong (exit code 1 if any)
 //
 // Where each comes from and its license: tests/remote/README.md and its LICENSE-* files.
@@ -68,13 +75,40 @@ fun isUnpacked(a : Archive) : bool {
   return marker.exists() and marker.readText().trim() == a.sha256
 }
 
+// A list: the folder its files go in, the address its paths follow, and the file kept here that
+// names them.
+data Listed(val path : string, val base : string, val list : string)
+
+val lists = ((sources["lists"] ?: []) as List<any?>).map {
+  val m = it as Map<string, any?>
+  Listed(m["path"] as string, m["base"] as string, m["list"] as string)
+}
+
+fun listHash(l : Listed) : string => Sha256.hash(FilePath(root, l.list).readBytes()).toHex()
+
+// Whether the list's files are all here, fetched from the list as it is now.
+fun isListed(l : Listed) : bool {
+  val marker = FilePath(root, l.path + "/.fetched")
+  return marker.exists() and marker.readText().trim() == listHash(l)
+}
+
+// The name git gives a file of these bytes.
+fun gitName(data : Bytes) : string {
+  val h = Sha1()
+  h.update("blob ${data.size}\u{0}".toBytes())
+  h.update(data)
+  return h.digest().toHex()
+}
+
 val missing = files.filter { !isRight(it) }
 val missingArchives = archives.filter { !isUnpacked(it) }
+val missingLists = lists.filter { !isListed(it) }
 if (checkOnly) {
   for (w in missing) { println("missing or not right: ${w.path}") }
   for (a in missingArchives) { println("missing or not right: ${a.path}/ (an archive)") }
-  val all = files.size + archives.size
-  val wrong = missing.size + missingArchives.size
+  for (l in missingLists) { println("missing or not right: ${l.path}/ (a list, ${l.list})") }
+  val all = files.size + archives.size + lists.size
+  val wrong = missing.size + missingArchives.size + missingLists.size
   println(wrong == 0 ? "all $all files and archives here and right" : "$wrong of $all files and archives missing or not right: run ww tools/tests/fetch.ww")
   exit(wrong == 0 ? 0 : 1)
 }
@@ -134,6 +168,53 @@ for (a in missingArchives) {
   } finally {
     if (part.exists()) { part.delete() }
   }
+}
+
+// The lists: each file not here or not right downloaded and checked, then any file of the folder
+// the list does not name taken away (one an older list named), then `.fetched` written.
+for (l in missingLists) {
+  val folder = FilePath(root, l.path)
+  val named : Set<string> = Set()
+  var wrong = 0
+  var got = 0
+  val lines = FilePath(root, l.list).readText().split("\n").filter { !it.isEmpty() }
+  for (line in lines) {
+    val parts = line.split(" ")
+    val name = parts[0]
+    val size = parts[1].toInt()
+    val path = parts[2]
+    named.add(path)
+    val file = FilePath(folder, path)
+    if (file.exists() and file.size() == size and gitName(file.readBytes()) == name) { continue }
+    file.parent!!.mkdir()
+    val part = FilePath(file.text + ".part")
+    try {
+      val response = client.download(l.base + path, part)
+      if (response.status != 200) { throw IOException("HTTP ${response.status}") }
+      val data = part.readBytes()
+      if (data.size != size or gitName(data) != name) {
+        throw IOException("${data.size} bytes that are not the ones listed ($size, git object $name)")
+      }
+      file.writeBytes(data)
+      got++
+      if (got % 100 == 0) { println("${l.path}/: $got downloaded") }
+    } catch (e : IOException) {
+      wrong++
+      println("${l.path}/$path: not downloaded from ${l.base}$path: ${e.message}")
+    } finally {
+      if (part.exists()) { part.delete() }
+    }
+  }
+  if (wrong > 0) {
+    failed += wrong
+    continue
+  }
+  val prefix = folder.text.size + 1
+  for (f in folder.walk().toList()) {
+    if (f.isFile() and !named.contains(f.text[prefix..].replace("\\", "/")) and f.name != ".fetched") { f.delete() }
+  }
+  FilePath(folder, ".fetched").writeText(listHash(l) + "\n")
+  println("${l.path}/: ${lines.size} files here ($got downloaded now)")
 }
 client.close()
 
@@ -203,5 +284,5 @@ for (kind in ["seed", "noseed"]) {
   to.writeText(Json.write({"algorithm": all["algorithm"], "testGroups": groups}) + "\n")
   println("made tests/remote/wycheproof/mldsa_44_sign_${kind}_quick.json (${groups.size} groups, $cases cases)")
 }
-println(failed == 0 ? "all ${files.size} files and ${archives.size} archives here and right" : "$failed not downloaded")
+println(failed == 0 ? "all ${files.size} files, ${archives.size} archives and ${lists.size} lists here and right" : "$failed not downloaded")
 exit(failed == 0 ? 0 : 1)

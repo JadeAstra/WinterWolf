@@ -12,6 +12,15 @@ import Web.*
 
 class JsHeaderPair(var name : string, var value : string)
 
+// Headers.prototype.entries, the iterator a Headers has unless changed.
+var jsHeadersEntries : any? = null
+
+// What Headers' keys, values and entries give: the headers, which of the three (0, 1, 2), and how
+// far it has come.
+class JsHeadersIterator(proto : JsObject?, val headers : JsHeaders, val kind : int) : JsObject(proto) {
+  var at = 0
+}
+
 class JsHeaders(proto : JsObject?) : JsObject(proto) {
   // As they were added, each name in lower case.
   var list : List<JsHeaderPair> = []
@@ -46,15 +55,26 @@ class JsHeaders(proto : JsObject?) : JsObject(proto) {
     return false
   }
 
+  // A page's request's headers leave out what a browser keeps its pages from setting.
+  // And a no-cors request's only the few a request of any origin may carry.
   fun append(name : string, value : string) {
+    if ((guard == "request" or guard == "request-no-cors") and jsForbiddenRequestHeader(name, value)) { return }
+    if (guard == "request-no-cors") {
+      val before = get(name)
+      if (!jsNoCorsSafelisted(name, before === null ? value : before!! + ", " + value)) { return }
+    }
     list.add(JsHeaderPair(name, value))
   }
 
   fun remove(name : string) {
+    if ((guard == "request" or guard == "request-no-cors") and jsForbiddenRequestHeader(name, "")) { return }
+    if (guard == "request-no-cors" and !(name in jsNoCorsNames) and has(name)) { return }
     list = list.filter { it.name != name }.toList()
   }
 
   fun set(name : string, value : string) {
+    if ((guard == "request" or guard == "request-no-cors") and jsForbiddenRequestHeader(name, value)) { return }
+    if (guard == "request-no-cors" and !jsNoCorsSafelisted(name, value)) { return }
     val kept : List<JsHeaderPair> = []
     var done = false
     for p in list {
@@ -132,11 +152,12 @@ fun jsFillHeaders(h : JsHeaders, init : any?) {
   }
   if (!(init is JsObject)) { jsThrowType("Headers constructor: Expected init to be an object.") }
   val o = init as JsObject
-  if (o is JsHeaders) {
-    for p in (o as JsHeaders).list { h.append(p.name, p.value) }
+  val iter = o.getProp(jsSymIterator, o)
+  // Headers iterated as their own iterator would.
+  if (o is JsHeaders and iter === jsHeadersEntries) {
+    for p in jsSortedHeaders((o as JsHeaders).list) { h.append(p.name, p.value) }
     return
   }
-  val iter = o.getProp(jsSymIterator, o)
   if (iter !== jsUndefined and iter !== null) {
     for pair in jsSpreadList(o) {
       val items = jsSpreadList(pair)
@@ -145,10 +166,14 @@ fun jsFillHeaders(h : JsHeaders, init : any?) {
     }
     return
   }
+  // A record's (WebIDL's): every own key asked about, an enumerable symbol a TypeError (Node's
+  // words; Node refuses one not enumerable too, which WebIDL and browsers pass over).
   for k in o.ownKeys() {
-    if (!(k is string)) { continue }
     val d = o.getOwn(k!!)
     if (d === null or !d!!.enumerable) { continue }
+    if (k is JsSymbol) {
+      jsThrowType("Headers constructor: Key " + jsToDisplay(k) + " in init is a symbol, which cannot be converted to a ByteString.")
+    }
     h.append(jsHeaderName(k as string, "Headers.append"), jsHeaderValue(jsByteString(o.getProp(k!!, o)), "Headers.append"))
   }
 }
@@ -287,12 +312,71 @@ class JsRequest(proto : JsObject?) : JsBody(proto) {
   var method = "GET"
   var url = ""
   var redirect = "follow"
+  var mode = "cors"
+  var credentials = "same-origin"
+  var cache = "default"
+  // "client", "no-referrer" or a URL.
+  var referrer = "client"
+  var referrerPolicy = ""
+  var integrity = ""
+  var keepalive = false
   // Its own signal, which follows the one it was made with.
   var signal : JsAbortSignal = jsNewAbortSignal()
   override view fun className() : string => "Request"
 }
 
+// One of a RequestInit member's words, or a TypeError naming them all.
+fun jsRequestEnum(value : any?, words : List<string>) : string {
+  val w = jsToString(value)
+  if (!(w in words)) { jsThrowType("Request constructor: " + w + " is not an accepted type. Expected one of " + words.join(", ") + ".") }
+  return w
+}
+
 val jsForbiddenMethods = ["CONNECT", "TRACE", "TRACK"]
+
+// What a browser keeps a page's request from saying (the Fetch Standard's forbidden request-headers):
+// these names, any beginning proxy- or sec-, and one that would change the method to a forbidden one.
+val jsForbiddenRequestHeaders = ["accept-charset", "accept-encoding", "access-control-request-headers", "access-control-request-method",
+  "connection", "content-length", "cookie", "cookie2", "date", "dnt", "expect", "host", "keep-alive", "origin", "referer", "set-cookie",
+  "te", "trailer", "transfer-encoding", "upgrade", "via"]
+
+fun jsForbiddenRequestHeader(name : string, value : string) : bool {
+  val low = name.lower()
+  if (low in jsForbiddenRequestHeaders or low.startsWith("proxy-") or low.startsWith("sec-")) { return true }
+  if (low in ["x-http-method", "x-http-method-override", "x-method-override"]) {
+    for m in value.split(",") {
+      if (m.trim().upper() in jsForbiddenMethods) { return true }
+    }
+  }
+  return false
+}
+
+// The headers a no-cors request may carry, and with what (the Fetch Standard's no-CORS-safelisted
+// request-headers): no value over 128 bytes, the languages' only of their own characters, and a
+// Content-Type only of a form's or plain text.
+val jsNoCorsNames = ["accept", "accept-language", "content-language", "content-type"]
+
+fun jsNoCorsSafelisted(name : string, value : string) : bool {
+  if (!(name in jsNoCorsNames) or value.size > 128) { return false }
+  for c in value {
+    val unsafe = (c < ' ' and c != '\t') or c == '\u{7F}' or "\"():<>?@[\\]{}".contains(c)
+    if (name == "accept-language" or name == "content-language") {
+      if (!((c >= '0' and c <= '9') or (c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z') or " *,-.;=".contains(c))) { return false }
+    } else if (unsafe) {
+      return false
+    }
+  }
+  if (name == "content-type") {
+    val mime = jsParseMime(value)
+    if (mime === null) { return false }
+    val essence = mime!!.split(";")[0]
+    return essence in ["application/x-www-form-urlencoded", "multipart/form-data", "text/plain"]
+  }
+  return true
+}
+
+// Set in a page: its requests' headers guarded as a browser's are. Node's are not.
+var jsRequestsGuarded = false
 
 fun jsFailedToParse(input : string) : nothing {
   val e = jsMakeError(jsRealm.typeErrorProto, "Failed to parse URL from " + input)
@@ -305,12 +389,20 @@ fun jsFailedToParse(input : string) : nothing {
 // The Request constructor's work: from a URL or another Request, and an init.
 fun jsMakeRequest(proto : JsObject, input : any?, init : any?) : JsRequest {
   val r = JsRequest(proto)
+  if (jsRequestsGuarded) { r.headers.guard = "request" }
   if (input is JsRequest) {
     val from = input as JsRequest
     if (from.used) { jsThrowType("Cannot construct a Request with a Request object that has already been used.") }
     r.url = from.url
     r.method = from.method
     r.redirect = from.redirect
+    r.mode = from.mode
+    r.credentials = from.credentials
+    r.cache = from.cache
+    r.referrer = from.referrer
+    r.referrerPolicy = from.referrerPolicy
+    r.integrity = from.integrity
+    r.keepalive = from.keepalive
     for p in from.headers.list { r.headers.append(p.name, p.value) }
     r.body = from.body
     jsFollowSignal(r.signal, from.signal)
@@ -324,7 +416,47 @@ fun jsMakeRequest(proto : JsObject, input : any?, init : any?) : JsRequest {
   if (init !== jsUndefined and init !== null and !(init is JsObject)) { jsThrowType("Request constructor: Expected init to be an object.") }
   if (init is JsObject) {
     val o = init as JsObject
-    val method = o.getProp("method", o)
+    val members = ["body", "cache", "credentials", "duplex", "headers", "integrity", "keepalive", "method", "mode", "priority",
+                   "redirect", "referrer", "referrerPolicy", "signal", "window"]
+    val given = members.associateWith { o.getProp(it, o) }
+    // An init with anything in it: what the Request was made from is not carried over.
+    if (given.values.any { it !== jsUndefined }) {
+      if (r.mode == "navigate") { r.mode = "same-origin" }
+      r.referrer = "client"
+      r.referrerPolicy = ""
+    }
+    if (given["window"] !== jsUndefined and given["window"] !== null) { jsThrowType("'window' option 'client' must be null") }
+    val referrer = given["referrer"]
+    if (referrer !== jsUndefined) {
+      val text = jsWebUsv(referrer)
+      if (text == "") {
+        r.referrer = "no-referrer"
+      } else {
+        val u = jsUrlParse(text, jsFetchBase, null, -1)
+        if (u === null) { jsThrowType("Referrer \"" + text + "\" is not a valid URL.") }
+        val href = u!!.href()
+        // about:client, or a page's referrer of another origin: the page's own.
+        r.referrer = href == "about:client" or (jsFetchBase !== null and u!!.origin() != jsFetchBase!!.origin()) ? "client" : href
+      }
+    }
+    if (given["referrerPolicy"] !== jsUndefined) {
+      r.referrerPolicy = jsRequestEnum(given["referrerPolicy"], ["", "no-referrer", "no-referrer-when-downgrade", "same-origin", "origin", "strict-origin",
+                                                                 "origin-when-cross-origin", "strict-origin-when-cross-origin", "unsafe-url"])
+    }
+    if (given["mode"] !== jsUndefined) {
+      val m = jsRequestEnum(given["mode"], ["navigate", "same-origin", "no-cors", "cors"])
+      if (m == "navigate") { jsThrowType("Request constructor: invalid request mode navigate.") }
+      r.mode = m
+    }
+    if (given["credentials"] !== jsUndefined) { r.credentials = jsRequestEnum(given["credentials"], ["omit", "same-origin", "include"]) }
+    if (given["cache"] !== jsUndefined) {
+      r.cache = jsRequestEnum(given["cache"], ["default", "no-store", "reload", "no-cache", "force-cache", "only-if-cached"])
+    }
+    if (r.cache == "only-if-cached" and r.mode != "same-origin") { jsThrowType("'only-if-cached' can be set only with 'same-origin' mode") }
+    if (given["integrity"] !== jsUndefined) { r.integrity = jsToString(given["integrity"]) }
+    if (given["keepalive"] !== jsUndefined) { r.keepalive = jsTruthy(given["keepalive"]) }
+    if (given["duplex"] !== jsUndefined) { jsRequestEnum(given["duplex"], ["half"]) }
+    val method = given["method"]
     if (method !== jsUndefined) {
       val m = jsByteString(method)
       var ok = m.size > 0
@@ -336,15 +468,16 @@ fun jsMakeRequest(proto : JsObject, input : any?, init : any?) : JsRequest {
       if (upper in jsForbiddenMethods) { jsThrowType("'" + m + "' HTTP method is unsupported.") }
       r.method = upper in ["DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT"] ? upper : m
     }
-    val redirect = o.getProp("redirect", o)
-    if (redirect !== jsUndefined) {
-      val rd = jsToString(redirect)
-      if (!(rd in ["follow", "error", "manual"])) {
-        jsThrowType("Request constructor: " + rd + " is not an accepted type. Expected one of follow, error, manual.")
-      }
-      r.redirect = rd
+    if (r.mode == "no-cors" and !(r.method in ["GET", "HEAD", "POST"])) { jsThrowType("'" + r.method + "' is unsupported in no-cors mode.") }
+    // A page's no-cors request: only what any origin may be sent, what it had kept to that.
+    if (r.mode == "no-cors" and jsRequestsGuarded) {
+      val had = r.headers.list
+      r.headers.list = []
+      r.headers.guard = "request-no-cors"
+      for p in had { r.headers.append(p.name, p.value) }
     }
-    val signal = o.getProp("signal", o)
+    if (given["redirect"] !== jsUndefined) { r.redirect = jsRequestEnum(given["redirect"], ["follow", "manual", "error"]) }
+    val signal = given["signal"]
     if (signal !== jsUndefined) {
       if (signal !== null and !(signal is JsAbortSignal)) {
         jsThrowType("RequestInit: Expected signal (\"" + jsToString(signal) + "\") to be an instance of AbortSignal.")
@@ -352,12 +485,12 @@ fun jsMakeRequest(proto : JsObject, input : any?, init : any?) : JsRequest {
       r.signal = jsNewAbortSignal()
       if (signal !== null) { jsFollowSignal(r.signal, signal as JsAbortSignal) }
     }
-    val headers = o.getProp("headers", o)
+    val headers = given["headers"]
     if (headers !== jsUndefined) {
       r.headers.list = []
       jsFillHeaders(r.headers, headers)
     }
-    val body = o.getProp("body", o)
+    val body = given["body"]
     if (body !== jsUndefined and body !== null) {
       if (r.method == "GET" or r.method == "HEAD") { jsThrowType("Request with GET/HEAD method cannot have body.") }
       val b = jsExtractBody(body)
@@ -676,23 +809,24 @@ fun jsFetchInstall() {
     for p in jsSortedHeaders(h.list) { jsCall(f, jsArg(a, 1), [p.value, p.name, h]) }
     jsUndefined
   })
+  // Its iterators read the headers as they are at each step (WebIDL's pair iterator), so one
+  // removed or added meanwhile is skipped or reached as a browser's and Node's are.
   val itp = JsObject(r.iteratorProto)
-  val iterate = { h : JsHeaders, kind : int ->
-    val items : List<any?> = []
-    for p in jsSortedHeaders(h.list) { items.add(kind == 0 ? p.name : kind == 1 ? p.value : jsNewArray([p.name, p.value])) }
-    var at = 0
-    val it = JsObject(itp)
-    it.defineOwn("next", jsDataDesc(jsBuiltin("next", 0, { t2, a2, n2 ->
-      if (at >= items.size) {
-        jsIterResult(jsUndefined, true)
-      } else {
-        at += 1
-        jsIterResult(items[at - 1], false)
-      }
-    }), jsWritable | jsConfigurable))
-    it
-  }
+  itp.defineOwn("next", jsDataDesc(jsBuiltin("next", 0, { t, a, n ->
+    if (!(t is JsHeadersIterator)) { jsWebIllegal("Headers Iterator") }
+    val it = t as JsHeadersIterator
+    val sorted = jsSortedHeaders(it.headers.list)
+    if (it.at >= sorted.size) {
+      jsIterResult(jsUndefined, true)
+    } else {
+      val p = sorted[it.at]
+      it.at += 1
+      jsIterResult(it.kind == 0 ? p.name : it.kind == 1 ? p.value : jsNewArray([p.name, p.value]), false)
+    }
+  }), jsWritable | jsEnumerable | jsConfigurable))
+  val iterate = { h : JsHeaders, kind : int -> JsHeadersIterator(itp, h, kind) }
   val entries = jsWebMethod(hp, "entries", 0, { t, a, n -> iterate(me(t), 2) })
+  jsHeadersEntries = entries
   jsWebMethod(hp, "keys", 0, { t, a, n -> iterate(me(t), 0) })
   jsWebMethod(hp, "values", 0, { t, a, n -> iterate(me(t), 1) })
   hp.defineOwn(jsSymIterator, jsDataDesc(entries, jsWritable | jsConfigurable))
@@ -774,17 +908,31 @@ fun jsFetchInstall() {
   jsWebGetter(qp, "headers", { t, a, n -> req(t).headers })
   jsWebGetter(qp, "redirect", { t, a, n -> req(t).redirect })
   jsWebGetter(qp, "signal", { t, a, n -> req(t).signal })
-  jsWebGetter(qp, "credentials", { t, a, n ->
+  jsWebGetter(qp, "credentials", { t, a, n -> req(t).credentials })
+  jsWebGetter(qp, "mode", { t, a, n -> req(t).mode })
+  jsWebGetter(qp, "cache", { t, a, n -> req(t).cache })
+  jsWebGetter(qp, "destination", { t, a, n ->
     req(t)
-    "same-origin"
+    ""
   })
-  jsWebGetter(qp, "mode", { t, a, n ->
-    req(t)
-    "cors"
+  jsWebGetter(qp, "referrer", { t, a, n ->
+    val q = req(t)
+    q.referrer == "no-referrer" ? "" : q.referrer == "client" ? "about:client" : q.referrer
   })
-  jsWebGetter(qp, "cache", { t, a, n ->
+  jsWebGetter(qp, "referrerPolicy", { t, a, n -> req(t).referrerPolicy })
+  jsWebGetter(qp, "integrity", { t, a, n -> req(t).integrity })
+  jsWebGetter(qp, "keepalive", { t, a, n -> req(t).keepalive })
+  jsWebGetter(qp, "isReloadNavigation", { t, a, n ->
     req(t)
-    "default"
+    false
+  })
+  jsWebGetter(qp, "isHistoryNavigation", { t, a, n ->
+    req(t)
+    false
+  })
+  jsWebGetter(qp, "duplex", { t, a, n ->
+    req(t)
+    "half"
   })
   jsInstallBodyMethods(qp, { t -> req(t) })
   jsWebMethod(qp, "clone", 0, { t, a, n ->

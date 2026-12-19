@@ -1,0 +1,750 @@
+// The web platform's tests (https://github.com/web-platform-tests/wpt) for the parts of a
+// browser Lykos's pages give (the Lykos plan, J7; Lykos.Page): each test run in a page of its own,
+// as a browser runs it, its subtests' results counted by folder.
+//
+// A test is a script for a window (`.any.js`, `.window.js`) or a page (`.html`, `.htm`) that runs
+// testharness.js. A page here has no document (that is the host's, J7), so an .html test is run as
+// its scripts, in order, without the rest of the page; one that reaches for a document fails, and
+// is counted apart ("needs a document"), as is one whose requests need WPT's own server (its
+// Python handlers, which this does not have: their requests are answered 404). The files are
+// served as WPT's server serves them: a file's `.headers` beside it, an `.asis` file as the whole
+// response, the `{{...}}` of a `.sub.` file filled in.
+//
+//   ww tools/lykos/wpt.ww                    every test, counted by folder
+//   ww tools/lykos/wpt.ww --only <text>      only tests whose path holds the text
+//   ww tools/lykos/wpt.ww --list <n>         also the first n subtests that fail, and why
+//   ww tools/lykos/wpt.ww --show <test>      one test: each subtest, and what the page printed
+//   ww tools/lykos/wpt.ww --jobs <n>         n pages at a time (else 4)
+//
+// The tests are in tests/remote/wpt (fetched by tools/tests/fetch.ww; tests/remote/README.md).
+import Lykos.Page.*
+
+val args = Program.arguments
+fun argAfter(name : string) : string? {
+  val at = args.indexOf(name)
+  return at >= 0 and at + 1 < args.size ? args[at + 1] : null
+}
+val only = argAfter("--only")
+val listCount = (argAfter("--list") ?: "0").toInt()
+val showOne = argAfter("--show")
+val jobs = (argAfter("--jobs") ?: "4").toInt()
+
+val root = FilePath(Process.currentCommand()[1]).absolute.parent!!.parent!!.parent!!
+val realWpt = FilePath(root, "tests/remote/wpt")
+if (!FilePath(realWpt, ".fetched").exists()) {
+  println("tests/remote/wpt is not here: run ww tools/tests/fetch.ww")
+  exit(2)
+}
+
+// The tests' folder: in the sandbox they run in, a copy of realWpt.
+var wpt = realWpt
+
+// Where the tests are served from, as WPT's own server names its hosts.
+val host = "web-platform.test"
+val site = "http://$host:8000"
+
+// ---- Serving the files ----
+
+fun typeOf(path : string) : string {
+  val dot = path.lastIndexOf('.')
+  val ext = dot < 0 ? "" : path[(dot + 1)..].lower()
+  return when (ext) {
+    "html", "htm" -> "text/html"
+    "xhtml" -> "application/xhtml+xml"
+    "js" -> "text/javascript"
+    "json" -> "application/json"
+    "xml" -> "application/xml"
+    "css" -> "text/css"
+    "txt" -> "text/plain"
+    "png" -> "image/png"
+    "gif" -> "image/gif"
+    "svg" -> "image/svg+xml"
+    "pdf" -> "application/pdf"
+    else -> "application/octet-stream"
+  }
+}
+
+// "{{host}}" and the rest, as WPT's server fills them in a .sub. file.
+fun substituted(text : string, query : string) : string {
+  if (!text.contains("{{")) { return text }
+  val out = StringBuilder()
+  var i = 0
+  while (i < text.size) {
+    val open = text.indexOf("{{", i)
+    if (open < 0) {
+      out.append(text[i..])
+      break
+    }
+    val close = text.indexOf("}}", open)
+    if (close < 0) {
+      out.append(text[i..])
+      break
+    }
+    out.append(text[i..<open])
+    val name = text[(open + 2)..<close].trim()
+    out.append(when {
+      name == "host" -> host
+      name == "domains[]" -> host
+      name == "hosts[][]" -> host
+      name == "hosts[alt][]" -> "not-web-platform.test"
+      name.startsWith("domains[") -> name[8..<(name.size - 1)] + "." + host
+      name.startsWith("hosts[][") -> name[8..<(name.size - 1)] + "." + host
+      name.startsWith("hosts[alt][") -> name[11..<(name.size - 1)] + ".not-web-platform.test"
+      name == "ports[http][0]" -> "8000"
+      name == "ports[http][1]" -> "8001"
+      name == "ports[https][0]" -> "8443"
+      name == "ports[https][1]" -> "8444"
+      name == "location[host]" -> "$host:8000"
+      name == "location[scheme]" -> "http"
+      name == "location[server]" -> site
+      name.startsWith("GET[") -> {
+        val want = name[4..<(name.size - 1)]
+        var found = ""
+        for part in query.removePrefix("?").split("&") {
+          val eq = part.indexOf('=')
+          if (eq > 0 and part[..<eq] == want) { found = part[(eq + 1)..] }
+        }
+        found
+      }
+      else -> "{{" + name + "}}"
+    })
+    i = close + 2
+  }
+  return out.toString()
+}
+
+// The headers a .headers file gives.
+fun headersIn(file : FilePath) : List<Pair<string, string>> {
+  val got : List<Pair<string, string>> = []
+  if (!file.exists()) { return got }
+  for line in file.readText().split("\n") {
+    val colon = line.indexOf(':')
+    if (colon > 0) { got.add(Pair(line[..<colon].trim(), line[(colon + 1)..].trim())) }
+  }
+  return got
+}
+
+// Files WPT's server gives under another name (its tools/serve routes).
+val aliases = {"/resources/WebIDLParser.js": "/resources/webidl2/lib/webidl2.js"}
+
+// What was asked for that WPT's server answers with code of its own (a .py handler): counted.
+class Served(val paths : List<string>, val handlers : List<string>) {
+  val lock = Lock()
+}
+
+// WPT's pipes (`?pipe=header(Name,value)|status(404)|sub`): those that change what is sent, each
+// a name and its arguments; trickle and the rest, which change only how it is sent, pass as nothing.
+fun pipesIn(query : string) : List<List<string>> {
+  val out : List<List<string>> = []
+  var pipe : string? = null
+  for part in (query.startsWith("?") ? query[1..] : query).split("&") {
+    if (part.startsWith("pipe=")) { pipe = percentDecoded(part[5..].replace("+", " ")) }
+  }
+  if (pipe == null) { return out }
+  // Split at what no backslash escapes: | between pipes, ( and , within one.
+  val items : List<string> = []
+  var sb = StringBuilder()
+  var depth = 0
+  var i = 0
+  val p = pipe!!
+  while (i < p.size) {
+    val c = p[i]
+    if (c == '\\' and i + 1 < p.size) {
+      sb.append(c).append(p[i + 1])
+      i += 2
+      continue
+    }
+    if (c == '(') { depth += 1 }
+    if (c == ')') { depth -= 1 }
+    if (c == '|' and depth == 0) {
+      items.add(sb.toString())
+      sb = StringBuilder()
+    } else {
+      sb.append(c)
+    }
+    i += 1
+  }
+  items.add(sb.toString())
+  for item in items {
+    if (item.trim() == "") { continue }
+    val open = item.indexOf('(')
+    val name = (open < 0 ? item : item[..<open]).trim()
+    val args : List<string> = [name]
+    if (open >= 0) {
+      val inner = item[(open + 1)..].removeSuffix(")")
+      var arg = StringBuilder()
+      var j = 0
+      while (j < inner.size) {
+        val c = inner[j]
+        if (c == '\\' and j + 1 < inner.size) {
+          arg.append(inner[j + 1])
+          j += 2
+          continue
+        }
+        if (c == ',') {
+          args.add(arg.toString())
+          arg = StringBuilder()
+        } else {
+          arg.append(c)
+        }
+        j += 1
+      }
+      args.add(arg.toString())
+    }
+    out.add(args)
+  }
+  return out
+}
+
+fun percentDecoded(s : string) : string {
+  val raw = s.toBytes()
+  val out = Bytes(raw.size)
+  var n = 0
+  var i = 0
+  while (i < raw.size) {
+    val v = raw[i] == '%'.code.toByte() and i + 2 < raw.size ? raw[(i + 1)..(i + 2)].decodeToString().toIntOrNull(16) : null
+    if (v != null) {
+      out[n] = v!!.toByte()
+      i += 3
+    } else {
+      out[n] = raw[i]
+      i += 1
+    }
+    n += 1
+  }
+  return out[..<n].decodeToString()
+}
+
+class WptHost(val served : Served) : PageHost() {
+  val printed : List<string> = []
+  val errors : List<string> = []
+  var report : string? = null
+  val stored : Map<string, string> = {:}
+
+  override fun fetch(request : PageRequest) : PageResponse throws IOException {
+    var url = request.url
+    val hash = url.indexOf('#')
+    if (hash >= 0) { url = url[..<hash] }
+    val q = url.indexOf('?')
+    val query = q < 0 ? "" : url[q..]
+    if (q >= 0) { url = url[..<q] }
+    // Any of WPT's hosts and ports: the same files.
+    val scheme = url.indexOf("://")
+    val slash = scheme < 0 ? -1 : url.indexOf('/', scheme + 3)
+    val path = slash < 0 ? "/" : url[slash..]
+    served.lock.useKey { served.paths.add(path) }
+    if (path.endsWith(".py")) {
+      served.lock.useKey { served.handlers.add(path) }
+      return PageResponse(404, request.url, [Pair("Content-Type", "text/plain")], "WPT's server is not here".toBytes(), "Not Found")
+    }
+    // WPT's server's own names for some of its files.
+    val file = FilePath(wpt, (aliases[path] ?: path).removePrefix("/"))
+    if (!file.exists() or file.isDirectory()) {
+      return PageResponse(404, request.url, [Pair("Content-Type", "text/plain")], "not found".toBytes(), "Not Found")
+    }
+    if (path.endsWith(".asis")) { return asis(file.readBytes(), request.url) }
+    var body = file.readBytes()
+    if (path.contains(".sub.")) { body = substituted(body.decodeToString(), query).toBytes() }
+    val headers : List<Pair<string, string>> = [Pair("Content-Type", typeOf(path))]
+    val more = headersIn(FilePath(file.parent!!, "__dir__.headers")) + headersIn(FilePath(file.text + ".headers"))
+    for h in more {
+      headers.removeIf { it.first.lower() == h.first.lower() }
+      headers.add(Pair(h.first, path.contains(".sub.") ? substituted(h.second, query) : h.second))
+    }
+    var status = 200
+    var reason = "OK"
+    for pipe in pipesIn(query) {
+      if (pipe[0] == "header" and pipe.size >= 3) {
+        if (!(pipe.size >= 4 and pipe[3].lower() == "true")) { headers.removeIf { it.first.lower() == pipe[1].lower() } }
+        headers.add(Pair(pipe[1], pipe[2]))
+      } else if (pipe[0] == "status" and pipe.size >= 2) {
+        status = pipe[1].trim().toIntOrNull() ?: 200
+        reason = pipe.size >= 3 ? pipe[2] : (status == 200 ? "OK" : "")
+      } else if (pipe[0] == "sub") {
+        body = substituted(body.decodeToString(), query).toBytes()
+      }
+    }
+    return PageResponse(status, request.url, headers, body, reason)
+  }
+
+  // An .asis file: the response as it is written, status line, headers and body.
+  fun asis(data : Bytes, url : string) : PageResponse {
+    val text = data.decodeToString()
+    var end = text.indexOf("\r\n\r\n")
+    var gap = 4
+    if (end < 0) {
+      end = text.indexOf("\n\n")
+      gap = 2
+    }
+    val head = (end < 0 ? text : text[..<end]).replace("\r\n", "\n").split("\n")
+    val body = end < 0 ? "" : text[(end + gap)..]
+    val first = head[0].split(" ")
+    val status = first.size > 1 ? first[1].toInt() : 200
+    val reason = first.size > 2 ? first[2..].join(" ") : ""
+    val headers : List<Pair<string, string>> = []
+    for line in head[1..] {
+      val colon = line.indexOf(':')
+      if (colon > 0) { headers.add(Pair(line[..<colon].trim(), line[(colon + 1)..].trim())) }
+    }
+    return PageResponse(status, url, headers, body.toBytes(), reason)
+  }
+
+  override fun output(line : string) {
+    if (line.startsWith("@@WPT-RESULTS@@ ")) {
+      report = line[16..]
+    } else {
+      printed.add(line)
+    }
+  }
+  override fun error(text : string) { errors.add(text.split("\n")[0]) }
+  override fun stored(origin : string) : Map<string, string> => stored
+  override fun store(origin : string, items : view Map<string, string>) {
+    stored.clear()
+    for (k, v) in items { stored[k] = v }
+  }
+}
+
+// ---- The tests ----
+
+// A test: its path, the page's URL, and its scripts in order, each a URL to fetch or a text.
+data Script(val url : string?, val text : string?)
+data Test(val path : string, val url : string, val scripts : List<Script>, val long : bool, val usesDocument : bool)
+
+// What reports the results: testharness.js's completion callback, a line the host knows.
+val reporter = """
+add_completion_callback(function (tests, status) {
+  var out = {status: status.status, message: status.message || null, tests: []};
+  for (var i = 0; i < tests.length; i++) {
+    out.tests.push({name: tests[i].name, status: tests[i].status, message: tests[i].message || null});
+  }
+  console.log("@@WPT-RESULTS@@ " + JSON.stringify(out));
+});
+// A window's tests end at its load event, not where a shell's do (once testharness.js has run):
+// done() called after the load event, unless the test asks for done() itself.
+setup({explicit_done: true});
+var __wptOwnDone = false;
+var __wptSetup = setup;
+self.setup = function (a, b) {
+  var p = typeof a === "function" ? b : a;
+  if (p && (p.explicit_done || p.single_test)) { __wptOwnDone = true; }
+  return __wptSetup.apply(this, arguments);
+};
+"""
+
+val globalsForWindow = "self.GLOBAL = {isWindow: function () { return true; }, isWorker: function () { return false; }, isShadowRealm: function () { return false; }};"
+
+// The URL a script is at, from where it is named.
+fun resolve(base : string, ref : string) : string {
+  if (ref.startsWith("http://") or ref.startsWith("https://")) { return ref }
+  if (ref.startsWith("//")) { return "http:" + ref }
+  if (ref.startsWith("/")) { return site + ref }
+  val dir = base[..(base.lastIndexOf('/'))]
+  val parts = (dir.removePrefix(site) + ref).split("/")
+  val kept : List<string> = []
+  for p in parts {
+    if (p == "..") {
+      if (kept.size > 1) { kept.removeAt(kept.size - 1) }
+    } else if (p != ".") {
+      kept.add(p)
+    }
+  }
+  return site + kept.join("/")
+}
+
+// Whether a script names the document (as a word: not "documentation").
+fun mentionsDocument(text : string) : bool {
+  var at = 0
+  while (true) {
+    val i = text.indexOf("document", at)
+    if (i < 0) { return false }
+    at = i + 8
+    val before = i == 0 ? ' ' : text[i - 1]
+    val after = at >= text.size ? ' ' : text[at]
+    if (!before.isLetterOrDigit() and before != '_' and !after.isLetterOrDigit() and after != '_') { return true }
+  }
+}
+
+// Elements of a page beside its scripts, which a page here does not have.
+val pageElements = ["<iframe", "<frame", "<div", "<span", "<p>", "<p ", "<a ", "<form", "<input", "<button", "<select", "<textarea", "<img",
+                    "<video", "<audio", "<canvas", "<object", "<embed", "<table", "<ul", "<ol", "<svg", "<math", "<template", "<body onload", "<base "]
+
+// The tests of a script for a window: one for each variant its META lines give.
+fun scriptTests(path : string) : List<Test> {
+  val text = FilePath(wpt, path).readText()
+  val pagePath = path.removeSuffix(".js") + ".html"
+  val metaScripts : List<string> = []
+  val variants : List<string> = []
+  var long = false
+  var forWindow = path.endsWith(".window.js")
+  var globals : string? = null
+  for line in text.split("\n") {
+    val t = line.trim()
+    if (!t.startsWith("//")) {
+      if (t.isEmpty()) { continue }
+      break
+    }
+    val m = t.removePrefix("//").trim()
+    if (!m.startsWith("META:")) { continue }
+    val kv = m.removePrefix("META:").trim()
+    val eq = kv.indexOf('=')
+    if (eq < 0) { continue }
+    val key = kv[..<eq].trim()
+    val value = kv[(eq + 1)..].trim()
+    when (key) {
+      "script" -> metaScripts.add(value)
+      "variant" -> variants.add(value)
+      "timeout" -> long = value == "long"
+      "global" -> globals = value
+    }
+  }
+  if (path.endsWith(".any.js")) {
+    val g = globals ?: "window,dedicatedworker"
+    forWindow = g.split(",").any { it.trim() == "window" or it.trim() == "default" }
+  }
+  if (!forWindow) { return [] }
+  // Whether it reaches for a document: the test, or a script of its own folder's it names.
+  var uses = mentionsDocument(text)
+  for s in metaScripts {
+    if (s.startsWith("/")) { continue }
+    val file = FilePath(FilePath(wpt, path).parent!!, s)
+    if (file.exists() and mentionsDocument(file.readText())) { uses = true }
+  }
+  val made : List<Test> = []
+  for v in (variants.isEmpty() ? [""] : variants) {
+    val url = site + "/" + pagePath + v
+    val scripts : List<Script> = [Script(null, globalsForWindow), Script(site + "/resources/testharness.js", null), Script(null, reporter)]
+    for s in metaScripts { scripts.add(Script(resolve(url, s), null)) }
+    scripts.add(Script(site + "/" + path, null))
+    made.add(Test(path + v, url, scripts, long, uses))
+  }
+  return made
+}
+
+// An attribute's value in a tag's text.
+fun attribute(tag : string, name : string) : string? {
+  val lower = tag.lower()
+  var at = 0
+  while (true) {
+    val i = lower.indexOf(name, at)
+    if (i < 0) { return null }
+    at = i + name.size
+    if (i > 0 and !(lower[i - 1] in [' ', '\t', '\n', '\r'])) { continue }
+    var j = at
+    while (j < tag.size and tag[j] == ' ') { j++ }
+    if (j >= tag.size or tag[j] != '=') { continue }
+    j++
+    while (j < tag.size and tag[j] == ' ') { j++ }
+    if (j < tag.size and (tag[j] == '"' or tag[j] == '\'')) {
+      val quote = tag[j]
+      val end = tag.indexOf(quote, j + 1)
+      return end < 0 ? tag[(j + 1)..] : tag[(j + 1)..<end]
+    }
+    var end = j
+    while (end < tag.size and !(tag[end] in [' ', '>', '\t', '\n'])) { end++ }
+    return tag[j..<end]
+  }
+}
+
+// The test of a page: its scripts in order, or none where it is not a testharness.js test.
+fun pageTests(path : string) : List<Test> {
+  var text = FilePath(wpt, path).readText()
+  if (!text.contains("/resources/testharness.js")) { return [] }
+  // A .sub. page as WPT's server gives it, its {{...}} filled in.
+  if (path.contains(".sub.")) { text = substituted(text, "") }
+  val url = site + "/" + path
+  val scripts : List<Script> = []
+  val lower = text.lower()
+  var at = 0
+  var long = text.contains("name=\"timeout\" content=\"long\"") or text.contains("name=timeout content=long")
+  while (true) {
+    val open = lower.indexOf("<script", at)
+    if (open < 0) { break }
+    val tagEnd = lower.indexOf(">", open)
+    if (tagEnd < 0) { break }
+    val tag = text[open..tagEnd]
+    val close = lower.indexOf("</script", tagEnd)
+    val body = close < 0 ? "" : text[(tagEnd + 1)..<close]
+    at = close < 0 ? tagEnd + 1 : close + 8
+    val type = (attribute(tag, "type") ?: "").lower()
+    if (type != "" and !(type in ["text/javascript", "application/javascript", "application/ecmascript", "text/ecmascript"])) { continue }
+    val src = attribute(tag, "src")
+    if (src == null) {
+      scripts.add(Script(null, body))
+    } else if (src!!.endsWith("/resources/testharnessreport.js")) {
+      scripts.add(Script(null, reporter))
+    } else {
+      scripts.add(Script(resolve(url, src!!), null))
+    }
+  }
+  // Whether it reaches for a document: an element of the page's beside its scripts, or a script
+  // that names the document (its own, or one of its folder's; not WPT's shared ones).
+  var uses = pageElements.any { lower.contains(it) }
+  for s in scripts {
+    if (s.text != null) {
+      if (s.text != reporter and mentionsDocument(s.text!!)) { uses = true }
+    } else if (!s.url!!.startsWith(site + "/resources/") and !s.url!!.startsWith(site + "/common/")) {
+      val file = FilePath(wpt, s.url!!.removePrefix(site + "/"))
+      if (file.exists() and mentionsDocument(file.readText())) { uses = true }
+    }
+  }
+  return [Test(path, url, scripts, long, uses)]
+}
+
+// Every test, in the order of their paths.
+fun allTests() : List<Test> {
+  val tests : List<Test> = []
+  val prefix = wpt.text.removeSuffix("/").removeSuffix("\\").size + 1
+  val paths = wpt.walk().filter { it.isFile() }.map { it.text[prefix..].replace("\\", "/") }.toList().sorted()
+  for p in paths {
+    if (p.startsWith("resources/") or p.contains("/resources/") or p.contains("/support/")) { continue }
+    if (only != null and !p.contains(only!!) and showOne == null) { continue }
+    if (showOne != null and !p.startsWith(showOne!!.split("?")[0])) { continue }
+    if (p.endsWith(".any.js") or p.endsWith(".window.js")) {
+      tests.addAll(scriptTests(p))
+    } else if ((p.endsWith(".html") or p.endsWith(".htm")) and !p.contains("-ref.") and !p.contains("/reference/")) {
+      tests.addAll(pageTests(p))
+    }
+  }
+  return tests
+}
+
+// ---- Running one ----
+
+// A subtest's result as testharness.js gives it (0 passed, 1 failed, 2 timed out, 3 not run).
+data Subtest(val name : string, val status : int, val message : string?)
+data Outcome(val test : Test, val harness : int, val message : string?, val subtests : List<Subtest>, val printed : List<string>,
+             val errors : List<string>, val handlers : int)
+
+val statusNames = ["passed", "failed", "timed out", "not run", "precondition failed"]
+
+suspend fun runOne(t : Test) : Outcome {
+  val served = Served([], [])
+  val h = WptHost(served)
+  val page = try {
+    Page(t.url, host = h)
+  } catch (e : Exception) {
+    return Outcome(t, 1, "the page was not made: ${e.message}", [], [], [], 0)
+  }
+  for s in t.scripts {
+    if (s.text != null) {
+      page.run(s.text!!, t.url)
+      continue
+    }
+    val r = h.fetch(PageRequest("GET", s.url!!, [], null, site))
+    if (r.status != 200) {
+      h.errors.add("${s.url}: ${r.status}")
+      continue
+    }
+    page.run(r.body.decodeToString(), s.url!!)
+  }
+  page.loaded()
+  page.run("if (!__wptOwnDone) { done(); }", t.url)
+  // A window's testharness.js times out at 10 s (60 s for a long test); a shell's does not, so
+  // here: its timeout() at that time, which ends the tests still running as timed out.
+  val limit = t.long ? 60000 : 10000
+  var waited = 0
+  while (h.report == null and waited < limit) {
+    delay(10.milliseconds)
+    waited += 10
+  }
+  if (h.report == null) {
+    page.run("timeout();", t.url)
+    waited = 0
+    while (h.report == null and waited < 2000) {
+      delay(10.milliseconds)
+      waited += 10
+    }
+  }
+  page.stop()
+  val handlers = served.handlers.size
+  if (h.report == null) {
+    return Outcome(t, 2, "no results in ${limit / 1000} s", [], h.printed, h.errors, handlers)
+  }
+  val m = Json.read(h.report!!) as Map<string, any?>
+  val subs : List<Subtest> = []
+  for item in m["tests"] as List<any?> {
+    val s = item as Map<string, any?>
+    subs.add(Subtest(s["name"] as string, (s["status"] as Number).toInt(), s["message"] as string?))
+  }
+  return Outcome(t, (m["status"] as Number).toInt(), m["message"] as string?, subs, h.printed, h.errors, handlers)
+}
+
+// ---- The run ----
+
+// Counted by folder, in three kinds: the tests that apply (they need neither a document nor
+// WPT's server), those that reach for a document, those that asked WPT's server. For each, its
+// tests, their subtests passed and failed, and tests whose harness ended in an error or a time out.
+class Kind {
+  var tests = 0
+  var passed = 0
+  var failed = 0
+  var harness = 0
+  override fun toString() : string => tests == 0 ? "-" : "$tests: $passed/$failed" + (harness > 0 ? " ($harness)" : "")
+}
+class Count {
+  val applies = Kind()
+  val document = Kind()
+  val server = Kind()
+}
+
+// The folder a test is counted in.
+fun folderOf(path : string) : string {
+  val parts = path.split("/")
+  if (parts[0] == "html") { return parts[..<(parts.size - 1)].join("/") }
+  return parts.size > 2 ? parts[0] + "/" + parts[1] : parts[0]
+}
+
+
+// The tests run in sandboxes (Sandbox.run), as every test of downloaded code is here: the files
+// copied into one, at /wpt, and the pages, their VMs and what their host does for them all
+// inside it, reaching nothing of this machine's files, network or processes. A run of them all
+// is shared among programs of its own (this one with --batch), `batchSize` tests each, one after
+// another: a page's VM keeps a few megabytes when it ends (plans/outstanding.html), which over
+// all the tests would pass a test server's limit.
+val batchSize = 60
+
+// A test's outcome as a line a batch prints, and back.
+fun outcomeLine(o : Outcome) : string => "@@WPT-OUTCOME@@ " + Json.write({
+  "path": o.test.path, "usesDocument": o.test.usesDocument, "harness": o.harness, "message": o.message,
+  "subtests": o.subtests.map { [it.name, it.status, it.message] as any? }, "printed": o.printed.take(20),
+  "errors": o.errors.take(20), "handlers": o.handlers})
+
+fun outcomeOf(line : string, byPath : view Map<string, Test>) : Outcome {
+  val m = Json.read(line.removePrefix("@@WPT-OUTCOME@@ ")) as Map<string, any?>
+  val subs = (m["subtests"] as List<any?>).map {
+    val s = it as List<any?>
+    Subtest(s[0] as string, (s[1] as Number).toInt(), s[2] as string?)
+  }
+  return Outcome(byPath[m["path"] as string]!!, (m["harness"] as Number).toInt(), m["message"] as string?, subs,
+                 (m["printed"] as List<any?>).map { it as string }, (m["errors"] as List<any?>).map { it as string }, (m["handlers"] as Number).toInt())
+}
+
+// Tests run in a sandbox of their own, `jobs` pages at a time: each in a task of the main
+// thread's (a page's VM runs on a thread of its own; what it tells its host comes to the main
+// thread), waiting without holding it.
+suspend fun runSandboxed(from : int, to : int) : List<Outcome> {
+  return Sandbox.run(copyFrom = realWpt) {
+    wpt = FilePath("/wpt")
+    val tests = allTests()
+    val mine = tests[Math.min(from, tests.size)..<Math.min(to, tests.size)]
+    val done : List<Outcome?> = []
+    for (t in mine) { done.add(null) }
+    var next = 0
+    var running = 0
+    for (w in 0..<jobs) {
+      running++
+      task {
+        while (next < mine.size) {
+          val i = next
+          next++
+          done[i] = runOne(mine[i])
+        }
+        running--
+      }
+    }
+    while (running > 0) { delay(20.milliseconds) }
+    done.map { it!! }
+  }
+}
+
+val batch = argAfter("--batch")
+
+// In a task: what the pages tell their host comes through the event loop, which runs once the
+// script's top level has ended.
+task {
+  // A batch: its share of the tests, each outcome a line.
+  if (batch != null) {
+    val range = batch!!.split(":")
+    for o in runSandboxed(range[0].toInt(), range[1].toInt()) { println(outcomeLine(o)) }
+    exit(0)
+  }
+
+  if (showOne != null) {
+    val shown = runSandboxed(0, 1000000).filter { !showOne!!.contains("?") or it.test.path == showOne }
+    if (shown.isEmpty()) {
+      println("no test at $showOne")
+      exit(1)
+    }
+    for o in shown {
+      println("${o.test.path}: harness ${o.harness == 0 ? "ok" : (o.harness == 1 ? "error" : "timed out")}${o.message == null ? "" : ": " + o.message}")
+      for s in o.subtests { println("  ${statusNames[s.status]}: ${s.name}${s.message == null ? "" : " — " + s.message}") }
+      for p in o.printed { println("  console: $p") }
+      for e in o.errors { println("  error: $e") }
+      if (o.handlers > 0) { println("  asked WPT's server ${o.handlers} times") }
+    }
+    exit(0)
+  }
+
+  // Every test: listed here (reading the files is all this does with them), run by the batches.
+  val tests = allTests()
+  if (tests.isEmpty()) {
+    println("no tests" + (only != null ? " whose path holds $only" : ""))
+    exit(1)
+  }
+  val byPath : Map<string, Test> = {:}
+  for t in tests { byPath[t.path] = t }
+  val outcomes : List<Outcome> = []
+  val command = Process.currentCommand()
+  var from = 0
+  while (from < tests.size) {
+    val to = Math.min(from + batchSize, tests.size)
+    val words = [command[0], command[1], "--batch", "$from:$to", "--jobs", "$jobs"]
+    if (only != null) { words.addAll(["--only", only!!]) }
+    val got = Process.run(words)
+    var seen = 0
+    for line in got.output.split("\n") {
+      if (line.startsWith("@@WPT-OUTCOME@@ ")) {
+        outcomes.add(outcomeOf(line.trim(), byPath))
+        seen++
+      }
+    }
+    if (seen < to - from) {
+      println("tests $from to ${to - 1} (${tests[from].path} on): ${to - from - seen} gave no outcome; the batch ended with exit code ${got.exitCode}" +
+              (got.error.isEmpty() ? "" : ": " + got.error.trim().split("\n")[0]))
+    }
+    from = to
+  }
+
+  val counts : Map<string, Count> = {:}
+  val folderOrder : List<string> = []
+  val all = Count()
+  val failing : List<string> = []
+  for out in outcomes {
+    val folder = folderOf(out.test.path)
+    if (!(folder in counts.keys)) {
+      counts[folder] = Count()
+      folderOrder.add(folder)
+    }
+    val text = (out.message ?: "") + " " + out.errors.join(" ") + " " + out.subtests.map { it.message ?: "" }.join(" ")
+    val document = out.test.usesDocument or text.contains("document is not defined")
+    for c in [counts[folder]!!, all] {
+      val k = document ? c.document : (out.handlers > 0 ? c.server : c.applies)
+      k.tests++
+      for s in out.subtests {
+        if (s.status == 0) { k.passed++ } else { k.failed++ }
+      }
+      if (out.harness != 0) { k.harness++ }
+    }
+    if (document or out.handlers > 0) { continue }
+    for s in out.subtests {
+      if (s.status != 0 and failing.size < listCount) {
+        failing.add("${out.test.path}: ${s.name}: ${statusNames[s.status]}${s.message == null ? "" : " — " + s.message!!.split("\n")[0]}")
+      }
+    }
+    if (out.harness != 0 and failing.size < listCount) {
+      failing.add("${out.test.path}: the harness: ${out.harness == 2 ? "timed out" : "error"}${out.message == null ? "" : " — " + out.message!!.split("\n")[0]}${out.errors.isEmpty() ? "" : " (" + out.errors[0] + ")"}")
+    }
+  }
+
+  // Each kind as "tests: subtests passed/failed (tests whose harness ended in an error or a time out)".
+  var width = 10
+  for f in folderOrder { width = Math.max(width, f.size + 2) }
+  println("folder".padEnd(width) + "applies".padEnd(26) + "needs a document".padEnd(26) + "needs WPT's server")
+  for f in folderOrder {
+    val c = counts[f]!!
+    println(f.padEnd(width) + c.applies.toString().padEnd(26) + c.document.toString().padEnd(26) + c.server.toString())
+  }
+  println("all".padEnd(width) + all.applies.toString().padEnd(26) + all.document.toString().padEnd(26) + all.server.toString())
+  for f in failing { println("  " + f) }
+  exit(0)
+}

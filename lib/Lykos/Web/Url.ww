@@ -213,7 +213,8 @@ fun jsUrlHostParse(input : string, isOpaque : bool) : string? {
   return ascii
 }
 
-// domain to ASCII (the URL Standard's): a name in ASCII with no label in Punycode lower-cased, any
+// domain to ASCII (the URL Standard's): a name in ASCII lower-cased, its labels in Punycode too, as
+// they are (as the Standard now has it, browsers and Node keep them, and WPT's tests ask); any
 // other by UTS #46's ToASCII (Web's Idna: CheckHyphens off, CheckBidi and CheckJoiners on,
 // UseSTD3ASCIIRules off, nontransitional, no lengths checked); null where that fails, or the
 // result is empty or holds a code point a domain may not.
@@ -223,7 +224,7 @@ fun jsUrlDomainToAscii(domain : string) : string? {
     if (ch.code >= 0x80) { ascii = false }
   }
   var result = ""
-  if (ascii and !jsUrlHasPunycodeLabel(domain)) {
+  if (ascii) {
     result = domain.lower()
   } else {
     val made = Idna.toAscii(domain)
@@ -235,13 +236,6 @@ fun jsUrlDomainToAscii(domain : string) : string? {
     if (jsUrlForbiddenDomain(ch.code)) { return null }
   }
   return result
-}
-
-fun jsUrlHasPunycodeLabel(domain : string) : bool {
-  for label in domain.split(".") {
-    if (label.size >= 4 and label[0..<4].lower() == "xn--") { return true }
-  }
-  return false
 }
 
 // ---- IPv4 and IPv6 addresses ----
@@ -1060,7 +1054,8 @@ fun jsInstallUrl(r : JsRealm) {
       val input = v.startsWith("?") ? v[1..] : v
       o.url.query = ""
       jsUrlParse(input, null, o.url, jsUrlQuery)
-      o.params!!.list = jsFormParse(input)
+      // The query as parsed (tabs and newlines gone, percent-encoded), as the URL Standard has it.
+      o.params!!.list = jsFormParse(o.url.query ?: "")
     }
     jsUndefined
   })
@@ -1104,7 +1099,11 @@ fun jsInstallUrl(r : JsRealm) {
           if (!(k is string)) { continue }
           val d = io.getOwn(k!!)
           if (d === null or !d!!.enumerable) { continue }
-          sp.list.add(JsUrlPair(jsWebUsv(k), jsWebUsv(io.getProp(k!!, io))))
+          // Keys alike once made USVStrings (lone surrogates gone): the last's value in the first's place.
+          val key = jsWebUsv(k)
+          val value = jsWebUsv(io.getProp(k!!, io))
+          val same = sp.list.firstOrNull { it.name == key }
+          if (same !== null) { same!!.value = value } else { sp.list.add(JsUrlPair(key, value)) }
         }
       }
     } else if (init !== jsUndefined and init !== null) {

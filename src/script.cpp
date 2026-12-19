@@ -1154,6 +1154,13 @@ void sharedMain(std::shared_ptr<ScriptHost> host, std::shared_ptr<Host> files, V
         // What its compiles kept is written from the session's code, so before the session goes.
         finishKeeping();
         vm->liveSession = nullptr;
+        // Its own job (jobStarted above) ended first: counted still, it kept threadsAlive() true,
+        // and every ScriptVM stopped kept its session, the library compiled, some 45 MB, until the
+        // program ended (a test of 57 pages, each a ScriptVM, reached 9 GB).
+        if (waiting) {
+            vm->jobFinished();
+            waiting = false;
+        }
         if (session != nullptr && !vm->threadsAlive()) delete session;
     }
     hostEnded(*host, failure);
@@ -1161,7 +1168,6 @@ void sharedMain(std::shared_ptr<ScriptHost> host, std::shared_ptr<Host> files, V
         std::lock_guard<std::mutex> hold(runsMutex);
         starting().erase(vm);
     }
-    if (waiting) vm->jobFinished();
     if (!vm->threadsAlive()) delete vm;
     parent->scriptEnded();
 }

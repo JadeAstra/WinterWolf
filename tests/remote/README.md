@@ -2,8 +2,8 @@
 
 Everything in this folder but this file and the `LICENSE-*` files is downloaded, not kept in the
 repository (`.gitignore` leaves out `tests/remote/*`). `ww tools/tests/fetch.ww` fetches it, about
-80 MB, from the fixed commits named below, each file checked against its SHA-256 in
-`tools/tests/sources.json`; `ww tools/tests/fetch.ww --check` says what is missing. The test runner
+87 MB, from the fixed commits named below, each file checked against its SHA-256 in
+`tools/tests/sources.json` (or its git object name, for wpt/); `ww tools/tests/fetch.ww --check` says what is missing. The test runner
 stops at once, naming fetch.ww, while any of it is missing. New test data from another project goes
 here and into `sources.json`, never into a commit. None of it is part of ww.exe.
 
@@ -127,6 +127,22 @@ which time zone keeps which metazone over which years, and `common/main/en.xml`,
 `tools/lykos/zone-names.ww` makes `lib/Lykos/Runtime/ZoneNames.ww` from them: the names a Lykos
 date's text gives its zone ("Eastern Standard Time"), as V8 has them through ICU. Under the Unicode
 License v3, `LICENSE-Unicode.txt`.
+
+## wpt/
+
+Part of the web platform's tests (https://github.com/web-platform-tests/wpt, commit
+e7182c5f3f3c03a649b93c1c91bec2bfe27832c9), unchanged: 1,837 files, about 6.5 MB, of the folders
+that test what Lykos's pages give (the Lykos plan, J7) and the files those tests load:
+`dom/events`, `dom/abort`, `xhr`, `fetch/api`, `url`, `webstorage`, `hr-time`, `user-timing`,
+`html/webappapis/atob`, `html/webappapis/timers`, `html/webappapis/scripting/processing-model-2`,
+`html/browsers/history/the-location-interface`, `html/browsers/history/the-history-interface`,
+`resources`, `common`, `fetch/data-urls/resources`, `mimesniff/mime-types/resources`, and nine
+files of `interfaces` (`dom`, `fetch`, `hr-time`, `html`, `performance-timeline`,
+`referrer-policy`, `url`, `user-timing` and `xhr.idl`). The repository is too big to fetch whole,
+so `tools/tests/wpt-files.txt` lists each file with its git object name, made from GitHub's trees
+of that commit; fetch.ww downloads each from raw.githubusercontent.com and checks it against that
+name. Not read by the suite: `tools/lykos/wpt.ww` runs them, each test in a page of its own, in a
+sandbox. Under the 3-Clause BSD License, the repository's `LICENSE.md` at that commit.
 
 ## NIST's notice
 

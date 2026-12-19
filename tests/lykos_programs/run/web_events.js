@@ -176,3 +176,21 @@ fetch(new Request("https://example.com/", { signal: pre.signal })).then(() => co
 fetch("data:text/plain,whole", { signal: new AbortController().signal }).then(x => x.text()).then(text => console.log("fetch not aborted", text));
 // A timer to the end, so that Node, whose timeout signals keep nothing going, waits for them as ww does.
 setTimeout(() => console.log("end"), 80);
+
+// A listener's options read in Node's order, a null listener's too; removeEventListener reads only capture.
+{
+  const et = new EventTarget();
+  for (const listener of [null, () => {}]) {
+    try { et.addEventListener("foo", listener, { signal: null }); console.log("no throw"); } catch (e) { console.log(e.name, e.code, e.message); }
+  }
+  let read = [];
+  const options = {
+    get passive() { read.push("passive"); return false; }, get capture() { read.push("capture"); return false; },
+    get once() { read.push("once"); return false; }, get signal() { read.push("signal"); return undefined; },
+  };
+  et.addEventListener("a", () => {}, options);
+  console.log("add read", read.join());
+  read = [];
+  et.removeEventListener("a", () => {}, options);
+  console.log("remove read", read.join());
+}
