@@ -36,6 +36,23 @@ game.run(drawFor = { canvas, blend, v ->
 })
 """)
 
+// A game that pauses while its page is in the background: its title says whether it has the page's
+// focus and whether its steps run. (A page's messages once lost their last byte on the way, and the
+// focus coming back arrived as its going.)
+folder.resolve("focus.ww").writeText($$"""
+import Jade.*
+import Frostfang.*
+val game = Game("focus", 320, 200)
+var shown = ""
+game.run(step = { }, draw = { canvas, blend ->
+  val now = (game.input.focused ? "focused" : "away") + " " + (game.stepping ? "stepping" : "paused")
+  if (now != shown) {
+    shown = now
+    game.window.title = now
+  }
+})
+""")
+
 fun serve(file : string) : List<any> {
   val p = Process([Process.currentCommand()[0], "serve", folder.resolve(file).text, "--port", "0"], directory = folder.text)
   val line = p.output.readLine() ?: ""
@@ -51,6 +68,14 @@ fun hello(width : int, height : int) : Bytes {
   b.putInt32(5, height)
   b.putFloat64(9, 1.0)
   b.putFloat64(17, 60.0)
+  return b
+}
+
+fun focus(on : bool) : Bytes {
+  val b = Bytes(3)
+  b[0] = 3.toByteWrapped()
+  b[1] = 9.toByteWrapped()
+  b[2] = (on ? 1 : 0).toByteWrapped()
   return b
 }
 
@@ -121,7 +146,7 @@ val command = Process.currentCommand()
 if (command.size >= 2 and FilePath(command[0]).nameWithoutExtension == "ff") {
   served()
 } else {
-  print("true\n200 true\n200 text/javascript; charset=utf-8 true\ntrue\ntrue\ntrue false\nviewer 1 of 1 / viewer 2 of 2\nviewer 2 left, 1 here\n")
+  print("true\n200 true\n200 text/javascript; charset=utf-8 true\ntrue\ntrue\ntrue false\naway paused / focused stepping\nviewer 1 of 1 / viewer 2 of 2\nviewer 2 left, 1 here\n")
 }
 
 suspend fun served() {
@@ -151,6 +176,19 @@ suspend fun served() {
   println(a.lock.useKey { a.closed }, b.lock.useKey { b.closed })          // expect: true false
   b.socket.close()
   oneProcess.kill()
+
+  // ---- The page in the background and back ----
+  val focusGame = serve("focus.ww")
+  val f = Page(focusGame[1] as int)
+  f.until("the game") { it.title == "focused stepping" }
+  f.socket.send(focus(false))
+  f.until("pausing") { it.title == "away paused" }
+  val away = f.lock.useKey { f.title }
+  f.socket.send(focus(true))
+  f.until("going on") { it.title == "focused stepping" }
+  println(away, "/", f.lock.useKey { f.title })                             // expect: away paused / focused stepping
+  f.socket.close()
+  (focusGame[0] as Process).kill()
 
   // ---- One game for every browser ----
   val shared = serve("shared.ww")
