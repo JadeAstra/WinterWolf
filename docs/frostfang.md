@@ -317,6 +317,7 @@ ff serve examples/drift.ww                    each browser plays a game of its o
 ff serve examples/chess.ww --port 9000        two play, the rest watch
 ff serve examples/chess.ww --host 0.0.0.0     to the other machines on the network, by HTTPS
 ff serve examples/chess.ww --host 0.0.0.0 --port 8443 --certificate server.example.net.crt --key server.example.net.key
+ff serve games/ --host 0.0.0.0 --port 443 --certificate ... --key ...   a site: each name.ww at /name
 ```
 
 Served on any address but `127.0.0.1`, it is HTTPS, with a certificate ff makes the first time
@@ -326,6 +327,11 @@ On the internet, `--certificate` and `--key` give one browsers trust (a chain an
 Let's Encrypt gives them; `tools/acme/staging-run.ww --production` gets one), read as it starts.
 `--games` is the most games run at once, 16 unless said: a browser that would start one more is
 told to try again later (a game that takes its viewers takes any number of them).
+
+Given a folder, it serves a site: each `name.ww` in it at `/name` (names of a to z, digits, `-` and
+`_`), each started as its first browser comes and with its own `--games`, and at `/` the folder's
+`index.html`, or a page linking to each game, titled with the folder's name. A game copied into the
+folder is served from then on, without a restart.
 
 A game is started anew for each browser unless it says it takes them all:
 

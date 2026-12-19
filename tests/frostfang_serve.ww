@@ -110,8 +110,8 @@ class Page {
   var title = ""
   var closed = false
 
-  fun init(port : int) throws IOException {
-    socket = WebSocket.connect("ws://127.0.0.1:$port/play")
+  fun init(port : int, path : string = "/play") throws IOException {
+    socket = WebSocket.connect("ws://127.0.0.1:$port$path")
     socket.send(hello(640, 400))
     thread(name = "page", daemon = true) {
       try {
@@ -152,7 +152,7 @@ val command = Process.currentCommand()
 if (command.size >= 2 and FilePath(command[0]).nameWithoutExtension == "ff") {
   served()
 } else {
-  print("true\n200 true\n200 text/javascript; charset=utf-8 true\ntrue\ntrue\ntrue false\naway paused / focused stepping\n1013 true false\n200 true\nviewer 1 of 1 / viewer 2 of 2\nviewer 2 left, 1 here\n")
+  print("true\n200 true\n200 text/javascript; charset=utf-8 true\ntrue\ntrue\ntrue false\naway paused / focused stepping\n1013 true false\n200 true\n200 true true false\n200 true 404\ntrue\ntrue\nviewer 1 of 1 / viewer 2 of 2\nviewer 2 left, 1 here\n")
 }
 
 suspend fun served() {
@@ -218,6 +218,29 @@ suspend fun served() {
   val got = trusting.get("https://127.0.0.1:${secured[1] as int}/")
   println(got.status, got.text.contains("<canvas id=\"game\""))             // expect: 200 true
   (secured[0] as Process).kill()
+
+  // ---- A folder of games: each at /name, a page of them at / ----
+  val site = folder.resolve("site")
+  site.mkdir()
+  site.resolve("one.ww").writeText(folder.resolve("one.ww").readText())
+  site.resolve("focus.ww").writeText(folder.resolve("focus.ww").readText())
+  site.resolve("Not A Game.ww").writeText("println(1)")
+  val siteServer = Process([Process.currentCommand()[0], "serve", site.text, "--port", "0"], directory = folder.text)
+  servers.add(siteServer)
+  val siteLine = siteServer.output.readLine() ?: ""
+  val sitePort = siteLine.split(":").last().split("/")[0].toIntOrNull() ?: 0
+  val front = http.get("http://127.0.0.1:$sitePort/")
+  println(front.status, front.text.contains("href=\"/focus\""), front.text.contains("href=\"/one\""), front.text.contains("Not A Game"))   // expect: 200 true true false
+  val onePage = http.get("http://127.0.0.1:$sitePort/one")
+  println(onePage.status, onePage.text.contains("data-play=\"/one/play\""), http.get("http://127.0.0.1:$sitePort/two").status)   // expect: 200 true 404
+  // Nothing outside the folder: one.ww beside it is no game of the site, however the path is written.
+  val escapes = ["/%2e%2e/one", "/..%2fone", "/%2e%2e%2fone", "/%2e%2e/one/play", "/one%2f..%2f..%2fone"].map { http.get("http://127.0.0.1:$sitePort$it").status }
+  println(escapes.all { it == 404 })                                       // expect: true
+  val s1 = Page(sitePort, "/one/play")
+  s1.until("frames") { it.frames >= 3 }
+  println(s1.lock.useKey { s1.title.startsWith("one ") })                     // expect: true
+  s1.socket.close()
+  siteServer.kill()
 
   // ---- One game for every browser ----
   val shared = serve("shared.ww")

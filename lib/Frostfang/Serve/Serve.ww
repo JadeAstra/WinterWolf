@@ -6,6 +6,7 @@ import Crypto.*
 //   ff serve examples/drift.ww                    http://127.0.0.1:8080/, on this machine
 //   ff serve examples/chess.ww --host 0.0.0.0     https://this-machine:8080/, to the rest of the LAN
 //   ff serve examples/chess.ww --host 0.0.0.0 --port 8443 --certificate site.crt --key site.key
+//   ff serve games/ --host 0.0.0.0 --port 443 ...   a folder: each name.ww at /name, a page of them at /
 //                                                  on the internet, with a certificate browsers trust
 //
 // The game runs here, with no window: each browser that opens the page starts it in a process of
@@ -37,12 +38,22 @@ object Serve {
       Program.errors.println("ff serve: there is no file ${o.file}")
       exit(66)
     }
-    val games = ServedGames(FilePath(o.file).absolute, o.arguments, o.games)
-    games.start()
     val router = HttpRouter()
-    router.get("/") { request -> HttpResponse.html(__servePage(FilePath(o.file).name)).withHeader("Cache-Control", "no-store") }
     router.get("/ff.js") { request -> HttpResponse(200, HttpBody.text(__serveScript, "text/javascript; charset=utf-8")).withHeader("Cache-Control", "no-store") }
-    router.webSocket("/play") { socket, request -> games.play(socket) }
+    val site = FilePath(o.file).isDirectory()
+    if (site) {
+      val games = ServedSite(FilePath(o.file).absolute, o.arguments, o.games)
+      router.get("/") { request -> games.front() }
+      router.get("/{name}") { request -> games.page(request.pathParameter("name") ?: "") }
+      router.webSocket("/{name}/play") { socket, request -> games.play(request.pathParameter("name") ?: "", socket) }
+      Program.onExit { games.stop() }
+    } else {
+      val games = ServedGames(FilePath(o.file).absolute, o.arguments, o.games)
+      games.start()
+      router.get("/") { request -> HttpResponse.html(__servePage(FilePath(o.file).name)).withHeader("Cache-Control", "no-store") }
+      router.webSocket("/play") { socket, request -> games.play(socket) }
+      Program.onExit { games.stop() }
+    }
     val local = o.host == "127.0.0.1" or o.host == "localhost" or o.host == "::1"
     val given = o.certificate != null
     val secure = given or (!local and !o.plain)
@@ -59,10 +70,9 @@ object Serve {
     }
     val server = HttpServer(o.port, router, tls = tls, bindAddress = o.host, threads = 64, idleTimeout = 60.seconds).start()
     Program.onExit { server.stop() }
-    Program.onExit { games.stop() }
     val scheme = secure ? "https" : "http"
     val shown = o.host == "0.0.0.0" or o.host == "::" ? "<this machine's address>" : (o.host.contains(":") ? "[${o.host}]" : o.host)
-    println("ff serve: ${o.file} at $scheme://$shown:${server.port}/  (Ctrl-C ends it)")
+    println("ff serve: ${o.file}${site ? " (each name.ww at /name)" : ""} at $scheme://$shown:${server.port}/  (Ctrl-C ends it)")
     if (secure and !given) { println("ff serve: the certificate is ff's own, made for this machine: the browser asks once whether to trust it") }
     if (!local and o.plain) { println("ff serve: served unencrypted, as --plain asks") }
     // The server's threads keep nothing alive: this one waits until the program is ended.
@@ -442,6 +452,113 @@ class ServedGames {
     }
     return made
   }
+}
+
+// A folder of games served as a site: each name.ww in it at /name (its page; its WebSocket at
+// /name/play), each with its own --games, started as its first browser comes; at / the folder's
+// index.html if it has one, or a page linking to each. A game copied in is served from then on,
+// with no restart; one taken away is no longer offered (games of it still running go on).
+class ServedSite {
+  private val folder : FilePath
+  private val arguments : view List<string>
+  private val most : int
+  private val lock = Lock()
+  private val served : Map<string, ServedGames> = {:}
+
+  fun init(folder : FilePath, arguments : view List<string>, most : int) {
+    this.folder = folder
+    this.arguments = arguments
+    this.most = most
+  }
+
+  // The games there now, by name: lower-case letters, digits, - and _ (other files are not offered).
+  fun names() : List<string> throws IOException {
+    val out : List<string> = []
+    for (f in folder.list()) {
+      val n = f.name
+      if (n.endsWith(".ww") and !f.isDirectory()) {
+        val name = n[0..<(n.size - 3)]
+        if (__serveName(name)) { out.add(name) }
+      }
+    }
+    out.sort()
+    return out
+  }
+
+  fun front() : HttpResponse throws IOException {
+    val index = folder.resolve("index.html")
+    if (index.exists()) { return HttpResponse.html(index.readText()).withHeader("Cache-Control", "no-store") }
+    return HttpResponse.html(__serveFront(folder.name, names())).withHeader("Cache-Control", "no-store")
+  }
+
+  fun page(name : string) : HttpResponse {
+    if (!__serveName(name) or !folder.resolve("$name.ww").exists()) { return HttpResponse.status(404, "404: there is no game $name here") }
+    return HttpResponse.html(__servePage(name, "/$name/play")).withHeader("Cache-Control", "no-store")
+  }
+
+  suspend fun play(name : string, socket : WebSocket) throws IOException {
+    if (!__serveName(name) or !folder.resolve("$name.ww").exists()) {
+      socket.close(1008, "there is no game $name here")
+      return
+    }
+    var games : ServedGames? = null
+    lock.useKey {
+      games = served[name]
+      if (games == null) {
+        val made = ServedGames(folder.resolve("$name.ww"), arguments, most)
+        made.start()
+        served[name] = made
+        games = made
+      }
+    }
+    games!!.play(socket)
+  }
+
+  fun stop() {
+    val all = lock.useKey { served.values.toList() }
+    for (g in all) { g.stop() }
+  }
+}
+
+// A name a game of a folder may have: its path, so letters a to z, digits, - and _ alone.
+fun __serveName(name : string) : bool {
+  if (name.isEmpty() or name.size > 64) { return false }
+  for (c in name) {
+    if (!((c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '-' or c == '_')) { return false }
+  }
+  return true
+}
+
+// The page at / of a folder with no index.html: a link to each game.
+fun __serveFront(title : string, names : view List<string>) : string {
+  val items = StringBuilder()
+  for (n in names) { items.append("<li><a href=\"/$n\">${Html.text(n).text}</a></li>\n") }
+  return $$"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>$${Html.text(title).text}</title>
+<style>
+body { margin: 0; min-height: 100vh; background: #16181d; color: #e6e6e6; font: 17px system-ui, sans-serif; display: flex; align-items: center; justify-content: center; }
+main { min-width: 260px; }
+h1 { font-size: 22px; font-weight: 600; margin: 0 0 14px; }
+ul { list-style: none; margin: 0; padding: 0; }
+li a { display: block; padding: 10px 14px; margin: 6px 0; border-radius: 8px; background: #23262e; color: #9cc3ff; text-decoration: none; }
+li a:hover { background: #2c303a; }
+p { color: #8a8f99; font-size: 14px; margin-top: 18px; }
+</style>
+</head>
+<body>
+<main>
+<h1>$${Html.text(title).text}</h1>
+<ul>
+$${items.toString()}</ul>
+<p>Played in the browser, run by Frostfang on this server.</p>
+</main>
+</body>
+</html>
+"""
 }
 
 // ff serve's certificate, made the first time it serves to other machines and kept in ff's settings
