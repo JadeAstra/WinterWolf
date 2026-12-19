@@ -100,7 +100,8 @@ fun keyDown(key : KeyCode) : Bytes {
   return b
 }
 
-// A browser: what it has been sent, kept by a thread of its own, each frame said drawn as it comes.
+// A browser: what it has been sent, kept by a thread of its own, each frame said drawn as it comes,
+// or, `far` seconds away, that much later (in order, from a thread of its own).
 class Page {
   val socket : WebSocket
   val lock = Lock()
@@ -109,10 +110,22 @@ class Page {
   var wellEnded = true
   var title = ""
   var closed = false
+  private val due : List<Pair<float, int>> = []
 
-  fun init(port : int, path : string = "/play") throws IOException {
+  fun init(port : int, path : string = "/play", far : float = 0.0) throws IOException {
     socket = WebSocket.connect("ws://127.0.0.1:$port$path")
     socket.send(hello(640, 400))
+    if (far > 0) {
+      thread(name = "page far", daemon = true) {
+        while (!lock.useKey { closed }) {
+          val now = clock()
+          val ready : List<int> = []
+          lock.useKey { while (due.size > 0 and due[0].first <= now) { ready.add(due.removeAt(0).second) } }
+          try { for (n in ready) { socket.send(drawn(n)) } } catch (e : IOException) { }
+          Thread.sleep(2.milliseconds)
+        }
+      }
+    }
     thread(name = "page", daemon = true) {
       try {
         for (m in socket) {
@@ -126,7 +139,7 @@ class Page {
               calls += d!!.size
               if (d!![d!!.size - 1].toInt() != 40) { wellEnded = false }   // each frame ends with its presenting
             }
-            socket.send(drawn(number))
+            if (far > 0) { lock.useKey { due.add(Pair(clock() + far, number)) } } else { socket.send(drawn(number)) }
           } else if (kind == 3) {
             val control = Json.read(d!![1..].decodeToString())
             if (control is Map and control["title"] is string) { lock.useKey { title = control["title"] as string } }
@@ -152,7 +165,7 @@ val command = Process.currentCommand()
 if (command.size >= 2 and FilePath(command[0]).nameWithoutExtension == "ff") {
   served()
 } else {
-  print("true\n200 true\n200 text/javascript; charset=utf-8 true\ntrue\ntrue\ntrue false\naway paused / focused stepping\n1013 true false\n200 true\n200 true true false\n200 true 404\ntrue\ntrue\nviewer 1 of 1 / viewer 2 of 2\nviewer 2 left, 1 here\n")
+  print("true\n200 true\n200 text/javascript; charset=utf-8 true\ntrue\ntrue\ntrue false\naway paused / focused stepping\n1013 true false\n200 true\nfar: more than 30 frames a second\n200 true true false\n200 true 404\ntrue\ntrue\nviewer 1 of 1 / viewer 2 of 2\nviewer 2 left, 1 here\n")
 }
 
 suspend fun served() {
@@ -218,6 +231,18 @@ suspend fun served() {
   val got = trusting.get("https://127.0.0.1:${secured[1] as int}/")
   println(got.status, got.text.contains("<canvas id=\"game\""))             // expect: 200 true
   (secured[0] as Process).kill()
+
+  // ---- A page far away: the game has as many frames on their way as a round trip takes ----
+  // A fifth of a second away, two frames in flight would give ten a second; it keeps its 60.
+  val farServer = serve("one.ww")
+  val far = Page(farServer[1] as int, far = 0.2)
+  far.until("frames") { it.frames >= 30 }
+  val farFrom = far.lock.useKey { far.frames }
+  Thread.sleep(2.seconds)
+  val farCount = far.lock.useKey { far.frames } - farFrom
+  println(farCount > 60 ? "far: more than 30 frames a second" : "far: $farCount frames in 2 s")   // expect: far: more than 30 frames a second
+  far.socket.close()
+  (farServer[0] as Process).kill()
 
   // ---- A folder of games: each at /name, a page of them at / ----
   val site = folder.resolve("site")

@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -207,13 +208,49 @@ struct Viewer {
 
 class RemoteWindow;
 
+// The frames on their way to one viewer's page and back. Far from the server a round trip takes
+// many frames, so the game may have that many in flight, as a screen's refresh would let it draw:
+// the round trip, the least of the last ten seconds (so a slow link cannot make it grow without
+// end), times the page's rate, and one more. Near, that is two: one drawn, the next made.
+struct Flight {
+    using Clock = std::chrono::steady_clock;
+    int count = 0;                                      // sent and not yet drawn
+    std::deque<std::pair<uint32_t, Clock::time_point>> sent;
+    double roundTrip = 0;                               // seconds; 0 until a frame comes back
+    Clock::time_point roundTripAt;
+
+    void sentFrame(uint32_t number) {
+        count++;
+        sent.emplace_back(number, Clock::now());
+        if (sent.size() > 64) sent.pop_front();
+    }
+    void drawn(uint32_t number) {
+        if (count > 0) count--;
+        const auto now = Clock::now();
+        while (!sent.empty() && sent.front().first <= number) {
+            if (sent.front().first == number) {
+                const double trip = std::chrono::duration<double>(now - sent.front().second).count();
+                if (roundTrip == 0 || trip < roundTrip || now - roundTripAt > std::chrono::seconds(10)) {
+                    roundTrip = trip;
+                    roundTripAt = now;
+                }
+            }
+            sent.pop_front();
+        }
+    }
+    int most(double rate) const {
+        const double ahead = std::ceil(roundTrip * rate) + 1;
+        return ahead < 2 ? 2 : ahead > 32 ? 32 : static_cast<int>(ahead);
+    }
+};
+
 class RemotePlatform : public Platform {
 public:
     Link link;
     std::mutex lock;  // the queue, the frames in flight, waking
     std::condition_variable changed;
     std::deque<Message> queue;
-    std::map<int, int> inFlight;  // frames sent to a viewer and not yet drawn
+    std::map<int, Flight> inFlight;  // frames sent to a viewer and not yet drawn
     bool shared = false;          // the game takes every viewer: it skips those not ready itself
     std::map<int, bool> gone;     // viewers whose page has gone (for the waits)
     bool woken = false, serverGone = false;
@@ -356,22 +393,25 @@ public:
         recorderDrawFor(viewer_);
         return true;
     }
-    // The frame goes to the page; then, as a screen's refresh would, this waits while the page has
-    // more than one frame still to draw: the game makes the next while the page draws this, at the
-    // page's rate. A game that takes every viewer is never held by one: it asks readyForFrame.
+    // The frame goes to the page; then, as a screen's refresh would, this waits while as many frames
+    // as a round trip takes (Flight; one, near) are still to be drawn: the game makes the next while
+    // the page draws, at the page's rate. A game that takes every viewer is never held by one: it
+    // asks readyForFrame.
     void swapBuffers() override {
         if (!viewer().alive) return;
         const std::string frame = recorderTakeFrame(viewer_, ++frames_);
         p_.link.send(viewer_, kFrame, frame);
         std::unique_lock<std::mutex> hold(p_.lock);
-        p_.inFlight[viewer_]++;
+        Flight& flight = p_.inFlight[viewer_];
+        flight.sentFrame(frames_);
         if (p_.shared) return;
-        p_.changed.wait_for(hold, std::chrono::seconds(1), [&] { return p_.inFlight[viewer_] <= 1 || p_.gone[viewer_] || p_.serverGone; });
+        const int most = flight.most(viewer().rate);
+        p_.changed.wait_for(hold, std::chrono::seconds(1), [&] { return flight.count < most || p_.gone[viewer_] || p_.serverGone; });
     }
     bool readyForFrame() const override {
         std::lock_guard<std::mutex> hold(p_.lock);
         auto found = p_.inFlight.find(viewer_);
-        return viewer().alive && (found == p_.inFlight.end() || found->second < 2);
+        return viewer().alive && (found == p_.inFlight.end() || found->second.count < found->second.most(viewer().rate));
     }
     int viewerNumber() const override { return viewer_; }
     void setSurface(int surface) override { surface_ = surface; }
@@ -438,8 +478,9 @@ void RemotePlatform::reader() {
     while (link.receive(m)) {
         std::lock_guard<std::mutex> hold(lock);
         if (m.kind == kDrawn) {
-            int& n = inFlight[m.viewer];
-            if (n > 0) n--;
+            const uint8_t* b = reinterpret_cast<const uint8_t*>(m.body.data());
+            const uint32_t number = m.body.size() >= 4 ? uint32_t(b[0]) | uint32_t(b[1]) << 8 | uint32_t(b[2]) << 16 | uint32_t(b[3]) << 24 : 0;
+            inFlight[m.viewer].drawn(number);
         } else {
             if (m.kind == kLeft) gone[m.viewer] = true;
             queue.push_back(std::move(m));
