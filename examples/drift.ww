@@ -93,6 +93,10 @@ vec4 shade() {
 }
 """)
 sky["glow"] = Color(40, 90, 170)
+// Black, for the panels laid over the game see-through (the table, Paused): drawn by the graphics
+// card. A see-through canvas.fillRect over the game made each frame served some 35 KB larger
+// (3 KB without), and frames far away came 33 a second.
+val dark = Shader("vec4 shade() { return vec4(0.0, 0.0, 0.0, 1.0); }")
 
 // ---- The orbs: marks drawn by a shader of the game's own, each pulsing in its own time ----
 
@@ -874,8 +878,7 @@ fun bestShips(canvas : Canvas, width : int, me : Player) {
   val stats = statNames.size
   val rankTop = 40 + stats * 18 + 10           // the ranking's heading
   val ranked = rows.size - stats
-  canvas.color = Color(0, 0, 0, 110)
-  canvas.fillRect(left - 8, 6, w0 + w1 + w2 + 2 * gap + 16, rankTop + Math.max(1, ranked) * 18)
+  View2D(canvas).shade(dark, left - 8, 6, w0 + w1 + w2 + 2 * gap + 16, rankTop + Math.max(1, ranked) * 18, alpha = 110 / 255.0)
   canvas.color = Color(255, 140, 120)
   canvas.drawString("raiders %d".format(raiders.count { !it.gone }), left, 22)
   canvas.color = Color(255, 200, 120)
@@ -895,6 +898,10 @@ fun bestShips(canvas : Canvas, width : int, me : Player) {
   }
   canvas.color = Color(201, 209, 217)
 }
+
+// Whether (x, y) is within `margin` of what the camera shows.
+fun inSight(box : WorldBox, x : float, y : float, margin : float) : bool =>
+  x > box.left - margin and x < box.right + margin and y > box.top - margin and y < box.bottom + margin
 
 // What one viewer sees: its own ship in white, every other in red, the other players' as the
 // raiders', and round every ship a light in orbit for each orb it holds.
@@ -923,13 +930,16 @@ fun draw(canvas : Canvas, blend : float, viewer : Viewer) {
       View2D(canvas, shifted, time = time).marks(stars)
     }
   }
+  // Of the rest, only what is in sight: every frame goes to a browser whole, and the world is far
+  // larger than a screen (each puff and ship anywhere in it, sent, made a frame of some 60 KB).
   orbs.clear()
   for ((i, o) in orbList.withIndex()) {
-    if (!o.taken) { orbs.add(o.x, o.y, 56.0, o.tint, frame = i) }
+    if (!o.taken and inSight(box, o.x, o.y, 60.0)) { orbs.add(o.x, o.y, 56.0, o.tint, frame = i) }
   }
   world.marks(orbs)
   exhaust.clear()
   for (p in puffs) {
+    if (!inSight(box, p.x, p.y, 30.0)) { continue }
     val k = Math.min(1.0, p.life / 0.5)
     val warm = p.owner != me.id ? Color(255, (60 + 60 * k).toInt(), (40 * k).toInt(), (200 * k).toInt()) : Color(255, (140 + 100 * k).toInt(), (60 * k).toInt(), (200 * k).toInt())
     exhaust.add(p.x, p.y, 6.0 + (1.0 - k) * 14.0, warm)
@@ -941,6 +951,7 @@ fun draw(canvas : Canvas, blend : float, viewer : Viewer) {
   for (b in bullets) {
     val bx = b.lastX + (b.x - b.lastX) * blend
     val by = b.lastY + (b.y - b.lastY) * blend
+    if (!inSight(box, bx, by, 30.0)) { continue }
     if (b.owner == me.id) {
       shotMarks.add(bx - b.vx * 0.012, by - b.vy * 0.012, 7.0, Color(80, 170, 255, 140))
       shotMarks.add(bx, by, 9.0, Color(210, 240, 255, 255))
@@ -957,6 +968,7 @@ fun draw(canvas : Canvas, blend : float, viewer : Viewer) {
     if (s.hurt > 0.0 and (s.hurt * 10).toInt() % 2 == 1) { continue }
     val sx = s.drawnX(blend)
     val sy = s.drawnY(blend)
+    if (!inSight(box, sx, sy, 80.0)) { continue }       // the ship and its orbits' widest
     world.sprite(s === me ? ship : raiderSprite, sx, sy, angle = s.drawnAngle(blend))
     orbits(sx, sy, s.held(), time)
   }
@@ -983,7 +995,7 @@ fun draw(canvas : Canvas, blend : float, viewer : Viewer) {
     canvas.color = Color(201, 209, 217)
   }
   bestShips(canvas, width, me)
-  canvas.drawString("%.0f frames a second, draw %.2f ms, %d marks; %s".format(game.framesPerSecond, game.drawMillis, stars.count + orbs.count + exhaust.count,
+  canvas.drawString("%.0f frames a second, step %.2f ms, draw %.2f ms, %d marks; %s".format(game.framesPerSecond, game.stepMillis, game.drawMillis, stars.count + orbs.count + exhaust.count,
                     Native.describe()), 12, height - 12)
   // The last five seconds, counted down large, each number fading as its second goes.
   if (!over and timed and timeLeft <= 5 * 60) {
@@ -993,8 +1005,7 @@ fun draw(canvas : Canvas, blend : float, viewer : Viewer) {
   }
   // Paused while the window is in the background: the round waits, and says so.
   if (!over and !game.stepping) {
-    canvas.color = Color(0, 0, 0, 140)
-    canvas.fillRect(0, 0, width, height)
+    View2D(canvas).shade(dark, 0, 0, width, height, alpha = 140 / 255.0)
     canvas.color = Color(235, 235, 255)
     centred(canvas, "Paused", pausedFont, width, height / 2)
   }
