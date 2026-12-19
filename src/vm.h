@@ -2245,5 +2245,6 @@ void setSelfCommand(std::vector<std::string> command);
 void registerJade(VM& vm);
 void registerFrostfang(VM& vm);  // ff.exe alone (src/frostfang/api.cpp)
 void registerFrostfangSound(VM& vm);  // ff.exe alone (src/frostfang/sound/api.cpp)
+void registerFrostfangServe(VM& vm);  // ff.exe alone (src/frostfang/serve/remote.cpp)
 
 }  // namespace ww

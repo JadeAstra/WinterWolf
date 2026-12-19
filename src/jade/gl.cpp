@@ -13,6 +13,26 @@ namespace ww::jade {
 
 GlApi gl = {};
 
+namespace {
+Platform* (*platformMaker)(std::string&) = nullptr;
+}
+
+void Platform::setOverride(Platform* (*make)(std::string& error)) { platformMaker = make; }
+
+bool overriddenPlatform(Platform*& made, std::string& error) {
+    static Platform* kept = nullptr;
+    static std::string failure;
+    static bool tried = false;
+    if (platformMaker == nullptr) return false;
+    if (!tried) {
+        tried = true;
+        kept = platformMaker(failure);
+    }
+    made = kept;
+    if (kept == nullptr) error = failure;
+    return true;
+}
+
 bool loadGl(void* (*find)(const char* name), const char*& missing) {
     bool complete = true;
     auto fetch = [&](auto& slot, const char* name) {

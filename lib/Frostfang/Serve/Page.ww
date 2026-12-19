@@ -1,0 +1,428 @@
+import Web.*
+
+// ff serve's page (plans/browser-plan.html, part W1; Serve.ww): a canvas filling the window, and the
+// script that draws the game's recorded calls with WebGL2, sends back the browser's input and size,
+// and plays the game's sound. Written as JavaScript, as a browser runs it; nothing of it runs in ww.
+
+fun __servePage(title : string) : string => $$"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>$${Html.text(title).text}</title>
+<style>
+html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+canvas { display: block; width: 100vw; height: 100vh; touch-action: none; outline: none; }
+#note { display: none; position: fixed; left: 50%; top: 40%; transform: translate(-50%, -50%); padding: 14px 20px; border-radius: 8px;
+        background: rgba(30, 30, 34, 0.92); color: #eee; font: 15px system-ui, sans-serif; text-align: center; max-width: 80vw; }
+</style>
+</head>
+<body>
+<canvas id="game" tabindex="0"></canvas>
+<div id="note">Starting the game…</div>
+<script src="ff.js"></script>
+</body>
+</html>
+"""
+
+val __serveScript = $$"""
+// Frostfang's page (plans/browser-plan.html, part W1): the game runs on the server; this page draws
+// what it records (src/frostfang/serve/serve.h), with WebGL2, and sends back the keys, pointer,
+// controllers and size of the browser's window; its sound comes as samples, played by an AudioWorklet.
+"use strict";
+(function () {
+  var canvas = document.getElementById("game");
+  var note = document.getElementById("note");
+  var gl = canvas.getContext("webgl2", { alpha: false, antialias: false, depth: false, stencil: false, premultipliedAlpha: true, preserveDrawingBuffer: false });
+  if (!gl) { say("This browser has no WebGL2, which the game is drawn with."); return; }
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  gl.pixelStorei(gl.PACK_ALIGNMENT, 1);
+
+  function say(text) { note.textContent = text; note.style.display = text ? "block" : "none"; }
+
+  // ---- The connection ----
+  var socket = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/play");
+  socket.binaryType = "arraybuffer";
+  var ended = false;
+  function send(bytes) { if (socket.readyState === 1) socket.send(bytes); }
+  function scaleNow() { return window.devicePixelRatio || 1; }
+  function sizeCanvas() {
+    var s = scaleNow();
+    var w = Math.max(1, Math.round(canvas.clientWidth * s)), h = Math.max(1, Math.round(canvas.clientHeight * s));
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; return true; }
+    return false;
+  }
+  sizeCanvas();
+  socket.onopen = function () {
+    var b = new DataView(new ArrayBuffer(25));
+    b.setUint8(0, 1);
+    b.setInt32(1, canvas.width, true);
+    b.setInt32(5, canvas.height, true);
+    b.setFloat64(9, scaleNow(), true);
+    b.setFloat64(17, 60, true);
+    send(b.buffer);
+    say("");
+    canvas.focus();
+  };
+  socket.onclose = function (e) {
+    ended = true;
+    say(e.reason ? "The game has ended: " + e.reason + ". Reload the page to play again." : "The game has ended. Reload the page to play again.");
+  };
+  socket.onerror = function () { if (!ended) say("The game's server cannot be reached."); };
+  var frames = [];
+  socket.onmessage = function (m) {
+    var data = m.data;
+    if (typeof data === "string") return;
+    var kind = new Uint8Array(data, 0, 1)[0];
+    if (kind === 1) frames.push(data);
+    else if (kind === 2) sound(data);
+    else if (kind === 3) control(JSON.parse(new TextDecoder().decode(new Uint8Array(data, 1))));
+  };
+  function pageError(text) {
+    var bytes = new TextEncoder().encode(text);
+    var b = new Uint8Array(bytes.length + 1);
+    b[0] = 6;
+    b.set(bytes, 1);
+    send(b.buffer);
+  }
+
+  // ---- Drawing: the frames' calls, made by WebGL2 ----
+  var textures = new Map(), buffers = new Map(), shaders = new Map(), programs = new Map(), arrays = new Map(), framebuffers = new Map();
+  var arrayBuffer = null, program = null;
+  function shaderSource(source) {
+    // GLSL 3.30 as Frostfang's subset writes it is GLSL ES 3.00 with precisions said.
+    var head = "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\n";
+    if (/^\s*#version[^\n]*\n/.test(source)) return source.replace(/^\s*#version[^\n]*\n/, head);
+    return head + source;
+  }
+  function run(frame) {
+    var v = new DataView(frame), u8 = new Uint8Array(frame);
+    var at = 1, end = frame.byteLength;
+    var number = v.getUint32(at, true);
+    at += 4;
+    function u32() { var x = v.getUint32(at, true); at += 4; return x; }
+    function i32() { var x = v.getInt32(at, true); at += 4; return x; }
+    function f32() { var x = v.getFloat32(at, true); at += 4; return x; }
+    function byte() { return u8[at++]; }
+    function bytes(n) { var b = new Uint8Array(frame, at, n); at += n; return b; }
+    // A picture's pixels, its runs of zeros left out where they were sent (pixelsOut in recorder.cpp).
+    function pixels() {
+      var n = u32();
+      if (n === 0) return null;
+      var out = new Uint8Array(n), runs = u32(), p = 0;
+      for (var i = 0; i < runs; i++) { p += u32(); var k = u32(); out.set(bytes(k), p); p += k; }
+      return out;
+    }
+    function text() { var n = u32(); return new TextDecoder().decode(bytes(n)); }
+    function fb(id) { return id === 0 ? null : framebuffers.get(id) || null; }
+    while (at < end) {
+      var op = byte();
+      switch (op) {
+        case 1: { // shader
+          var id = u32(), type = u32(), source = text();
+          var s = gl.createShader(type);
+          gl.shaderSource(s, shaderSource(source));
+          gl.compileShader(s);
+          if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) pageError("a shader does not compile: " + gl.getShaderInfoLog(s));
+          shaders.set(id, s);
+          break;
+        }
+        case 2: { // program
+          var id = u32(), n = u32(), p = gl.createProgram();
+          for (var i = 0; i < n; i++) { var s = shaders.get(u32()); if (s) gl.attachShader(p, s); }
+          gl.linkProgram(p);
+          if (!gl.getProgramParameter(p, gl.LINK_STATUS)) pageError("a program does not link: " + gl.getProgramInfoLog(p));
+          programs.set(id, { program: p, locations: new Map() });
+          break;
+        }
+        case 3: { // uniform name
+          var p = programs.get(u32()), location = i32(), name = text();
+          if (p) p.locations.set(location, gl.getUniformLocation(p.program, name));
+          break;
+        }
+        case 4: { var id = u32(); program = programs.get(id) || null; gl.useProgram(program ? program.program : null); break; }
+        case 5: { // uniform
+          var location = i32(), kind = byte(), count = u32();
+          var width = [1, 1, 2, 1, 2, 3, 4, 1, 4, 9, 16][kind] || 1;
+          var numbers = new ArrayBuffer(count * width * 4);
+          new Uint8Array(numbers).set(bytes(count * width * 4));
+          var l = program ? program.locations.get(location) : null;
+          if (!l) break;
+          var f = new Float32Array(numbers), n = new Int32Array(numbers);
+          switch (kind) {
+            case 0: gl.uniform1i(l, n[0]); break;
+            case 1: gl.uniform1f(l, f[0]); break;
+            case 2: gl.uniform2f(l, f[0], f[1]); break;
+            case 3: gl.uniform1fv(l, f); break;
+            case 4: gl.uniform2fv(l, f); break;
+            case 5: gl.uniform3fv(l, f); break;
+            case 6: gl.uniform4fv(l, f); break;
+            case 7: gl.uniform1iv(l, n); break;
+            case 8: gl.uniformMatrix2fv(l, false, f); break;
+            case 9: gl.uniformMatrix3fv(l, false, f); break;
+            case 10: gl.uniformMatrix4fv(l, false, f); break;
+          }
+          break;
+        }
+        case 6: { var id = u32(); arrays.set(id, gl.createVertexArray()); break; }
+        case 7: { var id = u32(); gl.bindVertexArray(id === 0 ? null : arrays.get(id) || null); break; }
+        case 8: { var id = u32(); buffers.set(id, gl.createBuffer()); break; }
+        case 9: {
+          var target = u32(), id = u32(), b = id === 0 ? null : buffers.get(id) || null;
+          if (target === gl.ARRAY_BUFFER) arrayBuffer = b;
+          gl.bindBuffer(target, b);
+          break;
+        }
+        case 10: { // a buffer's bytes
+          var id = u32(), n = u32(), b = buffers.get(id), data = bytes(n);
+          if (!b) break;
+          gl.bindBuffer(gl.ARRAY_BUFFER, b);
+          gl.bufferData(gl.ARRAY_BUFFER, data, gl.STREAM_DRAW);
+          gl.bindBuffer(gl.ARRAY_BUFFER, arrayBuffer);
+          break;
+        }
+        case 11: gl.enableVertexAttribArray(u32()); break;
+        case 12: { var index = u32(), size = i32(), type = u32(), normalized = byte() !== 0, stride = i32(), offset = u32(); gl.vertexAttribPointer(index, size, type, normalized, stride, offset); break; }
+        case 13: { var index = u32(), divisor = u32(); gl.vertexAttribDivisor(index, divisor); break; }
+        case 14: { var mode = u32(), first = i32(), count = i32(), instances = i32(); gl.drawArraysInstanced(mode, first, count, instances); break; }
+        case 15: gl.activeTexture(u32()); break;
+        case 16: { var id = u32(); framebuffers.set(id, gl.createFramebuffer()); break; }
+        case 17: { var target = u32(), id = u32(); gl.bindFramebuffer(target, fb(id)); break; }
+        case 18: { var target = u32(), attachment = u32(), textureTarget = u32(), t = u32(), level = i32(); gl.framebufferTexture2D(target, attachment, textureTarget, t === 0 ? null : textures.get(t) || null, level); break; }
+        case 19: { // deleted
+          var kind = byte(), id = u32();
+          var table = [framebuffers, buffers, arrays, programs, shaders, textures][kind];
+          var o = table ? table.get(id) : null;
+          if (!o) break;
+          table.delete(id);
+          if (kind === 0) gl.deleteFramebuffer(o);
+          else if (kind === 1) gl.deleteBuffer(o);
+          else if (kind === 2) gl.deleteVertexArray(o);
+          else if (kind === 3) gl.deleteProgram(o.program);
+          else if (kind === 4) gl.deleteShader(o);
+          else gl.deleteTexture(o);
+          break;
+        }
+        case 20: { var x0 = i32(), y0 = i32(), x1 = i32(), y1 = i32(), a0 = i32(), b0 = i32(), a1 = i32(), b1 = i32(), mask = u32(), filter = u32(); gl.blitFramebuffer(x0, y0, x1, y1, a0, b0, a1, b1, mask, filter); break; }
+        case 21: { var a = u32(), b = u32(), c = u32(), d = u32(); gl.blendFuncSeparate(a, b, c, d); break; }
+        case 23: {
+          var target = u32(), level = i32(), internal = i32(), w = i32(), h = i32(), format = u32(), type = u32();
+          gl.texImage2D(target, level, internal, w, h, 0, format, type, pixels());
+          break;
+        }
+        case 24: {
+          var target = u32(), level = i32(), x = i32(), y = i32(), w = i32(), h = i32(), format = u32(), type = u32();
+          gl.texSubImage2D(target, level, x, y, w, h, format, type, pixels());
+          break;
+        }
+        case 25: { var target = u32(), id = u32(); gl.bindTexture(target, id === 0 ? null : textures.get(id) || null); break; }
+        case 26: { var target = u32(), name = u32(), value = i32(); gl.texParameteri(target, name, value); break; }
+        case 27: { var id = u32(); textures.set(id, gl.createTexture()); break; }
+        case 28: gl.enable(u32()); break;
+        case 29: gl.disable(u32()); break;
+        case 30: { var r = f32(), g = f32(), b = f32(), a = f32(); gl.clearColor(r, g, b, a); break; }
+        case 31: gl.clear(u32()); break;
+        case 32: { var x = i32(), y = i32(), w = i32(), h = i32(); gl.viewport(x, y, w, h); break; }
+        case 33: { var x = i32(), y = i32(), w = i32(), h = i32(); gl.scissor(x, y, w, h); break; }
+        case 34: { var r = byte(), g = byte(), b = byte(), a = byte(); gl.colorMask(r !== 0, g !== 0, b !== 0, a !== 0); break; }
+        case 40: break; // the frame's end
+        default:
+          pageError("a call this page does not know (" + op + ") at byte " + (at - 1));
+          return number;
+      }
+    }
+    return number;
+  }
+  function drawn(number) {
+    var b = new DataView(new ArrayBuffer(5));
+    b.setUint8(0, 4);
+    b.setUint32(1, number, true);
+    send(b.buffer);
+  }
+  function frame() {
+    requestAnimationFrame(frame);
+    if (sizeCanvas()) resized();
+    pads();
+    while (frames.length > 0) drawn(run(frames.shift()));
+  }
+  requestAnimationFrame(frame);
+
+  // ---- What the game asks of the page ----
+  var cursors = ["default", "ew-resize", "ns-resize", "text", "pointer", "move", "nwse-resize", "nesw-resize", "crosshair"];
+  var cursor = "default", pointerMode = 0, wantFullscreen = false;
+  function control(c) {
+    if (typeof c.title === "string") document.title = c.title || "Frostfang";
+    if (typeof c.cursor === "number") { cursor = cursors[c.cursor] || "default"; showCursor(); }
+    if (typeof c.pointer === "number") { pointerMode = c.pointer; showCursor(); if (pointerMode !== 2 && document.pointerLockElement === canvas) document.exitPointerLock(); }
+    if (typeof c.fullscreen === "boolean") {
+      wantFullscreen = c.fullscreen;
+      if (!wantFullscreen && document.fullscreenElement) document.exitFullscreen();
+      else if (wantFullscreen && !document.fullscreenElement) canvas.requestFullscreen().catch(function () {});
+    }
+  }
+  function showCursor() { canvas.style.cursor = pointerMode === 0 ? cursor : "none"; }
+
+  // ---- Input: Jade's raw events ----
+  var keyNames = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z",
+    "digit0", "digit1", "digit2", "digit3", "digit4", "digit5", "digit6", "digit7", "digit8", "digit9",
+    "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "f13", "f14", "f15", "f16", "f17", "f18", "f19", "f20", "f21", "f22", "f23", "f24", "f25",
+    "space", "apostrophe", "comma", "minus", "period", "slash", "semicolon", "equal", "leftBracket", "backslash", "rightBracket", "graveAccent",
+    "escape", "enter", "tab", "backspace", "insert", "delete", "right", "left", "down", "up", "pageUp", "pageDown", "home", "end",
+    "capsLock", "scrollLock", "numLock", "printScreen", "pause", "menu",
+    "numpad0", "numpad1", "numpad2", "numpad3", "numpad4", "numpad5", "numpad6", "numpad7", "numpad8", "numpad9",
+    "numpadDecimal", "numpadDivide", "numpadMultiply", "numpadSubtract", "numpadAdd", "numpadEnter", "numpadEqual",
+    "shiftLeft", "controlLeft", "altLeft", "metaLeft", "shiftRight", "controlRight", "altRight", "metaRight", "unknown"];
+  var codeNames = { Quote: "apostrophe", BracketLeft: "leftBracket", BracketRight: "rightBracket", Backquote: "graveAccent", ArrowRight: "right",
+    ArrowLeft: "left", ArrowDown: "down", ArrowUp: "up", ContextMenu: "menu", OSLeft: "metaLeft", OSRight: "metaRight" };
+  function keyOf(code) {
+    var name = codeNames[code];
+    if (!name) {
+      if (/^Key[A-Z]$/.test(code)) name = code.substring(3).toLowerCase();
+      else if (/^Digit[0-9]$/.test(code)) name = "digit" + code.substring(5);
+      else name = code.charAt(0).toLowerCase() + code.substring(1);
+    }
+    var i = keyNames.indexOf(name);
+    return i < 0 ? keyNames.length - 1 : i;
+  }
+  function modifiers(e) { return (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0) | (e.metaKey ? 8 : 0); }
+  function input(size, fill) {
+    var b = new DataView(new ArrayBuffer(size + 1));
+    b.setUint8(0, 3);
+    fill(b);
+    send(b.buffer);
+  }
+  var lockedX = 0, lockedY = 0;
+  function place(e) {
+    var s = scaleNow();
+    if (document.pointerLockElement === canvas) {
+      lockedX += e.movementX * s;
+      lockedY += e.movementY * s;
+      return [Math.round(lockedX), Math.round(lockedY)];
+    }
+    var r = canvas.getBoundingClientRect();
+    lockedX = (e.clientX - r.left) * s;
+    lockedY = (e.clientY - r.top) * s;
+    return [Math.round(lockedX), Math.round(lockedY)];
+  }
+  function jadeButton(b) { return b === 1 ? 2 : b === 2 ? 1 : b; }
+  canvas.addEventListener("pointermove", function (e) {
+    var p = place(e);
+    input(11, function (b) { b.setUint8(1, 1); b.setInt32(2, p[0], true); b.setInt32(6, p[1], true); b.setUint8(10, e.buttons & 31); b.setUint8(11, modifiers(e)); });
+  });
+  function press(kind) {
+    return function (e) {
+      e.preventDefault();
+      canvas.focus();
+      startSound();
+      if (kind === 2) {
+        canvas.setPointerCapture(e.pointerId);
+        if (pointerMode === 2 && document.pointerLockElement !== canvas) canvas.requestPointerLock();
+        if (wantFullscreen && !document.fullscreenElement) canvas.requestFullscreen().catch(function () {});
+      }
+      var p = place(e), button = e.pointerType === "touch" ? 0 : jadeButton(e.button);
+      input(12, function (b) { b.setUint8(1, kind); b.setInt32(2, p[0], true); b.setInt32(6, p[1], true); b.setUint8(10, button); b.setUint8(11, e.buttons & 31); b.setUint8(12, modifiers(e)); });
+    };
+  }
+  canvas.addEventListener("pointerdown", press(2));
+  canvas.addEventListener("pointerup", press(3));
+  canvas.addEventListener("pointerleave", function () { input(1, function (b) { b.setUint8(1, 4); }); });
+  canvas.addEventListener("contextmenu", function (e) { e.preventDefault(); });
+  canvas.addEventListener("wheel", function (e) {
+    e.preventDefault();
+    var per = e.deltaMode === 1 ? 3 : e.deltaMode === 2 ? 1 : 100;
+    var p = place(e);
+    input(18, function (b) { b.setUint8(1, 5); b.setInt32(2, p[0], true); b.setInt32(6, p[1], true); b.setFloat32(10, -e.deltaX / per, true); b.setFloat32(14, -e.deltaY / per, true); b.setUint8(18, modifiers(e)); });
+  }, { passive: false });
+  // The browser's own keys go to the browser: reloading, full screen, its tools.
+  function browsers(e) { return e.code === "F5" || e.code === "F11" || e.code === "F12" || ((e.ctrlKey || e.metaKey) && e.shiftKey && e.code === "KeyI"); }
+  function key(kind) {
+    return function (e) {
+      if (browsers(e)) return;
+      e.preventDefault();
+      startSound();
+      var letter = e.key.length === 1 || (e.key.length === 2 && e.key.codePointAt(0) > 0xFFFF) ? e.key.toUpperCase().codePointAt(0) : 0;
+      input(8, function (b) { b.setUint8(1, kind); b.setUint8(2, keyOf(e.code)); b.setUint32(3, letter, true); b.setUint8(7, modifiers(e)); b.setUint8(8, e.repeat ? 1 : 0); });
+      if (kind === 6 && letter !== 0 && !e.ctrlKey && !e.metaKey) {
+        var t = new TextEncoder().encode(e.key);
+        input(3 + t.length, function (b) { b.setUint8(1, 8); b.setUint16(2, t.length, true); new Uint8Array(b.buffer).set(t, 4); });
+      }
+    };
+  }
+  canvas.addEventListener("keydown", key(6));
+  canvas.addEventListener("keyup", key(7));
+  window.addEventListener("focus", function () { input(2, function (b) { b.setUint8(1, 9); b.setUint8(2, 1); }); });
+  window.addEventListener("blur", function () { input(2, function (b) { b.setUint8(1, 9); b.setUint8(2, 0); }); });
+  document.addEventListener("fullscreenchange", function () { input(2, function (b) { b.setUint8(1, 11); b.setUint8(2, document.fullscreenElement ? 2 : 0); }); });
+  function resized() {
+    input(17, function (b) { b.setUint8(1, 10); b.setInt32(2, canvas.width, true); b.setInt32(6, canvas.height, true); b.setFloat64(10, scaleNow(), true); });
+  }
+
+  // ---- Controllers: the standard mapping's, as Frostfang names them ----
+  var padsSent = "";
+  function pads() {
+    if (!navigator.getGamepads) return;
+    var list = navigator.getGamepads(), parts = [], key = "";
+    // Frostfang's PadButton: south, east, west, north, back, start, guide, sticks, shoulders, up, down, left, right.
+    var order = [0, 1, 2, 3, 8, 9, 16, 10, 11, 4, 5, 12, 13, 14, 15];
+    for (var i = 0; i < list.length && i < 8; i++) {
+      var g = list[i];
+      if (!g || !g.connected) continue;
+      var held = 0;
+      for (var k = 0; k < order.length; k++) if (g.buttons[order[k]] && g.buttons[order[k]].pressed) held |= 1 << k;
+      var axes = [g.axes[0] || 0, g.axes[1] || 0, g.axes[2] || 0, g.axes[3] || 0, g.buttons[6] ? g.buttons[6].value : 0, g.buttons[7] ? g.buttons[7].value : 0];
+      parts.push({ place: i, name: g.id.substring(0, 60), held: held, axes: axes });
+      key += i + ":" + held + ":" + axes.map(function (a) { return a.toFixed(3); }).join(",") + ";";
+    }
+    if (key === padsSent) return;
+    padsSent = key;
+    var names = parts.map(function (p) { return new TextEncoder().encode(p.name); });
+    var size = 2;
+    for (var j = 0; j < parts.length; j++) size += 3 + names[j].length + 4 + 24;
+    var b = new DataView(new ArrayBuffer(size)), u = new Uint8Array(b.buffer), at = 2;
+    b.setUint8(0, 5);
+    b.setUint8(1, parts.length);
+    for (var j = 0; j < parts.length; j++) {
+      b.setUint8(at, parts[j].place); b.setUint8(at + 1, 1); b.setUint8(at + 2, names[j].length);
+      u.set(names[j], at + 3);
+      at += 3 + names[j].length;
+      b.setUint32(at, parts[j].held, true);
+      at += 4;
+      for (var a = 0; a < 6; a++, at += 4) b.setFloat32(at, parts[j].axes[a], true);
+    }
+    send(b.buffer);
+  }
+
+  // ---- Sound: 16-bit stereo at 48,000 a second, kept a little ahead ----
+  var audio = null, worklet = null, waiting = [];
+  var processor = "class FfSound extends AudioWorkletProcessor {\n" +
+    "  constructor() { super(); this.ring = new Float32Array(48000 * 2); this.read = 0; this.held = 0; this.started = false;\n" +
+    "    this.port.onmessage = (m) => { const s = new Int16Array(m.data); const n = this.ring.length;\n" +
+    "      if (this.held + s.length > n) { this.read = (this.read + (this.held + s.length - n)) % n; this.held = n - s.length; }\n" +
+    "      let w = (this.read + this.held) % n; for (let i = 0; i < s.length; i++) { this.ring[w] = s[i] / 32768; w = (w + 1) % n; } this.held += s.length; }; }\n" +
+    "  process(inputs, outputs) { const out = outputs[0], l = out[0], r = out[1] || out[0], n = this.ring.length;\n" +
+    "    if (!this.started && this.held >= 48000 * 2 * 0.06) this.started = true;\n" +
+    "    if (!this.started || this.held < l.length * 2) { l.fill(0); r.fill(0); if (this.held < l.length * 2) this.started = false; return true; }\n" +
+    "    if (this.held > 48000 * 2 * 0.25) { const skip = this.held - 48000 * 2 * 0.1; this.read = (this.read + skip - skip % 2) % n; this.held -= skip - skip % 2; }\n" +
+    "    for (let i = 0; i < l.length; i++) { l[i] = this.ring[this.read]; r[i] = this.ring[(this.read + 1) % n]; this.read = (this.read + 2) % n; } this.held -= l.length * 2; return true; } }\n" +
+    "registerProcessor('ff-sound', FfSound);\n";
+  function startSound() {
+    if (audio) { if (audio.state === "suspended") audio.resume(); return; }
+    var Context = window.AudioContext || window.webkitAudioContext;
+    if (!Context) return;
+    try { audio = new Context({ sampleRate: 48000, latencyHint: "interactive" }); } catch (e) { return; }
+    if (!audio.audioWorklet) return;
+    var url = URL.createObjectURL(new Blob([processor], { type: "application/javascript" }));
+    audio.audioWorklet.addModule(url).then(function () {
+      worklet = new AudioWorkletNode(audio, "ff-sound", { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
+      worklet.connect(audio.destination);
+      for (var i = 0; i < waiting.length; i++) worklet.port.postMessage(waiting[i], [waiting[i]]);
+      waiting = [];
+    });
+  }
+  function sound(data) {
+    var samples = data.slice(1);
+    if (worklet) worklet.port.postMessage(samples, [samples]);
+    else if (audio) { waiting.push(samples); if (waiting.length > 20) waiting.shift(); }
+  }
+})();
+"""

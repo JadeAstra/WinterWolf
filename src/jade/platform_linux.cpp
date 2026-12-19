@@ -2182,6 +2182,8 @@ void LinuxWindow::swapBuffers() {
 }  // namespace
 
 Platform* Platform::get(std::string& error) {
+    Platform* other = nullptr;
+    if (overriddenPlatform(other, error)) return other;
     static std::string failure;
     static bool tried = false;
     if (!tried) {

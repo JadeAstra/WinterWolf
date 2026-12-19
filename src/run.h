@@ -89,6 +89,8 @@ extern const bool kFrostfangLinked;
 bool frostfangCodePresent();
 // Frostfang's sound (.wwa; jadegate-plan.html, part E6), likewise: a game that plays none is without it.
 bool frostfangSoundPresent();
+// Its serving to browsers (.wwr; plans/browser-plan.html, part W1): in ff.exe, and in no program it builds.
+bool frostfangServePresent();
 // The libraries ww carries beyond lib/'s own (embed_lib.cmake): in ff.exe, Frostfang's; none in ww.exe.
 struct LibraryPack {
     const unsigned char* source = nullptr;

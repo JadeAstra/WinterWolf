@@ -547,7 +547,15 @@ public:
         }
         currentDc = helperDc;
         const char* missing = nullptr;
-        if (!loadGl([](const char* name) -> void* { return reinterpret_cast<void*>(wglGetProcAddress(name)); }, missing)) {
+        if (!loadGl(
+                [](const char* name) -> void* {
+                    // OpenGL 1.1's functions are not the driver's to give: Windows' own library has them.
+                    void* found = reinterpret_cast<void*>(wglGetProcAddress(name));
+                    const auto n = reinterpret_cast<intptr_t>(found);
+                    if (n == 0 || n == 1 || n == 2 || n == 3 || n == -1) found = reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"opengl32.dll"), name));
+                    return found;
+                },
+                missing)) {
             error = std::string("the OpenGL driver lacks ") + missing;
             return false;
         }
@@ -1382,6 +1390,8 @@ LRESULT WinWindow::handle(UINT message, WPARAM wParam, LPARAM lParam) {
 }  // namespace
 
 Platform* Platform::get(std::string& error) {
+    Platform* other = nullptr;
+    if (overriddenPlatform(other, error)) return other;
     static std::string failure;
     static bool tried = false;
     if (!tried) {
@@ -1402,6 +1412,8 @@ Platform* Platform::get(std::string& error) {
 namespace ww::jade {
 
 Platform* Platform::get(std::string& error) {
+    Platform* other = nullptr;
+    if (overriddenPlatform(other, error)) return other;
     error = "windows are there on Windows only so far";
     return nullptr;
 }

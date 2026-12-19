@@ -41,6 +41,7 @@ struct Audio {
     std::string mode, name;
     int rate = 0, block = 0;
     bool silent = false;
+    void (*remote)(const float*, int) = nullptr;  // served to browsers: where the blocks go
     std::thread* thread = nullptr;
     std::atomic<bool> quit{false};
 };
@@ -57,6 +58,22 @@ void setInfo(const std::string& mode, const std::string& name, int rate, int blo
     a.name = name;
     a.rate = rate;
     a.block = block;
+}
+
+// Served to browsers: blocks of 10 ms mixed at their time, each given to `sink` for the pages.
+void runRemote(void (*sink)(const float*, int)) {
+    Audio& a = audio();
+    constexpr int kRate = 48000, kBlock = 480;
+    setInfo("remote", "the browsers the game is served to", kRate, kBlock);
+    mixer().setRate(kRate);
+    float buffer[2 * kBlock];
+    auto next = std::chrono::steady_clock::now();
+    while (!a.quit.load()) {
+        mixer().mix(buffer, kBlock);
+        sink(buffer, kBlock);
+        next += std::chrono::milliseconds(10);
+        std::this_thread::sleep_until(next);
+    }
 }
 
 // No card: blocks of 10 ms mixed at their time, for `seconds` (forever where negative).
@@ -315,8 +332,11 @@ void start() {
         if (a.mixer == nullptr) a.mixer = new Mixer(48000);
     }
     const bool silent = a.silent;
-    a.thread = new std::thread([silent] {
-        if (silent)
+    auto* remote = a.remote;
+    a.thread = new std::thread([silent, remote] {
+        if (remote != nullptr && !silent)
+            runRemote(remote);
+        else if (silent)
             runSilent("none (a sandbox hears nothing)", -1);
         else
             runDevice();
@@ -348,6 +368,12 @@ void setSilent(bool silent) {
     Audio& a = audio();
     std::lock_guard<std::mutex> hold(a.lock);
     a.silent = a.silent || silent;
+}
+
+void setRemote(void (*sink)(const float* samples, int frames)) {
+    Audio& a = audio();
+    std::lock_guard<std::mutex> hold(a.lock);
+    a.remote = sink;
 }
 
 }  // namespace frostfang::sound

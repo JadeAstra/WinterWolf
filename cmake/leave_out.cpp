@@ -282,6 +282,9 @@ int main(int argc, char** argv) {
             // Frostfang's C++ draws through Jade's (src/frostfang/draw.cpp): a program keeps Jade's
             // window and text engine whenever it keeps Frostfang (command.cpp, as it builds one).
             if (parts[o.part] == ".wwq" && parts[found->second] == ".wwt") continue;
+            // Frostfang's serving to browsers (src/frostfang/serve) is kept by no built program: it runs
+            // in ff.exe alone, which has every part, and reaches into Jade's, Frostfang's and its sound.
+            if (parts[o.part] == ".wwr") continue;
             std::fprintf(stderr, "leave_out: %s (%s) needs %s of %s, which a built program may be without\n", o.from.filename().string().c_str(),
                          parts[o.part].c_str(), symbol.c_str(), parts[found->second].c_str());
             return 1;

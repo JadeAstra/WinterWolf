@@ -677,9 +677,10 @@ void registerJade(VM& vm) {
 
     // ---- Windows ----
 
-    // windowCreate(title, width, height, resizable, dialog, owner or 0, scale or 0): a window,
-    // not yet shown. The size is of what can be drawn on, in layout units.
-    def("windowCreate", 7, 7, [](VM& vm, int, Value* args) -> Value {
+    // windowCreate(title, width, height, resizable, dialog, owner or 0, scale or 0, viewer = 0): a
+    // window, not yet shown. The size is of what can be drawn on, in layout units. `viewer`: served to
+    // browsers, whose canvas it is (0: the one the program was started for).
+    def("windowCreate", 7, 8, [](VM& vm, int argc, Value* args) -> Value {
         Renderer& r = need(vm);
         jade::WindowSettings settings;
         settings.title = vm.toStr(args[0], "title");
@@ -688,6 +689,7 @@ void registerJade(VM& vm) {
         settings.resizable = args[3].truthy();
         settings.dialog = args[4].truthy();
         settings.scale = vm.toNumber(args[6], "scale");
+        if (argc > 7) settings.viewer = vm.toInt32(args[7], "viewer");
         PlatformWindow* owner = nullptr;
         const int64_t ownerId = vm.toInt(args[5], "owner");
         if (ownerId != 0) owner = windowOf(vm, args[5]).native.get();
@@ -699,6 +701,7 @@ void registerJade(VM& vm) {
         if (window.native == nullptr) throw vm.runtimeError(Thrown::IllegalStateException, "the window cannot be made: " + error);
         window.surface = r.createSurface(std::max(window.native->width(), 1), std::max(window.native->height(), 1));
         if (window.surface == 0) throw vm.runtimeError(Thrown::IllegalStateException, "the window is too large to draw");
+        window.native->setSurface(window.surface);
         window.native->onEvent = [id](const RawEvent& event) { deliver(id, event); };
         window.native->onExpose = [id] {
             auto found = state().windows.find(id);
@@ -856,6 +859,28 @@ void registerJade(VM& vm) {
         Window& window = windowOf(vm, args[0]);
         return pairOf(vm, {Value::number(window.native->refreshRate()), Value::boolean(window.native->swapWaits()),
                            Value::integer(window.native->frameState())});
+    });
+    // ---- Served to browsers (Frostfang, plans/browser-plan.html, part W1): nothing elsewhere ----
+    // windowServed(window): [the viewer whose canvas it is (0 for a window of the system's), whether
+    // that viewer's page is ready for another frame].
+    def("windowServed", 1, 1, [](VM& vm, int, Value* args) -> Value {
+        Window& window = windowOf(vm, args[0]);
+        return pairOf(vm, {Value::integer(window.native->viewerNumber()), Value::boolean(window.native->readyForFrame())});
+    });
+    // served(): whether the program is served to browsers (`ff serve`), its windows their canvases.
+    def("served", 0, 0, [](VM& vm, int, Value*) -> Value {
+        std::string error;
+        Platform* platform = Platform::get(error);
+        return Value::boolean(platform != nullptr && platform->remote());
+    });
+    // serveShared(): the program takes every browser that opens the page, each a viewer that comes
+    // to the dispatcher as ("viewer", number, 1) and goes as ("viewer", number, 0).
+    def("serveShared", 0, 0, [](VM& vm, int, Value*) -> Value {
+        Platform& platform = need(vm).platform();
+        if (!platform.remote()) return Value::boolean(false);
+        platform.onViewer = [](int viewer, bool joined) { dispatch(0, "viewer", viewer, joined ? 1 : 0); };
+        platform.shareViewers();
+        return Value::boolean(true);
     });
     // waitUntil(nanos): waits for the system's events, or until Native.nanoTime reads `nanos`, to a
     // fraction of a millisecond; the program's other threads run meanwhile.

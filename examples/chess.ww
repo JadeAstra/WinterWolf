@@ -1,0 +1,853 @@
+// Chess, for two at one window or for any number of browsers (plans/browser-plan.html, part W1).
+//
+//   ff examples/chess.ww                   one window plays both sides
+//   ff serve examples/chess.ww             http://127.0.0.1:8080/ : the first browser plays white, the
+//                                          second black, and the rest watch
+//
+// Drag a piece, or click it and then where it goes; the squares it may go to are marked. A pawn that
+// reaches the last rank asks what it becomes. Every rule is kept: castling, en passant, promotion,
+// check, checkmate and stalemate, and the draws by the fifty-move rule, by the same position a third
+// time, and by too little left to mate with. F turns the board; N starts a new game once one is over
+// (the players change colours).
+//
+// Served, the game takes every browser (game.served): each has a window of its own, drawn for it
+// (drawFor: black's board is turned), and input of its own. A player who leaves keeps the seat for
+// a minute, while the game is going on; then it is the first watcher's, or the next to come.
+import Jade.*
+import Frostfang.*
+import Frostfang.Sound.*
+
+// ---- The rules ----
+
+val pawn = 1
+val knight = 2
+val bishop = 3
+val rook = 4
+val queen = 5
+val king = 6
+val black = 8                     // added to a piece's kind for black's
+val white = 0
+
+val fileNames = ["a", "b", "c", "d", "e", "f", "g", "h"]
+val letters = ["", "", "N", "B", "R", "Q", "K"]
+val knightSteps = [[1, 2], [2, 1], [2, -1], [1, -2], [-1, -2], [-2, -1], [-2, 1], [-1, 2]]
+val kingSteps = [[1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1], [0, -1], [1, -1]]
+val straight = [[1, 0], [-1, 0], [0, 1], [0, -1]]
+val diagonal = [[1, 1], [1, -1], [-1, 1], [-1, -1]]
+
+fun sideOf(piece : int) : int => piece >= black ? 1 : 0
+fun kindOf(piece : int) : int => piece & 7
+fun squareName(square : int) : string => fileNames[square & 7] + "${(square >> 3) + 1}"
+
+data Move(val from : int, val to : int, val promotion : int)
+
+// A position: the squares from a1 (0) to h8 (63), a rank at a time, and what else the rules need.
+class Position {
+  val board : List<int>
+  var turn = 0                    // 0 white to move, 1 black
+  var castling = 15               // 1 white short, 2 white long, 4 black short, 8 black long
+  var enPassant = -1              // the square a pawn has just passed over
+  var halfMoves = 0               // since a capture or a pawn's move, for the fifty-move rule
+  var moveNumber = 1
+
+  fun init(board : List<int>) {
+    this.board = board
+  }
+
+  static {
+    fun start() : Position {
+      val b = List(64) { 0 }
+      val back = [rook, knight, bishop, queen, king, bishop, knight, rook]
+      for (f in 0..<8) {
+        b[f] = back[f]
+        b[8 + f] = pawn
+        b[48 + f] = pawn + black
+        b[56 + f] = back[f] + black
+      }
+      return Position(b)
+    }
+  }
+
+  fun copy() : Position {
+    val p = Position(board.toList())
+    p.turn = turn
+    p.castling = castling
+    p.enPassant = enPassant
+    p.halfMoves = halfMoves
+    p.moveNumber = moveNumber
+    return p
+  }
+
+  // What makes two positions the same for the rule of three: the pieces, who is to move, the castling
+  // still allowed, and an en passant capture only where a pawn could make it.
+  fun key() : string {
+    var ep = -1
+    if (enPassant >= 0) {
+      val f = enPassant & 7
+      val from = turn == 0 ? enPassant - 8 : enPassant + 8
+      val mine = pawn + (turn == 0 ? 0 : black)
+      if ((f > 0 and board[from - 1] == mine) or (f < 7 and board[from + 1] == mine)) { ep = enPassant }
+    }
+    return board.join(",") + "|$turn|$castling|$ep"
+  }
+
+  fun kingOf(side : int) : int {
+    val k = king + (side == 0 ? 0 : black)
+    return board.indexOf(k)
+  }
+
+  // Whether `square` is attacked by `side`'s pieces.
+  fun attacked(square : int, side : int) : bool {
+    val f = square & 7
+    val r = square >> 3
+    val add = side == 0 ? 0 : black
+    // Pawns: white's attack upwards, so one is below the square.
+    val pr = side == 0 ? r - 1 : r + 1
+    if (pr >= 0 and pr < 8) {
+      if (f > 0 and board[pr * 8 + f - 1] == pawn + add) { return true }
+      if (f < 7 and board[pr * 8 + f + 1] == pawn + add) { return true }
+    }
+    for (s in knightSteps) {
+      val nf = f + s[0]
+      val nr = r + s[1]
+      if (nf >= 0 and nf < 8 and nr >= 0 and nr < 8 and board[nr * 8 + nf] == knight + add) { return true }
+    }
+    for (s in kingSteps) {
+      val nf = f + s[0]
+      val nr = r + s[1]
+      if (nf >= 0 and nf < 8 and nr >= 0 and nr < 8 and board[nr * 8 + nf] == king + add) { return true }
+    }
+    if (slidesTo(f, r, straight, rook + add, queen + add)) { return true }
+    return slidesTo(f, r, diagonal, bishop + add, queen + add)
+  }
+
+  private fun slidesTo(f : int, r : int, ways : view List<List<int>>, one : int, other : int) : bool {
+    for (w in ways) {
+      var nf = f + w[0]
+      var nr = r + w[1]
+      while (nf >= 0 and nf < 8 and nr >= 0 and nr < 8) {
+        val p = board[nr * 8 + nf]
+        if (p != 0) {
+          if (p == one or p == other) { return true }
+          break
+        }
+        nf += w[0]
+        nr += w[1]
+      }
+    }
+    return false
+  }
+
+  fun inCheck(side : int) : bool => attacked(kingOf(side), 1 - side)
+
+  // Every move the side to move may make.
+  fun legalMoves() : List<Move> {
+    val out : List<Move> = []
+    for (m in possibleMoves()) {
+      if (!after(m).inCheck(turn)) { out.add(m) }
+    }
+    return out
+  }
+
+  // The moves the pieces can make, before it is asked whether they leave the king in check.
+  private fun possibleMoves() : List<Move> {
+    val moves : List<Move> = []
+    val me = turn
+    for (sq in 0..<64) {
+      val piece = board[sq]
+      if (piece == 0 or sideOf(piece) != me) { continue }
+      val kind = kindOf(piece)
+      val f = sq & 7
+      val r = sq >> 3
+      if (kind == pawn) {
+        val dir = me == 0 ? 1 : -1
+        val r1 = r + dir
+        val last = r1 == (me == 0 ? 7 : 0)
+        val one = r1 * 8 + f
+        if (board[one] == 0) {
+          pawnMove(moves, sq, one, last)
+          if (r == (me == 0 ? 1 : 6) and board[one + dir * 8] == 0) { moves.add(Move(sq, one + dir * 8, 0)) }
+        }
+        for (df in [-1, 1]) {
+          val nf = f + df
+          if (nf < 0 or nf > 7) { continue }
+          val t = r1 * 8 + nf
+          val target = board[t]
+          if ((target != 0 and sideOf(target) != me) or t == enPassant) { pawnMove(moves, sq, t, last) }
+        }
+      } else if (kind == knight or kind == king) {
+        for (s in kind == knight ? knightSteps : kingSteps) {
+          val nf = f + s[0]
+          val nr = r + s[1]
+          if (nf < 0 or nf > 7 or nr < 0 or nr > 7) { continue }
+          val t = nr * 8 + nf
+          if (board[t] == 0 or sideOf(board[t]) != me) { moves.add(Move(sq, t, 0)) }
+        }
+        if (kind == king) { castlings(moves, sq) }
+      } else {
+        val ways : List<List<int>> = []
+        if (kind != bishop) { ways.addAll(straight) }
+        if (kind != rook) { ways.addAll(diagonal) }
+        for (w in ways) {
+          var nf = f + w[0]
+          var nr = r + w[1]
+          while (nf >= 0 and nf < 8 and nr >= 0 and nr < 8) {
+            val t = nr * 8 + nf
+            if (board[t] != 0) {
+              if (sideOf(board[t]) != me) { moves.add(Move(sq, t, 0)) }
+              break
+            }
+            moves.add(Move(sq, t, 0))
+            nf += w[0]
+            nr += w[1]
+          }
+        }
+      }
+    }
+    return moves
+  }
+
+  private fun pawnMove(moves : List<Move>, from : int, to : int, last : bool) {
+    if (last) {
+      for (k in [queen, rook, bishop, knight]) { moves.add(Move(from, to, k)) }
+    } else {
+      moves.add(Move(from, to, 0))
+    }
+  }
+
+  // Castling: the king and rook unmoved, the squares between empty, and the king not in check, nor
+  // passing over a square attacked (where it lands is asked with every other move).
+  private fun castlings(moves : List<Move>, sq : int) {
+    val home = turn == 0 ? 4 : 60
+    if (sq != home or inCheck(turn)) { return }
+    val them = 1 - turn
+    val short = turn == 0 ? 1 : 4
+    val long = turn == 0 ? 2 : 8
+    if ((castling & short) != 0 and board[home + 1] == 0 and board[home + 2] == 0 and !attacked(home + 1, them)) {
+      moves.add(Move(home, home + 2, 0))
+    }
+    if ((castling & long) != 0 and board[home - 1] == 0 and board[home - 2] == 0 and board[home - 3] == 0 and !attacked(home - 1, them)) {
+      moves.add(Move(home, home - 2, 0))
+    }
+  }
+
+  // The position once `m` is made.
+  fun after(m : Move) : Position {
+    val p = copy()
+    val piece = board[m.from]
+    val kind = kindOf(piece)
+    val taken = board[m.to]
+    p.board[m.from] = 0
+    p.board[m.to] = m.promotion != 0 ? m.promotion + (turn == 0 ? 0 : black) : piece
+    if (kind == pawn and m.to == enPassant) { p.board[turn == 0 ? m.to - 8 : m.to + 8] = 0 }
+    if (kind == king and Math.abs(m.to - m.from) == 2) {
+      val short = m.to > m.from
+      val rookFrom = short ? m.from + 3 : m.from - 4
+      val rookTo = short ? m.from + 1 : m.from - 1
+      p.board[rookTo] = p.board[rookFrom]
+      p.board[rookFrom] = 0
+    }
+    for (sq in [m.from, m.to]) {
+      if (sq == 4) { p.castling = p.castling & ~3 }
+      if (sq == 60) { p.castling = p.castling & ~12 }
+      if (sq == 7) { p.castling = p.castling & ~1 }
+      if (sq == 0) { p.castling = p.castling & ~2 }
+      if (sq == 63) { p.castling = p.castling & ~4 }
+      if (sq == 56) { p.castling = p.castling & ~8 }
+    }
+    p.enPassant = kind == pawn and Math.abs(m.to - m.from) == 16 ? (m.from + m.to) / 2 : -1
+    p.halfMoves = kind == pawn or taken != 0 ? 0 : halfMoves + 1
+    if (turn == 1) { p.moveNumber = moveNumber + 1 }
+    p.turn = 1 - turn
+    return p
+  }
+
+  // Whether neither side has enough left to mate with: kings alone, or with one bishop or knight.
+  fun tooLittle() : bool {
+    var minors = 0
+    for (p in board) {
+      val k = kindOf(p)
+      if (k == pawn or k == rook or k == queen) { return false }
+      if (k == bishop or k == knight) { minors += 1 }
+    }
+    return minors <= 1
+  }
+
+  // `m` as written down (Nf3, exd5, O-O, e8=Q+, Qh4#), `legal` this position's moves.
+  fun written(m : Move, legal : view List<Move>) : string {
+    val piece = board[m.from]
+    val kind = kindOf(piece)
+    var text = ""
+    if (kind == king and Math.abs(m.to - m.from) == 2) {
+      text = m.to > m.from ? "O-O" : "O-O-O"
+    } else {
+      val takes = board[m.to] != 0 or (kind == pawn and m.to == enPassant)
+      if (kind == pawn) {
+        if (takes) { text = fileNames[m.from & 7] }
+      } else {
+        text = letters[kind]
+        val others = legal.filter { it.to == m.to and it.from != m.from and board[it.from] == piece }
+        if (others.isNotEmpty()) {
+          val sameFile = others.any { (it.from & 7) == (m.from & 7) }
+          val sameRank = others.any { (it.from >> 3) == (m.from >> 3) }
+          if (!sameFile) {
+            text += fileNames[m.from & 7]
+          } else if (!sameRank) {
+            text += "${(m.from >> 3) + 1}"
+          } else {
+            text += squareName(m.from)
+          }
+        }
+      }
+      if (takes) { text += "x" }
+      text += squareName(m.to)
+      if (m.promotion != 0) { text += "=" + letters[m.promotion] }
+    }
+    val next = after(m)
+    if (next.inCheck(next.turn)) { text += next.legalMoves().isEmpty() ? "#" : "+" }
+    return text
+  }
+}
+
+// ---- The game being played ----
+
+var position = Position.start()
+var legal = position.legalMoves()
+val written : List<string> = []
+val seen : Map<string, int> = {:}
+var lastMove : Move? = null
+var result = ""                   // "", or 1-0, 0-1, ½-½
+var reason = ""
+seen[position.key()] = 1
+
+fun newGame() {
+  position = Position.start()
+  legal = position.legalMoves()
+  written.clear()
+  seen.clear()
+  seen[position.key()] = 1
+  lastMove = null
+  result = ""
+  reason = ""
+}
+
+fun play(m : Move) {
+  val text = position.written(m, legal)
+  val taken = position.board[m.to] != 0 or (kindOf(position.board[m.from]) == pawn and m.to == position.enPassant)
+  position = position.after(m)
+  legal = position.legalMoves()
+  written.add(text)
+  lastMove = m
+  val key = position.key()
+  seen[key] = (seen[key] ?: 0) + 1
+  val check = position.inCheck(position.turn)
+  if (legal.isEmpty()) {
+    if (check) {
+      result = position.turn == 0 ? "0-1" : "1-0"
+      reason = "checkmate"
+    } else {
+      result = "½-½"
+      reason = "stalemate"
+    }
+  } else if (position.halfMoves >= 100) {
+    result = "½-½"
+    reason = "fifty moves with no capture and no pawn moved"
+  } else if ((seen[key] ?: 0) >= 3) {
+    result = "½-½"
+    reason = "the same position a third time"
+  } else if (position.tooLittle()) {
+    result = "½-½"
+    reason = "too little left to mate with"
+  }
+  if (result != "") {
+    ended.play()
+  } else if (check) {
+    checked.play()
+  } else if (taken) {
+    capture.play()
+  } else {
+    moved.play()
+  }
+}
+
+fun resign(side : int) {
+  if (result != "") { return }
+  result = side == 0 ? "0-1" : "1-0"
+  reason = side == 0 ? "white resigned" : "black resigned"
+  ended.play()
+}
+
+// ---- Sounds, made of numbers as the game starts ----
+
+val moved = Sound.ofSamples(run {
+  val s = Synth.noise(0.07, volume = 0.22, smooth = 0.85, attack = 0.001, decay = 60.0)
+  Synth.add(s, Synth.tone(180, 0.07, Wave.sine, volume = 0.18, decay = 50.0), at = 0.0)
+  s
+})
+val capture = Sound.ofSamples(run {
+  val s = Synth.noise(0.12, volume = 0.3, smooth = 0.75, attack = 0.001, decay = 35.0)
+  Synth.add(s, Synth.tone(120, 0.12, Wave.sine, volume = 0.25, decay = 30.0), at = 0.0)
+  Synth.add(s, Synth.noise(0.06, volume = 0.18, smooth = 0.85, attack = 0.001, decay = 60.0), at = 0.045)
+  s
+})
+val checked = Sound.ofSamples(run {
+  val s = Synth.silence(0.5)
+  Synth.add(s, Synth.tone(Synth.note(7), 0.3, Wave.triangle, volume = 0.12, decay = 9.0), at = 0.0)
+  Synth.add(s, Synth.tone(Synth.note(12), 0.35, Wave.triangle, volume = 0.12, decay = 8.0), at = 0.1)
+  s
+})
+val ended = Sound.ofSamples(run {
+  val s = Synth.silence(1.4)
+  for (i in 0..<3) { Synth.add(s, Synth.tone(Synth.note([0, 4, 7][i]), 1.0, Wave.sine, volume = 0.1, decay = 3.0), at = i * 0.12) }
+  s
+})
+
+// ---- The pieces, drawn in a box 100 across, made once ----
+
+fun shape(d : string) : Path => Path.parse(d)
+val wideBase = shape("M24 78 L76 78 Q81 84 78 90 L22 90 Q19 84 24 78 Z")
+val pieceShapes : Map<int, Path> = {:}
+pieceShapes[pawn] = Path.unionOf([Oval(38.0, 14.0, 24.0, 24.0), shape("M35 39 L65 39 L60 46 L40 46 Z"),
+                      shape("M42 46 Q41 64 31 78 L69 78 Q59 64 58 46 Z"), wideBase])
+pieceShapes[rook] = Path.unionOf([wideBase, shape("M33 78 L67 78 L63 40 L37 40 Z"),
+                      shape("M27 41 L73 41 L73 16 L63 16 L63 24 L55 24 L55 16 L45 16 L45 24 L37 24 L37 16 L27 16 Z")])
+pieceShapes[knight] = shape("M27 90 L77 90 L75 78 L67 78 Q71 56 65 40 Q59 22 46 17 L43 8 L37 19 Q25 27 21 43 L19 53 Q21 61 30 58 L41 50 Q45 55 42 61 Q33 70 31 78 L25 78 Z")
+            .subtract(Oval(35.0, 29.0, 7.0, 7.0))
+pieceShapes[bishop] = Path.unionOf([wideBase, shape("M38 78 Q44 62 42 51 L58 51 Q56 62 62 78 Z"), shape("M34 51 L66 51 L63 44 L37 44 Z"),
+                        shape("M50 11 Q71 28 62 44 L38 44 Q29 28 50 11 Z").subtract(shape("M53 20 L59 23 L50 37 L45 34 Z")),
+                        Oval(45.0, 3.0, 10.0, 10.0)])
+pieceShapes[queen] = Path.unionOf([wideBase, shape("M34 78 L66 78 L60 46 L40 46 Z"),
+                       shape("M29 47 L71 47 L78 21 L64 36 L58 15 L50 34 L42 15 L36 36 L22 21 Z"),
+                       Oval(18.0, 16.0, 9.0, 9.0), Oval(38.0, 9.0, 9.0, 9.0), Oval(53.0, 9.0, 9.0, 9.0), Oval(73.0, 16.0, 9.0, 9.0)])
+pieceShapes[king] = Path.unionOf([wideBase, shape("M34 78 L66 78 L60 46 L40 46 Z"),
+                      shape("M30 47 L70 47 Q79 31 65 26 Q56 23 50 32 Q44 23 35 26 Q21 31 30 47 Z"),
+                      shape("M47 3 L53 3 L53 9 L59 9 L59 15 L53 15 L53 27 L47 27 L47 15 L41 15 L41 9 L47 9 Z")])
+
+fun drawShape(canvas : Canvas, piece : int, x : float, y : float, size : float) {
+  val path = pieceShapes[kindOf(piece)]!!
+  val s = size / 100.0
+  val placed = path.transformed(Transform(s, 0.0, 0.0, s, x, y))
+  val dark = sideOf(piece) == 1
+  canvas.color = dark ? Color(40, 38, 44) : Color(250, 247, 240)
+  canvas.fill(placed)
+  canvas.color = dark ? Color(200, 196, 188) : Color(30, 28, 32)
+  canvas.lineWidth = Math.max(1.0, size / 42.0)
+  canvas.draw(placed)
+}
+
+// Each piece drawn once at each size it is shown at, and the picture drawn after: filling and
+// outlining 32 paths every frame took 26 ms a frame.
+val pieceImages : Map<string, Image> = {:}
+fun drawPiece(canvas : Canvas, piece : int, x : float, y : float, size : float) {
+  val pixels = Math.max(8, Math.round(size * canvas.scale.toFloat()).toInt())
+  val key = "$piece:$pixels"
+  var image = pieceImages[key]
+  if (image == null) {
+    if (pieceImages.size > 96) { pieceImages.clear() }
+    val made = Image(pixels, pixels)
+    drawShape(made.canvas(), piece, 0.0, 0.0, pixels.toFloat())
+    pieceImages[key] = made
+    image = made
+  }
+  canvas.draw(image!!, x, y, size, size)
+}
+
+// ---- Who plays: seats, and those who watch ----
+
+class Seat(val side : int) {
+  var holder : Viewer? = null
+  var awayFor = 0.0               // seconds the seat is still kept for one who left
+}
+
+val seats = [Seat(0), Seat(1)]
+val watching : List<Viewer> = []
+val local = !ServedToBrowsers.active
+var only : Viewer? = null         // not served: the one window plays both sides
+
+// What each viewer is doing with the pointer.
+class Hand {
+  var selected = -1
+  var dragging = false
+  var x = 0.0
+  var y = 0.0
+  var choosing : Move? = null     // a pawn's promotion waiting for its piece
+  var turned : bool? = null       // F: the board turned, unlike the viewer's side
+}
+val hands : Map<int, Hand> = {:}
+fun handOf(v : Viewer) : Hand => hands[v.number] ?: run {
+  val h = Hand()
+  hands[v.number] = h
+  h
+}
+
+fun sidesOf(v : Viewer) : List<int> {
+  if (local) { return [0, 1] }
+  val out : List<int> = []
+  for (s in seats) {
+    if (s.holder === v) { out.add(s.side) }
+  }
+  return out
+}
+fun canMove(v : Viewer) : bool => result == "" and sidesOf(v).contains(position.turn)
+
+fun seatFree(s : Seat) : bool => s.holder == null and s.awayFor <= 0
+fun fillSeats() {
+  for (s in seats) {
+    if (seatFree(s) and watching.isNotEmpty()) { s.holder = watching.removeAt(0) }
+  }
+}
+
+val game = Game("Chess", 1100, 760)
+game.background = Color(0x1E2228)
+game.pauseWhenUnfocused = false
+
+game.served { v ->
+  if (local) {
+    only = v
+  } else {
+    watching.add(v)
+    fillSeats()
+  }
+}
+
+game.left { v ->
+  hands.remove(v.number)
+  watching.remove(v)
+  for (s in seats) {
+    if (s.holder === v) {
+      s.holder = null
+      // Kept a minute while there is a game going on; at once otherwise.
+      s.awayFor = written.isNotEmpty() and result == "" ? 60.0 : 0.0
+    }
+  }
+  fillSeats()
+}
+
+// ---- Where things are, in a window of a given size ----
+
+class Layout(val width : float, val height : float, val turned : bool) {
+  val panelWidth = Math.max(200.0, Math.min(320.0, width * 0.3)).toFloat()
+  val square = Math.max(12.0, Math.floor(Math.min(height - 48.0, width - panelWidth - 72.0) / 8.0)).toFloat()
+  val left = 36.0
+  val top = Math.floor((height - square * 8) / 2).toFloat()
+  val panelX = left + square * 8 + 28
+
+  fun x(square : int) : float => left + (turned ? 7 - (square & 7) : (square & 7)) * this.square
+  fun y(square : int) : float => top + (turned ? (square >> 3) : 7 - (square >> 3)) * this.square
+  fun at(px : float, py : float) : int {
+    val col = Math.floor((px - left) / square).toInt()
+    val row = Math.floor((py - top) / square).toInt()
+    if (col < 0 or col > 7 or row < 0 or row > 7) { return -1 }
+    val f = turned ? 7 - col : col
+    val r = turned ? row : 7 - row
+    return r * 8 + f
+  }
+  // The four pieces a pawn may become, in a column from where it lands toward the board's middle.
+  fun choice(m : Move, i : int) : int {
+    val towardTop = y(m.to) < top + square * 4
+    val row = (y(m.to) - top) / square + (towardTop ? i : -i)
+    return row.toInt()
+  }
+  // Buttons in the panel: their places, from the bottom.
+  fun button(i : int) : List<float> => [panelX, height - 30 - 44.0 * (i + 1), panelWidth - 24, 34.0]
+}
+
+fun turnedFor(v : Viewer) : bool {
+  val h = handOf(v)
+  val sides = sidesOf(v)
+  val own = local ? false : sides.size == 1 and sides[0] == 1
+  return h.turned ?: own
+}
+
+fun layoutOf(v : Viewer) : Layout => Layout(v.window.width.toFloat(), v.window.height.toFloat(), turnedFor(v))
+
+// The buttons a viewer sees: what each says, and what it does.
+fun buttonsOf(v : Viewer) : List<string> {
+  val out : List<string> = ["Turn the board (F)"]
+  val sides = sidesOf(v)
+  if (result != "" and (local or sides.isNotEmpty())) { out.add("New game (N)") }
+  if (result == "" and written.isNotEmpty() and sides.size == 1) { out.add("Resign") }
+  return out
+}
+
+fun inside(b : view List<float>, x : float, y : float) : bool => x >= b[0] and x < b[0] + b[2] and y >= b[1] and y < b[1] + b[3]
+
+fun press(v : Viewer, h : Hand, l : Layout, x : float, y : float) {
+  val buttons = buttonsOf(v)
+  for (i in buttons.indices) {
+    if (inside(l.button(i), x, y)) {
+      act(v, buttons[i])
+      return
+    }
+  }
+  val pending = h.choosing
+  if (pending != null) {
+    h.choosing = null
+    for (i in 0..<4) {
+      val col = Math.floor((x - l.x(pending!!.to)) / l.square).toInt()
+      val row = Math.floor((y - l.top) / l.square).toInt()
+      if (col == 0 and row == l.choice(pending!!, i)) {
+        play(Move(pending!!.from, pending!!.to, [queen, rook, bishop, knight][i]))
+        return
+      }
+    }
+    return
+  }
+  val sq = l.at(x, y)
+  if (sq < 0) {
+    h.selected = -1
+    return
+  }
+  if (h.selected >= 0 and h.selected != sq and tryMove(v, h, h.selected, sq)) { return }
+  val piece = position.board[sq]
+  if (piece != 0 and sideOf(piece) == position.turn and canMove(v)) {
+    h.selected = sq
+    h.dragging = true
+    h.x = x
+    h.y = y
+  } else {
+    h.selected = -1
+  }
+}
+
+fun release(v : Viewer, h : Hand, l : Layout, x : float, y : float) {
+  if (!h.dragging) { return }
+  h.dragging = false
+  val sq = l.at(x, y)
+  if (sq >= 0 and sq != h.selected) { tryMove(v, h, h.selected, sq) }
+}
+
+// A move from `from` to `to`, if it is one; a promotion first asks for its piece.
+fun tryMove(v : Viewer, h : Hand, from : int, to : int) : bool {
+  if (!canMove(v)) { return false }
+  val found = legal.filter { it.from == from and it.to == to }
+  if (found.isEmpty()) { return false }
+  h.selected = -1
+  h.dragging = false
+  if (found[0].promotion != 0) {
+    h.choosing = Move(from, to, 0)
+  } else {
+    play(found[0])
+  }
+  return true
+}
+
+fun act(v : Viewer, what : string) {
+  val h = handOf(v)
+  if (what.startsWith("Turn")) {
+    h.turned = !turnedFor(v)
+  } else if (what.startsWith("New")) {
+    newGame()
+    if (!local) {
+      // The players change colours.
+      val w = seats[0].holder
+      seats[0].holder = seats[1].holder
+      seats[1].holder = w
+      for (s in seats) { s.awayFor = 0.0 }
+      fillSeats()
+    }
+    for (other in hands.values) {
+      other.selected = -1
+      other.choosing = null
+      other.turned = null
+    }
+  } else if (what == "Resign") {
+    val sides = sidesOf(v)
+    if (sides.size == 1) { resign(sides[0]) }
+  }
+}
+
+fun step() {
+  for (s in seats) {
+    if (s.holder == null and s.awayFor > 0) {
+      s.awayFor -= game.clock.stepSeconds
+      if (s.awayFor <= 0) { fillSeats() }
+    }
+  }
+  for (v in game.viewers.toList()) {
+    val h = handOf(v)
+    val l = layoutOf(v)
+    val mouse = v.input.mouse
+    val keys = v.input.keys
+    if (keys.wasPressed(KeyCode.f)) { act(v, "Turn") }
+    if (keys.wasPressed(KeyCode.n) and buttonsOf(v).any { it.startsWith("New") }) { act(v, "New") }
+    if (keys.wasPressed(KeyCode.escape)) {
+      h.selected = -1
+      h.dragging = false
+      h.choosing = null
+    }
+    if (mouse.wasPressed(PointerButton.left)) { press(v, h, l, mouse.pressX, mouse.pressY) }
+    if (h.dragging) {
+      h.x = mouse.x
+      h.y = mouse.y
+    }
+    if (mouse.wasReleased(PointerButton.left)) { release(v, h, l, mouse.x, mouse.y) }
+    if (h.selected >= 0 and (position.board[h.selected] == 0 or sideOf(position.board[h.selected]) != position.turn or !canMove(v))) {
+      h.selected = -1
+      h.dragging = false
+    }
+    val over = l.at(mouse.x, mouse.y)
+    val movable = over >= 0 and position.board[over] != 0 and sideOf(position.board[over]) == position.turn and canMove(v)
+    v.window.cursor = movable or h.dragging or h.choosing != null ? CursorKind.hand : CursorKind.default
+  }
+}
+
+// ---- Drawing, for each viewer ----
+
+val light = Color(234, 222, 198)
+val darkSquare = Color(118, 140, 104)
+val small = Font(Font.sansSerif, 12)
+val body = Font(Font.sansSerif, 15)
+val heading = Font(Font.sansSerif, 22, bold = true)
+
+fun who(v : Viewer, s : Seat) : string {
+  if (local) { return "this window" }
+  val holder = s.holder
+  if (holder === v) { return "you" }
+  if (holder != null) { return "viewer ${holder!!.number}" }
+  if (s.awayFor > 0) { return "away (kept %d s)".format(Math.ceil(s.awayFor).toInt()) }
+  return "waiting for a player"
+}
+
+fun drawFor(canvas : Canvas, blend : float, v : Viewer) {
+  val h = handOf(v)
+  val l = layoutOf(v)
+  val sq = l.square
+
+  // The board, its last move and a king in check marked.
+  for (i in 0..<64) {
+    val lightSquare = ((i & 7) + (i >> 3)) % 2 == 1
+    canvas.color = lightSquare ? light : darkSquare
+    canvas.fillRect(l.x(i), l.y(i), sq, sq)
+  }
+  val last = lastMove
+  if (last != null) {
+    canvas.color = Color(246, 214, 92, 120)
+    canvas.fillRect(l.x(last!!.from), l.y(last!!.from), sq, sq)
+    canvas.fillRect(l.x(last!!.to), l.y(last!!.to), sq, sq)
+  }
+  if (position.inCheck(position.turn)) {
+    val k = position.kingOf(position.turn)
+    canvas.color = Color(220, 60, 50, 150)
+    canvas.fillOval(l.x(k) + sq * 0.05, l.y(k) + sq * 0.05, sq * 0.9, sq * 0.9)
+  }
+  if (h.selected >= 0) {
+    canvas.color = Color(80, 150, 230, 110)
+    canvas.fillRect(l.x(h.selected), l.y(h.selected), sq, sq)
+  }
+  canvas.font = small
+  for (i in 0..<8) {
+    canvas.color = Color(170, 176, 186)
+    val f = l.turned ? 7 - i : i
+    canvas.drawString(fileNames[f], l.left + i * sq + sq / 2 - 3, l.top + 8 * sq + 15)
+    val r = l.turned ? i : 7 - i
+    canvas.drawString("${r + 1}", l.left - 16, l.top + i * sq + sq / 2 + 4)
+  }
+
+  // The pieces, the one being dragged last, where the pointer is.
+  for (i in 0..<64) {
+    val p = position.board[i]
+    if (p == 0 or (h.dragging and i == h.selected)) { continue }
+    drawPiece(canvas, p, l.x(i) + sq * 0.06, l.y(i) + sq * 0.04, sq * 0.88)
+  }
+  if (h.selected >= 0) {
+    for (m in legal) {
+      if (m.from != h.selected or (m.promotion != 0 and m.promotion != queen)) { continue }
+      val cx = l.x(m.to) + sq / 2
+      val cy = l.y(m.to) + sq / 2
+      canvas.color = Color(30, 40, 50, 90)
+      if (position.board[m.to] != 0) {
+        canvas.lineWidth = sq * 0.07
+        canvas.drawOval(cx - sq * 0.44, cy - sq * 0.44, sq * 0.88, sq * 0.88)
+      } else {
+        canvas.fillOval(cx - sq * 0.15, cy - sq * 0.15, sq * 0.3, sq * 0.3)
+      }
+    }
+  }
+  if (h.dragging and h.selected >= 0 and position.board[h.selected] != 0) {
+    drawPiece(canvas, position.board[h.selected], h.x - sq * 0.5, h.y - sq * 0.55, sq)
+  }
+
+  // A promotion's choice.
+  val pending = h.choosing
+  if (pending != null) {
+    val side = position.turn == 0 ? 0 : black
+    for (i in 0..<4) {
+      val x = l.x(pending!!.to)
+      val y = l.top + l.choice(pending!!, i) * sq
+      canvas.color = Color(250, 250, 250, 240)
+      canvas.fillRect(x, y, sq, sq)
+      canvas.color = Color(60, 60, 60)
+      canvas.lineWidth = 1.0
+      canvas.drawRect(x, y, sq, sq)
+      drawPiece(canvas, [queen, rook, bishop, knight][i] + side, x + sq * 0.06, y + sq * 0.04, sq * 0.88)
+    }
+  }
+
+  // The panel: who plays, what is happening, the moves.
+  val px = l.panelX
+  var y = l.top + 24
+  canvas.color = Color(230, 232, 236)
+  canvas.font = heading
+  canvas.drawString("Chess", px, y)
+  y += 32
+  canvas.font = body
+  canvas.color = Color(200, 204, 212)
+  canvas.drawString("White: " + who(v, seats[0]), px, y)
+  y += 22
+  canvas.drawString("Black: " + who(v, seats[1]), px, y)
+  y += 22
+  if (!local) {
+    val sides = sidesOf(v)
+    val role = sides.isEmpty() ? "You are watching" : (sides[0] == 0 ? "You play white" : "You play black")
+    canvas.color = Color(150, 156, 166)
+    canvas.drawString(role + (watching.size > 0 ? ", %d watching".format(watching.size) : ""), px, y)
+    y += 22
+  } else {
+    canvas.color = Color(150, 156, 166)
+    canvas.drawString("One window plays both sides", px, y)
+    y += 22
+  }
+  y += 10
+  canvas.color = Color(240, 242, 245)
+  if (result != "") {
+    val won = result == "1-0" ? "White wins" : (result == "0-1" ? "Black wins" : "Drawn")
+    canvas.drawString("$won ($result): $reason", px, y)
+  } else {
+    val mover = position.turn == 0 ? "White" : "Black"
+    canvas.drawString(mover + " to move" + (position.inCheck(position.turn) ? ", in check" : ""), px, y)
+  }
+  y += 30
+
+  // The moves, as many of the last as there is room for.
+  canvas.font = body
+  canvas.color = Color(190, 194, 202)
+  val buttons = buttonsOf(v)
+  val room = l.button(buttons.size - 1)[1] - 16 - y
+  val rows = (written.size + 1) / 2
+  val shown = Math.max(0, Math.floor(room / 20).toInt())
+  val first = Math.max(0, rows - shown)
+  for (r in first..<rows) {
+    val w = written[r * 2]
+    val b = r * 2 + 1 < written.size ? written[r * 2 + 1] : ""
+    canvas.color = Color(120, 126, 136)
+    canvas.drawString("${r + 1}.", px, y)
+    canvas.color = Color(210, 214, 222)
+    canvas.drawString(w, px + 40, y)
+    canvas.drawString(b, px + 120, y)
+    y += 20
+  }
+
+  // The buttons.
+  for (i in buttons.indices) {
+    val b = l.button(i)
+    val m = v.input.mouse
+    canvas.color = inside(b, m.x, m.y) ? Color(70, 78, 92) : Color(48, 54, 64)
+    canvas.fillRoundRect(b[0], b[1], b[2], b[3], 8, 8)
+    canvas.color = Color(225, 228, 234)
+    canvas.font = body
+    canvas.drawString(buttons[i], b[0] + 14, b[1] + 22)
+  }
+}
+
+game.run(step = { step() }, drawFor = { canvas, blend, v -> drawFor(canvas, blend, v) })

@@ -108,6 +108,9 @@ struct WindowSettings {
     bool resizable = true;
     bool dialog = false;            // no minimise or maximise buttons
     double scale = 0;               // 0: the screen's own. Anything else is for tests.
+    // Served to browsers (Frostfang, plans/browser-plan.html, part W1): the viewer whose canvas the
+    // window is; 0 for the one the program was started for. Nothing elsewhere.
+    int viewer = 0;
 };
 
 class PlatformWindow {
@@ -181,6 +184,14 @@ public:
     virtual void setFullscreen(bool on) { (void)on; }
     virtual double refreshRate() const { return 0; }
     virtual bool swapWaits() const { return false; }
+
+    // Served to browsers (Frostfang, plans/browser-plan.html, part W1), and nothing elsewhere: the
+    // surface the window's picture is drawn on (Jade's, given once it is made), so that drawing on it
+    // goes to the window's viewer alone; whether the viewer's page is ready for another frame (it has
+    // fewer than two still to draw); and which viewer the window is (0 for a window of the system's).
+    virtual void setSurface(int surface) { (void)surface; }
+    virtual bool readyForFrame() const { return true; }
+    virtual int viewerNumber() const { return 0; }
 };
 
 class Platform {
@@ -258,6 +269,18 @@ public:
     virtual int doubleClickTime() = 0;
     // The scale of the main screen.
     virtual double screenScale() = 0;
+
+    // Served to browsers (Frostfang, plans/browser-plan.html, part W1): in place of the system's, the
+    // window system `make` gives, from the first get() on; ff sets it before any window is asked for.
+    // remote() says it is so. drawingInto: the surface drawing goes onto now (Renderer::setTarget),
+    // so that what is drawn on a window's surface goes to its viewer alone. shareViewers: the program
+    // takes every browser that opens the page (Game.served); onViewer, a viewer come (true) or gone,
+    // on the thread that pumps events, but for the one the program was started for.
+    static void setOverride(Platform* (*make)(std::string& error));
+    virtual bool remote() const { return false; }
+    virtual void drawingInto(int surface) { (void)surface; }
+    virtual void shareViewers() {}
+    std::function<void(int viewer, bool joined)> onViewer;
 };
 
 }  // namespace ww::jade

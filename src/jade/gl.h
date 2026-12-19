@@ -56,10 +56,14 @@ using GLbitfield = unsigned int;
 #define GL_TEXTURE_MIN_FILTER 0x2801
 #define GL_TEXTURE_WRAP_S 0x2802
 #define GL_TEXTURE_WRAP_T 0x2803
-#define WW_GL_TABLE_1_1 1
 #endif
+// OpenGL 1.1's functions go through `gl` too, on Windows as well (where its own library has them by
+// name), so that the whole list can be put in another's place (Frostfang's recorder, served to
+// browsers: src/frostfang/serve).
+#define WW_GL_TABLE_1_1 1
 
 #include <cstddef>
+#include <string>
 
 namespace ww::jade {
 
@@ -165,5 +169,10 @@ extern GlApi gl;
 // Fills `gl` through a function that finds an OpenGL function by name (the window system's
 // own). False, with the name of the first one missing, if the driver lacks any.
 bool loadGl(void* (*find)(const char* name), const char*& missing);
+
+class Platform;
+// Platform::get's first question: whether another window system has been put in the system's
+// place (Platform::setOverride); if so true, with what it made (null, with `error`, if it could not).
+bool overriddenPlatform(Platform*& made, std::string& error);
 
 }  // namespace ww::jade

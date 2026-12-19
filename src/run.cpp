@@ -28,6 +28,7 @@ extern const char __ww_part_wwt[] __attribute__((weak, visibility("hidden")));
 extern const char __ww_part_wwp[] __attribute__((weak, visibility("hidden")));
 extern const char __ww_part_wwq[] __attribute__((weak, visibility("hidden")));
 extern const char __ww_part_wwa[] __attribute__((weak, visibility("hidden")));
+extern const char __ww_part_wwr[] __attribute__((weak, visibility("hidden")));
 extern const char __ww_part_wwy[] __attribute__((weak, visibility("hidden")));
 extern const char __ww_part_wwm[] __attribute__((weak, visibility("hidden")));
 extern const char __ww_part_wwn[] __attribute__((weak, visibility("hidden")));
@@ -47,6 +48,7 @@ const char* partStart(const std::string& name) {
     if (name == ".wwp") return __ww_part_wwp;
     if (name == ".wwq") return __ww_part_wwq;
     if (name == ".wwa") return __ww_part_wwa;
+    if (name == ".wwr") return __ww_part_wwr;
     if (name == ".wwy") return __ww_part_wwy;
     if (name == ".wwm") return __ww_part_wwm;
     if (name == ".wwn") return __ww_part_wwn;
@@ -326,6 +328,8 @@ bool cryptoCodePresent() { return sectionPresent(".wwy"); }
 bool frostfangCodePresent() { return kFrostfangLinked && sectionPresent(".wwq"); }
 // Frostfang's sound (jadegate-plan.html, part E6), a part of its own: a game may play none.
 bool frostfangSoundPresent() { return kFrostfangLinked && sectionPresent(".wwa"); }
+// Its serving to browsers (plans/browser-plan.html, part W1): ff.exe has it; no built program does.
+bool frostfangServePresent() { return kFrostfangLinked && sectionPresent(".wwr"); }
 int foreignCallbackSlotsPresent() {
     if (!sectionPresent(".wwf")) return 0;
     if (!sectionPresent(".wwg")) return 256;

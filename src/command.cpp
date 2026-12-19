@@ -141,7 +141,7 @@ std::string startupCodeIn(const std::vector<std::string>& names) {
     // Any of the parts (cmake/left_out.ld puts them together, the compiler side's last).
     (void)names;
     const char* first = nullptr;
-    for (const char* name : {".wwt", ".wwp", ".wwq", ".wwa", ".wwy", ".wwm", ".wwn", ".wwf", ".wwg", ".wwh", ".wwc"}) {
+    for (const char* name : {".wwt", ".wwp", ".wwq", ".wwa", ".wwy", ".wwm", ".wwn", ".wwf", ".wwg", ".wwh", ".wwr", ".wwc"}) {
         const char* start = partStart(name);
         if (start != nullptr && (first == nullptr || start < first)) first = start;
     }
@@ -251,9 +251,9 @@ std::string checkMaps(const std::string& wwMap, const std::string& withPartsMap,
     for (const auto& [symbol, number] : ww.sectionOf)
         for (const char* name : {"?name@unicode@ww@@", "?codeNamed@unicode@ww@@", "?namedSequence@unicode@ww@@"})
             if (symbol.compare(0, std::strlen(name), name) == 0) entries.push_back(symbol);
-    entries.insert(entries.end(), {"?registerJade@ww@@YAXAEAVVM@1@@Z", "?registerFrostfang@ww@@YAXAEAVVM@1@@Z", "?registerFrostfangSound@ww@@YAXAEAVVM@1@@Z", "?registerText@ww@@YAXAEAVVM@1@@Z", "?foreignSlots1@ww@@YAXPEAPEBX@Z", "?foreignSlots2@ww@@YAXPEAPEBX@Z", "?foreignSlots3@ww@@YAXPEAPEBX@Z"});
+    entries.insert(entries.end(), {"?registerJade@ww@@YAXAEAVVM@1@@Z", "?registerFrostfang@ww@@YAXAEAVVM@1@@Z", "?registerFrostfangSound@ww@@YAXAEAVVM@1@@Z", "?registerFrostfangServe@ww@@YAXAEAVVM@1@@Z", "?registerText@ww@@YAXAEAVVM@1@@Z", "?foreignSlots1@ww@@YAXPEAPEBX@Z", "?foreignSlots2@ww@@YAXPEAPEBX@Z", "?foreignSlots3@ww@@YAXPEAPEBX@Z"});
     if (std::string wrong = check(withParts, {".wwc", ".wws"}, {}); !wrong.empty()) return wrong;
-    return check(plain, {".wwc", ".wws", ".wwm", ".wwp", ".wwn", ".wwf", ".wwg", ".wwh", ".wwy", ".wwt", ".wwq", ".wwa"}, entries);
+    return check(plain, {".wwc", ".wws", ".wwm", ".wwp", ".wwn", ".wwf", ".wwg", ".wwh", ".wwy", ".wwt", ".wwq", ".wwa", ".wwr"}, entries);
 }
 
 // Leaves the bytes of the named sections out of an executable's image (M6.5 part 5, D161):
@@ -393,7 +393,7 @@ bool leaveOutSections(std::string& image, const std::vector<std::string>& names)
         for (unsigned i = 0; i < header->e_shnum; i++) {
             if (names.sh_offset + sections[i].sh_name >= image.size()) continue;
             const std::string name = image.c_str() + names.sh_offset + sections[i].sh_name;
-            if (name != ".wwt" && name != ".wwp" && name != ".wwq" && name != ".wwa" && name != ".wwy" && name != ".wwm" && name != ".wwn" && name != ".wwf" && name != ".wwg" && name != ".wwh" && name != ".wwc") continue;
+            if (name != ".wwt" && name != ".wwp" && name != ".wwq" && name != ".wwa" && name != ".wwr" && name != ".wwy" && name != ".wwm" && name != ".wwn" && name != ".wwf" && name != ".wwg" && name != ".wwh" && name != ".wwc") continue;
             const bool unneeded = std::find(leaving.begin(), leaving.end(), name) != leaving.end();
             parts.push_back({sections[i].sh_offset, sections[i].sh_offset + sections[i].sh_size, unneeded});
         }
@@ -473,6 +473,13 @@ const HelpEntry kHelp[] = {
      "and picture out.png. They are one to a line in the file, or between semicolons after -e. Each is written out\n"
      "with what it found; one that cannot be done says why and ends the program with exit code 1. Jade's Driver\n"
      "does them (lib/Jade/Drive.ww), and a test can use one itself."},
+    {"serve", "", 0, "ff serve <file> [--port <n>] [--host <address>] [--plain] [args...]", "ff serve <file> [options]", "play a game (ff alone) in browsers: the game runs here, the browser shows it",
+     "ff alone. Serves a page at http://127.0.0.1:8080/ (or --port, --host): each browser that opens it starts the\n"
+     "game in a process of its own here, with no window, or joins the one game where the game takes its viewers\n"
+     "(Game.served). What the game draws is sent to the browser as drawing calls, which its WebGL2 makes; its keys,\n"
+     "pointer and controllers come back, and its sound goes as samples. Off this machine it is served over HTTPS with\n"
+     "a certificate made the first time, unless --plain. What follows the options is the game's, in Program.arguments.\n"
+     "See docs/frostfang.md, \"In a browser\"."},
     {"dap", "", 0, "ww dap", "ww dap", "the debugger, for an editor: the Debug Adapter Protocol on standard input and output",
      "Speaks the Debug Adapter Protocol on standard input and output, as an editor (VS Code) starts a debugger: its\n"
      "launch runs a program with ww debug, stopping at breakpoints, stepping, and showing the stack and the values of\n"
@@ -1280,6 +1287,9 @@ int buildFile(const std::string& path, std::string outPath, bool asExecutable, b
     if (!scripts && !namesGlobal(session.program, {"__frostfang"})) unneeded.push_back(".wwq");
     // Its sound (jadegate-plan.html, part E6), a part of its own: a game that plays none is without it.
     if (!scripts && !namesGlobal(session.program, {"__ffsound"})) unneeded.push_back(".wwa");
+    // Its serving to browsers (plans/browser-plan.html, part W1): ff serve runs a game from its source, so
+    // no program built keeps it.
+    unneeded.push_back(".wwr");
     if (!scripts && !namesGlobal(session.program, {"charNamed", "unicodeNamedSequence"}) && !usesText(session.program, "unicodeName"))
         unneeded.push_back(".wwn");
     // ForeignCallback's slots: none where the program makes no callback, else the first 256, and
@@ -1962,6 +1972,33 @@ int dispatch(const std::vector<std::string>& given) {
         return runProgram(vm, session.program, module);
     }
 
+    if (command == "serve") {
+        // ff serve <file> [options] [args...]: a program of the libraries ff carries (lib/Frostfang/Serve.ww),
+        // compiled as it starts, as ww dap is (plans/browser-plan.html, part W1).
+        if (!kFrostfangLinked) {
+            std::cerr << "ww: serve is ff's: run the game with ff serve (ff.exe, beside ww.exe)\n";
+            return kExitUsage;
+        }
+        if (args.size() < 2) {
+            std::cerr << "ff: usage: ff serve <file> [--port <n>] [--host <address>] [--plain] [args...]\n";
+            return kExitUsage;
+        }
+        VM vm;
+        vm.scriptArgs = std::vector<std::string>(args.begin() + 1, args.end());
+        CompilerSession session(vm);
+        session.libraryPaths = libraryPaths();
+        int module;
+        try {
+            module = session.compileSource("import Frostfang.Serve.*\nServe.main()\n", "<serve>", ".");
+        } catch (const CompileError& e) {
+            std::cerr << e.format() << "\n";
+            return kExitCompileError;
+        }
+        vm.load(session.program);
+        setSelfCommand({executablePath().string(), "serve"});
+        return runProgram(vm, session.program, module);
+    }
+
     if (command == "drive") {
         // The steps go to Jade's Driver in WW_DRIVE, which it reads once and removes.
         if (args.size() < 3 || (args[2] == "-e" && args.size() < 4)) {
@@ -2029,7 +2066,7 @@ int dispatch(const std::vector<std::string>& given) {
     if (command == "--check-sections" && args.size() == 4) {
         // The build's check of what a built program leaves out (D161): nothing of it runs as the
         // program starts, and nothing a built program keeps is made there (the link maps).
-        std::string wrong = startupCodeIn({".wwc", ".wws", ".wwm", ".wwp", ".wwn", ".wwf", ".wwg", ".wwh", ".wwy", ".wwt", ".wwq", ".wwa"});
+        std::string wrong = startupCodeIn({".wwc", ".wws", ".wwm", ".wwp", ".wwn", ".wwf", ".wwg", ".wwh", ".wwy", ".wwt", ".wwq", ".wwa", ".wwr"});
         if (wrong.empty()) wrong = checkMaps(args[1], args[2], args[3]);
         if (wrong.empty()) return 0;
         std::cerr << "ww: " << wrong << "\n";

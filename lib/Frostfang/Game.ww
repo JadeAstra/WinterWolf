@@ -70,6 +70,11 @@ class Game {
   private var countSteps = 0
   private var stepNanos = 0
   private var drawNanos = 0
+  // Served to browsers (ff serve; plans/browser-plan.html, part W1): who is watching or playing.
+  private var servedHandler : ((Viewer) -> unit)? = null
+  private var leftHandler : (Viewer) -> unit = {}
+  private var drawForHandler : ((Canvas, float, Viewer) -> unit)? = null
+  private var sharing = false
 
   // Frames drawn a second, steps run a second, and the time each took in milliseconds, over the
   // last whole second.
@@ -106,8 +111,15 @@ class Game {
     if (wantFullscreen) { this.window.fullscreen = true }
     this.window.onInput = { event -> take(event) }
     this.window.onCloseRequest = {
-      if (onCloseRequest()) { quit() }
+      // Served to every browser, the game's own window is the first viewer's: closed, that viewer has gone.
+      if (sharing) {
+        val first = viewers.firstOrNull { it.window === this.window }
+        if (first != null) { viewerLeft(first!!) }
+      } else if (onCloseRequest()) {
+        quit()
+      }
     }
+    viewers.add(Viewer(this.window.viewer > 0 ? this.window.viewer : 1, this.window, input))
     // While an edge is dragged the window is drawn at every size it passes through.
     this.window.onResize = { w, h ->
       if (running) { draw() }
@@ -139,10 +151,15 @@ class Game {
 
   // Shows the window and runs the game: `step` as often as the clock says, `draw` once a frame,
   // until quit() or the window's closing. It returns at once; the frames come through the event
-  // loop, as a window's events do, after the script's own code has finished.
-  fun run(step : (() -> unit)? = null, draw : ((Canvas, float) -> unit)? = null) {
+  // loop, as a window's events do, after the script's own code has finished. `drawFor`, in place of
+  // `draw`, draws each viewer's own picture (a chess board turned for black): with one window, its
+  // viewer is the only one.
+  fun run(step : (() -> unit)? = null, draw : ((Canvas, float) -> unit)? = null, drawFor : ((Canvas, float, Viewer) -> unit)? = null) {
     if (step != null) { onStep = step }
     if (draw != null) { onDraw = draw }
+    if (drawFor != null) { drawForHandler = drawFor }
+    val handler = servedHandler
+    if (handler != null) { handler(viewers[0]) }
     running = true
     window.show()
     clock.start(now())
@@ -196,15 +213,15 @@ class Game {
       counting = true
       countFrom = t
     }
-    clock.paused = userPaused or (pauseWhenUnfocused and !input.focused)
+    clock.paused = userPaused or (pauseWhenUnfocused and !sharing and !input.focused)
     val due = clock.advance(t)
     if (clock.paused and !ended) {
-      input.beginStep()
+      beginInputs()
       whilePaused()
     }
     var i = 0
     while (i < due and !ended) {
-      input.beginStep()
+      beginInputs()
       onStep()
       i += 1
     }
@@ -228,7 +245,26 @@ class Game {
     }
   }
 
+  private fun beginInputs() {
+    input.beginStep()
+    for (v in viewers) {
+      if (v.input !== input) { v.input.beginStep() }
+    }
+  }
+
   private fun draw() {
+    if (sharing or drawForHandler != null) {
+      for (v in viewers.toList()) {
+        if (ended) { return }
+        // Shared, a viewer whose page is behind is skipped: the others are not held up by it.
+        if (v.window.isOpen and (!sharing or v.ready)) { drawWindow(v.window, v) }
+      }
+      return
+    }
+    drawWindow(window, null)
+  }
+
+  private fun drawWindow(window : NativeWindow, viewer : Viewer?) {
     if (!window.isOpen) { return }
     val canvas = window.canvas()
     val fill = background
@@ -237,7 +273,8 @@ class Game {
       canvas.fillRect(0, 0, canvas.width, canvas.height)
     }
     val began = now()
-    onDraw(canvas, clock.blend)
+    val drawFor = drawForHandler
+    if (drawFor != null and viewer != null) { drawFor(canvas, clock.blend, viewer!!) } else { onDraw(canvas, clock.blend) }
     Native.flush()                            // the drawing sent to the graphics card is counted too
     drawNanos += now() - began
     if (!ended) { window.present() }         // draw may have ended the game; showing it waits for the screen
@@ -251,7 +288,8 @@ class Game {
     var rate = screen > 0 ? screen : 60.0
     if (maxFrameRate > 0 and maxFrameRate < rate) { rate = maxFrameRate }
     val frameNanos = 1000000000.0 / rate
-    val waits = window.presentWaits and maxFrameRate <= 0
+    // Shared, showing a viewer's picture never waits (a page behind is skipped): the game keeps time.
+    val waits = window.presentWaits and maxFrameRate <= 0 and !sharing
     Native.waitUntil(frameStart + (waits ? frameNanos * 0.75 : frameNanos).toInt())
   }
 
@@ -267,5 +305,78 @@ class Game {
     input.feed(event)
   }
 
+  // ---- Served to browsers (ff serve; plans/browser-plan.html, part W1) ----
+  //
+  //   game.served { viewer -> seats.add(viewer) }      // every browser that opens the page joins this game
+  //   game.left { viewer -> seats.remove(viewer) }
+  //   game.run(step = { ... }, drawFor = { canvas, blend, viewer -> board.draw(canvas, viewer) })
+  //
+  // Served by `ff serve`, a game that says game.served { } takes every browser that opens its page;
+  // one that does not is started anew for each. Each viewer has a window of its own (its page's
+  // canvas) and input of its own; the first's are the game's `window` and `input`. Not served, the
+  // game's window is the one viewer, told of as run() begins.
+
+  // The viewers now, the first viewer's first while it stays.
+  val viewers : List<Viewer> = []
+  // Whether the game takes every browser (served, and game.served said).
+  val shared : bool
+    get() => sharing
+
+  // Called with each viewer as it comes: the first as run() begins, the rest as their pages open.
+  fun served(handler : (Viewer) -> unit) {
+    servedHandler = handler
+    if (!sharing and ServedToBrowsers.active) {
+      ServedToBrowsers.onViewer = { number, came -> if (came) { viewerCame(number) } else { viewerWent(number) } }
+      sharing = ServedToBrowsers.share()
+    }
+  }
+
+  // Called with each viewer that goes: its page closed, or its connection lost.
+  fun left(handler : (Viewer) -> unit) {
+    leftHandler = handler
+  }
+
+  private fun viewerCame(number : int) {
+    if (ended or viewers.any { it.number == number }) { return }
+    val w = NativeWindow(window.title, window.width, window.height, viewer = number)
+    val others = Input()
+    others.readPads = { [] }
+    val v = Viewer(number, w, others)
+    w.onInput = { event -> others.feed(event) }
+    w.onCloseRequest = { viewerLeft(v) }
+    viewers.add(v)
+    w.show()
+    val handler = servedHandler
+    if (handler != null) { handler(v) }
+  }
+
+  private fun viewerWent(number : int) {
+    val v = viewers.firstOrNull { it.number == number }
+    if (v != null) { viewerLeft(v!!) }
+  }
+
+  private fun viewerLeft(v : Viewer) {
+    if (v.gone) { return }
+    v.gone = true
+    viewers.remove(v)
+    leftHandler(v)
+    if (v.window !== window) { v.window.close() }
+  }
+
   override fun toString() : string => "Game(${window.title})"
+}
+
+// One browser watching or playing a game served to browsers (Game.served), or the game's own window
+// where it is not served. `number` is the server's for it, from 1 (the first). `ready`: whether its
+// page can take another frame now, which Game uses itself to skip a page that is behind.
+class Viewer(val number : int, val window : NativeWindow, val input : Input) {
+  internal var gone = false
+
+  val ready : bool
+    get() => window.readyForFrame
+  // Whether it has gone (Game.left has been told).
+  val hasLeft : bool
+    get() => gone
+
+  override fun toString() : string => "Viewer($number)"
 }

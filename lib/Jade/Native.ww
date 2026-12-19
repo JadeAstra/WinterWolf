@@ -127,6 +127,10 @@ internal fun jadeDispatch(id : int, kind : string, x : int, y : int, n1 : int, n
     trayIcons[x]?.happened(y, n1)   // what the user did with a tray icon: x its number, y what, n1 which
     return
   }
+  if (id == 0 and kind == "viewer") {
+    ServedToBrowsers.onViewer?.invoke(x, y == 1)   // served to browsers: viewer x has come (y 1) or gone
+    return
+  }
   val window = jadeWindows[id]
   if (window != null) { window.deliver(kind, x, y, n1, n2, f1, f2, extra) }
 }
@@ -385,9 +389,11 @@ class NativeWindow {
   var onFrameWanted : (() -> unit)? = null
 
   // The size is of what can be drawn on. `owner` is a window this one belongs to and stays
-  // in front of. `scale` is for tests: it stands in for the screen's.
+  // in front of. `scale` is for tests: it stands in for the screen's. `viewer`, served to browsers
+  // (ff serve): the browser whose canvas it is, one ServedToBrowsers.onViewer told of (0: the one the
+  // program was started for).
   fun init(title : string = "", width : int = 900, height : int = 640, resizable : bool = true, dialog : bool = false, owner : NativeWindow? = null,
-           scale : Number? = null) {
+           scale : Number? = null, viewer : int = 0) {
     this.currentTitle = "$title"
     this.canResize = resizable
     this.isDialog = dialog
@@ -399,7 +405,8 @@ class NativeWindow {
     } else {
       __jade.setDispatcher(jadeDispatch)
       this.sandboxWindow = null
-      this.id = __jade.windowCreate(currentTitle, width, height, resizable, dialog, owner == null ? 0 : owner.id, scale ?: 0)
+      this.id = viewer == 0 ? __jade.windowCreate(currentTitle, width, height, resizable, dialog, owner == null ? 0 : owner.id, scale ?: 0)
+                            : __jade.windowCreate(currentTitle, width, height, resizable, dialog, owner == null ? 0 : owner.id, scale ?: 0, viewer)
     }
     jadeWindows[id] = this
   }
@@ -485,6 +492,14 @@ class NativeWindow {
   // that cannot be told (and once it is closed): what a game draws at.
   val refreshRate : float
     get() => sandboxWindow != null or !isOpen ? 0.0 : __jade.windowPacing(id)[0]
+
+  // Served to browsers (ff serve; plans/browser-plan.html, part W1): the viewer whose canvas this
+  // window is, 0 for a window of the system's or a sandbox's; and whether that viewer's page is ready
+  // for another frame (it has fewer than two still to draw), always where it is not served.
+  val viewer : int
+    get() => sandboxWindow != null or !isOpen ? 0 : __jade.windowServed(id)[0]
+  val readyForFrame : bool
+    get() => sandboxWindow != null or !isOpen ? true : __jade.windowServed(id)[1]
 
   // Whether present() waits for the screen's next picture: on Windows; not on Linux, where a
   // window the compositor does not show would wait for ever. A loop that draws one frame after
@@ -964,3 +979,19 @@ internal class WindowFrame {
 
 // A button of a frame's, and where its middle is.
 internal data FrameButton(val kind : string, val cx : float, val cy : float)
+
+// ---- Served to browsers (ff serve; plans/browser-plan.html, part W1) ----
+
+// Whether the program is served to browsers, its windows their canvases (ff serve, Frostfang's), and
+// the browsers that come and go once it takes every one that opens the page: Frostfang's Game does
+// this for a game that says game.served { }. Nothing happens here where the program is not served.
+object ServedToBrowsers {
+  // Told of each browser that comes (true) or goes (false) after share(), by its number, which a
+  // NativeWindow(viewer = n) is made for; never of the one the program was started for.
+  var onViewer : ((int, bool) -> unit)? = null
+  // Whether the program is served (a sandbox never is: its windows are on its own screen).
+  val active : bool
+    get() => __sandbox.currentId() == null and __jade.served()
+  // Every browser that opens the page comes to this program from now on; false where it is not served.
+  fun share() : bool => active and __jade.serveShared()
+}

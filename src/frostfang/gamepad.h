@@ -36,5 +36,8 @@ void padsPoll(std::vector<PadState>& pads);
 // Shakes a pad: the low (left, heavy) and high (right, light) motors from 0 to 1, for `millis`
 // (Linux; on Windows until told again: the caller stops it).
 void padRumble(int place, float low, float high, int millis);
+// In place of the system's, where set: the controllers of the browsers a game is served to (W1).
+extern void (*padsSource)(std::vector<PadState>& pads);
+inline void setPadsSource(void (*source)(std::vector<PadState>&)) { padsSource = source; }
 
 }  // namespace ww::frostfang

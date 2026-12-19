@@ -10,6 +10,10 @@
 
 #include "../section_frostfang.h"  // last: this file's own code goes in its section (D161)
 
+namespace ww::frostfang {
+void (*padsSource)(std::vector<PadState>& pads) = nullptr;
+}
+
 namespace ww {
 
 void registerFrostfangDrawing(VM& vm, ObjClass* lib);  // draw.cpp
@@ -25,7 +29,10 @@ void registerFrostfang(VM& vm) {
     // buttons held (bit 1 << PadButton's place), the six axes, whether it can rumble.
     def("pads", 0, 0, [](VM& vm, int, Value*) -> Value {
         std::vector<frostfang::PadState> pads;
-        frostfang::padsPoll(pads);
+        if (frostfang::padsSource != nullptr)
+            frostfang::padsSource(pads);  // served to browsers: the pages' (src/frostfang/serve)
+        else
+            frostfang::padsPoll(pads);
         ObjList* list = newList(vm);
         TempRoot keep(vm, Value::object(list));
         for (const frostfang::PadState& pad : pads) {

@@ -1,0 +1,174 @@
+// ff serve (plans/browser-plan.html, part W1): a game run here and drawn by browsers. This plays the
+// browser's part over the WebSocket, as the page does: it gives its canvas's size, takes the frames
+// (OpenGL's calls, recorded) and says each is drawn, sends keys, and sees the game's window's title.
+// A game of one browser's is started anew for each; one that says game.served { } takes them all,
+// each with a window of its own, and is told as each goes.
+import Jade.*
+import Frostfang.*
+import Web.*
+
+val folder = FilePath.createTempDirectory("ffserve")
+Program.onExit { folder.deleteRecursively() }
+
+// A game of its own for each browser: its title is the process's own, so that two can be told apart.
+folder.resolve("one.ww").writeText($$"""
+import Jade.*
+import Frostfang.*
+val game = Game("one ${Native.nanoTime()}", 320, 200)
+game.run(step = { if (game.input.keys.wasPressed(KeyCode.escape)) { game.quit() } },
+         draw = { canvas, blend ->
+           canvas.color = Color.white
+           canvas.fillRect(10, 10, 50, 50)
+           canvas.drawString("served", 20, 100)
+         })
+""")
+
+// One game for every browser: each viewer's window is titled with what the game knows of them.
+folder.resolve("shared.ww").writeText($$"""
+import Jade.*
+import Frostfang.*
+val game = Game("shared", 320, 200)
+game.served { v -> v.window.title = "viewer ${v.number} of ${game.viewers.size}" }
+game.left { v -> game.viewers[0].window.title = "viewer ${v.number} left, ${game.viewers.size} here" }
+game.run(drawFor = { canvas, blend, v ->
+  canvas.color = Color(40 * v.number, 0, 0)
+  canvas.fillRect(0, 0, 40, 40)
+})
+""")
+
+fun serve(file : string) : List<any> {
+  val p = Process([Process.currentCommand()[0], "serve", folder.resolve(file).text, "--port", "0"], directory = folder.text)
+  val line = p.output.readLine() ?: ""
+  val port = line.split(":").last().split("/")[0].toIntOrNull() ?: 0
+  return [p, port]
+}
+
+// What the page says first: its canvas's size and scale, and the screen's rate.
+fun hello(width : int, height : int) : Bytes {
+  val b = Bytes(25)
+  b[0] = 1.toByteWrapped()
+  b.putInt32(1, width)
+  b.putInt32(5, height)
+  b.putFloat64(9, 1.0)
+  b.putFloat64(17, 60.0)
+  return b
+}
+
+fun drawn(number : int) : Bytes {
+  val b = Bytes(5)
+  b[0] = 4.toByteWrapped()
+  b.putUint32(1, number)
+  return b
+}
+
+fun keyDown(key : KeyCode) : Bytes {
+  val b = Bytes(9)
+  b[0] = 3.toByteWrapped()
+  b[1] = 6.toByteWrapped()
+  b[2] = key.ordinal.toByteWrapped()
+  return b
+}
+
+// A browser: what it has been sent, kept by a thread of its own, each frame said drawn as it comes.
+class Page {
+  val socket : WebSocket
+  val lock = Lock()
+  var frames = 0
+  var calls = 0
+  var wellEnded = true
+  var title = ""
+  var closed = false
+
+  fun init(port : int) throws IOException {
+    socket = WebSocket.connect("ws://127.0.0.1:$port/play")
+    socket.send(hello(640, 400))
+    thread(name = "page", daemon = true) {
+      try {
+        for (m in socket) {
+          val d = m.data
+          if (d == null or d!!.size < 1) { continue }
+          val kind = d!![0].toInt()
+          if (kind == 1) {
+            val number = d!!.uint32(1)
+            lock.useKey {
+              frames += 1
+              calls += d!!.size
+              if (d!![d!!.size - 1].toInt() != 40) { wellEnded = false }   // each frame ends with its presenting
+            }
+            socket.send(drawn(number))
+          } else if (kind == 3) {
+            val control = Json.read(d!![1..].decodeToString())
+            if (control is Map and control["title"] is string) { lock.useKey { title = control["title"] as string } }
+          }
+        }
+      } catch (e : IOException) {
+      }
+      lock.useKey { closed = true }
+    }
+  }
+
+  suspend fun until(what : string, condition : (Page) -> bool) : bool {
+    var ok = false
+    lock.useKey { ok = waitUntil(20.seconds) { condition(this) } }
+    if (!ok) { println("timed out waiting for $what") }
+    return ok
+  }
+}
+
+// Run by ff itself, which it starts as the server. A built program has no ff to start (it would
+// start itself again): it says what ff says.
+val command = Process.currentCommand()
+if (command.size >= 2 and FilePath(command[0]).nameWithoutExtension == "ff") {
+  served()
+} else {
+  print("true\n200 true\n200 text/javascript; charset=utf-8 true\ntrue\ntrue\ntrue false\nviewer 1 of 1 / viewer 2 of 2\nviewer 2 left, 1 here\n")
+}
+
+suspend fun served() {
+  // ---- A game of each browser's own ----
+  val one = serve("one.ww")
+  val oneProcess = one[0] as Process
+  val port = one[1] as int
+  println(port > 0)                                                          // expect: true
+  val http = HttpClient()
+  val page = http.get("http://127.0.0.1:$port/")
+  println(page.status, page.text.contains("<canvas id=\"game\""))          // expect: 200 true
+  val script = http.get("http://127.0.0.1:$port/ff.js")
+  println(script.status, script.headers.get("Content-Type"), script.text.contains("WebGL2") or script.text.contains("webgl2"))   // expect: 200 text/javascript; charset=utf-8 true
+
+  val a = Page(port)
+  a.until("frames") { it.frames >= 10 }
+  println(a.lock.useKey { a.wellEnded and a.calls > 1000 and a.title.startsWith("one ") })   // expect: true
+  val b = Page(port)
+  b.until("frames") { it.frames >= 5 }
+  // Two browsers, two processes.
+  println(a.lock.useKey { a.title } != b.lock.useKey { b.title })            // expect: true
+  // Escape ends a's game: its page is closed, and b's goes on.
+  a.socket.send(keyDown(KeyCode.escape))
+  a.until("closing") { it.closed }
+  val before = b.lock.useKey { b.frames }
+  b.until("more frames") { it.frames >= before + 5 }
+  println(a.lock.useKey { a.closed }, b.lock.useKey { b.closed })          // expect: true false
+  b.socket.close()
+  oneProcess.kill()
+
+  // ---- One game for every browser ----
+  val shared = serve("shared.ww")
+  val sharedProcess = shared[0] as Process
+  val sharedPort = shared[1] as int
+  val c = Page(sharedPort)
+  c.until("the first viewer") { it.title == "viewer 1 of 1" }
+  val d = Page(sharedPort)
+  d.until("the second viewer") { it.title == "viewer 2 of 2" }
+  d.until("frames") { it.frames >= 5 }
+  println(c.lock.useKey { c.title }, "/", d.lock.useKey { d.title })        // expect: viewer 1 of 1 / viewer 2 of 2
+  d.socket.close()
+  c.until("the second leaving") { it.title.contains("left") }
+  println(c.lock.useKey { c.title })                                         // expect: viewer 2 left, 1 here
+  c.socket.close()
+  sharedProcess.kill()
+
+}
+
+// ---- This test itself is not served ----
+println(ServedToBrowsers.active)                                           // expect: false

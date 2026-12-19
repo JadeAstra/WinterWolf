@@ -1,0 +1,432 @@
+import Web.*
+import Crypto.*
+
+// ---- ff serve: a game played in browsers (plans/browser-plan.html, part W1) ----
+//
+//   ff serve examples/drift.ww                    http://127.0.0.1:8080/, on this machine
+//   ff serve examples/chess.ww --host 0.0.0.0     https://this-machine:8080/, to the rest of the LAN
+//
+// The game runs here, with no window: each browser that opens the page starts it in a process of
+// its own (ff, the game's file, FF_SERVED set), or joins the one game where the game takes its
+// viewers (Game.served). That process's window system is the browsers' (src/frostfang/serve): what it
+// draws is recorded as OpenGL's calls and sent to the page, whose WebGL2 makes them; the page's keys,
+// pointer, controllers and size come back, and the game's sound goes as samples. This server is the
+// go-between: it serves the page (Page.ww), takes each browser's WebSocket, and passes its messages
+// to and from the game's process over one connection on this machine.
+//
+// Nothing goes off this machine unencrypted unless asked for by name (the plan's question 3): served
+// on any address but 127.0.0.1 it is HTTPS, with a certificate made the first time and kept in ff's
+// settings folder (the browser warns once); --plain serves plain HTTP there on purpose.
+
+object Serve {
+  // `ff serve <file> [--port n] [--host address] [--plain] [args...]`, from Program.arguments.
+  suspend fun main() throws IOException | CertificateException {
+    val options = ServeOptions.parse(Program.arguments)
+    if (options == null) {
+      Program.errors.println("ff: usage: ff serve <file> [--port <n>] [--host <address>] [--plain] [args...]")
+      exit(64)
+    }
+    val o = options!!
+    if (!FilePath(o.file).exists()) {
+      Program.errors.println("ff serve: there is no file ${o.file}")
+      exit(66)
+    }
+    val games = ServedGames(FilePath(o.file).absolute, o.arguments)
+    games.start()
+    val router = HttpRouter()
+    router.get("/") { request -> HttpResponse.html(__servePage(FilePath(o.file).name)).withHeader("Cache-Control", "no-store") }
+    router.get("/ff.js") { request -> HttpResponse(200, HttpBody.text(__serveScript, "text/javascript; charset=utf-8")).withHeader("Cache-Control", "no-store") }
+    router.webSocket("/play") { socket, request -> games.play(socket) }
+    val local = o.host == "127.0.0.1" or o.host == "localhost" or o.host == "::1"
+    val secure = !local and !o.plain
+    val tls = secure ? ServeCertificate.options(o.host) : null
+    val server = HttpServer(o.port, router, tls = tls, bindAddress = o.host, threads = 64, idleTimeout = 60.seconds).start()
+    Program.onExit { server.stop() }
+    Program.onExit { games.stop() }
+    val scheme = secure ? "https" : "http"
+    val shown = o.host == "0.0.0.0" or o.host == "::" ? "<this machine's address>" : (o.host.contains(":") ? "[${o.host}]" : o.host)
+    println("ff serve: ${o.file} at $scheme://$shown:${server.port}/  (Ctrl-C ends it)")
+    if (secure) { println("ff serve: the certificate is ff's own, made for this machine: the browser asks once whether to trust it") }
+    if (!local and o.plain) { println("ff serve: served unencrypted, as --plain asks") }
+    // The server's threads keep nothing alive: this one waits until the program is ended.
+    val forever = Countdown(1)
+    forever.await()
+  }
+}
+
+class ServeOptions(val file : string, val port : int, val host : string, val plain : bool, val arguments : view List<string>) {
+  static {
+    fun parse(given : view List<string>) : ServeOptions? {
+      var file : string? = null
+      var port = 8080
+      var host = "127.0.0.1"
+      var plain = false
+      val rest : List<string> = []
+      var i = 0
+      while (i < given.size) {
+        val a = given[i]
+        if (rest.isEmpty() and a == "--port" and i + 1 < given.size) {
+          val n = given[i + 1].toIntOrNull()
+          if (n == null or n!! < 0 or n!! > 65535) { return null }
+          port = n!!
+          i += 2
+        } else if (rest.isEmpty() and a == "--host" and i + 1 < given.size) {
+          host = given[i + 1]
+          i += 2
+        } else if (rest.isEmpty() and a == "--plain") {
+          plain = true
+          i += 1
+        } else if (file == null) {
+          if (a.startsWith("--")) { return null }
+          file = a
+          i += 1
+        } else {
+          rest.add(a)
+          i += 1
+        }
+      }
+      if (file == null) { return null }
+      return ServeOptions(file!!, port, host, plain, rest)
+    }
+  }
+}
+
+// What the link carries (src/frostfang/serve/serve.h): each message u32 length, u32 viewer, u8 kind.
+class ServeMessage(val viewer : int, val kind : int, val body : Bytes)
+
+fun __serveRead(reader : Reader, n : int) : Bytes? throws IOException {
+  val out = Bytes(n)
+  var have = 0
+  while (have < n) {
+    val got = reader.read(n - have)
+    if (got == null) { return null }
+    got!!.copyInto(out, have, 0, got!!.size)
+    have += got!!.size
+  }
+  return out
+}
+
+fun __serveReceive(reader : Reader) : ServeMessage? throws IOException {
+  val head = __serveRead(reader, 9)
+  if (head == null) { return null }
+  val length = head!!.uint32(0)
+  if (length < 5 or length > 67108864) { throw IOException("a message of $length bytes on the game's link") }
+  val body = length == 5 ? Bytes(0) : __serveRead(reader, length - 5)
+  if (body == null) { return null }
+  return ServeMessage(head!!.uint32(4), head!![8].toInt() & 255, body!!)
+}
+
+fun __serveMessage(viewer : int, kind : int, body : view Bytes, from : int = 0) : Bytes {
+  val n = body.size - from
+  val out = Bytes(9 + n)
+  out.putUint32(0, n + 5)
+  out.putUint32(4, viewer)
+  out[8] = kind.toByteWrapped()
+  body.copyInto(out, 9, from, n)
+  return out
+}
+
+// One process of the game: one browser's, or every one's where the game takes its viewers.
+class ServedGame {
+  val token : string
+  val process : Process
+  private val lock = Lock()
+  private val writing = Lock()
+  private var link : Socket? = null
+  internal val viewers : Map<int, WebSocket> = {:}
+  private var nextViewer = 1
+  // Whether the game takes its viewers (it said so), and whether that is known yet: it is once the
+  // game has said so, sent its first frame, or ended.
+  var shared = false
+    private set
+  var decided = false
+    private set
+  var ended = false
+    private set
+
+  fun init(ff : string, file : view FilePath, arguments : view List<string>, port : int) throws IOException {
+    this.token = SecureRandom.bytes(16).toHex()
+    val command : List<string> = [ff, "$file"]
+    command.addAll(arguments)
+    this.process = Process(command, directory = "${file.parent ?: FilePath(".")}", environment = {"FF_SERVED": "$port $token"},
+                           input = Stream.inherit, output = Stream.inherit, error = Stream.inherit)
+  }
+
+  // The game's process has connected back.
+  fun attach(socket : Socket) {
+    lock.useKey { link = socket }
+    thread(name = "ff-serve-link", daemon = true) { relay(socket) }
+  }
+
+  // Waits for the link, at most `time`; false if it never came (the game failed to start).
+  suspend fun awaitLink(time : Duration) : bool {
+    var ok = false
+    lock.useKey {
+      waitUntil(time) { link != null or ended }
+      ok = link != null and !ended
+    }
+    return ok
+  }
+
+  // Waits until it is known whether the game takes its viewers, at most `time`.
+  suspend fun awaitDecided(time : Duration) {
+    lock.useKey { waitUntil(time) { decided } }
+  }
+
+  // A browser more: its number, given to the game with its canvas's size.
+  fun join(socket : WebSocket, hello : view Bytes) : int throws IOException {
+    var number = 0
+    lock.useKey {
+      number = nextViewer
+      nextViewer += 1
+      viewers[number] = socket
+    }
+    send(number, 1, hello, 1)
+    return number
+  }
+
+  fun leave(viewer : int) {
+    var none = false
+    lock.useKey {
+      viewers.remove(viewer)
+      none = viewers.isEmpty()
+    }
+    try { send(viewer, 2, Bytes(0)) } catch (e : IOException) { }
+    // A game of one browser's ends with it: given a few seconds to end itself, then ended.
+    if (none and !shared) {
+      thread(name = "ff-serve-end", daemon = true) {
+        if (process.waitFor(5.seconds) == null) { process.kill() }
+      }
+    }
+  }
+
+  // To the game: what a viewer's page sent (its message from `from` on: the kind and what follows).
+  fun send(viewer : int, kind : int, body : view Bytes, from : int = 0) throws IOException {
+    val l = lock.useKey { link }
+    if (l == null) { throw IOException("the game is not connected") }
+    val message = kind < 0 ? __serveMessage(viewer, body[from].toInt() & 255, body, from + 1) : __serveMessage(viewer, kind, body, from)
+    writing.useKey { l!!.writer.write(message) }
+  }
+
+  // From the game to its pages, until it ends.
+  private fun relay(socket : Socket) {
+    try {
+      while (true) {
+        val m = __serveReceive(socket.reader)
+        if (m == null) { break }
+        val message = m!!
+        if (message.kind == 4) {
+          lock.useKey {
+            shared = true
+            decided = true
+          }
+          continue
+        }
+        if (message.kind == 1) { lock.useKey { decided = true } }
+        val out = Bytes(message.body.size + 1)
+        out[0] = message.kind.toByteWrapped()
+        message.body.copyInto(out, 1, 0, message.body.size)
+        val to : List<WebSocket> = []
+        lock.useKey {
+          if (message.viewer == 0) {
+            to.addAll(viewers.values)
+          } else {
+            val v = viewers[message.viewer]
+            if (v != null) { to.add(v!!) }
+          }
+        }
+        for (v in to) {
+          try { v.send(out) } catch (e : IOException) { }
+        }
+      }
+    } catch (e : IOException) {
+    }
+    end("the game has ended")
+  }
+
+  fun end(reason : string) {
+    val to : List<WebSocket> = []
+    lock.useKey {
+      ended = true
+      decided = true
+      to.addAll(viewers.values)
+      viewers.clear()
+    }
+    for (v in to) { v.close(1000, reason) }
+    lock.useKey { link?.close() }
+  }
+}
+
+class ServedGames {
+  private val file : FilePath
+  private val arguments : view List<string>
+  private val lock = Lock()
+  private val games : List<ServedGame> = []
+  private var listener : ServerSocket? = null
+  private val ff : string
+
+  fun init(file : FilePath, arguments : view List<string>) {
+    this.file = file
+    this.arguments = arguments
+    this.ff = Process.currentCommand()[0]
+  }
+
+  // The link's listener, on this machine alone; each game's process connects to it with its token.
+  fun start() throws IOException {
+    val l = ServerSocket(0, bindAddress = "127.0.0.1")
+    listener = l
+    thread(name = "ff-serve-links", daemon = true) {
+      while (true) {
+        var s : Socket? = null
+        try {
+          s = l.accept()
+        } catch (e : IOException) {
+          break
+        }
+        val accepted = s!!
+        thread(name = "ff-serve-hello", daemon = true) { hello(accepted) }
+      }
+    }
+  }
+
+  private fun hello(s : Socket) {
+    try {
+      s.readTimeout = 10.seconds
+      val m = __serveReceive(s.reader)
+      s.readTimeout = null
+      if (m == null or m!!.kind != 0) {
+        s.close()
+        return
+      }
+      val token = m!!.body.decodeToString()
+      val game = lock.useKey { games.firstOrNull { it.token == token } }
+      if (game == null) {
+        s.close()
+        return
+      }
+      game!!.attach(s)
+    } catch (e : IOException) {
+      s.close()
+    }
+  }
+
+  fun stop() {
+    val all = lock.useKey { games.toList() }
+    for (g in all) {
+      g.end("the server has stopped")
+      g.process.kill()
+    }
+    listener?.close()
+  }
+
+  // One browser, from its WebSocket's opening to its closing.
+  suspend fun play(socket : WebSocket) throws IOException {
+    var first : WebSocketMessage? = null
+    try {
+      first = socket.receive()
+    } catch (e : IOException) {
+      return
+    }
+    if (first == null) { return }
+    val hello = first!!.data
+    if (hello == null or hello!!.size < 25 or hello!![0].toInt() != 1) {
+      socket.close(1002, "the page's first message is not its size")
+      return
+    }
+    val game = gameFor()
+    if (game == null) {
+      socket.close(1011, "the game could not be started")
+      return
+    }
+    val g = game!!
+    var viewer = 0
+    try {
+      viewer = g.join(socket, hello!!)
+    } catch (e : IOException) {
+      socket.close(1011, "the game has ended")
+      return
+    }
+    try {
+      for (message in socket) {
+        val data = message.data
+        if (data == null or data!!.size < 1) { continue }
+        g.send(viewer, -1, data!!)
+      }
+    } catch (e : IOException) {
+    } finally {
+      g.leave(viewer)
+    }
+  }
+
+  // The game a new browser goes to: the one that takes its viewers, or a new one.
+  private suspend fun gameFor() : ServedGame? {
+    // One still starting may yet say it takes its viewers.
+    val starting = lock.useKey { games.filter { !it.decided } }
+    for (g in starting) { g.awaitDecided(10.seconds) }
+    val shared = lock.useKey {
+      games.removeIf { it.ended }
+      games.firstOrNull { it.shared and !it.ended }
+    }
+    if (shared != null) { return shared }
+    val l = listener
+    if (l == null) { return null }
+    var started : ServedGame? = null
+    try {
+      started = ServedGame(ff, file, arguments, l!!.localPort)
+    } catch (e : IOException) {
+      Program.errors.println("ff serve: the game could not be started: ${e.message}")
+      return null
+    }
+    val made = started!!
+    lock.useKey { games.add(made) }
+    if (!made.awaitLink(30.seconds)) {
+      made.end("the game did not start")
+      made.process.kill()
+      lock.useKey { games.remove(made) }
+      return null
+    }
+    // Its end noticed, so that a game that takes its viewers is not joined once it has gone.
+    thread(name = "ff-serve-watch", daemon = true) {
+      made.process.waitFor()
+      made.end("the game has ended")
+    }
+    return made
+  }
+}
+
+// ff serve's certificate, made the first time it serves to other machines and kept in ff's settings
+// folder: a P-256 key (every browser takes one), for this machine's name and the address served on.
+object ServeCertificate {
+  fun options(host : string) : TlsServerOptions throws CertificateException | IOException {
+    val env = Program.environment
+    val appData = env["APPDATA"]
+    val config = env["XDG_CONFIG_HOME"]
+    val base = System.os == OperatingSystem.windows ? (appData != null ? FilePath(appData!!) : FilePath.home.resolve("AppData").resolve("Roaming"))
+                                                    : (config != null and config != "" ? FilePath(config!!) : FilePath.home.resolve(".config"))
+    val folder = base.resolve("ff").resolve("serve")
+    val keyFile = folder.resolve("key.pem")
+    val certificateFile = folder.resolve("certificate.pem")
+    if (keyFile.exists() and certificateFile.exists()) {
+      try {
+        val key = PrivateKeys.fromPem(keyFile.readText())
+        val certificate = Certificate.fromPem(certificateFile.readText())
+        return TlsServerOptions(TlsIdentity(key, [certificate]))
+      } catch (e : Exception) {
+        Program.errors.println("ff serve: the certificate kept in $folder cannot be read (${e.message}): a new one is made")
+      }
+    }
+    val key = P256PrivateKey.generate()
+    val names : List<string> = ["localhost", "127.0.0.1"]
+    val hostName = System.hostName
+    if (hostName.isNotEmpty() and !names.contains(hostName)) {
+      names.add(hostName)
+      names.add("$hostName.local")
+    }
+    if (host != "0.0.0.0" and host != "::" and !names.contains(host)) { names.add(host) }
+    val certificate = Certificate.make(key, "ff serve on ${hostName.isEmpty() ? "this machine" : hostName}", names = names, validFor = 825.days)
+    folder.mkdir()
+    keyFile.writeText(PrivateKeys.toPem(key), permissions = 0o600)
+    certificateFile.writeText(certificate.toPem())
+    return TlsServerOptions(TlsIdentity(key, [certificate]))
+  }
+}

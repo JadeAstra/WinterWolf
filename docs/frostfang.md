@@ -2,8 +2,9 @@
 
 `import Frostfang.*` is a library for games: the game calls it, and keeps its own state
 in its own objects. Its plan is `plans/jadegate-plan.html` (parts E0 to E7, then JadeGate on
-it); what is here is parts E1 (the frame), E2 (drawing for games) and E6 (sound). `examples/dodge.ww`
-and `examples/drift.ww` are small games made on it.
+it); what is here is parts E1 (the frame), E2 (drawing for games) and E6 (sound), and W1 of
+`plans/browser-plan.html` (played in a browser). `examples/dodge.ww`, `examples/drift.ww` and
+`examples/chess.ww` are small games made on it.
 
 **Frostfang comes with ff.exe** (`ff` on Linux), not ww.exe: most programs are not games, and ww
 carries none of it (`plans/frostfang-plan.html`). ff.exe is all of ww.exe with Frostfang added, and
@@ -302,9 +303,51 @@ one that can (`canRumble`). On Windows they are XInput's; on Linux the event dev
 (`/dev/input/event*`) that are pads, which the user's account must be able to read (most desktops
 let the person at the machine).
 
+## In a browser
+
+`ff serve game.ww` serves the game to browsers: it prints the address
+(`http://127.0.0.1:8080/` unless `--port` and `--host` say otherwise), and each browser that opens
+it plays. The game runs on the machine that serves it, with no window of its own: what it draws is
+sent to the page as OpenGL's calls, which the browser's WebGL2 makes, and the page sends back its
+keys, pointer, controllers and size. The game's sound goes as samples, and starts with the page's
+first click or key, as browsers want. Nothing in the game changes for it.
+
+```
+ff serve examples/drift.ww                    each browser plays a game of its own
+ff serve examples/chess.ww --port 9000        two play, the rest watch
+ff serve examples/chess.ww --host 0.0.0.0     to the other machines on the network, by HTTPS
+```
+
+Served on any address but `127.0.0.1`, it is HTTPS, with a certificate ff makes the first time
+and keeps in its settings folder (`ff/serve` in the user's settings), for the machine's name and
+addresses: the browser asks once whether to trust it. `--plain` serves plain HTTP there, on purpose.
+
+A game is started anew for each browser unless it says it takes them all:
+
+```ww
+val game = Game("Chess", 1100, 760)
+game.served { viewer -> seats.add(viewer) }     // the first as run() begins, the rest as they come
+game.left { viewer -> seats.remove(viewer) }    // a page closed, or its connection lost
+game.run(step = { for (v in game.viewers) { look(v.input) } },
+         drawFor = { canvas, blend, viewer -> drawBoard(canvas, viewer) })
+```
+
+Each `Viewer` has a `number`, a `window` (its page's canvas, at its size) and `input` of its own;
+the first's are the game's `window` and `input`. `drawFor` draws each viewer's own picture (black's
+board turned); a viewer whose page has not yet drawn the frames before is skipped that frame
+(`viewer.ready`), so that one slow page holds up no one else, and the game keeps its own time.
+Not served, the game's window is the one viewer, and `drawFor` draws it. `ServedToBrowsers.active`
+says whether the program is served.
+
+What a served game cannot do: read back what it drew (`readPixels` gives zeros there), open the
+system's dialogs, tray icons or notifications, or give each viewer controllers of its own (every
+page's controllers come together, in the places of `Gamepads` one after another). A browser that
+comes late sees pictures kept on the graphics card from before it came only once the game draws
+them again.
+
 ## In a sandbox
 
 A game runs in a sandbox as anywhere, on the sandbox's screen and clock: no controllers are
 read (every place empty), the window is never full screen, and the settings are in the
-sandbox's own files. It makes no shaders of its own, and its sounds play on a bus no one hears
-(above).
+sandbox's own files. It makes no shaders of its own, its sounds play on a bus no one hears
+(above), and it is never served to browsers.

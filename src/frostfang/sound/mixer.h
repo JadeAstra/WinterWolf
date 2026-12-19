@@ -158,5 +158,8 @@ struct DeviceInfo {
 DeviceInfo deviceInfo();
 // A sandbox hears nothing (it plays to no card); set before start().
 void setSilent(bool silent);
+// Served to browsers (plans/browser-plan.html, part W1; src/frostfang/serve): no card, the blocks of
+// 10 ms mixed at their time and given to `sink`, which sends them to the pages; set before start().
+void setRemote(void (*sink)(const float* samples, int frames));
 
 }  // namespace frostfang::sound

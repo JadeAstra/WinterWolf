@@ -219,6 +219,7 @@ Renderer* Renderer::get(std::string& error) {
 bool Renderer::start(std::string& error) {
     platform_ = Platform::get(error);
     if (platform_ == nullptr) return false;
+    remote_ = platform_->remote();
 
     std::string log;
     const GLuint vs = compile(kVertexShader, kVertexSource, log), fs = compile(kFragmentShader, kFragmentSource, log);
@@ -506,6 +507,8 @@ void Renderer::setTarget(int id, int clipLeft, int clipTop, int clipRight, int c
         if (!batch_.empty()) flush();
         target_ = id;
     }
+    // Served to browsers: what is drawn now goes to the viewer whose window this surface is, or to all.
+    if (remote_) platform_->drawingInto(id);
     clip_[0] = static_cast<float>(clipLeft);
     clip_[1] = static_cast<float>(clipTop);
     clip_[2] = static_cast<float>(clipRight);
