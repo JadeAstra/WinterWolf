@@ -275,6 +275,27 @@ class Suite(val options : Options) {
   // The folder the last run ran in, where options.keep left it.
   var kept : FilePath? = null
   private val lock = Lock()
+  // A heartbeat for whoever started this runner with --events (a test server, the test hub): the
+  // events file marked as just changed every minute, while something in the run has changed (a check
+  // begun or ended, a line told) within one check's time limit and two minutes. A check that runs
+  // long and quiet (one of 3,000 s) is then not taken for a hung run, which the hub calls one quiet
+  // for 15 minutes; a runner that stops getting anywhere stops beating (the user, 2026-12-19, of a
+  // run on amd the hub called hung: "can't the hub ask the server every 15 min if it's still going?").
+  private val lastNews = Atomic(Instant.now().epochSeconds)
+  private var beating = false
+  private fun news() { lastNews.set(Instant.now().epochSeconds) }
+  private fun beat(file : FilePath) {
+    if (beating) { return }
+    beating = true
+    thread(daemon = true) {
+      while (true) {
+        Thread.sleep(60.seconds)
+        if (Instant.now().epochSeconds - lastNews.get() <= options.limit() + 120) {
+          try { file.setLastModified(Instant.now()) } catch (e : IOException) { }
+        }
+      }
+    }
+  }
 
   fun init(options : Options) throws IOException {
     this.options = options
@@ -334,9 +355,12 @@ class Suite(val options : Options) {
     if (told != null) {
       val shown = onChange
       onChange = { item ->
+        news()
         tellEvent(told!!, item)
         shown(item)
       }
+      news()
+      beat(told!!)
     }
     // A run moved to a server in an earlier setting: this one there too.
     val target = options.remote ?: movedThere
@@ -546,6 +570,7 @@ class Suite(val options : Options) {
 
   // A line added to options.live, where there is one, at once; the checks' threads take turns.
   private fun tell(line : string) {
+    news()
     val file = options.live
     if (file == null) { return }
     lock.useKey {
