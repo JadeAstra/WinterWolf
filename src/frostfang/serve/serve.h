@@ -52,6 +52,7 @@ enum Input : uint8_t {
     kFocus = 9,     // u8 on
     kResize = 10,   // i32 width, i32 height, f64 scale
     kState = 11,    // u8 state (Jade's kFullscreen and the rest)
+    kRate = 12,     // f64 the frames a second the page's screen shows, as it finds it (or as it changes)
 };
 
 // The calls in a frame: u8 op, then its numbers. Objects are the game's numbers for them, which the

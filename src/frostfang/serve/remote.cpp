@@ -554,6 +554,13 @@ void deliverInput(RemotePlatform& p, int viewer, const std::string& body) {
             e.state = b[1];
             v.state = b[1];
             break;
+        case kRate: {
+            // The screen's rate, measured by the page (the hello's is a guess): what Game paces by.
+            if (n < 9) return;
+            const double rate = readF64(b + 1);
+            if (rate >= 20 && rate <= 500) v.rate = rate;
+            return;
+        }
         default:
             return;
     }
