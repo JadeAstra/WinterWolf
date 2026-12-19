@@ -351,9 +351,17 @@ public:
     RemoteWindow(RemotePlatform& p, int viewer) : p_(p), viewer_(viewer) { p_.windows.push_back(this); }
     ~RemoteWindow() override { p_.windows.erase(std::remove(p_.windows.begin(), p_.windows.end(), this), p_.windows.end()); }
 
+    // Shown, it is exposed, as a system's window is: a picture drawn before it showed (Jade draws a
+    // window's first before showing it) was not sent, and is drawn again from what it has.
     void show() override {
         shown_ = true;
         control("{\"title\":" + jsonText(title_) + "}");
+        Message m;
+        m.viewer = viewer_;
+        m.kind = 0xFD;  // exposed
+        std::lock_guard<std::mutex> hold(p_.lock);
+        p_.queue.push_back(m);
+        p_.changed.notify_all();
     }
     void hide() override { shown_ = false; }
     bool visible() const override { return shown_ && viewer().alive; }
@@ -670,6 +678,10 @@ void RemotePlatform::take(const Message& m) {
         }
         case kPageError:
             std::fprintf(stderr, "ff serve: viewer %d's page: %s\n", m.viewer, m.body.c_str());
+            return;
+        case 0xFD:  // a window of the viewer's shown
+            for (RemoteWindow* w : std::vector<RemoteWindow*>(windows))
+                if (w->viewerId() == m.viewer && w->visible() && w->onExpose) w->onExpose();
             return;
         case 0xFF: {  // postForTest("close")
             RemoteWindow* w = windowOf(m.viewer);

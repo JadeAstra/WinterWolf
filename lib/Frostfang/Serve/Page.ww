@@ -16,9 +16,9 @@ html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
 canvas { display: block; width: 100vw; height: 100vh; touch-action: none; outline: none; }
 #note { display: none; position: fixed; left: 50%; top: 40%; transform: translate(-50%, -50%); padding: 14px 20px; border-radius: 8px;
         background: rgba(30, 30, 34, 0.92); color: #eee; font: 15px system-ui, sans-serif; text-align: center; max-width: 80vw; z-index: 2; }
-#loading { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px; z-index: 1;
+#loading { position: fixed; inset: 0; pointer-events: none; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px; z-index: 1;
            background: radial-gradient(ellipse at center, #1c1f27 0%, #0a0b0e 75%); color: #dfe2e8; font: 15px system-ui, sans-serif; transition: opacity 0.35s; }
-#loading.gone { opacity: 0; pointer-events: none; }
+#loading.gone { opacity: 0; }
 #loading h1 { margin: 0; font-size: 28px; font-weight: 600; letter-spacing: 0.02em; text-transform: capitalize; }
 #spinner { width: 34px; height: 34px; box-sizing: border-box; border-radius: 50%; border: 3px solid rgba(255, 255, 255, 0.14); border-top-color: #9cc3ff;
            animation: spin 0.9s linear infinite; }
@@ -291,6 +291,7 @@ val __serveScript = $$"""
   }
   function frame(now) {
     requestAnimationFrame(frame);
+    sendMove();
     measure(now);
     if (sizeCanvas()) resized();
     pads();
@@ -342,7 +343,18 @@ val __serveScript = $$"""
     return i < 0 ? keyNames.length - 1 : i;
   }
   function modifiers(e) { return (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0) | (e.metaKey ? 8 : 0); }
+  // The pointer's moves, one a screen refresh, the last: a browser may tell every move of a fast mouse
+  // (Firefox, a thousand a second), and each sent, the game far away fell behind them by a second.
+  // Anything else sent sends a move waiting first, so the game has them in their order.
+  var moveWaiting = null;
+  function sendMove() {
+    if (moveWaiting === null) return;
+    var fill = moveWaiting;
+    moveWaiting = null;
+    input(11, fill);
+  }
   function input(size, fill) {
+    sendMove();
     var b = new DataView(new ArrayBuffer(size + 1));
     b.setUint8(0, 3);
     fill(b);
@@ -363,8 +375,8 @@ val __serveScript = $$"""
   }
   function jadeButton(b) { return b === 1 ? 2 : b === 2 ? 1 : b; }
   canvas.addEventListener("pointermove", function (e) {
-    var p = place(e);
-    input(11, function (b) { b.setUint8(1, 1); b.setInt32(2, p[0], true); b.setInt32(6, p[1], true); b.setUint8(10, e.buttons & 31); b.setUint8(11, modifiers(e)); });
+    var p = place(e), buttons = e.buttons & 31, held = modifiers(e);
+    moveWaiting = function (b) { b.setUint8(1, 1); b.setInt32(2, p[0], true); b.setInt32(6, p[1], true); b.setUint8(10, buttons); b.setUint8(11, held); };
   });
   function press(kind) {
     return function (e) {
@@ -398,7 +410,12 @@ val __serveScript = $$"""
       e.preventDefault();
       startSound();
       var letter = e.key.length === 1 || (e.key.length === 2 && e.key.codePointAt(0) > 0xFFFF) ? e.key.toUpperCase().codePointAt(0) : 0;
-      input(8, function (b) { b.setUint8(1, kind); b.setUint8(2, keyOf(e.code)); b.setUint32(3, letter, true); b.setUint8(7, modifiers(e)); b.setUint8(8, e.repeat ? 1 : 0); });
+      // With Num Lock on, Shift and a number-pad digit is Windows' Clear, ArrowLeft, ... and Windows lets
+      // go of Shift for that key; a number-pad key that is not its digit then can only mean Shift is
+      // held, as Jade's own Windows window has it.
+      var held = modifiers(e);
+      if (/^Numpad[0-9]$|^NumpadDecimal$/.test(e.code) && e.key.length > 1 && e.getModifierState && e.getModifierState("NumLock")) held |= 1;
+      input(8, function (b) { b.setUint8(1, kind); b.setUint8(2, keyOf(e.code)); b.setUint32(3, letter, true); b.setUint8(7, held); b.setUint8(8, e.repeat ? 1 : 0); });
       if (kind === 6 && letter !== 0 && !e.ctrlKey && !e.metaKey) {
         var t = new TextEncoder().encode(e.key);
         input(3 + t.length, function (b) { b.setUint8(1, 8); b.setUint16(2, t.length, true); new Uint8Array(b.buffer).set(t, 4); });
