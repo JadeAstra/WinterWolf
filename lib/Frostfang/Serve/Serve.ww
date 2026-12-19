@@ -5,6 +5,8 @@ import Crypto.*
 //
 //   ff serve examples/drift.ww                    http://127.0.0.1:8080/, on this machine
 //   ff serve examples/chess.ww --host 0.0.0.0     https://this-machine:8080/, to the rest of the LAN
+//   ff serve examples/chess.ww --host 0.0.0.0 --port 8443 --certificate site.crt --key site.key
+//                                                  on the internet, with a certificate browsers trust
 //
 // The game runs here, with no window: each browser that opens the page starts it in a process of
 // its own (ff, the game's file, FF_SERVED set), or joins the one game where the game takes its
@@ -16,14 +18,18 @@ import Crypto.*
 //
 // Nothing goes off this machine unencrypted unless asked for by name (the plan's question 3): served
 // on any address but 127.0.0.1 it is HTTPS, with a certificate made the first time and kept in ff's
-// settings folder (the browser warns once); --plain serves plain HTTP there on purpose.
+// settings folder (the browser warns once), or with the one --certificate and --key name (a chain
+// and its key, in PEM: Let's Encrypt's, say; read as the server starts); --plain serves plain HTTP
+// there on purpose. --games is the most games run at once (16 unless said): a browser that would
+// start one more is told the server is full, so that a server on the internet is not filled.
 
 object Serve {
-  // `ff serve <file> [--port n] [--host address] [--plain] [args...]`, from Program.arguments.
+  // `ff serve <file> [--port n] [--host address] [--plain] [--certificate file --key file] [--games n]
+  // [args...]`, from Program.arguments.
   suspend fun main() throws IOException | CertificateException {
     val options = ServeOptions.parse(Program.arguments)
     if (options == null) {
-      Program.errors.println("ff: usage: ff serve <file> [--port <n>] [--host <address>] [--plain] [args...]")
+      Program.errors.println("ff: usage: ff serve <file> [--port <n>] [--host <address>] [--plain] [--certificate <file> --key <file>] [--games <n>] [args...]")
       exit(64)
     }
     val o = options!!
@@ -31,22 +37,33 @@ object Serve {
       Program.errors.println("ff serve: there is no file ${o.file}")
       exit(66)
     }
-    val games = ServedGames(FilePath(o.file).absolute, o.arguments)
+    val games = ServedGames(FilePath(o.file).absolute, o.arguments, o.games)
     games.start()
     val router = HttpRouter()
     router.get("/") { request -> HttpResponse.html(__servePage(FilePath(o.file).name)).withHeader("Cache-Control", "no-store") }
     router.get("/ff.js") { request -> HttpResponse(200, HttpBody.text(__serveScript, "text/javascript; charset=utf-8")).withHeader("Cache-Control", "no-store") }
     router.webSocket("/play") { socket, request -> games.play(socket) }
     val local = o.host == "127.0.0.1" or o.host == "localhost" or o.host == "::1"
-    val secure = !local and !o.plain
-    val tls = secure ? ServeCertificate.options(o.host) : null
+    val given = o.certificate != null
+    val secure = given or (!local and !o.plain)
+    var tls : TlsServerOptions? = null
+    if (given) {
+      try {
+        tls = ServeCertificate.read(o.certificate!!, o.key!!)
+      } catch (e : Exception) {
+        Program.errors.println("ff serve: the certificate  with the key  cannot be used: ")
+        exit(66)
+      }
+    } else if (secure) {
+      tls = ServeCertificate.options(o.host)
+    }
     val server = HttpServer(o.port, router, tls = tls, bindAddress = o.host, threads = 64, idleTimeout = 60.seconds).start()
     Program.onExit { server.stop() }
     Program.onExit { games.stop() }
     val scheme = secure ? "https" : "http"
     val shown = o.host == "0.0.0.0" or o.host == "::" ? "<this machine's address>" : (o.host.contains(":") ? "[${o.host}]" : o.host)
     println("ff serve: ${o.file} at $scheme://$shown:${server.port}/  (Ctrl-C ends it)")
-    if (secure) { println("ff serve: the certificate is ff's own, made for this machine: the browser asks once whether to trust it") }
+    if (secure and !given) { println("ff serve: the certificate is ff's own, made for this machine: the browser asks once whether to trust it") }
     if (!local and o.plain) { println("ff serve: served unencrypted, as --plain asks") }
     // The server's threads keep nothing alive: this one waits until the program is ended.
     val forever = Countdown(1)
@@ -54,13 +71,17 @@ object Serve {
   }
 }
 
-class ServeOptions(val file : string, val port : int, val host : string, val plain : bool, val arguments : view List<string>) {
+class ServeOptions(val file : string, val port : int, val host : string, val plain : bool, val arguments : view List<string>,
+                   val certificate : string? = null, val key : string? = null, val games : int = 16) {
   static {
     fun parse(given : view List<string>) : ServeOptions? {
       var file : string? = null
       var port = 8080
       var host = "127.0.0.1"
       var plain = false
+      var certificate : string? = null
+      var key : string? = null
+      var games = 16
       val rest : List<string> = []
       var i = 0
       while (i < given.size) {
@@ -72,6 +93,17 @@ class ServeOptions(val file : string, val port : int, val host : string, val pla
           i += 2
         } else if (rest.isEmpty() and a == "--host" and i + 1 < given.size) {
           host = given[i + 1]
+          i += 2
+        } else if (rest.isEmpty() and a == "--certificate" and i + 1 < given.size) {
+          certificate = given[i + 1]
+          i += 2
+        } else if (rest.isEmpty() and a == "--key" and i + 1 < given.size) {
+          key = given[i + 1]
+          i += 2
+        } else if (rest.isEmpty() and a == "--games" and i + 1 < given.size) {
+          val n = given[i + 1].toIntOrNull()
+          if (n == null or n!! < 1) { return null }
+          games = n!!
           i += 2
         } else if (rest.isEmpty() and a == "--plain") {
           plain = true
@@ -85,8 +117,8 @@ class ServeOptions(val file : string, val port : int, val host : string, val pla
           i += 1
         }
       }
-      if (file == null) { return null }
-      return ServeOptions(file!!, port, host, plain, rest)
+      if (file == null or (certificate == null) != (key == null) or (plain and certificate != null)) { return null }
+      return ServeOptions(file!!, port, host, plain, rest, certificate, key, games)
     }
   }
 }
@@ -264,10 +296,13 @@ class ServedGames {
   private val games : List<ServedGame> = []
   private var listener : ServerSocket? = null
   private val ff : string
+  // The most games run at once (--games).
+  private val most : int
 
-  fun init(file : FilePath, arguments : view List<string>) {
+  fun init(file : FilePath, arguments : view List<string>, most : int = 16) {
     this.file = file
     this.arguments = arguments
+    this.most = most
     this.ff = Process.currentCommand()[0]
   }
 
@@ -333,6 +368,10 @@ class ServedGames {
       socket.close(1002, "the page's first message is not its size")
       return
     }
+    if (full()) {
+      socket.close(1013, "the server is running all the games it may ($most): try again in a while")
+      return
+    }
     val game = gameFor()
     if (game == null) {
       socket.close(1011, "the game could not be started")
@@ -355,6 +394,17 @@ class ServedGames {
     } catch (e : IOException) {
     } finally {
       g.leave(viewer)
+    }
+  }
+
+  // Whether a new browser would start one game more than --games allows (one that takes its viewers
+  // takes any number).
+  private suspend fun full() : bool {
+    val starting = lock.useKey { games.filter { !it.decided } }
+    for (g in starting) { g.awaitDecided(10.seconds) }
+    return lock.useKey {
+      games.removeIf { it.ended }
+      games.firstOrNull { it.shared } == null and games.size >= most
     }
   }
 
@@ -397,6 +447,14 @@ class ServedGames {
 // ff serve's certificate, made the first time it serves to other machines and kept in ff's settings
 // folder: a P-256 key (every browser takes one), for this machine's name and the address served on.
 object ServeCertificate {
+  // A certificate chain and its key, both PEM (Let's Encrypt's <name>.crt and <name>.key, say).
+  fun read(certificateFile : string, keyFile : string) : TlsServerOptions throws Exception {
+    val chain = Certificate.allFromPem(FilePath(certificateFile).readText())
+    if (chain.isEmpty()) { throw CertificateException("$certificateFile holds no certificate") }
+    val key = PrivateKeys.fromPem(FilePath(keyFile).readText())
+    return TlsServerOptions(TlsIdentity(key, chain))
+  }
+
   fun options(host : string) : TlsServerOptions throws CertificateException | IOException {
     val env = Program.environment
     val appData = env["APPDATA"]

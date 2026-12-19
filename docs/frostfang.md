@@ -316,11 +316,16 @@ first click or key, as browsers want. Nothing in the game changes for it.
 ff serve examples/drift.ww                    each browser plays a game of its own
 ff serve examples/chess.ww --port 9000        two play, the rest watch
 ff serve examples/chess.ww --host 0.0.0.0     to the other machines on the network, by HTTPS
+ff serve examples/chess.ww --host 0.0.0.0 --port 8443 --certificate server.example.net.crt --key server.example.net.key
 ```
 
 Served on any address but `127.0.0.1`, it is HTTPS, with a certificate ff makes the first time
 and keeps in its settings folder (`ff/serve` in the user's settings), for the machine's name and
 addresses: the browser asks once whether to trust it. `--plain` serves plain HTTP there, on purpose.
+On the internet, `--certificate` and `--key` give one browsers trust (a chain and its key, in PEM, as
+Let's Encrypt gives them; `tools/acme/staging-run.ww --production` gets one), read as it starts.
+`--games` is the most games run at once, 16 unless said: a browser that would start one more is
+told to try again later (a game that takes its viewers takes any number of them).
 
 A game is started anew for each browser unless it says it takes them all:
 

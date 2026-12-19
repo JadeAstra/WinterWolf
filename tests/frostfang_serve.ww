@@ -6,6 +6,7 @@
 import Jade.*
 import Frostfang.*
 import Web.*
+import Crypto.*
 
 val folder = FilePath.createTempDirectory("ffserve")
 Program.onExit { folder.deleteRecursively() }
@@ -53,8 +54,13 @@ game.run(step = { }, draw = { canvas, blend ->
 })
 """)
 
-fun serve(file : string) : List<any> {
-  val p = Process([Process.currentCommand()[0], "serve", folder.resolve(file).text, "--port", "0"], directory = folder.text)
+// Every server started, ended as the test ends, even where a check throws.
+val servers : List<Process> = []
+Program.onExit { for (s in servers) { s.kill() } }
+
+fun serve(file : string, extra : view List<string> = []) : List<any> {
+  val p = Process([Process.currentCommand()[0], "serve", folder.resolve(file).text, "--port", "0"] + extra, directory = folder.text)
+  servers.add(p)
   val line = p.output.readLine() ?: ""
   val port = line.split(":").last().split("/")[0].toIntOrNull() ?: 0
   return [p, port]
@@ -146,7 +152,7 @@ val command = Process.currentCommand()
 if (command.size >= 2 and FilePath(command[0]).nameWithoutExtension == "ff") {
   served()
 } else {
-  print("true\n200 true\n200 text/javascript; charset=utf-8 true\ntrue\ntrue\ntrue false\naway paused / focused stepping\nviewer 1 of 1 / viewer 2 of 2\nviewer 2 left, 1 here\n")
+  print("true\n200 true\n200 text/javascript; charset=utf-8 true\ntrue\ntrue\ntrue false\naway paused / focused stepping\n1013 true false\n200 true\nviewer 1 of 1 / viewer 2 of 2\nviewer 2 left, 1 here\n")
 }
 
 suspend fun served() {
@@ -189,6 +195,29 @@ suspend fun served() {
   println(away, "/", f.lock.useKey { f.title })                             // expect: away paused / focused stepping
   f.socket.close()
   (focusGame[0] as Process).kill()
+
+  // ---- No more games than --games ----
+  val limited = serve("one.ww", ["--games", "1"])
+  val g1 = Page(limited[1] as int)
+  g1.until("frames") { it.frames >= 3 }
+  val g2 = Page(limited[1] as int)
+  g2.until("being turned away") { it.closed }
+  println(g2.socket.closeCode, (g2.socket.closeReason ?: "").contains("try again"), g1.lock.useKey { g1.closed })   // expect: 1013 true false
+  g1.socket.close()
+  (limited[0] as Process).kill()
+
+  // ---- A certificate of one's own (--certificate, --key): HTTPS with it, on this machine too ----
+  val rootKey = P256PrivateKey.generate()
+  val root = Certificate.make(rootKey, "CN=ff serve test root", isCa = true, validFor = 2.days)
+  val key = P256PrivateKey.generate()
+  val certificate = Certificate.make(key, "CN=ff serve test", names = ["127.0.0.1", "localhost"], validFor = 1.days, issuer = root, issuerKey = rootKey)
+  folder.resolve("site.crt").writeText(certificate.toPem() + root.toPem())   // a chain, as Let's Encrypt's is
+  folder.resolve("site.key").writeText(PrivateKeys.toPem(key), permissions = 0o600)
+  val secured = serve("one.ww", ["--certificate", folder.resolve("site.crt").text, "--key", folder.resolve("site.key").text])
+  val trusting = HttpClient(trust = TrustStore([root]))
+  val got = trusting.get("https://127.0.0.1:${secured[1] as int}/")
+  println(got.status, got.text.contains("<canvas id=\"game\""))             // expect: 200 true
+  (secured[0] as Process).kill()
 
   // ---- One game for every browser ----
   val shared = serve("shared.ww")
