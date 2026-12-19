@@ -15,12 +15,22 @@ fun __servePage(title : string, play : string = "/play") : string => $$"""<!DOCT
 html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
 canvas { display: block; width: 100vw; height: 100vh; touch-action: none; outline: none; }
 #note { display: none; position: fixed; left: 50%; top: 40%; transform: translate(-50%, -50%); padding: 14px 20px; border-radius: 8px;
-        background: rgba(30, 30, 34, 0.92); color: #eee; font: 15px system-ui, sans-serif; text-align: center; max-width: 80vw; }
+        background: rgba(30, 30, 34, 0.92); color: #eee; font: 15px system-ui, sans-serif; text-align: center; max-width: 80vw; z-index: 2; }
+#loading { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px; z-index: 1;
+           background: radial-gradient(ellipse at center, #1c1f27 0%, #0a0b0e 75%); color: #dfe2e8; font: 15px system-ui, sans-serif; transition: opacity 0.35s; }
+#loading.gone { opacity: 0; pointer-events: none; }
+#loading h1 { margin: 0; font-size: 28px; font-weight: 600; letter-spacing: 0.02em; text-transform: capitalize; }
+#spinner { width: 34px; height: 34px; box-sizing: border-box; border-radius: 50%; border: 3px solid rgba(255, 255, 255, 0.14); border-top-color: #9cc3ff;
+           animation: spin 0.9s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { #spinner { animation-duration: 3s; } }
+#status { color: #8b909a; font-size: 14px; min-height: 1.3em; }
 </style>
 </head>
 <body>
 <canvas id="game" tabindex="0" data-play="$${Html.text(play).text}"></canvas>
-<div id="note">Starting the game…</div>
+<div id="loading"><h1>$${Html.text(title).text}</h1><div id="spinner"></div><div id="status">Connecting…</div></div>
+<div id="note"></div>
 <script src="/ff.js"></script>
 </body>
 </html>
@@ -34,12 +44,27 @@ val __serveScript = $$"""
 (function () {
   var canvas = document.getElementById("game");
   var note = document.getElementById("note");
+  // The loading screen, from the page's opening until the game's first frame is drawn.
+  var loading = document.getElementById("loading"), statusLine = document.getElementById("status");
+  function status(text) { if (loading) statusLine.textContent = text; }
+  function loaded() {
+    if (!loading) return;
+    var l = loading;
+    loading = null;
+    l.classList.add("gone");
+    setTimeout(function () { l.remove(); }, 400);
+  }
+  setTimeout(function () { status("Still starting: the server may be busy…"); }, 12000);
   var gl = canvas.getContext("webgl2", { alpha: false, antialias: false, depth: false, stencil: false, premultipliedAlpha: true, preserveDrawingBuffer: false });
   if (!gl) { say("This browser has no WebGL2, which the game is drawn with."); return; }
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
   gl.pixelStorei(gl.PACK_ALIGNMENT, 1);
 
-  function say(text) { note.textContent = text; note.style.display = text ? "block" : "none"; }
+  function say(text) {
+    if (text) loaded();
+    note.textContent = text;
+    note.style.display = text ? "block" : "none";
+  }
 
   // ---- The connection ----
   var socket = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + (canvas.getAttribute("data-play") || "/play"));
@@ -63,6 +88,7 @@ val __serveScript = $$"""
     b.setFloat64(17, 60, true);
     send(b.buffer);
     say("");
+    status("Starting the game…");
     canvas.focus();
   };
   socket.onclose = function (e) {
@@ -270,7 +296,10 @@ val __serveScript = $$"""
     pads();
     // One frame each of the screen's, as the game draws them: from far away they come in bursts, and
     // all of a burst drawn at once would show only its last. Behind by more than two, it catches up.
-    if (frames.length > 0) drawn(run(frames.shift()));
+    if (frames.length > 0) {
+      drawn(run(frames.shift()));
+      loaded();
+    }
     while (frames.length > 2) drawn(run(frames.shift()));
   }
   requestAnimationFrame(frame);
