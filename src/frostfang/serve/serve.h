@@ -50,6 +50,7 @@ enum SoundOp : uint8_t {
     kSoundBusPause = 22,  // time, u8 bus, u8 paused
     kSoundListener = 23,  // time, f32 x, y, z, and the unit vector to its right
     kSoundListenerOwn = 24,  // as kSoundListener, this page's own: kSoundListener heard no more by it
+    kSoundBusHeard = 25,     // time, u8 bus, f32 how loud this page hears it, over its volume (a player's own)
 };
 enum SoundForm : uint8_t {
     kSoundSamples = 0,  // 16-bit, interleaved

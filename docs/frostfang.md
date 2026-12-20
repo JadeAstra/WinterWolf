@@ -279,6 +279,9 @@ menu can pause the world's sounds and keep its own.
 A game served to browsers can give each browser a place of its own to hear from:
 `viewer.listener.place(x, y)` (and `place3D`) is heard by that viewer's page alone, each player
 hearing the world from their own ship; where the game is not served, it places the one `Listener`.
+`viewer.listener.volume(bus, level)` is how loud that viewer hears a bus, over the bus's own volume
+(`Bus.master` for all of it): a player's own sound settings, 1 as the game has it, 0 nothing. Served,
+each page hears its own levels; not served, they are the one listener's.
 
 **Made of numbers.** `Synth` makes samples for a game with no sound files: `tone(frequency, seconds,
 Wave.square, ...)` with a rise, a fall and a slide, `noise(seconds, smooth)`, `silence` to add notes

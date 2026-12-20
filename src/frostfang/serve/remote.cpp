@@ -770,6 +770,7 @@ struct SoundPages {
     KeptBus buses[::frostfang::sound::Mixer::kBuses];
     double listener[6] = {0, 0, 0, 1, 0, 0};
     std::map<int, std::array<double, 6>> listenerOf;  // a viewer's own, where the game gave one
+    std::map<int, std::map<int, double>> heardOf;      // how loud a viewer hears each bus, where told
     std::map<int, std::string> pendingOf;              // ops for one page, sent at the next block
     int blocks = 0;
     SoundPages() {
@@ -961,6 +962,19 @@ void soundTold(const Told& t) {
             for (double x : l) mine.f32(x);
             return;
         }
+        case Told::BusHeard:  // the one listener's, not served: never told
+            return;
+        case Told::BusHeardOf: {
+            if (t.bus < 0 || t.bus >= ::frostfang::sound::Mixer::kBuses) return;
+            const int viewer = static_cast<int>(t.voice);
+            auto& heard = s.heardOf[viewer];
+            auto had = heard.find(t.bus);
+            if (had != heard.end() && had->second == t.a) return;
+            heard[t.bus] = t.a;
+            SoundOut mine{s.pendingOf[viewer]};
+            mine.u8(kSoundBusHeard), mine.f64(time), mine.u8(static_cast<uint32_t>(t.bus)), mine.f32(t.a);
+            return;
+        }
     }
 }
 
@@ -1042,8 +1056,11 @@ void soundCame(int viewer) {
     if (own != s.listenerOf.end()) {
         o.u8(kSoundListenerOwn), o.f64(time);
         for (double x : own->second) o.f32(x);
-        s.pendingOf.erase(viewer);
     }
+    auto heard = s.heardOf.find(viewer);
+    if (heard != s.heardOf.end())
+        for (const auto& [bus, level] : heard->second) o.u8(kSoundBusHeard), o.f64(time), o.u8(static_cast<uint32_t>(bus)), o.f32(level);
+    s.pendingOf.erase(viewer);  // all it was to be told is in this
     if (!s.voices.empty()) {
         ::frostfang::sound::Mixer& m = ::frostfang::sound::mixer();
         for (const auto& [voice, kv] : s.voices) {
@@ -1059,6 +1076,7 @@ void soundWent(int viewer) {
     std::lock_guard<std::mutex> hold(s.lock);
     s.uploads.erase(std::remove_if(s.uploads.begin(), s.uploads.end(), [&](const SoundPages::Upload& u) { return u.viewer == viewer; }), s.uploads.end());
     s.listenerOf.erase(viewer);
+    s.heardOf.erase(viewer);
     s.pendingOf.erase(viewer);
 }
 

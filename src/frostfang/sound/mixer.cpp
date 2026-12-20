@@ -59,7 +59,7 @@ double render(const float* data, int64_t first, int64_t last, double pos, double
 }  // namespace
 
 struct Mixer::Command {
-    enum Kind { Play, Volume, Pan, Pitch, Place, Range, Pause, Stop, BusMake, BusVolume, BusPause, Listener } kind = Play;
+    enum Kind { Play, Volume, Pan, Pitch, Place, Range, Pause, Stop, BusMake, BusVolume, BusPause, Listener, BusHeard } kind = Play;
     int slot = 0;
     uint32_t generation = 0;
     double a = 0, b = 0, c = 0, d = 0, e = 0, f = 0;
@@ -96,6 +96,7 @@ struct Mixer::Bus {
     bool used = false;
     int parent = 0;
     double volume = 1, target = 1, perSecond = 0;
+    double heard = 1, heardTarget = 1;  // how loud the listener hears it (busHeard)
     bool paused = false;
     // This block's, with its parents'.
     double gainStart = 1, gainEnd = 1;
@@ -292,6 +293,15 @@ void Mixer::busVolume(int bus, double volume, double seconds) {
     send(std::move(c));
 }
 
+void Mixer::busHeard(int bus, double level) {
+    if (bus < 0 || bus >= buses_ || bus == kSandboxBus) return;
+    Command c;
+    c.kind = Command::BusHeard;
+    c.slot = bus;
+    c.a = std::max(0.0, level);
+    send(std::move(c));
+}
+
 void Mixer::busPause(int bus, bool paused) {
     if (bus < 0 || bus >= buses_ || bus == kSandboxBus) return;
     Command c;
@@ -396,6 +406,9 @@ void Mixer::apply(Command& c) {
         case Command::BusPause:
             bus_[c.slot].paused = c.flag;
             break;
+        case Command::BusHeard:
+            bus_[c.slot].heardTarget = c.a;
+            break;
         case Command::Listener:
             listener_[0] = c.a;
             listener_[1] = c.b;
@@ -486,8 +499,17 @@ void Mixer::mix(float* out, int frames) {
             else
                 b.volume += b.target > b.volume ? step : -step;
         }
-        b.gainStart = start;
-        b.gainEnd = b.volume;
+        // The listener's own level, reached in some 50 ms rather than at once, which would click.
+        const double heardStart = b.heard;
+        if (b.heard != b.heardTarget) {
+            const double step = 20 * blockSeconds;
+            if (std::abs(b.heardTarget - b.heard) <= step)
+                b.heard = b.heardTarget;
+            else
+                b.heard += b.heardTarget > b.heard ? step : -step;
+        }
+        b.gainStart = start * heardStart;
+        b.gainEnd = b.volume * b.heard;
         b.pausedAll = b.paused;
         if (i > 0) {
             const Bus& p = bus_[i == kSandboxBus ? 0 : b.parent];
@@ -663,6 +685,17 @@ bool listenerOf(int viewer, double x, double y, double z, double rightX, double 
     t.d = length > 0 ? rightX / length : 1;
     t.e = length > 0 ? rightY / length : 0;
     t.f = length > 0 ? rightZ / length : 0;
+    toldTo(t);
+    return true;
+}
+
+bool busHeardOf(int viewer, int bus, double level) {
+    if (toldTo == nullptr) return false;
+    Told t;
+    t.kind = Told::BusHeardOf;
+    t.voice = viewer;
+    t.bus = bus;
+    t.a = std::max(0.0, level);
     toldTo(t);
     return true;
 }

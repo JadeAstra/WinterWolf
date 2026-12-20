@@ -14,8 +14,10 @@
 // until a key or the controller is used. The wheel zooms in and out at the pointer; F11 or Alt+Enter
 // is full screen, Enter (or a click, by the mouse) starts again. The last five seconds are counted
 // down large; with the window in the background the round waits, Paused over it. Esc opens the
-// menu: Resume, Save (a save more, named by its time) and Load (the saves, newest first); the arrows,
-// Enter or the mouse choose, Esc goes back. One playing, the round waits while it is open.
+// menu: Resume, Save (a save more, named by its time), Load (the saves, newest first) and Sound
+// (sliders for the master volume, the music and the effects, each player's own); the arrows, Enter
+// or the mouse choose, left and right or the mouse move a slider, Esc goes back. One playing, the
+// round waits while it is open; more than one, there is no Save or Load.
 //
 // Every ship has four stats, fire rate, turn rate, speed and acceleration, 50 each to begin with.
 // A ship that kills another (hits it holding no orbs) wins one more of its highest stat (one at
@@ -105,6 +107,10 @@ sky["glow"] = Color(40, 90, 170)
 // card. A see-through canvas.fillRect over the game made each frame served some 35 KB larger
 // (3 KB without), and frames far away came 33 a second.
 val dark = Shader("vec4 shade() { return vec4(0.0, 0.0, 0.0, 1.0); }")
+// The Sound page's sliders: the bar, and how far it is filled (the row chosen, the rest).
+val sliderTrack = Shader("vec4 shade() { return vec4(0.32, 0.34, 0.40, 1.0); }")
+val sliderFill = Shader("vec4 shade() { return vec4(1.0, 0.82, 0.35, 1.0); }")
+val sliderDim = Shader("vec4 shade() { return vec4(0.75, 0.77, 0.82, 1.0); }")
 
 // ---- The orbs: marks drawn by a shader of the game's own, each pulsing in its own time ----
 
@@ -318,13 +324,18 @@ class Player(val viewer : Viewer, id : int, name : string) : Ship(worldSize / 2,
   var gainedShown = 0.0
   // Flown by the mouse since a click, until a key is pressed or the controller is used.
   var byMouse = false
-  // The menu Esc opens: 0 shut, 1 its first page (Resume, Save, Load), 2 the saves to load; the row
-  // chosen; the saves listed; where the pointer was (it chooses a row only as it moves).
+  // The menu Esc opens: 0 shut, 1 its first page (Resume, Save, Load, Sound), 2 the saves to load,
+  // 3 Sound; the row chosen; the saves listed; where the pointer was (it chooses a row only as it
+  // moves); the slider the mouse holds, or -1.
   var menu = 0
+  var sliding = -1
   var choice = 0
   var saves : List<Pair<FilePath, string>> = []
   var menuMouseX = -1.0
   var menuMouseY = -1.0
+  // How loud it hears, set on the Sound page: all of it, the music, the effects; each 0 to 1 over the
+  // game's own levels. Kept with the player (round.json).
+  val levels = [1.0, 1.0, 1.0]
   // A word from the menu ("Saved", "Loaded ..."), shown a moment at the top.
   var notice = ""
   var noticeShown = 0.0
@@ -410,7 +421,13 @@ fun join(viewer : Viewer) {
     val n = kept["name"]
     val back = Player(viewer, whole(kept["id"]), n is string ? n : newName())
     putKept(back, kept)
+    val ls = kept["sound"]
+    if (ls is List) {
+      for (k in 0..<Math.min(ls.size, back.levels.size)) { back.levels[k] = number(ls[k]).coerceIn(0.0, 1.0) }
+    }
+    hearLevels(back)
     players.add(back)
+    for (q in players) { leaveSaving(q) }
     return
   }
   val p = Player(viewer, nextShip, newName())
@@ -418,7 +435,9 @@ fun join(viewer : Viewer) {
   val middle = worldSize / 2
   val (px, py) = players.isEmpty() ? Pair(middle, middle) : somewhereFrom(middle, middle, 250.0, 500.0)
   p.place(px, py, -Math.pi / 2)
+  hearLevels(p)
   players.add(p)
+  for (q in players) { leaveSaving(q) }
 }
 
 // Every ship's name, a player's or a raider's, each a front and a back, no two the same in a round
@@ -1116,21 +1135,23 @@ fun draw(canvas : Canvas, blend : float, viewer : Viewer) {
   }
 }
 
-// ---- The menu: Esc, then Resume, Save (a save more, by the time it was made) or Load ----
+// ---- The menu: Esc, then Resume, Save (a save more, by the time it was made), Load or Sound ----
 
 val menuFont = Font(Font.sansSerif, 20)
 val menuTitle = Font(Font.sansSerif, 26, bold = true)
 
+// More than one playing, there is no Save or Load: a save is the whole round, everyone's.
 fun menuRows(p : Player) : List<string> {
-  if (p.menu == 1) { return ["Resume", "Save", "Load"] }
+  if (p.menu == 1) { return players.size > 1 ? ["Resume", "Sound"] : ["Resume", "Save", "Load", "Sound"] }
+  if (p.menu == 3) { return ["Master", "Music", "Effects", "Back"] }
   val rows : List<string> = ["Back"]
   for (s in p.saves) { rows.add(s.second) }
   if (p.saves.isEmpty()) { rows.add("No saves yet") }
   return rows
 }
 // The menu's rows, as drawn: their height, the panel's width, the first row's top.
-fun rowHeight(p : Player) : int => p.menu == 1 ? 44 : 30
-fun panelWidth(p : Player) : int => p.menu == 1 ? 280 : 640
+fun rowHeight(p : Player) : int => p.menu == 2 ? 30 : 44
+fun panelWidth(p : Player) : int => p.menu == 1 ? 280 : (p.menu == 3 ? 520 : 640)
 fun rowsTop(p : Player, height : int) : int => height / 2 - menuRows(p).size * rowHeight(p) / 2 + 20
 // The row at (x, y) in the window, or -1.
 fun rowAt(p : Player, x : float, y : float) : int {
@@ -1139,6 +1160,40 @@ fun rowAt(p : Player, x : float, y : float) : int {
   if (x < left or x > left + panelWidth(p)) { return -1 }
   val row = Math.floor((y - rowsTop(p, p.viewer.window.height)) / rowHeight(p)).toInt()
   return row >= 0 and row < menuRows(p).size ? row : -1
+}
+
+// The Sound page's sliders: the buses each sets, where its bar begins in the window, how wide it is.
+val levelBuses = [Bus.master, Bus.music, Bus.effects]
+fun barLeft(p : Player) : int => (p.viewer.window.width - panelWidth(p)) / 2 + 140
+val barWidth = 290
+fun levelAt(p : Player, x : float) : float => Math.round(((x - barLeft(p)) / barWidth).coerceIn(0.0, 1.0) * 100.0) / 100.0
+fun hearLevels(p : Player) {
+  for (k in 0..<levelBuses.size) { p.viewer.listener.volume(levelBuses[k], p.levels[k]) }
+}
+fun setLevel(p : Player, k : int, level : float) {
+  val l = level.coerceIn(0.0, 1.0)
+  if (l == p.levels[k]) { return }
+  p.levels[k] = l
+  p.viewer.listener.volume(levelBuses[k], l)
+}
+
+// Back a page: from Load or Sound to the first, that row chosen; from the first, shut.
+fun back(p : Player) {
+  p.sliding = -1
+  if (p.menu == 1) {
+    p.menu = 0
+    return
+  }
+  val from = p.menu == 2 ? "Load" : "Sound"
+  p.menu = 1
+  p.choice = Math.max(0, menuRows(p).indexOf(from))
+}
+
+// Another player come: no saves for them (the first page shorter, its row chosen still there).
+fun leaveSaving(p : Player) {
+  if (players.size < 2 or p.menu == 0) { return }
+  if (p.menu == 2) { back(p) }
+  p.choice = Math.min(p.choice, menuRows(p).size - 1)
 }
 
 // The menu's part of a step: whether it has the player's keys and mouse (open, or opened now).
@@ -1154,11 +1209,29 @@ fun stepMenu(p : Player) : bool {
     return true
   }
   if (keys.wasPressed(KeyCode.escape)) {
-    p.choice = p.menu == 2 ? 2 : 0
-    p.menu -= 1
+    back(p)
     return true
   }
   val count = menuRows(p).size
+  if (p.menu == 3) {
+    // A slider: left and right, a step of 5; or held by the mouse, set where it is.
+    if (p.choice < levelBuses.size) {
+      val step = (keys.wasPressed(KeyCode.right) or keys.wasPressed(KeyCode.d) ? 1 : 0) - (keys.wasPressed(KeyCode.left) or keys.wasPressed(KeyCode.a) ? 1 : 0)
+      if (step != 0) { setLevel(p, p.choice, Math.round(p.levels[p.choice] * 20.0 + step) / 20.0) }
+    }
+    val on = rowAt(p, mouse.x, mouse.y)
+    if (mouse.wasPressed(PointerButton.left) and on >= 0 and on < levelBuses.size) { p.sliding = on }
+    if (p.sliding >= 0) {
+      if (mouse.isDown(PointerButton.left)) {
+        p.choice = p.sliding
+        setLevel(p, p.sliding, levelAt(p, mouse.x))
+        p.menuMouseX = mouse.x
+        p.menuMouseY = mouse.y
+        return true
+      }
+      p.sliding = -1
+    }
+  }
   if (keys.wasPressed(KeyCode.up) or keys.wasPressed(KeyCode.w)) { p.choice = (p.choice + count - 1) % count }
   if (keys.wasPressed(KeyCode.down) or keys.wasPressed(KeyCode.s)) { p.choice = (p.choice + 1) % count }
   val over = rowAt(p, mouse.x, mouse.y)
@@ -1179,22 +1252,29 @@ fun tell(p : Player, words : string) {
 
 fun pick(p : Player) {
   if (p.menu == 1) {
-    if (p.choice == 0) {
+    val row = menuRows(p)[p.choice]
+    if (row == "Resume") {
       p.menu = 0
-    } else if (p.choice == 1) {
+    } else if (row == "Save") {
       val name = saveNamed()
       p.menu = 0
       tell(p, name == null ? "The game could not be saved" : "Saved (%s)".format(name!!))
-    } else {
+    } else if (row == "Load") {
       p.saves = listSaves()
       p.menu = 2
       p.choice = p.saves.isEmpty() ? 0 : 1
+    } else {
+      p.menu = 3
+      p.choice = 0
     }
     return
   }
+  if (p.menu == 3) {
+    if (p.choice == levelBuses.size) { back(p) }   // Back (a slider chosen, Enter does nothing)
+    return
+  }
   if (p.choice == 0 or p.saves.isEmpty()) {
-    p.menu = 1
-    p.choice = 2
+    back(p)
     return
   }
   val chosen = p.saves[p.choice - 1]
@@ -1302,14 +1382,26 @@ fun drawMenu(canvas : Canvas, p : Player, width : int, height : int) {
   val top = rowsTop(p, height)
   View2D(canvas).shade(dark, left - 20, top - 64, pw + 40, rows.size * rh + 84, alpha = 190 / 255.0)
   canvas.color = Color(235, 235, 255)
-  centred(canvas, p.menu == 1 ? "Drift" : "Load a save", menuTitle, width, top - 34)
+  centred(canvas, p.menu == 1 ? "Drift" : (p.menu == 3 ? "Sound" : "Load a save"), menuTitle, width, top - 34)
   canvas.font = menuFont
   for (i in 0..<rows.size) {
     val chosen = i == p.choice
     val y = top + i * rh + rh / 2 + menuFont.ascent(1) / 2
     if (chosen) { View2D(canvas).shade(dark, left, top + i * rh + 2, pw, rh - 4, alpha = 120 / 255.0) }
     canvas.color = chosen ? Color(255, 210, 90) : Color(190, 196, 210)
-    if (p.menu == 1) {
+    if (p.menu == 3 and i < levelBuses.size) {
+      // Its name, its bar filled as far as its level, a knob there, and the level in hundredths.
+      canvas.drawString(rows[i], left + 20, y)
+      val bx = barLeft(p)
+      val by = top + i * rh + rh / 2
+      val filled = Math.round(p.levels[i] * barWidth).toInt()
+      val v = View2D(canvas)
+      v.shade(sliderTrack, bx, by - 3, barWidth, 6)
+      v.shade(chosen ? sliderFill : sliderDim, bx, by - 3, filled, 6)
+      v.shade(chosen ? sliderFill : sliderDim, bx + filled - 5, by - 9, 10, 18)
+      val shown = "%d%%".format(Math.round(p.levels[i] * 100.0).toInt())
+      canvas.drawString(shown, left + pw - 20 - menuFont.width(shown, 1), y)
+    } else if (p.menu != 2) {
       canvas.drawString(rows[i], (width - menuFont.width(rows[i], 1)) / 2, y)
     } else {
       canvas.drawString((chosen ? "> " : "  ") + rows[i], left + 12, y)
@@ -1329,6 +1421,12 @@ var saveIn = 0   // steps until the round is written again
 
 fun shipKept(s : Ship) : Map<string, any?> {
   val kept : Map<string, any?> = {"id": s.id, "name": s.name, "x": s.x, "y": s.y, "angle": s.angle, "vx": s.vx, "vy": s.vy, "stats": s.stats, "boosts": s.boosts}
+  return kept
+}
+// A player kept: as any ship, and its sound levels.
+fun playerKept(p : Player) : Map<string, any?> {
+  val kept = shipKept(p)
+  kept["sound"] = p.levels
   return kept
 }
 fun number(v : any?) : float => v is int ? v.toFloat() : (v is float ? v : 0.0)
@@ -1371,7 +1469,7 @@ fun saveRound() {
 // The round as it stands, as saveRound writes it.
 fun roundKept() : Map<string, any?> {
   val kept : List<any?> = []
-  for (p in players) { kept.add(shipKept(p)) }
+  for (p in players) { kept.add(playerKept(p)) }
   for (s in seats) { kept.add(s) }
   val hunting : List<any?> = []
   for (r in raiders) {
@@ -1459,7 +1557,7 @@ game.left { viewer ->
   // Kept, to come back to as they were.
   for (p in players) {
     if (p.viewer === viewer) {
-      seats.add(shipKept(p))
+      seats.add(playerKept(p))
       p.engine?.stop()
     }
   }

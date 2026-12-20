@@ -82,6 +82,9 @@ public:
     // A bus inside `parent`: its number, or -1 when there are kBuses.
     int busMake(int parent);
     void busVolume(int bus, double volume, double seconds);
+    // How loud the one listener hears `bus`, over its volume and its parents': a player's own
+    // setting (Viewer.listener.volume), reached in some 50 ms.
+    void busHeard(int bus, double level);
     void busPause(int bus, bool paused);
 
     // Where the world is heard from, and which way is to its right (a unit vector).
@@ -167,8 +170,9 @@ void setRemote(void (*sink)(const float* samples, int frames));
 // number; `bus` the bus, for the bus kinds; a to f and flag as the call that asked gave them, made
 // right (a volume not below 0, a listener's right a unit vector); `start` and `clip` for Play.
 struct Told {
-    // ListenerOf: where one viewer hears from (`voice` its number), told only, never mixed.
-    enum Kind { Play, Volume, Pan, Pitch, Place, Range, Pause, Stop, BusMake, BusVolume, BusPause, Listener, ListenerOf };
+    // ListenerOf: where one viewer hears from (`voice` its number), and BusHeardOf how loud it hears
+    // a bus (`a`), told only, never mixed. The kinds before them are the mixer's own, in its order.
+    enum Kind { Play, Volume, Pan, Pitch, Place, Range, Pause, Stop, BusMake, BusVolume, BusPause, Listener, BusHeard, ListenerOf, BusHeardOf };
     Kind kind = Play;
     int64_t voice = -1;
     int bus = 0;
@@ -181,5 +185,8 @@ void setTold(void (*told)(const Told&));
 // Where one viewer of a game served to browsers hears from (its page alone), told as ListenerOf; the
 // right made a unit vector. False where nothing is told (not served): the mixer's one listener then.
 bool listenerOf(int viewer, double x, double y, double z, double rightX, double rightY, double rightZ);
+// How loud one viewer of a game served to browsers hears `bus` (its page alone), told as
+// BusHeardOf. False where nothing is told (not served): Mixer::busHeard then.
+bool busHeardOf(int viewer, int bus, double level);
 
 }  // namespace frostfang::sound

@@ -312,6 +312,17 @@ void registerFrostfangSound(VM& vm) {
         return Value::boolean(frostfang::sound::listenerOf(static_cast<int>(vm.toInt(args[0], "viewer")), v[0], v[1], v[2], v[3], v[4], v[5]));
     });
 
+    // busHeard(bus, level): how loud the one listener hears the bus (a game not served);
+    // busHeardOf(viewer, bus, level): that viewer of a served game, false where not served.
+    def("busHeard", 2, 2, [](VM& vm, int, Value* args) -> Value {
+        frostfang::sound::mixer().busHeard(static_cast<int>(vm.toInt(args[0], "bus")), vm.toNumber(args[1], "level"));
+        return Value::null();
+    });
+    def("busHeardOf", 3, 3, [](VM& vm, int, Value* args) -> Value {
+        return Value::boolean(frostfang::sound::busHeardOf(static_cast<int>(vm.toInt(args[0], "viewer")), static_cast<int>(vm.toInt(args[1], "bus")),
+                                                           vm.toNumber(args[2], "level")));
+    });
+
     // ---- The sound card ----
     def("start", 0, 0, [](VM&, int, Value*) -> Value {
         frostfang::sound::start();
