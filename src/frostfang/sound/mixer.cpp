@@ -17,6 +17,8 @@ namespace frostfang::sound {
 namespace {
 
 constexpr double kPi = 3.14159265358979323846;
+
+void (*toldTo)(const Told&) = nullptr;
 constexpr double kRoot2 = 1.41421356237309504880;
 
 // The balance: the side the sound is towards keeps its full level, the other falls with equal
@@ -127,6 +129,17 @@ Mixer::~Mixer() = default;
 // ---- The program's side ----
 
 void Mixer::send(Command&& c) {
+    if (toldTo != nullptr) {
+        Told t;
+        t.kind = static_cast<Told::Kind>(c.kind);  // the same kinds, in the same order
+        t.voice = (static_cast<int64_t>(c.generation) << 16) | c.slot;
+        t.bus = c.slot;
+        t.a = c.a, t.b = c.b, t.c = c.c, t.d = c.d, t.e = c.e, t.f = c.f;
+        t.flag = c.flag;
+        t.start = &c.start;
+        t.clip = &c.clip;
+        toldTo(t);
+    }
     std::lock_guard<std::mutex> hold(asking_);
     pending_.push_back(std::move(c));
 }
@@ -635,5 +648,7 @@ void Mixer::mixVoice(Voice& v, float* out, int frames, const float*) {
     v.started = true;
     if (ended || (reached && v.stopAtEnd)) retire(v);
 }
+
+void setTold(void (*told)(const Told&)) { toldTo = told; }
 
 }  // namespace frostfang::sound

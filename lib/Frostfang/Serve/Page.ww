@@ -39,7 +39,7 @@ canvas { display: block; width: 100vw; height: 100vh; touch-action: none; outlin
 val __serveScript = $$"""
 // Frostfang's page (plans/browser-plan.html, part W1): the game runs on the server; this page draws
 // what it records (src/frostfang/serve/serve.h), with WebGL2, and sends back the keys, pointer,
-// controllers and size of the browser's window; its sound comes as samples, played by an AudioWorklet.
+// controllers and size of the browser's window; its sound comes as its clips and what it asks of them, played by WebAudio.
 "use strict";
 (function () {
   var canvas = document.getElementById("game");
@@ -105,7 +105,7 @@ val __serveScript = $$"""
     if (typeof data === "string") return;
     var kind = new Uint8Array(data, 0, 1)[0];
     if (kind === 1) frames.push(data);
-    else if (kind === 2) sound(data);
+    else if (kind === 2) soundOps(data);
     else if (kind === 3) control(JSON.parse(new TextDecoder().decode(new Uint8Array(data, 1))));
   };
   function pageError(text) {
@@ -221,6 +221,7 @@ val __serveScript = $$"""
           var data = new Uint8Array(n), place = 0;
           while (place < n) {
             var step = varint(), count = Math.floor(step / 2);
+            if (count === 0 || at > end) { pageError("a buffer's change that does not read (" + id + ")"); break; }
             if (step % 2 === 0) data.set(bytes(count), place);
             else { var from = varint(); data.set(was.subarray(from, from + count), place); }
             place += count;
@@ -498,37 +499,242 @@ val __serveScript = $$"""
     send(b.buffer);
   }
 
-  // ---- Sound: 16-bit stereo at 48,000 a second, kept a little ahead ----
-  var audio = null, worklet = null, waiting = [];
-  var processor = "class FfSound extends AudioWorkletProcessor {\n" +
-    "  constructor() { super(); this.ring = new Float32Array(48000 * 2); this.read = 0; this.held = 0; this.started = false;\n" +
-    "    this.port.onmessage = (m) => { const s = new Int16Array(m.data); const n = this.ring.length;\n" +
-    "      if (this.held + s.length > n) { this.read = (this.read + (this.held + s.length - n)) % n; this.held = n - s.length; }\n" +
-    "      let w = (this.read + this.held) % n; for (let i = 0; i < s.length; i++) { this.ring[w] = s[i] / 32768; w = (w + 1) % n; } this.held += s.length; }; }\n" +
-    "  process(inputs, outputs) { const out = outputs[0], l = out[0], r = out[1] || out[0], n = this.ring.length;\n" +
-    "    if (!this.started && this.held >= 48000 * 2 * 0.06) this.started = true;\n" +
-    "    if (!this.started || this.held < l.length * 2) { l.fill(0); r.fill(0); if (this.held < l.length * 2) this.started = false; return true; }\n" +
-    "    if (this.held > 48000 * 2 * 0.25) { const skip = this.held - 48000 * 2 * 0.1; this.read = (this.read + skip - skip % 2) % n; this.held -= skip - skip % 2; }\n" +
-    "    for (let i = 0; i < l.length; i++) { l[i] = this.ring[this.read]; r[i] = this.ring[(this.read + 1) % n]; this.read = (this.read + 2) % n; } this.held -= l.length * 2; return true; } }\n" +
-    "registerProcessor('ff-sound', FfSound);\n";
+  // ---- Sound: the game's clips, sent once, and what it asks of them, played by WebAudio ----
+  // (remote.cpp, SoundPages; serve.h, SoundOp.) Each voice and bus as the game's mixer has them (its
+  // mixer.cpp: the same balance and the same fall with distance); times are the game's, each played
+  // a little after it comes, by the least delay seen lately, so that what the game asked together
+  // sounds together. Nothing is heard before the page is first clicked or pressed (the browser's rule).
+  var audio = null, master = null;
+  var clips = new Map(), voices = new Map(), buses = [], listener = [0, 0, 0, 1, 0, 0];
+  var lagNow = Infinity, lagBefore = Infinity, lagSince = 0, piece = 8192, ahead = 0.06;
+  buses[0] = { parent: -1, volume: 1, paused: false, node: null };
+  buses[1] = { parent: 0, volume: 0, paused: false, node: null };  // a sandbox's, never heard
+  function clock() { return performance.now() / 1000; }
+  function heardAt(t) {  // a time come: the least delay lately, the game's clock to this page's
+    var d = clock() - t;
+    if (clock() - lagSince > 5) { lagBefore = lagNow; lagNow = Infinity; lagSince = clock(); }
+    if (d < lagNow) lagNow = d;
+  }
+  function lag() { var l = Math.min(lagNow, lagBefore); return isFinite(l) ? l : 0; }
+  function gameNow() { return clock() - lag() - ahead; }
+  function audioAt(t) {  // the game's time t on the AudioContext's clock
+    var at = t + lag() + ahead;
+    return Math.max(audio.currentTime, audio.currentTime + at - clock());
+  }
+  function balance(pan) {
+    var t = (Math.max(-1, Math.min(1, pan)) + 1) * Math.PI / 4;
+    return [Math.min(1, Math.SQRT2 * Math.cos(t)), Math.min(1, Math.SQRT2 * Math.sin(t))];
+  }
+  function busPaused(b) { for (var i = b; i >= 0 && buses[i]; i = buses[i].parent) if (buses[i].paused) return true; return false; }
+  function length(c) { return c.buffer ? c.buffer.duration : c.form === 0 ? c.frames / c.rate : Infinity; }
+  // Where in its clip the voice is at the game's time t.
+  function where(v, t) {
+    var c = clips.get(v.clip), pos = v.pos;
+    if (!v.held) pos += (t - v.at) * v.pitch;
+    if (v.loop && c) {
+      var end = v.loopEnd > 0 ? v.loopEnd / c.rate : length(c), start = v.loopStart / c.rate;
+      if (end > start && pos >= end) pos = start + (pos - start) % (end - start);
+    }
+    return pos;
+  }
+  function gains(v) {
+    var heard = 1, pan = v.pan;
+    if (v.placed) {
+      var dx = v.x - listener[0], dy = v.y - listener[1], dz = v.z - listener[2], d = Math.sqrt(dx * dx + dy * dy + dz * dz);
+      if (d >= v.far) heard = 0;
+      else if (d > v.near) { var f = (v.far - d) / (v.far - v.near); heard = f * f; }
+      if (d > 1e-9) pan += (dx * listener[3] + dy * listener[4] + dz * listener[5]) / d * (v.near > 0 ? Math.min(1, d / v.near) : 1);
+    }
+    var lr = balance(pan);
+    return [heard * lr[0], heard * lr[1]];
+  }
+  function busNode(i) {
+    var b = buses[i];
+    if (!b) return master;
+    if (!b.node) {
+      b.node = audio.createGain();
+      b.node.gain.value = b.volume;
+      b.node.connect(i === 0 ? master : busNode(b.parent));
+    }
+    return b.node;
+  }
+  // The voice heard from the game's time t: its nodes made, its clip started where it is then.
+  function sound(v, t) {
+    var c = clips.get(v.clip);
+    if (!audio || !c || !c.buffer || v.source || v.held) return;
+    var pos = where(v, t);
+    if (!v.loop && pos >= c.buffer.duration) { voices.delete(v.slot); return; }
+    var when = audioAt(t), s = audio.createBufferSource();
+    s.buffer = c.buffer;
+    s.loop = v.loop;
+    if (v.loop) { s.loopStart = v.loopStart / c.rate; s.loopEnd = v.loopEnd > 0 ? v.loopEnd / c.rate : c.buffer.duration; }
+    s.playbackRate.value = v.pitch;
+    if (!v.gain) {
+      v.gain = audio.createGain();
+      v.left = audio.createGain(); v.right = audio.createGain();
+      var merge = audio.createChannelMerger(2);
+      if (c.channels === 2) { var split = audio.createChannelSplitter(2); v.gain.connect(split); split.connect(v.left, 0); split.connect(v.right, 1); }
+      else { v.gain.connect(v.left); v.gain.connect(v.right); }
+      v.left.connect(merge, 0, 0); v.right.connect(merge, 0, 1);
+      merge.connect(busNode(v.bus));
+      v.out = merge;
+      var g = gains(v);
+      v.left.gain.value = g[0]; v.right.gain.value = g[1];
+      v.gain.gain.value = v.volume;
+    }
+    s.connect(v.gain);
+    // Come to its end, or stopped by the game (one held is not: its source is let go of first).
+    s.onended = function () { if (v.source === s) { v.source = null; quiet(v); } };
+    s.start(when, Math.max(0, pos));
+    v.source = s;
+  }
+  function silence(v, when) { if (v.source) { var s = v.source; v.source = null; try { s.stop(when); } catch (e) {} } }
+  function quiet(v) {
+    silence(v, 0);
+    if (v.out) { var out = v.out; setTimeout(function () { out.disconnect(); }, 100); }
+    if (voices.get(v.slot) === v) voices.delete(v.slot);
+  }
+  function placeHeard(v, when) {
+    if (!v.left) return;
+    var g = gains(v);
+    if (Math.abs(g[0] - v.left.gain.value) > 1e-4 || Math.abs(g[1] - v.right.gain.value) > 1e-4) {
+      v.left.gain.setTargetAtTime(g[0], when, 0.004); v.right.gain.setTargetAtTime(g[1], when, 0.004);
+    }
+  }
+  // Held (paused, or its bus paused) or heard again, as it now is, from the game's time t.
+  function hold(v, t) {
+    var held = v.paused || busPaused(v.bus);
+    if (held === v.held) return;
+    v.pos = where(v, t); v.at = t; v.held = held;
+    if (held) { if (audio) silence(v, audioAt(t)); } else sound(v, t);
+  }
+  function clipReady(c) {
+    var waiting = [];
+    voices.forEach(function (v) { if (v.clip === c.id) waiting.push(v); });
+    for (var i = 0; i < waiting.length; i++) sound(waiting[i], gameNow());
+  }
+  function makeBuffer(c) {
+    if (!audio || c.buffer || c.decoding || c.got.size < c.pieces) return;
+    if (c.form === 1) {
+      c.decoding = true;
+      audio.decodeAudioData(c.data.buffer.slice(0)).then(function (b) { c.buffer = b; c.data = null; clipReady(c); },
+        function () { pageError("a sound in Ogg Vorbis that this browser does not play"); });
+      return;
+    }
+    var n = Math.max(1, Math.floor(c.data.length / 2 / c.channels));
+    var b = audio.createBuffer(c.channels, n, c.rate), s = new Int16Array(c.data.buffer, 0, n * c.channels);
+    for (var ch = 0; ch < c.channels; ch++) {
+      var out = b.getChannelData(ch);
+      for (var i = 0; i < n; i++) out[i] = s[i * c.channels + ch] / 32768;
+    }
+    c.buffer = b; c.data = null;
+    clipReady(c);
+  }
   function startSound() {
     if (audio) { if (audio.state === "suspended") audio.resume(); return; }
     var Context = window.AudioContext || window.webkitAudioContext;
     if (!Context) return;
-    try { audio = new Context({ sampleRate: 48000, latencyHint: "interactive" }); } catch (e) { return; }
-    if (!audio.audioWorklet) return;
-    var url = URL.createObjectURL(new Blob([processor], { type: "application/javascript" }));
-    audio.audioWorklet.addModule(url).then(function () {
-      worklet = new AudioWorkletNode(audio, "ff-sound", { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
-      worklet.connect(audio.destination);
-      for (var i = 0; i < waiting.length; i++) worklet.port.postMessage(waiting[i], [waiting[i]]);
-      waiting = [];
-    });
+    try { audio = new Context({ latencyHint: "interactive" }); } catch (e) { return; }
+    master = audio.createGain();
+    master.connect(audio.destination);
+    clips.forEach(makeBuffer);
+    var t = gameNow();
+    voices.forEach(function (v) { sound(v, t); });
   }
-  function sound(data) {
-    var samples = data.slice(1);
-    if (worklet) worklet.port.postMessage(samples, [samples]);
-    else if (audio) { waiting.push(samples); if (waiting.length > 20) waiting.shift(); }
+  function soundOps(data) {
+    var v = new DataView(data), u8 = new Uint8Array(data), at = 1, end = data.byteLength;
+    function u32() { var x = v.getUint32(at, true); at += 4; return x; }
+    function f32() { var x = v.getFloat32(at, true); at += 4; return x; }
+    function f64() { var x = v.getFloat64(at, true); at += 8; return x; }
+    function byte() { return u8[at++]; }
+    while (at < end) {
+      var op = byte();
+      if (op === 1) {
+        var id = u32(), c = { id: id, channels: byte(), rate: u32(), frames: f64(), form: byte(), got: new Set(), buffer: null };
+        var size = u32();
+        c.data = new Uint8Array(size + (size & 1));
+        c.pieces = Math.ceil(size / piece);
+        var was = clips.get(id);
+        if (was && was.buffer) continue;  // (a page told again of what it has)
+        clips.set(id, c);
+        if (c.pieces === 0) makeBuffer(c);
+        continue;
+      }
+      if (op === 2) {
+        var id = u32(), from = u32(), n = u32(), c = clips.get(id);
+        if (c && !c.buffer && c.data) { c.data.set(u8.subarray(at, at + n), from); c.got.add(from / piece); makeBuffer(c); }
+        at += n;
+        continue;
+      }
+      if (op === 3) { clips.delete(u32()); continue; }
+      var t = f64(), when = 0;
+      heardAt(t);
+      if (op === 23) {
+        listener = [f32(), f32(), f32(), f32(), f32(), f32()];
+        if (audio) { when = audioAt(t); voices.forEach(function (x) { if (x.placed) placeHeard(x, when); }); }
+        continue;
+      }
+      if (op >= 20) {
+        var bus = byte();
+        if (op === 20) { buses[bus] = { parent: byte(), volume: 1, paused: false, node: null }; continue; }
+        if (!buses[bus]) buses[bus] = { parent: 0, volume: 1, paused: false, node: null };
+        if (op === 21) {
+          var volume = f32(), seconds = f32(), b = buses[bus];
+          b.volume = volume;
+          if (audio && b.node) { when = audioAt(t); b.node.gain.cancelScheduledValues(when); if (seconds > 0) { b.node.gain.setValueAtTime(b.node.gain.value, when); b.node.gain.linearRampToValueAtTime(volume, when + seconds); } else b.node.gain.setValueAtTime(volume, when); }
+        } else if (op === 22) {
+          buses[bus].paused = byte() !== 0;
+          voices.forEach(function (x) { hold(x, t); });
+        }
+        continue;
+      }
+      var slot = u32(), generation = u32(), voice = voices.get(slot);
+      if (op === 10) {
+        if (voice) quiet(voice);
+        var nv = { slot: slot, generation: generation, clip: u32(), bus: byte(), volume: f32(), pan: f32(), pitch: f32() };
+        var flags = byte();
+        nv.loop = (flags & 1) !== 0; nv.paused = (flags & 2) !== 0; nv.placed = (flags & 4) !== 0;
+        nv.loopStart = f64(); nv.loopEnd = f64();
+        nv.x = f32(); nv.y = f32(); nv.z = f32(); nv.near = f32(); nv.far = f32();
+        nv.pos = f64(); nv.at = t; nv.held = nv.paused || busPaused(nv.bus);
+        voices.set(slot, nv);
+        sound(nv, t);
+        continue;
+      }
+      var mine = voice && voice.generation === generation;
+      if (audio) when = audioAt(t);
+      if (op === 11) {
+        var volume = f32(), seconds = f32(), stop = byte() !== 0;
+        if (!mine) continue;
+        voice.volume = volume;
+        if (voice.gain) {
+          var g = voice.gain.gain;
+          g.cancelScheduledValues(when);
+          if (seconds > 0) { g.setValueAtTime(g.value, when); g.linearRampToValueAtTime(volume, when + seconds); } else g.setValueAtTime(volume, when);
+        }
+        if (stop) { if (voice.source && seconds > 0) { voice.source.stop(when + seconds); voices.delete(slot); } else quiet(voice); }
+      } else if (op === 12) {
+        var pan = f32();
+        if (mine) { voice.pan = pan; if (audio) placeHeard(voice, when); }
+      } else if (op === 13) {
+        var pitch = f32();
+        if (mine) { voice.pos = where(voice, t); voice.at = t; voice.pitch = pitch; if (voice.source) voice.source.playbackRate.setValueAtTime(pitch, when); }
+      } else if (op === 14) {
+        var x = f32(), y = f32(), z = f32();
+        if (mine) { voice.x = x; voice.y = y; voice.z = z; if (audio) placeHeard(voice, when); }
+      } else if (op === 15) {
+        var near = f32(), far = f32();
+        if (mine) { voice.near = near; voice.far = far; if (audio) placeHeard(voice, when); }
+      } else if (op === 16) {
+        var paused = byte() !== 0;
+        if (mine) { voice.paused = paused; hold(voice, t); }
+      } else if (op === 17) {
+        if (!mine) continue;
+        // Out over 5 ms, as the mixer does, so as not to click.
+        if (voice.gain && voice.source) { voice.gain.gain.setTargetAtTime(0, when, 0.0015); voice.source.stop(when + 0.01); voices.delete(slot); }
+        else quiet(voice);
+      }
+    }
   }
 })();
 """

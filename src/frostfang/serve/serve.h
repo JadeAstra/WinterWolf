@@ -1,8 +1,8 @@
 // A game served to browsers (plans/browser-plan.html, part W1): `ff serve game.ww` runs the game in
 // a process of its own for each browser (or one for all, where the game takes its viewers), with no
 // window. What it would draw goes to the browser as OpenGL's calls, recorded (recorder.cpp); the
-// browser's keys, pointer, controllers and size come back; its sound goes as samples. In ff.exe
-// alone, in a part of its own (.wwr) that no built program keeps.
+// browser's keys, pointer, controllers and size come back; its sound goes as its clips and what it
+// asks of them. In ff.exe alone, in a part of its own (.wwr) that no built program keeps.
 //
 // The served process is ff running the game as ever, with FF_SERVED in its environment ("port
 // token"): Jade's window system is then remote.cpp's, whose windows are the browsers' canvases, and
@@ -24,9 +24,35 @@ namespace ww::frostfang::serve {
 enum ToPage : uint8_t {
     kAuth = 0,      // the token the server gave, first, alone (viewer 0)
     kFrame = 1,     // u32 frame number, then the frame's calls (Op); the page says kDrawn once drawn
-    kAudio = 2,     // 16-bit stereo samples at 48,000 a second (viewer 0: for every one)
+    kAudio = 2,     // the game's sound: SoundOps, one after another (remote.cpp, SoundPages)
     kControl = 3,   // UTF-8 text, a line of JSON: {"title":..}, {"cursor":n}, {"pointer":n}, {"fullscreen":b}
     kShared = 4,    // (viewer 0) the game takes its viewers: send every browser to this process
+};
+
+// The game's sound as the page plays it (kAudio): each clip once, then what the game asks of it. A
+// time is f64 seconds, the game's; a voice is u32 its place, u32 its generation (mixer.h).
+enum SoundOp : uint8_t {
+    kSoundClip = 1,       // u32 clip, u8 channels, u32 rate, f64 frames, u8 form (SoundForm), u32 bytes to come
+    kSoundClipBytes = 2,  // u32 clip, u32 at (a multiple of 8,192), u32 n, n bytes
+    kSoundForget = 3,     // u32 clip: let go of
+    kSoundPlay = 10,      // time, voice, u32 clip, u8 bus, f32 volume, pan, pitch, u8 1 loop | 2 paused | 4 placed,
+                          // f64 loop start, loop end (frames; end -1, the clip's end), f32 x, y, z, near, far,
+                          // f64 seconds into the clip it is now (a page come later)
+    kSoundVolume = 11,    // time, voice, f32 volume, f32 seconds to it, u8 stop there
+    kSoundPan = 12,       // time, voice, f32
+    kSoundPitch = 13,     // time, voice, f32
+    kSoundPlace = 14,     // time, voice, f32 x, y, z
+    kSoundRange = 15,     // time, voice, f32 near, far
+    kSoundPause = 16,     // time, voice, u8 paused
+    kSoundStop = 17,      // time, voice
+    kSoundBusMake = 20,   // time, u8 bus, u8 parent
+    kSoundBusVolume = 21, // time, u8 bus, f32 volume, f32 seconds to it
+    kSoundBusPause = 22,  // time, u8 bus, u8 paused
+    kSoundListener = 23,  // time, f32 x, y, z, and the unit vector to its right
+};
+enum SoundForm : uint8_t {
+    kSoundSamples = 0,  // 16-bit, interleaved
+    kSoundOgg = 1,      // Ogg Vorbis, as the game read it
 };
 
 // From the page (through the server) to the game.

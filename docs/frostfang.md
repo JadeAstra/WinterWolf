@@ -309,7 +309,9 @@ let the person at the machine).
 (`http://127.0.0.1:8080/` unless `--port` and `--host` say otherwise), and each browser that opens
 it plays. The game runs on the machine that serves it, with no window of its own: what it draws is
 sent to the page as OpenGL's calls, which the browser's WebGL2 makes, and the page sends back its
-keys, pointer, controllers and size. The game's sound goes as samples, and starts with the page's
+keys, pointer, controllers and size. The game's sounds go to the page once each, and then only
+what the game asks of them (play, volume, balance, pitch, place, fade, pause, stop, the buses and
+the listener), which the page plays by WebAudio as ff's own mixer would; it starts with the page's
 first click or key, as browsers want. Nothing in the game changes for it.
 
 ```

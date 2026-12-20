@@ -159,7 +159,23 @@ DeviceInfo deviceInfo();
 // A sandbox hears nothing (it plays to no card); set before start().
 void setSilent(bool silent);
 // Served to browsers (plans/browser-plan.html, part W1; src/frostfang/serve): no card, the blocks of
-// 10 ms mixed at their time and given to `sink`, which sends them to the pages; set before start().
+// 10 ms mixed at their time and given to `sink`; set before start().
 void setRemote(void (*sink)(const float* samples, int frames));
+
+// What the program asks of the mixer, told as it is asked, on the program's thread: served, the
+// pages play the sound themselves from it (src/frostfang/serve/remote.cpp). `voice` is the voice's
+// number; `bus` the bus, for the bus kinds; a to f and flag as the call that asked gave them, made
+// right (a volume not below 0, a listener's right a unit vector); `start` and `clip` for Play.
+struct Told {
+    enum Kind { Play, Volume, Pan, Pitch, Place, Range, Pause, Stop, BusMake, BusVolume, BusPause, Listener };
+    Kind kind = Play;
+    int64_t voice = -1;
+    int bus = 0;
+    double a = 0, b = 0, c = 0, d = 0, e = 0, f = 0;
+    bool flag = false;
+    const VoiceStart* start = nullptr;
+    const std::shared_ptr<const Clip>* clip = nullptr;
+};
+void setTold(void (*told)(const Told&));
 
 }  // namespace frostfang::sound

@@ -1,7 +1,7 @@
 // Jade's window system for a game served to browsers (plans/browser-plan.html, part W1; serve.h):
 // each window is a browser's canvas, its size the canvas's, its events the page's, its picture
-// recorded (recorder.cpp) and sent when it is shown; the game's sound goes to the pages as samples
-// and their controllers come back. Started in place of the system's own when FF_SERVED is set,
+// recorded (recorder.cpp) and sent when it is shown; the game's sound goes to the pages as its clips
+// and what it asks of them, played there (SoundPages), and their controllers come back. Started in place of the system's own when FF_SERVED is set,
 // which `ff serve` (lib/Frostfang/Serve.ww) sets for the process it starts for a game.
 
 #ifdef _WIN32
@@ -346,6 +346,10 @@ public:
 
 RemotePlatform* thePlatform = nullptr;
 
+// A page come, or gone: its sound (below).
+void soundCame(int viewer);
+void soundWent(int viewer);
+
 class RemoteWindow : public PlatformWindow {
 public:
     RemoteWindow(RemotePlatform& p, int viewer) : p_(p), viewer_(viewer) { p_.windows.push_back(this); }
@@ -622,6 +626,7 @@ void closeViewer(RemotePlatform& p, int viewer) {
     if (found == p.viewers.end() || !found->second.alive) return;
     found->second.alive = false;
     recorderRemoveViewer(viewer);
+    soundWent(viewer);
     if (viewer != p.first && p.onViewer) p.onViewer(viewer, false);
     // Its windows are asked to close, as the user's closing a window would.
     for (RemoteWindow* w : std::vector<RemoteWindow*>(p.windows))
@@ -643,6 +648,7 @@ void RemotePlatform::take(const Message& m) {
             if (!(v.scale > 0.25 && v.scale < 8)) v.scale = 1;
             if (!(v.rate >= 20 && v.rate <= 500)) v.rate = 60;
             recorderAddViewer(m.viewer);
+            soundCame(m.viewer);
             if (onViewer) onViewer(m.viewer, true);
             return;
         }
@@ -713,20 +719,320 @@ Platform* makeRemote(std::string& error) {
     return p;
 }
 
-// The game's sound, to every page: 16-bit samples, two blocks of 10 ms to a message.
-void soundToPages(const float* samples, int frames) {
-    static std::string pending;
+// ---- The game's sound, played by the pages ----
+//
+// The mixer here mixes as it would for a sound card, so that what the game reads of a voice (playing,
+// where in its clip) stays right, but what it makes goes nowhere. Each thing the game asks of it is
+// told to the pages (mixer.h, Told) with the time it was asked, and each clip goes to them once, a
+// piece at a time, the smallest clip first: the pages play it all by WebAudio (Page.ww). Drift's
+// sound went as samples, some 190 KB a second; so, its clips once (some 2 MB, mostly its music) and
+// then some hundreds of bytes a second. A page that comes later is told all there is (soundCame).
+using ::frostfang::sound::Clip;
+using ::frostfang::sound::Told;
+using ::frostfang::sound::VoiceStart;
+
+constexpr size_t kClipPiece = 8192;  // a clip's bytes go in pieces of this, one every 10 ms
+
+struct SoundPages {
+    std::mutex lock;
+    const std::chrono::steady_clock::time_point zero = std::chrono::steady_clock::now();
+    std::string pending;  // ops for every page, sent at the next block
+    struct KeptClip {
+        std::weak_ptr<const Clip> clip;
+        uint32_t id = 0;
+        std::shared_ptr<const std::string> bytes;  // as the pages are sent them
+        int channels = 1, rate = 48000;
+        double frames = 0;
+        uint8_t form = 0;
+    };
+    std::map<const Clip*, KeptClip> clips;
+    uint32_t nextClip = 1;
+    struct Upload {
+        int viewer = 0;  // 0: every page
+        uint32_t id = 0;
+        std::shared_ptr<const std::string> bytes;
+        size_t at = 0;
+    };
+    std::vector<Upload> uploads;
+    struct KeptVoice {
+        uint32_t clip = 0;
+        VoiceStart start;
+        double volume = 1, pan = 0, pitch = 1;
+    };
+    std::map<int64_t, KeptVoice> voices;
+    struct KeptBus {
+        bool used = false;
+        int parent = 0;
+        double volume = 1;
+        bool paused = false;
+    };
+    KeptBus buses[::frostfang::sound::Mixer::kBuses];
+    double listener[6] = {0, 0, 0, 1, 0, 0};
+    int blocks = 0;
+    SoundPages() {
+        buses[0].used = buses[1].used = true;
+        buses[1].volume = 0;
+    }
+    double now() const { return std::chrono::duration<double>(std::chrono::steady_clock::now() - zero).count(); }
+};
+SoundPages& soundPages() {
+    static SoundPages* s = new SoundPages();  // lives as long as the program (the mixing thread outlives statics)
+    return *s;
+}
+
+struct SoundOut {
+    std::string& b;
+    void u8(uint32_t v) { b.push_back(static_cast<char>(v & 0xFF)); }
+    void u32(uint32_t v) {
+        for (int i = 0; i < 4; i++) u8(v >> (8 * i));
+    }
+    void f32(double v) {
+        const float f = static_cast<float>(v);
+        uint32_t x;
+        std::memcpy(&x, &f, 4);
+        u32(x);
+    }
+    void f64(double v) {
+        uint64_t x;
+        std::memcpy(&x, &v, 8);
+        for (int i = 0; i < 8; i++) u8(static_cast<uint32_t>(x >> (8 * i)));
+    }
+    // An op about a voice: its kind, the time, the voice (its place and generation).
+    void voiceOp(SoundOp op, double time, int64_t voice) {
+        u8(op);
+        f64(time);
+        u32(static_cast<uint32_t>(voice & 0xFFFF));
+        u32(static_cast<uint32_t>(voice >> 16));
+    }
+    void clipBegin(const SoundPages::KeptClip& k) {
+        u8(kSoundClip);
+        u32(k.id);
+        u8(static_cast<uint32_t>(k.channels));
+        u32(static_cast<uint32_t>(k.rate));
+        f64(k.frames);
+        u8(k.form);
+        u32(static_cast<uint32_t>(k.bytes->size()));
+    }
+    void play(double time, int64_t voice, const SoundPages::KeptVoice& v, double offset) {
+        const VoiceStart& st = v.start;
+        voiceOp(kSoundPlay, time, voice);
+        u32(v.clip);
+        u8(static_cast<uint32_t>(st.bus));
+        f32(v.volume), f32(v.pan), f32(v.pitch);
+        u8((st.loop ? 1u : 0u) | (st.paused ? 2u : 0u) | (st.placed ? 4u : 0u));
+        f64(static_cast<double>(st.loopStart)), f64(static_cast<double>(st.loopEnd));
+        f32(st.x), f32(st.y), f32(st.z), f32(st.near), f32(st.far);
+        f64(offset);
+    }
+};
+
+// The clip's number for the pages; a clip not sent yet is begun (in `o`) and its bytes queued.
+uint32_t keepClip(SoundPages& s, SoundOut& o, const std::shared_ptr<const Clip>& clip) {
+    auto found = s.clips.find(clip.get());
+    if (found != s.clips.end() && !found->second.clip.expired()) return found->second.id;
+    SoundPages::KeptClip k;
+    k.clip = clip;
+    k.id = s.nextClip++;
+    k.channels = clip->channels;
+    k.rate = clip->rate;
+    k.frames = static_cast<double>(clip->frames);
+    auto bytes = std::make_shared<std::string>();
+    if (clip->streamed()) {
+        k.form = kSoundOgg;  // Ogg Vorbis as it is; the page's browser decodes it
+        bytes->assign(clip->ogg->begin(), clip->ogg->end());
+    } else {
+        k.form = kSoundSamples;  // 16-bit, interleaved
+        bytes->resize(clip->samples.size() * 2);
+        for (size_t i = 0; i < clip->samples.size(); i++) {
+            const int16_t v = static_cast<int16_t>(std::lround(std::clamp(clip->samples[i], -1.0f, 1.0f) * 32767.0f));
+            (*bytes)[2 * i] = static_cast<char>(v & 0xFF);
+            (*bytes)[2 * i + 1] = static_cast<char>((v >> 8) & 0xFF);
+        }
+    }
+    k.bytes = std::move(bytes);
+    o.clipBegin(k);
+    s.uploads.push_back(SoundPages::Upload{0, k.id, k.bytes, 0});
+    s.clips[clip.get()] = k;
+    return k.id;
+}
+
+// What the game asked of the mixer, told to every page; what changes nothing (a volume set to what it
+// is, the listener where it is) is not.
+void soundTold(const Told& t) {
+    SoundPages& s = soundPages();
+    std::lock_guard<std::mutex> hold(s.lock);
+    SoundOut o{s.pending};
+    const double time = s.now();
+    auto kept = s.voices.find(t.voice);
+    SoundPages::KeptVoice* v = kept != s.voices.end() ? &kept->second : nullptr;
+    switch (t.kind) {
+        case Told::Play: {
+            if (t.clip == nullptr || !*t.clip || t.start == nullptr) return;
+            SoundPages::KeptVoice nv;
+            nv.clip = keepClip(s, o, *t.clip);
+            nv.start = *t.start;
+            nv.start.bus = std::clamp(nv.start.bus, 0, ::frostfang::sound::Mixer::kBuses - 1);
+            nv.volume = std::max(0.0, nv.start.volume);
+            nv.pan = std::clamp(nv.start.pan, -1.0, 1.0);
+            nv.pitch = std::clamp(nv.start.pitch, 1.0 / 16, 16.0);
+            nv.start.near = std::max(0.0, nv.start.near);
+            nv.start.far = std::max(nv.start.near + 1e-9, nv.start.far);
+            s.voices[t.voice] = nv;
+            o.play(time, t.voice, nv, 0);
+            return;
+        }
+        case Told::Volume:
+            if (v != nullptr && t.b <= 0 && !t.flag && v->volume == t.a) return;
+            if (v != nullptr) v->volume = t.a;
+            o.voiceOp(kSoundVolume, time, t.voice);
+            o.f32(t.a), o.f32(t.b), o.u8(t.flag ? 1 : 0);
+            if (t.flag && t.b <= 0) s.voices.erase(t.voice);
+            return;
+        case Told::Pan:
+            if (v != nullptr && v->pan == t.a) return;
+            if (v != nullptr) v->pan = t.a;
+            o.voiceOp(kSoundPan, time, t.voice);
+            o.f32(t.a);
+            return;
+        case Told::Pitch:
+            if (v != nullptr && v->pitch == t.a) return;
+            if (v != nullptr) v->pitch = t.a;
+            o.voiceOp(kSoundPitch, time, t.voice);
+            o.f32(t.a);
+            return;
+        case Told::Place:
+            if (v != nullptr && v->start.x == t.a && v->start.y == t.b && v->start.z == t.c) return;
+            if (v != nullptr) v->start.x = t.a, v->start.y = t.b, v->start.z = t.c;
+            o.voiceOp(kSoundPlace, time, t.voice);
+            o.f32(t.a), o.f32(t.b), o.f32(t.c);
+            return;
+        case Told::Range:
+            if (v != nullptr && v->start.near == t.a && v->start.far == t.b) return;
+            if (v != nullptr) v->start.near = t.a, v->start.far = t.b;
+            o.voiceOp(kSoundRange, time, t.voice);
+            o.f32(t.a), o.f32(t.b);
+            return;
+        case Told::Pause:
+            if (v != nullptr) v->start.paused = t.flag;
+            o.voiceOp(kSoundPause, time, t.voice);
+            o.u8(t.flag ? 1 : 0);
+            return;
+        case Told::Stop:
+            s.voices.erase(t.voice);
+            o.voiceOp(kSoundStop, time, t.voice);
+            return;
+        case Told::BusMake:
+            if (t.bus < 0 || t.bus >= ::frostfang::sound::Mixer::kBuses) return;
+            s.buses[t.bus] = SoundPages::KeptBus{true, static_cast<int>(t.a), 1, false};
+            o.u8(kSoundBusMake), o.f64(time), o.u8(static_cast<uint32_t>(t.bus)), o.u8(static_cast<uint32_t>(t.a));
+            return;
+        case Told::BusVolume: {
+            if (t.bus < 0 || t.bus >= ::frostfang::sound::Mixer::kBuses) return;
+            SoundPages::KeptBus& b = s.buses[t.bus];
+            if (t.b <= 0 && b.volume == t.a) return;
+            b.volume = t.a;
+            o.u8(kSoundBusVolume), o.f64(time), o.u8(static_cast<uint32_t>(t.bus)), o.f32(t.a), o.f32(t.b);
+            return;
+        }
+        case Told::BusPause:
+            if (t.bus < 0 || t.bus >= ::frostfang::sound::Mixer::kBuses) return;
+            s.buses[t.bus].paused = t.flag;
+            o.u8(kSoundBusPause), o.f64(time), o.u8(static_cast<uint32_t>(t.bus)), o.u8(t.flag ? 1 : 0);
+            return;
+        case Told::Listener: {
+            const double l[6] = {t.a, t.b, t.c, t.d, t.e, t.f};
+            if (std::equal(l, l + 6, s.listener)) return;
+            std::copy(l, l + 6, s.listener);
+            o.u8(kSoundListener), o.f64(time);
+            for (double x : l) o.f32(x);
+            return;
+        }
+    }
+}
+
+// Each block of 10 ms the mixer makes (it goes nowhere): what was asked since the last, to every
+// page, and a piece of a clip, the smallest first.
+void soundToPages(const float*, int) {
+    SoundPages& s = soundPages();
+    std::lock_guard<std::mutex> hold(s.lock);
     if (thePlatform == nullptr) return;
-    for (int i = 0; i < 2 * frames; i++) {
-        const float s = std::clamp(samples[i], -1.0f, 1.0f);
-        const int16_t v = static_cast<int16_t>(std::lround(s * 32767.0f));
-        pending.push_back(static_cast<char>(v & 0xFF));
-        pending.push_back(static_cast<char>((v >> 8) & 0xFF));
+    if (++s.blocks % 100 == 0) {  // once a second: voices ended, clips let go of
+        if (!s.voices.empty()) {
+            ::frostfang::sound::Mixer& m = ::frostfang::sound::mixer();
+            for (auto it = s.voices.begin(); it != s.voices.end();) it = m.state(it->first) == 0 ? s.voices.erase(it) : std::next(it);
+        }
+        SoundOut o{s.pending};
+        for (auto it = s.clips.begin(); it != s.clips.end();) {
+            if (!it->second.clip.expired()) {
+                ++it;
+                continue;
+            }
+            const uint32_t id = it->second.id;
+            o.u8(kSoundForget), o.u32(id);
+            s.uploads.erase(std::remove_if(s.uploads.begin(), s.uploads.end(), [&](const SoundPages::Upload& u) { return u.id == id; }), s.uploads.end());
+            it = s.clips.erase(it);
+        }
     }
-    if (pending.size() >= 960 * 4) {
-        thePlatform->link.send(0, kAudio, pending);
-        pending.clear();
+    if (!s.pending.empty()) {
+        thePlatform->link.send(0, kAudio, s.pending);
+        s.pending.clear();
     }
+    if (s.uploads.empty()) return;
+    auto u = std::min_element(s.uploads.begin(), s.uploads.end(), [](const SoundPages::Upload& a, const SoundPages::Upload& b) { return a.bytes->size() < b.bytes->size(); });
+    const size_t n = std::min(kClipPiece, u->bytes->size() - u->at);
+    std::string piece;
+    SoundOut o{piece};
+    o.u8(kSoundClipBytes), o.u32(u->id), o.u32(static_cast<uint32_t>(u->at)), o.u32(static_cast<uint32_t>(n));
+    piece.append(*u->bytes, u->at, n);
+    thePlatform->link.send(u->viewer, kAudio, piece);
+    u->at += n;
+    if (u->at >= u->bytes->size()) s.uploads.erase(u);
+}
+
+// A page come: all there is, to it alone: the clips (their bytes to follow), the buses, the listener,
+// and the voices playing, each from where it is.
+void soundCame(int viewer) {
+    SoundPages& s = soundPages();
+    std::lock_guard<std::mutex> hold(s.lock);
+    if (thePlatform == nullptr) return;
+    if (!s.pending.empty()) {  // what every page has been told goes first
+        thePlatform->link.send(0, kAudio, s.pending);
+        s.pending.clear();
+    }
+    std::string b;
+    SoundOut o{b};
+    const double time = s.now();
+    std::vector<const SoundPages::KeptClip*> live;
+    for (const auto& [at, k] : s.clips)
+        if (!k.clip.expired()) live.push_back(&k);
+    std::sort(live.begin(), live.end(), [](auto* x, auto* y) { return x->bytes->size() < y->bytes->size(); });
+    for (const SoundPages::KeptClip* k : live) {
+        o.clipBegin(*k);
+        s.uploads.push_back(SoundPages::Upload{viewer, k->id, k->bytes, 0});
+    }
+    for (int i = 0; i < ::frostfang::sound::Mixer::kBuses; i++) {
+        const SoundPages::KeptBus& bus = s.buses[i];
+        if (!bus.used) continue;
+        if (i >= 2) o.u8(kSoundBusMake), o.f64(time), o.u8(static_cast<uint32_t>(i)), o.u8(static_cast<uint32_t>(bus.parent));
+        o.u8(kSoundBusVolume), o.f64(time), o.u8(static_cast<uint32_t>(i)), o.f32(bus.volume), o.f32(0);
+        if (bus.paused) o.u8(kSoundBusPause), o.f64(time), o.u8(static_cast<uint32_t>(i)), o.u8(1);
+    }
+    o.u8(kSoundListener), o.f64(time);
+    for (double x : s.listener) o.f32(x);
+    if (!s.voices.empty()) {
+        ::frostfang::sound::Mixer& m = ::frostfang::sound::mixer();
+        for (const auto& [voice, kv] : s.voices) {
+            if (m.state(voice) == 0) continue;
+            o.play(time, voice, kv, m.seconds(voice));
+        }
+    }
+    thePlatform->link.send(viewer, kAudio, b);
+}
+
+void soundWent(int viewer) {
+    SoundPages& s = soundPages();
+    std::lock_guard<std::mutex> hold(s.lock);
+    s.uploads.erase(std::remove_if(s.uploads.begin(), s.uploads.end(), [&](const SoundPages::Upload& u) { return u.viewer == viewer; }), s.uploads.end());
 }
 
 // The controllers of the pages: the first viewer's, then each other's in turn, in the places left.
@@ -757,6 +1063,7 @@ void registerFrostfangServe(VM&) {
     done = true;
     jade::Platform::setOverride(frostfang::serve::makeRemote);
     ::frostfang::sound::setRemote(frostfang::serve::soundToPages);
+    ::frostfang::sound::setTold(frostfang::serve::soundTold);
     frostfang::setPadsSource(frostfang::serve::padsOfPages);
 }
 

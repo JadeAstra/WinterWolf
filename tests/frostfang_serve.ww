@@ -40,6 +40,27 @@ game.run(step = { }, draw = { canvas, blend ->
 })
 """)
 
+// A game's sound, played by the pages: a hum, looping, and a short sound twice a second. One game
+// for all, so that a page that comes later finds the hum playing.
+folder.resolve("sound.ww").writeText($$"""
+import Jade.*
+import Frostfang.*
+import Frostfang.Sound.*
+val game = Game("sound", 320, 200)
+game.served { v -> }
+val hum = Sound.ofSamples(Synth.tone(220, 1.0, Wave.sine, volume = 0.5, attack = 0.0, release = 0.0))
+val pew = Sound.ofSamples(Synth.tone(880, 0.1, Wave.triangle, volume = 0.3))
+hum.play(volume = 0.5, loop = true)
+var steps = 0
+game.run(step = {
+  steps += 1
+  if (steps % 30 == 0) { pew.playAt(steps % 200, 0, volume = 0.8) }
+}, drawFor = { canvas, blend, v ->
+  canvas.color = Color.white
+  canvas.fillRect(0, 0, 10, 10)
+})
+""")
+
 // One game for every browser: each viewer's window is titled with what the game knows of them.
 folder.resolve("shared.ww").writeText($$"""
 import Jade.*
@@ -133,6 +154,12 @@ class Page {
   var wellEnded = true
   var title = ""
   var closed = false
+  // The game's sound: bytes of it, each clip's size and the bytes of it come, and each play (its clip,
+  // and how far into it it begins).
+  var soundBytes = 0
+  val clipSizes : Map<int, int> = {:}
+  val clipGot : Map<int, int> = {:}
+  val plays : List<Pair<int, float>> = []
   private val due : List<Pair<float, int>> = []
 
   fun init(port : int, path : string = "/play", far : float = 0.0) throws IOException {
@@ -164,6 +191,8 @@ class Page {
               if (d!![d!!.size - 1].toInt() != 40) { wellEnded = false }   // each frame ends with its presenting
             }
             if (far > 0) { lock.useKey { due.add(Pair(clock() + far, number)) } } else { socket.send(drawn(number)) }
+          } else if (kind == 2) {
+            lock.useKey { soundOps(d!!) }
           } else if (kind == 3) {
             val control = Json.read(d!![1..].decodeToString())
             if (control is Map and control["title"] is string) { lock.useKey { title = control["title"] as string } }
@@ -172,6 +201,34 @@ class Page {
       } catch (e : IOException) {
       }
       lock.useKey { closed = true }
+    }
+  }
+
+  // The sound's ops (src/frostfang/serve/serve.h, SoundOp): what this test looks at, the rest passed over.
+  private fun soundOps(d : Bytes) {
+    soundBytes += d.size
+    var at = 1
+    while (at < d.size) {
+      val op = d[at].toInt() & 255
+      at += 1
+      if (op == 1) {
+        clipSizes[d.uint32(at)] = d.uint32(at + 18)
+        at += 22
+      } else if (op == 2) {
+        val n = d.uint32(at + 8)
+        clipGot[d.uint32(at)] = (clipGot[d.uint32(at)] ?: 0) + n
+        at += 12 + n
+      } else if (op == 3) {
+        at += 4
+      } else if (op == 10) {
+        plays.add(Pair(d.uint32(at + 16), d.float64(at + 70)))
+        at += 78
+      } else {
+        // time, then: a voice's (8 bytes) and what follows, or a bus's or the listener's
+        at += 8
+        val rest = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 17, 12, 12, 20, 16, 9, 8, 0, 0, 2, 9, 2, 24]
+        at += op < rest.size ? rest[op] : d.size
+      }
     }
   }
 
@@ -189,7 +246,7 @@ val command = Process.currentCommand()
 if (command.size >= 2 and FilePath(command[0]).nameWithoutExtension == "ff") {
   served()
 } else {
-  print("true\n200 true true\ntrue\n200 text/javascript; charset=utf-8 true\ntrue true\ntrue\ntrue true\ntrue true\ntrue\ntrue\ntrue false\naway paused / focused stepping\n1013 true false\n200 true\ntrue\nfar: more than 30 frames a second\ntext: each frame under 10 KB\n200 true true false\n200 true 404\ntrue\ntrue\nviewer 1 of 1 / viewer 2 of 2\nviewer 2 left, 1 here\nviewer 1 of 1\nnewer 1 of 1\n")
+  print("true\n200 true true\ntrue\n200 text/javascript; charset=utf-8 true\ntrue true\ntrue\ntrue true\ntrue true\ntrue\ntrue\ntrue false\naway paused / focused stepping\n1013 true false\n200 true\ntrue\nfar: more than 30 frames a second\ntext: each frame under 10 KB\n[9600, 96000]\nsound: under 2 KB a second\ntrue\n200 true true false\n200 true 404\ntrue\ntrue\nviewer 1 of 1 / viewer 2 of 2\nviewer 2 left, 1 here\nviewer 1 of 1\nnewer 1 of 1\n")
 }
 
 suspend fun served() {
@@ -298,6 +355,26 @@ suspend fun served() {
   println(largest < 10000 ? "text: each frame under 10 KB" : "text: a frame of $largest bytes")   // expect: text: each frame under 10 KB
   texts.socket.close()
   (textServer[0] as Process).kill()
+
+  // ---- The game's sound: each clip once, then what the game asks of it ----
+  val soundServer = serve("sound.ww")
+  val hears = Page(soundServer[1] as int)
+  hears.until("both clips, whole") { it.clipSizes.size == 2 and it.clipSizes.keys.all { k -> it.clipGot[k] == it.clipSizes[k] } }
+  // The hum (one second at 48,000 a second, 16-bit) and the short sound; then the short sound's plays.
+  println(hears.lock.useKey { hears.clipSizes.values.sorted() })             // expect: [9600, 96000]
+  hears.until("plays") { it.plays.size >= 4 }
+  hears.lock.useKey { hears.soundBytes = 0 }
+  Thread.sleep(2.seconds)
+  val soundRate = hears.lock.useKey { hears.soundBytes } / 2
+  println(soundRate < 2000 ? "sound: under 2 KB a second" : "sound: $soundRate bytes a second")   // expect: sound: under 2 KB a second
+  // A page come later is sent both clips, and the hum from where it is.
+  val later = Page(soundServer[1] as int)
+  later.until("both clips, whole") { it.clipSizes.size == 2 and it.clipSizes.keys.all { k -> it.clipGot[k] == it.clipSizes[k] } }
+  later.until("the hum") { it.plays.size >= 1 }
+  println(later.lock.useKey { later.plays.any { it.second > 0.0 } })          // expect: true
+  later.socket.close()
+  hears.socket.close()
+  (soundServer[0] as Process).kill()
 
   // ---- A folder of games: each at /name, a page of them at / ----
   val site = folder.resolve("site")
