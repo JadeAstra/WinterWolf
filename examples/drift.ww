@@ -312,6 +312,9 @@ class Raider(x : float, y : float, angle : float, id : int, var target : int, na
   var wanderX = x
   var wanderY = y
   var wanderTime = 0.0
+  // How far it sees: fightRange, and while it explores, seeing nothing it wants, a firing range more
+  // each second; seeing something, no farther, and back to fightRange once that is within it.
+  var sight = fightRange
 }
 val raiders : List<Raider> = []
 // Their engines a little weaker than a player's: flown well, a ship can get away.
@@ -328,8 +331,10 @@ val bulletSpeed = 1100.0
 // A raider fires only with its target within ten of a ship's lengths (a ship is drawn 36 long).
 val fireRange = 10 * 36.0
 // How far a raider sees, ships and orbs alike: three times as far as it fires. It knows of nothing
-// farther, and explores to find it.
+// farther, and explores to find it, seeing farther the longer it finds nothing (Raider.sight).
 val fightRange = 3 * fireRange
+// The farthest a raider's sight grows: the world's width and more, all of it.
+val farthestSight = 1.5 * worldSize
 val bulletMarks = Marks(blend = Blend.add)
 val shotMarks = Marks(blend = Blend.add)
 // Each orb a player takes, and each raider it ends, gives the round this many seconds more, "+10 s"
@@ -936,17 +941,17 @@ fun moveRaiders(dt : float) {
     // none, the first it comes to.
     var target = shipNumbered(r.target)
     if (target == null or target === r) {
-      target = nearestShip(r.x, r.y, r, fightRange)
+      target = nearestShip(r.x, r.y, r, r.sight)
       r.target = target == null ? 0 : target!!.id
     }
     if (!over) {
       // Its target in sight, it hunts it. Not, it flies for the nearest orb it sees; with every orb
       // taken, it hunts any ship it sees, to win orbs back; seeing nothing, it explores: to somewhere
       // at random, and on.
-      var prey : Ship? = target != null and near(target!!.x, target!!.y, r.x, r.y, fightRange) ? target : null
+      var prey : Ship? = target != null and near(target!!.x, target!!.y, r.x, r.y, r.sight) ? target : null
       // The nearest it sees of the orbs and the powerups, gathered alike.
-      val orb = prey == null ? nearestOrb(r.x, r.y, fightRange) : null
-      val power = prey == null ? nearestPower(r.x, r.y, fightRange) : null
+      val orb = prey == null ? nearestOrb(r.x, r.y, r.sight) : null
+      val power = prey == null ? nearestPower(r.x, r.y, r.sight) : null
       var goX = 0.0
       var goY = 0.0
       var gathering = false
@@ -960,8 +965,17 @@ fun moveRaiders(dt : float) {
         goY = power!!.y
         gathering = true
       }
-      if (prey == null and !gathering and orbList.all { it.taken }) { prey = nearestShip(r.x, r.y, r, fightRange) }
+      if (prey == null and !gathering and orbList.all { it.taken }) { prey = nearestShip(r.x, r.y, r, r.sight) }
       val hunting = prey != null
+      // Seeing what it wants within its first sight, it sees no farther than that again; seeing
+      // nothing, a firing range farther each second.
+      if (hunting) {
+        if (near(prey!!.x, prey!!.y, r.x, r.y, fightRange)) { r.sight = fightRange }
+      } else if (gathering) {
+        if (near(goX, goY, r.x, r.y, fightRange)) { r.sight = fightRange }
+      } else {
+        r.sight = Math.min(farthestSight, r.sight + fireRange * dt)
+      }
       var d = 0.0
       var ax = 0.0
       var ay = 0.0
