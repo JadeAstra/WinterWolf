@@ -276,6 +276,9 @@ menu can pause the world's sounds and keep its own.
 (wholly from one side only beyond `near`, so a sound close by is heard from both).
 `Listener.place(x, y, angle)` puts the listener at a place in a 2D game, its right along `angle`
 (0: along x); `place3D` gives a 3D game's place and the listener's right. `moveTo` moves a voice.
+A game served to browsers can give each browser a place of its own to hear from:
+`viewer.listener.place(x, y)` (and `place3D`) is heard by that viewer's page alone, each player
+hearing the world from their own ship; where the game is not served, it places the one `Listener`.
 
 **Made of numbers.** `Synth` makes samples for a game with no sound files: `tone(frequency, seconds,
 Wave.square, ...)` with a rise, a fall and a slide, `noise(seconds, smooth)`, `silence` to add notes

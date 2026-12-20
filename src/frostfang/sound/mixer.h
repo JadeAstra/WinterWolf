@@ -167,7 +167,8 @@ void setRemote(void (*sink)(const float* samples, int frames));
 // number; `bus` the bus, for the bus kinds; a to f and flag as the call that asked gave them, made
 // right (a volume not below 0, a listener's right a unit vector); `start` and `clip` for Play.
 struct Told {
-    enum Kind { Play, Volume, Pan, Pitch, Place, Range, Pause, Stop, BusMake, BusVolume, BusPause, Listener };
+    // ListenerOf: where one viewer hears from (`voice` its number), told only, never mixed.
+    enum Kind { Play, Volume, Pan, Pitch, Place, Range, Pause, Stop, BusMake, BusVolume, BusPause, Listener, ListenerOf };
     Kind kind = Play;
     int64_t voice = -1;
     int bus = 0;
@@ -177,5 +178,8 @@ struct Told {
     const std::shared_ptr<const Clip>* clip = nullptr;
 };
 void setTold(void (*told)(const Told&));
+// Where one viewer of a game served to browsers hears from (its page alone), told as ListenerOf; the
+// right made a unit vector. False where nothing is told (not served): the mixer's one listener then.
+bool listenerOf(int viewer, double x, double y, double z, double rightX, double rightY, double rightZ);
 
 }  // namespace frostfang::sound

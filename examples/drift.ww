@@ -37,8 +37,9 @@
 // fifty thousand marks drawn in one call (Marks), the orbs as marks drawn by a shader of the game's
 // own, the ship's exhaust as marks whose light adds up (Blend.add); and the ship as a sprite, turned
 // (Sprite, view.sprite), with the canvas's own text over it all. Its sound (part E6) is made of numbers
-// when it starts (Synth): music on its own bus, an engine that rises as the ship thrusts, a chime for
-// each orb, and each orb humming its own note where it is, heard from the ship's side as it nears.
+// when it starts (Synth): music on its own bus, an engine for each ship that rises as it thrusts, a
+// chime for each orb, and each orb humming its own note where it is, heard from the ship's side as it
+// nears; served, each browser hears from its own ship (Viewer.listener).
 import Jade.*
 import Frostfang.*
 import Frostfang.Sound.*
@@ -260,9 +261,9 @@ val puffs : List<Puff> = []
 // Everything at a third of full, the game's own level: its sounds and music are mixed under it.
 Bus.master.volume = 0.33
 
-// The engine: a rumble of noise, looped, louder while thrusting.
+// The engine: a rumble of noise, looped, louder while thrusting; each player's ship its own, where
+// the ship is, heard whole by its own player and fading with distance for the others.
 val engineSound = Sound.ofSamples(Synth.noise(1.0, volume = 0.5, smooth = 0.93, attack = 0.0, release = 0.0))
-val engine = engineSound.play(volume = 0.0, loop = true)
 // Each orb hums its own note where it is, heard as the ship nears it, from its side; a note a
 // whole number of hertz loops without a seam over one second.
 val hums = [220, 277, 330, 392].map { Sound.ofSamples(Synth.tone(it, 1.0, Wave.sine, volume = 0.5, attack = 0.0, release = 0.0)) }
@@ -308,6 +309,8 @@ class Player(val viewer : Viewer, id : int, name : string) : Ship(worldSize / 2,
   val again = input.action("again", [Binding.key(KeyCode.enter), Binding.pad(PadButton.start)])
   val fire = input.action("fire", [Binding.key(KeyCode.space), Binding.mouse(PointerButton.right), Binding.pad(PadButton.west)])
   val camera = Camera2D(worldSize / 2, worldSize / 2, 1.0)
+  // Its engine's sound, begun as it first steps (silent until it thrusts), stopped as it leaves.
+  var engine : Voice? = null
   var shotReload = 0.0
   var bonusShown = 0.0
   // A stat just won ("+1 turn", "+5 speed"), shown beside the stats a moment.
@@ -890,14 +893,15 @@ fun step() {
     // The wheel zooms at the pointer.
     if (p.input.mouse.wheelY != 0.0) { p.camera.zoomAt(Math.pow(1.15, p.input.mouse.wheelY), p.input.mouse.x, p.input.mouse.y, w, h) }
   }
-  // Heard from the first player's ship (every page hears the one sound): the engine louder while it
-  // thrusts, a little higher the faster it goes.
-  val first = players.firstOrNull()
-  if (first != null) {
-    val f = first!!
-    Listener.place(f.x, f.y)
-    engine.fadeTo(f.thrusting ? 0.5 : 0.0, f.thrusting ? 0.05 : 0.25)
-    engine.pitch = 0.8 + Math.min(0.6, Math.sqrt(f.vx * f.vx + f.vy * f.vy) / 1500.0)
+  // Each player hears from their own ship; each ship's engine where it is, louder while it thrusts, a
+  // little higher the faster it goes.
+  for (p in players) {
+    p.viewer.listener.place(p.x, p.y)
+    if (p.engine == null) { p.engine = engineSound.playAt(p.x, p.y, volume = 0.0, loop = true, near = 300, far = 2000) }
+    val e = p.engine!!
+    e.moveTo(p.x, p.y)
+    e.fadeTo(p.thrusting ? 0.5 : 0.0, p.thrusting ? 0.05 : 0.25)
+    e.pitch = 0.8 + Math.min(0.6, Math.sqrt(p.vx * p.vx + p.vy * p.vy) / 1500.0)
   }
 }
 
@@ -1454,7 +1458,10 @@ game.served { viewer -> join(viewer) }
 game.left { viewer ->
   // Kept, to come back to as they were.
   for (p in players) {
-    if (p.viewer === viewer) { seats.add(shipKept(p)) }
+    if (p.viewer === viewer) {
+      seats.add(shipKept(p))
+      p.engine?.stop()
+    }
   }
   players.removeIf { it.viewer === viewer }
   if (players.size == 1) { players[0].bonusShown = 0.0 }

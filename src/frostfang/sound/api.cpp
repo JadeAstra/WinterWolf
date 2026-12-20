@@ -304,6 +304,14 @@ void registerFrostfangSound(VM& vm) {
         return Value::null();
     });
 
+    // listenerOf(viewer, x, y, z, rightX, rightY, rightZ): where that viewer of a served game hears
+    // from; false where not served (Viewer.listener then places the one listener).
+    def("listenerOf", 7, 7, [](VM& vm, int, Value* args) -> Value {
+        double v[6];
+        for (int i = 0; i < 6; i++) v[i] = vm.toNumber(args[i + 1], "listenerOf");
+        return Value::boolean(frostfang::sound::listenerOf(static_cast<int>(vm.toInt(args[0], "viewer")), v[0], v[1], v[2], v[3], v[4], v[5]));
+    });
+
     // ---- The sound card ----
     def("start", 0, 0, [](VM&, int, Value*) -> Value {
         frostfang::sound::start();

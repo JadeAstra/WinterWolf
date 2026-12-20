@@ -25,6 +25,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -768,6 +769,8 @@ struct SoundPages {
     };
     KeptBus buses[::frostfang::sound::Mixer::kBuses];
     double listener[6] = {0, 0, 0, 1, 0, 0};
+    std::map<int, std::array<double, 6>> listenerOf;  // a viewer's own, where the game gave one
+    std::map<int, std::string> pendingOf;              // ops for one page, sent at the next block
     int blocks = 0;
     SoundPages() {
         buses[0].used = buses[1].used = true;
@@ -947,6 +950,17 @@ void soundTold(const Told& t) {
             for (double x : l) o.f32(x);
             return;
         }
+        case Told::ListenerOf: {
+            const int viewer = static_cast<int>(t.voice);
+            const std::array<double, 6> l = {t.a, t.b, t.c, t.d, t.e, t.f};
+            auto had = s.listenerOf.find(viewer);
+            if (had != s.listenerOf.end() && had->second == l) return;
+            s.listenerOf[viewer] = l;
+            SoundOut mine{s.pendingOf[viewer]};
+            mine.u8(kSoundListenerOwn), mine.f64(time);
+            for (double x : l) mine.f32(x);
+            return;
+        }
     }
 }
 
@@ -976,6 +990,11 @@ void soundToPages(const float*, int) {
     if (!s.pending.empty()) {
         thePlatform->link.send(0, kAudio, s.pending);
         s.pending.clear();
+    }
+    for (auto& [viewer, ops] : s.pendingOf) {
+        if (ops.empty()) continue;
+        thePlatform->link.send(viewer, kAudio, ops);
+        ops.clear();
     }
     if (s.uploads.empty()) return;
     auto u = std::min_element(s.uploads.begin(), s.uploads.end(), [](const SoundPages::Upload& a, const SoundPages::Upload& b) { return a.bytes->size() < b.bytes->size(); });
@@ -1019,6 +1038,12 @@ void soundCame(int viewer) {
     }
     o.u8(kSoundListener), o.f64(time);
     for (double x : s.listener) o.f32(x);
+    auto own = s.listenerOf.find(viewer);
+    if (own != s.listenerOf.end()) {
+        o.u8(kSoundListenerOwn), o.f64(time);
+        for (double x : own->second) o.f32(x);
+        s.pendingOf.erase(viewer);
+    }
     if (!s.voices.empty()) {
         ::frostfang::sound::Mixer& m = ::frostfang::sound::mixer();
         for (const auto& [voice, kv] : s.voices) {
@@ -1033,6 +1058,8 @@ void soundWent(int viewer) {
     SoundPages& s = soundPages();
     std::lock_guard<std::mutex> hold(s.lock);
     s.uploads.erase(std::remove_if(s.uploads.begin(), s.uploads.end(), [&](const SoundPages::Upload& u) { return u.viewer == viewer; }), s.uploads.end());
+    s.listenerOf.erase(viewer);
+    s.pendingOf.erase(viewer);
 }
 
 // The controllers of the pages: the first viewer's, then each other's in turn, in the places left.

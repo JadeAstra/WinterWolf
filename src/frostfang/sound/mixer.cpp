@@ -651,4 +651,20 @@ void Mixer::mixVoice(Voice& v, float* out, int frames, const float*) {
 
 void setTold(void (*told)(const Told&)) { toldTo = told; }
 
+bool listenerOf(int viewer, double x, double y, double z, double rightX, double rightY, double rightZ) {
+    if (toldTo == nullptr) return false;
+    const double length = std::sqrt(rightX * rightX + rightY * rightY + rightZ * rightZ);
+    Told t;
+    t.kind = Told::ListenerOf;
+    t.voice = viewer;
+    t.a = x;
+    t.b = y;
+    t.c = z;
+    t.d = length > 0 ? rightX / length : 1;
+    t.e = length > 0 ? rightY / length : 0;
+    t.f = length > 0 ? rightZ / length : 0;
+    toldTo(t);
+    return true;
+}
+
 }  // namespace frostfang::sound
