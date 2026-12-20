@@ -363,7 +363,12 @@ val zap = Sound.ofSamples(Synth.tone(Synth.note(19), 0.12, Wave.square, volume =
 
 val exhaust = Marks(blend = Blend.add)
 // Exhaust and sparks: a raider's (owner 0) or a player's (its number), red but for the viewer's own.
-class Puff(var x : float, var y : float, val vx : float, val vy : float, var life : float, val owner : int = 0)
+// Drawn between where it was a step before and where it is, as the ships are: drawn where it is, at
+// speed it was a step's flight ahead of the ship it left, more or less as the frame fell.
+class Puff(var x : float, var y : float, val vx : float, val vy : float, var life : float, val owner : int = 0) {
+  var lastX = x
+  var lastY = y
+}
 val puffs : List<Puff> = []
 
 // ---- Sound and music, made of numbers (Frostfang.Sound, part E6) ----
@@ -1142,6 +1147,19 @@ fun noteGap() {
   }
 }
 
+// The puffs, after the ships: one made this step flies its step's way too, as its ship has, so that
+// drawn between steps it leaves from the ship's tail as the ship is drawn, whatever the speed.
+fun movePuffs(dt : float) {
+  for (p in puffs) {
+    p.lastX = p.x
+    p.lastY = p.y
+    p.x += p.vx * dt
+    p.y += p.vy * dt
+    p.life -= dt
+  }
+  puffs.removeIf { it.life <= 0.0 }
+}
+
 fun step() {
   val dt = game.clock.stepSeconds
   noteGap()
@@ -1151,21 +1169,17 @@ fun step() {
     saveIn = 5 * 60
   }
   updatePause()
-  for (p in puffs) {
-    p.x += p.vx * dt
-    p.y += p.vy * dt
-    p.life -= dt
-  }
-  puffs.removeIf { it.life <= 0.0 }
   // One playing with the menu open: the round waits for them (the menu still answers).
   if (timed and players.size == 1 and players[0].menu != 0) {
     stepPlayer(players[0], 0.0)
+    movePuffs(dt)
     return
   }
   if (!over and timed) { timeLeft -= 1 }
   for (p in players.toList()) { stepPlayer(p, dt) }
   moveRaiders(dt)
   moveBullets(dt)
+  movePuffs(dt)
   // Over when the time is up (one playing), or when the players hold every orb between them: orbs a
   // raider holds are still to be won back.
   var playersHold = 0
@@ -1459,10 +1473,12 @@ fun draw(canvas : Canvas, blend : float, viewer : Viewer) {
   for (m in powerMarks) { world.marks(m) }
   exhaust.clear()
   for (p in puffs) {
-    if (!inSight(box, p.x, p.y, 30.0)) { continue }
+    val px = p.lastX + (p.x - p.lastX) * blend
+    val py = p.lastY + (p.y - p.lastY) * blend
+    if (!inSight(box, px, py, 30.0)) { continue }
     val k = Math.min(1.0, p.life / 0.5)
     val warm = p.owner != me.id ? Color(255, (60 + 60 * k).toInt(), (40 * k).toInt(), (200 * k).toInt()) : Color(255, (140 + 100 * k).toInt(), (60 * k).toInt(), (200 * k).toInt())
-    exhaust.add(p.x, p.y, 6.0 + (1.0 - k) * 14.0, warm)
+    exhaust.add(px, py, 6.0 + (1.0 - k) * 14.0, warm)
   }
   world.marks(exhaust)
   // Each shot a bright head and a fainter tail along its way: the viewer's own blue, the rest red.
