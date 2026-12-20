@@ -533,6 +533,7 @@
 {"jade.windowSetSize", SandboxClass::Refused, "open the system's windows: its own are on its screen (part 5)"},
 {"jade.windowShow", SandboxClass::Refused, "open the system's windows: its own are on its screen (part 5)"},
 {"jade.windowState", SandboxClass::Refused, "open the system's windows: its own are on its screen (part 5)"},
+{"jade.windowTell", SandboxClass::Refused, "open the system's windows: its own are on its screen (part 5)"},
 {"jade.windowTitle", SandboxClass::Refused, "open the system's windows: its own are on its screen (part 5)"},
 {"jade.windowToFront", SandboxClass::Refused, "open the system's windows: its own are on its screen (part 5)"},
 {"loop.bell", SandboxClass::Inside, "the bell rings in the sandbox it was made in"},

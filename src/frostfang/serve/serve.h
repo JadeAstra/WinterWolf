@@ -25,7 +25,9 @@ enum ToPage : uint8_t {
     kAuth = 0,      // the token the server gave, first, alone (viewer 0)
     kFrame = 1,     // u32 frame number, then the frame's calls (Op); the page says kDrawn once drawn
     kAudio = 2,     // the game's sound: SoundOps, one after another (remote.cpp, SoundPages)
-    kControl = 3,   // UTF-8 text, a line of JSON: {"title":..}, {"cursor":n}, {"pointer":n}, {"fullscreen":b}
+    kControl = 3,   // UTF-8 text, a line of JSON: {"title":..}, {"cursor":n}, {"pointer":n}, {"fullscreen":b},
+                    // or the game's own word to its page (Viewer.backToLobby, Viewer.touchButtons): {"lobby":true},
+                    // {"touch":[{"label":..,"key":..}]}
     kShared = 4,    // (viewer 0) the game takes its viewers: send every browser to this process
 };
 

@@ -189,9 +189,12 @@ public:
     // surface the window's picture is drawn on (Jade's, given once it is made), so that drawing on it
     // goes to the window's viewer alone; whether the viewer's page is ready for another frame (it has
     // fewer than two still to draw); and which viewer the window is (0 for a window of the system's).
+    // tellPage: a line of JSON for the viewer's page alone (a game's own word to it: back to the lobby,
+    // the touch buttons it shows); false for a window of the system's, which has no page.
     virtual void setSurface(int surface) { (void)surface; }
     virtual bool readyForFrame() const { return true; }
     virtual int viewerNumber() const { return 0; }
+    virtual bool tellPage(const std::string& json) { (void)json; return false; }
 };
 
 class Platform {

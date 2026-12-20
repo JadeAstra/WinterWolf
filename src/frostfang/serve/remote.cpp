@@ -427,6 +427,11 @@ public:
         return viewer().alive && (found == p_.inFlight.end() || found->second.count < found->second.most(viewer().rate));
     }
     int viewerNumber() const override { return viewer_; }
+    bool tellPage(const std::string& json) override {
+        if (!viewer().alive) return false;
+        control(json);
+        return true;
+    }
     void setSurface(int surface) override { surface_ = surface; }
     int surface() const { return surface_; }
     int viewerId() const { return viewer_; }

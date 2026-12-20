@@ -370,6 +370,18 @@ may be a part of one); all within `--games`. A browser refused a game (no room, 
 ended) is taken back to the lobby, told why. ff serve learns whether a game takes several by
 starting it once, as it is first asked for, and again when its file has changed.
 
+A game can send one viewer's page back to the lobby (`viewer.backToLobby()`: a "Leave game" in its
+menu), which leaves the game as a closed page would, and can ask for buttons that the page shows once
+it is touched, on a phone or a tablet but never with only a mouse:
+
+```ww
+game.served { viewer -> viewer.touchButtons([TouchButton("Fire", KeyCode.space)]) }
+```
+
+Each is shown at the bottom right and holds its key down while pressed, with a finger of its own, so
+that one finger steers on the canvas (a touch there is the left button) as another fires. Both are
+false, and do nothing, where the game is not served.
+
 What a served game cannot do: read back what it drew (`readPixels` gives zeros there), open the
 system's dialogs, tray icons or notifications, or give each viewer controllers of its own (every
 page's controllers come together, in the places of `Gamepads` one after another). A browser that

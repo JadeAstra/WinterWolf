@@ -301,6 +301,7 @@
 {"__jade.windowSetSize", "*"},
 {"__jade.windowShow", "*"},
 {"__jade.windowState", ""},
+{"__jade.windowTell", "*"},
 {"__jade.windowTitle", "*"},
 {"__jade.windowToFront", "*"},
 {"__jpeg.decodeScan", "2"},

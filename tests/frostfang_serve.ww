@@ -67,14 +67,22 @@ game.run(step = {
 """)
 
 // A game that takes several browsers: each viewer's window is titled with what the game knows of
-// them (kept going when the last goes, for one to join from the lobby).
+// them (kept going when the last goes, for one to join from the lobby); each page is asked for a
+// Fire button, and sent back to the lobby as it presses L. A line that is not JSON reaches the page,
+// which passes it over; one over 64 KB is refused, and the title says so.
 folder.resolve("shared.ww").writeText($$"""
 import Jade.*
 import Frostfang.*
 val game = Game("shared", 320, 200)
-game.served { v -> v.window.title = "viewer ${v.number} of ${game.viewers.size}" }
+game.served { v ->
+  v.window.tellPage("{not json")
+  var big = "sent"
+  try { v.window.tellPage("[" + "1,".repeat(40000) + "1]") } catch (e : IllegalArgumentException) { big = "refused" }
+  v.window.title = v.number == 1 ? "viewer ${v.number} of ${game.viewers.size}, $big" : "viewer ${v.number} of ${game.viewers.size}"
+  v.touchButtons([TouchButton("Fire", KeyCode.space)])
+}
 game.left { v -> if (game.viewers.size > 0) { game.viewers[0].window.title = "viewer ${v.number} left, ${game.viewers.size} here" } }
-game.run(drawFor = { canvas, blend, v ->
+game.run(step = { for (v in game.viewers) { if (v.input.keys.wasPressed(KeyCode.l)) { v.backToLobby() } } }, drawFor = { canvas, blend, v ->
   canvas.color = Color(40 * v.number, 0, 0)
   canvas.fillRect(0, 0, 40, 40)
 })
@@ -171,6 +179,9 @@ class Page {
   var largestLately = 0   // the largest frame since this was last set to 0
   var wellEnded = true
   var title = ""
+  // The game's own words to this page (Viewer.backToLobby, Viewer.touchButtons), as they came.
+  val told : List<string> = []
+  var unreadable = 0      // lines from the game that are not JSON
   var closed = false
   // The game's sound: bytes of it, each clip's size and the bytes of it come, and each play (its clip,
   // and how far into it it begins).
@@ -216,8 +227,11 @@ class Page {
           } else if (kind == 2) {
             lock.useKey { soundOps(d!!) }
           } else if (kind == 3) {
-            val control = Json.read(d!![1..].decodeToString())
+            val text = d!![1..].decodeToString()
+            var control : any? = null
+            try { control = Json.read(text) } catch (e : Exception) { lock.useKey { unreadable += 1 } }
             if (control is Map and control["title"] is string) { lock.useKey { title = control["title"] as string } }
+            if (control is Map and (control["lobby"] != null or control["touch"] != null)) { lock.useKey { told.add(text) } }
           }
         }
       } catch (e : IOException) {
@@ -270,7 +284,7 @@ val command = Process.currentCommand()
 if (command.size >= 2 and FilePath(command[0]).nameWithoutExtension == "ff") {
   served()
 } else {
-  print("true\n200 true true\ntrue {\"lobby\": false}\ntrue\n200 text/javascript; charset=utf-8 true\ntrue true\ntrue\ntrue true\ntrue true\ntrue true\ntrue\ntrue\ntrue false\naway paused / focused stepping\n1013 true false\n200 true\ntrue\nfar: more than 30 frames a second\ntext: each frame under 10 KB\n[9600, 96000]\nsound: under 2 KB a second\ntrue\n{100.0} {200.0}\n[0.25] [0.5]\n200 true true false\n200 true 404\ntrue {\"lobby\": false} 404\ntrue\ntrue\ntrue 0 0 10 10 10 false\n1 1 null\nviewer 1 of 1 / viewer 2 of 2\nviewer 2 left, 1 here\n0 true\nviewer 3 of 1\nviewer 1 of 1 1 1\nnewer 1 of 1\n1013 all 1 single-player games are being played: try again in a while\n1013 there are 1 multiplayer games already: join one, or try again in a while\n1013 that game is full: 2 are playing it\n0\n1013 that game has ended: choose another\n")
+  print("true\n200 true true\ntrue {\"lobby\": false}\ntrue\n200 text/javascript; charset=utf-8 true\ntrue true\ntrue\ntrue true\ntrue true\ntrue true\ntrue\ntrue\ntrue false\naway paused / focused stepping\n1013 true false\n200 true\ntrue\nfar: more than 30 frames a second\ntext: each frame under 10 KB\n[9600, 96000]\nsound: under 2 KB a second\ntrue\n{100.0} {200.0}\n[0.25] [0.5]\n200 true true false\n200 true 404\ntrue {\"lobby\": false} 404\ntrue\ntrue\ntrue 0 0 10 10 10 false\n1 1 null\nviewer 1 of 1, refused / viewer 2 of 2\n1 1 true\n{\"touch\": [{\"label\": \"Fire\", \"key\": \"space\"}]}\n{\"lobby\": true} 1\nviewer 2 left, 1 here\n0 true\nviewer 3 of 1\nviewer 1 of 1, refused 1 1\nnewer 1 of 1, refused\n1013 all 1 single-player games are being played: try again in a while\n1013 there are 1 multiplayer games already: join one, or try again in a while\n1013 that game is full: 2 are playing it\n0\n1013 that game has ended: choose another\n")
 }
 
 suspend fun served() {
@@ -441,14 +455,21 @@ suspend fun served() {
   var lobby = lobbyOf(sharedPort)
   println(lobby["lobby"], gamesIn(lobby).size, lobby["singles"], lobby["mostSingles"], lobby["mostShared"], lobby["mostPlayers"], lobby["full"])   // expect: true 0 0 10 10 10 false
   val c = Page(sharedPort, "/play?game=multi")
-  c.until("the first viewer") { it.title == "viewer 1 of 1" }
+  c.until("the first viewer") { it.title == "viewer 1 of 1, refused" }
   lobby = lobbyOf(sharedPort)
   val number = gamesIn(lobby)[0]["number"]
   println(gamesIn(lobby).size, gamesIn(lobby)[0]["players"], gamesIn(lobby)[0]["endsIn"])   // expect: 1 1 null
   val d = Page(sharedPort, "/play?game=$number")
   d.until("the second viewer") { it.title == "viewer 2 of 2" }
   d.until("frames") { it.frames >= 5 }
-  println(c.lock.useKey { c.title }, "/", d.lock.useKey { d.title })        // expect: viewer 1 of 1 / viewer 2 of 2
+  println(c.lock.useKey { c.title }, "/", d.lock.useKey { d.title })        // expect: viewer 1 of 1, refused / viewer 2 of 2
+  // A line that is not JSON passed over, the page still playing; one over 64 KB never sent.
+  println(c.lock.useKey { c.unreadable }, d.lock.useKey { d.unreadable }, c.lock.useKey { c.frames } >= 5)   // expect: 1 1 true
+  // The game's own words to a page: the touch buttons it shows, and back to the lobby, to that page alone.
+  println(c.lock.useKey { c.told.join(" ") })                       // expect: {"touch": [{"label": "Fire", "key": "space"}]}
+  d.socket.send(keyDown(KeyCode.l))
+  d.until("being sent to the lobby") { it.told.contains("{\"lobby\": true}") }
+  println(d.lock.useKey { d.told.last() }, c.lock.useKey { c.told.size })   // expect: {"lobby": true} 1
   d.socket.close()
   c.until("the second leaving") { it.title.contains("left") }
   println(c.lock.useKey { c.title })                                         // expect: viewer 2 left, 1 here
@@ -470,14 +491,14 @@ suspend fun served() {
   val alone = Page(sharedPort, "/play?game=single")
   alone.until("a game of its own") { it.title.startsWith("viewer 1") }
   lobby = lobbyOf(sharedPort)
-  println(alone.lock.useKey { alone.title }, gamesIn(lobby).size, lobby["singles"])   // expect: viewer 1 of 1 1 1
+  println(alone.lock.useKey { alone.title }, gamesIn(lobby).size, lobby["singles"])   // expect: viewer 1 of 1, refused 1 1
   alone.socket.close()
   // A newer copy of the game put in its place is what the next game begun plays.
   Thread.sleep(1.seconds)
   folder.resolve("shared.ww").writeText(folder.resolve("shared.ww").readText().replace("\"viewer ", "\"newer "))
   val newer = Page(sharedPort, "/play?game=multi")
   newer.until("the newer game") { it.title.startsWith("newer") }
-  println(newer.lock.useKey { newer.title })                                 // expect: newer 1 of 1
+  println(newer.lock.useKey { newer.title })                                 // expect: newer 1 of 1, refused
   newer.socket.close()
   sharedProcess.kill()
 

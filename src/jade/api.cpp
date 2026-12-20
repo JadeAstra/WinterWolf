@@ -867,6 +867,15 @@ void registerJade(VM& vm) {
         Window& window = windowOf(vm, args[0]);
         return pairOf(vm, {Value::integer(window.native->viewerNumber()), Value::boolean(window.native->readyForFrame())});
     });
+    // windowTell(window, json): a line of JSON for the page of the viewer whose canvas the window is
+    // (only this program's viewers have its windows); false where the window is the system's (not
+    // served), or the viewer has gone. At most 64 KB: a page's word is short.
+    def("windowTell", 2, 2, [](VM& vm, int, Value* args) -> Value {
+        Window& window = windowOf(vm, args[0]);
+        const std::string json = vm.toStr(args[1], "json");
+        if (json.size() > 65536) throw vm.runtimeError(Thrown::IllegalArgumentException, "a page is told at most 64 KB at once, not " + std::to_string(json.size()) + " bytes");
+        return Value::boolean(window.native->tellPage(json));
+    });
     // served(): whether the program is served to browsers (`ff serve`), its windows their canvases.
     def("served", 0, 0, [](VM& vm, int, Value*) -> Value {
         std::string error;
