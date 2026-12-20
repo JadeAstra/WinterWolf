@@ -548,12 +548,33 @@ val __serveScript = $$"""
     var lr = balance(pan);
     return [heard * lr[0], heard * lr[1]];
   }
+  // A fade, as the mixer has it: from where the last one is at its start (a fade asked again before
+  // the last one ends begins from there, not from the gain as it is now, which is earlier).
+  function fadeAt(f, time) {
+    if (!f || time >= f.end) return f ? f.to : 0;
+    if (time <= f.start) return f.from;
+    return f.from + (f.to - f.from) * (time - f.start) / (f.end - f.start);
+  }
+  function fade(param, f, volume, seconds, when) {
+    var from = f.end > 0 ? fadeAt(f, when) : f.to;
+    f.from = seconds > 0 ? from : volume; f.to = volume; f.start = when; f.end = when + Math.max(0, seconds);
+    if (!param) return;
+    param.cancelScheduledValues(when);
+    param.setValueAtTime(f.from, when);
+    if (seconds > 0) param.linearRampToValueAtTime(volume, f.end);
+  }
+  function fadeOn(param, f) {  // a gain made now, as its fade has it
+    var now = audio.currentTime;
+    param.value = fadeAt(f, now);
+    if (f.end > now) { param.setValueAtTime(fadeAt(f, Math.max(now, f.start)), Math.max(now, f.start)); param.linearRampToValueAtTime(f.to, f.end); }
+  }
   function busNode(i) {
     var b = buses[i];
     if (!b) return master;
     if (!b.node) {
       b.node = audio.createGain();
-      b.node.gain.value = b.volume;
+      if (!b.fade) b.fade = { from: b.volume, to: b.volume, start: 0, end: 0 };
+      fadeOn(b.node.gain, b.fade);
       b.node.connect(i === 0 ? master : busNode(b.parent));
     }
     return b.node;
@@ -580,7 +601,8 @@ val __serveScript = $$"""
       v.out = merge;
       var g = gains(v);
       v.left.gain.value = g[0]; v.right.gain.value = g[1];
-      v.gain.gain.value = v.volume;
+      if (!v.fade) v.fade = { from: v.volume, to: v.volume, start: 0, end: 0 };
+      fadeOn(v.gain.gain, v.fade);
     }
     s.connect(v.gain);
     // Come to its end, or stopped by the game (one held is not: its source is let go of first).
@@ -680,8 +702,10 @@ val __serveScript = $$"""
         if (!buses[bus]) buses[bus] = { parent: 0, volume: 1, paused: false, node: null };
         if (op === 21) {
           var volume = f32(), seconds = f32(), b = buses[bus];
+          if (!b.fade) b.fade = { from: b.volume, to: b.volume, start: 0, end: 0 };
           b.volume = volume;
-          if (audio && b.node) { when = audioAt(t); b.node.gain.cancelScheduledValues(when); if (seconds > 0) { b.node.gain.setValueAtTime(b.node.gain.value, when); b.node.gain.linearRampToValueAtTime(volume, when + seconds); } else b.node.gain.setValueAtTime(volume, when); }
+          if (audio) fade(b.node ? b.node.gain : null, b.fade, volume, seconds, audioAt(t));
+          else { b.fade.from = b.fade.to = volume; b.fade.end = 0; }
         } else if (op === 22) {
           buses[bus].paused = byte() !== 0;
           voices.forEach(function (x) { hold(x, t); });
@@ -706,12 +730,10 @@ val __serveScript = $$"""
       if (op === 11) {
         var volume = f32(), seconds = f32(), stop = byte() !== 0;
         if (!mine) continue;
+        if (!voice.fade) voice.fade = { from: voice.volume, to: voice.volume, start: 0, end: 0 };
         voice.volume = volume;
-        if (voice.gain) {
-          var g = voice.gain.gain;
-          g.cancelScheduledValues(when);
-          if (seconds > 0) { g.setValueAtTime(g.value, when); g.linearRampToValueAtTime(volume, when + seconds); } else g.setValueAtTime(volume, when);
-        }
+        if (audio) fade(voice.gain ? voice.gain.gain : null, voice.fade, volume, seconds, when);
+        else { voice.fade.from = voice.fade.to = volume; voice.fade.end = 0; }
         if (stop) { if (voice.source && seconds > 0) { voice.source.stop(when + seconds); voices.delete(slot); } else quiet(voice); }
       } else if (op === 12) {
         var pan = f32();
