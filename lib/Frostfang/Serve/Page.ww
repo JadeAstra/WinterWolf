@@ -126,6 +126,8 @@ val __serveScript = $$"""
     if (/^\s*#version[^\n]*\n/.test(source)) return source.replace(/^\s*#version[^\n]*\n/, head);
     return head + source;
   }
+  // FNV-1a, as the server's (recorder.cpp, fnv).
+  function fnv(d) { var h = 0x811c9dc5; for (var i = 0; i < d.length; i++) h = Math.imul(h ^ d[i], 16777619) >>> 0; return h; }
   function run(frame) {
     var v = new DataView(frame), u8 = new Uint8Array(frame);
     var at = 1, end = frame.byteLength;
@@ -145,6 +147,7 @@ val __serveScript = $$"""
       return out;
     }
     function text() { var n = u32(); return new TextDecoder().decode(bytes(n)); }
+    function varint() { var x = 0, scale = 1, b; do { b = u8[at++]; x += (b & 0x7F) * scale; scale *= 128; } while (b & 0x80); return x; }
     function fb(id) { return id === 0 ? null : framebuffers.get(id) || null; }
     while (at < end) {
       var op = byte();
@@ -213,16 +216,16 @@ val __serveScript = $$"""
           gl.bindBuffer(gl.ARRAY_BUFFER, arrayBuffer);
           break;
         }
-        case 35: { // what has changed in a buffer's bytes: runs of them, the rest as held
-          var id = u32(), n = u32(), runs = u32(), b = buffers.get(id), was = held.get(id) || new Uint8Array(0);
+        case 35: { // a buffer's bytes made from those held: steps, each bytes sent or bytes held taken from where they are
+          var id = u32(), n = u32(), sum = u32(), b = buffers.get(id), was = held.get(id) || new Uint8Array(0);
           var data = new Uint8Array(n), place = 0;
-          data.set(was.length > n ? was.subarray(0, n) : was);
-          for (var k = 0; k < runs; k++) {
-            place += u32();
-            var count = u32();
-            data.set(bytes(count), place);
+          while (place < n) {
+            var step = varint(), count = Math.floor(step / 2);
+            if (step % 2 === 0) data.set(bytes(count), place);
+            else { var from = varint(); data.set(was.subarray(from, from + count), place); }
             place += count;
           }
+          if (fnv(data) !== sum) pageError("a buffer's bytes came wrong (" + id + ")");
           if (!b) break;
           held.set(id, data);
           gl.bindBuffer(gl.ARRAY_BUFFER, b);

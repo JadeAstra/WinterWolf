@@ -4,6 +4,10 @@
 // what must close the connection, with its code (an unmasked frame 1002, text not UTF-8 1007, a
 // control frame split 1002, a close code that is not one 1002); the closing handshake both ways;
 // upgrade requests that are not good ones (400, 426); a server whose Sec-WebSocket-Accept is wrong.
+// Messages compressed (permessage-deflate, RFC 7692): the client against a server that takes it,
+// every size again; the bytes on the wire, by hand (the answer, the RSV1 bit, a message too small
+// to compress sent as it is); offers declined; a control frame marked compressed (1002) and
+// compressed bytes that are not deflate (1007); deflate flushed as zlib's sync flush ends.
 import Web.*
 
 val router = HttpRouter()
@@ -16,6 +20,11 @@ val router = HttpRouter()
       } else {
         socket.send(m.data!!)
       }
+    }
+  }
+  .webSocket("/packed", deflate = true) { socket, request ->
+    for (m in socket) {
+      if (m.isText) { socket.send("echo: ${m.text!!}") } else { socket.send(m.data!!) }
     }
   }
 val server = HttpServer(0, router, bindAddress = "127.0.0.1").start()
@@ -153,4 +162,99 @@ try {
 }
 liarJob.get()
 // expect: the server's Sec-WebSocket-Accept is not right
+
+// ---- Compressed ----
+fun joined(a : Bytes, b : Bytes) : Bytes {
+  val out = Bytes(a.size + b.size)
+  out.copyFrom(a, 0, 1, 0, 1, a.size)
+  out.copyFrom(b, 0, 1, a.size, 1, b.size)
+  return out
+}
+// deflate flushed: an empty stored block, not the last, ends it; with 3 0 after, it inflates.
+val text = "the same words again and again, ".repeat(40).toBytes()
+val flushed = text.deflate(6, true, true)
+println(flushed[(flushed.size - 4)..] == Bytes([0, 0, 255, 255]), flushed.size < text.size / 5)
+println(joined(flushed, Bytes([3, 0])).inflate(true) == text, Bytes(0).deflate(0, true, true) == Bytes([0, 0, 0, 255, 255]), joined(Bytes(0).deflate(6, true, true), Bytes([3, 0])).inflate(true).size)
+// expect: true true
+// expect: true true 0
+val packedUrl = "ws://127.0.0.1:${server.port}/packed"
+val zs = WebSocket.connect(packedUrl, deflate = true)
+val wrongPacked : List<int> = []
+for (size in sizes) {
+  val data = Bytes(size)
+  for (i in 0..<size) { data[i] = (i % 7 == 0 ? i * 13 : i / 64).toByteWrapped() }
+  zs.send(data)
+  if (zs.receive()!!.data!! != data) { wrongPacked.add(size) }
+}
+zs.send("ünïcödé ✓ ".repeat(30))
+println("compressed sizes echoed: ${wrongPacked.isEmpty() ? "all the same" : "not the same: $wrongPacked"}", zs.receive()!!.text == "echo: " + "ünïcödé ✓ ".repeat(30))
+zs.close()
+// expect: compressed sizes echoed: all the same true
+// Offered to a server that does not compress: answered without, and plain.
+val notPacked = WebSocket.connect(wsUrl, deflate = true)
+notPacked.send("still here")
+println(notPacked.receive())
+notPacked.close()
+// expect: echo: still here
+
+// By hand: the answer to an offer; the frames as they come.
+fun openPacked(offer : string) : Pair<Socket, string> {
+  val s = Socket("127.0.0.1", server.port)
+  s.readTimeout = 5.seconds
+  s.writer.write("GET /packed HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Extensions: $offer\r\n\r\n".toBytes())
+  var line = s.reader.readLine()
+  var answer = "none"
+  while (line != null and line != "") {
+    if (line!!.startsWith("Sec-WebSocket-Extensions:")) { answer = line!!.substringAfter(": ") }
+    line = s.reader.readLine()
+  }
+  return Pair(s, answer)
+}
+// A frame with RSV1 (compressed) set, as a client writes one.
+fun packedFrame(opcode : int, payload : Bytes) : Bytes {
+  val f = frame(opcode, payload)
+  f[0] = (f[0].toInt() | 0x40).toByteWrapped()
+  return f
+}
+// What a browser offers.
+val (z1, answer1) = openPacked("permessage-deflate; client_max_window_bits")
+println(answer1)
+// expect: permessage-deflate; server_no_context_takeover; client_no_context_takeover
+val hello = "hello hello hello hello hello hello hello hello hello hello hello hello hello".toBytes()
+val helloPacked = hello.deflate(6, true, true)
+z1.writer.write(packedFrame(1, helloPacked[0..<(helloPacked.size - 4)]))
+val h1 = z1.reader.read(2)!!
+val p1 = z1.reader.read(h1[1].toInt() & 127)!!
+println(h1[0].toInt() & 0xF0, joined(p1, Bytes([0, 0, 255, 255, 3, 0])).inflate(true).decodeToString())
+// expect: 192 echo: hello hello hello hello hello hello hello hello hello hello hello hello hello
+z1.writer.write(frame(1, "hi".toBytes()))
+val h2 = z1.reader.read(2)!!
+println(h2[0].toInt() & 0xF0, z1.reader.read(h2[1].toInt() & 127)!!.decodeToString())
+// expect: 128 echo: hi
+z1.close()
+// Offers it cannot take, and one it can after them.
+for (offer in ["permessage-deflate; server_max_window_bits=10", "permessage-deflate; mystery", "permessage-deflate; client_no_context_takeover; client_no_context_takeover",
+               "permessage-deflate; server_max_window_bits=10, permessage-deflate; server_max_window_bits=15", "x-webkit-deflate-frame"]) {
+  val (z, answer) = openPacked(offer)
+  println(answer)
+  z.close()
+}
+// expect: none
+// expect: none
+// expect: none
+// expect: permessage-deflate; server_no_context_takeover; client_no_context_takeover
+// expect: none
+// What must close it: a ping marked compressed; compressed bytes that are not deflate; RSV1 where
+// nothing was agreed.
+for (bad in [packedFrame(9, "p".toBytes()), packedFrame(1, Bytes([0xFF, 0xFF, 0xFF]))]) {
+  val (z, answer) = openPacked("permessage-deflate")
+  z.writer.write(bad)
+  println(frames(z))
+}
+val plainSocket = open()
+plainSocket.writer.write(packedFrame(1, helloPacked[0..<(helloPacked.size - 4)]))
+println(frames(plainSocket))
+// expect: ["close:1002"]
+// expect: ["close:1007"]
+// expect: ["close:1002"]
 server.stop()

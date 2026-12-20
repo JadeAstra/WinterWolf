@@ -93,8 +93,9 @@ enum Op : uint8_t {
     opViewport = 32,     // 4 x i32
     opScissor = 33,      // 4 x i32
     opColorMask = 34,    // 4 x u8
-    opBufferChange = 35, // u32 id, u32 length, u32 runs, then each run: u32 bytes kept as the page holds them, u32 bytes,
-                         // the bytes; past the last run, the bytes held are kept (recorder.cpp, sendBuffer)
+    opBufferChange = 35, // u32 id, u32 length, u32 FNV-1a of the bytes it makes, then steps until that length is made, each
+                         // a varint (LEB128) count << 1 | what: 0, that many bytes, sent; 1, a varint offset, that many
+                         // bytes of what the page holds, from there (recorder.cpp, sendBuffer)
     opPresent = 40,      // the frame's end: what framebuffer 0 holds is shown
 };
 

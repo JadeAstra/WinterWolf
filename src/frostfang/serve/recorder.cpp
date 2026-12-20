@@ -15,6 +15,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "../../jade/gl.h"
@@ -46,6 +47,14 @@ struct Out {
         u32(u);
     }
     void raw(const void* p, size_t n) { bytes.append(static_cast<const char*>(p), n); }
+    // A count in as few bytes as it needs, seven bits a byte, the low first (LEB128).
+    void varint(size_t v) {
+        while (v >= 0x80) {
+            bytes.push_back(static_cast<char>((v & 0x7F) | 0x80));
+            v >>= 7;
+        }
+        bytes.push_back(static_cast<char>(v));
+    }
     void text(const std::string& s) {
         u32(static_cast<uint32_t>(s.size()));
         bytes.append(s);
@@ -127,7 +136,8 @@ struct Recorder {
     GLenum activeUnit = kTexture0;
     std::map<GLenum, GLuint> unitTextures;  // what each unit has bound (TEXTURE_2D)
     GLint viewport[4] = {0, 0, 0, 0}, scissor[4] = {0, 0, 0, 0};
-    std::set<GLenum> enabled;
+    bool viewportSet = false, scissorSet = false;  // a page's are its canvas's size until they are set
+    std::set<GLenum> enabled, disabled;            // a capability is known once it has been sent (dithering begins on)
     GLenum blend[4] = {GL_ONE, GL_ZERO, GL_ONE, GL_ZERO};
     GLboolean colorMask[4] = {1, 1, 1, 1};
     GLfloat clearColor[4] = {0, 0, 0, 0};
@@ -150,6 +160,9 @@ struct Recorder {
         return found != textures.end() ? &found->second : nullptr;
     }
 
+    // What a call sets that every page has already (every call that sets state goes to every page,
+    // and none is lost, so a page holds what is here), goes nowhere: Drift's frames bound the same
+    // programs, arrays, framebuffers and uniforms again and again, some 3 KB of a frame's 14.
     // The call recorded goes to every viewer.
     void toAll() {
         for (auto& [id, v] : viewers) v.out.bytes += call.bytes;
@@ -301,6 +314,7 @@ void APIENTRY linkProgram(GLuint program) {
     Program& p = found->second;
     p.linked = true;
     p.actives.clear();
+    p.values.clear();  // linking sets every uniform to 0 again
     for (GLuint s : p.shaders) {
         auto shader = r.shaders.find(s);
         if (shader != r.shaders.end()) uniformsOf(shader->second.source, p.actives);
@@ -337,6 +351,7 @@ void APIENTRY getActiveUniform(GLuint program, GLuint index, GLsizei size, GLsiz
 }
 void APIENTRY useProgram(GLuint program) {
     Recorder& r = rec();
+    if (r.program == program) return;
     r.program = program;
     r.call.u8(opUseProgram);
     r.call.u32(program);
@@ -382,6 +397,7 @@ void uniform(GLint location, uint8_t kind, GLsizei count, const void* numbers) {
     auto found = r.programs.find(r.program);
     if (found != r.programs.end()) {
         UniformValue& v = found->second.values[location];
+        if (v.kind == kind && v.count == static_cast<uint32_t>(count) && v.numbers.size() == bytes && std::memcmp(v.numbers.data(), numbers, bytes) == 0) return;
         v.kind = kind;
         v.count = static_cast<uint32_t>(count);
         v.numbers.assign(static_cast<const char*>(numbers), bytes);
@@ -421,6 +437,7 @@ void APIENTRY genVertexArrays(GLsizei n, GLuint* out) {
 }
 void APIENTRY bindVertexArray(GLuint array) {
     Recorder& r = rec();
+    if (r.array == array) return;
     r.array = array;
     r.call.u8(opVaoBind);
     r.call.u32(array);
@@ -438,7 +455,10 @@ void APIENTRY genBuffers(GLsizei n, GLuint* out) {
 }
 void APIENTRY bindBuffer(GLenum target, GLuint buffer) {
     Recorder& r = rec();
-    if (target == jade::kArrayBuffer) r.arrayBuffer = buffer;
+    if (target == jade::kArrayBuffer) {
+        if (r.arrayBuffer == buffer) return;
+        r.arrayBuffer = buffer;
+    }
     r.call.u8(opBufferBind);
     r.call.u32(target);
     r.call.u32(buffer);
@@ -484,7 +504,10 @@ void APIENTRY bufferSubData(GLenum target, ptrdiff_t offset, ptrdiff_t size, con
 }
 void APIENTRY enableVertexAttribArray(GLuint index) {
     Recorder& r = rec();
-    if (index < kAttribs) r.currentArray().attribs[index].enabled = true;
+    if (index < kAttribs) {
+        if (r.currentArray().attribs[index].enabled) return;
+        r.currentArray().attribs[index].enabled = true;
+    }
     r.call.u8(opAttribEnable);
     r.call.u32(index);
     r.toAll();
@@ -494,6 +517,7 @@ void APIENTRY vertexAttribPointer(GLuint index, GLint size, GLenum type, GLboole
     const uint32_t at = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(offset));
     if (index < kAttribs) {
         Attrib& a = r.currentArray().attribs[index];
+        if (a.pointed && a.size == size && a.type == type && a.normalized == (normalized != 0) && a.stride == stride && a.offset == at && a.buffer == r.arrayBuffer) return;
         a.pointed = true;
         a.size = size;
         a.type = type;
@@ -513,16 +537,29 @@ void APIENTRY vertexAttribPointer(GLuint index, GLint size, GLenum type, GLboole
 }
 void APIENTRY vertexAttribDivisor(GLuint index, GLuint divisor) {
     Recorder& r = rec();
-    if (index < kAttribs) r.currentArray().attribs[index].divisor = divisor;
+    if (index < kAttribs) {
+        if (r.currentArray().attribs[index].divisor == divisor) return;
+        r.currentArray().attribs[index].divisor = divisor;
+    }
     r.call.u8(opAttribDivisor);
     r.call.u32(index);
     r.call.u32(divisor);
     r.toAll();
 }
-// A buffer's bytes, to a viewer. Where the page holds the buffer already, only the runs of bytes that
-// differ from what it holds go, when they are at most half of them: a game's text, drawn the same
-// frame after frame, is the same bytes in its buffer (76 a letter), and Drift's, some 800 letters,
-// was sent whole every frame for a number changed in it, 60 KB of a frame's 64.
+// FNV-1a over bytes: what a buffer's change says the buffer is to be once applied, so that a page
+// (and the test of ff serve) can tell it has every byte right.
+uint32_t fnv(const uint8_t* p, size_t n) {
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 16777619u;
+    return h;
+}
+
+// A buffer's bytes, to a viewer. Where the page holds the buffer already, what is to be made of
+// what it holds, where that is shorter than the bytes (opBufferChange): its bytes kept where they
+// are (a game's text, drawn the same frame after frame, is the same bytes in its buffer, 76 a
+// letter), its bytes taken from where they were (a thing more or less earlier in the buffer moves
+// all after it along), and the rest sent. Drift's text was sent whole every frame for a number
+// changed in it, 60 KB of a frame's 64.
 void sendBuffer(Viewer& v, GLuint id, const Buffer& b) {
     Out& o = v.out;
     const uint8_t* now = b.bytes.data();
@@ -531,40 +568,67 @@ void sendBuffer(Viewer& v, GLuint id, const Buffer& b) {
     v.buffers[id] = b.version;
     if (!was.empty() && n > 0) {
         const auto* old = reinterpret_cast<const uint8_t*>(was.data());
-        const size_t common = std::min(n, was.size());
-        auto same = [&](size_t i) { return i < common && now[i] == old[i]; };
-        Out runs;
-        uint32_t count = 0;
-        size_t changed = 0, i = 0, from = 0;  // from: where the last run ended
-        while (i < n && changed <= n / 2) {
-            if (same(i)) {
-                i++;
+        const size_t oldN = was.size();
+        Out steps;
+        size_t i = 0, literal = 0;  // literal: where the bytes still to be sent as they are begin
+        auto sendLiteral = [&](size_t upto) {
+            if (upto <= literal) return;
+            steps.varint((upto - literal) << 1);
+            steps.raw(now + literal, upto - literal);
+        };
+        auto copy = [&](size_t from, size_t count) {
+            sendLiteral(i);
+            steps.varint(count << 1 | 1);
+            steps.varint(from);
+            i += count;
+            literal = i;
+        };
+        // Where each 16 bytes of what the page holds are, at every fourth byte: made only when the
+        // bytes are not where they were.
+        std::unordered_map<uint64_t, uint32_t> blocks;
+        bool made = false;
+        auto key = [](const uint8_t* p) {
+            uint64_t a, c;
+            std::memcpy(&a, p, 8);
+            std::memcpy(&c, p + 8, 8);
+            return a * 0x9E3779B97F4A7C15ull ^ (c + (c << 17));
+        };
+        while (i < n && steps.bytes.size() < n) {
+            size_t same = 0;
+            while (i + same < n && i + same < oldN && now[i + same] == old[i + same]) same++;
+            if (same >= 6 || (same > 0 && i + same == n)) {
+                copy(i, same);
                 continue;
             }
-            // A run of changed bytes, taking in a gap of fewer than 16 unchanged ones between two.
-            size_t end = i + 1;
-            for (;;) {
-                while (end < n && !same(end)) end++;
-                size_t gap = end;
-                while (gap < n && same(gap) && gap - end < 16) gap++;
-                if (gap == n || gap - end >= 16) break;
-                end = gap;
+            if (i + 16 <= n && oldN >= 16) {
+                if (!made) {
+                    for (size_t j = 0; j + 16 <= oldN; j += 4) blocks.emplace(key(old + j), static_cast<uint32_t>(j));
+                    made = true;
+                }
+                auto found = blocks.find(key(now + i));
+                if (found != blocks.end() && std::memcmp(old + found->second, now + i, 16) == 0) {
+                    const size_t from = found->second;
+                    size_t count = 16;
+                    while (i + count < n && from + count < oldN && now[i + count] == old[from + count]) count++;
+                    if (count >= 24) {
+                        copy(from, count);
+                        continue;
+                    }
+                }
             }
-            runs.u32(static_cast<uint32_t>(i - from));
-            runs.u32(static_cast<uint32_t>(end - i));
-            runs.raw(now + i, end - i);
-            changed += end - i;
-            count++;
-            from = i = end;
+            i++;
         }
-        if (changed <= n / 2) {
-            o.u8(opBufferChange);
-            o.u32(id);
-            o.u32(static_cast<uint32_t>(n));
-            o.u32(count);
-            o.raw(runs.bytes.data(), runs.bytes.size());
-            was.assign(reinterpret_cast<const char*>(now), n);
-            return;
+        if (i >= n) {
+            sendLiteral(n);
+            if (steps.bytes.size() + 12 < n) {
+                o.u8(opBufferChange);
+                o.u32(id);
+                o.u32(static_cast<uint32_t>(n));
+                o.u32(fnv(now, n));
+                o.raw(steps.bytes.data(), steps.bytes.size());
+                was.assign(reinterpret_cast<const char*>(now), n);
+                return;
+            }
         }
     }
     o.u8(opBufferContent);
@@ -594,6 +658,7 @@ void APIENTRY drawArraysInstanced(GLenum mode, GLint first, GLsizei count, GLsiz
 }
 void APIENTRY activeTexture(GLenum unit) {
     Recorder& r = rec();
+    if (r.activeUnit == unit) return;
     r.activeUnit = unit;
     r.call.u8(opActiveTexture);
     r.call.u32(unit);
@@ -611,6 +676,9 @@ void APIENTRY genFramebuffers(GLsizei n, GLuint* out) {
 }
 void APIENTRY bindFramebuffer(GLenum target, GLuint fb) {
     Recorder& r = rec();
+    if ((target == kDrawFramebuffer && r.drawFb == fb) || (target == jade::kReadFramebuffer && r.readFb == fb) ||
+        (target == jade::kFramebuffer && r.drawFb == fb && r.readFb == fb))
+        return;
     if (target == jade::kFramebuffer || target == kDrawFramebuffer) r.drawFb = fb;
     if (target == jade::kFramebuffer || target == jade::kReadFramebuffer) r.readFb = fb;
     r.call.u8(opFbBind);
@@ -642,11 +710,16 @@ void deleted(uint8_t kind, GLuint id) {
 }
 void APIENTRY deleteFramebuffers(GLsizei n, const GLuint* ids) {
     for (GLsizei i = 0; i < n; i++)
-        if (ids[i] != 0 && rec().framebuffers.erase(ids[i]) != 0) deleted(0, ids[i]);
+        if (ids[i] != 0 && rec().framebuffers.erase(ids[i]) != 0) {
+            if (rec().drawFb == ids[i]) rec().drawFb = 0;  // deleting what is bound unbinds it
+            if (rec().readFb == ids[i]) rec().readFb = 0;
+            deleted(0, ids[i]);
+        }
 }
 void APIENTRY deleteBuffers(GLsizei n, const GLuint* ids) {
     for (GLsizei i = 0; i < n; i++) {
         if (ids[i] == 0 || rec().buffers.erase(ids[i]) == 0) continue;
+        if (rec().arrayBuffer == ids[i]) rec().arrayBuffer = 0;
         for (auto& [id, v] : rec().viewers) {
             v.buffers.erase(ids[i]);
             v.held.erase(ids[i]);
@@ -656,7 +729,10 @@ void APIENTRY deleteBuffers(GLsizei n, const GLuint* ids) {
 }
 void APIENTRY deleteVertexArrays(GLsizei n, const GLuint* ids) {
     for (GLsizei i = 0; i < n; i++)
-        if (ids[i] != 0 && rec().arrays.erase(ids[i]) != 0) deleted(2, ids[i]);
+        if (ids[i] != 0 && rec().arrays.erase(ids[i]) != 0) {
+            if (rec().array == ids[i]) rec().array = 0;
+            deleted(2, ids[i]);
+        }
 }
 void APIENTRY deleteProgram(GLuint id) {
     if (id != 0 && rec().programs.erase(id) != 0) deleted(3, id);
@@ -679,6 +755,7 @@ void APIENTRY blitFramebuffer(GLint x0, GLint y0, GLint x1, GLint y1, GLint dx0,
 }
 void APIENTRY blendFuncSeparate(GLenum a, GLenum b, GLenum c, GLenum d) {
     Recorder& r = rec();
+    if (r.blend[0] == a && r.blend[1] == b && r.blend[2] == c && r.blend[3] == d) return;
     r.blend[0] = a, r.blend[1] = b, r.blend[2] = c, r.blend[3] = d;
     r.call.u8(opBlendFunc);
     for (GLenum v : {a, b, c, d}) r.call.u32(v);
@@ -794,6 +871,10 @@ void APIENTRY texSubImage2D(GLenum target, GLint level, GLint x, GLint y, GLsize
 }
 void APIENTRY bindTexture(GLenum target, GLuint texture) {
     Recorder& r = rec();
+    if (target == GL_TEXTURE_2D) {
+        auto bound = r.unitTextures.find(r.activeUnit);
+        if ((bound == r.unitTextures.end() ? 0u : bound->second) == texture) return;
+    }
     r.unitTextures[r.activeUnit] = texture;
     r.call.u8(opTexBind);
     r.call.u32(target);
@@ -829,13 +910,15 @@ void APIENTRY deleteTextures(GLsizei n, const GLuint* ids) {
 }
 void APIENTRY enable(GLenum cap) {
     Recorder& r = rec();
-    r.enabled.insert(cap);
+    if (!r.enabled.insert(cap).second) return;
+    r.disabled.erase(cap);
     r.call.u8(opEnable);
     r.call.u32(cap);
     r.toAll();
 }
 void APIENTRY disable(GLenum cap) {
     Recorder& r = rec();
+    if (!r.disabled.insert(cap).second) return;
     r.enabled.erase(cap);
     r.call.u8(opDisable);
     r.call.u32(cap);
@@ -843,6 +926,7 @@ void APIENTRY disable(GLenum cap) {
 }
 void APIENTRY clearColor(GLfloat red, GLfloat green, GLfloat blue, GLfloat alpha) {
     Recorder& r = rec();
+    if (r.clearColor[0] == red && r.clearColor[1] == green && r.clearColor[2] == blue && r.clearColor[3] == alpha) return;
     r.clearColor[0] = red, r.clearColor[1] = green, r.clearColor[2] = blue, r.clearColor[3] = alpha;
     r.call.u8(opClearColor);
     for (GLfloat v : {red, green, blue, alpha}) r.call.f32(v);
@@ -856,6 +940,8 @@ void APIENTRY clear(GLbitfield mask) {
 }
 void APIENTRY viewport(GLint x, GLint y, GLsizei w, GLsizei h) {
     Recorder& r = rec();
+    if (r.viewportSet && r.viewport[0] == x && r.viewport[1] == y && r.viewport[2] == w && r.viewport[3] == h) return;
+    r.viewportSet = true;
     r.viewport[0] = x, r.viewport[1] = y, r.viewport[2] = w, r.viewport[3] = h;
     r.call.u8(opViewport);
     for (GLint v : {x, y, w, h}) r.call.i32(v);
@@ -863,6 +949,8 @@ void APIENTRY viewport(GLint x, GLint y, GLsizei w, GLsizei h) {
 }
 void APIENTRY scissor(GLint x, GLint y, GLsizei w, GLsizei h) {
     Recorder& r = rec();
+    if (r.scissorSet && r.scissor[0] == x && r.scissor[1] == y && r.scissor[2] == w && r.scissor[3] == h) return;
+    r.scissorSet = true;
     r.scissor[0] = x, r.scissor[1] = y, r.scissor[2] = w, r.scissor[3] = h;
     r.call.u8(opScissor);
     for (GLint v : {x, y, w, h}) r.call.i32(v);
@@ -870,6 +958,7 @@ void APIENTRY scissor(GLint x, GLint y, GLsizei w, GLsizei h) {
 }
 void APIENTRY colorMask(GLboolean red, GLboolean green, GLboolean blue, GLboolean alpha) {
     Recorder& r = rec();
+    if (r.colorMask[0] == red && r.colorMask[1] == green && r.colorMask[2] == blue && r.colorMask[3] == alpha) return;
     r.colorMask[0] = red, r.colorMask[1] = green, r.colorMask[2] = blue, r.colorMask[3] = alpha;
     r.call.u8(opColorMask);
     for (GLboolean v : {red, green, blue, alpha}) r.call.u8(v ? 1 : 0);
@@ -1030,12 +1119,20 @@ void catchUp(Viewer& v) {
     o.u8(opFbBind);
     o.u32(jade::kReadFramebuffer);
     o.u32(r.readFb);
-    o.u8(opViewport);
-    for (GLint x : r.viewport) o.i32(x);
-    o.u8(opScissor);
-    for (GLint x : r.scissor) o.i32(x);
+    if (r.viewportSet) {
+        o.u8(opViewport);
+        for (GLint x : r.viewport) o.i32(x);
+    }
+    if (r.scissorSet) {
+        o.u8(opScissor);
+        for (GLint x : r.scissor) o.i32(x);
+    }
     for (GLenum cap : r.enabled) {
         o.u8(opEnable);
+        o.u32(cap);
+    }
+    for (GLenum cap : r.disabled) {
+        o.u8(opDisable);
         o.u32(cap);
     }
     o.u8(opBlendFunc);

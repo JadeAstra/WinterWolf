@@ -13,8 +13,16 @@ import Crypto.*
 //
 // Messages of text (checked to be UTF-8) or bytes, in frames of any size, put together again
 // where the other side splits them; pings answered with pongs as they come; the closing
-// handshake both ways. No extensions (permessage-deflate is not offered). A client masks what it
-// sends and refuses masked frames; a server the other way round, as the RFC asks.
+// handshake both ways. A client masks what it sends and refuses masked frames; a server the other
+// way round, as the RFC asks.
+//
+// Messages compressed (permessage-deflate, RFC 7692), where asked for: `deflate = true` to connect
+// (offered) or to accept (taken where a client offers it; every browser does). Each message on its
+// own, no window carried from one to the next either way (server_no_context_takeover and
+// client_no_context_takeover); one of fewer than 64 bytes, or that would come out no smaller, goes
+// as it is. ff serve's frames come out some 60% of their size. Not for messages that hold a secret
+// beside text someone else chooses: over TLS, how well a message compresses shows in its length,
+// and that can give the secret away a guess at a time (as CRIME and BREACH did to HTTPS).
 
 // A message: text, or bytes.
 class WebSocketMessage(val text : string?, val data : Bytes?) {
@@ -33,23 +41,27 @@ class WebSocket : AutoCloseable {
   var maxMessage : int = 16777216
   private val writing = Lock()
   private var sentClose = false
+  // Whether messages are compressed (permessage-deflate agreed).
+  private val deflating : bool
   private var receivedClose = false
   // The code and reason of the close the other side sent, once it has.
   var closeCode : int? = null
   var closeReason : string? = null
 
-  internal fun init(connection : __HttpConnection, isClient : bool, protocol : string?) {
+  internal fun init(connection : __HttpConnection, isClient : bool, protocol : string?, deflating : bool = false) {
     this.connection = connection
     this.isClient = isClient
     this.protocol = protocol
+    this.deflating = deflating
     connection.socket.readTimeout = null
   }
 
   static {
     // Connects to a ws: or wss: URL (http: and https: are taken too) and makes the opening
-    // handshake, offering `protocols`. An IOException where the server does not take it.
+    // handshake, offering `protocols`, and compression where `deflate`. An IOException where the
+    // server does not take it.
     fun connect(url : Url | string, protocols : view List<string> = [], headers : view Headers = Headers(), trust : TrustStore? = null,
-                tls : TlsClientOptions? = null, timeout : Duration = 30.seconds) : WebSocket throws IOException {
+                tls : TlsClientOptions? = null, timeout : Duration = 30.seconds, deflate : bool = false) : WebSocket throws IOException {
       val u = url is Url ? url as Url : Url.parse(url as string)
       if (u.scheme != "wss" and u.scheme != "https" and u.scheme != "ws" and u.scheme != "http") { throw IllegalArgumentException("not a WebSocket URL: $u") }
       val scheme = u.scheme == "wss" or u.scheme == "https" ? "https" : "http"
@@ -58,6 +70,7 @@ class WebSocket : AutoCloseable {
       val h = headers.copy()
       h.set("Upgrade", "websocket").set("Connection", "Upgrade").set("Sec-WebSocket-Key", key).set("Sec-WebSocket-Version", "13")
       if (protocols.isNotEmpty()) { h.set("Sec-WebSocket-Protocol", protocols.join(", ")) }
+      if (deflate) { h.set("Sec-WebSocket-Extensions", __deflateTerms) }
       val client = HttpClient(timeout = timeout, followRedirects = false, trust = trust, tls = tls)
       val response = client.send(HttpRequest("GET", httpUrl, h))
       if (response.status != 101) { throw HttpException("the server did not take the WebSocket: ${response.status} ${response.reason}", response.status) }
@@ -67,10 +80,13 @@ class WebSocket : AutoCloseable {
           throw HttpException("a 101 that is not an upgrade to WebSocket")
         }
         if (response.headers.get("Sec-WebSocket-Accept") != __acceptKey(key)) { throw HttpException("the server's Sec-WebSocket-Accept is not right") }
-        if (response.headers.contains("Sec-WebSocket-Extensions")) { throw HttpException("the server chose an extension, which was not offered") }
+        val extensions = response.headers.getAll("Sec-WebSocket-Extensions")
+        if (extensions.isNotEmpty() and !(deflate and __deflateAnswered(extensions))) {
+          throw HttpException("the server chose an extension, which was not offered: ${extensions.join(", ")}")
+        }
         val chosen = response.headers.get("Sec-WebSocket-Protocol")
         if (chosen != null and !protocols.contains(chosen!!)) { throw HttpException("the server chose subprotocol '$chosen', which was not offered") }
-        return WebSocket(c, true, chosen)
+        return WebSocket(c, true, chosen, extensions.isNotEmpty())
       } catch (e : IOException) {
         c.close()
         throw e
@@ -79,8 +95,9 @@ class WebSocket : AutoCloseable {
 
     // A server's answer to an upgrade request: 101, the connection then given to `handler` as a
     // WebSocket (closed when it returns); 400 or 426 where the request is not a good upgrade.
-    // HttpRouter.webSocket calls it.
-    fun accept(request : HttpRequest, protocols : view List<string>, handler : suspend (WebSocket, HttpRequest) -> unit throws Exception) : HttpResponse {
+    // Compressed where `deflate` and the client offers it. HttpRouter.webSocket calls it.
+    fun accept(request : HttpRequest, protocols : view List<string>, deflate : bool = false,
+               handler : suspend (WebSocket, HttpRequest) -> unit throws Exception) : HttpResponse {
       val h = request.headers
       if (request.method != "GET" or !(h.get("Upgrade") ?: "").equals("websocket", true) or !h.hasToken("Connection", "upgrade")) {
         return HttpResponse.status(426, "426 Upgrade Required: this is a WebSocket").withHeader("Upgrade", "websocket")
@@ -93,8 +110,10 @@ class WebSocket : AutoCloseable {
       val r = HttpResponse(101)
       r.headers.set("Upgrade", "websocket").set("Connection", "Upgrade").set("Sec-WebSocket-Accept", __acceptKey(key!!))
       if (chosen != null) { r.headers.set("Sec-WebSocket-Protocol", chosen!!) }
+      val deflating = deflate and __deflateOffered(h.getAll("Sec-WebSocket-Extensions"))
+      if (deflating) { r.headers.set("Sec-WebSocket-Extensions", __deflateTerms) }
       r.takeover = { c ->
-        val socket = WebSocket(c, false, chosen)
+        val socket = WebSocket(c, false, chosen, deflating)
         try {
           handler(socket, request)
         } catch (e : IOException) {
@@ -113,7 +132,17 @@ class WebSocket : AutoCloseable {
   // Sends a message: text (a string) or binary (Bytes).
   fun send(message : string | Bytes) throws IOException {
     if (sentClose) { throw IOException("the WebSocket is closed") }
-    if (message is string) { sendFrame(1, (message as string).toBytes()) } else { sendFrame(2, message as Bytes) }
+    val opcode = message is string ? 1 : 2
+    val bytes = message is string ? (message as string).toBytes() : message as Bytes
+    if (deflating and bytes.size >= 64) {
+      // Flushed, its last four bytes (0 0 255 255) left out (RFC 7692, 7.2.1).
+      val packed = bytes.deflate(6, true, true)
+      if (packed.size - 4 < bytes.size) {
+        sendFrame(opcode, packed[0..<(packed.size - 4)], true)
+        return
+      }
+    }
+    sendFrame(opcode, bytes)
   }
   // A ping, which the other side answers with a pong (125 bytes of data at most).
   fun ping(data : Bytes = Bytes(0)) throws IOException {
@@ -126,10 +155,12 @@ class WebSocket : AutoCloseable {
   fun receive() : WebSocketMessage? throws IOException {
     if (receivedClose) { return null }
     var opcode = -1
+    var compressed = false
     val parts = __ByteJoin()
     var size = 0
     while (true) {
       val f = readFrame()
+      if (f.compressed and (f.opcode == 0 or f.opcode >= 8)) { failClose(1002, "a control frame, or a message's frame after its first, marked compressed") }
       if (f.opcode >= 8) {
         // Control frames, which may come between the frames of a message.
         if (f.opcode == 8) {
@@ -155,12 +186,22 @@ class WebSocket : AutoCloseable {
       } else {
         if (opcode >= 0) { failClose(1002, "a new message inside another") }
         opcode = f.opcode
+        compressed = f.compressed
       }
       size += f.payload.size
       if (size > maxMessage) { failClose(1009, "a message of more than $maxMessage bytes") }
       parts.bytes(f.payload)
       if (f.fin) {
-        val bytes = parts.toBytes()
+        var bytes = parts.toBytes()
+        if (compressed) {
+          // The four bytes left out put back, then an empty last block (3 0) to end it.
+          val whole = __ByteJoin().bytes(bytes).bytes(Bytes([0, 0, 255, 255, 3, 0])).toBytes()
+          try {
+            bytes = whole.inflate(true, maxMessage)
+          } catch (e : DataFormatException) {
+            failClose(e.message?.contains("limit") == true ? 1009 : 1007, "a compressed message: ${e.message}")
+          }
+        }
         if (opcode == 1) {
           val text = __utf8OrNull(bytes)
           if (text == null) { failClose(1007, "a text message not in UTF-8") }
@@ -221,10 +262,10 @@ class WebSocket : AutoCloseable {
     throw IOException("WebSocket closed ($code): $why")
   }
 
-  private fun sendFrame(opcode : int, payload : Bytes) throws IOException {
+  private fun sendFrame(opcode : int, payload : Bytes, compressed : bool = false) throws IOException {
     val n = payload.size
     val header = Bytes(n < 126 ? 2 : n < 65536 ? 4 : 10)
-    header[0] = (0x80 | opcode).toByteWrapped()
+    header[0] = (0x80 | (compressed ? 0x40 : 0) | opcode).toByteWrapped()
     if (n < 126) {
       header[1] = n.toByteWrapped()
     } else if (n < 65536) {
@@ -255,7 +296,7 @@ class WebSocket : AutoCloseable {
     val b1 = h[1].toInt()
     val fin = (b0 & 0x80) != 0
     val opcode = b0 & 0x0F
-    if ((b0 & 0x70) != 0) { failClose(1002, "reserved bits set (no extension was agreed)") }
+    if ((b0 & 0x30) != 0 or ((b0 & 0x40) != 0 and !deflating)) { failClose(1002, "reserved bits set (no extension was agreed that uses them)") }
     if ((opcode > 2 and opcode < 8) or opcode > 10) { failClose(1002, "opcode $opcode, which is not one") }
     val masked = (b1 & 0x80) != 0
     if (masked == isClient) { failClose(1002, isClient ? "a masked frame from the server" : "an unmasked frame from the client") }
@@ -278,11 +319,59 @@ class WebSocket : AutoCloseable {
     if (mask != null) {
       for (i in 0..<n) { payload[i] = (payload[i].toInt() ^ mask!![i & 3].toInt()).toByteWrapped() }
     }
-    return __Frame(fin, opcode, payload)
+    return __Frame(fin, opcode, payload, (b0 & 0x40) != 0)
   }
 }
 
-class __Frame(val fin : bool, val opcode : int, val payload : Bytes)
+class __Frame(val fin : bool, val opcode : int, val payload : Bytes, val compressed : bool)
+
+// permessage-deflate as this side asks it, offering or answering: each message on its own.
+val __deflateTerms = "permessage-deflate; server_no_context_takeover; client_no_context_takeover"
+
+// A server's: whether one of a client's offers of permessage-deflate is one it can take (RFC 7692,
+// 7): each parameter at most once, known, and with a value it can meet. Its compressing keeps a
+// window of 32 KB (server_max_window_bits 15); it inflates whatever window a client keeps.
+fun __deflateOffered(values : view List<string>) : bool {
+  for (value in values) {
+    for (offer in value.split(',')) {
+      val parts = offer.split(';').map { it.trim() }
+      if (parts[0].lower() == "permessage-deflate" and __deflateTermsTaken(parts[1..], false)) { return true }
+    }
+  }
+  return false
+}
+
+// A client's: whether the server's answer is permessage-deflate as offered (__deflateTerms): the
+// server must say server_no_context_takeover, as it was offered, and may say any window it keeps.
+fun __deflateAnswered(values : view List<string>) : bool {
+  if (values.size != 1 or values[0].contains(',')) { return false }
+  val parts = values[0].split(';').map { it.trim() }
+  return parts[0].lower() == "permessage-deflate" and __deflateTermsTaken(parts[1..], true) and
+    parts.any { it.lower() == "server_no_context_takeover" }
+}
+
+fun __deflateTermsTaken(terms : view List<string>, answer : bool) : bool {
+  val seen : List<string> = []
+  for (term in terms) {
+    val eq = term.indexOf('=')
+    val name = (eq < 0 ? term : term[0..<eq]).trim().lower()
+    val value : string? = eq < 0 ? null : term[(eq + 1)..].trim().removeSurrounding("\"")
+    if (seen.contains(name)) { return false }
+    seen.add(name)
+    val bits = value?.toIntOrNull()
+    if (name == "server_no_context_takeover" or name == "client_no_context_takeover") {
+      if (value != null) { return false }
+    } else if (name == "client_max_window_bits") {
+      // Offered, it may come with no value; answered, it was not offered.
+      if (answer or (value != null and (bits == null or bits!! < 8 or bits!! > 15))) { return false }
+    } else if (name == "server_max_window_bits") {
+      if (bits == null or bits!! < 8 or bits!! > 15 or (!answer and bits!! != 15)) { return false }
+    } else {
+      return false
+    }
+  }
+  return true
+}
 
 class __WebSocketMessages(private val socket : WebSocket) {
   private var waiting : WebSocketMessage? = null

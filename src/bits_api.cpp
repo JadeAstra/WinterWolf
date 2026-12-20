@@ -420,11 +420,13 @@ void registerBits(VM& vm) {
         TempRoot keep(vm, made);
         return Value::object(newList(vm, {made, Value::integer(offset + static_cast<int64_t>(used))}));
     });
-    def("deflate", 3, 3, [](VM& vm, int, Value* args) -> Value {
+    def("deflate", 4, 4, [](VM& vm, int, Value* args) -> Value {
         const std::vector<uint8_t>& data = bytesOf(vm, args[0]);
         const int64_t level = vm.toInt(args[1], "level");
         if (level < 0 || level > 9) throw vm.runtimeError(Thrown::IllegalArgumentException, "deflate() takes a level from 0 to 9, not " + std::to_string(level));
-        return bytesValue(vm, codec::deflate(data.data(), data.size(), static_cast<int>(level), args[2].truthy()));
+        const bool raw = args[2].truthy(), flush = args[3].truthy();
+        if (flush && !raw) throw vm.runtimeError(Thrown::IllegalArgumentException, "deflate() flushes raw data only (raw = true)");
+        return bytesValue(vm, codec::deflate(data.data(), data.size(), static_cast<int>(level), raw, flush));
     });
     def("crc32", 2, 2, [](VM& vm, int, Value* args) -> Value {
         const std::vector<uint8_t>& data = bytesOf(vm, args[0]);

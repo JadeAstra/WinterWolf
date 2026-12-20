@@ -442,17 +442,18 @@ constexpr Effort kEffort[10] = {{0, 0, 0, 0},       {4, 0, 8, 4},       {4, 0, 1
 
 class Compressor {
 public:
-    Compressor(const uint8_t* data, size_t size, int level, std::vector<uint8_t>& out)
-        : data_(data), size_(size), effort_(kEffort[level]), bits_{out} {}
+    Compressor(const uint8_t* data, size_t size, int level, bool flush, std::vector<uint8_t>& out)
+        : data_(data), size_(size), effort_(kEffort[level]), flush_(flush), bits_{out} {}
 
     void run() {
         if (effort_.chain == 0) {  // level 0: stored blocks
             size_t at = 0;
             do {
                 const size_t length = std::min<size_t>(65535, size_ - at);
-                writeStored(at, length, at + length == size_);
+                writeStored(at, length, !flush_ && at + length == size_);
                 at += length;
             } while (at < size_);
+            if (flush_ && size_ > 0) writeStored(size_, 0, false);  // an empty input's one block is that already
             return;
         }
         head_.assign(size_t{1} << kHashBits, -1);
@@ -488,8 +489,9 @@ public:
             }
             flushIfFull(blockStart, i);
         }
-        writeBlock(blockStart, size_, true);
-        bits_.toByte();  // the last bits, in a byte of their own
+        writeBlock(blockStart, size_, !flush_);
+        if (flush_) writeStored(size_, 0, false);  // flushed: an empty stored block, not the last, ends it
+        else bits_.toByte();                       // the last bits, in a byte of their own
     }
 
 private:
@@ -504,6 +506,7 @@ private:
     const uint8_t* data_;
     size_t size_;
     Effort effort_;
+    bool flush_ = false;
     BitsOut bits_;
     std::vector<int32_t> head_, previous_;
     std::vector<Symbol> symbols_;
@@ -723,7 +726,7 @@ private:
 
 }  // namespace
 
-std::vector<uint8_t> deflate(const uint8_t* data, size_t size, int level, bool raw) {
+std::vector<uint8_t> deflate(const uint8_t* data, size_t size, int level, bool raw, bool flush) {
     level = std::clamp(level, 0, 9);
     std::vector<uint8_t> out;
     out.reserve(size / 2 + 64);
@@ -734,7 +737,7 @@ std::vector<uint8_t> deflate(const uint8_t* data, size_t size, int level, bool r
         flags = static_cast<uint8_t>(flags + (31 - ((0x78u << 8) + flags) % 31) % 31);
         out.push_back(flags);
     }
-    Compressor(data, size, level, out).run();
+    Compressor(data, size, level, flush, out).run();
     if (!raw) {
         const uint32_t check = adler32(data, size);
         for (int shift = 24; shift >= 0; shift -= 8) out.push_back(static_cast<uint8_t>(check >> shift));

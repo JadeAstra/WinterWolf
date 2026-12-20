@@ -23,7 +23,10 @@ bool inflate(const uint8_t* data, size_t size, std::vector<uint8_t>& out, size_t
              size_t* used = nullptr);
 
 // `data` compressed, at `level` 0 (stored, as fast as copying) to 9 (smallest, slowest), as
-// zlib's levels are; 6 is zlib's own default. With zlib's header and check unless `raw`.
-std::vector<uint8_t> deflate(const uint8_t* data, size_t size, int level = 6, bool raw = false);
+// zlib's levels are; 6 is zlib's own default. With zlib's header and check unless `raw`. `flush`
+// (raw only) ends it not with a last block but with an empty stored block, 0 0 255 255 its last
+// four bytes, as zlib's sync flush does: what more could follow, and how WebSocket's
+// permessage-deflate (RFC 7692) sends a message, those four bytes left out.
+std::vector<uint8_t> deflate(const uint8_t* data, size_t size, int level = 6, bool raw = false, bool flush = false);
 
 }  // namespace ww::codec
