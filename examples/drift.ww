@@ -13,7 +13,9 @@
 // by the mouse: a click and the ship faces the pointer, its engine running while the button is held,
 // until a key or the controller is used. The wheel zooms in and out at the pointer; F11 or Alt+Enter
 // is full screen, Enter (or a click, by the mouse) starts again. The last five seconds are counted
-// down large; with the window in the background the round waits, Paused over it.
+// down large; with the window in the background the round waits, Paused over it. Esc opens the
+// menu: Resume, Save (a save more, named by its time) and Load (the saves, newest first); the arrows,
+// Enter or the mouse choose, Esc goes back. One playing, the round waits while it is open.
 //
 // Every ship has four stats, fire rate, turn rate, speed and acceleration, 50 each to begin with.
 // A ship that kills another (hits it holding no orbs) wins one more of its highest stat (one at
@@ -148,7 +150,7 @@ val raiderSprite = Sprite(shipImage(Color(235, 75, 65), Color(255, 190, 90)), wi
 // A ship, a player's or a raider's: where it is and goes, the orbs it holds (each takes a shot for
 // it, and goes somewhere at random), and a moment's grace after a hit, blinking. Players and raiders
 // are numbered alike, from 1.
-class Ship(var x : float, var y : float, var angle : float, val id : int, val name : string) {
+class Ship(var x : float, var y : float, var angle : float, var id : int, var name : string) {
   var lastX = x
   var lastY = y
   var lastAngle = angle
@@ -310,6 +312,16 @@ class Player(val viewer : Viewer, id : int, name : string) : Ship(worldSize / 2,
   var gainedShown = 0.0
   // Flown by the mouse since a click, until a key is pressed or the controller is used.
   var byMouse = false
+  // The menu Esc opens: 0 shut, 1 its first page (Resume, Save, Load), 2 the saves to load; the row
+  // chosen; the saves listed; where the pointer was (it chooses a row only as it moves).
+  var menu = 0
+  var choice = 0
+  var saves : List<Pair<FilePath, string>> = []
+  var menuMouseX = -1.0
+  var menuMouseY = -1.0
+  // A word from the menu ("Saved", "Loaded ..."), shown a moment at the top.
+  var notice = ""
+  var noticeShown = 0.0
 
   // Put there, and its camera with it.
   override fun place(px : float, py : float, facing : float) {
@@ -740,6 +752,18 @@ fun updatePause() {
 // One player's part of a step: its controls, then its ship as every ship goes.
 fun stepPlayer(p : Player, dt : float) {
   val input = p.input
+  if (stepMenu(p)) {
+    // The menu has the keys and the mouse: the ship coasts as it was.
+    p.lastX = p.x
+    p.lastY = p.y
+    p.lastAngle = p.angle
+    p.camera.beginStep()
+    p.thrusting = false
+    coast(p, dt)
+    if (p.noticeShown > 0.0) { p.noticeShown -= game.clock.stepSeconds }   // fading while the round waits too
+    return
+  }
+  if (p.noticeShown > 0.0) { p.noticeShown -= dt }
   if (input.mouse.wasPressed(PointerButton.left) and input.mouse.inside) { p.byMouse = true }
   if (p.keysOrPad()) { p.byMouse = false }
   p.lastX = p.x
@@ -828,6 +852,11 @@ fun step() {
     p.life -= dt
   }
   puffs.removeIf { it.life <= 0.0 }
+  // One playing with the menu open: the round waits for them (the menu still answers).
+  if (timed and players.size == 1 and players[0].menu != 0) {
+    stepPlayer(players[0], 0.0)
+    return
+  }
   if (!over and timed) { timeLeft -= 1 }
   for (p in players.toList()) { stepPlayer(p, dt) }
   moveRaiders(dt)
@@ -1064,11 +1093,220 @@ fun draw(canvas : Canvas, blend : float, viewer : Viewer) {
     canvas.color = Color(235, 235, 255)
     centred(canvas, "Paused", pausedFont, width, height / 2)
   }
+  if (me.noticeShown > 0.0) {
+    canvas.color = Color(235, 235, 255, (255 * Math.min(1.0, me.noticeShown)).toInt())
+    centred(canvas, me.notice, menuFont, width, 80)
+  }
+  if (me.menu != 0) {
+    drawMenu(canvas, me, width, height)
+    return
+  }
   if (over) {
     canvas.color = Color(235, 235, 255)
     val how = me.byMouse ? "Click to go again." : "Enter to go again."
     val words = me.held() == orbList.size ? "Every orb, with %d s to spare. %s".format(spare, how) : "%d orbs. %s".format(me.held(), how)
     centred(canvas, words, large, width, height / 2 - 60)
+  }
+}
+
+// ---- The menu: Esc, then Resume, Save (a save more, by the time it was made) or Load ----
+
+val menuFont = Font(Font.sansSerif, 20)
+val menuTitle = Font(Font.sansSerif, 26, bold = true)
+
+fun menuRows(p : Player) : List<string> {
+  if (p.menu == 1) { return ["Resume", "Save", "Load"] }
+  val rows : List<string> = ["Back"]
+  for (s in p.saves) { rows.add(s.second) }
+  if (p.saves.isEmpty()) { rows.add("No saves yet") }
+  return rows
+}
+// The menu's rows, as drawn: their height, the panel's width, the first row's top.
+fun rowHeight(p : Player) : int => p.menu == 1 ? 44 : 30
+fun panelWidth(p : Player) : int => p.menu == 1 ? 280 : 640
+fun rowsTop(p : Player, height : int) : int => height / 2 - menuRows(p).size * rowHeight(p) / 2 + 20
+// The row at (x, y) in the window, or -1.
+fun rowAt(p : Player, x : float, y : float) : int {
+  val w = p.viewer.window.width
+  val left = (w - panelWidth(p)) / 2
+  if (x < left or x > left + panelWidth(p)) { return -1 }
+  val row = Math.floor((y - rowsTop(p, p.viewer.window.height)) / rowHeight(p)).toInt()
+  return row >= 0 and row < menuRows(p).size ? row : -1
+}
+
+// The menu's part of a step: whether it has the player's keys and mouse (open, or opened now).
+fun stepMenu(p : Player) : bool {
+  val keys = p.input.keys
+  val mouse = p.input.mouse
+  if (p.menu == 0) {
+    if (!keys.wasPressed(KeyCode.escape)) { return false }
+    p.menu = 1
+    p.choice = 0
+    p.menuMouseX = mouse.x
+    p.menuMouseY = mouse.y
+    return true
+  }
+  if (keys.wasPressed(KeyCode.escape)) {
+    p.choice = p.menu == 2 ? 2 : 0
+    p.menu -= 1
+    return true
+  }
+  val count = menuRows(p).size
+  if (keys.wasPressed(KeyCode.up) or keys.wasPressed(KeyCode.w)) { p.choice = (p.choice + count - 1) % count }
+  if (keys.wasPressed(KeyCode.down) or keys.wasPressed(KeyCode.s)) { p.choice = (p.choice + 1) % count }
+  val over = rowAt(p, mouse.x, mouse.y)
+  if (over >= 0 and (mouse.x != p.menuMouseX or mouse.y != p.menuMouseY)) { p.choice = over }
+  p.menuMouseX = mouse.x
+  p.menuMouseY = mouse.y
+  if (keys.wasPressed(KeyCode.enter) or keys.wasPressed(KeyCode.space) or (over >= 0 and mouse.wasPressed(PointerButton.left))) {
+    if (over >= 0 and mouse.wasPressed(PointerButton.left)) { p.choice = over }
+    pick(p)
+  }
+  return true
+}
+
+fun tell(p : Player, words : string) {
+  p.notice = words
+  p.noticeShown = 3.0
+}
+
+fun pick(p : Player) {
+  if (p.menu == 1) {
+    if (p.choice == 0) {
+      p.menu = 0
+    } else if (p.choice == 1) {
+      val name = saveNamed()
+      p.menu = 0
+      tell(p, name == null ? "The game could not be saved" : "Saved (%s)".format(name!!))
+    } else {
+      p.saves = listSaves()
+      p.menu = 2
+      p.choice = p.saves.isEmpty() ? 0 : 1
+    }
+    return
+  }
+  if (p.choice == 0 or p.saves.isEmpty()) {
+    p.menu = 1
+    p.choice = 2
+    return
+  }
+  val chosen = p.saves[p.choice - 1]
+  if (loadSave(chosen.first)) {
+    for (q in players) {
+      q.menu = 0
+      tell(q, "Loaded the save of " + chosen.second.substringBefore("   "))
+    }
+  } else {
+    tell(p, "That save cannot be read")
+  }
+}
+
+// Where the saves are kept: a folder beside round.json.
+fun savesFolder() : FilePath? => roundFile?.parent?.resolve("saves")
+
+// The round as it stands, kept to a file of its own, named by the time; that name, or null.
+fun saveNamed() : string? {
+  val folder = savesFolder() ?: return null
+  try {
+    folder.mkdir()
+    val stamp = LocalDateTime.now().format("yyyyMMdd-HHmmss")
+    var f = folder.resolve(stamp + ".json")
+    var n = 2
+    while (f.exists()) {
+      f = folder.resolve("%s-%d.json".format(stamp, n))
+      n += 1
+    }
+    f.writeText(Json.write(roundKept()))
+    return f.nameWithoutExtension
+  } catch (e : IOException) {
+    return null
+  }
+}
+
+// The saves, newest first, the twelve newest, each with words for it: when, who, how far.
+fun listSaves() : List<Pair<FilePath, string>> {
+  val found : List<Pair<FilePath, string>> = []
+  val folder = savesFolder() ?: return found
+  if (!folder.exists()) { return found }
+  try {
+    val files = folder.list().filter { it.name.endsWith(".json") }.sortedByDescending { it.name }.take(12)
+    for (f in files) { found.add(Pair(f, describeSave(f))) }
+  } catch (e : IOException) {
+  }
+  return found
+}
+fun describeSave(f : FilePath) : string {
+  // The name is the time: 20261219-194005 is 2026-12-19 19:40:05.
+  val n = f.nameWithoutExtension
+  val madeAt = n.size >= 15 ? "%s-%s-%s %s:%s:%s".format(n[0..<4], n[4..<6], n[6..<8], n[9..<11], n[11..<13], n[13..<15]) : n
+  try {
+    val round = Json.read<Map<string, any?>>(f.readText())
+    val ps = round["players"]
+    var who = "nobody"
+    var held = 0
+    if (ps is List and ps.size > 0 and ps[0] is Map) {
+      val first = ps[0] as Map<string, any?>
+      val name = first["name"]
+      if (name is string) { who = name }
+      held = wholes(first["boosts"]).size
+    }
+    val rs = round["raiders"]
+    val raidersHere = rs is List ? rs.size : 0
+    return "%s   %s, %d orbs, %d s, %d raiders".format(madeAt, who, held, whole(round["timeLeft"]) / 60, raidersHere)
+  } catch (e : Exception) {
+    return "%s   (cannot be read)".format(madeAt)
+  }
+}
+
+// A save loaded: the round it keeps, and the players here taking its players' places in turn (one
+// more than it kept begins afresh near the middle).
+fun loadSave(f : FilePath) : bool {
+  if (!loadRoundFrom(f)) { return false }
+  val middle = worldSize / 2
+  for (p in players) {
+    p.hurt = 0.0
+    p.gainedShown = 0.0
+    p.bonusShown = 0.0
+    if (seats.size > 0) {
+      val kept = seats.removeAt(0)
+      p.id = whole(kept["id"])
+      val n = kept["name"]
+      if (n is string) { p.name = n }
+      putKept(p, kept)
+    } else {
+      p.id = nextShip
+      nextShip += 1
+      if (!namesTaken.add(p.name)) { p.name = newName() }
+      for (k in 0..<p.stats.size) { p.stats[k] = 50 }
+      p.boosts.clear()
+      val (px, py) = somewhereFrom(middle, middle, 250.0, 500.0)
+      p.place(px, py, -Math.pi / 2)
+    }
+  }
+  saveRound()
+  return true
+}
+
+fun drawMenu(canvas : Canvas, p : Player, width : int, height : int) {
+  val rows = menuRows(p)
+  val rh = rowHeight(p)
+  val pw = panelWidth(p)
+  val left = (width - pw) / 2
+  val top = rowsTop(p, height)
+  View2D(canvas).shade(dark, left - 20, top - 64, pw + 40, rows.size * rh + 84, alpha = 190 / 255.0)
+  canvas.color = Color(235, 235, 255)
+  centred(canvas, p.menu == 1 ? "Drift" : "Load a save", menuTitle, width, top - 34)
+  canvas.font = menuFont
+  for (i in 0..<rows.size) {
+    val chosen = i == p.choice
+    val y = top + i * rh + rh / 2 + menuFont.ascent(1) / 2
+    if (chosen) { View2D(canvas).shade(dark, left, top + i * rh + 2, pw, rh - 4, alpha = 120 / 255.0) }
+    canvas.color = chosen ? Color(255, 210, 90) : Color(190, 196, 210)
+    if (p.menu == 1) {
+      canvas.drawString(rows[i], (width - menuFont.width(rows[i], 1)) / 2, y)
+    } else {
+      canvas.drawString((chosen ? "> " : "  ") + rows[i], left + 12, y)
+    }
   }
 }
 
@@ -1110,6 +1348,21 @@ fun putKept(s : Ship, kept : view Map<string, any?>) {
 
 fun saveRound() {
   val f = roundFile ?: return
+  val round = roundKept()
+  try {
+    f.parent!!.mkdir()
+    val fresh = f.parent!!.resolve("round.json.new")
+    fresh.writeText(Json.write(round))
+    fresh.moveTo(f, overwrite = true)
+    // The best too, which the game would keep only as it quits, not when its process is ended.
+    if (game.settings.changed) { game.settings.save() }
+  } catch (e : IOException) {
+    try { Program.errors.println("drift: the round could not be kept: ${e.message}") } catch (e2 : IOException) { }
+  }
+}
+
+// The round as it stands, as saveRound writes it.
+fun roundKept() : Map<string, any?> {
   val kept : List<any?> = []
   for (p in players) { kept.add(shipKept(p)) }
   for (s in seats) { kept.add(s) }
@@ -1126,21 +1379,16 @@ fun saveRound() {
     orbsKept.add(one)
   }
   val round : Map<string, any?> = {"timeLeft": timeLeft, "over": over, "spare": spare, "nextShip": nextShip, "players": kept, "raiders": hunting, "orbs": orbsKept}
-  try {
-    f.parent!!.mkdir()
-    val fresh = f.parent!!.resolve("round.json.new")
-    fresh.writeText(Json.write(round))
-    fresh.moveTo(f, overwrite = true)
-    // The best too, which the game would keep only as it quits, not when its process is ended.
-    if (game.settings.changed) { game.settings.save() }
-  } catch (e : IOException) {
-    try { Program.errors.println("drift: the round could not be kept: ${e.message}") } catch (e2 : IOException) { }
-  }
+  return round
 }
 
 // The round read back, where one was kept; false where there is none (or it cannot be read).
 fun loadRound() : bool {
   val f = roundFile ?: return false
+  return loadRoundFrom(f)
+}
+// The round kept in `f` read back, the players it kept as seats; false where it cannot be read.
+fun loadRoundFrom(f : FilePath) : bool {
   if (!f.exists()) { return false }
   try {
     val round = Json.read<Map<string, any?>>(f.readText())
