@@ -1268,10 +1268,12 @@ fun shieldRings(px : float, py : float, s : Ship, time : float) {
 
 // At the top right, the ship best in each stat (with what its orbs add), a player's or a raider's:
 // its name and the stat, the viewer's own shown as theirs; under it the five holding the most orbs.
-fun bestShips(canvas : Canvas, width : int, me : Player) {
+// The pointer over a row, a card of its ship beside the table.
+fun bestShips(canvas : Canvas, width : int, height : int, me : Player, time : float) {
   val labels = ["best fire rate", "best turn", "best speed", "best acceleration"]   // "best " in white, the rest in its colour
   val rows : List<List<string>> = []
   val kinds : List<int> = []          // 0 a raider, 1 another player, 2 the viewer
+  val ships : List<Ship> = []
   for (k in 0..<statNames.size) {
     var best : Ship? = null
     for (s in allShips()) {
@@ -1280,12 +1282,14 @@ fun bestShips(canvas : Canvas, width : int, me : Player) {
     val b = best!!
     rows.add([labels[k], b === me ? "${b.name} (you)" : b.name, "${b.stat(k)}"])
     kinds.add(b === me ? 2 : (b is Player ? 1 : 0))
+    ships.add(b)
   }
   // The most orbs held, the top five of the ships holding any.
   val holding = allShips().filter { !it.gone and it.held() > 0 }.sortedByDescending { it.held() }
   for ((i, s) in holding.take(5).withIndex()) {
     rows.add(["%d.".format(i + 1), s === me ? "${s.name} (you)" : s.name, "${s.held()}"])
     kinds.add(s === me ? 2 : (s is Player ? 1 : 0))
+    ships.add(s)
   }
   // Three columns, the last right-aligned, the table against the window's right edge; the ranking
   // under its own heading, after a little space.
@@ -1323,7 +1327,85 @@ fun bestShips(canvas : Canvas, width : int, me : Player) {
     canvas.color = textWhite
     canvas.drawString(row[2], left + w0 + w1 + 2 * gap + w2 - small.width(row[2], 1), y)
   }
+  // The row under the pointer (the menu shut): its ship's card, to the table's left.
+  val mouse = me.input.mouse
+  if (me.menu == 0 and mouse.inside) {
+    val right = left + w0 + w1 + w2 + 2 * gap + 8
+    for ((i, row) in rows.withIndex()) {
+      val y = i < stats ? 40 + i * 18 : rankTop + (i - stats + 1) * 18
+      if (mouse.x >= left - 8 and mouse.x <= right and mouse.y >= y - 14 and mouse.y < y + 4) {
+        shipCard(canvas, ships[i], kinds[i], me, left - 16, y - 14, height, time)
+        break
+      }
+    }
+  }
   canvas.color = Color(201, 209, 217)
+}
+
+// A card of a ship, its right edge at `right`, its top at `top` (moved up to stay in the window):
+// its name, the ship as it flies (its size, guns, shield and orbs), and every stat it has, each
+// name in its colour and the numbers white.
+fun shipCard(canvas : Canvas, s : Ship, kind : int, me : Player, right : int, top : int, height : int, time : float) {
+  val grey = Color(170, 178, 190)
+  val lines : List<List<Pair<string, Color>>> = []
+  lines.add([Pair("orbs held ", grey), Pair("${s.held()}", textWhite)])
+  for (k in 0..<statNames.size) {
+    val value = s.boostOf(k) > 0 ? "%d (+%d)".format(s.stat(k), s.boostOf(k)) : "%d".format(s.stat(k))
+    lines.add([Pair(statNames[k] + " ", statTints[k]), Pair(value, textWhite)])
+  }
+  val g = s.guns()
+  if (g > 0) { lines.add([Pair("guns ", powerTints[0]), Pair("%d (%d shots)".format(g, g + 1), textWhite)]) }
+  val l = s.layers()
+  if (l > 0) { lines.add([Pair("shield ", powerTints[1]), Pair("%d of %d".format(s.shield, l), textWhite)]) }
+  val h = s.healths()
+  if (h > 0) { lines.add([Pair("health ", powerTints[2]), Pair("%d (%d of %d hits taken)".format(h, s.wounds, h + 1), textWhite)]) }
+  val title = kind == 2 ? "${s.name} (you)" : s.name
+  val what = kind == 0 ? "raider" : "player"
+  val picture = 170
+  var inside = Math.max(picture, small.width(title + "   " + what, 1))
+  for (line in lines) { inside = Math.max(inside, line.map { small.width(it.first, 1) }.sum()) }
+  val w = inside + 24
+  val h2 = 30 + picture + 8 + lines.size * 18 + 8
+  val x = right - w
+  val y = Math.max(6, Math.min(top, height - 8 - h2))
+  View2D(canvas).shade(dark, x, y, w, h2, alpha = 240 / 255.0)
+  canvas.color = Color(70, 80, 100)
+  canvas.fillRect(x, y, w, 1)
+  canvas.fillRect(x, y + h2 - 1, w, 1)
+  canvas.fillRect(x, y, 1, h2)
+  canvas.fillRect(x + w - 1, y, 1, h2)
+  canvas.color = kind == 2 ? Color(150, 210, 255) : (kind == 1 ? Color(255, 235, 150) : Color(255, 200, 180))
+  canvas.drawString(title, x + 12, y + 22)
+  canvas.color = grey
+  canvas.drawString(what, x + w - 12 - small.width(what, 1), y + 22)
+  // The ship, nose up, through a camera of its own that puts it in the middle of the picture, its
+  // widest (the orbs' shell, its shield, its guns) filling it.
+  val size = s.size()
+  val widest = Math.max(shellOuter * size + 8, Math.max((27.0 + Math.max(0, s.shield - 1) * 6.0) * size + 10, (12 + barrelLength) * size + 4))
+  val zoom = (picture / 2.0 - 4) / widest
+  val px = x + w / 2.0
+  val py = y + 30 + picture / 2.0
+  val view = View2D(canvas, Camera2D(-(px - canvas.width / 2.0) / zoom, -(py - canvas.height / 2.0) / zoom, zoom), time = time)
+  val nose = -Math.pi / 2
+  view.sprite(s === me ? ship : raiderSprite, 0.0, 0.0, angle = nose, scale = size)
+  barrels(view, s, 0.0, 0.0, nose, s === me)
+  rings.clear()
+  shieldMarks.clear()
+  orbits(0.0, 0.0, s.boosts, time, size)
+  shieldRings(0.0, 0.0, s, time)
+  view.marks(rings)
+  view.marks(shieldMarks)
+  // Its stats under the picture.
+  var ly = y + 30 + picture + 8 + 14
+  for (line in lines) {
+    var lx = x + 12
+    for (part in line) {
+      canvas.color = part.second
+      canvas.drawString(part.first, lx, ly)
+      lx += small.width(part.first, 1)
+    }
+    ly += 18
+  }
 }
 
 // Whether (x, y) is within `margin` of what the camera shows.
@@ -1468,7 +1550,7 @@ fun draw(canvas : Canvas, blend : float, viewer : Viewer) {
     }
     canvas.color = Color(201, 209, 217)
   }
-  bestShips(canvas, width, me)
+  bestShips(canvas, width, height, me, time)
   canvas.drawString("%.0f frames a second, step %.2f ms, draw %.2f ms, longest gap %d ms, %d marks; %s".format(game.framesPerSecond, game.stepMillis, game.drawMillis, longestShown, stars.count + orbs.count + exhaust.count,
                     Native.describe()), 12, height - 12)
   // The last five seconds, counted down large, each number fading as its second goes.
