@@ -1,8 +1,9 @@
 // ff serve (plans/browser-plan.html, part W1): a game run here and drawn by browsers. This plays the
 // browser's part over the WebSocket, as the page does: it gives its canvas's size, takes the frames
 // (OpenGL's calls, recorded) and says each is drawn, sends keys, and sees the game's window's title.
-// A game of one browser's is started anew for each; one that says game.served { } takes them all,
-// each with a window of its own, and is told as each goes.
+// A game of one browser's is started anew for each; one that says game.served { } has a lobby, from
+// which a browser begins a single-player game, begins a multiplayer game or joins one, each browser
+// with a window of its own, the game told as each goes.
 import Jade.*
 import Frostfang.*
 import Web.*
@@ -65,13 +66,14 @@ game.run(step = {
 })
 """)
 
-// One game for every browser: each viewer's window is titled with what the game knows of them.
+// A game that takes several browsers: each viewer's window is titled with what the game knows of
+// them (kept going when the last goes, for one to join from the lobby).
 folder.resolve("shared.ww").writeText($$"""
 import Jade.*
 import Frostfang.*
 val game = Game("shared", 320, 200)
 game.served { v -> v.window.title = "viewer ${v.number} of ${game.viewers.size}" }
-game.left { v -> game.viewers[0].window.title = "viewer ${v.number} left, ${game.viewers.size} here" }
+game.left { v -> if (game.viewers.size > 0) { game.viewers[0].window.title = "viewer ${v.number} left, ${game.viewers.size} here" } }
 game.run(drawFor = { canvas, blend, v ->
   canvas.color = Color(40 * v.number, 0, 0)
   canvas.fillRect(0, 0, 40, 40)
@@ -112,6 +114,18 @@ fun serve(file : string, extra : view List<string> = []) : List<any> {
   val port = line.split(":").last().split("/")[0].toIntOrNull() ?: 0
   return [p, port]
 }
+
+// The lobby of a game served at `port`, once it is known whether the game takes several browsers.
+suspend fun lobbyOf(port : int, path : string = "/lobby") : view Map<string, any?> {
+  val http = HttpClient()
+  val until = clock() + 30.0
+  while (true) {
+    val l = Json.read(http.get("http://127.0.0.1:$port$path").text) as Map<string, any?>
+    if (l["finding"] != true or clock() > until) { return l }
+    Thread.sleep(200.milliseconds)
+  }
+}
+fun gamesIn(lobby : view Map<string, any?>) : List<view Map<string, any?>> => (lobby["games"] as List<any?>).map { it as Map<string, any?> }
 
 // What the page says first: its canvas's size and scale, and the screen's rate.
 fun hello(width : int, height : int) : Bytes {
@@ -256,7 +270,7 @@ val command = Process.currentCommand()
 if (command.size >= 2 and FilePath(command[0]).nameWithoutExtension == "ff") {
   served()
 } else {
-  print("true\n200 true true\ntrue\n200 text/javascript; charset=utf-8 true\ntrue true\ntrue\ntrue true\ntrue true\ntrue\ntrue\ntrue false\naway paused / focused stepping\n1013 true false\n200 true\ntrue\nfar: more than 30 frames a second\ntext: each frame under 10 KB\n[9600, 96000]\nsound: under 2 KB a second\ntrue\n{100.0} {200.0}\n[0.25] [0.5]\n200 true true false\n200 true 404\ntrue\ntrue\nviewer 1 of 1 / viewer 2 of 2\nviewer 2 left, 1 here\nviewer 1 of 1\nnewer 1 of 1\n")
+  print("true\n200 true true\ntrue {\"lobby\": false}\ntrue\n200 text/javascript; charset=utf-8 true\ntrue true\ntrue\ntrue true\ntrue true\ntrue true\ntrue\ntrue\ntrue false\naway paused / focused stepping\n1013 true false\n200 true\ntrue\nfar: more than 30 frames a second\ntext: each frame under 10 KB\n[9600, 96000]\nsound: under 2 KB a second\ntrue\n{100.0} {200.0}\n[0.25] [0.5]\n200 true true false\n200 true 404\ntrue {\"lobby\": false} 404\ntrue\ntrue\ntrue 0 0 10 10 10 false\n1 1 null\nviewer 1 of 1 / viewer 2 of 2\nviewer 2 left, 1 here\n0 true\nviewer 3 of 1\nviewer 1 of 1 1 1\nnewer 1 of 1\n1013 all 1 single-player games are being played: try again in a while\n1013 there are 1 multiplayer games already: join one, or try again in a while\n1013 that game is full: 2 are playing it\n0\n1013 that game has ended: choose another\n")
 }
 
 suspend fun served() {
@@ -268,6 +282,8 @@ suspend fun served() {
   val http = HttpClient()
   val page = http.get("http://127.0.0.1:$port/")
   println(page.status, page.text.contains("<canvas id=\"game\""), page.text.contains("<div id=\"loading\"><h1>one</h1>"))   // expect: 200 true true
+  // The page asks for the lobby first; a game of each browser's own has none, found by starting it once.
+  println(page.text.contains("data-lobby=\"/lobby\""), lobbyOf(port))      // expect: true {"lobby": false}
   println(__servePage("<b>&\"").contains("<h1>&lt;b&gt;&amp;&quot;</h1>"))   // expect: true
   val script = http.get("http://127.0.0.1:$port/ff.js")
   println(script.status, script.headers.get("Content-Type"), script.text.contains("WebGL2") or script.text.contains("webgl2"))   // expect: 200 text/javascript; charset=utf-8 true
@@ -276,6 +292,8 @@ suspend fun served() {
   println(script.text.contains("sentRate * 0.03 && socket.readyState === 1"), script.text.contains("key === padsSent || socket.readyState !== 1"))   // expect: true true
   // Shift with a number-pad digit, Num Lock on, comes without Shift from Windows: the page puts it back.
   println(script.text.contains("e.key.length > 1 && e.getModifierState && e.getModifierState(\"NumLock\")) held |= 1"))   // expect: true
+  // Refused a game, the page goes back to the lobby, saying why.
+  println(script.text.contains("function askLobby()"), script.text.contains("if (e.code === 1013 && lobbyPath && !drawnOnce) { backToLobby(e.reason); return; }"))   // expect: true true
   // The pointer's moves go one a screen refresh, the last: each of a fast mouse's sent, the game fell behind.
   println(script.text.contains("moveWaiting = function (b)"), script.text.contains("if (moveWaiting === null) return;"))   // expect: true true
   // A mouse button pressed or let go while another is held comes as a move naming it: sent as a press or a release.
@@ -406,6 +424,7 @@ suspend fun served() {
   println(front.status, front.text.contains("href=\"/focus\""), front.text.contains("href=\"/one\""), front.text.contains("Not A Game"))   // expect: 200 true true false
   val onePage = http.get("http://127.0.0.1:$sitePort/one")
   println(onePage.status, onePage.text.contains("data-play=\"/one/play\""), http.get("http://127.0.0.1:$sitePort/two").status)   // expect: 200 true 404
+  println(onePage.text.contains("data-lobby=\"/one/lobby\""), lobbyOf(sitePort, "/one/lobby"), http.get("http://127.0.0.1:$sitePort/two/lobby").status)   // expect: true {"lobby": false} 404
   // Nothing outside the folder: one.ww beside it is no game of the site, however the path is written.
   val escapes = ["/%2e%2e/one", "/..%2fone", "/%2e%2e%2fone", "/%2e%2e/one/play", "/one%2f..%2f..%2fone"].map { http.get("http://127.0.0.1:$sitePort$it").status }
   println(escapes.all { it == 404 })                                       // expect: true
@@ -415,13 +434,18 @@ suspend fun served() {
   s1.socket.close()
   siteServer.kill()
 
-  // ---- One game for every browser ----
+  // ---- A game that takes several browsers: its lobby, and games begun and joined from it ----
   val shared = serve("shared.ww")
   val sharedProcess = shared[0] as Process
   val sharedPort = shared[1] as int
-  val c = Page(sharedPort)
+  var lobby = lobbyOf(sharedPort)
+  println(lobby["lobby"], gamesIn(lobby).size, lobby["singles"], lobby["mostSingles"], lobby["mostShared"], lobby["mostPlayers"], lobby["full"])   // expect: true 0 0 10 10 10 false
+  val c = Page(sharedPort, "/play?game=multi")
   c.until("the first viewer") { it.title == "viewer 1 of 1" }
-  val d = Page(sharedPort)
+  lobby = lobbyOf(sharedPort)
+  val number = gamesIn(lobby)[0]["number"]
+  println(gamesIn(lobby).size, gamesIn(lobby)[0]["players"], gamesIn(lobby)[0]["endsIn"])   // expect: 1 1 null
+  val d = Page(sharedPort, "/play?game=$number")
   d.until("the second viewer") { it.title == "viewer 2 of 2" }
   d.until("frames") { it.frames >= 5 }
   println(c.lock.useKey { c.title }, "/", d.lock.useKey { d.title })        // expect: viewer 1 of 1 / viewer 2 of 2
@@ -429,20 +453,69 @@ suspend fun served() {
   c.until("the second leaving") { it.title.contains("left") }
   println(c.lock.useKey { c.title })                                         // expect: viewer 2 left, 1 here
   c.socket.close()
-  // Left by every browser, the game ends: the next starts it anew, from the file as it is then.
-  Thread.sleep(1.seconds)
-  val third = Page(sharedPort)
-  third.until("a new game") { it.title.startsWith("viewer 1") }
-  println(third.lock.useKey { third.title })                                 // expect: viewer 1 of 1
-  third.socket.close()
-  // So a newer copy of the game put in its place is what the next browser plays.
+  // Left by every browser, a multiplayer game waits in the lobby, saying when it ends.
+  var waiting = lobbyOf(sharedPort)
+  val gaveUp = clock() + 10.0
+  while (gamesIn(waiting)[0]["players"] != 0 and clock() < gaveUp) {
+    Thread.sleep(100.milliseconds)
+    waiting = lobbyOf(sharedPort)
+  }
+  println(gamesIn(waiting)[0]["players"], (gamesIn(waiting)[0]["endsIn"] as int) > 590)   // expect: 0 true
+  // A page from before the lobby, asking for no game, joins the fullest multiplayer game with room.
+  val old = Page(sharedPort)
+  old.until("the game kept") { it.title.startsWith("viewer 3") }
+  println(old.lock.useKey { old.title })                                     // expect: viewer 3 of 1
+  old.socket.close()
+  // A single-player game is a game of its own, not in the lobby: a new process, from viewer 1.
+  val alone = Page(sharedPort, "/play?game=single")
+  alone.until("a game of its own") { it.title.startsWith("viewer 1") }
+  lobby = lobbyOf(sharedPort)
+  println(alone.lock.useKey { alone.title }, gamesIn(lobby).size, lobby["singles"])   // expect: viewer 1 of 1 1 1
+  alone.socket.close()
+  // A newer copy of the game put in its place is what the next game begun plays.
   Thread.sleep(1.seconds)
   folder.resolve("shared.ww").writeText(folder.resolve("shared.ww").readText().replace("\"viewer ", "\"newer "))
-  val newer = Page(sharedPort)
+  val newer = Page(sharedPort, "/play?game=multi")
   newer.until("the newer game") { it.title.startsWith("newer") }
   println(newer.lock.useKey { newer.title })                                 // expect: newer 1 of 1
   newer.socket.close()
   sharedProcess.kill()
+
+  // ---- The lobby's limits; a multiplayer game left empty, ended ----
+  val few = serve("shared.ww", ["--single-games", "1", "--shared-games", "1", "--players", "2", "--empty-minutes", "0.05"])
+  val fewPort = few[1] as int
+  lobbyOf(fewPort)
+  val one1 = Page(fewPort, "/play?game=single")
+  one1.until("a single-player game") { it.title.contains(" 1 of 1") }
+  val one2 = Page(fewPort, "/play?game=single")
+  one2.until("being turned away") { it.closed }
+  println(one2.socket.closeCode, one2.socket.closeReason)                   // expect: 1013 all 1 single-player games are being played: try again in a while
+  val m1 = Page(fewPort, "/play?game=multi")
+  m1.until("a multiplayer game") { it.title.contains(" 1 of 1") }
+  val m2 = Page(fewPort, "/play?game=multi")
+  m2.until("being turned away") { it.closed }
+  println(m2.socket.closeCode, m2.socket.closeReason)                       // expect: 1013 there are 1 multiplayer games already: join one, or try again in a while
+  val joined = gamesIn(lobbyOf(fewPort))[0]["number"]
+  val j1 = Page(fewPort, "/play?game=$joined")
+  j1.until("joining") { it.title.contains(" 2 of 2") }
+  val j2 = Page(fewPort, "/play?game=$joined")
+  j2.until("being turned away") { it.closed }
+  println(j2.socket.closeCode, j2.socket.closeReason)                       // expect: 1013 that game is full: 2 are playing it
+  j1.socket.close()
+  m1.socket.close()
+  one1.socket.close()
+  // Empty for its 3 seconds, it ends, and is gone from the lobby; asked for, it is said to have ended.
+  var left = lobbyOf(fewPort)
+  val endBy = clock() + 15.0
+  while (gamesIn(left).size > 0 and clock() < endBy) {
+    Thread.sleep(250.milliseconds)
+    left = lobbyOf(fewPort)
+  }
+  println(gamesIn(left).size)                                                // expect: 0
+  val late = Page(fewPort, "/play?game=$joined")
+  late.until("being turned away") { it.closed }
+  println(late.socket.closeCode, late.socket.closeReason)                   // expect: 1013 that game has ended: choose another
+  (few[0] as Process).kill()
 
 }
 

@@ -321,8 +321,9 @@ the listener), which the page plays by WebAudio as ff's own mixer would; it star
 first click or key, as browsers want. Nothing in the game changes for it.
 
 ```
-ff serve examples/drift.ww                    each browser plays a game of its own
-ff serve examples/chess.ww --port 9000        two play, the rest watch
+ff serve examples/sudoku.ww                   each browser plays a game of its own
+ff serve examples/drift.ww                    a lobby: begin a game alone or with others, or join one
+ff serve examples/chess.ww --port 9000        a lobby: two play each game, the rest watch
 ff serve examples/chess.ww --host 0.0.0.0     to the other machines on the network, by HTTPS
 ff serve examples/chess.ww --host 0.0.0.0 --port 8443 --certificate server.example.net.crt --key server.example.net.key
 ff serve games/ --host 0.0.0.0 --port 443 --certificate ... --key ...   a site: each name.ww at /name
@@ -334,14 +335,14 @@ addresses: the browser asks once whether to trust it. `--plain` serves plain HTT
 On the internet, `--certificate` and `--key` give one browsers trust (a chain and its key, in PEM, as
 Let's Encrypt gives them; `tools/acme/staging-run.ww --production` gets one), read as it starts.
 `--games` is the most games run at once, 16 unless said: a browser that would start one more is
-told to try again later (a game that takes its viewers takes any number of them).
+told to try again later.
 
 Given a folder, it serves a site: each `name.ww` in it at `/name` (names of a to z, digits, `-` and
 `_`), each started as its first browser comes and with its own `--games`, and at `/` the folder's
 `index.html`, or a page linking to each game, titled with the folder's name. A game copied into the
 folder is served from then on, without a restart.
 
-A game is started anew for each browser unless it says it takes them all:
+A game is started anew for each browser unless it says it takes several:
 
 ```ww
 val game = Game("Chess", 1100, 760)
@@ -355,8 +356,19 @@ Each `Viewer` has a `number`, a `window` (its page's canvas, at its size) and `i
 the first's are the game's `window` and `input`. `drawFor` draws each viewer's own picture (black's
 board turned); a viewer whose page has not yet drawn the frames before is skipped that frame
 (`viewer.ready`), so that one slow page holds up no one else, and the game keeps its own time.
-Not served, the game's window is the one viewer, and `drawFor` draws it. `ServedToBrowsers.active`
-says whether the program is served.
+Not served, the game's window is the one viewer, and `drawFor` draws it. `game.isServed` (and
+`ServedToBrowsers.active`) says whether the program is served.
+
+A game that takes several browsers has a lobby: its page first shows the multiplayer games being
+played, each with how many are in it, to join one, and buttons to begin a single-player game (a
+game of the browser's own, which no one else joins and which ends as it leaves) or a multiplayer
+game (which others join from the lobby). A multiplayer game with no one in it stays in the lobby
+for a while, then ends; the game should wait while no one plays (Drift pauses). Unless said, at
+most 10 single-player and 10 multiplayer games run at once (`--single-games`, `--shared-games`),
+10 browsers in one (`--players`), and an empty one is kept 10 minutes (`--empty-minutes`, which
+may be a part of one); all within `--games`. A browser refused a game (no room, the game full or
+ended) is taken back to the lobby, told why. ff serve learns whether a game takes several by
+starting it once, as it is first asked for, and again when its file has changed.
 
 What a served game cannot do: read back what it drew (`readPixels` gives zeros there), open the
 system's dialogs, tray icons or notifications, or give each viewer controllers of its own (every

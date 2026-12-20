@@ -4,8 +4,9 @@ import Web.*
 // script that draws the game's recorded calls with WebGL2, sends back the browser's input and size,
 // and plays the game's sound. Written as JavaScript, as a browser runs it; nothing of it runs in ww.
 
-// `play`: the path of the game's WebSocket (one game served: /play; a folder of them: /<name>/play).
-fun __servePage(title : string, play : string = "/play") : string => $$"""<!DOCTYPE html>
+// `play`: the path of the game's WebSocket (one game served: /play; a folder of them: /<name>/play);
+// `lobby`: the path of its lobby (Serve.ww, ServedGames.lobby), none for a page that goes straight in.
+fun __servePage(title : string, play : string = "/play", lobby : string = "") : string => $$"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -25,10 +26,25 @@ canvas { display: block; width: 100vw; height: 100vh; touch-action: none; outlin
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { #spinner { animation-duration: 3s; } }
 #status { color: #8b909a; font-size: 14px; min-height: 1.3em; }
+#lobby { position: fixed; inset: 0; z-index: 3; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; overflow-y: auto;
+         padding: 24px 0; box-sizing: border-box; background: radial-gradient(ellipse at center, #1c1f27 0%, #0a0b0e 75%); color: #dfe2e8; font: 15px system-ui, sans-serif; }
+#lobby h1 { margin: 0 0 8px; font-size: 28px; font-weight: 600; letter-spacing: 0.02em; text-transform: capitalize; }
+#lobby h2 { margin: 16px 0 0; font-size: 15px; font-weight: 600; color: #aeb4bf; }
+#lobby .choices { display: flex; gap: 12px; flex-wrap: wrap; justify-content: center; }
+#lobby button { font: inherit; padding: 10px 18px; border-radius: 8px; border: 1px solid #343b49; background: #23262e; color: #9cc3ff; cursor: pointer; }
+#lobby button:hover:not(:disabled), #lobby button:focus-visible { background: #2c303a; border-color: #9cc3ff; outline: none; }
+#lobby button:disabled { color: #5d636e; border-color: #2a2f39; cursor: default; }
+#lobby ul { list-style: none; margin: 0; padding: 0; width: min(440px, 90vw); }
+#lobby li { display: flex; align-items: center; gap: 12px; padding: 8px 8px 8px 14px; margin: 6px 0; border-radius: 8px; background: #171a20; }
+#lobby li .name { flex: 1; }
+#lobby li .count { color: #8b909a; font-size: 14px; }
+#lobby li button { padding: 6px 16px; }
+#lobby p { color: #8b909a; font-size: 13px; margin: 2px 0; text-align: center; max-width: 90vw; }
+#lobby p.why { color: #ffcf8a; font-size: 14px; }
 </style>
 </head>
 <body>
-<canvas id="game" tabindex="0" data-play="$${Html.text(play).text}"></canvas>
+<canvas id="game" tabindex="0" data-play="$${Html.text(play).text}" data-lobby="$${Html.text(lobby).text}"></canvas>
 <div id="loading"><h1>$${Html.text(title).text}</h1><div id="spinner"></div><div id="status">Connecting…</div></div>
 <div id="note"></div>
 <script src="/ff.js"></script>
@@ -48,13 +64,13 @@ val __serveScript = $$"""
   var loading = document.getElementById("loading"), statusLine = document.getElementById("status");
   function status(text) { if (loading) statusLine.textContent = text; }
   function loaded() {
+    drawnOnce = true;
     if (!loading) return;
     var l = loading;
     loading = null;
     l.classList.add("gone");
     setTimeout(function () { l.remove(); }, 400);
   }
-  setTimeout(function () { status("Still starting: the server may be busy…"); }, 12000);
   var gl = canvas.getContext("webgl2", { alpha: false, antialias: false, depth: false, stencil: false, premultipliedAlpha: true, preserveDrawingBuffer: false });
   if (!gl) { say("This browser has no WebGL2, which the game is drawn with."); return; }
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
@@ -66,10 +82,19 @@ val __serveScript = $$"""
     note.style.display = text ? "block" : "none";
   }
 
-  // ---- The connection ----
-  var socket = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + (canvas.getAttribute("data-play") || "/play"));
-  socket.binaryType = "arraybuffer";
+  // ---- The connection: made once a game is chosen (the lobby, below) ----
+  var socket = { readyState: 0, send: function () {}, close: function () {} };
   var ended = false;
+  function connect(query) {
+    setTimeout(function () { status("Still starting: the server may be busy…"); }, 12000);
+    status("Connecting…");
+    socket = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + (canvas.getAttribute("data-play") || "/play") + query);
+    socket.binaryType = "arraybuffer";
+    socket.onopen = opened;
+    socket.onclose = closed;
+    socket.onerror = failed;
+    socket.onmessage = received;
+  }
   function send(bytes) { if (socket.readyState === 1) socket.send(bytes); }
   function scaleNow() { return window.devicePixelRatio || 1; }
   function sizeCanvas() {
@@ -79,7 +104,7 @@ val __serveScript = $$"""
     return false;
   }
   sizeCanvas();
-  socket.onopen = function () {
+  function opened() {
     var b = new DataView(new ArrayBuffer(25));
     b.setUint8(0, 1);
     b.setInt32(1, canvas.width, true);
@@ -90,24 +115,123 @@ val __serveScript = $$"""
     say("");
     status("Starting the game…");
     canvas.focus();
-  };
-  socket.onclose = function (e) {
+  }
+  function closed(e) {
     ended = true;
+    // Refused a game (no room, or the game gone or full): back to the lobby, saying why.
+    if (e.code === 1013 && lobbyPath && !drawnOnce) { backToLobby(e.reason); return; }
     if (e.code === 1013) { say("This server is running all the games it can just now. Try again in a while."); return; }
     // The server's reason says it all ("the game has ended", "the server has stopped"), as a sentence.
     var why = e.reason ? e.reason.charAt(0).toUpperCase() + e.reason.slice(1) : "The game has ended";
     say(why + ". Reload the page to play again.");
-  };
-  socket.onerror = function () { if (!ended) say("The game's server cannot be reached."); };
+  }
+  function failed() { if (!ended) say("The game's server cannot be reached."); }
   var frames = [];
-  socket.onmessage = function (m) {
+  function received(m) {
     var data = m.data;
     if (typeof data === "string") return;
     var kind = new Uint8Array(data, 0, 1)[0];
     if (kind === 1) frames.push(data);
     else if (kind === 2) soundOps(data);
     else if (kind === 3) control(JSON.parse(new TextDecoder().decode(new Uint8Array(data, 1))));
-  };
+  }
+
+  // ---- The lobby: for a game that takes several browsers, the multiplayer games being played, to
+  // join one, and buttons to begin a single-player or a multiplayer game; asked of the server
+  // (Serve.ww, ServedGames.lobby) every two seconds while shown. A game that takes one browser goes
+  // straight in. ----
+  var lobbyPath = canvas.getAttribute("data-lobby"), lobbyBox = null, lobbyTimer = 0, chosen = false, lobbyWhy = "", drawnOnce = false, lobbyShown = "";
+  function element(tag, text, className) {
+    var e = document.createElement(tag);
+    if (text) e.textContent = text;
+    if (className) e.className = className;
+    return e;
+  }
+  function choose(query) {
+    if (chosen) return;
+    chosen = true;
+    if (lobbyTimer) { clearInterval(lobbyTimer); lobbyTimer = 0; }
+    if (lobbyBox) { lobbyBox.remove(); lobbyBox = null; }
+    connect(query);
+  }
+  function button(label, open, why, query) {
+    var b = element("button", label);
+    b.disabled = !open;
+    if (!open) b.title = why;
+    b.onclick = function () { choose(query); };
+    return b;
+  }
+  function minutes(seconds) { var m = Math.ceil(seconds / 60); return m <= 1 ? "a minute" : m + " minutes"; }
+  function showLobby(l) {
+    var box = lobbyBox;
+    if (!box) {
+      box = lobbyBox = element("div");
+      box.id = "lobby";
+      document.body.appendChild(box);
+    }
+    // Drawn afresh each time, the button with the keyboard's focus kept where it was.
+    var focused = document.activeElement && box.contains(document.activeElement) ? document.activeElement.getAttribute("data-key") : null;
+    box.textContent = "";
+    box.appendChild(element("h1", document.title));
+    if (lobbyWhy) box.appendChild(element("p", lobbyWhy, "why"));
+    var row = element("div", "", "choices");
+    var full = "The server is running all the games it can just now";
+    var single = button("New single-player game", !l.full && l.singles < l.mostSingles, l.full ? full : "All " + l.mostSingles + " single-player games are being played", "?game=single");
+    single.setAttribute("data-key", "single");
+    var multi = button("New multiplayer game", !l.full && l.games.length < l.mostShared, l.full ? full : "There are " + l.mostShared + " multiplayer games already", "?game=multi");
+    multi.setAttribute("data-key", "multi");
+    row.appendChild(single);
+    row.appendChild(multi);
+    box.appendChild(row);
+    box.appendChild(element("h2", "Multiplayer games"));
+    if (!l.games.length) {
+      box.appendChild(element("p", "None yet: begin one, and others can join it here."));
+    } else {
+      var list = element("ul");
+      l.games.forEach(function (g) {
+        var item = element("li");
+        item.appendChild(element("span", "Game " + g.number, "name"));
+        var count = g.players === 0 ? "no one playing: it ends in " + minutes(g.endsIn || 0) : g.players + " of " + l.mostPlayers + " playing";
+        item.appendChild(element("span", count, "count"));
+        var join = button(g.players >= l.mostPlayers ? "Full" : "Join", g.players < l.mostPlayers, "Every place in it is taken", "?game=" + g.number);
+        join.setAttribute("data-key", "game" + g.number);
+        item.appendChild(join);
+        list.appendChild(item);
+      });
+      box.appendChild(list);
+    }
+    box.appendChild(element("p", "At most " + l.mostSingles + " single-player and " + l.mostShared + " multiplayer games at once, " + l.mostPlayers +
+                                 " players in each; a multiplayer game with no one in it ends after " + minutes(l.emptyMinutes * 60) + "."));
+    var again = focused ? box.querySelector("[data-key=\"" + focused + "\"]") : null;
+    if (again && !again.disabled) again.focus();
+    else if (!focused) { var firstOpen = box.querySelector("button:not(:disabled)"); if (firstOpen) firstOpen.focus(); }
+  }
+  function askLobby() {
+    if (chosen) return;
+    fetch(lobbyPath, { cache: "no-store" }).then(function (r) {
+      if (!r.ok) throw new Error("the lobby: " + r.status);
+      return r.json();
+    }).then(function (l) {
+      if (chosen) return;
+      if (l.finding) { status("Looking for games…"); setTimeout(askLobby, 400); return; }
+      if (!l.lobby) { if (!lobbyBox) choose(""); return; }
+      // Drawn again only when it has changed: a button pressed as it was drawn again was lost.
+      // (An empty game's end counts down each time: what is shown of it is whole minutes.)
+      var seen = JSON.stringify(l, function (k, v) { return k === "endsIn" ? Math.ceil(v / 60) : v; }) + lobbyWhy;
+      if (!lobbyBox || seen !== lobbyShown) showLobby(l);
+      lobbyShown = seen;
+      if (!lobbyTimer) lobbyTimer = setInterval(askLobby, 2000);
+    }).catch(function () { if (!lobbyBox) choose(""); });
+  }
+  function backToLobby(why) {
+    lobbyWhy = why ? why.charAt(0).toUpperCase() + why.slice(1) + "." : "";
+    socket = { readyState: 0, send: function () {}, close: function () {} };
+    ended = false;
+    chosen = false;
+    say("");
+    askLobby();
+  }
+  if (lobbyPath) askLobby(); else choose("");
   function pageError(text) {
     var bytes = new TextEncoder().encode(text);
     var b = new Uint8Array(bytes.length + 1);

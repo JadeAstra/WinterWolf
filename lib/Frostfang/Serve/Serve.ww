@@ -10,8 +10,8 @@ import Crypto.*
 //                                                  on the internet, with a certificate browsers trust
 //
 // The game runs here, with no window: each browser that opens the page starts it in a process of
-// its own (ff, the game's file, FF_SERVED set), or joins the one game where the game takes its
-// viewers (Game.served). That process's window system is the browsers' (src/frostfang/serve): what it
+// its own (ff, the game's file, FF_SERVED set), or, where the game takes several (Game.served),
+// begins or joins one from the lobby. That process's window system is the browsers' (src/frostfang/serve): what it
 // draws is recorded as OpenGL's calls and sent to the page, whose WebGL2 makes them; the page's keys,
 // pointer, controllers and size come back, and the game's sound goes as samples. This server is the
 // go-between: it serves the page (Page.ww), takes each browser's WebSocket, and passes its messages
@@ -23,14 +23,20 @@ import Crypto.*
 // and its key, in PEM: Let's Encrypt's, say; read as the server starts); --plain serves plain HTTP
 // there on purpose. --games is the most games run at once (16 unless said): a browser that would
 // start one more is told the server is full, so that a server on the internet is not filled.
+//
+// A game that takes several browsers (Game.served) has a lobby: its page first shows the multiplayer
+// games being played, each with its players, to join one, and buttons to begin a single-player game
+// or a multiplayer game. Unless said, at most 10 single-player games and 10 multiplayer games at once
+// (--single-games, --shared-games), 10 browsers in one (--players), and a multiplayer game with no one
+// in it is kept 10 minutes (--empty-minutes), then ended; all of them within --games.
 
 object Serve {
   // `ff serve <file> [--port n] [--host address] [--plain] [--certificate file --key file] [--games n]
-  // [args...]`, from Program.arguments.
+  // [--single-games n] [--shared-games n] [--players n] [--empty-minutes n] [args...]`, from Program.arguments.
   suspend fun main() throws IOException | CertificateException {
     val options = ServeOptions.parse(Program.arguments)
     if (options == null) {
-      Program.errors.println("ff: usage: ff serve <file> [--port <n>] [--host <address>] [--plain] [--certificate <file> --key <file>] [--games <n>] [args...]")
+      Program.errors.println("ff: usage: ff serve <file> [--port <n>] [--host <address>] [--plain] [--certificate <file> --key <file>] [--games <n>] [--single-games <n>] [--shared-games <n>] [--players <n>] [--empty-minutes <n>] [args...]")
       exit(64)
     }
     val o = options!!
@@ -42,16 +48,18 @@ object Serve {
     router.get("/ff.js") { request -> HttpResponse(200, HttpBody.text(__serveScript, "text/javascript; charset=utf-8")).withHeader("Cache-Control", "no-store") }
     val site = FilePath(o.file).isDirectory()
     if (site) {
-      val games = ServedSite(FilePath(o.file).absolute, o.arguments, o.games)
+      val games = ServedSite(FilePath(o.file).absolute, o.arguments, o.games, o.limits)
       router.get("/") { request -> games.front() }
       router.get("/{name}") { request -> games.page(request.pathParameter("name") ?: "") }
-      router.webSocket("/{name}/play", deflate = true) { socket, request -> games.play(request.pathParameter("name") ?: "", socket) }
+      router.get("/{name}/lobby") { request -> games.lobby(request.pathParameter("name") ?: "") }
+      router.webSocket("/{name}/play", deflate = true) { socket, request -> games.play(request.pathParameter("name") ?: "", socket, request.query("game")) }
       Program.onExit { games.stop() }
     } else {
-      val games = ServedGames(FilePath(o.file).absolute, o.arguments, o.games)
+      val games = ServedGames(FilePath(o.file).absolute, o.arguments, o.games, o.limits)
       games.start()
-      router.get("/") { request -> HttpResponse.html(__servePage(FilePath(o.file).nameWithoutExtension)).withHeader("Cache-Control", "no-store") }
-      router.webSocket("/play", deflate = true) { socket, request -> games.play(socket) }
+      router.get("/") { request -> HttpResponse.html(__servePage(FilePath(o.file).nameWithoutExtension, "/play", "/lobby")).withHeader("Cache-Control", "no-store") }
+      router.get("/lobby") { request -> games.lobby() }
+      router.webSocket("/play", deflate = true) { socket, request -> games.play(socket, request.query("game")) }
       Program.onExit { games.stop() }
     }
     val local = o.host == "127.0.0.1" or o.host == "localhost" or o.host == "::1"
@@ -82,7 +90,7 @@ object Serve {
 }
 
 class ServeOptions(val file : string, val port : int, val host : string, val plain : bool, val arguments : view List<string>,
-                   val certificate : string? = null, val key : string? = null, val games : int = 16) {
+                   val certificate : string? = null, val key : string? = null, val games : int = 16, val limits : LobbyLimits = LobbyLimits()) {
   static {
     fun parse(given : view List<string>) : ServeOptions? {
       var file : string? = null
@@ -92,6 +100,11 @@ class ServeOptions(val file : string, val port : int, val host : string, val pla
       var certificate : string? = null
       var key : string? = null
       var games = 16
+      // The lobby's: --single-games, --shared-games, --players, each at least 1, and --empty-minutes,
+      // more than 0.
+      val lobbyNames = ["--single-games", "--shared-games", "--players"]
+      val lobby = [10, 10, 10]
+      var emptyMinutes = 10.0
       val rest : List<string> = []
       var i = 0
       while (i < given.size) {
@@ -115,6 +128,16 @@ class ServeOptions(val file : string, val port : int, val host : string, val pla
           if (n == null or n!! < 1) { return null }
           games = n!!
           i += 2
+        } else if (rest.isEmpty() and lobbyNames.contains(a) and i + 1 < given.size) {
+          val n = given[i + 1].toIntOrNull()
+          if (n == null or n!! < 1) { return null }
+          lobby[lobbyNames.indexOf(a)] = n!!
+          i += 2
+        } else if (rest.isEmpty() and a == "--empty-minutes" and i + 1 < given.size) {
+          val n = given[i + 1].toFloatOrNull()
+          if (n == null or !(n!! > 0.0)) { return null }
+          emptyMinutes = n!!
+          i += 2
         } else if (rest.isEmpty() and a == "--plain") {
           plain = true
           i += 1
@@ -128,7 +151,7 @@ class ServeOptions(val file : string, val port : int, val host : string, val pla
         }
       }
       if (file == null or (certificate == null) != (key == null) or (plain and certificate != null)) { return null }
-      return ServeOptions(file!!, port, host, plain, rest, certificate, key, games)
+      return ServeOptions(file!!, port, host, plain, rest, certificate, key, games, LobbyLimits(lobby[0], lobby[1], lobby[2], emptyMinutes))
     }
   }
 }
@@ -168,7 +191,7 @@ fun __serveMessage(viewer : int, kind : int, body : view Bytes, from : int = 0) 
   return out
 }
 
-// One process of the game: one browser's, or every one's where the game takes its viewers.
+// One process of the game: one browser's, or several's where the game takes them (Game.served).
 class ServedGame {
   val token : string
   val process : Process
@@ -185,6 +208,13 @@ class ServedGame {
     private set
   var ended = false
     private set
+  // What it is in the lobby: 0, a game of one browser's where the game takes no others; 1, a
+  // single-player game, its browser's alone; 2, a multiplayer game, which browsers join from the
+  // lobby, kept a while once empty. Its number there, and since when (clock()) it has had no
+  // browser (-1: it has one).
+  var kind = 0
+  var number = 0
+  var emptySince = -1.0
 
   fun init(ff : string, file : view FilePath, arguments : view List<string>, port : int) throws IOException {
     this.token = SecureRandom.bytes(16).toHex()
@@ -215,16 +245,40 @@ class ServedGame {
     lock.useKey { waitUntil(time) { decided } }
   }
 
-  // A browser more: its number, given to the game with its canvas's size.
-  fun join(socket : WebSocket, hello : view Bytes) : int throws IOException {
+  // How many browsers it has.
+  fun count() : int => lock.useKey { viewers.size }
+
+  // A browser more: its number, given to the game with its canvas's size; 0 where it has `most`
+  // already (0: no most).
+  fun join(socket : WebSocket, hello : view Bytes, most : int = 0) : int throws IOException {
     var number = 0
     lock.useKey {
-      number = nextViewer
-      nextViewer += 1
-      viewers[number] = socket
+      if (most <= 0 or viewers.size < most) {
+        number = nextViewer
+        nextViewer += 1
+        viewers[number] = socket
+        emptySince = -1.0
+      }
     }
+    if (number == 0) { return 0 }
     send(number, 1, hello, 1)
     return number
+  }
+
+  // A viewer that no page sees, a window of 640 by 360: for the game to start, so that the server
+  // learns whether it takes several browsers (ServedGames.sharing).
+  fun joinUnseen() throws IOException {
+    val number = lock.useKey {
+      val n = nextViewer
+      nextViewer += 1
+      n
+    }
+    val size = Bytes(24)
+    size.putInt32(0, 640)
+    size.putInt32(4, 360)
+    size.putFloat64(8, 1.0)
+    size.putFloat64(16, 60.0)
+    send(number, 1, size)
   }
 
   fun leave(viewer : int) {
@@ -232,10 +286,12 @@ class ServedGame {
     lock.useKey {
       viewers.remove(viewer)
       none = viewers.isEmpty()
+      if (none) { emptySince = clock() }
     }
     try { send(viewer, 2, Bytes(0)) } catch (e : IOException) { }
-    // A game of one browser's ends with it: given a few seconds to end itself, then ended.
-    if (none and !shared) {
+    // A game of one browser's, or a single-player game, ends with it: given a few seconds to end
+    // itself, then ended. A multiplayer game waits (ServedGames.endEmpty).
+    if (none and (!shared or kind == 1)) {
       thread(name = "ff-serve-end", daemon = true) {
         if (process.waitFor(5.seconds) == null) { process.kill() }
       }
@@ -299,6 +355,20 @@ class ServedGame {
   }
 }
 
+// The lobby's limits, for each game of a site: the most single-player games at once, the most
+// multiplayer games, the most browsers in one, and the minutes one is kept with none
+// (--single-games, --shared-games, --players, --empty-minutes, which may be a part of one). --games
+// stays the most of all.
+class LobbyLimits(val singles : int = 10, val shared : int = 10, val players : int = 10, val emptyMinutes : float = 10.0) {
+  // The minutes as words: "10 minutes", "a minute", "0.05 minutes".
+  fun minutesSaid() : string => emptyMinutes == 1.0 ? "a minute" : (emptyMinutes == Math.floor(emptyMinutes) ? "${emptyMinutes.toInt()} minutes" : "$emptyMinutes minutes")
+}
+
+// The games of one file. Where the game takes several browsers (Game.served), its page shows a
+// lobby first (lobby(): the multiplayer games now, and whether more may begin), from which a browser
+// begins a single-player game of its own, begins a multiplayer game, or joins one; where it does
+// not, each browser has a game of its own, as before. Which it is, is found by starting the game
+// once, the first time it is asked for, and again when the file has changed.
 class ServedGames {
   private val file : FilePath
   private val arguments : view List<string>
@@ -306,17 +376,27 @@ class ServedGames {
   private val games : List<ServedGame> = []
   private var listener : ServerSocket? = null
   private val ff : string
-  // The most games run at once (--games).
+  // The most games run at once (--games), and the lobby's limits.
   private val most : int
+  private val limits : LobbyLimits
+  private var nextNumber = 1
+  // Whether the file's games take several browsers, as found for the file as it was then (its
+  // time), null before; and whether that is being found now.
+  private var shares : bool? = null
+  private var sharesFor = ""
+  private var finding = false
+  private var stopped = false
 
-  fun init(file : FilePath, arguments : view List<string>, most : int = 16) {
+  fun init(file : FilePath, arguments : view List<string>, most : int = 16, limits : LobbyLimits = LobbyLimits()) {
     this.file = file
     this.arguments = arguments
     this.most = most
+    this.limits = limits
     this.ff = Process.currentCommand()[0]
   }
 
   // The link's listener, on this machine alone; each game's process connects to it with its token.
+  // And a look every few seconds for multiplayer games kept empty long enough.
   fun start() throws IOException {
     val l = ServerSocket(0, bindAddress = "127.0.0.1")
     listener = l
@@ -330,6 +410,12 @@ class ServedGames {
         }
         val accepted = s!!
         thread(name = "ff-serve-hello", daemon = true) { hello(accepted) }
+      }
+    }
+    thread(name = "ff-serve-empty", daemon = true) {
+      while (!lock.useKey { stopped }) {
+        Thread.sleep(Math.min(5.0, limits.emptyMinutes * 15.0).seconds)
+        endEmpty()
       }
     }
   }
@@ -356,7 +442,10 @@ class ServedGames {
   }
 
   fun stop() {
-    val all = lock.useKey { games.toList() }
+    val all = lock.useKey {
+      stopped = true
+      games.toList()
+    }
     for (g in all) {
       g.end("the server has stopped")
       g.process.kill()
@@ -364,8 +453,115 @@ class ServedGames {
     listener?.close()
   }
 
-  // One browser, from its WebSocket's opening to its closing.
-  suspend fun play(socket : WebSocket) throws IOException {
+  // Multiplayer games with no browser for the lobby's minutes are ended.
+  private fun endEmpty() {
+    val limit = limits.emptyMinutes * 60.0
+    val now = clock()
+    val gone = lock.useKey { games.filter { it.kind == 2 and !it.ended and it.emptySince >= 0.0 and now - it.emptySince >= limit } }
+    for (g in gone) {
+      g.end("no one played it for ${limits.minutesSaid()}, so it has ended")
+      g.process.kill()
+    }
+  }
+
+  // Whether the file's games take several browsers: found by starting one, with a viewer that no
+  // page sees, kept until the file changes. One finding at a time; the rest wait for it.
+  suspend fun sharing() : bool {
+    val stamp = "${file.lastModified()}"
+    var known : bool? = null
+    lock.useKey {
+      waitUntil(60.seconds) { !finding }
+      if (shares != null and sharesFor == stamp) {
+        known = shares
+      } else {
+        finding = true
+      }
+    }
+    if (known != null) { return known!! }
+    var found = false
+    try {
+      found = probe()
+    } finally {
+      lock.useKey {
+        shares = found
+        sharesFor = stamp
+        finding = false
+      }
+    }
+    return found
+  }
+
+  private suspend fun probe() : bool {
+    val l = listener
+    if (l == null) { return false }
+    var g : ServedGame? = null
+    try {
+      g = ServedGame(ff, file, arguments, l!!.localPort)
+    } catch (e : IOException) {
+      return false
+    }
+    val made = g!!
+    lock.useKey { games.add(made) }
+    var found = false
+    try {
+      if (made.awaitLink(30.seconds)) {
+        made.joinUnseen()
+        made.awaitDecided(20.seconds)
+        found = made.shared
+      }
+    } catch (e : IOException) {
+    } finally {
+      made.end("the server has seen what it needed")
+      made.process.kill()
+      lock.useKey { games.remove(made) }
+    }
+    return found
+  }
+
+  // The lobby, as JSON: {"lobby": false} where each browser has a game of its own; {"finding": true}
+  // while that is being found (asked again in a moment); else the multiplayer games, each its number,
+  // its browsers and, empty, the seconds before it ends, and how many games of each kind there are,
+  // and may be. Never waits: a finding is begun, not waited for.
+  fun lobby() : HttpResponse {
+    val stamp = "${file.lastModified()}"
+    val out : Map<string, any?> = {:}
+    var begin = false
+    lock.useKey {
+      if (shares == null or sharesFor != stamp) {
+        out["finding"] = true
+        begin = !finding
+      } else if (!shares!!) {
+        out["lobby"] = false
+      } else {
+        games.removeIf { it.ended }
+        val now = clock()
+        val listed : List<Map<string, any?>> = []
+        for (g in games.filter { it.kind == 2 }.sortedBy { it.number }) {
+          val one : Map<string, any?> = {"number": g.number, "players": g.count()}
+          if (g.emptySince >= 0.0) { one["endsIn"] = Math.max(0, (limits.emptyMinutes * 60.0 - (now - g.emptySince)).toInt()) }
+          listed.add(one)
+        }
+        out["lobby"] = true
+        out["games"] = listed
+        out["singles"] = games.count { it.kind == 1 }
+        out["mostSingles"] = limits.singles
+        out["mostShared"] = limits.shared
+        out["mostPlayers"] = limits.players
+        out["emptyMinutes"] = limits.emptyMinutes
+        out["full"] = games.size >= most
+      }
+    }
+    if (begin) {
+      thread(name = "ff-serve-find", daemon = true) { sharing() }
+    }
+    return HttpResponse(200, HttpBody.text(Json.write(out), "application/json; charset=utf-8")).withHeader("Cache-Control", "no-store")
+  }
+
+  // One browser, from its WebSocket's opening to its closing. `choice`, from the lobby: "single",
+  // "multi", or the number of a multiplayer game to join; none (a page from before the lobby), the
+  // fullest multiplayer game with room, or a new one. A browser refused a game is told why with
+  // 1013, which takes its page back to the lobby.
+  suspend fun play(socket : WebSocket, choice : string? = null) throws IOException {
     var first : WebSocketMessage? = null
     try {
       first = socket.receive()
@@ -378,11 +574,53 @@ class ServedGames {
       socket.close(1002, "the page's first message is not its size")
       return
     }
-    if (full()) {
-      socket.close(1013, "the server is running all the games it may ($most): try again in a while")
-      return
+    var game : ServedGame? = null
+    var most = 0
+    if (!sharing()) {
+      val why = roomFor(0)
+      if (why != null) {
+        socket.close(1013, why!!)
+        return
+      }
+      game = startGame(0)
+    } else if (choice == "single" or choice == "multi") {
+      val kind = choice == "single" ? 1 : 2
+      val why = roomFor(kind)
+      if (why != null) {
+        socket.close(1013, why!!)
+        return
+      }
+      game = startGame(kind)
+      most = kind == 1 ? 1 : limits.players
+    } else {
+      val wanted = choice?.toIntOrNull()
+      game = lock.useKey {
+        games.removeIf { it.ended }
+        var found : ServedGame? = null
+        for (g in games) {
+          if (g.kind != 2) { continue }
+          if (wanted != null) {
+            if (g.number == wanted) { found = g }
+          } else if (g.count() < limits.players and (found == null or g.count() > found!!.count())) {
+            found = g
+          }
+        }
+        found
+      }
+      if (game == null) {
+        if (wanted != null) {
+          socket.close(1013, "that game has ended: choose another")
+          return
+        }
+        val why = roomFor(2)
+        if (why != null) {
+          socket.close(1013, why!!)
+          return
+        }
+        game = startGame(2)
+      }
+      most = limits.players
     }
-    val game = gameFor()
     if (game == null) {
       socket.close(1011, "the game could not be started")
       return
@@ -390,9 +628,13 @@ class ServedGames {
     val g = game!!
     var viewer = 0
     try {
-      viewer = g.join(socket, hello!!)
+      viewer = g.join(socket, hello!!, most)
     } catch (e : IOException) {
       socket.close(1011, "the game has ended")
+      return
+    }
+    if (viewer == 0) {
+      socket.close(1013, "that game is full: ${limits.players} are playing it")
       return
     }
     try {
@@ -407,27 +649,25 @@ class ServedGames {
     }
   }
 
-  // Whether a new browser would start one game more than --games allows (one that takes its viewers
-  // takes any number).
-  private suspend fun full() : bool {
-    val starting = lock.useKey { games.filter { !it.decided } }
-    for (g in starting) { g.awaitDecided(10.seconds) }
-    return lock.useKey {
+  // Why a game of `kind` may not begin now (null: it may): --games are running, or the lobby's most
+  // of that kind.
+  private fun roomFor(kind : int) : string? {
+    var why : string? = null
+    lock.useKey {
       games.removeIf { it.ended }
-      games.firstOrNull { it.shared } == null and games.size >= most
+      if (games.size >= most) {
+        why = "the server is running all the games it may ($most): try again in a while"
+      } else if (kind == 1 and games.count { it.kind == 1 } >= limits.singles) {
+        why = "all ${limits.singles} single-player games are being played: try again in a while"
+      } else if (kind == 2 and games.count { it.kind == 2 } >= limits.shared) {
+        why = "there are ${limits.shared} multiplayer games already: join one, or try again in a while"
+      }
     }
+    return why
   }
 
-  // The game a new browser goes to: the one that takes its viewers, or a new one.
-  private suspend fun gameFor() : ServedGame? {
-    // One still starting may yet say it takes its viewers.
-    val starting = lock.useKey { games.filter { !it.decided } }
-    for (g in starting) { g.awaitDecided(10.seconds) }
-    val shared = lock.useKey {
-      games.removeIf { it.ended }
-      games.firstOrNull { it.shared and !it.ended }
-    }
-    if (shared != null) { return shared }
+  // A new game of `kind`, started and connected; null if it could not be.
+  private suspend fun startGame(kind : int) : ServedGame? {
     val l = listener
     if (l == null) { return null }
     var started : ServedGame? = null
@@ -438,14 +678,20 @@ class ServedGames {
       return null
     }
     val made = started!!
-    lock.useKey { games.add(made) }
+    made.kind = kind
+    if (kind == 2) { made.emptySince = clock() }
+    lock.useKey {
+      made.number = nextNumber
+      nextNumber += 1
+      games.add(made)
+    }
     if (!made.awaitLink(30.seconds)) {
       made.end("the game did not start")
       made.process.kill()
       lock.useKey { games.remove(made) }
       return null
     }
-    // Its end noticed, so that a game that takes its viewers is not joined once it has gone.
+    // Its end noticed, so that a game is not joined once it has gone.
     thread(name = "ff-serve-watch", daemon = true) {
       made.process.waitFor()
       made.end("the game has ended")
@@ -462,13 +708,15 @@ class ServedSite {
   private val folder : FilePath
   private val arguments : view List<string>
   private val most : int
+  private val limits : LobbyLimits
   private val lock = Lock()
   private val served : Map<string, ServedGames> = {:}
 
-  fun init(folder : FilePath, arguments : view List<string>, most : int) {
+  fun init(folder : FilePath, arguments : view List<string>, most : int, limits : LobbyLimits = LobbyLimits()) {
     this.folder = folder
     this.arguments = arguments
     this.most = most
+    this.limits = limits
   }
 
   // The games there now, by name: lower-case letters, digits, - and _ (other files are not offered).
@@ -493,25 +741,38 @@ class ServedSite {
 
   fun page(name : string) : HttpResponse {
     if (!__serveName(name) or !folder.resolve("$name.ww").exists()) { return HttpResponse.status(404, "404: there is no game $name here") }
-    return HttpResponse.html(__servePage(name, "/$name/play")).withHeader("Cache-Control", "no-store")
+    return HttpResponse.html(__servePage(name, "/$name/play", "/$name/lobby")).withHeader("Cache-Control", "no-store")
   }
 
-  suspend fun play(name : string, socket : WebSocket) throws IOException {
-    if (!__serveName(name) or !folder.resolve("$name.ww").exists()) {
-      socket.close(1008, "there is no game $name here")
-      return
-    }
+  // The games of `name`, made as it is first asked for; null where there is no such game.
+  private fun gamesOf(name : string) : ServedGames? throws IOException {
+    if (!__serveName(name) or !folder.resolve("$name.ww").exists()) { return null }
     var games : ServedGames? = null
     lock.useKey {
       games = served[name]
       if (games == null) {
-        val made = ServedGames(folder.resolve("$name.ww"), arguments, most)
+        val made = ServedGames(folder.resolve("$name.ww"), arguments, most, limits)
         made.start()
         served[name] = made
         games = made
       }
     }
-    games!!.play(socket)
+    return games
+  }
+
+  fun lobby(name : string) : HttpResponse throws IOException {
+    val games = gamesOf(name)
+    if (games == null) { return HttpResponse.status(404, "404: there is no game $name here") }
+    return games!!.lobby()
+  }
+
+  suspend fun play(name : string, socket : WebSocket, choice : string?) throws IOException {
+    val games = gamesOf(name)
+    if (games == null) {
+      socket.close(1008, "there is no game $name here")
+      return
+    }
+    games!!.play(socket, choice)
   }
 
   fun stop() {
