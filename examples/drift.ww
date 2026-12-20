@@ -29,6 +29,19 @@
 // Every ship has a name of its own; at the top right, a table names the ship best in each stat, a
 // player's or a raider's, and under it the five holding the most orbs.
 //
+// Powerups lie about as well, five of each, a shape and colour of their own, taken as the orbs are,
+// by a player or a raider: a gun (a magenta square) fires a shot more beside the others for each
+// held (one, two side by side; two, three); a shield (a white triangle) is a layer more round the
+// ship for each held, each layer taking one shot in place of the ship and charged again after the
+// last hit, one layer at a time, each hit beginning the wait again: 5 s with one shield held, a
+// second less for each more (4 s with two, 1 s with five); health (a purple star) is a hit more
+// before the ship drops an orb or dies for each held (one, two hits; two, three), the hits taken
+// kept until then, never healed, and behind the shield, which takes its shots first. A ship with
+// health is drawn larger, and is that much larger to hit: a third larger with one, two and a half
+// times with five. Its guns show as barrels, their ends making a point as its nose does, and each
+// layer of its shield as a shimmering ring. A ship keeps its powerups until it is killed, and
+// drops them near, as it drops orbs; they are not orbs, and a round does not wait for them.
+//
 // Served (ff serve), every browser after the first joins the same game as a player more. While more
 // than one plays the time waits, out of sight, and a round ends when the players hold every orb; each sees
 // the others' ships in red, as the raiders', and every ship with a light in orbit for each orb it
@@ -141,6 +154,47 @@ class Orb(var x : float, var y : float, val stat : int, var taken : bool = false
 }
 val orbList : List<Orb> = []
 
+// ---- Powerups: five of each besides the orbs, each kind a colour and shape of its own ----
+
+// A gun, a square: a shot more, side by side, for each held. A shield, a triangle: a layer more for
+// each held, each taking one shot, charged again one at a time, the more held the quicker (Ship.recharge).
+// Health, a five-pointed star: a hit more before an orb is dropped or the ship dies, for each held.
+val powerNames = ["gun", "shield", "health"]
+val powerTints = [Color(255, 80, 210), Color(235, 240, 255), Color(175, 120, 255)]
+// Each a shape of so many sides, or (0) a five-pointed star.
+val powerSides = [4, 3, 0]
+val powerCount = 5
+class Powerup(var x : float, var y : float, val kind : int, var taken : bool = false)
+val powerList : List<Powerup> = []
+// Each drawn by a shader of the game's own: its shape, turning slowly, a bright edge and a halo,
+// pulsing in its own time.
+fun powerLook(sides : int) : Shader => Shader("""
+float shape(vec2 p) {
+  float a = atan(p.x, p.y) + 3.1415927;
+  if (${sides} == 0) {
+    // A star: its edge 0.3 from the middle at its five points, 0.13 between them, straight between.
+    float seg = 6.2831853 / 5.0;
+    float f = abs(mod(a, seg) / seg - 0.5) * 2.0;
+    return (length(p) - mix(0.13, 0.3, f)) * 0.75;
+  }
+  float n = ${Math.max(3, sides)}.0;
+  float b = 6.2831853 / n;
+  return cos(floor(0.5 + a / b) * b - a) * length(p) - 0.3 * cos(3.1415927 / n);   // its corners within 0.3 of the middle, the glow inside the mark
+}
+vec4 shade() {
+  vec2 p = uv - 0.5;
+  float a = time * 0.9 + frame * 1.3;
+  p = vec2(cos(a) * p.x - sin(a) * p.y, sin(a) * p.x + cos(a) * p.y);
+  float d = shape(p);
+  float pulse = 0.75 + 0.25 * sin(time * 3.0 + frame * 1.7);
+  float body = smoothstep(0.015, -0.015, d);
+  float edge = smoothstep(0.03, 0.0, abs(d));
+  float halo = exp(-max(d, 0.0) * 22.0) * 0.55 * pulse;
+  return vec4(mix(color.rgb, vec3(1.0), min(1.0, edge * 0.6 + body * 0.2)), min(1.0, max(body * 0.8, max(edge, halo))));
+}
+""", forMarks = true)
+val powerMarks = powerSides.map { Marks(shader = powerLook(it), blend = Blend.add) }
+
 // ---- The ship: a sprite made from a picture drawn once ----
 
 fun shipImage(body : Color, cockpit : Color) : Image {
@@ -157,6 +211,17 @@ val ship = Sprite(shipImage(Color(220, 230, 245), Color(90, 170, 255)), width = 
 // ---- The ships: the players' and the raiders', flown by the same rules ----
 
 val raiderSprite = Sprite(shipImage(Color(235, 75, 65), Color(255, 190, 90)), width = 36, height = 36, pivotX = 0.45)
+// A gun's barrel, drawn along the ship from its back end (barrelLength long): the viewer's own, and every other's.
+fun barrelImage(color : Color) : Image {
+  val picture = Image(24, 4)
+  val c = picture.canvas()
+  c.color = color
+  c.fillRect(0, 0, 24, 4)
+  return picture
+}
+val barrelLength = 22.0
+val barrel = Sprite(barrelImage(Color(200, 215, 240)), width = barrelLength, height = 3, pivotX = 0.0)
+val raiderBarrel = Sprite(barrelImage(Color(255, 150, 110)), width = barrelLength, height = 3, pivotX = 0.0)
 // A ship, a player's or a raider's: where it is and goes, the orbs it holds (each takes a shot for
 // it, and goes somewhere at random), and a moment's grace after a hit, blinking. Players and raiders
 // are numbered alike, from 1.
@@ -173,6 +238,27 @@ class Ship(var x : float, var y : float, var angle : float, var id : int, var na
   val stats : List<int> = [50, 50, 50, 50]
   // The orbs it holds: for each, the stat it adds orbBoost to, which goes with the orb.
   val boosts : List<int> = []
+  // The powerups it holds, each its kind (powerNames); its shield's layers charged now, the time
+  // toward the next, and a moment's light after a layer takes a shot.
+  val powers : List<int> = []
+  var shield = 0
+  var shieldCharge = 0.0
+  var shieldFlash = 0.0
+  // A moment after a ship flies into it, in which it is not flown into again (a layer each step).
+  var bumped = 0.0
+  // The hits it has taken that its health held off, since it last dropped an orb or died.
+  var wounds = 0
+
+  // The guns it holds (shots beside the first), and its shield's layers.
+  fun guns() : int => powers.count { it == 0 }
+  fun layers() : int => powers.count { it == 1 }
+  // The seconds a layer of its shield takes to charge again, after the last hit: 5 with one shield
+  // held, a second less for each more (4 with two, 1 with five), never under 1.
+  fun recharge() : float => Math.max(1.0, 6.0 - layers())
+  // The health it holds: a hit more held off for each before an orb is dropped or it dies.
+  fun healths() : int => powers.count { it == 2 }
+  // How large it is drawn and hit, against a ship with no health: 1.3 with one, 2.5 with five.
+  fun size() : float => 1.0 + 0.3 * healths()
 
   // How many orbs it holds.
   fun held() : int => boosts.size
@@ -249,6 +335,22 @@ val shotMarks = Marks(blend = Blend.add)
 val timeBonus = 10
 // Round each ship, a light in orbit for each orb it holds, each orbit its own: seen by every player.
 val rings = Marks(blend = Blend.add)
+// A shield's layer: a thin ring, shimmering, light running round it in waves that come and go, each
+// ring (its frame) in a time of its own; drawn its radius over 0.45 of the mark's size.
+val shieldMarks = Marks(shader = Shader("""
+vec4 shade() {
+  vec2 p = uv - 0.5;
+  float r = length(p);
+  float a = atan(p.y, p.x);
+  float ring = exp(-pow((r - 0.45) / 0.012, 2.0));
+  float glow = exp(-pow((r - 0.45) / 0.04, 2.0)) * 0.35;
+  float spin = frame * 2.3 + time * (mod(frame, 2.0) < 1.0 ? 1.1 : -1.1);
+  float waves = 0.55 + 0.45 * sin(a * 3.0 + spin) * sin(a * 5.0 - spin * 1.7 + frame);
+  float sparkle = 0.75 + 0.25 * sin(a * 23.0 + time * 9.0 + frame * 4.1);
+  float light = (ring + glow) * waves * sparkle;
+  return vec4(mix(color.rgb, vec3(1.0), ring * 0.4), min(1.0, light * color.a));
+}
+""", forMarks = true), blend = Blend.add)
 val pew = Sound.ofSamples(Synth.tone(Synth.note(26), 0.1, Wave.triangle, volume = 0.22, decay = 30.0))
 val boom = Sound.ofSamples(Synth.noise(0.5, volume = 0.6, smooth = 0.8, attack = 0.0, release = 0.45))
 // A hit: a low thump. A raider's shot: a short high zap, heard from where it was fired.
@@ -276,6 +378,14 @@ val hums = [220, 277, 330, 392].map { Sound.ofSamples(Synth.tone(it, 1.0, Wave.s
 // An orb gathered: a chime, higher for each one in a round.
 val chime = Sound.ofSamples(Synth.tone(Synth.note(15), 0.6, Wave.triangle, volume = 0.45, decay = 7.0))
 val sparkle = Sound.ofSamples(Synth.tone(Synth.note(22), 0.4, Wave.sine, volume = 0.25, decay = 9.0))
+// A powerup taken: two notes up, quick. A shield's layer taking a shot: a high ping.
+val powerSound = run {
+  val out = Synth.silence(0.4)
+  Synth.add(out, Synth.tone(Synth.note(10), 0.15, Wave.square, volume = 0.14, decay = 12.0), at = 0.0)
+  Synth.add(out, Synth.tone(Synth.note(17), 0.25, Wave.square, volume = 0.14, decay = 9.0), at = 0.08)
+  Sound.ofSamples(out)
+}
+val shieldPing = Sound.ofSamples(Synth.tone(Synth.note(31), 0.3, Wave.sine, volume = 0.3, decay = 12.0))
 // The round over: three notes down, or up for a new best.
 fun fanfare(steps : List<int>) : Sound {
   val out = Synth.silence(1.2)
@@ -319,8 +429,10 @@ class Player(val viewer : Viewer, id : int, name : string) : Ship(worldSize / 2,
   var engine : Voice? = null
   var shotReload = 0.0
   var bonusShown = 0.0
-  // A stat just won ("+1 turn", "+5 speed"), shown beside the stats a moment.
+  // A stat just won ("+1 turn", "+5 speed"), or a powerup, shown beside the stats a moment, in the
+  // colour of its orb.
   var gained = ""
+  var gainedTint = Color(120, 255, 150)
   var gainedShown = 0.0
   // Flown by the mouse since a click, until a key is pressed or the controller is used.
   var byMouse = false
@@ -389,11 +501,15 @@ fun restart() {
     val (px, py) = i == 0 ? Pair(middle, middle) : somewhereFrom(middle, middle, 250.0, 500.0)
     p.place(px, py, -Math.pi / 2)
     p.boosts.clear()
+    p.powers.clear()
+    p.shield = 0
+    p.shieldCharge = 0.0
     p.hurt = 0.0
     p.bonusShown = 0.0
     p.gainedShown = 0.0
     for (k in 0..<p.stats.size) { p.stats[k] = 50 }
   }
+  scatterPowerups()
   for (o in orbList) { o.hum?.stop() }
   orbList.clear()
   for (i in 0..<orbCount) {
@@ -489,6 +605,37 @@ fun putBack(fromX : float, fromY : float, stat : int) {
   o.hum = hums[o.stat].playAt(o.x, o.y, volume = 0.35, loop = true, near = 60, far = 700)
 }
 
+// The powerups, five of each, laid about as the orbs are; none held.
+fun scatterPowerups() {
+  powerList.clear()
+  val middle = worldSize / 2
+  for (kind in 0..<powerNames.size) {
+    for (i in 0..<powerCount) {
+      val a = random() * Math.pi * 2
+      val r = 300 + random() * 10400
+      powerList.add(Powerup(middle + Math.cos(a) * r, middle + Math.sin(a) * r, kind))
+    }
+  }
+}
+
+// A ship killed drops the powerups it holds near (fromX, fromY), as orbs are dropped, and its shield
+// with them.
+fun dropPowers(s : Ship) {
+  for (kind in s.powers) {
+    val taken = powerList.filter { it.taken and it.kind == kind }
+    if (taken.isEmpty()) { continue }
+    val u = taken[(random() * taken.size).toInt() % taken.size]
+    val (ux, uy) = somewhereFrom(s.x, s.y, 100.0, 2 * fireRange)
+    u.x = ux
+    u.y = uy
+    u.taken = false
+  }
+  s.powers.clear()
+  s.shield = 0
+  s.shieldCharge = 0.0
+  s.wounds = 0
+}
+
 // Every ship: the players', then the raiders'.
 fun allShips() : List<Ship> {
   val all : List<Ship> = []
@@ -539,14 +686,72 @@ fun nearestOrb(px : float, py : float, within : float) : Orb? {
   return found
 }
 
+// The powerup left nearest (px, py) within `within` of it, or null with none.
+fun nearestPower(px : float, py : float, within : float) : Powerup? {
+  var found : Powerup? = null
+  var least = within * within
+  for (u in powerList) {
+    if (u.taken) { continue }
+    val d = (u.x - px) * (u.x - px) + (u.y - py) * (u.y - py)
+    if (d < least) {
+      found = u
+      least = d
+    }
+  }
+  return found
+}
+
 // Two points nearer than `within`.
 fun near(ax : float, ay : float, bx : float, by : float, within : float) : bool => (ax - bx) * (ax - bx) + (ay - by) * (ay - by) < within * within
 
 // A ship hit, by a shot or a raider flying into it, `by` the ship that did it. Holding orbs, it gives
 // one up, put somewhere at random, and is thrown; holding none, a player's ship is sent far off, as a
 // raider comes, and a raider is ended, in a burst (a player who ends one wins the round more time).
-// Then a moment's grace.
+// Then a moment's grace. With its shield up, a layer takes the hit instead, and it is pushed a
+// little: no grace, each shot a layer. Any hit begins the shield's charging again from nothing.
 fun hit(s : Ship, fromX : float, fromY : float, push : float, by : int) {
+  s.shieldCharge = 0.0
+  if (s.shield > 0) {
+    s.shield -= 1
+    s.shieldFlash = 0.35
+    s.bumped = 0.3
+    val dx = s.x - fromX
+    val dy = s.y - fromY
+    val d = Math.max(1.0, Math.sqrt(dx * dx + dy * dy))
+    s.vx += dx / d * push * 0.3
+    s.vy += dy / d * push * 0.3
+    if (s is Player) {
+      shieldPing.play(volume = 0.9)
+      s.input.pad?.rumble(0.3, 0.3, 0.1)
+    } else {
+      shieldPing.playAt(s.x, s.y, volume = 0.7, near = 150, far = 1500)
+    }
+    return
+  }
+  // Its health holds the hit off, until it has taken one more than it has health: then the hit
+  // goes home, and the count begins again.
+  if (s.wounds < s.healths()) {
+    s.wounds += 1
+    s.bumped = 0.3
+    val dx = s.x - fromX
+    val dy = s.y - fromY
+    val d = Math.max(1.0, Math.sqrt(dx * dx + dy * dy))
+    s.vx += dx / d * push * 0.5
+    s.vy += dy / d * push * 0.5
+    for (k in 0..<8) {
+      val a = random() * Math.pi * 2
+      val v = 80 + random() * 200
+      puffs.add(Puff(s.x, s.y, s.vx * 0.3 + Math.cos(a) * v, s.vy * 0.3 + Math.sin(a) * v, 0.25 + random() * 0.25, s.id))
+    }
+    if (s is Player) {
+      thump.play(volume = 0.5, pitch = 1.5)
+      s.input.pad?.rumble(0.4, 0.4, 0.12)
+    } else {
+      thump.playAt(s.x, s.y, volume = 0.4, pitch = 1.5, near = 150, far = 1500)
+    }
+    return
+  }
+  s.wounds = 0
   s.hurt = 1.5
   if (s.held() > 0) {
     // An orb lost, one at random, and what it added with it, dropped near.
@@ -559,15 +764,18 @@ fun hit(s : Ship, fromX : float, fromY : float, push : float, by : int) {
     s.vy += dy / d * push
   } else if (s is Player) {
     reward(by, s)
+    dropPowers(s)
     // Dying costs it one of a stat, at random.
     val lost = anyStat()
     s.change(lost, -1)
     s.gained = "-1 " + statNames[lost]
+    s.gainedTint = statTints[lost]
     s.gainedShown = 2.0
     val (px, py) = somewhereFrom(fromX, fromY, 1600.0, 3400.0)
     s.place(px, py, Math.atan2(fromY - py, fromX - px))
   } else {
     reward(by, s)
+    dropPowers(s)
     s.gone = true
     for (k in 0..<40) {
       val a = random() * Math.pi * 2
@@ -604,6 +812,7 @@ fun reward(by : int, killed : Ship) {
   killer!!.change(which, 1)
   if (killer is Player) {
     killer.gained = "+1 " + statNames[which]
+    killer.gainedTint = statTints[which]
     killer.gainedShown = 2.0
   }
 }
@@ -622,9 +831,39 @@ fun coast(s : Ship, dt : float) {
   s.x = Math.max(0.0, Math.min(worldSize, s.x))
   s.y = Math.max(0.0, Math.min(worldSize, s.y))
   if (s.hurt > 0.0) { s.hurt -= dt }
+  if (s.bumped > 0.0) { s.bumped -= dt }
+  if (s.shieldFlash > 0.0) { s.shieldFlash -= dt }
+  // Its shield charged again, a layer each recharge() seconds, up to a layer for each held.
+  val layers = s.layers()
+  if (s.shield > layers) { s.shield = layers }
+  if (s.shield < layers) {
+    s.shieldCharge += dt
+    if (s.shieldCharge >= s.recharge()) {
+      s.shield += 1
+      s.shieldCharge = 0.0
+    }
+  } else {
+    s.shieldCharge = 0.0
+  }
   if (over) { return }
+  for (u in powerList) {
+    if (!u.taken and near(u.x, u.y, s.x, s.y, 40.0 * s.size())) {
+      u.taken = true
+      s.powers.add(u.kind)
+      if (u.kind == 1) { s.shield += 1 }   // its layer charged as it is taken
+      if (s is Player) {
+        s.gained = "+1 " + powerNames[u.kind]
+        s.gainedTint = powerTints[u.kind]
+        s.gainedShown = 2.0
+        powerSound.play(volume = 0.9)
+        s.input.pad?.rumble(0.3, 0.2, 0.1)
+      } else {
+        powerSound.playAt(s.x, s.y, volume = 0.6, near = 150, far = 1500)
+      }
+    }
+  }
   for (o in orbList) {
-    if (!o.taken and near(o.x, o.y, s.x, s.y, 40.0)) {
+    if (!o.taken and near(o.x, o.y, s.x, s.y, 40.0 * s.size())) {
       o.taken = true
       val which = o.stat
       s.boosts.add(which)
@@ -634,6 +873,7 @@ fun coast(s : Ship, dt : float) {
         timeLeft += timeBonus * 60
         s.bonusShown = 1.2
         s.gained = "+%d %s".format(orbBoost, statNames[which])
+        s.gainedTint = statTints[which]
         s.gainedShown = 2.0
         chime.play(pitch = Math.pow(2.0, (s.held() % 13) / 12.0), pan = 0.0)
         sparkle.play(pitch = Math.pow(2.0, (s.held() % 13) / 12.0), volume = 0.8)
@@ -643,11 +883,27 @@ fun coast(s : Ship, dt : float) {
   }
 }
 
-// A shot fired by ship s, from its nose.
+// A shot fired by ship s, from its nose: one, and one more beside them for each gun it holds, side by
+// side, 12 apart.
+// How far to the side of a ship's middle its shot `i` of `shots` leaves, to its left less, to its
+// right more: alike on both sides, 12 apart, closer with more of them, never wider than the ship.
+fun shotSide(i : int, shots : int) : float => shots < 2 ? 0.0 : (i - (shots - 1) / 2.0) * Math.min(12.0, 28.0 / (shots - 1))
+// Where along a ship from its middle its barrel for shot `i` begins: the farther to the side, the
+// farther back, as the ship's own sides go, so that the barrels' ends make a point as its nose does,
+// the middle ones farthest out. A shot leaves from the barrel's end, barrelLength on; with no gun,
+// from the nose.
+fun barrelFrom(i : int, shots : int) : float => 12.0 - 1.6 * Math.abs(shotSide(i, shots))
+fun shotFrom(i : int, shots : int) : float => shots < 2 ? 20.0 : barrelFrom(i, shots) + barrelLength
+
 fun shoot(s : Ship) {
   val nx = Math.cos(s.angle)
   val ny = Math.sin(s.angle)
-  bullets.add(Bullet(s.x + nx * 20, s.y + ny * 20, s.vx + nx * bulletSpeed, s.vy + ny * bulletSpeed, 1.6, s.id))
+  val shots = s.guns() + 1
+  for (i in 0..<shots) {
+    val side = shotSide(i, shots) * s.size()
+    val nose = shotFrom(i, shots) * s.size()
+    bullets.add(Bullet(s.x + nx * nose - ny * side, s.y + ny * nose + nx * side, s.vx + nx * bulletSpeed, s.vy + ny * bulletSpeed, 1.6, s.id))
+  }
 }
 
 // The raiders fly as the ships do, turning no faster and thrusting the same way. Each hunts the
@@ -675,8 +931,23 @@ fun moveRaiders(dt : float) {
       // taken, it hunts any ship it sees, to win orbs back; seeing nothing, it explores: to somewhere
       // at random, and on.
       var prey : Ship? = target != null and near(target!!.x, target!!.y, r.x, r.y, fightRange) ? target : null
+      // The nearest it sees of the orbs and the powerups, gathered alike.
       val orb = prey == null ? nearestOrb(r.x, r.y, fightRange) : null
-      if (prey == null and orb == null and orbList.all { it.taken }) { prey = nearestShip(r.x, r.y, r, fightRange) }
+      val power = prey == null ? nearestPower(r.x, r.y, fightRange) : null
+      var goX = 0.0
+      var goY = 0.0
+      var gathering = false
+      if (orb != null) {
+        goX = orb!!.x
+        goY = orb!!.y
+        gathering = true
+      }
+      if (power != null and (!gathering or (power!!.x - r.x) * (power!!.x - r.x) + (power!!.y - r.y) * (power!!.y - r.y) < (goX - r.x) * (goX - r.x) + (goY - r.y) * (goY - r.y))) {
+        goX = power!!.x
+        goY = power!!.y
+        gathering = true
+      }
+      if (prey == null and !gathering and orbList.all { it.taken }) { prey = nearestShip(r.x, r.y, r, fightRange) }
       val hunting = prey != null
       var d = 0.0
       var ax = 0.0
@@ -689,9 +960,9 @@ fun moveRaiders(dt : float) {
         val lead = d / bulletSpeed
         ax = dx + (t.vx - r.vx) * lead
         ay = dy + (t.vy - r.vy) * lead
-      } else if (orb != null) {
-        ax = orb!!.x - r.x
-        ay = orb!!.y - r.y
+      } else if (gathering) {
+        ax = goX - r.x
+        ay = goY - r.y
       } else {
         r.wanderTime -= dt
         if (r.wanderTime <= 0.0 or near(r.x, r.y, r.wanderX, r.wanderY, 150.0)) {
@@ -729,13 +1000,13 @@ fun moveRaiders(dt : float) {
       r.vx += Math.cos(r.angle) * raiderThrust * r.acceleration() * dt
       r.vy += Math.sin(r.angle) * raiderThrust * r.acceleration() * dt
       val back = r.angle + Math.pi + (random() - 0.5) * 0.6
-      puffs.add(Puff(r.x - Math.cos(r.angle) * 14, r.y - Math.sin(r.angle) * 14, r.vx + Math.cos(back) * 260, r.vy + Math.sin(back) * 260, 0.3 + random() * 0.2, r.id))
+      puffs.add(Puff(r.x - Math.cos(r.angle) * 14 * r.size(), r.y - Math.sin(r.angle) * 14 * r.size(), r.vx + Math.cos(back) * 260, r.vy + Math.sin(back) * 260, 0.3 + random() * 0.2, r.id))
     }
     coast(r, dt)
     // Flying into a player hits it.
     if (!over) {
       for (p in players) {
-        if (p.hurt <= 0.0 and near(r.x, r.y, p.x, p.y, 30.0)) {
+        if (p.hurt <= 0.0 and p.bumped <= 0.0 and near(r.x, r.y, p.x, p.y, 15.0 * (r.size() + p.size()))) {
           val dx = p.x - r.x
           val dy = p.y - r.y
           val d = Math.max(1.0, Math.sqrt(dx * dx + dy * dy))
@@ -758,7 +1029,7 @@ fun moveBullets(dt : float) {
     b.life -= dt
     if (over or b.life <= 0.0) { continue }
     for (s in allShips()) {
-      if (b.life > 0.0 and s.id != b.owner and !s.gone and s.hurt <= 0.0 and near(b.x, b.y, s.x, s.y, s is Player ? 22.0 : 26.0)) {
+      if (b.life > 0.0 and s.id != b.owner and !s.gone and s.hurt <= 0.0 and near(b.x, b.y, s.x, s.y, (s is Player ? 22.0 : 26.0) * s.size())) {
         hit(s, b.x - b.vx * dt, b.y - b.vy * dt, 200.0, b.owner)
         b.life = 0.0
       }
@@ -828,7 +1099,7 @@ fun stepPlayer(p : Player, dt : float) {
       for (k in 0..<3) {
         val spread = (random() - 0.5) * 0.6
         val back = p.angle + Math.pi + spread
-        puffs.add(Puff(p.x - Math.cos(p.angle) * 14, p.y - Math.sin(p.angle) * 14, p.vx + Math.cos(back) * 260, p.vy + Math.sin(back) * 260, 0.35 + random() * 0.25, p.id))
+        puffs.add(Puff(p.x - Math.cos(p.angle) * 14 * p.size(), p.y - Math.sin(p.angle) * 14 * p.size(), p.vx + Math.cos(back) * 260, p.vy + Math.sin(back) * 260, 0.35 + random() * 0.25, p.id))
       }
     }
   }
@@ -937,23 +1208,58 @@ fun centred(canvas : Canvas, text : string, font : Font, width : int, y : int) {
   canvas.drawString(text, (width - font.width(text, 1)) / 2, y + font.ascent(1) / 2)
 }
 
-// Round a ship at (px, py), a light in orbit for each orb it holds, in the colour of its stat.
-fun orbits(px : float, py : float, held : view List<int>, time : float) {
+// Round a ship at (px, py), a light in orbit for each orb it holds, in the colour of its stat, each
+// orbit in a shell round the ship, never nearer than shellInner nor farther than shellOuter, so that
+// the ship, and the way it faces, is never hidden.
+val shellInner = 30.0
+val shellOuter = 66.0
+fun orbits(px : float, py : float, held : view List<int>, time : float, size : float = 1.0) {
+  val inner = shellInner * size     // the shell as large as the ship
+  val outer = shellOuter * size
   for (k in 0..<held.size) {
-    // Each orbit an ellipse of its own size, tilt, speed and way round, the light a bright head
-    // and a fainter one just behind it.
-    val radius = 30.0 + (k % 6) * 7.0
-    val squash = 0.45 + (k * 0.37 % 1.0) * 0.5
+    // Each orbit an ellipse of its own size, roundness, tilt, speed and way round, its middle a
+    // little off the ship's: its long half-axis a, its short b, its middle moved by c, so that it
+    // comes no nearer than b - c and goes no farther than a + c. The light a bright head and a
+    // fainter one just behind it.
+    val a = inner + 6.0 + (k % 6) * 0.2 * (outer - inner - 6.0)
+    val b = inner + (a - inner) * (k * 0.37 % 1.0)
+    val c = Math.min(b - inner, outer - a) * (k * 0.53 % 1.0)
     val tilt = k * 2.39996
     val speed = (1.6 + (k * 0.61 % 1.0) * 1.6) * (k % 2 == 0 ? 1.0 : -1.0)
     val tint = statTints[held[k]]
     for (behind in 0..<2) {
       val t = time * speed + k * 1.7 - behind * 0.18 * speed
-      val ox = Math.cos(t) * radius
-      val oy = Math.sin(t) * radius * squash
+      val ox = Math.cos(t) * a + c
+      val oy = Math.sin(t) * b
       rings.add(px + ox * Math.cos(tilt) - oy * Math.sin(tilt), py + ox * Math.sin(tilt) + oy * Math.cos(tilt), behind == 0 ? 7.0 : 5.0,
                 Color(tint.red, tint.green, tint.blue, behind == 0 ? 255 : 110))
     }
+  }
+}
+
+// A ship's guns, a barrel where each of its shots leaves, side by side as shoot() fires them and so
+// always alike on both sides, each past the nose, the middle ones farthest, as the ship's sides make
+// its point (barrelFrom). None with no gun held.
+fun barrels(world : View2D, s : Ship, sx : float, sy : float, angle : float, mine : bool) {
+  val shots = s.guns() + 1
+  if (shots < 2) { return }
+  val size = s.size()
+  val fx = Math.cos(angle)
+  val fy = Math.sin(angle)
+  for (i in 0..<shots) {
+    val back = barrelFrom(i, shots) * size
+    val along = shotSide(i, shots) * size
+    world.sprite(mine ? barrel : raiderBarrel, sx + fx * back - fy * along, sy + fy * back + fx * along, angle = angle, scale = size)
+  }
+}
+
+// Round a ship, a shimmering ring for each layer of its shield charged (shieldMarks); bright a
+// moment after a layer takes a shot.
+fun shieldRings(px : float, py : float, s : Ship, time : float) {
+  val flash = Math.max(0.0, s.shieldFlash) / 0.35
+  for (k in 0..<s.shield) {
+    val radius = (27.0 + k * 6.0) * s.size()
+    shieldMarks.add(px, py, radius / 0.45, Color(190, 215, 255, (150 + 105 * flash).toInt()), frame = s.id * 7 + k)
   }
 }
 
@@ -999,11 +1305,12 @@ fun bestShips(canvas : Canvas, width : int, me : Player) {
   }
   for ((i, row) in rows.withIndex()) {
     val y = i < stats ? 40 + i * 18 : rankTop + (i - stats + 1) * 18
-    canvas.color = Color(170, 178, 190)
+    // A stat's row, its name and how much, in the colour of its orbs.
+    canvas.color = i < stats ? statTints[i] : Color(170, 178, 190)
     canvas.drawString(row[0], left, y)
     canvas.color = kinds[i] == 2 ? Color(150, 210, 255) : (kinds[i] == 1 ? Color(255, 235, 150) : Color(255, 200, 180))
     canvas.drawString(row[1], left + w0 + gap, y)
-    canvas.color = Color(235, 235, 255)
+    canvas.color = i < stats ? statTints[i] : Color(235, 235, 255)
     canvas.drawString(row[2], left + w0 + w1 + 2 * gap + w2 - small.width(row[2], 1), y)
   }
   canvas.color = Color(201, 209, 217)
@@ -1047,6 +1354,11 @@ fun draw(canvas : Canvas, blend : float, viewer : Viewer) {
     if (!o.taken and inSight(box, o.x, o.y, 80.0)) { orbs.add(o.x, o.y, 76.0, o.tint, frame = i) }
   }
   world.marks(orbs)
+  for (m in powerMarks) { m.clear() }
+  for ((i, u) in powerList.withIndex()) {
+    if (!u.taken and inSight(box, u.x, u.y, 80.0)) { powerMarks[u.kind].add(u.x, u.y, 70.0, powerTints[u.kind], frame = i) }
+  }
+  for (m in powerMarks) { world.marks(m) }
   exhaust.clear()
   for (p in puffs) {
     if (!inSight(box, p.x, p.y, 30.0)) { continue }
@@ -1073,16 +1385,20 @@ fun draw(canvas : Canvas, blend : float, viewer : Viewer) {
   world.marks(bulletMarks)
   world.marks(shotMarks)
   rings.clear()
+  shieldMarks.clear()
   for (s in allShips()) {
     // Blinking while just hit.
     if (s.hurt > 0.0 and (s.hurt * 10).toInt() % 2 == 1) { continue }
     val sx = s.drawnX(blend)
     val sy = s.drawnY(blend)
-    if (!inSight(box, sx, sy, 80.0)) { continue }       // the ship and its orbits' widest
-    world.sprite(s === me ? ship : raiderSprite, sx, sy, angle = s.drawnAngle(blend))
-    orbits(sx, sy, s.boosts, time)
+    if (!inSight(box, sx, sy, 80.0 * s.size())) { continue }       // the ship and its orbits' widest
+    world.sprite(s === me ? ship : raiderSprite, sx, sy, angle = s.drawnAngle(blend), scale = s.size())
+    barrels(world, s, sx, sy, s.drawnAngle(blend), s === me)
+    orbits(sx, sy, s.boosts, time, s.size())
+    shieldRings(sx, sy, s, time)
   }
   world.marks(rings)
+  world.marks(shieldMarks)
 
   // The canvas's own text, on the screen.
   canvas.color = Color(201, 209, 217)
@@ -1094,14 +1410,44 @@ fun draw(canvas : Canvas, blend : float, viewer : Viewer) {
     canvas.drawString("+%d s".format(timeBonus), 22 + small.width(status, 1), 22)
     canvas.color = Color(201, 209, 217)
   }
-  // The viewer's own stats under it, and a stat just won beside them.
+  // The viewer's own stats under it, each in the colour of its orbs, and a stat just won beside them.
   // Each with what its orbs add, where they add any: "turn 55 (+10)".
-  val statLine = (0..<statNames.size).map { k -> me.boostOf(k) > 0 ? "%s %d (+%d)".format(statNames[k], me.stat(k), me.boostOf(k)) : "%s %d".format(statNames[k], me.stat(k)) }.join("   ")
-  canvas.drawString(statLine, 12, 40)
+  var statX = 12
+  for (k in 0..<statNames.size) {
+    val one = me.boostOf(k) > 0 ? "%s %d (+%d)".format(statNames[k], me.stat(k), me.boostOf(k)) : "%s %d".format(statNames[k], me.stat(k))
+    canvas.color = statTints[k]
+    canvas.drawString(one, statX, 40)
+    statX += small.width(one + "   ", 1)
+  }
   if (me.gainedShown > 0.0) {
     val fade = (255 * Math.min(1.0, me.gainedShown)).toInt()
-    canvas.color = me.gained.startsWith("-") ? Color(255, 120, 100, fade) : Color(120, 255, 150, fade)
-    canvas.drawString(me.gained, 22 + small.width(statLine, 1), 40)
+    canvas.color = Color(me.gainedTint.red, me.gainedTint.green, me.gainedTint.blue, fade)
+    canvas.drawString(me.gained, statX + 10, 40)
+  }
+  canvas.color = Color(201, 209, 217)
+  // The powerups it holds: its guns and its shield, and when the next layer is charged.
+  if (me.powers.size > 0) {
+    // Each in the colour of its powerup.
+    var powerX = 12
+    val g = me.guns()
+    if (g > 0) {
+      val one = "guns %d (%d shots)".format(g, g + 1)
+      canvas.color = powerTints[0]
+      canvas.drawString(one, powerX, 58)
+      powerX += small.width(one + "   ", 1)
+    }
+    val l = me.layers()
+    if (l > 0) {
+      val one = me.shield < l ? "shield %d of %d, the next in %d s".format(me.shield, l, Math.ceil(me.recharge() - me.shieldCharge).toInt()) : "shield %d of %d".format(me.shield, l)
+      canvas.color = powerTints[1]
+      canvas.drawString(one, powerX, 58)
+      powerX += small.width(one + "   ", 1)
+    }
+    val h = me.healths()
+    if (h > 0) {
+      canvas.color = powerTints[2]
+      canvas.drawString("health %d (%d of %d hits taken)".format(h, me.wounds, h + 1), powerX, 58)
+    }
     canvas.color = Color(201, 209, 217)
   }
   bestShips(canvas, width, me)
@@ -1366,6 +1712,8 @@ fun loadSave(f : FilePath) : bool {
       if (!namesTaken.add(p.name)) { p.name = newName() }
       for (k in 0..<p.stats.size) { p.stats[k] = 50 }
       p.boosts.clear()
+      p.powers.clear()
+      p.shield = 0
       val (px, py) = somewhereFrom(middle, middle, 250.0, 500.0)
       p.place(px, py, -Math.pi / 2)
     }
@@ -1420,7 +1768,8 @@ val seats : List<view Map<string, any?>> = []
 var saveIn = 0   // steps until the round is written again
 
 fun shipKept(s : Ship) : Map<string, any?> {
-  val kept : Map<string, any?> = {"id": s.id, "name": s.name, "x": s.x, "y": s.y, "angle": s.angle, "vx": s.vx, "vy": s.vy, "stats": s.stats, "boosts": s.boosts}
+  val kept : Map<string, any?> = {"id": s.id, "name": s.name, "x": s.x, "y": s.y, "angle": s.angle, "vx": s.vx, "vy": s.vy, "stats": s.stats, "boosts": s.boosts,
+                                 "powers": s.powers, "shield": s.shield, "wounds": s.wounds}
   return kept
 }
 // A player kept: as any ship, and its sound levels.
@@ -1449,6 +1798,13 @@ fun putKept(s : Ship, kept : view Map<string, any?>) {
   for (b in wholes(kept["boosts"])) {
     if (b >= 0 and b < statNames.size) { s.boosts.add(b) }
   }
+  s.powers.clear()
+  for (k in wholes(kept["powers"])) {
+    if (k >= 0 and k < powerNames.size) { s.powers.add(k) }
+  }
+  s.shield = Math.max(0, Math.min(s.layers(), whole(kept["shield"])))
+  s.wounds = Math.max(0, Math.min(s.healths(), whole(kept["wounds"])))
+  s.shieldCharge = 0.0
 }
 
 fun saveRound() {
@@ -1483,7 +1839,13 @@ fun roundKept() : Map<string, any?> {
     val one : List<any?> = [o.x, o.y, o.stat, o.taken]
     orbsKept.add(one)
   }
-  val round : Map<string, any?> = {"timeLeft": timeLeft, "over": over, "spare": spare, "nextShip": nextShip, "players": kept, "raiders": hunting, "orbs": orbsKept}
+  val powersKept : List<any?> = []
+  for (u in powerList) {
+    val one : List<any?> = [u.x, u.y, u.kind, u.taken]
+    powersKept.add(one)
+  }
+  val round : Map<string, any?> = {"timeLeft": timeLeft, "over": over, "spare": spare, "nextShip": nextShip, "players": kept, "raiders": hunting, "orbs": orbsKept,
+                                   "powerups": powersKept}
   return round
 }
 
@@ -1516,6 +1878,26 @@ fun loadRoundFrom(f : FilePath) : bool {
         val orb = Orb(number(one[0]), number(one[1]), stat, one[3] == true)
         if (!orb.taken and !over) { orb.hum = hums[orb.stat].playAt(orb.x, orb.y, volume = 0.35, loop = true, near = 60, far = 700) }
         orbList.add(orb)
+      }
+    }
+    // The powerups, where it kept them.
+    powerList.clear()
+    val powersRead = round["powerups"]
+    if (powersRead is List) {
+      for (one in powersRead) {
+        if (!(one is List) or one.size < 4) { continue }
+        val kind = whole(one[2])
+        if (kind < 0 or kind >= powerNames.size) { continue }
+        powerList.add(Powerup(number(one[0]), number(one[1]), kind, one[3] == true))
+      }
+    }
+    // A round kept before a kind of powerup was made has five of it laid about, as a new round has.
+    val middle = worldSize / 2
+    for (kind in 0..<powerNames.size) {
+      for (i in powerList.count { it.kind == kind }..<powerCount) {
+        val a = random() * Math.pi * 2
+        val r = 300 + random() * 10400
+        powerList.add(Powerup(middle + Math.cos(a) * r, middle + Math.sin(a) * r, kind))
       }
     }
     val raidersRead = round["raiders"]
