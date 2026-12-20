@@ -296,7 +296,7 @@ music.play(loop = true, bus = Bus.music)
 
 // ---- The players: one for each browser on the game (served), or the window's one ----
 
-class Player(val viewer : Viewer, id : int) : Ship(worldSize / 2, worldSize / 2, -Math.pi / 2, id, newName()) {
+class Player(val viewer : Viewer, id : int, name : string) : Ship(worldSize / 2, worldSize / 2, -Math.pi / 2, id, name) {
   val input = viewer.input
   val turn = input.stick("turn", Binding.wasd + Binding.arrows + Binding.leftStick + Binding.dpad)
   val thrust = input.action("thrust", [Binding.key(KeyCode.w), Binding.key(KeyCode.up), Binding.pad(PadButton.south)])
@@ -375,6 +375,8 @@ fun restart() {
     orbList.add(orb)
   }
   raiders.clear()
+  seats.clear()
+  saveIn = 0
   // The players keep theirs.
   namesTaken.clear()
   for (p in players) { namesTaken.add(p.name) }
@@ -382,9 +384,18 @@ fun restart() {
   addRaider(middle, middle, players.isEmpty() ? 0 : players[0].id, null)
 }
 
-// A browser come to the game: a player more, near the middle, in the round as it is.
+// A browser come to the game: a player more, near the middle, in the round as it is; or, where a
+// player is kept waiting (one gone, or read back with the round), that player, as they were.
 fun join(viewer : Viewer) {
-  val p = Player(viewer, nextShip)
+  if (seats.size > 0) {
+    val kept = seats.removeAt(0)
+    val n = kept["name"]
+    val back = Player(viewer, whole(kept["id"]), n is string ? n : newName())
+    putKept(back, kept)
+    players.add(back)
+    return
+  }
+  val p = Player(viewer, nextShip, newName())
   nextShip += 1
   val middle = worldSize / 2
   val (px, py) = players.isEmpty() ? Pair(middle, middle) : somewhereFrom(middle, middle, 250.0, 500.0)
@@ -805,6 +816,11 @@ fun noteGap() {
 fun step() {
   val dt = game.clock.stepSeconds
   noteGap()
+  saveIn -= 1
+  if (saveIn <= 0) {
+    saveRound()
+    saveIn = 5 * 60
+  }
   updatePause()
   for (p in puffs) {
     p.x += p.vx * dt
@@ -1056,13 +1072,143 @@ fun draw(canvas : Canvas, blend : float, viewer : Viewer) {
   }
 }
 
-restart()
+// ---- The round kept between runs ----
+// Written every 5 s and as the game ends, read back as it starts: a game stopped (ff serve started
+// again, every browser gone) goes on as it was, its orbs, raiders and time, and its players kept as
+// seats, the first browser to come taking the first. A new round (Enter, a click) begins afresh. Kept
+// as round.json beside the game's settings (.config/drift in the home folder on Linux, drift in %APPDATA% on Windows).
+val roundFile : FilePath? = game.settings.file?.parent?.resolve("round.json")
+// Players not here: a browser gone, or read back with the round, each as shipKept made it.
+val seats : List<view Map<string, any?>> = []
+var saveIn = 0   // steps until the round is written again
+
+fun shipKept(s : Ship) : Map<string, any?> {
+  val kept : Map<string, any?> = {"id": s.id, "name": s.name, "x": s.x, "y": s.y, "angle": s.angle, "vx": s.vx, "vy": s.vy, "stats": s.stats, "boosts": s.boosts}
+  return kept
+}
+fun number(v : any?) : float => v is int ? v.toFloat() : (v is float ? v : 0.0)
+fun whole(v : any?) : int => v is int ? v : (v is float ? v.toInt() : 0)
+fun wholes(v : any?) : List<int> {
+  val out : List<int> = []
+  if (v is List) {
+    for (x in v) { out.add(whole(x)) }
+  }
+  return out
+}
+// A ship put as it was kept: where, its way and speed, its stats and the orbs it holds.
+fun putKept(s : Ship, kept : view Map<string, any?>) {
+  s.place(number(kept["x"]), number(kept["y"]), number(kept["angle"]))
+  s.vx = number(kept["vx"])
+  s.vy = number(kept["vy"])
+  val read = wholes(kept["stats"])
+  for (k in 0..<Math.min(read.size, s.stats.size)) { s.stats[k] = Math.max(1, read[k]) }
+  s.boosts.clear()
+  for (b in wholes(kept["boosts"])) {
+    if (b >= 0 and b < statNames.size) { s.boosts.add(b) }
+  }
+}
+
+fun saveRound() {
+  val f = roundFile ?: return
+  val kept : List<any?> = []
+  for (p in players) { kept.add(shipKept(p)) }
+  for (s in seats) { kept.add(s) }
+  val hunting : List<any?> = []
+  for (r in raiders) {
+    if (r.gone) { continue }
+    val k = shipKept(r)
+    k["target"] = r.target
+    hunting.add(k)
+  }
+  val orbsKept : List<any?> = []
+  for (o in orbList) {
+    val one : List<any?> = [o.x, o.y, o.stat, o.taken]
+    orbsKept.add(one)
+  }
+  val round : Map<string, any?> = {"timeLeft": timeLeft, "over": over, "spare": spare, "nextShip": nextShip, "players": kept, "raiders": hunting, "orbs": orbsKept}
+  try {
+    f.parent!!.mkdir()
+    val fresh = f.parent!!.resolve("round.json.new")
+    fresh.writeText(Json.write(round))
+    fresh.moveTo(f, overwrite = true)
+    // The best too, which the game would keep only as it quits, not when its process is ended.
+    if (game.settings.changed) { game.settings.save() }
+  } catch (e : IOException) {
+    try { Program.errors.println("drift: the round could not be kept: ${e.message}") } catch (e2 : IOException) { }
+  }
+}
+
+// The round read back, where one was kept; false where there is none (or it cannot be read).
+fun loadRound() : bool {
+  val f = roundFile ?: return false
+  if (!f.exists()) { return false }
+  try {
+    val round = Json.read<Map<string, any?>>(f.readText())
+    for (o in orbList) { o.hum?.stop() }
+    orbList.clear()
+    raiders.clear()
+    bullets.clear()
+    seats.clear()
+    namesTaken.clear()
+    timeLeft = whole(round["timeLeft"])
+    over = round["over"] == true
+    spare = whole(round["spare"])
+    nextShip = Math.max(1, whole(round["nextShip"]))
+    val orbsRead = round["orbs"]
+    if (orbsRead is List) {
+      for (one in orbsRead) {
+        if (!(one is List) or one.size < 4) { continue }
+        val stat = whole(one[2])
+        if (stat < 0 or stat >= statTints.size) { continue }
+        val orb = Orb(number(one[0]), number(one[1]), stat, one[3] == true)
+        if (!orb.taken and !over) { orb.hum = hums[orb.stat].playAt(orb.x, orb.y, volume = 0.35, loop = true, near = 60, far = 700) }
+        orbList.add(orb)
+      }
+    }
+    val raidersRead = round["raiders"]
+    if (raidersRead is List) {
+      for (one in raidersRead) {
+        if (!(one is Map)) { continue }
+        val kept = one as Map<string, any?>
+        val n = kept["name"]
+        val r = Raider(0.0, 0.0, 0.0, whole(kept["id"]), whole(kept["target"]), n is string ? n : newName())
+        putKept(r, kept)
+        r.wanderX = r.x
+        r.wanderY = r.y
+        r.reload = 1.0 + random() * 2.0
+        raiders.add(r)
+        namesTaken.add(r.name)
+      }
+    }
+    val playersRead = round["players"]
+    if (playersRead is List) {
+      for (one in playersRead) {
+        if (!(one is Map)) { continue }
+        val kept = one as Map<string, any?>
+        seats.add(kept)
+        val n = kept["name"]
+        if (n is string) { namesTaken.add(n) }
+      }
+    }
+    return orbList.size > 0
+  } catch (e : Exception) {
+    try { Program.errors.println("drift: the round kept in $f cannot be read (${e.message}): a new one begins") } catch (e2 : IOException) { }
+    return false
+  }
+}
+
+if (!loadRound()) { restart() }
 
 game.served { viewer -> join(viewer) }
 game.left { viewer ->
+  // Kept, to come back to as they were.
+  for (p in players) {
+    if (p.viewer === viewer) { seats.add(shipKept(p)) }
+  }
   players.removeIf { it.viewer === viewer }
   if (players.size == 1) { players[0].bonusShown = 0.0 }
 }
+game.onQuit = { saveRound() }
 game.whilePaused = {
   lastStepAt = 0          // a pause is not a hold-up
   updatePause()
