@@ -1,0 +1,335 @@
+// Which shapes are near which (Frostfang's physics): a tree of upright boxes, each branch's box around its two
+// below, so that what is near a box is found without looking at the rest. A leaf's box is larger than its shape,
+// so that a shape moving a little stays in it and the tree is as it was.
+internal class BoxTree {
+  // Each node's box: left, top, right and bottom in turn.
+  internal val boxes : List<float> = []
+  private val above : List<int> = []
+  // A branch's two below; a leaf's are -1.
+  private val left : List<int> = []
+  private val right : List<int> = []
+  // How many levels are below it.
+  private val height : List<int> = []
+  // What a leaf stands for.
+  private val item : List<int> = []
+  // How often a leaf's box was made another since it was put where it is.
+  private val moves : List<int> = []
+  private val unused : List<int> = []
+  private var root = -1
+  // Of find(): the branches still to be looked at, and what was found.
+  private val waiting : List<int> = []
+  internal val out : List<int> = []
+
+  private fun node() : int {
+    if (!unused.isEmpty()) { return unused.removeLast() }
+    for (i in 0..<4) { boxes.add(0.0) }
+    above.add(-1)
+    left.add(-1)
+    right.add(-1)
+    height.add(0)
+    item.add(-1)
+    moves.add(0)
+    waiting.add(0)
+    out.add(0)
+    return above.size - 1
+  }
+  private fun put(n : int, x0 : float, y0 : float, x1 : float, y1 : float) {
+    val at = n * 4
+    boxes[at] = x0
+    boxes[at + 1] = y0
+    boxes[at + 2] = x1
+    boxes[at + 3] = y1
+  }
+
+  // A leaf for `what` with this box: its number, for move() and remove().
+  fun add(what : int, x0 : float, y0 : float, x1 : float, y1 : float) : int {
+    val n = node()
+    left[n] = -1
+    right[n] = -1
+    height[n] = 0
+    item[n] = what
+    moves[n] = 0
+    put(n, x0, y0, x1, y1)
+    insert(n)
+    return n
+  }
+  fun remove(n : int) {
+    detach(n)
+    unused.add(n)
+  }
+  // Whether the box is within leaf `n`'s.
+  fun covers(n : int, x0 : float, y0 : float, x1 : float, y1 : float) : bool {
+    val at = n * 4
+    return boxes[at] <= x0 and boxes[at + 1] <= y0 and boxes[at + 2] >= x1 and boxes[at + 3] >= y1
+  }
+  // Whether leaves `n`'s and `m`'s boxes meet.
+  fun meet(n : int, m : int) : bool {
+    val a = n * 4
+    val b = m * 4
+    return boxes[a] <= boxes[b + 2] and boxes[b] <= boxes[a + 2] and boxes[a + 1] <= boxes[b + 3] and boxes[b + 1] <= boxes[a + 3]
+  }
+  // Another box for a leaf. It mostly stays where it is in the tree, those above it fitted anew: what was near it is
+  // so still. Every eighth time it is taken out and put where it belongs by then.
+  fun move(n : int, x0 : float, y0 : float, x1 : float, y1 : float) {
+    if (moves[n] >= 7) {
+      moves[n] = 0
+      detach(n)
+      put(n, x0, y0, x1, y1)
+      insert(n)
+      return
+    }
+    moves[n] += 1
+    put(n, x0, y0, x1, y1)
+    val t = boxes
+    var m = above[n]
+    while (m >= 0) {
+      val a = left[m] * 4
+      val b = right[m] * 4
+      val at = m * 4
+      val u0 = Math.min(t[a], t[b])
+      val v0 = Math.min(t[a + 1], t[b + 1])
+      val u1 = Math.max(t[a + 2], t[b + 2])
+      val v1 = Math.max(t[a + 3], t[b + 3])
+      if (u0 == t[at] and v0 == t[at + 1] and u1 == t[at + 2] and v1 == t[at + 3]) { return }
+      t[at] = u0
+      t[at + 1] = v0
+      t[at + 2] = u1
+      t[at + 3] = v1
+      m = above[m]
+    }
+  }
+  // The same for the first `some` of `leaves` (each four times its number), with their boxes one after another.
+  fun moveAll(leaves : List<int>, others : List<float>, some : int) {
+    val t = boxes
+    val l = left
+    val r = right
+    val up = above
+    val often = moves
+    var again = 0
+    var k = 0
+    while (k < some) {
+      val leaf = leaves[k]
+      val n = leaf / 4
+      t[leaf] = others[k * 4]
+      t[leaf + 1] = others[k * 4 + 1]
+      t[leaf + 2] = others[k * 4 + 2]
+      t[leaf + 3] = others[k * 4 + 3]
+      k += 1
+      often[n] += 1
+      if (often[n] > 7) {
+        leaves[again] = leaf
+        again += 1
+      }
+      var m = up[n]
+      while (m >= 0) {
+        val a = l[m] * 4
+        val b = r[m] * 4
+        val at = m * 4
+        val u0 = t[a] < t[b] ? t[a] : t[b]
+        val v0 = t[a + 1] < t[b + 1] ? t[a + 1] : t[b + 1]
+        val u1 = t[a + 2] > t[b + 2] ? t[a + 2] : t[b + 2]
+        val v1 = t[a + 3] > t[b + 3] ? t[a + 3] : t[b + 3]
+        if (u0 == t[at] and v0 == t[at + 1] and u1 == t[at + 2] and v1 == t[at + 3]) {
+          m = -1
+        } else {
+          t[at] = u0
+          t[at + 1] = v0
+          t[at + 2] = u1
+          t[at + 3] = v1
+          m = up[m]
+        }
+      }
+    }
+    for (i in 0..<again) {
+      val n = leaves[i] / 4
+      moves[n] = 0
+      detach(n)
+      insert(n)
+    }
+  }
+
+  // Half the way round the box around `n`'s and the one given.
+  private fun reach(n : int, x0 : float, y0 : float, x1 : float, y1 : float) : float {
+    val at = n * 4
+    return Math.max(boxes[at + 2], x1) - Math.min(boxes[at], x0) + Math.max(boxes[at + 3], y1) - Math.min(boxes[at + 1], y0)
+  }
+  private fun size(n : int) : float {
+    val at = n * 4
+    return boxes[at + 2] - boxes[at] + boxes[at + 3] - boxes[at + 1]
+  }
+
+  private fun insert(n : int) {
+    if (root < 0) {
+      root = n
+      above[n] = -1
+      return
+    }
+    val at = n * 4
+    val x0 = boxes[at]
+    val y0 = boxes[at + 1]
+    val x1 = boxes[at + 2]
+    val y1 = boxes[at + 3]
+    // Down to where a new branch makes the boxes grow least.
+    var m = root
+    while (left[m] >= 0) {
+      val whole = reach(m, x0, y0, x1, y1)
+      val here = 2 * whole
+      val passed = 2 * (whole - size(m))
+      val l = left[m]
+      val r = right[m]
+      val byLeft = passed + reach(l, x0, y0, x1, y1) - (left[l] >= 0 ? size(l) : 0.0)
+      val byRight = passed + reach(r, x0, y0, x1, y1) - (left[r] >= 0 ? size(r) : 0.0)
+      if (here < byLeft and here < byRight) { break }
+      m = byLeft < byRight ? l : r
+    }
+    val p = above[m]
+    val b = node()
+    item[b] = -1
+    above[b] = p
+    left[b] = m
+    right[b] = n
+    above[m] = b
+    above[n] = b
+    if (p < 0) { root = b } else if (left[p] == m) { left[p] = b } else { right[p] = b }
+    refit(b)
+  }
+  private fun detach(n : int) {
+    val p = above[n]
+    if (p < 0) {
+      root = -1
+      return
+    }
+    val other = left[p] == n ? right[p] : left[p]
+    val g = above[p]
+    above[other] = g
+    if (g < 0) { root = other } else if (left[g] == p) { left[g] = other } else { right[g] = other }
+    unused.add(p)
+    if (g >= 0) { refit(g) }
+  }
+  // The boxes and heights from `n` up, each branch evened where one side is two levels deeper.
+  private fun refit(n : int) {
+    var m = n
+    while (m >= 0) {
+      m = evened(m)
+      fit(m)
+      m = above[m]
+    }
+  }
+  private fun fit(m : int) {
+    val l = left[m]
+    val r = right[m]
+    height[m] = 1 + Math.max(height[l], height[r])
+    val a = l * 4
+    val b = r * 4
+    val at = m * 4
+    boxes[at] = Math.min(boxes[a], boxes[b])
+    boxes[at + 1] = Math.min(boxes[a + 1], boxes[b + 1])
+    boxes[at + 2] = Math.max(boxes[a + 2], boxes[b + 2])
+    boxes[at + 3] = Math.max(boxes[a + 3], boxes[b + 3])
+  }
+  // The deeper side of `m` raised to its place where it is two levels deeper: what is now there.
+  private fun evened(m : int) : int {
+    val l = left[m]
+    val r = right[m]
+    val more = height[r] - height[l]
+    if (more >= -1 and more <= 1) { return m }
+    val up = more > 1 ? r : l
+    val x = left[up]
+    val y = right[up]
+    // The deeper of the raised one's two stays with it; the other goes to m in its place.
+    val stays = height[x] > height[y] ? x : y
+    val goes = stays == x ? y : x
+    val p = above[m]
+    above[up] = p
+    if (p < 0) { root = up } else if (left[p] == m) { left[p] = up } else { right[p] = up }
+    left[up] = m
+    above[m] = up
+    right[up] = stays
+    if (up == r) { right[m] = goes } else { left[m] = goes }
+    above[goes] = m
+    fit(m)
+    return up
+  }
+
+  // What each leaf stands for whose box meets this one: how many, and they are the first so many of `out`, until the
+  // next find().
+  fun find(x0 : float, y0 : float, x1 : float, y1 : float) : int {
+    if (root < 0) { return 0 }
+    val b = boxes
+    val l = left
+    val r = right
+    val w = waiting
+    val o = out
+    val what = item
+    var found = 0
+    var top = 1
+    w[0] = root
+    while (top > 0) {
+      top -= 1
+      val n = w[top]
+      val at = n * 4
+      if (b[at] > x1) { continue }
+      if (b[at + 2] < x0) { continue }
+      if (b[at + 1] > y1) { continue }
+      if (b[at + 3] < y0) { continue }
+      val first = l[n]
+      if (first < 0) {
+        o[found] = what[n]
+        found += 1
+      } else {
+        w[top] = first
+        w[top + 1] = r[n]
+        top += 2
+      }
+    }
+    return found
+  }
+
+  // For each of the first `some` leaves of `leaves` (four times its number, below 0: none), what each leaf stands for
+  // whose box meets its own: in `near`, two numbers each, the place in `leaves` and what was found. How many.
+  internal val near : List<int> = []
+  fun findAll(leaves : List<int>, some : int) : int {
+    if (root < 0) { return 0 }
+    val b = boxes
+    val l = left
+    val r = right
+    val w = waiting
+    val what = item
+    val o = near
+    var found = 0
+    var k = 0
+    while (k < some) {
+      val own = leaves[k]
+      if (own < 0) {
+        k += 1
+        continue
+      }
+      while (o.size < found * 2 + what.size * 2) { o.add(0) }
+      val x0 = b[own]
+      val y0 = b[own + 1]
+      val x1 = b[own + 2]
+      val y1 = b[own + 3]
+      var top = 1
+      w[0] = root
+      while (top > 0) {
+        top -= 1
+        val n = w[top]
+        val at = n * 4
+        if (b[at] <= x1 and b[at + 2] >= x0 and b[at + 1] <= y1 and b[at + 3] >= y0) {
+          val first = l[n]
+          if (first < 0) {
+            o[found * 2] = k
+            o[found * 2 + 1] = what[n]
+            found += 1
+          } else {
+            w[top] = first
+            w[top + 1] = r[n]
+            top += 2
+          }
+        }
+      }
+      k += 1
+    }
+    return found
+  }
+}

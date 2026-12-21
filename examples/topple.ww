@@ -1,0 +1,283 @@
+// Topple: a small game on Frostfang's physics (jadegate-plan.html, part E3). Throw stones from the sling at what
+// people have piled up, and bring the green balls down to the ground, or hit them hard. Hold the mouse button (or a
+// finger) anywhere, pull back and let go. R starts the pile again, N goes on to the next once it is won.
+//
+// All that moves is a body of a World2D, in metres, y growing downwards as on the screen; the game only throws, looks
+// at what was hit (world.hits) and draws each body where it was between steps (Body2D.between).
+import Jade.*
+import Frostfang.*
+import Frostfang.Physics.*
+import Frostfang.Sound.*
+
+val game = Game("Topple", 1100, 620)
+val input = game.input
+val again = input.action("again", [Binding.key(KeyCode.r), Binding.pad(PadButton.west)])
+val onward = input.action("next", [Binding.key(KeyCode.n), Binding.key(KeyCode.enter), Binding.pad(PadButton.south)])
+
+// What a thing is made of: how heavy, how it slides and springs, how it looks and sounds.
+class Stuff(val color : Color, val density : float, val friction : float, val bounce : float, val pitch : float)
+val wood = Stuff(Color(0xC08A4E), 0.7, 0.6, 0.05, 1.0)
+val stone = Stuff(Color(0x8B949E), 2.4, 0.7, 0.02, 0.6)
+val glass = Stuff(Color(0x79C0FF), 1.6, 0.3, 0.02, 1.8)
+val shot = Stuff(Color(0xE05A4E), 5.0, 0.6, 0.2, 0.7)
+val prize = Stuff(Color(0x56D364), 0.5, 0.6, 0.3, 1.4)
+
+class Thing(val body : Body2D, val outline : Convex2D, val stuff : Stuff) {
+  var won = 0.0             // seconds since it was brought down: a prize fades
+}
+
+val slingX = -11.0
+val slingY = -2.2
+val levels = 4
+var world = World2D(gravityY = 9.8)
+var ground = world.body(BodyKind.fixed)
+val things : List<Thing> = []
+var level = 0
+var thrown = 0
+var stones = 0
+var pulling = false
+var pullX = 0.0
+var pullY = 0.0
+val best = List<int>(levels) { n -> game.settings.number("best$n").toInt() }
+
+// ---- Sound, made of numbers ----
+
+Bus.master.volume = 0.33
+val knock = Sound.ofSamples(Synth.noise(0.12, volume = 0.6, smooth = 0.7, decay = 40.0))
+val fling = Sound.ofSamples(Synth.tone(140, 0.25, Wave.triangle, volume = 0.5, decay = 14.0, slideTo = 420))
+val chime = Sound.ofSamples(run {
+  val out = Synth.tone(Synth.note(7), 0.7, Wave.sine, volume = 0.4, decay = 6.0)
+  Synth.add(out, Synth.tone(Synth.note(14), 0.5, Wave.sine, volume = 0.3, decay = 7.0), at = 0.09)
+  out
+})
+
+// ---- The piles ----
+
+fun put(outline : Convex2D, stuff : Stuff, x : Number, y : Number, angle : Number = 0.0) : Thing {
+  val body = world.body(x = x, y = y, angle = angle)
+  body.add(outline, density = stuff.density, friction = stuff.friction, bounce = stuff.bounce)
+  val t = Thing(body, outline, stuff)
+  body.tag = t
+  things.add(t)
+  return t
+}
+fun prizeAt(x : Number, y : Number) { put(Convex2D.circle(0.4), prize, x, y - 0.4) }
+// Two posts and a beam across them, from `from` up: where its top is.
+fun gate(atX : Number, from : Number, across : Number, up : Number, posts : Stuff, beam : Stuff) : float {
+  val x = atX.toFloat()
+  val base = from.toFloat()
+  val width = across.toFloat()
+  val high = up.toFloat()
+  put(Convex2D.box(0.35, high), posts, x - width / 2 + 0.2, base - high / 2)
+  put(Convex2D.box(0.35, high), posts, x + width / 2 - 0.2, base - high / 2)
+  put(Convex2D.box(width + 0.4, 0.35), beam, x, base - high - 0.175)
+  return base - high - 0.35
+}
+fun build() {
+  world = World2D(gravityY = 9.8)
+  things.clear()
+  thrown = 0
+  pulling = false
+  ground = world.body(BodyKind.fixed)
+  ground.add(Convex2D.box(400, 10, y = 5), friction = 0.8)
+  when (level) {
+    0 -> {
+      stones = 4
+      prizeAt(6, 0)
+      prizeAt(6, gate(6, 0, 2.4, 2, wood, wood))
+      prizeAt(10, gate(10, gate(10, 0, 2.4, 2, wood, wood), 2, 1.6, wood, wood))
+    }
+    1 -> {
+      stones = 4
+      // A wall of bricks, with a prize behind and one on it.
+      for (row in 0..<8) { for (k in 0..<3) { put(Convex2D.box(0.98, 0.48), row % 3 == 2 ? glass : stone, 4 + k + (row % 2) * 0.25, -0.25 - row * 0.5) } }
+      prizeAt(5.1, -4)
+      prizeAt(9, 0)
+      prizeAt(9, gate(9, 0, 2, 1.4, glass, wood))
+    }
+    2 -> {
+      stones = 5
+      // A house of cards: planks leaning on each other, a long one across each row, prizes in the tents.
+      for (row in 0..<3) {
+        val foot = -2.02 * row
+        val from = 5 + 0.9 * row
+        for (k in 0..<3 - row) {
+          put(Convex2D.box(0.12, 2), wood, from + k * 1.8 - 0.42, foot - 0.96, 0.36)
+          put(Convex2D.box(0.12, 2), wood, from + k * 1.8 + 0.42, foot - 0.96, -0.36)
+        }
+        if (row < 2) { put(Convex2D.box(5.4 - row * 1.8, 0.1), glass, 6.8, foot - 1.97) }
+      }
+      prizeAt(5, 0)
+      prizeAt(8.6, 0)
+      prizeAt(6.8, -4.05)
+    }
+    else -> {
+      stones = 5
+      // A seesaw, its far end down with a prize against its lip, and a tower.
+      val foot = put(Convex2D.hull([-0.7, 0.0, 0.7, 0.0, 0.0, -1.0]), stone, 3, 0)
+      val board = put(Convex2D.box(6, 0.25), wood, 3, -1.1, 0.325)
+      board.body.add(Convex2D.box(0.15, 0.5, 2.92, -0.37), density = wood.density, friction = wood.friction)
+      world.join(foot.body, board.body, 3, -1.0, turning = true)
+      val (px, py) = board.body.toWorld(2.43, -0.13)
+      prizeAt(px, py)
+      val top = gate(10, gate(10, 0, 2.6, 2.4, stone, stone), 2.6, 2, glass, wood)
+      put(Convex2D.box(1.4, 1.4), stone, 10, top - 0.7)
+      prizeAt(10, 0)
+      prizeAt(10, -2.75)
+    }
+  }
+}
+
+// ---- Playing ----
+
+fun left() : int => things.count { it.stuff == prize and it.won == 0.0 }
+fun bringDown(t : Thing) {
+  if (t.stuff != prize or t.won > 0.0) { return }
+  t.won = 0.001
+  chime.play(pitch = 1.0 + 0.12 * things.count { it.won > 0.0 })
+  if (left() == 0 and (best[level] == 0 or thrown < best[level])) {
+    best[level] = thrown
+    game.settings["best$level"] = thrown
+  }
+}
+
+// How much of the world is seen: 30 metres across, the ground near the bottom.
+fun camera() : Camera2D {
+  val zoom = Math.min(game.width / 30.0, game.height / 13.0)
+  return Camera2D(0, 1.4 - game.height / zoom / 2, zoom)
+}
+// How fast a stone leaves the sling for the present pull: at most 24 metres a second.
+fun throwSpeed() : Pair<float, float> {
+  val far = Math.hypot(pullX, pullY)
+  val k = far > 4.0 ? 4.0 / far : 1.0
+  return Pair(-pullX * k * 6, -pullY * k * 6)
+}
+
+fun step() {
+  if (again.wasPressed) { build() }
+  if (onward.wasPressed and left() == 0) {
+    level = (level + 1) % levels
+    build()
+  }
+  val dt = game.clock.stepSeconds
+  // Pulling back, from where the button went down.
+  val mouse = input.mouse
+  val zoom = camera().zoom
+  if (mouse.wasPressed(PointerButton.left)) {
+    if (left() == 0) {
+      level = (level + 1) % levels
+      build()
+    } else if (thrown == stones) { build() } else {
+      pulling = true
+    }
+  }
+  if (pulling) {
+    pullX = (mouse.x - mouse.pressX) / zoom
+    pullY = (mouse.y - mouse.pressY) / zoom
+    if (!mouse.isDown(PointerButton.left)) {
+      pulling = false
+      val (vx, vy) = throwSpeed()
+      if (Math.hypot(vx, vy) > 2) {
+        thrown += 1
+        val t = put(Convex2D.circle(0.35), shot, slingX, slingY)
+        t.body.vx = vx
+        t.body.vy = vy
+        fling.play(pan = -0.5)
+      }
+    }
+  }
+  world.step(dt)
+  var knocks = 0
+  for (hit in world.hits) {
+    for (s in [hit.a, hit.b]) {
+      val t = s.body.tag
+      if (t is Thing) {
+        // A prize is won by a hard hit, or by the ground.
+        if (hit.speed > 5) { bringDown(t) }
+        if (hit.speed > 2 and knocks < 4) {
+          knocks += 1
+          knock.play(volume = Math.min(1.0, hit.speed / 14), pitch = t.stuff.pitch * (0.9 + 0.2 * hit.speed / 14), pan = Math.max(-1.0, Math.min(1.0, hit.x / 14)))
+        }
+      }
+    }
+  }
+  for (c in world.begun) {
+    for (s in [c.a, c.b]) {
+      val t = s.body.tag
+      // (Those that begin on the ground touch it in the first moments: they are to be hit.)
+      if (t is Thing and c.other(s.body) == ground and thrown > 0) { bringDown(t) }
+    }
+  }
+  for (t in things) { if (t.won > 0.0) { t.won += dt } }
+  var i = things.size - 1
+  while (i >= 0) {
+    val t = things[i]
+    if (t.won > 1.0 or Math.abs(t.body.x) > 60) {
+      world.remove(t.body)
+      things.removeAt(i)
+    }
+    i -= 1
+  }
+}
+
+// ---- Drawing ----
+
+val small = Font(Font.sansSerif, 13)
+val large = Font(Font.sansSerif, 28, bold = true)
+
+fun drawThing(canvas : Canvas, t : Thing, blend : float) {
+  val at = t.body.between(blend)
+  val c = t.stuff.color
+  canvas.color = t.won > 0.0 ? Color(c.red, c.green, c.blue, Math.max(0, (255 * (1 - t.won)).toInt())) : c
+  if (t.outline.count == 1) {
+    val r = t.outline.radius * (1 + t.won)
+    canvas.fillOval(at.x - r, at.y - r, r * 2, r * 2)
+    // A mark that shows it turning.
+    canvas.color = Color(0, 0, 0, 90)
+    canvas.fillOval(at.x + Math.cos(at.angle) * r * 0.55 - r * 0.2, at.y + Math.sin(at.angle) * r * 0.55 - r * 0.2, r * 0.4, r * 0.4)
+    return
+  }
+  for (s in t.body.outlines) {
+    val o = s.outline.placed(at.x, at.y, at.angle)
+    canvas.fillPolygon(List<float>(o.count) { k -> o.points[k * 2] }, List<float>(o.count) { k -> o.points[k * 2 + 1] }, o.count)
+  }
+}
+
+fun draw(canvas : Canvas, blend : float) {
+  val view = View2D(canvas, camera())
+  view.inWorld { c ->
+    c.color = Color(0x238636)
+    c.fillRect(-100, 0, 200, 10)
+    c.color = Color(0x6E4B2A)
+    c.fillRect(slingX - 0.12, slingY, 0.24, -slingY)
+    for (t in things) { drawThing(c, t, blend) }
+    if (thrown < stones and left() > 0) {
+      var x = slingX
+      var y = slingY
+      if (pulling) {
+        val (vx, vy) = throwSpeed()
+        x -= vx / 12
+        y -= vy / 12
+        // Where it would fly, a dot each tenth of a second.
+        c.color = Color(0xC9D1D9)
+        for (k in 1..12) {
+          val s = k * 0.1
+          c.fillOval(slingX + vx * s - 0.06, slingY + vy * s + 4.9 * s * s - 0.06, 0.12, 0.12)
+        }
+      }
+      c.color = shot.color
+      c.fillOval(x - 0.35, y - 0.35, 0.7, 0.7)
+    }
+  }
+  canvas.color = Color(0xC9D1D9)
+  canvas.font = small
+  canvas.drawString("pile ${level + 1} of $levels   stones ${stones - thrown}   to bring down ${left()}${best[level] > 0 ? "   best: ${best[level]} thrown" : ""}", 12, 22)
+  canvas.drawString("%d bodies, %d moving; %.0f frames a second, step %.2f ms, draw %.2f ms".format(world.bodies.size, world.bodies.count { it.awake }, game.framesPerSecond, game.stepMillis, game.drawMillis), 12, game.height - 12)
+  canvas.font = large
+  fun say(text : string) { canvas.drawString(text, (game.width - large.width(text, 1)) / 2, game.height / 4) }
+  if (left() == 0) { say("All down with $thrown. Press for the next.") } else if (thrown == stones and world.bodies.all { !it.awake }) { say("Out of stones. Press to try again.") }
+}
+
+game.background = Color(0x0D1B2A)
+build()
+game.run(step = { step() }, draw = { canvas, blend -> draw(canvas, blend) })

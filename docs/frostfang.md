@@ -2,9 +2,9 @@
 
 `import Frostfang.*` is a library for games: the game calls it, and keeps its own state
 in its own objects. Its plan is `plans/jadegate-plan.html` (parts E0 to E7, then JadeGate on
-it); what is here is parts E1 (the frame), E2 (drawing for games) and E6 (sound), and W1 of
-`plans/browser-plan.html` (played in a browser). `examples/dodge.ww`, `examples/drift.ww` and
-`examples/chess.ww` are small games made on it.
+it); what is here is parts E1 (the frame), E2 (drawing for games), E3 (physics) and E6 (sound), and W1
+of `plans/browser-plan.html` (played in a browser). `examples/dodge.ww`, `examples/drift.ww`,
+`examples/chess.ww` and `examples/topple.ww` are small games made on it.
 
 **Frostfang comes with ff.exe** (`ff` on Linux), not ww.exe: most programs are not games, and ww
 carries none of it (`plans/frostfang-plan.html`). ff.exe is all of ww.exe with Frostfang added, and
@@ -298,6 +298,63 @@ and placed, take about 0.6% of one core). `Audio.offline()`, before anything pla
 is opened and every block mixed as ever, and the card given silence: a game run by a test, unheard.
 
 A game in a sandbox plays its sounds as anywhere, on a bus no one hears.
+
+## Physics
+
+`import Frostfang.Physics.*` is bodies of convex shapes that fall, push, slide, stack and bounce in a
+plane. It needs no window, so a server can run it too. `examples/topple.ww` is a small game on it.
+
+```ww
+val world = World2D(gravityY = 9.8)                    // y grows downwards, as on the screen
+world.body(BodyKind.fixed, 0, 10).add(Convex2D.box(40, 1))
+val crate = world.body(x = 0, y = 0)
+crate.add(Convex2D.box(1, 1), density = 1, friction = 0.6, bounce = 0.1)
+
+// In each of the game's steps:
+world.step(game.clock.stepSeconds)
+for (hit in world.hits) { if (hit.speed > 3) { thud.playAt(hit.x, hit.y) } }
+// Drawn between where it was the step before and where it is:
+val at = crate.between(blend)                          // at.x, at.y, at.angle
+```
+
+Lengths are the game's own; `World2D(unit = 50)` says a metre is 50 of them, as what counts as slow,
+touching or a hard hit goes by it. Angles are in radians and turn from x towards y.
+
+**Outlines** (`Convex2D`) are `circle(radius)`, `box(width, height)`, `capsule(x0, y0, x1, y1, radius)`
+and `hull(points)`, the smallest convex shape around the points; a box and a hull
+take a `radius` that rounds their corners. Each may be placed off its body's middle. `area`,
+`centerX`, `centerY` and `inertia` are exact. A body with several outlines, one `add` each, is one
+rigid thing, and need not be convex.
+
+**Bodies** (`Body2D`) are `free`, moved by all that acts on them; `driven`, moved by their own velocity
+alone (a lift); or `fixed` (the ground), and `become` changes which. They have `x`, `y`, `angle`,
+`vx`, `vy` and `spin`, a `mass` from their outlines or `setMass`, `gravity` (how much of the world's
+they feel), `drag`, `turnDrag`, and `turns = false` for one that stays upright. `force` and `torque`
+act for the next step, `impulse` and `turnImpulse` at once. `place` puts a body somewhere, `enable(false)`
+takes it out of the world for a while. `tag` holds what of the game's it is.
+
+What has been still for half a second rests: it costs next to nothing until something moves it
+(`awake`, `wake()`, `rests = false`).
+
+**Joints**: `world.join(a, b, x, y)` welds two bodies at a point; with `turning = true` it is a hinge.
+`world.part(joint)` lets go; `joint.push` says how hard it is pulled, for one that breaks.
+
+**What touches**: after each step `world.begun` and `world.ended` are the contacts that began and ended
+in it, `world.hits` those that met at `hitSpeed` or more, with where and how fast. `body.contacts` is
+what a body is near now (`touching`, the points, the way from one to the other, `push`).
+
+**What pushes on what**: `shape.filter(category, mask, group)`. Two shapes meet where each one's
+`mask` has the other's `category`; of the same `group`, always where it is above 0 and never where it is
+below. A shape added with `solid = false` only says what it touches. A shape with `asks = true` is asked
+about in each step, `world.passes = { a, b -> ... }`: a door that lets its owner through.
+
+**Questions**: `world.cast(outline, x, y, angle, dx, dy)` moves an outline along and gives what it meets
+first and how far on; `ray` the same for a point; `overlapping`, `inBox` and `at(x, y)` what is there.
+
+However fast they are, bodies do not go through what is fixed or through each other: the middle of one
+never enters another (what is pressed hard between two others may still be squeezed out past one). A
+world is not changed from within its own step (from `passes`): that is an
+`IllegalStateException`; what was seen is acted on after it.
 
 ## Controllers
 

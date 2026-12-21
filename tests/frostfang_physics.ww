@@ -1,0 +1,501 @@
+// Frostfang's physics (jadegate-plan.html, part E3), with no window: against what is known of slopes, blows, swings
+// and weights; its questions (casts, what is where) against looking at everything; and its rules.
+import Frostfang.Physics.*
+
+val step = 1.0 / 60
+var failed = 0
+fun check(name : string, right : bool) {
+  if (!right) {
+    failed += 1
+    println("WRONG: $name")
+  }
+}
+fun near(name : string, got : float, wanted : float, within : float) { check("$name: $got, not $wanted", Math.abs(got - wanted) <= within) }
+fun done(what : string) {
+  println(failed == 0 ? "$what: right" : "$what: $failed wrong")
+  failed = 0
+}
+fun run(w : World2D, n : int) { for (i in 0..<n) { w.step(step) } }
+var seed = 7
+fun next() : float {
+  seed = seed * 48271 % 2147483647
+  return seed / 2147483647.0
+}
+
+// -- Outlines: their area, middle and how hard they are to turn, against sums over small squares --
+
+fun summed(name : string, s : Convex2D) {
+  var a = 0.0
+  var x = 0.0
+  var y = 0.0
+  var q = 0.0
+  val h = 0.02
+  for (i in -150..<150) {
+    for (j in -150..<150) {
+      val px = (i + 0.5) * h
+      val py = (j + 0.5) * h
+      if (s.holds(px, py)) {
+        a += h * h
+        x += px * h * h
+        y += py * h * h
+        q += (px * px + py * py) * h * h
+      }
+    }
+  }
+  near("$name's area", s.area, a, 0.03)
+  near("$name's middle x", s.centerX, x / a, 0.01)
+  near("$name's middle y", s.centerY, y / a, 0.01)
+  near("$name's inertia", s.inertia, q - (x * x + y * y) / a, 0.06)
+}
+near("a box's inertia", Convex2D.box(2, 1).inertia, 2.0 * 5 / 12, 1e-12)
+near("a circle's area", Convex2D.circle(2, 1, 1).area, 4 * Math.pi, 1e-12)
+near("a circle's inertia", Convex2D.circle(2, 1, 1).inertia, 8 * Math.pi, 1e-12)
+summed("a rounded box", Convex2D.box(2, 1, 0.3, 0.2, 0.4, 0.5))
+summed("a hull", Convex2D.hull([0.0, 0.0, 2.5, 0.0, 1.0, 2.0, 1.0, 0.5, 1.5, 0.0], 0.3))
+summed("a capsule", Convex2D.capsule(-1, 0, 1.5, 1, 0.5))
+println(Convex2D.hull([0.0, 0.0, 2.5, 0.0, 1.0, 2.0, 1.0, 0.5, 1.5, 0.0, 0.0, 0.0]).count)   // expect: 3
+println(Convex2D.box(1, 1).points)                                      // expect: [-0.5, -0.5, 0.5, -0.5, 0.5, 0.5, -0.5, 0.5]
+for (bad in [{ Convex2D.circle(0) }, { Convex2D.box(1, -1) }, { Convex2D.hull([0.0, 0.0, 1.0, 1.0, 2.0, 2.0]) }, { Convex2D.hull([0.0, 0.0, 1.0]) }]) {
+  try {
+    bad()
+    println("made")
+  } catch (e : IllegalArgumentException) { println(e.message) }
+}
+// expect: a circle's radius is above 0, not 0
+// expect: a box's width and height are above 0, not 1 and -1
+// expect: a hull needs three points that are not on one line
+// expect: points are x and y in turn: 3 numbers is not a whole number of them
+done("outlines")                                                        // expect: outlines: right
+
+// -- Falling, sliding, hitting --
+
+val fall = World2D(gravityY = 10)
+val stone = fall.body()
+stone.add(Convex2D.circle(0.5))
+run(fall, 60)
+near("a fall of a second", stone.y, 5.0, 0.03)
+near("its speed", stone.vy, 10.0, 1e-9)
+val at = stone.between(0.5)
+near("drawn halfway between steps", at.y, stone.y - stone.vy * step / 2, 0.01)
+
+// Held on a slope of half a radian by friction above its tangent, 0.546, or speeding up at g (sin - mu cos).
+for (mu in [0.0, 0.3, 0.6]) {
+  val w = World2D(gravityY = 10)
+  w.body(BodyKind.fixed, 0, 0, 0.5).add(Convex2D.box(400, 1), friction = mu)
+  val b = w.body(x = Math.sin(0.5), y = -Math.cos(0.5), angle = 0.5)
+  b.add(Convex2D.box(2, 1), friction = mu)
+  run(w, 60)
+  val had = Math.hypot(b.vx, b.vy)
+  run(w, 60)
+  near("on a slope with friction $mu", Math.hypot(b.vx, b.vy) - had, Math.max(0.0, 10 * (Math.sin(0.5) - mu * Math.cos(0.5))), 0.001)
+}
+// One of 1 against one of 3.
+for (e in [1.0, 0.5, 0.0]) {
+  val w = World2D()
+  val a = w.body(x = -3)
+  a.add(Convex2D.circle(0.5), density = 4 / Math.pi, bounce = e)
+  val b = w.body(x = 3)
+  b.add(Convex2D.circle(0.5), density = 12 / Math.pi, bounce = e)
+  a.vx = 10.0
+  var hits = 0
+  for (i in 0..<60) {
+    w.step(step)
+    for (h in w.hits) {
+      hits += 1
+      near("the hit's speed", h.speed, 10.0, 1e-9)
+      near("where it was", h.x, 2.5, 0.05)
+      near("its way", h.nx, 1.0, 1e-9)
+      check("whose it was", h.a.body == a and h.b.body == b)
+    }
+  }
+  println(hits)                                                         // expect: 1
+  // expect: 1
+  // expect: 1
+  near("bouncing $e, the light one", a.vx, 10 * (1 - 3 * e) / 4, 0.001)
+  near("bouncing $e, the heavy one", b.vx, 10 * (1 + e) / 4, 0.001)
+}
+// A push of friction makes a sliding ball roll: 5/7 of its speed for a ball, 2/3 for a disc.
+val alley = World2D(gravityY = 10)
+alley.body(BodyKind.fixed, 0, 1).add(Convex2D.box(1000, 1))
+val disc = alley.body(y = 0)
+disc.add(Convex2D.circle(0.5))
+disc.vx = 9.0
+run(alley, 180)
+near("a sliding disc rolls", disc.vx, 6.0, 0.05)
+near("turning as fast as it goes", disc.spin * 0.5, disc.vx, 0.05)
+done("moving")                                                          // expect: moving: right
+
+// -- Through a thin wall: never, however fast --
+
+var through = 0
+for (v in [50.0, 300.0, 1000.0, 20000.0]) {
+  for (k in 0..<30) {
+    val w = World2D()
+    w.body(BodyKind.fixed, 10, 0).add(Convex2D.box(0.02, 1e6))
+    val b = w.body(x = 0.05 * k, y = 0.1 * k, angle = 0.3 * k)
+    b.add(k % 3 == 0 ? Convex2D.circle(0.05) : k % 3 == 1 ? Convex2D.box(0.2, 0.02) : Convex2D.box(0.1, 0.05))
+    b.vx = v
+    run(w, 30)
+    if (b.x > 10) { through += 1 }
+  }
+}
+println(through)                                                        // expect: 0
+val by = World2D()
+by.body(BodyKind.fixed, 10, 0).add(Convex2D.box(1, 1))
+val shot = by.body(x = 0, y = -0.6)
+shot.add(Convex2D.circle(0.05))
+shot.vx = 400.0
+run(by, 60)
+near("past a corner unhindered", shot.x, 400.0, 1e-6)
+done("fast ones")                                                       // expect: fast ones: right
+
+// Nor through each other. Things that fill a pipe, thrown at each other along it, stay in their order.
+fun side() : float => next() * 2 - 1
+var disorder = 0
+for (round in 0..<12) {
+  val w = World2D()
+  w.body(BodyKind.fixed, 0, -1.51).add(Convex2D.box(100, 2), friction = 0)
+  w.body(BodyKind.fixed, 0, 1.51).add(Convex2D.box(100, 2), friction = 0)
+  w.body(BodyKind.fixed, -11, 0).add(Convex2D.box(2, 4), bounce = 0.9)
+  w.body(BodyKind.fixed, 11, 0).add(Convex2D.box(2, 4), bounce = 0.9)
+  val row : List<Body2D> = []
+  for (i in 0..<8) {
+    val b = w.body(x = -8 + i * 2.2 + side() * 0.4)
+    b.add(i % 2 == 0 ? Convex2D.circle(0.45) : Convex2D.box(0.1 + next() * 0.3, 0.9), bounce = 0.9, friction = 0, density = 0.2 + next() * 5)
+    b.turns = i % 2 == 0
+    b.vx = side() * (round < 6 ? 100 : 2000)
+    row.add(b)
+  }
+  for (i in 0..<60) {
+    w.step(step)
+    for (k in 1..<8) { if (row[k].x < row[k - 1].x) { disorder += 1 } }
+  }
+}
+println(disorder)                                                       // expect: 0
+// Bullets, turning fast, at a board that flies at them and turns too, and at a driven one: too long to go round.
+var across = 0
+for (k in 0..<120) {
+  val w = World2D()
+  val board = w.body(k % 3 == 2 ? BodyKind.driven : BodyKind.free, 10 + next())
+  board.add(Convex2D.box(0.02 + next() * 0.1, 4000))
+  val v = [50.0, 300.0, 1000.0, 5000.0][k % 4]
+  board.vx = -v * next()
+  board.spin = side() * 0.1
+  val b = w.body(x = next() * 0.5, y = side() * 1.8, angle = next() * 6)
+  b.add(k % 5 == 0 ? Convex2D.circle(0.05) : k % 5 < 3 ? Convex2D.box(0.2, 0.02) : Convex2D.box(0.1, 0.05))
+  b.vx = v
+  b.spin = side() * 100
+  run(w, 30)
+  if (board.toLocal(b.x, b.y).first > 0) { across += 1 }
+}
+println(across)                                                         // expect: 0
+// Where they are knocked about by others, their speed is not lost to it, nor any gained: ten boxes of thirty.
+var kept = 0.0
+for (k in 0..<10) {
+  val box = World2D()
+  for (i in 0..<4) { box.body(BodyKind.fixed, [-1.0, 11.0, 5.0, 5.0][i], [5.0, 5.0, -1.0, 11.0][i]).add(i < 2 ? Convex2D.box(2, 40) : Convex2D.box(40, 2), bounce = 1, friction = 0) }
+  var given = 0.0
+  val flying : List<Body2D> = []
+  for (i in 0..<30) {
+    val b = box.body(x = 0.5 + (i % 9) * 1.1, y = 0.5 + (i / 9) * 1.1)
+    b.add(Convex2D.circle(0.15), bounce = 1, friction = 0)
+    b.vx = side() * 100
+    b.vy = side() * 100
+    given += b.vx * b.vx + b.vy * b.vy
+    flying.add(b)
+  }
+  run(box, 120)
+  kept += flying.sumOf { it.vx * it.vx + it.vy * it.vy } / given / 10
+}
+check("speed kept among many: $kept of it", kept > 0.65 and kept < 1.05)
+
+done("through each other")                                              // expect: through each other: right
+
+// -- Joints --
+
+// A thin rod about its end: 2 pi sqrt(2 L / 3 g) a swing.
+val swing = World2D(gravityY = 10)
+val pin = swing.body(BodyKind.fixed)
+val rod = swing.body(angle = 0.05)
+rod.add(Convex2D.box(0.01, 2, y = 1))
+swing.join(pin, rod, 0, 0, turning = true)
+var crossed = 0
+var first = 0
+var last = 0
+for (i in 0..<900) {
+  val before = rod.angle
+  swing.step(step)
+  if (before < 0 and rod.angle >= 0) {
+    crossed += 1
+    if (crossed == 1) { first = i }
+    last = i
+  }
+}
+near("a pendulum's swing", (last - first) * step / (crossed - 1), 2 * Math.pi * Math.sqrt(4.0 / 30), 0.01)
+near("its joint holds", Math.hypot(rod.x, rod.y), 0.0, 0.002)
+// Two halves welded move as one plank: a blow of 2 at its end turns it at 2 / (2 * 5 / 12).
+val made = World2D()
+val left = made.body(x = -0.5)
+left.add(Convex2D.box(1, 1))
+val right = made.body(x = 0.5)
+right.add(Convex2D.box(1, 1))
+val weld = made.join(left, right, 0, 0)
+right.impulse(0, 2, 1, 0)
+run(made, 120)
+near("a welded plank's spin", right.spin, 2.4, 0.01)
+near("its other half's", left.spin, 2.4, 0.01)
+near("its middle's speed", (left.vy + right.vy) / 2, 1.0, 1e-9)
+near("held together", Math.hypot(left.x - right.x, left.y - right.y), 1.0, 0.002)
+println(left.contacts.size, made.begun.size)                            // expect: 0 0
+made.part(weld)
+run(made, 60)
+check("let go, they part", Math.hypot(left.x - right.x, left.y - right.y) > 1.5)
+done("joints")                                                          // expect: joints: right
+
+// -- A stack, and resting --
+
+val yard = World2D(gravityY = 10)
+yard.body(BodyKind.fixed, 0, 10).add(Convex2D.box(40, 1))
+val crates : List<Body2D> = []
+for (i in 0..<10) {
+  val c = yard.body(x = 0.02 * (i % 3), y = 9 - i * 1.05)
+  c.add(Convex2D.box(1, 1))
+  crates.add(c)
+}
+var most = 0.0
+for (i in 0..<240) {
+  yard.step(step)
+  if (i > 60) { for (c in crates) { most = Math.max(most, Math.abs(c.angle)) } }
+}
+check("the stack stands: $most", most < 0.02)
+near("as high as it is", crates[9].y, 0.0, 0.1)
+println(crates.count { it.awake }, crates[0].contacts.count { it.touching })   // expect: 0 2
+// What rests stays where it is, and a blow on one wakes them all.
+val was = crates[9].y
+run(yard, 60)
+println(crates[9].y == was, crates[5].vy == 0.0)                        // expect: true true
+crates[0].impulse(0.01, 0)
+println(crates.count { it.awake })                                      // expect: 10
+run(yard, 120)
+println(crates.count { it.awake })                                      // expect: 0
+// One that falls on it wakes it too; the lowest taken away lets the rest down.
+val ball = yard.body(x = 0, y = -3)
+ball.add(Convex2D.circle(0.4))
+var woken = 0
+for (i in 0..<90) {
+  yard.step(step)
+  woken = Math.max(woken, crates.count { it.awake })
+}
+println(woken)                                                          // expect: 10
+run(yard, 240)
+yard.remove(crates[0])
+run(yard, 60)
+check("the next is on the ground", Math.abs(crates[1].y - 9) < 0.02)
+println(crates[0].x.isFinite(), yard.bodies.size)                       // expect: true 11
+done("a stack")                                                         // expect: a stack: right
+
+// -- What pushes on what --
+
+// Categories, groups, one that is not solid, and the game's own say.
+val rules = World2D(gravityY = 10)
+val floor = rules.body(BodyKind.fixed, 0, 5)
+val slab = floor.add(Convex2D.box(100, 1))
+slab.filter(category = 2)
+fun dropped(x : float, category : int, mask : int, group : int) : Body2D {
+  val b = rules.body(x = x)
+  b.add(Convex2D.box(1, 1)).filter(category, mask, group)
+  return b
+}
+val met = dropped(0.0, 1, -1, 0)
+val blind = dropped(3.0, 1, ~2, 0)
+val ghost = rules.body(x = 6)
+ghost.add(Convex2D.box(1, 1), solid = false)
+val asking = rules.body(x = 9)
+val door = asking.add(Convex2D.box(1, 1))
+door.asks = true
+var asked = 0
+rules.passes = { a, b ->
+  asked += 1
+  check("asked of the door", a == door or b == door)
+  asking.y > 100
+}
+val said : List<string> = []
+for (i in 0..<90) {
+  rules.step(step)
+  for (c in rules.begun) { said.add(c.a.body == ghost or c.b.body == ghost ? "ghost in" : "met") }
+  for (c in rules.ended) { said.add(c.a.body == ghost or c.b.body == ghost ? "ghost out" : "left") }
+}
+println(met.y < 5, blind.y > 8, ghost.y > 8, asking.y > 8, asked > 0)   // expect: true true true true true
+println(said)                                                           // expect: ["met", "ghost in", "ghost out"]
+// Told now to pass, it falls through, and is said to have left.
+met.outlines[0].filter(1, ~2)
+println(rules.ended.size)                                               // expect: 1
+run(rules, 30)
+println(met.y > 5)                                                      // expect: true
+val g = World2D()
+val g1 = g.body()
+val s1 = g1.add(Convex2D.circle(1))
+val g2 = g.body(x = 1)
+val s2 = g2.add(Convex2D.circle(1))
+s1.filter(group = -3)
+s2.filter(group = -3)
+run(g, 5)
+println(g2.x)                                                           // expect: 1.0
+s1.filter(1, 0, 3)
+s2.filter(1, 0, 3)
+run(g, 5)
+println(g2.x > 1)                                                       // expect: true
+
+// A lift carries what stands on it; what is driven is moved by nothing else.
+val lift = World2D(gravityY = 10)
+val floorOf = lift.body(BodyKind.driven, 0, 0)
+floorOf.add(Convex2D.box(4, 1))
+val rider = lift.body(y = -1)
+rider.add(Convex2D.box(1, 1))
+floorOf.vy = -2.0
+floorOf.vx = 1.0
+run(lift, 120)
+near("the lift", floorOf.y, -4.0, 1e-9)
+near("its rider", rider.y, -5.0, 0.03)
+near("carried along", rider.x, 2.0, 0.15)
+println(rider.awake)                                                    // expect: true
+floorOf.vy = 0.0
+floorOf.vx = 0.0
+run(lift, 90)
+println(rider.awake)                                                    // expect: false
+
+// Out of the world and back, elsewhere, made fixed and free.
+rider.enable(false)
+run(lift, 30)
+println(rider.enabled, rider.contacts.size, lift.at(rider.x, rider.y).size)   // expect: false 0 0
+rider.place(50, 0, 1.5)
+rider.enable(true)
+println(lift.at(50, 0).size, rider.angle)                               // expect: 1 1.5
+rider.become(BodyKind.fixed)
+run(lift, 10)
+println(rider.y, rider.mass)                                            // expect: 0.0 0.0
+rider.become(BodyKind.free)
+run(lift, 10)
+println(rider.y > 0, rider.mass)                                        // expect: true 1.0
+rider.setMass(5, 2)
+rider.vx = 0.0
+rider.impulse(10, 0)
+println(rider.vx, rider.inertia)                                        // expect: 2.0 2.0
+rider.turns = false
+rider.spin = 0.0
+rider.impulse(0, 5, rider.x + 1, rider.y)
+println(rider.spin)                                                     // expect: 0.0
+// A force for one step, at the middle and at a point; points of its own and back.
+val free = World2D()
+val craft = free.body(x = 1, y = 2, angle = Math.pi / 2)
+craft.add(Convex2D.box(2, 1))
+craft.force(12, 0)
+free.step(0.1, 1)
+near("a force of 12 on 2 for a tenth", craft.vx, 0.6, 1e-12)
+craft.force(0, 1, craft.x + 1, craft.y)
+free.step(0.1, 1)
+near("one at a point turns it", craft.spin, 0.1 / (2.0 * 5 / 12), 1e-12)
+val (wx, wy) = free.body(x = 1, y = 2, angle = Math.pi / 2).toWorld(1, 0)
+near("a point of its own, x", wx, 1.0, 1e-12)
+near("a point of its own, y", wy, 3.0, 1e-12)
+done("rules")                                                           // expect: rules: right
+
+// A world is not changed from within its step.
+val busy = World2D()
+busy.body().add(Convex2D.circle(1)).asks = true
+busy.body(x = 0.5).add(Convex2D.circle(1))
+busy.passes = { a, b ->
+  try {
+    busy.body()
+  } catch (e : IllegalStateException) { println(e.message) }
+  true
+}
+busy.step(step)                                                         // expect: a world is not changed while it steps
+println(busy.bodies.size)                                               // expect: 2
+
+// -- Asking, against looking at everything --
+
+val many = World2D()
+fun some() : Convex2D {
+  val k = next()
+  if (k < 0.3) { return Convex2D.circle(0.2 + next()) }
+  if (k < 0.5) { return Convex2D.capsule(-next(), 0, 1 + next(), next(), 0.1 + next() * 0.3) }
+  val points : List<float> = []
+  for (i in 0..<6) {
+    points.add(next() * 3 - 1.5)
+    points.add(next() * 3 - 1.5)
+  }
+  return Convex2D.hull(points, k < 0.7 ? 0.2 : 0.0)
+}
+for (i in 0..<150) { many.body(x = next() * 40, y = next() * 40, angle = next() * 6).add(some()) }
+fun every() : List<Shape2D> => many.bodies.map { it.outlines[0] }
+// Points.
+for (i in 0..<300) {
+  val x = next() * 40
+  val y = next() * 40
+  check("at ($x, $y)", many.at(x, y).toSet() == every().filter { it.holds(x, y) }.toSet())
+}
+// A cast stops where what is cast first overlaps something: just before, it overlaps nothing; just after, something.
+var struck = 0
+for (i in 0..<200) {
+  val o = some()
+  val x = next() * 40
+  val y = next() * 40
+  val a = next() * 6
+  val dx = next() * 30 - 15
+  val dy = next() * 30 - 15
+  if (!many.overlapping(o, x, y, a).isEmpty()) { continue }
+  val c = many.cast(o, x, y, a, dx, dy)
+  var clear = 1.0
+  val far = Math.hypot(dx, dy)
+  if (c != null) {
+    struck += 1
+    clear = c!!.fraction - 0.01 / far
+    val t = c!!.fraction + 0.01 / far
+    // (Where it meets the surface at a slant, a little further on.)
+    if (-(c!!.nx * dx + c!!.ny * dy) / far > 0.3) { check("cast $i: touches there", many.overlapping(o, x + dx * t, y + dy * t, a).contains(c!!.shape)) }
+    check("cast $i: its way out faces it", c!!.nx * dx + c!!.ny * dy <= 0)
+  }
+  for (k in 0..<40) {
+    val t = clear * k / 40
+    check("cast $i: nothing before", many.overlapping(o, x + dx * t, y + dy * t, a).isEmpty())
+  }
+}
+check("many of the casts struck: $struck", struck > 40)
+val wall = World2D()
+val w1 = wall.body(BodyKind.fixed, 10, 0).add(Convex2D.box(2, 10))
+val seen = wall.ray(0, 1, 20, 0)
+near("a ray's point", seen!!.x, 9.0, 0.002)
+println(seen!!.shape == w1, seen!!.nx, wall.ray(0, 1, 5, 0), wall.ray(0, 1, 20, 0) { s -> s != w1 })   // expect: true -1.0 null null
+done("asking")                                                          // expect: asking: right
+
+// -- Many that move, taken away and put in: what is near is always known --
+
+val pool = World2D()
+for (i in 0..<120) {
+  val b = pool.body(x = next() * 20, y = next() * 20)
+  b.add(Convex2D.circle(0.3 + next() * 0.3), friction = 0, bounce = 0.5)
+  b.vx = next() * 20 - 10
+  b.vy = next() * 20 - 10
+}
+for (i in 0..<240) {
+  pool.step(step)
+  if (i % 8 == 0) {
+    pool.remove(pool.bodies[(next() * pool.bodies.size).toInt()])
+    pool.body(x = next() * 20, y = next() * 20).add(Convex2D.circle(0.4))
+  }
+  if (i % 40 == 39) {
+    for (b in pool.bodies) {
+      val o = b.outlines[0]
+      val beside = pool.bodies.filter { it != b and Math.hypot(it.x - b.x, it.y - b.y) < o.outline.radius + it.outlines[0].outline.radius }
+      check("step $i: found where they lie", pool.overlapping(o.outline, b.x, b.y).count { it != o } == beside.size)
+    }
+  }
+}
+run(pool, 1)
+for (b in pool.bodies) {
+  for (o in pool.bodies) {
+    if (o != b and Math.hypot(o.x - b.x, o.y - b.y) < b.outlines[0].outline.radius + o.outlines[0].outline.radius - 0.02) { check("two overlapping are in contact", b.contacts.any { it.other(b) == o }) }
+  }
+}
+done("many")                                                            // expect: many: right

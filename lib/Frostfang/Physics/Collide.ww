@@ -1,0 +1,619 @@
+// Where two shapes touch, or nearly do (Frostfang's physics): up to two points, the way from the first to the second,
+// and at each how far apart they are (below 0: how deep). All of a step's contacts to be looked at closely are gone
+// through at once, in their world's lists of numbers (World2D.rows and so on), so that nothing is called or made for
+// one of them.
+internal class Touch2D {
+  private val world : World2D
+  // Each shape's corners and ways out as they lie in the world, where World2D.outlines has them unturned; when they
+  // were last laid out, by `turn`, is in World2D.shapeOf.
+  private val laid : List<float> = []
+  private val ways : List<float> = []
+  private var turn = 0
+  // What is found of each contact looked at, by its place in the list: in `found` the way out, x and y, the first
+  // point, x and y, and how far apart they are there, the second's, how far apart the two are along the way out where
+  // there is no point, and how far each has the other outside its best edge; in `which` how many points, what each is
+  // known again by, those two edges, and whether they are still to be cut to each other.
+  private val found : List<float> = []
+  private val which : List<int> = []
+
+  internal fun init(world : World2D) { this.world = world }
+
+  // A new step: the shapes are elsewhere.
+  fun next() {
+    turn += 1
+    while (laid.size < world.outlines.size) {
+      laid.add(0.0)
+      ways.add(0.0)
+    }
+  }
+
+  // Looks at the first `some` contacts of `list`, by their numbers, and writes their rows; a point known from before
+  // keeps its pushes. Two that are apart and come together so fast that they may have passed each other when the step
+  // ends are put in `fast`; how many is given back. With `moved` the second is taken to be (ox, oy) further on, where
+  // it would touch the first on its way, and what is found there is written as it is now.
+  // (In passes, one kind of work each: native code holds all a short loop works with in registers.)
+  fun look(list : List<int>, some : int, fast : List<int>, ox : float, oy : float, moved : bool) : int {
+    while (which.size < some * 6) {
+      for (i in 0..<6) { which.add(0) }
+      for (i in 0..<12) { found.add(0.0) }
+    }
+    lay(list, some)
+    if (rounds(list, some, ox, oy) < some) {
+      edges(list, some, ox, oy)
+      cut(list, some, ox, oy)
+    }
+    return write(list, some, fast, ox, oy, moved)
+  }
+
+  // Lays out the shapes that are not yet.
+  private fun lay(list : List<int>, some : int) {
+    val n = world.ends
+    val d = world.placing
+    val o = world.shapeOf
+    val corners = world.outlines
+    val outs = world.outWays
+    val l = laid
+    val w = ways
+    val now = turn
+    for (i in 0..<some) {
+      val e = list[i] * 12
+      var side = 0
+      while (side < 2) {
+        val s = n[e + 10 + side] * 6
+        if (o[s + 3] / 2 != now) {
+          o[s + 3] = now * 2 + o[s + 3] % 2
+          val at = n[e + side] * 24
+          val x = d[at]
+          val y = d[at + 1]
+          val c = d[at + 3]
+          val t = d[at + 4]
+          var k = o[s + 4]
+          val end = k + o[s + 5] * 2
+          while (k < end) {
+            l[k] = x + corners[k] * c - corners[k + 1] * t
+            l[k + 1] = y + corners[k] * t + corners[k + 1] * c
+            w[k] = outs[k] * c - outs[k + 1] * t
+            w[k + 1] = outs[k] * t + outs[k + 1] * c
+            k += 2
+          }
+        }
+        side += 1
+      }
+    }
+  }
+
+  // The contacts of what is round, looked at whole: how many. The others are marked for edges() and cut().
+  private fun rounds(list : List<int>, some : int, ox : float, oy : float) : int {
+    val n = world.ends
+    val o = world.shapeOf
+    val u = world.spans
+    val l = laid
+    val w = ways
+    val g = found
+    val q = which
+    val margin = 0.02 * world.unit
+    var done = 0
+    for (i in 0..<some) {
+      val e = list[i] * 12
+      val ca = o[n[e + 10] * 6 + 5] * 2
+      val cb = o[n[e + 11] * 6 + 5] * 2
+      if (ca > 2 and cb > 2) {
+        q[i * 6 + 5] = 1
+        continue
+      }
+      done += 1
+      val pa = o[n[e + 10] * 6 + 4]
+      val pb = o[n[e + 11] * 6 + 4]
+      val ra = u[n[e + 10] * 7 + 4]
+      val rb = u[n[e + 11] * 7 + 4]
+      val reach = ra + rb + margin
+      var count = 0
+      var nx = 0.0
+      var ny = 1.0
+      var x0 = 0.0
+      var y0 = 0.0
+      var apart0 = 0.0
+      var clear = 0.0
+      if (ca == 2 and cb == 2) {
+        val dx = l[pb] + ox - l[pa]
+        val dy = l[pb + 1] + oy - l[pa + 1]
+        val far = Math.sqrt(dx * dx + dy * dy)
+        if (far > 1e-12) {
+          nx = dx / far
+          ny = dy / far
+        }
+        clear = far - ra - rb
+        if (far <= reach) {
+          count = 1
+          x0 = l[pa] + nx * (far + ra - rb) * 0.5
+          y0 = l[pa + 1] + ny * (far + ra - rb) * 0.5
+          apart0 = clear
+        }
+      } else {
+        // A circle and what has corners: the way out is the latter's.
+        val s = cb == 2 ? pa : pb
+        val size = cb == 2 ? ca : cb
+        val rp = cb == 2 ? ra : rb
+        val rc = cb == 2 ? rb : ra
+        val x = cb == 2 ? l[pb] + ox : l[pa] - ox
+        val y = cb == 2 ? l[pb + 1] + oy : l[pa + 1] - oy
+        var most = -1e300
+        var at = 0
+        var k = 0
+        while (k < size) {
+          val out = (x - l[s + k]) * w[s + k] + (y - l[s + k + 1]) * w[s + k + 1]
+          if (out > most) {
+            most = out
+            at = k
+          }
+          k += 2
+        }
+        nx = w[s + at]
+        ny = w[s + at + 1]
+        var far = most
+        if (most <= reach and (most > 1e-9 or size == 4)) {
+          // Past an end of the edge, the corner there is the nearest.
+          val j = at + 2 < size ? at + 2 : 0
+          val ex = l[s + j] - l[s + at]
+          val ey = l[s + j + 1] - l[s + at + 1]
+          var px = x - l[s + at]
+          var py = y - l[s + at + 1]
+          val along = px * ex + py * ey
+          val whole = ex * ex + ey * ey
+          if (along < 0.0 or along > whole) {
+            if (along > whole) {
+              px -= ex
+              py -= ey
+            }
+            far = Math.sqrt(px * px + py * py)
+            if (far > 1e-12) {
+              nx = px / far
+              ny = py / far
+            }
+          }
+        }
+        clear = far - rp - rc
+        if (far <= reach) {
+          count = 1
+          val back = (far - rp + rc) * 0.5
+          x0 = x - nx * back
+          y0 = y - ny * back
+          apart0 = clear
+        }
+        if (ca == 2) {
+          nx = -nx
+          ny = -ny
+          x0 += ox
+          y0 += oy
+        }
+      }
+      val s = i * 12
+      g[s] = nx
+      g[s + 1] = ny
+      g[s + 2] = x0
+      g[s + 3] = y0
+      g[s + 4] = apart0
+      g[s + 8] = clear
+      q[i * 6] = count
+      q[i * 6 + 1] = 1
+      q[i * 6 + 5] = 0
+    }
+    return done
+  }
+
+  // Of two with corners, the edge of each that has all of the other furthest outside it, and how far; where that is
+  // further than they may be apart to touch, there is no more to do. (An edge is done with as soon as a corner is no
+  // further out than all of them were from another.)
+  private fun edges(list : List<int>, some : int, ox : float, oy : float) {
+    val n = world.ends
+    val o = world.shapeOf
+    val u = world.spans
+    val l = laid
+    val w = ways
+    val g = found
+    val h = which
+    val margin = 0.02 * world.unit
+    for (i in 0..<some) {
+      if (h[i * 6 + 5] == 0) { continue }
+      val e = list[i] * 12
+      val pa = o[n[e + 10] * 6 + 4]
+      val pb = o[n[e + 11] * 6 + 4]
+      val ca = o[n[e + 10] * 6 + 5] * 2
+      val cb = o[n[e + 11] * 6 + 5] * 2
+      val both = u[n[e + 10] * 7 + 4] + u[n[e + 11] * 7 + 4]
+      val reach = both + margin
+      var outA = -1e300
+      var edgeA = 0
+      var k = 0
+      while (k < ca) {
+        val wx = w[pa + k]
+        val wy = w[pa + k + 1]
+        val base = (l[pa + k] - ox) * wx + (l[pa + k + 1] - oy) * wy
+        val floor = outA + base
+        var least = 1e300
+        var j = pb
+        while (j < pb + cb) {
+          val x = l[j] * wx + l[j + 1] * wy
+          if (x < least) {
+            least = x
+            if (x <= floor) { break }
+          }
+          j += 2
+        }
+        if (least > floor) {
+          outA = least - base
+          edgeA = k
+        }
+        k += 2
+      }
+      var outB = -1e300
+      var edgeB = 0
+      if (outA <= reach) {
+        k = 0
+        while (k < cb) {
+          val wx = w[pb + k]
+          val wy = w[pb + k + 1]
+          val base = (l[pb + k] + ox) * wx + (l[pb + k + 1] + oy) * wy
+          val floor = outB + base
+          var least = 1e300
+          var j = pa
+          while (j < pa + ca) {
+            val x = l[j] * wx + l[j + 1] * wy
+            if (x < least) {
+              least = x
+              if (x <= floor) { break }
+            }
+            j += 2
+          }
+          if (least > floor) {
+            outB = least - base
+            edgeB = k
+          }
+          k += 2
+        }
+      }
+      val s = i * 12
+      if (outA > reach) {
+        g[s] = w[pa + edgeA]
+        g[s + 1] = w[pa + edgeA + 1]
+        g[s + 8] = outA - both
+        h[i * 6] = 0
+        h[i * 6 + 5] = 0
+      } else if (outB > reach) {
+        g[s] = -w[pb + edgeB]
+        g[s + 1] = -w[pb + edgeB + 1]
+        g[s + 8] = outB - both
+        h[i * 6] = 0
+        h[i * 6 + 5] = 0
+      } else {
+        g[s + 9] = outA
+        g[s + 10] = outB
+        h[i * 6 + 3] = edgeA
+        h[i * 6 + 4] = edgeB
+      }
+    }
+  }
+
+  // Of two with corners and near enough, the points: the edge of the one that faces the other's best edge, cut to its
+  // length, or a corner of each.
+  private fun cut(list : List<int>, some : int, ox : float, oy : float) {
+    val n = world.ends
+    val o = world.shapeOf
+    val u = world.spans
+    val l = laid
+    val w = ways
+    val g = found
+    val which = this.which
+    val margin = 0.02 * world.unit
+    for (i in 0..<some) {
+      if (which[i * 6 + 5] == 0) { continue }
+      val e = list[i] * 12
+      val pa = o[n[e + 10] * 6 + 4]
+      val pb = o[n[e + 11] * 6 + 4]
+      val ca = o[n[e + 10] * 6 + 5] * 2
+      val cb = o[n[e + 11] * 6 + 5] * 2
+      val ra = u[n[e + 10] * 7 + 4]
+      val rb = u[n[e + 11] * 7 + 4]
+      val reach = ra + rb + margin
+      val outA = g[i * 12 + 9]
+      val outB = g[i * 12 + 10]
+      val edgeA = which[i * 6 + 3]
+      val edgeB = which[i * 6 + 4]
+      var count = 0
+      var nx = 0.0
+      var ny = 1.0
+      var x0 = 0.0
+      var y0 = 0.0
+      var apart0 = 0.0
+      var id0 = 0
+      var x1 = 0.0
+      var y1 = 0.0
+      var apart1 = 0.0
+      var id1 = 0
+      var clear = 0.0
+      // The edge the other lies on; the first's unless the second's is plainly the better, so that it stays the same
+      // one. `s` is the one it is of, `t` the other, which is (sx, sy) further on.
+      val swapped = outB > outA + 0.03 * margin
+      val s = swapped ? pb : pa
+      val t = swapped ? pa : pb
+      val at = swapped ? edgeB : edgeA
+      val size = swapped ? cb : ca
+      val others = swapped ? ca : cb
+      val rs = swapped ? rb : ra
+      val rt = swapped ? ra : rb
+      val sx = swapped ? -ox : ox
+      val sy = swapped ? -oy : oy
+      val wx = w[s + at]
+      val wy = w[s + at + 1]
+      // The other's edge that faces it.
+      var least = 1e300
+      var facing = 0
+      var k = 0
+      while (k < others) {
+        val x = w[t + k] * wx + w[t + k + 1] * wy
+        if (x < least) {
+          least = x
+          facing = k
+        }
+        k += 2
+      }
+      val next = at + 2 < size ? at + 2 : 0
+      val after = facing + 2 < others ? facing + 2 : 0
+      val rx = l[s + at]
+      val ry = l[s + at + 1]
+      // The other edge's ends, from this one's first.
+      val ax = l[t + facing] + sx - rx
+      val ay = l[t + facing + 1] + sy - ry
+      val bx = l[t + after] + sx - rx
+      val by = l[t + after + 1] + sy - ry
+      nx = wx
+      ny = wy
+      var edges = true
+      if (outA > 1e-6 * margin or outB > 1e-6 * margin) {
+        // Apart without their radii: where a corner of each is the nearest to the other, the way is between those. The
+        // nearest places of the two edges, how far along each (0 to 1):
+        val ex = l[s + next] - rx
+        val ey = l[s + next + 1] - ry
+        val gx = bx - ax
+        val gy = by - ay
+        val ee = ex * ex + ey * ey
+        val gg = gx * gx + gy * gy
+        val eg = ex * gx + ey * gy
+        val ea = ex * ax + ey * ay
+        val ga = gx * ax + gy * ay
+        val under = ee * gg - eg * eg
+        var h = under > 1e-12 * ee * gg ? (ea * gg - eg * ga) / under : 0.0
+        if (h < 0.0) { h = 0.0 } else if (h > 1.0) { h = 1.0 }
+        var m = (h * eg - ga) / gg
+        if (m < 0.0) {
+          m = 0.0
+          h = ea / ee
+        } else if (m > 1.0) {
+          m = 1.0
+          h = (ea + eg) / ee
+        }
+        if (h < 0.0) { h = 0.0 } else if (h > 1.0) { h = 1.0 }
+        val px = ax + gx * m - ex * h
+        val py = ay + gy * m - ey * h
+        val far = Math.sqrt(px * px + py * py)
+        if (far > reach) {
+          // (Measured along that way when next looked at, before anything else is: World2D.meet.)
+          edges = false
+          clear = -1e300
+          nx = px / far
+          ny = py / far
+        } else if (far > 0.0 and (h == 0.0 or h == 1.0) and (m == 0.0 or m == 1.0)) {
+          val best = swapped ? edgeA : edgeB
+          if ((px * wx + py * wy) < 0.9999 * far and -(px * w[t + best] + py * w[t + best + 1]) < 0.9999 * far) {
+            edges = false
+            nx = px / far
+            ny = py / far
+            count = 1
+            x0 = rx + ex * h + nx * (far + rs - rt) * 0.5
+            y0 = ry + ey * h + ny * (far + rs - rt) * 0.5
+            apart0 = far - ra - rb
+            id0 = 3
+          }
+        }
+      }
+      if (edges) {
+        // The facing edge cut to this one's length: its two ends, where near enough.
+        val tx = -wy
+        val ty = wx
+        val length = (l[s + next] - rx) * tx + (l[s + next + 1] - ry) * ty
+        val sa = ax * tx + ay * ty
+        val sb = bx * tx + by * ty
+        val da = ax * wx + ay * wy
+        val db = bx * wx + by * wy
+        val id = (((swapped ? 4096 : 0) + at / 2) * 4096 + facing / 2) * 4 + 4
+        val low = sb > 0.0 ? sb : 0.0
+        val high = sa < length ? sa : length
+        val span = sa - sb
+        if (span < 1e-9 * length or low > high) {
+          // It meets no part of the edge's length, or stands on end: its nearer corner alone.
+          val along = da < db ? sa : sb
+          val far = da < db ? da : db
+          if (far <= reach) {
+            val out = (far + rs - rt) * 0.5
+            count = 1
+            x0 = rx + tx * along + wx * out
+            y0 = ry + ty * along + wy * out
+            apart0 = far - ra - rb
+            id0 = id + 2
+          }
+        } else {
+          val slope = (da - db) / span
+          val dl = db + (low - sb) * slope
+          val dh = db + (high - sb) * slope
+          if (dl <= reach) {
+            val out = (dl + rs - rt) * 0.5
+            count = 1
+            x0 = rx + tx * low + wx * out
+            y0 = ry + ty * low + wy * out
+            apart0 = dl - ra - rb
+            id0 = id
+          }
+          if (dh <= reach) {
+            val out = (dh + rs - rt) * 0.5
+            val x = rx + tx * high + wx * out
+            val y = ry + ty * high + wy * out
+            if (count == 0) {
+              x0 = x
+              y0 = y
+              apart0 = dh - ra - rb
+              id0 = id + 1
+            } else {
+              x1 = x
+              y1 = y
+              apart1 = dh - ra - rb
+              id1 = id + 1
+            }
+            count += 1
+          }
+        }
+      }
+      if (swapped) {
+        nx = -nx
+        ny = -ny
+        x0 += ox
+        y0 += oy
+        x1 += ox
+        y1 += oy
+      }
+      k = i * 12
+      g[k] = nx
+      g[k + 1] = ny
+      g[k + 2] = x0
+      g[k + 3] = y0
+      g[k + 4] = apart0
+      g[k + 5] = x1
+      g[k + 6] = y1
+      g[k + 7] = apart1
+      g[k + 8] = clear
+      which[i * 6] = count
+      which[i * 6 + 1] = id0
+      which[i * 6 + 2] = id1
+    }
+  }
+
+  // What was found, in the contacts' rows: how many of them are fast.
+  private fun write(list : List<int>, some : int, fast : List<int>, ox : float, oy : float, moved : bool) : int {
+    val f = world.rows
+    val n = world.ends
+    val d = world.placing
+    val v = world.going
+    val surface = world.surface
+    val soft = world.soft
+    val g = found
+    val h = which
+    val margin = 0.02 * world.unit
+    var rushing = 0
+    for (i in 0..<some) {
+      val r = list[i] * 52
+      val e = list[i] * 12
+      val p = n[e] * 24
+      val q = n[e + 1] * 24
+      val count = h[i * 6]
+      val nx = g[i * 12]
+      val ny = g[i * 12 + 1]
+      n[e + 5] = moved ? 0 : 1
+      f[r + 44] = d[q + 5] - d[p + 5]
+      f[r + 45] = d[q + 6] - d[p + 6]
+      f[r + 46] = d[p + 2]
+      f[r + 47] = d[q + 2]
+      val had = n[e + 2]
+      n[e + 2] = count
+      f[r] = nx
+      f[r + 1] = ny
+      f[r + 22] = 0.0
+      val a = n[e] * 8
+      val b = n[e + 1] * 8
+      if (count == 0) {
+        val clear = g[i * 12 + 8]
+        f[r + 11] = clear - margin
+        if (!moved) {
+          val dx = v[b + 3] - v[a + 3]
+          val dy = v[b + 4] - v[a + 4]
+          val thin = 0.25 * Math.min(f[r + 48], f[r + 49])
+          val way = dx * dx + dy * dy
+          if (way > thin * thin and (clear < margin or way > (clear - margin) * (clear - margin))) {
+            fast[rushing] = list[i]
+            rushing += 1
+          }
+        }
+        continue
+      }
+      // How far apart they are now: what one moved on has still to come nearer.
+      val nearer = moved ? -(ox * nx + oy * ny) : 0.0
+      val had0 = n[e + 8]
+      val had1 = n[e + 9]
+      val n0 = f[r + 19]
+      val t0 = f[r + 20]
+      val n1 = f[r + 33]
+      val t1 = f[r + 34]
+      n[e + 8] = h[i * 6 + 1]
+      n[e + 9] = h[i * 6 + 2]
+      val ma = d[p + 7]
+      val ia = d[p + 8]
+      val mb = d[q + 7]
+      val ib = d[q + 8]
+      f[r + 2] = ma
+      f[r + 3] = ia
+      f[r + 4] = mb
+      f[r + 5] = ib
+      f[r + 6] = Math.sqrt(surface[n[e + 10] * 2] * surface[n[e + 11] * 2])
+      f[r + 7] = Math.max(surface[n[e + 10] * 2 + 1], surface[n[e + 11] * 2 + 1])
+      val firm = ma == 0.0 or mb == 0.0 ? 3 : 0
+      f[r + 8] = soft[firm]
+      f[r + 9] = soft[firm + 1]
+      f[r + 10] = soft[firm + 2]
+      val vx = v[b] - v[a]
+      val vy = v[b + 1] - v[a + 1]
+      val ua = v[a + 2]
+      val ub = v[b + 2]
+      var k = 0
+      while (k < count) {
+        val x = g[i * 12 + 2 + k * 3]
+        val y = g[i * 12 + 3 + k * 3]
+        val apart = g[i * 12 + 4 + k * 3] + nearer
+        val id = h[i * 6 + 1 + k]
+        f[r + 40 + k * 2] = x
+        f[r + 41 + k * 2] = y
+        val rax = x - d[p + 5]
+        val ray = y - d[p + 6]
+        val rbx = x - ox - d[q + 5]
+        val rby = y - oy - d[q + 6]
+        val na = rax * ny - ray * nx
+        val nb = rbx * ny - rby * nx
+        // The way along the surface is (ny, -nx).
+        val ta = rax * nx + ray * ny
+        val tb = rbx * nx + rby * ny
+        val s = r + 12 + k * 14
+        f[s] = na
+        f[s + 1] = nb
+        f[s + 2] = ta
+        f[s + 3] = tb
+        f[s + 4] = apart - tb + ta
+        f[s + 5] = 1.0 / (ma + mb + ia * na * na + ib * nb * nb)
+        f[s + 6] = 1.0 / (ma + mb + ia * ta * ta + ib * tb * tb)
+        var given = 0.0
+        var along = 0.0
+        if (had > 0 and had0 == id) {
+          given = n0
+          along = t0
+        } else if (had == 2 and had1 == id) {
+          given = n1
+          along = t1
+        }
+        f[s + 7] = given
+        f[s + 8] = along
+        f[s + 9] = vx * nx + vy * ny + ub * nb - ua * na
+        f[s + 10] = 0.0
+        f[s + 12] = apart
+        f[s + 13] = apart
+        k += 1
+      }
+    }
+    return rushing
+  }
+}

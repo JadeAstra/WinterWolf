@@ -1,0 +1,731 @@
+// A physics world's bodies, their shapes, where shapes touch, and the joints that hold bodies together.
+//
+// What a step works with is not in these objects but in lists of numbers their world keeps, so that a step goes through
+// it in order: a body's in World2D.placing and World2D.going, a contact's in World2D.rows and World2D.ends. The
+// objects read it there; one taken out of its world gets lists of its own, so that it still says what it last did.
+
+// One thing that moves as a whole: a place, a velocity, and shapes that give it its outline and weight. Made by
+// World2D.body().
+class Body2D {
+  val world : World2D
+  // Anything of the game's own: the ship this is the body of.
+  var tag : any? = null
+  // Where it is, and how far it is turned. place() puts it elsewhere.
+  val x : float
+    get() => d[at]
+  val y : float
+    get() => d[at + 1]
+  val angle : float
+    get() => d[at + 2]
+  var kind : BodyKind
+    internal set
+  // Whether it moves now, rather than resting until something touches it.
+  val awake : bool
+    get() => kind == BodyKind.driven ? v[to] != 0.0 or v[to + 1] != 0.0 or v[to + 2] != 0.0 : up
+  // Whether it is in the world: one that is not is neither moved nor met. See enable().
+  var enabled = true
+    internal set
+  // Whether it may rest. One the player steers should not.
+  var rests = true
+  // How much of the world's gravity it feels.
+  var gravity : float
+    get() => d[at + 23]
+    set(g) { d[at + 23] = g }
+  // How fast its speed and its turning die away of themselves, a second.
+  var drag : float
+    get() => d[at + 21]
+    set(g) { d[at + 21] = g }
+  var turnDrag : float
+    get() => d[at + 22]
+    set(g) { d[at + 22] = g }
+
+  // How fast it moves, that of its centre of mass, and turns, in radians a second.
+  var vx : float
+    get() => v[to]
+    set(s) {
+      v[to] = s
+      if (!up) { wake() }
+    }
+  var vy : float
+    get() => v[to + 1]
+    set(s) {
+      v[to + 1] = s
+      if (!up) { wake() }
+    }
+  var spin : float
+    get() => v[to + 2]
+    set(s) {
+      v[to + 2] = s
+      if (!up) { wake() }
+    }
+  // What it weighs and how hard it is to turn, from its shapes' densities or as setMass() said; 0 where it is not free.
+  var mass = 0.0
+    internal set
+  var inertia = 0.0
+    internal set
+  // Its centre of mass, in the world.
+  val centerX : float
+    get() => d[at + 5]
+  val centerY : float
+    get() => d[at + 6]
+  // Whether it turns: false for a person who stays upright.
+  var turns : bool
+    get() => mayTurn
+    set(v) {
+      mayTurn = v
+      weigh()
+    }
+
+  internal val shapes : List<Shape2D> = []
+  internal val touching : List<Contact2D> = []
+  internal val jointed : List<Joint2D> = []
+  internal var index = -1
+  // Its numbers in World2D.placing (`d`, from `at`) and World2D.going (`v`, from `to`), and its number there.
+  internal var id = 0
+  internal var d : List<float>
+  internal var at = 0
+  internal var v : List<float>
+  internal var to = 0
+  // Of a free one: whether it is awake.
+  internal var up = true
+  private var mayTurn = true
+  // Its way in a step as Sweep2D has it: how far it would go and turn, where it is by `pathT` of the step, how far
+  // turned, and how often it was stopped.
+  internal var goX = 0.0
+  internal var goY = 0.0
+  internal var goTurn = 0.0
+  internal var pathT = 0.0
+  internal var pathX = 0.0
+  internal var pathY = 0.0
+  internal var pathTurn = 0.0
+  internal var stops = 0
+  internal var fast = false
+  internal var pathed = false
+  private var given = false
+
+  internal val cos : float
+    get() => d[at + 3]
+  internal val sin : float
+    get() => d[at + 4]
+  // 1 over its mass and its inertia; 0 where nothing moves it.
+  internal val lightness : float
+    get() => d[at + 7]
+  internal val swiftness : float
+    get() => d[at + 8]
+  // How far its outline comes from its centre of mass, and how little of it there is from there to its nearest edge,
+  // by its thinnest shape.
+  internal val reach : float
+    get() => d[at + 9]
+  internal val thin : float
+    get() => d[at + 10]
+  // Whether it moves in this step.
+  internal val moves : bool
+    get() => d[at + 14] != 0.0
+  // Its centre of mass from its place, as it is unturned.
+  internal val localX : float
+    get() => d[at + 16]
+  internal val localY : float
+    get() => d[at + 17]
+
+  internal fun init(world : World2D, kind : BodyKind, x : float, y : float, angle : float) {
+    this.world = world
+    this.kind = kind
+    d = world.placing
+    v = world.going
+    id = world.number(this)
+    at = id * 24
+    to = id * 8
+    d[at] = x
+    d[at + 1] = y
+    d[at + 2] = angle
+    d[at + 3] = Math.cos(angle)
+    d[at + 4] = Math.sin(angle)
+    d[at + 5] = x
+    d[at + 6] = y
+    d[at + 18] = x
+    d[at + 19] = y
+    d[at + 20] = angle
+    d[at + 23] = 1.0
+    v[to + 5] = 1.0
+    weigh()
+    world.mark(this)
+  }
+  // Out of its world: its numbers are its own from now on.
+  internal fun freed() {
+    d = d[at..<at + 24].toList()
+    v = v[to..<to + 8].toList()
+    at = 0
+    to = 0
+  }
+
+  val outlines : view List<Shape2D>
+    get() => shapes
+  // Those of other bodies' shapes near this one's: see Contact2D.touching.
+  val contacts : view List<Contact2D>
+    get() => touching
+
+  // Gives it a shape: `density` its weight for each square unit, `friction` how it holds on to what it slides along
+  // (0 like ice), `bounce` how much of its speed it keeps as it hits. One that is not `solid` pushes on nothing and
+  // only says what is in it.
+  fun add(outline : Convex2D, density : Number = 1.0, friction : Number = 0.6, bounce : Number = 0.0, solid : bool = true) : Shape2D {
+    world.still()
+    if (index < 0) { throw IllegalArgumentException("this body has been taken out of its world") }
+    if (!(density >= 0) or !(friction >= 0) or !(bounce >= 0)) { throw IllegalArgumentException("a shape's density, friction and bounce are 0 or more") }
+    val s = Shape2D(this, outline, density.toFloat(), friction.toFloat(), bounce.toFloat(), solid)
+    shapes.add(s)
+    if (kind == BodyKind.fixed and !given) { widen(s) } else { weigh() }
+    world.attach(s)
+    wake()
+    return s
+  }
+  fun remove(s : Shape2D) {
+    world.still()
+    if (!shapes.remove(s)) { return }
+    world.release(s)
+    weigh()
+    wake()
+  }
+
+  // Puts it elsewhere at once, touching nothing on the way.
+  fun place(x : Number, y : Number, angle : Number? = null) {
+    world.still()
+    d[at] = x.toFloat()
+    d[at + 1] = y.toFloat()
+    if (angle != null) { d[at + 2] = angle!!.toFloat() }
+    d[at + 3] = Math.cos(d[at + 2])
+    d[at + 4] = Math.sin(d[at + 2])
+    center()
+    for (i in 0..<3) { d[at + 18 + i] = d[at + i] }
+    world.replaced(this)
+    wake()
+  }
+  fun become(kind : BodyKind) {
+    world.still()
+    if (this.kind == kind) { return }
+    this.kind = kind
+    up = true
+    for (i in 0..<3) { v[to + i] = 0.0 }
+    weigh()
+    world.mark(this)
+    wake()
+    // What it touches is met anew: two that do not move are no contact.
+    if (enabled) {
+      for (s in shapes) {
+        world.leave(s)
+        world.enter(s)
+      }
+    }
+  }
+  // Takes it out of the world for a while, and puts it back where it is.
+  fun enable(on : bool) {
+    world.still()
+    if (enabled == on) { return }
+    if (on) {
+      enabled = true
+      for (s in shapes) { world.enter(s) }
+      wake()
+    } else {
+      for (s in shapes) { world.leave(s) }
+      enabled = false
+    }
+    world.mark(this)
+  }
+
+  // Wakes it, and all that rests with it.
+  fun wake() {
+    d[at + 15] = 0.0
+    if (up) { return }
+    val waiting : List<Body2D> = [this]
+    while (!waiting.isEmpty()) {
+      val b = waiting.removeLast()
+      if (b.up) { continue }
+      b.up = true
+      b.d[b.at + 15] = 0.0
+      world.mark(b)
+      for (c in b.touching) { if (c.touching and c.pushing) { waiting.add(c.other(b)) } }
+      for (j in b.jointed) { waiting.add(j.a == b ? j.b : j.a) }
+    }
+  }
+  // Lets it rest.
+  internal fun rest() {
+    up = false
+    for (i in 0..<3) { v[to + i] = 0.0 }
+    world.mark(this)
+  }
+
+  // Pushes it for the next step: at its centre of mass, or at (x, y) in the world, which turns it too.
+  fun force(fx : Number, fy : Number) {
+    d[at + 11] += fx
+    d[at + 12] += fy
+    wake()
+  }
+  fun force(fx : Number, fy : Number, x : Number, y : Number) {
+    d[at + 11] += fx
+    d[at + 12] += fy
+    d[at + 13] += (x - centerX) * fy - (y - centerY) * fx
+    wake()
+  }
+  fun torque(t : Number) {
+    d[at + 13] += t
+    wake()
+  }
+  // Changes its speed at once, as a blow does.
+  fun impulse(jx : Number, jy : Number) {
+    v[to] += jx * lightness
+    v[to + 1] += jy * lightness
+    wake()
+  }
+  fun impulse(jx : Number, jy : Number, x : Number, y : Number) {
+    v[to] += jx * lightness
+    v[to + 1] += jy * lightness
+    v[to + 2] += ((x - centerX) * jy - (y - centerY) * jx) * swiftness
+    wake()
+  }
+  fun turnImpulse(t : Number) {
+    v[to + 2] += t * swiftness
+    wake()
+  }
+
+  // A point of its own (from its place, as it is unturned) in the world, and the other way about; and how fast a
+  // point of the world that is part of it moves.
+  view fun toWorld(px : Number, py : Number) : Pair<float, float> => Pair(x + px * cos - py * sin, y + px * sin + py * cos)
+  view fun toLocal(wx : Number, wy : Number) : Pair<float, float> => Pair((wx - x) * cos + (wy - y) * sin, (wy - y) * cos - (wx - x) * sin)
+  view fun velocityAt(wx : Number, wy : Number) : Pair<float, float> => Pair(v[to] - v[to + 2] * (wy - centerY), v[to + 1] + v[to + 2] * (wx - centerX))
+
+  // Where it was `blend` of the way from the last step's start to now, to draw it there.
+  view fun between(blend : Number) : Place2D {
+    val b = blend.toFloat()
+    return Place2D(d[at + 18] + (x - d[at + 18]) * b, d[at + 19] + (y - d[at + 19]) * b, d[at + 20] + (angle - d[at + 20]) * b)
+  }
+
+  // Its weight as the game says, not as its shapes do: `inertia` about the centre of mass, which is at
+  // (centerX, centerY) from its place. Its shapes changing do not change it.
+  fun setMass(mass : Number, inertia : Number, centerX : Number = 0.0, centerY : Number = 0.0) {
+    if (!(mass > 0) or !(inertia >= 0)) { throw IllegalArgumentException("a mass is above 0 and an inertia 0 or more, not $mass and $inertia") }
+    given = true
+    givenMass = mass.toFloat()
+    givenInertia = inertia.toFloat()
+    givenX = centerX.toFloat()
+    givenY = centerY.toFloat()
+    weigh()
+  }
+  private var givenMass = 0.0
+  private var givenInertia = 0.0
+  private var givenX = 0.0
+  private var givenY = 0.0
+
+  // The sums weigh() makes its middle of, and how far its shapes come from its place.
+  private var heavy = 0.0
+  private var heavyX = 0.0
+  private var heavyY = 0.0
+  private var widest = 0.0
+
+  // Its mass, inertia and centre, from its shapes or as given.
+  private fun weigh() {
+    var m = 0.0
+    var sx = 0.0
+    var sy = 0.0
+    var i = 0.0
+    if (given) {
+      m = givenMass
+      sx = givenX * m
+      sy = givenY * m
+      i = givenInertia
+    } else {
+      for (s in shapes) {
+        val o = s.outline
+        val w = s.density * o.area
+        m += w
+        sx += w * o.centerX
+        sy += w * o.centerY
+        i += s.density * o.inertia + w * (o.centerX * o.centerX + o.centerY * o.centerY)
+      }
+      if (m > 0.0) { i -= (sx * sx + sy * sy) / m }
+    }
+    heavy = m
+    heavyX = sx
+    heavyY = sy
+    val wasX = centerX
+    val wasY = centerY
+    d[at + 16] = m > 0.0 ? sx / m : 0.0
+    d[at + 17] = m > 0.0 ? sy / m : 0.0
+    // One with no weight of its own weighs 1, so that a push moves it.
+    if (kind == BodyKind.free) {
+      mass = m > 0.0 ? m : 1.0
+      inertia = i
+      d[at + 7] = 1.0 / mass
+      d[at + 8] = mayTurn and i > 0.0 ? 1.0 / i : 0.0
+    } else {
+      mass = 0.0
+      inertia = 0.0
+      d[at + 7] = 0.0
+      d[at + 8] = 0.0
+    }
+    center()
+    // Its centre is now another point of it, which moves as that point did.
+    v[to] -= v[to + 2] * (centerY - wasY)
+    v[to + 1] += v[to + 2] * (centerX - wasX)
+    var far = 0.0
+    var least = shapes.isEmpty() ? 0.0 : 1e300
+    for (s in shapes) {
+      least = Math.min(least, s.thin)
+      val p = s.outline.points
+      for (k in 0..<s.outline.count) { far = Math.max(far, Math.hypot(p[k * 2] - localX, p[k * 2 + 1] - localY) + s.outline.radius) }
+    }
+    d[at + 9] = far
+    d[at + 10] = least
+    widest = far + Math.hypot(localX, localY)
+    forget()
+  }
+  // The same with one shape more for what stands still, without going through all it has: a level may be one body of
+  // very many. (How far it comes from its centre is then taken as somewhat more than it is.)
+  private fun widen(s : Shape2D) {
+    val o = s.outline
+    val w = s.density * o.area
+    heavy += w
+    heavyX += w * o.centerX
+    heavyY += w * o.centerY
+    d[at + 16] = heavy > 0.0 ? heavyX / heavy : 0.0
+    d[at + 17] = heavy > 0.0 ? heavyY / heavy : 0.0
+    center()
+    for (k in 0..<o.count) { widest = Math.max(widest, Math.hypot(o.points[k * 2], o.points[k * 2 + 1]) + o.radius) }
+    d[at + 9] = widest + Math.hypot(localX, localY)
+    d[at + 10] = shapes.size == 1 ? s.thin : Math.min(d[at + 10], s.thin)
+    forget()
+  }
+  private fun center() {
+    d[at + 5] = x + localX * cos - localY * sin
+    d[at + 6] = y + localX * sin + localY * cos
+  }
+  // What it touches is to be looked at closely again: its weight, its middle or a shape's surface is another.
+  internal fun forget() { for (c in touching) { c.known = false } }
+  internal fun heldTo(o : Body2D) : bool {
+    for (j in jointed) { if (!j.collide and (j.a == o or j.b == o)) { return true } }
+    return false
+  }
+}
+
+// One convex piece of a body. Made by Body2D.add().
+class Shape2D {
+  val body : Body2D
+  val outline : Convex2D
+  val density : float
+  // Both may change; what touches takes them up in the next step.
+  var friction : float
+    get() => grip
+    set(f) {
+      grip = f
+      body.world.surfaced(this)
+      body.forget()
+    }
+  var bounce : float
+    get() => spring
+    set(f) {
+      spring = f
+      body.world.surfaced(this)
+      body.forget()
+    }
+  private var grip : float
+  private var spring : float
+  val solid : bool
+  // Anything of the game's own.
+  var tag : any? = null
+  // Whether World2D.passes is asked of it.
+  var asks = false
+  // What it is (`category`, a bit or more) and what it meets (`mask`): two meet where each is in the other's mask.
+  // Two of the same `group`, not 0, meet always where it is above 0 and never where it is below. See filter().
+  var category = 1
+    internal set
+  var mask = -1
+    internal set
+  var group = 0
+    internal set
+
+  // Its corners and ways out as they lie in the world, and the upright box around it: what place() last made of them,
+  // which is out of date where `placed` is false. (Most steps need only the outline's box, turned: World2D.covered.)
+  internal val corners : List<float> = []
+  internal val ways : List<float> = []
+  internal var x0 = 0.0
+  internal var y0 = 0.0
+  internal var x1 = 0.0
+  internal var y1 = 0.0
+  // How little of it there is from its middle to its nearest edge.
+  internal val thin : float
+  internal var id = -1
+  internal var leaf = -1
+  internal var placed : bool
+    get() => body.world.shapeOf[id * 6 + 2] != 0
+    set(p) { body.world.shapeOf[id * 6 + 2] = p ? 1 : 0 }
+
+  internal fun init(body : Body2D, outline : Convex2D, density : float, friction : float, bounce : float, solid : bool) {
+    this.body = body
+    this.outline = outline
+    this.density = density
+    grip = friction
+    spring = bounce
+    this.solid = solid
+    var least = outline.count == 1 ? 0.0 : 1e300
+    for (i in 0..<outline.count) {
+      corners.add(0.0)
+      corners.add(0.0)
+      if (outline.count > 1) {
+        ways.add(0.0)
+        ways.add(0.0)
+        val p = outline.points
+        val n = outline.normals
+        least = Math.min(least, (p[i * 2] - outline.centerX) * n[i * 2] + (p[i * 2 + 1] - outline.centerY) * n[i * 2 + 1])
+      }
+    }
+    thin = least + outline.radius
+  }
+
+  // Says what it is and what it meets, from now on.
+  fun filter(category : int = 1, mask : int = -1, group : int = 0) {
+    body.world.still()
+    this.category = category
+    this.mask = mask
+    this.group = group
+    if (id >= 0) { body.world.filtered(this) }
+  }
+  internal fun meets(o : Shape2D) : bool {
+    if (group != 0 and group == o.group) { return group > 0 }
+    return category & o.mask != 0 and o.category & mask != 0
+  }
+  // Whether (x, y) of the world is in it.
+  fun holds(x : Number, y : Number) : bool {
+    val (px, py) = body.toLocal(x, y)
+    return outline.holds(px, py)
+  }
+
+  // Laid in the world where its body is.
+  internal fun place() {
+    placed = true
+    val d = body.d
+    val at = body.at
+    val c = d[at + 3]
+    val s = d[at + 4]
+    val x = d[at]
+    val y = d[at + 1]
+    val p = outline.points
+    val n = outline.normals
+    val to = corners
+    var left = 1e300
+    var top = 1e300
+    var right = -1e300
+    var bottom = -1e300
+    for (i in 0..<to.size / 2) {
+      val px = p[i * 2]
+      val py = p[i * 2 + 1]
+      val wx = x + px * c - py * s
+      val wy = y + px * s + py * c
+      to[i * 2] = wx
+      to[i * 2 + 1] = wy
+      if (wx < left) { left = wx }
+      if (wx > right) { right = wx }
+      if (wy < top) { top = wy }
+      if (wy > bottom) { bottom = wy }
+    }
+    val out = ways
+    for (i in 0..<out.size / 2) {
+      val nx = n[i * 2]
+      val ny = n[i * 2 + 1]
+      out[i * 2] = nx * c - ny * s
+      out[i * 2 + 1] = nx * s + ny * c
+    }
+    val r = outline.radius
+    x0 = left - r
+    y0 = top - r
+    x1 = right + r
+    y1 = bottom + r
+  }
+}
+
+// Two shapes near each other: whether they touch, where, and how hard they push.
+class Contact2D {
+  val a : Shape2D
+  val b : Shape2D
+  // Whether they touch: pushed on each other in the last step, or were as good as together.
+  val touching : bool
+    get() => ends[end + 7] != 0
+  // How many points they touch at (0 to 2), the points, and the way from `a` to `b`.
+  val count : int
+    get() => ends[end + 2]
+  val nx : float
+    get() => row[at]
+  val ny : float
+    get() => row[at + 1]
+  val x0 : float
+    get() => row[at + 40]
+  val y0 : float
+    get() => row[at + 41]
+  val x1 : float
+    get() => row[at + 42]
+  val y1 : float
+    get() => row[at + 43]
+  // How hard they pushed on each other in the last step, all of it as one impulse: 0 where they were only near.
+  val push : float
+    get() => row[at + 22] + (count == 2 ? row[at + 36] : 0.0)
+
+  internal val key : int
+  internal val pushing : bool
+  // Its number among the world's contacts, and its numbers in World2D.rows (`row`, from `at`) and World2D.ends
+  // (`ends`, from `end`).
+  internal var index = 0
+  internal var row : List<float>
+  internal var at = 0
+  internal var ends : List<int>
+  internal var end = 0
+  // Whether World2D.meet has looked at the two closely and may go by that.
+  internal var known : bool
+    get() => ends[end + 5] != 0
+    set(k) { ends[end + 5] = k ? 1 : 0 }
+
+  internal fun init(a : Shape2D, b : Shape2D, key : int) {
+    this.a = a
+    this.b = b
+    this.key = key
+    pushing = a.solid and b.solid
+    row = a.body.world.rows
+    ends = a.body.world.ends
+  }
+  // Out of its world: its numbers are its own from now on.
+  internal fun forgotten(row : List<float>, ends : List<int>) {
+    this.row = row
+    this.ends = ends
+    at = 0
+    end = 0
+  }
+  internal fun freed() {
+    row = row[at..<at + 52].toList()
+    ends = ends[end..<end + 12].toList()
+    at = 0
+    end = 0
+  }
+  fun other(body : Body2D) : Body2D => a.body == body ? b.body : a.body
+
+}
+
+// Two bodies held together at a point: as one, or turning about it. Made by World2D.join().
+class Joint2D {
+  val a : Body2D
+  val b : Body2D
+  val turning : bool
+  val collide : bool
+  // How stiff it is, in swings a second, and how quickly a swing dies away (1: with none over).
+  var stiffness = 60.0
+  var damping = 2.0
+  // Anything of the game's own.
+  var tag : any? = null
+
+  // The point from each body's place, unturned, and how far `b` is turned from `a`.
+  private var ax = 0.0
+  private var ay = 0.0
+  private var bx = 0.0
+  private var by = 0.0
+  private var angle = 0.0
+  // The step's own.
+  private var rax = 0.0
+  private var ray = 0.0
+  private var rbx = 0.0
+  private var rby = 0.0
+  private var offX = 0.0
+  private var offY = 0.0
+  private var offTurn = 0.0
+  private var rate = 0.0
+  private var part = 1.0
+  private var give = 0.0
+  private var jx = 0.0
+  private var jy = 0.0
+  private var jw = 0.0
+
+  internal fun init(a : Body2D, b : Body2D, turning : bool, collide : bool) {
+    this.a = a
+    this.b = b
+    this.turning = turning
+    this.collide = collide
+  }
+  internal fun setAt(x : float, y : float) {
+    val (px, py) = a.toLocal(x, y)
+    ax = px
+    ay = py
+    val (qx, qy) = b.toLocal(x, y)
+    bx = qx
+    by = qy
+    angle = b.angle - a.angle
+  }
+  // How hard it held in the last part of the last step, as an impulse.
+  val push : float
+    get() => Math.hypot(jx, jy)
+
+  internal fun prepare(h : float) {
+    rax = (ax - a.localX) * a.cos - (ay - a.localY) * a.sin
+    ray = (ax - a.localX) * a.sin + (ay - a.localY) * a.cos
+    rbx = (bx - b.localX) * b.cos - (by - b.localY) * b.sin
+    rby = (bx - b.localX) * b.sin + (by - b.localY) * b.cos
+    offX = b.centerX - a.centerX
+    offY = b.centerY - a.centerY
+    // The shorter way round.
+    val t = b.angle - a.angle - angle
+    offTurn = t - 2 * Math.pi * Math.round(t / (2 * Math.pi))
+    val omega = 2 * Math.pi * Math.min(stiffness, 0.25 / h)
+    val a1 = 2 * damping + h * omega
+    val a2 = h * omega * a1
+    rate = omega / a1
+    give = 1.0 / (1.0 + a2)
+    part = a2 * give
+  }
+  internal fun warm(s : List<float>) {
+    val p = a.to
+    val q = b.to
+    val px = rax * s[p + 5] - ray * s[p + 6]
+    val py = rax * s[p + 6] + ray * s[p + 5]
+    val qx = rbx * s[q + 5] - rby * s[q + 6]
+    val qy = rbx * s[q + 6] + rby * s[q + 5]
+    apply(s, p, q, px, py, qx, qy, jx, jy, jw)
+  }
+  private fun apply(s : List<float>, p : int, q : int, px : float, py : float, qx : float, qy : float, x : float, y : float, w : float) {
+    s[p] -= a.lightness * x
+    s[p + 1] -= a.lightness * y
+    s[p + 2] -= a.swiftness * (px * y - py * x + w)
+    s[q] += b.lightness * x
+    s[q + 1] += b.lightness * y
+    s[q + 2] += b.swiftness * (qx * y - qy * x + w)
+  }
+  internal fun solve(s : List<float>, soft : int) {
+    val p = a.to
+    val q = b.to
+    val ma = a.lightness
+    val ia = a.swiftness
+    val mb = b.lightness
+    val ib = b.swiftness
+    val some = soft == 1 ? part : 1.0
+    val less = soft == 1 ? give : 0.0
+    val px = rax * s[p + 5] - ray * s[p + 6]
+    val py = rax * s[p + 6] + ray * s[p + 5]
+    val qx = rbx * s[q + 5] - rby * s[q + 6]
+    val qy = rbx * s[q + 6] + rby * s[q + 5]
+    if (!turning and ia + ib > 0.0) {
+      val off = soft == 1 ? rate * (offTurn + s[q + 7] - s[p + 7]) : 0.0
+      val j = -some / (ia + ib) * (s[q + 2] - s[p + 2] + off) - less * jw
+      jw += j
+      apply(s, p, q, px, py, qx, qy, 0.0, 0.0, j)
+    }
+    var ex = s[q] - s[q + 2] * qy - s[p] + s[p + 2] * py
+    var ey = s[q + 1] + s[q + 2] * qx - s[p + 1] - s[p + 2] * px
+    if (soft == 1) {
+      ex += rate * (offX + s[q + 3] - s[p + 3] + qx - px)
+      ey += rate * (offY + s[q + 4] - s[p + 4] + qy - py)
+    }
+    // How the point's speed answers a push there: two numbers for each way.
+    val k11 = ma + mb + ia * py * py + ib * qy * qy
+    val k12 = -ia * px * py - ib * qx * qy
+    val k22 = ma + mb + ia * px * px + ib * qx * qx
+    val d = k11 * k22 - k12 * k12
+    if (d <= 0.0) { return }
+    val x = -some * (k22 * ex - k12 * ey) / d - less * jx
+    val y = -some * (k11 * ey - k12 * ex) / d - less * jy
+    jx += x
+    jy += y
+    apply(s, p, q, px, py, qx, qy, x, y, 0.0)
+  }
+}

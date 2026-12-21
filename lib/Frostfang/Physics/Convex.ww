@@ -1,0 +1,435 @@
+// The outlines Frostfang's physics works with (plans/jadegate-plan.html, part E3): convex, and rounded
+// by a radius. One point with a radius is a circle, two a capsule, three or more a polygon.
+//
+//   Convex2D.circle(0.5)                                  // about its body's place
+//   Convex2D.box(2.0, 1.0)                                // 2 wide and 1 high, its middle there
+//   Convex2D.box(2.0, 1.0, x = 3.0, angle = 0.5)          // elsewhere on the body, turned
+//   Convex2D.capsule(0.0, -0.5, 0.0, 0.5, 0.3)            // a stretch of line, rounded
+//   Convex2D.hull([0.0, 0.0, 4.0, 0.0, 2.0, 3.0])         // around points, x and y in turn
+//
+// Made once and shared by as many bodies as like: nothing in one changes.
+
+class Convex2D {
+  // The corners, x and y in turn, going round the way x turns to y (clockwise on a screen, whose y grows down).
+  val points : view List<float>
+  // Each edge's way out, x and y in turn: that of the edge from a corner to the next.
+  val normals : view List<float>
+  // How far the outline is rounded out from the corners and edges.
+  val radius : float
+  // How many corners.
+  val count : int
+  // Its area, the point it balances at, and how hard it is to turn about that point, for a density of 1.
+  val area : float
+  val centerX : float
+  val centerY : float
+  val inertia : float
+  // The upright box around it as it is unturned: its middle, and half its size each way.
+  internal val middleX : float
+  internal val middleY : float
+  internal val halfX : float
+  internal val halfY : float
+
+  private fun init(points : List<float>, radius : float) {
+    this.points = points
+    this.radius = radius
+    val n = points.size / 2
+    count = n
+    val ways : List<float> = []
+    if (n > 1) {
+      for (i in 0..<n) {
+        val j = i + 1 < n ? i + 1 : 0
+        val ex = points[j * 2] - points[i * 2]
+        val ey = points[j * 2 + 1] - points[i * 2 + 1]
+        val length = Math.sqrt(ex * ex + ey * ey)
+        ways.add(ey / length)
+        ways.add(-ex / length)
+      }
+    }
+    normals = ways
+    // Its pieces: the triangles between the corners, a strip along each edge, a slice of a circle at each corner.
+    val ox = points[0]
+    val oy = points[1]
+    var sum = 0.0
+    var sx = 0.0
+    var sy = 0.0
+    var turn = 0.0                              // about (ox, oy)
+    for (i in 1..<Math.max(1, n - 1)) {
+      val ax = points[i * 2] - ox
+      val ay = points[i * 2 + 1] - oy
+      val bx = points[i * 2 + 2] - ox
+      val by = points[i * 2 + 3] - oy
+      val a = (ax * by - ay * bx) / 2
+      sum += a
+      sx += a * (ax + bx) / 3
+      sy += a * (ay + by) / 3
+      turn += a * (ax * ax + ax * bx + bx * bx + ay * ay + ay * by + by * by) / 6
+    }
+    if (radius > 0.0) {
+      for (i in 0..<n) {
+        val px = points[i * 2] - ox
+        val py = points[i * 2 + 1] - oy
+        var theta = 2 * Math.pi
+        var wx = 1.0
+        var wy = 0.0
+        if (n > 1) {
+          val j = i + 1 < n ? i + 1 : 0
+          val nx = ways[i * 2]
+          val ny = ways[i * 2 + 1]
+          val ex = points[j * 2] - points[i * 2]
+          val ey = points[j * 2 + 1] - points[i * 2 + 1]
+          val length = Math.sqrt(ex * ex + ey * ey)
+          val a = length * radius
+          val mx = px + ex / 2 + nx * radius / 2
+          val my = py + ey / 2 + ny * radius / 2
+          sum += a
+          sx += a * mx
+          sy += a * my
+          turn += a * ((length * length + radius * radius) / 12 + mx * mx + my * my)
+          val k = i > 0 ? i - 1 : n - 1
+          val bx = ways[k * 2]
+          val by = ways[k * 2 + 1]
+          theta = Math.abs(Math.atan2(bx * ny - by * nx, bx * nx + by * ny))
+          val c = Math.cos(theta / 2)
+          val s = Math.sin(theta / 2)
+          wx = bx * c - by * s
+          wy = bx * s + by * c
+        }
+        if (theta < 1e-9) { continue }
+        val a = theta * radius * radius / 2
+        val far = 4 * radius * Math.sin(theta / 2) / (3 * theta)
+        val mx = px + wx * far
+        val my = py + wy * far
+        sum += a
+        sx += a * mx
+        sy += a * my
+        turn += a * (radius * radius / 2 - far * far + mx * mx + my * my)
+      }
+    }
+    area = sum
+    centerX = sum > 0.0 ? ox + sx / sum : ox
+    centerY = sum > 0.0 ? oy + sy / sum : oy
+    inertia = sum > 0.0 ? turn - (sx * sx + sy * sy) / sum : 0.0
+    var x0 = ox
+    var y0 = oy
+    var x1 = ox
+    var y1 = oy
+    for (i in 1..<n) {
+      x0 = Math.min(x0, points[i * 2])
+      y0 = Math.min(y0, points[i * 2 + 1])
+      x1 = Math.max(x1, points[i * 2])
+      y1 = Math.max(y1, points[i * 2 + 1])
+    }
+    middleX = (x0 + x1) / 2
+    middleY = (y0 + y1) / 2
+    halfX = (x1 - x0) / 2 + radius
+    halfY = (y1 - y0) / 2 + radius
+  }
+
+  // The same, moved by (x, y) and turned by `angle` first.
+  view fun placed(x : Number, y : Number, angle : Number = 0.0) : Convex2D {
+    val c = Math.cos(angle.toFloat())
+    val s = Math.sin(angle.toFloat())
+    val out : List<float> = []
+    for (i in 0..<count) {
+      out.add(points[i * 2] * c - points[i * 2 + 1] * s + x)
+      out.add(points[i * 2] * s + points[i * 2 + 1] * c + y)
+    }
+    return Convex2D(out, radius)
+  }
+
+  // Whether (x, y) is in it, or on its edge.
+  view fun holds(x : Number, y : Number) : bool => outside(points, normals, count, x.toFloat(), y.toFloat()) <= radius
+
+  static {
+    fun circle(radius : Number, x : Number = 0.0, y : Number = 0.0) : Convex2D {
+      if (!(radius > 0)) { throw IllegalArgumentException("a circle's radius is above 0, not $radius") }
+      return Convex2D([x.toFloat(), y.toFloat()], radius.toFloat())
+    }
+    // A box of `width` and `height`, its middle at (x, y), turned by `angle`; with a `radius`, its corners rounded
+    // out by it, so that it is that much larger on each side.
+    fun box(width : Number, height : Number, x : Number = 0.0, y : Number = 0.0, angle : Number = 0.0, radius : Number = 0.0) : Convex2D {
+      if (!(width > 0) or !(height > 0)) { throw IllegalArgumentException("a box's width and height are above 0, not $width and $height") }
+      val w = width.toFloat() / 2
+      val h = height.toFloat() / 2
+      return Convex2D([-w, -h, w, -h, w, h, -w, h], rounding(radius)).placed(x, y, angle)
+    }
+    // The line from (x0, y0) to (x1, y1), as thick as `radius` to each side and round at its ends.
+    fun capsule(x0 : Number, y0 : Number, x1 : Number, y1 : Number, radius : Number) : Convex2D {
+      if (!(radius > 0)) { throw IllegalArgumentException("a capsule's radius is above 0, not $radius") }
+      if (Math.hypot(x1.toFloat() - x0.toFloat(), y1.toFloat() - y0.toFloat()) < 1e-9) { return circle(radius, x0, y0) }
+      return Convex2D([x0.toFloat(), y0.toFloat(), x1.toFloat(), y1.toFloat()], radius.toFloat())
+    }
+    // The smallest one around `points` (x and y in turn, in any order), rounded out by `radius`. Points too near
+    // each other or to the line between two others are left out. Fewer than three left is no polygon.
+    fun hull(points : view List<float>, radius : Number = 0.0) : Convex2D {
+      val r = rounding(radius)
+      if (points.size % 2 != 0) { throw IllegalArgumentException("points are x and y in turn: ${points.size} numbers is not a whole number of them") }
+      val n = points.size / 2
+      val order = List<int>(n) { i -> i }
+      for (i in 0..<n) { if (!points[i * 2].isFinite() or !points[i * 2 + 1].isFinite()) { throw IllegalArgumentException("a point's x and y are finite numbers") } }
+      order.sortWith { a, b -> points[a * 2] != points[b * 2] ? points[a * 2].compareTo(points[b * 2]) : points[a * 2 + 1].compareTo(points[b * 2 + 1]) }
+      var span = 0.0
+      for (i in 0..<n) { span = Math.max(span, Math.max(Math.abs(points[i * 2] - points[0]), Math.abs(points[i * 2 + 1] - points[1]))) }
+      val near = span * 1e-6
+      // The lower side from left to right, then the upper one back.
+      val round : List<int> = []
+      for (side in 0..<2) {
+        val from = round.size
+        for (k in 0..<n) {
+          val p = order[side == 0 ? k : n - 1 - k]
+          while (round.size >= from + 2) {
+            val a = round[round.size - 2]
+            val b = round[round.size - 1]
+            val ex = points[p * 2] - points[a * 2]
+            val ey = points[p * 2 + 1] - points[a * 2 + 1]
+            // How far b is out from the line from a to p.
+            val off = (points[b * 2] - points[a * 2]) * ey - (points[b * 2 + 1] - points[a * 2 + 1]) * ex
+            if (off > near * Math.sqrt(ex * ex + ey * ey)) { break }
+            round.removeLast()
+          }
+          if (round.size == from or Math.hypot(points[p * 2] - points[round[^1] * 2], points[p * 2 + 1] - points[round[^1] * 2 + 1]) > near) { round.add(p) }
+        }
+        if (round.size > from) { round.removeLast() }   // the next side begins with it
+      }
+      if (round.size < 3) { throw IllegalArgumentException("a hull needs three points that are not on one line") }
+      val out : List<float> = []
+      for (p in round) {
+        out.add(points[p * 2])
+        out.add(points[p * 2 + 1])
+      }
+      return Convex2D(out, r)
+    }
+    private fun rounding(radius : Number) : float {
+      if (!(radius >= 0)) { throw IllegalArgumentException("a radius is 0 or more, not $radius") }
+      return radius.toFloat()
+    }
+    // How far (x, y) is out of the outline through `points` (below 0: inside it), as if it had no radius.
+    internal fun outside(points : view List<float>, normals : view List<float>, count : int, x : float, y : float) : float {
+      if (count == 1) { return Math.hypot(x - points[0], y - points[1]) }
+      var most = -1e300
+      var at = 0
+      for (i in 0..<count) {
+        val d = (x - points[i * 2]) * normals[i * 2] + (y - points[i * 2 + 1]) * normals[i * 2 + 1]
+        if (d > most) {
+          most = d
+          at = i
+        }
+      }
+      if (most <= 0.0 and count > 2) { return most }
+      var least = 1e300
+      for (i in 0..<count) {
+        val j = i + 1 < count ? i + 1 : 0
+        val ex = points[j * 2] - points[i * 2]
+        val ey = points[j * 2 + 1] - points[i * 2 + 1]
+        val px = x - points[i * 2]
+        val py = y - points[i * 2 + 1]
+        val t = Math.max(0.0, Math.min(1.0, (px * ex + py * ey) / (ex * ex + ey * ey)))
+        least = Math.min(least, Math.hypot(px - ex * t, py - ey * t))
+      }
+      return least
+    }
+  }
+}
+
+// How near two outlines come to each other, by the way of Gilbert, Johnson and Keerthi: the nearest point to 0 of
+// all the differences between a point of the one and a point of the other, found from corner to corner. The answer
+// is in its fields. One is kept and used again, so that asking makes nothing.
+internal class Nearest2D {
+  // How far apart the two are, without their radii; 0 where they cross.
+  var distance = 0.0
+  // The nearest point of each, and the way from the first to the second (0, 0 where they cross).
+  var ax = 0.0
+  var ay = 0.0
+  var bx = 0.0
+  var by = 0.0
+  var nx = 0.0
+  var ny = 0.0
+  // Whether the nearest points are a corner of each.
+  var corners = false
+  // Of cast(): how much of the way is gone when they touch; above 1 where they never do.
+  var fraction = 0.0
+  // The corners of the present simplex: up to three, by number, and each one's difference.
+  private var n = 0
+  private val ia : List<int> = [0, 0, 0]
+  private val ib : List<int> = [0, 0, 0]
+  private val wx : List<float> = [0.0, 0.0, 0.0]
+  private val wy : List<float> = [0.0, 0.0, 0.0]
+  private val part : List<float> = [0.0, 0.0, 0.0]
+
+  // Of `a` (with `countA` corners, moved by (ox, oy)) and `b`.
+  fun find(a : view List<float>, countA : int, ox : float, oy : float, b : view List<float>, countB : int) {
+    n = 1
+    ia[0] = 0
+    ib[0] = 0
+    wx[0] = b[0] - a[0] - ox
+    wy[0] = b[1] - a[1] - oy
+    part[0] = 1.0
+    var px = wx[0]
+    var py = wy[0]
+    for (round in 0..<24) {
+      // The point of the simplex nearest 0, the corners it does not need dropped.
+      if (n == 2) { nearestOfTwo() } else if (n == 3) { if (nearestOfThree()) { break } }
+      px = 0.0
+      py = 0.0
+      for (i in 0..<n) {
+        px += wx[i] * part[i]
+        py += wy[i] * part[i]
+      }
+      val square = px * px + py * py
+      if (square < 1e-24) { break }
+      // The corner furthest towards 0 from there: of b against p, of a along it.
+      var bestA = 0
+      var most = -1e300
+      for (i in 0..<countA) {
+        val d = a[i * 2] * px + a[i * 2 + 1] * py
+        if (d > most) {
+          most = d
+          bestA = i
+        }
+      }
+      var bestB = 0
+      var least = 1e300
+      for (i in 0..<countB) {
+        val d = b[i * 2] * px + b[i * 2 + 1] * py
+        if (d < least) {
+          least = d
+          bestB = i
+        }
+      }
+      val x = b[bestB * 2] - a[bestA * 2] - ox
+      val y = b[bestB * 2 + 1] - a[bestA * 2 + 1] - oy
+      // No nearer than what there is: done.
+      if (square - (x * px + y * py) <= 1e-12 * square) { break }
+      var known = 0
+      for (i in 0..<n) { if (ia[i] == bestA and ib[i] == bestB) { known = 1 } }
+      if (known == 1) { break }
+      ia[n] = bestA
+      ib[n] = bestB
+      wx[n] = x
+      wy[n] = y
+      n += 1
+    }
+    corners = n == 1
+    ax = 0.0
+    ay = 0.0
+    bx = 0.0
+    by = 0.0
+    if (n == 3) {
+      distance = 0.0
+      nx = 0.0
+      ny = 0.0
+      ax = a[ia[0] * 2] + ox
+      ay = a[ia[0] * 2 + 1] + oy
+      bx = ax
+      by = ay
+      return
+    }
+    for (i in 0..<n) {
+      ax += (a[ia[i] * 2] + ox) * part[i]
+      ay += (a[ia[i] * 2 + 1] + oy) * part[i]
+      bx += b[ib[i] * 2] * part[i]
+      by += b[ib[i] * 2 + 1] * part[i]
+    }
+    val dx = bx - ax
+    val dy = by - ay
+    distance = Math.sqrt(dx * dx + dy * dy)
+    if (distance > 1e-12) {
+      nx = dx / distance
+      ny = dy / distance
+    } else {
+      distance = 0.0
+      nx = 0.0
+      ny = 0.0
+    }
+  }
+
+  private fun keep(from : int, to : int) {
+    ia[to] = ia[from]
+    ib[to] = ib[from]
+    wx[to] = wx[from]
+    wy[to] = wy[from]
+  }
+  private fun nearestOfTwo() {
+    val ex = wx[1] - wx[0]
+    val ey = wy[1] - wy[0]
+    val square = ex * ex + ey * ey
+    val t = square > 0.0 ? -(wx[0] * ex + wy[0] * ey) / square : 0.0
+    if (t <= 0.0) {
+      n = 1
+      part[0] = 1.0
+    } else if (t >= 1.0) {
+      keep(1, 0)
+      n = 1
+      part[0] = 1.0
+    } else {
+      part[0] = 1.0 - t
+      part[1] = t
+    }
+  }
+  // Whether 0 is within the three: then they cross. If not, they become the edge or corner nearest it.
+  private fun nearestOfThree() : bool {
+    val turn = (wx[1] - wx[0]) * (wy[2] - wy[0]) - (wy[1] - wy[0]) * (wx[2] - wx[0])
+    val u = wx[1] * wy[2] - wy[1] * wx[2]
+    val v = wx[2] * wy[0] - wy[2] * wx[0]
+    val w = wx[0] * wy[1] - wy[0] * wx[1]
+    if (turn != 0.0 and u * turn > 0.0 and v * turn > 0.0 and w * turn > 0.0) { return true }
+    var best = -1
+    var least = 1e300
+    var bestT = 0.0
+    for (i in 0..<3) {
+      val j = i < 2 ? i + 1 : 0
+      val ex = wx[j] - wx[i]
+      val ey = wy[j] - wy[i]
+      val square = ex * ex + ey * ey
+      val t = square > 0.0 ? Math.max(0.0, Math.min(1.0, -(wx[i] * ex + wy[i] * ey) / square)) : 0.0
+      val x = wx[i] + ex * t
+      val y = wy[i] + ey * t
+      if (x * x + y * y < least) {
+        least = x * x + y * y
+        best = i
+        bestT = t
+      }
+    }
+    if (best == 1) {
+      keep(1, 0)
+      keep(2, 1)
+    } else if (best == 2) {
+      keep(0, 1)
+      keep(2, 0)
+    }
+    if (bestT <= 0.0) {
+      n = 1
+      part[0] = 1.0
+    } else if (bestT >= 1.0) {
+      keep(1, 0)
+      n = 1
+      part[0] = 1.0
+    } else {
+      n = 2
+      part[0] = 1.0 - bestT
+      part[1] = bestT
+    }
+    return false
+  }
+
+  // Moves `a` by (dx, dy) until it touches `b`, both rounded by `radius` together, or is all the way: `fraction` says
+  // how far, and the points and the way out are of that place. Touching from the start is a fraction of 0.
+  fun cast(a : view List<float>, countA : int, dx : float, dy : float, b : view List<float>, countB : int, radius : float, tolerance : float) {
+    var t = 0.0
+    fraction = 2.0
+    // Touching a hair within the radius, so that the way out is known at the touch.
+    val target = Math.max(radius - tolerance, tolerance)
+    for (round in 0..<32) {
+      find(a, countA, dx * t, dy * t, b, countB)
+      if (distance <= target + tolerance * 0.1) {
+        fraction = t
+        return
+      }
+      val closing = dx * nx + dy * ny
+      if (closing <= 0.0) { return }
+      t += (distance - target) / closing
+      if (t > 1.0) { return }
+    }
+    fraction = t
+  }
+}
