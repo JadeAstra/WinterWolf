@@ -80,6 +80,8 @@ constexpr uint8_t kStoreNarrow = 4, kNarrowByte = 1;
 // And the whole numbers of two and four bytes (Narrow's Int16, Int32, Uint16, Uint32, 2026-11-18),
 // read and set by native code as ints; a list of them looked at once says so as 16 + which.
 constexpr uint8_t kNarrowInt16 = 3, kNarrowInt32 = 4, kNarrowUint16 = 5, kNarrowUint32 = 6, kHeldNarrow = 16;
+// And a List<float32>'s 32-bit floats, read as floats and set rounded to the nearest (0.9.50381).
+constexpr uint8_t kNarrowFloat32 = 7;
 // A captured variable's cell (ObjUpvalue): where its value is.
 constexpr int kUpvalueLocation = 24;
 // A function (ObjClosure, ObjType::Closure): its prototype, and the cells of the variables it captures (a

@@ -192,6 +192,8 @@ public:
     void movapd(Xmm d, Xmm s);
     void loadsd(Xmm d, const Mem& m);            // movsd xmm, [m] (the high half cleared)
     void storesd(const Mem& m, Xmm s);
+    void loadss(Xmm d, const Mem& m);            // movss xmm, [m] (the rest cleared)
+    void storess(const Mem& m, Xmm s);
     void movlpdLoad(Xmm d, const Mem& m);        // movlpd xmm, [m]: the low half, the high kept
     void movhpdLoad(Xmm d, const Mem& m);        // movhpd xmm, [m]: the high half, the low kept
     void movhpdStore(const Mem& m, Xmm s);       // movhpd [m], xmm

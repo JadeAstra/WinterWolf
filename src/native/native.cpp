@@ -135,8 +135,9 @@ static_assert(sizeof(ObjValue) == L::kValueData && offsetof(ObjValue, cls) == L:
 static_assert(offsetof(ObjPlace, cls) == L::kPlaceClass && offsetof(ObjPlace, type) == L::kPlaceType && sizeof(ObjPlace) == L::kPlaceData,
               "layout.h: a frame's place");
 static_assert(static_cast<int>(Narrow::Int16) == L::kNarrowInt16 && static_cast<int>(Narrow::Int32) == L::kNarrowInt32 &&
-                  static_cast<int>(Narrow::Uint16) == L::kNarrowUint16 && static_cast<int>(Narrow::Uint32) == L::kNarrowUint32,
-              "layout.h: the narrow whole numbers");
+                  static_cast<int>(Narrow::Uint16) == L::kNarrowUint16 && static_cast<int>(Narrow::Uint32) == L::kNarrowUint32 &&
+                  static_cast<int>(Narrow::Float32) == L::kNarrowFloat32,
+              "layout.h: the narrow whole numbers, and 32-bit floats");
 static_assert(static_cast<int>(ListStore::Narrow) == L::kStoreNarrow && static_cast<int>(Narrow::Byte) == L::kNarrowByte &&
                   offsetof(PackedItems, narrow) == L::kPackNarrow && sizeof(Narrow) == 1,
               "layout.h: a list of narrow items");
@@ -714,19 +715,22 @@ int heldShape = 0;
 // of eight ints, one of eight ints that may be null, a list kept as values, eight bytes, and
 // iterators over the first two.
 struct CheckObjects {
-    ObjList floats, ints, nullableInts, values;
+    ObjList floats, ints, nullableInts, values, floats32;  // (floats32: a List<float32>'s, four bytes each, 0.9.50381)
     ObjBytes bytes;
     ObjIterator overFloats{Value::object(&floats)}, overInts{Value::object(&ints)}, overValues{Value::object(&values)};
     // (And an iterator over a range, 0.9.50321: iteri's range form.)
     ObjRange range{-3, 40, 7, false};
     ObjIterator overRange{Value::object(&range)};
     CheckObjects() {
-        for (ObjList* l : {&floats, &ints, &nullableInts}) {
+        for (ObjList* l : {&floats, &ints, &nullableInts, &floats32}) {
             l->pack = std::make_unique<PackedItems>();
             l->pack->width = 8;
             l->pack->block.resize(64);
         }
         floats.pack->store = ListStore::Floats;
+        floats32.pack->store = ListStore::Narrow;
+        floats32.pack->narrow = Narrow::Float32;
+        floats32.pack->width = 4;
         ints.pack->store = ListStore::Ints;
         nullableInts.pack->store = ListStore::Ints;
         nullableInts.pack->nullable = true;
@@ -735,7 +739,7 @@ struct CheckObjects {
         bytes.data.assign(8, 0);
     }
     void reset(int shape) {
-        for (ObjList* l : {&floats, &ints, &nullableInts}) {
+        for (ObjList* l : {&floats, &ints, &nullableInts, &floats32}) {
             l->pack->count = 8;
             for (int k = 0; k < 64; k++) l->pack->block.data()[k] = static_cast<uint8_t>(k * 29 + 3 + shape);
         }
@@ -755,7 +759,7 @@ struct CheckObjects {
     // What a step may have changed.
     std::vector<uint8_t> state() const {
         std::vector<uint8_t> out;
-        for (const ObjList* l : {&floats, &ints, &nullableInts}) {
+        for (const ObjList* l : {&floats, &ints, &nullableInts, &floats32}) {
             out.insert(out.end(), l->pack->block.data(), l->pack->block.data() + 64);
             out.push_back(static_cast<uint8_t>(l->pack->count));
         }
@@ -821,6 +825,7 @@ std::vector<std::pair<Value, Value>> stepSlotKinds() {
             {Value(), Value::integer(INT64_MIN)},
             {Value::object(&o.floats), Value::object(&o.bytes)},
             {Value::object(&o.ints), Value::object(&o.ints)},
+            {Value::object(&o.floats32), Value::object(&o.floats32)},
             {Value::object(&o.bytes), Value::object(&o.bytes)},
             {Value::object(&o.overFloats), Value()},
             {Value::object(&o.overInts), Value::integer(1)},
@@ -836,17 +841,18 @@ void lookedAt(RegionContext& c) {
     for (int k = 0; k < 64; k++) heldItems[k] = static_cast<uint8_t>(k * 37 + 11 + heldShape * 5);
     uint64_t* h = c.lists + 4 * 2;
     h[0] = reinterpret_cast<uint64_t>(heldItems);
-    static const uint64_t shapes[8][3] = {{8, 8, 1},
+    static const uint64_t shapes[9][3] = {{8, 8, 1},
                                           {8, 8, 2},
                                           {8, 4, 3},
                                           {8, 8, 4},
                                           {0, 0, (layout::kHeldNarrow + layout::kNarrowInt16) | 0x80 | 8 << 8},
                                           {0, 0, (layout::kHeldNarrow + layout::kNarrowUint16) | 8 << 8},
                                           {0, 0, (layout::kHeldNarrow + layout::kNarrowInt32) | 0x80 | 8 << 8},
-                                          {0, 0, (layout::kHeldNarrow + layout::kNarrowUint32) | 0x80 | 8 << 8}};
-    const uint64_t* const shape = shapes[heldShape % 8];
+                                          {0, 0, (layout::kHeldNarrow + layout::kNarrowUint32) | 0x80 | 8 << 8},
+                                          {0, 0, (layout::kHeldNarrow + layout::kNarrowFloat32) | 0x80 | 8 << 8}};
+    const uint64_t* const shape = shapes[heldShape % 9];
     h[1] = shape[0], h[2] = shape[1], h[3] = shape[2];
-    if (heldShape % 8 == 3)
+    if (heldShape % 9 == 3)
         for (int k = 0; k < 64; k++) heldItems[k] &= 1;
 }
 // What a called step's context points at in the check: nothing it could change that matters, and
@@ -947,7 +953,7 @@ std::string checkEmittedSteps(size_t* compared) {
         for (const std::string_view familyView : emittedFamilies()) {
             if (familyView == "ret") continue;  // (no C++: it gives where the VM goes on; every region checks it)
             if (familyView == "ncall" || familyView == "ncallv" || familyView == "inl" || familyView == "nleft" || familyView == "inroom" || familyView == "jnseen" || familyView == "jninst" || familyView == "jnval" || familyView == "objcls" || familyView == "clsis" || familyView == "leavenow" || familyView == "pusho" || familyView == "fitsv" || familyView == "cellv" || familyView == "cellk" || familyView == "cellc" || familyView == "vcell" || familyView == "boxc" || familyView == "slotk" || familyView == "mkobjq" || familyView == "cmpstr" || familyView == "cmpstrk" || familyView == "lookv" || familyView == "hidxv" || familyView == "hashstr") continue;  // (no C++: a call of another region, or its body put in place; tests/native_calls.ww and native_bodies.ww check them)
-            if (familyView == "dsti" || familyView == "dstb" || familyView == "dstf") continue;  // (a value mkdest checked and made: no slot of the check's holds one; tests/native_value_fields_set.ww, value_in_place.ww check them)
+            if (familyView == "dsti" || familyView == "dstb" || familyView == "dstf" || familyView == "dsts") continue;  // (a value mkdest checked and made: no slot of the check's holds one; tests/native_value_fields_set.ww, value_in_place.ww check them)
             const std::string family(familyView);
             if (pass == 1 && !asking.count(family)) continue;
             const uint64_t askedBefore = processorAsked();
@@ -1073,7 +1079,7 @@ std::string checkEmittedSteps(size_t* compared) {
                     frame[kStepSlot] = s1;
                     frame[kStepSlot2] = s2;
                     // A box's fields set: what the steps before made, an object of zeros.
-                    if (family == "boxi" || family == "boxb" || family == "boxf") {
+                    if (family == "boxi" || family == "boxb" || family == "boxf" || family == "boxs") {
                         frame[kStepSlot].kind = ValueKind::Obj;
                         frame[kStepSlot].as.obj = reinterpret_cast<Obj*>(zeroBox);
                     }

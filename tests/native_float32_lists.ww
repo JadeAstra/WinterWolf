@@ -1,0 +1,160 @@
+// List<float32> in native code (0.9.50381): read as floats, set as the nearest 32-bit float, added to, looked at once as a loop starts and
+// not, in a slot, a field and a global; what was the VM's in JadeGate's meshers beside it: a bool made before a loop or in it, two bools
+// compared, a field's list of narrow whole numbers, and a field of a value read where it is in a field's list. Run as the VM runs it too.
+
+// Rounded through a list of one, as C++'s (float) rounds.
+val narrow : List<float32> = [0.0]
+fun r(x : float) : float { narrow[0] = x; return narrow[0] }
+fun rounds(n : int) : float {
+  var t = 0.0
+  for (i in 0 ..< n) { t = r(t + 0.1) }
+  return t
+}
+for (i in 0 ..< 200) { rounds(100) }
+println(rounds(1000), r(0.1), r(16777217.0))                     // expect: 99.9990463256836 0.10000000149011612 16777216.0
+// The ends: too large is infinite, too small 0 with its sign, a number that is none stays so.
+var ends = ""
+for (x in [1e300, -1e300, 1e-60, -1e-60, 3.4028235677973366e38, 3.4028235e38, 1e-45, 0.0 / 0.0, 1.0 / 0.0]) { ends += "${r(x)} " }
+println(ends)                                                     // expect: inf -inf 0.0 -0.0 inf 3.4028234663852886e+38 1.401298464324817e-45 nan inf
+
+// Read and set, the list looked at once as the loop starts.
+fun sum(items : List<float32>) : float {
+  var t = 0.0
+  for (i in 0 ..< items.size) { t += items[i] }
+  return t + items[0] * 2.0 + items[3]
+}
+fun halve(items : List<float32>) { for (i in 0 ..< items.size) { items[i] = items[i] * 0.5 + 0.1 } }
+val a : List<float32> = List<float32>(3000) { it * 0.3 }
+for (i in 0 ..< 20) { halve(a) }
+println(sum(a), a[2999])                                          // expect: 601.8864482790232 0.20085783302783966
+// Not looked at once: a list that changes from round to round.
+fun across(lists : List<List<float32>>, n : int) : float {
+  var t = 0.0
+  for (i in 0 ..< n) {
+    val l = lists[i % lists.size]
+    l[i % 7] = t * 0.001 + i
+    t += l[(i + 3) % 7]
+  }
+  return t
+}
+val several : List<List<float32>> = List<List<float32>>(3) { List<float32>(7) { 0.25 } }
+println(across(several, 5000))                                    // expect: 129660101.4527272
+
+// Added to: with room and without, beside reads of another, and one that is looked at too.
+fun made(from : List<float32>, n : int) : List<float32> {
+  val out : List<float32> = []
+  for (i in 0 ..< n) { out.add(from[i % from.size] + i * 0.1); out.add(-0.7) }
+  return out
+}
+var mades = 0.0
+for (i in 0 ..< 50) { val m = made(a, i * 20); mades += m.size + (m.size > 0 ? m[m.size - 2] : 0.0) }
+println(mades, made(a, 3))                                        // expect: 51454.906989097595 [0.19999980926513672, -0.699999988079071, 0.3000001013278961, -0.699999988079071, 0.40000036358833313, -0.699999988079071]
+
+// Out of range, frozen, and one that may hold null: the VM's own, natively as well.
+fun past(items : List<float32>, n : int) : float { var t = 0.0; for (i in 0 ..< n) { t += items[i] }; return t }
+for (i in 0 ..< 40) { past(a, 100) }
+try { past(a, 3001) } catch (e) { println(e.message) }            // expect: list index 3000 is out of range (size 3000)
+val still : any = List<float32>(100) { 1.5 }.frozen()
+fun put(items : any, n : int) { for (i in 0 ..< n) { items[i] = 2.5 } }
+for (i in 0 ..< 40) { put(a, 100) }
+try { put(still, 100) } catch (e) { println("frozen: ${still[0]}") }  // expect: frozen: 1.5
+val maybe : List<float32?> = List<float32?>(50) { it % 3 == 0 ? null : it * 0.5 }
+fun nulls(items : List<float32?>) : float { var t = 0.0; for (i in 0 ..< items.size) { val x = items[i]; t += x == null ? 100.0 : x }; return t }
+var some = 0.0
+for (i in 0 ..< 40) { maybe[i] = 0.1; some += nulls(maybe) }
+println(some)                                                     // expect: 52166.500001221895
+
+// ---- In a field, read in a loop's inner loop: 32-bit floats and narrow whole numbers ----
+class Falloff(val near : List<float32>, val steps : List<int16>, val far : List<uint32>, val solid : Bytes) {
+  var x = 0.0
+  var whole = 0
+  // `inside` made before the inner loop, `any` in it, both tested in it.
+  fun blur(at : int, reach : int) : bool {
+    var g = 0.0
+    var any = false
+    var k = 0
+    for (dy in -reach .. reach) {
+      val row = at + dy * 16
+      val inside = row >= 0 and row + 16 < solid.size
+      for (dx in -reach .. reach) {
+        if (inside and dx >= -8 and solid[row + dx + 8] != 0) {
+          if (dx * dy >= 1) { any = true }
+        } else {
+          val w = near[k]
+          g = r(g + r(w * dx))
+          whole += steps[k] + far[k]
+        }
+        k += 1
+      }
+    }
+    if (!any) { return false }
+    x = r(g * 0.5)
+    return true
+  }
+}
+val solid = Bytes(4096)
+for (i in 0 ..< 4096) { solid[i] = (i * 7 % 13 < 6 ? 1 : 0).toByte() }
+val f = Falloff(List<float32>(81) { it * 0.01 }, List<int16>(81) { it - 40 }, List<uint32>(81) { it * 3 }, solid)
+var g = 0.0
+var hits = 0
+for (i in 0 ..< 3000) { if (f.blur(i * 5 % 4200 - 50, 4)) { hits += 1; g += f.x * (i % 3) } }
+println(hits, f.whole, "%.6f".format(g))                          // expect: 2997 16052612 4450.774429
+
+// ---- Bools ----
+// One that stops a loop, set in it, and two compared: each made on one way in, or on both.
+fun runs(b : Bytes, w : int) : int {
+  var s = 0
+  for (u in 0 ..< b.size / w) {
+    var ok = true
+    var k = 0
+    while (k < w and ok) { ok = b[u * w + k] == b[u * w]; k += 1 }
+    if (ok) { s += 1 } else { s += k * 2 }
+  }
+  return s
+}
+fun edges(b : Bytes) : int {
+  var s = 0
+  var before = false
+  for (i in 1 ..< b.size) {
+    val here = b[i] != 0 and i % 5 != 0
+    val last = b[i - 1] != 0
+    if (here != last) { s += 1 }
+    if (here == before) { s += 3 }
+    before = here
+  }
+  return s
+}
+var ok = 0
+for (i in 0 ..< 60) { solid[i * 64 + 1] = solid[i * 64]; ok += runs(solid, 2 + i % 6) + edges(solid) }
+println(ok)                                                       // expect: 663839
+
+// ---- Values wider than a slot, in a field: their fields read where they are ----
+value Job(val cost : float, val from : int32, val to : int)
+class Heap {
+  val items : List<Job> = []
+  fun add(m : Job) {
+    items.add(m)
+    var hole = items.size - 1
+    while (hole > 0) {
+      val above = (hole - 1) >> 1
+      if (!(items[above].cost > m.cost)) { break }
+      items[hole] = items[above]
+      hole = above
+    }
+    items[hole] = m
+  }
+  fun least() : float {
+    var at = 0
+    for (i in 1 ..< items.size) { if (items[i].cost < items[at].cost or (items[i].cost == items[at].cost and items[i].to < items[at].to)) { at = i } }
+    return items[at].cost + items[at].to
+  }
+}
+val heap = Heap()
+var seed = 12345
+var least = 0.0
+for (i in 0 ..< 2000) {
+  seed = (seed * 1103515245 + 12345) & 0x7fffffff
+  heap.add(Job((seed % 1000) * 0.5 + 1.0, i, i * 2))
+  if (i % 50 == 49) { least += heap.least() }
+}
+println(least, heap.items[0].cost, heap.items[1999].from)         // expect: 2440.0 1.0 124

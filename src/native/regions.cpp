@@ -60,6 +60,16 @@ struct Ins {
 };
 
 uint8_t u8(const Ins& i, int k) { return i.o[k]; }
+// The three that keep a number within bounds, which a region works out itself (Region::coerced, 0.9.50381).
+bool coerceVm() {
+    static const bool vm = std::getenv("WW_COERCE_VM") != nullptr;
+    return vm;
+}
+bool coerceName(const Value& name, int argc) {
+    if (!name.isObjType(ObjType::String)) return false;
+    const std::string& word = asString(name)->utf8();
+    return (argc == 2 && word == "coerceIn") || (argc == 1 && (word == "coerceAtLeast" || word == "coerceAtMost"));
+}
 // The ObjType a parameter's declared type (CHECK_LOCAL's, its nullable bit with it) is the one value of, for a
 // built-in type kept in an object whose check is that alone (a String, List, Map, Range or Bytes); -1 for any other
 // (a frozen list, a set, a function: more than its ObjType to check).
@@ -361,6 +371,10 @@ bool join(State& into, const State& from) {
         j.known = a.known && b.known && a.value == b.value;
         j.value = j.known ? a.value : 0;
         j.fact = joinFacts(a.fact, b.fact);
+        // A bool the flag register holds on both ways, whatever its slot holds on each (0.9.50381: `k < n and ok`, a compare's answer
+        // one way and a copy of `ok` the other): the flag register's. (WW_FLAGS_MEET_VM=1: of two kinds, the VM's, as before.)
+        static const bool flagsMeetVm = std::getenv("WW_FLAGS_MEET_VM") != nullptr;
+        if (!flagsMeetVm && into.flag == s && from.flag == s && (j.bits & kBool) != 0) j = K{kBool};
         if (!(j == a)) changed = true;
         merged.push_back(Kinds::Item{s, j});
     }
@@ -668,6 +682,14 @@ struct Region {
     // slot on the way into each place a jump goes to (spilled), so that the two meet in memory.
     // Found as wantInts are (wantMemory), and the region made again with them.
     std::set<int> memorySlots;
+    // The slots read where they hold a bool the flag register had on one way and what memory holds on another: a region made again
+    // with those written as they are made (memorySlots) has none (0.9.50381: `while (k < h and ok) { ok = mask[...] == c; ... }`,
+    // JadeGate's cube mesher's `merge`, `ok` before the loop and `ok` made in it). WW_BOOLS_MEET_VM=1: read by the VM, as before.
+    mutable std::set<int> boolsMeet;
+    void boolMeets(int slot, uint16_t bits) const {
+        static const bool asBefore = std::getenv("WW_BOOLS_MEET_VM") != nullptr;
+        if (!asBefore && (bits & kBool) != 0 && (bits & ~(kBool | kEntry | kMem | kCopies)) == 0 && !memorySlots.count(slot)) boolsMeet.insert(slot);
+    }
     mutable std::set<int> wantMemory;
     std::vector<bool> jumpedTo_;  // the instructions a jump in the region goes to
     bool jumpedTo(int i) {
@@ -814,7 +836,15 @@ struct Region {
         // 2026-11-18), read as ints, each set checked to fit.
         if (l->store == ListStore::Narrow && (l->narrow == Narrow::Int16 || l->narrow == Narrow::Int32 || l->narrow == Narrow::Uint16 || l->narrow == Narrow::Uint32))
             return CI;
+        if (float32List(l)) return CF;
         return l->store == ListStore::Floats ? CF : l->store == ListStore::Ints ? CI : -1;
+    }
+    // A List<float32> (0.9.50381), its items read as floats and set as the nearest 32-bit ones, by the steps for floats: JadeGate's
+    // cube mesher rounds each number through one, `narrow[0] = x` and `narrow[0]` back, both the VM's before, 63% of its time left.
+    // WW_FLOAT32_VM=1: as before.
+    static bool float32List(const NativeSeen::List* l) {
+        static const bool off = std::getenv("WW_FLOAT32_VM") != nullptr;
+        return !off && l != nullptr && l->packed && !l->nullable && l->store == ListStore::Narrow && l->narrow == Narrow::Float32;
     }
     // What the list in a slot holds, in the call the region is made in: read by the region from a
     // field (fieldLists), what that field holds; otherwise the frame's slot.
@@ -1926,6 +1956,24 @@ struct Region {
         if (!vm && !pushedVm && op(1) == Op::Swap && op(2) == Op::Pop && op(3) == Op::RSetPropSS) return true;
         return !vm && op(1) == Op::Swap && op(2) == Op::Pop && (op(3) == Op::GetLocal || op(3) == Op::MoveS) && op(4) == Op::Swap && op(5) == Op::RSetPropSS;
     }
+    // WW_WIDE_VALUES_VM=1: a value of more than eight bytes read from a list, set into one or given to a variable, the VM's as before.
+    static bool wideValuesVm() {
+        static const bool vm = std::getenv("WW_WIDE_VALUES_VM") != nullptr;
+        return vm;
+    }
+    // Whether what the call at `i` gives is an item set next (`items[i] = V3(..)`, 0.9.50381): SWAP, POP (the item's place dropped), SET_INDEX, POP.
+    bool itemStoredAfter(int i) const {
+        const auto op = [&](int k) { return static_cast<size_t>(i + k) < ins.size() ? ins[static_cast<size_t>(i + k)].op : Op::Count_; };
+        return !wideValuesVm() && op(1) == Op::Swap && op(2) == Op::Pop && op(3) == Op::SetIndex && op(4) == Op::Pop;
+    }
+    // Whether the value a SET_INDEX at `i` sets is one the region made in a box or read from a list itself, not what a call gave:
+    // the instruction before it (past SWAP, POP) made it.
+    bool itemMadeBefore(int i) const {
+        int k = i - 1;
+        if (k >= 1 && ins[static_cast<size_t>(k)].op == Op::Pop && ins[static_cast<size_t>(k) - 1].op == Op::Swap) k -= 2;
+        if (k < 0) return false;
+        return !isCall(ins[static_cast<size_t>(k)].op) || wideMade.count(k) != 0;
+    }
     const ObjClass* boxedClass(const ObjClass* cls, int argc, int i, int& place) const {
         place = -1;
         for (int back = i - 1; back >= 0 && back >= i - 64; back--) {
@@ -1933,7 +1981,7 @@ struct Region {
             // (A WITH_DESTINATION_AT right before, the field it gives written by the R_SET_PROP after (SWAP, POP, the object, SWAP):
             // made in a box, which that copies in, 0.9.50277: Component.layout's `bounds = Rect(0, 0, width, height)`, the VM's, its
             // region left there at every call from native code. WW_DEST_BOX_VM=1: the VM's, as before.)
-            if (o == Op::WithDestinationAt && back == i - 1 && fieldStoredAfter(i)) break;
+            if (o == Op::WithDestinationAt && back == i - 1 && (fieldStoredAfter(i) || itemStoredAfter(i))) break;
             if (o == Op::WithTypes || o == Op::WithDestinationAt) return nullptr;
             if (o == Op::WithPlace) {
                 place = u8(ins[static_cast<size_t>(back)], 0);
@@ -1949,7 +1997,7 @@ struct Region {
         for (int k = 0; k < argc; k++) {
             const ValueField* field = headerFieldOf(cls, layout, k);
             if (field == nullptr || !(field->kind == ValueField::Int || field->kind == ValueField::Float ||
-                                      (field->kind == ValueField::Narrow && field->narrow == Narrow::Byte) ||
+                                      byteOrFloat32(*field) ||
                                       (field->kind == ValueField::Nested && !nestedValuesVm())))  // (0.9.50277: dstv)
                 return nullptr;
         }
@@ -1971,7 +2019,7 @@ struct Region {
         for (int k = 0; k < argc; k++) {
             const ValueField* field = headerFieldOf(cls, layout, k);
             if (field == nullptr || !(field->kind == ValueField::Int || field->kind == ValueField::Float ||
-                                      (field->kind == ValueField::Narrow && field->narrow == Narrow::Byte)))
+                                      byteOrFloat32(*field)))
                 return nullptr;
         }
         return cls;
@@ -2140,6 +2188,7 @@ struct Region {
     // The GetIndexRefs of the region (iref): the list's slot, for the SetPlace after one
     // (setplaceref, 2026-11-16).
     mutable std::map<int, int> refInto;
+    std::set<int> wideMade;  // the calls whose value the region made in a box itself (itemMadeBefore)
     // The GET_PROPs and GET_OWNs of a value kept inside a value, read as a Ref to it (refsub) for the SET_PLACE right after, which
     // copies it (setplacev), 0.9.50277.
     mutable std::set<int> refSubPlaced;
@@ -2284,22 +2333,37 @@ struct Region {
         }
         return nullptr;
     }
+    // Whether a value's field is a float32, its four bytes a float in a register (0.9.50381: valps, hvalps, idxps, boxs, dsts,
+    // setvps, itemf32: JadeGate's Vec3 of three, each field read and each `a + b` made the VM's: 12.5 ns a field where a float
+    // field is 0.7). WW_FLOAT32_FIELDS_VM=1: the VM's, as before.
+    static bool float32Field(const ValueField& f) {
+        static const bool vm = std::getenv("WW_FLOAT32_FIELDS_VM") != nullptr;
+        return !vm && f.kind == ValueField::Narrow && f.narrow == Narrow::Float32;
+    }
+    static bool byteOrFloat32(const ValueField& f) { return (f.kind == ValueField::Narrow && f.narrow == Narrow::Byte) || float32Field(f); }
+    // The step of `family` ("valp", "idxp", ..) for a field: its bytes, a byte's, an int's, a float's or a float32's.
+    static std::string fieldStep(const char* family, const ValueField& f) {
+        return std::string(family) + (f.kind == ValueField::Float ? "f" : float32Field(f) ? "s" : f.kind == ValueField::Narrow ? "b" : "i");
+    }
     // The field a GetProp (whose cache is `cache`) reads of a value of the type `cls`, where the
-    // cache saw that type: a byte, an int or a float; null for any other.
+    // cache saw that type: a byte, an int, a float or a float32; null for any other.
     const ValueField* plainField(const ObjClass* cls, int cache, int32_t slow, const ObjString* named = nullptr) const {
         const ValueField* const found = fieldOf(cls, cache, slow, named);
         if (found == nullptr) return nullptr;
         const ValueField& field = *found;
-        const bool isByte = field.kind == ValueField::Narrow && field.narrow == Narrow::Byte;
-        return isByte || field.kind == ValueField::Int || field.kind == ValueField::Float ? &field : nullptr;
+        return byteOrFloat32(field) || field.kind == ValueField::Int || field.kind == ValueField::Float ? &field : nullptr;
     }
     // The field `items[i].x` reads (RGetIndexProp), where the frame holds a list of a value type's
     // items in slot `listSlot` and the place's cache knows the field: its class in `cls`. Null for
     // anything else.
-    const ValueField* itemField(int listSlot, int cache, int32_t slow, const ObjClass*& cls) const {
-        const NativeSeen::List* list = listOf(frameAt(listSlot));
-        if (list == nullptr || list->store != ListStore::Items || list->itemClass == nullptr) return nullptr;
-        const ObjClass* const c = list->itemClass;
+    // (Or where the region knows what list the slot holds, 0.9.50381, as itemsClass tells it for `items[i]`: a heap's `items[at].cost`
+    // of a List of values in a field of its own, the VM's each time round, so that the heap's loops had no region. WW_KNOWN_FIELDS_VM=1: as
+    // before.)
+    const ValueField* itemField(const State& s, int listSlot, int cache, int32_t slow, const ObjClass*& cls) const {
+        static const bool knownVm = std::getenv("WW_KNOWN_FIELDS_VM") != nullptr;
+        const NativeSeen::List* const list = listOf(frameAt(listSlot));
+        const ObjClass* const c = !knownVm ? itemsClass(s, listSlot) : list != nullptr && list->store == ListStore::Items ? list->itemClass : nullptr;
+        if (c == nullptr) return nullptr;
         const ValueField* const field = fieldOf(c, cache, slow);
         if (field != nullptr) cls = c;
         return field;
@@ -3392,8 +3456,11 @@ struct Region {
             if ((k.bits & ~kCopies) == 0 && k.src >= 0) return k.src;
             island();
         }
-        // The flag register holding slot `slot`'s bool: as it is, or read from the slot.
-        void flagOf(int slot) {
+        // The flag register holding slot `slot`'s bool: as it is, or read from the slot. `kept`: a slot the step does not take from
+        // the stack's top, a local of the program's maybe: it holds the bool still, and stays what it was (0.9.50381: `val inside =
+        // ...` before a loop and `!inside` in it, held by the flag register from then on by its kind, met itself as entered as the loop
+        // came round, and was the VM's: JadeGate's cube mesher's every hot loop. WW_FLAG_KEPT_VM=1: as before).
+        void flagOf(int slot, bool kept = false) {
             const K k = s.kind(slot);
             if (k.bits == kBool && s.flag == slot) return;
             // A copy of a slot as entered (GET_LOCAL of a parameter, 2026-12-07: toww's `(isCall or isInt)` in
@@ -3414,12 +3481,15 @@ struct Region {
                 if (traceFlag)
                     std::fprintf(stderr, "flagOf %s %u: slot %d bits %d src %d flag %d (src bits %d)\n", r.f.name.c_str(), x.at, slot,
                                  static_cast<int>(k.bits), static_cast<int>(k.src), s.flag, k.src >= 0 ? static_cast<int>(s.kind(k.src).bits) : -1);
+                r.boolMeets(slot, k.bits);
                 island();
             }
             LOp& l = op("loadflag");
             l.slot = slot;
             leaves(l);
             s.flag = slot;
+            static const bool keptVm = std::getenv("WW_FLAG_KEPT_VM") != nullptr;
+            if (kept && !keptVm) return;
             // (One the flag register may give up before a way out needs it (memorySlots): its slot, which holds it, read
             // as a bool from now on: kMem.)
             s.kinds[slot] = r.memorySlots.count(slot) ? K{kMem} : K{kBool};
@@ -3793,7 +3863,7 @@ struct Region {
                 parts.push_back(Part{field, Reg{}, false, {}, at});
                 continue;
             }
-            const bool isFloat = field->kind == ValueField::Float, isByte = field->kind == ValueField::Narrow;
+            const bool isFloat = field->kind == ValueField::Float || float32Field(*field), isByte = field->kind == ValueField::Narrow && !isFloat;
             if (isConstant) {
                 const Value& v = constant(xk);
                 if (isFloat ? !v.isFloat() : !(v.isInt() || v.isByte())) island();
@@ -3842,18 +3912,137 @@ struct Region {
                 }
                 continue;
             }
-            const bool isFloat = p.field->kind == ValueField::Float, isByte = p.field->kind == ValueField::Narrow;
+            const bool isFloat = p.field->kind == ValueField::Float || float32Field(*p.field);
             Reg r = p.reg;
             if (p.constant) {
                 r = isFloat ? Reg{kScratchF, CF} : Reg{kScratchI, CI};
                 if (isFloat) c.op("setfk", {r}, {}, {r}).kf = p.value.as.d;
                 else c.op("setik", {r}, {}, {r}).ki = p.value.as.i;
             }
-            LOp& l = c.op(toDest ? (isFloat ? "dstf" : isByte ? "dstb" : "dsti") : isFloat ? "boxf" : isByte ? "boxb" : "boxi", {r}, {r});
+            LOp& l = c.op(fieldStep(toDest ? "dst" : "box", *p.field), {r}, {r});
             l.slot = a;
             l.ki = static_cast<int64_t>(p.field->offset);
         }
         noteValue(s, a, boxed);
+        if (place < 0) wideMade.insert(c.i);
+    }
+    // A field of a value type kept inside an object, as the object the region saw keeps it (0.9.50381): the value's class and layout,
+    // and what its steps (inlp*, inls*) check and read: `ki` the object's words past `constructing` (its captures, whether typed,
+    // where its slots are) over the field's slot's place, `at` its shape over where the value's bytes start. No class where the
+    // region saw none such, or one with a type kept beside it, or with a field that is no number, or of more than six.
+    struct InsideField {
+        const ObjClass* cls = nullptr;
+        const ValueLayout* layout = nullptr;
+        int64_t ki = 0;
+        uint64_t at = 0;
+    };
+    InsideField insideField(const State& s, int obj, int cache) const {
+        InsideField r;
+        const uint64_t cached = cacheSeen(cache);
+        if (wideValuesVm() || cached < (uint64_t{1} << 32) || (cached >> 63) != 0 || (cached & 0x80) != 0) return r;
+        const Value* const known = knownValue(s, obj);
+        if (known == nullptr || !known->isObjType(ObjType::Instance)) return r;
+        const auto found = seen->instances.find(known->as.obj);
+        if (found == seen->instances.end()) return r;
+        const NativeSeen::Instance& inst = found->second;
+        const uint64_t slotAt = (cached >> 16) & 0xFFFF;
+        if (static_cast<uint32_t>(cached >> 32) != inst.shape || slotAt < sizeof(ObjInstance) || slotAt + sizeof(Value) > inst.bytes.size()) return r;
+        Value field;
+        std::memcpy(static_cast<void*>(&field), inst.bytes.data() + slotAt, sizeof(Value));
+        if (!field.isRef() || field.as.obj != known->as.obj || field.refDepth != 0) return r;
+        uint64_t laid = 0;
+        const ObjClass* cls = nullptr;
+        std::memcpy(&laid, inst.bytes.data() + native::layout::kInstConstructing, 8);
+        std::memcpy(&cls, inst.bytes.data() + native::layout::kInstClass, 8);
+        const ObjClass::InlineField* const inside = cls->inlineLaid.load(std::memory_order_acquire) ? cls->inlineFieldAt(field.refOffset) : nullptr;
+        if (inside == nullptr || inside->typeSlot != 0 || inside->offset != field.refOffset) return r;
+        const ValueLayout* const layout = inside->cls->layout.load(std::memory_order_acquire);
+        if (inside->cls->smallId != 0 || layout == nullptr || layout->fields.empty() || layout->fields.size() > 6) return r;
+        for (const ValueField& f : layout->fields)
+            if (!byteOrFloat32(f) && f.kind != ValueField::Int && f.kind != ValueField::Float) return r;
+        const uint64_t captures = (laid >> 16) & 0xFFFF, typed = (laid >> 32) & 1;
+        const uint64_t start = inst.bytes.size() + (captures + typed) * sizeof(Value) + inside->offset;  // (its bytes: to its slots' end)
+        r.layout = layout;
+        r.ki = static_cast<int64_t>((laid & ~uint64_t{0xFFFF}) | slotAt);
+        r.at = static_cast<uint64_t>(inst.shape) << 32 | start;
+        r.cls = inside->cls;
+        return r;
+    }
+    // A value made in a box in slot `a` of the registers `parts`, its fields in order, no class called (a copy of an item or of a field).
+    void boxOf(Ctx& c, int a, const ObjClass* cls, const ValueLayout* layout, const std::vector<Reg>& parts) {
+        LOp& made = c.op("mkbox");
+        made.slot = -1;
+        made.slot2 = a;
+        made.ki = static_cast<int64_t>(reinterpret_cast<intptr_t>(cls));
+        made.ret = -1;
+        c.leaves(made);
+        for (size_t k = 0; k < parts.size(); k++) {
+            LOp& l = c.op(fieldStep("box", layout->fields[k]), {parts[k]}, {parts[k]});
+            l.slot = a;
+            l.ki = static_cast<int64_t>(layout->fields[k].offset);
+        }
+    }
+    static Reg partOf(size_t k, const ValueField& field) {
+        return Reg{-100 - static_cast<int>(k), field.kind == ValueField::Float || float32Field(field) ? CF : CI};
+    }
+    static bool fewNumbers(const ValueLayout* layout) {
+        static const bool byRef = std::getenv("WW_ITEMS_BY_REF") != nullptr;
+        if (byRef || layout->fields.empty() || layout->fields.size() > 4) return false;
+        for (const ValueField& f : layout->fields)
+            if (!byteOrFloat32(f) && f.kind != ValueField::Int && f.kind != ValueField::Float) return false;
+        return true;
+    }
+    // An item wider than eight bytes of a list of a value type's items (0.9.50381; before, the VM's): where the next instruction
+    // copies it at once (`other[j] = items[i]`, `val a = items[i]`), a Ref to it, as GET_INDEX_REF gives one; else a copy, as the
+    // VM makes: each field read and a box made of them, which the second tier mostly keeps in registers (`items[i] + v`). One with
+    // a field that is no number, or more than six of them: the VM's.
+    void wideItem(Ctx& c, const Ins& x, int a, int list, const ObjClass* cls, const ValueLayout* layout) {
+        State& s = c.s;
+        if (wideValuesVm()) island();
+        const int next = c.i + 1;
+        const auto op = [&](int k) { return static_cast<size_t>(k) < ins.size() ? ins[static_cast<size_t>(k)].op : Op::Count_; };
+        const bool last = a == u8(x, 3) - 1 && op(next) != Op::Count_ && !jumpedTo(next);
+        const bool toPlace = last && op(next) == Op::SetPlace, toItem = last && op(next) == Op::SetIndex && op(next + 1) == Op::Pop && !jumpedTo(next + 1);
+        // (Given to a variable, 0.9.50381: a copy where its fields are few numbers, which the second tier keeps in registers where it can,
+        // and writes into the variable's place where it cannot. WW_ITEMS_BY_REF=1: a Ref.)
+        const bool asRef = toItem || (toPlace && !fewNumbers(layout));
+        if (!asRef) {
+            if (layout->fields.empty() || layout->fields.size() > 6) island();
+            for (const ValueField& field : layout->fields)
+                if (!byteOrFloat32(field) && field.kind != ValueField::Int && field.kind != ValueField::Float) island();
+        }
+        c.writeMemoryLater(a);
+        Reg index{};
+        if (x.op == Op::RGetIndexSK) {
+            index = Reg{kScratchI, CI};
+            c.op("setik", {index}, {}, {index}).ki = c.intConstant(u8(x, 2));
+        } else {
+            index = c.read(u8(x, 2), CI, true);
+        }
+        if (asRef) {
+            LOp& l = c.op("iref", {index}, {index});
+            l.slot = list;
+            l.slot2 = a;
+            l.ki = static_cast<int64_t>(reinterpret_cast<intptr_t>(cls));
+            c.leaves(l);
+            if (toPlace) refInto[c.i] = list;
+        } else {
+            std::vector<Reg> parts;
+            for (const ValueField& field : layout->fields) {
+                const Reg part = partOf(parts.size(), field);
+                LOp& l = c.op(fieldStep("idxp", field), {part, index}, {index}, {part});
+                l.slot = list;
+                l.slot2 = field.offset;
+                l.ki = static_cast<int64_t>(reinterpret_cast<intptr_t>(cls));
+                c.leaves(l);
+                parts.push_back(part);
+            }
+            boxOf(c, a, cls, layout, parts);
+        }
+        c.write(a, K{kMem});
+        noteValue(s, a, cls);
+        s.top = u8(x, 3);
+        c.fall(s);
     }
 
     // Whether slot `slot`'s value is of the built-in type `type` (a TypeId, kTypeNullable with it; neither a class's nor
@@ -4102,7 +4291,7 @@ struct Region {
                 c.fall(s);
                 return;
             case Op::RNot: {  // u8 A, u8 B, u8 T, u8 S: the comparison's answer turned round
-                c.flagOf(u8(x, 1));
+                c.flagOf(u8(x, 1), true);
                 c.op("notflag");
                 c.write(u8(x, 0), K{kBool});
                 s.top = u8(x, 2);
@@ -4160,7 +4349,7 @@ struct Region {
                 return;
             }
             case Op::RJumpIfFalse: {  // u8 B, u8 T, i32 target, i32 slow
-                c.flagOf(u8(x, 0));
+                c.flagOf(u8(x, 0), true);
                 State after = s;
                 after.top = u8(x, 1);
                 c.go(static_cast<uint32_t>(i32(x, 2)), after, c.op("jfalse"));
@@ -4201,21 +4390,20 @@ struct Region {
                     const ValueLayout* const layout = wide->layout.load(std::memory_order_acquire);
                     struct Part {
                         Reg reg;
-                        uint32_t offset;
-                        ValueField::Kind kind;
+                        const ValueField* field;
                     };
                     std::vector<Part> parts;
                     for (int k = 0; k < argc; k++) {
                         const ValueField* const field = headerFieldOf(wide, layout, k);
                         const int xk = callee + 1 + k;
-                        if (field->kind == ValueField::Narrow) {
+                        if (field->kind == ValueField::Narrow && !float32Field(*field)) {
                             if (s.kind(xk).bits != kByte && s.kind(xk).bits != kWhole) island();
                             const Reg part = c.read(xk, CI, false);
                             if (s.kind(xk).bits == kWhole) c.leaves(c.op("chkbyte", {part}, {part}));
-                            parts.push_back(Part{part, field->offset, field->kind});
+                            parts.push_back(Part{part, field});
                         } else {
-                            const bool isFloat = field->kind == ValueField::Float;
-                            parts.push_back(Part{c.number(xk, isFloat ? CF : CI, !isFloat), field->offset, field->kind});
+                            const bool isFloat = field->kind != ValueField::Int;
+                            parts.push_back(Part{c.number(xk, isFloat ? CF : CI, !isFloat), field});
                         }
                     }
                     LOp& room = c.op("addroom");
@@ -4225,9 +4413,9 @@ struct Region {
                     room.jumpExit = c.exitHere();  // no room: the VM's, no miss
                     c.leaves(room);
                     for (const Part& p : parts) {
-                        LOp& w = c.op(p.kind == ValueField::Float ? "itemf" : p.kind == ValueField::Narrow ? "itemb" : "itemi", {p.reg}, {p.reg});
+                        LOp& w = c.op(float32Field(*p.field) ? "itemf32" : fieldStep("item", *p.field), {p.reg}, {p.reg});
                         w.slot = list;
-                        w.ki = static_cast<int64_t>(p.offset);
+                        w.ki = static_cast<int64_t>(p.field->offset);
                     }
                     c.op("itemdone").slot = list;
                 } else {
@@ -4319,11 +4507,12 @@ struct Region {
                     const int list = ref->second;
                     const ObjClass* const cls = itemsClass(s, list);
                     const NativeSeen::List* const held = listOf(frameAt(list));
-                    if (cls == nullptr || held == nullptr) island();
-                    if (!held->packed || held->itemClass != cls || held->itemType != nullptr || held->typeSlot != 0 || held->width > ObjPlace::kBytes)
-                        island();
+                    const bool plain = cls != nullptr && held != nullptr && held->packed && held->itemClass == cls && held->itemType == nullptr &&
+                                       held->typeSlot == 0 && held->width <= ObjPlace::kBytes;
+                    // (Another list, or one the frame does not show: copied by the VM's own code, setplacev, 0.9.50381.)
+                    if (!plain && (wideValuesVm() || cls == nullptr)) island();
                     if (slot != top) c.writeMemory(slot);
-                    LOp& l = c.op("setplaceref");
+                    LOp& l = c.op(plain ? "setplaceref" : "setplacev");
                     l.slot = slot;
                     l.slot2 = top;
                     l.ret = u8(x, 2);
@@ -4335,8 +4524,11 @@ struct Region {
                 // After a call given no place (afterPlace, 0.9.50277: `val p = cell.component.prefSize()`), native or the VM's:
                 // what it gave copied into the variable's place as the VM's setPlace copies it (setplacev, the VM's own code).
                 // (Or after a value inside a value read as a Ref to it, refSubPlaced, 0.9.50277.)
+                // (Or any value of a type the region knows, 0.9.50381: `t = t + x`, its call and the SET_PLACE with a POP_UNDER between
+                // them, the VM's at each round: JadeGate's star generator's every sum of vectors.)
+                const ObjClass* const wide = made == madeInPlace.end() && top >= 0 && !wideValuesVm() && callValues.count(c.i - 1) == 0 ? valueClass(s, top) : nullptr;
                 if (const K k = top >= 0 ? s.kind(top) : K{}; made == madeInPlace.end() && top >= 0 && c.i > 0 &&
-                                                               ((isCall(ins[static_cast<size_t>(c.i - 1)].op) && afterPlace(c.i - 1)) || refSubPlaced.count(c.i - 1) != 0) &&
+                                                               ((isCall(ins[static_cast<size_t>(c.i - 1)].op) && afterPlace(c.i - 1)) || refSubPlaced.count(c.i - 1) != 0 || wide) &&
                                                                (k.bits == kEntry || inMemory(k))) {
                     if (slot != top) c.writeMemory(slot);
                     LOp& l = c.op("setplacev");
@@ -4345,6 +4537,7 @@ struct Region {
                     l.ret = u8(x, 2);
                     c.leaves(l);
                     if (const auto v = callValues.find(c.i - 1); v != callValues.end()) noteValue(s, slot, v->second);
+                    else if (wide != nullptr) noteValue(s, slot, wide);
                     if (tracedPlace(c.i)) std::fprintf(stderr, "plan %s %u: set place %d from %d, call value %s\n", f.name.c_str(), x.at, slot, top, callValues.count(c.i - 1) != 0 ? callValues.at(c.i - 1)->name->utf8().c_str() : "none");
                     c.fall(s);
                     return;
@@ -4466,7 +4659,11 @@ struct Region {
                     // An item of a list of a value type's items (M9.5 B1): a copy of it, where it
                     // is kept in the value itself (a Color), in memory; anything else the VM's.
                     const ValueLayout* const layout = cls->layout.load(std::memory_order_acquire);
-                    if (cls->smallId == 0 || layout == nullptr || layout->size > 8 || c.copiedElsewhere(a)) island();
+                    if (layout == nullptr || c.copiedElsewhere(a)) island();
+                    if (cls->smallId == 0 || layout->size > 8) {
+                        wideItem(c, x, a, list, cls, layout);
+                        return;
+                    }
                     Reg index{};
                     if (x.op == Op::RGetIndexSK) {
                         index = Reg{kScratchI, CI};
@@ -4523,6 +4720,11 @@ struct Region {
                 int cls = useClass(c.i, a, u8(x, 3));
                 if (cls < 0) cls = useClass(c.i, a, u8(x, 3), 0, true);
                 if (cls < 0) cls = frameClass(list);
+                // (Or the list the region knows the slot holds, a global's or a field's, 0.9.50381: `return narrow[0]` of a global
+                // List<float32>, nothing after it saying what it is used as, the VM's each time. WW_LIST_KNOWN_VM=1: as before.)
+                static const bool listKnownVm = std::getenv("WW_LIST_KNOWN_VM") != nullptr;
+                if (cls < 0 && !listKnownVm && fieldLists.count(list) == 0)
+                    if (const Fact* const fact = factOf(s, list); fact != nullptr && fact->hasObject) cls = listClass(fact->object);
                 if (static const bool traceIdxv = std::getenv("WW_TRACE_IDXV") != nullptr; traceIdxv)
                     std::fprintf(stderr, "geti %s at %u: cls %d use %d guess %d frame %d lowering %d\n", f.name.c_str(), x.at, cls, useClass(c.i, a, u8(x, 3)),
                                  useClass(c.i, a, u8(x, 3), 0, true), frameClass(list), c.lowering ? 1 : 0);
@@ -4648,6 +4850,28 @@ struct Region {
                 }
                 if (cls == nullptr || c.copiedElsewhere(top - 2)) island();
                 const Reg index = c.read(top - 1, CI, true);
+                // (Given to a variable next, 0.9.50381: a copy, as wideItem says.)
+                if (const ValueLayout* const layout = cls->layout.load(std::memory_order_acquire);
+                    layout != nullptr && cls->smallId == 0 && !wideValuesVm() && fewNumbers(layout) && static_cast<size_t>(c.i) + 1 < ins.size() &&
+                    ins[static_cast<size_t>(c.i) + 1].op == Op::SetPlace && !jumpedTo(c.i + 1)) {
+                    c.writeMemoryLater(top - 2);
+                    std::vector<Reg> parts;
+                    for (const ValueField& field : layout->fields) {
+                        const Reg part = partOf(parts.size(), field);
+                        LOp& l = c.op(fieldStep("idxp", field), {part, index}, {index}, {part});
+                        l.slot = list;
+                        l.slot2 = field.offset;
+                        l.ki = static_cast<int64_t>(reinterpret_cast<intptr_t>(cls));
+                        c.leaves(l);
+                        parts.push_back(part);
+                    }
+                    boxOf(c, top - 2, cls, layout, parts);
+                    c.write(top - 2, K{kMem});
+                    noteValue(s, top - 2, cls);
+                    s.top = top - 1;
+                    c.fall(s);
+                    return;
+                }
                 LOp& l = c.op("iref", {index}, {index});
                 l.slot = list;
                 l.slot2 = top - 2;
@@ -4864,6 +5088,11 @@ struct Region {
                     }
                     c.go(static_cast<uint32_t>(i32(ins[next], 2)), s, c.op("jump"));
                     c.out.fallsThrough = false;
+                    return;
+                }
+                if (coerced(c, name, a, argc, flags)) {
+                    s.top = u8(x, 2);
+                    c.fall(s);
                     return;
                 }
                 // A string's built-in method (0.9.50297: strings' `t.split(" ")`, `t.indexOf("a")`, `t.startsWith("on")`, the VM's call before,
@@ -5597,9 +5826,9 @@ struct Region {
                         return;
                     }
                 if (field == nullptr) island();
-                const bool isFloat = field->kind == ValueField::Float, isByte = field->kind == ValueField::Narrow;
+                const bool isFloat = field->kind == ValueField::Float || float32Field(*field), isByte = field->kind == ValueField::Narrow && !isFloat;
                 const Reg dst{top - 1, isFloat ? CF : CI};
-                LOp& l = c.op(isFloat ? "valpf" : isByte ? "valpb" : "valpi", {dst}, {}, {dst});
+                LOp& l = c.op(fieldStep("valp", *field), {dst}, {}, {dst});
                 l.slot = obj;
                 l.slot2 = static_cast<int64_t>((static_cast<uint64_t>(vcls->smallId) << 32) | field->offset);
                 l.ki = static_cast<int64_t>(reinterpret_cast<intptr_t>(vcls));
@@ -6077,11 +6306,10 @@ struct Region {
                 const int a = u8(x, 0);
                 const int list = c.objectSlot(u8(x, 1));
                 const ObjClass* cls = nullptr;
-                const ValueField* field = itemField(list, u16(x, 5), i32(x, 7), cls);
+                const ValueField* field = itemField(s, list, u16(x, 5), i32(x, 7), cls);
                 if (field == nullptr) island();
-                const bool isByte = field->kind == ValueField::Narrow && field->narrow == Narrow::Byte;
-                if (!isByte && field->kind != ValueField::Int && field->kind != ValueField::Float) island();
-                const bool isFloat = field->kind == ValueField::Float;
+                if (!byteOrFloat32(*field) && field->kind != ValueField::Int && field->kind != ValueField::Float) island();
+                const bool isFloat = field->kind == ValueField::Float || float32Field(*field), isByte = field->kind == ValueField::Narrow && !isFloat;
                 Reg index{};
                 if (x.op == Op::RGetIndexPropSK) {
                     index = Reg{kScratchI, CI};
@@ -6090,7 +6318,7 @@ struct Region {
                     index = c.read(u8(x, 2), CI, true);
                 }
                 const Reg dst{a, isFloat ? CF : CI};
-                LOp& l = c.op(isFloat ? "idxpf" : isByte ? "idxpb" : "idxpi", {dst, index}, {index}, {dst});
+                LOp& l = c.op(fieldStep("idxp", *field), {dst, index}, {index}, {dst});
                 l.slot = list;
                 l.slot2 = field->offset;
                 l.ki = static_cast<int64_t>(reinterpret_cast<intptr_t>(cls));
@@ -6174,8 +6402,25 @@ struct Region {
                     // copy of a slot as it was entered: a parameter, read there).
                     const ValueLayout* const layout = cls->layout.load(std::memory_order_acquire);
                     if (cls->smallId == 0 || layout == nullptr || layout->size > 8) {
-                        if (setSame()) return;
-                        island();
+                        const bool popped = static_cast<size_t>(c.i) + 1 < ins.size() && ins[static_cast<size_t>(c.i) + 1].op == Op::Pop && !jumpedTo(c.i + 1);
+                        // (What the region made or read itself, of the list's type: its bytes copied into the item, 0.9.50381; what a
+                        // call gave, mostly made in the item already: setsame, as before.)
+                        if (wideValuesVm() || layout == nullptr || !popped || itemMadeBefore(c.i) == false) {
+                            if (setSame()) return;
+                            island();
+                        }
+                        const int from = c.objectSlot(top - 1);
+                        const Reg index = c.read(top - 2, CI, true);
+                        LOp& l = c.op("setitem", {index}, {index});
+                        l.slot = list;
+                        l.slot2 = from;
+                        l.ki = static_cast<int64_t>(reinterpret_cast<intptr_t>(cls));
+                        l.ret = static_cast<int64_t>(layout->size);
+                        c.leaves(l);
+                        move(c, top - 1, top - 3);
+                        s.top = top - 2;
+                        c.fall(s);
+                        return;
                     }
                     const int valueSlot = c.objectSlot(top - 1);
                     const Reg index = c.read(top - 2, CI, true);
@@ -6500,9 +6745,9 @@ struct Region {
                 if (vcls == nullptr) vcls = frameValueClass(s, obj);
                 if (vcls != nullptr) {
                     if (const ValueField* const field = plainField(vcls, u16(x, 4), i32(x, 6))) {
-                        const bool isFloat = field->kind == ValueField::Float, isByte = field->kind == ValueField::Narrow;
+                        const bool isFloat = field->kind == ValueField::Float || float32Field(*field), isByte = field->kind == ValueField::Narrow && !isFloat;
                         const Reg dst{a, isFloat ? CF : CI};
-                        LOp& l = c.op(isFloat ? "valpf" : isByte ? "valpb" : "valpi", {dst}, {}, {dst});
+                        LOp& l = c.op(fieldStep("valp", *field), {dst}, {}, {dst});
                         l.slot = obj;
                         l.slot2 = static_cast<int64_t>((static_cast<uint64_t>(vcls->smallId) << 32) | field->offset);
                         l.ki = static_cast<int64_t>(reinterpret_cast<intptr_t>(vcls));
@@ -6565,6 +6810,27 @@ struct Region {
                     c.leaves(l);
                     c.write(a, K{kMem});
                     if (static_cast<Narrow>(nseen & 7) == Narrow::Char) noteFact(s, a, [](Fact& f) { f.character = true; });
+                    s.top = u8(x, 2);
+                    c.fall(s);
+                    return;
+                }
+                // A field of a value type kept inside the object (0.9.50381: `pos + vel * dt`, a miss each time before): a copy of it, as
+                // the VM gives: each of its fields read, and a box made of them, mostly kept in registers by the second tier.
+                if (const InsideField in = insideField(s, obj, u16(x, 4)); in.cls != nullptr && !c.copiedElsewhere(a)) {
+                    c.writeMemoryLater(a);
+                    std::vector<Reg> parts;
+                    for (const ValueField& field : in.layout->fields) {
+                        const Reg part = partOf(parts.size(), field);
+                        LOp& l = c.op(fieldStep("inlp", field), {part}, {}, {part});
+                        l.slot = obj;
+                        l.slot2 = static_cast<int64_t>(in.at + field.offset);
+                        l.ki = in.ki;
+                        c.leaves(l);
+                        parts.push_back(part);
+                    }
+                    boxOf(c, a, in.cls, in.layout, parts);
+                    c.write(a, K{kMem});
+                    noteValue(s, a, in.cls);
                     s.top = u8(x, 2);
                     c.fall(s);
                     return;
@@ -6790,9 +7056,8 @@ struct Region {
                     while (k < layout->fields.size() && !(layout->fields[k].name != nullptr && layout->fields[k].name->utf8() == name->utf8())) k++;
                     if (k >= layout->fields.size() || k >= vcls->declared.size() || vcls->declared[k].isVal) island();
                     const ValueField& field = layout->fields[k];
-                    const bool isByte = field.kind == ValueField::Narrow && field.narrow == Narrow::Byte;
-                    if (!isByte && field.kind != ValueField::Int && field.kind != ValueField::Float) island();
-                    const uint16_t want = field.kind == ValueField::Float ? kFloat : isByte ? kByte : kInt;
+                    if (!byteOrFloat32(field) && field.kind != ValueField::Int && field.kind != ValueField::Float) island();
+                    const uint16_t want = field.kind == ValueField::Float || float32Field(field) ? kFloat : field.kind == ValueField::Narrow ? kByte : kInt;
                     if (x.op == Op::RSetPropSK) {
                         const Value& v = constant(u8(x, 2));
                         if (want == kFloat && v.isFloat()) {
@@ -6808,7 +7073,7 @@ struct Region {
                         if ((s.kind(u8(x, 2)).bits & ~kEntry) != want) island();
                         value = c.read(u8(x, 2), want == kFloat ? CF : CI, true);
                     }
-                    LOp& l = c.op(want == kFloat ? "setvpf" : isByte ? "setvpb" : "setvpi", {value}, {value});
+                    LOp& l = c.op(fieldStep("setvp", field), {value}, {value});
                     l.slot = obj;
                     l.slot2 = static_cast<int64_t>(field.offset);
                     l.ki = static_cast<int64_t>(reinterpret_cast<intptr_t>(vcls));
@@ -6851,11 +7116,35 @@ struct Region {
                     if (!setInlineVm && seen >= (uint64_t{1} << 32) && (seen >> 63) == 0 && (seen & 0x80) == 0 && (seen & 2) != 0) {
                         const int from = memorySlot(c, u8(x, 2));
                         if (from >= 0) {
-                            LOp& l = c.op("setinl");
-                            l.slot = obj;
-                            l.slot2 = from;
-                            l.ki = cache;
-                            c.leaves(l);
+                            // (A value of numbers the region knows the class of, 0.9.50381: its fields read, and each written into the
+                            // object: nothing made where they are in registers. Not a parameter as it came, never in registers: layout_values'
+                            // `bounds = area`, four fields read and four written where one step copies them, 4% slower.)
+                            const bool asCame = from <= f.arity && s.kind(from).bits == kEntry;
+                            if (const InsideField in = asCame ? InsideField{} : insideField(s, obj, u16(x, 5)); in.cls != nullptr && valueClass(s, from) == in.cls) {
+                                std::vector<Reg> parts;
+                                for (const ValueField& field : in.layout->fields) {
+                                    const Reg part = partOf(parts.size(), field);
+                                    LOp& l = c.op(fieldStep("valp", field), {part}, {}, {part});
+                                    l.slot = from;
+                                    l.slot2 = static_cast<int64_t>(field.offset);
+                                    l.ki = static_cast<int64_t>(reinterpret_cast<intptr_t>(in.cls));
+                                    c.leaves(l);
+                                    parts.push_back(part);
+                                }
+                                for (size_t k = 0; k < parts.size(); k++) {
+                                    LOp& l = c.op(fieldStep("inls", in.layout->fields[k]), {parts[k]}, {parts[k]});
+                                    l.slot = obj;
+                                    l.slot2 = static_cast<int64_t>(in.at + in.layout->fields[k].offset);
+                                    l.ki = in.ki;
+                                    c.leaves(l);  // (only the first can: the others ask the same)
+                                }
+                            } else {
+                                LOp& l = c.op("setinl");
+                                l.slot = obj;
+                                l.slot2 = from;
+                                l.ki = cache;
+                                c.leaves(l);
+                            }
                             if (a != u8(x, 2)) copyInMemory(c, u8(x, 2), a);
                             s.top = u8(x, 3);
                             c.fall(s);
@@ -7316,7 +7605,10 @@ struct Region {
             return;
         }
         const int cls = classOf(k);
-        if (cls < 0) island();
+        if (cls < 0) {
+            boolMeets(from, k.bits);
+            island();
+        }
         const Reg src{from, static_cast<Cls>(cls)}, dst{to, static_cast<Cls>(cls)};
         if (!(src == dst)) c.op(cls == CF ? "movf" : "movi", {dst, src}, {src}, {dst});
         K moved = k;
@@ -7640,11 +7932,19 @@ struct Region {
                 return s.kind(slot).bits == kEntry && std::any_of(f.nativeParamChecks.begin(), f.nativeParamChecks.end(),
                                                                   [&](const auto& p) { return p.first == slot && p.second == kTypeNumber; });
             };
+            // (Or two bools, one held by the flag register, 0.9.50381: `if (inside(a) != inside(b))` of JadeGate's smooth mesher, the VM's each
+            // time round: written to its slot, and told by eqv too. One held so on one way here only: the region made again with it written as
+            // it is made, as in flagOf. WW_EQ_BOOLS_VM=1: as before.)
+            static const bool eqBoolsVm = std::getenv("WW_EQ_BOOLS_VM") != nullptr;
+            const auto heldBool = [&](bool isConst, int slot) { return !eqBoolsVm && !isConst && (s.kind(slot).bits & kBool) != 0; };
+            const bool aBool = heldBool(bConst, bOp) || heldBool(cConst, cOp);
             if (!eqAnyVm && t.op == '=' && (t.kind == Typed::Compare || t.kind == Typed::Jump) && t.form == 0 &&
-                ((bCls < 0 && cCls < 0) || (function && (numberParam(bConst, bOp) || numberParam(cConst, cOp))) || (bCls >= 0 && cCls >= 0 && bCls != cCls) || (function && f.nativeCallsAgain))) {
+                (aBool || (bCls < 0 && cCls < 0) || (function && (numberParam(bConst, bOp) || numberParam(cConst, cOp))) || (bCls >= 0 && cCls >= 0 && bCls != cCls) || (function && f.nativeCallsAgain))) {
                 auto inSlot = [&](int slot) {
                     K k = s.kind(slot);
                     if ((k.bits & kCopies) != 0 && (k.bits & ~kCopies) == 0 && k.src >= 0) slot = k.src, k = s.kind(slot);
+                    if (aBool && k.bits == kBool && s.flag == slot) return slot;
+                    if (aBool) boolMeets(slot, k.bits);
                     return k.bits == kEntry || inMemory(k) ? slot : -1;
                 };
                 auto anObject = [&](int slot) {
@@ -7653,6 +7953,7 @@ struct Region {
                 };
                 const int from = inSlot(bOp), to = inSlot(cOp);
                 if (from >= 0 && to >= 0 && !anObject(bOp) && !anObject(cOp)) {
+                    if (aBool) memorySlot(c, from), memorySlot(c, to);
                     LOp& l = c.op("eqv");
                     l.slot = from;
                     l.slot2 = to;
@@ -7690,7 +7991,10 @@ struct Region {
         const bool mixed = bCls != cCls && bCls != kAnyNumber && cCls != kAnyNumber;
         if (mixed && t.kind != Typed::Arith) island();
         const Cls work = (mixed || bCls == kAnyNumber || cCls == kAnyNumber) ? CF : static_cast<Cls>(bCls);
-        if (t.op == '%' && work == CF) island();  // fmod: the VM's
+        // (fmod, 0.9.50381: `(v + pi) % (2.0 * pi)`, an angle brought within a turn, the VM's at each arm of JadeGate's galaxies.
+        // WW_FLOAT_MOD_VM=1: the VM's, as before.)
+        static const bool floatModVm = std::getenv("WW_FLOAT_MOD_VM") != nullptr;
+        if (floatModVm && t.op == '%' && work == CF) island();
         const char* tk = work == CF ? "f" : "i";
         // A slot operand in the class worked on: its register, or an int made a float in the
         // scratch register.
@@ -7744,7 +8048,7 @@ struct Region {
                 }
                 c.write(a, K{kInt});
             } else {
-                const char* stem = t.op == '+' ? "add" : t.op == '-' ? "sub" : t.op == '*' ? "mul" : "div";
+                const char* stem = t.op == '+' ? "add" : t.op == '-' ? "sub" : t.op == '*' ? "mul" : t.op == '%' ? "mod" : "div";
                 const Reg src = bConst ? cr : b;
                 LOp* l;
                 if (!bConst && !cConst) {
@@ -7752,7 +8056,7 @@ struct Region {
                 } else if (work == CI && t.op == '+' && dst == src && ki == 1) {
                     l = &c.op("inci", {dst}, {dst}, {dst});  // b + 1 into b: an increment
                 } else {
-                    const bool reversed = bConst && (t.op == '-' || t.op == '/');
+                    const bool reversed = bConst && (t.op == '-' || t.op == '/' || t.op == '%');
                     l = &c.op(std::string(stem) + tk + (reversed ? "kr" : "k"), {dst, src}, {src}, {dst});
                     setK(*l);
                 }
@@ -7779,6 +8083,59 @@ struct Region {
         if (cConst) setK(l);
         c.go(static_cast<uint32_t>(i32(x, 3)), after, l);
         c.fall(after);
+    }
+
+    // `n.coerceIn(low, high)`, `n.coerceAtLeast(low)` and `n.coerceAtMost(high)` of a float or an int (0.9.50381: JadeGate's
+    // `((v - a) / (b - a)).coerceIn(0.0, 1.0)`, the VM's call before): the greater and the less, kept in registers, the number itself where
+    // the two are equal or it is NaN, as the VM's. coerceIn's bounds constants, the first no greater than the second; all of one class,
+    // as what comes back is one of them. Anything else, the VM's call. WW_COERCE_VM=1: as before.
+    bool coerced(Ctx& c, const Value& name, int a, int argc, int flags) {
+        if (coerceVm() || !coerceName(name, argc)) return false;
+        const Ins& x = c.x;
+        const std::string& word = asString(name)->utf8();
+        const auto given = [&](int k) -> const Value* {
+            const int at = u8(x, 6 + k);
+            return (flags & (1 << k)) != 0 && static_cast<size_t>(at) < f.constants.size() ? &f.constants[static_cast<size_t>(at)] : nullptr;
+        };
+        const auto constClass = [](const Value& v) { return v.isFloat() ? static_cast<int>(CF) : v.isInt() ? static_cast<int>(CI) : -1; };
+        int cls = -1;
+        for (int k = 0; k < argc; k++) {
+            const Value* const v = given(k);
+            const int its = v != nullptr ? constClass(*v) : classOf(c.s.kind(u8(x, 6 + k)));
+            if ((its != CI && its != CF) || (k > 0 && its != cls)) return false;
+            if (argc == 2 && v == nullptr) return false;
+            cls = its;
+        }
+        if (argc == 2) {
+            const Value &low = *given(0), &high = *given(1);
+            if (cls == CF ? !(low.as.d <= high.as.d) : low.as.i > high.as.i) return false;
+        }
+        const K own = c.s.kind(u8(x, 1));
+        const int ownClass = classOf(own);
+        const bool open = own.bits == kEntry || inMemory(own) ||
+                          (own.bits == kCopy && own.src >= 0 && (c.s.kind(own.src).bits == kEntry || inMemory(c.s.kind(own.src))));
+        if (!open && ownClass != cls) return false;
+        const Cls cl = static_cast<Cls>(cls);
+        const Reg held{-100, cl}, bound{-101, cl};
+        const char* const tk = cl == CF ? "f" : "i";
+        const Reg from = c.number(u8(x, 1), cl, true);
+        c.op(std::string("mov") + tk, {held, from}, {from}, {held});
+        for (int k = 0; k < argc; k++) {
+            Reg other = bound;
+            if (const Value* const v = given(k)) {
+                LOp& l = c.op(cl == CF ? "setfk" : "setik", {bound}, {}, {bound});
+                if (cl == CF) l.kf = v->as.d;
+                else l.ki = v->as.i;
+            } else {
+                other = c.number(u8(x, 6 + k), cl, true);
+            }
+            const bool atLeast = argc == 2 ? k == 0 : word == "coerceAtLeast";
+            c.op(std::string(atLeast ? "max" : "min") + tk, {held, other}, {held, other}, {held});
+        }
+        const Reg dst{a, cl};
+        c.op(std::string("mov") + tk, {dst, held}, {held}, {dst});
+        c.write(a, K{static_cast<uint16_t>(cl == CF ? kFloat : kInt)});
+        return true;
     }
 
     // Shifts, and &, |, ^ of whole numbers; &+, &- and &* of ints (2026-11-14: ^, >>> and the
@@ -8864,7 +9221,7 @@ struct Region {
             }
             auto listStep = [](const std::string& s) {
                 return s.rfind("idx", 0) == 0 || s.rfind("push", 0) == 0 || s == "setf" || s == "setwi" || s == "setwb" || s == "setbool" ||
-                       s == "setsm" || s == "iref" || s == "iterref" || s == "placei";
+                       s == "setsm" || s == "iref" || s == "iterref" || s == "placei" || s == "setitem";
             };
             std::set<int> listsOf;  // getpv's instructions whose value a list step in a calm loop reads
             for (size_t i = 0; i < ins.size(); i++) {
@@ -8968,6 +9325,28 @@ struct Region {
                 if (l.stem.rfind("push", 0) == 0 || l.stem.rfind("hpush", 0) == 0 || l.stem == "addsm" || l.stem == "addroom") l.ret = ret;
     }
 
+    // Whether the value step `at` of instruction `i` reads a field of was made there, not read from a list, as far back as the code
+    // is one way alone (0.9.50381: `t + items[i] * 0.5`, the item's slot then the product's: read as an item of the list looked at
+    // once, which it is not, the region left there every time round).
+    bool madeBefore(size_t i, const LOp* at) {
+        int64_t slot = at->slot;
+        const std::vector<LOp>* ops = &results[i].ops;
+        size_t k = static_cast<size_t>(at - ops->data());
+        for (int back = 0; back < 64; back++) {
+            while (k-- > 0) {
+                const LOp& l = (*ops)[k];
+                if (l.stem == "copyslot" && l.slot == slot) slot = l.slot2;
+                else if ((l.stem == "mkbox" || l.stem == "mkplace" || l.stem == "mkdest") && l.slot2 == slot) return true;
+                else if ((l.stem == "setplacev" || l.stem == "setplace" || l.stem == "setplaceref") && l.slot == slot) return true;
+                else if ((l.stem == "iref" || l.stem == "iterref") && l.slot2 == slot) return false;
+            }
+            if (i == 0 || jumpedTo(static_cast<int>(i)) || !in[i - 1].known || results[i - 1].island || !results[i - 1].fallsThrough) return false;
+            ops = &results[--i].ops;
+            k = ops->size();
+        }
+        return false;
+    }
+
     void lookAtListsOnce() {
         // A whole function's region, its loops left out (or gone round a few times each call): each of its reads made once a call, so
         // looking first only adds the prologue and the context set to nothing each time it is
@@ -9009,6 +9388,7 @@ struct Region {
         std::map<int, const ObjClass*> itemClass;  // root -> its items' class (null for two)
         std::set<int> plain;                       // roots whose items are copied out or set: none of a type of its own
         std::map<int, int> valueRoot;              // a slot a Ref is made in -> the list's root (-1 for two)
+        std::map<int, const NativeSeen::List*> fieldHolds;  // a field's root -> the list seen in it
         std::vector<LOp*> values;
         std::vector<std::pair<LOp*, int>> steps;
         for (size_t i = 0; i < ins.size(); i++) {
@@ -9031,7 +9411,7 @@ struct Region {
                     continue;
                 }
                 if (l.stem.rfind("valp", 0) == 0) {
-                    values.push_back(&l);
+                    if (!madeBefore(i, &l)) values.push_back(&l);
                     continue;
                 }
                 // (A list of values read by index, as it is: its items copied out, emitter plan part 11.4's lists of strings.)
@@ -9046,6 +9426,9 @@ struct Region {
                 const int root = rootOf(i, static_cast<int>(l.slot));
                 if (root == -1) continue;
                 kindOf[root] |= l.stem == "idxbool" || l.stem == "setbool" ? 16 : isFloat(l.stem) ? 1 : 2;  // 16: bools (2026-11-15)
+                if (root < 0)
+                    if (const Fact* const fact = factOf(in[i], static_cast<int>(l.slot)); fact != nullptr && fact->hasObject)
+                        if (const NativeSeen::List* const held = listOf(fact->object); held != nullptr) fieldHolds.emplace(root, held);
                 steps.emplace_back(&l, root);
             }
         }
@@ -9107,6 +9490,7 @@ struct Region {
                 }
             }
             std::map<int, int> addIndex;
+            std::set<int> addNarrow;
             for (const auto& [root, kind] : addKind) {
                 if (root < 0 || kind.empty() || static_cast<int>(index.size() + addIndex.size()) >= kRegionLists || !untouched(root)) continue;
                 const int k = static_cast<int>(index.size() + addIndex.size());
@@ -9116,6 +9500,10 @@ struct Region {
                 look.slot = root;
                 look.ki = k;
                 look.slot2 = kind == "pushf" ? layout::kStoreFloats : layout::kStoreInts;
+                if (kind == "pushf" && float32List(listOf(frameAt(root)))) {
+                    look.slot2 = layout::kStoreNarrow;  // (a List<float32>: hpushn32f)
+                    addNarrow.insert(root);
+                }
                 prologue.push_back(look);
             }
             if (!addIndex.empty())
@@ -9125,7 +9513,7 @@ struct Region {
                         if (l.stem != "pushi" && l.stem != "pushf") continue;
                         auto k = addIndex.find(rootOf(i, static_cast<int>(l.slot)));
                         if (k == addIndex.end()) continue;
-                        l.stem = "h" + l.stem;
+                        l.stem = addNarrow.count(k->first) != 0 ? "hpushn32f" : "h" + l.stem;
                         l.ki = k->second;
                     }
                 }
@@ -9141,8 +9529,13 @@ struct Region {
             l->slot = k->second;
             // A list of two- or four-byte whole numbers in the frame (2026-11-18): read and set through
             // steps of their own (stencils.cpp's hidxn), the ones above left as they were.
-            if (root >= 0) {
-                const NativeSeen::List* narrow = listOf(frameAt(root));
+            // (A field's list too, 0.9.50381: looked at through the steps for eight-byte items before, each read of a List<int16> or
+            // a List<float32> in a field leaving until the region was dropped: JadeGate's cube mesher's `falloff[at]`.
+            // WW_NARROW_FIELDS_VM=1: as before.)
+            static const bool narrowFieldsVm = std::getenv("WW_NARROW_FIELDS_VM") != nullptr;
+            const auto held = fieldHolds.find(root);
+            if (root >= 0 || (!narrowFieldsVm && held != fieldHolds.end())) {
+                const NativeSeen::List* narrow = root >= 0 ? listOf(frameAt(root)) : held->second;
                 if (narrow != nullptr && narrow->packed && narrow->store == ListStore::Narrow &&
                     (narrow->narrow == Narrow::Int16 || narrow->narrow == Narrow::Int32 || narrow->narrow == Narrow::Uint16 || narrow->narrow == Narrow::Uint32)) {
                     // Each kind's own (hidxn16u for a List<uint16>): a list of another leaves.
@@ -9151,6 +9544,8 @@ struct Region {
                     const char* kind = narrow->narrow == Narrow::Int16 ? "16s" : narrow->narrow == Narrow::Uint16 ? "16u" : narrow->narrow == Narrow::Int32 ? "32s" : "32u";
                     if (auto n = asNarrow.find(l->stem); n != asNarrow.end()) l->stem = n->second + kind;
                 }
+                // (A List<float32>, 0.9.50381: hidxn32f, hidxnk32f and hsetn32f.)
+                if (float32List(narrow)) l->stem = l->stem == "hidxf" ? "hidxn32f" : l->stem == "hidxfk" ? "hidxnk32f" : l->stem == "hsetf" ? "hsetn32f" : l->stem;
             }
         }
         // A field of a Ref made from a list looked at once: read through what was looked at, where
@@ -13257,11 +13652,11 @@ struct Region {
             "ltii", "leii", "gtii", "geii", "eqii", "ltik", "leik", "gtik", "geik", "eqik", "jfalse", "jtrue", "notflag", "noflag", "isnull", "cmpstr", "eqv", "cmpstrk", "eqchk", "eqchs", "loadflag",
             "loadi", "storei", "storeby", "storeb", "nullslot", "poisonslot", "copyslot", "chki", "chkf", "chkint", "chkbyk", "chklist", "fitot", "sumlist", "homesi", "homeli",
             "jump", "safepoint", "loopback", "ret", "addf", "subf", "mulf", "divf", "addfk", "subfk", "mulfk", "divfk", "addfkr", "subfkr", "mulfkr", "divfkr",
-            "movf", "negf", "absf", "sqrtf", "minf", "maxf", "setfk", "cvtif", "cvtfi", "floori", "ceili", "roundi", "ltff", "leff", "gtff", "geff", "eqff",
+            "modf", "modfk", "modfkr", "movf", "negf", "absf", "sqrtf", "minf", "maxf", "setfk", "cvtif", "cvtfi", "floori", "ceili", "roundi", "ltff", "leff", "gtff", "geff", "eqff",
             "ltfk", "lefk", "gtfk", "gefk", "eqfk", "jnltff", "jnleff", "jngtff", "jngeff", "jneqff", "jnltfk", "jnlefk", "jngtfk", "jngefk", "jneqfk", "jgtfk",
             "jlefk", "loadf", "storef", "homesf", "homelf", "ctxsf", "ctxlf", "ctxsi", "ctxli", "numf", "hidxf", "hidxfk", "hidxw", "hidxwk", "hidxbool",
-            "hidxn16s", "hidxn16u", "hidxn32s", "hidxn32u", "hidxnk16s", "hidxnk16u", "hidxnk32s", "hidxnk32u", "ctxk", "storew", "idxf", "idxfk", "idxw",
-            "idxwk", "sizew", "getpi", "getpf", "notnull", "getg", "clsflag", "hgetpi", "hgetpf", "lookw", "lookf", "lookv", "hidxv", "hidxpb", "hidxpi", "hidxpf",
+            "hidxn16s", "hidxn16u", "hidxn32s", "hidxn32u", "hidxnk16s", "hidxnk16u", "hidxnk32s", "hidxnk32u", "hidxn32f", "hidxnk32f", "ctxk", "storew", "idxf", "idxfk", "idxw",
+            "idxwk", "sizew", "getpi", "getpf", "notnull", "getg", "clsflag", "hgetpi", "hgetpf", "lookw", "lookf", "lookv", "hidxv", "hidxpb", "hidxpi", "hidxpf", "hidxps",
             "hidxp2i", "hidxp2w", "hidxp2h", "setnull", "settrue", "setfalse", "setch", "setraw"};
         auto pure = [&](const LOp& l) { return reads.count(l.stem) != 0; };
         if (!calls.empty()) return false;  // (a call the SSA tier makes itself runs another function: part 6)
@@ -14024,6 +14419,7 @@ static bool switchFor(const char* value, const std::string& name) {
     return list.find("," + name + ",") != std::string::npos;
 }
 bool mayDo(const FunctionProto& f, const Ins& x) {
+    if (x.op == Op::RInvoke && !coerceVm() && u16(x, 10) < f.constants.size() && coerceName(f.constants[u16(x, 10)], u8(x, 4))) return true;
     if (x.op == Op::RInvoke && u8(x, 4) == 1 && u16(x, 10) < f.constants.size()) {
         const Value& name = f.constants[u16(x, 10)];
         if (name.isObjType(ObjType::String) && (asString(name)->utf8() == "add" || asString(name)->utf8() == "contains" || asString(name)->utf8() == "containsKey"))
@@ -14142,6 +14538,9 @@ int functionHeadOf(const FunctionProto& f, const std::vector<Ins>& all, const st
     std::vector<int> classChecked;
     for (const Ins& x : all)
         if (x.op == Op::CheckParam && (u8(x, 2) & kTypeMask) == kTypeInstance) classChecked.push_back(u8(x, 0) + 1);
+    std::vector<int> sizedParams;
+    for (const Ins& x : all)
+        if (x.op == Op::CheckLocal && objTypeOfParam(x.o[4]) >= 0) sizedParams.push_back(u16(x, 0));
     return functionHead(
         // (A call of the object's own method too, which the region may make itself, where it makes calls: 2026-12-03,
         // toww's `bus.matches`, whose `if !paging { return physMatches(addr, bytes) }` was left out, its region starting
@@ -14214,8 +14613,17 @@ int functionHeadOf(const FunctionProto& f, const std::vector<Ins>& all, const st
                 }
                 return false;
             };
+            // (`t.isEmpty()` of a parameter its prologue checks to be a list, a set, a map or a string, 0.9.50381: JadeGate's `look(t : List<float32>,
+            // u)`, its head past it, so that it was not callable; the region works it out (sizew). WW_HEAD_PARAM_EMPTY_VM=1: not.)
+            auto paramEmpty = [&] {
+                static const bool vm = std::getenv("WW_HEAD_PARAM_EMPTY_VM") != nullptr;
+                if (vm || x.op != Op::RInvoke || u8(x, 4) != 0 || u16(x, 10) >= f.constants.size()) return false;
+                const Value& name = f.constants[u16(x, 10)];
+                if (!name.isObjType(ObjType::String) || (asString(name)->utf8() != "isEmpty" && asString(name)->utf8() != "isNotEmpty")) return false;
+                return std::find(sizedParams.begin(), sizedParams.end(), static_cast<int>(u8(x, 1))) != sizedParams.end();
+            };
             return mayDo(f, x) ||
-                   onLeafStatic() || onStatic() ||
+                   onLeafStatic() || onStatic() || paramEmpty() ||
                    (x.op == Op::RInvoke && nativeCallsOn() &&
                     (switchFor(anyCall, f.name) || u8(x, 1) == 0 || onOwnField() || onPlace || onDest || onIt ||
                      std::find(classChecked.begin(), classChecked.end(), static_cast<int>(u8(x, 1))) != classChecked.end()));
@@ -14551,6 +14959,11 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
             lap(0);
             r.analyse(headTop->second);
             lap(1);
+            if (!r.boolsMeet.empty() && attempt < attempts - 1) {
+                const size_t had = memorySlots.size();
+                memorySlots.insert(r.boolsMeet.begin(), r.boolsMeet.end());
+                if (memorySlots.size() > had) continue;
+            }
             if (!bodyOnly && !r.worthIt()) {
                 // (Where such constants are all it left to the VM of what the counts saw run, 0.9.50371: worked out again with them native
                 // code's. Color's constructor of ints, `__colorPart(red, "red")` four times, its part's name asked for only as a part is out of
@@ -14725,6 +15138,7 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
             const size_t had = intLists.size() + memorySlots.size();
             intLists.insert(r.wantInts.begin(), r.wantInts.end());
             memorySlots.insert(r.wantMemory.begin(), r.wantMemory.end());
+            memorySlots.insert(r.boolsMeet.begin(), r.boolsMeet.end());
             if (attempt < attempts - 1 && intLists.size() + memorySlots.size() > had) continue;
             // A short loop kept in a whole function's region that the VM does some of: left out after all.
             // (Or in a loop's, 0.9.50371, where that is long already.)

@@ -52,17 +52,19 @@ Touch touches(const Step& s) {
         "addik",  "addikr", "subik",  "subikr", "mulikr", "andik",  "orik",   "xorik",  "waddik", "wsubik", "shlik",  "shrik",  "ushrik", "ushr32",
         "jgeii",  "jneii",  "jnltii", "jnleii", "jngtii", "jngeii", "jneqii", "jeqii",  "jnltik", "jnleik", "jngtik", "jngeik", "jneqik", "jeqik",
         "ltii",   "leii",   "gtii",   "geii",   "eqii",   "ltik",   "leik",   "gtik",   "geik",   "eqik",   "addf",   "subf",   "mulf",   "divf",
-        "addfk",  "subfk",  "mulfk",  "divfk",  "addfkr", "subfkr", "mulfkr", "divfkr", "negf",   "absf",   "minf",   "maxf",   "floori", "ceili",
+        "addfk",  "subfk",  "mulfk",  "divfk",  "addfkr", "subfkr", "mulfkr", "divfkr", "modf", "modfk", "modfkr", "negf",   "absf",   "minf",   "maxf",   "floori", "ceili",
         "ltff",   "leff",   "gtff",   "geff",   "eqff",   "ltfk",   "lefk",   "gtfk",   "gefk",   "eqfk",   "jnltff", "jnleff", "jngtff", "jngeff",
         "jneqff", "jnltfk", "jnlefk", "jngtfk", "jngefk", "jneqfk", "jgtfk",  "jlefk",  "safepoint", "loopback", "inroom", "packb", "clsis", "cellk", "cellc",
         "hidxf", "hidxfk", "hidxw", "hidxwk", "hidxbool", "hidxn16s", "hidxn16u", "hidxn32s", "hidxn32u", "hidxnk16s", "hidxnk16u", "hidxnk32s",
-        "hidxnk32u", "hidxpb", "hidxpi", "hidxpf", "hidxp2i", "hidxp2w", "hidxp2h", "hsetf", "hsetwi", "hsetwb", "hsetbool", "hgetpi", "hgetpf",
+        "hidxnk32u", "hidxn32f", "hidxnk32f", "hsetn32f", "hidxpb", "hidxpi", "hidxpf", "hidxps", "tof32", "hidxp2i", "hidxp2w", "hidxp2h", "hsetf", "hsetwi", "hsetwb", "hsetbool", "hgetpi", "hgetpf",
         "hsetpi", "hsetpf", "putp", "rcntae", "rcntai", "rcntde", "rcntdi", "ctxsi", "ctxli", "ctxsf", "ctxlf", "homesi", "homeli", "homesf",
         "homelf", "ret"
 };
     static const std::set<std::string> reads = {"isnull", "loadflag", "loadi", "loadf", "chki", "chklist", "fitot", "chkf", "chkint", "chkbyk",
                                                 "getpi",  "getpf",    "notnull", "clsflag", "setpi", "setpf", "boxi", "boxf", "boxc", "objcls", "fitsv", "sizew", "idxf", "idxfk", "idxw", "idxwk", "isplace",
-                                                "boxb", "valpb", "valpi", "valph", "valpw", "valpf"};
+                                                "boxb", "boxs", "valpb", "valpi", "valph", "valpw", "valpf", "valps",
+                                                "inlpi", "inlpb", "inlpf", "inlps", "inlsi", "inlsb", "inlsf", "inlss",
+                                                "itmsi", "itmsb", "itmsf", "itmss", "idxpb", "idxpi", "idxpf", "idxps"};
     static const std::set<std::string> writes = {"storei", "storeby", "storeb", "storef", "nullslot", "poisonslot", "setnull", "settrue", "setfalse", "mkobjat", "mkobjq", "vcell", "slotk", "mkvalat"};
     const int slot = static_cast<int>(s.slot), slot2 = static_cast<int>(s.slot2);
     Touch t;
@@ -105,8 +107,26 @@ Touch touches(const Step& s) {
     } else if (s.stem == "getg") {
         t.writes = {slot2};
     } else if (s.stem == "mkobj" || s.stem == "mkbox") {
+        if (slot >= 0) t.reads = {slot};  // (a list's item copied, mkbox with none)
+        t.writes = {slot2};
+    } else if (s.stem == "setitem") {
+        t.reads = {slot, slot2};
+    } else if (s.stem == "hiref" || s.stem == "hplacei") {  // (a Ref to an item of a list held for the region)
+        t.writes = {slot2};
+    } else if (s.stem == "placei") {
         t.reads = {slot};
         t.writes = {slot2};
+    } else if (startsWith(s.stem, "hvalp")) {  // (a field of the item the Ref in slot is of)
+        t.reads = {slot};
+    } else if (s.stem == "idxsm" || s.stem == "hidxsm") {
+        if (s.stem == "idxsm") t.reads = {slot};
+        t.writes = {static_cast<int>((static_cast<uint64_t>(s.slot2) >> 8) & 0xFFFFFF)};
+    } else if (s.stem == "setsm" || s.stem == "hsetsm") {
+        t.reads = {static_cast<int>(s.slot2 & 0xFFFFFF)};
+        if (s.stem == "setsm") t.reads.push_back(slot);
+    } else if (s.stem == "iref" || s.stem == "setplaceref") {
+        t.reads = {s.stem == "iref" ? slot : slot2};
+        t.writes = {s.stem == "iref" ? slot2 : slot};
     } else if (s.stem == "jninst" || s.stem == "jnseen" || s.stem == "jnval") {
         t.reads = {static_cast<int>(reinterpret_cast<const CallInfo*>(static_cast<intptr_t>(s.ki))->f)};
     } else {
@@ -218,10 +238,10 @@ struct Making {
         const auto f = fields.find(at);
         const auto w = widths.find(at);
         if (f == fields.end() || w == widths.end()) return nullptr;
-        const char want = s.stem == "valpf" ? 'f' : s.stem == "valpi" ? 'i' : s.stem == "valpb" ? 'b' : 0;
+        const char want = s.stem == "valpf" ? 'f' : s.stem == "valps" ? 's' : s.stem == "valpi" ? 'i' : s.stem == "valpb" ? 'b' : 0;
         return want != 0 && want == w->second ? &f->second : nullptr;
     }
-    static bool isValueRead(const std::string& stem) { return stem == "valpf" || stem == "valpi" || stem == "valpb" || stem == "valph" || stem == "valpw"; }
+    static bool isValueRead(const std::string& stem) { return stem == "valpf" || stem == "valps" || stem == "valpi" || stem == "valpb" || stem == "valph" || stem == "valpw"; }
     const void* madeClass() const { return plan != nullptr ? plan->cls : valueCls; }
     // The field a step's cache word says (its place in an object of this plan's layout): its register, or none.
     const Reg* fieldOf(const Step& s) const {
@@ -258,11 +278,18 @@ const bool isFloat = s.stem == "getpf" || s.stem == "setpf";
             } else if (s.stem == "fitst") {
                 // (Its class checked, of the very class the step says, where it is known: it fits, null it is not.)
                 if (s.ret == 0 || s.ret != static_cast<int64_t>(reinterpret_cast<intptr_t>(madeClass()))) return no("its class checked against another");
+            } else if (s.stem == "setitem") {
+                // (Set into a list's item, 0.9.50381: written there from the registers.)
+                if (plan != nullptr || from != static_cast<int>(s.slot2) || from == static_cast<int>(s.slot)) return no("a step on it: " + s.stem);
             } else if (s.stem == "setplacev") {
                 // (A value given to a variable: written into its place from the registers, 0.9.50277.)
                 if (plan == nullptr) {
+                    // (Or kept in them, the variable's slot holding it as a copy does, 0.9.50381; where the region leaves, made in a box,
+                    // as the VM keeps a variable's value in a frame with no places. See run.)
+                    metPlace = true;
+                    if (inVariable) copied = Is;
                     uint32_t end = 0;
-                    for (const auto& [offset, kind] : widths) end = std::max(end, offset + (kind == 'b' ? 1u : 8u));
+                    for (const auto& [offset, kind] : widths) end = std::max(end, offset + (kind == 'b' ? 1u : kind == 's' ? 4u : 8u));
                     if (end > ObjPlace::kBytes) return no("a value too large for a place");
                 } else {
                     return no("a step on it: " + s.stem);
@@ -649,7 +676,7 @@ const bool isFloat = s.stem == "getpf" || s.stem == "setpf";
             for (const auto& [offset, reg] : fields) {
                 Step w;
                 const char kind = widths.at(offset);
-                w.stem = kind == 'f' ? "boxf" : kind == 'b' ? "boxb" : "boxi";
+                w.stem = kind == 'f' ? "boxf" : kind == 's' ? "boxs" : kind == 'b' ? "boxb" : "boxi";
                 w.named = w.uses = {reg};
                 w.slot = slots[0];
                 w.ki = static_cast<int64_t>(offset);
@@ -703,11 +730,11 @@ const bool isFloat = s.stem == "getpf" || s.stem == "setpf";
             for (; k < static_cast<int>(x.steps.size()); k++) {
                 const Step& s = x.steps[static_cast<size_t>(k)];
                 if (s.stem == "setik" || s.stem == "setfk") continue;
-                if ((s.stem != "boxi" && s.stem != "boxf" && s.stem != "boxb") || s.slot != slot || s.uses.size() != 1 || s.ki < 0 || s.ki > INT32_MAX) break;
+                if ((s.stem != "boxi" && s.stem != "boxf" && s.stem != "boxb" && s.stem != "boxs") || s.slot != slot || s.uses.size() != 1 || s.ki < 0 || s.ki > INT32_MAX) break;
                 const uint32_t at_ = static_cast<uint32_t>(s.ki);
                 if (fields.count(at_) != 0) return no("a field written twice");
-                const char kind = s.stem == "boxf" ? 'f' : s.stem == "boxb" ? 'b' : 'i';
-                fields[at_] = Reg{own--, kind == 'f' ? Float : Int};
+                const char kind = s.stem == "boxf" ? 'f' : s.stem == "boxs" ? 's' : s.stem == "boxb" ? 'b' : 'i';
+                fields[at_] = Reg{own--, kind == 'f' || kind == 's' ? Float : Int};
                 widths[at_] = kind;
             }
             // (Constants set after its last field are not its own.)
@@ -809,6 +836,16 @@ const bool isFloat = s.stem == "getpf" || s.stem == "setpf";
         }
         return true;
     }
+    // Whether the register holds what a float32 was read as in the same instruction, before step k: no rounding left to do.
+    bool float32Read(int i, int k, const Reg& of) const {
+        const Instruction& x = r.ins[static_cast<size_t>(i)];
+        for (int j = k - 1; j >= 0; j--) {
+            const Step& s = x.steps[static_cast<size_t>(j)];
+            for (const Reg& d : s.defs)
+                if (d == of) return s.stem == "valps" || s.stem == "inlps" || s.stem == "idxps" || s.stem == "hidxps";
+        }
+        return false;
+    }
     // A step as it is with the object in registers, put after `out`.
     bool change(int i, int k, Step& s, const State& st, std::vector<Step>& out) {
         if (const auto made = madeAt.find({i, k}); made != madeAt.end()) {
@@ -817,6 +854,7 @@ const bool isFloat = s.stem == "getpf" || s.stem == "setpf";
         }
         if (mine(i, k)) {
             if (k == step && plan == nullptr) {
+                if (s.slot < 0) return true;  // (a list's item copied: no class called)
                 // (mkbox's own check, that what is called is the class; the box not made.)
                 Step check;
                 check.stem = "objcls";
@@ -828,7 +866,12 @@ const bool isFloat = s.stem == "getpf" || s.stem == "setpf";
             }
             if (plan == nullptr) {
                 if (s.stem == "boxi" || s.stem == "boxf" || s.stem == "boxb") out.push_back(moved(fields.at(static_cast<uint32_t>(s.ki)), s.uses[0]));
-                else out.push_back(s);
+                else if (s.stem == "boxs" && float32Read(i, k, s.uses[0])) out.push_back(moved(fields.at(static_cast<uint32_t>(s.ki)), s.uses[0]));
+                else if (s.stem == "boxs") {  // (as the float32 field would keep it: 0.9.50381)
+                    Step round = moved(fields.at(static_cast<uint32_t>(s.ki)), s.uses[0]);
+                    round.stem = "tof32";
+                    out.push_back(round);
+                } else out.push_back(s);
                 return true;
             }
             if (k == step) {
@@ -863,6 +906,20 @@ const bool isFloat = s.stem == "getpf" || s.stem == "setpf";
             return true;
         }
         const Touch t = touches(s);
+        if (s.stem == "setitem" && plan == nullptr && st.count(static_cast<int>(s.slot2)) != 0 && st.at(static_cast<int>(s.slot2)) == Is) {
+            for (const auto& [offset, reg] : fields) {
+                Step w;
+                const char kind = widths.at(offset);
+                w.stem = kind == 'f' ? "itmsf" : kind == 's' ? "itmss" : kind == 'b' ? "itmsb" : "itmsi";
+                w.named = w.uses = {reg, s.uses[0]};
+                w.slot = s.slot;
+                w.slot2 = static_cast<int64_t>(offset);
+                w.ki = s.ki;
+                w.exit = s.exit;  // (only the first can leave: the others ask the same)
+                out.push_back(w);
+            }
+            return true;
+        }
         const bool onIt = t.known && t.reads.size() == 1 && st.count(t.reads[0]) != 0 && st.at(t.reads[0]) == Is;
         if (!onIt) {
             out.push_back(s);
@@ -872,6 +929,8 @@ const bool isFloat = s.stem == "getpf" || s.stem == "setpf";
             const Reg* const f = valueFieldOf(s);
             if (f == nullptr || s.defs.size() != 1) return no("a field not known");
             out.push_back(moved(s.defs[0], *f));
+        } else if (s.stem == "setplacev" && inVariable) {
+            return true;
         } else if (s.stem == "setplacev") {
             // (The variable's place given the class, its fields from their registers (dsti, dstf, dstb on its Ref), slot `slot` a
             // Ref to it, as setplacev's copy would leave it; a frame with no places the VM's, the value made on that way out.)
@@ -885,7 +944,7 @@ const bool isFloat = s.stem == "getpf" || s.stem == "setpf";
             for (const auto& [offset, reg] : fields) {
                 Step w;
                 const char kind = widths.at(offset);
-                w.stem = kind == 'f' ? "dstf" : kind == 'b' ? "dstb" : "dsti";
+                w.stem = kind == 'f' ? "dstf" : kind == 's' ? "dsts" : kind == 'b' ? "dstb" : "dsti";
                 w.named = w.uses = {reg};
                 w.slot = s.slot;
                 w.ki = static_cast<int64_t>(offset);
@@ -981,8 +1040,23 @@ const bool isFloat = s.stem == "getpf" || s.stem == "setpf";
         }
         return any;
     }
+    // (0.9.50381) A value given to a variable kept in its registers there too, `val d = a - b`, where it need not be made on any
+    // way: tried first; else written into the variable's place, as before. WW_VALUES_IN_PLACES=1: always so.
+    bool inVariable = false, metPlace = false;
     bool run() {
         if (!findParts()) return false;
+        static const bool places = std::getenv("WW_VALUES_IN_PLACES") != nullptr;
+        if (plan == nullptr && !places) {
+            inVariable = true;
+            if (tryOnce()) return true;
+            if (!metPlace) return false;
+            inVariable = false;
+            why.clear();
+            madeAt.clear();
+        }
+        return tryOnce();
+    }
+    bool tryOnce() {
         const std::vector<Instruction> before = r.ins;
         const std::vector<double> perRound = r.perRound;
         for (int round = 0; round < 8; round++) {
@@ -990,7 +1064,7 @@ const bool isFloat = s.stem == "getpf" || s.stem == "setpf";
                 if (unplaceStale()) continue;
                 if (rewrite()) return true;
             }
-            if (!split()) break;
+            if (!split() || (inVariable && metPlace && !placed.empty())) break;
             why.clear();
         }
         r.ins = before;

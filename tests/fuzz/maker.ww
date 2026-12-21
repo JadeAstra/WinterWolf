@@ -28,7 +28,7 @@ val intLiterals = ["0", "1", "2", "3", "7", "-1", "-5", "100", "255", "1000", "1
                    "9223372036854775807", "(-9223372036854775807 - 1)", "65536", "-65537"]
 val floatLiterals = ["0.0", "1.0", "-1.5", "0.1", "1e10", "-0.0", "3.25", "1e300", "-2.5e-8", "0.5"]
 
-class Maker(val dice : Dice, val calls : bool = false, val methods : bool = false, val objects : bool = false) {
+class Maker(val dice : Dice, val calls : bool = false, val methods : bool = false, val objects : bool = false, val values : bool = false) {
   var depth = 0
   // With objects (emitter plan part 8): the ones made so far in the blocks around, by name (o: an O1, v: an
   // O2, w: an O3, each with a number of its own).
@@ -42,6 +42,7 @@ class Maker(val dice : Dice, val calls : bool = false, val methods : bool = fals
   var innerLoop = false
 
   fun intLeaf() : string {
+    if (values and !inHelper and dice.chance(12)) { return dice.pick(["q0.n", "h.q.n", "qs[k & 7].n"]) }
     if (objects and !inHelper and dice.chance(25)) {
       if (made.isEmpty() or dice.chance(15)) {
         if (depth < 3) {
@@ -79,6 +80,7 @@ class Maker(val dice : Dice, val calls : bool = false, val methods : bool = fals
     return "xs.size"
   }
   fun floatLeaf() : string {
+    if (values and !inHelper and dice.chance(20)) { return dice.pick(["p0.x", "p0.y", "p1.z", "h.p.x", "ps[k & 7].x", "ps[(k + 1) & 7].z", "q0.u", "q0.s", "h.q.t", "qs[k & 7].s"]) }
     if (objects and !inHelper and dice.chance(25)) {
       val floats = made.filter { it.startsWith("v") or it.startsWith("w") }
       if (!floats.isEmpty()) {
@@ -149,6 +151,44 @@ class Maker(val dice : Dice, val calls : bool = false, val methods : bool = fals
   }
   fun boolSimple() : string => "(${intLeaf()} ${dice.pick(["<", ">", "==", "!="])} ${intLeaf()})"
 
+  // Values of value types wider than eight bytes (0.9.50381): a P3 of three float32s, an M4 of a mix; in variables, in lists and
+  // inside an object, copied from any of them to any other.
+  fun pointExpr() : string {
+    if (depth > 2) { return dice.pick(["p0", "p1", "h.p"]) }
+    depth += 1
+    val choice = dice.below(9)
+    val made = choice < 2 ? "P3(${floatExpr()}, ${floatExpr()}, ${floatExpr()})" : choice < 4 ? "ps[(${intExpr()}) & 7]" : choice == 4 ? "(${pointExpr()} + ${pointExpr()})"
+      : choice == 5 ? "(${pointExpr()} - ${pointExpr()})" : choice == 6 ? "(${pointExpr()} * ${floatExpr()})" : dice.pick(["p0", "p1", "h.p"])
+    depth -= 1
+    return made
+  }
+  fun mixExpr() : string {
+    if (depth > 2) { return dice.pick(["q0", "h.q"]) }
+    depth += 1
+    val choice = dice.below(6)
+    val made = choice < 2 ? "M4(${intExpr()}, ${floatExpr()}, ${floatExpr()}, ${floatExpr()})" : choice < 4 ? "qs[(${intExpr()}) & 7]" : dice.pick(["q0", "h.q"])
+    depth -= 1
+    return made
+  }
+  fun valueStatement(indent : string) : string {
+    val choice = dice.below(16)
+    val at = dice.chance(3) ? "(${intLeaf()}) & 15" : "(${intLeaf()}) & 7"
+    madeSoFar += 1
+    val n = madeSoFar
+    return choice < 3 ? "$indent${dice.pick(["p0", "p1"])} = ${pointExpr()}\n"
+      : choice < 5 ? "${indent}ps[$at] = ${pointExpr()}\n"
+      : choice == 5 ? "${indent}h.p = ${pointExpr()}\n"
+      : choice == 6 ? "${indent}q0 = ${mixExpr()}\n"
+      : choice == 7 ? "${indent}qs[$at] = ${mixExpr()}\n"
+      : choice == 8 ? "${indent}h.q = ${mixExpr()}\n"
+      : choice == 9 ? "${indent}val t$n = ps[$at]\n${indent}ps[$at] = ps[(${intLeaf()}) & 7]\n${indent}ps[(${intLeaf()}) & 7] = t$n\n"
+      : choice == 10 ? "${indent}val t$n = qs[$at]\n${indent}qs[$at] = q0\n${indent}q0 = t$n\n"
+      : choice == 11 ? "${indent}val t$n = ${pointExpr()}\n${indent}f${dice.below(3)} = t$n.dot(${pointExpr()})\n${indent}if (${boolSimple()}) { p1 = t$n }\n"
+      : choice == 12 ? "${indent}q0.${dice.pick(["n = " + intExpr(), "u = " + floatExpr(), "s = " + floatExpr(), "n = q0.n &+ 1"])}\n"
+      : choice == 13 ? "${indent}h.move(${floatLeaf()})\n"
+      : choice == 14 ? "${indent}if (${boolSimple()}) { p0 = ${pointExpr()} } else { ps[$at] = p0 }\n"
+      : "${indent}f${dice.below(3)} = ${dice.pick(["p0.x", "p1.z", "h.p.y", "h.q.u", "q0.s", "qs[$at].t", "ps[$at].y"])}\n"
+  }
   fun statement(indent : string, room : int) : string {
     val choice = dice.below(room > 0 ? 14 : 12)
     val iv = dice.pick(["i0", "i1", "i2", "i3"])
@@ -208,7 +248,9 @@ class Maker(val dice : Dice, val calls : bool = false, val methods : bool = fals
   fun block(indent : string, room : int, least : int) : string {
     var out = ""
     val before = made.size
-    for (s in 0..<(least + dice.below(4))) { out += objects and dice.chance(40) ? objectStatement(indent) : statement(indent, room) }
+    for (s in 0..<(least + dice.below(4))) {
+      out += objects and dice.chance(40) ? objectStatement(indent) : values and dice.chance(55) ? valueStatement(indent) : statement(indent, room)
+    }
     while (made.size > before) { made.removeAt(made.size - 1) }
     return out
   }
@@ -231,10 +273,14 @@ class Maker(val dice : Dice, val calls : bool = false, val methods : bool = fals
     out += "  var i0 = a\n  var i1 = b\n  var i2 = ${dice.pick(intLiterals)}\n  var i3 = 0\n"
     out += "  var f0 = x\n  var f1 = ${dice.pick(floatLiterals)}\n  var f2 = 2.0\n"
     if (objects) { out += "  val kept : List<O1> = []\n  val keptV : List<O2> = []\n  val keptZ : List<O4> = []\n  var last = O3(5)\n  var pick = O1(1, 2)\n" }
+    if (values) {
+      out += "  var p0 = P3(x, 1.0, 2.0)\n  var p1 = P3(0.1, 0.2, 0.3)\n  var q0 = M4(a, 0.5, 0.1, x)\n  val h = H3(P3(1.0, 2.0, 3.0), M4(b, x, 0.7, 4.0))\n"
+      out += "  val ps = List<P3>(8) { P3(it * 0.1, it * 1.0, 2.0) }\n  val qs = List<M4>(8) { M4(it, it * 0.5, 0.3, 1.0) }\n"
+    }
     out += dice.chance(30) ? "  var k = 0\n  while (k < $rounds) {\n" + block("    ", 2, 2) + "    k += 1\n  }\n"
                            : "  for (k in 0..<$rounds) {\n" + block("    ", 2, 2) + "  }\n"
     if (objects) { out += "  var told = \"\"\n  for (e in kept) { told += \"\${e.p}/\${e.q} \" }\n  for (e in keptV) { told += \"\${e.x}/\${e.y}/\${e.w} \" }\n  for (e in keptZ) { told += \"\${e.s}/\${e.o is O1 ? (e.o as O1).p : -1}/\${e.o === pick}/\${e.a is string} \" }\n  told += \"\${last.n}/\${last.count}/\${last.ratio} \${pick.p}/\${pick.q}\"\n" }
-    out += "  return \"\$i0 \$i1 \$i2 \$i3 \$f0 \$f1 \$f2 \${c.n} \${c.t} \$xs \$ys${objects ? " \$told" : ""}\"\n}\n"
+    out += "  return \"\$i0 \$i1 \$i2 \$i3 \$f0 \$f1 \$f2 \${c.n} \${c.t} \$xs \$ys${objects ? " \$told" : ""}${values ? " \${told3(p0)} \${told3(p1)} \${told3(h.p)} \${told4(q0)} \${told4(h.q)} \${ps.map { told3(it) }} \${qs.map { told4(it) }}" : ""}\"\n}\n"
     return out
   }
 
@@ -288,6 +334,13 @@ class Maker(val dice : Dice, val calls : bool = false, val methods : bool = fals
     out += "fun run(name : string, block : () -> string) {\n  try { println(name, block()) } catch (e : Exception) { println(name, e#.name) }\n}\n"
     if (calls) { out += helpers() }
     if (methods) { out += classes() }
+    if (values) {
+      out += "value P3(val x : float32, val y : float32, val z : float32) {\n  op +(o : P3) : P3 => P3(x + o.x, y + o.y, z + o.z)\n  op -(o : P3) : P3 => P3(x - o.x, y - o.y, z - o.z)\n"
+      out += "  op *(k : float) : P3 => P3(x * k, y * k, z * k)\n  fun dot(o : P3) : float => x * o.x + y * o.y + z * o.z\n}\n"
+      out += "value M4(var n : int, var u : float, var s : float32, var t : float)\n"
+      out += "class H3(var p : P3, var q : M4) {\n  fun move(d : float) { p = p + p * d }\n}\n"
+      out += "fun told3(p : P3) : string => \"\${p.x}/\${p.y}/\${p.z}\"\nfun told4(q : M4) : string => \"\${q.n}/\${q.u}/\${q.s}/\${q.t}\"\n"
+    }
     if (objects) {
       out += "class O1(var p : int, val q : int)\n"
       out += "class O2(val x : float, var y : float, var w : int) {\n  fun sum(k : int) : int => w &+ k\n  fun add(k : int) : int { w = w &+ k; return w }\n}\n"
@@ -322,14 +375,14 @@ class Fuzzed(val tried : int, val differed : view List<string>)
 // Programs from `firstSeed` on, `count` of them (or for `minutes`, where more than 0), each run by
 // `ww` the four ways in a folder of its own. `show`: each program and what each way gave, printed.
 fun fuzz(ww : string, firstSeed : int, count : int, minutes : int = 0, keep : FilePath? = null, show : bool = false,
-         environment : view Map<string, string?> = {:}, calls : bool = false, methods : bool = false, objects : bool = false) : Fuzzed {
+         environment : view Map<string, string?> = {:}, calls : bool = false, methods : bool = false, objects : bool = false, values : bool = false) : Fuzzed {
   val place = FilePath.createTempDirectory("fuzz")
   val started = Instant.now()
   var tried = 0
   val differed : List<string> = []
   var seed = firstSeed
   while ((minutes > 0 and Instant.now() - started < (minutes * 60).seconds) or (minutes == 0 and tried < count)) {
-    val text = Maker(Dice(seed), calls, methods, objects).program()
+    val text = Maker(Dice(seed), calls, methods, objects, values).program()
     val file = FilePath(place, "case.ww")
     file.writeText(text)
     var outputs : List<string> = []

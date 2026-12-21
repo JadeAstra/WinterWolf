@@ -46,7 +46,7 @@ struct Facts {
 bool writesNoField(const Step& s) {
     static const std::set<std::string> writing = {"setpi", "setpf", "hsetpi", "hsetpf", "putp", "boxi", "boxf", "boxc", "boxiv",
                                                   "mkobj", "mkobjat", "mkobjq", "pusho", "rcntae", "rcntai", "rcntde", "rcntdi", "boxb", "mkbox", "mkvalat", "plcmk", "setplacev",
-                                                  "mkdest", "dsti", "dstf", "dstb"};
+                                                  "mkdest", "dsti", "dstf", "dstb", "dsts", "boxs", "setitem", "itmsi", "itmsb", "itmsf", "itmss", "setplaceref", "inlsi", "inlsb", "inlsf", "inlss"};
     return writing.count(s.stem) == 0;
 }
 // Steps that read their one slot by `slot` alone, which may read another slot holding the same value.
@@ -479,8 +479,8 @@ bool registersAlone(const std::string& stem) {
     static const std::set<std::string> pure = {
         "movi",  "movf",  "setik", "setfk", "cvtif", "andi",  "ori",   "xori",  "andik", "orik",  "xorik", "shlik", "shrik", "ushrik",
         "shli",  "shri",  "ushri", "ushr32", "waddi", "wsubi", "wmuli", "waddik", "wsubik", "wmulik", "addwi", "addwik", "mini", "maxi",
-        "addf",  "subf",  "mulf",  "divf",  "addfk", "subfk", "mulfk", "divfk", "addfkr", "subfkr", "mulfkr", "divfkr", "negf", "absf",
-        "minf",  "maxf",  "sqrtf", "ltii",  "leii",  "gtii",  "geii",  "eqii",  "ltik",  "leik",  "gtik",  "geik",  "eqik",  "ltff",
+        "addf",  "subf",  "mulf",  "divf",  "addfk", "subfk", "mulfk", "divfk", "addfkr", "subfkr", "mulfkr", "divfkr", "modf", "modfk", "modfkr", "negf", "absf",
+        "minf",  "maxf",  "sqrtf", "tof32", "ltii",  "leii",  "gtii",  "geii",  "eqii",  "ltik",  "leik",  "gtik",  "geik",  "eqik",  "ltff",
         "leff",  "gtff",  "geff",  "eqff",  "ltfk",  "lefk",  "gtfk",  "gefk",  "eqfk"};
     return pure.count(stem) != 0;
 }

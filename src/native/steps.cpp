@@ -327,6 +327,13 @@ F_W(FBIN_A, addf, +)
 F_W(FBIN_A, subf, -)
 F_W(FBIN_A, mulf, *)
 F_W(FBIN_A, divf, /)
+// fa = fb % fc, fb % K, K % fb (modf, modfk, modfkr, 0.9.50381): fmod, as the VM's.
+#define FMOD_C(c, a, b) STENCIL(modf_##a##_##b##_##c) { f##a = std::fmod(f##b, f##c); NEXT; }
+#define FMOD_B(b, a) F_C(FMOD_C, a, b)                                                \
+    STENCIL(modfk_##a##_##b) { f##a = std::fmod(f##b, ww_kf); NEXT; }                 \
+    STENCIL(modfkr_##a##_##b) { f##a = std::fmod(ww_kf, f##b); NEXT; }
+#define FMOD_A(a, ...) F_B(FMOD_B, a)
+F_W(FMOD_A, x)
 
 // fa = fb op K, fa = K op fb
 #define FBINK_B(b, a, name, op) STENCIL(name##k_##a##_##b) { f##a = f##b op ww_kf; NEXT; } \
@@ -338,11 +345,13 @@ F_W(FBINK_A, mulf, *)
 F_W(FBINK_A, divf, /)
 
 // fa = fb; fa = K; fa = -fb, |fb|, the square root of fb; fa = the less or the more of fa and
-// fb, fa kept unless fb is less (more), as the VM's Math.min and max keep the first.
+// fb, fa kept unless fb is less (more), as the VM's Math.min and max keep the first; fa = fb as a float32 keeps it (tof32, for a
+// value whose float32 fields are kept in registers, ssa_objects.cpp, 0.9.50381).
 #define FUN_B(b, a)                                                             \
     STENCIL(movf_##a##_##b) { f##a = f##b; NEXT; }                              \
     STENCIL(negf_##a##_##b) { f##a = -f##b; NEXT; }                             \
     STENCIL(absf_##a##_##b) { f##a = std::fabs(f##b); NEXT; }              \
+    STENCIL(tof32_##a##_##b) { const volatile float v_ = static_cast<float>(f##b); f##a = v_; NEXT; } \
     STENCIL(sqrtf_##a##_##b) { f##a = _mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(f##b))); NEXT; } \
     STENCIL(minf_##a##_##b) { if (f##b < f##a) f##a = f##b; NEXT; }             \
     STENCIL(maxf_##a##_##b) { if (f##b > f##a) f##a = f##b; NEXT; }
@@ -1083,15 +1092,39 @@ STENCIL(loadflag) {
 
 // ---- Lists and bytes ----
 
-// fa = list's float item ic (or item K): a packed list of floats, none null, the item in
-// range; anything else the VM's.
+// A List<float32>'s items (0.9.50381), four bytes each, read as floats: its pack, or null.
+INLINE const uint8_t* float32sPack(const uint8_t* list) {
+    const uint8_t* pack = packOf(list, kStoreNarrow);
+    return pack != nullptr && pack[kPackNarrow] == kNarrowFloat32 ? pack : nullptr;
+}
+INLINE double float32At(const uint8_t* block, uint64_t index) {
+    float v;
+    std::memcpy(&v, block + index * 4, 4);
+    return v;
+}
+INLINE void setFloat32(uint8_t* block, uint64_t index, double v) {
+    const float f = static_cast<float>(v);
+    std::memcpy(block + index * 4, &f, 4);
+}
+// Item `index` of a packed list of floats or 32-bit floats, none null; false for anything else.
+INLINE bool floatItem(const uint8_t* list, uint64_t index, double& v) {
+    const uint8_t* pack = packOf(list, kStoreFloats);
+    const bool wide = pack != nullptr;
+    if (!wide) pack = float32sPack(list);
+    if (pack == nullptr || index >= word<uint64_t>(pack + kPackCount)) return false;
+    const uint8_t* const block = word<const uint8_t*>(pack + kPackBlock);
+    v = wide ? word<double>(block + index * 8) : float32At(block, index);
+    return true;
+}
+// fa = list's float item ic (or item K): a packed list of floats or 32-bit floats, none null,
+// the item in range; anything else the VM's.
 #define IDXF_B(c, a)                                                            \
     STENCIL(idxf_##a##_##c) {                                                   \
         const uint8_t* list = objectIn((*slotAt(base)), kTypeList);             \
         if (list == nullptr || !mayRead(list, base)) EXIT;                       \
-        const uint8_t* pack = packOf(list, kStoreFloats);                       \
-        if (pack == nullptr || static_cast<uint64_t>(i##c) >= word<uint64_t>(pack + kPackCount)) EXIT; \
-        f##a = word<double>(word<const uint8_t*>(pack + kPackBlock) + i##c * 8); \
+        double v_;                                                              \
+        if (!floatItem(list, static_cast<uint64_t>(i##c), v_)) EXIT;            \
+        f##a = v_;                                                              \
         NEXT;                                                                   \
     }
 #define IDXF_A(a, ...) I_B(IDXF_B, a)
@@ -1100,9 +1133,9 @@ F_W(IDXF_A, x)
     STENCIL(idxfk_##a) {                                                        \
         const uint8_t* list = objectIn((*slotAt(base)), kTypeList);             \
         if (list == nullptr || !mayRead(list, base)) EXIT;                       \
-        const uint8_t* pack = packOf(list, kStoreFloats);                       \
-        if (pack == nullptr || static_cast<uint64_t>(ww_ki) >= word<uint64_t>(pack + kPackCount)) EXIT; \
-        f##a = word<double>(word<const uint8_t*>(pack + kPackBlock) + ww_ki * 8); \
+        double v_;                                                              \
+        if (!floatItem(list, static_cast<uint64_t>(ww_ki), v_)) EXIT;           \
+        f##a = v_;                                                              \
         NEXT;                                                                   \
     }
 F_W(IDXFK, x)
@@ -1333,8 +1366,20 @@ INLINE uint8_t* byteToChange(const Slot& s, int64_t index, Frame base) {
     if (static_cast<uint64_t>(index) >= static_cast<uint64_t>(end - first)) return nullptr;
     return first + index;
 }
+// A List<float32>'s block, to change item `index`: its core's own, not frozen, none null, the item in range.
+INLINE uint8_t* float32sToChange(const Slot& s, uint64_t index, Frame base) {
+    if (s.kind != kKindObj) return nullptr;
+    const uint8_t* o = s.p;
+    if (o[kObjType] != kTypeList || o[kObjCore] != ctxCore(base) || o[kObjFrozen] != 0) return nullptr;
+    const uint8_t* pack = float32sPack(o);
+    return pack == nullptr || index >= word<uint64_t>(pack + kPackCount) ? nullptr : word<uint8_t*>(pack + kPackBlock);
+}
 #define SETF_B(c, v)                                                            \
     STENCIL(setf_##v##_##c) {                                                   \
+        if (uint8_t* const block = float32sToChange((*slotAt(base)), static_cast<uint64_t>(i##c), base); block != nullptr) { \
+            setFloat32(block, static_cast<uint64_t>(i##c), f##v);               \
+            NEXT;                                                               \
+        }                                                                       \
         uint8_t* at = listToChange((*slotAt(base)), i##c, kStoreFloats, base);   \
         if (at == nullptr) EXIT;                                                \
         { const double d_ = f##v; std::memcpy(at, &d_, 8); }                                              \
@@ -1419,6 +1464,57 @@ I_A(IDXP_A, x)
     }
 #define IDXPF_A(a, ...) I_B(IDXPF_B, a)
 F_W(IDXPF_A, x)
+// (A float32 field, 0.9.50381: its four bytes, as the float it is.)
+#define IDXPS_B(c, a)                                                           \
+    STENCIL(idxps_##a##_##c) {                                                  \
+        const uint8_t* at = itemField((*slotAt(base)), i##c, base);              \
+        if (at == nullptr) EXIT;                                                \
+        f##a = word<float>(at);                                                 \
+        NEXT;                                                                   \
+    }
+#define IDXPS_A(a, ...) I_B(IDXPS_B, a)
+F_W(IDXPS_A, x)
+
+// The field of an item written (itms*, 0.9.50381: `items[i] = V3(..)`, its fields in registers, each set where it goes; a value of
+// numbers alone, all of them set one after another): the list as setitem asks, the field ww_slot2 bytes into item ic.
+INLINE uint8_t* itemFieldToSet(const Slot& s, int64_t index, Frame base) {
+    if (s.kind != kKindObj || s.p[kObjType] != kTypeList || s.p[kObjCore] != ctxCore(base) || s.p[kObjFrozen] != 0 || s.p == ctxBand(base)) return nullptr;
+    const uint8_t* const pack = packOf(s.p, kStoreItems);
+    if (pack == nullptr || word<int64_t>(pack + kPackItemClass) != ww_ki || word<const void*>(pack + kPackItemType) != nullptr ||
+        word<uint32_t>(pack + kPackTypeSlot) != 0 || static_cast<uint64_t>(index) >= word<uint64_t>(pack + kPackCount))
+        return nullptr;
+    return word<uint8_t*>(pack + kPackBlock) + index * static_cast<int64_t>(word<uint32_t>(pack + kPackWidth)) + ww_slot2;
+}
+#define ITMS_B(c, a)                                                            \
+    STENCIL(itmsb_##a##_##c) {                                                  \
+        uint8_t* const at = itemFieldToSet((*slotAt(base)), i##c, base);        \
+        if (at == nullptr) EXIT;                                                \
+        *at = static_cast<uint8_t>(i##a);                                       \
+        NEXT;                                                                   \
+    }                                                                           \
+    STENCIL(itmsi_##a##_##c) {                                                  \
+        uint8_t* const at = itemFieldToSet((*slotAt(base)), i##c, base);        \
+        if (at == nullptr) EXIT;                                                \
+        { const int64_t v_ = i##a; std::memcpy(at, &v_, 8); }                   \
+        NEXT;                                                                   \
+    }
+#define ITMS_A(a, ...) I_B(ITMS_B, a)
+I_A(ITMS_A, x)
+#define ITMSF_B(c, a)                                                           \
+    STENCIL(itmsf_##a##_##c) {                                                  \
+        uint8_t* const at = itemFieldToSet((*slotAt(base)), i##c, base);        \
+        if (at == nullptr) EXIT;                                                \
+        { const double v_ = f##a; std::memcpy(at, &v_, 8); }                    \
+        NEXT;                                                                   \
+    }                                                                           \
+    STENCIL(itmss_##a##_##c) {                                                  \
+        uint8_t* const at = itemFieldToSet((*slotAt(base)), i##c, base);        \
+        if (at == nullptr) EXIT;                                                \
+        { const float v_ = static_cast<float>(f##a); std::memcpy(at, &v_, 4); } \
+        NEXT;                                                                   \
+    }
+#define ITMSF_A(a, ...) I_B(ITMSF_B, a)
+F_W(ITMSF_A, x)
 
 // Slot ww_slot2 = a Ref to item ic of the list of a value type's items in slot ww_slot, none
 // null, the item in range: the item where it is, as GetIndexRef gives it. Anything else the VM's.
@@ -1549,8 +1645,11 @@ I_A(MKSM, x)
 // and then the VM makes the call), and slot ww_slot2 = it. Its fields are written next (boxi,
 // boxf, boxb), which nothing between reads.
 STENCIL(mkbox) {
-    const Slot& f = (*slotAt(base));
-    if (f.kind != kKindObj || reinterpret_cast<int64_t>(f.p) != ww_ki) EXIT;
+    // (No slot, 0.9.50381: a copy of a list's item, no class called.)
+    if (base.g->slot >= 0) {
+        const Slot& f = (*slotAt(base));
+        if (f.kind != kKindObj || reinterpret_cast<int64_t>(f.p) != ww_ki) EXIT;
+    }
     void* const box = ctx->shared->makeBox(ctx->vm, reinterpret_cast<const void*>(ww_ki));
     if (box == nullptr) EXIT;
     putValue(&(*slot2At(base)), kKindObj, reinterpret_cast<uint64_t>(box));
@@ -1644,6 +1743,12 @@ I_A(DSTI, x)
         NEXT;                                                                   \
     }
 F_A(DSTF, x)
+#define DSTS(a, ...)                                                            \
+    STENCIL(dsts_##a) {                                                         \
+        { const float d_ = static_cast<float>(f##a); std::memcpy(madeBytes(*slotAt(base)) + ww_ki, &d_, 4); } \
+        NEXT;                                                                   \
+    }
+F_A(DSTS, x)
 // Making an object of a class (emitter plan part 8): where slot ww_slot holds the class of the plan ww_ki
 // (what is called), the object made by the VM (ctx->shared->makeObject; null where a collection is due, and then
 // the VM makes the call), and slot ww_slot2 = it. The fields its arguments give are written next (boxi,
@@ -1907,6 +2012,14 @@ I_A(BOXI, x)
         NEXT;                                                                   \
     }
 F_A(BOXF, x)
+// (A float32 field's four bytes, 0.9.50381.)
+#define BOXS(a, ...)                                                            \
+    STENCIL(boxs_##a) {                                                         \
+        uint8_t* const at = const_cast<uint8_t*>((*slotAt(base)).p) + kValueData + ww_ki; \
+        { const float d_ = static_cast<float>(f##a); std::memcpy(at, &d_, 4); } \
+        NEXT;                                                                   \
+    }
+F_A(BOXS, x)
 // Slot ww_slot2 = a Ref to item ic of the list of a value type's items in slot ww_slot, to be
 // changed there (PlaceIndex, B3): the list its core's own (or the item one of the band lent to the core, 0.9.5235: std's
 // __parallelReplace) and not frozen, none null, the item in range. Anything else the VM's.
@@ -1966,14 +2079,14 @@ INLINE bool nullWordAt(const uint8_t* pack, uint64_t index) {
 // the bit of, where the bit's word is there; never a template, which writes many.)
 // (full: set where the list is one to add to but has no room, its block's or its bits': the VM's
 // add makes it, which a step takes as no miss.)
-INLINE uint8_t* roomToAdd(const Slot& s, Frame base, uint8_t store, uint8_t*& pack, bool nullsToo = false, bool* full = nullptr) {
+INLINE uint8_t* roomToAdd(const Slot& s, Frame base, uint8_t store, uint8_t*& pack, bool nullsToo = false, bool* full = nullptr, uint8_t narrow = kNarrowByte) {
     if (s.kind != kKindObj) return nullptr;
     const uint8_t* o = s.p;
     if (o[kObjType] != kTypeList || o[kObjCore] != ctxCore(base) || o[kObjFrozen] != 0 || o == ctxBand(base)) return nullptr;
     pack = word<uint8_t*>(o + kListPack);
     if (pack == nullptr || pack[kPackStore] != store) return nullptr;
     if (pack[kPackNullable] != 0 && !nullsToo) return nullptr;
-    if (store == kStoreNarrow && pack[kPackNarrow] != kNarrowByte) return nullptr;
+    if (store == kStoreNarrow && pack[kPackNarrow] != narrow) return nullptr;
     uint8_t* const end = word<uint8_t*>(pack + kPackBlock + 8);
     const uint8_t* const room = word<uint8_t*>(pack + kPackBlock + 16);
     if (static_cast<uint64_t>(room - end) < word<uint32_t>(pack + kPackWidth) || (pack[kPackNullable] != 0 && !nullWordAt(pack, word<uint64_t>(pack + kPackCount)))) {
@@ -2001,11 +2114,11 @@ INLINE bool roomMayBeMade(Frame base, const uint8_t* pack) {
 // no room and the step may have room made (roomMayBeMade), made by the VM (ctx->shared->makeRoom:
 // twice the items, at least 8), and looked for again. Without it each add to a list made afresh, as
 // it grows, left for the VM's.
-INLINE uint8_t* roomMade(const Slot& s, Frame base, uint8_t store, uint8_t*& pack, bool& full) {
-    uint8_t* at = roomToAdd(s, base, store, pack, true, &full);
+INLINE uint8_t* roomMade(const Slot& s, Frame base, uint8_t store, uint8_t*& pack, bool& full, uint8_t narrow = kNarrowByte) {
+    uint8_t* at = roomToAdd(s, base, store, pack, true, &full, narrow);
     if (at == nullptr && full && roomMayBeMade(base, pack) && ctx->shared->makeRoom(ctx->vm, s.p)) {
         full = false;
-        at = roomToAdd(s, base, store, pack, true, &full);
+        at = roomToAdd(s, base, store, pack, true, &full, narrow);
     }
     return at;
 }
@@ -2102,6 +2215,12 @@ I_A(ITEMI, x)
         NEXT;                                                                   \
     }
 F_A(ITEMF, x)
+#define ITEMF32(a, ...)                                                         \
+    STENCIL(itemf32_##a) {                                                      \
+        { const float d_ = static_cast<float>(f##a); std::memcpy(listEnd(base) + ww_ki, &d_, 4); } \
+        NEXT;                                                                   \
+    }
+F_A(ITEMF32, x)
 STENCIL(itemdone) {
     added(word<uint8_t*>((*slotAt(base)).p + kListPack));
     NEXT;
@@ -2141,35 +2260,36 @@ STENCIL(itemdone) {
         NEXT;                                                                   \
     }
 I_A(ADDLI, x)
-// A float (fa) added to a List<float>.
-#define ADDLF(a, ...)                                                           \
-    STENCIL(pushf_##a) {                                                        \
-        uint8_t* pack;                                                          \
+// A float (fa) added to a List<float>, or to a List<float32> as the nearest 32-bit float (0.9.50381). `full`: no room.
+INLINE bool floatAdded(double v, const Slot& s, Frame base, bool& full) {
+    uint8_t* pack;
+    uint8_t* at = roomMade(s, base, kStoreFloats, pack, full);
+    if (at != nullptr) {
+        std::memcpy(at, &v, 8);
+    } else {
+        if (full) return false;
+        at = roomMade(s, base, kStoreNarrow, pack, full, kNarrowFloat32);
+        if (at == nullptr) return false;
+        setFloat32(at, 0, v);
+    }
+    added(pack);
+    return true;
+}
+#define ADDLF_AS(stem, a)                                                       \
+    STENCIL(stem##_##a) {                                                       \
         bool full = false;                                                      \
-        uint8_t* at = roomMade((*slotAt(base)), base, kStoreFloats, pack, full); \
-        if (at == nullptr) {                                                    \
+        if (!floatAdded(f##a, (*slotAt(base)), base, full)) {                   \
             if (full) JUMP; /* no room: the VM's add makes it (no miss) */      \
             EXIT;                                                               \
         }                                                                       \
-        { const double d_ = f##a; std::memcpy(at, &d_, 8); }               \
-        added(pack);                                                            \
-        storeSlot2At(base, kKindBool, 1);                                       \
-        NEXT;                                                                   \
-    }                                                                           \
-    /* (hpushf: as pushf; emitted, the pack looked at once, lookadd) */         \
-    STENCIL(hpushf_##a) {                                                       \
-        uint8_t* pack;                                                          \
-        bool full = false;                                                      \
-        uint8_t* at = roomMade((*slotAt(base)), base, kStoreFloats, pack, full); \
-        if (at == nullptr) {                                                    \
-            if (full) JUMP;                                                     \
-            EXIT;                                                               \
-        }                                                                       \
-        { const double d_ = f##a; std::memcpy(at, &d_, 8); }               \
-        added(pack);                                                            \
         storeSlot2At(base, kKindBool, 1);                                       \
         NEXT;                                                                   \
     }
+// (hpushf: as pushf; emitted, the pack looked at once, lookadd; hpushn32f: the same of a List<float32>.)
+#define ADDLF(a, ...)                                                           \
+    ADDLF_AS(pushf, a)                                                          \
+    ADDLF_AS(hpushf, a)                                                         \
+    ADDLF_AS(hpushn32f, a)
 F_A(ADDLF, x)
 // An int added to a List<int> whose pack was looked at once (lookadd): as pushi here; emitted, only the room checked
 // where the look found the list (steps_x64.cpp's pushPacked).
@@ -2189,7 +2309,7 @@ F_A(ADDLF, x)
     }
 I_A(HADDLI, x)
 // A list added to looked at once as a region starts (2026-12-08): the context's word 4k (k ww_ki) given its pack, where
-// slot ww_slot holds a list packed as ww_slot2 says (ints, floats), none null, its core's own, not frozen, not the
+// slot ww_slot holds a list packed as ww_slot2 says (ints, floats, or kStoreNarrow: 32-bit floats), none null, its core's own, not frozen, not the
 // object lent to the section; 0 for anything else (each add then checks all, as pushi does).
 STENCIL(lookadd) {
     uint64_t* h = ctx->lists + 4 * ww_ki;
@@ -2199,7 +2319,9 @@ STENCIL(lookadd) {
         const uint8_t* o = s.p;
         if (o[kObjType] == kTypeList && o[kObjCore] == ctxCore(base) && o[kObjFrozen] == 0 && o != ctxBand(base)) {
             const uint8_t* pack = word<const uint8_t*>(o + kListPack);
-            if (pack != nullptr && pack[kPackStore] == static_cast<uint8_t>(ww_slot2) && pack[kPackNullable] == 0) h[0] = reinterpret_cast<uint64_t>(pack);
+            if (pack != nullptr && pack[kPackStore] == static_cast<uint8_t>(ww_slot2) && pack[kPackNullable] == 0 &&
+                (ww_slot2 != kStoreNarrow || pack[kPackNarrow] == kNarrowFloat32))
+                h[0] = reinterpret_cast<uint64_t>(pack);
         }
     }
     NEXT;
@@ -2631,6 +2753,14 @@ I_A(VALP, x)
         NEXT;                                                                   \
     }
 F_W(VALPF, x)
+#define VALPS(a, ...)                                                           \
+    STENCIL(valps_##a) {                                                        \
+        const uint8_t* at = valueField((*slotAt(base)), base);                   \
+        if (at == nullptr) EXIT;                                                \
+        f##a = word<float>(at);                                                 \
+        NEXT;                                                                   \
+    }
+F_W(VALPS, x)
 // A field of a value of a value type written in place through the Ref in slot ww_slot (0.9.5234: `x += dx` in a value
 // type's mutating method, `this` a Ref; the VM's refAt with `write`): a Ref, none deep, to an item of a list of the class
 // ww_ki's items that its core may change (its own, not frozen) or of the band lent to this core in a parallel section, or
@@ -2672,6 +2802,14 @@ I_A(SETVPI, x)
         NEXT;                                                                   \
     }
 F_A(SETVPF, x)
+#define SETVPS(a, ...)                                                          \
+    STENCIL(setvps_##a) {                                                       \
+        uint8_t* at = valueFieldToSet((*slotAt(base)), base);                    \
+        if (at == nullptr) EXIT;                                                \
+        { const float d_ = static_cast<float>(f##a); std::memcpy(at, &d_, 4); } \
+        NEXT;                                                                   \
+    }
+F_A(SETVPS, x)
 
 // ---- Slots, and going on ----
 
@@ -3482,7 +3620,14 @@ INLINE void lookAt(const Slot& s, Frame base, int64_t k, bool floats) {
             }
             return;
         }
-        if (pack == nullptr) return;
+        if (pack == nullptr) {
+            // (Floats: a List<float32>'s, 0.9.50381, as the narrow whole numbers above: hidxn32f and the others.)
+            if (const uint8_t* const narrow = float32sPack(o); narrow != nullptr && mayRead(o, base)) {
+                h[0] = word<uint64_t>(narrow + kPackBlock);
+                h[3] = kHeldNarrow + kNarrowFloat32 | (o[kObjCore] == ctxCore(base) && o[kObjFrozen] == 0 ? 0x80 : 0) | word<uint64_t>(narrow + kPackCount) << 8;
+            }
+            return;
+        }
         const uint64_t count = word<uint64_t>(pack + kPackCount);
         h[0] = word<uint64_t>(pack + kPackBlock);
         if (mayRead(o, base)) h[1] = count;
@@ -3685,6 +3830,30 @@ I_A(HIDXN_A, x)
     HIDXNK_KIND(a, 32s, kNarrowInt32, int32_t)                                  \
     HIDXNK_KIND(a, 32u, kNarrowUint32, uint32_t)
 I_A(HIDXNK, x)
+// The same for a List<float32>'s 32-bit floats (0.9.50381): read as floats, set rounded to the nearest.
+#define HIDXNF_B(c, a)                                                          \
+    STENCIL(hidxn32f_##a##_##c) {                                               \
+        const uint64_t* h = heldList(base);                                     \
+        if (!heldNarrow(h, static_cast<uint64_t>(i##c), kNarrowFloat32)) EXIT;  \
+        f##a = float32At(reinterpret_cast<const uint8_t*>(h[0]), static_cast<uint64_t>(i##c)); \
+        NEXT;                                                                   \
+    }                                                                           \
+    STENCIL(hsetn32f_##a##_##c) {                                               \
+        const uint64_t* h = heldList(base);                                     \
+        if (!heldNarrowToChange(h, static_cast<uint64_t>(i##c), kNarrowFloat32)) EXIT; \
+        setFloat32(reinterpret_cast<uint8_t*>(h[0]), static_cast<uint64_t>(i##c), f##a); \
+        NEXT;                                                                   \
+    }
+#define HIDXNF_A(a, ...) I_B(HIDXNF_B, a)
+F_W(HIDXNF_A, x)
+#define HIDXNFK(a, ...)                                                         \
+    STENCIL(hidxnk32f_##a) {                                                    \
+        const uint64_t* h = heldList(base);                                     \
+        if (!heldNarrow(h, static_cast<uint64_t>(ww_ki), kNarrowFloat32)) EXIT; \
+        f##a = float32At(reinterpret_cast<const uint8_t*>(h[0]), static_cast<uint64_t>(ww_ki)); \
+        NEXT;                                                                   \
+    }
+F_W(HIDXNFK, x)
 
 // A list of a value type's items looked at once (M9.5 B1), as lookAt: in the context's words 4k
 // to 4k+3, its items' address, how many may be read, how many changed, and the list itself (what
@@ -3915,6 +4084,15 @@ I_A(HIDXP2_A, x)
     }
 #define HIDXPF_A(a, ...) I_B(HIDXPF_B, a)
 F_W(HIDXPF_A, x)
+#define HIDXPS_B(c, a)                                                          \
+    STENCIL(hidxps_##a##_##c) {                                                 \
+        const uint64_t* h = heldList(base);                                     \
+        if (static_cast<uint64_t>(i##c) >= h[1]) EXIT;                          \
+        f##a = word<float>(reinterpret_cast<const uint8_t*>(h[0]) + i##c * (static_cast<uint64_t>(ww_slot2) >> 32) + static_cast<uint32_t>(ww_slot2)); \
+        NEXT;                                                                   \
+    }
+#define HIDXPS_A(a, ...) I_B(HIDXPS_B, a)
+F_W(HIDXPS_A, x)
 // Slot ww_slot2 = a Ref to item ic of a list of items looked at once (k in ww_slot).
 #define HIREF(c, ...)                                                           \
     STENCIL(hiref_##c) {                                                        \
@@ -3954,6 +4132,108 @@ INLINE bool valueBits(const Slot& v, int64_t cls, uint64_t id, uint64_t size, Fr
     for (uint64_t k = 0; k < size; k++) bits |= static_cast<uint64_t>(from[k]) << (8 * k);
     return true;
 }
+// The bytes of the value in slot v where it is one of the class `cls` with no type of its own: in a frame's place, in a box, or a
+// list's item (a Ref, none deep), as valueBits reads a small one. Null for anything else.
+INLINE const uint8_t* valueBytes(const Slot& v, int64_t cls, Frame base) {
+    const uint64_t head = word<uint64_t>(reinterpret_cast<const uint8_t*>(&v));
+    const uint8_t* const o = v.p;
+    // (A type kept beside it that says no more than its class does, as a variable given an item of a List<V3> has: as none.)
+    const auto plain = [](const uint8_t* type) { return type == nullptr || word<const uint8_t*>(type + kTypeInfoArgs + 8) == word<const uint8_t*>(type + kTypeInfoArgs); };
+    if ((head & 0xFF) == kKindObj)
+        return o[kObjType] == kTypeValue && word<int64_t>(o + kPlaceClass) == cls && plain(word<const uint8_t*>(o + kPlaceType)) ? o + kValueData : nullptr;
+    if ((head & 0xFFFFFFFF) != kKindRef) return nullptr;
+    if (o[kObjType] == kTypePlaces)
+        return (head >> 32) == 0 && word<int64_t>(o + kPlaceClass) == cls && plain(word<const uint8_t*>(o + kPlaceType)) ? o + kPlaceData : nullptr;
+    if (o[kObjType] != kTypeList || !mayRead(o, base)) return nullptr;
+    const uint8_t* const pack = packOf(o, kStoreItems);
+    if (pack == nullptr || word<int64_t>(pack + kPackItemClass) != cls || word<const void*>(pack + kPackItemType) != nullptr ||
+        word<uint32_t>(pack + kPackTypeSlot) != 0 || (head >> 32) >= word<uint64_t>(pack + kPackCount))
+        return nullptr;
+    return word<const uint8_t*>(pack + kPackBlock) + (head >> 32) * word<uint32_t>(pack + kPackWidth);
+}
+// A field of a value kept inside the object in slot ww_slot (0.9.50381: `pos.x` of a Body's `pos : V3`), read (inlp*) or written
+// (inls*): an object of the shape in ww_slot2's top half, laid out as the one the region saw (ww_ki's top 48 bits: its captures,
+// whether it keeps a type, where its slots are), the field's slot (ww_ki's low 16 bits, its place) a Ref into the object itself;
+// its core's own to write, not frozen; ww_slot2's low half the place. Anything else the VM's.
+INLINE uint8_t* insideAt(const Slot& s, Frame base, bool write) {
+    if (s.kind != kKindObj || s.p[kObjType] != kTypeInstance || word<uint32_t>(s.p + kInstShape) != static_cast<uint64_t>(ww_slot2) >> 32) return nullptr;
+    if ((word<uint64_t>(s.p + kInstConstructing) ^ static_cast<uint64_t>(ww_ki)) >> 16 != 0) return nullptr;
+    if (write ? s.p[kObjCore] != ctxCore(base) || s.p[kObjFrozen] != 0 || s.p == ctxBand(base) : !mayRead(s.p, base)) return nullptr;
+    const Slot& at = *reinterpret_cast<const Slot*>(s.p + (ww_ki & 0xFFFF));
+    if (at.kind != kKindRef || at.p != s.p) return nullptr;
+    return const_cast<uint8_t*>(s.p) + (ww_slot2 & 0xFFFFFFFF);
+}
+#define INLP(a, ...)                                                            \
+    STENCIL(inlpi_##a) {                                                        \
+        const uint8_t* const at = insideAt((*slotAt(base)), base, false);       \
+        if (at == nullptr) EXIT;                                                \
+        i##a = word<int64_t>(at);                                               \
+        NEXT;                                                                   \
+    }                                                                           \
+    STENCIL(inlpb_##a) {                                                        \
+        const uint8_t* const at = insideAt((*slotAt(base)), base, false);       \
+        if (at == nullptr) EXIT;                                                \
+        i##a = *at;                                                             \
+        NEXT;                                                                   \
+    }                                                                           \
+    STENCIL(inlsi_##a) {                                                        \
+        uint8_t* const at = insideAt((*slotAt(base)), base, true);              \
+        if (at == nullptr) EXIT;                                                \
+        { const int64_t v_ = i##a; std::memcpy(at, &v_, 8); }                   \
+        NEXT;                                                                   \
+    }                                                                           \
+    STENCIL(inlsb_##a) {                                                        \
+        uint8_t* const at = insideAt((*slotAt(base)), base, true);              \
+        if (at == nullptr) EXIT;                                                \
+        *at = static_cast<uint8_t>(i##a);                                       \
+        NEXT;                                                                   \
+    }
+I_A(INLP, x)
+#define INLPF(a, ...)                                                           \
+    STENCIL(inlpf_##a) {                                                        \
+        const uint8_t* const at = insideAt((*slotAt(base)), base, false);       \
+        if (at == nullptr) EXIT;                                                \
+        f##a = word<double>(at);                                                \
+        NEXT;                                                                   \
+    }                                                                           \
+    STENCIL(inlps_##a) {                                                        \
+        const uint8_t* const at = insideAt((*slotAt(base)), base, false);       \
+        if (at == nullptr) EXIT;                                                \
+        f##a = word<float>(at);                                                 \
+        NEXT;                                                                   \
+    }                                                                           \
+    STENCIL(inlsf_##a) {                                                        \
+        uint8_t* const at = insideAt((*slotAt(base)), base, true);              \
+        if (at == nullptr) EXIT;                                                \
+        { const double v_ = f##a; std::memcpy(at, &v_, 8); }                    \
+        NEXT;                                                                   \
+    }                                                                           \
+    STENCIL(inlss_##a) {                                                        \
+        uint8_t* const at = insideAt((*slotAt(base)), base, true);              \
+        if (at == nullptr) EXIT;                                                \
+        { const float v_ = static_cast<float>(f##a); std::memcpy(at, &v_, 4); } \
+        NEXT;                                                                   \
+    }
+F_W(INLPF, x)
+// Item ic of the list in slot ww_slot, one of a value type wider than eight bytes, set to the value in slot ww_slot2 (0.9.50381:
+// `items[i] = items[j]`, `items[i] = V3(..)`): the list as setsm asks, its items' class ww_ki, and the value of that class
+// (valueBytes): its ww_ret bytes copied, which may be the item's own. Anything else the VM's.
+#define SETITEM(c, ...)                                                         \
+    STENCIL(setitem_##c) {                                                      \
+        const Slot& s = (*slotAt(base));                                        \
+        if (s.kind != kKindObj || s.p[kObjType] != kTypeList || s.p[kObjCore] != ctxCore(base) || s.p[kObjFrozen] != 0 || s.p == ctxBand(base)) EXIT; \
+        const uint8_t* const pack = packOf(s.p, kStoreItems);                   \
+        if (pack == nullptr || word<int64_t>(pack + kPackItemClass) != ww_ki || word<const void*>(pack + kPackItemType) != nullptr || \
+            word<uint32_t>(pack + kPackTypeSlot) != 0 || static_cast<uint64_t>(i##c) >= word<uint64_t>(pack + kPackCount)) \
+            EXIT;                                                               \
+        const uint8_t* const from = valueBytes((*slot2At(base)), ww_ki, base);  \
+        if (from == nullptr) EXIT;                                              \
+        uint8_t* const to = word<uint8_t*>(pack + kPackBlock) + i##c * static_cast<int64_t>(word<uint32_t>(pack + kPackWidth)); \
+        if (to != from) std::memmove(to, from, static_cast<size_t>(ww_ret));    \
+        NEXT;                                                                   \
+    }
+I_A(SETITEM, x)
+
 // Items copied out, set, and made a place to be set (idxsm, setsm, placei) through a list of
 // items looked at once (k in ww_slot), each ww_ki bytes wide: the index checked against the
 // count, and a value set its type's; nothing else (the list's class, and that its items have no
@@ -4049,6 +4329,14 @@ I_A(HVALP, x)
         NEXT;                                                                   \
     }
 F_W(HVALPF, x)
+#define HVALPS(a, ...)                                                          \
+    STENCIL(hvalps_##a) {                                                       \
+        const uint8_t* at = lookedField((*slotAt(base)), base);                  \
+        if (at == nullptr) EXIT;                                                \
+        f##a = word<float>(at);                                                 \
+        NEXT;                                                                   \
+    }
+F_W(HVALPS, x)
 
 // ---- Whole loops made ahead (loop templates) ----
 

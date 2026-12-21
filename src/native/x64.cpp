@@ -299,6 +299,8 @@ void Encoder::movsd(Xmm d, Xmm s) { rr(0xF2, false, {0x0F, 0x10}, d.n, s.n); }
 void Encoder::movapd(Xmm d, Xmm s) { rr(0x66, false, {0x0F, 0x28}, d.n, s.n); }
 void Encoder::loadsd(Xmm d, const Mem& m) { rm(0xF2, false, {0x0F, 0x10}, d.n, m); }
 void Encoder::storesd(const Mem& m, Xmm s) { rm(0xF2, false, {0x0F, 0x11}, s.n, m); }
+void Encoder::loadss(Xmm d, const Mem& m) { rm(0xF3, false, {0x0F, 0x10}, d.n, m); }
+void Encoder::storess(const Mem& m, Xmm s) { rm(0xF3, false, {0x0F, 0x11}, s.n, m); }
 void Encoder::movlpdLoad(Xmm d, const Mem& m) { rm(0x66, false, {0x0F, 0x12}, d.n, m); }
 void Encoder::movhpdLoad(Xmm d, const Mem& m) { rm(0x66, false, {0x0F, 0x16}, d.n, m); }
 void Encoder::movhpdStore(const Mem& m, Xmm s) { rm(0x66, false, {0x0F, 0x17}, s.n, m); }

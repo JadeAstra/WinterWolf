@@ -1644,6 +1644,12 @@ STEP(movf) {
 }
 STEP(negf) { (void)p; e.funary(Enc::Fneg, F(st, 0), F(st, 1)); return true; }
 STEP(absf) { (void)p; e.funary(Enc::Fabs, F(st, 0), F(st, 1)); return true; }
+STEP(tof32) {  // (fa = fb as a float32 keeps it, 0.9.50381)
+    (void)p;
+    e.fcvtSD(F(st, 0), F(st, 1));
+    e.fcvtDS(F(st, 0), F(st, 0));
+    return true;
+}
 STEP(sqrtf) { (void)p; e.funary(Enc::Fsqrt, F(st, 0), F(st, 1)); return true; }
 // fa = fb where fb is less (more) than fa, else fa (equal, or either NaN: fa kept).
 STEP(minf) {
@@ -2160,9 +2166,9 @@ STEP(hsetbool) {
 }
 // Lists of two- or four-byte whole numbers looked at once: word 3 kHeldNarrow + which (bit 7 set
 // where it may be changed), how many may be read from bit 8.
-enum class Narrow : uint8_t { S16, U16, S32, U32 };
+enum class Narrow : uint8_t { S16, U16, S32, U32, F32 };  // (F32: a List<float32>'s, 0.9.50381)
 uint8_t narrowWhich(Narrow n) {
-    return n == Narrow::S16 ? Lay::kNarrowInt16 : n == Narrow::U16 ? Lay::kNarrowUint16 : n == Narrow::S32 ? Lay::kNarrowInt32 : Lay::kNarrowUint32;
+    return n == Narrow::S16 ? Lay::kNarrowInt16 : n == Narrow::U16 ? Lay::kNarrowUint16 : n == Narrow::S32 ? Lay::kNarrowInt32 : n == Narrow::U32 ? Lay::kNarrowUint32 : Lay::kNarrowFloat32;
 }
 int narrowWidth(Narrow n) { return n == Narrow::S16 || n == Narrow::U16 ? 2 : 4; }
 void heldNarrowIs(Encoder& e, const Step& st, const EmitPlace& p, Narrow n, const Index& ix, bool change) {
@@ -2173,6 +2179,23 @@ void heldNarrowIs(Encoder& e, const Step& st, const EmitPlace& p, Narrow n, cons
     e.shiftImm(Enc::Lsr, kScratch, kScratch, 8);
     indexUnderReg(e, kScratch, ix);
     e.load(kScratch, heldWord(e, p, st, 0));
+}
+// A 32-bit float read as a float, and a float set as the nearest 32-bit float.
+void loadFloat32(Encoder& e, VReg v, const Mem& m) {
+    e.loadS(v, m);
+    e.fcvtDS(v, v);
+}
+void storeFloat32(Encoder& e, const Mem& m, VReg v) {
+    e.fcvtSD(kF1, v);
+    e.storeS(m, kF1);
+}
+// fa = the 32-bit float item, or the item = fa rounded to the nearest (a List<float32>, 0.9.50381).
+bool heldFloat32(Encoder& e, const Step& st, const EmitPlace& p, const Index& ix, bool set) {
+    heldNarrowIs(e, st, p, Narrow::F32, ix, set);
+    const Mem m = itemAt(e, kScratch, ix, 4);
+    if (set) storeFloat32(e, m, F(st, 0));
+    else loadFloat32(e, F(st, 0), m);
+    return true;
 }
 template <Narrow n>
 bool heldNarrowRead(Encoder& e, const Step& st, const EmitPlace& p, const Index& ix) {
@@ -2208,6 +2231,9 @@ bool heldNarrowWrite(Encoder& e, const Step& st, const EmitPlace& p, bool leave)
     e.bind(skip);
     return true;
 }
+STEP(hidxn32f) { return heldFloat32(e, st, p, byReg(I(st, 1)), false); }
+STEP(hidxnk32f) { return heldFloat32(e, st, p, byK(st.ki), false); }
+STEP(hsetn32f) { return heldFloat32(e, st, p, byReg(I(st, 1)), true); }
 STEP(hidxn16s) { return heldNarrowRead<Narrow::S16>(e, st, p, byReg(I(st, 1))); }
 STEP(hidxn16u) { return heldNarrowRead<Narrow::U16>(e, st, p, byReg(I(st, 1))); }
 STEP(hidxn32s) { return heldNarrowRead<Narrow::S32>(e, st, p, byReg(I(st, 1))); }
@@ -2299,14 +2325,38 @@ void packOf(Encoder& e, uint8_t store, const Target& no) {
     e.cbnz(kScratch2, no);
 }
 
-// fa = float item ic (or K) of a packed list of floats, none null; anything else the VM's.
+// x16 = the items' address of the List<float32> whose pack x16 has, item `ix` in it; else out (0.9.50381).
+void float32Items(Encoder& e, const Index& ix) {
+    e.loadByte(kScratch2, at(kScratch, Lay::kPackStore));
+    e.addImm(Enc::Subs, zr, kScratch2, Lay::kStoreNarrow);
+    e.jump(NE, exit());
+    e.loadByte(kScratch2, at(kScratch, Lay::kPackNarrow));
+    e.addImm(Enc::Subs, zr, kScratch2, Lay::kNarrowFloat32);
+    e.jump(NE, exit());
+    e.loadByte(kScratch2, at(kScratch, Lay::kPackNullable));
+    e.cbnz(kScratch2, exit());
+    indexUnder(e, at(kScratch, Lay::kPackCount), ix);
+    e.load(kScratch, at(kScratch, Lay::kPackBlock));
+}
+// fa = float item ic (or K) of a packed list of floats or 32-bit floats, none null; anything else the VM's.
 bool listFloat(Encoder& e, const Step& st, const EmitPlace& p, const Index& ix) {
+    const int narrow = e.label();
     objectOf(e, st, Lay::kTypeList, exit());
     mayRead(e, p, exit());
-    packOf(e, Lay::kStoreFloats, exit());
+    e.load(kScratch, at(kScratch, Lay::kListPack));
+    e.cbz(kScratch, exit());
+    e.loadByte(kScratch2, at(kScratch, Lay::kPackStore));
+    e.addImm(Enc::Subs, zr, kScratch2, Lay::kStoreFloats);
+    e.jump(NE, local(narrow));
+    e.loadByte(kScratch2, at(kScratch, Lay::kPackNullable));
+    e.cbnz(kScratch2, exit());
     indexUnder(e, at(kScratch, Lay::kPackCount), ix);
     e.load(kScratch, at(kScratch, Lay::kPackBlock));
     e.loadD(F(st, 0), itemAt(e, kScratch, ix, 8));
+    e.jump(next());
+    e.bind(narrow);
+    float32Items(e, ix);
+    loadFloat32(e, F(st, 0), itemAt(e, kScratch, ix, 4));
     return true;
 }
 STEP(idxf) { return listFloat(e, st, p, byReg(I(st, 1))); }
@@ -2314,7 +2364,7 @@ STEP(idxfk) { return listFloat(e, st, p, byK(st.ki)); }
 // Float item ic = fa: the list its core's own and not frozen, packed floats, none null (one that
 // may hold null: the C++ step, which clears the item's bit).
 STEP(setf) {
-    const int slow = e.label();
+    const int slow = e.label(), narrow = e.label();
     const Index ix = byReg(I(st, 1));
     objectOf(e, st, Lay::kTypeList, exit());
     mayChange(e, p, exit());
@@ -2322,12 +2372,16 @@ STEP(setf) {
     e.cbz(kScratch, exit());
     e.loadByte(kScratch2, at(kScratch, Lay::kPackStore));
     e.addImm(Enc::Subs, zr, kScratch2, Lay::kStoreFloats);
-    e.jump(NE, exit());
+    e.jump(NE, local(narrow));
     e.loadByte(kScratch2, at(kScratch, Lay::kPackNullable));
     e.cbnz(kScratch2, local(slow));
     indexUnder(e, at(kScratch, Lay::kPackCount), ix);
     e.load(kScratch, at(kScratch, Lay::kPackBlock));
     e.storeD(itemAt(e, kScratch, ix, 8), F(st, 0));
+    e.jump(next());
+    e.bind(narrow);  // (a List<float32>)
+    float32Items(e, ix);
+    storeFloat32(e, itemAt(e, kScratch, ix, 4), F(st, 0));
     e.jump(next());
     e.bind(slow);
     callStep(e, st, p);
@@ -2543,11 +2597,13 @@ bool pushPacked(Encoder& e, const Step& st, const EmitPlace& p, uint8_t store, b
     e.load(kScratch2, at(kScratch, Lay::kPackBlock + 16));
     e.load(kAddr, at(kScratch, Lay::kPackBlock + 8));
     e.alu(Enc::Sub, kScratch2, kScratch2, kAddr);
-    e.addImm(Enc::Subs, zr, kScratch2, 8);
+    const int width = store == Lay::kStoreNarrow ? 4 : 8;  // (kStoreNarrow: a List<float32>)
+    e.addImm(Enc::Subs, zr, kScratch2, width);
     e.jump(LO, local(slow));
-    if (store == Lay::kStoreFloats) e.storeD(at(kAddr), F(st, 0));
+    if (store == Lay::kStoreNarrow) storeFloat32(e, at(kAddr), F(st, 0));
+    else if (store == Lay::kStoreFloats) e.storeD(at(kAddr), F(st, 0));
     else e.store(at(kAddr), I(st, 0));
-    e.addImm(Enc::Add, kAddr, kAddr, 8);
+    e.addImm(Enc::Add, kAddr, kAddr, width);
     e.store(at(kScratch, Lay::kPackBlock + 8), kAddr);
     e.load(kScratch2, at(kScratch, Lay::kPackCount));
     e.addImm(Enc::Add, kScratch2, kScratch2, 1);
@@ -2565,6 +2621,7 @@ STEP(pushi) { return pushPacked(e, st, p, Lay::kStoreInts); }
 STEP(pushf) { return pushPacked(e, st, p, Lay::kStoreFloats); }
 STEP(hpushi) { return pushPacked(e, st, p, Lay::kStoreInts, true); }
 STEP(hpushf) { return pushPacked(e, st, p, Lay::kStoreFloats, true); }
+STEP(hpushn32f) { return pushPacked(e, st, p, Lay::kStoreNarrow, true); }  // (a List<float32>, as lookadd looked for)
 // A list added to looked at once (steps.cpp's lookadd): its C++, once as the region starts.
 STEP(lookadd) {
     callStep(e, st, p);
@@ -2910,6 +2967,7 @@ Mem boxField(Encoder& e, const Step& st, int size) {
 STEP(boxi) { (void)p; e.store(boxField(e, st, 8), I(st, 0)); return true; }
 STEP(boxb) { (void)p; e.storeByte(boxField(e, st, 1), I(st, 0)); return true; }
 STEP(boxf) { (void)p; e.storeD(boxField(e, st, 8), F(st, 0)); return true; }
+STEP(boxs) { (void)p; storeFloat32(e, boxField(e, st, 4), F(st, 0)); return true; }
 // ia |= (ic & 0xFF) << K.
 STEP(packb) {
     (void)p;
@@ -2919,10 +2977,11 @@ STEP(packb) {
     return true;
 }
 // A load of a field `width` bytes wide (unsigned), or a float.
-enum class Width : uint8_t { B1, B2u, B4u, B8, F8 };
-int widthBytes(Width w) { return w == Width::B1 ? 1 : w == Width::B2u ? 2 : w == Width::B4u ? 4 : 8; }
+enum class Width : uint8_t { B1, B2u, B4u, B8, F8, F4 };
+int widthBytes(Width w) { return w == Width::B1 ? 1 : w == Width::B2u ? 2 : w == Width::B4u || w == Width::F4 ? 4 : 8; }
 void loadAt(Encoder& e, int to, Width w, bool isFloat, const Mem& m) {
-    if (isFloat || w == Width::F8) e.loadD(fv(to), m);
+    if (w == Width::F4) loadFloat32(e, fv(to), m);
+    else if (isFloat || w == Width::F8) e.loadD(fv(to), m);
     else if (w == Width::B8) e.load(kInts[to], m);
     else if (w == Width::B4u) e.load32(kInts[to], m);
     else if (w == Width::B2u) e.loadHalf(kInts[to], m);
@@ -2957,6 +3016,7 @@ STEP(valph) { return valueField<Width::B2u, false>(e, st, p); }
 STEP(valpw) { return valueField<Width::B4u, false>(e, st, p); }
 STEP(valpi) { return valueField<Width::B8, false>(e, st, p); }
 STEP(valpf) { return valueField<Width::B8, true>(e, st, p); }
+STEP(valps) { return valueField<Width::F4, true>(e, st, p); }  // (a float32 field, 0.9.50381)
 
 // A list or bytes looked at once as a region starts (lookf, lookw; steps.cpp's lookAt): the
 // context's words 4k to 4k + 3 (k the step's constant) given its items' address, how many may be
@@ -3064,6 +3124,7 @@ bool heldItemField(Encoder& e, const Step& st, const EmitPlace& p) {
 STEP(hidxpb) { return heldItemField<Width::B1>(e, st, p); }
 STEP(hidxpi) { return heldItemField<Width::B8>(e, st, p); }
 STEP(hidxpf) { return heldItemField<Width::F8>(e, st, p); }
+STEP(hidxps) { return heldItemField<Width::F4>(e, st, p); }
 // ia = items ic and ic + 1, 4, 2 or 1 bytes wide, read as one 8, 4 or 2-byte int: both in range.
 template <Width w>
 bool heldTwoItems(Encoder& e, const Step& st, const EmitPlace& p) {
@@ -3144,6 +3205,7 @@ STEP(hvalph) { return lookedField<Width::B2u>(e, st, p); }
 STEP(hvalpw) { return lookedField<Width::B4u>(e, st, p); }
 STEP(hvalpi) { return lookedField<Width::B8>(e, st, p); }
 STEP(hvalpf) { return lookedField<Width::F8>(e, st, p); }
+STEP(hvalps) { return lookedField<Width::F4>(e, st, p); }
 
 // ---- Slots ----
 
@@ -3259,7 +3321,7 @@ struct Family {
 constexpr Family kFamilies[] = {
     {"absf", absf}, {"absi", absi}, {"addf", addf}, {"addfk", addfk}, {"addfkr", addfkr}, {"addi", addi},
     {"addik", addik}, {"addikr", addikr}, {"addwi", addwi}, {"addwik", addwik}, {"andi", andi}, {"andik", andik},
-    {"boxb", boxb}, {"boxc", boxc}, {"boxf", boxf}, {"boxi", boxi}, {"ceili", ceili}, {"cellc", cellc}, {"cellk", cellk}, {"cellv", cellv}, {"chkbyk", chkbyk}, {"chkbyte", chkbyte},
+    {"boxb", boxb}, {"boxc", boxc}, {"boxf", boxf}, {"boxi", boxi}, {"boxs", boxs}, {"ceili", ceili}, {"cellc", cellc}, {"cellk", cellk}, {"cellv", cellv}, {"chkbyk", chkbyk}, {"chkbyte", chkbyte},
     {"chkdivi", chkdivi}, {"chkf", chkf}, {"chkgek", chkgek}, {"chki", chki}, {"chkint", chkint}, {"chkle", chkle}, {"chklist", chklist}, {"chkshift", chkshift},
     {"clsflag", clsflag}, {"clsis", clsis}, {"cmpstr", cmpstr}, {"cmpstrk", cmpstrk}, {"copyslot", copyslot}, {"count", count}, {"ctxk", ctxk}, {"ctxlf", ctxlf}, {"ctxli", ctxli},
     {"ctxsf", ctxsf}, {"ctxsi", ctxsi}, {"cvtfi", cvtfi}, {"cvtif", cvtif}, {"deci", deci}, {"divf", divf},
@@ -3267,13 +3329,13 @@ constexpr Family kFamilies[] = {
     {"eqii", eqii}, {"eqik", eqik}, {"fitsv", fitsv}, {"floori", floori}, {"geff", geff}, {"gefk", gefk}, {"geii", geii},
     {"geik", geik}, {"getg", getg}, {"getpf", getpf}, {"getpi", getpi}, {"getpv", getpv}, {"getuv", getuv}, {"gtff", gtff},
     {"gtfk", gtfk}, {"gtii", gtii}, {"gtik", gtik}, {"hashstr", hashstr}, {"hgetpf", hgetpf}, {"hgetpi", hgetpi}, {"hgetpv", hgetpv},
-    {"hidxbool", hidxbool}, {"hidxf", hidxf}, {"hidxfk", hidxfk}, {"hidxn16s", hidxn16s}, {"hidxn16u", hidxn16u}, {"hidxn32s", hidxn32s},
-    {"hidxn32u", hidxn32u}, {"hidxnk16s", hidxnk16s}, {"hidxnk16u", hidxnk16u}, {"hidxnk32s", hidxnk32s}, {"hidxnk32u", hidxnk32u}, {"hidxp2h", hidxp2h},
-    {"hidxp2i", hidxp2i}, {"hidxp2w", hidxp2w}, {"hidxpb", hidxpb}, {"hidxpf", hidxpf}, {"hidxpi", hidxpi}, {"hidxv", hidxv}, {"hidxw", hidxw},
+    {"hidxbool", hidxbool}, {"hidxf", hidxf}, {"hidxfk", hidxfk}, {"hidxn16s", hidxn16s}, {"hidxn16u", hidxn16u}, {"hidxn32f", hidxn32f}, {"hidxn32s", hidxn32s},
+    {"hidxn32u", hidxn32u}, {"hidxnk16s", hidxnk16s}, {"hidxnk16u", hidxnk16u}, {"hidxnk32f", hidxnk32f}, {"hidxnk32s", hidxnk32s}, {"hidxnk32u", hidxnk32u}, {"hidxp2h", hidxp2h},
+    {"hidxp2i", hidxp2i}, {"hidxp2w", hidxp2w}, {"hidxpb", hidxpb}, {"hidxpf", hidxpf}, {"hidxpi", hidxpi}, {"hidxps", hidxps}, {"hidxv", hidxv}, {"hidxw", hidxw},
     {"hidxwk", hidxwk}, {"hiref", hiref}, {"homecopy", homecopy}, {"homelf", homelf}, {"homeli", homeli}, {"homesf", homesf}, {"homesi", homesi},
-    {"hpushf", hpushf}, {"hpushi", hpushi}, {"hsetbool", hsetbool}, {"hsetf", hsetf}, {"hsetnb16s", hsetnb16s}, {"hsetnb16u", hsetnb16u}, {"hsetnb32s", hsetnb32s}, {"hsetnb32u", hsetnb32u},
+    {"hpushf", hpushf}, {"hpushi", hpushi}, {"hpushn32f", hpushn32f}, {"hsetbool", hsetbool}, {"hsetf", hsetf}, {"hsetn32f", hsetn32f}, {"hsetnb16s", hsetnb16s}, {"hsetnb16u", hsetnb16u}, {"hsetnb32s", hsetnb32s}, {"hsetnb32u", hsetnb32u},
     {"hsetni16s", hsetni16s}, {"hsetni16u", hsetni16u}, {"hsetni32s", hsetni32s}, {"hsetni32u", hsetni32u}, {"hsetwb", hsetwb}, {"hsetwi", hsetwi}, {"hsizew", hsizew},
-    {"hvalpb", hvalpb}, {"hvalpf", hvalpf}, {"hvalph", hvalph}, {"hvalpi", hvalpi}, {"hvalpw", hvalpw}, {"idxf", idxf},
+    {"hvalpb", hvalpb}, {"hvalpf", hvalpf}, {"hvalph", hvalph}, {"hvalpi", hvalpi}, {"hvalps", hvalps}, {"hvalpw", hvalpw}, {"idxf", idxf},
     {"idxfk", idxfk}, {"idxw", idxw}, {"idxwk", idxwk}, {"inci", inci}, {"inl", inl}, {"inroom", inroom}, {"isent", isent}, {"isnull", isnull}, {"iterf", iterf},
     {"iteri", iteri}, {"iterv", iterv}, {"jeqii", jeqii}, {"jeqik", jeqik}, {"jfalse", jfalse}, {"jgeii", jgeii},
     {"jgtfk", jgtfk}, {"jlefk", jlefk}, {"jneii", jneii}, {"jneqff", jneqff}, {"jneqfk", jneqfk}, {"jneqii", jneqii},
@@ -3295,8 +3357,8 @@ constexpr Family kFamilies[] = {
     {"setwb", setwb}, {"setwi", setwi}, {"shli", shli}, {"shlik", shlik}, {"shri", shri}, {"shrik", shrik},
     {"sizew", sizew}, {"slotk", slotk}, {"sqrtf", sqrtf}, {"storeb", storeb}, {"storeby", storeby}, {"storef", storef}, {"storei", storei},
     {"storew", storew}, {"subf", subf}, {"subfk", subfk}, {"subfkr", subfkr}, {"subi", subi}, {"subik", subik},
-    {"subikr", subikr}, {"tzcnti", tzcnti}, {"ushr32", ushr32}, {"ushri", ushri}, {"ushrik", ushrik}, {"valpb", valpb}, {"valpf", valpf},
-    {"valph", valph}, {"valpi", valpi}, {"valpw", valpw}, {"vcell", vcell}, {"waddi", waddi}, {"waddik", waddik}, {"wmuli", wmuli},
+    {"subikr", subikr}, {"tof32", tof32}, {"tzcnti", tzcnti}, {"ushr32", ushr32}, {"ushri", ushri}, {"ushrik", ushrik}, {"valpb", valpb}, {"valpf", valpf},
+    {"valph", valph}, {"valpi", valpi}, {"valps", valps}, {"valpw", valpw}, {"vcell", vcell}, {"waddi", waddi}, {"waddik", waddik}, {"wmuli", wmuli},
     {"wmulik", wmulik}, {"wsubi", wsubi}, {"wsubik", wsubik}, {"xori", xori}, {"xorik", xorik},
 };
 

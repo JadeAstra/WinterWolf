@@ -41,7 +41,7 @@ const std::set<std::string, std::less<>>& noSlots() {
         "shlik",  "shrik",  "ushrik", "ushr32", "jgeii",  "jneii",  "jnltii", "jnleii", "jngtii", "jngeii", "jneqii", "jeqii",  "jnltik",
         "jnleik", "jngtik", "jngeik", "jneqik", "jeqik",  "ltii",   "leii",   "gtii",   "geii",   "eqii",   "ltik",   "leik",   "gtik",
         "geik",   "eqik",   "addf",   "subf",   "mulf",   "divf",   "addfk",  "subfk",  "mulfk",  "divfk",  "addfkr", "subfkr", "mulfkr",
-        "divfkr", "negf",   "absf",   "minf",   "maxf",   "floori", "ceili",  "ltff",   "leff",   "gtff",   "geff",   "eqff",   "ltfk",
+        "divfkr", "modf", "modfk", "modfkr", "negf",   "absf",   "minf",   "maxf",   "floori", "ceili",  "ltff",   "leff",   "gtff",   "geff",   "eqff",   "ltfk",
         "lefk",   "gtfk",   "gefk",   "eqfk",   "jnltff", "jnleff", "jngtff", "jngeff", "jneqff", "jnltfk", "jnlefk", "jngtfk", "jngefk",
         "jneqfk", "jgtfk",  "jlefk"};
     return stems;
@@ -61,7 +61,8 @@ const std::set<std::string, std::less<>>& frameSlots() {
                                                 "setpi",  "setpf",  "setpv",  "setpb",  "idxw",    "idxwk",    "idxf",
                                                 "idxfk",  "setwi",  "setf",   "setpc",  "isplace"};
         // (WW_SSA_VALP_OFF=1: the valp steps not known, as before 2026-12-08.)
-        if (std::getenv("WW_SSA_VALP_OFF") == nullptr) s.insert({"valpb", "valpi", "valph", "valpw", "valpf"});
+        if (std::getenv("WW_SSA_VALP_OFF") == nullptr) s.insert({"valpb", "valpi", "valph", "valpw", "valpf", "valps"});
+        s.insert({"inlpi", "inlpb", "inlpf", "inlps", "inlsi", "inlsb", "inlsf", "inlss"});
         // (0.9.50371: a list's size, a class checked, a number of either kind and two values compared, each reading its slots alone; and
         // constants written. Drift's `fun held() : int => boosts.size`, too small for code of its own and never put in place, the VM's
         // call at every item of `ships.sortedByDescending { it.held() }`. WW_INLINE_READS=0: not known, as before.)
@@ -88,7 +89,7 @@ bool valueStep(std::string_view stem) {
         return asked == nullptr || std::string(asked) != "0";
     }();
     return on && (stem == "getg" || stem == "mkdest" || stem == "mkbox" || stem == "dsti" || stem == "dstf" || stem == "dstb" || stem == "boxi" ||
-                  stem == "boxf" || stem == "boxb" || stem == "fitst");
+                  stem == "boxf" || stem == "boxb" || stem == "boxs" || stem == "dsts" || stem == "fitst");
 }
 // Those of them that write their slot2, a slot of the frame.
 bool writesSlot2(std::string_view stem) { return stem == "getg" || stem == "mkdest" || stem == "mkbox"; }
@@ -99,7 +100,7 @@ bool readsSlotOnly(std::string_view stem) {
            stem == "chkint" || stem == "chkbyk" || stem == "getpi" || stem == "getpf" || stem == "notnull" || stem == "setpi" || stem == "setpf" ||
            stem == "setpv" || stem == "setpb" || stem == "idxw" || stem == "idxwk" || stem == "idxf" || stem == "idxfk" || stem == "setwi" ||
            stem == "setf" || stem == "setpc" || stem == "isplace" || stem == "valpb" || stem == "valpi" || stem == "valph" || stem == "valpw" ||
-           stem == "valpf" || stem == "sizew" || stem == "objcls" || stem == "numf" || stem == "eqv" || stem == "isent";
+           stem == "valpf" || stem == "valps" || stem.substr(0, 4) == "inlp" || stem.substr(0, 4) == "inls" || stem == "sizew" || stem == "objcls" || stem == "numf" || stem == "eqv" || stem == "isent";
 }
 // Of those, the ones that read a second slot of the frame, slot2 (getpv writes its slot2).
 bool readsSlot2(std::string_view stem) { return stem == "copyslot" || stem == "setpv" || stem == "setpb" || stem == "setpc" || stem == "eqv" || stem == "isent"; }
@@ -144,8 +145,8 @@ struct Renamer {
             if (s.stem == "mkdest") {
                 s.stem = "mkbox";
                 s.ret = -1;
-            } else if (s.stem == "dsti" || s.stem == "dstf" || s.stem == "dstb") {
-                s.stem = s.stem == "dsti" ? "boxi" : s.stem == "dstf" ? "boxf" : "boxb";
+            } else if (s.stem == "dsti" || s.stem == "dstf" || s.stem == "dstb" || s.stem == "dsts") {
+                s.stem = s.stem == "dsti" ? "boxi" : s.stem == "dstf" ? "boxf" : s.stem == "dsts" ? "boxs" : "boxb";
             }
             return true;
         }
