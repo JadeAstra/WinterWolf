@@ -929,7 +929,7 @@ fun shoot(s : Ship) {
 // ship that brought it (that one gone, ended or left, the next it sees), knowing only what is within
 // three shots' reach: its target in sight, it aims where it will be when a shot gets there, closes in
 // and fires once close; not, it gathers the orbs it sees, and with none to see explores. With every
-// orb taken it hunts any ship it sees. They keep a little apart.
+// orb taken it hunts any ship it sees. They keep a little apart, but for one close to its orb.
 fun moveRaiders(dt : float) {
   for (r in raiders.toList()) {
     if (r.gone) { continue }
@@ -981,6 +981,7 @@ fun moveRaiders(dt : float) {
       var ax = 0.0
       var ay = 0.0
       var coasting = false
+      var alighting = false           // close to what it gathers: it keeps from no other raider
       if (hunting) {
         val t = prey!!
         val dx = t.x - r.x
@@ -993,16 +994,21 @@ fun moveRaiders(dt : float) {
         // Coming in no faster than it can turn about and stop from before it gets there: a fast
         // ship (little held back) flown straight at an orb went by it and round it, never close.
         // It steers to make up the difference between that and how it flies, braking and taking
-        // out its drift sideways; flying near enough as it should, it coasts, nose on the orb.
+        // out its drift sideways; flying near enough as it should, it coasts, nose on the orb. Near
+        // enough is nearer the slower it should fly, and it never should stand still: a raider at rest
+        // close to an orb once was near enough, and coasted there for good. The least it flies at is
+        // slow enough to turn within an orb's reach, or it would circle it.
         val gx = goX - r.x
         val gy = goY - r.y
         val gd = Math.max(1.0, Math.sqrt(gx * gx + gy * gy))
         val a = raiderThrust * r.acceleration()
         val turnAbout = Math.pi / (turnRate * r.turning())
-        val arrive = 0.8 * a * (Math.sqrt(turnAbout * turnAbout + 2 * gd / a) - turnAbout)
+        val arrive = Math.max(Math.min(60.0, 100.0 * r.turning()), 0.8 * a * (Math.sqrt(turnAbout * turnAbout + 2 * gd / a) - turnAbout))
+        val enough = Math.min(40.0, arrive / 2)
+        alighting = gd < 200.0
         val ex = gx / gd * arrive - r.vx
         val ey = gy / gd * arrive - r.vy
-        if (ex * ex + ey * ey < 40.0 * 40.0) {
+        if (ex * ex + ey * ey < enough * enough) {
           ax = gx
           ay = gy
           coasting = true
@@ -1032,7 +1038,7 @@ fun moveRaiders(dt : float) {
         zap.playAt(r.x, r.y, volume = 0.5, near = 120, far = 1600)
       }
       for (o in raiders) {
-        if (o === r or o.gone) { continue }
+        if (alighting or o === r or o.gone) { continue }
         val ox = r.x - o.x
         val oy = r.y - o.y
         val od = ox * ox + oy * oy
@@ -1322,7 +1328,8 @@ fun shieldRings(px : float, py : float, s : Ship, time : float) {
 
 // At the top right, the ship best in each stat (with what its orbs add), a player's or a raider's:
 // its name and the stat, the viewer's own shown as theirs; under it the five holding the most orbs.
-// The pointer over a row, a card of its ship beside the table.
+// The pointer over a row, a card of its ship beside the table. In a narrow window (a phone held
+// upright) the table is under the viewer's own lines at the top left, which it would cover.
 fun bestShips(canvas : Canvas, width : int, height : int, me : Player, time : float) {
   val labels = ["best fire rate", "best turn", "best speed", "best acceleration"]   // "best " in white, the rest in its colour
   val rows : List<List<string>> = []
@@ -1353,11 +1360,12 @@ fun bestShips(canvas : Canvas, width : int, height : int, me : Player, time : fl
   val w2 = Math.max(small.width("000", 1), rows.map { small.width(it[2], 1) }.max())
   val left = width - 12 - (w0 + w1 + w2 + 2 * gap)
   val stats = statNames.size
-  val rankTop = 40 + stats * 18 + 10           // the ranking's heading
+  val down = width < 720 ? 60 : 0
+  val rankTop = down + 40 + stats * 18 + 10    // the ranking's heading
   val ranked = rows.size - stats
-  View2D(canvas).shade(dark, left - 8, 6, w0 + w1 + w2 + 2 * gap + 16, rankTop + Math.max(1, ranked) * 18, alpha = 110 / 255.0)
+  View2D(canvas).shade(dark, left - 8, down + 6, w0 + w1 + w2 + 2 * gap + 16, rankTop - down + Math.max(1, ranked) * 18, alpha = 110 / 255.0)
   canvas.color = Color(255, 140, 120)
-  canvas.drawString("raiders %d".format(raiders.count { !it.gone }), left, 22)
+  canvas.drawString("raiders %d".format(raiders.count { !it.gone }), left, down + 22)
   canvas.color = Color(255, 200, 120)
   canvas.drawString("most orbs", left, rankTop)
   if (ranked == 0) {
@@ -1365,7 +1373,7 @@ fun bestShips(canvas : Canvas, width : int, height : int, me : Player, time : fl
     canvas.drawString("none held", left + w0 + gap, rankTop + 18)
   }
   for ((i, row) in rows.withIndex()) {
-    val y = i < stats ? 40 + i * 18 : rankTop + (i - stats + 1) * 18
+    val y = i < stats ? down + 40 + i * 18 : rankTop + (i - stats + 1) * 18
     // A stat's row: only the stat's name in the colour of its orbs, "best" and how much in white.
     if (i < stats) {
       canvas.color = textWhite
@@ -1386,7 +1394,7 @@ fun bestShips(canvas : Canvas, width : int, height : int, me : Player, time : fl
   if (me.menu == 0 and mouse.inside) {
     val right = left + w0 + w1 + w2 + 2 * gap + 8
     for ((i, row) in rows.withIndex()) {
-      val y = i < stats ? 40 + i * 18 : rankTop + (i - stats + 1) * 18
+      val y = i < stats ? down + 40 + i * 18 : rankTop + (i - stats + 1) * 18
       if (mouse.x >= left - 8 and mouse.x <= right and mouse.y >= y - 14 and mouse.y < y + 4) {
         shipCard(canvas, ships[i], kinds[i], me, left - 16, y - 14, height, time)
         break
