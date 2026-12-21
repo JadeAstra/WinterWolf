@@ -148,43 +148,44 @@ internal class BoxTree {
     }
   }
 
-  // Half the way round the box around `n`'s and the one given.
-  private fun reach(n : int, x0 : float, y0 : float, x1 : float, y1 : float) : float {
-    val at = n * 4
-    return Math.max(boxes[at + 2], x1) - Math.min(boxes[at], x0) + Math.max(boxes[at + 3], y1) - Math.min(boxes[at + 1], y0)
-  }
-  private fun size(n : int) : float {
-    val at = n * 4
-    return boxes[at + 2] - boxes[at] + boxes[at + 3] - boxes[at + 1]
-  }
-
   private fun insert(n : int) {
     if (root < 0) {
       root = n
       above[n] = -1
       return
     }
-    val at = n * 4
-    val x0 = boxes[at]
-    val y0 = boxes[at + 1]
-    val x1 = boxes[at + 2]
-    val y1 = boxes[at + 3]
-    // Down to where a new branch makes the boxes grow least.
+    val t = boxes
+    val l = left
+    val r = right
+    val x0 = t[n * 4]
+    val y0 = t[n * 4 + 1]
+    val x1 = t[n * 4 + 2]
+    val y1 = t[n * 4 + 3]
+    // Down to where a new branch makes the boxes grow least: by half the way round each, `whole` that round m's and n's.
     var m = root
-    while (left[m] >= 0) {
-      val whole = reach(m, x0, y0, x1, y1)
-      val here = 2 * whole
-      val passed = 2 * (whole - size(m))
-      val l = left[m]
-      val r = right[m]
-      val byLeft = passed + reach(l, x0, y0, x1, y1) - (left[l] >= 0 ? size(l) : 0.0)
-      val byRight = passed + reach(r, x0, y0, x1, y1) - (left[r] >= 0 ? size(r) : 0.0)
-      if (here < byLeft and here < byRight) { break }
-      m = byLeft < byRight ? l : r
+    var whole = (t[m * 4 + 2] > x1 ? t[m * 4 + 2] : x1) - (t[m * 4] < x0 ? t[m * 4] : x0) + (t[m * 4 + 3] > y1 ? t[m * 4 + 3] : y1) - (t[m * 4 + 1] < y0 ? t[m * 4 + 1] : y0)
+    while (l[m] >= 0) {
+      val at = m * 4
+      val a = l[m] * 4
+      val b = r[m] * 4
+      val passed = 2 * (whole - (t[at + 2] - t[at] + t[at + 3] - t[at + 1]))
+      val one = (t[a + 2] > x1 ? t[a + 2] : x1) - (t[a] < x0 ? t[a] : x0) + (t[a + 3] > y1 ? t[a + 3] : y1) - (t[a + 1] < y0 ? t[a + 1] : y0)
+      val other = (t[b + 2] > x1 ? t[b + 2] : x1) - (t[b] < x0 ? t[b] : x0) + (t[b + 3] > y1 ? t[b + 3] : y1) - (t[b + 1] < y0 ? t[b + 1] : y0)
+      val byLeft = passed + one - (l[l[m]] >= 0 ? t[a + 2] - t[a] + t[a + 3] - t[a + 1] : 0.0)
+      val byRight = passed + other - (l[r[m]] >= 0 ? t[b + 2] - t[b] + t[b + 3] - t[b + 1] : 0.0)
+      if (2 * whole < byLeft and 2 * whole < byRight) { break }
+      if (byLeft < byRight) {
+        m = l[m]
+        whole = one
+      } else {
+        m = r[m]
+        whole = other
+      }
     }
     val p = above[m]
     val b = node()
     item[b] = -1
+    height[b] = -1
     above[b] = p
     left[b] = m
     right[b] = n
@@ -206,13 +207,38 @@ internal class BoxTree {
     unused.add(p)
     if (g >= 0) { refit(g) }
   }
-  // The boxes and heights from `n` up, each branch evened where one side is two levels deeper.
+  // The boxes and heights from `n` up, each branch evened where one side is two levels deeper, as far as they change.
   private fun refit(n : int) {
+    val t = boxes
+    val l = left
+    val r = right
+    val h = height
+    val up = above
     var m = n
     while (m >= 0) {
-      m = evened(m)
-      fit(m)
-      m = above[m]
+      val one = h[l[m]]
+      val other = h[r[m]]
+      if (one > other + 1 or other > one + 1) {
+        m = evened(m)
+        fit(m)
+        m = up[m]
+        continue
+      }
+      val a = l[m] * 4
+      val b = r[m] * 4
+      val at = m * 4
+      val high = 1 + (one > other ? one : other)
+      val x0 = t[a] < t[b] ? t[a] : t[b]
+      val y0 = t[a + 1] < t[b + 1] ? t[a + 1] : t[b + 1]
+      val x1 = t[a + 2] > t[b + 2] ? t[a + 2] : t[b + 2]
+      val y1 = t[a + 3] > t[b + 3] ? t[a + 3] : t[b + 3]
+      if (h[m] == high and t[at] == x0 and t[at + 1] == y0 and t[at + 2] == x1 and t[at + 3] == y1) { return }
+      h[m] = high
+      t[at] = x0
+      t[at + 1] = y0
+      t[at + 2] = x1
+      t[at + 3] = y1
+      m = up[m]
     }
   }
   private fun fit(m : int) {
@@ -309,6 +335,46 @@ internal class BoxTree {
       val y0 = b[own + 1]
       val x1 = b[own + 2]
       val y1 = b[own + 3]
+      var top = 1
+      w[0] = root
+      while (top > 0) {
+        top -= 1
+        val n = w[top]
+        val at = n * 4
+        if (b[at] <= x1 and b[at + 2] >= x0 and b[at + 1] <= y1 and b[at + 3] >= y0) {
+          val first = l[n]
+          if (first < 0) {
+            o[found * 2] = k
+            o[found * 2 + 1] = what[n]
+            found += 1
+          } else {
+            w[top] = first
+            w[top + 1] = r[n]
+            top += 2
+          }
+        }
+      }
+      k += 1
+    }
+    return found
+  }
+  // The same for `some` boxes, four numbers each.
+  fun findBoxes(others : List<float>, some : int) : int {
+    if (root < 0) { return 0 }
+    val b = boxes
+    val l = left
+    val r = right
+    val w = waiting
+    val what = item
+    val o = near
+    var found = 0
+    var k = 0
+    while (k < some) {
+      while (o.size < found * 2 + what.size * 2) { o.add(0) }
+      val x0 = others[k * 4]
+      val y0 = others[k * 4 + 1]
+      val x1 = others[k * 4 + 2]
+      val y1 = others[k * 4 + 3]
       var top = 1
       w[0] = root
       while (top > 0) {

@@ -171,7 +171,9 @@ constexpr int kRegionFields = 16;
 // runs on (0 outside one) and the object lent to that core, which only the VM reads. Laid in
 // the frame itself, past the function's slots (FunctionProto::nativeContextSlot, 2026-11-19: a
 // register held its address before), where the steps find its words at offsets built in.
-constexpr int kRegionHomes = 32;
+// (64 since 0.9.50382, 32 before: the physics' Touch2D.cut wanted more, so that the SSA tier refused it, and the first tier alone
+// took a second making it.)
+constexpr int kRegionHomes = 64;
 constexpr int kRegionKept = 16;  // values kept in a region's context (RegionContext::kept)
 constexpr int kRegionTries = 4;  // try blocks a call native code makes notes as open (RegionContext::tryAt)
 constexpr int kRegionKeptMaking = 4;  // of them, those an object's making uses as it is made

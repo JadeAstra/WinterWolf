@@ -8300,6 +8300,7 @@ void VM::makeRegionsFor(FunctionProto& f, uint32_t head, size_t which, std::uniq
         return;
     }
     b->seen = seenForRegions(f, base, top);
+    if (b->seen != nullptr) b->seen->taken = f.nativeTaken;
     // WW_TRACE_BUILDS: each build said as it is asked for (the function, its loop's head, or a
     // whole function's; how far the loop had got: 1 first, 3 made again; the core asking).
     static const bool trace = std::getenv("WW_TRACE_BUILDS") != nullptr;
@@ -8350,6 +8351,7 @@ bool VM::remakeCounted(FunctionProto& f, const FunctionProto::NativeRegion& regi
     b->counted = counted;
     b->seen = seenForRegions(f, base, top);
     b->seen->rounds = counted->runs[counted->at.size()];
+    b->seen->taken = f.nativeTaken;
     for (size_t i = 0; i < counted->at.size(); i++) b->seen->runs[counted->at[i]] = counted->runs[i];
     static const bool trace = std::getenv("WW_TRACE_BUILDS") != nullptr;
     if (trace) std::fprintf(stderr, "build %s %p at %u, made again from %llu times round, core %p\n", f.name.c_str(), static_cast<void*>(&f), head,
@@ -10001,6 +10003,16 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
             }
             return false;
         };
+        // Where it missed, for the regions made next: a jump that goes both ways after all (0.9.50382: the physics' World2D.sift and
+        // gather, whose first 1000 rounds each time were of bodies that all move, so that they were made again three times, each from
+        // rounds that said no more, the VM's meanwhile). At most kNativeMissLimit times a region. WW_TAKEN_FORGOTTEN=1: not, as before.
+        static const bool forgotten = std::getenv("WW_TAKEN_FORGOTTEN") != nullptr;
+        if (missed && !forgotten && ((static_cast<uint64_t>(out) >> native::kOutClassMiss) & 1) != 0) {
+            std::lock_guard<std::mutex> states(nativeStates);
+            std::vector<uint32_t>& taken = const_cast<FunctionProto*>(frame->closure->proto)->nativeTaken;
+            const uint32_t place = static_cast<uint32_t>(out);
+            if (taken.size() < 256 && std::find(taken.begin(), taken.end(), place) == taken.end()) taken.push_back(place);
+        }
         if (missed && ++*region->misses == kNativeMissLimit && (!behind() || classesAgain())) {
             std::lock_guard<std::mutex> states(nativeStates);
             FunctionProto& fp = *const_cast<FunctionProto*>(frame->closure->proto);

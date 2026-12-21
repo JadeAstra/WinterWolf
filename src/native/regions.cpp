@@ -649,6 +649,7 @@ struct Region {
     std::unordered_map<uint32_t, int> index;   // where an instruction starts -> its place in `ins`
     std::unordered_map<uint32_t, int> tops;    // the VM's top where each run instruction starts (-1: not known)
     std::map<int, uint16_t> hints;             // what each slot is read and written as by the typed instructions
+    std::map<int, uint16_t> ownHints;          // the same, but not across moves
     // Slots a field holding a list is read into in the loop, and what that list holds where the
     // region is made (-2: fields of two kinds into one slot): a guess, checked as the frame's.
     mutable std::map<int, int> fieldLists;
@@ -1348,6 +1349,8 @@ struct Region {
         if (ran == seen->runs.end() || ran->second < 16) return false;
         auto there = seen->runs.find(ins[static_cast<size_t>(to)].at);
         if (there == seen->runs.end() || there->second != 0) return false;
+        // (Nor one a region made before went after all, leaving to `to`: FunctionProto::nativeTaken, 0.9.50382.)
+        if (std::find(seen->taken.begin(), seen->taken.end(), ins[static_cast<size_t>(to)].at) != seen->taken.end()) return false;
         return !classesSettled();
     }
     // A method call met by more than four classes (emitter plan part 7.4): part 6's call, its callee found by
@@ -2805,6 +2808,7 @@ struct Region {
                 if (t.form == 0) note(u8(x, 1), kind);
             }
         }
+        ownHints = hints;
         for (bool changed = true; changed;) {
             changed = false;
             for (const Ins& x : ins) {
@@ -2819,6 +2823,10 @@ struct Region {
         }
     }
 
+    static bool mixedHintsVm() {
+        static const bool vm = std::getenv("WW_MIXED_HINTS_VM") != nullptr;
+        return vm;
+    }
     // How the value written to `slot` at instruction `i` is read next on the way the code goes,
     // by a typed instruction: as an int or a float. Sound where it answers, the checker having
     // given the value that type; -1 where it does not know. `top` is the stack's top after `i`.
@@ -2914,6 +2922,14 @@ struct Region {
                 case Op::RGetGlobal:
                     if (u8(x, 0) == slot) return -1;
                     top = u8(x, 1);
+                    j++;
+                    continue;
+                case Op::RNeg:
+                    // u8 A, u8 B, u8 T: what it makes is of the kind it reads (0.9.50382).
+                    if (mixedHintsVm()) return -1;
+                    if (u8(x, 1) == slot) return useClass(j, u8(x, 0), u8(x, 2), depth + 1, guessing);
+                    if (u8(x, 0) == slot) return -1;
+                    top = u8(x, 2);
                     j++;
                     continue;
                 case Op::RGetProp: {
@@ -3380,7 +3396,13 @@ struct Region {
             if (known >= 0) return static_cast<Cls>(known);
             if (known == -2) island();
             auto h = r.hints.find(slot);
-            if (h == r.hints.end()) {
+            // (Nor where they say both, 0.9.50382: slots are shared and hints go along with moves, so that `w = fastest`, where w's slot holds a
+            // whole number elsewhere in the function, had `fastest` used as both, and `-fastest` the VM's each time round. Then what the
+            // slot's own uses say, or as entered. WW_MIXED_HINTS_VM=1: as before.)
+            const auto oneKind = [](uint16_t k) { return k == kInt || k == kFloat; };
+            if (h != r.hints.end() && !mixedHintsVm() && !oneKind(h->second))
+                if (const auto own = r.ownHints.find(slot); own != r.ownHints.end() && oneKind(own->second)) h = own;
+            if (h == r.hints.end() || (!mixedHintsVm() && !oneKind(h->second))) {
                 // No typed instruction says (a value only shifted, say): as entered, what the
                 // frame holds now, where the region is made; checked where it is read, as a hint.
                 if (s.kind(slot).bits == kEntry || inMemory(s.kind(slot))) {
@@ -7318,7 +7340,10 @@ struct Region {
             }
             case Op::RNeg: {  // u8 A, u8 B, u8 T, u8 S, i32 slow
                 const int a = u8(x, 0);
-                const Cls cls = c.guess(u8(x, 1));
+                // (Of a slot known only as entered: the kind what it makes is read as next, where that is told, 0.9.50382.)
+                const uint16_t held = s.kind(u8(x, 1)).bits;
+                const int used = !mixedHintsVm() && (held == kEntry || inMemory(s.kind(u8(x, 1)))) ? useClass(c.i, a, u8(x, 2)) : -1;
+                const Cls cls = used >= 0 ? static_cast<Cls>(used) : c.guess(u8(x, 1));
                 const Reg b = c.read(u8(x, 1), cls, true), dst{a, cls};
                 LOp& l = c.op(cls == CF ? "negf" : "negi", {dst, b}, {b}, {dst});
                 if (cls == CI) c.leaves(l);
@@ -12936,7 +12961,8 @@ struct Region {
     // One more value kept in its slot: of those that can be (a slot's, one kind wherever it is
     // written, not changed in place by Math's functions, not one another is a copy of as
     // entered), the one clashing most for how often it is used. False where there is none.
-    bool spillOne() {
+    // `more`: another in the same round, before what clashes is found again: none but those in their slots.
+    bool spillOne(bool more = false) {
         std::map<Reg, double> used;
         std::set<Reg> barred;
         for (const int slot : copySources()) {
@@ -12982,7 +13008,7 @@ struct Region {
                 best = &r;
             }
         }
-        if (best == nullptr) return spillHome();
+        if (best == nullptr) return !more && spillHome();
         spillInSlot(*best);
         return true;
     }
@@ -13051,8 +13077,11 @@ struct Region {
     // split that the first way left in a register (2026-11-18: split as values were chosen, the
     // flood fill split two values it never had to keep in memory, and ran 10 to 20% slower).
     // `onSpill` is told of each step taken; false where values cannot all be given registers.
+    // `split` false: none tried, as in one kept behind the SSA tier's (0.9.50382: each try is the whole done again, and the
+    // physics' Touch2D.cut, a loop of 600 instructions, was 1.1 s of the builder's time each time it was made, all else waiting
+    // for it, for a region gone into only once the SSA tier's is dropped). WW_SPLIT_BEHIND=1: tried there too, as before.
     template <class OnSpill>
-    bool allocate(OnSpill&& onSpill) {
+    bool allocate(OnSpill&& onSpill, bool split = true) {
         struct Saved {
             std::vector<Result> results;
             int temps, homes;
@@ -13068,12 +13097,17 @@ struct Region {
         auto restore = [&] { restoreTo(before); };
         spillLog.clear();
         splitSavings.clear();
-        judgingSplits = !hotPath().empty();
+        judgingSplits = split && !hotPath().empty();
         while (!giveRegisters()) {
             if (!spillOne()) {
                 judgingSplits = false;
                 return false;
             }
+            // (Of a long region that only counts, or is kept behind the SSA tier's, four at a time, 0.9.50382: each round finds what is
+            // live and what clashes anew, some 35 of them for the physics' Touch2D.cut, 4 ms each. WW_SPILL_ONE=1: one, as before.)
+            static const bool oneOnly = std::getenv("WW_SPILL_ONE") != nullptr;
+            if (!oneOnly && ins.size() > 200 && (counting || !split))
+                for (int more = 0; more < 3 && spillOne(true);) more++;
             onSpill();
             findLive();
         }
@@ -15067,6 +15101,7 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
                 std::lock_guard<std::mutex> hold(bodyLock);
                 f.nativeBody = described;
             }
+            static const bool splitBehind = std::getenv("WW_SPLIT_BEHIND") != nullptr;
             auto firstTier = [&] {
                 // (Colouring, spilling and liveness again timed together, as part 0, for WW_TIME_NATIVE.)
                 const bool given = part(0, [&] {
@@ -15080,7 +15115,7 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
                                 if (!r.spilled.count(s)) std::fprintf(stderr, " %d%s", s.slot, s.cls == CF ? "f" : "");
                             std::fprintf(stderr, "\n");
                         }
-                    });
+                    }, !madeBySsa || splitBehind);
                 });
                 if (!given) refuse("more values at once than registers, and none can be kept in its slot");
                 lap(3);

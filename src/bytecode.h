@@ -887,6 +887,9 @@ struct FunctionProto {
     // How often each loop's regions were made again because its method calls met classes they had not
     // (emitter plan part 7.3): at most three times.
     std::vector<uint8_t> nativeClassRemakes;
+    // Where its regions left to in missing so (0.9.50382), each instruction once: a jump gone the way the rounds counted never
+    // went is so known to go both ways, and the regions made next have both (NativeSeen::taken).
+    std::vector<uint32_t> nativeTaken;
     // A whole function's region (2026-11-15): where it starts (just past its parameters'
     // prologue; UINT32_MAX for none), whose address in the code is VM::nativeCall's until the
     // function has been called often enough (nativeCalls counts); then each of its returns
@@ -1170,9 +1173,9 @@ void loadBody(FunctionProto& f);
 // native.cpp checks native::RegionContext fits.
 // (ARM64's registers about a step done in C++ take 16 more: emitter plan part 5.)
 #if defined(__aarch64__) || defined(_M_ARM64)
-constexpr int kNativeContextSlots = 244;
+constexpr int kNativeContextSlots = 260;
 #else
-constexpr int kNativeContextSlots = 228;
+constexpr int kNativeContextSlots = 244;
 #endif
 
 struct StackSteps {
@@ -1285,6 +1288,7 @@ struct NativeSeen {
     // each instruction ran, by where it starts in `run`, over its times round; empty the first time.
     std::unordered_map<uint32_t, uint64_t> runs;
     uint64_t rounds = 0;
+    std::vector<uint32_t> taken;  // FunctionProto::nativeTaken as it was
     std::vector<Value> roots;  // marked by the VM as its own while the making may read them
     // The places' caches (FunctionProto::caches) as they were, which the making reads in place of
     // the caches themselves (B84, toww's SoundTest, 2026-11-20): the VM fills them as it runs on

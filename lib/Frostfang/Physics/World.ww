@@ -37,10 +37,18 @@ class World2D {
   var gravityY : float
   // How many of the world's units a metre is.
   val unit : float
-  // The shapes that began and stopped touching in the last step, and the hits in it at `hitSpeed` or more.
+  // The shapes that began and stopped touching in the last step, and the hits in it at `hitSpeed` or more (made when they are
+  // first asked for after a step).
   val begun : List<Contact2D> = []
   val ended : List<Contact2D> = []
-  val hits : List<Hit2D> = []
+  val hits : List<Hit2D>
+    get() {
+      for (i in hitsMade.size..<struck.size) {
+        val c = struck[i]
+        hitsMade.add(Hit2D(c.a, c.b, blows[i * 5], blows[i * 5 + 1], blows[i * 5 + 2], blows[i * 5 + 3], blows[i * 5 + 4]))
+      }
+      return hitsMade
+    }
   var hitSpeed : float
   // Below what speed nothing bounces, so that what lies still does.
   var bounceSpeed : float
@@ -92,7 +100,7 @@ class World2D {
   internal val spans : List<float> = []
   internal val shapeOf : List<int> = []
   // The corners of all shapes, x and y in turn, unturned, and beside them the ways out of their edges; and each shape's
-  // friction and bounce.
+  // friction, bounce and how thin it is (0: it is not solid).
   internal val outlines : List<float> = []
   internal val outWays : List<float> = []
   internal val surface : List<float> = []
@@ -138,6 +146,11 @@ class World2D {
   private var slowest = 0.0
   private val groups : List<int> = []
   private val stillest : List<float> = []
+  // The last step's hits: the contacts, and of each 5 numbers in `blows`, where, the way and how fast; and what `hits`
+  // has made of them.
+  private cache var struck : List<Contact2D> = []
+  private val blows : List<float> = []
+  private cache var hitsMade : List<Hit2D> = []
   // Of meet(): the contacts to be looked at closely, those of them that may go through each other, those that wake
   // what was still, those of shapes no longer near, and those whose points are as they were.
   private val todo : List<int> = []
@@ -274,8 +287,9 @@ class World2D {
       outlines[shapeOf[at + 4] + i] = o.points[i]
       if (o.count > 1) { outWays[shapeOf[at + 4] + i] = o.normals[i] }
     }
-    while (surface.size < shapes.size * 2) { surface.add(0.0) }
+    while (surface.size < shapes.size * 3) { surface.add(0.0) }
     surfaced(s)
+    surface[s.id * 3 + 2] = s.solid ? s.thin : 0.0
     spans[s.id * 7] = o.middleX
     spans[s.id * 7 + 1] = o.middleY
     spans[s.id * 7 + 2] = o.halfX
@@ -287,8 +301,8 @@ class World2D {
   }
   internal fun surfaced(s : Shape2D) {
     if (s.id < 0) { return }
-    surface[s.id * 2] = s.friction
-    surface[s.id * 2 + 1] = s.bounce
+    surface[s.id * 3] = s.friction
+    surface[s.id * 3 + 1] = s.bounce
   }
   internal fun release(s : Shape2D) {
     leave(s)
@@ -530,7 +544,8 @@ class World2D {
     still()
     begun.clear()
     ended.clear()
-    hits.clear()
+    struck.clear()
+    hitsMade.clear()
     stepping = true
     try {
       soften(dt / parts)
@@ -651,9 +666,10 @@ class World2D {
         }
       }
     }
-    for (k in 0..<stirs) { stir(contacts[stirred[k]], dt) }
+    val all = contacts
+    for (k in 0..<stirs) { stir(all[stirred[k]], dt) }
     // (From the last on, so that the numbers of those still to go stay as they are.)
-    for (k in gone) { drop(contacts[k]) }
+    for (k in gone) { drop(all[k]) }
     for (j in joints) {
       if (!j.a.moves and j.b.moves) { rouse(j.a, dt) }
       if (!j.b.moves and j.a.moves) { rouse(j.b, dt) }
@@ -1244,6 +1260,8 @@ class World2D {
     slowest = Math.sqrt(most) + turned
   }
   // Whether anything driven moves in this step.
+  internal fun isFree(id : int) : bool => mode[id] >= 2
+  internal fun nothingMoves(one : int, other : int) : bool => mode[one] < 2 and mode[other] < 2
   internal fun drives() : bool {
     for (id in movers) { if (mode[id] == 1) { return true } }
     return false
@@ -1320,13 +1338,7 @@ class World2D {
     }
     val out = strays(0.0)
     refitAll(out, 0.0)
-    var k = 0
-    val end = solvedEnd
-    while (k < end) {
-      val r = solved[k]
-      if ((f[r + 22] > 0.0 and -f[r + 21] >= hitSpeed) or (solved[k + 3] == 2 and f[r + 36] > 0.0 and -f[r + 35] >= hitSpeed)) { hit(contacts[r / 52]) }
-      k += 4
-    }
+    strike()
     val slop = 0.005 * unit
     val n = ends
     for (i in 0..<contacts.size) {
@@ -1346,12 +1358,33 @@ class World2D {
     }
   }
   // Says how hard two hit, by the faster of their points.
-  private fun hit(c : Contact2D) {
+  // What came together at `hitSpeed` or more, at the point where it was fastest.
+  private fun strike() {
     val f = rows
-    val r = c.at
-    val first = f[r + 22] > 0.0 ? -f[r + 21] : 0.0
-    val second = c.count == 2 and f[r + 36] > 0.0 ? -f[r + 35] : 0.0
-    if (second > first) { hits.add(Hit2D(c.a, c.b, c.x1, c.y1, c.nx, c.ny, second)) } else { hits.add(Hit2D(c.a, c.b, c.x0, c.y0, c.nx, c.ny, first)) }
+    val w = solved
+    val b = blows
+    val least = hitSpeed
+    var k = 0
+    val end = solvedEnd
+    while (k < end) {
+      val r = w[k]
+      var speed = f[r + 22] > 0.0 ? -f[r + 21] : 0.0
+      var at = r + 40
+      if (w[k + 3] == 2 and f[r + 36] > 0.0 and -f[r + 35] > speed) {
+        speed = -f[r + 35]
+        at = r + 42
+      }
+      k += 4
+      if (speed < least or speed <= 0.0) { continue }
+      val to = struck.size * 5
+      while (b.size < to + 5) { b.add(0.0) }
+      struck.add(contacts[r / 52])
+      b[to] = f[at]
+      b[to + 1] = f[at + 1]
+      b[to + 2] = f[r]
+      b[to + 3] = f[r + 1]
+      b[to + 4] = speed
+    }
   }
 
   // Lets what has been still long enough rest: all that touches together, or none of it.

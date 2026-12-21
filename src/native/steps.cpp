@@ -115,7 +115,7 @@ struct Ctx {  // native.h's RegionContext, its words typed as the steps read the
     const uint8_t* globals;
     uint64_t held[32];
     uint64_t heldAt[16];
-    uint64_t homes[32];
+    uint64_t homes[64];
     const uint8_t* const* upvalues;
     void* vm;
     uint8_t* places;
@@ -3718,6 +3718,42 @@ F_W(HIDXF_A, x)
         NEXT;                                                                   \
     }
 F_W(HIDXFK, x)
+// Items at a register plus a constant (0.9.50382): `v[r + K]`, the addition in the item's address, with nothing
+// kept of it. hchkat: leaving unless ia + K is within the list's items, how many may be read (ww_slot2 1) or
+// changed (2): a row's lowest and highest checked once (ssa_clean.cpp's checkRows), its reads and writes then nothing.
+#define HIDXOF_B(c, a)                                                          \
+    STENCIL(hidxof_##a##_##c) {                                                 \
+        const uint64_t* h = heldList(base);                         \
+        const uint64_t at = static_cast<uint64_t>(i##c) + static_cast<uint64_t>(ww_ki); \
+        if (at >= h[1]) EXIT;                                                   \
+        f##a = reinterpret_cast<const double*>(h[0])[at];                       \
+        NEXT;                                                                   \
+    }                                                                           \
+    STENCIL(hsetof_##a##_##c) {                                                 \
+        const uint64_t* h = heldList(base);                         \
+        const uint64_t at = static_cast<uint64_t>(i##c) + static_cast<uint64_t>(ww_ki); \
+        if (at >= h[2]) EXIT;                                                   \
+        reinterpret_cast<double*>(h[0])[at] = f##a;                             \
+        NEXT;                                                                   \
+    }
+#define HIDXOF_A(a, ...) I_B(HIDXOF_B, a)
+F_W(HIDXOF_A, x)
+#define HIDXOW_B(c, a)                                                          \
+    STENCIL(hidxow_##a##_##c) {                                                 \
+        const uint64_t* h = heldList(base);                         \
+        const uint64_t at = static_cast<uint64_t>(i##c) + static_cast<uint64_t>(ww_ki); \
+        if (at >= h[1]) EXIT;                                                   \
+        i##a = h[3] == 3 ? reinterpret_cast<const uint8_t*>(h[0])[at] : reinterpret_cast<const int64_t*>(h[0])[at]; \
+        NEXT;                                                                   \
+    }
+#define HIDXOW_A(a, ...) I_B(HIDXOW_B, a)
+I_A(HIDXOW_A, x)
+#define HCHKAT(a, ...)                                                          \
+    STENCIL(hchkat_##a) {                                                       \
+        if (static_cast<uint64_t>(i##a) + static_cast<uint64_t>(ww_ki) >= heldList(base)[ww_slot2]) EXIT; \
+        NEXT;                                                                   \
+    }
+I_A(HCHKAT, x)
 #define HIDXW_B(c, a)                                                           \
     STENCIL(hidxw_##a##_##c) {                                                  \
         const uint64_t* h = heldList(base);                         \

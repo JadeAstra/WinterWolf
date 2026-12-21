@@ -1,0 +1,85 @@
+// A loop's native code, dropped where a condition goes the way it had not, is made again with both ways (0.9.50382), and that ends:
+// however long the conditions go on turning round, each loop's code is made so many times and no more. Conditions that turn one after
+// another and one that never stops, a loop in a loop, a value of another type on the other way, and code left for another reason
+// (the class of what a list holds). This file runs itself, with the code made at once and each making told (WW_TRACE_BUILDS), and
+// without native code, for the answers.
+class Round(val r : float) { fun size() : float => r * r }
+class Flat(val r : float) { fun size() : float => r * 2 }
+class Tall(val r : float) { fun size() : float => r + 1 }
+class Small(val r : float) { fun size() : float => r - 1 }
+class Odd(val r : float) { fun size() : float => r * 0.5 }
+val items : List<float> = List<float>(256) { it * 0.25 - 20.0 }
+val kinds : List<int> = List<int>(256) { 0 }
+
+// Conditions that go the other way one after another, and one that turns round for ever.
+fun turning(n : int, call : int) : float {
+  var s = 0.0
+  for (i in 0..<n) {
+    val x = items[i & 255]
+    val k = kinds[i & 255]
+    if (k == 1) { s += x * 2 } else if (k == 2) { s -= x } else if (k == 3) { s += 1.0 } else if (k == 4) { s = s * 0.5 } else if (k == 5) { s -= 3.0 }
+    if ((i + call) / 700 % 2 == 0) { s += x } else { s -= x * 0.5 }
+  }
+  return s
+}
+// A loop in a loop, the inner one's count and way out changing by the call.
+fun nested(n : int, call : int) : float {
+  var s = 0.0
+  for (i in 0..<n) {
+    var x = items[i & 255]
+    var k = 0
+    while (k < 5 + call % 3) {
+      k += 1
+      x = x * 0.75 + 1.0
+      if (call % 4 == 3 and x > 3.5) { break }
+      if (call > 20 and k == 2) { x -= 0.5 }
+    }
+    s += x
+  }
+  return s
+}
+// A value of another type on the other way.
+fun mixed(n : int, call : int) : float {
+  var s = 0.0
+  for (i in 0..<n) {
+    val v : Number = call % 5 < 3 and (call < 10 or i % 3 != 0) ? i & 15 : items[i & 255]
+    s += v.toFloat() * 0.5
+  }
+  return s
+}
+// Left for another reason: the class of what is in the list, one after another.
+fun classes(l : List<any>, n : int) : float {
+  var s = 0.0
+  for (i in 0..<n) {
+    val o = l[i % l.size]
+    s += when (o) { is Round -> o.size(); is Flat -> o.size(); is Tall -> o.size(); is Small -> o.size(); is Odd -> o.size(); else -> 0.0 }
+  }
+  return s
+}
+var all = 0.0
+val calls = Program.arguments.isEmpty() ? 0 : Program.arguments[0].toInt()
+for (call in 0..<calls) {
+  if (call % 6 == 5) { for (i in 0..<256) { kinds[i] = (i + call) % (call / 6 % 6 + 1) } }
+  all += turning(3000, call) + nested(1200, call) + mixed(3000, call)
+  val l : List<any> = List<any>(8) { k -> when ((call / 8 + k * (call % 2)) % 5) { 0 -> Round(k * 0.5); 1 -> Flat(k * 0.5); 2 -> Tall(k * 0.5); 3 -> Small(k * 0.5); else -> Odd(k * 0.5) } }
+  all += classes(l, 3000)
+}
+if (calls > 0) { println("%.6f".format(all)) }
+if (calls == 0) {
+  val quick = Program.environment["WW_TEST_QUICK"] == "1"
+  fun child(calls : int, set : Map<string, string?>) : ProcessResult =>
+    Process.run(Process.currentCommand() + ["$calls"], environment = set + mapOf("WW_TEST_QUICK" to null), timeout = (quick ? 400 : 100).seconds)
+  val native : Map<string, string?> = {"WW_NATIVE_BACKGROUND": "0", "WW_TRACE_BUILDS": "1"}
+  for (n in quick ? [30, 60] : [60, 480]) {
+    val made = child(n, native)
+    val plain = child(n, {"WW_NATIVE": "0"})
+    println(made.exitCode, plain.exitCode, made.output == plain.output, plain.output.trim().size > 6)
+    // expect: 0 0 true true
+    // expect: 0 0 true true
+    for (name in ["turning", "nested", "mixed", "classes"]) {
+      val times = made.error.lines().count { it.startsWith("build $name ") }
+      if (times > 12) { println("$n calls: $name made $times times") }
+    }
+  }
+  println("settled")   // expect: settled
+}

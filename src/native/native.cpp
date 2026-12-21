@@ -976,6 +976,7 @@ std::string checkEmittedSteps(size_t* compared) {
             else if (family.rfind("home", 0) == 0) ks = {0, 5, 31};
             else if (usesK) ks.assign(std::begin(constants), std::end(constants));
             else if (floatK) ks = {0, 1, 2, 3, 4, 5, 6, 7};
+            else if (family == "hidxof" || family == "hidxow" || family == "hsetof" || family == "hchkat") ks = {0, 3, 7, 8, -1, -2, 1 << 20};
             else if (family == "hidxwk" || family.rfind("hidxnk", 0) == 0) ks = {0, 3, 7, 8, -1, 0x100000000ll};
             else if (fieldFamily(family) || family.rfind("valp", 0) == 0 || family.rfind("hvalp", 0) == 0 || family.rfind("hidxp", 0) == 0) ks = {0, 1, 2, 3, 4};
             int combos = 1;
@@ -1029,14 +1030,14 @@ std::string checkEmittedSteps(size_t* compared) {
                         const int64_t kiE = counts ? static_cast<int64_t>(reinterpret_cast<intptr_t>(&c.words[0])) : k;
                         const int64_t kiC = counts ? static_cast<int64_t>(reinterpret_cast<intptr_t>(&c.words[2])) : k;
                         Assembler emitted, copied;
-                        const bool held = family.rfind("hidx", 0) == 0 || family.rfind("hset", 0) == 0 || family.rfind("hgetp", 0) == 0 || family == "hiref" || family == "hsizew";
+                        const bool held = family.rfind("hidx", 0) == 0 || family.rfind("hset", 0) == 0 || family.rfind("hgetp", 0) == 0 || family == "hiref" || family == "hsizew" || family == "hchkat";
                         const int64_t slot = homes ? k : held ? 2 : kStepSlot;
                         const bool field = fieldFamily(family);
                         const int64_t kiField = static_cast<int64_t>(reinterpret_cast<intptr_t>(&cacheWords[static_cast<size_t>(k) % 5]));
                         const int64_t slot2 = family.rfind("valp", 0) == 0 || family.rfind("hvalp", 0) == 0 ? (int64_t{7} << 32 | (k % 4) * 2)
                                               : family.rfind("hidxp", 0) == 0               ? (int64_t{6} << 32 | (k % 4) * 2)
                                               : family == "homecopy"                        ? (k + 7) % kRegionHomes
-                                              : family == "hsizew"                          ? 1 + k % 2  // (how many may be read, or changed)
+                                              : family == "hsizew" || family == "hchkat"    ? 1 + k % 2  // (how many may be read, or changed)
                                                                                              : kStepSlot2;
                         c.emitted = stepRegion(emitted, name, Assembler::Make::Emitted, field ? kiField : kiE, 7, slot, nullptr, kf, slot2);
                         c.copied = stepRegion(copied, name, Assembler::Make::Called, field ? kiField : kiC, 7, slot, nullptr, kf, slot2);

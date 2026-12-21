@@ -2216,6 +2216,50 @@ bool heldWhole(Encoder& e, const Step& st, const EmitPlace& p, const Index& ix) 
 }
 STEP(hidxw) { return heldWhole(e, st, p, checked(st, byReg(I(st, 1)))); }
 STEP(hidxwk) { return heldWhole(e, st, p, byK(st.ki)); }
+// Items at a register plus a constant (0.9.50382): the addition in the item's address. Checked by the sum in a
+// scratch register, unless proven (a row's, checked by its hchkat steps).
+void checkAt(Encoder& e, const Step& st, const EmitPlace& p, Reg r, int word) {
+    if (st.ki == 0) {
+        e.aluLoad(Enc::Cmp, r, heldWord(p, st, word));
+    } else {
+        e.lea(kScratch, at(r, static_cast<int32_t>(st.ki)));
+        e.aluLoad(Enc::Cmp, kScratch, heldWord(p, st, word));
+    }
+    e.jump(AE, exit());
+}
+Mem itemPast(const Step& st, Reg from, Reg r, int width) {
+    if (st.ki < -(int64_t{1} << 27) || st.ki > (int64_t{1} << 27)) throw std::runtime_error("native code: an item's constant past its address's reach");
+    return at(from, r, static_cast<uint8_t>(width), static_cast<int32_t>(st.ki * width));
+}
+bool heldFloatAt(Encoder& e, const Step& st, const EmitPlace& p, bool set) {
+    const Mem m = itemPast(st, kScratch, I(st, 1), 8);
+    if (!st.proven) checkAt(e, st, p, I(st, 1), set ? 2 : 1);
+    e.load(kScratch, heldWord(p, st, 0));
+    if (set) storeF(e, m, Fn(st, 0));
+    else loadF(e, Fn(st, 0), m);
+    return true;
+}
+STEP(hidxof) { return heldFloatAt(e, st, p, false); }
+STEP(hsetof) { return heldFloatAt(e, st, p, true); }
+STEP(hidxow) {
+    const int bytes = e.label(), done = e.label();
+    const Mem whole = itemPast(st, kScratch, I(st, 1), 8), byte = itemPast(st, kScratch, I(st, 1), 1);
+    if (!st.proven) checkAt(e, st, p, I(st, 1), 1);
+    e.load(kScratch, heldWord(p, st, 0));
+    e.aluMemImm(Enc::Cmp, heldWord(p, st, 3), 3);
+    e.jump(E, local(bytes));
+    e.load(I(st, 0), whole);
+    e.jump(local(done));
+    e.bind(bytes);
+    e.loadByte(I(st, 0), byte);
+    e.bind(done);
+    return true;
+}
+STEP(hchkat) {
+    itemPast(st, kScratch, I(st, 0), 8);
+    checkAt(e, st, p, I(st, 0), static_cast<int>(st.slot2));
+    return true;
+}
 // A loop's bounds checked once before it (emitter plan part 10): ia = a held list's size, how many may be read
 // (ww_slot2 1) or changed (2); leaving unless ia >= K, or unless ia <= ib.
 STEP(hsizew) {
@@ -3895,16 +3939,16 @@ constexpr Family kFamilies[] = {
     {"divfk", divfk}, {"divfkr", divfkr}, {"divi", divi}, {"divik", divik}, {"dstb", dstb}, {"dstf", dstf}, {"dsti", dsti}, {"dsts", dsts}, {"eqchk", eqchk}, {"eqff", eqff}, {"eqfk", eqfk},
     {"eqii", eqii}, {"eqik", eqik}, {"fitsv", fitsv}, {"floori", floori}, {"geff", geff}, {"gefk", gefk}, {"geii", geii}, {"geik", geik},
     {"getg", getg}, {"getpf", getpf}, {"getpi", getpi}, {"getpv", getpv}, {"getuv", getuv}, {"gtff", gtff}, {"gtfk", gtfk},
-    {"gtii", gtii}, {"gtik", gtik}, {"hashstr", hashstr}, {"hgetpf", hgetpf}, {"hgetpi", hgetpi}, {"hgetpv", hgetpv}, {"hidxbool", hidxbool},
-    {"hidxf", hidxf}, {"hidxfk", hidxfk}, {"hidxn16s", hidxn16s}, {"hidxn16u", hidxn16u}, {"hidxn32f", hidxn32f}, {"hidxn32s", hidxn32s},
-    {"hidxn32u", hidxn32u}, {"hidxnk16s", hidxnk16s}, {"hidxnk16u", hidxnk16u}, {"hidxnk32f", hidxnk32f}, {"hidxnk32s", hidxnk32s},
-    {"hidxnk32u", hidxnk32u}, {"hidxp2h", hidxp2h}, {"hidxp2i", hidxp2i}, {"hidxp2w", hidxp2w}, {"hidxpb", hidxpb},
-    {"hidxpf", hidxpf}, {"hidxpi", hidxpi}, {"hidxps", hidxps}, {"hidxv", hidxv}, {"hidxw", hidxw}, {"hidxwk", hidxwk}, {"hiref", hiref}, {"homecopy", homecopy},
-    {"homelf", homelf}, {"homeli", homeli}, {"homesf", homesf}, {"homesi", homesi}, {"hpushf", hpushf}, {"hpushi", hpushi}, {"hpushn32f", hpushn32f}, {"hsetbool", hsetbool}, {"hsetf", hsetf}, {"hsetn32f", hsetn32f},
-    {"hsetnb16s", hsetnb16s}, {"hsetnb16u", hsetnb16u}, {"hsetnb32s", hsetnb32s}, {"hsetnb32u", hsetnb32u},
-    {"hsetni16s", hsetni16s}, {"hsetni16u", hsetni16u}, {"hsetni32s", hsetni32s}, {"hsetni32u", hsetni32u},
-    {"hsetwb", hsetwb}, {"hsetwi", hsetwi}, {"hsizew", hsizew}, {"hvalpb", hvalpb}, {"hvalpf", hvalpf}, {"hvalph", hvalph},
-    {"hvalpi", hvalpi}, {"hvalps", hvalps}, {"hvalpw", hvalpw}, {"idxf", idxf}, {"idxfk", idxfk}, {"idxw", idxw}, {"idxwk", idxwk},
+    {"gtii", gtii}, {"gtik", gtik}, {"hashstr", hashstr}, {"hchkat", hchkat}, {"hgetpf", hgetpf}, {"hgetpi", hgetpi}, {"hgetpv", hgetpv},
+    {"hidxbool", hidxbool}, {"hidxf", hidxf}, {"hidxfk", hidxfk}, {"hidxn16s", hidxn16s}, {"hidxn16u", hidxn16u}, {"hidxn32f", hidxn32f}, {"hidxn32s", hidxn32s},
+    {"hidxn32u", hidxn32u}, {"hidxnk16s", hidxnk16s}, {"hidxnk16u", hidxnk16u}, {"hidxnk32f", hidxnk32f}, {"hidxnk32s", hidxnk32s}, {"hidxnk32u", hidxnk32u}, {"hidxof", hidxof},
+    {"hidxow", hidxow}, {"hidxp2h", hidxp2h}, {"hidxp2i", hidxp2i}, {"hidxp2w", hidxp2w}, {"hidxpb", hidxpb}, {"hidxpf", hidxpf}, {"hidxpi", hidxpi},
+    {"hidxps", hidxps}, {"hidxv", hidxv}, {"hidxw", hidxw}, {"hidxwk", hidxwk}, {"hiref", hiref}, {"homecopy", homecopy}, {"homelf", homelf},
+    {"homeli", homeli}, {"homesf", homesf}, {"homesi", homesi}, {"hpushf", hpushf}, {"hpushi", hpushi}, {"hpushn32f", hpushn32f}, {"hsetbool", hsetbool},
+    {"hsetf", hsetf}, {"hsetn32f", hsetn32f}, {"hsetnb16s", hsetnb16s}, {"hsetnb16u", hsetnb16u}, {"hsetnb32s", hsetnb32s}, {"hsetnb32u", hsetnb32u}, {"hsetni16s", hsetni16s},
+    {"hsetni16u", hsetni16u}, {"hsetni32s", hsetni32s}, {"hsetni32u", hsetni32u}, {"hsetof", hsetof}, {"hsetwb", hsetwb}, {"hsetwi", hsetwi}, {"hsizew", hsizew},
+    {"hvalpb", hvalpb}, {"hvalpf", hvalpf}, {"hvalph", hvalph}, {"hvalpi", hvalpi}, {"hvalps", hvalps}, {"hvalpw", hvalpw}, {"idxf", idxf},
+    {"idxfk", idxfk}, {"idxw", idxw}, {"idxwk", idxwk},
     {"inci", inci}, {"inl", inl}, {"inroom", inroom}, {"isent", isent}, {"iskind", iskind}, {"isnull", isnull}, {"iterf", iterf}, {"iteri", iteri}, {"iterv", iterv}, {"jeqii", jeqii},
     {"jeqik", jeqik}, {"jfalse", jfalse}, {"jgeii", jgeii}, {"jgtfk", jgtfk}, {"jlefk", jlefk}, {"jneii", jneii},
     {"jneqff", jneqff}, {"jneqfk", jneqfk}, {"jneqii", jneqii}, {"jneqik", jneqik}, {"jngeff", jngeff},

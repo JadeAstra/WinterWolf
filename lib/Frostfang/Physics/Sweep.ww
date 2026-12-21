@@ -5,105 +5,174 @@
 // may enter another shape. The first that would is found, the two are stopped there for the rest of this step (their
 // velocities stay: they touch as the next begins, and their contacts are solved then), and it is looked again from
 // that moment on, until nothing crosses.
+// (All in numbers, as World2D's: what is looked at each step is a loop that calls nothing.)
 internal class Sweep2D {
-  private val fast : List<Body2D> = []
-  // Those whose ways are looked at: the fast ones, and what is near them. (The rest go as they were to.)
-  private val near : List<Body2D> = []
-  // The pairs looked at, and when in the step (0 to 1, more: not at all) one's core first comes to the other.
-  private val first : List<Shape2D> = []
-  private val second : List<Shape2D> = []
+  // By a body's number, 8 in `ways`: 0 how far it goes in the whole step, x, y and turning   3 when in the step it was
+  // last stopped (0 to 1), and how far it had come by then, x, y and turning. And in `met`: 0 not one of those looked at,
+  // 1 near a fast one, 2 fast itself; and how often it was stopped.
+  private val ways : List<float> = []
+  private val met : List<int> = []
+  // The numbers of the fast bodies, and of all whose ways are looked at. (The rest go as they were to.)
+  private val fast : List<int> = []
+  private val near : List<int> = []
+  // The fast ones' shapes, and the box each is somewhere in all through the step.
+  private val rushing : List<int> = []
+  private val boxes : List<float> = []
+  // The pairs of shapes looked at, two numbers each; and of each 8: 0 when in the step (more than 1: not at all) the
+  // core of one first comes to the other, and whether it is the first's (1)   2 where that core is then from the
+  // middle of its own body, and from that of the other   6 the way there, and in `gaps` how far.
+  private val pairs : List<int> = []
   private val times : List<float> = []
-  // Whether it is the first's core that comes to the second (or the other way about).
-  private val firsts : List<bool> = []
-  private var ofFirst = true
-  // How far one that is not fast goes at most: found where it was, it is looked for that much further off.
-  private var slow = 0.0
-
-  // Its way as the solver has it, the first time it is met.
-  private fun begin(b : Body2D) {
-    if (b.pathed) { return }
-    b.pathed = true
-    near.add(b)
-    val v = b.v
-    b.goX = b.moves ? v[b.to + 3] : 0.0
-    b.goY = b.moves ? v[b.to + 4] : 0.0
-    b.goTurn = b.moves ? v[b.to + 7] : 0.0
-    b.pathT = 0.0
-    b.pathX = 0.0
-    b.pathY = 0.0
-    b.pathTurn = 0.0
-    b.stops = 0
-    b.fast = false
-  }
+  private val gaps : List<float> = []
+  // The pairs to be looked at anew.
+  private val again : List<int> = []
 
   // Makes the ways of the bodies in the world, as World2D.going has them, as long as they may be: `fastest` are the
   // numbers of those that may go through something, and the others go `slow` at most.
   fun run(world : World2D, fastest : List<int>, slow : float) {
     fast.clear()
     near.clear()
-    this.slow = slow
+    rushing.clear()
+    pairs.clear()
+    while (met.size < world.byId.size * 2) { met.add(0) }
+    while (ways.size < world.byId.size * 8) { ways.add(0.0) }
+    val d = world.placing
     for (id in fastest) {
-      val b = world.byId[id]!!
-      begin(b)
-      if (b.fast) { continue }
-      b.fast = true
-      fast.add(b)
+      if (met[id * 2] == 0) { begin(world, id) }
+      if (met[id * 2] == 2) { continue }
+      met[id * 2] = 2
+      fast.add(id)
       // Where it may be found along all of its way, wherever that was thought to go.
-      val swing = Math.min(Math.abs(b.goTurn), 2.0) * b.reach
-      for (s in b.shapes) { world.follow(s, b.goX, b.goY, swing) }
+      val swing = Math.min(Math.abs(ways[id * 8 + 2]), 2.0) * d[id * 24 + 9]
+      for (s in world.byId[id]!!.shapes) {
+        world.follow(s, ways[id * 8], ways[id * 8 + 1], swing)
+        if (s.solid) { rushing.add(s.id) }
+      }
     }
-    gather(world)
+    reaches(world, slow)
+    gather(world, world.tree.findBoxes(boxes, rushing.size))
+    meet(world)
     // At most a few stops for each: what still crosses then is squeezed between things that nothing stops.
     var left = 8 * near.size
     while (left > 0) {
       left -= 1
-      var k = -1
-      var t = 1.0
-      for (i in 0..<times.size) {
-        if (times[i] < t) {
-          t = times[i]
-          k = i
-        }
-      }
+      val k = soonest()
       if (k < 0) { break }
-      val p = first[k].body
-      val q = second[k].body
-      if (firsts[k]) { stop(first[k], second[k], t) } else { stop(second[k], first[k], t) }
-      for (i in 0..<times.size) {
-        val a = first[i].body
-        val b = second[i].body
-        if (a == p or a == q or b == p or b == q) {
-          times[i] = meeting(first[i], second[i], t, world.unit)
-          firsts[i] = ofFirst
-        }
-      }
+      val t = times[k * 8]
+      val one = times[k * 8 + 1] > 0.0 ? 0 : 1
+      stop(world, pairs[k * 2 + one], pairs[k * 2 + 1 - one], k, t)
+      crossed(world, k)
+      cores(world, t)
     }
-    for (b in near) {
-      b.pathed = false
-      if (!b.moves) { continue }
-      val rest = 1.0 - b.pathT
-      b.v[b.to + 3] = b.pathX + b.goX * rest
-      b.v[b.to + 4] = b.pathY + b.goY * rest
-      b.v[b.to + 7] = b.pathTurn + b.goTurn * rest
-    }
-    first.clear()
-    second.clear()
-    times.clear()
-    firsts.clear()
+    end(world)
   }
 
-  private fun goes(b : Body2D) : float => Math.sqrt(b.goX * b.goX + b.goY * b.goY) + Math.abs(b.goTurn) * b.reach
+  // Its way as the solver has it, the first time it is met.
+  private fun begin(world : World2D, id : int) {
+    val moves = world.placing[id * 24 + 14] != 0.0
+    val v = world.going
+    val w = ways
+    val at = id * 8
+    met[id * 2] = 1
+    met[id * 2 + 1] = 0
+    near.add(id)
+    w[at] = moves ? v[at + 3] : 0.0
+    w[at + 1] = moves ? v[at + 4] : 0.0
+    w[at + 2] = moves ? v[at + 7] : 0.0
+    w[at + 3] = 0.0
+    w[at + 4] = 0.0
+    w[at + 5] = 0.0
+    w[at + 6] = 0.0
+  }
+  private fun end(world : World2D) {
+    val d = world.placing
+    val v = world.going
+    val w = ways
+    val m = met
+    val list = near
+    for (i in 0..<list.size) {
+      val at = list[i] * 8
+      m[list[i] * 2] = 0
+      if (d[at * 3 + 14] != 0.0) {
+        val rest = 1.0 - w[at + 3]
+        v[at + 3] = w[at + 4] + w[at] * rest
+        v[at + 4] = w[at + 5] + w[at + 1] * rest
+        v[at + 7] = w[at + 6] + w[at + 2] * rest
+      }
+    }
+  }
 
-  // Whether the contact of `a` and `b` shows that no core comes to the other: along the way out between the two they stay
+  // The box each fast shape stays in, larger by how far one that is not fast goes at most: those are found where they
+  // were.
+  private fun reaches(world : World2D, slow : float) {
+    val o = world.shapeOf
+    val u = world.spans
+    val d = world.placing
+    val w = ways
+    val list = rushing
+    val b = boxes
+    while (b.size < list.size * 4) { b.add(0.0) }
+    for (i in 0..<list.size) {
+      val s = list[i] * 7
+      val id = o[list[i] * 6]
+      val at = id * 24
+      val c = d[at + 3]
+      val e = d[at + 4]
+      val x = d[at] + u[s] * c - u[s + 1] * e
+      val y = d[at + 1] + u[s] * e + u[s + 1] * c
+      val turning = Math.abs(w[id * 8 + 2])
+      val swing = (turning < 2.0 ? turning : 2.0) * d[at + 9] + slow
+      val wide = Math.abs(c) * u[s + 2] + Math.abs(e) * u[s + 3] + swing
+      val high = Math.abs(e) * u[s + 2] + Math.abs(c) * u[s + 3] + swing
+      val dx = w[id * 8]
+      val dy = w[id * 8 + 1]
+      b[i * 4] = x - wide + (dx < 0.0 ? dx : 0.0)
+      b[i * 4 + 1] = y - high + (dy < 0.0 ? dy : 0.0)
+      b[i * 4 + 2] = x + wide + (dx > 0.0 ? dx : 0.0)
+      b[i * 4 + 3] = y + high + (dy > 0.0 ? dy : 0.0)
+    }
+  }
+
+  // The pairs to be looked at, from the first `some` of what is near the fast ones.
+  private fun gather(world : World2D, some : int) {
+    // (What moves and nothing moves it takes along what it meets, any way: World2D.drives.)
+    val free = !world.drives()
+    val o = world.shapeOf
+    val f = world.surface
+    val found = world.tree.near
+    val m = met
+    val who = rushing
+    val shapes = world.shapes
+    val contacts = world.pairs
+    val list = pairs
+    val asked = world.passes != null
+    for (k in 0..<some) {
+      val s = who[found[k * 2]]
+      val t = found[k * 2 + 1]
+      val one = o[s * 6]
+      val other = o[t * 6]
+      // (Not solid: f is 0 there. And a pair of fast ones is found from both.)
+      if (one == other or f[t * 3 + 2] == 0.0 or (other < one and m[other * 2] == 2)) { continue }
+      if (world.nothingMoves(one, other)) { continue }
+      val c = contacts[s < t ? s * 4294967296 + t : t * 4294967296 + s]
+      if (c == null) {
+        // No contact: may they meet at all?
+        val a = shapes[s]!!
+        val b = shapes[t]!!
+        if (!a.meets(b) or a.body.heldTo(b.body)) { continue }
+      } else if (free and apart(world, c!!.at, c!!.end)) { continue }
+      if (asked and !world.passing(shapes[s]!!, shapes[t]!!)) { continue }
+      if (m[other * 2] == 0) { begin(world, other) }
+      list.add(s)
+      list.add(t)
+    }
+  }
+  // Whether the contact of a pair shows that no core comes to the other: along the way out between the two they stay
   // apart, or not deep in each other, wherever either is stopped on its way.
-  private fun apart(world : World2D, a : Shape2D, b : Shape2D) : bool {
-    val c = world.pairs[Math.min(a.id, b.id) * 4294967296 + Math.max(a.id, b.id)]
-    if (c == null) { return false }
+  private fun apart(world : World2D, r : int, e : int) : bool {
     val f = world.rows
     val n = world.ends
     val d = world.placing
-    val r = c!!.at
-    val e = c!!.end
     val p = n[e] * 24
     val q = n[e + 1] * 24
     var far = 0.0
@@ -119,224 +188,262 @@ internal class Sweep2D {
     val j = q / 3
     val first = v[i + 3] * f[r] + v[i + 4] * f[r + 1]
     val second = v[j + 3] * f[r] + v[j + 4] * f[r + 1]
-    if (d[p + 14] != 0.0) { far -= Math.max(first, 0.0) + Math.abs(v[i + 7]) * d[p + 9] }
-    if (d[q + 14] != 0.0) { far -= Math.max(-second, 0.0) + Math.abs(v[j + 7]) * d[q + 9] }
-    return far > -0.2 * Math.min(f[r + 48], f[r + 49])
+    if (d[p + 14] != 0.0) { far -= (first > 0.0 ? first : 0.0) + Math.abs(v[i + 7]) * d[p + 9] }
+    if (d[q + 14] != 0.0) { far -= (second < 0.0 ? -second : 0.0) + Math.abs(v[j + 7]) * d[q + 9] }
+    return far > -0.2 * (f[r + 48] < f[r + 49] ? f[r + 48] : f[r + 49])
   }
 
-  private fun gather(world : World2D) {
-    // (What moves and nothing moves it takes along what it meets, any way: World2D.drives.)
-    val free = !world.drives()
-    for (b in fast) {
-      val swing = Math.min(Math.abs(b.goTurn), 2.0) * b.reach + slow
-      for (s in b.shapes) {
-        if (!s.solid) { continue }
-        if (!s.placed) { s.place() }
-        val some = world.tree.find(s.x0 + Math.min(b.goX, 0.0) - swing, s.y0 + Math.min(b.goY, 0.0) - swing, s.x1 + Math.max(b.goX, 0.0) + swing, s.y1 + Math.max(b.goY, 0.0) + swing)
-        for (k in 0..<some) {
-          val o = world.shapes[world.tree.out[k]]!!
-          val c = o.body
-          if (c == b or !o.solid or (b.kind != BodyKind.free and c.kind != BodyKind.free) or !s.meets(o)) { continue }
-          begin(c)
-          // A pair of fast ones is found from both.
-          if (c.id < b.id and c.fast) { continue }
-          if (free and apart(world, s, o)) { continue }
-          if (b.heldTo(c) or !world.passing(s, o)) { continue }
-          first.add(s)
-          second.add(o)
-          times.add(meeting(s, o, 0.0, world.unit))
-          firsts.add(ofFirst)
+  private fun meet(world : World2D) {
+    val list = again
+    val f = times
+    val g = gaps
+    list.clear()
+    for (i in 0..<pairs.size / 2) {
+      list.add(i)
+      while (f.size < i * 8 + 8) { f.add(0.0) }
+      if (g.size <= i) { g.add(0.0) }
+    }
+    cores(world, 0.0)
+  }
+  // The pair whose core comes to the other first, -1 where none does.
+  private fun soonest() : int {
+    val f = times
+    var k = -1
+    var t = 1.0
+    for (i in 0..<pairs.size / 2) {
+      if (f[i * 8] < t) {
+        t = f[i * 8]
+        k = i
+      }
+    }
+    return k
+  }
+  // Into `again` those that share a body with pair `k`.
+  private fun crossed(world : World2D, k : int) {
+    val o = world.shapeOf
+    val list = pairs
+    val p = o[list[k * 2] * 6]
+    val q = o[list[k * 2 + 1] * 6]
+    again.clear()
+    for (i in 0..<list.size / 2) {
+      val a = o[list[i * 2] * 6]
+      val b = o[list[i * 2 + 1] * 6]
+      if (a == p or a == q or b == p or b == q) { again.add(i) }
+    }
+  }
+
+  // Of each pair in `again`: when, from `from` on, the core of either comes to the other.
+  private fun cores(world : World2D, from : float) {
+    val o = world.shapeOf
+    val u = world.spans
+    val d = world.placing
+    val l = world.outlines
+    val h = world.outWays
+    val f = world.surface
+    val w = ways
+    val m = met
+    val list = again
+    val both = pairs
+    val out = times
+    val unit = world.unit
+    for (i in 0..<list.size) {
+      val k = list[i]
+      out[k * 8] = 2.0
+      var side = m[o[both[k * 2] * 6] * 2 + 1] > 6 or m[o[both[k * 2 + 1] * 6] * 2 + 1] > 6 ? 2 : 0
+      while (side < 2) {
+        // The core of `a`, and `b`, left where it was as the step began, unturned: the core put where `b` sees it.
+        val a = both[k * 2 + side]
+        val b = both[k * 2 + 1 - side]
+        side += 1
+        val p = o[a * 6] * 8
+        val q = o[b * 6] * 8
+        val vx = w[p] - w[q]
+        val vy = w[p + 1] - w[q + 1]
+        val round = u[b * 7 + 4]
+        val thin = f[a * 3 + 2]
+        // Its middle from its body's, as that lies.
+        val ax = d[p * 3] + u[a * 7 + 5] * d[p * 3 + 3] - u[a * 7 + 6] * d[p * 3 + 4] - d[p * 3 + 5]
+        val ay = d[p * 3 + 1] + u[a * 7 + 5] * d[p * 3 + 4] + u[a * 7 + 6] * d[p * 3 + 3] - d[p * 3 + 6]
+        val swing = Math.abs(w[p + 2]) * Math.sqrt(ax * ax + ay * ay)
+        val fastest = Math.sqrt(vx * vx + vy * vy) + swing
+        val start = o[b * 6 + 4]
+        val end = start + o[b * 6 + 5] * 2
+        var t = from
+        var core = -1.0
+        var tries = vx == 0.0 and vy == 0.0 and w[p + 2] == 0.0 and w[q + 2] == 0.0 ? 99 : 0
+        while (tries < 65) {
+          tries += 1
+          val turnP = w[p + 6] + w[p + 2] * (t - w[p + 3])
+          val turnQ = w[q + 6] + w[q + 2] * (t - w[q + 3])
+          // The core from its own body's middle, and from the other's.
+          var armX = ax
+          var armY = ay
+          if (turnP != 0.0) {
+            val z = turnP * turnP
+            var c = 1.0 - z * (1.0 / 2 - z * (1.0 / 24 - z * (1.0 / 720 - z * (1.0 / 40320 - z * (1.0 / 3628800 - z / 479001600)))))
+            var s = turnP * (1.0 - z * (1.0 / 6 - z * (1.0 / 120 - z * (1.0 / 5040 - z * (1.0 / 362880 - z * (1.0 / 39916800 - z / 6227020800))))))
+            if (z > 0.25) {
+              c = Math.cos(turnP)
+              s = Math.sin(turnP)
+            }
+            armX = ax * c - ay * s
+            armY = ax * s + ay * c
+          }
+          val besideX = armX + d[p * 3 + 5] + w[p + 4] + w[p] * (t - w[p + 3]) - d[q * 3 + 5] - w[q + 4] - w[q] * (t - w[q + 3])
+          val besideY = armY + d[p * 3 + 6] + w[p + 5] + w[p + 1] * (t - w[p + 3]) - d[q * 3 + 6] - w[q + 5] - w[q + 1] * (t - w[q + 3])
+          // How far `b` is turned, in all.
+          var c = d[q * 3 + 3]
+          var e = d[q * 3 + 4]
+          if (turnQ != 0.0) {
+            val z = turnQ * turnQ
+            var more = 1.0 - z * (1.0 / 2 - z * (1.0 / 24 - z * (1.0 / 720 - z * (1.0 / 40320 - z * (1.0 / 3628800 - z / 479001600)))))
+            var s = turnQ * (1.0 - z * (1.0 / 6 - z * (1.0 / 120 - z * (1.0 / 5040 - z * (1.0 / 362880 - z * (1.0 / 39916800 - z / 6227020800))))))
+            if (z > 0.25) {
+              more = Math.cos(turnQ)
+              s = Math.sin(turnQ)
+            }
+            val y = c * more - e * s
+            e = e * more + c * s
+            c = y
+          }
+          val x = besideX * c + besideY * e + d[q * 3 + 16]
+          val y = besideY * c - besideX * e + d[q * 3 + 17]
+          // From there to the outline of `b`, without its radius.
+          var least = 1e300
+          var toX = 0.0
+          var toY = 0.0
+          var outside = end - start <= 4
+          var j = end - 2
+          var n = start
+          while (n < end) {
+            // The edge from corner j to corner n; its way out is j's.
+            val ex = l[n] - l[j]
+            val ey = l[n + 1] - l[j + 1]
+            var px = l[j] - x
+            var py = l[j + 1] - y
+            if (px * h[j] + py * h[j + 1] < 0.0) { outside = true }
+            val along = -(px * ex + py * ey)
+            if (along > 0.0) {
+              val whole = ex * ex + ey * ey
+              val part = along < whole ? along / whole : 1.0
+              px += ex * part
+              py += ey * part
+            }
+            val far = px * px + py * py
+            if (far < least) {
+              least = far
+              toX = px
+              toY = py
+            }
+            j = n
+            n += 2
+          }
+          val far = outside ? Math.sqrt(least) : 0.0
+          if (core < 0.0) {
+            // In it already: that is for their contacts to put right.
+            if (far <= round) { break }
+            // The core as big as there is room for, so that it is never at the other as it sets out.
+            core = 0.75 * thin < (far - round) / 2 ? 0.75 * thin : (far - round) / 2
+          }
+          val wayX = far > 0.0 ? (toX * c - toY * e) / far : 0.0
+          val wayY = far > 0.0 ? (toX * e + toY * c) / far : 0.0
+          if (far <= round + core + (0.0005 * unit < core / 4 ? 0.0005 * unit : core / 4) or tries == 65) {
+            // (Where both come to the other at once, the first's.)
+            if (t < out[k * 8]) {
+              out[k * 8] = t
+              out[k * 8 + 1] = side == 1 ? 1.0 : 0.0
+              out[k * 8 + 2] = armX
+              out[k * 8 + 3] = armY
+              out[k * 8 + 4] = besideX
+              out[k * 8 + 5] = besideY
+              out[k * 8 + 6] = wayX
+              out[k * 8 + 7] = wayY
+              gaps[k] = far - round
+            }
+            break
+          }
+          // How fast it may come nearer at most, the way to it as it is now. Of what turns, no more can meet the core than
+          // what is as near its centre as the core gets.
+          val reach = Math.sqrt(besideX * besideX + besideY * besideY) + fastest * (1.0 - t) + thin
+          val closing = vx * wayX + vy * wayY + swing + Math.abs(w[q + 2]) * (reach < d[q * 3 + 9] ? reach : d[q * 3 + 9])
+          if (closing <= 0.0) { break }
+          t += (far - round - core) / closing
+          if (t >= 1.0) { break }
         }
       }
     }
   }
 
-  // Ends the ways of both bodies at `t`, where the core of `a` comes to `b`; one that meets what nothing stops is taken
-  // along by it. The turning that would carry one into the other ends too, and no other: what turns on touches
-  // otherwise in the next step, where one held as it is might stay so for good.
-  private fun stop(a : Shape2D, b : Shape2D, t : float) {
-    val p = a.body
-    val q = b.body
-    reachTime(p, t)
-    reachTime(q, t)
-    if (p.kind == BodyKind.free) { p.stops += 1 }
-    if (q.kind == BodyKind.free) { q.stops += 1 }
-    look(a, b, t)
-    if (distance - b.outline.radius < a.thin / 4.5) { hold(p, q) }
-    if (p.kind == BodyKind.free) {
-      p.goX = 0.0
-      p.goY = 0.0
-      if (Math.hypot(armX, armY) > a.thin / 4) { p.goTurn = 0.0 }
-      if (q.kind != BodyKind.free) { carry(p, q) }
+  // Ends the ways of both bodies at `t`, where the core of shape `a` comes to `b`, as pair `k` has it; one that meets what
+  // nothing stops is taken along by it. The turning that would carry one into the other ends too, and no other: what turns
+  // on touches otherwise in the next step, where one held as it is might stay so for good.
+  private fun stop(world : World2D, a : int, b : int, k : int, t : float) {
+    val p = world.shapeOf[a * 6]
+    val q = world.shapeOf[b * 6]
+    val thin = world.surface[a * 3 + 2]
+    val f = times
+    val w = ways
+    reachTime(p * 8, t)
+    reachTime(q * 8, t)
+    val free = world.isFree(p)
+    val otherFree = world.isFree(q)
+    if (free) { met[p * 2 + 1] += 1 }
+    if (otherFree) { met[q * 2 + 1] += 1 }
+    if (gaps[k] < thin / 4.5) { hold(world, p, q, k * 8) }
+    if (free) {
+      w[p * 8] = 0.0
+      w[p * 8 + 1] = 0.0
+      if (Math.hypot(f[k * 8 + 2], f[k * 8 + 3]) > thin / 4) { w[p * 8 + 2] = 0.0 }
+      if (!otherFree) { carry(world, p * 8, q * 8) }
     }
-    if (q.kind == BodyKind.free) {
-      q.goX = 0.0
-      q.goY = 0.0
-      q.goTurn = 0.0
-      if (p.kind != BodyKind.free) { carry(q, p) }
+    if (otherFree) {
+      w[q * 8] = 0.0
+      w[q * 8 + 1] = 0.0
+      w[q * 8 + 2] = 0.0
+      if (!free) { carry(world, q * 8, p * 8) }
     }
   }
   // The core was nearer than its own size already, which its contacts should have seen to and did not: the speed that
   // takes it nearer yet is taken away, as a blow between the two at the core.
-  private fun hold(p : Body2D, q : Body2D) {
-    val v = p.v
-    val i = p.to
-    val j = q.to
-    val nearing = (v[j] - v[j + 2] * besideY - v[i] + v[i + 2] * armY) * wayX + (v[j + 1] + v[j + 2] * besideX - v[i + 1] - v[i + 2] * armX) * wayY
+  private fun hold(world : World2D, p : int, q : int, k : int) {
+    val f = times
+    val v = world.going
+    val d = world.placing
+    val i = p * 8
+    val j = q * 8
+    val wayX = f[k + 6]
+    val wayY = f[k + 7]
+    val nearing = (v[j] - v[j + 2] * f[k + 5] - v[i] + v[i + 2] * f[k + 3]) * wayX + (v[j + 1] + v[j + 2] * f[k + 4] - v[i + 1] - v[i + 2] * f[k + 2]) * wayY
     if (nearing >= 0.0) { return }
-    val a = armX * wayY - armY * wayX
-    val b = besideX * wayY - besideY * wayX
-    val whole = p.lightness + q.lightness + p.swiftness * a * a + q.swiftness * b * b
+    val a = f[k + 2] * wayY - f[k + 3] * wayX
+    val b = f[k + 4] * wayY - f[k + 5] * wayX
+    val light = d[p * 24 + 7]
+    val swift = d[p * 24 + 8]
+    val otherLight = d[q * 24 + 7]
+    val otherSwift = d[q * 24 + 8]
+    val whole = light + otherLight + swift * a * a + otherSwift * b * b
     if (whole <= 0.0) { return }
     val blow = -nearing / whole
-    v[i] -= blow * p.lightness * wayX
-    v[i + 1] -= blow * p.lightness * wayY
-    v[i + 2] -= blow * p.swiftness * a
-    v[j] += blow * q.lightness * wayX
-    v[j + 1] += blow * q.lightness * wayY
-    v[j + 2] += blow * q.swiftness * b
+    v[i] -= blow * light * wayX
+    v[i + 1] -= blow * light * wayY
+    v[i + 2] -= blow * swift * a
+    v[j] += blow * otherLight * wayX
+    v[j + 1] += blow * otherLight * wayY
+    v[j + 2] += blow * otherSwift * b
   }
-  private fun carry(b : Body2D, by : Body2D) {
-    b.goX = by.goX - by.goTurn * (b.centerY + b.pathY - by.centerY - by.pathY)
-    b.goY = by.goY + by.goTurn * (b.centerX + b.pathX - by.centerX - by.pathX)
+  // What is at `at` in `ways` goes on as `by` does.
+  private fun carry(world : World2D, at : int, by : int) {
+    val d = world.placing
+    val w = ways
+    w[at] = w[by] - w[by + 2] * (d[at * 3 + 6] + w[at + 5] - d[by * 3 + 6] - w[by + 5])
+    w[at + 1] = w[by + 1] + w[by + 2] * (d[at * 3 + 5] + w[at + 4] - d[by * 3 + 5] - w[by + 4])
   }
-  private fun reachTime(b : Body2D, t : float) {
-    val d = t - b.pathT
-    b.pathX += b.goX * d
-    b.pathY += b.goY * d
-    b.pathTurn += b.goTurn * d
-    b.pathT = t
-  }
-
-  // When, from `t` on, the core of either comes to the other.
-  private fun meeting(a : Shape2D, b : Shape2D, t : float, unit : float) : float {
-    if (a.body.stops > 6 or b.body.stops > 6) { return 2.0 }
-    val x = enters(a, b, t, unit)
-    val y = enters(b, a, t, unit)
-    ofFirst = x <= y
-    return Math.min(x, y)
-  }
-  private fun enters(a : Shape2D, b : Shape2D, from : float, unit : float) : float {
-    val p = a.body
-    val q = b.body
-    val vx = p.goX - q.goX
-    val vy = p.goY - q.goY
-    if (vx == 0.0 and vy == 0.0 and p.goTurn == 0.0 and q.goTurn == 0.0) { return 2.0 }
-    look(a, b, from)
-    val gap = distance - b.outline.radius
-    // In it already: that is for their contacts to put right.
-    if (gap <= 0.0) { return 2.0 }
-    // The core as big as there is room for, so that it is never at the other as it sets out.
-    val core = Math.min(0.75 * a.thin, gap / 2)
-    val target = b.outline.radius + core
-    val tolerance = Math.min(0.0005 * unit, core / 4)
-    val swingP = Math.abs(p.goTurn) * Math.hypot(armX, armY)
-    val fastest = Math.sqrt(vx * vx + vy * vy) + swingP
-    var t = from
-    for (round in 0..<64) {
-      val far = distance
-      if (far <= target + tolerance) { return t }
-      // How fast it may come nearer at most, the way to it as it is now. Of what turns, no more can meet the core than
-      // what is as near its centre as the core gets.
-      val swing = swingP + Math.abs(q.goTurn) * Math.min(q.reach, Math.sqrt(besideX * besideX + besideY * besideY) + fastest * (1.0 - t) + a.thin)
-      val closing = vx * wayX + vy * wayY + swing
-      if (closing <= 0.0) { return 2.0 }
-      t += (far - target) / closing
-      if (t >= 1.0) { return 2.0 }
-      look(a, b, t)
-    }
-    return t
-  }
-
-  // Where the core of `a` is at `t` from its own body's centre (arm) and from b's (beside), and how far it is from `b` and
-  // the way there: 0 and none where it is in it. `b` is left where it was as the step began, unturned, and the core put
-  // where `b` sees it.
-  private var armX = 0.0
-  private var armY = 0.0
-  private var besideX = 0.0
-  private var besideY = 0.0
-  private var wayX = 0.0
-  private var wayY = 0.0
-  private var distance = 0.0
-  private fun look(a : Shape2D, b : Shape2D, t : float) {
-    val p = a.body
-    val q = b.body
-    val d = p.d
-    val i = p.at
-    val j = q.at
-    val u = p.world.spans
-    val cx = u[a.id * 7 + 5]
-    val cy = u[a.id * 7 + 6]
-    val dp = t - p.pathT
-    val dq = t - q.pathT
-    val turnP = p.pathTurn + p.goTurn * dp
-    val turnQ = q.pathTurn + q.goTurn * dq
-    var x = d[i] + cx * d[i + 3] - cy * d[i + 4] - d[i + 5]
-    var y = d[i + 1] + cx * d[i + 4] + cy * d[i + 3] - d[i + 6]
-    if (turnP != 0.0) {
-      val c = Math.cos(turnP)
-      val s = Math.sin(turnP)
-      val z = x * c - y * s
-      y = x * s + y * c
-      x = z
-    }
-    armX = x
-    armY = y
-    x += d[i + 5] + p.pathX + p.goX * dp - d[j + 5] - q.pathX - q.goX * dq
-    y += d[i + 6] + p.pathY + p.goY * dp - d[j + 6] - q.pathY - q.goY * dq
-    besideX = x
-    besideY = y
-    // How far `b` is turned, in all.
-    var c = d[j + 3]
-    var s = d[j + 4]
-    if (turnQ != 0.0) {
-      val more = Math.cos(turnQ)
-      val e = Math.sin(turnQ)
-      val z = c * more - s * e
-      s = s * more + c * e
-      c = z
-    }
-    val o = p.world.shapeOf
-    from(p.world.outlines, p.world.outWays, o[b.id * 6 + 4], o[b.id * 6 + 5] * 2, x * c + y * s + d[j + 16], y * c - x * s + d[j + 17])
-    x = wayX * c - wayY * s
-    wayY = wayX * s + wayY * c
-    wayX = x
-  }
-  // From (x, y) to the outline whose corners and ways out are `size` numbers in `l` and `w` from `start` on.
-  private fun from(l : List<float>, w : List<float>, start : int, size : int, x : float, y : float) {
-    var least = 1e300
-    var toX = 0.0
-    var toY = 0.0
-    var outside = size <= 4
-    var j = start + size - 2
-    var k = start
-    val end = start + size
-    while (k < end) {
-      // The edge from corner j to corner k; its way out is j's.
-      val ex = l[k] - l[j]
-      val ey = l[k + 1] - l[j + 1]
-      var px = l[j] - x
-      var py = l[j + 1] - y
-      if (px * w[j] + py * w[j + 1] < 0.0) { outside = true }
-      val along = -(px * ex + py * ey)
-      val whole = ex * ex + ey * ey
-      if (along > 0.0) {
-        val part = along < whole ? along / whole : 1.0
-        px += ex * part
-        py += ey * part
-      }
-      val far = px * px + py * py
-      if (far < least) {
-        least = far
-        toX = px
-        toY = py
-      }
-      j = k
-      k += 2
-    }
-    val far = outside ? Math.sqrt(least) : 0.0
-    distance = far
-    wayX = far > 0.0 ? toX / far : 0.0
-    wayY = far > 0.0 ? toY / far : 0.0
+  private fun reachTime(at : int, t : float) {
+    val w = ways
+    val d = t - w[at + 3]
+    w[at + 4] += w[at] * d
+    w[at + 5] += w[at + 1] * d
+    w[at + 6] += w[at + 2] * d
+    w[at + 3] = t
   }
 }
