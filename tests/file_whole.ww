@@ -1,0 +1,201 @@
+// A file written whole or not at all (o-snipsport-atomic): writeText and writeBytes with
+// `whole` leave a path holding all it held before or all of what is written, whatever fails:
+// written to a file beside it, put on the disk and moved over it in one step. Snips' tests of its
+// AtomicWrite first; then what the new file keeps of the old one, links, what fails in a sandbox,
+// and a program stopped in the middle of its writing.
+// Why a write was refused.
+inline fun failing(what : () -> unit) : string {
+  try { what() } catch (e : NoSuchFileException) { return "not there" } catch (e : AccessDeniedException) { return "not allowed" } catch (e : IOException) { return "no" }
+  return "written"
+}
+
+val command = Process.currentCommand()
+if (Program.environment["WW_FILE_WHOLE_CHILD"] == "limited") {
+  // Where the system lets no file be this large: it fails part of the way.
+  println(failing { FilePath(Program.arguments[0]).writeText("x".repeat(3000000), whole = true) } != "written")
+} else if (Program.environment["WW_FILE_WHOLE_CHILD"] != null) {
+  // Writes the file whole again and again, all "a" or all "b", until it is stopped (20 s at most).
+  val file = FilePath(Program.arguments[0])
+  val texts = ["a".repeat(3000000), "b".repeat(2000000)]
+  val until = Instant.now() + 20.seconds
+  var i = 0
+  while (Instant.now() < until) {
+    file.writeText(texts[i % 2], whole = true)
+    if (i == 0) { println("started"); flush() }
+    i++
+  }
+} else {
+  val dir = FilePath.createTempDirectory("filewhole")
+  val windows = System.os == OperatingSystem.windows
+  fun names(d : FilePath) : List<string> throws IOException => d.list().map { it.name }.sorted()
+
+  // Written, and written over what is there, longer or shorter; nothing left beside it; the bytes
+  // as they are, the text in the charset asked for.
+  val doc = FilePath(dir, "doc.html")
+  doc.writeText("hello, a longer text", whole = true)
+  println(doc.readText())   // expect: hello, a longer text
+  doc.writeText("héllo ✓", whole = true)
+  println(doc.readText(), doc.size(), names(dir))   // expect: héllo ✓ 10 ["doc.html"]
+  doc.writeText("é", Charset.latin1, whole = true)
+  println(doc.readBytes())   // expect: Bytes[233]
+  val all = Bytes(256)
+  for (i in 0..<256) { all[i] = i.toByte() }
+  doc.writeBytes(all, whole = true)
+  println(doc.readBytes() == all, names(dir))   // expect: true ["doc.html"]
+  doc.writeText("", whole = true)
+  println(doc.size())   // expect: 0
+
+  // A name as long as names may be, and a path past Windows' 260 characters.
+  val long = FilePath(dir, "é".repeat(120) + ".txt")
+  long.writeText("long", whole = true)
+  long.writeText("long again", whole = true)
+  println(long.readText())   // expect: long again
+  long.delete()
+  val deep = FilePath(dir, "d".repeat(100) + FilePath.separator + "e".repeat(100) + FilePath.separator + "f".repeat(100))
+  deep.mkdir()
+  FilePath(deep, "x.txt").writeText("deep", whole = true)
+  println(FilePath(deep, "x.txt").readText(), names(deep))   // expect: deep ["x.txt"]
+
+  // The file it was is another file now: a hard link to it keeps the old text.
+  doc.writeText("old", whole = true)
+  val other = FilePath(dir, "other.html")
+  other.createLink(doc)
+  val before = doc.info()
+  doc.writeText("new", whole = true)
+  println(doc.readText(), other.readText(), doc.info().isSameFile(before))   // expect: new old false
+  // Written in place (no `whole`), the two stay one.
+  other.delete()
+  other.createLink(doc)
+  doc.writeText("both")
+  println(other.readText())   // expect: both
+  other.delete()
+
+  // It keeps what the old one had: when it was made and its attributes on Windows (hidden here),
+  // its bits elsewhere; `permissions` given are the ones it has.
+  if (windows) { Process.run("attrib", "+h", doc.text) } else { doc.setPermissions(0o640) }
+  val was = doc.info()
+  Thread.sleep(30.milliseconds)
+  doc.writeText("kept", whole = true)
+  val now = doc.info()
+  println(doc.readText(), windows ? now.created == was.created : now.permissions == 0o640,
+          windows ? now.windowsAttributes == was.windowsAttributes and (now.windowsAttributes & 2) != 0 : now.userId == was.userId and now.groupId == was.groupId,
+          now.lastModified > was.lastModified)   // expect: kept true true true
+  // On Windows its access list, entry for entry, those from its folder too (icacls writes them).
+  fun accessList(f : FilePath) : List<string> =>
+    Process.run("icacls", f.text, timeout = 30.seconds).output.lines().filter { it.contains(":(") }.map { it.replace(f.text, "").trim() }
+  val key = FilePath(dir, "server.key")
+  key.writeText("secret", permissions = 0o600)
+  val listBefore = windows ? accessList(key) : []
+  key.writeText("secret 2", whole = true)
+  println(key.readText(), windows ? accessList(key) == listBefore and listBefore.size == 1 : (key.info().permissions & 0o777) == 0o600)   // expect: secret 2 true
+  if (windows) { Process.run("icacls", doc.text, "/grant", "*S-1-1-0:(R)") }
+  val granted = windows ? accessList(doc) : []
+  doc.writeText("granted", whole = true)
+  println(!windows or accessList(doc) == granted and granted.size > 1)   // expect: true
+  // New, with permissions, and over a file that had others.
+  val made = FilePath(dir, "made.key")
+  made.writeText("k", permissions = 0o600, whole = true)
+  println(windows ? accessList(made).size == 1 : (made.info().permissions & 0o777) == 0o600)   // expect: true
+  made.writeBytes("k2".toBytes(), permissions = 0o644, whole = true)
+  println(made.readText(), windows ? accessList(made).size > 1 : (made.info().permissions & 0o777) == 0o644)   // expect: k2 true
+
+  // One that may not be written is not replaced; nor a directory; a folder that is not there is
+  // not made.
+  val sealed = FilePath(dir, "sealed.txt")
+  sealed.writeText("sealed", permissions = 0o444, whole = true)
+  println(failing { sealed.writeText("broken", whole = true) }, sealed.readText())   // expect: not allowed sealed
+  sealed.setPermissions(0o644)
+  println(failing { FilePath(dir, "none/x.txt").writeText("x", whole = true) }, FilePath(dir, "none").exists())   // expect: not there false
+  println(failing { deep.writeText("x", whole = true) }, deep.isDirectory())   // expect: no true
+
+  // Open elsewhere: at a position (which lets it be replaced) the old text is still read; as a
+  // stream, on Windows, it lets no one replace it, and the write fails with nothing changed.
+  doc.writeText("old text", whole = true)
+  val held = RandomAccessFile(doc)
+  doc.writeText("new", whole = true)
+  println(held.readAt(0, 100) == "old text".toBytes(), doc.readText())   // expect: true new
+  held.close()
+  val reader = doc.reader()
+  val refused = failing { doc.writeText("newer", whole = true) }
+  println(windows ? refused != "written" and doc.readText() == "new" : refused == "written" and doc.readText() == "newer")   // expect: true
+  reader.close()
+
+  // Through a link, to the file it names (where links may be made: on Windows not by everyone).
+  val link = FilePath(dir, "link.html")
+  try {
+    link.createSymbolicLink("doc.html")
+    link.writeText("through", whole = true)
+    println(link.isSymbolicLink(), doc.readText())
+  } catch (e : IOException) { println("true through") }   // expect: true through
+  println(names(dir).filter { it.endsWith(".tmp") })   // expect: []
+
+  // Failing part of the way on the real disk (elsewhere than on Windows, a program may be let make
+  // no large file): what was there is as it was, and nothing is beside it.
+  var kept = true
+  if (!windows and command.size >= 2 and FilePath(command[0]).nameWithoutExtension == "ww") {
+    doc.writeText("before it", whole = true)
+    val limited = Process.run(["sh", "-c", "trap '' XFSZ; ulimit -f 500; exec \"\$0\" \"\$@\""] + command + [doc.text], environment = {"WW_FILE_WHOLE_CHILD": "limited"})
+    kept = limited.output.trim() == "true" and doc.readText() == "before it" and names(dir).filter { it.endsWith(".tmp") }.isEmpty()
+  }
+  println(kept)   // expect: true
+
+  // Stopped in the middle of it, at whatever moment: all of one text or all of the other.
+  if (command.size < 2 or FilePath(command[0]).nameWithoutExtension != "ww") {
+    println("stopped: whole each time")
+  } else {
+    var whole = 0
+    for (round in 0..<6) {
+      val file = FilePath(dir, "stopped$round.txt")
+      val writing = Process(command + [file.text], environment = {"WW_FILE_WHOLE_CHILD": "1"})
+      writing.output.readLine()
+      Thread.sleep((10 + round * 17).milliseconds)
+      writing.kill()
+      writing.waitFor()
+      val text = file.readText()
+      if (text == "a".repeat(3000000) or text == "b".repeat(2000000)) { whole++ }
+    }
+    println(whole == 6 ? "stopped: whole each time" : "stopped: whole $whole of 6 times")
+  }
+  // expect: stopped: whole each time
+  dir.deleteRecursively()
+
+  // What fails in a sandbox: the disk full (both are on it until the move), the writing part of
+  // the way, the move; each leaves what was there and nothing beside it.
+  Sandbox.run(diskSize = 100) {
+    FilePath("/data").mkdir()
+    val f = FilePath("/data/doc.txt")
+    f.writeText("precious" + ".".repeat(52), whole = true)
+    try { f.writeText("x".repeat(60), whole = true) } catch (e : IOException) { println(e.message!!.lower().contains("no space")) }   // expect: true
+    println(f.readText()[..<8], f.size(), names(FilePath("/data")))   // expect: precious 60 ["doc.txt"]
+    f.writeText("x".repeat(40), whole = true)
+    println(f.size())   // expect: 40
+  }
+  Sandbox.run {
+    FilePath("/data").mkdir()
+    val f = FilePath("/data/doc.txt")
+    f.writeText("precious")
+    faults.add(Fault.write("/data/doc.txt", after = 3))
+    try { f.writeText("half of it", whole = true) } catch (e : IOException) { println(e.message) }
+    // expect: cannot write file '/data/doc.txt': the device is not ready
+    println(f.readText(), names(FilePath("/data")))   // expect: precious ["doc.txt"]
+    // In place, the same leaves a part.
+    try { f.writeText("half of it") } catch (e : IOException) { println(f.readText()) }   // expect: hal
+  }
+  Sandbox.run {
+    val f = FilePath("/doc.txt")
+    f.writeText("precious")
+    f.setWritable(false)
+    try { f.writeText("new", whole = true) } catch (e : AccessDeniedException) { println(f.readText()) }   // expect: precious
+    f.setWritable(true)
+    faults.add(Fault.move("/doc.txt"))
+    try { f.writeBytes("new".toBytes(), whole = true) } catch (e : IOException) { println(f.readText()) }   // expect: precious
+    // Through a link, to the file it names: the link is still one; a hard link keeps the old text.
+    val real = FilePath("/real.txt")
+    real.writeText("one")
+    FilePath("/hard.txt").createLink(real)
+    val link = FilePath("/link.txt")
+    link.createSymbolicLink(real)
+    link.writeText("two", whole = true)
+    println(link.isSymbolicLink(), real.readText(), FilePath("/hard.txt").readText())   // expect: true two one
+  }
+}

@@ -36,6 +36,133 @@ private const maxUndoHistory = 200
 // One edit of a text: the revision it made, how many characters at the text's start it left as they
 // were, and how many at its end.
 internal value TextEdit(val revision : int, val kept : int, val keptEnd : int)
+
+// A text and all that goes with it, as it was at a step to undo or redo.
+private class TextState(val text : string, val caret : int, val anchor : int, val runs : view List<StyleRun>, val objects : view List<string>)
+
+// A TextState kept as what differs from the one after it: `part` in place of what is there
+// between the first `kept` characters and the last `keptEnd`; and so of the runs, the last
+// `runsEnd` of them moved by as much as the texts' sizes differ.
+private class TextDifference(val kept : int, val keptEnd : int, val part : string, val caret : int, val anchor : int,
+                             val runsStart : int, val runsEnd : int, val runsPart : view List<StyleRun>, val objects : view List<string>) {
+  // The state it was made of, from the one after it.
+  fun from(next : TextState) : TextState {
+    val text = next.text[0..<kept] + part + next.text[next.text.size - keptEnd..]
+    val moved = text.size - next.text.size
+    var runs = next.runs
+    val n = runs.size
+    if (!(runsPart.isEmpty() and runsStart + runsEnd == n and (moved == 0 or runsEnd == 0))) {
+      val made : List<StyleRun> = []
+      for (i in 0..<runsStart) { made.add(runs[i]) }
+      made.addAll(runsPart)
+      for (i in n - runsEnd..<n) {
+        val r = runs[i]
+        made.add(moved == 0 ? r : StyleRun(r.start + moved, r.end + moved, r.color))
+      }
+      runs = made
+    }
+    return TextState(text, caret, anchor, runs, objects)
+  }
+}
+
+// The steps there are to undo, or to redo: the newest whole, each other as what differs from the
+// one after it, so that 200 steps in a large text take what they changed and one copy of it.
+// (JadeUI keeps a whole copy at each.)
+private class TextSteps {
+  // The newest step, or null where there is none.
+  var newest : TextState? = null
+    private set
+  // How much of the newest's text is as it is in the text now: its first characters and its last.
+  var kept = 0
+    private set
+  var keptEnd = 0
+    private set
+  private val older : List<TextDifference> = []
+
+  val size : int
+    get() => newest == null ? 0 : older.size + 1
+
+  // `state` is the newest from here on, what the text is now differing from it past its first
+  // `kept` characters and before its last `keptEnd` (by default not at all).
+  fun push(state : TextState, kept : int = int.maxValue, keptEnd : int = int.maxValue) {
+    val last = newest
+    if (last != null) { older.add(difference(last, state)) }
+    newest = state
+    this.kept = kept
+    this.keptEnd = keptEnd
+  }
+
+  // The newest gone, the one before it whole in its place.
+  fun pop() {
+    val was = newest
+    if (was == null) { return }
+    val d = older.removeLastOrNull()
+    if (d == null) {
+      newest = null
+      return
+    }
+    newest = d.from(was)
+    kept = d.kept
+    keptEnd = d.keptEnd
+  }
+
+  // The text now was changed, all but its first `start` characters and its last `end`.
+  fun touched(start : int, end : int) {
+    kept = Math.min(kept, start)
+    keptEnd = Math.min(keptEnd, end)
+  }
+
+  fun dropOldest() {
+    if (older.isNotEmpty()) { older.removeAt(0) } else { newest = null }
+  }
+  fun clear() {
+    older.clear()
+    newest = null
+  }
+
+  // What the newest, `old`, differs by from `next`, the text now.
+  private fun difference(old : TextState, next : TextState) : TextDifference {
+    val start = Math.min(kept, next.text.size)
+    val end = Math.min(keptEnd, next.text.size - start)
+    val moved = next.text.size - old.text.size
+    val a = old.runs
+    val b = next.runs
+    val most = Math.min(a.size, b.size)
+    var first = 0
+    var last = 0
+    if (a === b and moved == 0) {
+      first = most
+    } else {
+      while (first < most and a[first] == b[first]) { first += 1 }
+      while (last < most - first and movedBy(a[a.size - 1 - last], b[b.size - 1 - last], moved)) { last += 1 }
+    }
+    return TextDifference(start, end, old.text[start..<old.text.size - end], old.caret, old.anchor,
+                          first, last, a[first..<a.size - last].toList(), old.objects)
+  }
+  private fun movedBy(a : StyleRun, b : StyleRun, by : int) : bool => a.start + by == b.start and a.end + by == b.end and a.color == b.color
+}
+
+// How many characters two texts have the same at their start; and at their end, `most` at most.
+// (By halves, each compared at once: a text of millions is read as fast as it is copied.)
+private fun sameStart(a : string, b : string) : int {
+  var same = 0
+  var most = Math.min(a.size, b.size)
+  while (same < most) {
+    val mid = (same + most + 1) / 2
+    if (a[same..<mid] == b[same..<mid]) { same = mid } else { most = mid - 1 }
+  }
+  return same
+}
+private fun sameEnding(a : string, b : string, most : int) : int {
+  var same = 0
+  var top = most
+  while (same < top) {
+    val mid = (same + top + 1) / 2
+    if (a[a.size - mid..<a.size - same] == b[b.size - mid..<b.size - same]) { same = mid } else { top = mid - 1 }
+  }
+  return same
+}
+
 private const typing = "typing"         // what a run of characters typed one at a time merges under
 private const deleting = "deleting"     // and a run of single deletions
 
@@ -126,10 +253,11 @@ class SharedTextModel {
   // The text itself was changed: from `start` the part up to `oldEnd` became the part up to
   // `newEnd`, all else as it was.
   private fun edited(value : string, start : int, oldEnd : int, newEnd : int) {
-    val before = content.size
+    val keptEnd = content.size - oldEnd
     content = value
     revision += 1
-    edits.add(TextEdit(revision, start, before - oldEnd))
+    undos.touched(start, keptEnd)
+    edits.add(TextEdit(revision, start, keptEnd))
     if (edits.size > 16) { edits.removeAt(0) }
   }
 
@@ -159,7 +287,12 @@ class SharedTextModel {
   fun setText(value : string, objects : view List<string> = []) {
     recordEdit(null)
     val (t, o) = reconcile(value, objects)
-    edited(t, 0, content.size, t.size)
+    // Only the part that is another is changed, so that a step to undo keeps no more; with
+    // pictures all of it is, as one may be another under the same character.
+    val words = o.isEmpty() and objectTags.isEmpty()
+    val same = words ? sameStart(content, t) : 0
+    val sameEnd = words ? sameEnding(content, t, Math.min(content.size, t.size) - same) : 0
+    edited(t, same, content.size - sameEnd, t.size - sameEnd)
     objectTags = o
     caret = t.size
     anchor = caret
@@ -493,10 +626,8 @@ class SharedTextModel {
 
   // ---- Undo and redo ----
 
-  // A whole copy of the text and all that goes with it, at each step (as JadeUI keeps).
-  private class Edit(val text : string, val caret : int, val anchor : int, val runs : view List<StyleRun>, val objects : view List<string>)
-  private val undos : List<Edit> = []
-  private val redos : List<Edit> = []
+  private val undos = TextSteps()
+  private val redos = TextSteps()
   private var mergeToken : string? = null
   private var inCompound = false
 
@@ -516,40 +647,45 @@ class SharedTextModel {
   }
 
   val canUndo : bool
-    get() => undos.isNotEmpty()
+    get() => undos.newest != null
   val canRedo : bool
-    get() => redos.isNotEmpty()
+    get() => redos.newest != null
 
-  private fun snapshot() : Edit => Edit(content, caret, anchor, styleRuns, objectTags)
+  private fun now() : TextState => TextState(content, caret, anchor, styleRuns, objectTags)
 
   // Keeps a step to undo before a change; changes one after another under the same `merge`
   // make one step.
   private fun recordEdit(merge : string?) {
     if (inCompound) { return }           // the compound edit around it kept one already
-    if (!(merge != null and merge == mergeToken and undos.isNotEmpty())) {
-      undos.add(snapshot())
-      while (undos.size > maxUndoHistory) { undos.removeAt(0) }
+    if (!(merge != null and merge == mergeToken and undos.newest != null)) {
+      undos.push(now())
+      if (undos.size > maxUndoHistory) { undos.dropOldest() }
     }
     redos.clear()
     mergeToken = merge
   }
 
   fun undo() {
-    val prev = undos.removeLastOrNull()
-    if (prev == null) { return }
-    redos.add(snapshot())
-    restore(prev)
+    stepTo(undos, redos)
   }
 
   fun redo() {
-    val next = redos.removeLastOrNull()
-    if (next == null) { return }
-    undos.add(snapshot())
-    restore(next)
+    stepTo(redos, undos)
   }
 
-  private fun restore(e : Edit) {
-    edited(e.text, 0, content.size, e.text.size)
+  // The text as the newest step of `from` keeps it, what it is now kept as a step of `to`: only
+  // the stretch that differs is changed, which is all the views redo.
+  private fun stepTo(from : TextSteps, to : TextSteps) {
+    val e = from.newest
+    if (e == null) { return }
+    val start = Math.min(from.kept, content.size)
+    val end = Math.min(from.keptEnd, content.size - start)
+    from.pop()
+    to.push(now(), start, end)
+    content = e.text
+    revision += 1
+    edits.add(TextEdit(revision, start, end))
+    if (edits.size > 16) { edits.removeAt(0) }
     caret = e.caret
     anchor = e.anchor
     styleRuns = e.runs

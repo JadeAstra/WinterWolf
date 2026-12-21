@@ -1558,6 +1558,7 @@ struct FileJob {
     Charset charset = Charset::Utf8;  // what text read is in (D127)
     bool markIfNew = false;           // text appended in Charset.utf16: a byte order mark only where the file is empty (G53)
     int permissions = -1;             // written with these bits (part 4: writeText(permissions = 0o600)), or as it comes
+    bool whole = false;               // written whole or not at all: writeText(whole = true)
 };
 
 // A sandbox says why (M6.6.2); the system's message stays as it was, which says nothing more.
@@ -1575,8 +1576,9 @@ void writeWhole(FileJob& job, bool append) {
         const auto size = job.host->size(job.path);
         if (!size || *size == 0) job.data.insert(0, "\xFE\xFF", 2);
     }
-    if (const std::error_code ec = job.permissions >= 0 ? job.host->writeWholeWith(job.path, job.data, job.permissions)
-                                                        : job.host->writeWhole(job.path, job.data, append)) {
+    if (const std::error_code ec = job.whole              ? job.host->writeReplacing(job.path, job.data, job.permissions)
+                                   : job.permissions >= 0 ? job.host->writeWholeWith(job.path, job.data, job.permissions)
+                                                          : job.host->writeWhole(job.path, job.data, append)) {
         job.error = "cannot write file '" + job.path + "'" + because(*job.host, ec);
         job.why = ec;
     }
@@ -1611,11 +1613,12 @@ int permissionBits(VM& vm, Value given) {
     return static_cast<int>(bits);
 }
 
-Value writeFile(VM& vm, Value path, Value content, bool bytesOnly, bool append, Value charset = Value::null(), Value permissions = Value::null()) {
+Value writeFile(VM& vm, Value path, Value content, bool bytesOnly, bool append, Value charset = Value::null(), Value permissions = Value::null(), Value whole = Value::null()) {
     auto job = std::make_shared<FileJob>();
     job->host = vm.currentHostShared();
     job->path = vm.toStr(path, "file path");
     if (!permissions.isNull()) job->permissions = permissionBits(vm, permissions);
+    job->whole = whole.truthy();
     if (content.isObjType(ObjType::Bytes)) {
         job->data.assign(asBytes(content)->data.begin(), asBytes(content)->data.end());
     } else if (bytesOnly) {
@@ -1652,13 +1655,13 @@ void registerFiles(VM& vm) {
     };
 
     def("read", 1, 2, [](VM& vm, int argc, Value* args) -> Value { return readFile(vm, args[0], false, argc > 1 ? args[1] : Value::null()); });
-    def("write", 2, 4, [](VM& vm, int argc, Value* args) -> Value {
-        return writeFile(vm, args[0], args[1], false, false, argc > 2 ? args[2] : Value::null(), argc > 3 ? args[3] : Value::null());
+    def("write", 2, 5, [](VM& vm, int argc, Value* args) -> Value {
+        return writeFile(vm, args[0], args[1], false, false, argc > 2 ? args[2] : Value::null(), argc > 3 ? args[3] : Value::null(), argc > 4 ? args[4] : Value::null());
     });
     def("append", 2, 3, [](VM& vm, int argc, Value* args) -> Value { return writeFile(vm, args[0], args[1], false, true, argc > 2 ? args[2] : Value::null()); });
     def("readBytes", 1, 1, [](VM& vm, int, Value* args) -> Value { return readFile(vm, args[0], true); });
-    def("writeBytes", 2, 3, [](VM& vm, int argc, Value* args) -> Value {
-        return writeFile(vm, args[0], args[1], true, false, Value::null(), argc > 2 ? args[2] : Value::null());
+    def("writeBytes", 2, 4, [](VM& vm, int argc, Value* args) -> Value {
+        return writeFile(vm, args[0], args[1], true, false, Value::null(), argc > 2 ? args[2] : Value::null(), argc > 3 ? args[3] : Value::null());
     });
     def("appendBytes", 2, 2, [](VM& vm, int, Value* args) -> Value { return writeFile(vm, args[0], args[1], true, true); });
 

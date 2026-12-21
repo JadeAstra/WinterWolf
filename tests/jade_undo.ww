@@ -1,0 +1,116 @@
+// Undo and redo kept as what each step changed (o-m7-undo): against whole copies of the text, its
+// caret, selection, colours and pictures, through edits of every kind made at random; what 200
+// steps in a large text take; and what a view is told changed as one is undone.
+import Jade.*
+
+value Whole(val text : string, val caret : int, val anchor : int, val runs : List<StyleRun>, val objects : List<string>)
+fun whole(m : SharedTextModel) : Whole => Whole(m.text, m.caret, m.anchor, m.styleRuns.toList(), m.objectTags.toList())
+
+val colors = [Color.red, Color.green, Color.blue]
+// The same rolls each run: from 0 up to `n`, not included.
+var state = 1
+fun roll(n : int) : int {
+  state = (state * 1103515245 + 12345) % 2147483648
+  return state / 65536 % n
+}
+var checked = 0
+var wrong = 0
+for (seed in 1..60) {
+  state = seed * 7919
+  val m = SharedTextModel("The first line\nthe sécond ✓\n\tand a third 𝄞 one\n")
+  // The states before each step, and those undone, whole: what the model's own steps must give.
+  val undos : List<Whole> = []
+  val redos : List<Whole> = []
+  fun step(edit : () -> unit) {
+    val before = whole(m)
+    edit()
+    undos.add(before)
+    if (undos.size > 200) { undos.removeAt(0) }
+    redos.clear()
+  }
+  fun same() {
+    checked++
+    if (m.canUndo != undos.isNotEmpty() or m.canRedo != redos.isNotEmpty()) { wrong++ }
+  }
+  for (i in 0..<150) {
+    // Where the next edit is; a move ends a run of typing.
+    if (roll(3) == 0) { m.select(roll(m.length + 1), roll(m.length + 1)) } else { m.moveCaret(roll(m.length + 1)) }
+    val k = roll(14)
+    if (k == 0) { step { m.insert("x") } }
+    else if (k == 1) { step { m.insert("several wörds\nand a line") } }
+    else if (k == 2 and !m.hasSelection) { step { for (c in "typed") { m.insert(c.toString()) } } }
+    else if (k == 3 and (m.hasSelection or m.caret > 0)) { step { m.deleteBackward() } }
+    else if (k == 4 and (m.hasSelection or m.caret < m.length)) { step { m.deleteForward() } }
+    else if (k == 5) { step { m.insertObject("p$i.png") } }
+    else if (k == 6) { step { m.insertStyled("coloured", [StyleRun(0, 4, colors[i % 3]), StyleRun(2, 8, Color.black)]) } }
+    else if (k == 7) { step { m.insertRich("a￼b￼", [StyleRun(1, 3, colors[i % 3])], ["q$i.png", "r$i.png"]) } }
+    else if (k == 8) { step { m.compoundEdit { m.moveCaret(0); m.insert("  "); m.moveCaret(m.length); m.insert("!"); m.deleteBackward() } } }
+    else if (k == 9 and i % 3 == 0) { step { m.setText(m.text.replace("line", "LINE"), m.objectTags) } }
+    else if (k == 10 and !m.hasSelection and m.caret > 3) { step { m.deleteBackward(); m.deleteBackward(); m.deleteBackward() } }
+    // The program's own colours put in place of all, as a lexer does: no step.
+    else if (k == 11) { m.setStyleRuns((0..<m.length / 5).map { StyleRun(it * 5, it * 5 + 3, colors[it % 3]) }) }
+    else {
+      // Some steps back, and some of them on again.
+      for (n in 0..<roll(8)) {
+        if (undos.isEmpty()) { break }
+        redos.add(whole(m))
+        m.undo()
+        val want = undos.removeLast()
+        if (whole(m) != want) { wrong++ }
+        same()
+      }
+      for (n in 0..<roll(8)) {
+        if (redos.isEmpty()) { break }
+        undos.add(whole(m))
+        m.redo()
+        val want = redos.removeLast()
+        if (whole(m) != want) { wrong++ }
+        same()
+      }
+    }
+    same()
+  }
+  // All the way back, and all the way on.
+  val end = whole(m)
+  var count = 0
+  while (m.canUndo and undos.isNotEmpty()) {
+    redos.add(whole(m))
+    m.undo()
+    if (whole(m) != undos.removeLast()) { wrong++ }
+    count++
+  }
+  for (n in 0..<count) {
+    undos.add(whole(m))
+    m.redo()
+    if (whole(m) != redos.removeLast()) { wrong++ }
+  }
+  if (whole(m) != end) { wrong++ }
+  same()
+}
+println(checked > 5000, wrong)   // expect: true 0
+
+// Large: 200 steps in a text of 2 million characters under 20,000 colours take what they changed
+// (whole copies of the text alone are 400 MB); and all of them undone give the text back.
+val line = "a line of forty characters, all of them\n"
+val large = SharedTextModel(line.repeat(50000))
+large.setStyleRuns((0..<20000).map { StyleRun(it * 40, it * 40 + 6, colors[it % 3]) })
+val first = whole(large)
+Program.collectGarbage()
+val before = Program.memoryUsed
+for (i in 0..<200) {
+  large.moveCaret(i * 9000)
+  large.insert("w")
+}
+Program.collectGarbage()
+val taken = Program.memoryUsed - before
+println(taken < 20000000 ? "200 steps take little" : "200 steps take $taken bytes")   // expect: 200 steps take little
+while (large.canUndo) { large.undo() }
+println(large.text == first.text, large.styleRuns == first.runs)   // expect: true true
+
+// A program that sets a text little changed keeps no more of it either, and one just the same.
+large.setText(first.text.replace("forty characters, all of them\na", "forty characters, all of them\nA"))
+large.setText(large.text)
+for (i in 0..<100) { large.setText(large.text[0..<1000000] + "$i" + large.text[1000000..]) }
+Program.collectGarbage()
+val set = Program.memoryUsed - before
+println(set < 30000000 ? "nor 100 texts set" : "100 texts set take $set bytes")   // expect: nor 100 texts set

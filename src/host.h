@@ -77,6 +77,15 @@ public:
         if (std::error_code ec = writeWhole(path, data, false)) return ec;
         return setPermissions(path, permissions, true, true);
     }
+    // A whole file written so that at every moment, whatever fails, the path holds all of what it
+    // held or all of `data` (writeText(whole = true)): made beside it under another name, put on
+    // the disk, then moved over it in one step; what was made is removed where anything fails.
+    // Through links, as a write in place goes. A file that was there leaves the new one its
+    // permissions: on Windows its access list, attributes and time of making; elsewhere its bits,
+    // and its owner, group and extended attributes where the system allows it. `permissions`, not
+    // -1, as writeWholeWith's. One that could not be written in place (read-only) is an error
+    // here too; what is no file (a pipe, a device) is written as it is.
+    virtual std::error_code writeReplacing(const std::string& path, const std::string& data, int permissions) = 0;
 
     virtual bool exists(const std::string& path) = 0;
     virtual bool isFile(const std::string& path) = 0;

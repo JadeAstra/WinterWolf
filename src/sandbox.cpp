@@ -391,6 +391,38 @@ public:
         file->modified = nowNanoseconds();
         return failing != nullptr ? faultError(*failing) : std::error_code();
     }
+    // Another file under the name, as moving one over it leaves (a name given the old one by a hard
+    // link keeps it); a fault of writing the path, or of moving it, leaves what was there.
+    std::error_code writeReplacing(const std::string& path, const std::string& data, int permissions) override {
+        {
+            std::lock_guard<std::mutex> hold(mutex_);
+            if (const SandboxFault* fault = faultFor("open", path)) return faultError(*fault);
+            std::vector<std::string> names;
+            std::error_code ec;
+            if (!resolve(path, true, names, ec)) return ec;
+            std::string last;
+            Node* parent = parentOf(names, last, ec);
+            if (parent == nullptr) return ec;
+            auto existing = parent->children.find(keyOf(last));
+            const Node* there = existing != parent->children.end() ? existing->second.node.get() : nullptr;
+            if (there != nullptr && there->directory) return errc(std::errc::is_a_directory);
+            if (there != nullptr && !there->writable) return errc(std::errc::permission_denied);
+            if (const SandboxFault* fault = faultFor("write", path); fault != nullptr && static_cast<int64_t>(data.size()) > fault->after)
+                return faultError(*fault);
+            if (data.size() > kMostFileBytes) return errc(std::errc::file_too_large);
+            // Both are on the disk until the new one is moved over the old.
+            if (!roomFor(static_cast<int64_t>(data.size()))) return errc(std::errc::no_space_on_device);
+            if (const SandboxFault* fault = faultFor("move", path)) return faultError(*fault);
+            auto made = std::make_shared<Node>();
+            made->data = data;
+            made->modified = nowNanoseconds();
+            Child& slot = parent->children[keyOf(last)];
+            if (slot.node != nullptr) unnamed(*slot.node);
+            else slot.name = last;
+            slot.node = std::move(made);
+        }
+        return permissions >= 0 ? setPermissions(path, permissions, true, true) : std::error_code();
+    }
 
     bool exists(const std::string& path) override {
         std::lock_guard<std::mutex> hold(mutex_);

@@ -392,6 +392,11 @@ Java's "UTF-16"), and so do
 for is written as `?`, and bytes that spell no character are read as U+FFFD, but for half a UTF-16
 pair alone, which is kept (`charKeepingSurrogate`) and written back as itself. On Windows a file name may hold such a half too, and comes back with it kept; on Linux and macOS a name, an argument or a variable may hold bytes that are not UTF-8, each kept as U+DC80 to U+DCFF (as Python's `surrogateescape` keeps it) and written back as that byte, so a file listed opens by the name listed. A path may hold
 any characters. Each of `readText`, `writeText` and the like reads or writes the whole file.
+`writeText(text, whole = true)` and `writeBytes(data, whole = true)` write the file whole or not
+at all: a full disk or a program stopped midway leaves what was there, never a part. The text goes
+to a file beside it, onto the disk, and that file over this one in one step, with the old one's
+permissions; for what must not be lost, a document being saved.
+
 `writeText(text, permissions = 0o600)` and `writeBytes(data, permissions = 0o600)` give the
 file its permission bits before a byte is in it, made or there already, whatever the umask: a
 key's file is never readable by others, not for a moment. On Windows, bits that give the

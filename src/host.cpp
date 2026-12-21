@@ -11,6 +11,9 @@
 #else
 #include <fcntl.h>
 #include <sys/stat.h>
+#ifdef __linux__
+#include <sys/xattr.h>
+#endif
 #include <unistd.h>
 
 #include <cerrno>
@@ -20,9 +23,13 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
+#include <random>
 #include <vector>
 
 namespace ww {
@@ -186,6 +193,170 @@ int64_t nanosOf(const struct timespec& t) { return static_cast<int64_t>(t.tv_sec
 std::error_code lastError() { return std::error_code(errno, std::generic_category()); }
 #endif
 
+// ---- A file written whole or not at all (Host::writeReplacing) ----
+
+// Past the links a path names, to the file they lead to (there or not), as a write in place goes.
+std::error_code pastLinks(fs::path& path) {
+    for (int followed = 0;; followed++) {
+        std::error_code ec;
+        if (!fs::is_symlink(fs::symlink_status(path, ec))) return {};
+        if (followed == 40) return std::make_error_code(std::errc::too_many_symbolic_link_levels);
+        const fs::path to = fs::read_symlink(path, ec);
+        if (ec) return ec;
+        path = toPath(fromPath(path.parent_path() / to));
+    }
+}
+
+// A name for the new file beside the one it is to replace: hidden where a dot hides, saying whose
+// it is (its name cut, as a file's name has a limit) should the program end before the move.
+fs::path nameBeside(const fs::path& path) {
+    fs::path::string_type name = path.filename().native();
+    size_t cut = std::min<size_t>(name.size(), 100);
+#ifdef _WIN32
+    if (cut < name.size() && name[cut] >= 0xDC00 && name[cut] <= 0xDFFF) cut--;  // not half a pair
+#else
+    while (cut > 0 && cut < name.size() && (static_cast<unsigned char>(name[cut]) & 0xC0) == 0x80) cut--;
+#endif
+    name.resize(cut);
+    static std::random_device random;
+    static std::mutex one;
+    std::lock_guard<std::mutex> hold(one);
+    char tail[24];
+    std::snprintf(tail, sizeof tail, ".%08x.tmp", static_cast<unsigned>(random()));
+    fs::path made = path.parent_path() / (fs::path(".") += name);
+    made += tail;
+    return toPath(fromPath(made));
+}
+
+#ifdef _WIN32
+bool writeAll(HANDLE h, const std::string& data) {
+    for (size_t at = 0; at < data.size();) {
+        DWORD wrote = 0;
+        const DWORD piece = static_cast<DWORD>(std::min<size_t>(data.size() - at, 1u << 30));
+        if (!WriteFile(h, data.data() + at, piece, &wrote, nullptr)) return false;
+        at += wrote;
+    }
+    return true;
+}
+
+// An open file's access list as it is kept (READ_CONTROL); empty where it cannot be read.
+std::vector<BYTE> accessListOf(HANDLE h) {
+    DWORD size = 0;
+    GetKernelObjectSecurity(h, DACL_SECURITY_INFORMATION, nullptr, 0, &size);
+    std::vector<BYTE> described(size);
+    if (size == 0 || !GetKernelObjectSecurity(h, DACL_SECURITY_INFORMATION, described.data(), size, &size)) described.clear();
+    return described;
+}
+
+// Whether two lists say the same, and are both their folder's or both not.
+bool sameList(std::vector<BYTE>& a, std::vector<BYTE>& b) {
+    PACL lists[2] = {nullptr, nullptr};
+    SECURITY_DESCRIPTOR_CONTROL controls[2] = {0, 0};
+    std::vector<BYTE>* const both[2] = {&a, &b};
+    for (int i = 0; i < 2; i++) {
+        BOOL present = FALSE, byDefault = FALSE;
+        DWORD revision = 0;
+        if (both[i]->empty() || !GetSecurityDescriptorDacl(both[i]->data(), &present, &lists[i], &byDefault) ||
+            !GetSecurityDescriptorControl(both[i]->data(), &controls[i], &revision))
+            return false;
+        if (!present) lists[i] = nullptr;
+    }
+    if (((controls[0] ^ controls[1]) & SE_DACL_PROTECTED) != 0) return false;
+    if (lists[0] == nullptr || lists[1] == nullptr) return lists[0] == lists[1];
+    return lists[0]->AclSize == lists[1]->AclSize && std::memcmp(lists[0], lists[1], lists[0]->AclSize) == 0;
+}
+
+// The new file's list made exactly the old one's, its inherited entries as they are (SetSecurityInfo
+// would work them out again from the folder, whose own may have changed since).
+std::error_code keepAccessList(HANDLE made, std::vector<BYTE>& old) {
+    std::vector<BYTE> now = accessListOf(made);
+    if (sameList(old, now)) return {};  // the folder's, both: nothing to ask of a share that lets no one set one
+    if (old.empty()) return std::make_error_code(std::errc::permission_denied);
+    SECURITY_DESCRIPTOR_CONTROL control = 0;
+    DWORD revision = 0;
+    if (GetSecurityDescriptorControl(old.data(), &control, &revision) && (control & SE_DACL_AUTO_INHERITED) != 0)
+        SetSecurityDescriptorControl(old.data(), SE_DACL_AUTO_INHERIT_REQ, SE_DACL_AUTO_INHERIT_REQ);
+    return SetKernelObjectSecurity(made, DACL_SECURITY_INFORMATION, old.data()) ? std::error_code() : lastError();
+}
+
+// An open file (DELETE) moved over `target` in one step. By the way of Windows 10's that readers of
+// the old file do not stop, where the disk has it; by MoveFileEx's elsewhere, `h` closed for it.
+std::error_code moveOver(HANDLE& h, const fs::path& made, const fs::path& target) {
+    const std::wstring& to = target.native();
+    const size_t bytes = to.size() * sizeof(wchar_t);
+    std::vector<BYTE> room(sizeof(FILE_RENAME_INFO) + bytes + sizeof(wchar_t), 0);
+    FILE_RENAME_INFO* const rename = reinterpret_cast<FILE_RENAME_INFO*>(room.data());
+    rename->Flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+    rename->FileNameLength = static_cast<DWORD>(bytes);
+    std::memcpy(rename->FileName, to.c_str(), bytes);
+    // Another program (a virus scanner, an indexer) often has a file just written open for a
+    // moment: tried again for half a second.
+    for (int tries = 0;; tries++) {
+        DWORD failed = 0;
+        if (h != INVALID_HANDLE_VALUE) {
+            if (SetFileInformationByHandle(h, FileRenameInfoEx, rename, static_cast<DWORD>(room.size()))) return {};
+            failed = GetLastError();
+            if (failed == ERROR_INVALID_PARAMETER || failed == ERROR_NOT_SUPPORTED || failed == ERROR_INVALID_FUNCTION ||
+                failed == ERROR_CALL_NOT_IMPLEMENTED) {
+                CloseHandle(h);
+                h = INVALID_HANDLE_VALUE;
+            }
+        }
+        if (h == INVALID_HANDLE_VALUE) {
+            if (MoveFileExW(made.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return {};
+            failed = GetLastError();
+        }
+        if ((failed != ERROR_ACCESS_DENIED && failed != ERROR_SHARING_VIOLATION && failed != ERROR_LOCK_VIOLATION) || tries == 20)
+            return std::error_code(static_cast<int>(failed), std::system_category());
+        Sleep(25);
+    }
+}
+#else
+std::error_code writeAll(int fd, const std::string& data) {
+    for (size_t at = 0; at < data.size();) {
+        const ssize_t wrote = ::write(fd, data.data() + at, data.size() - at);
+        if (wrote < 0) {
+            if (errno != EINTR) return lastError();
+            continue;
+        }
+        at += static_cast<size_t>(wrote);
+    }
+    return {};
+}
+
+// What a file has besides its bytes given to the one that replaces it: its owner and group, its
+// bits and its extended attributes (an access list among them), each where the system allows it.
+// A group that cannot be kept leaves the new file's group no more than everyone has, so that no
+// one may read it who could not before.
+std::error_code keepOwnerAndBits(int fd, const fs::path& old, const struct stat& was) {
+    mode_t bits = was.st_mode & 07777;
+    struct stat now{};
+    if (::fstat(fd, &now) != 0) return lastError();
+    if (now.st_gid != was.st_gid && ::fchown(fd, static_cast<uid_t>(-1), was.st_gid) != 0) bits = (bits & ~static_cast<mode_t>(02070)) | ((bits & 07) << 3);
+    if (now.st_uid != was.st_uid && ::fchown(fd, was.st_uid, static_cast<gid_t>(-1)) != 0) bits &= ~static_cast<mode_t>(04000);
+    if (::fchmod(fd, bits) != 0) return lastError();
+#ifdef __linux__
+    const ssize_t size = ::listxattr(old.c_str(), nullptr, 0);
+    if (size <= 0) return {};
+    std::vector<char> names(static_cast<size_t>(size));
+    const ssize_t got = ::listxattr(old.c_str(), names.data(), names.size());
+    for (ssize_t at = 0; at < got; at += static_cast<ssize_t>(std::strlen(names.data() + at)) + 1) {
+        const char* const name = names.data() + at;
+        const ssize_t length = ::getxattr(old.c_str(), name, nullptr, 0);
+        if (length < 0) continue;
+        std::vector<char> value(static_cast<size_t>(length));
+        const ssize_t read = ::getxattr(old.c_str(), name, value.data(), value.size());
+        if (read < 0 || ::fsetxattr(fd, name, value.data(), static_cast<size_t>(read), 0) == 0) continue;
+        // (With a list, the bits for the group are the most the list gives anyone.)
+        if (std::strcmp(name, "system.posix_acl_access") == 0 && ::fchmod(fd, bits & ~static_cast<mode_t>(070)) != 0) return lastError();
+    }
+#else
+    (void)old;
+#endif
+    return {};
+}
+#endif
+
 class RealHost final : public Host {
 public:
     // The stream says no more than that it failed: why is worked out from what is there.
@@ -278,6 +449,102 @@ public:
         }
         if (::close(fd) != 0 && !failed) failed = lastError();
         return failed;
+#endif
+    }
+
+    std::error_code writeReplacing(const std::string& path, const std::string& data, int permissions) override {
+        fs::path target = toPath(path);
+        if (std::error_code ec = pastLinks(target)) return ec;
+        const auto asItIs = [&] { return permissions >= 0 ? writeWholeWith(path, data, permissions) : writeWhole(path, data, false); };
+#ifdef _WIN32
+        // Opened to be written, which says whether it may be, though not a byte is written there.
+        HANDLE old = CreateFileW(target.c_str(), FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                 nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        const bool there = old != INVALID_HANDLE_VALUE;
+        FILE_BASIC_INFO was{};
+        std::vector<BYTE> list;
+        if (there) {
+            const bool file = GetFileType(old) == FILE_TYPE_DISK;
+            const bool known = file && GetFileInformationByHandleEx(old, FileBasicInfo, &was, sizeof was);
+            const std::error_code failed = known ? std::error_code() : lastError();
+            if (known) list = accessListOf(old);
+            CloseHandle(old);
+            if (!file) return asItIs();
+            if (!known) return failed;
+            if ((was.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) return std::make_error_code(std::errc::is_a_directory);
+        } else if (const DWORD why = GetLastError(); why != ERROR_FILE_NOT_FOUND) {
+            const std::error_code failed(static_cast<int>(why), std::system_category());
+            return why == ERROR_SHARING_VIOLATION ? failed : whyNotOpened(target, true);
+        }
+        // Open to no one else while it is written, so its list is set before anyone could read it.
+        const DWORD encrypted = was.FileAttributes & FILE_ATTRIBUTE_ENCRYPTED;
+        fs::path made;
+        HANDLE h = INVALID_HANDLE_VALUE;
+        DWORD access = GENERIC_WRITE | READ_CONTROL | FILE_READ_ATTRIBUTES | DELETE | WRITE_DAC;
+        for (int tries = 0; h == INVALID_HANDLE_VALUE; tries++) {
+            made = nameBeside(target);
+            h = CreateFileW(made.c_str(), access, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL | encrypted, nullptr);
+            if (h != INVALID_HANDLE_VALUE) break;
+            const std::error_code failed = lastError();
+            if (failed.value() == ERROR_ACCESS_DENIED && (access & WRITE_DAC) != 0) access &= ~static_cast<DWORD>(WRITE_DAC);  // a share that lets no one set a list
+            else if (failed.value() != ERROR_FILE_EXISTS || tries >= 20) return failed.value() == ERROR_PATH_NOT_FOUND ? whyNotOpened(target, true) : failed;
+        }
+        std::error_code failed;
+        if (there) failed = keepAccessList(h, list);
+        if (!failed && permissions >= 0) failed = setAccessList(h, permissions, false);
+        if (!failed && !writeAll(h, data)) failed = lastError();
+        if (!failed && there) {
+            FILE_BASIC_INFO now{}, change{};  // times of 0 are left as they are
+            if (!GetFileInformationByHandleEx(h, FileBasicInfo, &now, sizeof now)) failed = lastError();
+            else if (encrypted != 0 && (now.FileAttributes & FILE_ATTRIBUTE_ENCRYPTED) == 0) failed = std::make_error_code(std::errc::not_supported);
+            change.CreationTime = was.CreationTime;
+            change.FileAttributes = (was.FileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED)) | FILE_ATTRIBUTE_ARCHIVE;
+            if (!failed && !SetFileInformationByHandle(h, FileBasicInfo, &change, sizeof change)) failed = lastError();
+        }
+        if (!failed && permissions >= 0 && !setReadOnly(h, permissions)) failed = lastError();
+        if (!failed && !FlushFileBuffers(h)) failed = lastError();
+        if (!failed) failed = moveOver(h, made, target);
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        if (failed) {
+            SetFileAttributesW(made.c_str(), FILE_ATTRIBUTE_NORMAL);  // one made read-only would stay
+            DeleteFileW(made.c_str());
+        }
+        return failed;
+#else
+        struct stat was{};
+        const bool there = ::stat(target.c_str(), &was) == 0;
+        if (!there && errno != ENOENT) return whyNotOpened(target, true);
+        if (there) {
+            if (S_ISDIR(was.st_mode)) return std::make_error_code(std::errc::is_a_directory);
+            if (!S_ISREG(was.st_mode)) return asItIs();
+            if (::faccessat(AT_FDCWD, target.c_str(), W_OK, AT_EACCESS) != 0) return lastError();
+        }
+        // Its owner's alone until it has what the old one had; a new file's as any is made.
+        fs::path made;
+        int fd = -1;
+        for (int tries = 0; fd < 0; tries++) {
+            made = nameBeside(target);
+            fd = ::open(made.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, static_cast<mode_t>(there || permissions >= 0 ? 0600 : 0666));
+            if (fd < 0 && (errno != EEXIST || tries >= 20)) return errno == ENOENT ? whyNotOpened(target, true) : lastError();
+        }
+        std::error_code failed;
+        if (there) failed = keepOwnerAndBits(fd, target, was);
+        if (!failed && permissions >= 0 && ::fchmod(fd, static_cast<mode_t>(permissions)) != 0) failed = lastError();
+        if (!failed) failed = writeAll(fd, data);
+        if (!failed && ::fsync(fd) != 0) failed = lastError();
+        if (::close(fd) != 0 && !failed) failed = lastError();
+        if (!failed && ::rename(made.c_str(), target.c_str()) != 0) failed = lastError();
+        if (failed) {
+            ::unlink(made.c_str());
+            return failed;
+        }
+        // The move itself on the disk; one that has no such thing has it when it has it.
+        const fs::path folder = target.has_parent_path() ? target.parent_path() : fs::path(".");
+        if (const int dir = ::open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); dir >= 0) {
+            ::fsync(dir);
+            ::close(dir);
+        }
+        return {};
 #endif
     }
 
