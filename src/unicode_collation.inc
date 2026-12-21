@@ -1,6 +1,6 @@
 // CLDR's root collation order (allkeys_CLDR.txt, CLDR 48, Unicode 17.0.0) for string.compareCollated.
 // Made by tools/unicode/make_collation.ww from Unicode's files (tests/remote, under
-// tests/remote/LICENSE-Unicode.txt). Do not edit.
+// LICENSE-Unicode.txt). Do not edit.
 
 namespace unicode_collation {
 

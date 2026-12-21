@@ -1,6 +1,7 @@
 // The Unicode properties a Lykos regular expression names with \p{...} that src/unicode_data.inc
 // does not carry: binary properties, scripts and their extensions, and the properties of strings.
-// Unicode 17.0.0, made by tools/unicode/make_props.ww from the Unicode Character Database. Do not edit.
+// Unicode 17.0.0, made by tools/unicode/make_props.ww from the Unicode Character Database,
+// under Unicode's license, LICENSE-Unicode.txt. Do not edit.
 
 namespace unicode_props {
 

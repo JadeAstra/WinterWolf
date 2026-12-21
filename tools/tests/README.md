@@ -1,11 +1,12 @@
 # Test data from other projects
 
-Everything in this folder but this file and the `LICENSE-*` files is downloaded, not kept in the
-repository (`.gitignore` leaves out `tests/remote/*`). `ww tools/tests/fetch.ww` fetches it, about
+What `tests/remote` holds, a folder of it to each heading below: all of it downloaded, none of it kept
+in the repository (`.gitignore` leaves the folder out), so none of its licences ask anything of the
+repository; each is named for whoever downloads it. `ww tools/tests/fetch.ww` fetches it, about
 87 MB, from the fixed commits named below, each file checked against its SHA-256 in
 `tools/tests/sources.json` (or its git object name, for wpt/); `ww tools/tests/fetch.ww --check` says what is missing. The test runner
 stops at once, naming fetch.ww, while any of it is missing. New test data from another project goes
-here and into `sources.json`, never into a commit. None of it is part of ww.exe.
+there, and into `sources.json` and this file, never into a commit. None of it is part of ww.exe.
 
 ## wycheproof/
 
@@ -47,10 +48,10 @@ Licensed under the Apache License, Version 2.0, the same license as WinterWolf.
 
 The 173 real scripts Snippy's tests run (`tests/snippy_scripts*.ww`; the Snippy plan, part 5.5):
 from TheAlgorithms/Python (https://github.com/TheAlgorithms/Python, commit
-30507bbe41397065728167fb09aa820f9fce8dc7), under the MIT licence (`LICENSE-TheAlgorithms.md`), and
+30507bbe41397065728167fb09aa820f9fce8dc7), under the MIT licence (`LICENSE-TheAlgorithms.md`, fetched too), and
 CPython's Tools/demo (https://github.com/python/cpython, commit
 070a348bc88659485374e934ad07fee40d625589), under the Python Software Foundation licence
-(`LICENSE-Python.txt`). Unchanged, but for seven that have `\r\n` line ends there, kept with `\n`.
+(`LICENSE-Python.txt`, fetched too). Unchanged, but for seven that have `\r\n` line ends there, kept with `\n`.
 Which program is which file there, and why each was picked, is in
 `tests/snippy_programs/scripts/SOURCES.md`; what CPython gives for each (`.out`, `.err`) is kept
 there too, in the repository.
@@ -73,7 +74,7 @@ Algorithms and data structures written for JavaScript, each with Jest's tests
 plan's J5: `tests/lykos_scripts.ww` and its parts run every test of `src` with Lykos, through
 `tools/lykos/scripts.ww` (which names each import's file) and our own Jest-like runner
 (`tests/lykos_scripts/jestlike.mjs`), against what Node 26 gave the same files. Under the MIT
-licence, `LICENSE-javascript-algorithms.txt`.
+licence, its `LICENSE` file.
 
 ## lodash/
 
@@ -108,7 +109,7 @@ Seven files of the Unicode Character Database 16.0.0 (https://www.unicode.org/Pu
 unchanged: `CaseFolding.txt`, `DerivedCoreProperties.txt`, `NameAliases.txt`, `NamedSequences.txt`,
 `PropList.txt`, `SpecialCasing.txt` and `UnicodeData.txt`. WinterWolf's tables were made from them
 until Unicode 17 (2026-12-11); kept to see what changed. Under the Unicode License v3,
-`LICENSE-Unicode.txt`.
+`LICENSE-Unicode.txt` at the root of this repository.
 
 ## ucd-17.0.0/
 
@@ -117,7 +118,7 @@ The same seven files of the Unicode Character Database 17.0.0
 `tools/unicode/make.ww` and `make_names.ww` make WinterWolf's own Unicode tables
 (`src/unicode_data.inc`, `src/unicode_names.inc`, which are kept) from them. And `PropertyAliases.txt` and `PropertyValueAliases.txt`, which `tools/lykos/regexp-names.ww` makes
 the names a Lykos regular expression's `\p{...}` may give from. Under the Unicode License v3,
-`LICENSE-Unicode.txt`.
+`LICENSE-Unicode.txt` at the root of this repository.
 
 ## cldr-48/
 
@@ -126,7 +127,7 @@ Two files of the Unicode Common Locale Data Repository, release 48
 which time zone keeps which metazone over which years, and `common/main/en.xml`, the English names.
 `tools/lykos/zone-names.ww` makes `lib/Lykos/Runtime/ZoneNames.ww` from them: the names a Lykos
 date's text gives its zone ("Eastern Standard Time"), as V8 has them through ICU. Under the Unicode
-License v3, `LICENSE-Unicode.txt`.
+License v3, `LICENSE-Unicode.txt` at the root of this repository.
 
 ## wpt/
 

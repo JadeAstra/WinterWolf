@@ -6,7 +6,7 @@
 //   {"f": path, "m": mode, "e": acorn's message, "v8": V8's message or null where V8 reads it}
 //
 // so that ww's side compares hashes, and a tree is dumped in full only for a file that differs
-// (--dump). Node and acorn are downloads (tests/remote/README.md): Node's long-term release in
+// (--dump). Node and acorn are downloads (tools/tests/README.md): Node's long-term release in
 // WSL, acorn from npm's registry, neither kept in the repository.
 //
 //   node --experimental-vm-modules tools/lykos/reference.mjs <acorn.mjs> test262 <test262 folder> <out.jsonl>

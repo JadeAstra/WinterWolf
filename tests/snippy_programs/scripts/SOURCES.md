@@ -19,9 +19,9 @@ there, glibc's under CPython not always: its `.ww.out` is what ww gives, the sam
 program's steps with exp and tanh correctly rounded in decimal (2026-12-09), and is what is checked.
 
 - From TheAlgorithms/Python (https://github.com/TheAlgorithms/Python), commit 30507bbe41397065728167fb09aa820f9fce8dc7 2026-11-11,
-  under the MIT licence: tests/remote/LICENSE-TheAlgorithms.md. Each named after its path there, "/" made "_".
+  under the MIT licence (tests/remote/LICENSE-TheAlgorithms.md, once fetched). Each named after its path there, "/" made "_".
 - demo_*.py: from CPython's Tools/demo (https://github.com/python/cpython, branch 3.11, commit
-  070a348bc88659485374e934ad07fee40d625589 2026-11-16), under the Python Software Foundation licence: tests/remote/LICENSE-Python.txt.
+  070a348bc88659485374e934ad07fee40d625589 2026-11-16), under the Python Software Foundation licence (tests/remote/LICENSE-Python.txt, once fetched).
 
 | Program | From |
 |---|---|
@@ -88,7 +88,7 @@ the same way among the 577 that now qualify (Snippy had gained timeit, heapq, pp
 unittest, argparse, difflib, decimal, traceback and contextlib): only modules Snippy has, no input(),
 no files, 40 to 200 lines, a `__main__` part; by topic (the top folder) in turn, at random with the
 seed 20261129; each run twice by CPython 3.14 and kept where it ended with 0 and printed the same
-both times. Unchanged, under the MIT licence (tests/remote/LICENSE-TheAlgorithms.md).
+both times. Unchanged, under the MIT licence (tests/remote/LICENSE-TheAlgorithms.md, once fetched).
 
 | Program | From |
 |---|---|

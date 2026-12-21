@@ -31,15 +31,15 @@ build/ww tests/runner/run.ww --parallel 16
 
 The tests use other projects' published test data (Project Wycheproof's, NIST's ACVP vectors,
 x509-limbo's), and Snippy's tests run third-party Python scripts; none of it is kept in the
-repository. It all lives in `tests/remote`, which holds nothing else but its README (where each
-comes from, and its license) and license files. `ww tools/tests/fetch.ww` downloads it once per checkout (about 80 MB, from the
+repository. It all lives in `tests/remote`, nothing of which is in the repository;
+`tools/tests/README.md` says where each comes from, and its license. `ww tools/tests/fetch.ww` downloads it once per checkout (about 80 MB, from the
 fixed commits and versions in `tools/tests/sources.json`, each file checked against its SHA-256),
 and again when that list changes; `--check` only says what is missing. The test runner stops at
 once, naming it, while any is missing. The Unicode Character Database files `tools/unicode`
 makes WinterWolf's Unicode tables from are fetched into `tests/remote` too, and so is test262,
 ECMAScript's conformance suite (about 90 MB more, one archive), which no suite test reads:
 `tools/lykos/test262.ww` measures Lykos's reader on it, against reference results made as
-`tests/remote/README.md` says.
+`tools/tests/README.md` says.
 
 Windows (Jade, on a Wayland desktop) and `ww build --exe` work there too. A test of something only
 Windows has says so in a line `// windows only: <why>` and is passed over. macOS has the same code
@@ -72,6 +72,7 @@ ww doc <file>... [-o <page.html>]  a reference page of the files' declarations, 
 ww lib [<folder>] [--replace]      write the libraries ww carries (Jade) out as files, to
                                    change them; --std <folder>: the standard library's, to read
 ww --version                       the version, and where each library comes from
+ww --licenses                      ww's licence, and Unicode's, whose data it carries
 ww --help [<command or option>]    every command and option; more on one of them
 ```
 

@@ -1,6 +1,6 @@
 // The data of Unicode normalization (UAX #15) for string.normalize: combining classes,
 // decomposition mappings and primary composites. Unicode 17.0.0, made by tools/unicode/make_norm.ww
-// from the Unicode Character Database. Do not edit.
+// from the Unicode Character Database, under Unicode's license, LICENSE-Unicode.txt. Do not edit.
 
 namespace unicode_norm {
 

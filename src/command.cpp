@@ -521,6 +521,10 @@ const HelpEntry kHelp[] = {
     {"--version", "", 0, "ww --version   (or -v)", "ww --version", "the version, and where each library comes from",
      "Says ww's version, and for each library ww.exe carries (Jade) whether a program takes it from inside ww.exe\n"
      "(\"built in\") or from a lib folder beside it, which is used in its place (see ww --help lib)."},
+    {"--licenses", "", 0, "ww --licenses", "ww --licenses", "the licences of ww and of the data it carries",
+     "Says ww's own licence, and prints whole the one licence of others whose data ww carries: Unicode's, for the\n"
+     "tables made from its files. A program made with ww build --exe carries those tables and that text too, so it\n"
+     "may be passed on as it is, with no notice to add."},
     {"--help", "", 0, "ww --help [<command or option>]   (or -h, or help)", "ww --help [<command or option>]", "this list, or more on one command or option",
      "With nothing after it, lists every command and option, one line each. With a command or an option after it,\n"
      "says more of that one: ww --help build, ww --help --exe, ww --help settings."},
@@ -1911,6 +1915,15 @@ int dispatch(const std::vector<std::string>& given) {
             else
                 std::cout << library << ": built in\n";
         }
+        return 0;
+    }
+    if (command == "--licenses") {
+        // The text itself is in the core (cmake/embed_text.cmake), so that built programs have it.
+        std::cout << (kFrostfangLinked ? "ff" : "ww") << " " WW_VERSION ", Copyright 2026 Jade: Apache License 2.0, with the Runtime Library Exception.\n\n"
+                     "It carries tables made from Unicode's data files (the Unicode Character Database, the collation and\n"
+                     "IDNA tables, and names of time zones from CLDR), and so does each program made with ww build --exe.\n"
+                     "They are under this licence:\n\n"
+                  << reinterpret_cast<const char*>(kUnicodeLicense);
         return 0;
     }
     if (command == "shell") return shell();

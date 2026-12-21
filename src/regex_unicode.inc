@@ -1,4 +1,5 @@
-// Made by tools/snippy/regex_unicode.ww from the Unicode Character Database 17.0.0: do not edit.
+// Made by tools/snippy/regex_unicode.ww from the Unicode Character Database 17.0.0,
+// under Unicode's license, LICENSE-Unicode.txt: do not edit.
 // What Snippy's re takes each character to be; see the tool for the layout.
 
 constexpr uint8_t kSnippyWord = 1, kSnippyDecimal = 2, kSnippySpace = 4, kSnippyAlpha = 8, kSnippyIdStart = 16, kSnippyIdContinue = 32;

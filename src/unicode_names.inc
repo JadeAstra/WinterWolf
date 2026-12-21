@@ -1,5 +1,6 @@
 // Made by tools/unicode/make_names.ww from the Unicode Character Database 17.0.0 (tests/remote/ucd-17.0.0):
-// the names of the characters, their aliases and the named sequences. Do not edit.
+// the names of the characters, their aliases and the named sequences. Under Unicode's license,
+// LICENSE-Unicode.txt. Do not edit.
 
 static const char kNameWords[] =
   "LETTERSIGNSMALLWITHSYLLABLECAPITALHIEROGLYPHLATINARABICYICUNEIFORMSYMBOLMATHEMATICALEGYPTIANDIGITTANGUT"
