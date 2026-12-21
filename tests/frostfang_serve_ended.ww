@@ -1,0 +1,156 @@
+// linux only: an ended process stays there, dead, until the one that started it has waited for it
+// ff serve waits for every game it started, whichever way the game ended: one it started only to see
+// whether it takes several browsers, one whose browser left, at once or after a while, one that quit,
+// one that would not end and was killed, a multiplayer game no one came back to, one that never
+// began, one that crashed. (The first and one that never began were killed and not waited for, and
+// stayed as dead processes for as long as the server ran.) Nor does waiting hold up the server's own end.
+import Jade.*
+import Frostfang.*
+import Web.*
+
+val folder = FilePath.createTempDirectory("ffended")
+Program.onExit { folder.deleteRecursively() }
+
+fun write(name : string, body : string) {
+  folder.resolve("$name.ww").writeText("import Jade.*\nimport Frostfang.*\nval game = Game(\"$name\", 320, 200)\nvar steps = 0\n$body\n")
+}
+write("plain", "game.run(step = { }, draw = { canvas, blend -> canvas.fillRect(0, 0, 40, 40) })")
+write("quits", "game.run(step = { steps += 1; if (steps == 20) { game.quit() } }, draw = { canvas, blend -> canvas.fillRect(0, 0, 40, 40) })")
+write("stuck", "game.run(step = { steps += 1; if (steps == 200) { while (true) { steps += 1 } } }, draw = { canvas, blend -> canvas.fillRect(0, 0, 40, 40) })")
+write("shared", "game.served { v -> }\ngame.run(step = { }, drawFor = { canvas, blend, v -> canvas.fillRect(0, 0, 40, 40) })")
+write("crashes", "game.run(step = { steps += 1; if (steps == 20) { throw IllegalStateException(\"on purpose\") } }, draw = { canvas, blend -> canvas.fillRect(0, 0, 40, 40) })")
+write("broken", "nothing.ofThisName()")
+
+val lock = Lock()
+val servers : List<Process> = []
+Program.onExit { for (s in servers) { s.kill() } }
+
+// A server's games, by /proc: the number of each and its state, Z for one dead and not waited for.
+fun statesOf(server : int) : Map<int, string> {
+  val states : Map<int, string> = {:}
+  for (f in FilePath("/proc").list()) {
+    if (f.name.toIntOrNull() == null) { continue }
+    var stat = ""
+    try { stat = f.resolve("stat").readText() } catch (e : IOException) { continue }   // ended as it was looked at
+    val rest = stat.substringAfterLast(")").trim().split(" ")
+    if (rest.size < 2 or rest[1].toIntOrNull() != server) { continue }
+    states[f.name.toInt()] = rest[0]
+  }
+  return states
+}
+
+// How many of them run, and how many are dead.
+fun gamesOf(server : int) : Pair<int, int> {
+  val states = statesOf(server)
+  val dead = states.values.count { it == "Z" }
+  return Pair(states.size - dead, dead)
+}
+
+fun hello() : Bytes {
+  val b = Bytes(25)
+  b[0] = 1.toByteWrapped()
+  b.putInt32(1, 320)
+  b.putInt32(5, 200)
+  b.putFloat64(9, 1.0)
+  b.putFloat64(17, 60.0)
+  return b
+}
+
+// Plays as a browser: `frames` pictures, each said drawn, then goes; all there are where it is -1.
+// Gives how many came, and says each to `came`.
+suspend fun play(port : int, path : string, frames : int, came : (int) -> unit = { n -> }) : int {
+  var got = 0
+  try {
+    val socket = WebSocket.connect("ws://127.0.0.1:$port$path")
+    socket.send(hello())
+    if (frames == 0) {
+      socket.close()
+      return 0
+    }
+    for (m in socket) {
+      val d = m.data
+      if (d == null or d!!.size < 5 or d!![0].toInt() != 1) { continue }
+      got += 1
+      came(got)
+      val b = Bytes(5)
+      b[0] = 4.toByteWrapped()
+      b.putUint32(1, d!!.uint32(1))
+      socket.send(b)
+      if (got == frames) { break }
+    }
+    socket.close()
+  } catch (e : IOException) { }
+  return got
+}
+
+// A server of one file: whether its games take several browsers asked, as its page does, then what `then`
+// does with it; and what is left of its games once none runs.
+suspend fun ending(file : string, then : (int) -> bool) : string {
+  val p = Process([Process.currentCommand()[0], "serve", folder.resolve("$file.ww").text, "--port", "0", "--empty-minutes", "0.1"],
+                  directory = folder.text, error = Stream.pipe)
+  lock.useKey { servers.add(p) }
+  thread(name = "errors", daemon = true) { while (p.error.readLine() != null) { } }
+  val port = (p.output.readLine() ?: "").split(":").last().split("/")[0].toIntOrNull() ?: 0
+  val http = HttpClient()
+  val until = clock() + 60.0
+  while (http.get("http://127.0.0.1:$port/lobby").text.contains("finding") and clock() < until) { Thread.sleep(50.milliseconds) }
+  val went = then(port)
+  var left = gamesOf(p.pid)
+  while (left != Pair(0, 0) and clock() < until) {
+    Thread.sleep(100.milliseconds)
+    left = gamesOf(p.pid)
+    // One just ended may be about to be waited for: only one that stays dead a while counts.
+    if (left.first == 0 and left.second > 0) {
+      Thread.sleep(2.seconds)
+      left = gamesOf(p.pid)
+      if (left.first == 0) { break }
+    }
+  }
+  return "$went, ${left.first} running, ${left.second} dead"
+}
+
+// The server itself ended with a game being played: it does not wait for the games it waits for, and
+// ends them. Those still there a while after, by their numbers, whoever has them now.
+suspend fun stopping() : string {
+  val p = Process([Process.currentCommand()[0], "serve", folder.resolve("shared.ww").text, "--port", "0"],
+                  directory = folder.text, error = Stream.pipe)
+  lock.useKey { servers.add(p) }
+  thread(name = "errors", daemon = true) { while (p.error.readLine() != null) { } }
+  val port = (p.output.readLine() ?: "").split(":").last().split("/")[0].toIntOrNull() ?: 0
+  val drawing = Countdown(1)
+  thread(name = "browser", daemon = true) { play(port, "/play?game=multi", -1) { n -> if (n == 5) { drawing.countDown() } } }
+  val playing = drawing.await(timeout = 60.seconds)
+  val games = statesOf(p.pid).keys.toList()
+  val began = clock()
+  p.kill()
+  val soon = p.waitFor(20.seconds) != null and clock() - began < 5.0
+  val until = clock() + 5.0
+  while (games.any { FilePath("/proc/$it/stat").exists() } and clock() < until) { Thread.sleep(50.milliseconds) }
+  return "playing $playing with ${games.size}, ended soon $soon, ${games.count { FilePath("/proc/$it/stat").exists() }} left"
+}
+
+// Each a server of its own, all at the same time.
+val ways : List<Pair<string, () -> string>> = [
+  Pair("only looked at", { ending("plain") { port -> true } }),
+  Pair("left after a while", { ending("plain") { port -> play(port, "/play", 10) == 10 } }),
+  Pair("left at once", { ending("plain") { port -> play(port, "/play", 0) == 0 } }),
+  Pair("quit", { ending("quits") { port -> play(port, "/play", -1) > 0 } }),
+  Pair("would not end", { ending("stuck") { port -> play(port, "/play", 3) == 3 } }),
+  Pair("shared, no one back", { ending("shared") { port -> play(port, "/play?game=multi", 10) == 10 } }),
+  Pair("never began", { ending("broken") { port -> play(port, "/play", 10) == 0 } }),
+  Pair("crashed", { ending("crashes") { port -> play(port, "/play", -1) > 0 } }),
+  Pair("the server stopped", { stopping() }),
+]
+val said : List<string> = ways.map { "" }.toList()
+val workers = ways.mapIndexed { i, w -> thread(name = w.first) { said[i] = w.second() } }
+for (w in workers) { w.get() }
+for (i in 0..<ways.size) { println("${ways[i].first}: ${said[i]}") }
+// expect: only looked at: true, 0 running, 0 dead
+// expect: left after a while: true, 0 running, 0 dead
+// expect: left at once: true, 0 running, 0 dead
+// expect: quit: true, 0 running, 0 dead
+// expect: would not end: true, 0 running, 0 dead
+// expect: shared, no one back: true, 0 running, 0 dead
+// expect: never began: true, 0 running, 0 dead
+// expect: crashed: true, 0 running, 0 dead
+// expect: the server stopped: playing true with 1, ended soon true, 0 left
