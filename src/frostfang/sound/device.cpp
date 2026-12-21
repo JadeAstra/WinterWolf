@@ -51,6 +51,16 @@ Audio& audio() {
     return *made;
 }
 
+// FF_MUTE=1: the card opened and every block mixed for it as ever, at its pace, then given to it as silence, so that a test of a
+// game tests its sound and no one hears it (0.9.50371).
+bool muted() {
+    static const bool on = [] {
+        const char* asked = std::getenv("FF_MUTE");
+        return asked != nullptr && *asked != 0 && std::strcmp(asked, "0") != 0;
+    }();
+    return on;
+}
+
 void setInfo(const std::string& mode, const std::string& name, int rate, int block) {
     Audio& a = audio();
     std::lock_guard<std::mutex> hold(a.lock);
@@ -241,6 +251,7 @@ void runDevice() {
                 BYTE* data = nullptr;
                 if (FAILED(card.render->GetBuffer(frames, &data))) break;
                 mixer().mix(reinterpret_cast<float*>(data), static_cast<int>(frames));
+                if (muted()) std::memset(data, 0, sizeof(float) * 2 * frames);
                 card.render->ReleaseBuffer(frames, 0);
             }
             const auto now = std::chrono::steady_clock::now();
@@ -300,6 +311,7 @@ void runDevice() {
         mixer().setRate(kRate);
         while (!a.quit.load()) {
             mixer().mix(buffer, kBlock);
+            if (muted()) std::memset(buffer, 0, sizeof buffer);
             if (write(stream, buffer, sizeof buffer, &code) < 0) break;
         }
         close(stream);

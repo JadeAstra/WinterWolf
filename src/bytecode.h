@@ -1211,6 +1211,9 @@ struct RegionCounts {
     uint64_t entries = 0;
     // And at another way in, coming back after doing what the region left to it (a call it only weighed, 0.9.50277).
     uint64_t comebacks = 0;
+    // Whether its times round are counted (loopbackc's or cntadd's): not where a template does the loop and counts none,
+    // whose 0 says nothing (0.9.50371).
+    bool rounds = true;
 };
 
 // What the running program held as a function's regions were asked for (2026-11-17,
@@ -1246,6 +1249,14 @@ struct NativeSeen {
     };
     std::vector<Value> frame;                // the call's live slots
     std::vector<const ObjClass*> frameSmall;  // for each, a Small value's class (smallClassOf)
+    std::vector<const ObjClass*> frameValue;  // for each, the class of a value in a box or inside an object (0.9.50371)
+    // The static vals the function's code may read off the classes it names (0.9.50371): each set for good, and kept by its class.
+    struct Static {
+        const ObjClass* cls = nullptr;
+        const ObjString* name = nullptr;
+        Value value{};
+    };
+    std::vector<Static> statics;
     std::vector<Value> globals;
     std::vector<uint8_t> globalTypes;  // each global's declared type (VM::TypeConstraint::type; 2026-12-07, for setg)
     // What each variable the frame's closure captures held (2026-12-04: a captured local function called in a

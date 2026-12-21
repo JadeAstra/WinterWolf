@@ -294,7 +294,8 @@ looked for again every few seconds, and a card plugged in or chosen is taken up 
 `"offline"`. `Audio.device` names the card, `Audio.rate` its rate, `Audio.voices` the voices playing,
 `Audio.load` and `Audio.peakLoad` the part of each block's time spent mixing it (64 voices, pitched
 and placed, take about 0.6% of one core). `Audio.offline()`, before anything plays, mixes only when
-`Audio.render(frames)` asks, and gives the samples, for tests.
+`Audio.render(frames)` asks, and gives the samples, for tests. With `FF_MUTE=1` in the environment the card
+is opened and every block mixed as ever, and the card given silence: a game run by a test, unheard.
 
 A game in a sandbox plays its sounds as anywhere, on a bus no one hears.
 

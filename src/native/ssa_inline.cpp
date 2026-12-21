@@ -62,6 +62,11 @@ const std::set<std::string, std::less<>>& frameSlots() {
                                                 "idxfk",  "setwi",  "setf",   "setpc",  "isplace"};
         // (WW_SSA_VALP_OFF=1: the valp steps not known, as before 2026-12-08.)
         if (std::getenv("WW_SSA_VALP_OFF") == nullptr) s.insert({"valpb", "valpi", "valph", "valpw", "valpf"});
+        // (0.9.50371: a list's size, a class checked, a number of either kind and two values compared, each reading its slots alone; and
+        // constants written. Drift's `fun held() : int => boosts.size`, too small for code of its own and never put in place, the VM's
+        // call at every item of `ships.sortedByDescending { it.held() }`. WW_INLINE_READS=0: not known, as before.)
+        if (const char* asked = std::getenv("WW_INLINE_READS"); asked == nullptr || std::string(asked) != "0")
+            s.insert({"sizew", "objcls", "numf", "eqv", "isent", "mapgetv", "setobj", "setraw", "setch"});
         return s;
     }();
     return stems;
@@ -94,10 +99,10 @@ bool readsSlotOnly(std::string_view stem) {
            stem == "chkint" || stem == "chkbyk" || stem == "getpi" || stem == "getpf" || stem == "notnull" || stem == "setpi" || stem == "setpf" ||
            stem == "setpv" || stem == "setpb" || stem == "idxw" || stem == "idxwk" || stem == "idxf" || stem == "idxfk" || stem == "setwi" ||
            stem == "setf" || stem == "setpc" || stem == "isplace" || stem == "valpb" || stem == "valpi" || stem == "valph" || stem == "valpw" ||
-           stem == "valpf";
+           stem == "valpf" || stem == "sizew" || stem == "objcls" || stem == "numf" || stem == "eqv" || stem == "isent";
 }
 // Of those, the ones that read a second slot of the frame, slot2 (getpv writes its slot2).
-bool readsSlot2(std::string_view stem) { return stem == "copyslot" || stem == "setpv" || stem == "setpb" || stem == "setpc"; }
+bool readsSlot2(std::string_view stem) { return stem == "copyslot" || stem == "setpv" || stem == "setpb" || stem == "setpc" || stem == "eqv" || stem == "isent"; }
 
 struct Renamer {
     int64_t calleeAt = 0;
@@ -153,7 +158,8 @@ struct Renamer {
         regs(s.defs);
         if (frame) {
             if (s.slot >= 0) s.slot = slot(s.slot);
-            if ((readsSlot2(s.stem) || s.stem == "getpv") && s.slot2 >= 0) s.slot2 = slot(s.slot2);
+            if ((readsSlot2(s.stem) || s.stem == "getpv" || s.stem == "mapgetv") && s.slot2 >= 0) s.slot2 = slot(s.slot2);
+            if (s.stem == "mapgetv") s.ki = slot(s.ki);  // (its key's slot)
         }
         return true;
     }
@@ -165,7 +171,7 @@ bool writesParams(const Region& body, int n) {
     auto writes = [&](const Step& s) {
         for (const Reg& g : s.defs)
             if (g.slot >= 0 && g.slot < n) return true;
-        if (s.stem == "getpv") return s.slot2 >= 0 && s.slot2 < n;  // (a field read into slot2: 2026-12-03, a getter's `op.code`)
+        if (s.stem == "getpv" || s.stem == "mapgetv") return s.slot2 >= 0 && s.slot2 < n;  // (a field read into slot2: 2026-12-03, a getter's `op.code`)
         if (valueStep(s.stem)) return writesSlot2(s.stem) && s.slot2 >= 0 && s.slot2 < n;  // (a value's field written: the value's, no slot)
         return frameSlots().count(s.stem) != 0 && !readsSlotOnly(s.stem) && s.slot >= 0 && s.slot < n;
     };

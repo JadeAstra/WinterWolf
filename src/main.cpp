@@ -21,6 +21,21 @@ LONG WINAPI writeCrashStack(EXCEPTION_POINTERS* info) {
     std::fprintf(stderr, "ww: crashed: exception %08lX at %p (thread %lu), the calls it was in:\n", info->ExceptionRecord->ExceptionCode,
                  info->ExceptionRecord->ExceptionAddress, GetCurrentThreadId());
     CONTEXT context = *info->ContextRecord;
+#if !defined(_M_ARM64) && !defined(__aarch64__)
+    // The address read or written, the registers, and the code's bytes about the place (made code has no other record).
+    if (info->ExceptionRecord->NumberParameters >= 2)
+        std::fprintf(stderr, "  %s %p\n", info->ExceptionRecord->ExceptionInformation[0] == 0 ? "reading" : "writing",
+                     reinterpret_cast<void*>(info->ExceptionRecord->ExceptionInformation[1]));
+    const DWORD64 values[16] = {context.Rax, context.Rcx, context.Rdx, context.Rbx, context.Rsp, context.Rbp, context.Rsi, context.Rdi,
+                                context.R8, context.R9, context.R10, context.R11, context.R12, context.R13, context.R14, context.R15};
+    static const char* const names[16] = {"rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"};
+    for (int i = 0; i < 16; i++) std::fprintf(stderr, "  %s=%016llX%s", names[i], static_cast<unsigned long long>(values[i]), i % 4 == 3 ? "\n" : "");
+    if (const auto* code = reinterpret_cast<const unsigned char*>(context.Rip); info->ExceptionRecord->ExceptionInformation[1] != context.Rip) {
+        std::fprintf(stderr, "  code from %p:", static_cast<const void*>(code - 160));
+        for (int i = -160; i < 48; i++) std::fprintf(stderr, "%s%02X", i == 0 ? " >" : " ", code[i]);
+        std::fprintf(stderr, "\n");
+    }
+#endif
 #if defined(_M_ARM64) || defined(__aarch64__)
     DWORD64& pc = context.Pc;
 #else

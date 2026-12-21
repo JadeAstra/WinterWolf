@@ -2576,7 +2576,8 @@ STEP(lookadd) {
 // x16 = the place of the field the cache word at ww_ki says, in the object of a class slot ww_slot
 // holds, its layout the one the cache saw, where this core may read (change) it; v31 = the cache's
 // word. Anything else the VM's.
-void fieldAt(Encoder& e, const Step& st, const EmitPlace& p, bool change = false) {
+// (Of another layout than the cache's, to label `otherShape` where one is given, 0.9.50371: the C++ step, as steps_x64.cpp's.)
+void fieldAt(Encoder& e, const Step& st, const EmitPlace& p, bool change = false, int otherShape = -1) {
     const int fine = e.label();
     objectOf(e, st, Lay::kTypeInstance, exit());
     e.movRef(kScratch2, Ref{RefKind::Cache, static_cast<uint64_t>(st.ki)});
@@ -2585,7 +2586,7 @@ void fieldAt(Encoder& e, const Step& st, const EmitPlace& p, bool change = false
     e.shiftImm(Enc::Lsr, kScratch2, kScratch2, 32);
     e.load32(kAddr, at(kScratch, Lay::kInstShape));
     e.cmp(kScratch2, kAddr);
-    e.jump(NE, exit());
+    e.jump(NE, otherShape >= 0 ? local(otherShape) : exit());
     e.loadByte(kScratch2, at(kScratch, Lay::kObjCore));
     if (!change) e.cbz(kScratch2, local(fine));  // (read: no core's, or this one's; changed: this one's)
     e.load(kAddr, ctxAt(e, p, offsetof(RegionContext, core)));
@@ -2614,23 +2615,34 @@ void numberField(Encoder& e, uint8_t kind) {
     e.addImm(Enc::Add, kScratch, kScratch, 8);
     e.bind(done);
 }
+int otherShapeOf(Encoder& e, const Step& st) { return st.ret != 0 ? e.label() : -1; }
+void readOtherShape(Encoder& e, const Step& st, const EmitPlace& p, int otherShape) {
+    if (otherShape < 0) return;
+    e.jump(next());
+    e.bind(otherShape);
+    callStep(e, st, p);
+}
 STEP(getpi) {
-    fieldAt(e, st, p);
+    const int other = otherShapeOf(e, st);
+    fieldAt(e, st, p, false, other);
     numberField(e, Lay::kKindInt);
     e.load(I(st, 0), at(kScratch));
+    readOtherShape(e, st, p, other);
     return true;
 }
 STEP(getpf) {
-    fieldAt(e, st, p);
+    const int other = otherShapeOf(e, st);
+    fieldAt(e, st, p, false, other);
     numberField(e, Lay::kKindFloat);
     e.loadD(F(st, 0), at(kScratch));
+    readOtherShape(e, st, p, other);
     return true;
 }
 // Slot ww_slot2 = a field of any kind, as the VM copies it: kept as its payload alone (its kind in
 // the cache's bits 0 and 1), or as a value (not a Ref or unset: the VM's).
 STEP(getpv) {
-    const int asValue = e.label();
-    fieldAt(e, st, p);
+    const int asValue = e.label(), other = otherShapeOf(e, st);
+    fieldAt(e, st, p, false, other);
     e.fmovToX(kScratch2, kF1);
     e.tbz(kScratch2, 7, local(asValue));
     e.logicImm(Enc::And, kScratch2, kScratch2, 3);
@@ -2647,6 +2659,7 @@ STEP(getpv) {
     e.jump(EQ, exit());
     e.loadQ(kF2, at(kScratch));
     e.storeQ(slotAt(e, st.slot2, 0, 16), kF2);
+    readOtherShape(e, st, p, other);
     return true;
 }
 // A number written to a field, as the VM's SetProp does at once: kept as its payload alone (its
@@ -2654,7 +2667,7 @@ STEP(getpv) {
 // or that number's type, no other bit in the cache's word; the rest by the C++ step, or the VM's.
 bool setNumber(Encoder& e, const Step& st, const EmitPlace& p, uint8_t kind, uint8_t typeId) {
     const int slow = e.label(), asValue = e.label(), typed = e.label();
-    fieldAt(e, st, p, true);
+    fieldAt(e, st, p, true, st.ret != 0 ? slow : -1);
     e.fmovToX(kScratch2, kF1);
     e.tbz(kScratch2, 7, local(asValue));
     e.logicImm(Enc::Ands, zr, kScratch2, 0x60);
@@ -2671,6 +2684,8 @@ bool setNumber(Encoder& e, const Step& st, const EmitPlace& p, uint8_t kind, uin
     e.ubfm(kScratch2, kScratch2, 8, 15);  // (bits 8 to 15: the type)
     e.cbz(kScratch2, local(typed));
     e.addImm(Enc::Subs, zr, kScratch2, typeId);
+    e.jump(EQ, local(typed));
+    e.addImm(Enc::Subs, zr, kScratch2, 3);  // (kTypeNumber)
     e.jump(NE, exit());
     e.bind(typed);
     if (kind == Lay::kKindFloat) e.fmovToX(kAddr, F(st, 0));
@@ -2689,6 +2704,13 @@ STEP(setpf) { return setNumber(e, st, p, Lay::kKindFloat, Lay::kTypeIdFloat); }
 bool setBool(Encoder& e, const Step& st, int v) {
     e.movz(kScratch, static_cast<uint16_t>(v), 0);
     storeSlot(e, st.slot, Lay::kKindBool, kScratch);
+    return true;
+}
+STEP(setraw) {
+    (void)p;
+    e.movImm(kScratch2, st.ki);
+    e.movImm(kScratch, st.ret);
+    e.storePair(pairAt(e, kBase, slotOffset(st.slot)), kScratch2, kScratch);
     return true;
 }
 STEP(settrue) { (void)p; return setBool(e, st, 1); }
@@ -3269,7 +3291,7 @@ constexpr Family kFamilies[] = {
     {"notnull", notnull}, {"nullslot", nullslot}, {"numf", numf}, {"objcls", objcls}, {"ori", ori}, {"orik", orik}, {"packb", packb},
     {"poisonslot", poisonslot}, {"popcnti", popcnti}, {"pushf", pushf}, {"pushi", pushi}, {"pusho", pusho}, {"rcntae", rcntae}, {"rcntai", rcntai}, {"rcntde", rcntde},
     {"rcntdi", rcntdi}, {"rdbw", rdbw}, {"ret", ret}, {"roundi", roundi}, {"safepoint", safepoint}, {"sameobj", sameobj}, {"setf", setf}, {"setfalse", setfalse},
-    {"setfk", setfk}, {"setik", setik}, {"setnull", setnull}, {"setobj", setobj}, {"setpf", setpf}, {"setpi", setpi}, {"settrue", settrue},
+    {"setfk", setfk}, {"setik", setik}, {"setnull", setnull}, {"setobj", setobj}, {"setpf", setpf}, {"setpi", setpi}, {"setraw", setraw}, {"settrue", settrue},
     {"setwb", setwb}, {"setwi", setwi}, {"shli", shli}, {"shlik", shlik}, {"shri", shri}, {"shrik", shrik},
     {"sizew", sizew}, {"slotk", slotk}, {"sqrtf", sqrtf}, {"storeb", storeb}, {"storeby", storeby}, {"storef", storef}, {"storei", storei},
     {"storew", storew}, {"subf", subf}, {"subfk", subfk}, {"subfkr", subfkr}, {"subi", subi}, {"subik", subik},

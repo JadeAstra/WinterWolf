@@ -78,7 +78,7 @@ Touch touches(const Step& s) {
     } else if (s.stem == "copyslot") {
         t.reads = {slot2};
         t.writes = {slot};
-    } else if (s.stem == "cmpstr") {  // (two strings compared, part 11.4)
+    } else if (s.stem == "cmpstr" || s.stem == "eqv") {  // (two strings compared, part 11.4)
         t.reads = {slot, slot2};
     } else if (s.stem == "cmpstrk" || s.stem == "hashstr") {  // (a string against a constant one; a string's hash)
         t.reads = {slot};

@@ -2780,6 +2780,16 @@ bool setBool(Encoder& e, const Step& st, int v) {
     storeSlot(e, slotAt(st.slot), Lay::kKindBool, kScratch);
     return true;
 }
+STEP(setraw) {
+    (void)p;
+    e.movImm64(kScratch, st.ki);
+    e.movImm64(kScratch2, st.ret);
+    e.movqToXmm(xmm(14), kScratch);
+    e.movqToXmm(xmm(15), kScratch2);
+    e.punpcklqdq(xmm(14), xmm(15));
+    e.storeupd(slotAt(st.slot), xmm(14));
+    return true;
+}
 STEP(settrue) { (void)p; return setBool(e, st, 1); }
 STEP(setfalse) { (void)p; return setBool(e, st, 0); }
 // `value!!`: the VM's (which throws) where the slot holds null.
@@ -3251,7 +3261,7 @@ STEP(getpv) {
 // C++ step, or the VM's.
 bool setNumber(Encoder& e, const Step& st, const EmitPlace& p, uint8_t kind, uint8_t typeId) {
     const int slow = e.label(), asValue = e.label();
-    fieldAt(e, st, p, true);
+    fieldAt(e, st, p, true, st.ret != 0 ? slow : -1);  // (of another layout: the C++ step, fieldSet, 0.9.50371)
     e.movqFromXmm(kScratch2, xmm(13));
     e.testImm(kScratch2, 0x80);
     e.jump(E, local(asValue));
@@ -3271,6 +3281,8 @@ bool setNumber(Encoder& e, const Step& st, const EmitPlace& p, uint8_t kind, uin
     e.aluImm(Enc::And, kScratch2, 0xFF);
     e.jump(E, local(typed));
     e.aluImm(Enc::Cmp, kScratch2, typeId);
+    e.jump(E, local(typed));
+    e.aluImm(Enc::Cmp, kScratch2, 3);  // (kTypeNumber)
     e.jump(NE, exit());
     e.bind(typed);
     if (kind == Lay::kKindFloat) storeFloatSlot(e, at(kScratch), Fn(st, 0));
@@ -3284,19 +3296,20 @@ STEP(setpi) { return setNumber(e, st, p, Lay::kKindInt, Lay::kTypeIdInt); }
 STEP(setpf) { return setNumber(e, st, p, Lay::kKindFloat, Lay::kTypeIdFloat); }
 // A value written whole to a field kept as a value with no type (as steps.cpp's setpv).
 STEP(setpv) {
-    if ((st.ret & 0xFF) == 2) {  // (a field typed a list, a map, bytes or a range, 0.9.50277: steps.cpp's, called)
+    if ((st.ret & 15) == 2) {  // (a field typed a list, a map, bytes or a range, 0.9.50277: steps.cpp's, called)
         callStep(e, st, p);
         return true;
     }
-    fieldAt(e, st, p, true);
+    const int slow = e.label();  // (of another layout, or a val: the C++ step, 0.9.50371)
+    fieldAt(e, st, p, true, (st.ret & ~int64_t{15}) != 0 ? slow : -1);
     e.movqFromXmm(kScratch2, xmm(13));
-    if (st.ret == 1) {  // (typed Number, the value an int or a float, 0.9.50277: as steps.cpp's)
+    if ((st.ret & 15) == 1) {  // (typed Number, the value an int or a float, 0.9.50277: as steps.cpp's)
         const int plain = e.label(), fine = e.label();
         e.testImm(kScratch2, 0xFFFF);
         e.jump(E, local(plain));
         e.aluImm(Enc::And, kScratch2, 0xFFFF);
         e.aluImm(Enc::Cmp, kScratch2, 0x0300);
-        e.jump(NE, exit());
+        e.jump(NE, local(slow));
         e.cmpByteImm(slotAt(st.slot2), Lay::kKindInt);
         e.jump(E, local(fine));
         e.cmpByteImm(slotAt(st.slot2), Lay::kKindFloat);
@@ -3313,6 +3326,9 @@ STEP(setpv) {
     e.jump(E, exit());
     e.loadupd(xmm(14), slotAt(st.slot2));
     e.storeupd(at(kScratch), xmm(14));
+    e.jump(next());
+    e.bind(slow);
+    callStep(e, st, p);
     return true;
 }
 // A field of a class's type written whole, its value's class checked (as steps.cpp's setpc): the value first, then
@@ -3841,7 +3857,7 @@ constexpr Family kFamilies[] = {
     {"packb", packb}, {"poisonslot", poisonslot}, {"popcnti", popcnti}, {"pushf", pushf}, {"pushi", pushi}, {"pusho", pusho}, {"rcntae", rcntae},
     {"rcntai", rcntai}, {"rcntde", rcntde}, {"rcntdi", rcntdi}, {"rdbw", rdbw}, {"ret", ret}, {"roundi", roundi},
     {"safepoint", safepoint}, {"sameobj", sameobj}, {"setf", setf}, {"setfalse", setfalse}, {"setfk", setfk}, {"setik", setik},
-    {"setnull", setnull}, {"setobj", setobj}, {"setpc", setpc}, {"setpf", setpf}, {"setpi", setpi}, {"setpv", setpv}, {"settrue", settrue}, {"setvpb", setvpb}, {"setvpf", setvpf}, {"setvpi", setvpi}, {"setwb", setwb}, {"setwi", setwi},
+    {"setnull", setnull}, {"setobj", setobj}, {"setpc", setpc}, {"setpf", setpf}, {"setpi", setpi}, {"setpv", setpv}, {"setraw", setraw}, {"settrue", settrue}, {"setvpb", setvpb}, {"setvpf", setvpf}, {"setvpi", setvpi}, {"setwb", setwb}, {"setwi", setwi},
     {"shli", shli}, {"shlik", shlik}, {"shri", shri}, {"shrik", shrik}, {"sizew", sizew}, {"slotk", slotk}, {"sqrtf", sqrtf},
     {"storeb", storeb}, {"storeby", storeby}, {"storef", storef}, {"storei", storei}, {"storew", storew},
     {"subf", subf}, {"subfk", subfk}, {"subfkr", subfkr}, {"subi", subi}, {"subik", subik}, {"subikr", subikr}, {"tzcnti", tzcnti},

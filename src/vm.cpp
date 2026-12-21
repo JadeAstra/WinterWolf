@@ -19,6 +19,9 @@
 #include <stdexcept>
 #ifdef _WIN32
 #include <excpt.h>  // VM::copyPlace's guard
+#else
+#include <csetjmp>  // the same
+#include <csignal>
 #endif
 
 namespace ww {
@@ -84,6 +87,14 @@ void noteCallClass(const FunctionProto& f, uint32_t cache, uint16_t id) {
     c.ids.store(ids | (uint64_t{1} << 63), std::memory_order_relaxed);
     for (int k = 0; k < 4; k++) noteManyClass(c, static_cast<uint16_t>((ids >> (16 * k)) & 0x7FFF));
     noteManyClass(c, id);
+}
+
+// Whether any code may use the member of `cls` with this name, told without a look at its marks: no class restricts the name, or this
+// one does not (ObjClass::accessBits, as CHECK_ACCESS's second case). (0.9.50371: an internal `add` in one class of a library had every
+// `rings.add(...)` of a game's go the call's slow way, its class never noted, and no native code call it.) WW_NAMES_CLOSED=1: the name alone.
+bool openName(const ObjString* name, const ObjClass* cls) {
+    static const bool closed = std::getenv("WW_NAMES_CLOSED") != nullptr;
+    return (name->restricted & 1) == 0 || (!closed && ((cls->accessBits >> (name->hash() & 63)) & 1) == 0);
 }
 
 // Counts a call from a built-in function back into the interpreter, and puts back the
@@ -2089,6 +2100,27 @@ bool copyPlaceFrom(const CallFrame* frames, int count, int most, VM::Place& out)
 }
 }  // namespace
 
+#ifndef _WIN32
+namespace {
+// Where copyPlace goes back to should one of its reads fault (its thread's: a fault anywhere else ends the program as ever).
+thread_local sigjmp_buf placeBack;
+thread_local volatile std::sig_atomic_t placeCopying = 0;
+void placeFault(int signal) {
+    if (placeCopying != 0) siglongjmp(placeBack, 1);
+    ::signal(signal, SIG_DFL);
+}
+}  // namespace
+#endif
+void VM::placesReady() {
+#ifndef _WIN32
+    struct sigaction action {};
+    action.sa_handler = placeFault;
+    sigemptyset(&action.sa_mask);
+    action.sa_flags = SA_NODEFER;
+    for (int signal : {SIGSEGV, SIGBUS}) ::sigaction(signal, &action, nullptr);
+#endif
+}
+
 bool VM::copyPlace(Place& out) const noexcept {
 #ifdef _WIN32
     __try {
@@ -2097,8 +2129,15 @@ bool VM::copyPlace(Place& out) const noexcept {
         return false;
     }
 #else
-    (void)out;
-    return false;  // (no other thread reads this one's frames there: the share alone)
+    bool found = false;
+    if (sigsetjmp(placeBack, 1) == 0) {
+        placeCopying = 1;
+        found = copyPlaceFrom(frames_, frameCount_, maxFrames_, out);
+    } else {
+        found = false;
+    }
+    placeCopying = 0;
+    return found;
 #endif
 }
 
@@ -8957,10 +8996,11 @@ bool VM::callNativeForRegion(void* vm, const void* call, void* base) noexcept {
     if (!(native->leaf || native->leafPlain) || c.argc < native->minArgs || (native->maxArgs >= 0 && c.argc > native->maxArgs)) return false;
     if (self.coreId_ != 0 || self.pendingEnums_ != 0 || self.pendingTypeArgs_ != nullptr || !self.pendingDestination_.isNull()) return false;
     if (native->refusedInSandbox && self.currentHost().isSandbox()) return false;
-    Value args[native::kNativeCallArgs];
+    Value held[native::kNativeCallArgs];
+    Value* const args = c.stack ? &slots[c.receiver + 1] : held;
     const Value* const constants = static_cast<const Value*>(c.constants);
     for (int k = 0; k < c.argc; k++) {
-        args[k] = (c.flags & (1 << k)) != 0 ? constants[c.x[k]] : slots[c.x[k]];
+        if (!c.stack) args[k] = (c.flags & (1 << k)) != 0 ? constants[c.x[k]] : slots[c.x[k]];
         if (args[k].kind == ValueKind::Ref || args[k].kind == ValueKind::Small || args[k].kind == ValueKind::Undefined) return false;
         if (!native->leaf && args[k].kind == ValueKind::Obj && !args[k].isString()) return false;  // (leafPlain: no object but a string)
     }
@@ -9008,10 +9048,16 @@ bool VM::tryEndForRegion(void* vm, const void* base) {
 // makes it for a plain field (a value in its slot, a number kept as its payload alone, not narrow), and its word;
 // 0 for anything else the VM is to do (a name some class keeps to itself, a property, a field with no value yet).
 uint64_t VM::fieldSeenForRegion(void* vm, const void* object, const void* name, void* cache) {
-    (void)vm;
     const ObjString* const n = static_cast<const ObjString*>(name);
-    if ((n->restricted & 1) != 0) return 0;  // (CHECK_ACCESS's: the VM's)
     const ObjInstance* const instance = static_cast<const ObjInstance*>(static_cast<const Obj*>(object));
+    FieldWord& kept = static_cast<VM*>(vm)->fieldWord(false, instance->shape, n);
+    if (kept.name == n && kept.shape == instance->shape && kept.hash == n->hash()) {
+        static_cast<std::atomic<uint64_t>*>(cache)->store(kept.word, std::memory_order_relaxed);
+        return kept.word;
+    }
+    // (CHECK_ACCESS's, the VM's: of a class that keeps the name from some code. Not one another class alone keeps, 0.9.50371: Drift's
+    // `s.gone` of a Ship, a player's or a raider's in turn, the VM's each time as some class of Jade's keeps a `gone` of its own.)
+    if ((n->restricted & 1) != 0 && ((instance->cls->accessBits >> (n->hash() & 63)) & 1) != 0) return 0;
     uint64_t seen = 0;
     if (const int64_t at = instance->fieldIndex(n); at >= 0) {
         if (instance->fields()[at].kind == ValueKind::Undefined) return 0;
@@ -9026,7 +9072,72 @@ uint64_t VM::fieldSeenForRegion(void* vm, const void* object, const void* name, 
         return 0;
     }
     static_cast<std::atomic<uint64_t>*>(cache)->store(seen, std::memory_order_relaxed);
+    kept = FieldWord{n, n->hash(), instance->shape, seen};
     return seen;
+}
+// RegionShared::fieldSet (0.9.50371): the word SetProp's slow part keeps for a write of the field `name` of an object of this layout, where
+// a next one is done at once by it.
+uint64_t VM::fieldSetForRegion(void* vm, const void* object, const void* name, void* cache) {
+    const ObjString* const n = static_cast<const ObjString*>(name);
+    const ObjInstance* const instance = static_cast<const ObjInstance*>(static_cast<const Obj*>(object));
+    FieldWord& kept = static_cast<VM*>(vm)->fieldWord(true, instance->shape, n);
+    if (kept.name == n && kept.shape == instance->shape && kept.hash == n->hash()) {
+        static_cast<std::atomic<uint64_t>*>(cache)->store(kept.word, std::memory_order_relaxed);
+        return kept.word;
+    }
+    const ObjClass* const cls = instance->cls;
+    if ((n->restricted & 3) != 0 && ((cls->accessBits >> (n->hash() & 63)) & 1) != 0) return 0;
+    if (cls->hasAccessors && (cls->setters.find(n) != nullptr || cls->getters.find(n) != nullptr)) return 0;
+    const FieldDecl* const decl = instance->declOf(n);
+    if (decl == nullptr || decl->payload == FieldDecl::NarrowPayload || (decl->isVal && decl->overrides)) return 0;
+    uint64_t seen = static_cast<uint64_t>(instance->shape) << 32;
+    if (decl->payload != FieldDecl::NoPayload) {
+        seen |= static_cast<uint64_t>(sizeof(ObjInstance) + decl->payloadOffset) << 16 | static_cast<uint64_t>(decl->payloadBit) << 8 | 0x80u |
+                (decl->isVal ? 0x40u : 0u) | (decl->tracked ? 0x20u : 0u) | decl->payloadValueKind();
+    } else {
+        const uint64_t from = instance->slotsStart + static_cast<uint64_t>(decl->slot) * sizeof(Value);
+        if (from > 0xFFFF || (decl->type & kTypeMask) == kTypeInstance) return 0;
+        seen |= from << 16 | static_cast<uint64_t>(decl->type) << 8 | (decl->isVal ? 1u : 0u);
+    }
+    static_cast<std::atomic<uint64_t>*>(cache)->store(seen, std::memory_order_relaxed);
+    kept = FieldWord{n, n->hash(), instance->shape, seen};
+    return seen;
+}
+// RegionShared::sameNow (0.9.50371): VM::equals, of what it tells without a call or a look at another core's object.
+int VM::sameForRegion(void* vm, const void* first, const void* second) noexcept {
+    const VM& self = *static_cast<const VM*>(vm);
+    const Value& a = *static_cast<const Value*>(first);
+    const Value& b = *static_cast<const Value*>(second);
+    auto odd = [](const Value& v) { return v.kind == ValueKind::Ref || v.kind == ValueKind::Undefined || v.kind == ValueKind::EnumName; };
+    if (odd(a) || odd(b) || self.coreId_ != 0) return -1;
+    auto ownEq = [&](const ObjClass* cls) { return cls->methods.find(self.names.opEq) != nullptr; };
+    if (a.isSmall() || b.isSmall()) {
+        const Value& s = a.isSmall() ? a : b;
+        const Value& o = a.isSmall() ? b : a;
+        if (ownEq(smallClassOf(s)) || (o.isSmall() ? ownEq(smallClassOf(o)) : o.kind != ValueKind::Null)) return -1;
+        return o.isSmall() && valuesEqual(a, b) ? 1 : 0;
+    }
+    auto plain = [&](const Value& v) {  // (none that says what == means, nor is looked into)
+        if (v.kind != ValueKind::Obj || v.isString()) return true;
+        return v.isObjType(ObjType::Instance) && !asInstance(v)->cls->isData && !ownEq(asInstance(v)->cls);
+    };
+    return !plain(a) || !plain(b) ? -1 : valuesEqual(a, b) ? 1 : 0;
+}
+// RegionShared::valueInside (0.9.50371).
+const uint8_t* VM::valueInsideForRegion(void* vm, const void* value, const void* cls) noexcept {
+    const VM& self = *static_cast<const VM*>(vm);
+    const Value& v = *static_cast<const Value*>(value);
+    if (v.kind != ValueKind::Ref || v.as.obj == nullptr) return nullptr;
+    const Obj& o = *v.as.obj;
+    if (o.type != ObjType::Instance && o.type != ObjType::Value && o.type != ObjType::List) return nullptr;
+    if (o.core != 0 && o.core != self.coreId_) return nullptr;
+    if (o.type == ObjType::List) {
+        const ObjList& list = static_cast<const ObjList&>(o);
+        if (self.coreId_ != 0 || list.pack == nullptr || v.refIndex >= list.pack->count) return nullptr;
+        if (list.pack->nullable && (list.pack->nulls[v.refIndex / 64] >> (v.refIndex % 64) & 1) != 0) return nullptr;
+    }
+    if (o.type == ObjType::Instance && !static_cast<const ObjInstance&>(o).inlined) return nullptr;
+    return refClassOrNull(v) == static_cast<const ObjClass*>(cls) ? refBytes(v) : nullptr;
 }
 
 // A value added to a list for a region (emitter plan part 8, `kept.add(p)`), as the list's add does it, where the VM
@@ -9607,6 +9718,38 @@ void VM::pushLeftFrames(CallFrame*& frame, Value*& base, const uint8_t*& code, c
     seen++;
 }
 
+namespace {
+void traceMiss(const FunctionProto& f, uint32_t at, const Value* base, const Value* top) {
+    const uint8_t* const code = f.run.data() + at + kThreaded;
+    const uint8_t* const o = code + kOpBytes;
+    const Op op = opAt(code);
+    auto text = [](const Value& v) {
+        std::string s = v.isInt() ? "int" : v.isFloat() ? "float" : v.isNull() ? "null" : v.kind == ValueKind::Obj ? "object" : "kind " + std::to_string(static_cast<int>(v.kind));
+        if (v.isObjType(ObjType::Instance)) s = asInstance(v)->cls->name->utf8() + (v.as.obj->core != 0 ? " of core " + std::to_string(v.as.obj->core) : "");
+        else if (v.kind == ValueKind::Obj) s += " type " + std::to_string(static_cast<int>(v.as.obj->type));
+        return s;
+    };
+    std::fprintf(stderr, "miss %s %u line %d %s:", f.name.c_str(), at, f.sourceLine(f.runLines[at]), opName(op));
+    const bool read = op == Op::RGetProp, stack = op == Op::GetProp || op == Op::GetOwn;
+    if (read || stack) {
+        const Value& object = read ? base[o[1]] : top[-1];
+        const int cache = read ? o[4] | o[5] << 8 : o[2] | o[3] << 8;
+        const uint64_t seen = f.caches != nullptr && cache < static_cast<int>(f.cacheCount) ? f.caches[static_cast<size_t>(cache)].load() : 0;
+        std::fprintf(stderr, " object %s, cache %016llx", text(object).c_str(), static_cast<unsigned long long>(seen));
+        if (stack && object.isObjType(ObjType::Instance)) {
+            const Value& name = f.constants[static_cast<size_t>(o[0] | o[1] << 8)];
+            const ObjString* const n = asString(name);
+            const int64_t i = asInstance(object)->fieldIndex(n);
+            std::fprintf(stderr, ", %s restricted %d, field %s", n->utf8().c_str(), n->restricted, i >= 0 ? text(asInstance(object)->fields()[i]).c_str() : "no value slot");
+        }
+    } else {
+        for (int k = 0; k < 3; k++) std::fprintf(stderr, " slot %d %s", o[k], base + o[k] < top ? text(base[o[k]]).c_str() : "-");
+        if (top > base) std::fprintf(stderr, " top %s", text(top[-1]).c_str());
+    }
+    std::fprintf(stderr, "\n");
+}
+}  // namespace
+
 WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
     const uint32_t head = static_cast<uint32_t>(ip - code) - static_cast<uint32_t>(kThreaded + kOpBytes);
     const FunctionProto::NativeRegion* region = nullptr;
@@ -9711,6 +9854,9 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
             regionShared_.addToList = &native::Guarded<&VM::addForRegion, false>::call;
             regionShared_.fitsField = &native::Guarded<&VM::fitsForRegion, false>::call;
             regionShared_.fieldSeen = &native::Guarded<&VM::fieldSeenForRegion, 0>::call;
+            regionShared_.fieldSet = &native::Guarded<&VM::fieldSetForRegion, 0>::call;
+            regionShared_.valueInside = &VM::valueInsideForRegion;
+            regionShared_.sameNow = &VM::sameForRegion;
             regionShared_.fitsType = &native::Guarded<&VM::fitsTypeForRegion, false>::call;
             regionShared_.tryBegin = &native::Guarded<&VM::tryBeginForRegion, false>::call;
             regionShared_.tryEnd = &native::Guarded<&VM::tryEndForRegion, false>::call;
@@ -9808,6 +9954,11 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
                              v.isObjType(ObjType::Instance) ? asInstance(v)->cls->name->utf8().c_str() : "");
             }
         }
+        // WW_TRACE_MISSES=1 (0.9.50371): each miss at a field's read or write, what the object was, the field there and what the
+        // place's cache says (Drift's `s.gone`, `t.scaleX`: which guess was wrong).
+        static const bool traceMisses = std::getenv("WW_TRACE_MISSES") != nullptr;
+        if (traceMisses && ((static_cast<uint64_t>(out) >> 48) & 1) != 0 && ((static_cast<uint64_t>(out) >> native::kOutLeft) & 1) == 0)
+            traceMiss(*frame->closure->proto, static_cast<uint32_t>(out), base, base + ((static_cast<uint64_t>(out) >> 32) & 0xFFFF));
         sp = base + ((static_cast<uint64_t>(out) >> 32) & 0xFFFF);
         ip = code + static_cast<uint32_t>(out);
         // Left from under calls it made itself (emitter plan part 6): the frames the VM is to have for

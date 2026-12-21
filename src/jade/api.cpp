@@ -1367,6 +1367,12 @@ void registerJade(VM& vm) {
         return Value::null();
     });
 
+    // Those native code calls itself (ObjNative::leaf, 0.9.50371): they run no WinterWolf code, whatever they are given. Not `font`, which
+    // asks the Font for its engine.
+    for (const char* name : {"windowIsOpen", "windowInfo", "windowState", "windowPacing", "windowServed", "surfaceSize", "target", "color", "lineWidth", "clearRect",
+                             "fillRect", "drawRect", "roundRect", "oval", "line", "arc", "blit", "image"})
+        asNative(*lib->statics.find(vm.intern(name)))->leaf = true;
+    asNative(*lib->statics.find(vm.intern("text")))->leafPlain = true;  // (an object's toString)
     vm.defineGlobal("__jade", Value::object(lib));
     vm.markNotParallel("__jade", {"nanos"});
 }

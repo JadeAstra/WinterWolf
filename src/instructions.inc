@@ -1621,8 +1621,7 @@ CASES(InvokeOwn, Invoke) {
     if (sp[-ip[2] - 1].isObjType(ObjType::Instance)) {
         const ObjInstance* instance = asInstance(sp[-ip[2] - 1]);
         const ObjString* name = asString(consts[FAST_U16(0)]);
-        if (((name->restricted & 1) == 0 || opAt(ip - kOpBytes) == Op::InvokeOwn) &&
-            (instance->core == 0 || instance->core == coreId_)) {
+        if ((openName(name, instance->cls) || opAt(ip - kOpBytes) == Op::InvokeOwn) && (instance->core == 0 || instance->core == coreId_)) {
             if (const Value* method = instance->cls->methods.find(name)) QUICK_CALL(asClosure(*method), ip[2], 3)
         }
     }
@@ -1634,29 +1633,28 @@ COLD(InvokeOwn) {
     if (sp[-ip[2] - 1].isObjType(ObjType::Instance)) {
         const ObjInstance* instance = asInstance(sp[-ip[2] - 1]);
         const ObjString* name = asString(consts[FAST_U16(0)]);
-        if (((name->restricted & 1) == 0 || opAt(ip - kOpBytes) == Op::InvokeOwn) &&
-            (instance->core == 0 || instance->core == coreId_)) {
+        if ((openName(name, instance->cls) || opAt(ip - kOpBytes) == Op::InvokeOwn) && (instance->core == 0 || instance->core == coreId_)) {
             if (const Value* method = instance->cls->methods.find(name)) QUICK_CALL(asClosure(*method), ip[2], 3)
         }
     } else if (sp[-ip[2] - 1].isSmall()) {
         // A method of a small value's type, run on the value itself (M6.6 part 5).
         const ObjClass* cls = smallClassOf(sp[-ip[2] - 1]);
         const ObjString* name = asString(consts[FAST_U16(0)]);
-        if ((name->restricted & 1) == 0 || opAt(ip - kOpBytes) == Op::InvokeOwn)
+        if (openName(name, cls) || opAt(ip - kOpBytes) == Op::InvokeOwn)
             if (const Value* method = cls->methods.find(name)) QUICK_CALL(asClosure(*method), ip[2], 3)
     } else if (sp[-ip[2] - 1].isObjType(ObjType::Value)) {
         // A method of a value's type (M6.6 part 2): a value never changes, so
         // any core may run one on it.
         const ObjValue* box = asValue(sp[-ip[2] - 1]);
         const ObjString* name = asString(consts[FAST_U16(0)]);
-        if ((name->restricted & 1) == 0 || opAt(ip - kOpBytes) == Op::InvokeOwn)
+        if (openName(name, box->cls) || opAt(ip - kOpBytes) == Op::InvokeOwn)
             if (const Value* method = box->cls->methods.find(name)) QUICK_CALL(asClosure(*method), ip[2], 3)
     } else if (sp[-ip[2] - 1].isRef()) {
         // A method of the type of a value where it is kept, an item of a list say, run on it
         // there (G9): a mutating one changes it in its place.
         const ObjClass* cls = refClassOrNull(sp[-ip[2] - 1]);
         const ObjString* name = asString(consts[FAST_U16(0)]);
-        if (cls != nullptr && ((name->restricted & 1) == 0 || opAt(ip - kOpBytes) == Op::InvokeOwn))
+        if (cls != nullptr && (openName(name, cls) || opAt(ip - kOpBytes) == Op::InvokeOwn))
             if (const Value* method = cls->methods.find(name)) QUICK_CALL(asClosure(*method), ip[2], 3)
     }
     ObjString* name = asString(consts[READ_U16()]);
@@ -3831,7 +3829,7 @@ CASE(RInvoke) {
             if ((seen >> 48) == (0x8000u | cls->callId) && cls->callId != 0)
                 QUICK_CALL(reinterpret_cast<ObjClosure*>(seen & 0xFFFFFFFFFFFFull), argc, R_CALL_RETURN(22, 18))
             const ObjString* name = asString(consts[FAST_U16(10)]);
-            if ((name->restricted & 1) == 0 || (ip[5] & 16) != 0)
+            if (openName(name, cls) || (ip[5] & 16) != 0)
                 if (const Value* method = cls->methods.find(name); method != nullptr && method->isObjType(ObjType::Closure)) {
                     ObjClosure* const closure = asClosure(*method);
                     noteCallClass(*frame->closure->proto, FAST_U16(12), cls->callId);  // (emitter plan part 7.1)
@@ -3888,16 +3886,16 @@ COLD(RInvoke) {
     const bool open = (name->restricted & 1) == 0 || (ip[5] & 16) != 0;
     if (receiver.isSmall()) {
         // A method of a small value's type, run on the value itself (M6.6 part 5).
-        if (open)
+        if (open || openName(name, smallClassOf(receiver)))
             if (const Value* method = smallClassOf(receiver)->methods.find(name)) QUICK_CALL(asClosure(*method), argc, R_CALL_RETURN(22, 18))
     } else if (receiver.isObjType(ObjType::Value)) {
         // A method of a value's type (M6.6 part 2), which any core may run.
-        if (open)
+        if (open || openName(name, asValue(receiver)->cls))
             if (const Value* method = asValue(receiver)->cls->methods.find(name)) QUICK_CALL(asClosure(*method), argc, R_CALL_RETURN(22, 18))
     } else if (receiver.isRef()) {
         // A method of the type of a value where it is kept, run on it there (G9).
         const ObjClass* cls = refClassOrNull(receiver);
-        if (cls != nullptr && open)
+        if (cls != nullptr && (open || openName(name, cls)))
             if (const Value* method = cls->methods.find(name)) {
                 const uint64_t at = reinterpret_cast<uint64_t>(asClosure(*method));
                 if (receiver.refDepth == 0 && cls->callId != 0 && (at >> 48) == 0 && method->isObjType(ObjType::Closure) && !refCacheVm())

@@ -54,6 +54,9 @@ void registerFrostfang(VM& vm) {
     // ---- Drawing for games: sprites, marks and shaders (draw.cpp) ----
     registerFrostfangDrawing(vm, lib);
 
+    // Those native code calls itself (ObjNative::leaf, 0.9.50371): they run no WinterWolf code, whatever they are given.
+    for (const char* name : {"pads", "marksLook", "shaderUniforms", "shaderSet", "shaderDraw", "marksMake", "marksDraw", "spriteTransform", "sprite"})
+        asNative(*lib->statics.find(vm.intern(name)))->leaf = true;
     vm.defineGlobal("__frostfang", Value::object(lib));
     vm.markNotParallel("__frostfang");
 }

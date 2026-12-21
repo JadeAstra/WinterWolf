@@ -1669,7 +1669,7 @@ public:
     enum class Where : uint8_t { Vm, Native, Collecting };
     Where whereNow() const { return static_cast<Where>(where_.load(std::memory_order_relaxed)); }
     // The instruction the innermost call is at, copied with this VM's thread stopped (profile.cpp, on
-    // Windows): nothing made, no lock taken, every read guarded, so that a moment where the thread is
+    // Windows; elsewhere by the thread itself, in a signal's handler, once placesReady() has been called, 0.9.50371): nothing made, no lock taken, every read guarded, so that a moment where the thread is
     // halfway through changing its frames gives no place rather than a fault. Its texts cut short.
     struct Place {
         char name[96];
@@ -1679,6 +1679,7 @@ public:
         bool hasRegions = false;  // whether the function has native code anywhere
     };
     bool copyPlace(Place& out) const noexcept;
+    static void placesReady();
 private:
     std::atomic<uint8_t> where_{0};
     // Sets where this thread is for as long as it lives, then sets back what was.
@@ -1786,6 +1787,22 @@ private:
     static void* objectForRegion(void* vm, const void* plan);  // (emitter plan part 8)
     static bool fitsForRegion(void* vm, const void* field, const void* value);
     static uint64_t fieldSeenForRegion(void* vm, const void* object, const void* name, void* cache);
+    static uint64_t fieldSetForRegion(void* vm, const void* object, const void* name, void* cache);
+    static const uint8_t* valueInsideForRegion(void* vm, const void* value, const void* cls) noexcept;
+    static int sameForRegion(void* vm, const void* a, const void* b) noexcept;
+    // The words those two last gave, by the object's layout and the field's name (0.9.50371): a place that meets objects of two
+    // classes in turn asks at each. A layout's number is never another's; a name's address may be another's once it is collected, so its
+    // hash is kept beside it.
+    struct FieldWord {
+        const void* name = nullptr;
+        uint32_t hash = 0;
+        uint32_t shape = 0;
+        uint64_t word = 0;
+    };
+    FieldWord fieldWords_[2][256] = {};
+    FieldWord& fieldWord(bool change, uint32_t shape, const ObjString* name) {
+        return fieldWords_[change ? 1 : 0][(shape * 31u + name->hash()) & 255u];
+    }
     static bool fitsTypeForRegion(void* vm, const void* value, int64_t type, const void* cls);
     static bool tryBeginForRegion(void* vm, const void* base, int64_t top, int64_t target);
     static const void* destinationForRegion(void* vm, const void* base);

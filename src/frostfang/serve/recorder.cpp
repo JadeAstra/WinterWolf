@@ -15,7 +15,6 @@
 #include <memory>
 #include <set>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 #include "../../jade/gl.h"
@@ -554,6 +553,55 @@ uint32_t fnv(const uint8_t* p, size_t n) {
     return h;
 }
 
+// How many bytes from the start of the two are alike, of `most`.
+size_t alike(const uint8_t* a, const uint8_t* b, size_t most) {
+    size_t n = 0;
+    while (n + 8 <= most) {
+        uint64_t x, y;
+        std::memcpy(&x, a + n, 8);
+        std::memcpy(&y, b + n, 8);
+        if (x != y) break;
+        n += 8;
+    }
+    while (n < most && a[n] == b[n]) n++;
+    return n;
+}
+// Where the blocks of a buffer are, by a number made of a block's bytes: the first block of each number. One table, kept from
+// buffer to buffer (a buffer of 60 KB has 15,000 blocks, every one an allocation of its own in a std::unordered_map: a tenth of
+// a served game's time until 0.9.50371); an entry of an earlier buffer is known by its round.
+struct Blocks {
+    struct Entry {
+        uint64_t key = 0;
+        uint32_t at = 0;
+        uint32_t round = 0;
+    };
+    std::vector<Entry> entries;
+    size_t mask = 0;
+    uint32_t round = 0;
+    void begin(size_t blocks) {
+        size_t size = 1024;
+        while (size < blocks * 2) size *= 2;
+        if (size > entries.size() || ++round == 0) {
+            entries.assign(std::max(size, entries.size()), Entry{});
+            round = 1;
+        }
+        mask = entries.size() - 1;
+    }
+    size_t place(uint64_t key) const {
+        size_t i = static_cast<size_t>((key * 0x9E3779B97F4A7C15ull) >> 32) & mask;
+        while (entries[i].round == round && entries[i].key != key) i = (i + 1) & mask;
+        return i;
+    }
+    void add(uint64_t key, uint32_t at) {
+        Entry& e = entries[place(key)];
+        if (e.round != round) e = {key, at, round};
+    }
+    const Entry* find(uint64_t key) const {
+        const Entry& e = entries[place(key)];
+        return e.round == round ? &e : nullptr;
+    }
+};
+
 // A buffer's bytes, to a viewer. Where the page holds the buffer already, what is to be made of
 // what it holds, where that is shorter than the bytes (opBufferChange): its bytes kept where they
 // are (a game's text, drawn the same frame after frame, is the same bytes in its buffer, 76 a
@@ -585,7 +633,7 @@ void sendBuffer(Viewer& v, GLuint id, const Buffer& b) {
         };
         // Where each 16 bytes of what the page holds are, at every fourth byte: made only when the
         // bytes are not where they were.
-        std::unordered_map<uint64_t, uint32_t> blocks;
+        static thread_local Blocks blocks;
         bool made = false;
         auto key = [](const uint8_t* p) {
             uint64_t a, c;
@@ -594,22 +642,21 @@ void sendBuffer(Viewer& v, GLuint id, const Buffer& b) {
             return a * 0x9E3779B97F4A7C15ull ^ (c + (c << 17));
         };
         while (i < n && steps.bytes.size() < n) {
-            size_t same = 0;
-            while (i + same < n && i + same < oldN && now[i + same] == old[i + same]) same++;
+            const size_t same = i < oldN ? alike(now + i, old + i, std::min(n, oldN) - i) : 0;
             if (same >= 6 || (same > 0 && i + same == n)) {
                 copy(i, same);
                 continue;
             }
             if (i + 16 <= n && oldN >= 16) {
                 if (!made) {
-                    for (size_t j = 0; j + 16 <= oldN; j += 4) blocks.emplace(key(old + j), static_cast<uint32_t>(j));
+                    blocks.begin(oldN / 4);
+                    for (size_t j = 0; j + 16 <= oldN; j += 4) blocks.add(key(old + j), static_cast<uint32_t>(j));
                     made = true;
                 }
-                auto found = blocks.find(key(now + i));
-                if (found != blocks.end() && std::memcmp(old + found->second, now + i, 16) == 0) {
-                    const size_t from = found->second;
-                    size_t count = 16;
-                    while (i + count < n && from + count < oldN && now[i + count] == old[from + count]) count++;
+                const Blocks::Entry* found = blocks.find(key(now + i));
+                if (found != nullptr && std::memcmp(old + found->at, now + i, 16) == 0) {
+                    const size_t from = found->at;
+                    const size_t count = 16 + alike(now + i + 16, old + from + 16, std::min(n - i, oldN - from) - 16);
                     if (count >= 24) {
                         copy(from, count);
                         continue;

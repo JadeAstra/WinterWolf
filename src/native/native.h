@@ -426,6 +426,16 @@ struct RegionShared {
     // `list.toList()` (0.9.50277, copylist): the list's own toList (the built-in method `name` finds) made into `out`, then typed as the
     // TAG_COLLECTION after it types it where `type` (an ObjTypeInfo) is not null; false (nothing written) where the VM is to call it.
     bool (*copyList)(void* vm, const void* list, const void* name, const void* type, void* out) noexcept;
+    // A field written where the place's cache saw another layout (0.9.50371, Drift's `s.vx = ...` of a player's ship and a raider's in
+    // turn): fieldSeen's for a write, the word as the VM's SetProp makes it; 0 where the VM is to write it (a setter's, a name kept from
+    // some code, a field of a class's type).
+    uint64_t (*fieldSet)(void* vm, const void* object, const void* name, void* cache) noexcept;
+    // The bytes of a value of the class `cls` a Ref points at inside an object, a box or an item, however deep (0.9.50371: Jade's
+    // `transform.after(m)`, its transform kept inside the canvas); null for anything else, or where this core may not read it.
+    const uint8_t* (*valueInside)(void* vm, const void* value, const void* cls) noexcept;
+    // Whether two values are equal as the VM's == tells (0.9.50371, step eqv): 1 or 0, or -1 where the VM is to tell (a class's own ==, a
+    // list, a value in a place).
+    int (*sameNow)(void* vm, const void* a, const void* b) noexcept;
 };
 // What step callnat calls (RegionShared::callNative): kept as long as the region's code is.
 struct NativeStaticCall {
@@ -448,6 +458,8 @@ struct NativeStaticCall {
     // argc parts; 3 and 4 a slice of the string in slot `receiver` by the ints x[0] and x[1], the end left out (3, `..<`) or in (4, `..`),
     // as RANGE right before an index makes it; 5 the character of the string in slot `receiver` at the int x[0]. 6 the code of the char in slot `receiver`. Anything but strings, numbers, bools, characters and null among them: the VM's.
     uint8_t textOp = 0;
+    // The arguments the slots after the receiver's (0.9.50371: INVOKE, a call of more than R_INVOKE holds, Frostfang's marksDraw of 13).
+    bool stack = false;
 };
 // The context's words every frame shares, which a call native code makes itself (part 6's ncall) copies from the
 // caller's context to the callee's: one list for both encoders and both kinds of call, so that a word added to the

@@ -15,6 +15,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -22,6 +23,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -30,8 +32,16 @@
 #include <windows.h>
 #include <dbghelp.h>  // the types of the functions loaded from it (ww --profile's names of C++ functions)
 #else
+#include <cxxabi.h>
+#include <dlfcn.h>
+#include <elf.h>
+#include <errno.h>
+#include <link.h>
 #include <pthread.h>
+#include <semaphore.h>
+#include <signal.h>
 #include <time.h>
+#include <ucontext.h>
 #endif
 #include "native/native.h"  // inCode, regionNameAt
 
@@ -53,7 +63,7 @@ struct State {
     std::unordered_map<std::string, uint64_t> folded;
 
     // Samples taken where the program is, not at its next safe point (the clock's thread stops the
-    // program's a moment on Windows to read where it is; elsewhere, the share alone): how many, and
+    // program's a moment on Windows to read where it is; elsewhere it asks the thread, by a signal): how many, and
     // by where (kWhereNames), and the instructions the VM ran, the C++ functions the VM's instructions
     // called and the places that called them, the regions native code ran in, the C++ functions native
     // code called and the places whose native code called them.
@@ -175,7 +185,152 @@ std::string nameAt(const void* pc) {
     return std::string(info->Name, info->NameLen);
 }
 #else
-std::string nameAt(const void*) { return {}; }
+// ww's own functions, by where they are: from the symbols its file is linked with (none in one stripped), read once.
+struct Symbol {
+    uintptr_t from, to;
+    std::string name;
+};
+std::vector<Symbol> ownSymbols() {
+    std::vector<Symbol> found;
+    std::ifstream in("/proc/self/exe", std::ios::binary);
+    std::string file((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    ElfW(Ehdr) head{};
+    if (file.size() < sizeof head) return found;
+    std::memcpy(&head, file.data(), sizeof head);
+    if (std::memcmp(head.e_ident, ELFMAG, SELFMAG) != 0 || head.e_shentsize != sizeof(ElfW(Shdr))) return found;
+    uintptr_t base = 0;  // (the first told is the program itself)
+    dl_iterate_phdr([](dl_phdr_info* info, size_t, void* out) -> int { *static_cast<uintptr_t*>(out) = info->dlpi_addr; return 1; }, &base);
+    auto section = [&](size_t i, ElfW(Shdr)& out) {
+        const size_t at = head.e_shoff + i * sizeof out;
+        if (i >= head.e_shnum || at + sizeof out > file.size()) return false;
+        std::memcpy(&out, file.data() + at, sizeof out);
+        return out.sh_type == SHT_NOBITS || (out.sh_offset <= file.size() && out.sh_size <= file.size() - out.sh_offset);
+    };
+    for (size_t i = 0; i < head.e_shnum; i++) {
+        ElfW(Shdr) table{}, names{};
+        if (!section(i, table) || table.sh_type != SHT_SYMTAB || !section(table.sh_link, names)) continue;
+        for (size_t at = 0; at + sizeof(ElfW(Sym)) <= table.sh_size; at += sizeof(ElfW(Sym))) {
+            ElfW(Sym) symbol{};
+            std::memcpy(&symbol, file.data() + table.sh_offset + at, sizeof symbol);
+            if ((symbol.st_info & 15) != STT_FUNC || symbol.st_value == 0 || symbol.st_name >= names.sh_size) continue;
+            const char* const text = file.data() + names.sh_offset + symbol.st_name;
+            found.push_back({base + symbol.st_value, base + symbol.st_value + symbol.st_size, std::string(text, strnlen(text, names.sh_size - symbol.st_name))});
+        }
+    }
+    std::sort(found.begin(), found.end(), [](const Symbol& a, const Symbol& b) { return a.from < b.from; });
+    return found;
+}
+// A C++ function's name as its PDB has it on Windows: without what it gives and takes.
+std::string readable(const std::string& mangled) {
+    int status = 0;
+    char* const text = abi::__cxa_demangle(mangled.c_str(), nullptr, nullptr, &status);
+    std::string name = status == 0 && text != nullptr ? text : mangled;
+    std::free(text);
+    if (status != 0) return name;
+    if (const size_t close = name.rfind(')'); close != std::string::npos) {
+        int depth = 0;
+        for (size_t i = close + 1; i-- > 0;) {
+            if (name[i] == ')') depth++;
+            else if (name[i] == '(' && --depth == 0) {
+                if (i > 0) name.resize(i);
+                break;
+            }
+        }
+    }
+    int depth = 0;
+    for (size_t i = name.size(); i-- > 0;) {
+        if (name[i] == '>' || name[i] == ')') depth++;
+        else if (name[i] == '<' || name[i] == '(') depth--;
+        else if (name[i] == ' ' && depth == 0 && i + 1 < name.size()) return name.substr(i + 1);
+    }
+    return name;
+}
+std::string nameAt(const void* pc) {
+    static const std::vector<Symbol> own = ownSymbols();
+    const uintptr_t at = reinterpret_cast<uintptr_t>(pc);
+    auto after = std::upper_bound(own.begin(), own.end(), at, [](uintptr_t p, const Symbol& s) { return p < s.from; });
+    if (after != own.begin())
+        if (const Symbol& s = *(after - 1); at < s.to) return readable(s.name);
+    Dl_info info{};
+    if (pc == nullptr || dladdr(pc, &info) == 0) return {};
+    // (One of a library without its symbols: the library's name. ww's own without: none.)
+    if (info.dli_sname != nullptr) return readable(info.dli_sname);
+    if (own.empty() || info.dli_fname == nullptr) return {};
+    const std::string file = info.dli_fname;
+    return "(in " + file.substr(file.rfind('/') + 1) + ")";
+}
+
+// Where the program's thread is, asked of the thread itself: a signal, whose handler notes it here (0.9.50371; before, only that it was
+// in native code or was not). Asked for one thread at a time, by the clock's.
+struct Asked {
+    enum { kIdle, kWanted, kWriting };
+    std::atomic<int> state{kIdle};
+    VM* vm = nullptr;
+    const void* pc = nullptr;
+    VM::Where where{};
+    VM::Place place{};
+    bool known = false;
+    bool asleep = false;  // in a call of the system's that waited, cut short by the signal
+    sem_t done{};
+} asked;
+void tellPlace(int, siginfo_t*, void* context) {
+    const int error = errno;
+    int wanted = Asked::kWanted;
+    if (asked.state.compare_exchange_strong(wanted, Asked::kWriting)) {
+        const auto& c = static_cast<const ucontext_t*>(context)->uc_mcontext;
+#if defined(__aarch64__)
+        asked.pc = reinterpret_cast<const void*>(c.pc);
+#else
+        asked.pc = reinterpret_cast<const void*>(c.gregs[REG_RIP]);
+#endif
+        // (One the signal ended gives -EINTR just after its instruction; one to be begun again stands at it.)
+#if defined(__aarch64__)
+        const uint32_t* const at = reinterpret_cast<const uint32_t*>(c.pc);
+        asked.asleep = at[0] == 0xD4000001u || (at[-1] == 0xD4000001u && static_cast<int64_t>(c.regs[0]) == -EINTR);
+#else
+        const uint8_t* const at = reinterpret_cast<const uint8_t*>(c.gregs[REG_RIP]);
+        asked.asleep = (at[0] == 0x0F && at[1] == 0x05) || (at[-2] == 0x0F && at[-1] == 0x05 && c.gregs[REG_RAX] == -EINTR);
+#endif
+        asked.where = asked.vm->whereNow();
+        asked.known = asked.vm->copyPlace(asked.place);
+        sem_post(&asked.done);
+    }
+    errno = error;
+}
+void askReady() {
+    VM::placesReady();
+    sem_init(&asked.done, 0, 0);
+    struct sigaction action {};
+    action.sa_sigaction = tellPlace;
+    sigemptyset(&action.sa_mask);
+    action.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
+    sigaction(SIGPROF, &action, nullptr);
+}
+// Whether `thread` said where it is, within 20 ms.
+bool askPlace(pthread_t thread, VM& vm) {
+    asked.vm = &vm;
+    asked.state = Asked::kWanted;
+    if (pthread_kill(thread, SIGPROF) != 0) {
+        asked.state = Asked::kIdle;
+        return false;
+    }
+    timespec until{};
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_nsec += 20000000;
+    if (until.tv_nsec >= 1000000000) {
+        until.tv_nsec -= 1000000000;
+        until.tv_sec++;
+    }
+    while (sem_timedwait(&asked.done, &until) != 0) {
+        if (errno == EINTR) continue;
+        int wanted = Asked::kWanted;
+        if (asked.state.compare_exchange_strong(wanted, Asked::kIdle)) return false;
+        while (sem_wait(&asked.done) != 0) {}  // (writing it now)
+        break;
+    }
+    asked.state = Asked::kIdle;
+    return true;
+}
 #endif
 
 // Whether the C++ function named is the VM's running of instructions itself (one of its
@@ -228,6 +383,18 @@ void takePlaced(State& s, State::Watched& w) {
     where = vm.whereNow();
     known = vm.copyPlace(place);
     ResumeThread(w.thread);
+#else
+    if (!askPlace(w.thread, vm)) return;
+    pc = asked.pc;
+    where = asked.where;
+    known = asked.known;
+    place = asked.place;
+    if (asked.asleep) {
+        s.placed++;
+        s.where[kWaiting]++;
+        w.waiting++;
+        return;
+    }
 #endif
     s.placed++;
     w.running++;
@@ -265,7 +432,8 @@ void nameSamples(State& s) {
     // The system's ways of waiting (a thread spinning a moment before it sleeps counts as running).
     const auto waits = [](const std::string& name) {
         for (const char* wait : {"ZwWaitFor", "NtWaitFor", "RtlSleepConditionVariable", "ZwDelayExecution", "NtDelayExecution", "ZwRemoveIoCompletion",
-                                 "NtRemoveIoCompletion", "ZwWaitForAlertByThreadId", "RtlWaitOnAddress", "ZwYieldExecution", "NtYieldExecution"})
+                                 "NtRemoveIoCompletion", "ZwWaitForAlertByThreadId", "RtlWaitOnAddress", "ZwYieldExecution", "NtYieldExecution",
+                                 "sched_yield", "__sched_yield"})
             if (name.rfind(wait, 0) == 0) return true;
         return false;
     };
@@ -290,7 +458,7 @@ void nameSamples(State& s) {
             s.where[kWaiting] += n;
             continue;
         }
-        s.nativeCpp[name.empty() ? std::string("(no name: ww built without a PDB)") : name] += n;
+        s.nativeCpp[name.empty() ? std::string("(no name: ww built without its symbols)") : name] += n;
     }
     s.vmAtPc.clear();
     s.nativeCppAt.clear();
@@ -363,12 +531,14 @@ void write() {
 #ifdef _WIN32
         out << "(the thread stopped a moment for each), of each thread that ran the program's code\n";
 #else
-        out << "(the share alone here, of its first thread: what native code ran, and where the VM was, is read on Windows)\n";
+        out << "(the thread asked for each, by a signal), of the program's first thread alone\n";
 #endif
         for (int k = 0; k < kWhereKinds; k++) out << "  " << percent(s.where[k], s.placed) << "  " << padded(s.where[k], 8) << "  " << kWhereNames[k] << "\n";
-#ifdef _WIN32
         if (nameAt(reinterpret_cast<const void*>(&ticks)).empty())
+#ifdef _WIN32
             out << "(ww's PDB not found beside it: the VM's instructions counted with the C++ they call)\n";
+#else
+            out << "(ww has no symbols, stripped: the VM's instructions counted with the C++ they call)\n";
 #endif
         const auto list = [&](const char* title, const char* what, const std::unordered_map<std::string, uint64_t>& counts, size_t most) {
             if (counts.empty()) return;
@@ -417,6 +587,9 @@ void start(const std::string& path, int microseconds) {
     state->microseconds = std::max(50, microseconds);
     state->began = std::chrono::steady_clock::now();
     enabled = true;
+#ifndef _WIN32
+    askReady();
+#endif
     state->clock = std::thread(ticks);
     std::atexit([] { finish(); });
 }

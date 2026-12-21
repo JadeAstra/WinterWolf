@@ -102,6 +102,9 @@ struct Shared {  // native.h's RegionShared
     bool (*makeBlank)(void* vm, const void* cls, void* slot) noexcept;
     bool (*listSum)(void* vm, const void* list, const void* name, int64_t want, void* out) noexcept;
     bool (*copyList)(void* vm, const void* list, const void* name, const void* type, void* out) noexcept;
+    uint64_t (*fieldSet)(void* vm, const void* object, const void* name, void* cache) noexcept;
+    const uint8_t* (*valueInside)(void* vm, const void* value, const void* cls) noexcept;
+    int (*sameNow)(void* vm, const void* a, const void* b) noexcept;
 };
 struct Ctx {  // native.h's RegionContext, its words typed as the steps read them
     const volatile uint8_t* attention;
@@ -694,6 +697,14 @@ STENCIL(cmpstr) {
     const Slot& b = (*slot2At(base));
     if (a.kind != kKindObj || b.kind != kKindObj || a.p[kObjType] != kTypeString || b.p[kObjType] != kTypeString) EXIT;
     i9 = ctx->shared->textOrder(a.p, b.p, ww_ki);
+    NEXT;
+}
+// Two values of kinds not known as the region was made, in slots ww_slot and ww_slot2 (0.9.50371: Font's `size == other.size`, each an
+// int or a float; Jade's `sentColor != color`): the flag = whether they are equal, as the VM's == tells; what it must tell itself, the VM's.
+STENCIL(eqv) {
+    const int same = ctx->shared->sameNow(ctx->vm, &(*slotAt(base)), &(*slot2At(base)));
+    if (same < 0) EXIT;
+    i9 = same;
     NEXT;
 }
 // ia = the hashCode() of the string in slot ww_slot (emitter plan part 11.4), as the VM gives it (ctx->textHash);
@@ -2545,8 +2556,13 @@ INLINE const uint8_t* valueField(const Slot& s, Frame base) {
         return reinterpret_cast<const uint8_t*>(&s.i) + offset;
     }
     if (const uint8_t* const boxed = boxedBytes(base, s, head)) return boxed + offset;
-    if ((head & 0xFFFFFFFF) != kKindRef) return nullptr;  // a Ref none deep, at its item's start
+    if ((head & 0xFF) != kKindRef) return nullptr;
     const uint8_t* o = s.p;
+    if ((head & 0xFFFFFFFF) != kKindRef || o[kObjType] == kTypeInstance) {
+        // One inside an object, or inside another value (0.9.50371).
+        const uint8_t* const in = ctx->shared->valueInside(ctx->vm, &s, reinterpret_cast<const void*>(ww_ki));
+        return in != nullptr ? in + offset : nullptr;
+    }
     if (o[kObjType] != kTypeList || !(mayRead(o, base) || bandItem(o, head >> 32, base))) return nullptr;
     const uint8_t* pack = word<const uint8_t*>(o + kListPack);  // its items may be null; this one not (2026-11-16)
     if (pack == nullptr || pack[kPackStore] != kStoreItems || word<int64_t>(pack + kPackItemClass) != ww_ki) return nullptr;
@@ -2929,8 +2945,10 @@ INLINE uint8_t* fieldAt(const Slot& s, Frame base, bool change, uint64_t& seen) 
         // Another layout than the cache saw (an object of another class, a subclass): where the step knows the
         // field's name (ww_ret), a read finds it in this one as the VM would, the cache made for it (fieldSeen). A
         // narrow field's word (the top bit) the VM's each time.
-        if (change || ww_ret == 0 || (seen >> 63) != 0 || ctx->shared->fieldSeen == nullptr) return nullptr;
-        seen = ctx->shared->fieldSeen(ctx->vm, s.p, reinterpret_cast<const void*>(ww_ret), reinterpret_cast<void*>(ww_ki));
+        // (A write too, 0.9.50371: fieldSet's word; its name with setpv's way in its low bits, none for its way 2.)
+        const int64_t name = (ww_ret & 15) == 2 ? 0 : ww_ret & ~int64_t{15};
+        if (name == 0 || (seen >> 63) != 0 || ctx->shared->fieldSeen == nullptr) return nullptr;
+        seen = (change ? ctx->shared->fieldSet : ctx->shared->fieldSeen)(ctx->vm, s.p, reinterpret_cast<const void*>(name), reinterpret_cast<void*>(ww_ki));
         if (seen == 0 || static_cast<uint32_t>(seen >> 32) != word<uint32_t>(s.p + kInstShape)) return nullptr;
     }
     const uint8_t core = s.p[kObjCore];
@@ -2967,7 +2985,7 @@ INLINE bool setNumberField(const Slot& s, Frame base, uint8_t kind, uint8_t type
     }
     if ((seen & 2) != 0 || ((seen & 1) != 0 && at[0] != kKindUndefined)) return false;
     const uint8_t type = static_cast<uint8_t>(seen >> 8);
-    if (type != 0 && type != typeId) return false;
+    if (type != 0 && type != typeId && !(type == 3 /* kTypeNumber */ && kind != kKindBool)) return false;
     Slot v;
     std::memset(&v, 0, sizeof v);
     v.kind = kind;
@@ -3015,7 +3033,7 @@ STENCIL(setpv) {
     // type word (bits 0 to 15) as bits 8 to 23 say, the value null where bit 32 says it may be, else an object of the ObjType
     // in bits 24 to 31 (0xFF: any value, a val with no type); a val (the word's bit 0) only while it has no value yet, as
     // checkFieldAssignment and the VM's quick way say. Jade's GridPane.Tracks' `val colPref = List(nc) { 0 }`.)
-    if ((ww_ret & 0xFF) == 2) {
+    if ((ww_ret & 15) == 2) {
         const uint64_t want = (static_cast<uint64_t>(ww_ret) >> 8) & 0xFFFF;
         const uint64_t objType = (static_cast<uint64_t>(ww_ret) >> 24) & 0xFF;
         if ((seen & 0xFFFF) != want || ((seen & 1) != 0 && at[0] != kKindUndefined)) EXIT;
@@ -3025,7 +3043,10 @@ STENCIL(setpv) {
         NEXT;
     }
     // (ww_ret 1: or typed Number, 3 /* kTypeNumber */ in bits 8 to 15, the value an int or a float, 0.9.50277.)
-    if ((seen & 0xFFFF) != 0 && !(ww_ret == 1 && (seen & 0xFFFF) == 0x0300 && (v.kind == kKindInt || v.kind == kKindFloat))) EXIT;
+    // (A val typed so too, while it has no value yet, 0.9.50371: Jade's Canvas's `val scale : Number`.)
+    if ((seen & 0xFFFF) != 0 && !((ww_ret & 15) == 1 && (seen & 0xFFFE) == 0x0300 && ((seen & 1) == 0 || at[0] == kKindUndefined) &&
+                                  (v.kind == kKindInt || v.kind == kKindFloat)))
+        EXIT;
     std::memcpy(at, &v, sizeof(Slot));
     NEXT;
 }
@@ -3408,6 +3429,11 @@ STENCIL(setnull) {
 // Slot ww_slot = the object ww_ret, which the region knows never changes (an enum's entry, kept by its class).
 STENCIL(setobj) {
     storeSlotAt(base, kKindObj, static_cast<uint64_t>(ww_ret));
+    NEXT;
+}
+// Slot ww_slot = the value whose two words are ww_ki and ww_ret (0.9.50371: a class's static val kept in the value itself, `Color.black`).
+STENCIL(setraw) {
+    putValue(slotAt(base), static_cast<uint64_t>(ww_ki), static_cast<uint64_t>(ww_ret));
     NEXT;
 }
 STENCIL(settrue) {

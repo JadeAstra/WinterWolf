@@ -825,8 +825,18 @@ void registerMath(VM& vm) {
                           Value::object(vm.alloc<ObjNative>(std::string("Math.") + name, minArgs, maxArgs, fn)));
     };
 
-    math->statics.set(vm.intern("pi"), Value::number(3.14159265358979323846));
-    math->statics.set(vm.intern("e"), Value::number(2.71828182845904523536));
+    // Declared, as a class written in WinterWolf declares its static vals (0.9.50371): given for good, so that native code may hold them.
+    auto constant = [&](const char* name, double v) {
+        FieldDecl field;
+        field.name = vm.intern(name);
+        field.type = kTypeFloat;
+        field.isVal = true;
+        math->staticIndex.set(field.name, Value::integer(static_cast<int64_t>(math->staticDeclared.size())));
+        math->staticDeclared.push_back(field);
+        math->statics.set(field.name, Value::number(v));
+    };
+    constant("pi", 3.14159265358979323846);
+    constant("e", 2.71828182845904523536);
 
 #define WW_MATH_UNARY(NAME, FN)                                           \
     def(NAME, 1, 1, [](VM& vm, int, Value* args) -> Value {                 \
@@ -1006,6 +1016,9 @@ void registerMath(VM& vm) {
         return Value::number(d > 0 ? 1.0 : d < 0 ? -1.0 : d);
     });
 
+    // (Called by native code itself, 0.9.50371: none runs WinterWolf code but where given an object, which leafPlain leaves the VM.)
+    for (uint32_t i = 0; i < math->statics.capacity(); i++)
+        if (const Table::Entry& e = math->statics.entries()[i]; e.key != nullptr && e.value.isObjType(ObjType::Native)) asNative(e.value)->leafPlain = true;
     vm.defineGlobal("Math", Value::object(math));
 }
 
