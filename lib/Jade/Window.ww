@@ -237,8 +237,8 @@ class WindowHost : WindowHandle {
   // What happens in time (M7): the caret's blink, a tip after the pointer rests, a held arrow
   // repeating. Each is kept as when it is next due, in nanoseconds, and tick(now) does what is
   // due by then. A window on the screen keeps one timer for the soonest, given up when it
-  // closes (a timer keeps a program running); a hidden window (a test's) keeps none, and the test
-  // calls tick with a time of its own.
+  // closes (a timer keeps a program running); a hidden window (a test's) keeps none, nor do its
+  // frames repeat or blink anything, and the test calls tick with a time of its own.
   private var nextBlinkAt = 0
   private var lastCaret = -1
   private var lastTextLen = -1
@@ -513,7 +513,7 @@ class WindowHost : WindowHandle {
   private fun frameHere() {
     if (disposed or !native.isOpen) { return }
     val now = Native.nanoTime()
-    if (advance(now)) { loop.markDirty() }
+    if (advance(now, !hidden)) { loop.markDirty() }
     armTimer(now)
     if (Jade.wantsFrames) {
       Jade.runFrameHooks(Native.nanoTime())
@@ -552,18 +552,22 @@ class WindowHost : WindowHandle {
   }
   private fun tickHere(now : int) {
     if (disposed) { return }
-    if (advance(now)) {
+    if (advance(now, true)) {
       loop.markDirty()
       scheduleFrame()
     }
     armTimer(now)
   }
 
-  private fun advance(now : int) : bool {
+  // What is due by `now`; true where something is to be drawn. A held arrow repeats and the caret
+  // blinks only where `running`, which a hidden window's own frames are not: each would ask for
+  // the next frame, and the program would never have done (four windows with a caret did so where
+  // drawing them took longer than its blink, under GC stress; a held arrow always).
+  private fun advance(now : int, running : bool) : bool {
     var changed = false
     val cap = captured
     val held = cap?.component?.content
-    if (cap != null and held is HoldRepeat) {
+    if (running and cap != null and held is HoldRepeat) {
       held.onHold(now)
       cap.component.invalidate()
       changed = true
@@ -587,7 +591,7 @@ class WindowHost : WindowHandle {
         changed = true
       }
     }
-    if (blinking() and now >= nextBlinkAt) {
+    if (running and blinking() and now >= nextBlinkAt) {
       nextBlinkAt = now + blinkNanos()
       if (m != null and m.focused) {
         m.toggleCaret()
