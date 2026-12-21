@@ -11263,6 +11263,23 @@ std::string contractGives(const std::vector<StmtPtr>& statements, const std::str
     return helpers + object + "}\n";
 }
 
+// `import "door.ww".{Door, Hit}`: the names the contract in `file` declares, but its private ones
+// and its extension functions, which are found by the type they are for.
+std::string contractImport(const std::string& file, const std::vector<StmtPtr>* statements) {
+    std::string names;
+    auto add = [&](const std::string& name) {
+        if ((", " + names + ", ").find(", " + name + ", ") == std::string::npos) names += (names.empty() ? "" : ", ") + name;  // (a function's forms once)
+    };
+    if (statements != nullptr)
+        for (const StmtPtr& s : *statements) {
+            if (s->visibility == GlobalName::Private) continue;
+            if (s->kind == StmtKind::Class) add(static_cast<const ClassStmt&>(*s).name);
+            else if (s->kind == StmtKind::TypeAlias) add(static_cast<const TypeAliasStmt&>(*s).name);
+            else if (s->kind == StmtKind::Function && static_cast<const FunctionStmt&>(*s).receiver.empty()) add(static_cast<const FunctionStmt&>(*s).fn->name);
+        }
+    return "import \"" + fs::path(file).generic_string() + "\"" + (names.empty() ? "" : ".{" + names + "}") + "\n";
+}
+
 // The names a script has to declare to give `gives`: its members with no body in the contract.
 std::vector<std::string> contractGivesNames(const std::vector<StmtPtr>& statements, const std::string& gives) {
     const auto interfaces = contractInterfaces(statements);
@@ -11572,7 +11589,8 @@ int CompilerSession::compileHere(const std::string& source, const std::string& n
             if (known.name == contractName) contract = &known;
         if (contract == nullptr) throw CompileError(name, 1, 1, contractName + " is not a contract this program names (api = Door#)");
     }
-    const std::string importContract = contract == nullptr ? std::string() : "import \"" + fs::path(contract->file).generic_string() + "\".*\n";
+    // (The names it declares, each by name: `.*` brings in its folder's, the program's own files' too.)
+    const std::string importContract = contract == nullptr ? std::string() : contractImport(contract->file, statementsOf(contract->file));
     // One unit of its names: what it is given, then the code (seeing the contract's names, as a
     // script does), then what makes it give its interface.
     auto unit = [&](const std::string& text, const std::string& unitName, const std::string& unitKey, bool seesContract) {
