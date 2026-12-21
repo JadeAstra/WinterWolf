@@ -307,29 +307,52 @@ data RemoteTarget(val server : RemoteServer, val keys : Keys, val root : FilePat
 data RunFile(val path : string, val file : FilePath, val size : int = -1, val written : int = 0)
 
 // Each file below `dir` but for those runs leave (*.tmp), added to `found` as `prefix` + its path
-// below `dir`, with its size and time as the listing gives them (on Windows in the same call).
-fun addListed(found : List<RunFile>, dir : FilePath, prefix : string) {
+// below `dir`, with its size and time as the listing gives them (on Windows in the same call). The
+// folders whose paths are in `leftOut` are left out ("tests/remote/test262/").
+fun addListed(found : List<RunFile>, dir : FilePath, prefix : string, leftOut : view List<string> = []) {
   var listed : List<DirEntry> = []
   try { listed = dir.entries() } catch (e : IOException) { return }
   for (e in listed) {
     if (e.isDirectory) {
-      addListed(found, e.path, prefix + e.name + "/")
+      if ("$prefix${e.name}/" !in leftOut) { addListed(found, e.path, prefix + e.name + "/", leftOut) }
     } else if (e.isFile and !e.name.endsWith(".tmp")) {
       found.add(RunFile(prefix + e.name, e.path, e.size, e.lastModified?.epochNanoseconds ?: 0))
     }
   }
 }
 
+// The suites of other projects that no test of ours reads, only the tools of tools/lykos: test262 is
+// 57,000 files, read and hashed at some 120 a second in a new checkout Defender reads, eight minutes
+// before a run began (2026-12-21). Each is sent where a test beside the others names it
+// ("remote/test262"), as one written to run such a tool on a server does.
+val suitesNamed = ["test262", "wpt"]
+
+fun suitesLeftOut(tests : FilePath) : List<string> {
+  val left = suitesNamed.toList()
+  var listed : List<DirEntry> = []
+  try { listed = tests.entries() } catch (e : IOException) { return [] }
+  for (e in listed) {
+    if (left.isEmpty()) { break }
+    if (!e.isFile or !e.name.endsWith(".ww")) { continue }
+    // One that can't be read says nothing: all are sent.
+    val text = try { e.path.readText() } catch (x : IOException) { return [] }
+    left.removeAll { "remote/$it" in text }
+  }
+  return left.map { "tests/remote/$it/" }
+}
+
 // What the runner of a checkout reads, as RunFiles: the ww tested (as "ww.exe" or "ww"), and every
 // file in the folders the runner reads beside tests (examples, src/std, lib, tools, docs), but for
-// files that runs leave (*.tmp).
+// files that runs leave (*.tmp) and the suites no test names (suitesLeftOut).
 fun runFiles(ww : FilePath, root : FilePath) : List<RunFile> {
   val found : List<RunFile> = [RunFile(ww.name.endsWith(".exe") ? "ww.exe" : "ww", ww)]
   // ff beside it, where there is one, laid out beside it there too (plans/frostfang-plan.html, part F0).
   val folder = ww.absolute.parent
   val ffName = ww.name.endsWith(".exe") ? "ff.exe" : "ff"
   if (folder != null and FilePath(folder, ffName).exists()) { found.add(RunFile(ffName, FilePath(folder, ffName))) }
-  for (folder in ["tests", "examples", "src/std", "lib", "tools", "docs"]) { addListed(found, FilePath(root, folder), folder + "/") }
+  for (folder in ["tests", "examples", "src/std", "lib", "tools", "docs"]) {
+    addListed(found, FilePath(root, folder), folder + "/", folder == "tests" ? suitesLeftOut(FilePath(root, folder)) : [])
+  }
   return found
 }
 
