@@ -258,6 +258,10 @@ public:
     std::unordered_map<std::string, std::string> providedSources;
     std::unordered_set<std::string> hostModules;
     bool statementHook = false;
+    // Or a step hook (onStep): __statementHere(file, line) before each statement as well, with the
+    // code's own unit compiled so that its depth and variables can be read where it stands
+    // (FunctionProto::stepped).
+    bool stepHook = false;
     // Set before compileHere for code a Snippy program compiles as it runs (exec, eval, compile;
     // the Snippy plan, part 5.5): "exec", "eval" or "single", made by the translator into a
     // function of the namespaces it runs in (Runtime/Exec.ww); empty otherwise.
@@ -276,6 +280,15 @@ private:
     int scriptsCompiled_ = 0;  // compileScript's, for keys of their own
     bool lastValue_ = false;   // the unit compiled now gives its last expression, as the shell's does
     bool hookingUnit_ = false; // the unit compiled now calls __statementHere before each statement
+    // The unit compiled next stepped, as the module the next unit is given (beginStepping), and
+    // its top-level function given the globals noted (endStepping, with that module, -1 where it
+    // failed).
+    void beginStepping(bool on, const std::string& key);
+    void endStepping(int module);
+    bool steppingUnit_ = false;  // its functions are stepped (FunctionProto::stepped), of this module:
+    int steppingModule_ = -1;
+    std::vector<std::pair<std::string, int>> steppingGlobals_;  // its vals and vars so far, in order
+    std::string steppingKey_;
     friend class ModuleCompiler;
 
     VM& vm_;

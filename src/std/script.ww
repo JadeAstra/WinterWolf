@@ -86,12 +86,15 @@ class Script {
   // Compiled into the program itself (Compiler.compile): its module, names and their slots.
   internal val here : view List<any?>?
 
-  // The host's modules and statement hook it was compiled with, given to each start.
+  // The host's modules and statement or step hook it was compiled with, given to each start: the
+  // hook as the code's hooks unit calls it (a step hook made so by __stepHook).
   internal val hostModules : view Map<string, any?>?
   internal val onStatement : ((string, int) -> bool)?
+  internal val hook : any?
+  internal val stepping : bool
 
   internal fun init(handle : any, name : string, api : Class?, gives : Class?, here : view List<any?>? = null,
-                    hostModules : view Map<string, any?>? = null, onStatement : ((string, int) -> bool)? = null) {
+                    hostModules : view Map<string, any?>? = null, onStatement : ((string, int) -> bool)? = null, onStep : (suspend (ScriptStep) -> bool)? = null) {
     this.handle = handle
     this.name = name
     this.api = api
@@ -99,6 +102,8 @@ class Script {
     this.here = here
     this.hostModules = hostModules
     this.onStatement = onStatement
+    this.hook = onStep != null ? __stepHook(onStep!!) : onStatement
+    this.stepping = onStep != null
   }
   // Compiled into the program, it has been started (it runs once).
   internal var started = false
@@ -122,17 +127,21 @@ class Script {
     // Snippy a module of its members, in WinterWolf the object itself, `any`, its members called by
     // name with callMember); `onStatement`, called with the file and the line before each statement
     // of the code itself (not of what it imports), which stops the run by giving false (a
-    // ScriptStoppedException where the code is, a ScriptException in the program). Its modules and
-    // hook cross to the script at each start as its api does.
+    // ScriptStoppedException where the code is and in the program). Or, in place of onStatement,
+    // `onStep`, for stepping through the code (ScriptStep): called before each statement of the
+    // code itself with where it stands, its count, its depth and its variables; false stops the run
+    // there, unwound by no catch and no finally of the code's (a ScriptStoppedException in the
+    // program), and a hook that waits holds the run paused in place. Its modules and hook cross to
+    // the script at each start as its api does.
     fun compile(source : string, name : string = "script.ww", folder : view FilePath? = null, api : Class? = null,
-                gives : Class? = null, trusted : bool = false, language : Language? = null, sources : view Map<string, string>? = null, modules : view Map<string, any?>? = null, onStatement : ((string, int) -> bool)? = null) : Script throws ScriptError =>
-      __scriptCompile(null, source, name, folder, api, gives, trusted, language, sources, modules, onStatement)
+                gives : Class? = null, trusted : bool = false, language : Language? = null, sources : view Map<string, string>? = null, modules : view Map<string, any?>? = null, onStatement : ((string, int) -> bool)? = null, onStep : (suspend (ScriptStep) -> bool)? = null) : Script throws ScriptError =>
+      __scriptCompile(null, source, name, folder, api, gives, trusted, language, sources, modules, onStatement, onStep)
 
     // The file read and compiled, its imports looked for from its folder, as compile does; a
     // ScriptError where it does not compile, an IOException where it cannot be read.
     fun load(path : view FilePath, api : Class? = null, gives : Class? = null, trusted : bool = false,
-             language : Language? = null, sources : view Map<string, string>? = null, modules : view Map<string, any?>? = null, onStatement : ((string, int) -> bool)? = null) : Script throws IOException | ScriptError =>
-      compile(path.readText(), path.name, path.absolute.parent ?: FilePath("."), api, gives, trusted, language, sources, modules, onStatement)
+             language : Language? = null, sources : view Map<string, string>? = null, modules : view Map<string, any?>? = null, onStatement : ((string, int) -> bool)? = null, onStep : (suspend (ScriptStep) -> bool)? = null) : Script throws IOException | ScriptError =>
+      compile(path.readText(), path.name, path.absolute.parent ?: FilePath("."), api, gives, trusted, language, sources, modules, onStatement, onStep)
   }
 
   // What it declares at its top level, its functions among them, sorted.
@@ -155,7 +164,7 @@ class Script {
       throw IllegalArgumentException("$name was compiled with api = ${this.api!!.name}#: start it with an object of ${this.api!!.name}")
     }
     if (here != null) { return __startHere(this, api, output, limits) }
-    val started = __script.start(handle, api, output, limits?.forScript(), hostModules, onStatement)
+    val started = __script.start(handle, api, output, limits?.forScript(), hostModules, hook)
     if (started is List<any?>) { throw __scriptFailed(name, started as List<any?>) }
     return RunningScript(started, this)
   }
@@ -213,6 +222,23 @@ class RunningScript {
       return answer[1]
     }
 
+  // Compiled with onStep: the variables of its top level as they stand now (after its top level
+  // has run, what that left), as a step's variables() gives them. An IllegalStateException for
+  // code compiled with no onStep; a ScriptException where the script is no longer running.
+  fun variables() : List<ScriptVariable> {
+    if (!script.stepping) {
+      throw IllegalStateException("${script.name} was compiled with no onStep: its variables are not kept")
+    }
+    if (script.here != null) {
+      val made = script.here!!
+      val at = (made[1] as List<string>).indexOf("__stepVariables")
+      return __stepPairs(__callHere((made[2] as List<int>)[at], []) as List<string>)
+    }
+    val answer = __script.call(handle, "__stepVariables", []) as List<any?>
+    if (!(answer[0] as bool)) { throw __scriptFailed(script.name, answer) }
+    return __stepPairs(answer[1] as List<string>)
+  }
+
   // True until it ends: stopped, or ended by itself (its top level called exit).
   val isRunning : bool
     get() => script.here != null or __script.isRunning(handle) as bool
@@ -252,13 +278,13 @@ class ScriptVM {
   // `source` compiled into this VM, as Script.compile compiles one of its own; it starts here,
   // once (compile it again for another run).
   fun compile(source : string, name : string = "script.ww", folder : view FilePath? = null, api : Class? = null,
-              gives : Class? = null, language : Language? = null, sources : view Map<string, string>? = null, modules : view Map<string, any?>? = null, onStatement : ((string, int) -> bool)? = null) : Script throws ScriptError =>
-    __scriptCompile(handle, source, name, folder, api, gives, false, language, sources, modules, onStatement)
+              gives : Class? = null, language : Language? = null, sources : view Map<string, string>? = null, modules : view Map<string, any?>? = null, onStatement : ((string, int) -> bool)? = null, onStep : (suspend (ScriptStep) -> bool)? = null) : Script throws ScriptError =>
+    __scriptCompile(handle, source, name, folder, api, gives, false, language, sources, modules, onStatement, onStep)
 
   // The file read and compiled into this VM, as Script.load does.
   fun load(path : view FilePath, api : Class? = null, gives : Class? = null, language : Language? = null,
-           sources : view Map<string, string>? = null, modules : view Map<string, any?>? = null, onStatement : ((string, int) -> bool)? = null) : Script throws IOException | ScriptError =>
-    compile(path.readText(), path.name, path.absolute.parent ?: FilePath("."), api, gives, language, sources, modules, onStatement)
+           sources : view Map<string, string>? = null, modules : view Map<string, any?>? = null, onStatement : ((string, int) -> bool)? = null, onStep : (suspend (ScriptStep) -> bool)? = null) : Script throws IOException | ScriptError =>
+    compile(path.readText(), path.name, path.absolute.parent ?: FilePath("."), api, gives, language, sources, modules, onStatement, onStep)
 
   // Stops it, and every script in it, whatever it is doing, and waits until it has ended.
   fun stop() {
@@ -341,10 +367,13 @@ fun __scriptGet(handle : any, member : string) : any? {
   return answer[1]
 }
 
-// What a failed answer ([false, what went wrong, whether a limit failed it]) throws: a
-// ScriptLimitException or a ScriptException, its text after `name` where there is one.
+// What a failed answer ([false, what went wrong, whether a limit failed it, whether a stop of the
+// host's hook did]) throws: a ScriptLimitException, a ScriptStoppedException or a ScriptException,
+// its text after `name` where there is one.
 fun __scriptFailed(name : string?, answer : view List<any?>) : ScriptException {
   val text = name == null ? __scriptFailure(answer[1] as string) : "$name: ${__scriptFailure(answer[1] as string)}"
+  if (answer.size > 3 and answer[3] as bool) { return ScriptStoppedException(text) }
+  if ((answer[1] as string).startsWith("ScriptStoppedException: ")) { return ScriptStoppedException(text) }
   return answer.size > 2 and answer[2] as bool ? ScriptLimitException(text) : ScriptException(text)
 }
 
@@ -360,7 +389,7 @@ fun __scriptFailure(text : string) : string =>
 // compiler put it there), and the script compiled, in the ScriptVM `vm` or, where it is null, as
 // a program of its own.
 fun __scriptCompile(vm : any?, source : string, name : string, folder : view FilePath?, api : Class?, gives : Class?,
-                    trusted : bool, language : Language? = null, sources : view Map<string, string>? = null, modules : view Map<string, any?>? = null, onStatement : ((string, int) -> bool)? = null) : Script throws ScriptError {
+                    trusted : bool, language : Language? = null, sources : view Map<string, string>? = null, modules : view Map<string, any?>? = null, onStatement : ((string, int) -> bool)? = null, onStep : (suspend (ScriptStep) -> bool)? = null) : Script throws ScriptError {
   var contract : Pair<string, string>? = null
   for (named in [api, gives]) {
     if (named == null) { continue }
@@ -372,14 +401,14 @@ fun __scriptCompile(vm : any?, source : string, name : string, folder : view Fil
   }
   val made = __script.compile(vm, source, name, (folder ?: FilePath(".")).absolute.toString(), contract?.first ?: "", contract?.second ?: "",
                               api?.name ?: "", gives?.name ?: "", !trusted, folder?.absolute?.toString(), __languageOf(language, name),
-                              __sourcePairs(sources), modules?.keys?.toList(), onStatement != null)
+                              __sourcePairs(sources), modules?.keys?.toList(), __hookKind(onStatement, onStep))
   if (made is List) {
     val problems = (made as List<List<any>>).map {
       ScriptProblem(it[0] as string, it[1] as int, it[2] as int, it[3] as string)
     }
     throw ScriptError(problems)
   }
-  return Script(made, name, api, gives, null, modules, onStatement)
+  return Script(made, name, api, gives, null, modules, onStatement, onStep)
 }
 
 // ---- Code compiled into the program itself ----
@@ -418,9 +447,9 @@ object Compiler {
   // trusted = false is an IllegalArgumentException. An IllegalArgumentException with the
   // compiler's errors, each with its line and column, where it does not compile; an
   // IllegalStateException in a program built without its sources (by a ww before 0.9.5050).
-  // `sources`, `modules` and `onStatement` as Script.compile's.
+  // `sources`, `modules`, `onStatement` and `onStep` as Script.compile's.
   fun compile(source : string, name : string = "code.ww", folder : view FilePath? = null, api : Class? = null,
-              gives : Class? = null, trusted : bool = true, language : Language? = null, sources : view Map<string, string>? = null, modules : view Map<string, any?>? = null, onStatement : ((string, int) -> bool)? = null) : Script {
+              gives : Class? = null, trusted : bool = true, language : Language? = null, sources : view Map<string, string>? = null, modules : view Map<string, any?>? = null, onStatement : ((string, int) -> bool)? = null, onStep : (suspend (ScriptStep) -> bool)? = null) : Script {
     if (!trusted) { throw IllegalArgumentException("code compiled into the program runs in its own VM, trusted: compile a sandboxed one with Script.compile or a ScriptVM") }
       var contract = ""
     for (named in [api, gives]) {
@@ -432,14 +461,14 @@ object Compiler {
       contract = found!!.first
     }
     val made = __compileHere(source, name, folder?.text ?: "", __languageOf(language, name), contract, api?.name ?: "", gives?.name ?: "",
-                             __sourcePairs(sources), modules?.keys?.toList(), onStatement != null, null) as List<any?>
-    return Script(made[0] as any, name, api, gives, made, modules, onStatement)
+                             __sourcePairs(sources), modules?.keys?.toList(), __hookKind(onStatement, onStep), null) as List<any?>
+    return Script(made[0] as any, name, api, gives, made, modules, onStatement, onStep)
   }
 
   // Compiled, started and run at once: what its last expression gives (compile(...).start().value).
   fun run(source : string, name : string = "code.ww", folder : view FilePath? = null, language : Language? = null,
-          sources : view Map<string, string>? = null, modules : view Map<string, any?>? = null, onStatement : ((string, int) -> bool)? = null) : any? =>
-    compile(source, name, folder, language = language, sources = sources, modules = modules, onStatement = onStatement).start().value
+          sources : view Map<string, string>? = null, modules : view Map<string, any?>? = null, onStatement : ((string, int) -> bool)? = null, onStep : (suspend (ScriptStep) -> bool)? = null) : any? =>
+    compile(source, name, folder, language = language, sources = sources, modules = modules, onStatement = onStatement, onStep = onStep).start().value
 }
 
 // ---- Languages ----
@@ -491,7 +520,7 @@ internal fun __startHere(script : Script, api : any?, output : ((string) -> unit
   val hookBefore = __hereHookNow
   __hereApiNow = api
   __hereModulesNow = script.hostModules ?: {:}
-  __hereHookNow = script.onStatement
+  __hereHookNow = script.hook
   if (output != null) { __hereOutput(output) }
   try {
     return RunningScript(made, script, __runHere(made[3], made[0] as int), output)
@@ -508,7 +537,8 @@ internal fun __startHere(script : Script, api : any?, output : ((string) -> unit
 // A Snippy failure in code compiled into the program, named as Script's and ScriptVM's are; a
 // WinterWolf one is the code's own exception, as anything the program runs throws.
 internal fun __hereFailed(script : view Script, e : ScriptException) : ScriptException =>
-  (e.message ?: "").startsWith(script.name + ": ") ? e : ScriptException("${script.name}: ${e.message ?: ""}")
+  (e.message ?: "").startsWith(script.name + ": ") ? e
+    : e is ScriptStoppedException ? ScriptStoppedException("${script.name}: ${e.message ?: ""}") : ScriptException("${script.name}: ${e.message ?: ""}")
 
 // A function of code compiled into the program called by its name (a Snippy one's __py_name, a
 // Lykos one's __js_name), what it prints to `output` where there is one.
@@ -539,9 +569,139 @@ internal fun __givesHere(script : view Script) : any? {
 
 // ---- The host's hooks (the Snippy plan, part 5.4, step 4) ----
 
-// A script stopped by its host's statement hook (onStatement gave false), where its code is; a
-// ScriptException in the program.
+// A script stopped by its host's statement hook (onStatement gave false), where its code is and in
+// the program; or by its step hook (onStep gave false), in the program alone, as no catch of the
+// code's sees that stop.
 class ScriptStoppedException(message : string? = null) : ScriptException(message)
+
+// ---- Stepping through a script (onStep) ----
+
+// Where a script stands before one of its statements, as its host's step hook (onStep) is given
+// it: the file and line; `index`, the statements of the code itself run so far, this one counted
+// (from 1, a loop's body counted again each time round, a call the program makes later going on
+// with the count); `depth`, how deep in the code's own calls it is (0 at its top level, 1 in a
+// function it calls, 2 in one that calls ...; what it imports, and the program, not counted).
+//
+//   // Re-running to a statement: the code is a calculation, which takes the same path each run.
+//   val script = Script.compile(source, name = "S1.py", onStep = { step ->
+//     if (step.index < wanted) { return@onStep true }
+//     shown = step.variables()        // read while it stands there
+//     false                            // and stopped, no finally run
+//   })
+//
+// A hook that waits (on a Countdown the program's window counts down) holds the run paused in
+// place, where it goes on when the hook returns: started on a thread of its own (thread { }), so
+// that what waits is that thread. Nothing the hook makes the code do meanwhile (a variable's repr,
+// a call of the program's) is a step of its own.
+class ScriptStep {
+  // The file of the statement, as the code was named.
+  val file : string
+  // Its line in that file.
+  val line : int
+  // The code's own statements run so far, this one counted, from 1.
+  val index : int
+  // How deep in the code's own calls it is: 0 at its top level.
+  val depth : int
+  internal val read : () -> List<string>
+  internal var live = true
+
+  internal fun init(file : string, line : int, index : int, depth : int, read : () -> List<string>) {
+    this.file = file
+    this.line = line
+    this.index = index
+    this.depth = depth
+    this.read = read
+  }
+
+  // The variables there: the locals of the function it is in, then the vals and vars of the code's
+  // top level, each name once (an inner one hides an outer), in the order written, each given a
+  // value so far, with its value as text (Snippy's repr for a Snippy script; its functions and the
+  // names Snippy gives itself left out). Read only while the hook has it: after it returns, an
+  // IllegalStateException.
+  fun variables() : List<ScriptVariable> {
+    if (!live) { throw IllegalStateException("a step's variables are read while the hook has it, not after") }
+    return __stepPairs(read())
+  }
+
+  // As "S1.py:4 (step 5, depth 1)".
+  override fun toString() : string => "$file:$line (step $index, depth $depth)"
+}
+
+// A variable of a script, as a step shows it: its name and its value as text.
+value ScriptVariable(val name : string, val shown : string) {
+  // As "x = 1".
+  override fun toString() : string => "$name = $shown"
+}
+
+// What the hooks unit is given of a host's onStep: called with the step's parts. (It may wait: the
+// code it stands in waits with it, on the thread that runs it.)
+internal fun __stepHook(onStep : suspend (ScriptStep) -> bool) : any {
+  val made : suspend (string, int, int, int, () -> List<string>) -> bool = { file, line, index, depth, read ->
+    val step = ScriptStep(file, line, index, depth, read)
+    try {
+      onStep(step)
+    } finally {
+      step.live = false
+    }
+  }
+  return made
+}
+
+// What a step hooks unit calls (the compiler's stepHooksUnit; src/debug.h): the stepped code's
+// module, its depth and its variables where it stands, read from its frames; and its stop, unwound
+// as a limit is, by no catch and no finally of its run.
+fun __stepModuleOf() : int => __stepModule() as int
+fun __stepDepthOf() : int => __stepDepth() as int
+fun __stepRawOf(module : int) : view List<any?> => __stepRaw(module) as List<any?>
+fun __stepStopAt(text : string) { __stepStop(text) }
+
+// The kind of hook the compiler is told of: 0 none, 1 a statement hook, 2 a step hook.
+internal fun __hookKind(onStatement : ((string, int) -> bool)?, onStep : (suspend (ScriptStep) -> bool)?) : int {
+  if (onStatement != null and onStep != null) { throw IllegalArgumentException("give onStatement or onStep, not both") }
+  return onStep != null ? 2 : onStatement != null ? 1 : 0
+}
+
+// [name, text, name, text, ...] as variables.
+internal fun __stepPairs(flat : view List<string>) : List<ScriptVariable> {
+  val out : List<ScriptVariable> = []
+  var i = 0
+  while (i + 1 < flat.size) {
+    out.add(ScriptVariable(flat[i], flat[i + 1]))
+    i += 2
+  }
+  return out
+}
+
+// A WinterWolf script's variables, from what __stepRaw read ([name, value, ...], innermost first):
+// each name once, those starting with __ left out, a value as its text (a string in quotes), cut
+// at 400 characters.
+fun __stepShown(raw : view List<any?>) : List<string> {
+  val out : List<string> = []
+  val seen : Set<string> = Set()
+  var i = 0
+  while (i + 1 < raw.size) {
+    val name = raw[i] as string
+    val v = raw[i + 1]
+    i += 2
+    if (name.startsWith("__") or seen.contains(name)) { continue }
+    seen.add(name)
+    out.add(name)
+    out.add(__stepText(v))
+  }
+  return out
+}
+
+// A value as a step shows it: its text, a string in quotes, cut at 400 characters; "?" where its
+// toString throws.
+fun __stepText(v : any?) : string {
+  var text = "?"
+  try {
+    text = v is string ? "\"" + (v as string) + "\"" : "$v"
+  } catch (e : Exception) {
+    text = "?"
+  }
+  return text.size > 400 ? text[0 ..< 400] + "…" : text
+}
 
 // The sources given, as [name, text, name, text, ...] for the compiler.
 internal fun __sourcePairs(sources : view Map<string, string>?) : List<string>? {
@@ -561,7 +721,9 @@ fun __scriptModulesGiven() : view Map<string, any?> {
   return given == null ? {:} : given as Map<string, any?>
 }
 fun __scriptHookGiven() : ((string, int) -> bool)? => __script.hook() as ((string, int) -> bool)?
+fun __scriptStepGiven() : ((string, int, int, int, () -> List<string>) -> bool)? => __script.hook() as ((string, int, int, int, () -> List<string>) -> bool)?
 internal var __hereModulesNow : view Map<string, any?> = {:}
-internal var __hereHookNow : ((string, int) -> bool)? = null
+internal var __hereHookNow : any? = null
 fun __hereModulesGiven() : view Map<string, any?> => __hereModulesNow
-fun __hereHookGiven() : ((string, int) -> bool)? => __hereHookNow
+fun __hereHookGiven() : ((string, int) -> bool)? => __hereHookNow as ((string, int) -> bool)?
+fun __hereStepGiven() : ((string, int, int, int, () -> List<string>) -> bool)? => __hereHookNow as ((string, int, int, int, () -> List<string>) -> bool)?

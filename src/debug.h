@@ -31,6 +31,7 @@ namespace ww {
 class VM;
 struct CallFrame;
 struct FunctionProto;
+struct Value;
 
 namespace debug {
 
@@ -59,6 +60,15 @@ void ended(int code);
 // A val or var at the top of a file, kept in that global slot: shown with the file's frames (by
 // the compiler, under the debugger).
 void noteGlobal(const std::string& file, const std::string& name, int slot);
+
+// For a host's step hook (onStep, src/std/script.ww), read on the thread of the code stepped, from
+// its frames (those of FunctionProto::stepped functions): the module of the innermost (-1 for
+// none); how deep its calls go, its top level 0 (a Snippy module's function, f0__module_, is its
+// top level); and its variables, as [name, value, name, value, ...]: the innermost's locals where
+// one is under way, then the vals and vars of `module`'s unit, each given a value so far.
+int stepModule(VM& vm);
+int64_t stepDepth(VM& vm);
+Value stepVariables(VM& vm, int module);
 
 }  // namespace debug
 }  // namespace ww

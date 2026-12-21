@@ -31,6 +31,23 @@ try {
 }
 ```
 
+A script can be stepped through (`onStep`, in `Script.compile`, a `ScriptVM`'s compile or `Compiler.compile`):
+before each of its own statements the program is given where it stands, the count so far, how deep in its
+calls it is, and its variables with Python's names and reprs. Giving false stops it there; no `except` or
+`finally` of the script's sees that stop.
+
+```ww
+val shown : List<string> = []
+try {
+  Script.compile("x = 1\ny = x + 1\nz = y * 2\n", name = "steps.py", onStep = { step ->
+    if (step.index == 3) { shown.add("line ${step.line}: ${step.variables().join(", ")}") }
+    step.index < 3
+  }).start()
+} catch (e : ScriptStoppedException) {
+  println(shown[0])        // prints: line 3: x = 1, y = 2
+}
+```
+
 A WinterWolf program can import a Snippy file, `import "helper.py" as helper`, and call what it defines,
 `helper.twice(4)`. A script can be given an object of the program's as its `api`, and asked to give one
 back that fits an interface of the program's (`gives`).

@@ -39,6 +39,7 @@ extern char** environ;
 #include <iostream>
 #include <thread>
 
+#include "debug.h"
 #include "builtins.h"
 #include "charset.h"
 #include "fmath.h"
@@ -542,6 +543,20 @@ void registerGlobals(VM& vm) {
     vm.defineNative("__snippyFrames", 0, 0, [](VM& vm, int, Value*) -> Value { return vm.snippyFrames(); });
     vm.defineNative("__lykosFrames", 0, 0, [](VM& vm, int, Value*) -> Value { return vm.lykosFrames(); });
     vm.defineNative("__snippyDepth", 0, 0, [](VM& vm, int, Value*) -> Value { return Value::integer(vm.snippyDepth()); });
+    // A host's step hook (onStep; src/debug.h): the stepped code's module, depth and variables
+    // where it stands, and its stop, which no catch or finally of the run sees (as a limit).
+    vm.defineNative("__stepModule", 0, 0, [](VM& vm, int, Value*) -> Value { return Value::integer(debug::stepModule(vm)); });
+    vm.defineNative("__stepDepth", 0, 0, [](VM& vm, int, Value*) -> Value { return Value::integer(debug::stepDepth(vm)); });
+    vm.defineNative("__stepRaw", 1, 1, [](VM& vm, int, Value* args) -> Value {
+        return debug::stepVariables(vm, static_cast<int>(vm.toInt(args[0], "the module")));
+    });
+    vm.defineNative("__stepStop", 1, 1, [](VM& vm, int, Value* args) -> Value {
+        WwThrow thrown{Value::null()};
+        thrown.limit = true;
+        thrown.stopped = true;
+        thrown.stoppedAt = vm.stringify(args[0]);
+        throw thrown;
+    });
     // In a sandbox, the name it was given ("program" unless given; the sandbox plan, part 4).
     vm.defineNative("__programName", 0, 0, [](VM& vm, int, Value*) -> Value {
         if (Host& host = vm.currentHost(); host.isSandbox()) return vm.str(static_cast<SandboxHost&>(host).programName);

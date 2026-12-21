@@ -10,6 +10,7 @@
 
 #include "debug.h"
 
+#include "builtins.h"
 #include "bytecode.h"
 #include "vm.h"
 
@@ -935,6 +936,57 @@ void noteGlobal(const std::string& file, const std::string& name, int slot) {
         }
     }
     named.emplace_back(name, slot);
+}
+
+// ---- A host's step hook (onStep) ----
+
+namespace {
+
+// The innermost frame of stepped code, -1 for none.
+int steppedFrame(VM& vm) {
+    for (int i = DebugAccess::frameCount(vm) - 1; i >= 0; i--) {
+        const FunctionProto* p = DebugAccess::frame(vm, i)->closure->proto;
+        if (p != nullptr && p->stepped) return i;
+    }
+    return -1;
+}
+
+}  // namespace
+
+int stepModule(VM& vm) {
+    const int i = steppedFrame(vm);
+    return i < 0 ? -1 : DebugAccess::frame(vm, i)->closure->proto->stepModule;
+}
+
+int64_t stepDepth(VM& vm) {
+    int64_t depth = 0;
+    for (int i = 0; i < DebugAccess::frameCount(vm); i++) {
+        const FunctionProto* p = DebugAccess::frame(vm, i)->closure->proto;
+        if (p != nullptr && p->stepped && p->name != "<script>" && p->name != "f0__module_") depth++;
+    }
+    return depth;
+}
+
+Value stepVariables(VM& vm, int module) {
+    ObjList* out = newList(vm);
+    TempRoot keep(vm, Value::object(out));
+    auto add = [&](const std::string& name, Value v) {
+        TempRoot keepValue(vm, v);
+        const Value named = vm.str(name);
+        TempRoot keepName(vm, named);
+        vm.listAdd(out, named);
+        vm.listAdd(out, v);
+    };
+    // Its frame is never the innermost: it is in the middle of a call (the hook's).
+    if (const int i = steppedFrame(vm); i >= 0 && i + 1 < DebugAccess::frameCount(vm))
+        for (const auto& [name, v] : localsOf(vm, i, offsetOf(DebugAccess::frame(vm, i), false, 0))) add(name, v);
+    const Program* program = vm.currentProgram();
+    if (program != nullptr && module >= 0 && static_cast<size_t>(module) < program->modules.size() && program->modules[static_cast<size_t>(module)] != nullptr)
+        for (const auto& [name, slot] : program->modules[static_cast<size_t>(module)]->stepGlobals) {
+            const Value v = DebugAccess::global(vm, slot);
+            if (v.kind != ValueKind::Undefined) add(name, v);
+        }
+    return Value::object(out);
 }
 
 void ended(int code) {

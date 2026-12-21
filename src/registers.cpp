@@ -1341,7 +1341,8 @@ void threadCode(FunctionProto& f, size_t opBytes) {
     // (WW_TRACE_HEADS=name or *: whether its regions are looked for at all, 2026-12-07.)
     if (static const char* const heads = std::getenv("WW_TRACE_HEADS"); heads != nullptr && (f.name == heads || std::strcmp(heads, "*") == 0))
         std::fprintf(stderr, "threaded %s: op bytes %d, tops %zu\n", f.name.c_str(), static_cast<int>(opBytes), f.runTops.size());
-    if (opBytes == kOpBytes && (!f.runTops.empty() || debugging)) {
+    const bool named = debugging || f.stepped;  // its locals read by name where it is stopped
+    if (opBytes == kOpBytes && (!f.runTops.empty() || named)) {
         // Each where an instruction starts; one inside an instruction (a comparison the jump
         // after it was joined to) is dropped.
         std::erase_if(f.runTops, [&](const auto& t) { return t.first >= moved.size() || moved[t.first] == UINT32_MAX; });
@@ -1367,7 +1368,7 @@ void threadCode(FunctionProto& f, size_t opBytes) {
             f.runLive.clear();
         }
         // (None under the debugger, which runs no native code.)
-        loops = !debugging && findNativeLoops != nullptr && findNativeLoops(f);
+        loops = !named && findNativeLoops != nullptr && findNativeLoops(f);
         // Room past its slots for its regions' context (FunctionProto::nativeContextSlot).
         if (loops && f.nativeContextSlot == 0) {
             f.nativeContextSlot = f.maxStack;
@@ -1379,7 +1380,7 @@ void threadCode(FunctionProto& f, size_t opBytes) {
     if (!loops) {
         f.runTops.clear();
         f.runTops.shrink_to_fit();
-        if (!debugging || opBytes != kOpBytes) {
+        if (!named || opBytes != kOpBytes) {
             f.runLiveAt.clear();
             f.runLiveAt.shrink_to_fit();
             f.runOrigins.clear();
@@ -1505,7 +1506,7 @@ static void slotsLive(FunctionProto& f, const std::vector<int>& depths, const St
     auto none = [&] {
         f.runLive.clear();
         f.runLiveWords = 0;
-        if (!debugging) {  // (kept under the debugger, which finds a place's locals by them)
+        if (!debugging && !f.stepped) {  // (kept under the debugger, which finds a place's locals by them)
             f.runLiveAt.clear();
             f.runOrigins.clear();
         }
@@ -1677,7 +1678,7 @@ static void slotsLive(FunctionProto& f, const std::vector<int>& depths, const St
         for (size_t w = 0; w < words; w++)
             f.runLive[k * words + w] |= origin < n && !in[origin].empty() ? in[origin][w] : ~uint64_t{0};
     }
-    if (!debugging) {  // (kept under the debugger, which finds a place's locals by it)
+    if (!debugging && !f.stepped) {  // (kept under the debugger, which finds a place's locals by it)
         f.runOrigins.clear();
         f.runOrigins.shrink_to_fit();
     }
@@ -1706,15 +1707,16 @@ void translate(FunctionProto& f, const std::vector<int>& depths, const StackStep
         } else {
             f.runLive.clear();
             f.runLiveWords = 0;
-            if (!debugging) f.runLiveAt.clear();
+            if (!debugging && !f.stepped) f.runLiveAt.clear();
         }
-        // (Both kept under the debugger, which finds a place's locals by where it comes from.)
-        if (!debugging) f.runOrigins.clear();
+        // (Both kept under the debugger, which finds a place's locals by where it comes from, and
+        // for a host's step hook.)
+        if (!debugging && !f.stepped) f.runOrigins.clear();
     };
     try {
         // Under the debugger the stack code as it is: each local in its own slot, under the stack's
         // top, where the debugger reads it (register code keeps some in registers of its own).
-        Translator(f, depths, debugging ? Mode::Plain : mode).translate();
+        Translator(f, depths, debugging || f.stepped ? Mode::Plain : mode).translate();
         threadCode(f, kOpBytes);
         live();
         dump(f);

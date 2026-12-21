@@ -87,6 +87,7 @@ struct Request {
     std::shared_ptr<Message> result;
     std::string failure;  // what was thrown, as text
     bool limited = false;  // what failed it was a limit of the script's (part 4)
+    bool halted = false;   // or its host's step hook stopped it (onStep)
     bool done = false;
 };
 
@@ -135,6 +136,7 @@ struct ScriptRun {
     bool ended = false;   // it, or its host, has ended (a ScriptVM's: it was stopped alone)
     std::string failure;  // why it ended, where it failed
     bool limited = false;  // its top level failed by a limit
+    bool halted = false;   // or was stopped by its host's step hook
     std::shared_ptr<Message> api;  // the program's object for the script's `api`
     std::shared_ptr<Message> value;  // what its top level's last expression gave (RunningScript.value)
     std::string valueRefused;        // why that value could not be copied over (asked for, it says so)
@@ -543,6 +545,19 @@ private:
     bool on_;
 };
 
+// What code compiled into the program does (__runHere, __callHere), where its host's step hook
+// stopped it: unwound as a limit is, by no catch and no finally of the code's, here it is a
+// ScriptStoppedException the program takes, its own catch and finally around the call running.
+template <class Run>
+Value stoppedHere(VM& vm, Run run) {
+    try {
+        return run();
+    } catch (WwThrow& thrown) {
+        if (!thrown.stopped) throw;
+        throw vm.runtimeError(Thrown::ScriptStoppedException, thrown.stoppedAt);
+    }
+}
+
 // ---- Requests ----
 
 // Does one request, on the side that owns what it calls (`me`), with that VM's lock held.
@@ -552,6 +567,7 @@ void serve(VM& vm, Side me, const std::shared_ptr<Request>& request) {
     std::string failure;
     bool stopped = false;
     bool limited = false;
+    bool halted = false;
     std::optional<CallLimits> limits;
     if (me == kScript) limits.emplace(vm, *run->host);
     VM::HostScope under(vm, me == kProgram && run->host != nullptr ? run->host->programHost : nullptr);
@@ -575,8 +591,10 @@ void serve(VM& vm, Side me, const std::shared_ptr<Request>& request) {
             case Request::TopLevel: {
                 auto found = names.find(request->member);
                 const int language = run->compiled->language;
-                if (language != kLanguageWinterWolf) found = names.find((language == kLanguageSnippy ? "__py_" : "__js_") + request->member);
-                const Value function = found == names.end() || (language == kLanguageWinterWolf && request->member.rfind("__", 0) == 0) ? Value::null() : vm.globalAt(found->second);
+                // (__stepVariables: the variables of code compiled with a step hook, RunningScript.variables.)
+                const bool stepVariables = request->member == "__stepVariables";
+                if (language != kLanguageWinterWolf && !stepVariables) found = names.find((language == kLanguageSnippy ? "__py_" : "__js_") + request->member);
+                const Value function = found == names.end() || (language == kLanguageWinterWolf && !stepVariables && request->member.rfind("__", 0) == 0) ? Value::null() : vm.globalAt(found->second);
                 if (!function.isObjType(ObjType::Closure)) {
                     failure = "the script has no function named '" + request->member + "'";
                     break;
@@ -601,8 +619,9 @@ void serve(VM& vm, Side me, const std::shared_ptr<Request>& request) {
         TempRoot keepAnswer(vm, answered);
         if (failure.empty()) result = write(vm, run, me, answered);
     } catch (WwThrow& thrown) {
-        limited = thrown.limit;
-        failure = limited ? vm.limitText() : describe(vm, thrown);
+        halted = thrown.stopped;
+        limited = thrown.limit && !halted;
+        failure = halted ? thrown.stoppedAt : limited ? vm.limitText() : describe(vm, thrown);
     } catch (const WorkerStop&) {
         failure = "the script was stopped";
         stopped = true;
@@ -613,6 +632,7 @@ void serve(VM& vm, Side me, const std::shared_ptr<Request>& request) {
         request->result = std::move(result);
         request->failure = std::move(failure);
         request->limited = limited;
+        request->halted = halted;
         request->done = true;
     }
     host.changed.notify_all();
@@ -678,10 +698,12 @@ Value answerPair(VM& vm, bool ok, Value v) {
 }
 
 // What failed, as a list: [false, what went wrong, as text, whether a limit of the script's
-// failed it].
-Value failurePair(VM& vm, const std::string& failure, bool limited) {
+// failed it, whether its host's step hook stopped it].
+Value failurePair(VM& vm, const std::string& failure, bool limited, bool halted = false) {
     const Value pair = answerPair(vm, false, vm.str(failure));
+    TempRoot keep(vm, pair);
     vm.listAdd(asList(pair), Value::boolean(limited));
+    vm.listAdd(asList(pair), Value::boolean(halted));
     return pair;
 }
 
@@ -706,15 +728,16 @@ Value request(VM& vm, Side me, const std::shared_ptr<Request>& asked) {
     }
     waitServing(vm, host, me, [&] { return asked->done; });
     std::string failure;
-    bool limited = false;
+    bool limited = false, halted = false;
     {
         std::lock_guard<std::mutex> hold(host->mutex);
         failure = asked->done ? asked->failure
                               : "the " + std::string(me == kProgram ? "script" : "program") + " ended before it answered" +
                                     (host->failure.empty() ? std::string() : ": " + host->failure);
         limited = asked->done && asked->limited;
+        halted = asked->done && asked->halted;
     }
-    if (!failure.empty()) return failurePair(vm, failure, limited);
+    if (!failure.empty()) return failurePair(vm, failure, limited, halted);
     // What this side cannot make again (a data class it has not) fails as the call.
     try {
         return answerPair(vm, true, asked->result != nullptr ? read(vm, run, me, *asked->result) : Value::null());
@@ -743,7 +766,9 @@ Value Ways::forwardCall(VM& vm, Value handleValue, Request::Kind kind, const std
         ObjList* pair = asList(answer);
         if (!vm.listGet(pair, 0).truthy()) {
             const bool limited = pair->size() > 2 && vm.listGet(pair, 2).truthy();  // a function of the script's, run past its limit
-            throw vm.runtimeError(limited ? Thrown::ScriptLimitException : Thrown::IllegalStateException, vm.stringify(vm.listGet(pair, 1)));
+            const bool halted = pair->size() > 3 && vm.listGet(pair, 3).truthy();   // or stopped by its host's step hook
+            throw vm.runtimeError(halted ? Thrown::ScriptStoppedException : limited ? Thrown::ScriptLimitException : Thrown::IllegalStateException,
+                                  vm.stringify(vm.listGet(pair, 1)));
         }
         return vm.listGet(pair, 1);
     }
@@ -1005,7 +1030,7 @@ std::string runTopLevel(VM& vm, const std::shared_ptr<ScriptRun>& run) {
         starting()[&vm] = run;
     }
     std::string failure;
-    bool limited = false;
+    bool limited = false, halted = false;
     {
         CallLimits limits(vm, *run->host);  // the top level is the first call, and limited as one
         try {
@@ -1027,8 +1052,9 @@ std::string runTopLevel(VM& vm, const std::shared_ptr<ScriptRun>& run) {
                 run->valueRefused = why.empty() ? std::string("it could not be copied") : why;
             }
         } catch (WwThrow& thrown) {
-            limited = thrown.limit;
-            failure = limited ? vm.limitText() : describe(vm, thrown);
+            halted = thrown.stopped;
+            limited = thrown.limit && !halted;
+            failure = halted ? thrown.stoppedAt : limited ? vm.limitText() : describe(vm, thrown);
         }
     }
     ScriptHost& host = *run->host;
@@ -1039,6 +1065,7 @@ std::string runTopLevel(VM& vm, const std::shared_ptr<ScriptRun>& run) {
             run->ended = true;
             run->failure = failure;
             run->limited = limited;
+            run->halted = halted;
         }
     }
     host.changed.notify_all();
@@ -1207,7 +1234,7 @@ struct CompileArgs {
     // whether a statement hook is called.
     std::unordered_map<std::string, std::string> sources;
     std::unordered_set<std::string> modules;
-    bool hook = false;
+    int hook = 0;  // the host's hook: 1 a statement hook (onStatement), 2 a step hook (onStep)
     std::string importRoot;  // a safe one's imports only from under it (and the libraries ww carries)
     // Compiled in a sandbox (the sandbox plan, part 2): its imports only the libraries ww carries
     // and the sources it was given, as the compiler reads the real system's files.
@@ -1251,7 +1278,8 @@ void compileAlone(const CompileArgs& a, std::shared_ptr<CompiledScript>& made, s
             if (!a.importRoot.empty() && !a.inSandbox) session.importRoots = {a.importRoot};
             session.providedSources = a.sources;
             session.hostModules = a.modules;
-            session.statementHook = a.hook;
+            session.statementHook = a.hook == 1;
+            session.stepHook = a.hook == 2;
             compiled->language = a.language;
             compiled->entry = session.compileScript(a.source, a.name, a.directory, compiled->names, a.contractSource, a.contractName, a.api, a.gives,
                                                     compiled->modules, &compiled->contractSlots, a.language);
@@ -1309,7 +1337,8 @@ void compileShared(VM& vm, const std::shared_ptr<ScriptHost>& host, const std::s
             // The host's hooks, this script's alone: a ScriptVM's compiler keeps going.
             session->providedSources = a.sources;
             session->hostModules = a.modules;
-            session->statementHook = a.hook;
+            session->statementHook = a.hook == 1;
+            session->stepHook = a.hook == 2;
             compiled->language = a.language;
             try {
                 compiled->entry = session->compileScript(a.source, a.name, a.directory, compiled->names, a.contractSource, a.contractName, a.api, a.gives,
@@ -1318,11 +1347,13 @@ void compileShared(VM& vm, const std::shared_ptr<ScriptHost>& host, const std::s
                 session->providedSources.clear();
                 session->hostModules.clear();
                 session->statementHook = false;
+                session->stepHook = false;
                 throw;
             }
             session->providedSources.clear();
             session->hostModules.clear();
             session->statementHook = false;
+            session->stepHook = false;
             vm.load(session->program);
             if (std::getenv("WW_TIMES") != nullptr)
                 std::fprintf(stderr, "ww: script %s compiled in its ScriptVM in %.1f ms\n", a.name.c_str(),
@@ -1447,7 +1478,7 @@ void registerScriptsHere(VM& vm) {
         a.importRoot = args[9].isNull() ? std::string() : vm.toStr(args[9], "the folder of its imports");
         a.inSandbox = vm.currentHost().isSandbox();
         hostOptions(vm, args[11], args[12], a.sources, a.modules);
-        a.hook = args[13].truthy();
+        a.hook = args[13].isInt() ? static_cast<int>(args[13].as.i) : args[13].truthy() ? 1 : 0;
         std::shared_ptr<CompiledScript> made;
         std::vector<Problem> problems;
         std::string broke;
@@ -1553,15 +1584,16 @@ void registerScriptsHere(VM& vm) {
         // Its top level may call the program's api: served here while this waits.
         waitServing(vm, host, kProgram, [&] { return run->ready || run->ended; });
         std::string failure;
-        bool limited = false;
+        bool limited = false, halted = false;
         {
             std::lock_guard<std::mutex> hold(host->mutex);
             if (!run->ready) failure = !run->failure.empty() ? run->failure : host->failure.empty() ? "the script ended before its top level had run" : host->failure;
             limited = run->limited;
+            halted = run->halted;
         }
         if (!failure.empty()) {
             forgetHandles(vm, run.get());
-            return failurePair(vm, failure, limited);
+            return failurePair(vm, failure, limited, halted);
         }
         auto* kept = new RunningResource{run, keeping};
         return Value::object(vm.alloc<ObjResource>("running script", reinterpret_cast<int64_t>(kept), &releaseRun));
@@ -1707,7 +1739,9 @@ void registerScriptsHere(VM& vm) {
         std::unordered_map<std::string, int> declared;
         std::vector<int> modules;
         hostOptions(vm, args[7], args[8], session->providedSources, session->hostModules);
-        session->statementHook = args[9].truthy();
+        const int hookKind = args[9].isInt() ? static_cast<int>(args[9].as.i) : args[9].truthy() ? 1 : 0;
+        session->statementHook = hookKind == 1;
+        session->stepHook = hookKind == 2;
         session->snippyCodeMode = args[10].isNull() ? std::string() : vm.toStr(args[10], "the Snippy code's mode");
         // Compiled in a sandbox (the sandbox plan, part 2): its imports only the libraries ww
         // carries and the sources it was given, as the compiler reads the real system's files.
@@ -1721,6 +1755,7 @@ void registerScriptsHere(VM& vm) {
             session->providedSources.clear();
             session->hostModules.clear();
             session->statementHook = false;
+            session->stepHook = false;
             session->snippyCodeMode.clear();
             session->importsLimited = wasLimited;
             session->importRoots = wasRoots;
@@ -1771,7 +1806,7 @@ void registerScriptsHere(VM& vm) {
         ObjList* order = asList(args[0]);
         for (size_t i = 0; i < order->size(); i++) {
             const int module = static_cast<int>(vm.toInt(vm.listGet(order, i), "a module"));
-            const Value made = vm.runModuleNested(module);
+            const Value made = stoppedHere(vm, [&] { return vm.runModuleNested(module); });
             if (module == own) given = made;
         }
         return given;
@@ -1786,7 +1821,7 @@ void registerScriptsHere(VM& vm) {
         if (args[1].isObjType(ObjType::List))
             for (size_t i = 0; i < asList(args[1])->size(); i++) given.push_back(vm.listGet(asList(args[1]), i));
         TempVector keepGiven(vm, given);
-        return vm.call(function, static_cast<int>(given.size()), given.data());
+        return stoppedHere(vm, [&] { return vm.call(function, static_cast<int>(given.size()), given.data()); });
     })));
     vm.defineGlobal("__hereOutput", Value::object(vm.alloc<ObjNative>("__hereOutput", 1, 1, [](VM& vm, int, Value* args) -> Value {
         hereOutput(vm, args[0]);

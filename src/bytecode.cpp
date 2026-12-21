@@ -1656,7 +1656,7 @@ void FunctionProto::noteLibrary() {
 namespace {
 
 const char kMagic[4] = {'A', 'S', 'T', 'R'};
-const uint8_t kFormatVersion = 37;  // 37: the data files `ww build` packs (Program::resources, 2026-12-10); 36: a function's result type (FunctionProto::resultType, 2026-12-04); 35: a program's sources for Compiler.compile (2026-11-21); 34: private names (2026-11-20); 33: JumpIfNotClass (2026-11-13)
+const uint8_t kFormatVersion = 38;  // 38: a stepped function's locals and its unit's globals (FunctionProto::stepped, 2026-12-18); 37: the data files `ww build` packs (Program::resources, 2026-12-10); 36: a function's result type (FunctionProto::resultType, 2026-12-04); 35: a program's sources for Compiler.compile (2026-11-21); 34: private names (2026-11-20); 33: JumpIfNotClass (2026-11-13)
 const int kMaxProtoNesting = 200;
 
 enum ConstantTag : uint8_t { TagInt = 0, TagFloat = 1, TagString = 2, TagChar = 3, TagByte = 4, TagPrivateName = 5 };
@@ -1789,6 +1789,22 @@ struct Writer {
             str(call.source);
             u32(static_cast<uint32_t>(call.line));
             u32(static_cast<uint32_t>(call.callLine));
+        }
+        u8(f.stepped ? 1 : 0);
+        if (f.stepped) {
+            u32(static_cast<uint32_t>(f.stepModule));
+            u32(static_cast<uint32_t>(f.debugLocals.size()));
+            for (const FunctionProto::DebugLocal& local : f.debugLocals) {
+                str(local.name);
+                u32(static_cast<uint32_t>(local.slot));
+                u32(local.start);
+                u32(local.end);
+            }
+            u32(static_cast<uint32_t>(f.stepGlobals.size()));
+            for (const auto& [name, slot] : f.stepGlobals) {
+                str(name);
+                u32(static_cast<uint32_t>(slot));
+            }
         }
 
         u32(static_cast<uint32_t>(f.constants.size()));
@@ -2033,6 +2049,24 @@ struct Reader {
             call.line = static_cast<int>(u32());
             call.callLine = static_cast<int>(u32());
             f->inlined.push_back(std::move(call));
+        }
+        f->stepped = u8() != 0;
+        if (f->stepped) {
+            f->stepModule = static_cast<int>(u32());
+            const uint32_t localCount = count(12);
+            for (uint32_t i = 0; i < localCount; i++) {
+                FunctionProto::DebugLocal local;
+                local.name = str();
+                local.slot = static_cast<int>(u32());
+                local.start = u32();
+                local.end = u32();
+                f->debugLocals.push_back(std::move(local));
+            }
+            const uint32_t globalCount = count(8);
+            for (uint32_t i = 0; i < globalCount; i++) {
+                std::string name = str();
+                f->stepGlobals.emplace_back(std::move(name), static_cast<int>(u32()));
+            }
         }
 
         uint32_t constantCount = count(1);

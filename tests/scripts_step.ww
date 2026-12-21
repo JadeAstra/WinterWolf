@@ -1,0 +1,205 @@
+// Stepping through a script (onStep), in each of the three places and in both languages: before
+// each statement of the code itself the host's hook is given where it stands (its line, its count,
+// its depth) and its variables there; false stops the run, unwound by no except, catch or finally
+// of the code's, a ScriptStoppedException in the program; RunningScript.variables() what the top
+// level left. Snips' stepping tests (its SnippyStepTest, each step a run again to the statement
+// wanted) ported first.
+val shared = ScriptVM()
+fun make(where : string, source : string, name : string, onStep : suspend (ScriptStep) -> bool, modules : Map<string, any?>? = null,
+         sources : Map<string, string>? = null) : Script throws ScriptError {
+  if (where == "Script") { return Script.compile(source, name = name, onStep = onStep, modules = modules, sources = sources) }
+  if (where == "ScriptVM") { return shared.compile(source, name = name, onStep = onStep, modules = modules, sources = sources) }
+  return Compiler.compile(source, name = name, onStep = onStep, modules = modules, sources = sources)
+}
+
+// Where a run stops that stops at the first step `wanted` says yes to: "line depth [variables]",
+// or "end [variables]" where none did, or what it failed with.
+fun stepTo(where : string, source : string, name : string, wanted : (ScriptStep) -> bool, modules : Map<string, any?>? = null,
+           sources : Map<string, string>? = null) : string {
+  var at = ""
+  try {
+    val running = make(where, source, name, { s ->
+      if (!wanted(s)) { return@make true }
+      at = "${s.line} ${s.depth} ${s.variables()}"
+      false
+    }, modules, sources).start()
+    return "end ${running.variables()}"
+  } catch (e : ScriptStoppedException) {
+    return at
+  } catch (e : ScriptException) {
+    return "failed: ${e.message!!.split("\n").last()}"
+  }
+}
+
+val snips = "x = 1\ny = x + 1\ndef f(a):\n    b = a * 2\n    return b\nz = f(y)\n"
+val lib = {"lib.py": "def g():\n    return 5\n"}
+for where in ["Script", "ScriptVM", "Compiler"] {
+  val py = where + ".py"
+  // Each step stops on the next statement, with its line and the variables there: a function's
+  // locals first, then the module's; nothing before the first is assigned.
+  println(where, [1, 3, 4, 5, 6].map { n -> stepTo(where, snips, py, { s -> s.index == n }) }.join(" | "))
+  // Past the last statement the script runs to its end: what its top level left.
+  println(where, stepTo(where, snips, py, { s -> s.index == 99 }))
+  // Step over: the next statement no deeper than this one, the whole call run.
+  println(where, stepTo(where, "def g():\n    q = 1\n    return q\nr = g()\ns = r + 1", py, { s -> s.index > 2 and s.depth <= 0 }))
+  // Lines are the source's own, blank lines and comments counted.
+  println(where, [1, 2, 3].map { n -> stepTo(where, "# a comment\n\nx = 1\n\nif x:\n    y = 2\n", py, { s -> s.index == n }) }.join(" | "))
+  // A bare expression is a step.
+  println(where, stepTo(where, "x = 1\nx + 1\ny = 2", py, { s -> s.index == 2 }))
+  // A stop inside a try runs no finally (c is never 3).
+  println(where, stepTo(where, "try:\n    a = 1\n    b = 2\nfinally:\n    c = 3\n", py, { s -> s.index == 3 }))
+  // An error before the stop ends the run, saying what it was.
+  println(where, stepTo(where, "x = 1\ny = nope\nz = 3", py, { s -> s.index == 3 }))
+  // What it imports runs through, unstepped; a name it binds again that Python gives (pi) is shown
+  // (and the module, named here without its path).
+  println(where, stepTo(where, "import lib\npi = 3\nv = lib.g()\nw = v", py, { s -> s.index == 4 }, sources = lib).replace(Regex("from '[^']*'"), "from ..."))
+}
+// expect: Script 1 0 [] | 3 0 [x = 1, y = 2] | 6 0 [x = 1, y = 2] | 4 1 [a = 2, x = 1, y = 2] | 5 1 [a = 2, b = 4, x = 1, y = 2]
+// expect: Script end [x = 1, y = 2, z = 4]
+// expect: Script 5 0 [r = 1]
+// expect: Script 3 0 [] | 5 0 [x = 1] | 6 0 [x = 1]
+// expect: Script 2 0 [x = 1]
+// expect: Script 3 0 [a = 1]
+// expect: Script failed: NameError: name 'nope' is not defined
+// expect: Script 4 0 [lib = <module 'lib' from ...>, pi = 3, v = 5]
+// expect: ScriptVM 1 0 [] | 3 0 [x = 1, y = 2] | 6 0 [x = 1, y = 2] | 4 1 [a = 2, x = 1, y = 2] | 5 1 [a = 2, b = 4, x = 1, y = 2]
+// expect: ScriptVM end [x = 1, y = 2, z = 4]
+// expect: ScriptVM 5 0 [r = 1]
+// expect: ScriptVM 3 0 [] | 5 0 [x = 1] | 6 0 [x = 1]
+// expect: ScriptVM 2 0 [x = 1]
+// expect: ScriptVM 3 0 [a = 1]
+// expect: ScriptVM failed: NameError: name 'nope' is not defined
+// expect: ScriptVM 4 0 [lib = <module 'lib' from ...>, pi = 3, v = 5]
+// expect: Compiler 1 0 [] | 3 0 [x = 1, y = 2] | 6 0 [x = 1, y = 2] | 4 1 [a = 2, x = 1, y = 2] | 5 1 [a = 2, b = 4, x = 1, y = 2]
+// expect: Compiler end [x = 1, y = 2, z = 4]
+// expect: Compiler 5 0 [r = 1]
+// expect: Compiler 3 0 [] | 5 0 [x = 1] | 6 0 [x = 1]
+// expect: Compiler 2 0 [x = 1]
+// expect: Compiler 3 0 [a = 1]
+// expect: Compiler failed: NameError: name 'nope' is not defined
+// expect: Compiler 4 0 [lib = <module 'lib' from ...>, pi = 3, v = 5]
+
+// The stop is seen by no except, catch or finally of the code's: nothing is logged, in Snippy or
+// WinterWolf, and the program has a ScriptStoppedException naming where.
+for where in ["Script", "ScriptVM", "Compiler"] {
+  val logged : List<any?> = []
+  val log : Map<string, any?> = {"add": { v : any? -> logged.add(v) }}
+  for (source, name) in [Pair("try:\n    a = 1\n    b = 2\nexcept:\n    log.add('except')\nfinally:\n    log.add('finally')\n", where + "_t.py"),
+                         Pair("import log\nval add = (log as Map<string, any?>)[\"add\"] as (any?) -> unit\ntry {\n  var a = 1\n  a += 1\n} catch (e : Throwable) {\n  add(\"catch\")\n} finally {\n  add(\"finally\")\n}", where + "_t.ww")] {
+    try {
+      make(where, source, name, { s -> s.line != (name.endsWith(".py") ? 3 : 5) }, modules = {"log": log}).start()
+    } catch (e : ScriptStoppedException) {
+      println(where, e.message, logged)
+    }
+  }
+}
+// expect: Script Script_t.py: stopped at Script_t.py:3 []
+// expect: Script Script_t.ww: stopped at Script_t.ww:5 []
+// expect: ScriptVM ScriptVM_t.py: stopped at ScriptVM_t.py:3 []
+// expect: ScriptVM ScriptVM_t.ww: stopped at ScriptVM_t.ww:5 []
+// expect: Compiler Compiler_t.py: stopped at Compiler_t.py:3 []
+// expect: Compiler Compiler_t.ww: stopped at Compiler_t.ww:5 []
+
+// A WinterWolf script steps as well: its locals in scope and its vals and vars, a string in
+// quotes; a function the program calls later is a step of depth 1, the count going on.
+val ww = "var x = 1\nval name = \"n\"\nfun f(a : int) : int {\n  val b = a * 2\n  return b\n}\nval y = f(x)\ny"
+for where in ["Script", "ScriptVM", "Compiler"] {
+  val seen : List<string> = []
+  val running = make(where, ww, where + "_w.ww", { s -> seen.add("${s.index}:${s.line}:${s.depth} ${s.variables()}"); true }).start()
+  println(where, seen.join(" | "))
+  seen.clear()
+  println(where, running.call("f", [5]), seen.join(" | "), running.variables())
+}
+// expect: Script 1:1:0 [] | 2:2:0 [x = 1] | 3:7:0 [x = 1, name = "n"] | 4:4:1 [a = 1, x = 1, name = "n"] | 5:5:1 [a = 1, b = 2, x = 1, name = "n"] | 6:8:0 [x = 1, name = "n", y = 2]
+// expect: Script 10 7:4:1 [a = 5, x = 1, name = "n", y = 2] | 8:5:1 [a = 5, b = 10, x = 1, name = "n", y = 2] [x = 1, name = "n", y = 2]
+// expect: ScriptVM 1:1:0 [] | 2:2:0 [x = 1] | 3:7:0 [x = 1, name = "n"] | 4:4:1 [a = 1, x = 1, name = "n"] | 5:5:1 [a = 1, b = 2, x = 1, name = "n"] | 6:8:0 [x = 1, name = "n", y = 2]
+// expect: ScriptVM 10 7:4:1 [a = 5, x = 1, name = "n", y = 2] | 8:5:1 [a = 5, b = 10, x = 1, name = "n", y = 2] [x = 1, name = "n", y = 2]
+// expect: Compiler 1:1:0 [] | 2:2:0 [x = 1] | 3:7:0 [x = 1, name = "n"] | 4:4:1 [a = 1, x = 1, name = "n"] | 5:5:1 [a = 1, b = 2, x = 1, name = "n"] | 6:8:0 [x = 1, name = "n", y = 2]
+// expect: Compiler 10 7:4:1 [a = 5, x = 1, name = "n", y = 2] | 8:5:1 [a = 5, b = 10, x = 1, name = "n", y = 2] [x = 1, name = "n", y = 2]
+
+// In a loop: a variable is shown only once the code has given it a value, Python's loop variable
+// and a local that is only ever a float as much as any other (in a function, where the translator
+// would keep such a local in a WinterWolf int or float of its own); a WinterWolf loop's locals,
+// each where it stands at each step (the code run as written, every local in its own place).
+val loops = "def f(n):\n    t = 0.5\n    s = 0\n    for i in range(n):\n        k = i * 3\n        s += k\n    return s + t\nr = f(3)\n"
+val wwLoop = "fun f(n : int) : int {\n  var s = 0\n  var i = 0\n  while (i < n) {\n    val k = i * 3\n    s += k\n    i++\n  }\n  return s\n}\nval r = f(3)"
+for where in ["Script", "ScriptVM", "Compiler"] {
+  val seen : List<string> = []
+  make(where, loops, where + "_loop.py", { s -> if (s.depth == 1) { seen.add("${s.line} ${s.variables().join(",")}") }; true }).start()
+  println(where, seen.join(" | "))
+  seen.clear()
+  make(where, wwLoop, where + "_loop.ww", { s -> if (s.depth == 1) { seen.add("${s.line} ${s.variables().join(",")}") }; true }).start()
+  println(where, seen.join(" | "))
+}
+// expect: Script 2 n = 3 | 3 n = 3,t = 0.5 | 4 n = 3,t = 0.5,s = 0 | 5 n = 3,t = 0.5,s = 0,i = 0 | 6 n = 3,t = 0.5,s = 0,i = 0,k = 0 | 5 n = 3,t = 0.5,s = 0,i = 1,k = 0 | 6 n = 3,t = 0.5,s = 0,i = 1,k = 3 | 5 n = 3,t = 0.5,s = 3,i = 2,k = 3 | 6 n = 3,t = 0.5,s = 3,i = 2,k = 6 | 7 n = 3,t = 0.5,s = 9,i = 2,k = 6
+// expect: Script 2 n = 3 | 3 n = 3,s = 0 | 4 n = 3,s = 0,i = 0 | 5 n = 3,s = 0,i = 0 | 6 n = 3,s = 0,i = 0,k = 0 | 7 n = 3,s = 0,i = 0,k = 0 | 5 n = 3,s = 0,i = 1 | 6 n = 3,s = 0,i = 1,k = 3 | 7 n = 3,s = 3,i = 1,k = 3 | 5 n = 3,s = 3,i = 2 | 6 n = 3,s = 3,i = 2,k = 6 | 7 n = 3,s = 9,i = 2,k = 6 | 9 n = 3,s = 9,i = 3
+// expect: ScriptVM 2 n = 3 | 3 n = 3,t = 0.5 | 4 n = 3,t = 0.5,s = 0 | 5 n = 3,t = 0.5,s = 0,i = 0 | 6 n = 3,t = 0.5,s = 0,i = 0,k = 0 | 5 n = 3,t = 0.5,s = 0,i = 1,k = 0 | 6 n = 3,t = 0.5,s = 0,i = 1,k = 3 | 5 n = 3,t = 0.5,s = 3,i = 2,k = 3 | 6 n = 3,t = 0.5,s = 3,i = 2,k = 6 | 7 n = 3,t = 0.5,s = 9,i = 2,k = 6
+// expect: ScriptVM 2 n = 3 | 3 n = 3,s = 0 | 4 n = 3,s = 0,i = 0 | 5 n = 3,s = 0,i = 0 | 6 n = 3,s = 0,i = 0,k = 0 | 7 n = 3,s = 0,i = 0,k = 0 | 5 n = 3,s = 0,i = 1 | 6 n = 3,s = 0,i = 1,k = 3 | 7 n = 3,s = 3,i = 1,k = 3 | 5 n = 3,s = 3,i = 2 | 6 n = 3,s = 3,i = 2,k = 6 | 7 n = 3,s = 9,i = 2,k = 6 | 9 n = 3,s = 9,i = 3
+// expect: Compiler 2 n = 3 | 3 n = 3,t = 0.5 | 4 n = 3,t = 0.5,s = 0 | 5 n = 3,t = 0.5,s = 0,i = 0 | 6 n = 3,t = 0.5,s = 0,i = 0,k = 0 | 5 n = 3,t = 0.5,s = 0,i = 1,k = 0 | 6 n = 3,t = 0.5,s = 0,i = 1,k = 3 | 5 n = 3,t = 0.5,s = 3,i = 2,k = 3 | 6 n = 3,t = 0.5,s = 3,i = 2,k = 6 | 7 n = 3,t = 0.5,s = 9,i = 2,k = 6
+// expect: Compiler 2 n = 3 | 3 n = 3,s = 0 | 4 n = 3,s = 0,i = 0 | 5 n = 3,s = 0,i = 0 | 6 n = 3,s = 0,i = 0,k = 0 | 7 n = 3,s = 0,i = 0,k = 0 | 5 n = 3,s = 0,i = 1 | 6 n = 3,s = 0,i = 1,k = 3 | 7 n = 3,s = 3,i = 1,k = 3 | 5 n = 3,s = 3,i = 2 | 6 n = 3,s = 3,i = 2,k = 6 | 7 n = 3,s = 9,i = 2,k = 6 | 9 n = 3,s = 9,i = 3
+
+// And so at every step of a long loop, while what runs the hook is made native code meanwhile
+// (a step's locals read from the code as written, in place: register code would keep some apart).
+val longLoop = "fun f(n : int) : int {\n  var s = 0\n  var i = 0\n  while (i < n) {\n    val k = i * 3\n    s += k\n    i++\n  }\n  return s\n}\nval r = f(300)"
+for where in ["Script", "ScriptVM", "Compiler"] {
+  var steps = 0
+  var wrong = 0
+  make(where, longLoop, where + "_long.ww", { s ->
+    if (s.depth == 1 and (s.line == 6 or s.line == 7)) {
+      steps++
+      val v = s.variables().map { it.toString() }
+      val i = v.first { it.startsWith("i = ") }.split(" = ")[1].toInt()
+      if ("k = ${i * 3}" !in v) { wrong++ }
+    }
+    true
+  }).start()
+  println(where, steps, wrong)
+}
+// expect: Script 600 0
+// expect: ScriptVM 600 0
+// expect: Compiler 600 0
+
+// A hook that waits holds the run paused in place: here until the program has looked at it, and
+// then it goes on to its end. What the hook makes the code run (a repr of the script's own) is no
+// step of its own.
+for where in ["Script", "ScriptVM", "Compiler"] {
+  val paused = Countdown(1)
+  val resume = Countdown(1)
+  var shown = ""
+  var steps = 0
+  val source = "class P:\n    def __repr__(self):\n        n = 1\n        return 'P!'\np = P()\nq = 2\n"
+  val script = make(where, source, where + "_p.py", { s ->
+    steps += 1
+    if (s.index == 4) {
+      shown = "${s.line} ${s.variables()}"
+      paused.countDown()
+      resume.await()
+    }
+    true
+  })
+  var result = ""
+  val runner = thread { result = "${script.start().variables()}" }
+  paused.await()
+  println(where, "paused", shown, steps)
+  resume.countDown()
+  runner.get()
+  println(where, "went on", result, steps)
+}
+// expect: Script paused 6 [P = <class '__main__.P'>, p = P!] 4
+// expect: Script went on [P = <class '__main__.P'>, p = P!, q = 2] 4
+// expect: ScriptVM paused 6 [P = <class '__main__.P'>, p = P!] 4
+// expect: ScriptVM went on [P = <class '__main__.P'>, p = P!, q = 2] 4
+// expect: Compiler paused 6 [P = <class '__main__.P'>, p = P!] 4
+// expect: Compiler went on [P = <class '__main__.P'>, p = P!, q = 2] 4
+
+// A step's variables are read while the hook has it; onStatement and onStep are not given both;
+// code compiled with no onStep keeps no variables.
+var kept : ScriptStep? = null
+Compiler.compile("a = 1\n", name = "kept.py", onStep = { s -> kept = s; true }).start()
+try { kept!!.variables() } catch (e : IllegalStateException) { println(kept, e.message) }
+// expect: kept.py:1 (step 1, depth 0) a step's variables are read while the hook has it, not after
+try { Compiler.compile("a = 1\n", name = "both.py", onStatement = { f, l -> true }, onStep = { s -> true }) } catch (e : IllegalArgumentException) { println(e.message) }
+// expect: give onStatement or onStep, not both
+try { Compiler.compile("a = 1\n", name = "none.py").start().variables() } catch (e : IllegalStateException) { println(e.message) }
+// expect: none.py was compiled with no onStep: its variables are not kept
+shared.stop()

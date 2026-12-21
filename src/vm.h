@@ -41,6 +41,11 @@ struct WwThrow {
     // A script's limit passed (VM::limitPassed): it unwinds every frame of the run that has it,
     // taken by no catch and running no finally; its value is null.
     bool limit = false;
+    // A script stopped by its host's step hook (onStep): unwound as a limit is (`limit` set too),
+    // its value null and `stoppedAt` the text saying where; a ScriptStoppedException where the run
+    // was started.
+    bool stopped = false;
+    std::string stoppedAt;
 };
 
 // Raised by the exit() builtin.
@@ -284,7 +289,7 @@ enum class Thrown : uint8_t {
     NoSuchElementException, ConcurrentModificationException, AssertionError, StackOverflowError, OutOfMemoryError,
     InternalError, IOException, Throwable, SocketTimeoutException, TimeoutException, CancellationException, SecurityException, ScriptLimitException, UnknownHostException,
     FileSystemException, NoSuchFileException, FileAlreadyExistsException, AccessDeniedException, NotDirectoryException, IsDirectoryException,
-    DirectoryNotEmptyException, Count_
+    DirectoryNotEmptyException, ScriptStoppedException, Count_
 };
 
 // The instructions as functions (M6.7): built with Clang, each instruction of instructions.inc is

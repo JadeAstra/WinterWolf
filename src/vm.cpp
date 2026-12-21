@@ -1969,7 +1969,7 @@ const std::vector<std::string>& VM::globalsFoundByName() {
         "NoSuchElementException", "ConcurrentModificationException", "AssertionError", "StackOverflowError", "OutOfMemoryError",
         "InternalError", "IOException", "Throwable", "SocketTimeoutException", "TimeoutException", "CancellationException", "SecurityException", "ScriptLimitException",
         "UnknownHostException", "FileSystemException", "NoSuchFileException", "FileAlreadyExistsException", "AccessDeniedException",
-        "NotDirectoryException", "IsDirectoryException", "DirectoryNotEmptyException", "MapEntry"};
+        "NotDirectoryException", "IsDirectoryException", "DirectoryNotEmptyException", "ScriptStoppedException", "MapEntry"};
     return names;
 }
 

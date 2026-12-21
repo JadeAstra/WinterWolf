@@ -16,9 +16,10 @@ import Snippy.Text.*
 // `exposed`, for a script: the WinterWolf names it sees as its module's globals, ";"-separated,
 // each "v:name" (a value: its api) or "c:name" (a class of its contract, called to make one); and
 // the host's hooks (part 5.4, step 4): "s:file" a file it may import by name, "m:name" a module
-// the host made, "h:on" its statement hook, called before each statement. "x:mode" for code a
-// running program compiles (exec, eval, compile; part 5.5), mode "exec", "eval" or "single": made
-// into a function of the namespaces it runs in (Runtime/Exec.ww).
+// the host made, "h:on" its statement hook, called before each statement ("h:step" too where the
+// host steps through it, onStep, whose variables are then as Python has them, no local typed).
+// "x:mode" for code a running program compiles (exec, eval, compile; part 5.5), mode "exec",
+// "eval" or "single": made into a function of the namespaces it runs in (Runtime/Exec.ww).
 fun pyTranslate(source : string, path : string, main : bool, script : bool = false, exposed : string = "") : string {
   val file = FilePath(path).name
   try {
@@ -235,6 +236,9 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
   private val provided : Set<string> = exposed.split(";").filter { it.startsWith("s:") }.map { it[2..] }.toSet()
   private val hostModules : List<string> = exposed.split(";").filter { it.startsWith("m:") }.map { it[2..] }
   private val hooked : bool = exposed.split(";").contains("h:on")
+  // Stepped by the host (onStep): its locals all Python's values, none typed, so that a step shows
+  // a variable only once Python has it (a typed int starts at 0, a typed local at its first constant).
+  private val stepped : bool = exposed.split(";").contains("h:step")
   // Code a running program compiles (part 5.5): "exec", "eval" or "single", else null. Its names
   // at the top are those of the namespaces it is run in, exL (its locals) and exG (its globals),
   // reached by name; its functions' and classes' globals are exG's.
@@ -2161,7 +2165,7 @@ class PyTranslator(val tree : PyModule, val scopes : PyScopes, val path : string
 
   // The function's typed locals: those of its own that nothing else sees.
   private fun typedLocals(s : PyFunctionDef, f : PyScope) : Map<string, __PyTy>? {
-    if (codeMode != null or f.kind != PyScopeKind.Function) { return null }
+    if (codeMode != null or stepped or f.kind != PyScopeKind.Function) { return null }
     val captured = scopes.captured(f)
     val candidates : Set<string> = Set<string>()
     for name in f.bound {

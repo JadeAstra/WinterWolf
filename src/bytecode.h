@@ -824,6 +824,13 @@ struct FunctionProto {
     };
     std::vector<DebugLocal> debugLocals;
     std::vector<uint8_t> debugMarks;
+    // Of code compiled with a host's step hook (onStep, src/std/script.ww): its locals are kept by
+    // name as under the debugger (debugLocals, written out with it), it runs on stack code with no
+    // native code, and `stepModule` is the module of its unit, whose top-level function's
+    // `stepGlobals` are the unit's vals and vars, with their global slots, in the order written.
+    bool stepped = false;
+    int stepModule = -1;
+    std::vector<std::pair<std::string, int>> stepGlobals;
     uint32_t debugVersion = 0;  // the breakpoints' version its marks were made for (debug::version)
     struct RunRights {
         uint32_t start, end;  // a range of `run`
