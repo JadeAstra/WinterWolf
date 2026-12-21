@@ -16,7 +16,7 @@ internal value TextRow(val start : int, val end : int)
 // a selection may cross lines. With `wrap` off a long line scrolls sideways, following the caret,
 // with a bar under it; with it on, lines wrap at spaces to the width and the caret moves by the
 // rows shown. It is as tall as its lines, so it scrolls in a scroll() round it.
-class TextArea : Content, ScrollAware, ContextMenuProvider, TextEditable, Bordered, CursorProvider, OverlayContent, EdgeEscape,
+class TextArea : Content, ScrollAware, ContextMenuProvider, TextEditable, TextComposer, Bordered, CursorProvider, OverlayContent, EdgeEscape,
                  TabAware, WheelTarget, HeightForWidth {
   override var owner : Component? = null
   override val model : SharedTextModel
@@ -605,7 +605,15 @@ class TextArea : Content, ScrollAware, ContextMenuProvider, TextEditable, Border
   // The caret and the selection, drawn over the kept picture of the text every frame, with the
   // rows of the last paint. If the caret has gone out sideways, the text is painted again, scrolled to it.
   override fun paintOverlay(canvas : Canvas) {
-    paintLinkUnderline(canvas)
+    // The link under the pointer with Shift held, keyboard or not; what an input method is
+    // composing, and thicker the part it offers a choice for.
+    val link = hoveredLink
+    if (link != null) { underline(canvas, link.range, 1, Palette.fg(0x2D6CDF)) }
+    val ink = foregroundOverride ?: (themed ? Palette.ink : Color(0x1A, 0x24, 0x20))
+    val composing = model.composing
+    if (composing != null) { underline(canvas, composing, 1, ink) }
+    val choice = model.composingChoice
+    if (choice != null) { underline(canvas, choice, 2, ink) }
     if (!model.focused) { return }
     val rowRanges = pRows
     if (rowRanges.isEmpty()) { return }
@@ -639,16 +647,14 @@ class TextArea : Content, ScrollAware, ContextMenuProvider, TextEditable, Border
     }
   }
 
-  // The link under the pointer with Shift held, underlined row by row, keyboard or not.
-  private fun paintLinkUnderline(canvas : Canvas) {
-    val link = hoveredLink
-    if (link == null) { return }
+  // A line under a stretch of the text, row by row.
+  private fun underline(canvas : Canvas, range : Range, thick : int, color : Color) {
     val rowRanges = pRows
     if (rowRanges.isEmpty() or pLineH == 0) { return }
     val text = model.text
-    val s = link.range.start.coerceIn(0, text.size)
-    val e = (link.range.end + 1).coerceIn(s, text.size)
-    canvas.color = Palette.fg(0x2D6CDF)
+    val s = range.start.coerceIn(0, text.size)
+    val e = (range.end + 1).coerceIn(s, text.size)
+    canvas.color = color
     for (i in shownRows(canvas, rowRanges, pLineH)) {
       val r = rowRanges[i]
       val a = Math.max(s, r.start)
@@ -656,20 +662,27 @@ class TextArea : Content, ScrollAware, ContextMenuProvider, TextEditable, Border
       if (a >= b) { continue }
       val x1 = pTx + canvas.measure(shown(text[r.start..<a]), font).width
       val x2 = pTx + canvas.measure(shown(text[r.start..<b]), font).width
-      canvas.fillRect(x1, areaPad + (i + 1) * pLineH - 2, Math.max(1, x2 - x1), 1)
+      canvas.fillRect(x1, areaPad + (i + 1) * pLineH - 2, Math.max(1, x2 - x1), thick)
     }
   }
 
   // Where the caret is in the area, as [x, y, height], for a list of completions to open under
   // it; null before it has been painted.
-  fun caretRect() : List<int>? {
+  fun caretRect() : List<int>? => rectAt(model.caret)
+  private fun rectAt(index : int) : List<int>? {
     if (pRows.isEmpty() or pLineH == 0) { return null }
     // The rows of the text now, at the width last painted: it may have changed since (a list of
     // completions opens as the text is typed, before the area is painted again).
     val rowRanges = rowsAt(pW)
-    val row = findRow(rowRanges, model.caret)
+    val row = findRow(rowRanges, index)
     val start = rowRanges[row].start
-    return [pTx + widthIn(rowRanges[row], start, Math.max(model.caret, start)), areaPad + row * pLineH, pLineH]
+    return [pTx + widthIn(rowRanges[row], start, Math.max(index, start)), areaPad + row * pLineH, pLineH]
+  }
+
+  override fun composedIn() : SharedTextModel? => readOnly ? null : model
+  override fun caretPlace() : Rect? {
+    val at = rectAt(model.composePlace)
+    return at == null ? null : Rect(at[0], at[1], 1, at[2])
   }
 
   // ---- Events ----

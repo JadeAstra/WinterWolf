@@ -51,6 +51,11 @@ struct RawEvent {
         KeyDown,       // key; letter (what the key types in the keyboard's layout, upper case, or 0); modifiers; repeat
         KeyUp,
         Text,          // text: what was typed, after the layout and any composing
+        // An input method's text, not typed yet (only while showsComposing): text, all it now is,
+        // empty when it is done or given up (what it became comes as Text, before or after);
+        // caret, and the part it is choosing for (from, to; the same where there is none), counted
+        // in characters.
+        Compose,
         Focus,         // on: the window has the keyboard, or has lost it
         Resize,        // width, height of what can be drawn on
         Scale,         // scale: the window is now on a screen of another density
@@ -74,6 +79,7 @@ struct RawEvent {
     int width = 0, height = 0;
     double scale = 1;
     std::string text;
+    int caret = 0, from = 0, to = 0;
     std::vector<std::string> files;
     int state = 0;
     // PointerDown: the count a made-up press says it is (a test's double click, 2); the system's
@@ -147,12 +153,23 @@ public:
     // Pictures for the title bar and the task bar: red, green, blue, alpha, four bytes a pixel.
     virtual void setIcon(const std::vector<uint8_t>& rgba, int width, int height) = 0;
 
+    // Input methods (Chinese, Japanese, Korean and others, made of several keys to a character).
+    // `shows`: something that shows the text being composed itself has the keyboard, so it comes as
+    // Compose events and the system shows none of its own; else the system's way, as it is for a
+    // window told nothing (Windows: a small window of the method's; Wayland: no input method). The
+    // place is the caret's, in device pixels of what can be drawn on: the list to choose from opens
+    // beside it. stopComposing gives up what is being composed; it types nothing.
+    virtual void setComposing(bool shows, int x, int y, int height) { (void)shows; (void)x; (void)y; (void)height; }
+    virtual void stopComposing() {}
+
     virtual void setCursor(Cursor cursor) = 0;
     virtual void setPointerMode(PointerMode mode) = 0;
 
     // For tests: puts a message in the window's queue as the system would, to be handled
     // when events are next pumped. "moveBegan" and "moveEnded" are what the system says
-    // around a drag of the title bar or an edge; "close" is a request to close.
+    // around a drag of the title bar or an edge; "close" is a request to close. "compose:" and
+    // "commit:" are an input method's text and "methodKey" a key it took, as its messages bring
+    // them (Windows alone).
     virtual void postForTest(const std::string& what) = 0;
 
     // Drawing: the one OpenGL context made current on this window, and its picture shown.

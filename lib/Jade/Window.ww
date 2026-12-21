@@ -539,6 +539,7 @@ class WindowHost : WindowHandle {
     tree.paintInto(onto)
     loop.drawn(plan, w, h)
     native.present()
+    placeComposing()
   }
 
   // ---- What happens in time ----
@@ -689,6 +690,10 @@ class WindowHost : WindowHandle {
   private fun inputHere(event : view RawInput) {
     if (disposed) { return }
     useScale(native.scale)
+    // Whatever else is done while an input method composes, what it shows is kept as typed first.
+    if (event is RawInput.PointerDown or (event is RawInput.KeyDown and !WindowHost.isModifier(event.key)) or (event is RawInput.Focus and !event.focused)) {
+      settleComposing()
+    }
     when (event) {
       is RawInput.PointerMove -> {
         shiftHeld = event.mods.shift
@@ -700,14 +705,59 @@ class WindowHost : WindowHandle {
       is RawInput.Wheel -> wheel(event)
       is RawInput.KeyDown -> keyDown(event)
       is RawInput.KeyUp -> keyUp(event)
-      is RawInput.Text -> typed(event.text)
+      is RawInput.Text -> {
+        // What was composed goes, and what the method made of it is typed in its place.
+        composingIn?.endComposing()
+        composingIn = null
+        typed(event.text)
+      }
+      is RawInput.Compose -> composed(event)
       is RawInput.Focus -> windowFocus(event.focused)
       is RawInput.Hover -> {
         if (!event.inside and pointerInside and pressedMask == 0) { pointerLeft() }
       }
       else -> {}
     }
+    placeComposing()
     scheduleFrame()
+  }
+
+  // ---- Input methods ----
+
+  // The text an input method is composing in, while it does.
+  private var composingIn : SharedTextModel? = null
+
+  private fun composed(event : view RawInput.Compose) {
+    if (event.text.isEmpty()) {
+      composingIn?.endComposing()
+      composingIn = null
+    } else {
+      val into = keyboardFocus ? focusedComponent?.composedIn() : null
+      if (into !== composingIn) { composingIn?.keepComposing() }
+      composingIn = into
+      into?.compose(event.text, event.caret, event.from, event.to)
+    }
+    noteInput()
+  }
+
+  // Ends composing with what it shows kept as typed, the method told to give it up.
+  private fun settleComposing() {
+    val m = composingIn
+    if (m == null) { return }
+    composingIn = null
+    m.keepComposing()
+    native.stopComposing()
+  }
+
+  // Tells the system where an input method's text shows and its list opens. Where the text went
+  // another way (the program set it, or gave the keyboard to something else), composing ends.
+  private fun placeComposing() {
+    if (disposed or !native.isOpen) { return }
+    val on = keyboardFocus ? focusedComponent : null
+    val into = on?.composedIn()
+    val m = composingIn
+    if (m != null and (m.composing == null or m !== into)) { settleComposing() }
+    native.composeAt = into == null ? null : on!!.caretInWindow()
   }
 
   private fun contains(x : int, y : int) : bool => x >= 0 and y >= 0 and x < native.width and y < native.height

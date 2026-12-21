@@ -300,6 +300,11 @@ void deliver(int id, const RawEvent& e) {
             dispatch(id, "text", 0, 0, 0, 0, 0, 0, text.get());
             break;
         }
+        case RawEvent::Compose: {
+            TempRoot text(vm, vm.str(e.text));
+            dispatch(id, "compose", e.caret, 0, e.from, e.to, 0, 0, text.get());
+            break;
+        }
         case RawEvent::Focus:
             dispatch(id, "focus", 0, 0, e.on ? 1 : 0);
             break;
@@ -437,6 +442,13 @@ RawEvent syntheticEvent(VM& vm, Window& window, const std::string& kind, Value* 
     } else if (kind == "text") {
         e.kind = RawEvent::Text;
         e.text = vm.toStr(args[6], "text");
+    } else if (kind == "compose") {
+        e.kind = RawEvent::Compose;
+        e.text = vm.toStr(args[6], "text");
+        e.caret = vm.toInt32(args[0], "caret");
+        e.from = vm.toInt32(args[2], "from");
+        e.to = vm.toInt32(args[3], "to");
+        return e;
     } else if (kind == "focus") {
         e.kind = RawEvent::Focus;
         e.on = args[2].truthy() && !(args[2].isInt() && args[2].as.i == 0);
@@ -824,6 +836,20 @@ void registerJade(VM& vm) {
     def("windowCursor", 2, 2, [](VM& vm, int, Value* args) -> Value {
         windowOf(vm, args[0]).native->setCursor(static_cast<jade::Cursor>(std::clamp<int64_t>(vm.toInt(args[1], "cursor"), 0, 8)));
         return Value::null();
+    });
+    // windowComposing(window, shows, x, y, height): whether what has the keyboard shows an input
+    // method's text itself, and where its caret is, in layout units (PlatformWindow::setComposing).
+    def("windowComposing", 5, 5, [](VM& vm, int, Value* args) -> Value {
+        Window& window = windowOf(vm, args[0]);
+        const double scale = window.native->scale();
+        auto device = [&](Value v) { return static_cast<int>(std::lround(vm.toNumber(v, "position") * scale)); };
+        window.native->setComposing(args[1].truthy(), device(args[2]), device(args[3]), device(args[4]));
+        return done();
+    });
+    // windowStopComposing(window): what is being composed given up, nothing typed.
+    def("windowStopComposing", 1, 1, [](VM& vm, int, Value* args) -> Value {
+        windowOf(vm, args[0]).native->stopComposing();
+        return done();
     });
     def("windowPointerMode", 2, 2, [](VM& vm, int, Value* args) -> Value {
         windowOf(vm, args[0]).native->setPointerMode(static_cast<jade::PointerMode>(std::clamp<int64_t>(vm.toInt(args[1], "pointer mode"), 0, 2)));

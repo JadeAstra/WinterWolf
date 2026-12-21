@@ -135,6 +135,20 @@ again until it is invalidated.
 Being a `FocusTarget` makes it take the keyboard, a `CursorProvider` gives it its own
 pointer, and there are a few more such interfaces in `lib\Jade\Types.ww`.
 
+**Input methods.** Chinese, Japanese, Korean and other text made of several keys to a character
+shows in the field itself while it is composed, underlined, the part the method offers a choice
+for underlined thicker, and the list to choose from opens beside it. Every widget with text in it
+does this: fields, areas, an editable combo box, a table's cell. A click, a key the method did not
+take, or the window losing the keyboard keeps what is there as typed, one step to undo; given up
+in the method, the text is again as it was. The composed part is in the model's `text` meanwhile
+and listeners hear of it, so a program that acts at each change can ask `model.composing` (the
+part, or null). A content of a program's own that edits a `SharedTextModel` has it by being a
+`TextEditable`; as a `TextComposer` it says where the text goes and where its caret is. In a bare
+`NativeWindow`, set `composeAt` to where the caret is and show what comes as `RawInput.Compose`;
+with it null (the default) Windows shows the text in a small window of its own, and Linux
+composes nothing. On Linux it needs a desktop that speaks text-input-v3 (GNOME, KDE, Sway).
+A game served to a browser has none yet.
+
 **Without a window.** A tree of components can be laid out, painted and sent events with
 nothing on the screen, which is how it is tested:
 

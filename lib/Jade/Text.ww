@@ -10,6 +10,17 @@ interface TextEditable {
   val model : SharedTextModel
 }
 
+// What a widget with text in it, its own or that of something in it, says of an input method's text
+// (Chinese, Japanese, Korean: several keys to a character) while it has the keyboard: the text it
+// shows in as it is composed, or null where it cannot (nothing edited now, or not to be written in).
+// A TextEditable that does not say shows it in its model.
+interface TextComposer {
+  fun composedIn() : SharedTextModel?
+  // Where the caret is in the widget, for the list to choose from to open beside; null before it
+  // has been painted.
+  fun caretPlace() : Rect?
+}
+
 // A colour over the characters from `start` up to `end` of a text, kept on the model so that
 // every view of it shows the same. A later run wins where two cover a character.
 data StyleRun(val start : int, val end : int, val color : Color)
@@ -383,6 +394,7 @@ class SharedTextModel {
 
   // Moves the caret to `index`; with `extendSelection` the anchor stays (Shift and a move).
   fun moveCaret(index : int, extendSelection : bool = false) {
+    keepComposing()
     caret = index.coerceIn(0, content.size)
     if (!extendSelection) { anchor = caret }
     mergeToken = null                    // a move ends a run of typing merged into one undo
@@ -395,6 +407,7 @@ class SharedTextModel {
   }
 
   fun select(start : int, end : int) {
+    keepComposing()
     anchor = start.coerceIn(0, content.size)
     caret = end.coerceIn(0, content.size)
     mergeToken = null
@@ -402,6 +415,7 @@ class SharedTextModel {
   }
 
   fun selectAll() {
+    keepComposing()
     anchor = 0
     caret = content.size
     mergeToken = null
@@ -515,6 +529,7 @@ class SharedTextModel {
 
   // Selects the run of one kind round `index`: what a double click does.
   fun selectWordAt(index : int) {
+    keepComposing()
     val (s, e) = wordBoundsAt(index)
     anchor = s
     caret = e
@@ -626,6 +641,87 @@ class SharedTextModel {
 
   // ---- Undo and redo ----
 
+  // ---- Text being composed (an input method's) ----
+
+  // The part of the text an input method is composing, from its first character to its last: there in the text, for every view to show
+  // underlined, but not typed yet. Null when nothing is being composed. A listener hears of it as
+  // of any change, so a program that acts on each change may look here first.
+  var composing : Range? = null
+    private set
+  // The part of it the method offers a choice for, which shows underlined thicker; or null.
+  var composingChoice : Range? = null
+    private set
+  // The text as it was before, to go back to.
+  private var beforeComposing : TextState? = null
+
+  // Shows `s` as being composed at the caret, in place of any selection, or in place of what was
+  // being composed, the caret after its first `caretIn` characters. No step to undo until it is
+  // typed. An empty text ends it, the text again as it was.
+  fun compose(s0 : string, caretIn : int, from : int = 0, to : int = 0) {
+    val s = plain(s0)
+    if (s.isEmpty()) {
+      endComposing()
+      return
+    }
+    val shown = composing
+    if (shown == null) {
+      beforeComposing = now()
+      deleteSelection()
+    } else {
+      val e = shown.end + 1
+      edited(content[0..<shown.start] + content[e..], shown.start, e, shown.start)
+      shiftRunsForDelete(shown.start, e)
+      caret = shown.start
+    }
+    val at = caret
+    edited(content[0..<at] + s + content[at..], at, at, at + s.size)
+    shiftRunsForInsert(at, s.size)
+    composing = at .. at + s.size - 1
+    val a = from.coerceIn(0, s.size)
+    val b = to.coerceIn(a, s.size)
+    composingChoice = a < b ? at + a .. at + b - 1 : null
+    caret = at + caretIn.coerceIn(0, s.size)
+    anchor = caret
+    changed()
+  }
+
+  // Ends composing with nothing of it typed: the text, the selection and the caret as they were.
+  // (What the method then types comes as typing does, and is undone as typing is.)
+  fun endComposing() {
+    val before = beforeComposing
+    val shown = composing
+    if (before == null or shown == null) { return }
+    beforeComposing = null
+    composing = null
+    composingChoice = null
+    val start = shown.start
+    edited(before.text, start, shown.end + 1, start + before.text.size - (content.size - (shown.end + 1 - start)))
+    styleRuns = before.runs
+    objectTags = before.objects
+    caret = before.caret
+    anchor = before.anchor
+    changed()
+  }
+
+  // Ends composing with what there is of it typed, as one step to undo: what a click elsewhere,
+  // a move of the caret or another edit does, so that nothing one sees is lost.
+  fun keepComposing() {
+    val before = beforeComposing
+    val shown = composing
+    if (before == null or shown == null) { return }
+    beforeComposing = null
+    composing = null
+    composingChoice = null
+    undos.push(before, shown.start, content.size - shown.end - 1)
+    if (undos.size > maxUndoHistory) { undos.dropOldest() }
+    redos.clear()
+    mergeToken = null
+  }
+
+  // Where an input method's list is to open: at the part it offers a choice for, or the caret.
+  internal val composePlace : int
+    get() => composingChoice?.start ?: caret
+
   private val undos = TextSteps()
   private val redos = TextSteps()
   private var mergeToken : string? = null
@@ -656,6 +752,7 @@ class SharedTextModel {
   // Keeps a step to undo before a change; changes one after another under the same `merge`
   // make one step.
   private fun recordEdit(merge : string?) {
+    keepComposing()
     if (inCompound) { return }           // the compound edit around it kept one already
     if (!(merge != null and merge == mergeToken and undos.newest != null)) {
       undos.push(now())
@@ -666,10 +763,12 @@ class SharedTextModel {
   }
 
   fun undo() {
+    keepComposing()
     stepTo(undos, redos)
   }
 
   fun redo() {
+    keepComposing()
     stepTo(redos, undos)
   }
 
@@ -756,7 +855,7 @@ private const pad = 4
 // model mirror each other as it changes, caret and selection too. A click places the caret, a
 // drag selects (by words after a double click, everything after a triple), keys move it and
 // edit, Shift selects as it moves; Enter commits and Escape goes back to what was committed.
-class TextField : Content, ContextMenuProvider, TextEditable, CursorProvider, OverlayContent {
+class TextField : Content, ContextMenuProvider, TextEditable, TextComposer, CursorProvider, OverlayContent {
   override var owner : Component? = null
   override val model : SharedTextModel
 
@@ -1037,14 +1136,12 @@ class TextField : Content, ContextMenuProvider, TextEditable, CursorProvider, Ov
     val m = { s : string -> canvas.measure(s, font).width }
     // A link under the pointer with Shift held is underlined whether or not the field has the keyboard.
     val link = hoveredLink
-    if (link != null) {
-      val s = link.range.start.coerceIn(0, text.size)
-      val e = (link.range.end + 1).coerceIn(s, text.size)
-      val x1 = pTx + widthTo(text, s, m)
-      val x2 = pTx + widthTo(text, e, m)
-      canvas.color = Palette.fg(0x2D6CDF)
-      canvas.fillRect(x1, pBaseY + 2, Math.max(1, x2 - x1), 1)
-    }
+    if (link != null) { underline(canvas, text, link.range, 1, Palette.fg(0x2D6CDF)) }
+    // What an input method is composing, and thicker the part it offers a choice for.
+    val composing = model.composing
+    if (composing != null) { underline(canvas, text, composing, 1, Palette.ink) }
+    val choice = model.composingChoice
+    if (choice != null) { underline(canvas, text, choice, 2, Palette.ink) }
     if (!model.focused and !persistentHighlight) { return }
     if (model.hasSelection) {
       val sx = pTx + widthTo(text, model.selectionStart, m)
@@ -1071,6 +1168,23 @@ class TextField : Content, ContextMenuProvider, TextEditable, CursorProvider, Ov
     val visible = Math.max(pW - pad * 2, 1)
     val rel = caretPx - (pad - pTx)
     if (rel > visible or rel < 0) { owner?.invalidate() }
+  }
+
+  private fun underline(canvas : Canvas, text : string, range : Range, thick : int, color : Color) {
+    val m = { s : string -> canvas.measure(s, font).width }
+    val s = range.start.coerceIn(0, text.size)
+    val e = (range.end + 1).coerceIn(s, text.size)
+    val x1 = pTx + widthTo(text, s, m)
+    val x2 = pTx + widthTo(text, e, m)
+    canvas.color = color
+    canvas.fillRect(x1, pBaseY + 2, Math.max(1, x2 - x1), thick)
+  }
+
+  override fun composedIn() : SharedTextModel? => model
+  override fun caretPlace() : Rect? {
+    if (pH == 0) { return null }
+    val fm = metrics(font)
+    return Rect(pTx + widthTo(model.text, model.composePlace, { fm.stringWidth(it) }), pad, 1, pH - pad * 2)
   }
 
   // ---- Events ----

@@ -87,6 +87,7 @@
 #include "xdg-decoration-client.h"
 #include "pointer-constraints-client.h"
 #include "relative-pointer-client.h"
+#include "text-input-client.h"
 #include "xdg-activation-client.h"
 #include "xdg-foreign-client.h"
 #include "xdg-shell-client.h"
@@ -384,6 +385,11 @@ public:
     Zone zone = Outside, heldZone = Outside;
     zxdg_exported_v2* exported = nullptr;   // while shown: its name for other programs' windows (the portal's dialogs)
     std::string exportHandle;               // that name, once given; read by a dialog's thread (LinuxPlatform::handlesMutex)
+    // Where the program shows an input method's text (PlatformWindow::setComposing), in device pixels.
+    bool composes = false;
+    int caretX = 0, caretY = 0, caretHeight = 0;
+    void setComposing(bool shows, int cx, int cy, int height) override;
+    void stopComposing() override;
     bool lockActive = false;                // the compositor holds the pointer now (it may let go and take it again)
     int buttons = 0;
 
@@ -619,6 +625,18 @@ public:
     };
     std::vector<Output> outputs;
     int wakeFd = -1;
+
+    // Input methods (text-input-v3, spoken by GNOME, KDE and the wlroots desktops): the window the
+    // method is at, whether it was turned on there, whether it is composing, and what it has said
+    // since its last `done`, which is when all of it counts.
+    zwp_text_input_manager_v3* textInputs = nullptr;
+    zwp_text_input_v3* textInput = nullptr;
+    LinuxWindow* methodFocus = nullptr;
+    bool methodOn = false, methodComposing = false;
+    std::string methodText, methodTyped;
+    int methodFrom = 0, methodTo = 0;  // in bytes; -1 for no caret
+    void tellMethod();
+    void methodSays(LinuxWindow* w, const std::string& text, int from, int to);
 
     EGLDisplay eglDisplay = EGL_NO_DISPLAY;
     EGLConfig config = nullptr;
@@ -1378,6 +1396,124 @@ void onRelativeMotion(void* data, zwp_relative_pointer_v1*, uint32_t, uint32_t, 
 }
 const zwp_relative_pointer_v1_listener relativeListener = {onRelativeMotion};
 
+// ---- Input methods ----
+
+// How many characters the first `bytes` of a UTF-8 text are.
+int charactersIn(const std::string& text, int bytes) {
+    int n = 0;
+    for (size_t i = 0; i < std::min(text.size(), static_cast<size_t>(std::max(bytes, 0))); i++)
+        if ((static_cast<unsigned char>(text[i]) & 0xC0) != 0x80) n++;
+    return n;
+}
+
+// Turns the method on or off at the window it is at, as the program shows its text or not, and
+// tells it where the caret is.
+void LinuxPlatform::tellMethod() {
+    if (textInput == nullptr || methodFocus == nullptr) return;
+    const LinuxWindow& w = *methodFocus;
+    if (!w.composes) {
+        if (!methodOn) return;
+        methodOn = false;
+        zwp_text_input_v3_disable(textInput);
+        zwp_text_input_v3_commit(textInput);
+        return;
+    }
+    if (!methodOn) {
+        methodOn = true;
+        zwp_text_input_v3_enable(textInput);
+        zwp_text_input_v3_set_content_type(textInput, ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE, ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NORMAL);
+    }
+    int ox = 0, oy = 0;
+    w.contentOffset(ox, oy);
+    auto unit = [&](int device) { return static_cast<int>(std::lround(device / w.scale())); };
+    zwp_text_input_v3_set_cursor_rectangle(textInput, unit(ox + w.caretX), unit(oy + w.caretY), 1, std::max(1, unit(w.caretHeight)));
+    zwp_text_input_v3_commit(textInput);
+}
+// What is composed now: `from` up to `to` the part it offers a choice for, or the caret where they
+// are the same, in bytes.
+void LinuxPlatform::methodSays(LinuxWindow* w, const std::string& text, int from, int to) {
+    if (text.empty() && !methodComposing) return;
+    methodComposing = !text.empty();
+    RawEvent e;
+    e.kind = RawEvent::Compose;
+    e.text = text;
+    const int all = static_cast<int>(text.size());
+    if (from < 0 || to < 0) from = to = all;  // no caret to show: ours after it
+    e.caret = charactersIn(text, to);
+    if (from < to) {
+        e.from = charactersIn(text, from);
+        e.to = e.caret;
+    }
+    w->emit(e);
+}
+void LinuxWindow::setComposing(bool shows, int cx, int cy, int height) {
+    composes = shows;
+    caretX = cx;
+    caretY = cy;
+    caretHeight = height;
+    if (platform.methodFocus == this) platform.tellMethod();
+}
+// The protocol has no request for it: turned off and on again, the method starts afresh.
+void LinuxWindow::stopComposing() {
+    if (platform.methodFocus != this || !platform.methodOn) return;
+    platform.methodComposing = false;
+    platform.methodOn = false;
+    zwp_text_input_v3_disable(platform.textInput);
+    zwp_text_input_v3_commit(platform.textInput);
+    platform.tellMethod();
+}
+
+void onMethodEnter(void* data, zwp_text_input_v3*, wl_surface* surface) {
+    auto& p = *static_cast<LinuxPlatform*>(data);
+    p.methodFocus = p.windowOf(surface);
+    p.methodOn = false;
+    p.tellMethod();
+}
+void onMethodLeave(void* data, zwp_text_input_v3* input, wl_surface*) {
+    auto& p = *static_cast<LinuxPlatform*>(data);
+    LinuxWindow* w = p.methodFocus;
+    p.methodText.clear();
+    p.methodTyped.clear();
+    if (p.methodOn) {
+        zwp_text_input_v3_disable(input);
+        zwp_text_input_v3_commit(input);
+    }
+    p.methodOn = false;
+    p.methodFocus = nullptr;
+    if (w != nullptr) p.methodSays(w, "", 0, 0);
+}
+void onMethodText(void* data, zwp_text_input_v3*, const char* text, int32_t from, int32_t to) {
+    auto& p = *static_cast<LinuxPlatform*>(data);
+    p.methodText = text == nullptr ? "" : text;
+    p.methodFrom = from;
+    p.methodTo = to;
+}
+void onMethodTyped(void* data, zwp_text_input_v3*, const char* text) {
+    static_cast<LinuxPlatform*>(data)->methodTyped = text == nullptr ? "" : text;
+}
+// What it says since the last `done` counts now: first what was chosen, typed, then what is being
+// composed. (A request to delete text round the caret is for programs that send that text; this
+// one sends none.)
+void onMethodDone(void* data, zwp_text_input_v3*, uint32_t) {
+    auto& p = *static_cast<LinuxPlatform*>(data);
+    const std::string typed = std::move(p.methodTyped), text = std::move(p.methodText);
+    p.methodTyped.clear();
+    p.methodText.clear();
+    LinuxWindow* w = p.methodFocus;
+    if (w == nullptr) return;
+    p.flushMove();
+    if (!typed.empty()) {
+        RawEvent e;
+        e.kind = RawEvent::Text;
+        e.text = typed;
+        w->emit(e);
+        if (p.methodFocus != w) return;  // the program closed it
+    }
+    p.methodSays(w, text, p.methodFrom, p.methodTo);
+}
+const zwp_text_input_v3_listener methodListener = {onMethodEnter, onMethodLeave, onMethodText, onMethodTyped,
+                                                   [](void*, zwp_text_input_v3*, uint32_t, uint32_t) {}, onMethodDone};
+
 // ---- The seat: its pointer and keyboard as they come and go ----
 
 void onSeatCapabilities(void* data, wl_seat* seat, uint32_t capabilities) {
@@ -1449,6 +1585,8 @@ void onGlobal(void* data, wl_registry* registry, uint32_t name, const char* inte
         p.exporter = static_cast<zxdg_exporter_v2*>(bind(&zxdg_exporter_v2_interface, 1));
     } else if (what == "zwp_pointer_constraints_v1") {
         p.constraints = static_cast<zwp_pointer_constraints_v1*>(bind(&zwp_pointer_constraints_v1_interface, 1));
+    } else if (what == "zwp_text_input_manager_v3") {
+        p.textInputs = static_cast<zwp_text_input_manager_v3*>(bind(&zwp_text_input_manager_v3_interface, 1));
     } else if (what == "zwp_relative_pointer_manager_v1") {
         p.relativePointers = static_cast<zwp_relative_pointer_manager_v1*>(bind(&zwp_relative_pointer_manager_v1_interface, 1));
     }
@@ -1479,6 +1617,10 @@ bool LinuxPlatform::start(std::string& error) {
     if (dataManager != nullptr && seat != nullptr) {
         dataDevice = wl_data_device_manager_get_data_device(dataManager, seat);
         wl_data_device_add_listener(dataDevice, &dataDeviceListener, this);
+    }
+    if (textInputs != nullptr && seat != nullptr) {
+        textInput = zwp_text_input_manager_v3_get_text_input(textInputs, seat);
+        zwp_text_input_v3_add_listener(textInput, &methodListener, this);
     }
     // The desktop made light or dark, or given another accent: told on the pumping thread.
     portal::watchAppearance([this] {
@@ -1807,6 +1949,10 @@ LinuxWindow::~LinuxWindow() {
     LinuxPlatform& p = platform;
     if (p.pointerFocus == this) p.pointerFocus = nullptr;
     if (p.moveWindow == this) p.moveWindow = nullptr;
+    if (p.methodFocus == this) {
+        p.methodFocus = nullptr;
+        p.methodOn = p.methodComposing = false;
+    }
     if (p.keyboardFocus == this) {
         p.keyboardFocus = nullptr;
         p.repeating = 0;
@@ -2204,6 +2350,7 @@ Platform* Platform::get(std::string& error) {
 #include "xdg-decoration-protocol.c"
 #include "pointer-constraints-protocol.c"
 #include "relative-pointer-protocol.c"
+#include "text-input-protocol.c"
 #include "xdg-activation-protocol.c"
 #include "xdg-foreign-protocol.c"
 #include "xdg-shell-protocol.c"

@@ -1,0 +1,307 @@
+// Text an input method composes (Chinese, Japanese, Korean: several keys to a character), shown in
+// the text itself, underlined, until it is typed: in the model, in each widget of a window, and on
+// Windows through the messages an input method sends.
+// needs windows: it opens hidden ones and paints
+import Jade.*
+
+val failed = []
+var checks = 0
+fun same(what : string, got : any?, want : any?) {
+  checks += 1
+  if (!(got == want)) { failed.add("$what: got $got, wanted $want") }
+}
+fun said(name : string) {
+  println("$name: ${failed.isEmpty() ? "ok" : failed.join("; ")}")
+  failed.clear()
+}
+fun state(m : SharedTextModel) : string {
+  val c = m.composing
+  val k = m.composingChoice
+  return "${m.text} ${m.anchor},${m.caret} ${c == null ? "-" : "${c.start}+${c.end + 1 - c.start}"} ${k == null ? "-" : "${k.start}+${k.end + 1 - k.start}"}"
+}
+
+Jade.windowOpener = HiddenWindowOpener()
+fun shown(what : Component, focus : bool = true) : WindowHost {
+  val w = Window(what, "t", 300, 200)
+  w.show()
+  val h = w.handle as WindowHost
+  if (focus) { press(h, what) }
+  return h
+}
+fun press(h : WindowHost, c : Component, x : int = 8, y : int = 8, clicks : int = 1) {
+  val at = c.windowPosition()
+  h.send(RawInput.PointerDown(at.x + x, at.y + y, PointerButton.left, none, clicks))
+  h.send(RawInput.PointerUp(at.x + x, at.y + y, PointerButton.left, none))
+  h.frame()
+}
+val none = Modifiers.none
+fun wide(field : Component, text : string) : int => (field.content as TextField).font.width(text, 1)
+fun key(h : WindowHost, k : KeyCode, ctrl : bool = false, letter : string? = null) {
+  h.send(RawInput.KeyDown(k, Modifiers.ofBits(ctrl ? 2 : 0), false, letter))
+  h.send(RawInput.KeyUp(k, Modifiers.ofBits(0), letter))
+}
+
+// Japanese: kana typed, turned into kanji a part at a time, taken.
+fun taken() {
+  val m = SharedTextModel("abcd")
+  val h = shown(textField(m))
+  m.moveCaret(2)
+  var told = 0
+  m.addListener { told += 1 }
+  h.send(RawInput.Compose("に"))
+  same("one kana", state(m), "abにcd 3,3 2+1 -")
+  h.send(RawInput.Compose("にほんご", 4))
+  same("four", state(m), "abにほんごcd 6,6 2+4 -")
+  h.send(RawInput.Compose("日本語", 0, 0, 2))
+  same("a choice for a part", state(m), "ab日本語cd 2,2 2+3 2+2")
+  h.send(RawInput.Text("日本語"))
+  h.send(RawInput.Compose(""))
+  same("taken", state(m), "ab日本語cd 5,5 - -")
+  same("the listeners heard", told, 5)
+  m.undo()
+  same("undone in one step", state(m), "abcd 2,2 - -")
+  m.redo()
+  same("and redone", state(m), "ab日本語cd 5,5 - -")
+}
+taken()
+said("taken")   // expect: taken: ok
+
+// Given up: the text as it was, the selection it stood in place of too, and no step to undo.
+fun givenUp() {
+  val m = SharedTextModel("one two three")
+  val h = shown(textField(m))
+  m.setStyleRuns([StyleRun(0, 3, Color.red), StyleRun(4, 7, Color.blue), StyleRun(8, 13, Color.red)])
+  m.select(4, 7)
+  h.send(RawInput.Compose("ni"))
+  same("in place of the selection", state(m), "one ni three 6,6 4+2 -")
+  same("the runs moved", m.styleRuns.last(), StyleRun(7, 12, Color.red))
+  h.send(RawInput.Compose("nihao"))
+  same("and moved again", m.styleRuns.last(), StyleRun(10, 15, Color.red))
+  h.send(RawInput.Compose(""))
+  same("given up", state(m), "one two three 4,7 - -")
+  same("the runs as they were", m.styleRuns, [StyleRun(0, 3, Color.red), StyleRun(4, 7, Color.blue), StyleRun(8, 13, Color.red)])
+  same("nothing to undo", m.canUndo, false)
+  h.send(RawInput.Compose("ni"))
+  h.send(RawInput.Text("你"))
+  same("typed in place of the selection", state(m), "one 你 three 5,5 - -")
+  m.undo()
+  same("undone", state(m), "one two three 4,7 - -")
+}
+givenUp()
+said("given up")   // expect: given up: ok
+
+// Korean: a syllable is done and the next begun at once, the syllables undone as typing is.
+fun syllables() {
+  val m = SharedTextModel("")
+  val h = shown(textField(m))
+  for (s in ["ㅎ", "하", "한"]) { h.send(RawInput.Compose(s)) }
+  h.send(RawInput.Text("한"))
+  h.send(RawInput.Compose("ㄱ"))
+  same("the next begun", state(m), "한ㄱ 2,2 1+1 -")
+  h.send(RawInput.Compose("글"))
+  h.send(RawInput.Text("글"))
+  h.send(RawInput.Compose(""))
+  same("both", state(m), "한글 2,2 - -")
+  m.undo()
+  same("undone together", state(m), " 0,0 - -")
+}
+syllables()
+said("syllables")   // expect: syllables: ok
+
+// Anything else done meanwhile keeps what one sees, as a step to undo.
+fun kept() {
+  val m = SharedTextModel("left right")
+  val h = shown(textField(m))
+  m.moveCaret(4)
+  h.send(RawInput.Compose("かな"))
+  h.send(RawInput.PointerDown(290, 10, PointerButton.left, none))
+  h.send(RawInput.PointerUp(290, 10, PointerButton.left, none))
+  same("a press", state(m), "leftかな right 12,12 - -")
+  h.send(RawInput.Compose(""))              // what the method says of being stopped
+  same("and the method stopped", state(m), "leftかな right 12,12 - -")
+  m.undo()
+  same("undone", state(m), "left right 4,4 - -")
+  h.send(RawInput.Compose("かな"))
+  key(h, KeyCode.home)
+  same("a key", state(m), "leftかな right 0,0 - -")
+  m.undo()
+  h.send(RawInput.Compose("かな"))
+  h.send(RawInput.Focus(false))
+  same("the window left", state(m), "leftかな right 6,6 - -")
+  m.undo()
+  h.send(RawInput.Focus(true))
+  h.send(RawInput.Compose("かな"))
+  key(h, KeyCode.z, true, "Z")
+  same("undo takes it away", state(m), "left right 4,4 - -")
+  h.send(RawInput.Compose("かな"))
+  m.setText("new")
+  h.send(RawInput.Text("x"))
+  same("set by the program", state(m), "newx 4,4 - -")
+  m.undo()
+  m.undo()
+  same("two steps back", state(m), "leftかな right 6,6 - -")
+  m.undo()
+  same("and the third", state(m), "left right 4,4 - -")
+}
+kept()
+
+// The same by the model's own calls, and by the program giving the keyboard to something else.
+fun keptByTheProgram() {
+  val m = SharedTextModel("ab")
+  m.compose("か", 1)
+  m.moveCaret(0)
+  same("moved", state(m), "abか 0,0 - -")
+  m.compose("な", 1)
+  m.undo()
+  same("undone", state(m), "abか 0,0 - -")
+  val one = textField(m)
+  val two = textField("")
+  val h = shown(grid {
+    row { cell(one) }
+    row { cell(two) }
+  }, false)
+  press(h, one)
+  m.moveCaret(0)
+  h.send(RawInput.Compose("な"))
+  Jade.requestFocus(two)
+  h.frame()
+  same("the keyboard given away", state(m), "なabか 1,1 - -")
+  h.send(RawInput.Text("x"))
+  same("typed there", (two.content as TextField).model.text, "x")
+}
+keptByTheProgram()
+said("kept")   // expect: kept: ok
+
+// Where the window tells the system the caret is; and that it shows nothing composed where the
+// text is not to be written in, or takes digits alone.
+fun places() {
+  val m = SharedTextModel("hello")
+  val f = textField(m)
+  val spin = Component(Spinner(5))
+  val area = Component(TextArea(SharedTextModel("a line\nanother")))
+  val h = shown(grid {
+    row { cell(f) }
+    row { cell(spin) }
+    row { cell(area) }
+  }, false)
+  same("nothing has the keyboard", h.native.composeAt, null)
+  press(h, f)
+  m.moveCaret(0)
+  h.frame()
+  val start = h.native.composeAt!!
+  m.moveCaret(5)
+  h.frame()
+  val end = h.native.composeAt!!
+  val corner = f.windowPosition()
+  same("in the field", start.x > corner.x and start.y > corner.y and start.height > 8 and start.y + start.height <= corner.y + f.bounds.height, true)
+  same("moved with the caret", end.x - start.x, wide(f, "hello"))
+  // The list opens at the part there is a choice for, not at the caret.
+  h.send(RawInput.Compose("日本語", 3, 1, 2))
+  h.frame()
+  val choice = h.native.composeAt!!
+  h.send(RawInput.Compose("日本語", 3))
+  h.frame()
+  same("at the choice", choice.x > end.x and choice.x < h.native.composeAt!!.x, true)
+  press(h, spin)
+  same("a spinner shows none", h.native.composeAt, null)
+  press(h, area)
+  val t = area.content as TextArea
+  t.model.moveCaret(t.model.length)
+  h.frame()
+  val second = h.native.composeAt!!
+  t.model.moveCaret(0)
+  h.frame()
+  same("the second line below the first", second.y - h.native.composeAt!!.y, second.height)
+  t.readOnly = true
+  h.send(RawInput.PointerMove(1, 1, 0, 0, setOf(), none))
+  same("none where it is only read", h.native.composeAt, null)
+}
+places()
+said("places")   // expect: places: ok
+
+// In a cell of a table and in a combo box with a field; not in one without.
+fun inOthers() {
+  var edited = ""
+  val tbl = Table(["A", "B"], [["x", "y"]], editable = true, onEdit = { r, c, v -> edited = "$r,$c,$v" })
+  val h = shown(Component(tbl))
+  same("no cell edited", h.native.composeAt, null)
+  val y = 30
+  press(h, h.window.root, 10, y, 2)
+  same("a cell edited", h.native.composeAt != null and h.native.composeAt!!.y > 15, true)
+  h.send(RawInput.Compose("ni"))
+  h.send(RawInput.Text("你"))
+  key(h, KeyCode.enter)
+  same("typed in the cell", edited.endsWith("你") or edited == "0,0,x你" or edited == "0,0,你x", true)
+
+  val combo = ComboBox(["Red", "Green"], editable = true)
+  val c = shown(Component(combo))
+  c.send(RawInput.Compose("か"))
+  same("in a combo box", combo.text().contains("か"), true)
+  c.send(RawInput.Compose(""))
+  same("and given up", combo.text(), "Red")
+}
+inOthers()
+said("others")   // expect: others: ok
+
+// Drawn in place, underlined, twice as thick where there is a choice.
+fun drawn() {
+  val m = SharedTextModel("ab")
+  val f = textField(m)
+  m.setFocused(true)
+  fun rules() : List<DrawOp.Rect> => f.record(200, 26).filter { it is DrawOp.Rect }.map { it as DrawOp.Rect }.filter { it.fill and it.w > 1 and it.h <= 2 }
+  same("nothing underlined", rules().size, 0)
+  m.compose("日本語", 3, 0, 1)
+  val r = rules()
+  same("two lines", r.map { it.h }, [1, 2])
+  same("all of it", r[0].w, wide(f, "ab日本語") - wide(f, "ab"))
+  same("and the choice", r[1].w, wide(f, "ab日") - wide(f, "ab"))
+  same("the text itself", f.record(200, 26).filter { it is DrawOp.Text }.map { (it as DrawOp.Text).text }, ["ab日本語"])
+  // An area underlines each row it is on.
+  val am = SharedTextModel("")
+  val area = TextArea(am)
+  area.wrap = true
+  val a = Component(area)
+  a.record(60, 100)
+  am.setFocused(true)
+  am.compose("あいうえおかきくけこ", 10)
+  val lines = a.record(60, 100).filter { it is DrawOp.Rect }.map { it as DrawOp.Rect }.filter { it.fill and it.w > 1 and it.h == 1 }
+  same("rows underlined", lines.size > 1 and lines.map { it.y }.distinct().size == lines.size, true)
+}
+drawn()
+said("drawn")   // expect: drawn: ok
+
+// The messages Windows' input methods send, handled by the window: 16-bit units counted as
+// characters, what was chosen typed once, the end told after.
+fun messages() {
+  if (System.os != OperatingSystem.windows) { return }
+  val w = NativeWindow("t", 200, 100)
+  val heard = []
+  w.onInput = { e ->
+    if (e is RawInput.Compose) { heard.add("${e.text}|${e.caret}|${e.from}|${e.to}") }
+    if (e is RawInput.Text) { heard.add("typed ${e.text}") }
+    if (e is RawInput.KeyDown) { heard.add("key ${e.key.name}") }
+  }
+  w.composeAt = Rect(10, 10, 1, 16)
+  w.postForTest("compose:にほん")
+  w.postForTest("compose:a😀日|3|1|3")
+  w.postForTest("methodKey")
+  w.postForTest("commit:日😀")
+  same("told", heard, ["にほん|3|0|0", "a😀日|2|1|2", "typed 日😀", "|0|0|0"])
+  heard.clear()
+  w.composeAt = null
+  w.postForTest("compose:x")
+  w.postForTest("methodKey")
+  same("not where nothing shows it, the key then as always", heard, ["key backspace"])
+  w.close()
+
+  val m = SharedTextModel("ab")
+  val h = shown(textField(m))
+  m.moveCaret(1)
+  h.native.postForTest("compose:ka")
+  same("in the field", state(m), "akab 3,3 1+2 -")
+  h.native.postForTest("commit:か")
+  same("typed", state(m), "aかb 2,2 - -")
+}
+messages()
+said("messages")   // expect: messages: ok
+println(checks > 40)   // expect: true

@@ -9,6 +9,7 @@
 #include "gl.h"  // brings in windows.h
 
 #include <delayimp.h>
+#include <imm.h>
 #include <objbase.h>
 #include <shellapi.h>
 #include <shobjidl.h>
@@ -225,6 +226,15 @@ void copyWide(wchar_t (&to)[N], const std::string& text) {
     to[n] = 0;
 }
 
+// How many characters the first `units` of a text of 16-bit units are (two are one, outside the
+// basic plane).
+int charactersIn(const std::wstring& text, size_t units) {
+    int n = 0;
+    for (size_t i = 0; i < std::min(units, text.size()); i++)
+        if (!(text[i] >= 0xDC00 && text[i] < 0xE000 && i > 0 && text[i - 1] >= 0xD800 && text[i - 1] < 0xDC00)) n++;
+    return n;
+}
+
 class WinPlatform;
 
 class WinWindow final : public PlatformWindow {
@@ -369,6 +379,102 @@ public:
         GetClientRect(hwnd, &r);
         return PtInRect(&r, p) != 0;
     }
+    // ---- Input methods ----
+    // While `shows` the text being composed is the program's to draw: the method's own small
+    // window is kept away, its text read from its messages (compose, below), and a key it takes
+    // is no key of the program's.
+    bool shows = false;
+    POINT caretAt = {0, 0};
+    int caretHeight = 0;
+    // A test's text, in place of what an input method holds (postForTest).
+    struct Composed {
+        std::wstring text;
+        size_t caret = 0, from = 0, to = 0;
+    };
+    std::unique_ptr<Composed> forTest;
+
+    void setComposing(bool on, int x, int y, int height) override {
+        shows = on;
+        caretAt = {x, y};
+        caretHeight = height;
+        placeMethod();
+    }
+    // Tells the method where the caret is, for the list it opens (and its own window, where the
+    // program shows nothing).
+    void placeMethod() {
+        if (caretHeight <= 0) return;
+        HIMC method = ImmGetContext(hwnd);
+        if (method == nullptr) return;
+        COMPOSITIONFORM text = {};
+        text.dwStyle = CFS_POINT;
+        text.ptCurrentPos = caretAt;
+        ImmSetCompositionWindow(method, &text);
+        CANDIDATEFORM list = {};
+        list.dwStyle = CFS_EXCLUDE;  // beside the caret's line, never over it
+        list.ptCurrentPos = caretAt;
+        list.rcArea = {caretAt.x, caretAt.y, caretAt.x + 1, caretAt.y + caretHeight};
+        ImmSetCandidateWindow(method, &list);
+        ImmReleaseContext(hwnd, method);
+    }
+    void stopComposing() override {
+        HIMC method = ImmGetContext(hwnd);
+        if (method == nullptr) return;
+        ImmNotifyIME(method, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+        ImmReleaseContext(hwnd, method);
+    }
+    // One of the method's texts: what is being composed (GCS_COMPSTR) or was chosen (GCS_RESULTSTR).
+    std::wstring methodText(HIMC method, DWORD which) const {
+        if (forTest != nullptr) return forTest->text;
+        const LONG bytes = method == nullptr ? 0 : ImmGetCompositionStringW(method, which, nullptr, 0);
+        if (bytes <= 0) return {};
+        std::wstring text(static_cast<size_t>(bytes) / sizeof(wchar_t), 0);
+        ImmGetCompositionStringW(method, which, text.data(), static_cast<DWORD>(bytes));
+        return text;
+    }
+    void typeText(const std::wstring& text) {
+        if (text.empty()) return;
+        RawEvent e;
+        e.kind = RawEvent::Text;
+        e.text = narrow(text.data(), static_cast<int>(text.size()));
+        emit(e);
+    }
+    // WM_IME_COMPOSITION: what was chosen is typed, then what is still being composed is told (a
+    // Korean syllable is done and the next begun in one message).
+    void composed(LPARAM what) {
+        HIMC method = ImmGetContext(hwnd);
+        if ((what & GCS_RESULTSTR) != 0) typeText(methodText(method, GCS_RESULTSTR));
+        // (With what was chosen and nothing more, WM_IME_ENDCOMPOSITION says the rest.)
+        if ((what & GCS_RESULTSTR) == 0 || (what & GCS_COMPSTR) != 0) {
+            RawEvent e;
+            e.kind = RawEvent::Compose;
+            const std::wstring text = methodText(method, GCS_COMPSTR);
+            size_t caret = text.size(), from = 0, to = 0;
+            if (forTest != nullptr) {
+                caret = forTest->caret;
+                from = forTest->from;
+                to = forTest->to;
+            } else if (method != nullptr && !text.empty()) {
+                caret = static_cast<size_t>(std::max<LONG>(ImmGetCompositionStringW(method, GCS_CURSORPOS, nullptr, 0), 0));
+                // What each unit is: the part the method is choosing for is marked as its target.
+                std::vector<BYTE> marks(text.size(), ATTR_INPUT);
+                const LONG got = ImmGetCompositionStringW(method, GCS_COMPATTR, marks.data(), static_cast<DWORD>(marks.size()));
+                if (got > 0) {
+                    auto target = [&](size_t i) { return marks[i] == ATTR_TARGET_CONVERTED || marks[i] == ATTR_TARGET_NOTCONVERTED; };
+                    while (from < marks.size() && !target(from)) from++;
+                    to = from;
+                    while (to < marks.size() && target(to)) to++;
+                    if (from == to) from = to = 0;
+                }
+            }
+            e.text = narrow(text.data(), static_cast<int>(text.size()));
+            e.caret = charactersIn(text, caret);
+            e.from = charactersIn(text, from);
+            e.to = charactersIn(text, to);
+            emit(e);
+        }
+        if (method != nullptr) ImmReleaseContext(hwnd, method);
+    }
+
     void setCursor(Cursor shape) override {
         cursor = shape;
         if (pointerOverClient()) SetCursor(systemCursor());
@@ -404,6 +510,28 @@ public:
         if (what == "moveBegan") PostMessageW(hwnd, WM_ENTERSIZEMOVE, 0, 0);
         else if (what == "moveEnded") PostMessageW(hwnd, WM_EXITSIZEMOVE, 0, 0);
         else if (what == "close") PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        // Backspace, taken by an input method.
+        else if (what == "methodKey") SendMessageW(hwnd, WM_KEYDOWN, VK_PROCESSKEY, 0x0E << 16);
+        // "compose:text" (with "|caret|from|to" after it, in 16-bit units) and "commit:text": the
+        // messages an input method sends, handled now, its text given here as no method holds it.
+        else if (what.rfind("compose:", 0) == 0 || what.rfind("commit:", 0) == 0) {
+            const bool done = what[2] == 'm' && what[3] == 'm';
+            std::vector<std::string> parts;
+            std::string rest = what.substr(what.find(':') + 1);
+            for (size_t bar; (bar = rest.find('|')) != std::string::npos; rest = rest.substr(bar + 1)) parts.push_back(rest.substr(0, bar));
+            parts.push_back(rest);
+            Composed given;
+            given.text = widen(parts[0]);
+            given.caret = parts.size() > 1 ? static_cast<size_t>(std::atoi(parts[1].c_str())) : given.text.size();
+            if (parts.size() > 3) {
+                given.from = static_cast<size_t>(std::atoi(parts[2].c_str()));
+                given.to = static_cast<size_t>(std::atoi(parts[3].c_str()));
+            }
+            forTest = std::make_unique<Composed>(given);
+            SendMessageW(hwnd, WM_IME_COMPOSITION, 0, done ? GCS_RESULTSTR : (GCS_COMPSTR | GCS_CURSORPOS));
+            if (done) SendMessageW(hwnd, WM_IME_ENDCOMPOSITION, 0, 0);
+            forTest.reset();
+        }
     }
 
     bool makeCurrent() override;
@@ -1294,6 +1422,9 @@ LRESULT WinWindow::handle(UINT message, WPARAM wParam, LPARAM lParam) {
         case WM_KEYDOWN: case WM_SYSKEYDOWN: case WM_KEYUP: case WM_SYSKEYUP: {
             const bool down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
             e.kind = down ? RawEvent::KeyDown : RawEvent::KeyUp;
+            // A key the input method took is its own, where the program shows what is composed (where
+            // it does not, it comes as always: a game goes on being steered with a method on).
+            if (shows && wParam == VK_PROCESSKEY) return 0;
             e.key = keyOf(wParam, lParam);
             e.letter = letterOf(wParam);
             e.modifiers = modifiersNow();
@@ -1335,6 +1466,25 @@ LRESULT WinWindow::handle(UINT message, WPARAM wParam, LPARAM lParam) {
             emit(e);
             return 0;
         }
+
+        // An input method's text, where the program shows it: none of the method's own window, and no
+        // WM_CHAR for what was chosen, which DefWindowProc would make of these.
+        case WM_IME_SETCONTEXT:
+            if (shows) lParam &= ~static_cast<LPARAM>(ISC_SHOWUICOMPOSITIONWINDOW);
+            return DefWindowProcW(hwnd, message, wParam, lParam);
+        case WM_IME_STARTCOMPOSITION:
+            if (!shows) return DefWindowProcW(hwnd, message, wParam, lParam);
+            placeMethod();
+            return 0;
+        case WM_IME_COMPOSITION:
+            if (!shows) return DefWindowProcW(hwnd, message, wParam, lParam);
+            composed(lParam);
+            return 0;
+        case WM_IME_ENDCOMPOSITION:
+            if (!shows) return DefWindowProcW(hwnd, message, wParam, lParam);
+            e.kind = RawEvent::Compose;  // its text empty: done, or given up
+            emit(e);
+            return 0;
 
         case WM_SETFOCUS:
         case WM_KILLFOCUS:

@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.20)
 # M3.5 is 0.3.5, M4 is 0.4.0, M5 is 0.5.0, M6 is 0.6.0, M6.5 is 0.6.5, M6.6 is 0.6.6, M6.6.2 is
 # 0.6.6.2, M6.7 is 0.6.7, M7 is 0.7.0, M8 is 0.8.0, M9.5 (native code, plans/native-plan.html) is 0.9.5.
 # Between milestones each minor build counts up after it (the user, 2026-11-17): 0.9.5001, 0.9.5002...
-project(WinterWolf VERSION 0.9.50375 LANGUAGES CXX)
+project(WinterWolf VERSION 0.9.50376 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -233,7 +233,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
       "xdg-activation|${WW_PROTOCOLS}/staging/xdg-activation/xdg-activation-v1.xml"
       "pointer-constraints|${WW_PROTOCOLS}/unstable/pointer-constraints/pointer-constraints-unstable-v1.xml"
       "relative-pointer|${WW_PROTOCOLS}/unstable/relative-pointer/relative-pointer-unstable-v1.xml"
-      "xdg-foreign|${WW_PROTOCOLS}/unstable/xdg-foreign/xdg-foreign-unstable-v2.xml")
+      "xdg-foreign|${WW_PROTOCOLS}/unstable/xdg-foreign/xdg-foreign-unstable-v2.xml"
+      "text-input|${WW_PROTOCOLS}/unstable/text-input/text-input-unstable-v3.xml")
   set(WW_WAYLAND_FOUND ON)
   foreach(needed ${WW_WAYLAND_CORE} /usr/include/wayland-client-core.h /usr/include/wayland-egl-core.h /usr/include/EGL/egl.h
           /usr/include/xkbcommon/xkbcommon.h /usr/include/xkbcommon/xkbcommon-compose.h)
@@ -419,7 +420,7 @@ foreach(part ${WW_PARTS})
 endforeach()
 if(WIN32)
   foreach(linked ww ff ww_proof ww_proof_plain)
-    target_link_libraries(${linked} PRIVATE opengl32 ws2_32 bcrypt crypt32 shell32 ole32 iphlpapi)
+    target_link_libraries(${linked} PRIVATE opengl32 ws2_32 bcrypt crypt32 shell32 ole32 iphlpapi imm32)
   endforeach()
   # __HrLoadAllImportsForDll, which the native layer calls whether or not the program
   # delay-loads OpenGL (only ww does, below).
@@ -466,14 +467,14 @@ if(MSVC)
   foreach(linked ww ff)
     target_link_options(${linked} PRIVATE /STACK:16777216)
   endforeach()
-  # OpenGL, the shell and IP Helper (Dns.servers) are loaded when first used, not when ww
+  # OpenGL, the shell, input methods and IP Helper (Dns.servers) are loaded when first used, not when ww
   # starts: loading opengl32.dll costs about 57 ms, which every script paid, window or not. A
   # delay-loaded DLL whose functions take float arguments is loaded whole before any is called
   # (__HrLoadAllImportsForDll): lld-link's stub for a first call can lose the second float
   # argument (src/jade/platform_win.cpp, WinPlatform::start).
   foreach(linked ww ff)
     target_link_libraries(${linked} PRIVATE delayimp)
-    target_link_options(${linked} PRIVATE /DELAYLOAD:opengl32.dll /DELAYLOAD:shell32.dll /DELAYLOAD:ole32.dll /DELAYLOAD:iphlpapi.dll)
+    target_link_options(${linked} PRIVATE /DELAYLOAD:opengl32.dll /DELAYLOAD:shell32.dll /DELAYLOAD:ole32.dll /DELAYLOAD:iphlpapi.dll /DELAYLOAD:imm32.dll)
   endforeach()
 else()
   foreach(part ${WW_PARTS})
