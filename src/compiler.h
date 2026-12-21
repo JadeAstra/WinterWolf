@@ -280,6 +280,7 @@ private:
     int scriptsCompiled_ = 0;  // compileScript's, for keys of their own
     bool lastValue_ = false;   // the unit compiled now gives its last expression, as the shell's does
     bool hookingUnit_ = false; // the unit compiled now calls __statementHere before each statement
+    std::string hookingKey_;     // ... and its key: an inline function's body copied into it from elsewhere has none
     // The unit compiled next stepped, as the module the next unit is given (beginStepping), and
     // its top-level function given the globals noted (endStepping, with that module, -1 where it
     // failed).

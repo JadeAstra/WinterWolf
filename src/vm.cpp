@@ -7294,6 +7294,7 @@ void VM::runHere(int baseFrame) {
     // The frame that was running knows where it was: each instruction, as it starts, writes down
     // where it is (M6.5 part 4), so that the loop's own `ip` can stay in a register.
     auto handled = [&](WwThrow& thrown) {
+        if (thrown.stopped && tryHandle(thrown.value, baseFrame)) return true;  // (WwThrow::stopped)
         if (thrown.limit) {  // a script's limit: no catch or finally of this run takes it
             while (!handlers_.empty() && handlers_.back().frameIndex >= baseFrame) handlers_.pop_back();
             unwindTo(baseFrame);

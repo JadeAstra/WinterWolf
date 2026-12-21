@@ -49,6 +49,14 @@ struct DebugAccess {
     static int frameCount(const VM& vm) { return vm.frameCount_; }
     static const Value* top(const VM& vm) { return vm.sp_; }
     static CallFrame* frame(VM& vm, int i) { return &vm.frames_[i]; }
+    // The function of each call under way on this thread, those that resumed the generator or task
+    // it is in too, innermost first.
+    template <typename F>
+    static void eachFunction(const VM& vm, F&& f) {
+        for (int i = vm.frameCount_ - 1; i >= 0; i--) f(vm.frames_[i].closure->proto);
+        for (const Context* c = vm.context_->parent; c != nullptr; c = c->parent)
+            for (int i = c->frameCount - 1; i >= 0; i--) f(c->frames[i].closure->proto);
+    }
     static std::string repr(VM& vm, Value v) { return vm.repr(v); }
     static std::string typeName(const VM& vm, Value v) { return vm.typeName(v); }
     static Value property(VM& vm, Value v, const std::string& name) { return vm.getProperty(v, vm.intern(name)); }
@@ -958,13 +966,25 @@ int stepModule(VM& vm) {
     return i < 0 ? -1 : DebugAccess::frame(vm, i)->closure->proto->stepModule;
 }
 
-int64_t stepDepth(VM& vm) {
+int64_t stepDepth(VM& vm, bool labelled) {
+    // f12_name: f, digits, _.
+    auto isLabel = [](const std::string& name) {
+        size_t i = 1;
+        while (i < name.size() && name[i] >= '0' && name[i] <= '9') i++;
+        return i > 1 && i < name.size() && name[0] == 'f' && name[i] == '_';
+    };
     int64_t depth = 0;
-    for (int i = 0; i < DebugAccess::frameCount(vm); i++) {
-        const FunctionProto* p = DebugAccess::frame(vm, i)->closure->proto;
-        if (p != nullptr && p->stepped && p->name != "<script>" && p->name != "f0__module_") depth++;
-    }
+    DebugAccess::eachFunction(vm, [&](const FunctionProto* p) {
+        if (p == nullptr || !p->stepped || p->name == "<script>" || p->name == "f0__module_") return;
+        if (!labelled || isLabel(p->name)) depth++;
+    });
     return depth;
+}
+
+bool stepping(const VM& vm, int module) {
+    bool found = false;
+    if (module >= 0) DebugAccess::eachFunction(vm, [&](const FunctionProto* p) { found = found || (p != nullptr && p->stepped && p->stepModule == module); });
+    return found;
 }
 
 Value stepVariables(VM& vm, int module) {
@@ -978,8 +998,14 @@ Value stepVariables(VM& vm, int module) {
         vm.listAdd(out, v);
     };
     // Its frame is never the innermost: it is in the middle of a call (the hook's).
-    if (const int i = steppedFrame(vm); i >= 0 && i + 1 < DebugAccess::frameCount(vm))
+    if (const int i = steppedFrame(vm); i >= 0 && i + 1 < DebugAccess::frameCount(vm)) {
         for (const auto& [name, v] : localsOf(vm, i, offsetOf(DebugAccess::frame(vm, i), false, 0))) add(name, v);
+        const ObjClosure* closure = DebugAccess::frame(vm, i)->closure;
+        const std::vector<std::string>& names = closure->proto->stepUpvalues;
+        for (size_t k = 0; k < names.size() && k < closure->upvalues.size(); k++)
+            if (!names[k].empty() && closure->upvalues[k] != nullptr && closure->upvalues[k]->location->kind != ValueKind::Undefined)
+                add(names[k], *closure->upvalues[k]->location);
+    }
     const Program* program = vm.currentProgram();
     if (program != nullptr && module >= 0 && static_cast<size_t>(module) < program->modules.size() && program->modules[static_cast<size_t>(module)] != nullptr)
         for (const auto& [name, slot] : program->modules[static_cast<size_t>(module)]->stepGlobals) {

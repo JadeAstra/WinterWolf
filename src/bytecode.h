@@ -828,8 +828,11 @@ struct FunctionProto {
     // name as under the debugger (debugLocals, written out with it), it runs on stack code with no
     // native code, and `stepModule` is the module of its unit, whose top-level function's
     // `stepGlobals` are the unit's vals and vars, with their global slots, in the order written.
+    // `stepUpvalues`: what each of its upvalues is called in the function around it ("" where it
+    // has no name of the code's own).
     bool stepped = false;
     int stepModule = -1;
+    std::vector<std::string> stepUpvalues;
     std::vector<std::pair<std::string, int>> stepGlobals;
     uint32_t debugVersion = 0;  // the breakpoints' version its marks were made for (debug::version)
     struct RunRights {

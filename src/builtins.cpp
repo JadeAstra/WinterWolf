@@ -546,16 +546,12 @@ void registerGlobals(VM& vm) {
     // A host's step hook (onStep; src/debug.h): the stepped code's module, depth and variables
     // where it stands, and its stop, which no catch or finally of the run sees (as a limit).
     vm.defineNative("__stepModule", 0, 0, [](VM& vm, int, Value*) -> Value { return Value::integer(debug::stepModule(vm)); });
-    vm.defineNative("__stepDepth", 0, 0, [](VM& vm, int, Value*) -> Value { return Value::integer(debug::stepDepth(vm)); });
+    vm.defineNative("__stepDepth", 1, 1, [](VM& vm, int, Value* args) -> Value { return Value::integer(debug::stepDepth(vm, args[0].truthy())); });
     vm.defineNative("__stepRaw", 1, 1, [](VM& vm, int, Value* args) -> Value {
         return debug::stepVariables(vm, static_cast<int>(vm.toInt(args[0], "the module")));
     });
-    vm.defineNative("__stepStop", 1, 1, [](VM& vm, int, Value* args) -> Value {
-        WwThrow thrown{Value::null()};
-        thrown.limit = true;
-        thrown.stopped = true;
-        thrown.stoppedAt = vm.stringify(args[0]);
-        throw thrown;
+    vm.defineNative("__stepStop", 2, 2, [](VM& vm, int, Value* args) -> Value {
+        throw vm.scriptStop(vm.stringify(args[0]), static_cast<int>(vm.toInt(args[1], "the module")));
     });
     // In a sandbox, the name it was given ("program" unless given; the sandbox plan, part 4).
     vm.defineNative("__programName", 0, 0, [](VM& vm, int, Value*) -> Value {

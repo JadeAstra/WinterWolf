@@ -35,6 +35,36 @@ strings, and its `fetch` a network error. A script can be given an object of the
 `api`, and asked to give one back that fits an interface of the program's (`gives`): the mods in
 tests/scripts_mods.ww have one of Lykos's.
 
+The scripts of one `ScriptVM`, and those compiled into the program, share their top level as a
+page's scripts do: a second one declaring the same `let`, `const` or class is a SyntaxError, so a
+script to be run again and again wants a `Script` of its own.
+
+A script can be stepped through (`onStep`, in `Script.compile`, a `ScriptVM`'s compile or
+`Compiler.compile`): before each of its own statements the program is given where it stands, the
+count so far, how deep in its calls it is, and its variables, with the names JavaScript wrote and
+their values as `console.log` shows them. Giving false stops it there; no `catch` or `finally` of
+the script's sees that stop.
+
+```ww
+val seen : List<string> = []
+try {
+  Script.compile("let x = 1;\nlet y = x + 1;\nlet z = y * 2;\n", name = "steps.js", onStep = { step ->
+    if (step.index == 3) { seen.add("line ${step.line}: ${step.variables().join(", ")}") }
+    step.index < 3
+  }).start()
+} catch (e : ScriptStoppedException) {
+  println(seen[0])         // prints: line 3: x = 1, y = 2
+}
+```
+
+A block, a label, a function's declaration and a directive are no steps, and a loop is one, not one
+a turn (its body's statements are). A `let`, `const` or class is among the variables once it has its
+value; a `var` from the start of its scope, `undefined`, as it is in JavaScript. A function's
+locals come first, then what it uses of the functions around it, then the top level; a function
+under its own name is left out. What a timer or a promise calls is a step when it runs, one call
+deep. `onStatement`, the simpler hook, is given the file and the line alone, and its stop runs the
+script's `finally` blocks.
+
 ## Importing WinterWolf
 
 A module imports a WinterWolf library by its name, with `ww:` before it, and a WinterWolf file by
@@ -157,7 +187,7 @@ ww tools/lykos/wpt.ww --show dom/abort/event.any.js
 - A script run through `Script` or a `ScriptVM` has no compiler kept for its `eval`, which says so
   (an EvalError where it is safe, a TypeError where it is trusted). A ScriptVM made with
   `compiles = true`, code compiled into the program (`Compiler.compile`) and programs `ww` runs
-  have one. A Lykos script takes no modules of the host's and no `onStatement` hook yet.
+  have one. A Lykos script takes no modules of the host's yet.
 - At the target of an event, capture listeners run before the others, as the DOM Standard and
   browsers have it; Node runs them in the order they were added. `Event.prototype` has the phase
   constants (`AT_TARGET` and the rest) as browsers' does; Node's has them only on `Event`.

@@ -3107,8 +3107,13 @@ CASE(Throw) {
     // Only a Throwable is thrown (D35).
     const Value value = sp_[-1];
     const ObjClass* throwable = thrownClasses_[static_cast<size_t>(Thrown::Throwable)];
-    if (throwable != nullptr && (classOf(value) == nullptr || !classOf(value)->isSubclassOf(throwable)))
+    if (throwable != nullptr && (classOf(value) == nullptr || !classOf(value)->isSubclassOf(throwable))) {
+        if (isScriptStop(value)) {  // a finally run on a script's stop's way out, which goes on
+            sp_--;
+            throw scriptStopAgain(value);
+        }
         throw runtimeError(Thrown::ClassCastException, "only a Throwable can be thrown, not a value of type " + typeName(value));
+    }
     const Value thrownValue = *--sp_;
     // A handler of this run's takes it: there at once, with no C++ exception, as run()'s catch
     // would (2026-12-02: a throw and its catch in WinterWolf 2.4 us, nearly all the C++

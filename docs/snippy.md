@@ -33,8 +33,9 @@ try {
 
 A script can be stepped through (`onStep`, in `Script.compile`, a `ScriptVM`'s compile or `Compiler.compile`):
 before each of its own statements the program is given where it stands, the count so far, how deep in its
-calls it is, and its variables with Python's names and reprs. Giving false stops it there; no `except` or
-`finally` of the script's sees that stop.
+calls it is, and its variables with Python's names and reprs: a function's own, then what it uses of the
+functions around it, then the module's. Giving false stops it there; no `except` or `finally` of the
+script's sees that stop, and what it had printed by then is printed.
 
 ```ww
 val shown : List<string> = []

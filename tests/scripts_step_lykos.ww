@@ -1,0 +1,142 @@
+// Stepping through a Lykos (JavaScript) script (onStep), in each of the three places: before each
+// statement the host's hook is given its line, its count, its depth and its variables, under the
+// names JavaScript wrote and as console.log shows them; false stops the run, unwound by no catch
+// or finally of the script's.
+import "scripts/names_contract.ww".*
+
+class Notes : NamesApi {
+  val list : List<string> = []
+  override fun note(s : string) { list.add(s) }
+  override fun hit(p : Spot) : int => p.x
+}
+// `kind`: which hook, "onStep" (and what it says) or "onStatement" (stopped at a line).
+fun make(where : string, source : string, onStep : (suspend (ScriptStep) -> bool)?, onStatement : ((string, int) -> bool)? = null, vm : ScriptVM? = null) : Script throws ScriptError {
+  val name = where + ".js"
+  if (where == "Script" and !quick) { return Script.compile(source, name = name, api = NamesApi#, onStep = onStep, onStatement = onStatement) }
+  if (where != "Compiler") { return (vm ?: shared).compile(source, name = name, api = NamesApi#, onStep = onStep, onStatement = onStatement) }
+  return Compiler.compile(source, name = name, api = NamesApi#, onStep = onStep, onStatement = onStatement)
+}
+val shared = ScriptVM()
+// Under GC stress a Script, whose VM loads the language anew, runs in the shared one instead.
+val quick = Program.environment["WW_TEST_QUICK"] == "1"
+
+// Every step of a run, "line:depth [variables]", and what it left; scripts of one VM share their
+// top level, as a page's do, so each source here has its names in a block or by var.
+fun steps(where : string, source : string) : string {
+  val seen : List<string> = []
+  val running = make(where, source, { s -> seen.add("${s.line}:${s.depth} ${s.variables()}"); true }).start(Notes())
+  return seen.join(" | ") + " | end ${running.value} ${running.variables()}"
+}
+
+// The top level, functions and what they use of the ones around; let, const and var, each as it
+// is where the run stands: a var is there from the start, undefined.
+for where in ["Script", "ScriptVM", "Compiler"] {
+  println(where, steps(where, "{\n  let x = 1;\n  const y = x + 1;\n  function f(a) {\n    let c = 1;\n    function inner(d) {\n      c += d;\n      return a + c;\n    }\n    return inner(5);\n  }\n  var z" + where + " = f(y);\n}\nz" + where))
+}
+// expect: Script 2:0 [zScript = undefined] | 3:0 [x = 1, zScript = undefined] | 12:0 [x = 1, y = 2, zScript = undefined] | 5:1 [a = 2, zScript = undefined] | 10:1 [a = 2, c = 1, zScript = undefined] | 7:2 [d = 5, c = 1, a = 2, zScript = undefined] | 8:2 [d = 5, c = 6, a = 2, zScript = undefined] | 14:0 [zScript = 8] | end 8 [zScript = 8]
+// expect: ScriptVM 2:0 [zScriptVM = undefined] | 3:0 [x = 1, zScriptVM = undefined] | 12:0 [x = 1, y = 2, zScriptVM = undefined] | 5:1 [a = 2, zScriptVM = undefined] | 10:1 [a = 2, c = 1, zScriptVM = undefined] | 7:2 [d = 5, c = 1, a = 2, zScriptVM = undefined] | 8:2 [d = 5, c = 6, a = 2, zScriptVM = undefined] | 14:0 [zScriptVM = 8] | end 8 [zScriptVM = 8]
+// expect: Compiler 2:0 [zCompiler = undefined] | 3:0 [x = 1, zCompiler = undefined] | 12:0 [x = 1, y = 2, zCompiler = undefined] | 5:1 [a = 2, zCompiler = undefined] | 10:1 [a = 2, c = 1, zCompiler = undefined] | 7:2 [d = 5, c = 1, a = 2, zCompiler = undefined] | 8:2 [d = 5, c = 6, a = 2, zCompiler = undefined] | 14:0 [zCompiler = 8] | end 8 [zCompiler = 8]
+
+// A stop is seen by no catch and no finally of the script's, where it stands in a try, a
+// generator's body, an async function, a callback the runtime calls, or a class's static block;
+// what the script left waiting (its promises' jobs) runs no more; and what runs there next runs
+// as if it had never been. With onStatement, the finally blocks run and the catches do not, and
+// the host is asked about what was left waiting as about any statement (it says yes here, so in
+// the program's own VM that runs, as the next script does).
+val stops = [
+  Pair(4, "{\n  try {\n    api.note('a');\n    api.note('b');\n  } catch (e) {\n    api.note('catch');\n  } finally {\n    api.note('finally');\n  }\n}"),
+  Pair(5, "{\n  function* g() {\n    try {\n      yield 1;\n      api.note('b');\n    } catch (e) { api.note('catch'); }\n    finally { api.note('g finally'); }\n  }\n  try { for (const v of g()) api.note('v'); }\n  catch (e) { api.note('catch'); }\n  finally { api.note('finally'); }\n}"),
+  Pair(5, "{\n  async function f() {\n    try {\n      await 1;\n      api.note('b');\n    } catch (e) { api.note('catch'); }\n    finally { api.note('a finally'); }\n  }\n  f().then(() => { api.note('done'); }, () => { api.note('rejected'); });\n}"),
+  Pair(4, "{\n  Promise.resolve().then(() => { api.note('left waiting'); });\n  [3, 1].sort((a, b) => {\n    api.note('compared');\n    return a - b;\n  });\n}"),
+  Pair(3, "{\n  class A { static { try {\n    api.note('x'); } finally {\n    api.note('no'); } } }\n}")]
+fun stopped(where : string, line : int, source : string, hook : string) : string {
+  val notes = Notes()
+  var asked = 0
+  try {
+    if (hook == "onStep") { make(where, source, { s -> asked++; s.line != line }).start(notes) }
+    else { make(where, source, null, { file, at -> at != line }).start(notes) }
+    return "end"
+  } catch (e : ScriptStoppedException) {
+    return "${e.message!!.split("\n")[0]} ${notes.list}" + (hook == "onStep" ? " asked $asked" : "")
+  }
+}
+for where in ["Script", "ScriptVM", "Compiler"] {
+  for (line, source) in stops { println(stopped(where, line, source, "onStep"), "|", stopped(where, line, source, "onStatement")) }
+  val notes = Notes()
+  make(where, "Promise.resolve().then(() => { api.note('its own job'); });\napi.note('next');", { s -> true }).start(notes)
+  Thread.sleep(5.milliseconds)
+  println(where, notes.list)
+}
+// expect: Script.js: stopped at Script.js:4 ["a"] asked 3 | Script.js: stopped at Script.js:4 ["a", "finally"]
+// expect: Script.js: stopped at Script.js:5 ["v"] asked 6 | Script.js: stopped at Script.js:5 ["v", "g finally", "finally"]
+// expect: Script.js: stopped at Script.js:5 [] asked 4 | Script.js: stopped at Script.js:5 ["a finally"]
+// expect: Script.js: stopped at Script.js:4 [] asked 3 | Script.js: stopped at Script.js:4 []
+// expect: Script.js: stopped at Script.js:3 [] asked 3 | Script.js: stopped at Script.js:3 ["no"]
+// expect: Script ["next", "its own job"]
+// expect: ScriptVM.js: stopped at ScriptVM.js:4 ["a"] asked 3 | ScriptVM.js: stopped at ScriptVM.js:4 ["a", "finally"]
+// expect: ScriptVM.js: stopped at ScriptVM.js:5 ["v"] asked 6 | ScriptVM.js: stopped at ScriptVM.js:5 ["v", "g finally", "finally"]
+// expect: ScriptVM.js: stopped at ScriptVM.js:5 [] asked 4 | ScriptVM.js: stopped at ScriptVM.js:5 ["a finally"]
+// expect: ScriptVM.js: stopped at ScriptVM.js:4 [] asked 3 | ScriptVM.js: stopped at ScriptVM.js:4 []
+// expect: ScriptVM.js: stopped at ScriptVM.js:3 [] asked 3 | ScriptVM.js: stopped at ScriptVM.js:3 ["no"]
+// expect: ScriptVM ["next", "its own job"]
+// expect: Compiler.js: stopped at Compiler.js:4 ["a"] asked 3 | Compiler.js: stopped at Compiler.js:4 ["a", "finally"]
+// expect: Compiler.js: stopped at Compiler.js:5 ["v"] asked 6 | Compiler.js: stopped at Compiler.js:5 ["v", "g finally", "finally"]
+// expect: Compiler.js: stopped at Compiler.js:5 [] asked 4 | Compiler.js: stopped at Compiler.js:5 ["a finally"]
+// expect: Compiler.js: stopped at Compiler.js:4 [] asked 3 | Compiler.js: stopped at Compiler.js:4 []
+// expect: Compiler.js: stopped at Compiler.js:3 [] asked 3 | Compiler.js: stopped at Compiler.js:3 ["no"]
+// expect: Compiler ["next", "left waiting", "its own job"]
+
+// A function the program calls later steps too, the count going on; a hook that waits holds the
+// run where it is; and what console.log prints before a stop is printed.
+for where in ["Script", "ScriptVM", "Compiler"] {
+  val seen : List<string> = []
+  val running = make(where, "var base" + where + " = 10;\nfunction add(n) {\n  return base" + where + " + n;\n}", { s -> seen.add("$s"); true }).start(Notes())
+  println(running.call("add", [5]), seen)
+  val paused = Countdown(1)
+  val resume = Countdown(1)
+  var shown = ""
+  val script = make(where, "{\n  let p = {toString() { return 'never asked'; }};\n  let q = 2;\n  q++;\n}\n'went on'", { s ->
+    if (s.line == 4) {
+      shown = "${s.variables()}"
+      paused.countDown()
+      resume.await()
+    }
+    true
+  })
+  var result = ""
+  val runner = thread { result = "${script.start(Notes()).value}" }
+  paused.await()
+  print(where, shown, "")
+  resume.countDown()
+  runner.get()
+  println(result)
+}
+shared.stop()
+// expect: 15 ["Script.js:1 (step 1, depth 0)", "Script.js:3 (step 2, depth 1)"]
+// expect: Script [p = { toString: [Function: toString] }, q = 2] went on
+// expect: 15 ["ScriptVM.js:1 (step 1, depth 0)", "ScriptVM.js:3 (step 2, depth 1)"]
+// expect: ScriptVM [p = { toString: [Function: toString] }, q = 2] went on
+// expect: 15 ["Compiler.js:1 (step 1, depth 0)", "Compiler.js:3 (step 2, depth 1)"]
+// expect: Compiler [p = { toString: [Function: toString] }, q = 2] went on
+val printed : List<string> = []
+try { Script.compile("console.log('one');\nconsole.log('two');", name = "p.js", onStep = { s -> s.line != 2 }).start(output = { printed.add(it) }) } catch (e : ScriptStoppedException) { println(e.message, printed) }
+// expect: p.js: stopped at p.js:2 ["one"]
+
+// Jobs and timers a script left are stepped when they run, at the depth of a call; a timer that
+// is stopped is over, quietly, and the VM's other scripts go on. (The hook is the program's, run
+// on its event loop, which is running once its own top level is done: hence the task. A script lives while the program holds it.)
+val timers = ScriptVM()
+var ticks = 0
+val ticking = make("ScriptVM", "var n = 0;\nsetInterval(() => {\n  n++;\n}, 1);\n'set'", { s -> if (s.depth == 1) { ticks++ }; ticks < 4 }, vm = timers).start(Notes())
+println(ticking.value)
+task {
+  while (ticks < 4) { delay(2.milliseconds) }
+  delay(20.milliseconds)
+  println(ticks, ticking.variables(), make("ScriptVM", "n", { s -> true }, vm = timers).start(Notes()).value)
+  timers.stop()
+}
+// expect: set
+// expect: 4 [n = 3] 3
+// (The same in the program itself, with either hook: the program ends, the timers being over.)
+Compiler.compile("setInterval(() => {\n  var q = 1;\n}, 1);", name = "over.js", onStep = { s -> s.depth == 0 }).start()
+Compiler.compile("setInterval(() => {\n  var q = 1;\n}, 1);", name = "over2.js", onStatement = { file, line -> line == 1 }).start()

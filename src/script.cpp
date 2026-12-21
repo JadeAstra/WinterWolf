@@ -546,16 +546,24 @@ private:
 };
 
 // What code compiled into the program does (__runHere, __callHere), where its host's step hook
-// stopped it: unwound as a limit is, by no catch and no finally of the code's, here it is a
+// stopped it: unwound by no catch and no finally of the code's (WwThrow::stopped), here it is a
 // ScriptStoppedException the program takes, its own catch and finally around the call running.
 template <class Run>
 Value stoppedHere(VM& vm, Run run) {
+    VM::StopWatch watch;
+    auto told = [&] {
+        const std::string at = watch.stop()->first;
+        watch.take();
+        return vm.runtimeError(Thrown::ScriptStoppedException, at);
+    };
     try {
-        return run();
-    } catch (WwThrow& thrown) {
-        if (!thrown.stopped) throw;
-        throw vm.runtimeError(Thrown::ScriptStoppedException, thrown.stoppedAt);
+        const Value given = run();
+        if (watch.stop() == nullptr) return given;
+    } catch (WwThrow&) {
+        if (watch.stop() == nullptr) throw;
+        throw told();
     }
+    throw told();
 }
 
 // ---- Requests ----
@@ -571,6 +579,7 @@ void serve(VM& vm, Side me, const std::shared_ptr<Request>& request) {
     std::optional<CallLimits> limits;
     if (me == kScript) limits.emplace(vm, *run->host);
     VM::HostScope under(vm, me == kProgram && run->host != nullptr ? run->host->programHost : nullptr);
+    VM::StopWatch watch;
     try {
         const Value arguments = request->arguments != nullptr ? read(vm, run, me, *request->arguments) : Value::null();
         TempRoot keepArguments(vm, arguments);
@@ -619,13 +628,18 @@ void serve(VM& vm, Side me, const std::shared_ptr<Request>& request) {
         TempRoot keepAnswer(vm, answered);
         if (failure.empty()) result = write(vm, run, me, answered);
     } catch (WwThrow& thrown) {
-        halted = thrown.stopped;
+        halted = watch.stop() != nullptr;
         limited = thrown.limit && !halted;
-        failure = halted ? thrown.stoppedAt : limited ? vm.limitText() : describe(vm, thrown);
+        failure = halted ? watch.stop()->first : limited ? vm.limitText() : describe(vm, thrown);
     } catch (const WorkerStop&) {
         failure = "the script was stopped";
         stopped = true;
     }
+    if (failure.empty() && watch.stop() != nullptr) {
+        halted = true;
+        failure = watch.stop()->first;
+    }
+    watch.take();
     ScriptHost& host = *run->host;
     {
         std::lock_guard<std::mutex> hold(host.mutex);
@@ -749,8 +763,19 @@ Value request(VM& vm, Side me, const std::shared_ptr<Request>& asked) {
 Value Ways::forwardCall(VM& vm, Value handleValue, Request::Kind kind, const std::string& member, int argc, Value* args) {
     const Handle& handle = *resourceOf<Handle>(vm, handleValue, "script handle", "a script's handle");
     std::shared_ptr<ScriptRun> run = handle.run.lock();
-    if (run == nullptr) throw vm.runtimeError(Thrown::IllegalStateException, "a handle of a script that has ended");
     const Side me = handle.owner == kProgram ? kScript : kProgram;
+    if (me == kScript) {
+        // What a script that has ended (its start failed or was stopped) left waiting in the VM it
+        // shares asks the program for something: it ends there, and the VM's other scripts go on
+        // (VM::runJob).
+        bool over = run == nullptr;
+        if (!over) {
+            std::lock_guard<std::mutex> hold(run->host->mutex);
+            over = run->ended && !run->host->ended;
+        }
+        if (over) throw vm.scriptStop("the script has ended", -1);
+    }
+    if (run == nullptr) throw vm.runtimeError(Thrown::IllegalStateException, "a handle of a script that has ended");
     auto asked = std::make_shared<Request>();
     asked->kind = kind;
     asked->run = run;
@@ -1033,6 +1058,7 @@ std::string runTopLevel(VM& vm, const std::shared_ptr<ScriptRun>& run) {
     bool limited = false, halted = false;
     {
         CallLimits limits(vm, *run->host);  // the top level is the first call, and limited as one
+        VM::StopWatch watch;
         try {
             Value given = Value::null();
             for (int module : run->compiled->modules) {
@@ -1052,10 +1078,15 @@ std::string runTopLevel(VM& vm, const std::shared_ptr<ScriptRun>& run) {
                 run->valueRefused = why.empty() ? std::string("it could not be copied") : why;
             }
         } catch (WwThrow& thrown) {
-            halted = thrown.stopped;
+            halted = watch.stop() != nullptr;
             limited = thrown.limit && !halted;
-            failure = halted ? thrown.stoppedAt : limited ? vm.limitText() : describe(vm, thrown);
+            failure = halted ? watch.stop()->first : limited ? vm.limitText() : describe(vm, thrown);
         }
+        if (failure.empty() && watch.stop() != nullptr) {
+            halted = true;
+            failure = watch.stop()->first;
+        }
+        watch.take();
     }
     ScriptHost& host = *run->host;
     {

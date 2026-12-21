@@ -571,8 +571,20 @@ internal fun __givesHere(script : view Script) : any? {
 
 // A script stopped by its host's statement hook (onStatement gave false), where its code is and in
 // the program; or by its step hook (onStep gave false), in the program alone, as no catch of the
-// code's sees that stop.
-class ScriptStoppedException(message : string? = null) : ScriptException(message)
+// code's sees that stop. A script its step hook stopped is over: what it left waiting (a promise's
+// job, a timer) ends at its next statement, the hook not asked again. A statement hook is asked
+// about what was left as about any statement.
+class ScriptStoppedException(message : string? = null) : ScriptException(message) {
+  // Thrown where the code is, by its hook (__hookStop).
+  internal var byHook = false
+}
+
+// What a statement hooks unit throws where its hook gives false (the compiler's hooksUnit).
+fun __hookStop(text : string) : nothing {
+  val stop = ScriptStoppedException(text)
+  stop.byHook = true
+  throw stop
+}
 
 // ---- Stepping through a script (onStep) ----
 
@@ -613,11 +625,11 @@ class ScriptStep {
     this.read = read
   }
 
-  // The variables there: the locals of the function it is in, then the vals and vars of the code's
-  // top level, each name once (an inner one hides an outer), in the order written, each given a
-  // value so far, with its value as text (Snippy's repr for a Snippy script; its functions and the
-  // names Snippy gives itself left out). Read only while the hook has it: after it returns, an
-  // IllegalStateException.
+  // The variables there: the locals of the function it is in, what it uses of the functions around
+  // it, then the vals and vars of the code's top level, each name once (an inner one hides an
+  // outer), in the order written, each given a value so far, with its value as text (Snippy's repr
+  // for a Snippy script, as Node shows it for a Lykos one; their functions left out). Read only
+  // while the hook has it: after it returns, an IllegalStateException.
   fun variables() : List<ScriptVariable> {
     if (!live) { throw IllegalStateException("a step's variables are read while the hook has it, not after") }
     return __stepPairs(read())
@@ -649,11 +661,14 @@ internal fun __stepHook(onStep : suspend (ScriptStep) -> bool) : any {
 
 // What a step hooks unit calls (the compiler's stepHooksUnit; src/debug.h): the stepped code's
 // module, its depth and its variables where it stands, read from its frames; and its stop, unwound
-// as a limit is, by no catch and no finally of its run.
+// by no catch at all, and no statement of the code's own finally blocks: those of what it called
+// (the standard library, the language's runtime, the program) run, so that a lock is given back, a
+// file Python's `with` holds closed and a runtime left in order, and the stop is how the run ends
+// whatever they throw on its way.
 fun __stepModuleOf() : int => __stepModule() as int
-fun __stepDepthOf() : int => __stepDepth() as int
+fun __stepDepthOf(labelled : bool = false) : int => __stepDepth(labelled) as int
 fun __stepRawOf(module : int) : view List<any?> => __stepRaw(module) as List<any?>
-fun __stepStopAt(text : string) { __stepStop(text) }
+fun __stepStopAt(text : string, module : int) { __stepStop(text, module) }
 
 // The kind of hook the compiler is told of: 0 none, 1 a statement hook, 2 a step hook.
 internal fun __hookKind(onStatement : ((string, int) -> bool)?, onStep : (suspend (ScriptStep) -> bool)?) : int {

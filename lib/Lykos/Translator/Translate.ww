@@ -94,13 +94,17 @@ fun jsModuleTranslates(path : string) : bool {
 // declarations each a WinterWolf function __js_name the program calls by name, and the unit's
 // last expression what its last statement gave (RunningScript.value), made WinterWolf's
 // (Runtime/ScriptEdge.ww). `exposed`: the WinterWolf names it sees as globals, ";"-separated, its
-// api "v:api" and its contract's classes "c:Name".
+// api "v:api" and its contract's classes "c:Name"; "h:on" its host's hook, called before each
+// statement, "h:step" too where the host steps through it (onStep), whose variables are then kept
+// for it by name (Runtime/ScriptEdge.ww, jsStepShown).
 fun jsTranslateScript(source : string, name : string, exposed : string) : string throws JsSyntaxError {
   val tree = jsParse(source, name)
   val t = JsTranslator(tree, source, name)
   t.codeKind = 7
   t.scriptMode = true
   t.scriptExposed = exposed
+  t.hooked = exposed.split(";").contains("h:on")
+  t.stepped = exposed.split(";").contains("h:step")
   return t.run()
 }
 
@@ -615,6 +619,11 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
   // A script's (jsTranslateScript): what it sees of WinterWolf's ("v:api;c:Class").
   var scriptMode = false
   var scriptExposed = ""
+  // Its host's hook before each statement (onStatement, onStep), and whether it is onStep: its
+  // locals then all JavaScript's values, none typed, and the names WinterWolf has another way kept.
+  var hooked = false
+  var stepped = false
+  val stepNames : List<string> = []
   var evalFlags = 0
   // Inside a class's extends: its functions strict, as all of a class is.
   var inHeritage = false
@@ -641,6 +650,42 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
   fun fresh(prefix : string) : string {
     counter += 1
     return prefix + counter.toString()
+  }
+
+  // The WinterWolf variable of a binding: vN_name.
+  fun ownName(name : string) : string {
+    val safe = jsSafeName(name)
+    val ww = fresh("v") + "_" + safe
+    if (stepped and safe != name) { stepNames.add(jsWwString(ww) + ": " + jsWwString(name)) }
+    return ww
+  }
+
+  // The host's hook before a statement.
+  fun hook(s : JsNode) {
+    if (!hooked) { return }
+    mark(s)
+    emit("__statementHere(" + jsWwString(file) + ", " + line.toString() + ")")
+  }
+
+  // Whether a statement is a step of its own: not a block or a label, whose statements are, nor
+  // what does nothing where it stands (a function declaration, made at its scope's start; an empty
+  // statement; a directive).
+  fun isStep(s : JsNode) : bool =>
+    !(s is JsBlockStatement or s is JsLabeledStatement or s is JsFunction or s is JsEmptyStatement or
+      (s is JsExpressionStatement and (s as JsExpressionStatement).directive !== null))
+
+  // A stepped script's top level, for its steps to show: [name, cell, name, cell, ...] of its var,
+  // let, const, class and function declarations, in the order written.
+  fun stepTop(functions : view List<JsFunction>, vars : view List<JsIdentifier>) {
+    val at : Map<string, int> = {:}
+    val lexical : List<JsIdentifier> = []
+    for s in tree.body { jsDeclaredNames(s, lexical) }
+    for id in (functions.map { it.id!! } + vars.toList() + lexical) {
+      if (!(id.name in at.keys) or id.start < at[id.name]!!) { at[id.name] = id.start }
+    }
+    val names = scope.names.keys.toList().filter { scope.names[it, default = null]!!.cell }
+    val sorted = names.sortedBy { at[it, default = 1000000000] }
+    emit("__jsStepTop.addAll([" + sorted.map { jsWwString(it) + ", " + scope.names[it, default = null]!!.ww }.join(", ") + "])")
   }
 
   // The line the code written next is from.
@@ -1100,6 +1145,7 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
         if (!strict) { annexBGlobal(codeKind == 1) }
       }
       declareLexicals(tree.body, false)
+      if (stepped) { stepTop(funcs, vars) }
       hoistFunctions(tree.body)
       for s in tree.body { statement(s) }
     }
@@ -1109,6 +1155,10 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
     if (jsNamesFetch(tree)) { sb.append("import Lykos.Fetch.*\njsFetchInstall()\n") }
     val evals = scriptMode and (jsNamesCode(tree) or jsLoadsModules(tree))
     if (evals) { sb.append("import Lykos.Eval.*\n") }
+    if (stepped) {
+      sb.append("private val __jsStepTop : List<any?> = []\n")
+      if (stepNames.isNotEmpty()) { sb.append("private val __jsStepNames : Map<string, string> = {" + stepNames.join(", ") + "}\n") }
+    }
     sb.append(head.toString())
     // (Given a name first: a lambda standing alone as a statement has break@ and continue@ inside
     // its run { } blocks refused by ww's compiler, plans/outstanding.html o-bare-lambda-break.)
@@ -1230,7 +1280,7 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
   fun declare(id : JsIdentifier, kind : string) : JsTBinding {
     val had = scope.names[id.name, default = null]
     if (had !== null) { return had!! }
-    val b = JsTBinding(id.name, kind, fresh("v") + "_" + jsSafeName(id.name), fn)
+    val b = JsTBinding(id.name, kind, ownName(id.name), fn)
     b.tdz = kind == "let" or kind == "const" or kind == "class" or kind == "using" or kind == "await using"
     b.constant = kind == "const" or kind == "using" or kind == "await using"
     b.inSwitch = scope.inSwitch
@@ -1515,6 +1565,7 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
   }
 
   fun statement(s : JsNode) {
+    if (hooked and isStep(s)) { hook(s) }
     if (completes() and (s is JsIfStatement or s is JsWhileStatement or s is JsDoWhileStatement or s is JsForStatement or
                          s is JsForOfStatement or s is JsForInStatement or s is JsSwitchStatement or s is JsTryStatement or
                          s is JsWithStatement)) {
@@ -1840,7 +1891,7 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
       val inner = pushScope()
       var ci = 0
       for b in perIteration {
-        val nb = JsTBinding(b.name, b.kind, fresh("v") + "_" + jsSafeName(b.name), fn)
+        val nb = JsTBinding(b.name, b.kind, ownName(b.name), fn)
         nb.declEnd = -1
         scope.names[b.name] = nb
         emit("var " + nb.ww + " : any? = " + carried[ci])
@@ -2016,6 +2067,11 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
     while (body is JsLabeledStatement) {
       labels.add((body as JsLabeledStatement).label.name)
       body = (body as JsLabeledStatement).body
+    }
+    // (A labelled loop or switch is a step here; any other statement as it is written, below.)
+    if (body is JsWhileStatement or body is JsDoWhileStatement or body is JsForStatement or body is JsForOfStatement or
+        body is JsForInStatement or body is JsSwitchStatement) {
+      hook(body)
     }
     if (body is JsWhileStatement) {
       whileStatement(body as JsWhileStatement, labels)
@@ -2389,7 +2445,8 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
     val outerLine = line
     val ctx = JsTFn(outerFn, strictHere, arrow)
     ctx.fieldInit = name == "<static_initializer>"
-    ctx.label = fresh("f") + "_" + jsSafeName(name)
+    // (Stepped, an async function's outer lambda is no call of the script's of its own: its body is.)
+    ctx.label = stepped and asyncBody ? fresh("co") : fresh("f") + "_" + jsSafeName(name)
     val t = fresh("t")
     val a = fresh("a")
     val n = fresh("n")
@@ -2428,7 +2485,7 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
     val uses = JsTUses()
     for p in f.params { jsScanUses(p, uses) }
     jsScanUses(f.body, uses)
-    ctx.typed = jsTypedLocals(f)
+    if (!stepped) { ctx.typed = jsTypedLocals(f) }
     // arguments.callee: the function itself.
     if (!arrow and uses.usesArguments and selfVar === null) { selfVar = fresh("self") }
     // Its body called with this and its arguments as they are (JsFunc.d0 to d3, jsCallNamed1 and
@@ -2524,7 +2581,7 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
         jsPatternNames(p, names)
         for id in names {
           if (!scope.names.keys.contains(id.name) or scope.names[id.name, default = null]!!.kind == "var") {
-            val b = JsTBinding(id.name, "param", fresh("v") + "_" + jsSafeName(id.name), ctx)
+            val b = JsTBinding(id.name, "param", ownName(id.name), ctx)
             scope.names[id.name] = b
             if (mapped) {
               b.cell = true
@@ -2677,7 +2734,7 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
       if (s is JsFunction and (s as JsFunction).kind == "FunctionDeclaration") {
         val fid = (s as JsFunction).id!!
         if (!scope.names.keys.contains(fid.name) or scope.names[fid.name, default = null]!!.kind != "function") {
-          val b = JsTBinding(fid.name, "function", fresh("v") + "_" + jsSafeName(fid.name), ctx)
+          val b = JsTBinding(fid.name, "function", ownName(fid.name), ctx)
           scope.names[fid.name] = b
           emit("var " + b.ww + " : any? = jsUndefined")
         }

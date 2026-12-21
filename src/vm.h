@@ -12,6 +12,7 @@
 #include <iosfwd>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <string>
 #include <string_view>
@@ -41,11 +42,19 @@ struct WwThrow {
     // A script's limit passed (VM::limitPassed): it unwinds every frame of the run that has it,
     // taken by no catch and running no finally; its value is null.
     bool limit = false;
-    // A script stopped by its host's step hook (onStep): unwound as a limit is (`limit` set too),
-    // its value null and `stoppedAt` the text saying where; a ScriptStoppedException where the run
-    // was started.
+    // A script stopped by its host's step hook (onStep; VM::scriptStop): `stoppedAt` the text
+    // saying where. `limit` is set too, for what in C++ lets a limit through; but its value is an
+    // object that is no Throwable, so that no catch takes it and every finally on its way runs:
+    // what the runtime of the script's language and the standard library put right as they leave
+    // is put right, while the stepped code's own finally does nothing, each of its statements
+    // stopping at once (stepHooksUnit's __stepOver). A ScriptStoppedException where the run was
+    // started.
     bool stopped = false;
     std::string stoppedAt;
+    // The module of the code stopped (FunctionProto::stepModule), -1 for a script that had ended
+    // already: where none of its calls is under way, the stop ends the event loop's job it came in
+    // and nothing more (VM::runJob).
+    int stoppedIn = -1;
 };
 
 // Raised by the exit() builtin.
@@ -1143,7 +1152,34 @@ public:
     // the loop has (JavaScript's queueMicrotask, for Lykos). runMicrotasks runs those waiting, and
     // those they add, until none is left: the loop does so before each turn.
     void postMicrotask(Value task);
-    void runMicrotasks();
+    void runMicrotasks(bool ofLoop = false);
+    // One of the event loop's jobs run. A script its host stopped (onStep, onStatement) is over:
+    // what it left waiting ends at its next statement, taking neither the loop nor the program
+    // with it. False where it did so. `ofLoop`: run by the loop itself, not by code draining the
+    // microtasks, whose own host is then told of an onStatement stop.
+    bool runJob(Value task, bool ofLoop);
+    // A script's stop, to throw (WwThrow::stopped); and the same again of its value, which a
+    // finally throws on.
+    WwThrow scriptStop(const std::string& at, int module);
+    static bool isScriptStop(Value v);
+    static WwThrow scriptStopAgain(Value v);
+    // A run of a script, or of a job it left, on this thread: whether its host stopped it
+    // meanwhile. A stop once begun is how the run ends, whatever a finally on its way threw in its
+    // place. Ended by take() (the stop dealt with here) or not (the run around this one's too).
+    class StopWatch {
+    public:
+        StopWatch();
+        ~StopWatch();
+        StopWatch(const StopWatch&) = delete;
+        StopWatch& operator=(const StopWatch&) = delete;
+        // Where it was stopped, and in which module; null where it was not.
+        const std::pair<std::string, int>* stop() const;
+        void take() { taken_ = true; }
+
+    private:
+        std::optional<std::pair<std::string, int>> before_;
+        bool taken_ = false;
+    };
     int64_t addTimer(Value task, int64_t delayMs, int64_t periodMs);
     void cancelTimer(int64_t id);
     // A bell (the sandbox plan, part 5): a job kept with the host it was made under, which a

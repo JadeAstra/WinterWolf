@@ -26,6 +26,7 @@
 #endif
 
 #include "builtins.h"
+#include "debug.h"
 #include "sandbox.h"
 #include "vm.h"
 
@@ -763,7 +764,7 @@ void VM::postMicrotask(Value task) {
 
 // Each under the host it was queued under, in the order queued, those queued meanwhile too; an
 // error one does not catch leaves the rest waiting, for the next checkpoint.
-void VM::runMicrotasks() {
+void VM::runMicrotasks(bool ofLoop) {
     if (thread_ != &mainThread_) throw runtimeError(Thrown::IllegalStateException, "microtasks run on the main thread only");
     while (!microtasks_.empty()) {
         if (stopRequested_.load()) throw WorkerStop{};
@@ -773,7 +774,65 @@ void VM::runMicrotasks() {
         std::shared_ptr<Host> host = std::move(microtaskHosts_.front());
         microtaskHosts_.pop_front();
         HostScope in(*this, std::move(host));
-        call(task.get(), 0, nullptr);
+        runJob(task.get(), ofLoop);
+    }
+}
+
+namespace {
+// What a script's stop is as a value, in the hands of the finally blocks it passes.
+struct ScriptStop {
+    std::string at;
+    int module;
+};
+constexpr const char* kScriptStop = "script stop";
+WwThrow stopWith(Value v, const ScriptStop& stop) {
+    WwThrow thrown{v};
+    thrown.limit = true;
+    thrown.stopped = true;
+    thrown.stoppedAt = stop.at;
+    thrown.stoppedIn = stop.module;
+    return thrown;
+}
+// The stop begun in the innermost StopWatch of this thread, if any.
+thread_local std::optional<std::pair<std::string, int>> stopBegun;
+}  // namespace
+
+VM::StopWatch::StopWatch() : before_(std::move(stopBegun)) { stopBegun.reset(); }
+VM::StopWatch::~StopWatch() {
+    if (taken_ || !stopBegun) stopBegun = std::move(before_);
+}
+const std::pair<std::string, int>* VM::StopWatch::stop() const { return stopBegun ? &*stopBegun : nullptr; }
+
+WwThrow VM::scriptStop(const std::string& at, int module) {
+    if (!stopBegun) stopBegun.emplace(at, module);
+    auto* stop = new ScriptStop{at, module};
+    return stopWith(Value::object(alloc<ObjResource>(kScriptStop, reinterpret_cast<int64_t>(stop), [](int64_t id) { delete reinterpret_cast<ScriptStop*>(id); })), *stop);
+}
+
+bool VM::isScriptStop(Value v) {
+    return v.isObjType(ObjType::Resource) && static_cast<const ObjResource*>(v.as.obj)->kind == kScriptStop;
+}
+
+WwThrow VM::scriptStopAgain(Value v) {
+    return stopWith(v, *reinterpret_cast<const ScriptStop*>(static_cast<const ObjResource*>(v.as.obj)->id));
+}
+
+bool VM::runJob(Value task, bool ofLoop) {
+    StopWatch watch;
+    try {
+        call(task, 0, nullptr);
+        // (A stop the job itself dealt with is not the run's that the loop turns in.)
+        if (watch.stop() != nullptr && !debug::stepping(*this, watch.stop()->second)) watch.take();
+        return true;
+    } catch (WwThrow& thrown) {
+        if (watch.stop() != nullptr) {
+            if (debug::stepping(*this, watch.stop()->second)) throw;
+            watch.take();
+            return false;
+        }
+        const ObjClass* cls = ofLoop ? classOf(thrown.value) : nullptr;
+        if (cls == nullptr || cls->name->utf8() != "ScriptStoppedException" || !getProperty(thrown.value, intern("byHook")).truthy()) throw;
+        return false;
     }
 }
 
@@ -841,10 +900,11 @@ bool VM::runSandboxTimer() {
     if (next == timers_.size()) return false;
     TempRoot task(*this, timers_[next].task);
     std::shared_ptr<Host> host = timers_[next].host;
+    const int64_t id = timers_[next].id;
     if (timers_[next].periodMs > 0) timers_[next].sandboxDue += timers_[next].periodMs * 1000000;
     else timers_.erase(timers_.begin() + static_cast<std::ptrdiff_t>(next));
     HostScope in(*this, std::move(host));
-    call(task.get(), 0, nullptr);
+    if (!runJob(task.get(), true)) cancelTimer(id);
     return true;
 }
 
@@ -860,7 +920,7 @@ void VM::runEventLoop(bool wait, int64_t budgetMs, Value until) {
         throwIfTimeLimitPassed();
         // The microtasks first: those the script queued before the loop began, and after each
         // thing the loop runs, those it queued (every way through the loop comes back here).
-        runMicrotasks();
+        runMicrotasks(true);
         if (!until.isNull() && call(until, 0, nullptr).truthy()) return;
         if (!wait && budgetMs >= 0 && ranOne && Clock::now() >= deadline) return;
         ranOne = true;
@@ -881,7 +941,7 @@ void VM::runEventLoop(bool wait, int64_t budgetMs, Value until) {
         // Windows' events: all that are waiting, then one of the loop's own tasks, in turn.
         if (loopPump != nullptr) {
             loopPump(*this);
-            runMicrotasks();
+            runMicrotasks(true);
         }
 
         if (!loopTasks_.empty()) {
@@ -890,7 +950,7 @@ void VM::runEventLoop(bool wait, int64_t budgetMs, Value until) {
             std::shared_ptr<Host> host = std::move(loopTaskHosts_.front());
             loopTaskHosts_.pop_front();
             HostScope in(*this, std::move(host));
-            call(task.get(), 0, nullptr);
+            runJob(task.get(), true);
             continue;
         }
 
@@ -904,10 +964,11 @@ void VM::runEventLoop(bool wait, int64_t budgetMs, Value until) {
         if (haveTimer && due <= Clock::now()) {
             TempRoot task(*this, timers_[next].task);
             std::shared_ptr<Host> host = timers_[next].host;
+            const int64_t id = timers_[next].id;
             if (timers_[next].periodMs > 0) timers_[next].due = Clock::now() + std::chrono::milliseconds(timers_[next].periodMs);
             else timers_.erase(timers_.begin() + static_cast<std::ptrdiff_t>(next));
             HostScope in(*this, std::move(host));
-            call(task.get(), 0, nullptr);
+            if (!runJob(task.get(), true)) cancelTimer(id);
             continue;
         }
 

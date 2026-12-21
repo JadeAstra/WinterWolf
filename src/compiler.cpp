@@ -1783,6 +1783,7 @@ private:
             // own, pushed again and jumped with to the end (three copies of it, 2026-11-12).
             // Nothing is open to leave: no finally, no try begun in the body.
             const Expr& value = *static_cast<const ReturnStmt&>(*last).value;
+            statementHook(*last);
             line_ = last->line;
             // An item given back by index is read as a copy (the checker's reading in place is for
             // the body's own statement, and the item goes on past it), so nothing need copy it
@@ -1802,6 +1803,7 @@ private:
         }
         if (last != nullptr && last->kind == StmtKind::Return && static_cast<const ReturnStmt&>(*last).implicit &&
             static_cast<const ReturnStmt&>(*last).value) {
+            statementHook(*last);
             line_ = last->line;
             const Expr& value = *static_cast<const ReturnStmt&>(*last).value;
             if (value.kind == ExprKind::Assign) {
@@ -2410,14 +2412,23 @@ private:
             Local& captured = state->enclosing->locals[static_cast<size_t>(local)];
             noteOuterUse(state, static_cast<size_t>(local));
             markCaptured(*state->enclosing, captured);
-            return addUpvalue(state, true, captured.slot);
+            return namedUpvalue(state, addUpvalue(state, true, captured.slot), name);
         }
 
         int upvalue = resolveUpvalue(state->enclosing, name, at, info);
         if (upvalue == -1) return -1;
-        if (isCaptureMark(upvalue)) return addUpvalue(state, false, upvalue - kCaptureMark, true);
+        if (isCaptureMark(upvalue)) return namedUpvalue(state, addUpvalue(state, false, upvalue - kCaptureMark, true), name);
         noteOuterUse(state, 0);
-        return addUpvalue(state, false, upvalue);
+        return namedUpvalue(state, addUpvalue(state, false, upvalue), name);
+    }
+
+    // In stepped code (onStep), an upvalue kept by its name, for a step to show it by.
+    static int namedUpvalue(FunctionState* state, int upvalue, const std::string& name) {
+        if (!state->proto->stepped || state->debugHidden || name.empty() || name[0] == '(') return upvalue;
+        std::vector<std::string>& names = state->proto->stepUpvalues;
+        if (names.size() <= static_cast<size_t>(upvalue)) names.resize(static_cast<size_t>(upvalue) + 1);
+        if (names[static_cast<size_t>(upvalue)].empty()) names[static_cast<size_t>(upvalue)] = name;
+        return upvalue;
     }
 
     // A local a closure keeps: under another name (an inline function's parameter, D59), the
@@ -4524,6 +4535,7 @@ private:
         if (!session_.hookingUnit_ || stmt.kind == StmtKind::Function || stmt.kind == StmtKind::Class || stmt.kind == StmtKind::Import ||
             stmt.kind == StmtKind::Block || stmt.kind == StmtKind::TypeAlias || stmt.kind == StmtKind::Extend)
             return;
+        if (fileKey_ != session_.hookingKey_) return;  // (the standard library's repeat { }, its body copied in)
         line_ = stmt.line;
         auto own = ns_->names.find("__statementHere");
         if (own == ns_->names.end() || own->second.slot < 0) throw error(stmt, "the statement hook's function is missing");
@@ -8506,7 +8518,14 @@ private:
             }
             beginScope();
             for (size_t i = 0; i + 1 < statements.size(); i++) compileStmt(*statements[i]);
-            compileStatementValue(*statements.back(), tail);
+            // The last is a statement as much as the rest, to a host's hook (one done as a
+            // statement below, for unit, has it there).
+            const Stmt& last = *statements.back();
+            const ExprKind given = last.kind == StmtKind::Expr ? static_cast<const ExprStmt&>(last).expr->kind : ExprKind::Assign;
+            if (last.kind == StmtKind::If || last.kind == StmtKind::Try ||
+                (last.kind == StmtKind::Expr && given != ExprKind::IncDec && given != ExprKind::Assign))
+                statementHook(last);
+            compileStatementValue(last, tail);
             endScopeKeepingValue();
         } else if (stmt.kind == StmtKind::Expr && static_cast<const ExprStmt&>(stmt).expr->kind != ExprKind::IncDec &&
                    static_cast<const ExprStmt&>(stmt).expr->kind != ExprKind::Assign) {
@@ -11357,7 +11376,7 @@ std::string hooksUnit(const std::string& modulesGiven, const std::string& hookGi
            "internal val __statementHookOf : ((string, int) -> bool)? = " + hookGiven + "()\n"
            "internal fun __statementHere(file : string, line : int) {\n"
            "  val hook = __statementHookOf\n"
-           "  if (hook != null and !hook!!(file, line)) { throw ScriptStoppedException(\"stopped at $file:$line\") }\n"
+           "  if (hook != null and !hook!!(file, line)) { __hookStop(\"stopped at $file:$line\") }\n"
            "}\n";
 }
 
@@ -11365,35 +11384,42 @@ std::string hooksUnit(const std::string& modulesGiven, const std::string& hookGi
 // (__stepHook); each statement counted, and the hook told the count, the depth of the code's own
 // calls (FunctionProto::stepped) and a function giving its variables there, which may stop the run
 // by giving false: unwound to where it was started, as a limit is, by no catch and no finally
-// (__stepStop). Nothing the hook makes the code run (a variable's repr, a call of the program's)
-// is a step of its own. `snippy`: its variables named and shown as Python's (pyStepShown).
-std::string stepHooksUnit(const std::string& modulesGiven, const std::string& stepGiven, bool snippy) {
-    return std::string(snippy ? "import Snippy.Runtime.*\n" : "") +
+// (__stepStop), and what it left waiting stopped at its next statement, the hook not asked again. Nothing the hook makes the code run (a variable's repr, a call of the program's)
+// is a step of its own. A Snippy script's variables are named and shown as Python's (pyStepShown),
+// a Lykos one's as JavaScript's (jsStepShown), whose translator's own lambdas are no depth.
+std::string stepHooksUnit(const std::string& modulesGiven, const std::string& stepGiven, int language) {
+    const bool snippy = language == kLanguageSnippy, lykos = language == kLanguageLykos;
+    return std::string(snippy ? "import Snippy.Runtime.*\n" : lykos ? "import Lykos.Runtime.*\n" : "") +
            "internal val __hostModulesOf : view Map<string, any?> = " + modulesGiven + "()\n"
            "internal val __stepHookOf : ((string, int, int, int, () -> List<string>) -> bool)? = " + stepGiven + "()\n"
            "internal var __stepCount = 0\n"
            "internal var __stepInside = false\n"
            "internal var __stepUnit = -1\n"
+           "internal var __stepOver = false\n"
            "internal fun __statementHere(file : string, line : int) {\n"
            "  val hook = __stepHookOf\n"
            "  if (hook == null or __stepInside) { return }\n"
            "  if (__stepUnit < 0) { __stepUnit = __stepModuleOf() }\n"
+           "  if (__stepOver) { __stepStopAt(\"stopped at $file:$line\", __stepUnit) }\n"
            "  __stepCount += 1\n"
            "  __stepInside = true\n"
            "  var go = false\n"
-           "  try { go = hook!!(file, line, __stepCount, __stepDepthOf(), __stepVariables) } finally { __stepInside = false }\n"
-           "  if (!go) { __stepStopAt(\"stopped at $file:$line\") }\n"
+           "  try { go = hook!!(file, line, __stepCount, __stepDepthOf(" + std::string(lykos ? "true" : "false") + "), __stepVariables) } finally { __stepInside = false }\n"
+           "  if (!go) {\n"
+           "    __stepOver = true\n"
+           "    __stepStopAt(\"stopped at $file:$line\", __stepUnit)\n"
+           "  }\n"
            "}\n"
            "internal fun __stepVariables() : List<string> {\n"
            "  val was = __stepInside\n"
            "  __stepInside = true\n"
-           "  try { return " + std::string(snippy ? "pyStepShown" : "__stepShown") + "(__stepRawOf(__stepUnit)) } finally { __stepInside = was }\n"
+           "  try { return " + std::string(snippy ? "pyStepShown" : lykos ? "jsStepShown" : "__stepShown") + "(__stepRawOf(__stepUnit)) } finally { __stepInside = was }\n"
            "}\n";
 }
 
-// The translator's words for a Snippy script's host modules and hook ("m:name", "h:on", and
-// "h:step" where the hook is onStep's).
-std::string snippyHooks(const std::unordered_set<std::string>& modules, bool hook, bool step) {
+// The translators' words for a script's host modules and hook ("m:name", "h:on", and "h:step"
+// where the hook is onStep's).
+std::string translatorHooks(const std::unordered_set<std::string>& modules, bool hook, bool step) {
     std::string out;
     for (const std::string& m : modules) out += (out.empty() ? "" : ";") + std::string("m:") + m;
     if (hook || step) out += std::string(out.empty() ? "" : ";") + "h:on";
@@ -11484,7 +11510,7 @@ int CompilerSession::compileScript(const std::string& source, const std::string&
         }
         if (statementHook && stepHook) throw CompileError(name, 1, 1, "a script takes onStatement or onStep, not both");
         if (stepHook)
-            unit(stepHooksUnit("__scriptModulesGiven", "__scriptStepGiven", snippy), name + " (the host's)", "<script hooks>" + name + suffix);
+            unit(stepHooksUnit("__scriptModulesGiven", "__scriptStepGiven", language), name + " (the host's)", "<script hooks>" + name + suffix);
         else if (!hostModules.empty() || statementHook)
             unit(hooksUnit("__scriptModulesGiven", "__scriptHookGiven"), name + " (the host's)", "<script hooks>" + name + suffix);
         // What the contract and its proxies declared is not the script's own (but the step hook's
@@ -11498,16 +11524,16 @@ int CompilerSession::compileScript(const std::string& source, const std::string&
             for (const std::string& n : contractNames)
                 if (n.rfind("__", 0) != 0) exposed += (exposed.empty() ? "" : ";") + std::string(n == "api" ? "v:" : "c:") + n;
         }
-        if (snippy) {
-            const std::string hooks = snippyHooks(hostModules, statementHook, stepHook);
+        if (lykos && !hostModules.empty()) throw CompileError(name, 1, 1, "a Lykos script takes no modules of the host's yet");
+        if (snippy || lykos) {
+            const std::string hooks = translatorHooks(hostModules, statementHook, stepHook);
             if (!hooks.empty()) exposed += (exposed.empty() ? "" : ";") + hooks;
         }
-        if (lykos && (!hostModules.empty() || statementHook || stepHook))
-            throw CompileError(name, 1, 1, "a Lykos script takes no modules of the host's and no onStatement or onStep yet");
         const std::string text = snippy ? translateSnippy(name, name, source, false, true, exposed)
                                  : lykos ? translateLykosScript(name, source, exposed) : source;
         lastValue_ = true;
         hookingUnit_ = (statementHook || stepHook) && language == kLanguageWinterWolf;
+        hookingKey_ = key;
         beginStepping(stepHook, key);
         try {
             entry = unit(text, name, key);
@@ -11619,7 +11645,7 @@ int CompilerSession::compileHere(const std::string& source, const std::string& n
             unit(importContract + "internal val api : " + api + " = __hereApi() as " + api + "\n", name + " (api)", "<here api>" + name + suffix, false);
         if (statementHook && stepHook) throw CompileError(name, 1, 1, "code takes onStatement or onStep, not both");
         if (stepHook)
-            unit(stepHooksUnit("__hereModulesGiven", "__hereStepGiven", snippy), name + " (the host's)", "<here hooks>" + name + suffix, false);
+            unit(stepHooksUnit("__hereModulesGiven", "__hereStepGiven", language), name + " (the host's)", "<here hooks>" + name + suffix, false);
         else if (!hostModules.empty() || statementHook)
             unit(hooksUnit("__hereModulesGiven", "__hereHookGiven"), name + " (the host's)", "<here hooks>" + name + suffix, false);
         // A Snippy one sees its api and the contract's classes as globals.
@@ -11630,20 +11656,22 @@ int CompilerSession::compileHere(const std::string& source, const std::string& n
                 for (const StmtPtr& st : *declared)
                     if (st->kind == StmtKind::Class) exposed += (exposed.empty() ? "" : ";") + std::string("c:") + static_cast<const ClassStmt&>(*st).name;
         }
-        if (snippy) {
-            const std::string hooks = snippyHooks(hostModules, statementHook, stepHook);
+        if (lykos && !hostModules.empty()) throw CompileError(name, 1, 1, "Lykos code takes no modules of the host's yet");
+        if (snippy || lykos) {
+            const std::string hooks = translatorHooks(hostModules, statementHook, stepHook);
             if (!hooks.empty()) exposed += (exposed.empty() ? "" : ";") + hooks;
+        }
+        if (snippy) {
             if (!snippyCodeMode.empty()) exposed += (exposed.empty() ? "" : ";") + std::string("x:") + snippyCodeMode;
         }
         // Code a Snippy program compiles (exec, eval, compile) is named as written, its unit's
         // source marked as Snippy's for tracebacks ("<string>" + "\x01.py": Runtime/Exc.ww).
         const std::string unitName = snippy && !snippyCodeMode.empty() ? name + "\x01.py" : name;
-        if (lykos && (!hostModules.empty() || statementHook || stepHook))
-            throw CompileError(name, 1, 1, "Lykos code takes no modules of the host's and no onStatement or onStep yet");
         const std::string text = snippy ? translateSnippy(name, name, source, false, true, exposed)
                                  : lykos ? translateLykosScript(name, source, exposed) : source;
         lastValue_ = true;
         hookingUnit_ = (statementHook || stepHook) && language == kLanguageWinterWolf;
+        hookingKey_ = key;
         beginStepping(stepHook, key);
         try {
             entry = unit(text, unitName, key, true);

@@ -408,3 +408,83 @@ fun jsWwModule(spec : string, names : view List<string>, values : view List<() -
     ev
   })
 }
+
+// ---- Stepping through a script (onStep) ----
+
+// A Lykos script's variables where its host's step hook (onStep, the standard library's
+// ScriptStep) stands, from what the hook read of its frames and its unit ([name, value, ...], the
+// innermost function's locals first, then what it uses of the functions around it, then the
+// unit's): each as the script names it (v12_x, by the translator's table where x is no name of
+// WinterWolf's), a block's own hiding one around it, then the script's top level's (__jsStepTop:
+// its var, let, const and class, in the order written, each a cell), one in its dead zone left out
+// and a function under its own name too; its value as console.log shows it inside an object, on
+// one line, "?" where that throws, cut at 400 characters.
+fun jsStepShown(raw : view List<any?>) : List<string> {
+  var names : view Map<string, string> = {:}
+  var top : view List<any?> = []
+  val found : Map<string, any?> = {:}
+  val newest : Map<string, int> = {:}
+  var i = 0
+  while (i + 1 < raw.size) {
+    if (raw[i] == "__jsStepNames") { names = raw[i + 1] as Map<string, string> }
+    if (raw[i] == "__jsStepTop") { top = raw[i + 1] as List<any?> }
+    i += 2
+  }
+  i = 0
+  while (i + 1 < raw.size) {
+    val made = raw[i] as string
+    var v = raw[i + 1]
+    i += 2
+    val at = __jsStepNumber(made)
+    // (A cell of the top level's: below, by its own name.)
+    if (at < 0 or v is JsLexCell) { continue }
+    if (v is JsCell) { v = (v as JsCell).v }
+    val name = names[made] ?: made.substringAfter("_")
+    // (Of two in scope of one name, the inner is the one declared last.)
+    if (name == "arguments" or v === jsUninit or newest[name, default = -1] > at) { continue }
+    newest[name] = at
+    found[name] = v
+  }
+  i = 0
+  while (i + 1 < top.size) {
+    val name = top[i] as string
+    val v = (top[i + 1] as JsCell).v
+    i += 2
+    if (v !== jsUninit and !(name in found.keys)) { found[name] = v }
+  }
+  val out : List<string> = []
+  for (name, v) in found {
+    if (v is JsFunc and __jsStepOwnFunction(name, v as JsFunc)) { continue }
+    out.add(name)
+    out.add(__jsStepText(v))
+  }
+  return out
+}
+
+// The number of a variable's name as the translator makes it, v12_x: 12; -1 for another name.
+internal fun __jsStepNumber(made : string) : int {
+  val end = made.indexOf("_")
+  if (end < 2 or made[0] != 'v') { return -1 }
+  return made[1 ..< end].toIntOrNull() ?: -1
+}
+
+// Whether a variable is only what a function is called by (function f() {}, const f = () => {}):
+// a function, not a class, whose own name is the variable's.
+internal fun __jsStepOwnFunction(name : string, f : JsFunc) : bool {
+  if (f.kind == jsKindClass or f.kind == jsKindDerived) { return false }
+  val d = f.getOwn("name")
+  return d !== null and d!!.value == name
+}
+
+internal fun __jsStepText(v : any?) : string {
+  var text = "?"
+  try {
+    val ctx = JsInspectCtx()
+    ctx.oneLine = true
+    ctx.breakLength = 1000000000
+    text = jsFormatValue(ctx, v, 0)
+  } catch (t : Throwable) {
+    text = "?"
+  }
+  return text.size > 400 ? text[0 ..< 400] + "…" : text
+}

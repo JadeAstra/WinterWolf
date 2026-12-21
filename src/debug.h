@@ -64,10 +64,15 @@ void noteGlobal(const std::string& file, const std::string& name, int slot);
 // For a host's step hook (onStep, src/std/script.ww), read on the thread of the code stepped, from
 // its frames (those of FunctionProto::stepped functions): the module of the innermost (-1 for
 // none); how deep its calls go, its top level 0 (a Snippy module's function, f0__module_, is its
-// top level); and its variables, as [name, value, name, value, ...]: the innermost's locals where
-// one is under way, then the vals and vars of `module`'s unit, each given a value so far.
+// top level), the calls a generator is resumed from counted; `labelled`, only its functions of the
+// name a translator gives the code's own (f12_name: Lykos's, whose other lambdas are its
+// translator's); and its variables, as [name, value, name, value, ...]: the innermost's locals
+// where one is under way, what it uses of the functions around it, then the vals and vars of
+// `module`'s unit, each given a value so far.
 int stepModule(VM& vm);
-int64_t stepDepth(VM& vm);
+int64_t stepDepth(VM& vm, bool labelled);
+// Whether a call of the stepped code of `module` is under way on this thread.
+bool stepping(const VM& vm, int module);
 Value stepVariables(VM& vm, int module);
 
 }  // namespace debug
