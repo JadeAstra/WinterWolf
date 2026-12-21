@@ -130,6 +130,20 @@ suspend fun until(text : string) {
   }
 }
 
+// Waits for the log to have `count` lines: a request's line comes from the request's own thread, and
+// an aborted request's is not waited for by anything in the page.
+suspend fun untilLines(count : int) {
+  var waited = 0
+  while (log.size < count) {
+    if (waited > 20000) {
+      println("waited 20 s for", count, "lines")
+      return
+    }
+    delay(5.milliseconds)
+    waited += 5
+  }
+}
+
 // Where the network answers on threads of the host's, in any order: the section sorted.
 fun showSorted(label : string) {
   log.sort()
@@ -196,6 +210,7 @@ task {
            "try { new XMLHttpRequest().send(); } catch (e) { console.log(e.name, e.message); }",
            "https://site.test/app/xhr.js")
   until("xhr all")
+  untilLines(16)
   showSorted("xhr")
   // What a browser keeps a page's request from saying never reaches the host: Origin, Cookie,
   // Host, Sec- names, a method changed to TRACE; and a no-cors request carries only what any
@@ -210,16 +225,18 @@ task {
   showSorted("guarded")
   // XMLHttpRequest: a data: URL read in the page, sync and not; abort() as the headers come
   // ends the request there (state 0, nothing more fired); open() and send() in an error listener
-  // start the next request.
-  page.run("{ const d = new XMLHttpRequest(); d.open('GET', 'data:text/plain;charset=utf-8,h%C3%A9llo'); d.onload = () => console.log('data', d.status, d.responseText, d.getResponseHeader('content-type'));\n" +
+  // start the next request. The three requests end in any order; what the aborted one saw is said
+  // once all have, and a moment after, for anything fired late to be seen.
+  page.run("{ const seen = []; let left = 3; const done = () => { if (--left == 0) setTimeout(() => console.log('xhr2 done', seen.join()), 20); };\n" +
+           "const d = new XMLHttpRequest(); d.open('GET', 'data:text/plain;charset=utf-8,h%C3%A9llo'); d.onload = () => { console.log('data', d.status, d.responseText, d.getResponseHeader('content-type')); done(); };\n" +
            "d.send(); const s = new XMLHttpRequest(); s.open('GET', 'data:,sync', false); s.send(); console.log('data sync', s.responseText);\n" +
-           "const a = new XMLHttpRequest(); const seen = []; a.open('GET', '/hello.txt');\n" +
-           "a.onreadystatechange = () => { seen.push(a.readyState); if (a.readyState == 2) { a.abort(); console.log('aborted', a.readyState, a.status, JSON.stringify(a.responseURL)); } };\n" +
+           "const a = new XMLHttpRequest(); a.open('GET', '/hello.txt');\n" +
+           "a.onreadystatechange = () => { seen.push(a.readyState); if (a.readyState == 2) { a.abort(); console.log('aborted', a.readyState, a.status, JSON.stringify(a.responseURL)); done(); } };\n" +
            "a.onload = () => console.log('loaded after abort'); a.onloadend = () => seen.push('loadend'); a.send();\n" +
-           "const e = new XMLHttpRequest(); e.onerror = () => { e.onerror = null; e.onload = () => console.log('second', e.responseText, seen.join()); e.open('GET', 'data:,again'); e.send(); };\n" +
+           "const e = new XMLHttpRequest(); e.onerror = () => { e.onerror = null; e.onload = () => { console.log('second', e.responseText); done(); }; e.open('GET', 'data:,again'); e.send(); };\n" +
            "e.open('GET', 'https://shut.test/data.txt'); e.send(); }",
            "https://site.test/app/xhr2.js")
-  until("second")
+  until("xhr2 done")
   showSorted("xhr2")
   // A rejection reported, then handled: rejectionhandled; one handled in its own unhandledrejection
   // listener, or while an earlier one's ran, is not.
@@ -281,7 +298,7 @@ task {
 // expect: fetch ["GET https://open.test/data.txt from https://site.test", "GET https://shut.test/data.txt from https://site.test", "GET https://site.test/data.json", "OPTIONS https://open.test/data.txt from https://site.test", "OPTIONS https://open.test/data.txt from https://site.test", "PUT https://open.test/data.txt from https://site.test", "console cors cors open data yes null", "console fetch 5", "console fetched all", "console not allowed Error: CORS: header x-unwanted is not allowed by https://open.test", "console preflighted 200", "console shut TypeError Failed to fetch Error: CORS: https://shut.test/data.txt gives no Access-Control-Allow-Origin for https://site.test"]
 // expect: xhr ["GET https://shut.test/data.txt from https://site.test", "GET https://site.test/data.json", "GET https://site.test/hello.txt", "GET https://site.test/hello.txt", "GET https://site.test/hello.txt", "GET https://site.test/missing", "console InvalidStateError Failed to execute 'send' on 'XMLHttpRequest': The object's state must be OPENED.", "console abort 4", "console after abort 0", "console json 5", "console loadend 4", "console missing 404 Not Found", "console sync 4 héllo", "console xhr 1,2,3,4 200 OK héllo 1 \"content-type: text/plain; charset=utf-8\\r\\nx-mine: 1\\r\\n\" load 6 true", "console xhr all", "console xhr error 4 0 error"]
 // expect: guarded ["GET https://site.test/hello.txt?headers", "GET https://site.test/hello.txt?headers", "console guarded done", "console guarded x-kept", "console no-cors accept,text/plain", "headers x-fine=yes", "headers x-kept=1"]
-// expect: xhr2 ["GET https://shut.test/data.txt from https://site.test", "GET https://site.test/hello.txt", "console aborted 0 0 \"\"", "console data 200 héllo text/plain;charset=utf-8", "console data sync sync", "console second again 2,4,loadend"]
+// expect: xhr2 ["GET https://shut.test/data.txt from https://site.test", "GET https://site.test/hello.txt", "console aborted 0 0 \"\"", "console data 200 héllo text/plain;charset=utf-8", "console data sync sync", "console second again", "console xhr2 done 2,4,loadend"]
 // expect: rejections ["console rejections unhandled late, unhandled taken, unhandled first, handled late true", "error Uncaught (in promise) 'first'", "error Uncaught (in promise) 'late'", "error Uncaught (in promise) 'taken'"]
 // expect: errors ["console unhandledrejection nobody true", "error Uncaught (in promise) Error: nobody", "console onerror Uncaught TypeError: Cannot read properties of null (reading 'cancel') https://site.test/app/errors.js 3 0 true", "console onerror Uncaught TypeError: Cannot read properties of undefined (reading 'kept') https://site.test/app/errors.js 3 0 true", "error Uncaught TypeError: Cannot read properties of undefined (reading 'kept')", "console timers done", "console onerror Uncaught SyntaxError: Unexpected identifier 'is' https://site.test/app/bad.js 2 6 false", "error Uncaught SyntaxError: Unexpected identifier 'is'", "console onerror Uncaught RangeError: at the top https://site.test/app/top.js 1 0 false", "error Uncaught RangeError: at the top", "console still going undefined"]
 // expect: eval ["console 3 42 object 2", "console import Error"]
