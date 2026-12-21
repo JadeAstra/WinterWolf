@@ -590,7 +590,53 @@ val __serveScript = $$"""
     return [Math.round(lockedX), Math.round(lockedY)];
   }
   function jadeButton(b) { return b === 1 ? 2 : b === 2 ? 1 : b; }
+  // ---- Two fingers on the canvas pinch: the wheel, a notch for each 15% they come apart (up) or
+  // together (down), said to be at the point between them, the pointer left where the first finger
+  // was (moved there, a game steering by the pointer would turn as one pinched). The finger that was
+  // down is let go of first, and no finger is the pointer again until all are lifted. ----
+  var fingers = {}, fingerCount = 0, pinching = false, pinchSpan = 1;
+  function twoFingers() { var k = Object.keys(fingers); return [fingers[k[0]], fingers[k[1]]]; }
+  function fingerSpan() { var f = twoFingers(); return Math.max(1, Math.hypot(f[0].clientX - f[1].clientX, f[0].clientY - f[1].clientY)); }
+  // Whether a touch went to the pinch (and is no press or move of the pointer's).
+  function pinchTouch(kind, e) {
+    if (e.pointerType !== "touch") return false;
+    if (kind === 2) {
+      if (!(e.pointerId in fingers)) fingerCount++;
+      fingers[e.pointerId] = { clientX: e.clientX, clientY: e.clientY };
+      if (fingerCount < 2) return false;
+      e.preventDefault();
+      try { canvas.setPointerCapture(e.pointerId); } catch (x) {}
+      if (!pinching) {
+        pinching = true;
+        pinchSpan = fingerSpan();
+        var first = place(twoFingers()[0]);
+        input(12, function (b) { b.setUint8(1, 3); b.setInt32(2, first[0], true); b.setInt32(6, first[1], true); b.setUint8(10, 0); b.setUint8(11, 0); b.setUint8(12, 0); });
+      }
+      return true;
+    }
+    if (kind === 1) {
+      if (e.pointerId in fingers) fingers[e.pointerId] = { clientX: e.clientX, clientY: e.clientY };
+      if (!pinching) return false;
+      if (fingerCount >= 2) {
+        var now = fingerSpan(), notches = Math.log(now / pinchSpan) / Math.log(1.15);
+        if (Math.abs(notches) >= 0.05) {
+          pinchSpan = now;
+          var f = twoFingers(), m = place({ clientX: (f[0].clientX + f[1].clientX) / 2, clientY: (f[0].clientY + f[1].clientY) / 2 });
+          input(18, function (b) { b.setUint8(1, 5); b.setInt32(2, m[0], true); b.setInt32(6, m[1], true); b.setFloat32(10, 0, true); b.setFloat32(14, notches, true); b.setUint8(18, 0); });
+        }
+      }
+      return true;
+    }
+    // A finger lifted (3) or taken by the browser (4).
+    if (e.pointerId in fingers) { delete fingers[e.pointerId]; fingerCount--; }
+    if (!pinching) return false;
+    if (fingerCount === 0) pinching = false;
+    else if (fingerCount >= 2) pinchSpan = fingerSpan();
+    return true;
+  }
+  canvas.addEventListener("pointercancel", function (e) { if (!pinchTouch(4, e)) pressOf(3, e); });
   canvas.addEventListener("pointermove", function (e) {
+    if (pinchTouch(1, e)) return;
     // A mouse button pressed or let go while another is held comes as a move naming the button
     // (pointer events give such a button no pointerdown or pointerup of its own): sent as the press
     // or the release it is, where the game saw nothing of it, and a button let go stayed down.
@@ -602,7 +648,7 @@ val __serveScript = $$"""
     var p = place(e), buttons = e.buttons & 31, held = modifiers(e);
     moveWaiting = function (b) { b.setUint8(1, 1); b.setInt32(2, p[0], true); b.setInt32(6, p[1], true); b.setUint8(10, buttons); b.setUint8(11, held); };
   });
-  function press(kind) { return function (e) { pressOf(kind, e); }; }
+  function press(kind) { return function (e) { if (!pinchTouch(kind, e)) pressOf(kind, e); }; }
   function pressOf(kind, e) {
     e.preventDefault();
     canvas.focus();

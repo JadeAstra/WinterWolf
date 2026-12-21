@@ -382,6 +382,12 @@ Each is shown at the bottom right and holds its key down while pressed, with a f
 that one finger steers on the canvas (a touch there is the left button) as another fires. Both are
 false, and do nothing, where the game is not served.
 
+Two fingers on the canvas pinch: the page turns them into the wheel, a notch up for each 15% they
+come apart and down for each 15% they come together, so a game that zooms by the wheel zooms by a
+pinch with nothing more. The pointer stays where the first finger was (moved between the fingers, a
+game that steers by the pointer would turn as one pinched), and that finger is let go of as the
+second comes; no finger is the pointer again until all are lifted.
+
 What a served game cannot do: read back what it drew (`readPixels` gives zeros there), open the
 system's dialogs, tray icons or notifications, or give each viewer controllers of its own (every
 page's controllers come together, in the places of `Gamepads` one after another). A browser that
