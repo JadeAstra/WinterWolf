@@ -6,8 +6,9 @@
 //
 // Measuring and drawing go by one rule:
 //
-//   - A glyph's advance is its width in the font, scaled to the size in device pixels and
-//     rounded to a whole device pixel.
+//   - A line is shaped (shape.h): its glyphs chosen, put in the order they are drawn, kerned and
+//     marked. A glyph's advance is what the font then gives it, scaled to the size in device
+//     pixels and rounded to a whole device pixel.
 //   - A line's width is the sum of its glyphs' advances, and each glyph is drawn where the
 //     advances before it add up to. So measuring and drawing use the same whole numbers,
 //     and a caret placed by measuring is where the text was drawn, exactly.
@@ -15,22 +16,24 @@
 //     device pixels, never in logical ones: on a screen at 2x a glyph may be 13 device
 //     pixels wide, which is 6.5 logical ones, and a line of them does not grow loose.
 //
-// Nothing is nudged between particular pairs of letters (no kerning) and letters are not
-// joined into ligatures; scripts that need glyphs chosen and moved (Arabic, the Indic
-// scripts) are part two of the engine.
+// So what a part of a line takes is not always what it would take alone: "AV" may be narrower
+// than "A" and "V". Whoever wants a place inside a line asks the line (Line::places).
 #pragma once
 
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
 
+#include "characters.h"
 #include "face.h"
 #include "fonts.h"
 #include "raster.h"
+#include "shape.h"
 
 namespace ww::text {
 
@@ -40,10 +43,62 @@ class Font;
 struct PlacedGlyph {
     Font* font = nullptr;    // the font asked for, or another one that has the character
     int glyph = 0;
-    int x = 0;               // where its origin is, from the start of the line
+    int x = 0;               // where its origin is, from the left of the line
+    int up = 0;              // and how far above the baseline: a mark on a letter
     int advance = 0;
-    uint32_t codepoint = 0;
-    uint32_t offset = 0;     // where the character starts in the text, in bytes
+    uint32_t character = 0;  // the first character of the text it stands for, counted from its start
+};
+
+// Where a character is in a line. A cluster (what a caret goes over in one step) takes room
+// between two edges; its further characters are where it ends, and take none.
+struct Place {
+    int along = 0;           // the room the text before it takes, in the order it is read
+    int start = 0, end = 0;  // where it starts and ends as it is read: end is left of start in right-to-left text
+};
+
+// How a line is laid out, beyond its font.
+struct LineStyle {
+    Direction direction = Direction::ByText;
+    int tab = 0;             // the room a tab takes, in device pixels, and
+    int object = 0;          // the room an object takes that stands among the letters (U+FFFC)
+    bool operator==(const LineStyle&) const = default;
+};
+
+// A line of text, shaped: its glyphs in the order they are drawn, from the left.
+struct Line {
+    std::string text;
+    LineStyle style;
+    int width = 0;
+    uint8_t level = 0;       // the line's direction: odd is right to left
+    std::vector<PlacedGlyph> glyphs;
+
+    // One for each character and one for the end, worked out when first asked for.
+    const std::vector<Place>& places() const;
+    // Each character's direction; empty where all of the line runs to the right.
+    std::vector<uint8_t> levels;
+    // Whether every character is a place a caret may stand before.
+    bool plain = true;
+    const std::u32string& characters() const { return characters_; }
+    // Where a caret stands that is before a character, or at the end. Between text of two
+    // directions there are two places it could be; it is where text of the line's own direction
+    // would go on, so that each place a caret can have in the text is one of its own in the line.
+    int caret(size_t character) const;
+    // The glyphs that stand for the characters from one up to another. Those of the span given
+    // back are all of them, but in a line of mixed direction others may stand among them.
+    std::span<const PlacedGlyph> among(uint32_t from, uint32_t to) const;
+
+private:
+    friend class Font;
+    struct Run {             // text shaped together, in the order drawn
+        uint32_t from, to;
+        size_t firstGlyph, lastGlyph;
+        int left, right;
+        bool rightToLeft;
+    };
+    std::vector<Run> runs_;
+    std::u32string characters_;
+    mutable std::vector<Place> places_;
+    mutable std::once_flag placed_;
 };
 
 struct FontRequest {
@@ -83,9 +138,10 @@ public:
     int advance(int glyph);
     // A character's width, in whichever font has it.
     int charWidth(uint32_t codepoint);
-    int width(std::string_view utf8);
-    // The glyphs of a line, placed. Returns the line's width.
-    int place(std::string_view utf8, std::vector<PlacedGlyph>& out);
+    int width(std::string_view utf8) { return line(utf8)->width; }
+    // A line of text, shaped. Each thread keeps those it asked for last: a text is drawn again
+    // and again, and measured before.
+    std::shared_ptr<const Line> line(std::string_view utf8, const LineStyle& style = {});
     // The font that has a character and its glyph there: this one, or another found for it.
     // The missing-glyph box of this font if no font has the character.
     Font* fontFor(uint32_t codepoint, int& glyph);
@@ -134,7 +190,22 @@ private:
         std::shared_ptr<Font> font;  // null: this font
         int glyph = 0;
     };
-    std::unordered_map<uint32_t, Other> others_;
+    std::unordered_map<uint64_t, Other> others_;
+    // How each script is shaped in this font, each made when first needed and kept: a list that
+    // is only added to at its head, read without a lock.
+    struct KeptPlan {
+        uint32_t script;
+        bool rightToLeft;
+        std::unique_ptr<ShapePlan> plan;
+        KeptPlan* next;
+    };
+    std::atomic<KeptPlan*> plans_{nullptr};
+    const ShapePlan& planFor(uint32_t script, bool rightToLeft);
+    // The font for what a caret goes over in one step, which is drawn from one font if one has
+    // all of it.
+    Font* fontForCluster(const std::u32string& text, size_t from, size_t to);
+    Font* another(uint32_t codepoint, bool colored, int& glyph);
+    std::shared_ptr<Line> shapeLine(std::string_view utf8, const LineStyle& style);
 
     GlyphImage render(int glyph, uint32_t foreground) const;
 };

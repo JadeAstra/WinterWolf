@@ -14,9 +14,12 @@ Each was tried against ww 0.9.5148 (2026-12-01), unless it says otherwise.
 
 **Text and graphics**
 
-- Text is one glyph for each character, left to right, with no kerning and no ligatures. Scripts
-  whose letters join or change places (Arabic, Hebrew's direction, Devanagari, Thai's marks) and
-  emoji made of several characters are not laid out yet (`src/text/engine.h`).
+- Text is not laid out from top to bottom (Mongolian, and Chinese and Japanese so written, run
+  from left to right). `Font.breakLines` does not know the words of Thai, Lao, Khmer and Burmese,
+  which are written without spaces: a line breaks between their letters where nothing else fits.
+  A caret in text of both directions is drawn once, where text of the line's own direction would
+  go on. A font's optional features (small capitals, old-style figures) cannot be asked for, and
+  a script's forms for one language in particular are not chosen.
 - Emoji drawn as SVG are not read, and the styles a variable font names along axes other than
   weight are not families (not tried again).
 - Drawing on a window or a surface is done from the main thread only; an image's canvas draws on

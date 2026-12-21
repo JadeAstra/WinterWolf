@@ -25,6 +25,7 @@
 #include "portal.h"
 #include "render.h"
 #include "shared.h"
+#include "../text/line_args.h"
 #include "../text/shapes.h"
 
 #include "../section_window.h"  // last: this file's own code goes in its section (D161)
@@ -1366,10 +1367,13 @@ void registerJade(VM& vm) {
         return Value::null();
     });
     // text(string, x, y): at x with its baseline at y, in the font and colour set. Its width in device pixels.
-    def("text", 3, 3, [](VM& vm, int, Value* args) -> Value {
+    // With (from, to) a part of it where it stands, and with (direction, tab, object) laid out so.
+    def("text", 3, 8, [](VM& vm, int count, Value* args) -> Value {
         Renderer& r = need(vm);
         if (state().font == nullptr) throw vm.runtimeError(Thrown::NoSuchElementException, "no font has been set");
-        return Value::integer(r.text(*state().font, vm.toStr(args[0], "text"), dx(num(vm, args[1])), dy(num(vm, args[2])), state().color));
+        const std::shared_ptr<const text::Line> line = state().font->line(vm.toStr(args[0], "text"), text::lineStyleOf(vm, count, args, 5));
+        const auto [from, to] = text::partOf(vm, count, args, 3);
+        return Value::integer(r.text(*line, dx(num(vm, args[1])), dy(num(vm, args[2])), state().color, from, to));
     });
     // blit(surface, x, y, alpha): another surface as it is, pixel for pixel, its corner at (x, y).
     def("blit", 4, 4, [](VM& vm, int, Value* args) -> Value {

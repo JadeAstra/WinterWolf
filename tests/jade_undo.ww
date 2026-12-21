@@ -1,7 +1,11 @@
 // Undo and redo kept as what each step changed (o-m7-undo): against whole copies of the text, its
 // caret, selection, colours and pictures, through edits of every kind made at random; what 200
 // steps in a large text take; and what a view is told changed as one is undone.
+// Quick (WW_TEST_QUICK=1, under GC stress, where all of it takes many minutes): one run of
+// edits for 60, and a large text a five-hundredth as large.
 import Jade.*
+
+val quick = Program.environment["WW_TEST_QUICK"] == "1"
 
 value Whole(val text : string, val caret : int, val anchor : int, val runs : List<StyleRun>, val objects : List<string>)
 fun whole(m : SharedTextModel) : Whole => Whole(m.text, m.caret, m.anchor, m.styleRuns.toList(), m.objectTags.toList())
@@ -15,7 +19,7 @@ fun roll(n : int) : int {
 }
 var checked = 0
 var wrong = 0
-for (seed in 1..60) {
+for (seed in 1..(quick ? 1 : 60)) {
   state = seed * 7919
   val m = SharedTextModel("The first line\nthe sécond ✓\n\tand a third 𝄞 one\n")
   // The states before each step, and those undone, whole: what the model's own steps must give.
@@ -87,18 +91,19 @@ for (seed in 1..60) {
   if (whole(m) != end) { wrong++ }
   same()
 }
-println(checked > 5000, wrong)   // expect: true 0
+println(checked > (quick ? 100 : 5000), wrong)   // expect: true 0
 
 // Large: 200 steps in a text of 2 million characters under 20,000 colours take what they changed
 // (whole copies of the text alone are 400 MB); and all of them undone give the text back.
 val line = "a line of forty characters, all of them\n"
-val large = SharedTextModel(line.repeat(50000))
-large.setStyleRuns((0..<20000).map { StyleRun(it * 40, it * 40 + 6, colors[it % 3]) })
+val lines = quick ? 100 : 50000
+val large = SharedTextModel(line.repeat(lines))
+large.setStyleRuns((0..<lines * 2 / 5).map { StyleRun(it * 40, it * 40 + 6, colors[it % 3]) })
 val first = whole(large)
 Program.collectGarbage()
 val before = Program.memoryUsed
-for (i in 0..<200) {
-  large.moveCaret(i * 9000)
+for (i in 0..<(quick ? 20 : 200)) {
+  large.moveCaret(i * lines / 6)
   large.insert("w")
 }
 Program.collectGarbage()
@@ -110,7 +115,7 @@ println(large.text == first.text, large.styleRuns == first.runs)   // expect: tr
 // A program that sets a text little changed keeps no more of it either, and one just the same.
 large.setText(first.text.replace("forty characters, all of them\na", "forty characters, all of them\nA"))
 large.setText(large.text)
-for (i in 0..<100) { large.setText(large.text[0..<1000000] + "$i" + large.text[1000000..]) }
+for (i in 0..<(quick ? 10 : 100)) { large.setText(large.text[0..<lines * 20] + "$i" + large.text[lines * 20..]) }
 Program.collectGarbage()
 val set = Program.memoryUsed - before
 println(set < 30000000 ? "nor 100 texts set" : "100 texts set take $set bytes")   // expect: nor 100 texts set

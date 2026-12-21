@@ -282,8 +282,9 @@ void Variations::moveGlyphPoints(int glyph, const Coords& coords, std::vector<fl
     }
 }
 
-float Variations::storeDelta(size_t store, uint32_t outer, uint32_t inner, const Coords& coords) const {
-    const Reader& r = file_;
+float Variations::storeDelta(size_t store, uint32_t outer, uint32_t inner, const Coords& coords) const { return itemDelta(file_, store, outer, inner, coords); }
+
+float itemDelta(const Reader& r, size_t store, uint32_t outer, uint32_t inner, const Coords& coords) {
     const size_t regions = store + r.u32(store + 2);
     if (outer >= r.u16(store + 6)) return 0;
     const size_t data = store + r.u32(store + 8 + 4 * static_cast<size_t>(outer));

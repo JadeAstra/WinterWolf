@@ -1,0 +1,110 @@
+// Where things are in a line of text (LineLayout): carets, selections, clicks and arrows, where
+// letters join, take marks, or run from the right; tabs and objects; and lines broken where
+// letters belong together. In a font of our own (tools/shaping), so on any system.
+val font = Fonts.load("data/shaping.ttf").font(1000)
+fun widthOf(c : string) : int => font.width(c)
+
+// -- From the left --
+val plain = LineLayout("abc", font)
+println(plain.width == font.width("abc"), plain.isRightToLeft, plain.stops, plain.offsets() == font.offsets("abc"))   // expect: true false [0, 1, 2, 3] true
+println((0..3).toList().map { plain.caretX(it) } == font.offsets("abc"), plain.caretX(-5), plain.caretX(9) == plain.width)   // expect: true 0 true
+println(plain.spans(1, 3) == [TextSpan(widthOf("a"), plain.width)], plain.spans(2, 2), plain.spans(0, 99) == [TextSpan(0, plain.width)])   // expect: true [] true
+println(plain.beside(0, false), plain.beside(0, true), plain.beside(3, true), plain.beside(3, false))   // expect: null 1 null 2
+println(plain.indexAt(-10), plain.indexAt(widthOf("a") / 2 - 1), plain.indexAt(widthOf("a") / 2 + 2), plain.indexAt(99999))   // expect: 0 0 1 3
+
+// -- From the right: Hebrew alef, bet, gimel --
+val right = LineLayout("אבג", font)
+val alef = widthOf("א")
+println(right.isRightToLeft, right.levels, right.width == font.width("אבג"))   // expect: true [1, 1, 1] true
+println((0..3).toList().map { right.width - right.caretX(it) } == font.offsets("אבג"))   // expect: true
+println(right.spans(0, 1) == [TextSpan(right.width - alef, right.width)], right.beside(0, true), right.beside(0, false), right.beside(3, false))   // expect: true null 1 null
+println(right.indexAt(0), right.indexAt(right.width), right.indexAt(right.width - alef))   // expect: 3 0 1
+
+// -- Both: each place has a caret of its own, and arrows pass every one from end to end --
+fun walk(line : LineLayout, right : bool) : List<int> {
+  val out : List<int> = []
+  var at : int? = right != line.isRightToLeft ? 0 : line.text.size
+  while (at != null) { out.add(at!!); at = line.beside(at!!, right) }
+  return out
+}
+val mixed = LineLayout("ab אבג cd", font)
+println(mixed.levels, walk(mixed, true), walk(mixed, false))
+// expect: [0, 0, 0, 1, 1, 1, 0, 0, 0] [0, 1, 2, 3, 5, 4, 6, 7, 8, 9] [9, 8, 7, 6, 4, 5, 3, 2, 1, 0]
+println(walk(mixed, true).map { mixed.caretX(it) } == walk(mixed, true).map { mixed.caretX(it) }.sorted(), walk(mixed, true).map { mixed.indexAt(mixed.caretX(it)) } == walk(mixed, true))   // expect: true true
+// Selected from b into the Hebrew: two pieces, the second at the right of the Hebrew.
+val pieces = mixed.spans(1, 4)
+val ab = font.width("ab ")
+val hebrew = font.width("אבג")
+println(pieces == [TextSpan(widthOf("a"), ab), TextSpan(ab + hebrew - alef, ab + hebrew)], mixed.spans(0, 9) == [TextSpan(0, mixed.width)])   // expect: true true
+// The same text in a line that runs from the right.
+val turned = LineLayout("ab אבג cd", font, TextDirection.rightToLeft)
+println(turned.levels, turned.isRightToLeft, walk(turned, false))   // expect: [2, 2, 1, 1, 1, 1, 1, 2, 2] true [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+println(LineLayout.directionOf("12 א b"), LineLayout.directionOf("b א"), LineLayout.directionOf("12, 3"))   // expect: rightToLeft leftToRight leftToRight
+// A number in Hebrew runs from the left; brackets turn round.
+println(LineLayout("א 12", font).levels, LineLayout("(א)", font).glyphs.map { it.character }, LineLayout("(א)", font).glyphs.last().glyph == LineLayout(")", font).glyphs[0].glyph)   // expect: [1, 1, 2, 2] [2, 1, 0] true
+
+// The same text laid out one way and then another is each as it says.
+println(LineLayout("a)", font, TextDirection.rightToLeft).glyphs.map { it.character }, LineLayout("a)", font).glyphs.map { it.character })   // expect: [1, 0] [0, 1]
+// A character that takes no room is a place all the same, passed in its turn.
+println(walk(LineLayout("אב\u{200B}ג", font), false), walk(LineLayout("ab\u{200B}c", font), true))   // expect: [0, 1, 2, 3, 4] [0, 1, 2, 3, 4]
+
+// What it gives is the program's own: changed, the line is as it was.
+val own = LineLayout("e\u{301}x", font)
+own.stops.add(99)
+own.spans(0, 2).clear()
+println(own.stops, own.spans(0, 2).size, own.stopAt(1))   // expect: [0, 2, 3] 1 0
+
+// -- A letter and its marks are one place --
+val marked = LineLayout("xe\u{301}\u{323}y", font)
+println(marked.stops, marked.stopAt(3), marked.stopBefore(4), marked.stopAfter(1), marked.stopAfter(9), marked.beside(1, true), marked.caretX(2) == marked.caretX(1))   // expect: [0, 1, 4, 5] 1 1 4 5 4 true
+println(marked.spans(2, 3) == marked.spans(1, 4), marked.width == widthOf("x") + widthOf("e") + widthOf("y"))   // expect: true true
+
+// -- Tabs and objects take the room they are given --
+val tabbed = LineLayout("a\tb\u{FFFC}", font, tabWidth = 77, objectWidth = 33)
+println(tabbed.width == widthOf("a") + 77 + widthOf("b") + 33, tabbed.spans(1, 2)[0].width, tabbed.spans(3, 4)[0].width)   // expect: true 77 33
+println(LineLayout("a\tb", font).width == font.width("ab"), LineLayout("א\tב", font, tabWidth = 50).spans(1, 2)[0].left == widthOf("ב"))   // expect: true true
+
+// -- Drawn in parts, each where it stands in the whole --
+fun ink(draw : (Canvas) -> unit) : string {
+  val image = Image(300, 60)
+  val c = image.canvas()
+  c.font = Fonts.load("data/shaping.ttf").font(40)
+  c.color = Color.black
+  draw(c)
+  return (0 ..< 60).toList().map { y -> (0 ..< 300).toList().map { x -> image[x, y].argb }.join(",") }.join("\n")
+}
+val word = "ab אבג cd"
+val small = LineLayout(word, Fonts.load("data/shaping.ttf").font(40))
+println(ink { c -> c.drawString(word, 5, 40) } == ink { c -> c.drawString(small, 5, 40, 0, 4); c.drawString(small, 5, 40, 4) },
+        ink { c -> c.drawString(word, 5, 40) } == ink { c -> c.drawString(word, 5, 40, 0, 4) })   // expect: true false
+println(ink { c -> c.transform = Transform.scaling(1.5, 1); c.drawString(word, 5, 40) } == ink { c -> c.transform = Transform.scaling(1.5, 1); c.drawString(word, 5, 40, 0, 1); c.drawString(word, 5, 40, 1) },
+        ink { c -> c.drawString("abc", 5, 40, 2, 2) } == ink { c -> })   // expect: true true
+
+// A mark is drawn over its letter, as high as the letter is.
+fun top(text : string) : int => ink { c -> c.drawString(text, 5, 40) }.split("\n").indexOfFirst { row -> row.split(",").toSet().size > 1 }
+println(top("q\u{301}") < top("q") - 5)   // expect: true
+val markAt = ["q\u{301}", "l\u{301}"].map { LineLayout(it, Fonts.load("data/shaping.ttf").font(40)).glyphs[1].up }
+println(markAt[0] < markAt[1], top("q\u{301}") - top("l\u{301}") == markAt[1] - markAt[0])   // expect: true true
+// A long line of many colours: as one, and not shaped afresh for each.
+val far = "ab cd ".repeat(2000)
+val farLine = LineLayout(far, Fonts.load("data/shaping.ttf").font(40))
+println(ink { c -> c.drawString(far, 5, 40) } == ink { c -> for (i in 0 ..< far.size step 6) { c.drawString(farLine, 5, 40, i, i + 6) } })   // expect: true
+
+// A long line asked for in one direction and then in the other is each as it says.
+val ends = "(" + far + ")"
+println([TextDirection.leftToRight, TextDirection.rightToLeft, TextDirection.leftToRight].map { LineLayout(ends, font, it).glyphs[0].character } == [0, ends.size - 1, 0])   // expect: true
+
+// -- Lines broken --
+fun broken(text : string, width : Number, breakWords : bool = false) : List<string> => font.breakLines(text, width, breakWords = breakWords).map { text[it.start ..< it.end] }
+// Never between a letter and its mark.
+val long = "e\u{301}e\u{301}e\u{301}"
+println(broken(long, widthOf("e") * 2 + 10, true).map { it.size }, broken(long, 1, true).map { it.size }, broken(long, 1).size)   // expect: [4, 2] [2, 2, 2] 1
+// Thai has no spaces between its words: a line breaks between letters rather than run on.
+println(broken("กขคงกขคง", widthOf("ก") * 3 + 60).size > 1, broken("กข abc", 100000).size)   // expect: true 1
+// Letters joined across where a line breaks are not joined in the lines, nor so wide.
+val joined = "بتثجحخسشصض".repeat(3)
+println(font.breakLines(joined, 3000, breakWords = true).map { it.width } == font.breakLines(joined, 3000, breakWords = true).map { font.width(joined[it.start ..< it.end]) },
+        font.breakLines(joined, 3000, breakWords = true).size > 2)   // expect: true true
+// Each line's width is that of its own text without the spaces it ends with.
+val paragraph = "ab אבג cd ef אב gh"
+println(font.breakLines(paragraph, 2000).map { it.width } == font.breakLines(paragraph, 2000).map { font.width(paragraph[it.start ..< it.end].trimEnd()) })   // expect: true

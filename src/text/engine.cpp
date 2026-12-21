@@ -91,7 +91,7 @@ std::shared_ptr<Font> Font::get(const std::string& family, const FontRequest& re
 std::shared_ptr<Font> Font::of(const Match& match, const FontRequest& asked, std::shared_ptr<FontBook> book) {
     if (!match) return nullptr;
     FontRequest request = asked;
-    request.size = std::clamp(request.size, 1.0f, 2000.0f);
+    request.size = std::clamp(request.size, 1.0f, 2048.0f);
     request.scale = std::clamp(request.scale, 0.25f, 16.0f);
     const int weight = match.face->variable() ? match.weight : match.face->weight();
     const FontKey key{match.face.get(), book.get(), roundHalfUp(request.size * 64), roundHalfUp(request.scale * 64), weight, match.fakeBold, match.fakeItalic, request.hinting};
@@ -145,6 +145,11 @@ std::shared_ptr<Font> Font::of(const Match& match, const FontRequest& asked, std
 }
 
 Font::~Font() {
+    for (KeptPlan* p = plans_.load(std::memory_order_acquire); p != nullptr;) {
+        KeptPlan* next = p->next;
+        delete p;
+        p = next;
+    }
     for (int p = 0; p < pageCount_; p++) {
         std::atomic<GlyphImage*>* page = pages_[static_cast<size_t>(p)].load(std::memory_order_acquire);
         if (page == nullptr) continue;
@@ -168,10 +173,15 @@ int Font::advance(int glyph) {
 
 Font* Font::fontFor(uint32_t codepoint, int& glyph) {
     glyph = face_->glyphIndex(codepoint);
-    if (glyph != 0) return this;
+    return glyph != 0 ? this : another(codepoint, false, glyph);
+}
+
+// A character this font lacks, or has only in black where a coloured one is wanted.
+Font* Font::another(uint32_t codepoint, bool colored, int& glyph) {
+    const uint64_t key = codepoint | (colored ? 1ull << 32 : 0);
     {
         std::lock_guard<std::mutex> hold(mutex_);
-        auto known = others_.find(codepoint);
+        auto known = others_.find(key);
         if (known != others_.end()) {
             glyph = known->second.glyph;
             return known->second.font != nullptr ? known->second.font.get() : this;
@@ -180,14 +190,14 @@ Font* Font::fontFor(uint32_t codepoint, int& glyph) {
     // Looked for with this font's lock released: the font found may be asked for its own.
     Other other;
     FontBook& book = book_ != nullptr ? *book_ : FontBook::installed();
-    const Match match = book.fallback(codepoint, request_.weight >= 600 || fakeBold_ ? 700 : request_.weight, face_->italic() || fakeItalic_);
+    const Match match = book.fallback(codepoint, request_.weight >= 600 || fakeBold_ ? 700 : request_.weight, face_->italic() || fakeItalic_, colored);
     if (match && match.face.get() != face_.get()) {
         other.font = of(match, request_, book_);
         other.glyph = other.font != nullptr ? other.font->face().glyphIndex(codepoint) : 0;
         if (other.glyph == 0) other.font = nullptr;
     }
     std::lock_guard<std::mutex> hold(mutex_);
-    others_[codepoint] = other;
+    others_[key] = other;
     glyph = other.glyph;
     return other.font != nullptr ? other.font.get() : this;
 }
@@ -199,26 +209,345 @@ int Font::charWidth(uint32_t codepoint) {
     return font->advance(glyph);
 }
 
-int Font::width(std::string_view utf8) {
-    int total = 0;
-    for (size_t at = 0; at < utf8.size();) total += charWidth(nextCodepoint(utf8, at));
-    return total;
+// ---- Lines ----
+
+Font* Font::fontForCluster(const std::u32string& text, size_t from, size_t to) {
+    int glyph = 0;
+    const uint32_t first = static_cast<uint32_t>(text[from]);
+    if (to == from + 1) return invisible(first) ? this : fontFor(first, glyph);
+    // Whether a font can draw all of it, the marks as well or as one character with the letter.
+    const auto hasAll = [&](const Face& face) {
+        uint32_t whole = first;
+        bool missing = !invisible(first) && !face.has(first);
+        for (size_t i = from + 1; i < to; i++) {
+            const uint32_t c = static_cast<uint32_t>(text[i]);
+            if (invisible(c)) continue;
+            if (const uint32_t joined = unicode::canonicalJoined(whole, c); joined != 0 && face.has(joined)) {
+                whole = joined;
+                missing = false;
+                continue;
+            }
+            if (!face.has(c)) missing = true;
+        }
+        return !missing;
+    };
+    // An emoji is wanted in colour where the text says so, or is of several emoji in one.
+    bool colored = false;
+    for (size_t i = from + 1; i < to; i++) {
+        const uint32_t c = static_cast<uint32_t>(text[i]);
+        if (c == 0xFE0F || (c >= 0x1F3FB && c <= 0x1F3FF)) colored = true;
+        if (c == 0xFE0E) colored = false;
+    }
+    if (colored && !face_->hasColor()) {
+        Font* font = another(first, true, glyph);
+        if (font != this) return font;
+    }
+    if (hasAll(*face_)) return this;
+    for (size_t i = from; i < to; i++) {
+        const uint32_t c = static_cast<uint32_t>(text[i]);
+        if (invisible(c)) continue;
+        Font* font = fontFor(c, glyph);
+        if (font != this && hasAll(*font->face_)) return font;
+    }
+    return fontFor(first, glyph);
 }
 
-int Font::place(std::string_view utf8, std::vector<PlacedGlyph>& out) {
-    int x = 0;
-    for (size_t at = 0; at < utf8.size();) {
-        PlacedGlyph placed;
-        placed.offset = static_cast<uint32_t>(at);
-        placed.codepoint = nextCodepoint(utf8, at);
-        if (invisible(placed.codepoint)) continue;
-        placed.font = fontFor(placed.codepoint, placed.glyph);
-        placed.x = x;
-        placed.advance = placed.font->advance(placed.glyph);
-        x += placed.advance;
-        out.push_back(placed);
+const ShapePlan& Font::planFor(uint32_t script, bool rightToLeft) {
+    KeptPlan* head = plans_.load(std::memory_order_acquire);
+    for (KeptPlan* p = head; p != nullptr; p = p->next)
+        if (p->script == script && p->rightToLeft == rightToLeft) return *p->plan;
+    // Two threads may make the same one at once: both are good, and the first found is used.
+    auto* made = new KeptPlan{script, rightToLeft, ShapePlan::make(Shaping{*face_, face_->layout(), coords_}, script, rightToLeft), head};
+    while (!plans_.compare_exchange_weak(made->next, made, std::memory_order_acq_rel, std::memory_order_acquire)) {
     }
-    return x;
+    return *made->plan;
+}
+
+std::shared_ptr<Line> Font::shapeLine(std::string_view utf8, const LineStyle& style) {
+    auto line = std::make_shared<Line>();
+    line->text = std::string(utf8);
+    line->style = style;
+    const Direction direction = style.direction;
+    std::u32string& text = line->characters_;
+    text.reserve(utf8.size());
+    uint32_t highest = 0;
+    bool steers = false;  // a control character
+    for (size_t at = 0; at < utf8.size();) {
+        const uint32_t c = nextCodepoint(utf8, at);
+        steers = steers || c < 0x20 || (c >= 0x7F && c < 0xA0);
+        highest = std::max(highest, c);
+        text.push_back(static_cast<char32_t>(c));
+    }
+    const size_t count = text.size();
+    if (count == 0) {
+        line->level = direction == Direction::RightToLeft ? 1 : 0;
+        return line;
+    }
+
+    // Which way each character runs. A line of letters that all run to the right needs no more.
+    if (direction == Direction::RightToLeft || (highest >= 0x590 && needsBidi(text))) line->levels = bidiLevels(text, direction, line->level);
+    const std::vector<uint8_t>& levels = line->levels;
+    std::vector<bool> starts;
+    if (highest >= 0x300 || steers) {
+        starts = clusterStarts(text);
+        line->plain = std::find(starts.begin(), starts.end(), false) == starts.end();
+    }
+    // A control character is not drawn: it is as a space of no width.
+    if (steers)
+        for (char32_t& c : text)
+            if ((c < 0x20 && !(c == '\t' && style.tab > 0)) || (c >= 0x7F && c < 0xA0)) c = 0x200B;
+
+    // Text drawn together: of one direction, one script and one font. Letters of no script of
+    // their own (spaces, digits, signs) go with those before them, or after them at the start.
+    struct Item {
+        size_t from, to;
+        uint32_t script;
+        Font* font;
+        uint8_t level;
+        int room;  // what a tab or an object takes, 0 for text
+    };
+    std::vector<Item> items;
+    uint32_t script = 0;
+    for (size_t from = 0; from < count;) {
+        size_t to = from + 1;
+        if (!line->plain)
+            while (to < count && !starts[to]) to++;
+        uint32_t own = 0;
+        for (size_t i = from; i < to && own == 0; i++) own = scriptOf(static_cast<uint32_t>(text[i]));
+        const uint8_t level = levels.empty() ? 0 : levels[from];
+        const int room = text[from] == '\t' ? style.tab : text[from] == 0xFFFC ? style.object : 0;
+        if (room > 0) {
+            items.push_back({from, to, script, this, level, room});
+            from = to;
+            continue;
+        }
+        Font* font = fontForCluster(text, from, to);
+        if (own != 0) {
+            if (script == 0)
+                for (Item& item : items) item.script = own;
+            script = own;
+        }
+        if (!items.empty() && items.back().room == 0 && items.back().level == level && items.back().font == font && items.back().script == script) items.back().to = to;
+        else items.push_back({from, to, script, font, level, 0});
+        from = to;
+    }
+    // Those that differed only until the first script was known are one again.
+    size_t kept = 0;
+    for (size_t i = 1; i < items.size(); i++) {
+        Item& last = items[kept];
+        if (last.room == 0 && items[i].room == 0 && last.level == items[i].level && last.font == items[i].font && last.script == items[i].script) last.to = items[i].to;
+        else items[++kept] = items[i];
+    }
+    items.resize(kept + 1);
+
+    // In the order they are drawn (UAX #9, L2): from the highest level down, turned round.
+    if (!levels.empty()) {
+        uint8_t high = 0;
+        for (const Item& item : items) high = std::max(high, item.level);
+        for (uint8_t level = high; level > 0; level--)
+            for (size_t from = 0; from < items.size();) {
+                size_t to = from;
+                while (to < items.size() && items[to].level >= level) to++;
+                std::reverse(items.begin() + static_cast<ptrdiff_t>(from), items.begin() + static_cast<ptrdiff_t>(to));
+                from = to + 1;
+            }
+    }
+
+    int pen = 0;
+    std::vector<ShapedGlyph> shaped;
+    line->runs_.reserve(items.size());
+    line->glyphs.reserve(count);
+    for (const Item& item : items) {
+        Font& font = *item.font;
+        const bool rightToLeft = (item.level & 1) != 0;
+        if (item.room > 0) {
+            const auto first = static_cast<uint32_t>(item.from);
+            line->runs_.push_back({first, static_cast<uint32_t>(item.to), line->glyphs.size(), line->glyphs.size() + 1, pen, pen + item.room, rightToLeft});
+            line->glyphs.push_back({this, face_->glyphIndex(' '), pen, 0, item.room, first});
+            pen += item.room;
+            continue;
+        }
+        shaped.clear();
+        shape(font.planFor(item.script, rightToLeft), Shaping{*font.face_, font.face_->layout(), font.coords_}, text, item.from, item.to, shaped);
+        Line::Run run{static_cast<uint32_t>(item.from), static_cast<uint32_t>(item.to), line->glyphs.size(), 0, pen, 0, rightToLeft};
+        // A mark is placed from where its letter is, not from the pen, which was rounded past it.
+        int letterPen = pen;
+        int since = 0;  // the font's units from there
+        for (const ShapedGlyph& g : shaped) {
+            PlacedGlyph placed;
+            placed.font = &font;
+            placed.glyph = g.glyph;
+            placed.character = g.cluster;
+            const bool mark = g.advance == 0 && since != 0;
+            if (!mark) {
+                letterPen = pen;
+                since = 0;
+            }
+            placed.x = letterPen + roundHalfUp(static_cast<float>(since + g.x) * font.unit_);
+            placed.up = g.y == 0 ? 0 : roundHalfUp(static_cast<float>(g.y) * font.unit_);
+            if (g.advance != 0) {
+                placed.advance = roundHalfUp(static_cast<float>(g.advance) * font.unit_);
+                if (g.advance > 0) placed.advance += font.boldExtra_;
+            }
+            since += g.advance;
+            pen += placed.advance;
+            line->glyphs.push_back(placed);
+        }
+        run.lastGlyph = line->glyphs.size();
+        run.right = pen;
+        line->runs_.push_back(run);
+    }
+    line->width = pen;
+    return line;
+}
+
+const std::vector<Place>& Line::places() const {
+    std::call_once(placed_, [this] {
+        const size_t count = characters_.size();
+        std::vector<Place>& places = places_;
+        places.assign(count + 1, Place());
+        const std::vector<bool> starts = clusterStarts(characters_);
+        std::vector<int> room(count, 0);
+        for (const Run& run : runs_) {
+            // What each group of glyphs takes, by the first of the characters it stands for.
+            struct Group {
+                uint32_t character;
+                int left, right;
+            };
+            std::vector<Group> groups;
+            int pen = run.left;
+            for (size_t g = run.firstGlyph; g < run.lastGlyph; g++) {
+                const PlacedGlyph& glyph = glyphs[g];
+                if (groups.empty() || groups.back().character != glyph.character) groups.push_back({glyph.character, pen, pen});
+                pen += glyph.advance;
+                groups.back().right = pen;
+            }
+            if (run.rightToLeft) std::reverse(groups.begin(), groups.end());
+            int reached = run.rightToLeft ? run.right : run.left;
+            size_t next = 0;
+            for (uint32_t i = run.from; i < run.to;) {
+                if (next >= groups.size() || i < groups[next].character) {
+                    places[i].start = places[i].end = reached;  // drawn by nothing
+                    i++;
+                    continue;
+                }
+                const Group& group = groups[next++];
+                const uint32_t to = next < groups.size() ? groups[next].character : run.to;
+                // Letters melted into one glyph share its room evenly.
+                int parts = 0;
+                for (uint32_t k = i; k < to; k++) parts += (k == i || starts[k]) && !invisible(static_cast<uint32_t>(characters_[k])) ? 1 : 0;
+                if (parts == 0) parts = 1;
+                const int width = group.right - group.left;
+                int part = 0;
+                const auto edge = [&](int p) { return run.rightToLeft ? group.right - width * p / parts : group.left + width * p / parts; };
+                for (uint32_t k = i; k < to; k++) {
+                    const bool begins = (k == i || starts[k]) && (k == i || !invisible(static_cast<uint32_t>(characters_[k]))) && part < parts;
+                    places[k].start = edge(part);
+                    if (begins) part++;
+                    places[k].end = edge(part);
+                    room[k] = std::abs(places[k].end - places[k].start);
+                }
+                reached = edge(parts);
+                i = to;
+            }
+        }
+        int along = 0;
+        for (size_t i = 0; i < count; i++) {
+            places[i].along = along;
+            along += room[i];
+        }
+        Place& last = places[count];
+        last.along = along;
+        last.start = last.end = (level & 1) != 0 ? 0 : width;
+    });
+    return places_;
+}
+
+std::span<const PlacedGlyph> Line::among(uint32_t from, uint32_t to) const {
+    if (from == 0 && to >= characters_.size()) return glyphs;
+    if (!levels.empty()) return glyphs;
+    // All to the right: in the order of their characters.
+    const auto at = [&](uint32_t character) {
+        return std::lower_bound(glyphs.begin(), glyphs.end(), character, [](const PlacedGlyph& g, uint32_t c) { return g.character < c; });
+    };
+    const auto first = at(from), last = to > from ? at(to) : first;
+    return {first, last};
+}
+
+int Line::caret(size_t character) const {
+    const std::vector<Place>& all = places();
+    const size_t count = characters_.size();
+    const auto levelOf = [&](size_t i) { return levels.empty() ? level : levels[i]; };
+    const uint8_t before = character == 0 ? level : levelOf(character - 1), after = character >= count ? level : levelOf(character);
+    const bool rightToLeft = (level & 1) != 0;
+    if (after <= before) return character >= count ? (rightToLeft ? 0 : width) : all[character].start;
+    return character == 0 ? (rightToLeft ? width : 0) : all[character - 1].end;
+}
+
+namespace {
+
+// The lines a thread asked for last. When as many are kept as may be, the older half goes.
+struct KeptLines {
+    struct Key {
+        const Font* font;
+        LineStyle style;
+        std::string_view text;
+        bool operator==(const Key&) const = default;
+    };
+    struct Hash {
+        size_t operator()(const Key& k) const {
+            return std::hash<std::string_view>()(k.text) ^ (reinterpret_cast<size_t>(k.font) >> 4) * 0x9E3779B97F4A7C15ull ^ static_cast<size_t>(k.style.direction) ^
+                   static_cast<size_t>(k.style.tab) * 31 ^ static_cast<size_t>(k.style.object) * 1021;
+        }
+    };
+    using Lines = std::unordered_map<Key, std::shared_ptr<const Line>, Hash>;
+    static constexpr size_t kMost = 1024, kLongest = 4096;
+    Lines young, old;
+    // The last one too long to be among them, which is drawn and measured a part at a time.
+    const Font* longFont = nullptr;
+    std::shared_ptr<const Line> longLine;
+
+    void keep(const Font* font, std::shared_ptr<const Line> line) {
+        if (young.size() >= kMost) {
+            old.swap(young);
+            young.clear();
+        }
+        const std::string_view text = line->text;  // the key's text is the line's own
+        const LineStyle style = line->style;
+        young.emplace(Key{font, style, text}, std::move(line));
+    }
+    std::shared_ptr<const Line> find(const Font* font, const LineStyle& style, std::string_view text) {
+        const Key key{font, style, text};
+        if (const auto at = young.find(key); at != young.end()) return at->second;
+        const auto at = old.find(key);
+        if (at == old.end()) return nullptr;
+        std::shared_ptr<const Line> line = at->second;
+        old.erase(at);
+        keep(font, line);
+        return line;
+    }
+};
+
+KeptLines& keptLines() {
+    static thread_local KeptLines lines;
+    return lines;
+}
+
+}  // namespace
+
+std::shared_ptr<const Line> Font::line(std::string_view utf8, const LineStyle& style) {
+    KeptLines& kept = keptLines();
+    if (utf8.size() > KeptLines::kLongest) {
+        if (kept.longFont != this || kept.longLine == nullptr || kept.longLine->style != style || kept.longLine->text != utf8) {
+            kept.longLine = shapeLine(utf8, style);
+            kept.longFont = this;
+        }
+        return kept.longLine;
+    }
+    if (auto known = kept.find(this, style, utf8)) return known;
+    std::shared_ptr<const Line> made = shapeLine(utf8, style);
+    kept.keep(this, made);
+    return made;
 }
 
 const GlyphImage& Font::image(int glyph, uint32_t foreground) {
@@ -365,13 +694,12 @@ void drawGlyph(uint8_t* rgba, int width, int height, const GlyphImage& image, in
 }
 
 int drawText(uint8_t* rgba, int width, int height, Font& font, std::string_view utf8, int x, int baseline, uint32_t color) {
-    std::vector<PlacedGlyph> glyphs;
-    const int total = font.place(utf8, glyphs);
-    for (const PlacedGlyph& g : glyphs) {
+    const std::shared_ptr<const Line> line = font.line(utf8);
+    for (const PlacedGlyph& g : line->glyphs) {
         if (x + g.x > width + 4096 || x + g.x + g.advance < -4096) continue;  // far outside
-        drawGlyph(rgba, width, height, g.font->image(g.glyph, color), x + g.x, baseline, color);
+        drawGlyph(rgba, width, height, g.font->image(g.glyph, color), x + g.x, baseline - g.up, color);
     }
-    return total;
+    return line->width;
 }
 
 }  // namespace ww::text

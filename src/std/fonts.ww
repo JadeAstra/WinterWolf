@@ -10,17 +10,21 @@
 //   canvas.drawString("Hello", 10, 10 + font.ascent)
 //   page.save("hello.png")
 //
-// Measuring and drawing go by one rule. A character's width is its width in the font, scaled
-// to the size and rounded to a whole pixel; a text's width is the sum of its characters'
-// widths; and each character is drawn where the widths before it add up to. So width("abc")
-// is exactly where "abc" ends when drawn, and a caret placed by measuring sits on the text.
+// Measuring and drawing go by one rule. A line's letters are first shaped: the font says which
+// of its glyphs stand for them, side by side, which pairs are nearer to each other than their
+// widths say (kerning), and which letters join or stand on each other. A glyph's width is then
+// scaled to the size and rounded to a whole pixel, and a line's width is their sum: width("abc")
+// is exactly where "abc" ends when drawn. A part of a line may be wider or narrower alone, so
+// for a place inside a line ask for the line's: offsets, or a LineLayout, which also knows text
+// that runs from right to left.
 //
 // On a dense screen a font is made with a scale (1.5, 2): its numbers are then in the
 // screen's own pixels, which is where the rounding has to happen, and a size in the units
 // the layout works in is the number divided by the scale.
 //
-// What it does not do yet: scripts whose letters join or reorder (Arabic, Devanagari),
-// right-to-left text, and marks placed on other letters. One character is one glyph.
+// Every script is shaped, and Hebrew and Arabic run from the right (Unicode's rules for
+// direction, UAX #9). What it does not do yet: lines from top to bottom, and finding the words
+// of Thai, Lao, Khmer and Burmese, which are written without spaces.
 
 // Inside WinterWolf: the work is done by the built-in __text (src/text).
 
@@ -258,16 +262,17 @@ class Font {
   fun capHeight(scale : Number) : int => engineAt(scale).capHeight
 
   // The width of `text`, a string or a char, in layout units, or with `scale` in the pixels of
-  // a screen with that many to a unit: the sum of its characters' widths, and so where it ends
-  // when drawn.
+  // a screen with that many to a unit: where it ends when drawn.
   view fun width(text : string | char, scale : Number = 1) : int => text is char ? engineAt(scale).charWidth(text) : engineAt(scale).width(text)
 
   // A line of text as a Path (N3), as Java's GlyphVector.getOutline: its glyphs' outlines, the
   // start of its baseline at (`x`, `y`), in units; placed as the font places them at `scale`
   // pixels to a unit. What a canvas fills to draw text through a transform; a colour glyph (an
-  // emoji) gives its shape, in one colour.
-  fun outline(text : string, x : Number = 0, y : Number = 0, scale : Number = 1) : Path {
-    val data = __text.textOutline(engineHandle(scale), text) as List<Number>
+  // emoji) gives its shape, in one colour. With `from` and `to` only the characters from one up to
+  // the other, where they stand in the whole.
+  fun outline(text : string | LineLayout, x : Number = 0, y : Number = 0, scale : Number = 1, from : int = 0, to : int = int.maxValue) : Path {
+    val data = (text is LineLayout ? __text.textOutline(engineHandle(scale), text.text, from, to, text.direction.ordinal, text.tabPixels(scale), text.objectPixels(scale))
+                                   : __text.textOutline(engineHandle(scale), text, from, to, TextDirection.byText.ordinal, 0, 0)) as List<Number>
     val s = scale.toFloat()
     val ox = x.toFloat()
     val oy = y.toFloat()
@@ -296,9 +301,12 @@ class Font {
     }
     return path
   }
-  // Where each character of `text` starts and where the last one ends, in layout units or with
-  // `scale` in that screen's pixels: one number more than it has characters, the first 0.
-  //   font.offsets("abc")   [0, font.width("a"), font.width("ab"), font.width("abc")]
+  // The room the text before each character of `text` takes and that of all of it, in the order
+  // it is read, in layout units or with `scale` in that screen's pixels: one number more than it
+  // has characters, the first 0 and the last its width. In a line that runs from left to right
+  // it is where each character starts. (Letters that join into one glyph share its width, and a
+  // mark on a letter takes none.) For text that may run from the right, see LineLayout.
+  //   font.offsets("abc")   [0, where b starts, where c starts, font.width("abc")]
   fun offsets(text : string | char, scale : Number = 1) : List<int> => engineAt(scale).offsets(text)
 
   // The lines a paragraph breaks into at `width`, as text is laid out (M10): measured in one call
@@ -307,13 +315,24 @@ class Font {
   // Chinese, Japanese and Korean characters, never before a closing mark (, . ! ? ) and their
   // wide forms); a line break in the text always breaks. The spaces a line ends with hang past
   // its width. A word wider than a line is left whole unless `breakWords` says to break it
-  // between its characters, as CSS's overflow-wrap: break-word does. An empty text is one empty
-  // line.
+  // between its characters, as CSS's overflow-wrap: break-word does. Thai, Lao, Khmer and
+  // Burmese, whose words have no spaces between them, break between any two letters where
+  // there is no better place. No line starts with a mark that belongs on the letter before it.
+  // An empty text is one empty line.
   //
   //   for (line in font.breakLines(text, 300)) { canvas.drawString(text[line.start ..< line.end], 0, y); y += font.lineHeight }
   fun breakLines(text : string, width : Number, scale : Number = 1, breakWords : bool = false) : List<TextLine> {
     val off = offsets(text, scale)
     val n = text.size
+    // The places a line may start; null where it may at every character.
+    val stops = __text.clusters(text) as List<int>?
+    // The width of a line by itself, which is as it is drawn: letters may stand nearer to each
+    // other, or join otherwise, than in the whole text.
+    fun line(from : int, to : int, ink : int) : TextLine => TextLine(from, to, from == 0 and ink == n ? off[n] : engineAt(scale).width(text[from ..< ink]))
+    fun isStop(at : int) : bool {
+      if (stops == null) { return true }
+      return stops[__lastUpTo(stops, at)] == at
+    }
     val limit = width.toFloat()
     val lines : List<TextLine> = []
     var start = 0
@@ -324,13 +343,13 @@ class Font {
     while (true) {
       if (i >= n) {
         val ink = __inkEnd(text, start, n)
-        lines.add(TextLine(start, n, off[ink] - off[start]))
+        lines.add(line(start, n, ink))
         break
       }
       val c = text[i]
       if (c == '\n') {
         val ink = __inkEnd(text, start, i)
-        lines.add(TextLine(start, i, off[ink] - off[start]))
+        lines.add(line(start, i, ink))
         start = i + 1
         i = start
         breakAt = -1
@@ -347,21 +366,25 @@ class Font {
         continue
       }
       // The line may break before a wide character, unless what comes is a closing mark.
-      if (i > start and (__isWide(c) or __isWide(text[i - 1])) and !__noBreakBefore(c) and !__isSpace(text[i - 1])) {
+      if (i > start and (__isWide(c) or __isWide(text[i - 1])) and !__noBreakBefore(c) and !__isSpace(text[i - 1]) and isStop(i)) {
         breakAt = i
         inkEnd = i
       }
       if (off[i + 1] - off[start] > limit and i > start) {
         if (breakAt > start) {
-          lines.add(TextLine(start, breakAt, off[inkEnd] - off[start]))
+          lines.add(line(start, breakAt, inkEnd))
           start = breakAt
           i = start
           breakAt = -1
           continue
         }
-        if (breakWords) {
-          lines.add(TextLine(start, i, off[i] - off[start]))
-          start = i
+        // Between letters, but not between a letter and its mark: the last place that fits.
+        var at = i
+        while (at > start and !isStop(at)) { at -= 1 }
+        if (at > start and (breakWords or (__isUnspaced(text[at]) and __isUnspaced(text[at - 1])))) {
+          lines.add(line(start, at, at))
+          start = at
+          i = at
           breakAt = -1
           continue
         }
@@ -418,7 +441,7 @@ class Font {
     return found
   }
   private cache var lastEngine : TextFont? = null
-  internal fun engineHandle(scale : Number) : int => engineAt(scale).handle
+  internal view fun engineHandle(scale : Number) : int => engineAt(scale).handle
 }
 
 // The engine fonts made, by what they were asked for, for every Font asked for in the same way.
@@ -436,12 +459,251 @@ fun __inkEnd(text : string, from : int, to : int) : int {
 }
 // A space a line may break after: a space, a tab, an ideographic space, a zero-width space.
 fun __isSpace(c : char) : bool => c == ' ' or c == '\t' or c.code == 0x3000 or c.code == 0x200B
+// Which way a line of text runs: from its left end, from its right end as Hebrew and Arabic do,
+// or as its first letter that has a direction says.
+enum TextDirection { leftToRight, rightToLeft, byText }
+
+// Where in a list that rises from 0 the last number is that is no more than `index`.
+fun __lastUpTo(all : view List<int>, index : int) : int {
+  var lo = 0
+  var hi = all.size - 1
+  while (lo < hi) {
+    val mid = (lo + hi + 1) / 2
+    if (all[mid] <= index) { lo = mid } else { hi = mid - 1 }
+  }
+  return lo
+}
+
+// A line of text laid out: where its parts are, which for right-to-left and joined scripts is not
+// the order and the widths of its characters. Places in the text count its characters from its
+// start; places in the line are from its left end, in layout units, or with `scale` in the pixels
+// of a screen with that many to a unit.
+//
+//   val line = LineLayout("price: מחיר 12", font)
+//   canvas.drawString(line, 10, y)
+//   canvas.fillRect(10 + line.caretX(at), y - font.ascent, 1, font.lineHeight)    // a caret
+//   for (s in line.spans(from, to)) { ... }                                       // a selection
+//   caret = line.indexAt(event.x - 10)                                            // a click
+class LineLayout {
+  static {
+    // Which way a line runs that does not say, by its first letter that has a direction: what a
+    // paragraph's lines are all given, so that one starting in the other script runs as the rest.
+    fun directionOf(text : string) : TextDirection => __text.runsLeft(text) ? TextDirection.rightToLeft : TextDirection.leftToRight
+  }
+  // The text of the line.
+  val text : string
+  // The font it is measured and drawn in.
+  val font : Font
+  // The direction asked for.
+  val direction : TextDirection
+  // How many pixels of the screen measured for make one layout unit.
+  val scale : Number
+  // The room each tab takes; with 0 a tab takes none and is not drawn, as other control characters.
+  val tabWidth : int
+  // The room each object takes that stands among the letters as U+FFFC (a picture, say), left empty
+  // for it; with 0 the character is drawn as the font has it.
+  val objectWidth : int
+
+  fun init(text : string, font : Font = Font(Font.sansSerif), direction : TextDirection = TextDirection.byText, scale : Number = 1, tabWidth : int = 0,
+           objectWidth : int = 0) {
+    this.text = text
+    this.font = font
+    this.direction = direction
+    this.scale = scale
+    this.tabWidth = tabWidth
+    this.objectWidth = objectWidth
+  }
+
+  // What the engine has of it, asked for once: [width, whether it runs left, stops or null,
+  // caret places, starts or null, ends or null].
+  private cache var laid : view List<any?>? = null
+  private view fun laidOut() : view List<any?> {
+    val kept = laid
+    if (kept != null) { return kept }
+    val made = __text.lineOf(font.engineHandle(scale), text, direction.ordinal, tabWidth, objectWidth) as List<any?>
+    if (__parallel.owns(this)) { laid = made }
+    return made
+  }
+
+  // How wide it is: where it ends when drawn.
+  val width : int
+    get() => laidOut()[0] as int
+  // Whether the line itself runs from right to left.
+  val isRightToLeft : bool
+    get() => direction == TextDirection.byText ? __text.runsLeft(text) : direction == TextDirection.rightToLeft
+  // Each character's level by Unicode's rules for direction (UAX #9): even ones run left to
+  // right, odd ones right to left.
+  val levels : List<int>
+    get() => __text.levels(text, direction.ordinal).drop(1)
+  // The places a caret may stand: the starts of the text's clusters (UAX #29) and its end. A
+  // letter with its marks, and an emoji of several characters, have no place inside them.
+  val stops : List<int>
+    get() => stopsKept()?.toList() ?: (0 .. text.size).toList()
+  private cache var stopsAsked = false
+  private cache var stopsFound : view List<int>? = null
+  // Null where every character is one, as mostly.
+  private view fun stopsKept() : view List<int>? {
+    if (stopsAsked) { return stopsFound }
+    val found = __text.clusters(text) as List<int>?
+    if (__parallel.owns(this)) {
+      stopsFound = found
+      stopsAsked = true
+    }
+    return found
+  }
+  // `index` if a caret may stand there, else the last place before it where one may; kept within the text.
+  view fun stopAt(index : int) : int {
+    val at = index.coerceIn(0, text.size)
+    val all = stopsKept()
+    return all == null ? at : all[__lastUpTo(all, at)]
+  }
+  // The place a caret may stand before `index`, or 0, and
+  view fun stopBefore(index : int) : int => index <= 0 ? 0 : stopAt(index - 1)
+  // the one after it, or the text's end.
+  view fun stopAfter(index : int) : int {
+    val all = stopsKept()
+    if (all == null) { return (index + 1).coerceIn(0, text.size) }
+    return all[Math.min(__lastUpTo(all, index.coerceIn(0, text.size)) + 1, all.size - 1)]
+  }
+
+  // Where a caret is drawn that stands before the character at `index`, or at the end. Where text
+  // of two directions meets it stands at the one running as the line does.
+  view fun caretX(index : int) : int {
+    val made = laidOut()
+    val xs = made[3] as List<int>
+    val all = made[2] as List<int>?
+    val at = index.coerceIn(0, text.size)
+    return xs[all == null ? at : __lastUpTo(all, at)]
+  }
+  // Where the characters from `from` up to `to` are, from the left: one piece, or several where
+  // directions mix. Pieces that touch are one.
+  view fun spans(from : int, to : int) : List<TextSpan> {
+    val made = laidOut()
+    val xs = made[3] as List<int>
+    val all = made[2] as List<int>?
+    val a = from.coerceIn(0, text.size)
+    val b = to.coerceIn(a, text.size)
+    if (a == b) { return [] }
+    val first = all == null ? a : __lastUpTo(all, a)
+    var last = all == null ? b : __lastUpTo(all, b)
+    if (all != null and all[last] < b) { last += 1 }     // a cluster is taken whole
+    val starts = made[4] as List<int>?
+    if (starts == null) { return [TextSpan(xs[first], xs[last])] }
+    val ends = made[5] as List<int>
+    val out : List<TextSpan> = []
+    for (i in first ..< last) {
+      val left = Math.min(starts[i], ends[i])
+      val right = Math.max(starts[i], ends[i])
+      if (left == right) { continue }
+      val before = out.isEmpty() ? null : out.last()
+      if (before != null and before.right == left) { out[out.size - 1] = TextSpan(before.left, right) }
+      else if (before != null and before.left == right) { out[out.size - 1] = TextSpan(left, before.right) }
+      else { out.add(TextSpan(left, right)) }
+    }
+    val sorted = out.sortedBy { it.left }
+    val joined : List<TextSpan> = []
+    for (s in sorted) {
+      if (joined.isNotEmpty() and joined.last().right == s.left) { joined[joined.size - 1] = TextSpan(joined.last().left, s.right) }
+      else { joined.add(s) }
+    }
+    return joined
+  }
+
+  // The stops in the order their carets are in, from the left; null where that is their own.
+  private cache var orderKept : List<int>? = null
+  private view fun order() : List<int>? {
+    val made = laidOut()
+    if (made[4] == null) { return null }
+    val kept = orderKept
+    if (kept != null) { return kept }
+    val xs = made[3] as List<int>
+    val turned = made[1] as bool
+    val found = (0 ..< xs.size).toList().sortedWith { a, b -> xs[a] != xs[b] ? xs[a] - xs[b] : (turned ? b - a : a - b) }
+    if (__parallel.owns(this)) { orderKept = found }
+    return found
+  }
+  // The place in the text whose caret is nearest to `x`; of two as near, the one to its left.
+  view fun indexAt(x : Number) : int {
+    val made = laidOut()
+    val xs = made[3] as List<int>
+    val all = made[2] as List<int>?
+    val turned = order()
+    var lo = 0
+    var hi = xs.size - 1
+    while (lo < hi) {                     // the first caret at or after `x`
+      val mid = (lo + hi) / 2
+      if (xs[turned == null ? mid : turned[mid]] < x) { lo = mid + 1 } else { hi = mid }
+    }
+    if (lo > 0 and x - xs[turned == null ? lo - 1 : turned[lo - 1]] <= xs[turned == null ? lo : turned[lo]] - x) { lo -= 1 }
+    val stop = turned == null ? lo : turned[lo]
+    return all == null ? stop : all[stop]
+  }
+  // The place whose caret is the next to the right of the one at `index`, or to its left: what an
+  // arrow key goes to. Null at that end of the line.
+  view fun beside(index : int, right : bool) : int? {
+    val made = laidOut()
+    val all = made[2] as List<int>?
+    val at = index.coerceIn(0, text.size)
+    val stop = all == null ? at : __lastUpTo(all, at)
+    val turned = order()
+    val next = (turned == null ? stop : turned.indexOf(stop)) + (right ? 1 : -1)
+    if (next < 0 or next >= (made[3] as List<int>).size) { return null }
+    val found = turned == null ? next : turned[next]
+    return all == null ? found : all[found]
+  }
+
+  // The room the text before each character takes, in the order it is read, and that of all of
+  // it: what a line is broken by. As font.offsets, with this line's direction, tabs and objects.
+  fun offsets() : List<int> => __text.offsets(font.engineHandle(scale), text, direction.ordinal, tabWidth, objectWidth)
+
+  // The glyphs the font has for it, in the order they are drawn, from the left: what a program
+  // that draws or writes text itself needs, as Java's GlyphVector gives.
+  val glyphs : List<LineGlyph>
+    get() {
+      val all = __text.lineGlyphs(font.engineHandle(scale), text, direction.ordinal, tabWidth, objectWidth) as List<int>
+      val faces : Map<int, Typeface> = {:}
+      return (0 ..< all.size / 6).toList().map { i ->
+        val at = i * 6
+        val face = faces[all[at]] ?: Typeface(all[at])
+        faces[all[at]] = face
+        LineGlyph(face, all[at + 1], all[at + 2], all[at + 3], all[at + 4], all[at + 5])
+      }
+    }
+
+  // The room of a tab and of an object in the pixels of a canvas with `scale` of them to a unit:
+  // as they are where that is the scale measured for.
+  view fun tabPixels(scale : Number) : int => scale == this.scale ? tabWidth : Math.round(tabWidth * scale / this.scale.toFloat()).toInt()
+  // The same of `objectWidth`: the room of each U+FFFC at `scale`.
+  view fun objectPixels(scale : Number) : int => scale == this.scale ? objectWidth : Math.round(objectWidth * scale / this.scale.toFloat()).toInt()
+
+  // The line's text, in its font, in "LineLayout(...)".
+  override fun toString() : string => "LineLayout($text, $font)"
+}
+
+// One glyph of a line of text: its number in the typeface it is from (the font's own, or another's
+// for a character the font lacks), where it is drawn from the line's left end, `up` above the
+// baseline (a mark on a letter), how far it moves what comes after it, and the first character of
+// the text it stands for.
+data LineGlyph(val typeface : Typeface, val glyph : int, val x : int, val up : int, val advance : int, val character : int)
+
+// A piece of a line of text, from its left edge to its right.
+value TextSpan(val left : int, val right : int) {
+  // How wide it is.
+  val width : int
+    get() => right - left
+}
+
 // A character of the scripts written without spaces, between any two of which a line may break:
 // Chinese, Japanese kana, Korean, and their punctuation and wide forms.
 fun __isWide(c : char) : bool {
   val k = c.code
   return (k >= 0x2E80 and k <= 0x9FFF) or (k >= 0xAC00 and k <= 0xD7AF) or (k >= 0xF900 and k <= 0xFAFF) or (k >= 0xFF00 and k <= 0xFFEF) or
          (k >= 0x20000 and k <= 0x3FFFF)
+}
+// Thai, Lao, Burmese and Khmer: words without spaces between them, which take a dictionary to find.
+fun __isUnspaced(c : char) : bool {
+  val k = c.code
+  return k >= 0x0E00 and ((k <= 0x0EFF) or (k >= 0x1000 and k <= 0x109F) or (k >= 0x1780 and k <= 0x17FF))
 }
 // A mark that closes what comes before it, which a line never starts with.
 fun __noBreakBefore(c : char) : bool => ",.;:!?)]}%".contains(c) or "、。，．・：；？！ー）」』】〕〉》ゝゞヽヾぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶ".contains(c)

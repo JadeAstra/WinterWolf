@@ -317,6 +317,28 @@ uint32_t compose(uint32_t a, uint32_t b) {
 
 }  // namespace
 
+uint8_t canonicalClass(uint32_t c) { return c < 0x300 ? 0 : combiningClass(c); }
+uint32_t canonicalJoined(uint32_t a, uint32_t b) { return compose(a, b); }
+std::u32string codePoints(const std::string& s) { return fromUtf8(s); }
+
+bool canonicalParts(uint32_t c, uint32_t& a, uint32_t& b) {
+    b = 0;
+    if (c < 0xC0) return false;
+    if (c >= kSBase && c < kSBase + kSCount) {
+        const uint32_t s = c - kSBase, tail = s % kTCount;
+        a = tail != 0 ? c - tail : kLBase + s / kNCount;
+        b = tail != 0 ? kTBase + tail : kVBase + (s % kNCount) / kTCount;
+        return true;
+    }
+    const auto* end = std::end(unicode_norm::kNormDecomposition);
+    const auto* f = std::lower_bound(std::begin(unicode_norm::kNormDecomposition), end, c,
+                                     [](const unicode_norm::Decomposition& e, uint32_t x) { return e.c < x; });
+    if (f == end || f->c != c || f->compat || f->count == 0) return false;
+    a = unicode_norm::kNormChars[f->first];
+    if (f->count > 1) b = unicode_norm::kNormChars[f->first + 1];
+    return true;
+}
+
 std::u32string normalize(const std::u32string& s, bool compose_, bool compat) {
     // Decomposed, then each run of characters whose class is not 0 put in order of class (a sort
     // that keeps the order of those of one class).

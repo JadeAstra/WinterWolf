@@ -3,7 +3,7 @@
 What `tests/remote` holds, a folder of it to each heading below: all of it downloaded, none of it kept
 in the repository (`.gitignore` leaves the folder out), so none of its licences ask anything of the
 repository; each is named for whoever downloads it. `ww tools/tests/fetch.ww` fetches it, about
-87 MB, from the fixed commits named below, each file checked against its SHA-256 in
+94 MB, from the fixed commits named below, each file checked against its SHA-256 in
 `tools/tests/sources.json` (or its git object name, for wpt/); `ww tools/tests/fetch.ww --check` says what is missing. The test runner
 stops at once, naming fetch.ww, while any of it is missing. New test data from another project goes
 there, and into `sources.json` and this file, never into a commit. None of it is part of ww.exe.
@@ -113,11 +113,15 @@ until Unicode 17 (2026-12-11); kept to see what changed. Under the Unicode Licen
 
 ## ucd-17.0.0/
 
-The same seven files of the Unicode Character Database 17.0.0
-(https://www.unicode.org/Public/17.0.0/ucd/), unchanged. Not read by the tests:
-`tools/unicode/make.ww` and `make_names.ww` make WinterWolf's own Unicode tables
-(`src/unicode_data.inc`, `src/unicode_names.inc`, which are kept) from them. And `PropertyAliases.txt` and `PropertyValueAliases.txt`, which `tools/lykos/regexp-names.ww` makes
-the names a Lykos regular expression's `\p{...}` may give from. Under the Unicode License v3,
+Files of the Unicode Character Database 17.0.0 (https://www.unicode.org/Public/17.0.0/ucd/),
+unchanged; `tools/tests/sources.json` lists them. WinterWolf's own tables, which are kept, are made
+from them: `tools/unicode/make.ww` and `make_names.ww` make `src/unicode_data.inc` and
+`src/unicode_names.inc`, `make_text.ww` makes `src/text/text_unicode.inc` (scripts, direction,
+joining, clusters and the kinds of letters in the Indic and other scripts, which the text engine
+shapes by), and `tools/lykos/regexp-names.ww` the names a Lykos regular expression's `\p{...}`
+may give, from `PropertyAliases.txt` and `PropertyValueAliases.txt`. `tools/shaping/make_font.py`
+makes a test font from two. Two are read by a test: `BidiCharacterTest.txt` and
+`auxiliary/GraphemeBreakTest.txt`, by `tests/text_direction.ww`. Under the Unicode License v3,
 `LICENSE-Unicode.txt` at the root of this repository.
 
 ## cldr-48/

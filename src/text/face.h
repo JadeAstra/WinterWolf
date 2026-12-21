@@ -14,6 +14,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -114,6 +115,7 @@ struct CffFont;        // cff.cpp
 struct Variations;     // variation.cpp
 struct ColorTables;    // color.cpp
 struct BitmapGlyphs;   // bitmaps.cpp
+class Layout;          // layout.cpp
 
 class Face {
 public:
@@ -149,6 +151,9 @@ public:
     // The glyph for a character; 0, the "missing" glyph, if the font has none.
     int glyphIndex(uint32_t codepoint) const;
     bool has(uint32_t codepoint) const { return glyphIndex(codepoint) != 0; }
+    // The glyph for a character with a variation selector after it; 0 if the font has none of
+    // its own for the two together.
+    int variantIndex(uint32_t codepoint, uint32_t selector) const;
 
     // -- Measurements, in the font's units --
     int unitsPerEm() const { return unitsPerEm_; }
@@ -178,6 +183,8 @@ public:
     const std::shared_ptr<const FontData>& data() const { return owned_; }
     // Where a table is in the file; false if the font has none of that name.
     bool table(uint32_t name, size_t& offset, size_t& length) const;
+    // The tables for choosing and placing glyphs, read when first asked for.
+    const Layout& layout() const;
     const ColorTables* color() const { return color_.get(); }
     const BitmapGlyphs* bitmaps() const { return bitmaps_.get(); }
     // Whether it has glyphs with colours of their own (emoji), of either kind.
@@ -207,13 +214,15 @@ private:
     bool longLoca_ = false;
     int ascent_ = 0, descent_ = 0, lineGap_ = 0, xHeight_ = 0, capHeight_ = 0;
     size_t glyf_ = 0, glyfLength_ = 0, loca_ = 0, hmtx_ = 0, hmtxLength_ = 0;
-    size_t cmap4_ = 0, cmap12_ = 0, cmap13_ = 0, cmap6_ = 0, cmap0_ = 0;
+    size_t cmap4_ = 0, cmap12_ = 0, cmap13_ = 0, cmap6_ = 0, cmap0_ = 0, cmap14_ = 0;
 
     std::vector<Axis> axes_;
     std::unique_ptr<CffFont> cff_;
     std::unique_ptr<Variations> variations_;
     std::unique_ptr<ColorTables> color_;
     std::unique_ptr<BitmapGlyphs> bitmaps_;
+    mutable std::once_flag layoutOnce_;
+    mutable std::unique_ptr<Layout> layout_;
 
     friend struct Variations;
 };

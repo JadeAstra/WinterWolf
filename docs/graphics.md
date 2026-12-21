@@ -126,17 +126,46 @@ the size.
 | `ascent`, `descent`, `leading`, `lineHeight` | the line: above the baseline, below it, between lines, and all three |
 | `xHeight`, `capHeight` | the height of a small letter and of a capital |
 | `width(text)`, `width(c)` | by the rule below |
-| `offsets(text)` | where each character starts and where the last ends |
+| `offsets(text)` | the room the text before each character takes, and that of all of it |
+| `breakLines(text, width)` | the lines a paragraph breaks into |
 | `width(text, scale)`, `offsets(text, scale)`, `ascent(scale)`, `descent(scale)`, `leading(scale)`, `lineHeight(scale)` | the same in a dense screen's pixels |
 | `typefaceFor(character)` | the typeface a character is drawn from |
 | `name`, `size`, `isBold`, `isItalic`, `family`, `fontName`, `typeface`, `weight` | what was asked for, and what it turned out to be |
 
-**Measuring and drawing go by one rule.** A character's width is its width in the font,
-scaled to the size and rounded to a whole pixel. A text's width is the sum of its
-characters' widths, and each character is drawn where the widths before it add up to. So
-`width("abc")` is exactly where `"abc"` ends when drawn, `offsets(text)` are exactly where
-its characters start, and a caret placed by measuring sits on the text. Nothing is nudged
-between particular pairs of letters (no kerning) and letters are not joined into ligatures.
+**Every script is drawn as it is written.** A line's letters are first *shaped*: the font says
+which of its glyphs stand for them side by side (Arabic's joined forms, the conjuncts of the
+Indic scripts, `ffi` in one where the font has it, a family emoji of several characters), which
+pairs stand nearer than their widths say ("AV": kerning), and where marks stand on their
+letters. Hebrew, Arabic and the others written so run from the right, and a line of both
+directions is put in order by Unicode's rules (UAX #9), by its first letter that has a
+direction. It is all WinterWolf's own code, and gives the glyphs and places the rest of the
+world's programs give (`tests/text_shape.ww`).
+
+**Measuring and drawing go by one rule.** A glyph's width is what the font gives it, scaled to
+the size and rounded to a whole pixel. A line's width is the sum of its glyphs', and each is
+drawn where the widths before it add up to. So `width("abc")` is exactly where `"abc"` ends when
+drawn. A part of a line may be wider or narrower alone than in the line, so for places inside a
+line ask for the line's own: `offsets(text)`, or a `LineLayout`.
+
+**A line laid out** is a `LineLayout(text, font)`: where its characters are, which way it runs,
+and what a caret, a selection and a click need.
+
+```ww
+val line = LineLayout("price: מחיר 12", font)
+canvas.drawString(line, x, y)
+line.caretX(4)                    // where a caret before the 4th character stands
+line.spans(3, 9)                  // where those characters are: several pieces in mixed text
+line.indexAt(event.x - x)         // the place in the text nearest to a click
+line.beside(4, right = true)      // where the right arrow goes: past a letter with its marks in one step
+line.stops                        // every place a caret may stand
+```
+
+`direction` says which way it runs where its first letter should not decide
+(`LineLayout.directionOf(paragraph)` for each line of a paragraph), `tabWidth` how much room a
+tab takes, `objectWidth` how much is left for a picture that stands among the letters as U+FFFC,
+and `scale` is as below. `glyphs` lists the glyphs for a program that draws or writes text itself.
+`canvas.drawString(line, x, y, from, to)` draws only some of its characters, where they stand in
+the whole: that is how a line is drawn in several colours with its letters still joined.
 
 **On a dense screen** the rule is kept in the screen's own pixels, given the scale:
 `font.width(text, scale = 2)`. At 2x a character may be 13 pixels wide, which is 6.5 of the

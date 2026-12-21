@@ -320,7 +320,8 @@ canvas, with the meanings they have in Java:
 | `drawLine(x1, y1, x2, y2)` | both ends covered |
 | `drawPolyline`, `drawPolygon`, `fillPolygon(xs, ys, n = xs.size)` | through the points of two lists; wide lines join round, each pixel covered once |
 | `fillArc`, `drawArc(x, y, w, h, startAngle, arcAngle)` | a slice of the oval, or the curve of its outline, as Java's: degrees, 0 at three o'clock, counter-clockwise |
-| `drawString(text, x, y)` | starting at `x` with the baseline at `y`; returns the width |
+| `drawString(text, x, y)` | its left end at `x`, the baseline at `y`; returns the width |
+| `drawString(line, x, y, from, to)` | a `LineLayout`, or the characters of a text from one up to another, where they stand in the whole |
 | `draw(picture, x, y)`, `draw(picture, x, y, w, h, alpha = 1.0)` | an `Image` or a `Surface`, at its size or scaled, as see-through as `alpha` |
 | `drawPart(picture, sx, sy, sw, sh, x, y, w, h)` | a part of one, given in its own pixels |
 | `draw(shape)`, `fill(shape)` | a `Rect`, an `Oval`, an `Arc` or a `Line` |

@@ -79,7 +79,8 @@ public:
     // Any outline, in pixels with y growing downwards, filled (an arc, a wide line; M8).
     void shape(const text::Path& downward, uint32_t rgba, text::FillRule rule = text::FillRule::NonZero);
     // A line of text with its start at x and its baseline at y. Returns its width.
-    int text(text::Font& font, std::string_view utf8, int x, int baseline, uint32_t rgba);
+    // `from` and `to`: only the characters from one up to the other, where they stand in it.
+    int text(const text::Line& line, int x, int baseline, uint32_t rgba, uint32_t from = 0, uint32_t to = UINT32_MAX);
     // Another surface, or a part of it, drawn into a rectangle, as see-through as `alpha` says.
     void image(int source, float srcLeft, float srcTop, float srcRight, float srcBottom, float left, float top, float right, float bottom, float alpha);
 

@@ -231,7 +231,8 @@ class TextArea : Content, ScrollAware, ContextMenuProvider, TextEditable, TextCo
 
   private fun measureLine(fm : view TextUnits, text : string, starts : view List<int>, i : int) : int {
     val end = i + 1 < starts.size ? starts[i + 1] - 1 : text.size
-    return fm.stringWidth(shown(text[starts[i]..<end]))
+    val line = text[starts[i]..<end]
+    return line.indexOf('\t') < 0 ? fm.stringWidth(line) : fm.line(line, tabWidth = fm.charWidth(' ') * tabWidth).width
   }
 
   private fun lineWidths() : List<int> {
@@ -263,39 +264,45 @@ class TextArea : Content, ScrollAware, ContextMenuProvider, TextEditable, TextCo
     return lineW
   }
 
-  // Where the caret goes in the text from `a` to `b` (within one line), from the x of `a`: one
-  // measuring call, kept for the last stretch asked about, which is most often the row clicked or
-  // moved along again.
-  private var placesA = -1
-  private var placesB = -1
-  private var placesRevision = -1
-  private var placesFont : Font? = null
-  private var placesScale : Number = 0
-  private var placesKept : List<int> = [0]
-  private fun placesIn(a : int, b : int) : List<int> {
-    val scale = Jade.layoutScale
-    if (a == placesA and b == placesB and placesRevision == model.revision and placesFont === font and placesScale == scale) { return placesKept }
+  // Which way the line holding `offset` runs: each of its rows runs so, whatever its own first
+  // letter is.
+  private fun directionAt(offset : int) : TextDirection {
+    val text = model.text
+    return LineLayout.directionOf(text[TextNav.lineStart(text, offset)..<TextNav.lineEnd(text, offset)])
+  }
+  // The text from `a` up to `b`, within one line, laid out, a tab as four spaces.
+  private fun laidOut(a : int, b : int) : MeasuredLine {
     val fm = metrics(font)
-    val part = model.text[a..<b]
-    var xs = fm.offsets(part)
-    if (part.indexOf('\t') >= 0) {
-      // A tab as four spaces: everything after it moves on by the difference.
-      val tabW = fm.charWidth(' ') * tabWidth
-      val moved = [0]
-      var extra = 0
-      for (i in 0 ..< part.size) {
-        if (part[i] == '\t') { extra += tabW - (xs[i + 1] - xs[i]) }
-        moved.add(xs[i + 1] + extra)
-      }
-      xs = moved
-    }
-    placesA = a
-    placesB = b
-    placesRevision = model.revision
-    placesFont = font
-    placesScale = scale
-    placesKept = xs
-    return xs
+    return fm.line(model.text[a..<b], directionAt(a), fm.charWidth(' ') * tabWidth)
+  }
+
+  // The row last asked about, which is most often the one clicked or moved along again.
+  private var rowKept : MeasuredLine? = null
+  private var rowKeptAt = TextRow(-1, -1)
+  private var rowKeptRevision = -1
+  private fun line(row : TextRow) : MeasuredLine {
+    val kept = rowKept
+    if (kept != null and row == rowKeptAt and rowKeptRevision == model.revision and kept.layout.font === font and kept.layout.scale == Jade.layoutScale) { return kept }
+    val made = laidOut(row.start, row.end)
+    rowKept = made
+    rowKeptAt = row
+    rowKeptRevision = model.revision
+    return made
+  }
+  // Where a row's left end is, from the text's: 0, or for one that runs from right to left, so
+  // that it ends at the right of the widest line and of the area, `width` wide.
+  private fun rowLeft(row : TextRow, width : int) : int {
+    if (!line(row).isRightToLeft) { return 0 }
+    val room = Math.max(width - areaPad * 2, 1)
+    return Math.max((wrap ? room : Math.max(room, maxRowWidth())) - line(row).width, 0)
+  }
+  // Where the caret at `offset` of a row is, from the text's left end.
+  private fun caretX(row : TextRow, offset : int, width : int) : int => rowLeft(row, width) + line(row).caretX(offset - row.start)
+  // Where the characters from `a` up to `b` of a row are, from the text's left end.
+  private fun spans(row : TextRow, a : int, b : int, width : int) : List<TextSpan> {
+    val left = rowLeft(row, width)
+    val found = line(row).spans(a - row.start, b - row.start)
+    return left == 0 ? found : found.map { TextSpan(it.left + left, it.right + left) }
   }
 
   // ---- Rows ----
@@ -334,7 +341,7 @@ class TextArea : Content, ScrollAware, ContextMenuProvider, TextEditable, TextCo
   }
 
   // The widest line, for how far it scrolls sideways.
-  private fun maxRowWidth(width : int, rowRanges : view List<TextRow>) : int {
+  private fun maxRowWidth() : int {
     val widths = lineWidths()
     return widths.isEmpty() ? 0 : widths.max()
   }
@@ -349,7 +356,8 @@ class TextArea : Content, ScrollAware, ContextMenuProvider, TextEditable, TextCo
 
   // Each line wrapped where a row would be too wide: at the last space or tab that fits, or in
   // the middle of a word too long for a row. A line that fits is one row, known from its width;
-  // in one that does not, where each row overflows is found by halving its caret places.
+  // in one that does not, where each row overflows is found by halving the room its characters
+  // take as they are read.
   private fun wrappedRows(width : int) : List<TextRow> {
     val avail = Math.max(width - areaPad * 2, 1)
     val text = model.text
@@ -362,7 +370,8 @@ class TextArea : Content, ScrollAware, ContextMenuProvider, TextEditable, TextCo
         out.add(line)
         continue
       }
-      val xs = placesIn(line.start, line.end)
+      val laid = laidOut(line.start, line.end)
+      val xs = laid.offsets()
       val base = line.start
       var s = line.start
       val end = line.end
@@ -374,8 +383,10 @@ class TextArea : Content, ScrollAware, ContextMenuProvider, TextEditable, TextCo
           val mid = (lo + hi) / 2
           if (xs[mid - base] - xs[s - base] > avail) { hi = mid } else { lo = mid + 1 }
         }
-        // A character alone too wide still goes on the row.
-        val over = Math.max(lo - 1, s + 1)
+        // A letter alone too wide still goes on the row, with its marks. (A mark takes no room, so
+        // what is too wide is always a letter, and no other row starts with a mark.)
+        var over = lo - 1
+        if (over <= s) { over = Math.min(base + laid.layout.stopAfter(s - base), end) }
         // The last space or tab before it; else the row ends where it overflows.
         val space = Math.max(text.lastIndexOf(' ', over - 1), text.lastIndexOf('\t', over - 1))
         val breakAt = space >= s ? space + 1 : over
@@ -385,12 +396,6 @@ class TextArea : Content, ScrollAware, ContextMenuProvider, TextEditable, TextCo
       out.add(TextRow(s, end))
     }
     return out
-  }
-
-  // How wide the text from `a` to `b` of one row is.
-  private fun widthIn(row : TextRow, a : int, b : int) : int {
-    val xs = placesIn(row.start, row.end)
-    return xs[b - row.start] - xs[a - row.start]
   }
 
   // The last row starting at or before `offset` (so the caret at a wrap shows on the next row).
@@ -419,7 +424,7 @@ class TextArea : Content, ScrollAware, ContextMenuProvider, TextEditable, TextCo
   // ---- Size ----
 
   // How wide the text is laid out at `width`, with its padding; 0 when it wraps (it never scrolls sideways then).
-  internal fun contentWidth(width : int) : int => wrap or width <= 0 ? 0 : maxRowWidth(width, rowsAt(width)) + areaPad * 2
+  internal fun contentWidth(width : int) : int => wrap or width <= 0 ? 0 : maxRowWidth() + areaPad * 2
   // The room the bar takes at `width`: its height when the lines are wider than that.
   private fun barH(width : int) : int => !wrap and width > 0 and contentWidth(width) > width ? HScrollBar.height : 0
 
@@ -463,9 +468,6 @@ class TextArea : Content, ScrollAware, ContextMenuProvider, TextEditable, TextCo
 
   // ---- Painting ----
 
-  // A tab drawn as four spaces (the model keeps the tab).
-  private fun shown(s : string) : string => s.indexOf('\t') >= 0 ? s.replace("\t", " ".repeat(tabWidth)) : s
-
   override fun paint(canvas : Canvas) {
     val width = canvas.width
     val height = canvas.height
@@ -492,11 +494,11 @@ class TextArea : Content, ScrollAware, ContextMenuProvider, TextEditable, TextCo
         followedRev = model.revision
         followedWidth = width
         val caretRow = rowRanges[findRow(rowRanges, model.caret)]
-        val caretPx = canvas.measure(shown(text[caretRow.start..<model.caret]), font).width
+        val caretPx = caretX(caretRow, model.caret, width)
         if (caretPx - scrollX > visibleW) { scrollX = caretPx - visibleW }
         if (caretPx - scrollX < 0) { scrollX = caretPx }
       }
-      scrollX = scrollX.coerceIn(0, Math.max(maxRowWidth(width, rowRanges) - visibleW, 0))
+      scrollX = scrollX.coerceIn(0, Math.max(maxRowWidth() - visibleW, 0))
     } else {
       scrollX = 0
     }
@@ -513,27 +515,27 @@ class TextArea : Content, ScrollAware, ContextMenuProvider, TextEditable, TextCo
     for (i in shownRows(canvas, rowRanges, lineH)) {
       val r = rowRanges[i]
       val baseY = areaPad + i * lineH + fm.ascent
+      val laid = line(r)
+      val left = tx + rowLeft(r, width)
       if (runs.isEmpty()) {
         canvas.color = defaultColor
-        canvas.drawString(shown(text[r.start..<r.end]), tx, baseY)
+        canvas.drawString(laid.layout, left, baseY)
       } else {
-        // Only the runs that touch this row: a coloured file has one for every word.
+        // Each run of one colour where it stands in the row, so that letters join and are spaced
+        // across them. Only the runs that touch this row: a coloured file has one for every word.
         val rowRuns = runs.filter { it.start < r.end and it.end > r.start }
         var j = r.start
-        var x = tx
         while (j < r.end) {
           val col = colorAt(rowRuns, j, textLen, defaultColor)
           var k = j + 1
           while (k < r.end and colorAt(rowRuns, k, textLen, defaultColor) == col) { k += 1 }
-          val seg = shown(text[j..<k])
           canvas.color = col
-          canvas.drawString(seg, x, baseY)
-          x += canvas.measure(seg, font).width
+          canvas.drawString(laid.layout, left, baseY, j - r.start, k - r.start)
           j = k
         }
       }
     }
-    paintSquiggles(canvas, text, rowRanges, tx, lineH, fm.ascent)
+    paintSquiggles(canvas, rowRanges, tx, lineH, fm.ascent)
     // The corner tag, on a light badge so that it reads over the text under it.
     if (cornerLabel.isNotEmpty()) {
       val lm = canvas.measure(cornerLabel, font)
@@ -579,7 +581,7 @@ class TextArea : Content, ScrollAware, ContextMenuProvider, TextEditable, TextCo
     }
   }
 
-  private fun paintSquiggles(canvas : Canvas, text : string, rowRanges : view List<TextRow>, tx : int, lineH : int, ascent : int) {
+  private fun paintSquiggles(canvas : Canvas, rowRanges : view List<TextRow>, tx : int, lineH : int, ascent : int) {
     if (squiggles.isEmpty()) { return }
     canvas.color = Palette.fg(0xCC3333)
     val shownRange = shownRows(canvas, rowRanges, lineH)
@@ -589,14 +591,14 @@ class TextArea : Content, ScrollAware, ContextMenuProvider, TextEditable, TextCo
         val a = Math.max(range.start, r.start)
         val b = Math.min(range.end + 1, r.end)
         if (a >= b) { continue }            // not on this row
-        val x1 = tx + canvas.measure(shown(text[r.start..<a]), font).width
-        val x2 = tx + canvas.measure(shown(text[r.start..<b]), font).width
-        var x = x1
         val y = areaPad + i * lineH + ascent + 2
-        while (x < x2) {
-          canvas.drawLine(x, y, x + 2, y - 2)
-          canvas.drawLine(x + 2, y - 2, x + 4, y)
-          x += 4
+        for (s in spans(r, a, b, canvas.width)) {
+          var x = tx + s.left
+          while (x < tx + s.right) {
+            canvas.drawLine(x, y, x + 2, y - 2)
+            canvas.drawLine(x + 2, y - 2, x + 4, y)
+            x += 4
+          }
         }
       }
     }
@@ -617,9 +619,8 @@ class TextArea : Content, ScrollAware, ContextMenuProvider, TextEditable, TextCo
     if (!model.focused) { return }
     val rowRanges = pRows
     if (rowRanges.isEmpty()) { return }
-    val text = model.text
     val caretRow = findRow(rowRanges, model.caret)
-    val caretPx = canvas.measure(shown(text[rowRanges[caretRow].start..<model.caret]), font).width
+    val caretPx = caretX(rowRanges[caretRow], model.caret, pW)
     if (model.hasSelection) {
       val s = model.selectionStart
       val e = model.selectionEnd
@@ -629,10 +630,30 @@ class TextArea : Content, ScrollAware, ContextMenuProvider, TextEditable, TextCo
       for (i in shownRows(canvas, rowRanges, pLineH)) {
         val r = rowRanges[i]
         if (e > r.start and s <= r.end) {
-          val a = Math.max(s, r.start)
-          val x1 = pTx + canvas.measure(shown(text[r.start..<a]), font).width
-          val x2 = e > r.end ? pW - areaPad : pTx + canvas.measure(shown(text[r.start..<Math.min(e, r.end)]), font).width
-          canvas.fillRect(x1, areaPad + i * pLineH, Math.max(1, x2 - x1), pLineH)
+          val y = areaPad + i * pLineH
+          val pieces = spans(r, Math.max(s, r.start), Math.min(e, r.end), pW)
+          // Past the end of the row to the area's edge where the selection goes on: its line
+          // break is in it.
+          val end = pTx + rowLeft(r, pW) + (line(r).isRightToLeft ? 0 : line(r).width)
+          val goesOn = e > r.end
+          var reached = false
+          for (piece in pieces) {
+            var x1 = pTx + piece.left
+            var x2 = pTx + piece.right
+            if (goesOn and !line(r).isRightToLeft and x2 == end) {
+              x2 = pW - areaPad
+              reached = true
+            }
+            if (goesOn and line(r).isRightToLeft and x1 == end) {
+              x1 = areaPad
+              reached = true
+            }
+            canvas.fillRect(x1, y, Math.max(1, x2 - x1), pLineH)
+          }
+          if (!reached and goesOn) {
+            if (line(r).isRightToLeft) { canvas.fillRect(areaPad, y, Math.max(1, end - areaPad), pLineH) }
+            else { canvas.fillRect(end, y, Math.max(1, pW - areaPad - end), pLineH) }
+          }
         }
       }
     }
@@ -660,9 +681,7 @@ class TextArea : Content, ScrollAware, ContextMenuProvider, TextEditable, TextCo
       val a = Math.max(s, r.start)
       val b = Math.min(e, r.end)
       if (a >= b) { continue }
-      val x1 = pTx + canvas.measure(shown(text[r.start..<a]), font).width
-      val x2 = pTx + canvas.measure(shown(text[r.start..<b]), font).width
-      canvas.fillRect(x1, areaPad + (i + 1) * pLineH - 2, Math.max(1, x2 - x1), thick)
+      for (piece in spans(r, a, b, pW)) { canvas.fillRect(pTx + piece.left, areaPad + (i + 1) * pLineH - 2, Math.max(1, piece.width), thick) }
     }
   }
 
@@ -675,8 +694,7 @@ class TextArea : Content, ScrollAware, ContextMenuProvider, TextEditable, TextCo
     // completions opens as the text is typed, before the area is painted again).
     val rowRanges = rowsAt(pW)
     val row = findRow(rowRanges, index)
-    val start = rowRanges[row].start
-    return [pTx + widthIn(rowRanges[row], start, Math.max(index, start)), areaPad + row * pLineH, pLineH]
+    return [pTx + caretX(rowRanges[row], Math.max(index, rowRanges[row].start), pW), areaPad + row * pLineH, pLineH]
   }
 
   override fun composedIn() : SharedTextModel? => readOnly ? null : model
@@ -918,16 +936,18 @@ class TextArea : Content, ScrollAware, ContextMenuProvider, TextEditable, TextCo
     if (!wrap) { return model.columnOf(offset) }
     val rr = rowsAt(Math.max(lastWidth, 1))
     val row = rr[findRow(rr, offset)]
-    return widthIn(row, row.start, offset)
+    return caretX(row, offset, lastWidth)
   }
   internal fun rowNeighbour(offset : int, delta : int, sticky : int) : int {
     if (!wrap) {
       val target = (model.lineOf(offset) + delta).coerceIn(0, model.lineCount - 1)
-      return model.offsetAt(target, sticky)
+      val at = model.offsetAt(target, sticky)
+      val start = model.lineStart(at)
+      return start + line(TextRow(start, model.lineEnd(at))).layout.stopAt(at - start)     // not between a letter and its mark
     }
     val rr = rowsAt(Math.max(lastWidth, 1))
     val target = (findRow(rr, offset) + delta).coerceIn(0, rr.size - 1)
-    return nearestOffsetInRow(rr[target], sticky)
+    return nearestOffsetInRow(rr[target], sticky, lastWidth)
   }
 
   // The place nearest to the point (x, y) in the area.
@@ -935,7 +955,7 @@ class TextArea : Content, ScrollAware, ContextMenuProvider, TextEditable, TextCo
     val lineH = metrics(font).height
     val rr = rowsAt(Math.max(lastWidth, 1))
     val row = ((y - areaPad) / lineH).coerceIn(0, rr.size - 1)
-    return nearestOffsetInRow(rr[row], x - areaPad + (wrap ? 0 : scrollX))
+    return nearestOffsetInRow(rr[row], x - areaPad + (wrap ? 0 : scrollX), lastWidth)
   }
 
   // The same for hovering, but -1 above or below the text or past the end of a line, so that a
@@ -948,22 +968,24 @@ class TextArea : Content, ScrollAware, ContextMenuProvider, TextEditable, TextCo
     if (rowIdx < 0 or rowIdx >= rr.size) { return -1 }
     val row = rr[rowIdx]
     val local = x - areaPad + (wrap ? 0 : scrollX)
-    if (local < 0 or local > widthIn(row, row.start, row.end)) { return -1 }
-    return nearestOffsetInRow(row, local)
+    val left = rowLeft(row, lastWidth)
+    if (local < left or local > left + line(row).width) { return -1 }
+    return nearestOffsetInRow(row, local, lastWidth)
   }
 
-  // The place in a row whose x is nearest to `x`: found by halving, the widths measured already.
-  private fun nearestOffsetInRow(row : TextRow, x : int) : int {
-    val xs = placesIn(row.start, row.end)
-    var lo = 0
-    var hi = xs.size - 1
-    while (lo < hi) {                     // the first place at or past x
-      val mid = (lo + hi) / 2
-      if (xs[mid] < x) { lo = mid + 1 } else { hi = mid }
-    }
-    if (lo > 0 and x - xs[lo - 1] <= xs[lo] - x) { return row.start + lo - 1 }
-    return row.start + lo
+  // The place in a row whose caret is nearest to `x`, from the text's left end.
+  private fun nearestOffsetInRow(row : TextRow, x : int, width : int) : int => row.start + line(row).indexAt(x - rowLeft(row, width))
+
+  // Where an arrow takes the caret from `offset`: along its row, and past an end of it to the
+  // row after or before.
+  internal fun beside(offset : int, right : bool) : int {
+    val rr = rowsAt(Math.max(lastWidth, 1))
+    val row = rr[findRow(rr, offset)]
+    val next = line(row).beside(offset - row.start, right)
+    if (next != null) { return row.start + next }
+    return right != line(row).isRightToLeft ? Math.min(row.end + 1, model.length) : Math.max(row.start - 1, 0)
   }
+  internal fun runsLeft(offset : int) : bool => directionAt(offset) == TextDirection.rightToLeft
 }
 
 // How an area lays its text out, for the keys that move its caret by rows.
@@ -973,6 +995,8 @@ private class AreaRows(val area : TextArea) : CaretGeometry {
   override fun pageRows() : int => area.pageRows()
   override fun stickyFor(offset : int) : int => area.stickyFor(offset)
   override fun rowNeighbour(offset : int, delta : int, sticky : int) : int => area.rowNeighbour(offset, delta, sticky)
+  override fun runsLeft(offset : int) : bool => area.runsLeft(offset)
+  override fun beside(offset : int, right : bool) : int => area.beside(offset, right)
 }
 
 // A text area with a text of its own, or showing a model it shares with others.

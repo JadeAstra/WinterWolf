@@ -686,14 +686,13 @@ const Renderer::AtlasEntry& Renderer::glyphEntry(text::Font& font, int glyph, ui
     return glyphs_[key] = entry;  // after store(), which may have emptied the table
 }
 
-int Renderer::text(text::Font& font, std::string_view utf8, int x, int baseline, uint32_t rgba) {
-    std::vector<text::PlacedGlyph> placed;
-    const int width = font.place(utf8, placed);
-    for (const text::PlacedGlyph& g : placed) {
+int Renderer::text(const text::Line& line, int x, int baseline, uint32_t rgba, uint32_t from, uint32_t to) {
+    for (const text::PlacedGlyph& g : line.among(from, to)) {
+        if (g.character < from || g.character >= to) continue;
         const AtlasEntry entry = glyphEntry(*g.font, g.glyph, rgba);
         if (entry.w > 0) {
             const Atlas& atlas = entry.color ? colors_ : coverage_;
-            const float left = static_cast<float>(x + g.x + entry.left), top = static_cast<float>(baseline - entry.top);
+            const float left = static_cast<float>(x + g.x + entry.left), top = static_cast<float>(baseline - g.up - entry.top);
             push(left + entry.w / 2.0f, top + entry.h / 2.0f, entry.w / 2.0f, entry.h / 2.0f, entry.color ? 4.0f : 3.0f, 0, 0, 0, rgba, atlas.texture);
             Instance& made = batch_.back();
             const float size = static_cast<float>(atlas.size);
@@ -711,11 +710,11 @@ int Renderer::text(text::Font& font, std::string_view utf8, int x, int baseline,
         glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(image.color ? kRgba8 : kR8), image.width, image.height, 0, image.color ? GL_RGBA : kRed,
                      GL_UNSIGNED_BYTE, image.pixels.data());
         temporaries_.push_back(texture);
-        const float left = static_cast<float>(x + g.x + image.left), top = static_cast<float>(baseline - image.top);
+        const float left = static_cast<float>(x + g.x + image.left), top = static_cast<float>(baseline - g.up - image.top);
         push(left + image.width / 2.0f, top + image.height / 2.0f, image.width / 2.0f, image.height / 2.0f, image.color ? 4.0f : 3.0f, 0, 0, 0, rgba, texture);
         batch_.back().u1 = batch_.back().v1 = 1;
     }
-    return width;
+    return line.width;
 }
 
 void Renderer::image(int source, float srcLeft, float srcTop, float srcRight, float srcBottom, float left, float top, float right, float bottom, float alpha) {

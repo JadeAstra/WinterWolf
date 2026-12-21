@@ -49,6 +49,8 @@ private:
 // For one set of a store of deltas (an "ItemVariationStore" at `store`): how many regions of
 // the axes the set has, and how much each of them counts at a place on the axes. These are
 // what a cubic glyph program's "blend" multiplies its deltas by.
+// One number of a store of deltas: how much it adds at a place on the axes.
+float itemDelta(const Reader& r, size_t store, uint32_t outer, uint32_t inner, const Coords& coords);
 size_t regionCount(const Reader& r, size_t store, uint32_t set);
 std::vector<float> regionScalars(const Reader& r, size_t store, uint32_t set, const Coords& coords);
 

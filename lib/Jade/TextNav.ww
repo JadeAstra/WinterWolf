@@ -5,8 +5,30 @@
 // it is asked of the widget (CaretGeometry). (JadeUI: TextNav.kt.)
 
 object TextNav {
-  // Letters, digits and the underscore make words.
-  fun isWordChar(c : char) : bool => c.isLetterOrDigit() or c == '_'
+  // Letters, digits and the underscore make words, and the marks that stand on letters (vowels,
+  // in many scripts).
+  fun isWordChar(c : char) : bool => c.isLetterOrDigit() or c == '_' or (c.code >= 0x300 and (c.category().startsWith("M") or c.code == 0x200C or c.code == 0x200D))
+
+  // Where Backspace deletes back to from `index`: one character, so that a mark goes and its
+  // letter stays, but all of an emoji made of several, or of a flag.
+  fun backspaceTo(text : string, index : int) : int {
+    if (index <= 1) { return 0 }
+    val start = lineStart(text, index)
+    if (index == start or text[index - 1].code < 0x200D) { return index - 1 }
+    val before = start + LineLayout(text[start..<index]).stopBefore(index - start)
+    for (i in before ..< index) {
+      val k = text[i].code
+      if (k >= 0x1F000 or k == 0xFE0F or k == 0x20E3) { return before }
+    }
+    return index - 1
+  }
+  // Where Delete deletes up to from `index`: all that a caret goes over in one step, a letter
+  // with its marks.
+  fun deleteTo(text : string, index : int) : int {
+    if (index + 1 >= text.size) { return text.size }
+    if (text[index] == '\n' or text[index + 1].code < 0x300) { return index + 1 }
+    return index + LineLayout(text[index ..< lineEnd(text, index)]).stopAfter(0)
+  }
 
   // The start of the next word at or after `from`: past the rest of this word, then the gap.
   fun nextWordBoundary(text : string, from : int) : int {
@@ -170,6 +192,12 @@ interface CaretGeometry {
   fun stickyFor(offset : int) : int
   // Rows in a page, for Page Up and Page Down.
   fun pageRows() : int => 1
+  // Whether the line holding `offset` runs from right to left, where the next word is to the left.
+  fun runsLeft(offset : int) : bool => false
+  // The place an arrow goes to from `offset`: the next one to the right as the row is drawn, or
+  // to the left, past a letter with its marks in one step. Past an end of the row, on to the
+  // next row or back to the one before, whichever is that way.
+  fun beside(offset : int, right : bool) : int => right ? offset + 1 : offset - 1
 }
 
 // The keys that move a caret, written once for every text widget: left and right (by character,
@@ -192,10 +220,10 @@ class CaretKeys(private val text : () -> string, private val geometry : CaretGeo
     val at = caret()
     if (key == Key.left) {
       clearSticky()
-      moveTo(ctrl ? TextNav.prevWordBoundary(t, at) : at - 1, shift)
+      moveTo(ctrl ? wordBeside(t, at, false) : geometry.beside(at, false), shift)
     } else if (key == Key.right) {
       clearSticky()
-      moveTo(ctrl ? TextNav.nextWordBoundary(t, at) : at + 1, shift)
+      moveTo(ctrl ? wordBeside(t, at, true) : geometry.beside(at, true), shift)
     } else if (key == Key.home) {
       clearSticky()
       moveTo(ctrl ? 0 : geometry.rowStart(at), shift)   // the row shown, as up and down see it
@@ -215,6 +243,9 @@ class CaretKeys(private val text : () -> string, private val geometry : CaretGeo
     }
     return true
   }
+
+  private fun wordBeside(t : string, at : int, right : bool) : int =>
+    right != geometry.runsLeft(at) ? TextNav.nextWordBoundary(t, at) : TextNav.prevWordBoundary(t, at)
 
   private fun moveByRows(delta : int, shift : bool) {
     val at = caret()

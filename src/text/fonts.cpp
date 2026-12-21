@@ -257,10 +257,10 @@ Match FontBook::match(const std::string& family, int weight, bool italic, int st
     return Match();
 }
 
-Match FontBook::fallback(uint32_t codepoint, int weight, bool italic) {
+Match FontBook::fallback(uint32_t codepoint, int weight, bool italic, bool colored) {
     std::lock_guard<std::recursive_mutex> hold(mutex_);
     const bool bold = weight >= 600;
-    const uint64_t key = (static_cast<uint64_t>(codepoint) << 2) | (bold ? 2u : 0u) | (italic ? 1u : 0u);
+    const uint64_t key = (static_cast<uint64_t>(codepoint) << 3) | (colored ? 4u : 0u) | (bold ? 2u : 0u) | (italic ? 1u : 0u);
     // The font found, in the style asked for if its family has that style with the character in it.
     auto styled = [&](int candidate) {
         const FaceInfo& info = faces_[static_cast<size_t>(candidate)];
@@ -310,7 +310,7 @@ Match FontBook::fallback(uint32_t codepoint, int weight, bool italic) {
 
     for (int candidate : fallbackOrder_) {
         auto f = face(candidate);
-        if (f == nullptr || !f->has(codepoint)) continue;
+        if (f == nullptr || !f->has(codepoint) || (colored && !f->hasColor())) continue;
         fallbacks_[key] = candidate;
         return styled(candidate);
     }

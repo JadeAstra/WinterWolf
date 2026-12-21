@@ -1,6 +1,7 @@
 // windows only: it measures and draws with the fonts every Windows since 10 has, Segoe UI and the rest
-// Measuring text: one rule. A character's width is a whole number of pixels, a text's
-// width is the sum of its characters' widths, and that is where the text ends when drawn.
+// Measuring text: one rule. A glyph's width is a whole number of pixels, a text's width is the
+// sum of its glyphs' widths, and that is where the text ends when drawn. (Which glyphs, and
+// where the font brings pairs of them nearer, is shaping: text_shape.ww.)
 
 fun attempt(block : Function) {
   try { block(); return "no error" } catch (e) { return "Error: " + e.message }
@@ -29,14 +30,17 @@ for (name in ["Segoe UI", "Arial", "Times New Roman", "Consolas", "Bahnschrift",
       pageCanvas.font = f
       for (text in texts) {
         val whole = f.width(text)
-        var sum = 0
-        for (c in text) { sum += f.width(c) }
         val offsets = f.offsets(text)
         val drawn = pageCanvas.drawString(text, 0, 2)
+        // Each character starts where the one before ends, and takes about what it takes alone:
+        // a kerned pair is at most a third of the size nearer.
         var steps = true
-        for (i in 0..<text.size) { steps = steps and offsets[i] == f.width(text[0..<i]) }
+        for (i in 0..<text.size) {
+          val took = offsets[i + 1] - offsets[i]
+          steps = steps and took >= 0 and Math.abs(took - f.width(text[i])) <= size / 3 + 1
+        }
         checked += 1
-        if (!(whole is int) or whole != sum or whole != drawn or offsets.size != text.size + 1 or offsets.last() != whole or !steps) {
+        if (!(whole is int) or whole != drawn or offsets.size != text.size + 1 or offsets.last() != whole or !steps) {
           failed.add("$name $size $style: $text")
         }
       }
@@ -47,8 +51,20 @@ println(checked, failed)   // expect: 1728 []
 
 println(font.width(""), font.offsets(""), font.offsets("ab") == [0, font.width('a'), font.width("ab")])   // expect: 0 [0] true
 println(font.width('W') > font.width('i'), font.width("aaaa") == 4 * font.width('a'))   // expect: true true
-// No pair of letters is nudged together: "AV" is as wide as "A" and "V".
-println(font.width("AVAVAV") == 3 * (font.width('A') + font.width('V')))   // expect: true
+// The font brings some pairs of letters nearer each other: "AV" is narrower than "A" and "V".
+println(Font("Segoe UI", 40).width("AV") < Font("Segoe UI", 40).width('A') + Font("Segoe UI", 40).width('V'))   // expect: true
+// Letters it joins ("ffi" in Calibri) share the room of the one glyph evenly.
+val joined = LineLayout("office", Font("Calibri", 60))
+val ends = joined.offsets()
+println(joined.glyphs.size < 6, joined.glyphs[1].character, ends[2] > ends[1] and ends[3] > ends[2] and ends[4] > ends[3])   // expect: true 1 true
+// An accent put after its letter is the same as the letter that has it; a picture made of
+// several characters is one glyph, a flag's letters too where the font has it.
+println(font.width("e\u{301}") == font.width("é"), LineLayout("👩\u{200D}🚀", font).glyphs.size, LineLayout("👍🏽", font).stops)   // expect: true 1 [0, 2]
+// A sign that is black in the font is in colour where the text says so (U+FE0F).
+println(LineLayout("©", font).glyphs[0].typeface.hasColor, LineLayout("©\u{FE0F}", font).glyphs[0].typeface.hasColor)   // expect: false true
+// A letter and a mark the font lacks are both from a font that has both.
+val both = LineLayout("q\u{348}", Font("Georgia", 20)).glyphs
+println(both.size, both[0].typeface == both[1].typeface, both[0].typeface.has("\u{348}"), LineLayout("q", Font("Georgia", 20)).glyphs[0].typeface.family)   // expect: 2 true true Georgia
 
 // -- Characters that take no room: control characters, joiners, direction marks --
 println(font.width("a\nb\tc") == font.width("abc"), font.width("a\u{200D}b\u{200B}c\u{FE0F}") == font.width("abc"), font.width("\u{200E}"))   // expect: true true 0

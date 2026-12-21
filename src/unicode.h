@@ -81,6 +81,14 @@ std::string foldCase(const std::string& s);
 // classes, and then composed again where `compose` (NFC, NFKC). UTF-8 in and out, or code points.
 std::string normalize(const std::string& s, bool compose, bool compat);
 std::u32string normalize(const std::u32string& s, bool compose, bool compat);
+// The parts of it, for the text engine (src/text), which normalizes to what a font has: a
+// character's canonical combining class; its canonical mapping, one step of it (`b` 0 where it is
+// one character; false where it has none); and the primary composite of two characters, or 0.
+uint8_t canonicalClass(uint32_t c);
+bool canonicalParts(uint32_t c, uint32_t& a, uint32_t& b);
+uint32_t canonicalJoined(uint32_t a, uint32_t b);
+// A text's code points; bytes that are not UTF-8 are read as ww's strings read them.
+std::u32string codePoints(const std::string& s);
 // Compares two texts in CLDR's root collation order (UTS #10, the Unicode Collation Algorithm, with
 // CLDR's root table, non-ignorable, to the third level, as ICU's root collator compares at its
 // default strength): -1, 0 or 1. Canonically equivalent texts are equal.

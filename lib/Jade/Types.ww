@@ -303,13 +303,35 @@ internal class TextUnits {
 
   private fun units(device : int) : int => scale == 1 ? device : Math.ceil(device / scale.toFloat()).toInt()
   view fun stringWidth(text : string) : int => units(font.width(text, scale))
-  fun charWidth(c : char) : int => units(font.width(c, scale))
-  // Where the caret goes before each character of a text and after the last (size + 1 numbers),
-  // measured in one call: what hit-testing and a selection's ends need (M7). Each is the width
-  // of the text before it, as stringWidth would give.
-  fun offsets(text : string) : List<int> {
-    val device = font.offsets(text, scale)
-    return scale == 1 ? device : device.map { units(it) }
+  view fun charWidth(c : char) : int => units(font.width(c, scale))
+  // A line laid out as `like` is, or as any text: where a caret, a selection and a click are in
+  // it. `tabWidth` and `objectWidth` are the room a tab and a picture among the letters take.
+  view fun lineLike(text : string, like : LineLayout?) : MeasuredLine =>
+    MeasuredLine(LineLayout(text, font, like?.direction ?: TextDirection.byText, scale, like == null ? 0 : like.tabPixels(scale), like == null ? 0 : like.objectPixels(scale)))
+  view fun line(text : string, direction : TextDirection = TextDirection.byText, tabWidth : int = 0, objectWidth : int = 0) : MeasuredLine =>
+    MeasuredLine(LineLayout(text, font, direction, scale, device(tabWidth), device(objectWidth)))
+  private view fun device(units : int) : int => scale == 1 ? units : Math.round(units * scale).toInt()
+}
+
+// A line of text in layout units on a screen of some scale: a LineLayout's numbers, divided and
+// rounded up as all of TextUnits' are. `layout` is what a canvas draws.
+internal class MeasuredLine(val layout : LineLayout) {
+  private view fun units(device : int) : int => layout.scale == 1 ? device : Math.ceil(device / layout.scale.toFloat()).toInt()
+  val text : string
+    get() => layout.text
+  val width : int
+    get() => units(layout.width)
+  val isRightToLeft : bool
+    get() => layout.isRightToLeft
+  view fun caretX(index : int) : int => units(layout.caretX(index))
+  view fun spans(from : int, to : int) : List<TextSpan> =>
+    layout.scale == 1 ? layout.spans(from, to) : layout.spans(from, to).map { TextSpan(units(it.left), units(it.right)) }
+  view fun indexAt(x : int) : int => layout.indexAt(layout.scale == 1 ? x : x * layout.scale)
+  view fun beside(index : int, right : bool) : int? => layout.beside(index, right)
+  // The room the text before each character takes, as it is read.
+  fun offsets() : List<int> {
+    val device = layout.offsets()
+    return layout.scale == 1 ? device : device.map { units(it) }
   }
 }
 
@@ -327,6 +349,6 @@ fun elide(text : string, font : Font, maxWidth : int) : string {
     val mid = (lo + hi + 1) / 2
     if (fm.stringWidth(text[0..<mid]) <= room) { lo = mid } else { hi = mid - 1 }
   }
-  return text[0..<lo] + ellipsis
+  return text[0..<LineLayout(text, font).stopAt(lo)] + ellipsis      // never between a letter and its mark
 }
 

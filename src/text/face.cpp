@@ -10,6 +10,7 @@
 #include "bitmaps.h"
 #include "cff.h"
 #include "color.h"
+#include "layout.h"
 #include "variation.h"
 
 #include "../section_window.h"  // last: this file's own code goes in its section (D161)
@@ -112,6 +113,11 @@ std::shared_ptr<Face> Face::fromData(std::shared_ptr<const FontData> data, int i
 }
 
 Face::~Face() = default;
+
+const Layout& Face::layout() const {
+    std::call_once(layoutOnce_, [&] { layout_ = std::make_unique<Layout>(*this); });
+    return *layout_;
+}
 
 bool Face::table(uint32_t name, size_t& offset, size_t& length) const {
     const int tables = file_.u16(directory_ + 4);
@@ -300,6 +306,10 @@ void Face::readCharacterMap(size_t cmap) {
         const int format = file_.u16(at);
         const bool unicode = platform == 0 || (platform == 3 && (encoding == 1 || encoding == 10));
         const bool symbols = platform == 3 && encoding == 0;
+        if (format == 14) {
+            cmap14_ = at;
+            continue;
+        }
         if (!unicode && !symbols) {
             if (platform == 1 && encoding == 0 && format == 0 && cmap0_ == 0) cmap0_ = at;  // the last resort
             continue;
@@ -321,6 +331,38 @@ void Face::readCharacterMap(size_t cmap) {
     }
     // A symbol font is one only if it has no ordinary Unicode map as well.
     if (best4 == 2 && cmap12_ != 0) symbol_ = false;
+}
+
+int Face::variantIndex(uint32_t cp, uint32_t selector) const {
+    if (cmap14_ == 0) return 0;
+    for (uint32_t k = 0, n = std::min<uint32_t>(file_.u32(cmap14_ + 6), 512); k < n; k++) {
+        const size_t record = cmap14_ + 10 + 11 * static_cast<size_t>(k);
+        if (file_.u24(record) != selector) continue;
+        // The pairs that mean the character's usual glyph, as ranges; then those with their own.
+        if (const uint32_t usual = file_.u32(record + 3); usual != 0) {
+            uint32_t lo = 0, hi = file_.u32(cmap14_ + usual);
+            while (lo < hi) {
+                const uint32_t mid = lo + (hi - lo) / 2;
+                const size_t range = cmap14_ + usual + 4 + 4 * static_cast<size_t>(mid);
+                const uint32_t first = file_.u24(range);
+                if (cp < first) hi = mid;
+                else if (cp > first + file_.u8(range + 3)) lo = mid + 1;
+                else return glyphIndex(cp);
+            }
+        }
+        if (const uint32_t own = file_.u32(record + 7); own != 0) {
+            uint32_t lo = 0, hi = file_.u32(cmap14_ + own);
+            while (lo < hi) {
+                const uint32_t mid = lo + (hi - lo) / 2;
+                const size_t pair = cmap14_ + own + 4 + 5 * static_cast<size_t>(mid);
+                if (cp < file_.u24(pair)) hi = mid;
+                else if (cp > file_.u24(pair)) lo = mid + 1;
+                else return file_.u16(pair + 3) < glyphCount_ ? file_.u16(pair + 3) : 0;
+            }
+        }
+        return 0;
+    }
+    return 0;
 }
 
 int Face::glyphIndex(uint32_t cp) const {

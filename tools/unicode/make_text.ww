@@ -1,0 +1,184 @@
+// Makes src/text/text_unicode.inc: what the text engine (src/text) must know of each character to
+// lay text out, from the Unicode Character Database in tests/remote/ucd-17.0.0 (Unicode's own
+// files, under its license, LICENSE-Unicode.txt; downloaded by tools/tests/fetch.ww,
+// not kept in the repository). From the repository's top:
+//
+//   ww tools/unicode/make_text.ww
+//
+// What it holds:
+//   The values of each property as an enum: Bidi_Class, Joining_Type, Indic_Syllabic_Category,
+//     Indic_Positional_Category, Grapheme_Cluster_Break and Indic_Conjunct_Break; and
+//     kScriptTags, every script's four letters.
+//   kCharacterKinds: every combination of those values some character has.
+//   kCharacterRuns: the runs of characters of one kind, each where it starts times 2048 plus the
+//     kind's place, in order; a character is of the last run not after it.
+//   kMirrored: the characters drawn mirrored in right-to-left text, with the one each becomes.
+//   kBrackets: the paired brackets, each with its other half, and 1 for one that opens.
+
+val folder = FilePath("tests/remote/ucd-17.0.0")
+val top = 0x110000
+
+fun fieldsOf(name : string) : List<List<string>> {
+  val out : List<List<string>> = []
+  for (line in folder.resolve(name).readLines()) {
+    val hash = line.indexOf('#')
+    val data = (hash >= 0 ? line[..<hash] : line).trim()
+    if (data.isEmpty()) { continue }
+    out.add(data.split(';').map { it.trim() })
+  }
+  return out
+}
+
+fun rangeOf(text : string) : Range<int> {
+  val dots = text.indexOf("..")
+  if (dots < 0) {
+    val c = text.toInt(16)
+    return c..c
+  }
+  return text[..<dots].toInt(16)..text[(dots + 2)..].toInt(16)
+}
+
+// One property: the names of its values, in the order they are first met, and each character's.
+class Property(name : string, first : string) {
+  val name = name
+  val names : List<string> = [first]
+  val of : List<int> = List(top) { 0 }
+  fun at(value : string) : int {
+    var k = names.indexOf(value)
+    if (k < 0) {
+      k = names.size
+      names.add(value)
+    }
+    return k
+  }
+  fun set(r : Range<int>, value : string) {
+    val k = at(value)
+    for (c in r) { of[c] = k }
+  }
+}
+
+val bidi = Property("Bidi", "L")
+val joining = Property("Joining", "U")
+val script = Property("Script", "Zzzz")
+val syllabic = Property("Syllabic", "Other")
+val positional = Property("Positional", "Not_Applicable")
+val cluster = Property("Break", "Other")
+val conjunct = Property("Conjunct", "None")
+val more = Property("More", "None")
+
+// Characters not assigned yet take the direction of the block they are in (DerivedBidiClass.txt's
+// @missing lines, which the plain database file does not repeat).
+for (r in [0x590..0x5FF, 0x7C0..0x85F, 0xFB1D..0xFB4F, 0x10800..0x10CFF, 0x10D40..0x10EBF, 0x10F00..0x10F2F,
+           0x10F70..0x10FFF, 0x1E800..0x1EC6F, 0x1ECC0..0x1ECFF, 0x1ED50..0x1EDFF, 0x1EF00..0x1EFFF]) { bidi.set(r, "R") }
+for (r in [0x600..0x7BF, 0x860..0x8FF, 0xFB50..0xFDCF, 0xFDF0..0xFDFF, 0xFE70..0xFEFF, 0x10D00..0x10D3F,
+           0x10EC0..0x10EFF, 0x10F30..0x10F6F, 0x1EC70..0x1ECBF, 0x1ED00..0x1ED4F, 0x1EE00..0x1EEFF]) { bidi.set(r, "AL") }
+bidi.set(0x20A0..0x20CF, "ET")
+for (r in [0xFDD0..0xFDEF, 0xFFF0..0xFFF8, 0xE0000..0xE0FFF]) { bidi.set(r, "BN") }
+for (plane in 0..16) { bidi.set((plane * 0x10000 + 0xFFFE)..(plane * 0x10000 + 0xFFFF), "BN") }
+
+var rangeStart = 0
+for (f in fieldsOf("UnicodeData.txt")) {
+  val c = f[0].toInt(16)
+  if (f[1].endsWith(", First>")) {
+    rangeStart = c
+    continue
+  }
+  val r = (f[1].endsWith(", Last>") ? rangeStart : c)..c
+  bidi.set(r, f[4])
+  // A mark or a format character joins nothing and is passed over, unless ArabicShaping.txt lists it.
+  if (f[2] in ["Mn", "Me", "Cf"]) { joining.set(r, "T") }
+}
+for (f in fieldsOf("ArabicShaping.txt")) {
+  val c = f[0].toInt(16)
+  // Tatweel and the zero-width joiner cause joining on both sides, as a letter joined on both does.
+  joining.set(c..c, f[2] == "C" ? "D" : f[2])
+  if (f[3] == "ALAPH") { joining.set(c..c, "Alaph") }
+  if (f[3] == "DALATH RISH") { joining.set(c..c, "DalathRish") }
+}
+val shortOf : Map<string, string> = {:}
+for (f in fieldsOf("PropertyValueAliases.txt")) {
+  if (f[0] == "sc") { shortOf[f[2]] = f[1] }
+}
+for (f in fieldsOf("Scripts.txt")) { script.set(rangeOf(f[0]), shortOf[f[1]]!!) }
+for (f in fieldsOf("IndicSyllabicCategory.txt")) { syllabic.set(rangeOf(f[0]), f[1]) }
+for (f in fieldsOf("IndicPositionalCategory.txt")) { positional.set(rangeOf(f[0]), f[1]) }
+for (f in fieldsOf("auxiliary/GraphemeBreakProperty.txt")) { cluster.set(rangeOf(f[0]), f[1]) }
+for (f in fieldsOf("DerivedCoreProperties.txt")) {
+  if (f[1] == "InCB") { conjunct.set(rangeOf(f[0]), f[2]) }
+}
+for (f in fieldsOf("emoji/emoji-data.txt")) {
+  if (f[1] == "Extended_Pictographic") { more.set(rangeOf(f[0]), "Pictographic") }
+}
+for (f in fieldsOf("emoji/emoji-data.txt")) {
+  if (f[1] == "Emoji_Presentation") { more.set(rangeOf(f[0]), "Emoji") }
+}
+
+val all = [bidi, joining, script, syllabic, positional, cluster, conjunct, more]
+val kinds : Map<string, int> = {:}
+val kindRows : List<string> = []
+val runs : List<int> = []
+var before = -1
+for (c in 0 ..< top) {
+  val row = all.map { "${it.of[c]}" }.join(", ")
+  var kind = kinds[row]
+  if (kind == null) {
+    kind = kindRows.size
+    kinds[row] = kind
+    kindRows.add("{$row}")
+  }
+  if (kind != before) {
+    runs.add(c * 2048 + kind)
+    before = kind
+  }
+}
+if (kindRows.size > 2048) { throw IllegalStateException("${kindRows.size} kinds do not fit") }
+
+val sb = StringBuilder()
+fun line(text : string) { sb.append(text + "\n") }
+fun rows(values : List<string>, perLine : int) {
+  var k = 0
+  while (k < values.size) {
+    val end = k + perLine < values.size ? k + perLine : values.size
+    line("    " + values[k..<end].join(", ") + ",")
+    k = end
+  }
+}
+line("// What the text engine must know of each character to lay text out: its direction, script, how it")
+line("// joins, and its part in a syllable and in a cluster. Unicode 17.0.0, made by")
+line("// tools/unicode/make_text.ww from the Unicode Character Database,\n// under Unicode's license, LICENSE-Unicode.txt. Do not edit.")
+line("")
+for (p in all) {
+  if (p === script) { continue }
+  line("enum class ${p.name} : uint8_t {")
+  rows(p.names.map { it.replace("_", "") }, 8)
+  line("};")
+}
+line("")
+line("// Every script's four letters; a character's script is a place in this list, 0 for none.")
+line("inline constexpr char kScriptTags[][5] = {")
+rows(script.names.map { "\"$it\"" }, 14)
+line("};")
+line("")
+line("struct CharacterKind {")
+line("    Bidi bidi; Joining joining; uint8_t script; Syllabic syllabic; Positional positional; Break cluster; Conjunct conjunct; More more;")
+line("};")
+line("struct CharacterKindRow { uint8_t bidi, joining, script, syllabic, positional, cluster, conjunct, more; };")
+line("inline constexpr CharacterKindRow kCharacterKinds[] = {")
+rows(kindRows, 5)
+line("};")
+line("")
+line("inline constexpr uint32_t kCharacterRuns[] = {")
+rows(runs.map { "0x${it.toString(16).upper()}" }, 12)
+line("};")
+line("")
+line("struct MirrorPair { uint32_t from, to; };")
+line("inline constexpr MirrorPair kMirrored[] = {")
+rows(fieldsOf("BidiMirroring.txt").sortedBy { it[0].toInt(16) }.map { "{0x${it[0]}, 0x${it[1]}}" }, 6)
+line("};")
+line("")
+line("struct Bracket { uint32_t from, to; bool opens; };")
+line("inline constexpr Bracket kBrackets[] = {")
+rows(fieldsOf("BidiBrackets.txt").filter { it[2] != "n" }.sortedBy { it[0].toInt(16) }.map { "{0x${it[0]}, 0x${it[1]}, ${it[2] == "o"}}" }, 5)
+line("};")
+FilePath("src/text/text_unicode.inc").writeText(sb.toString())
+println("${kindRows.size} kinds, ${runs.size} runs, ${script.names.size} scripts")

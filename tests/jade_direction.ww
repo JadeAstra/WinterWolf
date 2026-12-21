@@ -1,0 +1,314 @@
+// Text that runs from the right, and letters that join or take marks, in the text field and the
+// text area: where the caret is, what arrows, clicks and drags do, what is selected and drawn, and
+// what Backspace and Delete take. In a font of our own (tools/shaping), so on any system.
+// needs windows: it opens hidden ones and paints
+import Jade.*
+
+val failed = []
+val opened : List<Window> = []
+fun same(what : string, got : any?, want : any?) {
+  if (!(got == want)) { failed.add("$what: got $got, wanted $want") }
+}
+fun said(name : string) {
+  println("$name: ${failed.isEmpty() ? "ok" : failed.join("; ")}")
+  failed.clear()
+  // Left open, windows with a caret each may draw for ever where all of them take longer than its
+  // blink, as under GC stress.
+  for (w in opened) { w.close() }
+  opened.clear()
+}
+
+Jade.windowOpener = HiddenWindowOpener()
+val font = Fonts.load("data/shaping.ttf").font(20)
+val none = Modifiers.none
+fun shown(what : Component) : WindowHost {
+  val w = Window(what, "t", 300, 200)
+  opened.add(w)
+  w.show()
+  val h = w.handle as WindowHost
+  h.frame()
+  return h
+}
+fun press(h : WindowHost, x : int, y : int = 8, clicks : int = 1) {
+  h.send(RawInput.PointerDown(x, y, PointerButton.left, none, clicks))
+  h.send(RawInput.PointerUp(x, y, PointerButton.left, none))
+  h.frame()
+}
+fun key(h : WindowHost, k : KeyCode, ctrl : bool = false, shift : bool = false) {
+  h.send(RawInput.KeyDown(k, Modifiers.ofBits((ctrl ? 2 : 0) + (shift ? 1 : 0)), false, null))
+  h.send(RawInput.KeyUp(k, Modifiers.ofBits(0), null))
+  h.frame()
+}
+fun w(text : string) : int => font.width(text, Jade.layoutScale) / Jade.layoutScale.toInt()
+fun fieldOf(m : SharedTextModel, drawnIn : Font = font) : Component {
+  val c = textField(m)
+  (c.content as TextField).font = drawnIn
+  return grid { row { cell(c, fill = Fill.horizontal, anchor = Anchor.north, weightX = 1.0, weightY = 1.0) } }
+}
+fun areaOf(m : SharedTextModel, wrap : bool = false) : Component {
+  val c = textArea(m)
+  (c.content as TextArea).font = font
+  (c.content as TextArea).wrap = wrap
+  return grid { row { cell(c, fill = Fill.both, weightX = 1.0, weightY = 1.0) } }
+}
+// Where the caret goes with an arrow held until it stops.
+fun walked(h : WindowHost, m : SharedTextModel, k : KeyCode, most : int = 30) : List<int> {
+  val out = [m.caret]
+  for (i in 0 ..< most) {
+    key(h, k)
+    if (m.caret == out.last()) { break }
+    out.add(m.caret)
+  }
+  return out
+}
+
+// A field of mixed text: arrows go as the text is drawn, words as they are read.
+fun arrows() {
+  val m = SharedTextModel("ab אבג cd")
+  val h = shown(fieldOf(m))
+  press(h, 5)
+  same("a click at the left", m.caret, 0)
+  same("to the right", walked(h, m, KeyCode.right), [0, 1, 2, 3, 5, 4, 6, 7, 8, 9])
+  same("and back", walked(h, m, KeyCode.left), [9, 8, 7, 6, 4, 5, 3, 2, 1, 0])
+  key(h, KeyCode.right, ctrl = true)
+  same("the next word", m.caret, 3)
+  // Drawn after "ab ", the Hebrew from its right: a click on its right edge's letter.
+  press(h, 4 + w("ab ") + w("אבג") - w("א") + 1)
+  same("a click left of the first Hebrew letter", m.caret, 4)
+  // A drag from inside b to there selects b, the space and the first letter: two pieces.
+  h.send(RawInput.PointerDown(4 + w("a"), 8, PointerButton.left, none, 1))
+  h.send(RawInput.PointerMove(4 + w("ab ") + w("אבג") - w("א"), 8, 1, 0, setOf(PointerButton.left), none))
+  h.send(RawInput.PointerUp(4 + w("ab ") + w("אבג") - w("א"), 8, PointerButton.left, none))
+  same("dragged over", [m.selectionStart, m.selectionEnd], [1, 4])
+}
+arrows()
+said("arrows")   // expect: arrows: ok
+
+// A line from the right: at the field's right edge, Home there, the next word to the left.
+fun fromTheRight() {
+  val m = SharedTextModel("אבג אב")
+  val h = shown(fieldOf(m))
+  press(h, 295)
+  same("a click at the right is the start", m.caret, 0)
+  same("to the left", walked(h, m, KeyCode.left), [0, 1, 2, 3, 4, 5, 6])
+  key(h, KeyCode.home)
+  key(h, KeyCode.left, ctrl = true)
+  same("the next word is to the left", m.caret, 4)
+  key(h, KeyCode.right, ctrl = true)
+  same("and back to the right", m.caret, 0)
+  key(h, KeyCode.end, shift = true)
+  same("selected to the end", [m.selectionStart, m.selectionEnd], [0, 6])
+  press(h, 5)
+  same("left of the text is its end", m.caret, 6)
+}
+fromTheRight()
+said("from the right")   // expect: from the right: ok
+
+// A letter with its marks is one step and one Delete; Backspace takes the marks one by one, but
+// an emoji made of several whole.
+fun marks() {
+  val m = SharedTextModel("xe\u{301}\u{323}y")
+  val h = shown(fieldOf(m))
+  press(h, 5)
+  same("over the letter and its marks", walked(h, m, KeyCode.right), [0, 1, 4, 5])
+  m.moveCaret(4)
+  key(h, KeyCode.backspace)
+  same("a mark goes", m.text, "xe\u{301}y")
+  m.moveCaret(1)
+  key(h, KeyCode.delete)
+  same("the letter with its mark", m.text, "xy")
+  m.setText("a👍🏽🇫🇷")
+  m.moveCaret(5)
+  key(h, KeyCode.backspace)
+  same("a flag", m.text, "a👍🏽")
+  key(h, KeyCode.backspace)
+  same("and an emoji with its colour", m.text, "a")
+  m.setText("नमस्ते x")
+  m.moveCaret(1)
+  m.select(TextNav.wordBoundsAt(m.text, 1).first, TextNav.wordBoundsAt(m.text, 1).second)
+  same("a word with its vowels", [m.selectionStart, m.selectionEnd], [0, 6])
+}
+marks()
+said("marks")   // expect: marks: ok
+
+// Drawn in several colours, and selected, letters are where the whole line has them: the same
+// ink, whatever the runs.
+fun inked(m : SharedTextModel, runs : List<StyleRun>) : string {
+  m.setStyleRuns(runs)
+  val ops = fieldOf(m).record(300, 40).filter { it is DrawOp.Text }.map { it as DrawOp.Text }
+  return ops.map { "${it.text}@${it.x}" }.join(" ")
+}
+fun colours() {
+  val m = SharedTextModel("ab אבג cd")
+  same("in one colour", inked(m, []), "ab אבג cd@4")
+  val line = LineLayout("ab אבג cd", font)
+  val got = inked(m, [StyleRun(1, 4, Color.red)])
+  same("in three", got, "a@4 b א@${4 + line.spans(1, 4)[0].left} בג cd@${4 + line.spans(4, 9)[0].left}")
+}
+colours()
+said("colours")   // expect: colours: ok
+
+// An area: a line from the right at its right edge, arrows on to the next line that way round,
+// rows of a wrapped line all running as the line does, and up and down keeping the place.
+fun area() {
+  val m = SharedTextModel("אבג\nabc\nאב")
+  val h = shown(areaOf(m))
+  val line = font.lineHeight
+  press(h, 295, 6)
+  same("a click at the right of the first line", m.caret, 0)
+  press(h, 295, 6 + line)
+  same("and of the second", m.caret, 7)
+  press(h, 295, 6)
+  same("left through the lines", walked(h, m, KeyCode.left, 5), [0, 1, 2, 3, 4, 3])
+  m.moveCaret(3)
+  key(h, KeyCode.right)
+  same("right in the first line is back", m.caret, 2)
+  m.moveCaret(8)
+  key(h, KeyCode.right)
+  same("right at the start of the last line is the line before", m.caret, 7)
+  // A line too long for the area: "abc" within it stands on a row of its own from the right.
+  val long = "אבג ".repeat(12) + "abc def"
+  val m2 = SharedTextModel(long)
+  val c = areaOf(m2, true)
+  val h2 = shown(c)
+  press(h2, 295, 6)
+  same("a wrapped line from the right", m2.caret, 0)
+  key(h2, KeyCode.end, ctrl = true)
+  val end = m2.caret
+  key(h2, KeyCode.home)
+  val start = m2.caret
+  same("the last row", long[start ..< end].endsWith("abc def"), true)
+  // Its end is at the left of what it holds, not past the "abc def", which would be so in a row of its own direction.
+  val row = LineLayout(long[start ..< end], font, TextDirection.rightToLeft)
+  val rows = LineLayout.directionOf(long[start ..< end])
+  key(h2, KeyCode.end)
+  key(h2, KeyCode.right)
+  same("right of its end", m2.caret, start + (row.beside(end - start, true) ?: -1))
+}
+area()
+// A wrapped line's rows run as the line does, whatever letters they hold; no row starts with a
+// mark, and up and down never stop between a letter and its mark.
+fun rows() {
+  val m = SharedTextModel("אבגדהוזחט abcdefghijklmnopqrstuvwxyzabcdefghij")
+  val c = textArea(m)
+  (c.content as TextArea).font = font
+  (c.content as TextArea).wrap = true
+  val h = shown(grid { row { cell(c, fill = Fill.both, weightX = 1.0, weightY = 1.0) } })
+  press(h, 5)
+  m.moveCaret(m.length)
+  h.frame()
+  val end = (c.content as TextArea).caretRect()!!
+  same("on a row of its own", end[1] > font.lineHeight, true)
+  key(h, KeyCode.home)
+  val last = m.text[m.caret..]
+  same("letters alone", last.first() >= 'a' and last.first() <= 'z', true)
+  same("the end of Latin letters is at the left of a row from the right", end[0], 296 - w(last))
+  val marked = SharedTextModel("e\u{301}".repeat(60))
+  val h2 = shown(areaOf(marked, true))
+  press(h2, 5)
+  val starts = [marked.caret]
+  for (i in 0 ..< 3) {
+    key(h2, KeyCode.end)
+    key(h2, KeyCode.right)
+    starts.add(marked.caret)
+  }
+  same("rows start with letters: $starts", starts.all { it % 2 == 0 }, true)
+  same("and there are several", starts[1] > 2 and starts[2] > starts[1], true)
+  val two = SharedTextModel("abcd\nxe\u{301}y")
+  val h3 = shown(areaOf(two))
+  press(h3, 5)
+  two.moveCaret(2)
+  key(h3, KeyCode.down)
+  same("down, not into the letter", two.caret, 6)
+}
+rows()
+said("area and rows")   // expect: area and rows: ok
+
+// The selection of an area over lines of both directions, painted: to the left edge past the end
+// of a line from the right, to the right edge past the end of one from the left.
+fun painted() {
+  val m = SharedTextModel("אב\nab\nאב")
+  val c = textArea(m)
+  (c.content as TextArea).font = font
+  m.select(1, 7)
+  m.setFocused(true)
+  val h = shown(grid { row { cell(c, fill = Fill.both, weightX = 1.0, weightY = 1.0) } })
+  val image = h.snapshot()
+  val s = Jade.layoutScale
+  val line = font.lineHeight
+  fun colourAt(x : int, row : int) : Color => image[(x * s).toInt(), ((4 + row * line + line - 2) * s).toInt()]
+  val plain = colourAt(298, 5)
+  same("before it, at the right of the first line", colourAt(295 - w("א") + 4, 0) == plain, true)
+  same("past its end to the left edge", colourAt(6, 0) == plain, false)
+  same("the second line to its right edge", colourAt(290, 1) == plain, false)
+  same("the third: its first letter", colourAt(294, 2) == plain, false)
+  same("and no further", colourAt(6, 2) == plain, true)
+}
+painted()
+// A field: a line from the right drawn at its right; two pieces selected, and what is between them
+// left; a picture among the letters in the room kept for it; the hover past the end told so.
+fun field() {
+  val m = SharedTextModel("אב")
+  val f = textField(m)
+  (f.content as TextField).font = font
+  same("at the right", (f.record(300, 30).first { it is DrawOp.Text } as DrawOp.Text).x, 296 - w("אב"))
+  val told : List<int> = []
+  (f.content as TextField).onHover = { at, x, y -> told.add(at) }
+  val h = shown(grid { row { cell(f, fill = Fill.horizontal, anchor = Anchor.north, weightX = 1.0, weightY = 1.0) } })
+  h.send(RawInput.PointerMove(295, 8, 1, 0, setOf(), none))
+  h.send(RawInput.PointerMove(20, 8, 1, 0, setOf(), none))
+  same("the hover", told, [0, -1])
+  val pictured = SharedTextModel("אב")
+  pictured.moveCaret(1)
+  pictured.insertObject("p")
+  val p = textField(pictured)
+  (p.content as TextField).font = font
+  val ops = p.record(300, 30)
+  val box = ops.filter { it is DrawOp.Rect }.map { it as DrawOp.Rect }.last()
+  same("the picture's room", box.w + 1, 22)
+  same("the picture between the letters", box.x, 296 - w("א") - box.w - 1)
+  val mixed = SharedTextModel("ab אבג cd")
+  mixed.select(1, 4)
+  mixed.setFocused(true)
+  val image = shown(fieldOf(mixed)).snapshot()
+  val s = Jade.layoutScale
+  fun highlit(x : int) : bool => (5 ..< 5 + font.lineHeight - 2).toList().any { y -> image[(x * s).toInt(), (y * s).toInt()].red == Palette.selection.red }
+  same("before, one piece, between, the other, after", [4 + w("a") - 2, 4 + w("a") + 1, 4 + w("ab ") + 2, 4 + w("ab ") + w("אבג") - 2, 4 + w("ab ") + w("אבג") + 2].map { highlit(it) },
+       [false, true, false, true, false])
+  // Half of letters joined in one glyph (a font of Windows'): what is drawn over the highlight is
+  // that half only.
+  if (Fonts.has("Calibri")) {
+    fun shot(from : int, to : int) : Image {
+      val m = SharedTextModel("ffi")
+      m.select(from, to)
+      m.setCaretVisible(false)
+      m.setFocused(true)
+      m.setCaretVisible(false)
+      m.setStyleRuns([StyleRun(0, 3, Color(200, 0, 0))])
+      val c = fieldOf(m, Font("Calibri", 40))
+      return shown(c).snapshot()
+    }
+    val some = shot(2, 3)
+    val nothing = shot(0, 0)
+    val from = (LineLayout("ffi", Font("Calibri", 40)).caretX(2) + 4) * s
+    var changed = 0
+    for (x in 0 ..< from.toInt()) { for (y in 0 ..< 40) { if (some[x, y] != nothing[x, y]) { changed += 1 } } }
+    same("left of the half", changed, 0)
+    // The other half is there, in the colour of what is selected.
+    val ink = Palette.fg(0x111827)
+    same("the half", (from.toInt() ..< from.toInt() + 12).toList().any { x -> (0 ..< 40).toList().any { y -> some[x, y] == ink } }, true)
+  }
+}
+field()
+// A label wrapped: every line of a paragraph from the right ends at the right, one that begins in
+// Latin letters too.
+fun wrapped() {
+  val text = "אבג אבג abc def אבג אבג\nabc"
+  val c = wrappedLabel(text, font)
+  val ops = c.record(w("abc def") + 10, 200).filter { it is DrawOp.Text }.map { it as DrawOp.Text }
+  val room = w("abc def") + 10
+  same("each line", ops.map { it.text }.join("|"), "אבג אבג|abc def|אבג אבג|abc")
+  same("where each is", ops.map { it.x }, [room - w("אבג אבג"), room - w("abc def"), room - w("אבג אבג"), 0])
+}
+wrapped()
+said("painted and field")   // expect: painted and field: ok

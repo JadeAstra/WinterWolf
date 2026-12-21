@@ -76,7 +76,8 @@ public:
     Match matchExactly(const std::string& family, int weight, bool italic, int stretch = 5);
 
     // A font that has a character, for text in a font that lacks it. Nothing if none has.
-    Match fallback(uint32_t codepoint, int weight, bool italic);
+    // `colored`: one that has it in colour, for a character written as an emoji.
+    Match fallback(uint32_t codepoint, int weight, bool italic, bool colored = false);
 
 private:
     std::recursive_mutex mutex_;

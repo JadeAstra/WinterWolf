@@ -17,8 +17,11 @@
 #include "../image/png.h"
 #include "../sandbox.h"
 #include "../vm.h"
+#include "../unicode.h"
+#include "characters.h"
 #include "engine.h"
 #include "fonts.h"
+#include "line_args.h"
 #include "shapes.h"
 
 #include "../section_window.h"  // last: this file's own code goes in its section (D161)
@@ -666,18 +669,110 @@ void registerText(VM& vm) {
     // (Called by native code itself, 0.9.50277: ObjNative::leaf.)
     for (const char* name : kLeafStaticNames) asNative(*lib->statics.find(vm.intern(name)))->leaf = true;
 
+    // The direction of a line of text: its own level, and then each character's (even: left to
+    // right). `base` is 0 or 1 for a line that says its direction, else its first letter does.
+    def("levels", 2, 2, [](VM& vm, int, Value* args) -> Value {
+        const std::u32string s = unicode::codePoints(vm.toStr(args[0], "text"));
+        const int64_t base = vm.toInt(args[1], "base");
+        uint8_t line = 0;
+        const std::vector<uint8_t> levels = text::bidiLevels(s, base == 0 ? text::Direction::LeftToRight : base == 1 ? text::Direction::RightToLeft : text::Direction::ByText, line);
+        std::vector<Value> out{Value::integer(line)};
+        for (const uint8_t l : levels) out.push_back(Value::integer(l));
+        return listOf(vm, std::move(out));
+    });
+
+    // Which way a line runs that does not say: whether its first letter with a direction runs
+    // to the left.
+    def("runsLeft", 1, 1, [](VM& vm, int, Value* args) -> Value {
+        const std::string& s = vm.toStr(args[0], "text");
+        for (const char c : s) {
+            // Mostly the first letter is one of ASCII's, and all of them run to the right.
+            if (static_cast<uint8_t>(c) >= 0x80) break;
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) return Value::boolean(false);
+        }
+        uint8_t line = 0;
+        const std::u32string all = unicode::codePoints(s);
+        if (!text::needsBidi(all)) return Value::boolean(false);
+        text::bidiLevels(all, text::Direction::ByText, line);
+        return Value::boolean((line & 1) != 0);
+    });
+
+    // Where each cluster of a text starts, what a caret stands before or after and never inside:
+    // characters from its start, the last number where the text ends. Null if every character is one.
+    def("clusters", 1, 1, [](VM& vm, int, Value* args) -> Value {
+        const std::u32string s = unicode::codePoints(vm.toStr(args[0], "text"));
+        const std::vector<bool> starts = text::clusterStarts(s);
+        if (std::find(starts.begin(), starts.end(), false) == starts.end()) return Value::null();
+        std::vector<Value> out;
+        for (size_t i = 0; i < starts.size(); i++)
+            if (starts[i]) out.push_back(Value::integer(static_cast<int64_t>(i)));
+        out.push_back(Value::integer(static_cast<int64_t>(s.size())));
+        return listOf(vm, std::move(out));
+    });
+
     // Where each character of a text starts, and where the last ends: one more number than
     // the text has characters.
-    def("offsets", 2, 2, [](VM& vm, int, Value* args) -> Value {
+    def("offsets", 2, 5, [](VM& vm, int count, Value* args) -> Value {
         auto font = fontOf(vm, args[0]);
         const std::string& s = vm.toStr(args[1], "text");
+        const std::shared_ptr<const text::Line> line = font->line(s, text::lineStyleOf(vm, count, args, 2));
         std::vector<Value> out;
-        int x = 0;
-        for (size_t at = 0; at < s.size();) {
-            out.push_back(Value::integer(x));
-            x += font->charWidth(text::nextCodepoint(s, at));
+        out.reserve(line->places().size());
+        for (const text::Place& p : line->places()) out.push_back(Value::integer(p.along));
+        return listOf(vm, std::move(out));
+    });
+
+    // A line laid out: [its width, whether it runs to the left, the places a caret may stand
+    // (null if at every character), where it then is, and where what is after each starts and
+    // where it ends, as it is read (null for a line that all runs to the right: from one caret
+    // to the next)].
+    def("lineOf", 5, 5, [](VM& vm, int count, Value* args) -> Value {
+        auto font = fontOf(vm, args[0]);
+        const std::string& s = vm.toStr(args[1], "text");
+        const std::shared_ptr<const text::Line> line = font->line(s, text::lineStyleOf(vm, count, args, 2));
+        const std::vector<text::Place>& places = line->places();
+        const size_t size = places.size() - 1;
+        std::vector<bool> starts;
+        if (!line->plain) starts = text::clusterStarts(line->characters());
+        ObjList* list = newList(vm);
+        TempRoot keep(vm, Value::object(list));
+        list->values().push_back(Value::integer(line->width));
+        list->values().push_back(Value::boolean((line->level & 1) != 0));
+        const auto each = [&](bool wanted, auto&& of) {
+            if (!wanted) {
+                list->values().push_back(Value::null());
+                return;
+            }
+            ObjList* one = newList(vm);
+            list->values().push_back(Value::object(one));
+            one->values().reserve(size + 1);
+            for (size_t i = 0; i <= size; i++)
+                if (i == size || starts.empty() || starts[i]) one->values().push_back(Value::integer(of(i)));
+        };
+        each(!line->plain, [](size_t i) { return static_cast<int64_t>(i); });
+        each(true, [&](size_t i) { return static_cast<int64_t>(line->caret(i)); });
+        each(!line->levels.empty(), [&](size_t i) { return static_cast<int64_t>(places[i].start); });
+        each(!line->levels.empty(), [&](size_t i) { return static_cast<int64_t>(places[i].end); });
+        return Value::object(list);
+    });
+
+    // A line's glyphs in the order they are drawn, six numbers each: the typeface's, the glyph's,
+    // where it is from the line's left end and above the baseline, its advance, and the first
+    // character it stands for.
+    def("lineGlyphs", 5, 5, [](VM& vm, int count, Value* args) -> Value {
+        auto font = fontOf(vm, args[0]);
+        const std::string& s = vm.toStr(args[1], "text");
+        const std::shared_ptr<const text::Line> line = font->line(s, text::lineStyleOf(vm, count, args, 2));
+        std::vector<Value> out;
+        out.reserve(line->glyphs.size() * 6);
+        for (const text::PlacedGlyph& g : line->glyphs) {
+            out.push_back(Value::integer(numberOf(g.font->sharedFace())));
+            out.push_back(Value::integer(g.glyph));
+            out.push_back(Value::integer(g.x));
+            out.push_back(Value::integer(g.up));
+            out.push_back(Value::integer(g.advance));
+            out.push_back(Value::integer(g.character));
         }
-        out.push_back(Value::integer(x));
         return listOf(vm, std::move(out));
     });
 
@@ -989,21 +1084,24 @@ void registerText(VM& vm) {
         fillPath(t, p, engineColor(vm, args[10]));
         return Value::null();
     });
-    // text(target..., colour, font, text, x, baseline): the width it took, in pixels.
-    def("canvasText", 15, 15, [](VM& vm, int, Value* args) -> Value {
+    // text(target..., colour, font, text, x, baseline): the width it took, in pixels. With
+    // (from, to) only the characters from one up to the other, where they stand in the whole,
+    // and with (direction, tab, object) laid out so.
+    def("canvasText", 15, 20, [](VM& vm, int count, Value* args) -> Value {
         const Target t = targetOf(vm, args);
         auto font = fontOf(vm, args[11]);
         const std::string& s = vm.toStr(args[12], "text");
         const uint32_t color = engineColor(vm, args[10]);
         const int x = static_cast<int>(std::lround(t.originX + px(t, num(vm, args[13]))));
         const int baseline = static_cast<int>(std::lround(t.originY + px(t, num(vm, args[14]))));
-        std::vector<text::PlacedGlyph> glyphs;
-        const int total = font->place(s, glyphs);
-        for (const text::PlacedGlyph& g : glyphs) {
+        const std::shared_ptr<const text::Line> line = font->line(s, text::lineStyleOf(vm, count, args, 17));
+        const auto [from, to] = text::partOf(vm, count, args, 15);
+        for (const text::PlacedGlyph& g : line->among(from, to)) {
+            if (g.character < from || g.character >= to) continue;
             if (x + g.x > t.clipRight + 4096 || x + g.x + g.advance < t.clipLeft - 4096) continue;
-            blendImage(t, g.font->image(g.glyph, color), x + g.x, baseline, color);
+            blendImage(t, g.font->image(g.glyph, color), x + g.x, baseline - g.up, color);
         }
-        return Value::integer(total);
+        return Value::integer(line->width);
     });
     // picture(target..., from, fromWidth, fromHeight, sx, sy, sw, sh, x, y, w, h, alpha): a part
     // of another picture, its own pixels, put into a rectangle of units, smoothly when it is
@@ -1209,22 +1307,22 @@ void registerText(VM& vm) {
     // outline(font, text): the glyphs of a line of text as outlines, from the start of its
     // baseline in the font's pixels, y growing downwards (N3): a verb (0 move, 1 line, 2
     // quadratic, 3 cubic, 4 close) and then its points' x and y, one after another.
-    def("textOutline", 2, 2, [](VM& vm, int, Value* args) -> Value {
+    def("textOutline", 2, 7, [](VM& vm, int count, Value* args) -> Value {
         auto font = fontOf(vm, args[0]);
         const std::string& s = vm.toStr(args[1], "text");
-        std::vector<text::PlacedGlyph> glyphs;
-        font->place(s, glyphs);
+        const std::shared_ptr<const text::Line> line = font->line(s, text::lineStyleOf(vm, count, args, 4));
+        const auto [from, to] = text::partOf(vm, count, args, 2);
         std::vector<Value> out;
         text::Path path;
-        for (const text::PlacedGlyph& g : glyphs) {
-            if (!g.font->outline(g.glyph, path)) continue;
+        for (const text::PlacedGlyph& g : line->among(from, to)) {
+            if (g.character < from || g.character >= to || !g.font->outline(g.glyph, path)) continue;
             size_t p = 0;
             for (uint8_t verb : path.verbs) {
                 out.push_back(Value::integer(verb));
                 const int count = verb == text::Path::Move || verb == text::Path::Line ? 1 : verb == text::Path::Quad ? 2 : verb == text::Path::Cubic ? 3 : 0;
                 for (int k = 0; k < count; k++, p += 2) {
                     out.push_back(Value::number(static_cast<double>(path.points[p]) + g.x));
-                    out.push_back(Value::number(-static_cast<double>(path.points[p + 1])));
+                    out.push_back(Value::number(-static_cast<double>(path.points[p + 1]) - g.up));
                 }
             }
         }

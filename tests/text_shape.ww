@@ -1,0 +1,90 @@
+// Shaping: which glyphs a line of text is drawn with, in what order and where. The cases are what
+// HarfBuzz answers for random text of each script (tools/shaping makes them): in a font of our
+// own with a box for each character, and in the fonts of a Windows, where this machine has the
+// very file the answers are for.
+
+// A file of cases: under each heading, "# script right-to-left" or "# file index bytes script
+// right-to-left", the text's characters; then glyph, x, up, advance and first character of each glyph.
+// Under GC stress every fifth case, all counted, and shorter lines at the end.
+val quick = Program.environment["WW_TEST_QUICK"] == "1"
+var tried = 0
+fun check(path : string, fontOf : (List<string>) -> Font?) : string {
+  var font : Font? = null
+  var direction = TextDirection.leftToRight
+  var heading = ""
+  var cases = 0
+  var headings = 0
+  val wrong : List<string> = []
+  for (row in FilePath(path).readLines()) {
+    if (row.isEmpty()) { continue }
+    if (row.startsWith("#")) {
+      heading = row[2..]
+      val parts = heading.split(" ")
+      font = fontOf(parts)
+      direction = parts.last() == "1" ? TextDirection.rightToLeft : TextDirection.leftToRight
+      headings += 1
+      continue
+    }
+    val f = font
+    if (f == null) { continue }
+    cases += 1
+    if (quick and cases % 5 != 0) { continue }
+    val halves = row.split(";")
+    val text = halves[0].trim().split(" ").map { it.toInt(16).char }.join("")
+    val got = LineLayout(text, f, direction).glyphs.map { "${it.glyph},${it.x},${it.up},${it.advance},${it.character}" }.join(" ")
+    if (got != halves[1].trim()) { wrong.add("$heading: ${halves[0]}\n  wanted ${halves[1].trim()}\n  got    $got") }
+  }
+  if (wrong.isNotEmpty()) { println(wrong.take(5).join("\n")) }
+  tried = cases
+  return "$headings headings, ${wrong.size} wrong"
+}
+
+// At the size of the font's own units, so that nothing is rounded.
+val ours = Fonts.load("data/shaping.ttf").font(1000)
+println(check("data/shaping.txt") { ours }, tried)   // expect: 87 headings, 0 wrong 1384
+println(check("data/shaping_windows.txt") { h ->
+  val file = FilePath("C:/Windows/Fonts/${h[0]}")
+  if (file.exists() and file.size() == h[2].toInt()) {
+    val face = Fonts.load(file, h[1].toInt())
+    face.font(face.unitsPerEm)
+  } else { null }
+})   // expect: 37 headings, 0 wrong
+
+// At a small size widths are rounded to pixels, but a mark stays where the font puts it on its
+// letter: to the nearest pixel, not from where the letter's rounded width ends.
+var off = 0
+for (mark in ["\u{301}", "\u{323}", "\u{5B4}"]) {
+  val exact = LineLayout("q$mark", ours).glyphs[1]
+  for (size in 6 .. 60) {
+    val g = LineLayout("q$mark", Fonts.load("data/shaping.ttf").font(size)).glyphs[1]
+    if (Math.abs(g.x - exact.x * size / 1000.0) > 0.51 or Math.abs(g.up - exact.up * size / 1000.0) > 0.51) { off += 1 }
+  }
+}
+println(off)   // expect: 0
+
+// A damaged font shapes text wrongly at worst: nothing fails, and nothing goes on for minutes
+// (tools/shaping/damaged.cpp tries many more). Its counts are made the largest there are, where
+// its lists of rules begin.
+val whole = FilePath("data/shaping.ttf").readBytes()
+fun wordAt(at : int) : int => (whole[at] & 255) * 256 + (whole[at + 1] & 255)
+var laidOut = 0
+for (k in 0 ..< wordAt(4)) {
+  val entry = 12 + 16 * k
+  val name = (0..3).toList().map { (whole[entry + it] & 255).char }.join("")
+  if (name != "GSUB" and name != "GPOS") { continue }
+  val table = wordAt(entry + 8) * 65536 + wordAt(entry + 10)
+  val lookups = table + wordAt(table + 8)
+  val first = lookups + wordAt(lookups + 2)
+  for (at in [lookups, first + 4, first + wordAt(first + 6) + 4, table + wordAt(table + 4), table + wordAt(table + 6)]) {
+    val bytes = Bytes(whole.toList())
+    bytes[at] = 255
+    bytes[at + 1] = 255
+    val bad = Fonts.load(bytes).font(1000)
+    for (text in ["office AV", "\u{628}\u{62A}\u{62B} \u{644}\u{627}", "\u{915}\u{94D}\u{937}\u{93F}"]) { if (bad.width(text) >= 0) { laidOut += 1 } }
+  }
+}
+println(laidOut)   // expect: 15
+
+// A line of any length is shaped, to its end, though it is one word: joined letters, a first, a
+// last and those between.
+println((quick ? [100, 1000, 4000] : [100, 40000, 70000]).map { n -> LineLayout("\u{628}".repeat(n), ours).glyphs.map { it.glyph }.toSet().size })   // expect: [3, 3, 3]
