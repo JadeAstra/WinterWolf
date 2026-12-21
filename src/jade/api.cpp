@@ -883,12 +883,13 @@ void registerJade(VM& vm) {
         return Value::boolean(platform != nullptr && platform->remote());
     });
     // serveShared(): the program takes every browser that opens the page, each a viewer that comes
-    // to the dispatcher as ("viewer", number, 1) and goes as ("viewer", number, 0).
-    def("serveShared", 0, 0, [](VM& vm, int, Value*) -> Value {
+    // to the dispatcher as ("viewer", number, 1) and goes as ("viewer", number, 0). serveShared(alone):
+    // whether one viewer can play by itself; true unless given.
+    def("serveShared", 0, 1, [](VM& vm, int argc, Value* args) -> Value {
         Platform& platform = need(vm).platform();
         if (!platform.remote()) return Value::boolean(false);
         platform.onViewer = [](int viewer, bool joined) { dispatch(0, "viewer", viewer, joined ? 1 : 0); };
-        platform.shareViewers();
+        platform.shareViewers(argc < 1 || args[0].truthy());
         return Value::boolean(true);
     });
     // waitUntil(nanos): waits for the system's events, or until Native.nanoTime reads `nanos`, to a

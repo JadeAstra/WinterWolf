@@ -367,7 +367,9 @@ for a while, then ends; the game should wait while no one plays (Drift pauses). 
 most 10 single-player and 10 multiplayer games run at once (`--single-games`, `--shared-games`),
 10 browsers in one (`--players`), and an empty one is kept 10 minutes (`--empty-minutes`, which
 may be a part of one); all within `--games`. A browser refused a game (no room, the game full or
-ended) is taken back to the lobby, told why. ff serve learns whether a game takes several by
+ended) is taken back to the lobby, told why. A game that no one can play alone (chess, with no one
+to play against) says `game.served(alone = false) { viewer -> ... }`: its lobby has no single-player
+button, and only games that others can join. ff serve learns whether a game takes several by
 starting it once, as it is first asked for, and again when its file has changed.
 
 A game can send one viewer's page back to the lobby (`viewer.backToLobby()`: a "Leave game" in its

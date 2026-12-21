@@ -282,7 +282,8 @@ public:
     static void setOverride(Platform* (*make)(std::string& error));
     virtual bool remote() const { return false; }
     virtual void drawingInto(int surface) { (void)surface; }
-    virtual void shareViewers() {}
+    // `alone`: whether one viewer can play by itself (a lobby offers it a game of its own).
+    virtual void shareViewers(bool alone) { (void)alone; }
     std::function<void(int viewer, bool joined)> onViewer;
 };
 

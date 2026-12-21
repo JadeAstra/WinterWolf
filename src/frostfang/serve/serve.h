@@ -28,7 +28,7 @@ enum ToPage : uint8_t {
     kControl = 3,   // UTF-8 text, a line of JSON: {"title":..}, {"cursor":n}, {"pointer":n}, {"fullscreen":b},
                     // or the game's own word to its page (Viewer.backToLobby, Viewer.touchButtons): {"lobby":true},
                     // {"touch":[{"label":..,"key":..}]}
-    kShared = 4,    // (viewer 0) the game takes its viewers: send every browser to this process
+    kShared = 4,    // (viewer 0) the game takes its viewers: send every browser to this process; one byte, 1: one viewer can play alone
 };
 
 // The game's sound as the page plays it (kAudio): each clip once, then what the game asks of it. A

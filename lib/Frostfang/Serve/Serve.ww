@@ -204,6 +204,9 @@ class ServedGame {
   // game has said so, sent its first frame, or ended.
   var shared = false
     private set
+  // Whether one browser can play it by itself (Game.served's `alone`).
+  var alone = true
+    private set
   var decided = false
     private set
   var ended = false
@@ -316,6 +319,7 @@ class ServedGame {
         if (message.kind == 4) {
           lock.useKey {
             shared = true
+            alone = message.body.size == 0 or message.body[0].toInt() != 0
             decided = true
           }
           continue
@@ -384,6 +388,7 @@ class ServedGames {
   // time), null before; and whether that is being found now.
   private var shares : bool? = null
   private var sharesFor = ""
+  private var playedAlone = true   // of a game that takes several: whether one can play by itself
   private var finding = false
   private var stopped = false
 
@@ -479,11 +484,15 @@ class ServedGames {
     }
     if (known != null) { return known!! }
     var found = false
+    var alone = true
     try {
-      found = probe()
+      val seen = probe()
+      found = seen.first
+      alone = seen.second
     } finally {
       lock.useKey {
         shares = found
+        playedAlone = alone
         sharesFor = stamp
         finding = false
       }
@@ -491,14 +500,15 @@ class ServedGames {
     return found
   }
 
-  private suspend fun probe() : bool {
+  // Starts the game once: whether it takes several browsers, and whether one can play by itself.
+  private suspend fun probe() : Pair<bool, bool> {
     val l = listener
-    if (l == null) { return false }
+    if (l == null) { return Pair(false, true) }
     var g : ServedGame? = null
     try {
       g = ServedGame(ff, file, arguments, l!!.localPort)
     } catch (e : IOException) {
-      return false
+      return Pair(false, true)
     }
     val made = g!!
     lock.useKey { games.add(made) }
@@ -515,7 +525,7 @@ class ServedGames {
       made.process.kill()
       lock.useKey { games.remove(made) }
     }
-    return found
+    return Pair(found, made.alone)
   }
 
   // The lobby, as JSON: {"lobby": false} where each browser has a game of its own; {"finding": true}
@@ -542,6 +552,7 @@ class ServedGames {
           listed.add(one)
         }
         out["lobby"] = true
+        out["alone"] = playedAlone
         out["games"] = listed
         out["singles"] = games.count { it.kind == 1 }
         out["mostSingles"] = limits.singles
@@ -585,7 +596,7 @@ class ServedGames {
       game = startGame(0)
     } else if (choice == "single" or choice == "multi") {
       val kind = choice == "single" ? 1 : 2
-      val why = roomFor(kind)
+      val why = kind == 1 and !lock.useKey { playedAlone } ? "this game is not played alone: begin or join one with others" : roomFor(kind)
       if (why != null) {
         socket.close(1013, why!!)
         return

@@ -336,12 +336,12 @@ public:
     }
     bool remote() const override { return true; }
     void drawingInto(int surface) override;
-    void shareViewers() override {
+    void shareViewers(bool alone) override {
         {
             std::lock_guard<std::mutex> hold(lock);
             shared = true;
         }
-        link.send(0, kShared, std::string());
+        link.send(0, kShared, std::string(1, alone ? 1 : 0));
     }
 };
 
