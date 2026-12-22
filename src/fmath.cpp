@@ -132,12 +132,10 @@ inline DD addD(DD a, double b) {
     return quickTwoSum(s.hi, s.lo);
 }
 
-// exp's, ln's and pow's cores, and the exact product under them (above): ARM64 has a fused multiply and add always.
-#if defined(__aarch64__) && defined(__clang__)
-#define WW_FUSED 1
-#else
+// exp's, ln's and pow's cores, and the exact product under them (above), as every other function here uses them: by Dekker's splitting
+// on every processor, ARM64 too, whose fused multiply and add finds another rest where the product is near the least a double can be
+// (complex_functions.ww's log10; 0.9.50384 to 0.9.50386 had it there).
 #define WW_FUSED 0
-#endif
 #include "fmath_powers.inc"
 #undef WW_FUSED
 
@@ -454,12 +452,14 @@ bool isOddInteger(double y) {
 
 }  // namespace
 
-// The same cores with a fused multiply and add, for an x86-64 that has one (FMA3: 2013 on), asked once as the program starts. They
-// alone are compiled for it, by an attribute, so that no inline function of a header shared with other files is.
-// WW_FMA_MATH=0, or WW_CPU=baseline: never.
-#if defined(__x86_64__) && defined(__clang__)
+// The same cores with a fused multiply and add, for exp, ln and pow alone, whose products are never that small: on ARM64, which has one
+// always, and on an x86-64 that has one (FMA3: 2013 on), asked once as the program starts. There they alone are compiled for it, by an
+// attribute, so that no inline function of a header shared with other files is. WW_FMA_MATH=0, or WW_CPU=baseline: never.
+#if (defined(__x86_64__) || defined(__aarch64__)) && defined(__clang__)
 namespace {
+#if defined(__x86_64__)
 #pragma clang attribute push(__attribute__((target("fma"))), apply_to = function)
+#endif
 #define WW_FUSED 1
 #define twoProd twoProdFused
 #define mul mulFused
@@ -468,6 +468,10 @@ namespace {
 #define logCore logCoreFused
 #define power powerFused
 #define expOf expOfFused
+#define settled settledFused
+#define expShort expShortFused
+#define logShort logShortFused
+#define logOf logOfFused
 #include "fmath_powers.inc"
 #undef twoProd
 #undef mul
@@ -476,19 +480,29 @@ namespace {
 #undef logCore
 #undef power
 #undef expOf
+#undef settled
+#undef expShort
+#undef logShort
+#undef logOf
 #undef WW_FUSED
+#if defined(__x86_64__)
 #pragma clang attribute pop
+#endif
 
 bool hasFused() {
     const char* const cpu = std::getenv("WW_CPU");
     const char* const asked = std::getenv("WW_FMA_MATH");
     if ((cpu != nullptr && std::strcmp(cpu, "baseline") == 0) || (asked != nullptr && std::strcmp(asked, "0") == 0)) return false;
+#if defined(__x86_64__)
     unsigned a = 0, b = 0, c = 0, d = 0;
     __asm__ __volatile__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
     constexpr unsigned kNeeded = 1u << 12 | 1u << 27 | 1u << 28;  // FMA, the system's word on what it saves (OSXSAVE), AVX
     if ((c & kNeeded) != kNeeded) return false;
     __asm__ __volatile__("xgetbv" : "=a"(a), "=d"(d) : "c"(0));
     return (a & 6) == 6;  // both halves of the wide registers saved
+#else
+    return true;
+#endif
 }
 const bool useFused = hasFused();  // (false until set: a call before that gets the same bits the other way)
 }  // namespace
@@ -525,7 +539,7 @@ double log(double x) {
     if (x < 0) return kNaN;
     if (x == 0) return -kInf;
     if (x == kInf) return x;
-    return WW_FUSED_OR_NOT(logCore)(x).hi;
+    return WW_FUSED_OR_NOT(logOf)(x);
 }
 
 double log2(double x) {
