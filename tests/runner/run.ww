@@ -21,6 +21,15 @@
 //   --time-limit <s>      seconds a run may take (120; 600 under gc-stress; 2400 for that with the
 //                         sanitizer's build)
 //   --only <a,b>          only the checks with these names (the window: run at once)
+//   --pause <machine>     the machine paused through the test hub (here for this computer, which pauses
+//                         the servers on it with it): its run frozen, none begun or sent there
+//   --resume <machine>    the same let go on
+//   --pause-file <file>   paused while the file is there: the checks running frozen, none begun
+//                         (the test hub's and a test server's, for their Pause button)
+//   --windowless          only the tests that need no window, server or process of their own
+//                         (tests/*.ww and tests/check/*.ww): what an ARM64 ww under QEMU can run,
+//                         as tools/linux/arm64_beside.sh chose them (the user, 2026-12-22: "move
+//                         arm runs to the hub as well")
 //   --keep-going          every check run whatever fails. Otherwise the checks run quickest first,
 //                         by what each took when it last ran on this computer (kept in
 //                         %LOCALAPPDATA%\WinterWolf\test-times, ~/.local/share elsewhere),
@@ -87,6 +96,12 @@
 //                         Every runner here opens the tunnel where it finds it down and leaves
 //                         it up for the others (the user, 2026-12-09); --tunnel <name> alone
 //                         opens it now, and ends
+//   --start <name> <command ...> | --start <name> off
+//                         where nothing listens at the server's port, the runner here that finds
+//                         it so runs <command> and waits for it to listen (WSL's server: a wsl.exe
+//                         that runs server.ww and is left running, so WSL stays up with it; the
+//                         user, 2026-12-22: "wsl runs should run through the hub so that they can
+//                         be monitored and ended"); --start <name> alone starts it now, and ends
 //
 // Through the test hub (hub.ww; the user, 2026-12-09: "can we have the test window that lists
 // machines stay open on this computer and all tests run through it, don't close it ever"): where
@@ -143,6 +158,9 @@ var ways : List<Way>? = null
 var setting = Setting.plain
 var timeLimit = 0
 var only : List<string>? = null
+var windowless = false
+var pauseFile : FilePath? = null
+var pauseAsked : Pair<string, bool>? = null
 var snapshot : FilePath? = null
 var runAtOnce = false
 var report : FilePath? = null
@@ -172,6 +190,8 @@ val logsAsked : List<string> = []
 val sending : List<FilePath> = []   // 0: the port after the server's
 var clientState = stateFolder("remote-client")
 var tunnelName : string? = null
+var startName : string? = null
+val startAsked : List<string> = []
 var hubAsked : string? = null
 var hubTmpAsked = ""   // --hub tmp's folder, or off
 var hubOrderAsked = ""   // --hub order's names, or off
@@ -202,6 +222,13 @@ while (i < arguments.size) {
       i += 1
     }
     "--only" -> { only = value.split(",").map { it.trim() }; i += 1 }
+    "--windowless" -> windowless = true
+    "--pause-file" -> { pauseFile = FilePath(value).absolute; i += 1 }
+    "--pause", "--resume" -> {
+      if (value == "" or value.startsWith("--")) { exit(usage("$a takes a machine: here for this computer, or a server's name")) }
+      pauseAsked = Pair(value, a == "--pause")
+      i += 1
+    }
     "--snapshot" -> { snapshot = FilePath(value); i += 1 }
     "--run" -> runAtOnce = true
     "--keep" -> keep = true
@@ -262,6 +289,11 @@ while (i < arguments.size) {
       for (f in arguments.drop(i + 2)) { tunnelAsked.add(f) }
       i = arguments.size
     }
+    "--start" -> {
+      startName = value
+      for (f in arguments.drop(i + 2)) { startAsked.add(f) }
+      i = arguments.size
+    }
     "--send" -> {
       sendTo = value
       // Everything after the name is a file to send.
@@ -284,6 +316,24 @@ if (bad != "") { exit(usage(bad)) }
 // ---- The test hub (hub.ww, hublink.ww) ----
 val runnerFolder = FilePath(command[1]).absolute.parent!!
 val runnerWw = FilePath(command[0]).absolute
+// A machine paused or resumed through the hub (its Pause button's, from the command line).
+if (pauseAsked != null) {
+  if (!hubOn()) { exit(usage("--pause and --resume go through the test hub, which is not on here (run.ww --hub on)")) }
+  var code = 1
+  try {
+    readyHub(runnerWw, runnerFolder)
+    askHub({"pause": pauseAsked!!.first, "on": pauseAsked!!.second}) { m ->
+      if (m["paused"] != null) { println("test hub: ${m["paused"]}") }
+      if (m["refused"] != null) { Program.errors.println("test hub: ${m["refused"]}") }
+      code = m["paused"] != null ? 0 : 1
+      true
+    }
+  } catch (e : IOException) {
+    exit(usage("the test hub: ${e.message}"))
+  }
+  exit(code)
+}
+
 if (hubAsked != null) {
   try {
     when (hubAsked!!) {
@@ -387,7 +437,7 @@ if (quietAsked != null) {
   exit(0)
 }
 // A run, through the hub where it is on here; the window alone, the hub's window brought up.
-if (hubOn() and !noHoldAsked and snapshot == null and pairCode == null and logsOf == null and tunnelName == null and sendTo == null and
+if (hubOn() and !noHoldAsked and snapshot == null and pairCode == null and logsOf == null and tunnelName == null and startName == null and sendTo == null and
     !settingsAsked and buildOut == null) {
   if (console or runAtOnce or only != null) {
     exit(runThroughHub(runnerWw, runnerFolder, arguments, remoteName ?: "here"))
@@ -467,7 +517,7 @@ if (tunnelName != null) {
     if (server == null) { exit(usage("no server is paired as '$tunnelName'")) }
     var s = server!!
     if (tunnelAsked.size > 0 and tunnelAsked[0] == "off") {
-      s = RemoteServer(s.name, s.address, s.port, s.certificate)
+      s = RemoteServer(s.name, s.address, s.port, s.certificate, null, s.start)
       keepServer(clientState, s)
       println("${s.name}: reached at ${s.address}:${s.port} directly, with no tunnel")
       exit(0)
@@ -482,13 +532,39 @@ if (tunnelName != null) {
       if (s.address != "127.0.0.1" and s.address != "localhost") {
         exit(usage("${s.name} is paired at ${s.address}: a tunnel comes out at 127.0.0.1, so pair it there (through a tunnel opened by hand)"))
       }
-      s = RemoteServer(s.name, s.address, s.port, s.certificate, Tunnel(at > 0 ? login[..at] : login, sshPort, key))
+      s = RemoteServer(s.name, s.address, s.port, s.certificate, Tunnel(at > 0 ? login[..at] : login, sshPort, key), s.start)
       keepServer(clientState, s)
     }
     if (s.tunnel == null) { exit(usage("${s.name} has no tunnel: give --tunnel ${s.name} <user@host> [<key file>]")) }
     val was = listensHere(s.port)
     openTunnel(s)
     println("${s.name}: the tunnel to ${s.tunnel!!.login} is up at 127.0.0.1:${s.port}${was ? " (it was already)" : ""}")
+    exit(0)
+  } catch (e : IOException) {
+    exit(usage("${e.message}"))
+  }
+}
+
+// A server's start command set, taken off or run, and nothing else.
+if (startName != null) {
+  try {
+    val server = pairedServers(clientState)[startName!!]
+    if (server == null) { exit(usage("no server is paired as '$startName'")) }
+    var s = server!!
+    if (startAsked.size == 1 and startAsked[0] == "off") {
+      keepServer(clientState, RemoteServer(s.name, s.address, s.port, s.certificate, s.tunnel))
+      println("${s.name}: started by hand from now on")
+      exit(0)
+    }
+    if (startAsked.size > 0) {
+      if (s.tunnel != null) { exit(usage("${s.name} is reached through a tunnel: a server has a tunnel or a start command, not both")) }
+      s = RemoteServer(s.name, s.address, s.port, s.certificate, null, startAsked.map { it })
+      keepServer(clientState, s)
+    }
+    if (s.start == null) { exit(usage("${s.name} has no start command: give --start ${s.name} <command ...>")) }
+    val was = listensHere(s.port)
+    startServer(s)
+    println("${s.name}: up at ${s.address}:${s.port}${was ? " (it was already)" : ""}")
     exit(0)
   } catch (e : IOException) {
     exit(usage("${e.message}"))
@@ -544,11 +620,15 @@ if (settingsAsked) {
         if (!(value in ["on", "off"])) { exit(usage("at-sign-in takes on or off")) }
         wanted["atSignIn"] = value == "on"
       }
+      "paused" -> {
+        if (!(value in ["on", "off"])) { exit(usage("paused takes on or off")) }
+        wanted["paused"] = value == "on"
+      }
       "work" -> {
         if (value == "") { exit(usage("work takes a folder there (or state, its state folder): work=D:/apps/ww/scratch")) }
         wanted["work"] = value
       }
-      else -> exit(usage("'$given' is not a setting: parallel=, gc-parallel=, memory=, keep-store=, at-sign-in=on|off, work=<folder>"))
+      else -> exit(usage("'$given' is not a setting: parallel=, gc-parallel=, memory=, keep-store=, at-sign-in=on|off, paused=on|off, work=<folder>"))
     }
   }
   try {
@@ -577,7 +657,7 @@ if (settingsAsked) {
       println("  gpu:     ${card["name"]}" + (more.isEmpty() ? "" : ", " + more.join(", ")))
     }
     for (why in (m["missing"] as List<any?>?) ?: []) { println("  not found: $why") }
-    println("  settings: parallel=${s["parallel"]} gc-parallel=${s["gcParallel"]} memory=${s["memory"]} keep-store=${s["keepStore"]} at-sign-in=${s["atSignIn"] == true ? "on" : "off"}" +
+    println("  settings: parallel=${s["parallel"]} gc-parallel=${s["gcParallel"]} memory=${s["memory"]} keep-store=${s["keepStore"]} at-sign-in=${s["atSignIn"] == true ? "on" : "off"}${s["paused"] == true ? " paused=on" : ""}" +
             (wanted.isEmpty() ? "" : " (changed)"))
     if (s["program"] != null) { println("  program: ${s["program"]}") }
     if (s["work"] != null) { println("  work:    ${s["work"]} (the files runs and builds use)") }
@@ -674,6 +754,7 @@ fun options(s : Setting, w : List<Way>?) : Options {
   o.noHold = noHoldAsked
   o.events = events
   o.moveFile = moveFile
+  o.pauseFile = pauseFile
   o.moveTo = { name ->
     try {
       val server = pairedServers(clientState)[name]
@@ -698,6 +779,20 @@ suspend fun onConsole(s : Setting, w : List<Way>?) : bool {
   if (suite.halted) { halted = true }
   if (suite.kept != null) { println("kept: ${suite.kept}") }
   return ok
+}
+
+// The windowless tests, as the checks to run (with --only, those of them named).
+val windowMarks = Regex("import Jade|import Frostfang|import Web|Process\\.|Window|TcpServer|TcpSocket|UdpSocket|clock\\(\\)|Dns\\.")
+fun windowlessTest(item : Item) : bool {
+  val path = item.path ?: return false
+  val folder = path.parent?.name ?: ""
+  if (!path.name.endsWith(".ww") or !(folder == "tests" or folder == "check")) { return false }
+  if (path.name.contains("gc_stress") or path.name.startsWith("tls") or path.name.contains("budget")) { return false }
+  try { return !windowMarks.containsMatchIn(path.readText()) } catch (e : IOException) { return false }
+}
+if (windowless and remoteName == null) {
+  val picked = Suite(options(Setting.plain, ways)).items.filter { windowlessTest(it) }.map { it.name }
+  only = only == null ? picked : picked.filter { it in only!! }
 }
 
 // Checks named that are not checks: refused, not a run of nothing (2026-11-28: on a server one

@@ -688,7 +688,29 @@ public:
         if (!egl.MakeCurrent(eglDisplay, s, s, context)) return false;
         currentSurface = s;
         contextCurrent = true;
+        if (s != EGL_NO_SURFACE) backBufferNamed();
         return true;
+    }
+    // The context is first made current with no window (for pictures), so its draw and read
+    // buffers start as "none", and EGL keeps them so when a window's surface is made current
+    // later (EGL_KHR_surfaceless_context). NVIDIA's driver does as EGL says, and every picture a
+    // window was given was thrown away; Mesa's names the back buffer itself (2026-12-22, Ubuntu
+    // 26.04 on an RTX 4060). Here only, with a window's surface current: in Renderer::present for
+    // every platform, ff serve's frames on Windows stopped coming.
+    void backBufferNamed() {
+        using GetIntegerv = void (*)(unsigned int, int*);
+        using NameBuffer = void (*)(unsigned int);
+        static const auto getIntegerv = reinterpret_cast<GetIntegerv>(egl.GetProcAddress("glGetIntegerv"));
+        static const auto drawBuffer = reinterpret_cast<NameBuffer>(egl.GetProcAddress("glDrawBuffer"));
+        static const auto readBuffer = reinterpret_cast<NameBuffer>(egl.GetProcAddress("glReadBuffer"));
+        if (getIntegerv == nullptr || drawBuffer == nullptr || readBuffer == nullptr) return;
+        const unsigned int none = 0, back = 0x0405, drawing = 0x0C01, reading = 0x0C02;  // GL_NONE, GL_BACK, GL_DRAW_BUFFER, GL_READ_BUFFER
+        int now = -1;
+        getIntegerv(drawing, &now);
+        if (now == static_cast<int>(none)) drawBuffer(back);
+        now = -1;
+        getIntegerv(reading, &now);
+        if (now == static_cast<int>(none)) readBuffer(back);
     }
     bool makeCurrentOffscreen() override { return use(EGL_NO_SURFACE); }
     // An EGL surface on a window's EGL window, shown at once when drawn: no wait for the screen's

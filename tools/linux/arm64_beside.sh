@@ -1,6 +1,9 @@
 #!/bin/bash
 # Every test that needs no window, server or process of its own, on ARM64 (under QEMU) beside x86-64 Linux: the same output, or named.
 # To be run for each commit that touches ww's math or native code (plans/outstanding.html, "ARM64 beside x86-64").
+# Through the test hub instead, where it can be watched and stopped (the user, 2026-12-22): each test against what it
+# expects, on WSL's test server under QEMU: run.ww --remote wsl --ww <ww for ARM64> --windowless. Run this script only
+# after telling the Hub session, with its process id noted.
 #
 #   tools/linux/arm64_beside.sh <ww for x86-64 Linux> <ww for ARM64> [how many at once, 14]
 #

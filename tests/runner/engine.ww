@@ -43,7 +43,13 @@ enum Kind { file, checker, testing, shell, cache, whole, described, page, icon, 
 // first run and the run after a one-line change agree to within 2% on each. Intel's 2026-12-10
 // and 2026-12-11 (3,500 ms against 2,030 with 0.9.50288); the AMD's 2026-12-10 (its slow stretches
 // aside: it is for quick looks, intel for timings).
-val startUpFactors : Map<string, float> = {"i5-10400F": 1.72, "Ryzen 7 260": 1.15}
+val startUpFactors : Map<string, float> = {"i5-10400F": 1.72, "Ryzen 7 260": 1.15, "i7-13700F": 1.27}
+// Where the run after a one-line change is slower than the first run on that processor (beside
+// the i9-14900KF's), its own factor. The i7-13700F, on Linux (the test server "ubuntu"): its
+// first run and the run after a change, beside intel's with the same build, 0.9.50386, quietly
+// (4,099 ms against 5,571, and 938 against 1,119), come to 1.27 and 1.44 times the i9-14900KF's
+// (2026-12-22). Linux's first run is the quicker of the two there.
+val changeFactors : Map<string, float> = {"i7-13700F": 1.44}
 
 // The processor's name as the system gives it ("" if it cannot be read): the registry's on Windows,
 // /proc/cpuinfo's model name on Linux.
@@ -189,6 +195,12 @@ class Options {
   // side by side, and no setting after it run (the user, 2026-12-15: "lets order the tests by speed
   // and stop at the first fail so we're not redoing long tests").
   var keepGoing = false
+  // Paused while this file is there (--pause-file, the test hub's or a test server's; the user,
+  // 2026-12-22: "I need a pause button for the selected machine in the hub", the tests frozen where
+  // they are): the checks running frozen (Process.pause, each with what it started), none begun,
+  // the time limits not counting the time paused; a check that fails with a pause in its run is run
+  // again once resumed, its times not to be trusted.
+  var pauseFile : FilePath? = null
   // Where each check's last time on this computer is kept (--times; a test of the runner gives its own).
   var timesFile = FilePath(stateFolder("test-times"), "times.json")
 
@@ -237,6 +249,8 @@ class Item(val kind : Kind, val name : string, val path : FilePath?) {
   var note = ""                     // why it was passed over, or that it passed only alone
   var measured = ""                 // what it timed, for the budgets
   internal var process : Process? = null
+  // Paused while it ran (Options.pauseFile).
+  internal var pausedDuring = false
   // Ended by a run stopping (the user's, or at the first failure) before it had its say: what it
   // gave from then on is not counted, and it shows as not run unless it had already failed.
   internal var cut = false
@@ -284,6 +298,104 @@ class Suite(val options : Options) {
   private val lastNews = Atomic(Instant.now().epochSeconds)
   private var beating = false
   private fun news() { lastNews.set(Instant.now().epochSeconds) }
+
+  // Paused (Options.pauseFile): the file looked at twice a second. The time paused, all told, is
+  // what the time limits leave out; the processes running and the checks running are what a pause
+  // freezes and marks.
+  private val pausedNow = Atomic(false)
+  private val pauseLock = Lock()
+  private var pausedTotal = 0.0
+  private var pausedFrom = 0.0
+  private val liveProcesses : List<Process> = []
+  private val liveItems : List<Item> = []
+  private var watchingPause = false
+  private fun pausedSeconds() : float => pauseLock.useKey { pausedTotal + (pausedNow.get() ? clock() - pausedFrom : 0.0) }
+  private fun watchPause() {
+    val file = options.pauseFile
+    if (file == null or watchingPause) { return }
+    watchingPause = true
+    thread(daemon = true) {
+      while (true) {
+        var on = false
+        try { on = file!!.exists() } catch (e : IOException) { }
+        if (on != pausedNow.get()) { setPaused(on) }
+        // Paused, still alive: no hub calls it hung for being quiet.
+        if (on) { news() }
+        Thread.sleep(500.milliseconds)
+      }
+    }
+  }
+  private fun setPaused(on : bool) {
+    val processes = pauseLock.useKey {
+      if (on) {
+        pausedFrom = clock()
+        for (item in liveItems) { item.pausedDuring = true }
+      } else {
+        pausedTotal += clock() - pausedFrom
+      }
+      pausedNow.set(on)
+      liveProcesses.toList()
+    }
+    freezeTrees(processes.map { it.pid }, on)
+    tell(on ? "PAUSED: ${processes.size} programs of the checks running frozen, none begun until resumed" : "RESUMED")
+  }
+  // Freezes the programs with these process ids and all they started, or lets them go on: by the
+  // system's own means, not a call of ww's, so that a runner run by an older ww (a server's, testing
+  // an older build) pauses as well. Linux: SIGSTOP and SIGCONT to each, the tree found from /proc,
+  // looked for twice (one may start another meanwhile). Windows: NtSuspendProcess and
+  // NtResumeProcess from PowerShell, the tree found from Win32_Process, twice in the same way.
+  private fun freezeTrees(roots : List<int>, on : bool) {
+    if (roots.isEmpty()) { return }
+    try {
+      if (onWindows) {
+        val act = on ? "NtSuspendProcess" : "NtResumeProcess"
+        val script = "\$ErrorActionPreference='SilentlyContinue'; " +
+          "Add-Type -Namespace WwRunner -Name Freeze -MemberDefinition '[DllImport(\"ntdll.dll\")] public static extern int $act(IntPtr h);'; " +
+          "\$done = @{}; foreach (\$look in 1..2) { \$all = Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId; " +
+          "\$tree = @(${roots.join(",")}); \$i = 0; while (\$i -lt \$tree.Count) { foreach (\$c in \$all) { if (\$c.ParentProcessId -eq \$tree[\$i] -and \$tree -notcontains \$c.ProcessId) { \$tree += \$c.ProcessId } }; \$i++ }; " +
+          "foreach (\$id in \$tree) { if (-not \$done.ContainsKey(\$id)) { \$done[\$id] = 1; \$p = [Diagnostics.Process]::GetProcessById(\$id); if (\$p) { [void][WwRunner.Freeze]::$act(\$p.Handle) } } } }"
+        Process.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], timeout = 60.seconds)
+      } else {
+        val done : Set<int> = setOf()
+        for (look in 0..<(on ? 2 : 1)) {
+          val parents : Map<int, int> = {:}
+          for (d in FilePath("/proc").list()) {
+            val id = d.name.toIntOrNull() ?: continue
+            try {
+              val stat = FilePath(d, "stat").readText()
+              val after = stat.substringAfterLast(")").trim().split(" ")
+              if (after.size > 1) { parents[id] = after[1].toIntOrNull() ?: 0 }
+            } catch (e : IOException) { }
+          }
+          val tree : List<int> = roots.toList()
+          var i = 0
+          while (i < tree.size) {
+            for ((id, parent) in parents) { if (parent == tree[i] and id !in tree) { tree.add(id) } }
+            i += 1
+          }
+          val fresh = tree.filter { it !in done }
+          for (id in fresh) { done.add(id) }
+          if (fresh.isNotEmpty()) { Process.run(["kill", on ? "-STOP" : "-CONT"] + fresh.map { "$it" }, timeout = 30.seconds) }
+        }
+      }
+    } catch (e : Exception) {
+      tell("${on ? "PAUSE" : "RESUME"} not done in full: ${e.message}")
+    }
+  }
+
+  // Until not paused (or the run stops).
+  private suspend fun waitWhilePaused() {
+    while (pausedNow.get() and !stoppingNow()) { Thread.sleep(250.milliseconds) }
+  }
+  // A check's program while it runs: frozen at once where it starts as a pause begins.
+  private fun started(p : Process) {
+    val frozen = pauseLock.useKey {
+      liveProcesses.add(p)
+      pausedNow.get()
+    }
+    if (frozen) { freezeTrees([p.pid], true) }
+  }
+  private fun ended(p : Process) { pauseLock.useKey { liveProcesses.remove(p) } }
   private fun beat(file : FilePath) {
     if (beating) { return }
     beating = true
@@ -364,6 +476,7 @@ class Suite(val options : Options) {
       news()
       beat(told!!)
     }
+    watchPause()
     // A run moved to a server in an earlier setting: this one there too.
     val target = options.remote ?: movedThere
     if (target != null) {
@@ -400,8 +513,18 @@ class Suite(val options : Options) {
     val plain = times[settingName(Setting.plain)] ?: {:}
     val ordered = chosen.filter { it.kind != Kind.budgets }.sortedBy { here[it.name] ?: plain[it.name] ?: -1.0 }
     val jobs = ordered.map { item -> pool.submit {
+      waitWhilePaused()
       if (placing.useKey { item.name !in moved and begun.add(item.name) }) {
         runAndClear(item, FilePath(dir, safeName(item.name)), onChange)
+        // Paused while it ran, a failure is not to be trusted (a time it took, a timing it checks):
+        // run again once resumed.
+        var again = 0
+        while (item.status == Status.failed and item.pausedDuring and !stoppingNow() and again < 3) {
+          again += 1
+          waitWhilePaused()
+          tell("AGAIN $setting ${item.name}: it failed with a pause in its run, and is run again")
+          runAndClear(item, FilePath(dir, safeName(item.name) + "-again$again"), onChange)
+        }
         if (item.status == Status.failed) {
           tell("FAIL $setting ${item.name} [${item.failed.join(", ")}]: ${firstFailure(item)}")
           // Past the time limit alone, with others beside it: load, as often as not (remote_build.ww,
@@ -447,6 +570,7 @@ class Suite(val options : Options) {
     if (options.parallel > 1) {
       for (item in chosen) {
         if (stopping or item.status != Status.failed or item.name in moved) { continue }
+        waitWhilePaused()
         val before = item.failed
         // What it said the first time, kept: a failure that goes away alone may still be a fault.
         val said = before.map { "[$it] ${item.results[it]}" }.join("; ")
@@ -466,6 +590,7 @@ class Suite(val options : Options) {
     }
     for (item in timed) {
       if (item.name in moved or halted) { continue }
+      waitWhilePaused()
       runAndClear(item, FilePath(dir, safeName(item.name)), onChange)
       if (item.status == Status.failed) { tell("FAIL $setting ${item.name} [${item.failed.join(", ")}]: ${firstFailure(item)}") }
     }
@@ -659,9 +784,14 @@ class Suite(val options : Options) {
   // runItem, then the item's folder deleted unless --keep: a check's compiled program and caches
   // come to 7 to 17 MB, and kept to the end of a setting they filled a 4.9 GB /tmp on Linux.
   private fun runAndClear(item : Item, dir : FilePath, onChange : (Item) -> unit) {
+    pauseLock.useKey {
+      item.pausedDuring = pausedNow.get()
+      liveItems.add(item)
+    }
     try {
       runItem(item, dir, onChange)
     } finally {
+      pauseLock.useKey { liveItems.remove(item) }
       if (!options.keep) { try { dir.deleteRecursively() } catch (e : IOException) { } }
     }
   }
@@ -760,19 +890,28 @@ class Suite(val options : Options) {
     val p = Process(command, directory = dir, environment = environment, input = input != null ? inFile : Stream.discard,
                     output = out, error = err, limits = checkLimits)
     if (item != null) { item.process = p }
+    started(p)
     // Begun as the run stopped, after the processes running were ended: ended too.
     if (stoppingNow()) {
       if (item != null) { item.cut = true }
       p.kill()
     }
     val limit = options.limit()
-    var code = p.waitFor(limit.seconds)
+    // Its time limit counts only the time not paused.
+    val from = clock()
+    val pausedAt = pausedSeconds()
+    var code : int? = null
+    while (true) {
+      code = p.waitFor(1.seconds)
+      if (code != null or clock() - from - (pausedSeconds() - pausedAt) >= limit.toFloat()) { break }
+    }
     var timedOut = false
     if (code == null) {
       timedOut = true
       p.kill()   // it, and everything it started, at once
       code = p.waitFor()
     }
+    ended(p)
     if (item != null) { item.process = null }
     val text = out.exists() ? out.readText() : ""
     var error = err.exists() ? err.readText() : ""
@@ -1203,6 +1342,7 @@ class Suite(val options : Options) {
     val cpu = processorName()
     val timed = startUpFactors.keys.firstOrNull { cpu.contains(it) }
     if (timed != null) { factor = startUpFactors[timed]!! }
+    val changeFactor = timed != null and changeFactors[timed!!] != null ? changeFactors[timed!!]!! : factor
     val probeText = probeBest.size == 3 ?
       "sort ${Math.round(probeBest["sort"]!!)} ms, tree ${Math.round(probeBest["tree"]!!)}, text ${Math.round(probeBest["text"]!!)} (59, 40 and 90 where the budgets were set)" : "not timed"
 
@@ -1263,7 +1403,7 @@ class Suite(val options : Options) {
     // and examples, 7 files of folders they import, 15 of the standard library, 11 of Jade), and
     // never less than 20. Each times this computer's speed, as measured above.
     val firstBudget = Math.max(500.0, 500.0 * lines.toFloat() / 20000.0) * factor
-    val changeBudget = Math.max(100.0, 100.0 * lines.toFloat() / 20000.0) * factor
+    val changeBudget = Math.max(100.0, 100.0 * lines.toFloat() / 20000.0) * changeFactor
     val secondBudget = Math.max(20.0, 20.0 * files.toFloat() / 131.0) * factor
     val per = factor > 1.0 ? ", times $factor for this computer's speed" : ""
     fun ms(v : any) : string => "${Math.round((v as float) * 10.0) / 10.0} ms"
@@ -1273,7 +1413,7 @@ class Suite(val options : Options) {
                     "ww starting:           ${ms(start)}\n" +
                     "first run:               ${ms(first[0])}  (budget ${firstBudget.toInt()}, 500 per 20,000 lines$per)    ${first[2]}\n" +
                     "second run, unchanged:   ${ms(second[0])}, ${ms(second[1])} on top of ww starting (budget ${secondBudget.toInt()}, 20 per 131 files$per)    ${second[2]}\n" +
-                    "after a one-line change: ${ms(edited[0])}  (budget ${changeBudget.toInt()}, 100 per 20,000 lines$per)    ${edited[2]}"
+                    "after a one-line change: ${ms(edited[0])}  (budget ${changeBudget.toInt()}, 100 per 20,000 lines${changeFactor != factor ? ", times $changeFactor for this computer's speed" : per})    ${edited[2]}"
     item.results["first run"] = (first[0] as float) <= firstBudget ? "" : "took ${ms(first[0])}, budget ${firstBudget.toInt()} ms (500 per 20,000 lines$per)"
     item.results["second run"] = (second[1] as float) <= secondBudget ? "" :
                                  "took ${ms(second[1])} on top of ww starting, budget ${secondBudget.toInt()} ms (20 per 131 files$per)"

@@ -34,7 +34,10 @@ data MachineState(val name : string, val status : string, val what : string, val
 class HereSource(val state : () -> MachineState, val facts : () -> Map<string, any?>, val runs : () -> List<Map<string, any?>>,
                  val runFile : (string, string) -> string, val log : () -> string,
                  val serverSeen : (MachineState) -> MachineState = { it },
-                 val watch : (string, (string) -> unit) -> Pair<string, () -> unit> = { id, onText -> Pair("", {}) })
+                 val watch : (string, (string) -> unit) -> Pair<string, () -> unit> = { id, onText -> Pair("", {}) },
+                 // Pausing a machine by the hub's name ("here" for this computer), and whether one is
+                 // paused (the Pause button; the user, 2026-12-22). Null where there is no hub.
+                 val pause : ((string, bool) -> string)? = null, val paused : (string) -> bool = { false })
 
 fun twoDigits(n : int) : string => n < 10 ? "0$n" : "$n"
 
@@ -459,11 +462,44 @@ fun machinesTab(folder : FilePath, keys : Keys, here : HereSource? = null) : Com
     showCheckChosen()
   }
 
+  // Pause or Resume, as the machine chosen is: its run frozen where it is, none begun there.
+  fun placeOf(name : string) : string => name == hereName ? "here" : name
+  val pauseButton = Button("Pause", {})
+  val pauseComponent = Component(pauseButton)
+  fun showPauseButton() {
+    val h = here
+    pauseButton.text = chosen != null and h != null and h!!.paused(placeOf(chosen!!)) ? "Resume" : "Pause"
+    pauseComponent.invalidate()
+  }
+  pauseButton.onClick = {
+    val h = here
+    val name = chosen
+    if (h == null or h!!.pause == null) {
+      note.text = "Pausing goes through the test hub, which this window is not."
+    } else if (name == null) {
+      note.text = "Choose a machine to pause."
+    } else {
+      val place = placeOf(name!!)
+      val on = !h!!.paused(place)
+      note.text = on ? "Pausing $name..." : "Resuming $name..."
+      thread(daemon = true) {
+        val said = h!!.pause!!(place, on)
+        EventLoop.post {
+          note.text = said
+          showPauseButton()
+          askAll()
+          showHere()
+        }
+      }
+    }
+  }
+
   list.onSelect = { r ->
     if (r >= 0 and r < states.size and states[r].name != chosen) {
       chosen = states[r].name
       stopFollowing()
       showChosen()
+      showPauseButton()
     }
   }
   runsTable.onSelect = { r -> showRunChosen() }
@@ -475,6 +511,7 @@ fun machinesTab(folder : FilePath, keys : Keys, here : HereSource? = null) : Com
       cell(button("Check now") { askAll() })
       cell(button("Refresh chosen") { showChosen() })
       cell(button("Server log") { showLog({"logs": "server", "lines": 400}) })
+      cell(pauseComponent)
       cell(label("  Run file:"))
       cell(Component(which).preferredSize(Size(110, 26)))
       cell(Component(note), fill = Fill.horizontal, weightX = 1.0)

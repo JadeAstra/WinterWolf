@@ -156,7 +156,8 @@ fun pairingProof(code : string, what : Bytes) : Bytes => Hmac.mac(Sha256(), plai
 fun provedBy(code : string, what : Bytes, proof : Bytes) : bool => Hmac(Sha256(), plainCode(code).toBytes()).update(what).verify(proof)
 
 // A server paired with: its name, where it is, its certificate.
-data RemoteServer(val name : string, val address : string, val port : int, val certificate : Certificate, val tunnel : Tunnel? = null)
+data RemoteServer(val name : string, val address : string, val port : int, val certificate : Certificate, val tunnel : Tunnel? = null,
+                  val start : List<string>? = null)
 
 // The way to a server that listens on its own computer alone (server.ww --local), over SSH (the
 // user, 2026-12-09, of a server in another country: "the test app should also be able to hold open
@@ -171,6 +172,34 @@ fun tunnelOf(m : view Map<string, any?>?) : Tunnel? {
   return Tunnel(m!!["login"] as string, m!!["sshPort"] as int? ?: 22, m!!["key"] as string?, m!!["remotePort"] as int? ?: 47540)
 }
 fun tunnelMap(t : Tunnel) : Map<string, any?> => {"login": t.login, "sshPort": t.sshPort, "key": t.key, "remotePort": t.remotePort}
+
+// A command run here that brings the server up where nothing listens at its port (the user,
+// 2026-12-22: "wsl runs should run through the hub so that they can be monitored and ended"):
+// WSL's server, started by a wsl.exe left running, which keeps WSL up for as long as the server
+// is (WSL shut down by itself under a run started there by hand). Set with run.ww --start.
+val startLock = Lock()
+fun startServer(server : RemoteServer) throws IOException {
+  val command = server.start ?: return
+  startLock.useKey {
+    if (listensHere(server.port)) { return@useKey }
+    // A runner the test hub started is in a job ended with it, and what it started with it: the
+    // hub brings the server up instead, and starts no run for it until it answers.
+    if ((Program.environment["WW_TEST_HUB"] ?: "") == "child") {
+      throw IOException("the server ${server.name} is not up: the test hub brings it up (run.ww --start ${server.name} with no command, from outside the hub, does too)")
+    }
+    val log = FilePath(stateFolder("remote-client"), "start-${server.name}.log")
+    val started = Process(command, input = Stream.discard, output = Stream.discard, error = log)
+    val until = Instant.now().epochSeconds + 40
+    while (Instant.now().epochSeconds < until) {
+      if (listensHere(server.port)) { return@useKey }
+      if (started.waitFor(250.milliseconds) != null) { break }
+    }
+    if (listensHere(server.port)) { return@useKey }
+    var said = ""
+    try { said = log.readText().trim().lines().lastOrNull() ?: "" } catch (e : IOException) { }
+    throw IOException("the server ${server.name} did not start (${command.join(" ")})" + (said != "" ? ": $said" : ""))
+  }
+}
 
 // Whether something here listens at the server's port (its tunnel, where it has one, being up).
 fun listensHere(port : int) : bool {
@@ -222,8 +251,9 @@ fun pairedServers(folder : FilePath) : Map<string, RemoteServer> throws IOExcept
   val all = readJson(file.readText()) as Map<string, any?>
   for ((name, v) in all) {
     val s = v as Map<string, any?>
+    val start = s["start"] as List<any?>?
     found[name] = RemoteServer(name, s["address"] as string, s["port"] as int, Certificate.fromPem(s["certificate"] as string),
-                               tunnelOf(s["tunnel"] as Map<string, any?>?))
+                               tunnelOf(s["tunnel"] as Map<string, any?>?), start == null ? null : start!!.map { it as string })
   }
   return found
 }
@@ -235,6 +265,7 @@ fun keepServer(folder : FilePath, server : RemoteServer) throws IOException {
   }
   val entry : Map<string, any?> = {"address": server.address, "port": server.port, "certificate": server.certificate.toPem()}
   if (server.tunnel != null) { entry["tunnel"] = tunnelMap(server.tunnel!!) }
+  if (server.start != null) { entry["start"] = server.start }
   all[server.name] = entry
   file.writeText(Json.write(all, indent = 2))
 }
@@ -287,12 +318,12 @@ fun connectTo(server : RemoteServer, keys : Keys) : TlsSocket throws IOException
     TlsSocket.connect(server.address, server.port, TlsClientOptions(trust = TrustStore.pinned([server.certificate]), identity = keys.identity,
                                                                     sessions = null, minimumVersion = TlsVersion.tls13),
                       timeout = 15.seconds)
-  if (server.tunnel == null) { return connect() }
+  if (server.tunnel == null and server.start == null) { return connect() }
   try {
     return connect()
   } catch (e : IOException) {
     if (listensHere(server.port)) { throw e }
-    openTunnel(server)
+    if (server.tunnel != null) { openTunnel(server) } else { startServer(server) }
     return connect()
   }
 }
@@ -385,9 +416,13 @@ fun sourceFingerprint(server : FilePath, remote : FilePath, ww : FilePath) : str
 fun programSystem(file : FilePath) : string {
   try {
     var head = ""
-    RandomAccessFile(file).use { r -> head = r.readAt(0, 4).toHex() }
+    var machine = ""
+    RandomAccessFile(file).use { r ->
+      head = r.readAt(0, 4).toHex()
+      machine = r.readAt(18, 2).toHex()   // ELF's e_machine, little end first: 3e00 x86-64, b700 AArch64
+    }
     if (head.startsWith("4d5a")) { return "windows" }
-    if (head == "7f454c46") { return "linux" }
+    if (head == "7f454c46") { return machine == "b700" ? "linux-arm64" : "linux" }
   } catch (e : IOException) { }
   return "unknown"
 }
@@ -406,6 +441,7 @@ fun buildServer(build : ServerBuild, out : FilePath) throws IOException | Timeou
 // heard told ({"updated": its name}).
 suspend fun updateIfOld(server : RemoteServer, keys : Keys, build : ServerBuild, heard : (Map<string, any?>) -> unit) : bool throws IOException | TimeoutException {
   var sent = ""   // the fingerprint of what was sent
+  var before = ""   // its fingerprint before, where what it will be after is not known here
   val tls = connectTo(server, keys)
   try {
     val wire = Wire(tls)
@@ -417,16 +453,34 @@ suspend fun updateIfOld(server : RemoteServer, keys : Keys, build : ServerBuild,
     if (hello == null or hello!!["hello"] == null) { return false }
     if (hello!!["kind"] == "source-updatable") {
       // A ww that is not for its system is not sent as its own: the run is refused there, saying so.
-      if (programSystem(build.tested) != hello!!["system"]) { return false }
-      val files = [FilePath(build.root, "tests/runner/server.ww"), FilePath(build.root, "tests/runner/remote.ww"), build.tested]
-      val fingerprint = sourceFingerprint(files[0], files[1], files[2])
-      if (hello!!["fingerprint"] == fingerprint) { return false }
-      sent = fingerprint
+      // One for ARM64 sent to a Linux server that runs it under QEMU (WSL's): the server's own ww
+      // kept, its code sent alone (2026-12-22: the ARM64 server, sent only ARM64 builds, was
+      // otherwise never brought up to date).
+      val tested = programSystem(build.tested)
+      val codeAlone = tested == "linux-arm64" and hello!!["system"] == "linux"
+      if (tested != hello!!["system"] and !codeAlone) { return false }
+      val files = [FilePath(build.root, "tests/runner/server.ww"), FilePath(build.root, "tests/runner/remote.ww")]
+      if (!codeAlone) { files.add(build.tested) }
+      if (codeAlone) {
+        // Its ww's hash, where it says it: what it will be is then known; otherwise only that it changed.
+        val own = hello!!["wwHash"]
+        if (own is string) {
+          val fingerprint = Sha256.hash(files[0].readBytes() + files[1].readBytes() + (own as string).toBytes()).toHex()
+          if (hello!!["fingerprint"] == fingerprint) { return false }
+          sent = fingerprint
+        } else {
+          before = "${hello!!["fingerprint"]}"
+        }
+      } else {
+        val fingerprint = sourceFingerprint(files[0], files[1], files[2])
+        if (hello!!["fingerprint"] == fingerprint) { return false }
+        sent = fingerprint
+      }
       // Each by the name it has there: the ww under the server's own (its ww), the others as they are.
       val names = ["server.ww", "remote.ww", "ww"]
       val list : List<view Map<string, any?>> = []
-      for (i in 0..<3) { list.add({"name": names[i], "size": files[i].size(), "hash": Sha256.hash(files[i].readBytes()).toHex()}) }
-      wire.sendJson({"update": "source", "files": list, "fingerprint": fingerprint})
+      for (i in 0..<files.size) { list.add({"name": names[i], "size": files[i].size(), "hash": Sha256.hash(files[i].readBytes()).toHex()}) }
+      wire.sendJson({"update": "source", "files": list, "fingerprint": sent})
       for (f in files) {
         RandomAccessFile(f).use { r ->
           val size = r.size()
@@ -478,7 +532,7 @@ suspend fun updateIfOld(server : RemoteServer, keys : Keys, build : ServerBuild,
         val wire = Wire(again)
         wire.sendJson({"hello": 1})
         val now = wire.receiveJson()
-        if (now != null and now!!["fingerprint"] == sent) {
+        if (now != null and (sent != "" ? now!!["fingerprint"] == sent : now!!["fingerprint"] != before)) {
           heard({"updated": server.name})
           return true
         }

@@ -38,6 +38,10 @@
 //   --gc-parallel <n> the most checks at once under GC stress, whose checks take more (8, or its processors)
 //   --keep-store <GB> the files kept past a run, the oldest let go of past it (4)
 //   --console         no window: what it does printed
+//   --arm64           runs only a ww for ARM64, under qemu-aarch64 (an x86-64 Linux with QEMU and the
+//                     ARM64 libraries): a server of its own, so that the hub lists ARM64's runs
+//                     apart, and they can be watched and paused there (the user, 2026-12-22: "add arm
+//                     to the machine list so I can see and pause tests there")
 //   --local           listens on 127.0.0.1 alone, for clients on this computer (a test's server:
 //                     Windows' firewall asks nothing of a program that listens there)
 //   --minimized       its window a button on the taskbar from the start (as it starts at sign-in)
@@ -74,6 +78,7 @@ var work : FilePath? = null
 var port = remotePort
 var pairPort = -1
 var pairAsked = false
+var armOnly = false
 // As many as it has processors where that is fewer (the Fedora VM has 4, 2026-11-28).
 var parallel = Math.min(12, availableProcessors())
 var memory = 3
@@ -111,6 +116,7 @@ while (i < arguments.size) {
     "--gc-parallel" -> { gcParallel = value.toIntOrNull() ?: 0; i += 1 }
     "--keep-store" -> { keepStore = value.toIntOrNull() ?: 0; i += 1 }
     "--console" -> consoleOnly = true
+    "--arm64" -> armOnly = true
     "--local" -> local = true
     "--minimized" -> minimized = true
     "--install" -> install = true
@@ -278,6 +284,8 @@ fun lastEnding() : string? {
 
 // The last runs, each in a folder of its own named by when it started (history/<id>).
 val history = FilePath(state, "history")
+// There while it is paused (the settings' "paused").
+val pauseFile = FilePath(state, "paused")
 history.mkdir()
 const keptRuns = 50
 var runsMade = 0
@@ -393,7 +401,7 @@ fun changeSettings(wire : Wire, who : string, asked : view Map<string, any?>) th
   if (!(wanted is Map)) { throw IOException("settings are asked for as a map") }
   val given = wanted as Map<string, any?>
   for (key in given.keys) {
-    if (!(key in ["parallel", "gcParallel", "memory", "keepStore", "atSignIn", "work"])) { throw IOException("'$key' is not a setting of this server") }
+    if (!(key in ["parallel", "gcParallel", "memory", "keepStore", "atSignIn", "work", "paused"])) { throw IOException("'$key' is not a setting of this server") }
   }
   // Where runs and builds keep their files: a folder made where it is not, written to first; only
   // while nothing runs. The key and those paired stay in the state folder, so that no folder
@@ -423,6 +431,14 @@ fun changeSettings(wire : Wire, who : string, asked : view Map<string, any?>) th
   }
   val atSignIn = given["atSignIn"]
   if (atSignIn != null and !(atSignIn is bool)) { throw IOException("atSignIn takes true or false, not $atSignIn") }
+  val pausedGiven = given["paused"]
+  if (pausedGiven != null and !(pausedGiven is bool)) { throw IOException("paused takes true or false, not $pausedGiven") }
+  // Paused (the hub's Pause button, 2026-12-22): the run going frozen and none begun, until asked
+  // again; kept as a file in its state folder, so that it holds past a restart or an update.
+  if (pausedGiven != null) {
+    if (pausedGiven as bool) { pauseFile.writeText("paused by $who at ${Instant.now()}\n") } else { pauseFile.deleteIfExists() }
+    say("$who: ${(pausedGiven as bool) ? "paused: the run going frozen, none begun until resumed" : "resumed"}")
+  }
   // All checked before any is changed.
   val p = number("parallel", parallel)
   val g = number("gcParallel", gcParallel)
@@ -462,7 +478,7 @@ fun changeSettings(wire : Wire, who : string, asked : view Map<string, any?>) th
     if (failed != null) { throw IOException("the settings are changed, but not its start at sign-in: $failed") }
   }
   say("$who: settings now parallel $p, gc-parallel $g, memory $m GB, keep-store $k GB${on ? ", started at sign-in" : ""}")
-  wire.sendJson({"settings": {"parallel": p, "gcParallel": g, "memory": m, "keepStore": k, "atSignIn": startsAtSignIn(),
+  wire.sendJson({"settings": {"parallel": p, "gcParallel": g, "memory": m, "keepStore": k, "atSignIn": startsAtSignIn(), "paused": pauseFile.exists(),
                               "work": workFolder.text, "program": me.text},
                  "machine": machineStatsNow()})
 }
@@ -475,10 +491,21 @@ val statsLock = Lock()
 var statsKept : Map<string, any?>? = null
 var statsAt = -1000.0
 val statsFinding = Atomic(false)
+// A server that runs ARM64 under QEMU (--arm64) says so: what it runs on is the computer's own
+// processor, which the ARM64 programs do not see as theirs (the user, 2026-12-22: "should it say
+// emulated arm or something like that instead?").
+fun ownStats() : Map<string, any?> {
+  val m = machineStats()
+  if (armOnly) {
+    m["cpu"] = "ARM64, emulated by QEMU on ${m["cpu"] ?: "a processor not named"}"
+    m["emulated"] = "arm64"
+  }
+  return m
+}
 fun machineStatsNow() : Map<string, any?> {
   val kept = statsLock.useKey { clock() - statsAt < 20.0 ? statsKept : null }
   if (kept != null) { return kept!! }
-  val made = machineStats()
+  val made = ownStats()
   statsLock.useKey {
     statsKept = made
     statsAt = clock()
@@ -624,6 +651,7 @@ fun answerStatus(wire : Wire) throws IOException {
   }
   wire.sendJson({"status": {"runs": going, "since": serverStarted.toString(), "computerStarted": computerStarted.toString(), "system": thisSystem,
                             "kind": updatable ? "windows-program" : (sourceUpdatable ? "source-updatable" : "source"),
+                            "paused": pauseFile.exists(),
                             "settings": {"parallel": parallel, "gcParallel": gcParallel, "memory": memory, "keepStore": keepStore}}})
 }
 
@@ -785,13 +813,13 @@ fun trimStore() {
 // On the console (the runner's window, 2026-11-27 to 2026-12-10, is no more: runnerWindowed).
 fun runnerArguments(asked : List<string>, live : FilePath, events : FilePath, report : FilePath, ww : FilePath) : List<string> {
   val out : List<string> = ["tests/runner/run.ww", "--ww", ww.text, "--live", live.text, "--events", events.text, "--memory", "$memory",
-                                 "--gc-parallel", "$gcParallel"]
+                                 "--gc-parallel", "$gcParallel", "--pause-file", pauseFile.absolute.text]
   out.addAll(runnerWindowed ? ["--run", "--report", report.text, "--close-after", "-1"] : ["--console"])
   var wanted = parallel
   var j = 0
   while (j < asked.size) {
     val a = asked[j]
-    val takesValue = a in ["--parallel", "--ww", "--tests", "--report", "--live", "--close-after", "--snapshot", "--memory", "--events", "--gc-parallel",
+    val takesValue = a in ["--parallel", "--ww", "--tests", "--report", "--live", "--close-after", "--snapshot", "--memory", "--events", "--gc-parallel", "--pause-file",
                            "--remote", "--pair", "--address", "--name", "--state"]
     if (a == "--parallel" and j + 1 < asked.size) { wanted = Math.min(parallel, asked[j + 1].toIntOrNull() ?: parallel) }
     if (takesValue) {
@@ -830,7 +858,7 @@ suspend fun serve(socket : Socket) {
     // Windows, takes updates; one run from its source does not.
     if (asked!!["hello"] != null) {
       wire.sendJson({"hello": 1, "kind": updatable ? "windows-program" : (sourceUpdatable ? "source-updatable" : "source"),
-                     "fingerprint": updatable ? ownFingerprint() : sourceFingerprintHere, "system": thisSystem})
+                     "fingerprint": updatable ? ownFingerprint() : sourceFingerprintHere, "system": thisSystem, "wwHash": ownWwHash})
       asked = wire.receiveJson()
       if (asked == null) { return }
     }
@@ -1002,6 +1030,7 @@ suspend fun run(wire : Wire, who : string, asked : view Map<string, any?>) throw
     clearGoneFolders()
     folder.mkdir()
     var ww : FilePath? = null
+    var ff : FilePath? = null
     val made = Set<string>()
     val now = Instant.now()
     var laid = 0
@@ -1020,6 +1049,7 @@ suspend fun run(wire : Wire, who : string, asked : view Map<string, any?>) throw
         storeTouched[hash] = clock()
       }
       if (m["path"] == "ww.exe" or m["path"] == "ww") { ww = target }
+      if (m["path"] == "ff") { ff = target }
       laid += 1
       if (laid % 5000 == 0) { record.set("phase", "laying out files: $laid of ${entries.size}") }
     }
@@ -1030,11 +1060,36 @@ suspend fun run(wire : Wire, who : string, asked : view Map<string, any?>) throw
     }
     // A ww that cannot run here said so, not run (the Fedora VM sent this computer's ww.exe).
     val sentFor = programSystem(ww!!)
-    if (sentFor != thisSystem) {
+    // An ARM64 ww on an x86-64 Linux server with QEMU (WSL here): the runner is this server's own
+    // ww, and the ww it tests a script that runs the one sent under qemu-aarch64 with the ARM64
+    // libraries (the user, 2026-12-22: "wsl runs should run through the hub", which the ARM64
+    // comparison was not; tools/linux/arm64_beside.sh). Give the runner --windowless with it: a
+    // test that opens a window or starts a ww of its own has no way to here.
+    var runner = ww!!
+    var emulated = false
+    if (armOnly and sentFor != "linux-arm64") {
+      wire.sendJson({"failed": "this server runs only a ww for ARM64 (under QEMU), and the ww sent is a program for ${sentFor}: give the runner --ww <a ww for ARM64>"})
+      return
+    }
+    if (sentFor == "linux-arm64" and thisSystem == "linux" and emulatesArm64()) {
+      val script = FilePath(FilePath(folder, "arm64"), "ww")
+      script.parent!!.mkdir()
+      script.writeText("#!/bin/sh\nexec qemu-aarch64 -L /usr/aarch64-linux-gnu '${ww!!.absolute.text}' \"$@\"\n")
+      ww!!.setPermissions(0o755)
+      script.setPermissions(0o755)
+      runner = me
+      ww = script
+      emulated = true
+    } else if (sentFor != thisSystem) {
       wire.sendJson({"failed": "the ww sent is a program for ${sentFor}, and this server runs on ${thisSystem}: give the runner --ww, a ww built for ${thisSystem}"})
       return
     }
-    if (PathSyntax.system === PathSyntax.posix) { ww!!.setPermissions(0o755) }
+    // ff beside it (Frostfang's tests and the games) a program too: it came as a file like any
+    // other, and each of those checks failed with "Permission denied" (2026-12-22, Ubuntu).
+    if (PathSyntax.system === PathSyntax.posix) {
+      if (runner == ww) { ww!!.setPermissions(0o755) }
+      if (ff != null) { ff!!.setPermissions(0o755) }
+    }
     val live = FilePath(folder, "live.txt")
     live.writeText("")
     val events = FilePath(folder, "events.txt")
@@ -1060,7 +1115,9 @@ suspend fun run(wire : Wire, who : string, asked : view Map<string, any?>) throw
     for (k in ["TMP", "TEMP", "TMPDIR"]) { environment[k] = temporary.absolute.text }
     val report = FilePath(folder, "report.txt")
     // Ended with the server, however it ends (a tree started with limits is).
-    val process = Process([ww!!.text] + runnerArguments(arguments, live, events, report, ww!!), directory = folder, environment = environment,
+    // Under QEMU only the tests that need no window, server or process of their own (--windowless).
+    val given = emulated and "--windowless" !in arguments ? arguments + ["--windowless"] : arguments
+    val process = Process([runner.text] + runnerArguments(given, live, events, report, ww!!), directory = folder, environment = environment,
                           limits = ProcessLimits(processes = 2000))
     record.set("phase", null)
     record.set("runnerStarted", Instant.now().toString())
@@ -1468,7 +1525,17 @@ val sourceFolder : FilePath? = Process.currentCommand().size == 2 ? FilePath(Pro
 val sourceUpdatable = sourceFolder != null and me.parent == sourceFolder and FilePath(sourceFolder!!, "remote.ww").exists()
 fun sourceFiles() : List<FilePath> => [me, FilePath(Process.currentCommand()[1]).absolute, FilePath(sourceFolder!!, "remote.ww")]
 val sourceFingerprintHere = sourceUpdatable ? sourceFingerprint(sourceFiles()[1], sourceFiles()[2], me) : ""
+// Its own ww's hash, as sourceFingerprint takes it: a client sending its code alone (an ARM64 build's,
+// the ww kept) knows from it what the fingerprint will be.
+val ownWwHash = sourceUpdatable ? Sha256.hash(me.readBytes()).toHex() : ""
 val thisSystem = onWindows ? "windows" : "linux"
+// Whether ARM64 programs can be run here under QEMU: qemu-aarch64 on the path, and the ARM64
+// C and C++ libraries where Debian and Ubuntu put them (gcc-aarch64-linux-gnu and its g++).
+fun emulatesArm64() : bool {
+  if (onWindows or !FilePath("/usr/aarch64-linux-gnu/lib").isDirectory()) { return false }
+  val path = Program.environment["PATH"] ?: ""
+  return path.split(":").any { it != "" and FilePath(FilePath(it), "qemu-aarch64").exists() }
+}
 val fingerprintFile = FilePath(me.parent!!, me.nameWithoutExtension + ".fingerprint")
 // The fingerprint of the code it was built of, as the runner that sent it said (none for one
 // copied by hand).

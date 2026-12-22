@@ -57,9 +57,12 @@ if (listener == null) {
 say("started, version $hubVersion, from $programFolder")
 // The folders older hubs ran from, let go of where nothing has them open.
 try {
-  for (f in FilePath(folder, "programs").list()) {
-    if (f.isDirectory() and f.absolute != programFolder) {
-      try { f.deleteRecursively() } catch (e : IOException) { }
+  for (programs in [FilePath(folder, "programs"), hubProgramsFolder()]) {
+    if (!programs.isDirectory()) { continue }
+    for (f in programs.list()) {
+      if (f.isDirectory() and f.absolute != programFolder) {
+        try { f.deleteRecursively() } catch (e : IOException) { }
+      }
     }
   }
 } catch (e : IOException) { }
@@ -321,11 +324,74 @@ fun findOutsideRun() : string {
 // in the hub's order (the user, 2026-12-10: "first amd then intel and then on this pc only when
 // the other 2 are busy": run.ww --hub order amd,intel).
 val freeServersLock = Lock()
+// Servers the hub brings up itself (a start command) that are not answering now: a run for one
+// waits until it is up (the poll below brings it up, every 15 s).
+var downStartable : Set<string> = setOf()
 var freeServers : List<string> = []
 
 // Whether a run asked for this computer may go to a test server instead: not a hold, not one
 // asked to stay (--here), and nothing in it a server's run would not have: a --remote of its own,
 // a picture of the window, or WW_ variables of the runner's but the hub test's own (a server's run is given none).
+// ---- Paused machines (the user, 2026-12-22: "I need a pause button for the selected machine in
+// the hub, when it's this computer, the wsl and arm runs should pause too (with no tests allowed to
+// run on paused machines until unpaused)") ----
+// Those paused, by the hub's names ("here" for this computer), kept in paused.txt past a restart.
+// A run going on one is frozen where it is (its runner's --pause-file: here the hub's paused-here,
+// on a server its own, set through its "paused" setting), none begins there, and none is sent or
+// moved there. This computer paused pauses the servers on it too (those at 127.0.0.1: WSL's, and
+// ARM64's under QEMU in WSL), and resumed resumes those not paused of themselves.
+val pausedFile = FilePath(folder, "paused.txt")
+val pauseHereFile = FilePath(folder, "paused-here")
+val pausedLock = Lock()
+var pausedNames : Set<string> = setOf()
+var localNames : List<string> = []
+try {
+  if (pausedFile.exists()) { pausedNames = pausedFile.readText().split(",").map { it.trim() }.filter { it != "" }.toSet() }
+} catch (e : IOException) { }
+fun findLocalNames() {
+  try {
+    val found = pairedServers(clientState).filter { (_, v) -> v.tunnel == null and v.address in ["127.0.0.1", "localhost", "::1"] }.keys.sorted()
+    pausedLock.useKey { localNames = found }
+  } catch (e : IOException) { }
+}
+findLocalNames()
+fun isPaused(place : string) : bool => pausedLock.useKey { place in pausedNames or ("here" in pausedNames and place in localNames) }
+// Pauses or resumes a machine; what was done, for a person.
+fun setPaused(place : string, on : bool) : string {
+  findLocalNames()
+  val (names, locals) = pausedLock.useKey {
+    if (on) { pausedNames.add(place) } else { pausedNames.remove(place) }
+    try { pausedFile.writeText(pausedNames.toList().sorted().join(",")) } catch (e : IOException) { }
+    Pair(pausedNames.toSet(), localNames.toList())
+  }
+  val said : List<string> = []
+  val servers : List<string> = []
+  if (place == "here") {
+    try {
+      if (on) { pauseHereFile.writeText("paused at ${Instant.now()}\n") } else { pauseHereFile.deleteIfExists() }
+    } catch (e : IOException) { said.add("this computer's pause file: ${e.message}") }
+    for (n in locals) { if (on or n !in names) { servers.add(n) } }
+  } else {
+    servers.add(place)
+  }
+  var paired : Map<string, RemoteServer> = {:}
+  try { paired = pairedServers(clientState) } catch (e : IOException) { }
+  for (n in servers) {
+    val server = paired[n] ?: continue
+    try {
+      serverSettingsAndMachine(server!!, clientKeys, {"paused": on}, wait = 30.seconds)
+    } catch (e : Exception) {
+      said.add("$n not ${on ? "paused" : "resumed"}: ${e.message}")
+    }
+  }
+  val what = "${place == "here" ? "this computer" : place}${servers.isNotEmpty() and place == "here" ? " (and ${servers.join(", ")})" : ""} " +
+             (on ? "paused: its run frozen, no run begun or sent there until resumed" : "resumed")
+  say(what + (said.isEmpty() ? "" : "; ${said.join("; ")}"))
+  dirty = true
+  pump()
+  return said.isEmpty() ? what : what + "; " + said.join("; ")
+}
+
 fun movable(e : Entry) : bool =>
   e.where == "here" and !e.quiet and e.environment.keys.all { it in hubTestVariables } and
   !e.arguments.any { it in ["--here", "--remote", "--snapshot", "--no-hold"] }
@@ -350,12 +416,12 @@ fun pump() {
     for (e in entries) {
       if (looking and e.state == "queued" and e.where == "here") { continue }
       if (e.state == "queued" and movable(e)) {
-        val hereBusy = "here" in busy or outside != null
+        val hereBusy = "here" in busy or outside != null or isPaused("here")
         var to : string? = null
         for (p in order + free.filter { it !in order }) {
           if (p == "here") {
             if (!hereBusy) { break }
-          } else if (p in free and p !in busy and !entries.any { q -> q.where == p and q.state == "queued" }) {
+          } else if (p in free and p !in busy and !isPaused(p) and !entries.any { q -> q.where == p and q.state == "queued" }) {
             to = p
             break
           }
@@ -373,6 +439,26 @@ fun pump() {
         }
       }
       if (e.state != "queued" or e.where in busy) { continue }
+      val coming = freeServersLock.useKey { e.where in downStartable }
+      if (coming and !e.quiet) {
+        val why = "waiting: ${e.where} is being brought up"
+        if (e.why != why) {
+          e.why = why
+          e.tell?.invoke({"note": why})
+          dirty = true
+        }
+        continue
+      }
+      if (isPaused(e.where) and !e.quiet) {
+        val why = "waiting: ${e.where == "here" ? "this computer" : e.where} is paused"
+        if (e.why != why) {
+          e.why = why
+          e.tell?.invoke({"note": why})
+          dirty = true
+        }
+        busy.add(e.where)
+        continue
+      }
       busy.add(e.where)
       if (e.where == "here" and !e.quiet) {
         if (outside != null) {
@@ -395,7 +481,7 @@ fun pump() {
     // A server still free, no run waiting for it: the rest of a run going here that has a while to go
     // moved there, its checks begun ending here.
     for (p in order + free.filter { it !in order }) {
-      if (p == "here" or p !in free or p in busy) { continue }
+      if (p == "here" or p !in free or p in busy or isPaused(p)) { continue }
       val e = entries.firstOrNull { it.state == "running" and it.where == "here" and it.moveFile != null and it.movingTo == null and secondsLeft(it) > 90.0 }
       if (e == null) { break }
       try {
@@ -419,7 +505,7 @@ fun pump() {
       if (e.state == "queued") {
         val n = ahead[e.where] ?: 0
         val holder = activeAt(e.where)
-        val why = e.why.startsWith("waiting for") ? e.why :
+        val why = e.why.startsWith("waiting for") or e.why.endsWith("is paused") ? e.why :
                   holder != null and holder!!.quiet ? "waiting: ${e.where == "here" ? "this computer" : e.where} is held quiet (${holder!!.reason}) until ${clockText(holder!!.until)}" :
                   "waiting: $n before it on ${e.where == "here" ? "this computer" : e.where}"
         if (e.why != why) {
@@ -492,6 +578,13 @@ fun childArguments(e : Entry) : List<string> {
     e.moveFile = FilePath(f, "move.txt")
     try { e.moveFile!!.delete() } catch (x : IOException) { }
     out.addAll(["--move-file", e.moveFile!!.text])
+  }
+  // Paused with this computer (setPaused), where the runner asked with knows of it: an older
+  // checkout's runner refuses an option it has not got.
+  if (e.where == "here") {
+    var knows = false
+    try { knows = FilePath(e.runner).readText().contains("\"--pause-file\"") } catch (x : IOException) { }
+    if (knows) { out.addAll(["--pause-file", pauseHereFile.absolute.text]) }
   }
   if (e.events == null) {
     e.events = FilePath(f, "events.txt")
@@ -744,6 +837,10 @@ fun hereState() : MachineState {
     val waiting = entries.count { it.where == "here" and it.state == "queued" }
     if (waiting > 0) { doing += ", $waiting waiting" }
   }
+  if (isPaused("here")) {
+    status = "PAUSED"
+    doing = "paused (Resume lets it go on): " + doing
+  }
   return MachineState("this computer", status, doing, "here", "now")
 }
 
@@ -752,6 +849,9 @@ fun hereState() : MachineState {
 // a minute or so (the user, 2026-12-10: "jobs says running on intel but machines says intel is
 // idle"); or the hub holds it quiet.
 fun serverSeen(s : MachineState) : MachineState {
+  if (isPaused(s.name) and s.status != "OFF") {
+    return MachineState(s.name, "PAUSED", "paused${"here" in pausedLock.useKey { pausedNames } and s.name !in pausedLock.useKey { pausedNames } ? " with this computer" : ""} (Resume lets it go on): ${s.what}", s.address, s.checked)
+  }
   if (s.status != "ON") { return s }
   return hub.useKey {
     val a = activeAt(s.name)
@@ -920,6 +1020,26 @@ suspend fun serve(s : Socket) {
     } else if (asked["quiet"] != null or asked["run"] != null) {
       val quiet = asked["quiet"] != null
       val m = (quiet ? asked["quiet"] : asked["run"]) as Map<string, any?>
+      // A run here of a program under the user's own folder (a session's scratchpad, %TEMP%)
+      // refused: a program at a new path that listens brings up a Windows Firewall prompt, and
+      // Defender leaves out only D:\Projects\WinterWolf (the user, 2026-12-22: "everything should be
+      // run in [D]:\projects\winterwolf\scratch so that I'm not asked").
+      // Only the user's own hub: a test's hub (WW_TEST_HUB_PORT) runs wherever the test does, a
+      // test server's folders among them, under its user's folder on intel.
+      if (!quiet and m["where"] == "here" and (Program.environment["WW_TEST_HUB_PORT"] ?: "") == "") {
+        val given = (m["arguments"] as List<any?>).map { it as string }
+        val programs = [m["ww"] as string]
+        for (i in 0 ..< given.size - 1) {
+          if (given[i] == "--ww" or given[i] == "--ff") { programs.add(given[i + 1]) }
+        }
+        val outside = programs.firstOrNull { inUserFolder(it) }
+        if (outside != null) {
+          say("a run here refused: ${outside} is in the user's own folder")
+          send({"refused": "${outside} is in the user's own folder, where a program brings up a firewall prompt and the virus scanner looks: " +
+                           "run here only programs under D:\\Projects\\WinterWolf\\scratch (copied over one fixed path there each time)"})
+          return
+        }
+      }
       val e = hub.useKey {
         val made = Entry(nextId, m["where"] as string, m["folder"] as string, quiet)
         nextId += 1
@@ -957,6 +1077,8 @@ suspend fun serve(s : Socket) {
         e.tell = null
         stopEntry(e, "the runner that asked for it went away")
       }
+    } else if (asked["pause"] != null) {
+      send({"paused": setPaused(asked["pause"] as string, asked["on"] != false), "done": true})
     } else {
       send({"refused": "not something the test hub is asked"})
     }
@@ -990,6 +1112,7 @@ thread(daemon = true) {
   }
   while (true) {
     val found : List<string> = []
+    val down : Set<string> = setOf()
     var servers : Map<string, RemoteServer> = {:}
     try { servers = pairedServers(clientState) } catch (e : IOException) { tell("(all)", "those paired with not read: ${e.message}") }
     for (name in servers.keys.sorted()) {
@@ -1000,12 +1123,33 @@ thread(daemon = true) {
         tell(name, s["system"] != "windows" ? "answers (${s["system"]}: runs go there only when asked)" : runs == 0 ? "free" : "running")
       } catch (e : Exception) {
         tell(name, "not answering: ${e.message}")
+        // One the hub can bring up (a start command: WSL's servers), with a run of the hub's
+        // waiting or going there: brought up, from the hub, which no run's end takes with it (a
+        // runner the hub starts is in a job ended with it, and a wsl.exe it started went too; the
+        // Emitter, 2026-12-22: runs on arm refused, WSL itself stopped).
+        val server = servers[name]!!
+        val wanted = hub.useKey { entries.any { it.where == name and (it.active or it.state == "queued") } }
+        if (server.start != null) {
+          var up = false
+          if (wanted) {
+            try {
+              startServer(server)
+              up = true
+              tell(name, "brought up by the hub")
+            } catch (e2 : Exception) {
+              tell(name, "not brought up: ${e2.message}")
+            }
+          }
+          if (!up) { down.add(name) }
+        }
       }
     }
     val changed = freeServersLock.useKey {
       val was = freeServers
+      val wasDown = downStartable
       freeServers = found
-      was != found
+      downStartable = down
+      was != found or wasDown != down
     }
     if (changed) { pump() }
     Thread.sleep(15.seconds)
@@ -1042,6 +1186,15 @@ thread(daemon = true) {
 // ---- The window ----
 
 val hubRunColumns = ["Run", "Where", "Asked by", "What", "State", "Asked", "Took"]
+// Whether a path is in the user's own folder (C:\Users\<name>, its temporary folders among them).
+fun inUserFolder(path : string) : bool {
+  val home = Program.environment["USERPROFILE"] ?: ""
+  if (home == "") { return false }
+  val p = FilePath(path).absolute.text.lower().replace("/", "\\")
+  val h = FilePath(home).absolute.text.lower().replace("/", "\\")
+  return p.startsWith(h + "\\")
+}
+
 fun tookText(e : Entry) : string {
   val from = e.started ?: return ""
   val to = e.ended ?: Instant.now()
@@ -1285,7 +1438,8 @@ if ((Program.environment["WW_TEST_HUB_HIDDEN"] ?: "") != "") {
   }
 }
 val hubTabs = Tabs([Pair("Runs", runsTab), Pair("Machines", machinesTab(clientState, clientKeys, HereSource({ hereState() }, { hereFacts() }, { hereRuns() }, { id, what -> hereRunFile(id, what) }, { hereLog() }, { serverSeen(it) },
-                                                                                    { id, onText -> hereWatch(id, onText) })))])
+                                                                                    { id, onText -> hereWatch(id, onText) },
+                                                                                    { place, on -> setPaused(place, on) }, { place -> isPaused(place) })))])
 val window = Window(Component(hubTabs),
                     title = "WinterWolf test hub — ${System.hostName}", initialWidth = 1200, initialHeight = 860)
 showWindow = {
