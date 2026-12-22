@@ -34,6 +34,9 @@ internal class HtmlWords : CaretGeometry {
     this.shiftOf = shiftOf
   }
 
+  // Which of the page's boxes have its texts, by their numbers, where the page has others too; all where null.
+  var among : (() -> view List<Range>)? = null
+
   // The page was laid out again, or its texts are others.
   fun moved() { rows = null }
 
@@ -45,7 +48,9 @@ internal class HtmlWords : CaretGeometry {
     val out : List<HtmlTextRow> = []
     var sorted = true
     val all = boxes()
-    for (i in 0 ..< all.size) {
+    var node : HtmlText? = null
+    var at = -1
+    fun read(i : int) {
       for (line in all[i].lines) {
         var runs : List<HtmlRun> = []
         fun add() {
@@ -57,8 +62,13 @@ internal class HtmlWords : CaretGeometry {
         }
         var last = -1
         for (r in line.runs) {
-          if (!isWord(r)) { continue }
-          val n = places[r.node!!]!!
+          if (r.node == null or r.hidden) { continue }
+          if (r.node !== node) {                                // many words are of one text
+            node = r.node
+            at = places[node!!] ?: -1
+          }
+          if (at < 0) { continue }
+          val n = at
           if (last >= 0 and n != last and (last + 1 .. n).any { gaps[it] != "" or (it < n and !nodes[it].text.all { c -> isPageSpace(c) }) }) { add() }
           runs.add(r)
           last = n
@@ -66,6 +76,7 @@ internal class HtmlWords : CaretGeometry {
         add()
       }
     }
+    for (r in among == null ? [0 ..< all.size] : among!!()) { for (i in r) { read(i) } }
     if (!sorted) { out.sortBy { it.from } }
     rows = out
     return out
@@ -265,7 +276,8 @@ internal class HtmlWords : CaretGeometry {
   // ---- Drawing ----
 
   // What an input method composes underlined, the selection, and the caret, in the colour of the words it is among.
-  fun paint(canvas : Canvas, model : SharedTextModel) {
+  // The selection shows where the keyboard is, or where it is `held` (a part of one over several texts).
+  fun paint(canvas : Canvas, model : SharedTextModel, held : bool = false) {
     if (lines().isEmpty()) { return }
     fun underline(r : Range, thick : int) {
       over(canvas, r.start, r.end + 1) { c, row, x, w, s ->
@@ -275,7 +287,7 @@ internal class HtmlWords : CaretGeometry {
     }
     if (model.composing != null) { underline(model.composing!!, 1) }
     if (model.composingChoice != null) { underline(model.composingChoice!!, 2) }
-    if (!model.focused) { return }
+    if (!model.focused and !held) { return }
     if (model.hasSelection) {
       val sel = Palette.selection
       over(canvas, model.selectionStart, model.selectionEnd) { c, row, x, w, s ->
@@ -283,7 +295,7 @@ internal class HtmlWords : CaretGeometry {
         c.fillRect(x, topOf(row), w, row.line.height)
       }
     }
-    if (model.caretVisible) {
+    if (model.focused and model.caretVisible) {
       val at = caretAt(model.caret)!!
       val row = lines()[rowAt(model.caret)]
       val c = within(canvas, row)

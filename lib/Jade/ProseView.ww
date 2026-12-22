@@ -66,7 +66,7 @@ class ProseView : Content, HeightForWidth, CursorProvider, TextEditable, TextCom
   override var owner : Component? = null
     set(value) {
       field = value
-      page.owner = value
+      if (!hosted) { page.owner = value }
     }
   val prose : ProseDoc
   // Its text, caret and selection. What is typed into it is typed into the prose.
@@ -88,7 +88,7 @@ class ProseView : Content, HeightForWidth, CursorProvider, TextEditable, TextCom
     tree = ProseTree(this.prose)
     drawing = ProsePictures { inlineObjects }
     page = HtmlView(tree.root, this.css, ancestors = ancestors)
-    words = HtmlWords(page.engine, { page.laidNow() }, { page.shownBoxes() }) { page.shiftOfBox(it) }
+    words = wordsOn(page)
     keys = CaretKeys({ model.text }, words, { model.caret }) { offset, extend -> model.moveCaret(offset, extend) }
     drags = DragSelector({ model.text }) { TextNav.lineStart(model.text, it) .. TextNav.lineEnd(model.text, it) }
     ready()
@@ -97,15 +97,54 @@ class ProseView : Content, HeightForWidth, CursorProvider, TextEditable, TextCom
     model.addViewListener { modelChanged() }
   }
   private fun ready() {
-    page.engine.allTyped = true
     page.engine.pictures = drawing
-    page.freshen = { for ((node, what) in tree.update()) { page.engine.changed(node, what) } }
+    page.freshen = { freshen() }
     page.whenLaid = { words.moved() }
-    words.nodes = tree.nodes
-    words.starts = tree.starts
-    words.gaps = tree.gaps
-    words.places = tree.places
   }
+  private fun wordsOn(page : HtmlView) : HtmlWords {
+    val on = HtmlWords(page.engine, { page.laidNow() }, { page.shownBoxes() }) { page.shiftOfBox(it) }
+    on.nodes = tree.nodes
+    on.starts = tree.starts
+    on.gaps = tree.gaps
+    on.places = tree.places
+    return on
+  }
+
+  // ---- In a document's page (DocView) ----
+
+  // Whether it stands in a page with others, which its document lays out and draws. Its places are then the page's.
+  private var hosted = false
+  internal val root : HtmlElement
+    get() => tree.root
+  // Puts it in `into`, whose elements have its root among them; `among` are the page's boxes that are its own.
+  internal fun standIn(into : HtmlView, among : () -> view List<Range>) {
+    hosted = true
+    page = into
+    words = wordsOn(into)
+    words.among = among
+    keys = CaretKeys({ model.text }, words, { model.caret }) { offset, extend -> model.moveCaret(offset, extend) }
+  }
+  // Its elements made as its text now is, and the page told which are others.
+  internal fun freshen() { for ((node, what) in tree.update()) { page.engine.changed(node, what) } }
+  internal fun laidAgain() { words.moved() }
+  // Told of a change as onChange is, before it; and how many steps to undo there have been.
+  internal var whenChanged : (() -> unit)? = null
+  internal var stepsMade = 0
+    private set
+  // Whether what is selected shows without the keyboard: a part of a selection over several of them.
+  internal var held = false
+  // Whether its document is only to be read.
+  internal var locked = false
+    set(value) {
+      field = value
+      if (value) { closeSource() }
+    }
+  private val writes : bool
+    get() => editable and !locked
+  // What is changed next is a step of its own to undo.
+  internal fun endStep() { going = null }
+  internal val pictures : HtmlPictures
+    get() => drawing
 
   // The elements it is laid out as, in one that stands for them: what its style sheet's rules are for.
   fun elements() : HtmlElement {
@@ -162,9 +201,10 @@ class ProseView : Content, HeightForWidth, CursorProvider, TextEditable, TextCom
     set(value) {
       if (value == field) { return }
       field = value
+      if (hosted) { return }                 // the page counts
       page = HtmlView(tree.root, css, ancestors = ancestors, counterStart = value)
       page.owner = owner
-      words = HtmlWords(page.engine, { page.laidNow() }, { page.shownBoxes() }) { page.shiftOfBox(it) }
+      words = wordsOn(page)
       keys = CaretKeys({ model.text }, words, { model.caret }) { offset, extend -> model.moveCaret(offset, extend) }
       ready()
       page.wordsChanged()
@@ -207,8 +247,12 @@ class ProseView : Content, HeightForWidth, CursorProvider, TextEditable, TextCom
     redos.clear()
     if (s.edits.isNotEmpty() and undos.lastOrNull() !== s) {
       undos.add(s)
+      stepsMade += 1
       if (undos.size > mostSteps) { undos.removeAt(0) }
-    } else if (s.edits.isEmpty() and undos.lastOrNull() === s) { undos.removeLast() }
+    } else if (s.edits.isEmpty() and undos.lastOrNull() === s) {
+      undos.removeLast()
+      stepsMade -= 1
+    }
     going = kind
   }
   // `make`'s changes as one step; true where there were any.
@@ -266,6 +310,7 @@ class ProseView : Content, HeightForWidth, CursorProvider, TextEditable, TextCom
   private fun tell() {
     if (!untold or model.composing != null) { return }
     untold = false
+    whenChanged?.invoke()
     onChange?.invoke()
   }
 
@@ -418,10 +463,13 @@ class ProseView : Content, HeightForWidth, CursorProvider, TextEditable, TextCom
   }
   // All of `other` at the end, its first paragraph going on in the last here.
   fun appendProse(other : view ProseDoc) { edit { it.appendFrom(other) } }
-  // The HTML of what is before `offset` and of what is after it, for a block to go between.
+  // The HTML of what is before `offset` and of what is after it, for a block to go between: "" where nothing is, and
+  // where a paragraph ends or begins there no empty one beside it.
   fun htmlSplitAt(offset : int) : Pair<string, string> {
     val at = offset.coerceIn(0, prose.length)
-    return prose.htmlOfRange(0, at) to prose.htmlOfRange(at, prose.length)
+    val text = prose.text()
+    val head = at == 0 ? "" : prose.htmlOfRange(0, text[at - 1] == '\n' ? at - 1 : at)
+    return head to (at == text.size ? "" : prose.htmlOfRange(text[at] == '\n' ? at + 1 : at, text.size))
   }
 
   // ---- Looking for a text ----
@@ -464,6 +512,8 @@ class ProseView : Content, HeightForWidth, CursorProvider, TextEditable, TextCom
   fun caretAt(offset : int) : Rect? => words.caretAt(offset)
   // The address of the link at (x, y), or null.
   fun linkAt(x : int, y : int) : string? => page.linkAt(x, y)
+  // The rows of the line `offset` is on: its top and its bottom.
+  internal fun lineRows(offset : int) : Range? => words.lineAt(offset)
   // The top of the line `offset` is on when the view is `width` wide: where a link to an anchor lands.
   fun lineTopOf(offset : int, width : int) : int? {
     page.layAt(width)
@@ -502,10 +552,10 @@ class ProseView : Content, HeightForWidth, CursorProvider, TextEditable, TextCom
 
   // ---- What the window asks ----
 
-  override view fun takesText() : bool => editable
+  override view fun takesText() : bool => editable or hosted
   override val takesTyping : bool
-    get() => editable
-  override fun composedIn() : SharedTextModel? => editable ? model : null
+    get() => writes
+  override fun composedIn() : SharedTextModel? => writes ? model : null
   override fun caretPlace() : Rect? => words.caretAt(model.composePlace)
   override fun cursorAt(x : int, y : int) : CursorKind => Jade.shortcutDown and page.linkAt(x, y) != null ? CursorKind.hand : CursorKind.text
   override fun heightForWidth(width : int) : int => page.heightForWidth(width)
@@ -515,7 +565,10 @@ class ProseView : Content, HeightForWidth, CursorProvider, TextEditable, TextCom
 
   override fun paint(canvas : Canvas) {
     page.paint(canvas)
-    if (canvas.width <= 0) { return }
+    if (canvas.width > 0) { paintMarks(canvas) }
+  }
+  internal fun paintMarks(canvas : Canvas) {
+    if (highlightQuery == "") { return }
     if (marks == null or marksAt != prose.revision) {
       marks = matches(highlightQuery, true)
       marksAt = prose.revision
@@ -523,7 +576,7 @@ class ProseView : Content, HeightForWidth, CursorProvider, TextEditable, TextCom
     for (at in marks!!) { words.wash(canvas, at, at + highlightQuery.size, highlightColor) { c, run, x, y -> page.painter.drawText(c, run, x, y) } }
   }
   override fun paintOverlay(canvas : Canvas) {
-    words.paint(canvas, model)
+    words.paint(canvas, model, held)
     paintHandles(canvas)
   }
 
@@ -548,7 +601,7 @@ class ProseView : Content, HeightForWidth, CursorProvider, TextEditable, TextCom
       return
     }
     keys.clearSticky()
-    if (!editable) { return }
+    if (!writes) { return }
     if (k == Key.backspace) {
       if (model.caret == 0 and !model.hasSelection and onMergeBack?.invoke() == true) { return }
       delete(false, event.ctrl)
@@ -592,10 +645,15 @@ class ProseView : Content, HeightForWidth, CursorProvider, TextEditable, TextCom
 
   override fun contextMenu() : List<MenuItem> {
     val out = [MenuItem("Copy", model.hasSelection) { copy() }, MenuItem("Select All", model.length > 0) { model.selectAll() }]
-    if (!editable) { return out }
+    if (!writes) { return out }
     out.add(0, MenuItem("Cut", model.hasSelection) { cut() })
     out.add(2, MenuItem("Paste", Jade.clipboard.paste() != null) { paste(false) })
-    out.add(MenuItem("Normal Text") { setHeading(0) })
+    out.addAll(paragraphMenu())
+    return out
+  }
+  // What the paragraphs the selection is in can be made.
+  internal fun paragraphMenu() : List<MenuItem> {
+    val out = [MenuItem("Normal Text") { setHeading(0) }]
     for (n in 1 .. 3) { out.add(MenuItem("Heading $n") { setHeading(n) }) }
     out.add(MenuItem("Bulleted List") { toggleList(false) })
     out.add(MenuItem("Numbered List") { toggleList(true) })
@@ -607,7 +665,7 @@ class ProseView : Content, HeightForWidth, CursorProvider, TextEditable, TextCom
   override fun onEvent(event : Event) {
     if (event is Event.Hover) {
       hoverSource(event)
-      page.onEvent(event)
+      if (!hosted) { page.onEvent(event) }
       return
     }
     if (source != null and source!!.takes(event) { closeSource() }) { return }
@@ -630,7 +688,7 @@ class ProseView : Content, HeightForWidth, CursorProvider, TextEditable, TextCom
       if (at != null and (at!! < model.selectionStart or at!! > model.selectionEnd or !model.hasSelection)) { model.moveCaret(at!!) }
     } else if (event is Event.KeyType) {
       closeSource()
-      if (!editable or event.text == "") { return }
+      if (!writes or event.text == "") { return }
       keys.clearSticky()
       model.insert(event.text)
       reveal()
@@ -644,7 +702,7 @@ class ProseView : Content, HeightForWidth, CursorProvider, TextEditable, TextCom
       model.selectAll()
     } else if (c == EditCommand.copy) {
       copy()
-    } else if (!editable) {
+    } else if (!writes) {
       return
     } else if (c == EditCommand.undo) {
       undo()
@@ -691,7 +749,7 @@ class ProseView : Content, HeightForWidth, CursorProvider, TextEditable, TextCom
     return e == null ? null : page.rectOf(e!!, 0)
   }
   private fun startSize(x : int, y : int) : bool {
-    val r = editable ? selectedPicture() : null
+    val r = writes ? selectedPicture() : null
     if (r == null) { return false }
     val right = Math.abs(x - r!!.x - r!!.width) <= cornerSize
     val left = Math.abs(x - r!!.x) <= cornerSize
@@ -726,7 +784,7 @@ class ProseView : Content, HeightForWidth, CursorProvider, TextEditable, TextCom
     val y = r!!.y + r!!.height - h
     canvas.color = Color(0x2D, 0x6C, 0xDF)
     canvas.drawRect(x, y, w, h)
-    if (!editable) { return }
+    if (!writes) { return }
     for (cx in [x, x + w]) { for (cy in [y, y + h]) { canvas.fillRect(cx - cornerSize / 2, cy - cornerSize / 2, cornerSize, cornerSize) } }
   }
 
@@ -758,7 +816,7 @@ class ProseView : Content, HeightForWidth, CursorProvider, TextEditable, TextCom
     closeSource()
     if (from >= to) { return }
     val html = prose.inlineHtml(from, to).first
-    val made = SourcePopup(html, { owner }, editable) { text, caret, byEnter -> takeSource(html, text, caret, byEnter) }
+    val made = SourcePopup(html, { owner }, writes) { text, caret, byEnter -> takeSource(html, text, caret, byEnter) }
     val line = words.lineAt(at!!)!!
     made.place(event.x, line.start, line.end - line.start)
     made.whenGone = { if (source === made) { source = null } }

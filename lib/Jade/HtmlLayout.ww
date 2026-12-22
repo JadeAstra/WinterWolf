@@ -20,7 +20,7 @@ internal val htmlDefaultInk = Color(0x22, 0x26, 0x2A)
 private const htmlLinkColor = "#0000ee"
 
 // An element's style: its properties as the cascade worked them out, and what is read from them once.
-internal class HtmlStyle(val props : Map<string, string>) {
+internal class HtmlStyle(val props : Map<string, string>, val kind : HtmlKind = HtmlKind()) {
   op [](name : string) : string? => props[name]
   internal var look : HtmlLook? = null
   internal var box : HtmlInlineBox? = null
@@ -35,6 +35,25 @@ internal class HtmlStyle(val props : Map<string, string>) {
   // Of a box, whose vertical-align says where it goes, and does not lift the words in it.
   internal var isBlock = false
 }
+
+// What all elements styled alike share: a page has thousands of <code>s and a handful of ways they look. `within` are
+// the styles of what stands in one of these, by its tag and the rules that hold for it.
+internal class HtmlKind {
+  val within : Map<string, HtmlStyle> = {:}
+  // What it gives its text, for one in a line and for a box.
+  var look : HtmlLook? = null
+  var boxLook : HtmlLook? = null
+}
+
+// A text's words, as they were measured last: where each begins and how wide it is, -1 where it is measured by itself.
+internal class HtmlMeasured(val text : string, val look : HtmlLook, val scale : Number) {
+  val words : List<string> = []
+  val starts : List<int> = []
+  val wide : List<int> = []
+}
+
+// The words and boxes of the lines that `nodes` make.
+private class HtmlCollected(val nodes : view List<HtmlNode>, val style : HtmlStyle, val runs : List<HtmlRun>)
 
 // What a style says of when its box is drawn and how: whether it is positioned, its z-index, whether all in it is
 // drawn together with it (`whole`), and how much it is seen through and blurred.
@@ -55,6 +74,18 @@ internal interface HtmlPictures {
   // How big the picture `el` stands for is; null for an element that is none.
   fun sizeOf(el : HtmlElement) : Size?
   fun paint(canvas : Canvas, el : HtmlElement, x : int, y : int, w : int, h : int)
+  // What stands in the page for `el`, where that is a block with a height of its own at each width (a document's
+  // table or drawing) and not a picture; null for any other.
+  fun blockOf(el : HtmlElement) : HtmlPlaced? => null
+}
+
+// A block of a program's own on a page: laid out by its element's style, but for what is in it.
+internal interface HtmlPlaced {
+  // How narrow it can be, and how wide it would like to be, where the page asks its content.
+  fun widths() : Pair<int, int>
+  fun heightAt(width : int) : int
+  // Whether it draws the element's background, borders and padding itself, and is given the room of those too.
+  val drawsFrame : bool
 }
 
 internal enum HtmlPlace { block, float, atom, item }
@@ -73,6 +104,8 @@ internal class HtmlInlineBox(val style : HtmlStyle, val units : CssUnits, val fo
     get() => ml + bl + pl
   val after : int
     get() => pr + br + mr
+  // The same round another element, of a style like this one's.
+  fun of(like : HtmlStyle) : HtmlInlineBox => HtmlInlineBox(like, units, font, bg, pl, pr, pt, pb, bl, br, bt, bb, ml, mr)
 }
 
 // What an inline element draws round its text: the boxes it is in (outermost first), its lines, its
@@ -81,14 +114,46 @@ internal value HtmlDeco(val boxes : List<HtmlInlineBox> = [], val underline : Co
                         val shadows : List<CssShadow> = [], val emphasis : string? = null, val emphasisColor : Color? = null,
                         val ruby : string? = null, val rubyFont : Font? = null, val rubyColor : Color? = null, val rubyRuns : int = 1)
 
+// What all the words of a text look like: a page has a hundred thousand words, and a few thousand of these.
+internal class HtmlVoice(val font : Font, val color : Color, val node : HtmlText? = null, val href : string? = null, val hoverColor : Color? = null,
+                         val hoverBg : Color? = null, val hoverGroup : int = 0, val tracking : int = 0, val lineHeight : int = 0, val rise : int = 0,
+                         val deco : HtmlDeco? = null, val hidden : bool = false, val isBreak : bool = false)
+
 // A word, or a stretch of text kept whole, placed on a line. `node` is the text it is from and
 // `startInNode` where in it.
-internal class HtmlRun(val text : string, var x : int, val font : Font, val color : Color, val href : string? = null,
-                       val hoverColor : Color? = null, val hoverBg : Color? = null, val tracking : int = 0, val node : HtmlText? = null,
-                       val startInNode : int = 0, val spaceBefore : bool = true, val lineHeight : int = 0, var deco : HtmlDeco? = null,
-                       val hoverGroup : int = 0, val rise : int = 0, val isBreak : bool = false, val hidden : bool = false, val atom : HtmlAtom? = null) {
+internal class HtmlRun(val text : string, var x : int, val by : HtmlVoice, val startInNode : int = 0, val spaceBefore : bool = true, val atom : HtmlAtom? = null) {
+  val font : Font
+    get() => by.font
+  val color : Color
+    get() => by.color
+  val href : string?
+    get() => by.href
+  val hoverColor : Color?
+    get() => by.hoverColor
+  val hoverBg : Color?
+    get() => by.hoverBg
+  val hoverGroup : int
+    get() => by.hoverGroup
+  val tracking : int
+    get() => by.tracking
+  val node : HtmlText?
+    get() => by.node
+  val lineHeight : int
+    get() => by.lineHeight
+  val rise : int
+    get() => by.rise
+  val hidden : bool
+    get() => by.hidden
+  val isBreak : bool
+    get() => by.isBreak
+  // A ruby's first word has the ruby over it; any other's are those of its text.
+  private var own : HtmlDeco? = null
+  var deco : HtmlDeco?
+    get() => own ?: by.deco
+    set(value) { own = value }
   fun copy() : HtmlRun {
-    val r = HtmlRun(text, x, font, color, href, hoverColor, hoverBg, tracking, node, startInNode, spaceBefore, lineHeight, deco, hoverGroup, rise, isBreak, hidden, atom)
+    val r = HtmlRun(text, x, by, startInNode, spaceBefore, atom)
+    r.own = own
     r.textWidth = textWidth
     r.lead = lead
     r.trail = trail
@@ -99,9 +164,11 @@ internal class HtmlRun(val text : string, var x : int, val font : Font, val colo
   var textWidth = -1                    // its characters' width, once measured
   var lead = 0                          // the room its inline boxes take before and after its text
   var trail = 0
-  var opens : List<HtmlInlineBox> = []  // the inline boxes whose first text it is, outermost first
-  var closes : List<HtmlInlineBox> = [] // and whose last, innermost first
+  var opens : view List<HtmlInlineBox> = noBoxes  // the inline boxes whose first text it is, outermost first
+  var closes : view List<HtmlInlineBox> = noBoxes // and whose last, innermost first
 }
+
+private val noBoxes : view List<HtmlInlineBox> = []                // most words'
 
 // A box met among words, laid out by itself. Its `kind`: "line", one thing on the line, an
 // inline-block; "left" or "right", a float; "out", absolutely positioned; "block", a block in an
@@ -228,14 +295,20 @@ internal class HtmlPiece(val item : HtmlItem, val boxes : List<HtmlBox>, val wai
   var y = 0
   var w = 0
   var h = 0
+  // How far from there its boxes are as yet: it is laid out where it stood the last time, for all of it that is as it was
+  // to stay, and is where it says once it is moved to its place.
+  var aheadX = 0
+  var aheadY = 0
   fun moveTo(nx : int, ny : int) {
-    val dx = nx - x
-    val dy = ny - y
+    val dx = nx - x - aheadX
+    val dy = ny - y - aheadY
+    x = nx
+    y = ny
+    aheadX = 0
+    aheadY = 0
     if (dx == 0 and dy == 0) { return }
     moveBoxes(boxes, 0, boxes.size, dx, dy)
     for (p in waiting) { p.move(dx, dy) }
-    x = nx
-    y = ny
   }
   fun copy() : HtmlPiece {
     val p = HtmlPiece(item, boxes.map { it.copy() }, waiting.map { it.copy() }, before)
@@ -243,6 +316,8 @@ internal class HtmlPiece(val item : HtmlItem, val boxes : List<HtmlBox>, val wai
     p.y = y
     p.w = w
     p.h = h
+    p.aheadX = aheadX
+    p.aheadY = aheadY
     return p
   }
   // How far what is in it was moved down in it.
@@ -262,6 +337,7 @@ internal class HtmlPiece(val item : HtmlItem, val boxes : List<HtmlBox>, val wai
     for (p in waiting) { p.move(0, by) }
   }
   fun emit(out : List<HtmlBox>, flow : HtmlFlow, place : HtmlPlace = HtmlPlace.block) {
+    moveTo(x, y)
     if (boxes.isNotEmpty()) { boxes[0].place = place }
     out.addAll(boxes)
     flow.waiting.addAll(waiting)
@@ -275,7 +351,7 @@ internal class HtmlPiece(val item : HtmlItem, val boxes : List<HtmlBox>, val wai
         if (best == null or (last ? line.y > best!!.y : line.y < best!!.y)) { best = line }
       }
     }
-    return best == null ? null : best!!.y + best!!.ascent - y
+    return best == null ? null : best!!.y + best!!.ascent - y - aheadY
   }
 }
 
@@ -334,6 +410,8 @@ internal class HtmlLaid(val boxes : List<HtmlBox>, x : int, y : int, waiting : v
     }
     return c
   }
+  // Where what they were laid out in begins, as they stand now.
+  fun stands() : Pair<int, int> => boxes.isEmpty() ? 0 to 0 : boxes[0].x - dx to boxes[0].y - dy
   // Its boxes as they were laid out, now at (x, y).
   fun putAt(x : int, y : int) {
     if (boxes.isEmpty()) { return }
@@ -405,9 +483,13 @@ internal class HtmlLayout {
   // Those whose width counters may change.
   private val counting : List<HtmlElement> = []
   private val links : Map<HtmlElement, HtmlLink> = {:}
+  // The words and boxes of lines whose width has been worked out and that are not laid out yet, by their first node.
+  private val collected : Map<HtmlNode, HtmlCollected> = {:}
   // What was laid out, by the sizes it was given: apart, and as a block below the last.
   private val kept : Map<HtmlElement, List<HtmlKept>> = {:}
   private val blocks : Map<HtmlElement, List<HtmlKept>> = {:}
+  // What was laid out apart of an element the last time, for where it stands.
+  private val stood : Map<HtmlElement, HtmlLaid> = {:}
   // How many layouts there have been, and those of them whose boxes are still in use, which are not to be moved.
   var layouts = 0
   var inUse : view List<int> = []
@@ -480,6 +562,26 @@ internal class HtmlLayout {
   }
 
   private fun computeStyle(el : HtmlElement, ce : CssElement, parent : HtmlStyle, hovered : bool) : HtmlStyle {
+    ce.hovered = hovered
+    val rules = sheet.rulesOf(ce)
+    ce.hovered = false
+    if (HtmlTable.heeds(ce.tag) or el.tag == "font" or !el.attributes.keys.all { it in plainAttributes }) { return madeStyle(el, ce, parent, rules) }
+    // Its style is its parent's, its tag's and the rules' alone: that of any other of which those are the same.
+    val key = rules.isEmpty() ? (el.attributes["href"] != null ? el.tag + " href" : el.tag) : "${el.tag}${el.attributes["href"] != null ? " href" : ""} ${rules.map { it.order }.join(" ")}"
+    val had = parent.kind.within[key]
+    val like = had ?: madeStyle(el, ce, parent, rules)
+    if (had == null) { parent.kind.within[key] = like }
+    // A box's is its own, for what is placed in it to know it by; and that of a word with a background or a border, which
+    // would run on to the next such word, were they of one style.
+    if (displayOf(el, like) != "inline" or like["position"] != null or like["float"] != null) { return HtmlStyle(like.props, like.kind) }
+    val box = inlineBoxOf(like)
+    if (box == null) { return like }
+    val own = HtmlStyle(like.props, like.kind)
+    own.box = box!!.of(own)
+    own.boxRead = true
+    return own
+  }
+  private fun madeStyle(el : HtmlElement, ce : CssElement, parent : HtmlStyle, rules : view List<CssRule>) : HtmlStyle {
     var defaults : view Map<string, string> = HtmlTable.hints(ce, htmlUa[el.tag] ?: noDefaults)
     if ("hidden" in el.attributes.keys) { defaults = defaults.toMap() + ("display" to "none") }
     val fontColor = el.tag == "font" ? el.attributes["color"] : null
@@ -493,10 +595,7 @@ internal class HtmlLayout {
       }
       defaults = more
     }
-    ce.hovered = hovered
-    val m = sheet.computed(ce, parent.props, el.attributes["style"], null, defaults)
-    ce.hovered = false
-    return finish(expanded(m), parent)
+    return finish(expanded(sheet.computedOf(rules, parent.props, el.attributes["style"], defaults)), parent)
   }
 
   // `font` and `list-style` spread into their parts, where a part written beside them does not win.
@@ -516,6 +615,7 @@ internal class HtmlLayout {
   }
 
   private fun forgetStyles() {
+    for (st in [htmlStyle, bodyStyle, rootParentStyle]) { st.kind.within.clear() }
     for (m in [styleCache, hoverCache]) { m.clear() }
     beforeGen.clear()
     afterGen.clear()
@@ -527,6 +627,7 @@ internal class HtmlLayout {
     links.clear()
     blocks.clear()
     kept.clear()
+    stood.clear()
     widthsOf.clear()
     widthsInCells.clear()
   }
@@ -540,14 +641,15 @@ internal class HtmlLayout {
 
   // Whether a text is only the space between two elements, which makes no line.
   private fun isNothing(n : HtmlText) : bool => n.text.isBlank() and !isTyped(n)
-  // Whether all of them are, as those of a prose view.
-  var allTyped = false
-  fun isTyped(n : HtmlText) : bool => allTyped or typedIn.contains(n)
-  private fun isEdited(n : HtmlText) : bool => allTyped or edited.contains(n)
+  fun isTyped(n : HtmlText) : bool => n.typed or typedIn.contains(n)
+  private fun isEdited(n : HtmlText) : bool => n.typed or edited.contains(n)
 
   // Its pictures, where something draws them; without, an <img> is an empty box.
   var pictures : HtmlPictures? = null
   fun pictureOf(el : HtmlElement) : Size? => pictures?.sizeOf(el)
+  fun placedOf(el : HtmlElement) : HtmlPlaced? => pictures?.blockOf(el)
+  // Whether the root is as wide as the page is laid out, its margins and width being those of what it stands in.
+  var filled = false
   // How wide a picture is by its style, a % of `of`, and its own size: the content of its box.
   private fun pictureWidth(st : HtmlStyle, own : Size, cbH : int?) : int {
     val u = units(st)
@@ -588,6 +690,12 @@ internal class HtmlLayout {
       return
     }
     val el = node as HtmlElement
+    if (el.tag == Html.fragment and el !== root and what != HtmlChange.words and sheet.heedsPlace) {
+      // What is in it counts among the children of what it stands in, whose places are now others.
+      var round = parents[el]
+      while (round != null and round!!.tag == Html.fragment and round !== root) { round = parents[round!!] }
+      if (round != null) { for (c in elementsOf(flat(round!!))) { forget(c) } }
+    }
     if (what != HtmlChange.words) {
       for (c in el.children) {
         if (parents[c] !== el) {                    // put in here: it takes its style from here
@@ -626,6 +734,7 @@ internal class HtmlLayout {
     hoverCache.remove(el)
     elemMemo.remove(el)
     links.remove(el)
+    stood.remove(el)
     table.forget(el)
     for (known in [beforeGen, afterGen]) {
       val gen = known[el]
@@ -687,6 +796,15 @@ internal class HtmlLayout {
       if (px != null) { m["line-height"] = "${px}px" }
     }
     return HtmlStyle(m)
+  }
+
+  // The colour the whole page is on: its <html>'s, or its <body>'s.
+  fun pageColor() : Color? =>
+    backgroundColor(htmlStyle) ?: (root.tag == "body" ? backgroundColor(styleOf(root, bodyElem, htmlStyle)) : null)
+  // How far below the window's top a jump to a place lands: the page's scroll-padding-top; null where it says none.
+  fun jumpPadding() : int? {
+    val v = CssValues.length(htmlStyle["scroll-padding-top"] ?: htmlStyle["scroll-padding"], units(htmlStyle), viewportHeight)
+    return v == null ? null : px(v)
   }
 
   fun fontPx(st : HtmlStyle) : float => pxOf(st["font-size"]) ?: htmlDefaultPx
@@ -786,6 +904,7 @@ internal class HtmlLayout {
       widthsInCells.remove(el)
     }
     counting.clear()
+    collected.clear()
     made = []
     val flow = HtmlFlow([], [])
     var bottom = 0
@@ -794,16 +913,13 @@ internal class HtmlLayout {
     } else if (root.tag == Html.fragment) {
       bottom = layoutFragment(width, out, flow)
     } else {
-      if (rootElem == null) {
-        rootElem = CssElement(root.tag, root.id, root.classes(), rootParent, root.attributes)
-        rootElem!!.target = root.id != null and root.id == targetId
-      }
-      val ce = rootElem!!
+      val ce = elemOfRoot()
       val st = styleOf(root, ce, rootParentStyle)
       if (displayOf(root, st) == "none") { return 0 }
       // Its own margins above and below, and those of its children that pass through it, are left to
       // the document round it, which spaces its blocks by their margins already.
-      val r = layoutBox(root, ce, st, 0, 0, width, out, rootParentStyle, flow, true)
+      val left = filled ? -px(marginsOf(st, width).left) : 0
+      val r = layoutBox(root, ce, st, left, 0, width, out, rootParentStyle, flow, true, null, filled ? width : null)
       bottom = r.y + r.height
     }
     for (f in flow.floats) { bottom = Math.max(bottom, f.y + f.h) }          // the page holds its floats
@@ -816,6 +932,7 @@ internal class HtmlLayout {
     for (i in from ..< out.size) { out[i].fixed = true }
     if (out.isNotEmpty()) { out[0].count = out.size }          // those too are drawn in the page's order
     hide(out)
+    collected.clear()
     return bottom
   }
   // Whether a box of the last layout hid what is past its edge, or one of this does.
@@ -902,6 +1019,7 @@ internal class HtmlLayout {
     fun outerW(v : float) : int => px(borderBox ? v : v + hFrame)
     fun outerH(v : float) : int => px(borderBox ? v : v + vFrame)
     val picture = pictures == null ? null : pictureOf(el)
+    val placed = pictures == null ? null : placedOf(el)
     var w = 0
     if (fixedW != null) {
       w = isTable ? Math.max(fixedW!!, contentWidths(el, ce, st).first + hFrame) : fixedW!!
@@ -993,7 +1111,9 @@ internal class HtmlLayout {
     }
     val linked = link.href
     var bottom = contentTop
-    if (display == "flex" or display == "inline-flex") {
+    if (placed != null) {
+      if (specH == null) { bottom = contentTop + (placed!!.drawsFrame ? placed!!.heightAt(w) - vFrame : placed!!.heightAt(contentW)) }
+    } else if (display == "flex" or display == "inline-flex") {
       bottom = table.apart { flex.layout(el, ce, st, contentX, contentTop, contentW, specH, leastH, out, inner) }
     } else if (isGrid) {
       bottom = table.apart { grid.layout(el, ce, st, contentX, contentTop, contentW, specH, leastH, out, inner) }
@@ -1020,7 +1140,7 @@ internal class HtmlLayout {
     val box = HtmlBox(st, left, top, w, contentH + vFrame, lines, hoverOf(HtmlItem(el, ce, st), parentStyle), fontPx(st), marker, href, boxGroup, el)
     box.link = linked
     box.natural = natural + vFrame
-    if (isTable) {
+    if (isTable and placed == null) {
       box.plain = table.collapses(st)
       box.grid = HtmlTableGrid(table.made!!.xs.map { it + f.left }, table.made!!.ys.map { it + f.top })
     }
@@ -1036,7 +1156,7 @@ internal class HtmlLayout {
     // A table's captions stand above it or below it, as wide as it is, outside its border.
     var above = 0
     var below = 0
-    if (isTable) {
+    if (isTable and placed == null) {
       for (c in table.captions(el, ce, st)) {
         val under = c.st["caption-side"]?.trim()?.lower() == "bottom"
         val p = piece(c, w, st)
@@ -1162,7 +1282,7 @@ internal class HtmlLayout {
   // block with no border or padding there, that is no formatting context of its own.
   // A height that is a % of one not known (`cbH`) is none.
   private fun marginsPass(el : HtmlElement, st : HtmlStyle, side : int, cbH : int? = null) : bool {
-    if (isOwnContext(displayOf(el, st), st)) { return false }
+    if (isOwnContext(displayOf(el, st), st) or (pictures != null and placedOf(el) != null)) { return false }
     val u = units(st)
     if (borderWidth(st, side == 0 ? "top" : "bottom", u) > 0) { return false }
     val p = CssValues.sides(st.props, "padding", u, 0)
@@ -1363,8 +1483,12 @@ internal class HtmlLayout {
       val had = taken(k!!)
       if (had != null) {
         if (k!!.before != null) { counted += 1 }
-        had!!.putAt(0, 0)
-        val p = HtmlPiece(item, had!!.boxes, had!!.waitingAt(0, 0), was)
+        val (hx, hy) = had!!.stands()
+        had!!.putAt(hx, hy)
+        stood[item.el] = had!!
+        val p = HtmlPiece(item, had!!.boxes, had!!.waitingAt(hx, hy), was)
+        p.aheadX = hx
+        p.aheadY = hy
         p.x = had!!.left
         p.y = had!!.top
         p.w = had!!.w
@@ -1385,7 +1509,8 @@ internal class HtmlLayout {
       if (all.size >= mostKept) { all.removeAt(0) }
       all.add(k!!)
     }
-    val one = HtmlLaid(p.boxes, 0, 0, p.waiting, [], p.w, p.h)
+    val one = HtmlLaid(p.boxes, p.aheadX, p.aheadY, p.waiting, [], p.w, p.h)
+    stood[item.el] = one
     one.left = p.x
     one.top = p.y
     one.user = p
@@ -1396,9 +1521,12 @@ internal class HtmlLayout {
   private fun pieceNow(item : HtmlItem, cbW : int, parentStyle : HtmlStyle, fixedW : int?, fixedH : int?, cbH : int?, sub : HtmlFlow?) : HtmlPiece {
     val p = HtmlPiece(item, [], [], counters.copy())
     val flow = HtmlFlow(p.waiting, [], sub?.subCols, sub?.subColGap ?: 0, sub?.subRows)
-    val r = layoutBox(item.el, item.ce, item.st, 0, 0, cbW, p.boxes, parentStyle, flow, false, cbH, fixedW, fixedH)
-    p.x = r.x
-    p.y = r.y
+    val (atX, atY) = stood[item.el]?.stands() ?: 0 to 0
+    val r = layoutBox(item.el, item.ce, item.st, atX, atY, cbW, p.boxes, parentStyle, flow, false, cbH, fixedW, fixedH)
+    p.x = r.x - atX
+    p.y = r.y - atY
+    p.aheadX = atX
+    p.aheadY = atY
     p.w = r.width
     p.h = r.height
     return p
@@ -1687,7 +1815,9 @@ internal class HtmlLayout {
     st.isBlock = true
     val d = displayOf(el, st)
     val picture = pictures == null ? null : pictureOf(el)
-    val made = picture != null ? pictureWidth(st, picture!!, null) to pictureWidth(st, picture!!, null)
+    val placed = pictures == null ? null : placedOf(el)
+    val made = placed != null ? widthsOfPlaced(placed!!, st)
+               : picture != null ? pictureWidth(st, picture!!, null) to pictureWidth(st, picture!!, null)
                : d == "flex" or d == "inline-flex" ? flex.widths(el, ce, st)
                : d == "grid" or d == "inline-grid" ? grid.widths(el, ce, st)
                : d == "table" or d == "inline-table" ? table.widths(el, ce, st)
@@ -1695,6 +1825,31 @@ internal class HtmlLayout {
     counters = was
     if (counted != counts) { counting.add(el) }
     return made
+  }
+  // Those of a program's block, less the borders and padding where it draws them itself: they are put to it as to any.
+  private fun widthsOfPlaced(placed : HtmlPlaced, st : HtmlStyle) : Pair<int, int> {
+    val (least, most) = placed.widths()
+    if (!placed.drawsFrame) { return least to most }
+    val f = frameOf(st, units(st), 0)
+    return Math.max(0, least - f.left - f.right) to Math.max(0, most - f.left - f.right)
+  }
+  // How narrow the page's root can be, and how wide it would like to be, without its margins; null for a whole page,
+  // which is as wide as the window.
+  fun rootWidths() : Pair<int, int>? {
+    if (root.tag == "body" or root.tag == Html.fragment) { return null }
+    if (parents.isEmpty()) { enlist(root) }
+    counters = CssCounters(counterStart)
+    val ce = elemOfRoot()
+    val made = widths(root, ce, styleOf(root, ce, rootParentStyle))
+    collected.clear()
+    return made
+  }
+  private fun elemOfRoot() : CssElement {
+    if (rootElem == null) {
+      rootElem = CssElement(root.tag, root.id, root.classes(), rootParent, root.attributes)
+      rootElem!!.target = root.id != null and root.id == targetId
+    }
+    return rootElem!!
   }
   // A box's widths where it is known to be in a box `of` wide, which a padding in % is of.
   private fun widthsWithin(item : HtmlItem, of : int) : Pair<int, int> {
@@ -1723,7 +1878,11 @@ internal class HtmlLayout {
     fun flushInline() {
       if (inline.isEmpty()) { return }
       val runs : List<HtmlRun> = []
-      collectRuns(inline.toList(), ce, st, runs, [false], null, null, null, null, 0)
+      val asked = counted
+      val nodes = inline.toList()
+      collectRuns(nodes, ce, st, runs, [false], null, null, null, null, 0)
+      // Kept for when they are laid in lines, in this same layout; but what counts, and what ::before and ::after say, is to be made there.
+      if (counted == asked and !el.tag.startsWith("::")) { collected[nodes[0]] = HtmlCollected(nodes, st, runs) }
       inline.clear()
       val u = units(st)
       val ws = st["white-space"]?.trim()?.lower() ?: "normal"
@@ -2159,8 +2318,11 @@ internal class HtmlLayout {
   // past one where a word does not fit beside it; a float met among them is placed.
   private fun flowInline(nodes : view List<HtmlNode>, parent : CssElement, x : int, y : int, width : int, style : HtmlStyle, lines : List<HtmlLine>,
                          out : List<HtmlBox>, flow : HtmlFlow, cbH : int?) : int {
-    val runs : List<HtmlRun> = []
-    collectRuns(nodes, parent, style, runs, [false], null, link.href, link.hoverColor, link.hoverBg, link.group)
+    var runs : List<HtmlRun> = []
+    val had = link.href == null and link.hoverColor == null and link.hoverBg == null and link.group == 0 ? collected.remove(nodes[0]) : null
+    if (had != null and had!!.style === style and had!!.nodes.size == nodes.size and had!!.nodes.last() === nodes.last()) {
+      runs = had!!.runs
+    } else { collectRuns(nodes, parent, style, runs, [false], null, link.href, link.hoverColor, link.hoverBg, link.group) }
     while (runs.isNotEmpty() and runs.last().isBreak) { runs.removeAt(runs.size - 1) }    // a <br> that ends a block adds no line
     if (runs.isEmpty()) { return y }
     val u = units(style)
@@ -2390,13 +2552,13 @@ internal class HtmlLayout {
       // An inline element the sheet hides takes nothing with it.
       val shown = displayOf(e, st)
       if (shown == "none") { continue }
-      val drawn = pictures != null and pictureOf(e) != null
+      val drawn = pictures != null and (pictureOf(e) != null or placedOf(e) != null)
       val kind = isOut(st) ? "out" : floatOf(st) ?: (shown in atomic ? "line" : (shown in blockLevel ? "block" : drawn ? "line" : ""))
       if (kind != "") {
         val f = lookOf(parentStyle).font
         // A picture on the line is a word of the text it stands in, where that has a character for it.
         val word = drawn and kind == "line" and !e.children.isEmpty() and e.children[0] is HtmlText ? e.children[0] as HtmlText : null
-        runs.add(HtmlRun(word?.text ?: "", 0, f, htmlDefaultInk, node = word, spaceBefore = kind == "line" and space[0], deco = kind == "line" ? deco : null,
+        runs.add(HtmlRun(word?.text ?: "", 0, HtmlVoice(f, htmlDefaultInk, word, deco = kind == "line" ? deco : null), spaceBefore = kind == "line" and space[0],
                          atom = HtmlAtom(HtmlItem(e, ce, st), parentStyle, kind, HtmlLink(href, hoverColor, hoverBg, group))))
         if (kind == "line" or kind == "block") { space[0] = false }
         continue
@@ -2407,8 +2569,8 @@ internal class HtmlLayout {
       var hc = hoverColor
       var hb = hoverBg
       val hov = styleOf(e, ce, parentStyle, true)
-      val colorChanged = hov["color"] != st["color"]
-      val bgChanged = backgroundColor(hov) != backgroundColor(st)
+      val colorChanged = hov !== st and hov["color"] != st["color"]
+      val bgChanged = hov !== st and backgroundColor(hov) != backgroundColor(st)
       if (colorChanged) { hc = colorOf(hov["color"]) ?: hc }
       if (bgChanged) { hb = backgroundColor(hov) ?: hb }
       val g = colorChanged or bgChanged ? nextGroup() : group
@@ -2445,7 +2607,7 @@ internal class HtmlLayout {
         }
         if (first == null) {                                  // nothing in it: its edges stand on the line by themselves
           val look = lookOf(st)
-          first = HtmlRun("", 0, look.font, look.color, linkHref, hc, hb, 0, null, 0, space[0], look.lineHeight, d, g, look.rise, hidden = look.hidden)
+          first = HtmlRun("", 0, HtmlVoice(look.font, look.color, null, linkHref, hc, hb, g, 0, look.lineHeight, look.rise, d, look.hidden), 0, space[0])
           first!!.textWidth = 0
           last = first
           runs.add(first!!)
@@ -2473,8 +2635,9 @@ internal class HtmlLayout {
   // What an inline element adds to its text's decoration: the lines of text-decoration, which carry
   // on to all inside it, as in CSS.
   private fun decoOf(st : HtmlStyle, inherited : HtmlDeco?) : HtmlDeco? {
-    val ink = colorOf(st["color"]) ?: htmlDefaultInk
     val lineV = (st["text-decoration-line"] ?: st["text-decoration"])?.lower() ?: ""
+    if (lineV == "" or lineV == "none") { return inherited }
+    val ink = colorOf(st["color"]) ?: htmlDefaultInk
     var lineColor : Color = ink
     val said = st["text-decoration-color"]
     if (said != null) {
@@ -2563,6 +2726,12 @@ internal class HtmlLayout {
   fun lookOf(st : HtmlStyle) : HtmlLook {
     val had = st.look
     if (had != null) { return had!! }
+    val made = (st.isBlock ? st.kind.boxLook : st.kind.look) ?: madeLook(st)
+    if (st.isBlock) { st.kind.boxLook = made } else { st.kind.look = made }
+    st.look = made
+    return made
+  }
+  private fun madeLook(st : HtmlStyle) : HtmlLook {
     var bold = false
     val fw = st["font-weight"]?.trim()?.lower()
     if (fw == "bold" or fw == "bolder" or (fw?.toIntOrNull() ?: 0) >= 600) { bold = true }
@@ -2585,10 +2754,8 @@ internal class HtmlLayout {
       rise = px(CssValues.length(va, u, lh > 0 ? lh : font.size) ?: 0.0)
     }
     val e = emphasisOf(st, color)
-    val made = HtmlLook(font, color, px(CssValues.length(st["letter-spacing"], u) ?: 0.0), lh, CssValues.shadows(st["text-shadow"], u, color),
+    return HtmlLook(font, color, px(CssValues.length(st["letter-spacing"], u) ?: 0.0), lh, CssValues.shadows(st["text-shadow"], u, color),
                         e?.first, e?.second, rise, st["text-transform"]?.trim()?.lower(), st["white-space"]?.trim()?.lower() ?: "normal", st["visibility"]?.trim()?.lower() in unseen)
-    st.look = made
-    return made
   }
 
   // A text as runs: its words, or where white-space keeps them, its lines with their spacing.
@@ -2601,9 +2768,10 @@ internal class HtmlLayout {
     // The text measured once, as one line: each word's width is where it ends less where it begins,
     // as the letters stand in it. A transformed or tracked word is measured by itself.
     var offsets : List<int>? = null
+    val voice = HtmlVoice(look.font, look.color, n, href, hc, hb, group, look.tracking, look.lineHeight, look.rise, d, look.hidden)
     fun run(word : string, start : int, spaceBefore : bool) : HtmlRun {
       val shown = shownAs(word, look.transform)
-      val r = HtmlRun(shown, 0, look.font, look.color, href, hc, hb, look.tracking, n, start, spaceBefore, look.lineHeight, d, group, look.rise, hidden = look.hidden)
+      val r = HtmlRun(shown, 0, voice, start, spaceBefore)
       if (look.tracking == 0 and shown == word) {
         if (offsets == null) { offsets = metrics(look.font).line(text).offsets() }
         val o = offsets!!
@@ -2639,9 +2807,47 @@ internal class HtmlLayout {
       }
       return
     }
-    val had = runs.size
-    words(text, 0, space) { word, start, sp -> runs.add(run(word, start, sp)) }
-    if (runs.size == had and isTyped(n)) { runs.add(run("", 0, false)) }
+    val m = measured(n, look)
+    for (i in 0 ..< m.words.size) {
+      val r = HtmlRun(m.words[i], 0, voice, m.starts[i], i > 0 or space[0] or m.starts[i] > 0)
+      r.textWidth = m.wide[i]
+      runs.add(r)
+    }
+    if (m.words.isEmpty()) {
+      if (text != "") { space[0] = true }
+      if (isTyped(n)) { runs.add(run("", 0, false)) }
+    } else { space[0] = breaksLine(text[text.size - 1]) }
+  }
+
+  // Its words, found and measured once for all the times the page is laid out.
+  private fun measured(n : HtmlText, look : HtmlLook) : HtmlMeasured {
+    val had = n.measured
+    if (had != null and had!!.look === look and had!!.scale == Jade.layoutScale and had!!.text == n.text) { return had!! }
+    val m = HtmlMeasured(n.text, look, Jade.layoutScale)
+    // The text measured once, as one line: each word's width is where it ends less where it begins, as the letters stand
+    // in it. A transformed or tracked word is measured by itself.
+    val o : view List<int> = look.tracking == 0 and n.text != "" ? metrics(look.font).line(n.text).offsets() : []
+    val text = n.text
+    val plain = !otherSpaces.containsMatchIn(text)
+    var i = 0
+    while (i < text.size) {
+      if (plain ? text[i] == ' ' : breaksLine(text[i])) {
+        i += 1
+        continue
+      }
+      val start = i
+      if (plain) {
+        i = text.indexOf(" ", i)
+        if (i < 0) { i = text.size }
+      } else { while (i < text.size and !breaksLine(text[i])) { i += 1 } }
+      val word = text[start ..< i]
+      val shown = look.transform == null ? word : shownAs(word, look.transform)
+      m.words.add(shown)
+      m.starts.add(start)
+      m.wide.add(i < o.size and (look.transform == null or shown == word) ? Math.max(0, o[i] - o[start]) : -1)
+    }
+    n.measured = m
+    return m
   }
 
   // `text` split at its white space, each word given to `emit` with where it begins and whether space
@@ -2684,7 +2890,12 @@ internal class HtmlLayout {
     if (!sheet.hasPseudo or el.tag == Html.fragment or el.tag.startsWith("::") or el.tag == madeTable) { return null }
     val known = which == "before" ? beforeGen : afterGen
     if (el in known.keys) { return known[el] }
-    val own = expanded(sheet.computed(ce, st.props, null, which))
+    val rules = sheet.rulesOf(ce, which)
+    if (rules.isEmpty()) {
+      known[el] = null
+      return null
+    }
+    val own = expanded(sheet.computedOf(rules, st.props, null, noDefaults))
     val content = own["content"]?.trim()
     if (content == null or content == "none" or content == "normal") {
       known[el] = null
@@ -2795,6 +3006,8 @@ internal class HtmlFrame(pt : int, pr : int, pb : int, pl : int, val borderTop :
   val left : int = pl + borderLeft
 }
 
+// How far along something is, to the nearest pixel, a half always onwards: as far from its start wherever that is.
+internal fun along(v : float) : int => Math.floor(v + 0.5).toInt()
 internal fun px(v : Number?) : int => v == null ? 0 : Math.round(v!!).toInt()
 private fun pxOf(v : string?) : float? {
   if (v == null) { return null }
@@ -2803,9 +3016,13 @@ private fun pxOf(v : string?) : float? {
 }
 // Whether a line may break at `c`: white space, but not a no-break space.
 private fun breaksLine(c : char) : bool => c.isWhitespace() and c != '\u{A0}'
+// What may be such white space other than a space: a text with none of it, as most are, is split at its spaces.
+private val otherSpaces = Regex("[\\x00-\\x1f\\x85\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]")
 
+// The attributes that say nothing of a style but through the rules that ask for them; and an <a>'s href.
+private val plainAttributes = setOf("id", "class", "href", "title", "name", "target", "rel", "lang", "start", "value", "colspan", "rowspan", "src", "alt", "contenteditable")
 private val keepers = setOf("pre", "pre-wrap", "break-spaces")
-private val breakRun = HtmlRun("\n", 0, Font(Font.sansSerif, 13), Color.black, isBreak = true)
+private val breakRun = HtmlRun("\n", 0, HtmlVoice(Font(Font.sansSerif, 13), Color.black, isBreak = true))
 private val noDefaults : view Map<string, string> = {:}
 private val quotedMark = Regex("[\"']([^\"']+)[\"']")
 private val inlineTags = setOf("a", "span", "code", "b", "i", "em", "strong", "font", "u", "label", "small", "big", "kbd", "samp", "tt", "var",

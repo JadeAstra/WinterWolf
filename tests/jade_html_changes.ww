@@ -340,22 +340,50 @@ fun at(v : HtmlView, e : HtmlElement, w : int = 400) : string => v.rectOf(e, w)!
   }
   println(wrong)                                                 // expect: []
 }
+// Whether `work` is done within `ms` milliseconds, one time of three: a busy computer may stop it for a while.
+fun within(ms : int, work : () -> unit) : bool {
+  for (i in 0 ..< 3) {
+    val from = Native.nanoTime()
+    work()
+    if ((Native.nanoTime() - from) / 1000000 < ms) { return true }
+  }
+  return false
+}
 // A long page: what is drawn of it is what is seen, and a letter typed in it is no new layout of it all.
 {
   val n = quick ? 40 : 600
   val (root, v) = view((1 .. n).map { "<p>Paragraph $it has <code>some</code> words, enough of them to be broken into more than one line where it stands.</p>" }.join(""))
-  val t0 = Native.nanoTime()
   val h = v.heightForWidth(400)
-  val first = Native.nanoTime() - t0
   val t = root.texts()[n]
   t.text = t.text + "x"
   v.changed(t, HtmlChange.words)
-  val t1 = Native.nanoTime()
-  v.heightForWidth(400)
-  val again = Native.nanoTime() - t1
-  println(again * 4 < first or quick, h > n * 40, words(v, 400, 200).size < 80)     // expect: true true true
+  println(v.heightForWidth(400) == h, h > n * 40, words(v, 400, 200).size < 80)     // expect: true true true
+  // Counted: a picture in each of a hundred paragraphs is asked how big it is as its paragraph is laid out, and after a
+  // letter or an Enter in one of them, those of the others are not.
+  class Counted : InlineObjects {
+    var asked = 0
+    override fun size(tag : string) : Size? {
+      asked += 1
+      return Size(20, 10)
+    }
+    override fun paint(canvas : Canvas, tag : string, x : int, y : int, w : int, h : int) {}
+  }
+  val p = ProseView((1 .. 100).map { "<p>Paragraph $it <img src=\"p$it.png\"> has some words, enough of them to be broken into more than one line.</p>" }.join(""))
+  val seen = Counted()
+  p.inlineObjects = seen
+  val c = Component(p)
+  c.record(400, 200)
+  val whole = seen.asked
+  p.caretTo(4000)
+  val after = ["x", "\n"].map { typed ->
+    c.record(400, 200)
+    seen.asked = 0
+    p.insertText(typed)
+    c.record(400, 200)
+    seen.asked
+  }
+  println(whole >= 100, after.all { it < 20 })                    // expect: true true
   // A long list is numbered, and each item found among the others, in one go.
-  val (list, w) = view("<ol>" + "<li>x</li>".repeat(quick ? 30 : 3000) + "</ol>")
-  val t2 = Native.nanoTime()
-  println(w.heightForWidth(400) > (quick ? 400 : 40000), (Native.nanoTime() - t2) / 1000000 < 8000 or quick)     // expect: true true
+  var tall = 0
+  println(within(8000) { tall = view("<ol>" + "<li>x</li>".repeat(quick ? 30 : 3000) + "</ol>").second.heightForWidth(400) } or quick, tall > (quick ? 400 : 40000))     // expect: true true
 }

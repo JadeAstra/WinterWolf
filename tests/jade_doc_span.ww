@@ -1,0 +1,278 @@
+// A DocView, its second tests (jade_doc_view.ww has the first): a selection over several blocks, copied, cut, typed over
+// and deleted; and the steps to undo, of the blocks and the words in them, in the order they were made. (JadeUI:
+// CrossBlockSelectionTest.)
+import Jade.*
+
+class Stub(val name : string, val tall : int = 40) : Content {
+  override var owner : Component? = null
+  override fun sizes() : Sizes => Sizes(Size(10, 10), Size(100, tall), Size(1000, 1000))
+  override fun paint(canvas : Canvas) {}
+}
+fun prose(html : string) : DocItem => DocItem(ProseView(html))
+fun stub(name : string) : DocItem => DocItem(Component(Stub(name)), "<div>$name</div>")
+fun view(items : List<DocItem>) : Pair<DocView, Component> {
+  val v = DocView(items)
+  val c = Component(v)
+  v.setFocused(true)
+  lay(c)
+  return v to c
+}
+fun lay(c : Component) { c.record(500, 2000) }
+fun key(c : Component, k : Key, shift : bool = false, ctrl : bool = false) { c.dispatch(Event.KeyPress(k, shift, ctrl)) }
+fun type(c : Component, s : string) { for (ch in s) { c.dispatch(Event.KeyType(ch.toString())) } }
+fun does(c : Component, k : EditCommand) { c.dispatch(Event.Shortcut(k)) }
+fun texts(v : DocView) : string => v.items.map { it.prose?.prose?.text()?.replace("\n", "/") ?: "[${it.source}]" }.join(" ")
+// The middle of the letter at `offset` in item `i`: pressed, and dragged to.
+fun spot(v : DocView, i : int, offset : int) : Point {
+  val r = v.items[i].prose!!.caretAt(offset)!!
+  return Point(r.x + 1, r.y + r.height / 2)
+}
+fun press(v : DocView, c : Component, i : int, offset : int, shift : bool = false) {
+  lay(c)
+  val p = spot(v, i, offset)
+  c.dispatch(Event.Click(p.x, p.y, 1, shift))
+}
+fun drag(v : DocView, c : Component, i : int, offset : int) {
+  val p = spot(v, i, offset)
+  c.dispatch(Event.Drag(p.x, p.y))
+}
+fun select(v : DocView, c : Component, i : int, from : int, j : int, to : int) {
+  press(v, c, i, from)
+  drag(v, c, j, to)
+  c.dispatch(Event.Release(1, 1))
+}
+fun said(v : DocView) : string => v.span == null ? "none" : "${v.span!!.from.first}:${v.span!!.from.second} ${v.span!!.to.first}:${v.span!!.to.second} ${v.span!!.forward}"
+fun at(v : DocView) : string => "${v.activeIndex}${v.blockSelected ? " whole" : ""} ${v.activeProse()?.caret}"
+Jade.clipboard = MemoryClipboard()
+fun three() : Pair<DocView, Component> => view([prose("<p>one two</p>"), stub("T"), prose("<p>three</p><p>four</p>"), prose("<p>five</p>")])
+
+// ---- Selecting ----
+
+if (true) {
+  val (v, c) = three()
+  select(v, c, 0, 4, 2, 2)
+  println(said(v))                                             // expect: 0:4 2:2 true
+  println(v.items.map { it.prose?.selectedText() })            // expect: ["two", null, "th", ""]
+  // Each part shows, the block between under a wash, and no caret.
+  val ops = c.record(500, 2000)
+  val sel = Palette.selection
+  println(ops.count { it is DrawOp.Rect and (it as DrawOp.Rect).color == Color(sel.red, sel.green, sel.blue, 0x88) })      // expect: 2
+  println(ops.count { it is DrawOp.Rect and (it as DrawOp.Rect).color == v.spanTint })     // expect: 1
+  println(v.items.map { it.prose?.model?.focused })            // expect: [false, null, false, false]
+  // Back in its own block it is that one's again; and the caret with it.
+  press(v, c, 0, 4)
+  drag(v, c, 2, 2)
+  drag(v, c, 0, 1)
+  println("${said(v)} ${v.items[0].prose!!.selectedText()} ${v.items[2].prose!!.model.hasSelection} ${v.items[0].prose!!.model.focused}")   // expect: none ne  false true
+}
+// Backwards, and with Shift.
+if (true) {
+  val (v, c) = three()
+  select(v, c, 3, 2, 2, 7)
+  println("${said(v)} ${v.items[2].prose!!.selectedText()} ${v.items[3].prose!!.selectedText()} ${v.items[3].prose!!.caret}")      // expect: 2:7 3:2 false our fi 0
+  press(v, c, 0, 3)
+  println(said(v))                                             // expect: none
+  press(v, c, 2, 5, true)
+  println(said(v))                                             // expect: 0:3 2:5 true
+  press(v, c, 3, 1, true)
+  println(said(v))                                             // expect: 0:3 3:1 true
+  // An arrow leaves it, with the caret at the end that it points to; other keys go on from where that was.
+  key(c, Key.right)
+  println("${said(v)} ${at(v)}")                               // expect: none 3 1
+  select(v, c, 0, 4, 2, 2)
+  key(c, Key.left)
+  println("${said(v)} ${at(v)}")                               // expect: none 0 4
+  select(v, c, 0, 4, 2, 2)
+  key(c, Key.end)
+  println("${said(v)} ${at(v)}")                               // expect: none 2 5
+}
+// What is beside the text is never in it, nor may it go past that.
+if (true) {
+  val side = stub("side")
+  side.style = "float: left; width: 100px; height: 300px; margin: 0"
+  val (v, c) = view([side, prose("<p>one</p>"), stub("T"), prose("<p>two</p>")])
+  v.pageStyle = "display: flow-root"
+  for (i in 1 .. 3) { v.items[i].component.visible = true }
+  v.items[2].style = "margin-left: 120px"
+  lay(c)
+  println("${side.bounds} ${v.items[1].bounds.y < 300}")       // expect: Rect(12, 12, 100 x 300) true
+  select(v, c, 1, 1, 3, 2)
+  println(said(v))                                             // expect: 1:1 3:2 true
+}
+if (true) {
+  // A sticky bar the pointer is over is no part of it.
+  val bar = stub("bar")
+  bar.style = "position: sticky; top: 0"
+  val (v, c) = view([bar, prose("<p>one</p>"), prose("<p>two</p>")])
+  press(v, c, 1, 1)
+  c.dispatch(Event.Drag(30, bar.bounds.y + 5))
+  println("${said(v)} ${v.items[1].prose!!.selectedText()}")   // expect: none n
+}
+
+// ---- Copied, cut, deleted ----
+
+if (true) {
+  val (v, c) = three()
+  v.blockText = { it -> "the table" }
+  select(v, c, 0, 4, 2, 7)
+  does(c, EditCommand.copy)
+  println("${Jade.clipboard.paste()!!.text.replace("\n", "/")} ${said(v)}")      // expect: two/the table/three/f 0:4 2:7 true
+  does(c, EditCommand.cut)
+  println("${texts(v)} ${at(v)} ${said(v)}")                   // expect: one our five 0 4 none
+  does(c, EditCommand.undo)
+  println("${texts(v)} ${v.canUndo}")                          // expect: one two [<div>T</div>] three/four five false
+  does(c, EditCommand.redo)
+  println("${texts(v)} ${v.toHtml()}")                         // expect: one our five <p>one our</p><p>five</p>
+}
+if (true) {
+  val (v, c) = three()
+  select(v, c, 0, 4, 2, 2)
+  key(c, Key.delete)
+  println("${texts(v)} ${at(v)}")                              // expect: one ree/four five 0 4
+  v.undo()
+  select(v, c, 2, 2, 0, 4)
+  key(c, Key.backspace)
+  println("${texts(v)} ${at(v)}")                              // expect: one ree/four five 0 4
+  v.undo()
+  select(v, c, 0, 4, 2, 2)
+  type(c, "xy")
+  println("${texts(v)} ${at(v)}")                              // expect: one xyree/four five 0 6
+  v.undo()
+  println(texts(v))                                            // expect: one ree/four five
+  v.undo()
+  println(texts(v))                                            // expect: one two [<div>T</div>] three/four five
+  select(v, c, 0, 4, 2, 2)
+  key(c, Key.enter)
+  println(texts(v))                                            // expect: one /ree/four five
+  v.undo()
+  v.undo()
+  Jade.clipboard.copy(StyledText("new"))
+  select(v, c, 0, 4, 2, 2)
+  does(c, EditCommand.paste)
+  println(texts(v))                                            // expect: one newree/four five
+}
+// One that begins with a block, which goes too.
+if (true) {
+  val (v, c) = view([prose("<p>a</p>"), stub("T"), prose("<p>one two</p>")])
+  press(v, c, 2, 4)
+  lay(c)
+  c.dispatch(Event.Drag(30, v.items[1].bounds.y + 5))
+  println(said(v))                                             // expect: 1:1 2:4 false
+  key(c, Key.delete)
+  println("${texts(v)} ${at(v)}")                              // expect: a two 1 0
+}
+// Pictures among the words are copied with them.
+if (true) {
+  val (v, c) = view([prose("<p>a<img src=\"x.png\">b</p>"), prose("<p>c<img src=\"y.png\">d</p>")])
+  select(v, c, 0, 1, 1, 2)
+  does(c, EditCommand.copy)
+  println(Jade.clipboard.paste()!!.objects)                    // expect: ["<img src=\"x.png\">", "<img src=\"y.png\">"]
+}
+// Only read, it is copied and no more.
+if (true) {
+  val (v, c) = three()
+  v.readOnly = true
+  select(v, c, 0, 4, 2, 2)
+  key(c, Key.delete)
+  type(c, "x")
+  key(c, Key.enter)
+  does(c, EditCommand.paste)
+  Jade.clipboard.copy(StyledText(""))
+  does(c, EditCommand.cut)
+  println("${texts(v)} ${Jade.clipboard.paste()!!.text.replace("\n", "/")}")         // expect: one two [<div>T</div>] three/four five two//th
+}
+// A program with the blocks in a model of its own does it.
+if (true) {
+  val (v, c) = three()
+  v.onRequestDeleteSpan = { s ->
+    println("${s.from} ${s.to}")
+    v.setItems([prose("<p>made</p>"), prose("<p>anew</p>")])
+    1 to 2
+  }
+  select(v, c, 0, 4, 2, 2)      // expect: Pair(first=0, second=4) Pair(first=2, second=2)
+  type(c, "!")
+  println("${texts(v)} ${at(v)}")                              // expect: made an!ew 1 3
+}
+// The menu of what is selected; and an input method shows its text in none of it.
+if (true) {
+  val (v, c) = three()
+  select(v, c, 0, 4, 2, 2)
+  val p = spot(v, 2, 1)
+  c.dispatch(Event.Context(p.x, p.y))
+  println("${said(v)} ${v.contextMenu().take(4).map { it.label + " " + it.isEnabled }}")     // expect: 0:4 2:2 true ["Cut true", "Copy true", "Paste true", "Select All true"]
+  println(v.composedIn() == null)                              // expect: true
+  v.contextMenu()[0].onClick()
+  println(texts(v))                                            // expect: one ree/four five
+}
+
+// ---- The steps to undo, one after another whatever they were of ----
+
+if (true) {
+  val (v, c) = view([prose("<p>a</p>"), prose("<p>b</p>"), stub("T")])
+  press(v, c, 0, 1)
+  type(c, "1")
+  type(c, "2")
+  press(v, c, 1, 1)
+  type(c, "3")
+  v.moveItem(2, 0)
+  press(v, c, 1, 3)
+  type(c, "4")
+  println("${texts(v)} ${at(v)}")                              // expect: [<div>T</div>] a124 b3 1 4
+  val seen : List<string> = []
+  for (k in 0 ..< 4) {
+    does(c, EditCommand.undo)
+    seen.add("${texts(v)} ${v.activeIndex}")
+  }
+  for (s in seen) { println(s) }
+  // expect: [<div>T</div>] a12 b3 1
+  // expect: a12 b3 [<div>T</div>] 1
+  // expect: a12 b [<div>T</div>] 1
+  // expect: a b [<div>T</div>] 0
+  println("${v.canUndo} ${v.canRedo}")                         // expect: false true
+  for (k in 0 ..< 4) { does(c, EditCommand.redo) }
+  println("${texts(v)} ${v.canRedo}")                          // expect: [<div>T</div>] a124 b3 false
+}
+// A step of the words undone by the program itself is passed over.
+if (true) {
+  val (v, c) = view([prose("<p>a</p>"), prose("<p>b</p>")])
+  press(v, c, 0, 1)
+  type(c, "1")
+  press(v, c, 1, 1)
+  type(c, "2")
+  v.items[1].prose!!.undo()
+  does(c, EditCommand.undo)
+  println(texts(v))                                            // expect: a b
+}
+// Typing in a block, a step of the blocks, and typing on where it was are three.
+if (true) {
+  val (v, c) = view([prose("<p>a</p>"), stub("T")])
+  press(v, c, 0, 1)
+  type(c, "1")
+  v.items[1].component.visible = true
+  v.cloneBlock = { it -> stub("U") }
+  v.duplicate(1)
+  type(c, "2")
+  v.undo()
+  println(texts(v))                                            // expect: a1 [<div>T</div>] [<div>U</div>]
+  v.undo()
+  println(texts(v))                                            // expect: a1 [<div>T</div>]
+}
+// Told once of each.
+if (true) {
+  val (v, c) = three()
+  var told = 0
+  v.onChange = { told += 1 }
+  select(v, c, 0, 4, 2, 2)
+  key(c, Key.delete)
+  println(told)                                                // expect: 1
+  v.undo()
+  println(told)                                                // expect: 2
+  v.items[0].prose!!.insertText("x")
+  println(told)                                                // expect: 3
+  v.setItems([])
+  println("$told ${v.canUndo} ${v.toHtml()}.")                 // expect: 3 false .
+  key(c, Key.down)
+  type(c, "x")
+  c.click(30, 30)
+  println(v.items.size)                                        // expect: 0
+}

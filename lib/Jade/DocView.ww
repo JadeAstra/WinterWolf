@@ -1,0 +1,1386 @@
+// A document of blocks edited as one: prose, and among it tables, code, drawings, maps, whatever a program has a
+// component for. (JadeUI: JadeDocView.kt.)
+//
+//   val view = DocView([DocItem(ProseView("<h1>Report</h1><p>As planned.</p>")), DocItem(Component(sheet), "<table>...")])
+//   view.onChange = { save(view.toHtml()) }
+//   scroll(Component(view))
+//
+// The caret goes through it from block to block: an arrow past the last line of one is in the next, so that none holds
+// the keyboard. A block with no use for the keyboard, a picture say, is selected as a whole, as any is by a press in the
+// strip left of it; it can then be moved, by dragging it there or from the menu, made another of, and taken out. A
+// selection can run over several blocks. All of it can be undone, in the order it was done.
+//
+// How the blocks are laid out is CSS alone (DocPage.ww): `css` is the style sheet of the view's own page, whose blocks
+// stand one under another, each styled by its DocItem's `style`; a program with a page of its own gives it as `page`.
+
+// A selection over several blocks: from `anchorOffset` in item `anchor` to `focusOffset` in item `focus`. An offset is a
+// character's in prose; any other block in it is all in it.
+data DocSpan(val anchor : int, val anchorOffset : int, val focus : int, val focusOffset : int) {
+  val forward : bool
+    get() => anchor < focus or (anchor == focus and anchorOffset <= focusOffset)
+  // Its ends as they come in the document: the item, and the offset in it.
+  val from : Pair<int, int>
+    get() => forward ? anchor to anchorOffset : focus to focusOffset
+  val to : Pair<int, int>
+    get() => forward ? focus to focusOffset : anchor to anchorOffset
+  view fun covers(item : int) : bool => item >= from.first and item <= to.first
+}
+
+// A step to undo: the blocks before it and after, where it changed which there are, and the prose it changed, once for
+// each step of that prose's own.
+private class DocStep(val before : List<DocItem>?, val active : int) {
+  val edits : List<ProseView> = []
+  var after : List<DocItem>? = null
+  var activeAfter = 0
+}
+
+// What was at the window's top, to be put back there when the width changes: item `item`, its character `offset` and
+// `by` rows into that line; or `part` of the way down another block; or `by` rows above it.
+private class DocTop(val width : int, val item : DocItem, val offset : int, val part : float, val by : int)
+
+class DocView : Content, Container, FocusTarget, FocusAware, FocusHolder, TabAware, TextComposer, ScrollAware, HeightForWidth, OverlayContent,
+                ContextMenuProvider, CursorProvider, TooltipProvider, DropdownProvider {
+  override var owner : Component? = null
+    set(value) {
+      field = value
+      layout.page.owner = value
+    }
+  private val list : List<DocItem> = []
+  val items : view List<DocItem>
+    get() => list
+  private val layout : DocLayout
+  private var sheet : StyleSheet
+
+  // `css` as text or read already, in its dark form where `dark`.
+  fun init(items : view List<DocItem> = [], css : string | StyleSheet = proseCss(), dark : bool = false) {
+    list.addAll(items)
+    sheet = css is string ? Css.parse(css as string, dark) : css as StyleSheet
+    layout = DocLayout(list, sheet)
+    layout.use(null, sheet, null)
+    wire()
+  }
+
+  // Told after every change of the text or the blocks.
+  var onChange : (() -> unit)? = null
+  // Told of a change made by typing (a character, Backspace, Delete, Enter) in place of onChange, and when a run of that
+  // ends: at anything else done, or when the keyboard goes. A program that keeps steps of its own makes one of a run.
+  var onTyped : (() -> unit)? = null
+  var onTypingEnd : (() -> unit)? = null
+  // Told the number of the item that became the active one; and when the view gets the keyboard and loses it.
+  var onActivate : ((int) -> unit)? = null
+  var onFocusChange : ((bool) -> unit)? = null
+  // Told how far it is scrolled, and how wide the window on it is, as those change.
+  var onScroll : ((int) -> unit)? = null
+  var onViewportWidth : ((int) -> unit)? = null
+  // Asked at Escape before a block hears of it: true where the program took it, to end something of its own.
+  var onEscapeKey : (() -> bool)? = null
+  // Told of the pictures among the words double-clicked, and the links followed, in prose that has nobody told itself.
+  var onObjectActivate : ((ProseView, int, string) -> unit)? = null
+  var onLinkActivate : ((string) -> unit)? = null
+
+  // A program that has the blocks in a model of its own changes that, in place of the view, and gives the items anew
+  // (setItems): asked to undo and redo; to delete an item; to move one to before another; to put one into prose at an
+  // offset; to make another of one; to join prose to what is before it (true where it did); to delete a selection over
+  // several, giving where the caret then is.
+  var onUndo : (() -> unit)? = null
+  var onRedo : (() -> unit)? = null
+  var onRequestDelete : ((int) -> unit)? = null
+  var onRequestMove : ((int, int) -> unit)? = null
+  var onRequestMoveInto : ((int, int, int) -> unit)? = null
+  var onRequestDuplicate : ((int) -> unit)? = null
+  var onRequestMergeBack : ((int) -> bool)? = null
+  var onRequestDeleteSpan : ((DocSpan) -> Pair<int, int>?)? = null
+  // Told that the empty room below a document whose last block is not prose was clicked: a paragraph put there is where
+  // the caret goes.
+  var onAppendProse : (() -> unit)? = null
+  // Told an item is to be `width` wide, by the grip of one that is `resizable`; without it none has a grip.
+  var onResize : ((int, int) -> unit)? = null
+  // Told that the plus in the margin between two blocks was clicked, with the number of the item after it; without it
+  // there is none.
+  var onInsertAt : ((int) -> unit)? = null
+  // Asked of a press on an item, where in it, before anything else is done: true where the program took it, and then it is
+  // told of the drag too (a cell pointed at for a formula typed in another table).
+  var onBlockClick : ((int, int, int) -> bool)? = null
+  var onBlockDrag : ((int, int, int) -> unit)? = null
+  // An item selected whole is copied and cut: true where the program did. And what it copied is pasted after an item, or
+  // into its prose at the caret (true): false where that is no block, and is pasted as text.
+  var onBlockCopy : ((int) -> bool)? = null
+  var onBlockCut : ((int) -> bool)? = null
+  var onBlockPaste : ((int, bool) -> bool)? = null
+  // For the menu of an item: what shows its source, and entries of the program's own.
+  var onEditSource : ((int) -> unit)? = null
+  var blockMenu : ((int) -> List<MenuItem>)? = null
+  // The text of a block that is not prose, in what is copied of a selection over several; another of one; and new prose,
+  // for the view to put in, of its HTML.
+  var blockText : ((DocItem) -> string)? = null
+  var cloneBlock : ((DocItem) -> DocItem?)? = null
+  var newProse : (string) -> ProseView = { ProseView(it) }
+
+  // What draws the pictures among the words of its prose, and knows how big each is.
+  var inlineObjects : InlineObjects? = null
+    set(value) {
+      field = value
+      for (it in list) { it.prose?.inlineObjects = value }
+    }
+
+  // Whether it is only to be read: it can still be selected, copied and scrolled.
+  var readOnly = false
+    set(value) {
+      field = value
+      for (it in list) { it.prose?.locked = value }
+      owner?.invalidate()
+    }
+
+  var selectionColor = Color(0x2D, 0x6C, 0xDF)
+  var spanTint = Color(0x2D, 0x6C, 0xDF, 56)
+  var plusBack = Color(0xEC, 0xF0, 0xF5)
+  var plusInk = Color(0x5A, 0x6A, 0x7A)
+
+  // ---- The page ----
+
+  // The program's page that the blocks stand in, each in the place of its `element`; null for the view's own.
+  var page : DocPage? = null
+    set(value) {
+      field = value
+      layout.use(value, sheet, owner)
+      changedLayout()
+    }
+  // Another style sheet for the view's own page.
+  fun restyle(css : string | StyleSheet, dark : bool = false) {
+    sheet = css is string ? Css.parse(css as string, dark) : css as StyleSheet
+    layout.use(page, sheet, owner)
+    changedLayout()
+  }
+  // The CSS of the view's own page round its blocks: "max-width: 46rem; margin: 0 auto; padding: 24px".
+  var pageStyle : string
+    get() => layout.bodyStyle
+    set(value) {
+      layout.bodyStyle = value
+      changedLayout()
+    }
+  // Told that `node` of the program's page is no longer as it was, as HtmlView.changed is.
+  fun changed(node : HtmlNode, what : HtmlChange = HtmlChange.all) { layout.page.changed(node, what) }
+
+  private fun changedLayout() { owner?.invalidateLayout() }
+
+  // ---- The items ----
+
+  // Other items in place of all; the steps to undo go.
+  fun setItems(items : view List<DocItem>) {
+    val next = items.toList()
+    clearSpan()
+    list.clear()
+    list.addAll(next)
+    undos.clear()
+    redos.clear()
+    active = active.coerceIn(0, Math.max(0, list.size - 1))
+    blockSelected = false
+    wire()
+  }
+  private fun wire() {
+    spanNow = null                          // its numbers were the old items'
+    hoverItem = null
+    for (it in list) {
+      val p = it.prose
+      if (p != null) {
+        p!!.onExit = { edge, x -> proseLeft(it, edge, x) }
+        p!!.onMergeBack = { mergeBack(it) }
+        p!!.whenChanged = { proseChanged(it) }
+        p!!.locked = readOnly
+        it.steps = p!!.stepsMade
+        if (inlineObjects != null) { p!!.inlineObjects = inlineObjects }
+        if (p!!.onObjectActivate == null) { p!!.onObjectActivate = { offset, tag -> onObjectActivate?.invoke(p!!, offset, tag) } }
+        if (p!!.onLinkActivate == null) { p!!.onLinkActivate = { href -> onLinkActivate?.invoke(href) } }
+      } else {
+        val c = it.component.content
+        if (c is EdgeEscape) { c.onEscape = { up -> blockLeft(it, up) } }
+      }
+    }
+    layout.itemsChanged()
+    owner?.attachChildren()
+    changedLayout()
+    followFocus()
+  }
+  private fun numberOf(it : DocItem) : int => list.indexOfFirst { i -> i === it }
+
+  // All of it as HTML, each item as it is saved, one after another.
+  fun toHtml() : string => list.map { it.html() }.join("")
+
+  // ---- Which block is active ----
+
+  private var active = 0
+  // The item with the caret, or selected; and whether it is selected as a whole, not worked in.
+  val activeIndex : int
+    get() => active
+  var blockSelected = false
+    private set
+  private fun activeItem() : DocItem? => list.getOrNull(active)
+  // The prose the caret is in, for a program's menu to work on; null where it is in none.
+  fun activeProse() : ProseView? => blockSelected ? null : activeItem()?.prose
+
+  // Makes an item the active one, all of it selected.
+  fun selectBlock(index : int) { if (index >= 0 and index < list.size) { activate(index, true) } }
+  // The caret put into an item, at its top or its bottom; one without a use for it is selected.
+  fun enterBlock(index : int, fromTop : bool = true) { if (index >= 0 and index < list.size) { enter(index, fromTop) } }
+
+  private fun activate(index : int, whole : bool) {
+    if (index != active) {
+      activeItem()?.prose?.endStep()
+      active = index
+      revealing = true                       // once, and not at every layout
+    }
+    blockSelected = whole or !list[index].interactive
+    followFocus()
+    owner?.invalidate()
+    onActivate?.invoke(index)
+  }
+
+  // ---- The keyboard's place ----
+
+  private var focused = false
+  // Which text's caret shows, and what else knows that it has the keyboard, as a window keeps them.
+  private var focusedText : SharedTextModel? = null
+  private var focusedAware : FocusAware? = null
+
+  override fun setFocused(focused : bool) {
+    if (!focused) { endTyping() }
+    val other = this.focused != focused
+    this.focused = focused
+    followFocus()
+    if (other) {
+      owner?.invalidate()
+      onFocusChange?.invoke(focused)
+    }
+  }
+  // Tells what is in the active block of the keyboard; a picture selected whole has it, to show its handles.
+  private fun followFocus() {
+    val it = activeItem()
+    val c = !focused or it == null ? null : it!!.inner().content
+    val into = c != null and !blockSelected and spanNow == null
+    val text = into and c is TextEditable and c.takesText() ? c.model : null
+    if (text !== focusedText) {
+      focusedText?.setFocused(false)
+      focusedText = text
+      if (text != null) { text!!.setFocused(true) }
+    }
+    val aware = (into or (c != null and !it!!.interactive)) and c is FocusAware ? c : null
+    if (aware !== focusedAware) {
+      focusedAware?.setFocused(false)
+      focusedAware = aware
+      if (aware != null) { aware!!.setFocused(true) }
+    }
+  }
+  override fun holdsFocusOnPress(pressed : Component, x : int, y : int) : bool {
+    val c = activeItem()?.inner()?.content
+    return pressed !== owner and !blockSelected and c is FocusHolder and c.holdsFocusOnPress(pressed, x, y)
+  }
+  override fun acceptsTab() : bool => !readOnly and !blockSelected and activeItem()?.interactive == true
+
+  override fun blinkCaret() : bool {
+    var did = false
+    if (focusedText != null and focusedText!!.focused) {
+      focusedText!!.toggleCaret()
+      did = true
+    }
+    if (focusedAware?.blinkCaret() == true) { did = true }
+    if (did) { shownAgain() }
+    return did
+  }
+  override fun caretGeneration() : int {
+    val m = focusedText
+    return active * 1000000000 + (m == null ? 0 : m!!.caret * 131 + m!!.length) + (focusedAware?.caretGeneration() ?: 0)
+  }
+  override fun showCaretSolid() {
+    focusedText?.showCaret()
+    focusedAware?.showCaretSolid()
+    shownAgain()
+  }
+  // What is in the active block draws something else, which its kept picture does not show.
+  private fun shownAgain() {
+    val it = activeItem()
+    if (it != null and it!!.prose == null and !(it!!.inner().content is OverlayContent)) { it!!.component.invalidate() }
+  }
+
+  override fun composedIn() : SharedTextModel? => readOnly or blockSelected or spanNow != null ? null : activeItem()?.inner()?.composedIn()
+  override fun caretPlace() : Rect? {
+    val within = activeItem()?.inner()
+    val c = within?.content
+    val at = c is TextComposer ? c.caretPlace() : null
+    if (at == null or owner == null) { return at }
+    val from = owner!!.windowPosition()
+    val to = within!!.windowPosition()
+    return Rect(at!!.x + to.x - from.x, at!!.y + to.y - from.y, at!!.width, at!!.height)
+  }
+
+  // ---- From block to block ----
+
+  // The next item that shows, before `from` or after it; -1 for none.
+  private fun nextTo(from : int, back : bool) : int {
+    layout.find()
+    var i = back ? from - 1 : from + 1
+    while (i >= 0 and i < list.size) {
+      if (list[i].shown) { return i }
+      i += back ? -1 : 1
+    }
+    return -1
+  }
+  private fun blockLeft(it : DocItem, up : bool) : bool {
+    val to = nextTo(numberOf(it), up)
+    if (to < 0) { return false }
+    enter(to, !up)
+    return true
+  }
+  private fun enter(to : int, fromTop : bool) {
+    val it = list[to]
+    activate(to, !it.interactive)
+    val c = it.component.content
+    if (it.interactive and c is EdgeEscape) { c.enterFromEdge(fromTop) }
+    followFocus()
+  }
+  private fun proseLeft(it : DocItem, edge : ProseEdge, x : int) : bool {
+    val back = edge == ProseEdge.up or edge == ProseEdge.left
+    val to = nextTo(numberOf(it), back)
+    if (to < 0) { return false }
+    val p = list[to].prose
+    if (p != null and (edge == ProseEdge.up or edge == ProseEdge.down)) {
+      activate(to, false)
+      if (back) { p!!.caretToBottom(x) } else { p!!.caretToTop(x) }
+    } else { enter(to, !back) }
+    return true
+  }
+
+  // ---- A selection over several blocks ----
+
+  private var spanNow : DocSpan? = null
+  val span : DocSpan?
+    get() => spanNow
+
+  private fun setSpan(s : DocSpan) {
+    spanNow = s
+    for (i in 0 ..< list.size) {
+      val p = list[i].prose
+      if (p == null) { continue }
+      if (!s.covers(i)) {
+        letGo(p!!)
+        continue
+      }
+      val a = i == s.from.first ? s.from.second : 0
+      val b = i == s.to.first ? s.to.second : p!!.prose.length
+      p!!.held = true
+      if (s.forward) { p!!.model.select(a, b) } else { p!!.model.select(b, a) }
+    }
+    followFocus()
+    Jade.requestLayout()                    // the end that moves is brought into view
+    owner?.invalidate()
+  }
+  private fun letGo(p : ProseView) {
+    if (!p.held) { return }
+    p.held = false
+    p.model.moveCaret(p.model.caret)
+  }
+  private fun clearSpan() {
+    val s = spanNow
+    if (s == null) { return }
+    spanNow = null
+    for (it in list) { if (it.prose != null) { letGo(it.prose!!) } }
+    followFocus()
+    owner?.invalidate()
+  }
+
+  // Whether an item goes on in the column of the active one: a selection by the pointer is of those alone, and never
+  // of what stands beside the text, which is as high up as it.
+  private fun inColumn(i : int) : bool {
+    val it = list[i]
+    val a = list[active].bounds
+    return it.shown and !it.stuck and it.bounds.x < a.x + a.width and a.x < it.bounds.x + it.bounds.width
+  }
+  private fun spanTarget(x : int, y : int) : int {
+    layout.find()
+    for (i in 0 ..< list.size) { if (inColumn(i) and list[i].bounds.contains(x, y)) { return i } }
+    for (i in 0 ..< list.size) {
+      val r = list[i].bounds
+      if (inColumn(i) and y >= r.y - docGap / 2 and y < r.y + r.height + docGap / 2) { return i }
+    }
+    return -1
+  }
+  // The selection from the active prose stretched to (x, y) in item `i`; false where not all between go on in its column.
+  private fun stretch(i : int, x : int, y : int) : bool {
+    val p = activeItem()?.prose
+    if (i == active or p == null) { return false }
+    for (k in Math.min(i, active) .. Math.max(i, active)) { if (list[k].shown and !inColumn(k)) { return false } }
+    val q = list[i].prose
+    val from = spanNow?.anchorOffset ?: p!!.model.anchor
+    setSpan(DocSpan(active, from, i, q == null ? 1 : q!!.offsetAt(x, y) ?: (i > active ? q!!.prose.length : 0)))
+    return true
+  }
+
+  // What is selected over several blocks, to copy: the text of each on a line of its own, with its pictures.
+  private fun copySpan(s : DocSpan) {
+    val text : List<string> = []
+    val objects : List<string> = []
+    val data : Map<string, Bytes> = {:}
+    for (i in s.from.first .. s.to.first) {
+      val p = list[i].prose
+      if (p == null) {
+        text.add((blockText?.invoke(list[i]) ?: "").replace(objectChar.toString(), ""))
+        continue
+      }
+      val c = copyOf(p!!.model, p!!.inlineObjects)
+      text.add(c.text.replace(ProseDoc.lineBreak, '\n'))
+      objects.addAll(c.objects)
+      for ((tag, bytes) in c.data) { data[tag] = bytes }
+    }
+    Jade.clipboard.copy(StyledText(text.join("\n"), [], objects, data))
+  }
+
+  // Takes out what is selected over several blocks, and joins what is left of the prose at its ends.
+  fun deleteSpan() {
+    val s = spanNow
+    if (s == null or readOnly) { return }
+    clearSpan()
+    val (a, from) = s!!.from
+    val (b, to) = s!!.to
+    if (onRequestDeleteSpan != null) {
+      val at = onRequestDeleteSpan!!(s!!)
+      if (at == null or at!!.first < 0 or at!!.first >= list.size) { return }
+      putCaret(at!!)
+      return
+    }
+    val first = list[a].prose
+    val last = list[b].prose
+    asStep {
+      last?.deleteRange(0, to)
+      first?.deleteRange(from, first!!.prose.length)
+      if (first != null and last != null) { first!!.appendProse(last!!.prose) }
+      for (i in (a .. b).reversed()) { if (!(i == a and first != null) and !(i == b and last != null and first == null)) { list.removeAt(i) } }
+      active = Math.min(a, Math.max(0, list.size - 1))
+    }
+    if (list.isEmpty()) { return }
+    activate(active, first == null and last == null)
+    if (first != null) { first!!.caretTo(from) } else { last?.caretTo(0) }
+  }
+
+  // An event while there is one: true where that was all that it did.
+  private fun spanEvent(event : Event) : bool {
+    val s = spanNow
+    if (s == null) { return false }
+    if (event is Event.Shortcut) {
+      if (event.command == EditCommand.copy or event.command == EditCommand.cut) {
+        copySpan(s!!)
+        if (event.command == EditCommand.cut) { deleteSpan() }
+        return true
+      }
+      if (event.command == EditCommand.paste or event.command == EditCommand.pasteSeparate) {
+        deleteSpan()
+        return readOnly
+      }
+      clearSpan()
+    } else if (event is Event.KeyType) {
+      deleteSpan()
+      return readOnly
+    } else if (event is Event.KeyPress) {
+      val gone = event.key == Key.delete or event.key == Key.backspace
+      if (gone or event.key == Key.enter) {
+        deleteSpan()
+        return gone or readOnly
+      }
+      clearSpan()
+      // An arrow leaves the caret at the end it points to; any other key goes on from the end that moved.
+      val back = event.key == Key.left or event.key == Key.up
+      val arrow = back or event.key == Key.right or event.key == Key.down
+      putCaret(arrow ? (back ? s!!.from : s!!.to) : s!!.focus to s!!.focusOffset)
+      return arrow
+    }
+    return false
+  }
+  private fun putCaret(at : Pair<int, int>) {
+    activate(at.first, false)
+    list[at.first].prose?.caretTo(at.second)
+  }
+
+  // ---- What the program is told of typing ----
+
+  private var typing = false
+  private var typed = false
+  // Whether a key that types is being handled: a block that is not prose tells the program itself of what that changed.
+  val handlingTyping : bool
+    get() => typing
+  // Ends a run of typing, as anything but typing does.
+  fun endTyping() {
+    if (!typed) { return }
+    typed = false
+    onTypingEnd?.invoke()
+  }
+  private fun isTyping(event : Event) : bool {
+    if (readOnly or blockSelected or spanNow != null) { return false }
+    val c = activeItem()?.component?.content
+    if (!(c is TypesInPlace and c.takesTyping)) { return false }
+    if (event is Event.KeyPress) { return !event.ctrl and (event.key == Key.backspace or event.key == Key.delete or event.key == Key.enter) }
+    return event is Event.KeyType
+  }
+
+  // ---- Undo ----
+
+  private val undos : List<DocStep> = []
+  private val redos : List<DocStep> = []
+  // The step that what is now done is part of; and whether one is being undone.
+  private var step : DocStep? = null
+  private var going = false
+
+  val canUndo : bool
+    get() => undos.isNotEmpty()
+  val canRedo : bool
+    get() => redos.isNotEmpty()
+
+  private fun keep(s : DocStep) {
+    undos.add(s)
+    if (undos.size > mostSteps) { undos.removeAt(0) }
+    redos.clear()
+  }
+  private fun proseChanged(it : DocItem) {
+    val p = it.prose!!
+    val made = p.stepsMade - it.steps
+    it.steps = p.stepsMade
+    if (going) { return }
+    if (step != null) {
+      for (k in 0 ..< made) { step!!.edits.add(p) }
+      return
+    }
+    if (made > 0) {
+      for (k in 0 ..< made) {
+        val s = DocStep(null, active)
+        s.edits.add(p)
+        keep(s)
+      }
+    } else if (made < 0) {
+      val last = undos.lastOrNull()
+      if (last != null and last!!.before == null and last!!.edits[0] === p) { undos.removeLast() }
+    }
+    tell()
+  }
+  private fun tell() { if (typing and onTyped != null) { onTyped!!() } else { onChange?.invoke() } }
+
+  // `make`'s changes to the items and their prose, as one step.
+  private fun asStep(make : () -> unit) {
+    clearSpan()
+    for (it in list) { it.prose?.endStep() }
+    val s = DocStep(list.toList(), active)
+    step = s
+    try { make() } finally { step = null }
+    for (it in list) { it.prose?.endStep() }
+    s.after = list.toList()
+    s.activeAfter = active
+    keep(s)
+    wire()
+    tell()
+  }
+
+  fun undo() { back(undos, redos, true) }
+  fun redo() { back(redos, undos, false) }
+  private fun back(from : List<DocStep>, to : List<DocStep>, undoing : bool) {
+    clearSpan()
+    while (from.isNotEmpty()) {
+      val s = from.removeLast()
+      if (s.before == null and !(undoing ? s.edits[0].canUndo : s.edits[0].canRedo)) { continue }      // undone by itself
+      to.add(s)
+      going = true
+      try {
+        for (p in undoing ? s.edits.reversed() : s.edits) { if (undoing) { p.undo() } else { p.redo() } }
+      } finally { going = false }
+      if (s.before == null) {
+        val i = list.indexOfFirst { it.prose === s.edits[0] }
+        if (i >= 0) { activate(i, false) }
+      } else {
+        list.clear()
+        list.addAll(undoing ? s.before!! : s.after!!)
+        active = (undoing ? s.active : s.activeAfter).coerceIn(0, Math.max(0, list.size - 1))
+        blockSelected = activeItem()?.interactive == false
+        wire()
+      }
+      tell()
+      return
+    }
+  }
+
+  // ---- What is done to blocks ----
+
+  // An item moved to before item `before`, or to the end.
+  fun moveItem(from : int, before : int) {
+    val to = before.coerceIn(0, list.size)
+    if (from < 0 or from >= list.size or to == from or to == from + 1) { return }
+    if (onRequestMove != null) {
+      onRequestMove!!(from, to)
+      return
+    }
+    asStep {
+      val it = list.removeAt(from)
+      active = to > from ? to - 1 : to
+      list.add(active, it)
+    }
+  }
+  fun moveUp(index : int = active) { if (index > 0) { moveItem(index, index - 1) } }
+  fun moveDown(index : int = active) { if (index < list.size - 1) { moveItem(index, index + 2) } }
+
+  // An item put into the prose of another at `offset`, which is then two with it between them.
+  fun moveInto(from : int, target : int, offset : int) {
+    if (from < 0 or from >= list.size or target < 0 or target >= list.size or from == target) { return }
+    if (onRequestMoveInto != null) {
+      onRequestMoveInto!!(from, target, offset)
+      return
+    }
+    val p = list[target].prose
+    if (p == null) { return }
+    val (head, tail) = p!!.htmlSplitAt(offset)
+    asStep {
+      val it = list.removeAt(from)
+      var at = from < target ? target - 1 : target
+      list.removeAt(at)
+      if (head.isNotBlank()) {
+        list.add(at, DocItem(newProse(head)))
+        at += 1
+      }
+      list.add(at, it)
+      active = at
+      if (tail.isNotBlank()) { list.add(at + 1, DocItem(newProse(tail))) }
+    }
+  }
+
+  // The active item taken out; what comes after it is then selected.
+  fun deleteSelected() {
+    if (active >= list.size) { return }
+    if (onRequestDelete != null) {
+      onRequestDelete!!(active)
+      return
+    }
+    asStep {
+      list.removeAt(active)
+      active = active.coerceIn(0, Math.max(0, list.size - 1))
+      blockSelected = true
+    }
+  }
+
+  // Another of an item, after it: prose of its HTML, any other block as `cloneBlock` makes one.
+  fun duplicate(index : int = active) {
+    if (onRequestDuplicate != null) {
+      onRequestDuplicate!!(index)
+      return
+    }
+    val it = list.getOrNull(index)
+    if (it == null) { return }
+    val made = it!!.prose != null ? DocItem(newProse(it!!.html())) : cloneBlock?.invoke(it!!)
+    if (made != null) { asStep { list.add(index + 1, made!!) } }
+  }
+
+  // A paragraph after an item, or other prose, and the caret in it.
+  fun insertProseAfter(index : int = active, html : string = "<p></p>") {
+    val at = (index + 1).coerceIn(0, list.size)
+    asStep { list.add(at, DocItem(newProse(html))) }
+    enter(at, true)
+  }
+
+  // Backspace before the first character of prose: joined to prose before it; any other block there is selected, for
+  // another Backspace to take it out.
+  private fun mergeBack(it : DocItem) : bool {
+    if (readOnly) { return true }
+    val i = numberOf(it)
+    if (onRequestMergeBack != null) { return onRequestMergeBack!!(i) }
+    val to = nextTo(i, true)
+    if (to < 0) { return false }
+    val p = list[to].prose
+    if (p == null) {
+      activate(to, true)
+      return true
+    }
+    val end = p!!.prose.length
+    asStep {
+      p!!.appendProse(it.prose!!.prose)
+      list.removeAt(i)
+      active = to
+    }
+    activate(to, false)
+    p!!.caretTo(end)
+    return true
+  }
+
+  // ---- Size and place ----
+
+  override fun shownChildren() : view List<Component> => list.filter { it.component.visible }.map { it.component }
+  override fun heldChildren() : view List<Component> => list.map { it.component }
+  override fun childAtPoint(px : int, py : int) : PositionalChild? => null      // it knows itself what is where, and has the keyboard for all of them
+  override fun keepsPicture() : bool => false
+
+  private var viewW = 800
+  private var viewH = 0
+  private var scrolled = 0
+  // How far it is scrolled, and how high the window on it is; 0 where it is in none.
+  val scrollTop : int
+    get() => scrolled
+  val viewportHeight : int
+    get() => viewH
+
+  override fun sizes() : Sizes {
+    var widest = 400
+    for (it in list) { if (it.prose == null and it.component.visible) { widest = Math.max(widest, it.placed().now().second + 2 * docPad) } }
+    return Sizes(Size(200, 80), Size(widest, layout.heightAt(viewW)), Size(int.maxValue, int.maxValue))
+  }
+  override fun heightForWidth(width : int) : int => layout.heightAt(width)
+  override fun layoutChildren(width : int, height : int) {
+    layout.layAt(width)
+    val a = top
+    top = null
+    laidW = width
+    if (viewW != toldW) {                     // told once it is settled, with the bar or without
+      toldW = viewW
+      onViewportWidth?.invoke(viewW)
+    }
+    if (a != null and a!!.width != width) {
+      keptRow = rowOf(a!!)
+      lastTop = a
+      lastRow = keptRow
+    }
+    tellScroll()
+  }
+
+  override fun viewedHeight(px : int) {
+    if (px != viewH) {
+      viewH = px
+      layout.window(px)
+    }
+    for (it in list) {
+      val c = it.component.content
+      if (c is ScrollAware) { c.viewedHeight(px) }
+    }
+  }
+  override fun viewedWidth(px : int) {
+    if (px <= 0) { return }
+    val other = px != viewW
+    // A scroll says two widths at each layout, with its bar and without: one it did not say the time before is a new
+    // one. What is at the top is noted now, before anything is laid out by it.
+    val new = px != laidW and px != widthBefore
+    widthBefore = widthLast
+    widthLast = px
+    if (other and new and top == null and laidW > 0 and scrolled > 0) {
+      // Where it was not scrolled since the last new width it is what it was then: found again each time, a character in
+      // the middle of a line would become the line's first, and the text creep down as an edge is dragged to and fro.
+      val had = lastTop
+      top = had != null and scrolled == lastRow and numberOf(had!!.item) >= 0 ? DocTop(laidW, had!!.item, had!!.offset, had!!.part, had!!.by) : atTop()
+    }
+    viewW = px
+  }
+  private var top : DocTop? = null
+  private var keptRow : int? = null
+  private var lastTop : DocTop? = null
+  private var lastRow : int? = null
+  private var laidW = 0
+  private var toldW = 0
+  private var widthLast = 0
+  private var widthBefore = 0
+
+  // What is at the window's top: the text there, the leftmost; else the block there; else the next one below.
+  private fun atTop() : DocTop? {
+    layout.find()
+    var best : DocItem? = null
+    for (it in list) {
+      val r = it.bounds
+      if (!it.shown or it.stuck or r.height <= 0 or r.y > scrolled or r.y + r.height <= scrolled) { continue }
+      val b = best
+      if (b == null or (it.prose != null) != (b!!.prose != null) ? b == null or it.prose != null : r.x < b!!.bounds.x) { best = it }
+    }
+    if (best != null) {
+      val r = best!!.bounds
+      if (best!!.prose == null) { return DocTop(laidW, best!!, -1, (scrolled - r.y) / r.height.toFloat(), 0) }
+      val at = best!!.prose!!.offsetAt(r.x, scrolled)
+      val line = at == null ? null : best!!.prose!!.lineRows(at!!)
+      return line == null ? null : DocTop(laidW, best!!, at!!, 0.0, scrolled - line!!.start)
+    }
+    for (it in list) { if (it.shown and !it.stuck and it.bounds.y > scrolled and (best == null or it.bounds.y < best!!.bounds.y)) { best = it } }
+    return best == null ? null : DocTop(laidW, best!!, -1, 0.0, scrolled - best!!.bounds.y)
+  }
+  // Where that is now.
+  private fun rowOf(a : DocTop) : int? {
+    layout.find()
+    if (!a.item.shown) { return null }
+    if (a.offset < 0) { return a.item.bounds.y + (a.part > 0.0 ? Math.round(a.part * a.item.bounds.height).toInt() : a.by) }
+    val line = a.item.prose!!.lineRows(Math.min(a.offset, a.item.prose!!.prose.length))
+    return line == null ? null : line!!.start + a.by.coerceIn(Math.min(a.by, 0), Math.max(0, line!!.end - line!!.start - 1))
+  }
+
+  override fun scrollOffset(px : int) {
+    if (px != scrolled) {
+      scrolled = px
+      layout.scrolledTo(px)
+      onScroll?.invoke(px)
+    }
+    tellScroll()
+  }
+  // Each block that holds some of itself in the window, or draws only what is in it, told how far under its top it is.
+  private fun tellScroll() {
+    for (it in list) {
+      if (it.prose != null or !it.shown) { continue }
+      val by = scrolled - it.component.bounds.y
+      if (it.pinned == by) { continue }
+      it.pinned = by
+      val c = it.component.content
+      if (c is Pinnable) { c.pinTopOffset(Math.max(0, by)) }
+      if (c is ScrollAware) { c.scrollOffset(by) }
+      val html = it.component.content
+      if (html is HtmlView) { html.scrolledTo(Math.max(0, by)) }
+    }
+  }
+
+  // ---- What is brought into view ----
+
+  private var revealing = false              // the active block, now that it is that
+  private var wanted : DocItem? = null
+  private var wantedId : string? = null
+
+  // Brings an item into view, at the next layout.
+  fun revealBlock(index : int) {
+    wanted = list.getOrNull(index)
+    Jade.requestLayout()
+  }
+  // Brings the element of the page whose id is `id` to the window's top, below what the page holds there: a paragraph's,
+  // a block's, or one in a block of HTML. False where there is none.
+  fun revealAnchor(id : string) : bool {
+    if (layout.rowOf(id) == null) { return false }
+    wantedId = id
+    Jade.requestLayout()
+    return true
+  }
+
+  override fun consumeReveal() : Range? {
+    layout.find()
+    fun toTop(y : int) : Range {
+      keptRow = null
+      revealing = false
+      return Math.max(0, y) .. Math.max(0, y) + Math.max(1, viewH)
+    }
+    if (wantedId != null) {
+      val at = layout.rowOf(wantedId!!)
+      wantedId = null
+      if (at != null) { return toTop(at!!.y - layout.coveredAt(at!!.y, at!!)) }
+    }
+    if (wanted != null) {
+      val r = wanted!!.bounds
+      wanted = null
+      keptRow = null
+      return r.y .. r.y + r.height
+    }
+    if (keptRow != null) { return toTop(keptRow!!) }
+    val s = spanNow
+    if (s != null) {
+      val p = list[s!!.focus].prose
+      return p?.lineRows(s!!.focusOffset)
+    }
+    val it = activeItem()
+    if (it == null or !it!!.shown) { return null }
+    if (it!!.prose != null and !blockSelected) {
+      revealing = false
+      return it!!.prose!!.consumeReveal()
+    }
+    val c = it!!.component.content
+    val within = c is ScrollAware and !blockSelected ? c.consumeReveal() : null
+    val by = it!!.component.bounds.y
+    if (within != null) {
+      revealing = false
+      return by + within!!.start .. by + within!!.end
+    }
+    if (!revealing) { return null }
+    revealing = false
+    val r = it!!.bounds
+    // One of which something shows stays where it is.
+    return viewH > 0 and r.y + r.height > scrolled and r.y < scrolled + viewH ? null : r.y .. r.y + r.height
+  }
+
+  // ---- Drawing ----
+
+  override fun paint(canvas : Canvas) {
+    paintPage(canvas)
+  }
+  private fun paintPage(canvas : Canvas) {
+    val back = layout.page.engine.pageColor()
+    if (back != null) {
+      canvas.color = back!!
+      canvas.fillRect(0, 0, canvas.width, canvas.height)
+    }
+    layout.page.paint(canvas)
+  }
+
+  override fun paintOverlay(canvas : Canvas) {
+    layout.find()
+    val seen = canvas.visibleBounds
+    fun marks(it : DocItem) {
+      if (!it.shown or it.place.intersection(seen).isEmpty and it.place.height > 0) { return }
+      val p = it.prose
+      if (p != null) {
+        p!!.paintMarks(canvas)
+        p!!.paintOverlay(canvas)
+      } else if (spanNow?.covers(numberOf(it)) == true) {
+        canvas.color = spanTint
+        canvas.fillRect(it.place.x, it.place.y, it.place.width, it.place.height)
+      }
+    }
+    for (it in list) { if (!it.stuck) { marks(it) } }
+    coverMarks(canvas, seen)
+    for (it in list) { if (it.stuck) { marks(it) } }
+
+    val it = activeItem()
+    if (focused and blockSelected and it != null and it!!.shown) {
+      val r = it!!.place
+      canvas.color = selectionColor
+      canvas.drawRect(r.x - 2, r.y - 2, r.width + 3, r.height + 3)
+      val g = gripBox()
+      if (g != null) { canvas.fillRect(g!!.x, g!!.y, g!!.width, g!!.height) }
+      if (sizing) { canvas.drawRect(r.x - 2, r.y - 2, sizeNow + 3, r.height + 3) }
+    }
+    if (dragged != null) {
+      paintDrop(canvas)
+      return
+    }
+    val plus = plusBox(plusAt)
+    if (plus != null) {
+      val r = plus!!
+      canvas.color = plusBack
+      canvas.fillRoundRect(r.x, r.y, r.width, r.height, 5, 5)
+      canvas.color = plusInk
+      val cx = r.x + r.width / 2
+      val cy = r.y + r.height / 2
+      canvas.fillRect(cx - 5, cy, 11, 1)
+      canvas.fillRect(cx, cy - 5, 1, 11)
+    }
+  }
+  // Where the page holds a box in the window over the text, a caret or selection under it is not seen: the page is drawn
+  // there again, over them.
+  private fun coverMarks(canvas : Canvas, seen : Rect) {
+    val page = layout.page
+    for (i in page.movingBoxes()) {
+      val b = page.shownBoxes()[i]
+      val by = page.shiftOfBox(i)
+      if (by == 0 and !b.fixed) { continue }
+      val r = Rect(b.x, b.y + by, b.w, b.h).intersection(seen)
+      if (r.isEmpty) { continue }
+      val under = list.any { !it.stuck and it.shown and it.prose != null and (it.prose!!.held or it.prose === focusedOwner() or it.prose!!.highlightQuery != "") and
+                             !it.place.intersection(r).isEmpty }
+      if (under) { paintPage(canvas.clipped(r.x, r.y, r.width, r.height)) }
+    }
+  }
+  private fun focusedOwner() : ProseView? => focusedText != null ? activeItem()?.prose : null
+
+  // ---- The strip left of a block, and what is in the margin ----
+
+  private fun inGutter(it : DocItem, x : int) : bool => x < it.place.x and x >= it.place.x - docPad
+
+  // The number of the item that something put in at the plus would come before; -1 where none shows.
+  private var plusAt = -1
+  private fun gapAt(x : int, y : int) : int {
+    if (onInsertAt == null or readOnly) { return -1 }
+    var end = -1
+    for (i in 0 ..< list.size) {
+      val r = list[i].place
+      if (!list[i].shown or list[i].stuck or x < r.x - docPad - plusSize - docGap or x >= r.x + r.width) { continue }
+      // In the margin, or above the block; never over it.
+      if (Math.abs(y - r.y) <= docGap and (x < r.x - docPad / 2 or y < r.y)) { return i }
+      if (end < 0 or r.y + r.height > list[end].place.y + list[end].place.height) { end = i }
+    }
+    if (end < 0) { return -1 }
+    val below = y - list[end].place.y - list[end].place.height
+    return below >= 0 and below <= docGap * 2 and !list.any { it.shown and !it.stuck and it.place.y > list[end].place.y + list[end].place.height - 1 } ? end + 1 : -1
+  }
+  private fun plusBox(at : int) : Rect? {
+    if (at < 0 or at > list.size or list.isEmpty()) { return null }
+    val r = list[Math.min(at, list.size - 1)].place
+    val y = at < list.size ? r.y : list[at - 1].place.y + list[at - 1].place.height
+    // As large as there is room for left of the blocks.
+    val w = Math.min(plusSize, Math.max(12, r.x - docPad))
+    return Rect(Math.max(0, r.x - docPad - w), y - w / 2, w, w)
+  }
+
+  // The grip of a block selected whole, on the corner of the line round it.
+  private fun gripBox() : Rect? {
+    val it = activeItem()
+    if (!focused or !blockSelected or onResize == null or readOnly or it == null) { return null }
+    if (!it!!.resizable or it!!.prose != null or !it!!.shown) { return null }
+    val r = it!!.place
+    return Rect(r.x + r.width + 2 - gripSize / 2, r.y + r.height + 2 - gripSize / 2, gripSize, gripSize)
+  }
+  private var sizing = false
+  private var sizeNow = 0
+  private var sizeFrom = 0
+  private var sizeWas = 0
+
+  // ---- Dragging a block ----
+
+  private var dragged : DocItem? = null
+  // Where it would go: before item `dropAt`, or into the prose of item `dropIn` at an offset.
+  private var dropAt = -1
+  private var dropIn = -1
+  private var dropOffset = 0
+
+  private fun dragTo(x : int, y : int) {
+    dropAt = -1
+    dropIn = -1
+    val over = layout.itemAt(x, y)
+    if (over != null and over!!.prose != null and over !== dragged) {
+      val at = over!!.prose!!.offsetAt(x, y)
+      if (at != null) {
+        dropIn = numberOf(over!!)
+        dropOffset = at!!
+      }
+    }
+    if (dropIn < 0) { dropAt = gapNear(x, y) }
+    owner?.invalidate()
+  }
+  // The gap nearest to (x, y) in the column that it is in.
+  private fun gapNear(x : int, y : int) : int {
+    var best = -1
+    var down = int.maxValue
+    var across = int.maxValue
+    for (i in 0 ..< list.size) {
+      val r = list[i].place
+      if (!list[i].shown or list[i].stuck) { continue }
+      val dy = y < r.y ? r.y - y : Math.max(0, y - r.y - r.height + 1)
+      val dx = x < r.x - docPad ? r.x - docPad - x : Math.max(0, x - r.x - r.width + 1)
+      if (dx < across or (dx == across and dy < down)) {
+        best = i
+        down = dy
+        across = dx
+      }
+    }
+    if (best < 0) { return list.size }
+    return y < list[best].place.y + list[best].place.height / 2 ? best : best + 1
+  }
+  private fun paintDrop(canvas : Canvas) {
+    canvas.color = selectionColor
+    if (dropIn >= 0) {
+      val at = list[dropIn].prose!!.caretAt(dropOffset)
+      if (at != null) { canvas.fillRect(at!!.x, at!!.y, 2, at!!.height) }
+    } else if (dropAt >= 0 and list.isNotEmpty()) {
+      // Between the two it would go between, as wide as the one it would go before.
+      val next = list.getOrNull(dropAt)
+      val it = next != null and next!!.shown ? next!! : list[Math.max(0, dropAt - 1)]
+      val y = it === next ? it.place.y - docGap / 2 : it.place.y + it.place.height + docGap / 2
+      canvas.fillRect(it.place.x, y - 1, it.place.width, 2)
+    }
+  }
+
+  // ---- The pointer ----
+
+  // The item whose press it was, that the drag and the release after it are for; and whether onBlockClick took it.
+  private var pressed : DocItem? = null
+  private var taken = false
+  private var hoverItem : DocItem? = null
+  // The item a menu is opened for; null in the strip beside one, where the menu is of blocks alone.
+  private var menuOf : DocItem? = null
+
+  private fun give(it : DocItem, event : Event) { it.component.dispatch(event) }
+  private fun offsetX(it : DocItem) : int => it.component.bounds.x
+  private fun offsetY(it : DocItem) : int => it.component.bounds.y
+
+  private fun press(event : view Event.Click) {
+    pressed = null
+    taken = false
+    val x = event.x
+    val y = event.y
+    if (plusBox(plusAt)?.contains(x, y) == true) {
+      onInsertAt?.invoke(plusAt)
+      return
+    }
+    if (gripBox()?.contains(x, y) == true) {
+      sizing = true
+      sizeFrom = x
+      sizeWas = list[active].place.width
+      sizeNow = sizeWas
+      return
+    }
+    val it = layout.itemAt(x, y)
+    val i = it == null ? -1 : numberOf(it!!)
+    if (event.shift and i >= 0 and i != active and !blockSelected and !inGutter(it!!, x) and stretch(i, x, y)) { return }
+    clearSpan()
+    if (it == null) {
+      pressBelow(y)
+      return
+    }
+    if (onBlockClick?.invoke(i, x - offsetX(it!!), y - offsetY(it!!)) == true) {
+      pressed = it
+      taken = true
+      return
+    }
+    if (inGutter(it!!, x)) {
+      activate(i, true)
+      if (!readOnly) {
+        dragged = it
+        dropAt = -1
+        dropIn = -1
+      }
+      return
+    }
+    activate(i, false)
+    pressed = it
+    give(it!!, event.copy(x = x - offsetX(it!!), y = y - offsetY(it!!)))
+    followFocus()                             // a press may have opened something in it to type in
+  }
+  // The empty room below: the caret goes to the end of the last prose, and a drag from there selects back.
+  private fun pressBelow(y : int) {
+    var last = -1
+    var end = 0
+    for (i in 0 ..< list.size) {
+      if (!list[i].shown or list[i].stuck) { continue }
+      last = i
+      end = Math.max(end, list[i].place.y + list[i].place.height)
+    }
+    if (y < end or (last < 0 and list.isNotEmpty())) { return }
+    if (!readOnly and (last < 0 or list[last].prose == null)) { onAppendProse?.invoke() }
+    layout.find()
+    val i = list.indexOfLast { it.prose != null and it.shown and !it.stuck }
+    if (i < 0) { return }
+    activate(i, false)
+    pressed = list[i]
+    list[i].prose!!.pressAtEnd()
+  }
+
+  private fun drag(event : view Event.Drag) {
+    val x = event.x
+    val y = event.y
+    if (sizing) {
+      sizeNow = Math.max(leastWidth, sizeWas + x - sizeFrom)
+      owner?.invalidate()
+      return
+    }
+    if (dragged != null) {
+      dragTo(x, y)
+      return
+    }
+    val it = pressed
+    if (it == null) { return }
+    if (taken) {
+      onBlockDrag?.invoke(numberOf(it!!), x - offsetX(it!!), y - offsetY(it!!))
+      return
+    }
+    if (it!!.prose != null and !blockSelected) {
+      val over = spanTarget(x, y)
+      if (over >= 0 and over != active and stretch(over, x, y)) { return }
+      clearSpan()                             // back in its own block, it is that one's again
+    }
+    give(it!!, event.copy(x = x - offsetX(it!!), y = y - offsetY(it!!)))
+    if (!(it!!.component.content is OverlayContent)) { it!!.component.invalidate() }
+  }
+
+  private fun release(event : view Event.Release) {
+    val it = pressed
+    pressed = null
+    if (sizing) {
+      sizing = false
+      owner?.invalidate()
+      if (sizeNow != sizeWas) { onResize?.invoke(active, sizeNow) }
+      return
+    }
+    if (dragged != null) {
+      val from = numberOf(dragged!!)
+      dragged = null
+      owner?.invalidate()
+      if (dropIn >= 0) { moveInto(from, dropIn, dropOffset) } else if (dropAt >= 0) { moveItem(from, dropAt) }
+      return
+    }
+    if (it != null and !taken) { give(it!!, event.copy(x = event.x - offsetX(it!!), y = event.y - offsetY(it!!))) }
+    taken = false
+  }
+
+  private fun hover(event : Event.Hover) {
+    val gap = event.x < 0 ? -1 : gapAt(event.x, event.y)
+    if (gap != plusAt) {
+      plusAt = gap
+      owner?.invalidate()
+    }
+    layout.page.onEvent(event)                // the links and :hover rules of the page
+    val it = event.x < 0 ? null : layout.itemAt(event.x, event.y)
+    if (hoverItem != null and hoverItem !== it) { give(hoverItem!!, Event.Hover(-1, -1)) }
+    hoverItem = it
+    if (it != null) { give(it!!, event.copy(x = event.x - offsetX(it!!), y = event.y - offsetY(it!!))) }
+  }
+
+  // The block under the pointer turns the wheel into something of its own while it can, and then the page scrolls.
+  override fun takeWheel(event : Event.Wheel) : bool {
+    val it = layout.itemAt(event.x, event.y)
+    if (it == null or it!!.prose != null) { return false }
+    return it!!.component.dispatchWheel(event.copy(x = event.x - offsetX(it!!), y = event.y - offsetY(it!!)))
+  }
+
+  override fun cursorAt(x : int, y : int) : CursorKind {
+    if (sizing or gripBox()?.contains(x, y) == true) { return CursorKind.resizeH }
+    if (dragged != null) { return CursorKind.move }
+    if (plusBox(plusAt)?.contains(x, y) == true) { return CursorKind.hand }
+    val it = layout.itemAt(x, y)
+    if (it == null) { return CursorKind.default }
+    if (inGutter(it!!, x)) { return readOnly ? CursorKind.default : CursorKind.move }
+    return it!!.component.cursorAt(x - offsetX(it!!), y - offsetY(it!!))
+  }
+  // The component under the pointer in a block, and where the point is in it.
+  private fun leafAt(x : int, y : int) : CapturedTarget? {
+    val it = layout.itemAt(x, y)
+    if (it == null or it!!.prose != null or inGutter(it!!, x)) { return null }
+    val at = it!!.component.componentPathAt(x - offsetX(it!!), y - offsetY(it!!))
+    return at == null ? null : CapturedTarget(at!!.component, at!!.offsetX + offsetX(it!!), at!!.offsetY + offsetY(it!!))
+  }
+  override fun tooltipAt(x : int, y : int) : string? {
+    val at = leafAt(x, y)
+    val c = at?.component?.content
+    return (c is TooltipProvider ? c.tooltipAt(x - at!!.offsetX, y - at!!.offsetY) : null) ?: at?.component?.tooltip
+  }
+
+  // A block that opens a list of choices (a cell of a sheet) opens it from here, as if it were the view's own.
+  private var choices : DropdownProvider? = null
+  private var choicesX = 0
+  private var choicesY = 0
+  override val dropdownItems : view List<string>
+    get() => choices?.dropdownItems ?: []
+  override val dropdownSelected : int
+    get() => choices?.dropdownSelected ?: -1
+  override fun dropdownChoose(index : int) { choices?.dropdownChoose(index) }
+  override fun isDropdownTrigger(x : int, y : int) : bool {
+    val at = leafAt(x, y)
+    val c = at?.component?.content
+    choices = null
+    if (!(c is DropdownProvider) or !(c as DropdownProvider).isDropdownTrigger(x - at!!.offsetX, y - at!!.offsetY)) { return false }
+    choices = c as DropdownProvider
+    choicesX = at!!.offsetX
+    choicesY = at!!.offsetY
+    choicesSize = at!!.component.bounds
+    clearSpan()
+    activate(numberOf(layout.itemAt(x, y)!!), false)
+    return true
+  }
+  private var choicesSize = Rect(0, 0, 0, 0)
+  override fun dropdownPlace() : Rect? {
+    val r = choices?.dropdownPlace() ?: Rect(0, 0, choicesSize.width, choicesSize.height)
+    return Rect(r.x + choicesX, r.y + choicesY, r.width, r.height)
+  }
+
+  // ---- The menu ----
+
+  private fun openMenu(event : view Event.Context) {
+    val it = layout.itemAt(event.x, event.y)
+    menuOf = it
+    if (it == null) { return }
+    val i = numberOf(it!!)
+    if (inGutter(it!!, event.x)) {
+      clearSpan()
+      activate(i, true)
+      menuOf = null
+      return
+    }
+    if (spanNow?.covers(i) == true) { return }                     // what is selected is what it is for
+    clearSpan()
+    activate(i, false)
+    give(it!!, event.copy(x = event.x - offsetX(it!!), y = event.y - offsetY(it!!)))
+    followFocus()
+  }
+
+  // The menu of the block that was pressed, then what can be done to any block.
+  override fun contextMenu() : List<MenuItem> {
+    val out : List<MenuItem> = []
+    fun say(label : string, on : bool, c : EditCommand) { out.add(MenuItem(label, on) { onEvent(Event.Shortcut(c)) }) }
+    val it = menuOf
+    if (it != null) {
+      val p = it!!.prose
+      val c = it!!.component.content
+      if (p != null) {
+        val some = p!!.model.hasSelection or spanNow != null
+        if (!readOnly) { say("Cut", some, EditCommand.cut) }
+        say("Copy", some, EditCommand.copy)
+        if (!readOnly) { say("Paste", Jade.clipboard.paste() != null or onBlockPaste != null, EditCommand.paste) }
+        say("Select All", p!!.model.length > 0, EditCommand.selectAll)
+        if (!readOnly and spanNow == null) { out.addAll(p!!.paragraphMenu()) }
+      } else if (c is ContextMenuProvider) { out.addAll(c.contextMenu()) }
+      val more = blockMenu?.invoke(numberOf(it!!))
+      if (more != null) { out.addAll(more!!) }
+    }
+    if (readOnly or list.isEmpty()) { return out }
+    val i = active
+    if (onEditSource != null) { out.add(MenuItem("Edit Source…") { onEditSource!!(i) }) }
+    out.add(MenuItem("Move Up", i > 0) { moveUp(i) })
+    out.add(MenuItem("Move Down", i < list.size - 1) { moveDown(i) })
+    out.add(MenuItem("Duplicate", list[i].prose != null or cloneBlock != null or onRequestDuplicate != null) { duplicate(i) })
+    out.add(MenuItem("Delete") { deleteSelected() })
+    out.add(MenuItem("Insert Paragraph Below") { insertProseAfter(i) })
+    return out
+  }
+
+  // ---- Events ----
+
+  override fun onEvent(event : Event) {
+    if (event is Event.Hover) {
+      hover(event)
+      return
+    }
+    if (!isTyping(event)) {
+      if (!(event is Event.Release)) { endTyping() }
+      handle(event)
+      return
+    }
+    typing = true
+    typed = true
+    try { handle(event) } finally { typing = false }
+  }
+  private fun handle(event : Event) {
+    if (event is Event.KeyPress and event.key == Key.escape and onEscapeKey?.invoke() == true) { return }
+    if (spanEvent(event)) { return }
+    if (event is Event.Click) {
+      press(event)
+    } else if (event is Event.Drag) {
+      drag(event)
+    } else if (event is Event.Release) {
+      release(event)
+    } else if (event is Event.Context) {
+      openMenu(event)
+    } else if (event is Event.KeyType) {
+      if (!readOnly and !blockSelected) { toActive(event) }
+    } else if (event is Event.KeyPress) {
+      key(event)
+    } else if (event is Event.Shortcut) { shortcut(event) }
+  }
+  private fun toActive(event : Event) {
+    val it = activeItem()
+    if (it == null) { return }
+    give(it!!, event)
+    followFocus()                             // it may have begun to be typed in, or be done
+    shownAgain()
+  }
+
+  private fun key(event : Event.KeyPress) {
+    val k = event.key
+    if (!blockSelected) {
+      if (readOnly and (k == Key.enter or k == Key.delete or k == Key.backspace or k == Key.tab)) { return }
+      toActive(event)
+      return
+    }
+    if (k == Key.up or k == Key.left or k == Key.down or k == Key.right) {
+      val back = k == Key.up or k == Key.left
+      val to = nextTo(active, back)
+      if (to >= 0) { enter(to, !back) }
+    } else if (k == Key.enter) {
+      if (activeItem()?.interactive == true) { enter(active, true) }
+    } else if ((k == Key.delete or k == Key.backspace) and !readOnly) { deleteSelected() }
+  }
+
+  private fun shortcut(event : view Event.Shortcut) {
+    val c = event.command
+    if (readOnly and c != EditCommand.copy and c != EditCommand.selectAll) { return }
+    val own = activeItem()?.prose == null and !blockSelected           // in a block with steps of its own
+    if (c == EditCommand.undo and (onUndo != null or !own)) {
+      if (onUndo != null) { onUndo!!() } else { undo() }
+    } else if (c == EditCommand.redo and (onRedo != null or !own)) {
+      if (onRedo != null) { onRedo!!() } else { redo() }
+    } else if (blockSelected and c == EditCommand.copy and onBlockCopy?.invoke(active) == true) {
+      return
+    } else if (blockSelected and c == EditCommand.cut) {
+      onBlockCut?.invoke(active)
+    } else if ((c == EditCommand.paste or c == EditCommand.pasteSeparate) and (blockSelected or !own) and onBlockPaste?.invoke(active, !blockSelected) == true) {
+      return
+    } else if (!blockSelected or c == EditCommand.copy) { toActive(event.copy()) }
+  }
+}
+
+private const mostSteps = 200
+private const plusSize = 18
+private const gripSize = 8
+private const leastWidth = 24

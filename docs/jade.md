@@ -800,6 +800,71 @@ as it takes the document's `onEdit` for itself.
 What an edit did not touch is not laid out again: in a text of 2,000 paragraphs a letter typed is shown in 2 ms, where the
 whole of it takes 2 seconds the first time.
 
+### Documents of prose and blocks
+
+`DocView` shows a document whose text is prose with other things between its paragraphs: tables, pictures, drawings,
+maths, maps, anything that is a component. All of it is laid out as one page, so text flows round a block that floats and
+the caret goes from one item to the next:
+
+```ww
+import Jade.*
+
+val sheet = SheetView(4, 3)
+val view = DocView([
+  DocItem(ProseView("<h2>Costs</h2><p>The table below has them.</p>")),
+  DocItem(Component(sheet), "<table></table>"),
+  DocItem(ProseView("<p>And some words after it.</p>")),
+])
+view.onChange = { println(view.toHtml()) }
+Window(scroll(Component(view)), "Costs", 640, 480).show()
+```
+
+A `DocItem` is prose, or a component with the source it is saved as. `toHtml()` is the prose as it now reads and each
+block's `source`, which the program keeps up to date. A component that knows its height at a width (`HeightForWidth`) is
+given the width it stands in; another is as wide and high as it would like to be, and no wider than there is room.
+
+**The keys.** Up, down, left and right go from a paragraph into the block after it and out at its other end, keeping
+how far across the caret is. A block with no use for the keyboard is selected whole, as is one whose strip in the left
+margin is pressed: Enter works in it, where it can be, and Backspace takes it out. Escape goes on from a block to the
+text below it. Backspace at the start of prose joins it to the prose before, and selects a block that is there. A
+drag, or Shift with the arrows, selects over several items, which are then copied, cut, typed over or given a style
+together. `undo()` and `redo()` go over the text and the blocks alike, a run of typing at a time.
+
+**Moving blocks.** A block is dragged by its strip to between two others, or into prose, which then parts there; a line
+shows where. The menu of the other button has the block's own entries, then Move Up, Move Down, Duplicate, Delete and Insert
+Paragraph Below; `blockMenu` adds the program's. With `readOnly` it is only read, selected and copied.
+
+**Its page.** Without one of the program's, the items stand one below another, in the CSS of `pageStyle`, each block's box
+as its `style` says: `"float: right; width: 40%"`, `"position: sticky; top: 0"`, `"height: 80vh"`. The prose has the style
+sheet that the view was made with, `DocView(items, css, dark)`, or `restyle` gives. A program with a page of its own sets
+`page`, and says for each item which `element` of it it stands for:
+
+```ww
+val body = Html.parse("<body><nav></nav><main><i></i></main></body>")
+menu.element = body.elements("nav")[0]
+text.element = body.elements("i")[0]
+view.page = DocPage(body, Css.parse("body { display: grid; grid-template-columns: 200px 1fr } nav { position: sticky; top: 0 }"))
+```
+
+A block is laid out in its element's box; prose has its paragraphs in the place of its element. What else is in the page is
+shown as `HtmlView` shows it. `view.changed(node)` says that the page has changed, as `HtmlView.changed` does, and
+`ownsBox` leaves the drawing of an element's background and border to the block.
+
+- **A program with a model of its own** is asked in place of the view: `onRequestDelete`, `onRequestMove`,
+  `onRequestMoveInto`, `onRequestDuplicate`, `onRequestMergeBack`, `onRequestDeleteSpan`, `onUndo` and `onRedo`. It changes
+  its model and gives the items anew with `setItems`.
+- **Told of**: `onChange` after every change; or `onTyped` where it was by typing, with `onTypingEnd` when that run ends;
+  `onActivate` when another item is worked in; `onScroll` and `onViewportWidth`.
+- **Blocks on the clipboard** are the program's: `onBlockCopy`, `onBlockCut` and `onBlockPaste` say whether it took them.
+- **Brought into view**: `revealBlock(index)`, and `revealAnchor(id)` for a heading or any element with that id, below what
+  the page keeps at the window's top.
+- **In the margin** a plus between two blocks calls `onInsertAt`, where that is set. A block that is `resizable` has a grip at
+  its corner while it is selected; `onResize` is told the width asked for.
+
+A window made narrower keeps the text that was at its top. Only what is in the window is drawn, and only what a change
+touches laid out again: in a document of 100,000 pixels, 85,000 words and 30 blocks, a letter typed is shown in 16 ms. That
+document takes up to two seconds to lay out the first time.
+
 ### Windows laid out by a file
 
 With `Jade.overrideRoot = FilePath("layouts")` set before the windows are made, a grid named

@@ -1,0 +1,99 @@
+// A DocView after any changes is as one made anew of the same text: random typing, Enter, Backspace, styles, blocks moved
+// and put into prose, undone and done again, in a page of the program's and in the view's own; and then all of it undone.
+// (JadeUI: PartialReplaceTest.)
+import Jade.*
+var seed = 11
+fun roll(n : int) : int {
+  seed = (seed * 48271) % 2147483647
+  return seed / 16 % n
+}
+class Plain(val tall : int) : Content {
+  override var owner : Component? = null
+  override fun sizes() : Sizes => Sizes(Size(10, tall), Size(100, tall), Size(int.maxValue, tall))
+  override fun paint(canvas : Canvas) {
+    canvas.color = Color(1, 2, 3)
+    canvas.fillRect(0, 0, canvas.width, canvas.height)
+  }
+}
+val css = "body { margin: 0 } p { margin: 0 0 8px } li { margin: 2px 0 } li + li { color: #333 } p:first-child { font-weight: bold } h2 { counter-increment: n } h2::before { content: counter(n) ' ' }"
+fun shape() => Html.parse("<body style='margin: 0'><header>The top</header><main style='padding: 20px'><i></i><div style='float: right; margin: 4px'></div><i></i></main></body>")
+fun make(first : string, second : string, given : bool) : Pair<DocView, Component> {
+  val items = [DocItem(ProseView(first)), DocItem(Component(Plain(90)), "<hr>"), DocItem(ProseView(second))]
+  val v = DocView(items, css)
+  if (given) {
+    val body = shape()
+    val main = body.elements("main")[0]
+    for (k in 0 ..< 3) { items[k].element = main.children[k] as HtmlElement }
+    v.page = DocPage(body, Css.parse(css))
+  } else { items[1].style = "float: right" }
+  val c = Component(v)
+  c.record(420, 3000)
+  return v to c
+}
+fun drawn(c : Component) : string {
+  val out = StringBuilder()
+  for (o in c.record(420, 3000)) {
+    if (o is DrawOp.Text) { out.append("${o.text}@${o.x},${o.y} ") }
+    if (o is DrawOp.Rect and (o as DrawOp.Rect).color == Color(1, 2, 3)) { out.append("[${o.x},${o.y},${o.w},${o.h}] ") }
+  }
+  return out.toString()
+}
+val second = "<p>omega and more words after the block</p><ul><li>x</li><li>y</li></ul>"
+val quick = (Program.environment["WW_TEST_QUICK"] ?: "") != ""
+var bad = 0
+var compared = 0
+var back = 0
+for (round in 0 ..< (quick ? 2 : 8)) {
+  val given = round % 2 == 0
+  val (v, c) = make("<h2>Title</h2><p>alpha beta gamma delta epsilon zeta</p><ul><li>one</li><li>two <b>bold</b></li></ul><p>theta iota kappa lambda mu nu xi omicron pi rho</p>", second, given)
+  v.setFocused(true)
+  val began = v.toHtml()
+  val shownFirst = drawn(c)
+  for (step in 0 ..< 60) {
+    if (step % 8 == 0) {
+      val p = v.items[roll(2) * 2].prose!!
+      v.enterBlock(p === v.items[0].prose ? 0 : 2)
+      p.caretTo(roll(p.prose.length + 1))
+    }
+    val p = v.activeProse()!!
+    val what = roll(12)
+    if (what == 0) {
+      if (p.caret > 0) { c.dispatch(Event.KeyPress(Key.backspace)) }
+    } else if (what == 1) {
+      c.dispatch(Event.KeyPress(Key.enter))
+      c.dispatch(Event.KeyType("n"))
+    } else if (what == 2) {
+      p.setHeading(roll(3))
+    } else if (what == 3) {
+      p.toggleList(roll(2) == 0)
+    } else if (what == 4) {
+      p.select(roll(p.prose.length), roll(p.prose.length + 1))
+      p.toggleBold()
+      p.caretTo(p.caret)
+    } else if (what == 5) {
+      v.undo()
+    } else if (what == 6) {
+      v.redo()
+    } else { c.dispatch(Event.KeyType(["a", "e", "w", "Q"][roll(4)])) }
+    if (v.activeProse() == null) { v.enterBlock(0) }
+    val now = drawn(c)
+    val texts = v.items.filter { it.prose != null }.map { it.prose!! }
+    // Two spaces typed are two here, and one in a page read from HTML; an empty paragraph at the end is not read.
+    if (texts.any { it.prose.text().contains("  ") or it.prose.text().endsWith("\n") or it.prose.text() == "" or it.prose.text().contains(" \n") or it.prose.text().endsWith(" ") or it.prose.text().contains("\n ") or it.prose.text().startsWith(" ") }) { continue }
+    val (v2, c2) = make(texts[0].toHtml(), texts[1].toHtml(), given)
+    // The caret's own row and the marks are not of the text.
+    compared += 1
+    if (now != drawn(c2)) {
+      bad += 1
+      if (bad <= 3) {
+        val a = now.split(" ")
+        val b = drawn(c2).split(" ")
+        val i = a.indices.toList().indexOfFirst { b.getOrNull(it) != a[it] }
+        println("round $round step $step ($what): ${a.getOrNull(i)} for ${b.getOrNull(i)}: ${v.toHtml()}")
+      }
+    }
+  }
+  while (v.canUndo) { v.undo() }
+  if (v.toHtml() != began or drawn(c) != shownFirst) { back += 1 }
+}
+println(bad, compared > (quick ? 40 : 200), back)              // expect: 0 true 0

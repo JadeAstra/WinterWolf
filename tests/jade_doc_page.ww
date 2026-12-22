@@ -1,0 +1,631 @@
+// A DocView, its third tests (jade_doc_view.ww has the first): the page its blocks stand in, laid out by CSS alone; what
+// floats, sticks and is fixed; scrolling, jumps to an anchor, and what stays at the top as the width changes. (JadeUI:
+// DocPageTest, DocFloatTest, FixedBlockTest, BlockHeightTest, BlockViewportHeightTest, AnchorRevealTest,
+// ResizeKeepsTopTest, LazyPlacementTest, TallProsePaintTest, InlineObjectResizeLayoutTest.)
+import Jade.*
+
+// A block `tall` high, which counts how often it is drawn and notes what it is told.
+class Box(val tall : int, val wide : int = 100, val color : Color = Color(1, 2, 3)) : Content, Pinnable {
+  override var owner : Component? = null
+  var clicks = 0
+  var drawn = 0
+  var pin = 0
+  override fun sizes() : Sizes => Sizes(Size(10, 10), Size(wide, tall), Size(int.maxValue, tall))
+  override fun paint(canvas : Canvas) {
+    drawn += 1
+    canvas.color = color
+    canvas.fillRect(0, 0, canvas.width, canvas.height)
+  }
+  override fun onEvent(event : Event) { if (event is Event.Click) { clicks += 1 } }
+  override fun pinTopOffset(px : int) { pin = px }
+}
+// One as high as its width says, which notes what widths it was asked for.
+class Even : Content, HeightForWidth {
+  override var owner : Component? = null
+  val asked : List<int> = []
+  override fun sizes() : Sizes => Sizes(Size(10, 10), Size(200, 200), Size(1000, 1000))
+  override fun heightForWidth(width : int) : int {
+    asked.add(width)
+    return width / 2
+  }
+  override fun paint(canvas : Canvas) {}
+}
+fun prose(html : string) : DocItem => DocItem(ProseView(html))
+fun box(tall : int, style : string = "", wide : int = 100) : DocItem {
+  val it = DocItem(Component(Box(tall, wide)), "<div></div>")
+  it.style = style
+  return it
+}
+fun of(it : DocItem) : Box => it.component.content as Box
+fun paras(n : int, word : string = "paragraph") : string => (0 ..< n).map { "<p>$word $it</p>" }.join("")
+// The items in the program's page, each standing for the element with the id "a", "b" and on.
+fun paged(items : List<DocItem>, html : string, css : string = "", w : int = 600, h : int = 800) : Pair<DocView, Component> {
+  val body = Html.parse("<body>$html</body>")
+  fun seek(e : HtmlElement, id : string) : HtmlElement? {
+    if (e.id == id) { return e }
+    for (c in e.children) {
+      val f = c is HtmlElement ? seek(c as HtmlElement, id) : null
+      if (f != null) { return f }
+    }
+    return null
+  }
+  for (i in 0 ..< items.size) { items[i].element = seek(body, "abcdef"[i].toString()) }
+  val v = DocView(items)
+  v.page = DocPage(body, Css.parse("body { margin: 0 } p { margin: 0 } $css"))
+  val c = Component(v)
+  c.record(w, h)
+  return v to c
+}
+fun texts(c : Component, w : int, h : int) : List<DrawOp.Text> => c.record(w, h).filter { it is DrawOp.Text }.map { it as DrawOp.Text }
+
+// ---- The page's CSS places the blocks (DocPageTest) ----
+
+if (true) {
+  val x = box(50)
+  val y = box(60)
+  paged([x, y], "<main style='padding: 20px 40px'><div id=a style='margin-bottom: 30px'></div><div id=b style='margin-top: 20px'></div></main>")
+  println("${x.bounds} ${x.component.bounds}")                 // expect: Rect(40, 20, 520 x 50) Rect(40, 20, 520 x 50)
+  println(y.bounds.y)                                          // expect: 100
+}
+if (true) {
+  // What the page draws round and under them.
+  val x = box(40)
+  val (v, c) = paged([x], "<section style='background: #ff0000; padding: 10px'><div id=a></div></section>")
+  val ops = c.record(600, 800).filter { it is DrawOp.Rect }.map { it as DrawOp.Rect }
+  println(ops.map { "${it.y} ${it.h} ${it.color}" })           // expect: ["0 60 Color(255, 0, 0)", "10 40 Color(1, 2, 3)"]
+}
+if (true) {
+  val (x, y) = box(80) to box(80)
+  paged([x, y], "<div style='display: flex'><nav id=a style='width: 150px'></nav><div id=b style='flex: 1'></div></div>")
+  println("${x.bounds} ${y.bounds}")                           // expect: Rect(0, 0, 150 x 80) Rect(150, 0, 450 x 80)
+}
+if (true) {
+  // Margins collapse between a block and the paragraphs of the prose after it.
+  val (top, p) = box(40) to prose("<p>text</p>")
+  paged([top, p], "<div id=a style='margin-bottom: 30px'></div><div id=b></div>", "p { margin: 16px 0 }")
+  println("${p.bounds.y} ${p.prose!!.caretAt(0)!!.y}")         // expect: 70 70
+}
+if (true) {
+  // A block's borders and padding are its element's; its component is within them, or draws them itself.
+  val x = box(40)
+  val (v, c) = paged([x], "<div id=a style='border: 2px solid red; padding: 8px'></div>")
+  println("${x.bounds} ${x.component.bounds}")                 // expect: Rect(0, 0, 600 x 60) Rect(10, 10, 580 x 40)
+  x.ownsBox = true
+  v.changed(x.element!!)
+  c.record(600, 800)
+  println(x.component.bounds == x.bounds)                      // expect: true
+}
+if (true) {
+  // Blocks that touch: a press just inside the lower one is on it, and so is one in the strip beside it.
+  val (x, y) = prose("<p>upper</p>") to prose("<p>lower</p>")
+  val (v, c) = paged([x, y], "<div id=a></div><div id=b></div>", "body { margin: 0 20px }")
+  println(x.bounds.y + x.bounds.height == y.bounds.y)          // expect: true
+  c.click(60, y.bounds.y + 1)
+  println("${v.activeIndex} ${v.blockSelected}")               // expect: 1 false
+  c.click(y.bounds.x, y.bounds.y + 1)
+  println("${v.activeIndex} ${v.blockSelected}")               // expect: 1 false
+  c.click(y.bounds.x - 3, y.bounds.y + 1)
+  println("${v.activeIndex} ${v.blockSelected}")               // expect: 1 true
+}
+if (true) {
+  // Prose flows beside what the page floats, and back under it.
+  val (f, p) = box(80) to prose("<p>${(0 ..< 60).map { "word$it" }.join(" ")}</p>")
+  val (v, c) = paged([f, p], "<div id=a style='float: left; width: 120px'></div><div id=b></div>")
+  val words = texts(c, 600, 800)
+  println(words.filter { it.y.toInt() < 80 }.all { it.x.toInt() >= 120 }, words.any { it.y.toInt() > 95 and it.x.toInt() < 20 })     // expect: true true
+  println(f.bounds)                                            // expect: Rect(0, 0, 120 x 80)
+}
+if (true) {
+  // Paragraphs are positioned as anything is; the caret goes where they are drawn.
+  val p = prose("<p>alpha</p><p class=\"r\">moved</p><p>beta</p><p class=\"x\">away</p><p>gamma</p>")
+  val (v, c) = paged([p], "<div id=a></div>",
+    "body { position: relative } p { line-height: 20px } .r { position: relative; left: 30px; top: 5px } .x { position: absolute; left: 300px; top: 400px }")
+  val at : Map<string, DrawOp.Text> = {:}
+  for (t in texts(c, 600, 800)) { at[t.text] = t }
+  fun by(a : string, b : string) : string => "${at[a]!!.x.toInt() - at[b]!!.x.toInt()} ${at[a]!!.y.toInt() - at[b]!!.y.toInt()}"
+  println("${by("moved", "alpha")}, ${by("beta", "alpha")}, ${by("gamma", "beta")}, ${by("away", "alpha")}")       // expect: 30 25, 0 40, 0 20, 300 400
+  for (w in ["moved", "away"]) {
+    c.click(at[w]!!.x.toInt() + 3, at[w]!!.y.toInt() - 4)
+    println(p.prose!!.caret - p.prose!!.prose.text().indexOf(w))                 // expect: 0
+    // expect: 0
+  }
+}
+if (true) {
+  // What an edit pushes down; and nothing drawn of a page whose blocks are gone from it.
+  val (p, x) = prose("<p>short</p>") to box(30)
+  val (v, c) = paged([p, x], "<div id=a></div><div id=b></div>")
+  val was = x.bounds.y
+  p.prose!!.caretTo(5)
+  p.prose!!.insertText(" " + "more ".repeat(60))
+  c.record(600, 800)
+  println(x.bounds.y > was, x.bounds.y == p.bounds.height)     // expect: true true
+  v.page = null
+  c.record(600, 800)
+  println(x.bounds.x)                                          // expect: 12
+}
+if (true) {
+  // The elements the blocks stood for are again in the program's page once the view has another.
+  val body = Html.parse("<body><div id=a></div></body>")
+  val p = prose("<p>text</p>")
+  p.element = body.children[0] as HtmlElement
+  val v = DocView([p])
+  v.page = DocPage(body, Css.parse(""))
+  Component(v).record(600, 800)
+  println(body.children[0] === p.element)                      // expect: false
+  v.page = null
+  println(body.children[0] === p.element)                      // expect: true
+}
+
+// ---- The view's own page (DocFloatTest) ----
+
+if (true) {
+  val (a, b, f) = Triple(box(40), box(40, "margin-top: 30px; margin-bottom: 0"), box(40, "width: 200px; background: #123456; padding: 8px"))
+  val v = DocView([a, b, f])
+  val c = Component(v)
+  c.record(600, 800)
+  println("${b.bounds.y - a.bounds.y} ${f.bounds.y - b.bounds.y} ${f.bounds.width} ${f.component.bounds.width}")     // expect: 70 50 216 200
+  v.pageStyle = "max-width: 300px; margin: 0 auto"
+  c.record(600, 800)
+  println(a.bounds)                                            // expect: Rect(150, 12, 300 x 40)
+  v.restyle("doc-block { border: 1px solid red }")
+  c.record(600, 800)
+  println(a.bounds.height)                                     // expect: 42
+}
+if (true) {
+  val text = "<p>${(0 ..< 80).map { "word$it" }.join(" ")}</p>"
+  fun laid(items : List<DocItem>) {
+    Component(DocView(items, "p { margin: 0 }")).record(600, 900)
+  }
+  val (l, r, p) = Triple(box(60, "float: left; width: 100px; margin: 0"), box(60, "float: right; width: 100px; margin: 0"), prose(text))
+  laid([l, r, p])
+  println("${l.bounds} ${r.bounds} ${p.bounds.y}")             // expect: Rect(12, 12, 100 x 60) Rect(488, 12, 100 x 60) 12
+  // With nothing after it, it still shows.
+  val (q, last) = prose(text) to box(60, "float: left; width: 100px; margin: 0")
+  laid([q, last])
+  println(last.bounds.height, last.bounds.y >= q.bounds.y + q.bounds.height)       // expect: 60 true
+}
+// A block is as high as it is at the width that it has, and asked again only at another (BlockHeightTest).
+if (true) {
+  val e = Even()
+  val it = DocItem(Component(e), "")
+  val c = Component(DocView([it, prose("<p>below</p>")]))
+  c.record(424, 800)
+  println(it.bounds)                                           // expect: Rect(12, 12, 400 x 200)
+  c.record(324, 800)
+  println(it.bounds)                                           // expect: Rect(12, 12, 300 x 150)
+  val html = "<div>" + (1 .. 60).map { "<p>Paragraph $it carries a line of words long enough to wrap more than once at a narrow width.</p>" }.join("") + "</div>"
+  val inside = HtmlView(html, "")
+  val long = DocItem(Component(inside), html)
+  val d = scroll(Component(DocView([long])))
+  d.record(700, 200)
+  println(long.bounds.height == inside.heightForWidth(long.bounds.width))      // expect: true
+  // Words show all the way down it.
+  val s = d.content as Scroll
+  var blank = 0
+  var last = -1
+  while (s.scrollY != last) {
+    last = s.scrollY
+    d.dispatch(Event.Wheel(100, 100, 150))
+    if (d.record(700, 200).count { it is DrawOp.Text } < 5) { blank += 1 }
+  }
+  println(last > 600, blank)                                   // expect: true 0
+}
+// A picture among the words dragged smaller gives back its room (InlineObjectResizeLayoutTest).
+if (true) {
+  val below = box(20)
+  val v = DocView([prose("<p><img src=\"x.png\" width=\"200\" height=\"200\"></p>"), below])
+  val c = Component(v)
+  c.record(600, 800)
+  val was = below.bounds.y
+  val p = v.items[0].prose!!
+  val r = p.caretAt(0)!!
+  c.click(r.x + 5, v.items[0].bounds.y + 50)
+  c.record(600, 800)
+  val tag = "<img src=\"x.png\" width=\"200\" height=\"200\">"
+  p.replaceObject(0, tag, tag.replace("200", "50"))
+  c.record(600, 800)
+  println(was - below.bounds.y)                                // expect: 150
+}
+
+// ---- What sticks and what is fixed ----
+
+if (true) {
+  // A sticky one follows the scroll both ways, and what is drawn of it with it.
+  val (bar, rest) = box(30) to box(3000)
+  val (v, c) = paged([bar, rest], "<div id=a style='position: sticky; top: 0'></div><div id=b></div>")
+  v.scrollOffset(500)
+  println("${bar.component.bounds.y} ${bar.bounds.y} ${of(rest).pin}")            // expect: 500 500 470
+  v.scrollOffset(200)
+  println("${bar.component.bounds.y} ${of(rest).pin}")         // expect: 200 170
+  c.click(50, 210)
+  println("${of(bar).clicks} ${of(rest).clicks}")              // expect: 1 0
+  c.click(50, 240)
+  println("${of(bar).clicks} ${of(rest).clicks}")              // expect: 1 1
+}
+if (true) {
+  // A fixed one is out of the page's flow, in its place in the window, over all else.
+  val (corner, band, under) = Triple(box(50), box(50), box(2000))
+  val v = DocView([corner, band, under])
+  corner.style = "position: fixed; right: 20px; bottom: 10%; width: 100px; height: 40px; margin: 0"
+  band.style = "position: fixed; left: 10%; right: 10%; top: 25%; height: 30px; margin: 0"
+  val s = Scroll(Component(v))
+  val c = Component(s)
+  c.record(600, 400)
+  val w = v.owner!!.bounds.width
+  println("${under.bounds.y} ${corner.bounds.x - w} ${corner.bounds.y} ${band.bounds.y} ${band.bounds.x == Math.round(w * 0.1)}")     // expect: 12 -120 320 100 true
+  c.dispatch(Event.Wheel(300, 300, 900))
+  c.record(600, 400)
+  println("${s.scrollY > 100} ${corner.bounds.y - s.scrollY} ${band.bounds.y - s.scrollY}")       // expect: true 320 100
+  c.click(300, 110)
+  println("${of(band).clicks} ${of(under).clicks}")            // expect: 1 0
+}
+if (true) {
+  // The window's height is `vh`, in the page and in a block of HTML; a long list in such a column scrolls by itself.
+  val list = Scroll(Component(Box(1500)))
+  val side = DocItem(Component(list), "<nav></nav>")
+  val main = box(5000)
+  val body = Html.parse("<body><div style='display: flex'><nav style='width: 200px; height: 100vh; position: sticky; top: 0'></nav><main style='flex: 1'></main></div></body>")
+  val row = body.children[0] as HtmlElement
+  side.element = row.children[0] as HtmlElement
+  main.element = row.children[1] as HtmlElement
+  val v = DocView([side, main])
+  v.page = DocPage(body, Css.parse("body { margin: 0 }"))
+  val s = Scroll(Component(v))
+  val c = Component(s)
+  c.record(800, 400)
+  c.record(800, 400)
+  println(side.bounds.height)                                  // expect: 400
+  c.dispatch(Event.Wheel(100, 200, 300))
+  println("${list.scrollY > 0} ${s.scrollY}")                  // expect: true 0
+  c.dispatch(Event.Wheel(500, 200, 300))
+  println(s.scrollY > 0)                                       // expect: true
+  val html = HtmlView("<div>One entry</div>", "div { height: 100vh }")
+  val d = scroll(Component(DocView([DocItem(Component(html), ""), prose("<p>text</p>")])))
+  d.record(800, 500)
+  d.record(800, 500)
+  println(html.heightForWidth(300))                            // expect: 500
+}
+// A selection is not seen through what sticks over the words (the page is drawn again there, over it).
+if (true) {
+  val bar = box(30)
+  val p = prose(paras(60))
+  val (v, c) = paged([bar, p], "<div id=a style='position: sticky; top: 0'></div><div id=b></div>")
+  v.setFocused(true)
+  v.enterBlock(1)
+  p.prose!!.select(0, p.prose!!.prose.length)
+  c.record(600, 800)
+  val was = of(bar).drawn
+  c.record(600, 800)
+  println(of(bar).drawn - was)                                 // expect: 1
+  v.scrollOffset(100)
+  val then = of(bar).drawn
+  c.record(600, 800)
+  println(of(bar).drawn - then)                                // expect: 2
+}
+
+// ---- Scrolled to (AnchorRevealTest) ----
+
+if (true) {
+  val first = prose(paras(80, "early"))
+  val deep = prose(paras(30) + "<h2 id=\"deep\">The heading</h2>" + paras(60, "after"))
+  val v = DocView([first, box(40), deep])
+  val s = Scroll(Component(v))
+  val c = Component(s)
+  c.record(400, 200)
+  val p = deep.prose!!
+  val at = p.prose.text().indexOf("The heading")
+  println(v.revealAnchor("deep"))                              // expect: true
+  c.record(400, 200)
+  val y = p.caretAt(at)!!.y - s.scrollY
+  println(y >= 11 and y < 20, s.scrollY > 1000)                 // expect: true true
+  // (Its border and padding, 11, are above it.)
+  val there = s.scrollY
+  c.record(400, 200)
+  println(s.scrollY == there)                                  // expect: true
+  s.scrollTo(there + 900)
+  c.record(400, 200)
+  v.revealAnchor("deep")
+  c.record(400, 200)
+  println(s.scrollY == there, v.revealAnchor("nowhere"))       // expect: true false
+  v.revealBlock(1)
+  c.record(400, 200)
+  println(s.scrollY <= v.items[1].bounds.y and s.scrollY + 200 >= v.items[1].bounds.y + 40)       // expect: true
+}
+if (true) {
+  // Below what the page holds at the window's top, or as far down as it says.
+  for (css in ["", "html { scroll-padding-top: 50px }"]) {
+    val bar = box(30)
+    val p = prose(paras(60) + "<h2 id=\"deep\">Deep</h2>" + paras(60))
+    val body = Html.parse("<body><div style='position: sticky; top: 0'></div><div></div></body>")
+    bar.element = body.children[0] as HtmlElement
+    p.element = body.children[1] as HtmlElement
+    val v = DocView([bar, p])
+    v.page = DocPage(body, Css.parse("body { margin: 0 } p, h2 { margin: 0 } " + css), [CssElement("html")])
+    val s = Scroll(Component(v))
+    val c = Component(s)
+    c.record(400, 200)
+    v.revealAnchor("deep")
+    c.record(400, 200)
+    val h = p.prose!!.lineTopOf(p.prose!!.prose.text().indexOf("Deep"), v.owner!!.bounds.width)
+    println(h == null ? "none" : (h!! - s.scrollY).toString())
+  }
+  // expect: 30
+  // expect: 50
+}
+if (true) {
+  // The caret is kept in view as it goes on, and a click or a new layout moves nothing.
+  val v = DocView([prose(paras(80)), prose(paras(80))])
+  val s = Scroll(Component(v))
+  val c = Component(s)
+  v.setFocused(true)
+  c.record(400, 200)
+  s.scrollTo(700)
+  c.record(400, 200)
+  println(s.scrollY)                                           // expect: 700
+  c.click(60, 100)
+  c.record(400, 200)
+  println(s.scrollY)                                           // expect: 700
+  for (k in 0 ..< 12) {
+    v.owner!!.dispatch(Event.KeyPress(Key.down))
+    c.record(400, 200)
+  }
+  val r = v.activeProse()!!.caretAt(v.activeProse()!!.caret)!!
+  println(s.scrollY > 700, r.y >= s.scrollY and r.y + r.height <= s.scrollY + 200)          // expect: true true
+}
+
+// ---- What is at the top stays there as the width changes (ResizeKeepsTopTest) ----
+
+class Shown(val v : DocView) {
+  val s = Scroll(Component(v))
+  val c = Component(s)
+  fun at(w : int) {
+    c.record(w, 400)
+    c.record(w, 400)
+  }
+  // Where a character is, in the window.
+  fun row(it : DocItem, offset : int) : int => it.prose!!.lineTopOf(offset, v.owner!!.bounds.width)!! - s.scrollY
+}
+fun long(n : int) : string => (0 ..< n).map { i -> "<p>" + (0 ..< 40).map { "w${i}x$it" }.join(" ") + "</p>" }.join("")
+if (true) {
+  val side = box(20000)
+  val p = prose(long(80))
+  val body = Html.parse("<body><div style='display: grid; grid-template-columns: 200px 1fr'><nav></nav><main><i></i></main></div></body>")
+  val row = body.children[0] as HtmlElement
+  side.element = row.children[0] as HtmlElement
+  p.element = (row.children[1] as HtmlElement).children[0] as HtmlElement
+  val v = DocView([side, p])
+  v.page = DocPage(body, Css.parse("body { margin: 0 }"))
+  val w = Shown(v)
+  w.at(900)
+  w.s.scrollTo(3000)
+  w.at(900)
+  val was = p.prose!!.offsetAt(p.bounds.x, w.s.scrollY + 3)!!
+  val top = w.row(p, was)
+  println([600, 450, 1100, 900].map {
+    w.at(it)
+    w.row(p, was) - top
+  })                                                           // expect: [0, 0, 0, 0]
+  println(w.s.scrollY)                                         // expect: 3000
+}
+if (true) {
+  // Dragged to and fro it does not creep: the same words are kept, and the view is as it was.
+  val words = ["a", "brief", "considerably", "do", "extraordinary", "fig", "go", "harmonious", "it", "jumps"]
+  val w = Shown(DocView([prose("<p>" + (0 ..< 6000).map { words[(it * 7) % 10] }.join(" ") + "</p>")]))
+  w.at(900)
+  w.s.scrollTo(4010)
+  w.at(900)
+  for (k in 0 ..< 6) { for (x in [520, 610, 900]) { w.at(x) } }
+  println(w.s.scrollY)                                         // expect: 4010
+}
+if (true) {
+  // Of another block, the same part; at the very top nothing.
+  val e = DocItem(Component(Even()), "")
+  val w = Shown(DocView([prose(long(10)), e, prose(long(10))]))
+  w.at(900)
+  w.at(500)
+  println(w.s.scrollY)                                         // expect: 0
+  w.at(900)
+  w.s.scrollTo(e.bounds.y + e.bounds.height / 2)
+  w.at(900)
+  w.at(500)
+  println(Math.abs(w.s.scrollY - e.bounds.y - e.bounds.height / 2) <= 1)                   // expect: true
+}
+
+// ---- Only what is in the window is drawn, and only what changed laid out (TallProsePaintTest, LazyPlacementTest) ----
+
+if (true) {
+  val e = Even()
+  val far = box(50)
+  val near = box(50)
+  val v = DocView([near, prose(paras(2000)), DocItem(Component(e), ""), far])
+  val s = Scroll(Component(v))
+  val c = Component(s)
+  c.record(900, 700)
+  c.record(900, 700)
+  val asked = e.asked.size
+  val drawn = of(near).drawn
+  val some = c.record(900, 700).count { it is DrawOp.Text }
+  println(some > 10, some < 200, of(far).drawn, of(near).drawn - drawn)          // expect: true true 0 1
+  // Another frame of a page that did not change asks no block for more than whether it is as it was.
+  val each = e.asked.size - asked
+  c.record(900, 700)
+  println(e.asked.size - asked == 2 * each, each <= 4)         // expect: true true
+  s.scrollTo(v.items[3].bounds.y)
+  c.record(900, 700)
+  println(of(far).drawn > 0)                                   // expect: true
+}
+if (true) {
+  // Told how far it is scrolled, and how wide the window on it is.
+  val v = DocView([prose(paras(200))])
+  val s = Scroll(Component(v))
+  val c = Component(s)
+  val seen : List<string> = []
+  v.onScroll = { seen.add("at $it") }
+  v.onViewportWidth = { seen.add("wide $it") }
+  c.record(400, 200)
+  s.scrollTo(300)
+  c.record(400, 200)
+  c.record(400, 200)
+  println("${seen.last()} ${v.scrollTop} ${v.viewportHeight}")                    // expect: at 300 300 200
+  println(seen.count { it.startsWith("at") }, seen.filter { it.startsWith("wide") })                       // expect: 1 ["wide 388"]
+}
+
+// ---- What a fault planted in the view got past the tests above ----
+
+if (true) {
+  // Beside columns, a press is for the nearest: left of the first, between them by which is nearer, right of the last.
+  val (a, b) = box(100) to box(100)
+  val (v, c) = paged([a, b], "<div id=a></div><div id=b></div>", "body { display: grid; grid-template-columns: 200px 200px; column-gap: 60px; padding: 0 40px }")
+  println(a.bounds, b.bounds)                                  // expect: Rect(40, 0, 200 x 100) Rect(300, 0, 200 x 100)
+  println([20, 245, 269, 270, 295, 560].map { x ->
+    c.click(x, 50)
+    v.activeIndex
+  })                                                           // expect: [0, 0, 0, 1, 1, 1]
+}
+if (true) {
+  // A block with a frame in a row that asks how wide it would like to be: within the frame, or drawing it itself.
+  val x = box(40, wide = 150)
+  val y = box(40)
+  val (v, c) = paged([x, y], "<div style='display: flex'><div id=a style='border: 2px solid red; padding: 8px'></div><div id=b style='flex: 1'></div></div>")
+  println(x.bounds, y.bounds)                                  // expect: Rect(0, 0, 170 x 60) Rect(170, 0, 430 x 60)
+  x.ownsBox = true
+  v.changed(x.element!!)
+  c.record(600, 800)
+  println(x.bounds, y.bounds)                                  // expect: Rect(0, 0, 150 x 40) Rect(150, 0, 450 x 40)
+}
+if (true) {
+  // A block of HTML that owns its box is as wide as that, its own root's margins those of the page; and another time not.
+  val html = HtmlView("<div>words</div>", "div { margin: 0 25px; background: #ff0000 }")
+  val it = DocItem(Component(html), "")
+  val (v, c) = paged([it], "<div id=a></div>")
+  fun red() : string => c.record(600, 800).filter { it is DrawOp.Rect }.map { it as DrawOp.Rect }.filter { it.color == Color(255, 0, 0) }.map { "${it.x} ${it.w}" }.join(",")
+  print(red(), "| ")
+  it.ownsBox = true
+  c.record(600, 800)
+  print(red(), "| ")
+  it.ownsBox = false
+  c.record(600, 800)
+  println(red())                                               // expect: 25 550 | 0 600 | 25 550
+}
+if (true) {
+  // Pictures among the words of its prose are drawn where they stand.
+  class Marks : InlineObjects {
+    val at : List<string> = []
+    override fun size(tag : string) : Size? => Size(60, 30)
+    override fun paint(canvas : Canvas, tag : string, x : int, y : int, w : int, h : int) { at.add("${w}x$h") }
+  }
+  val v = DocView([box(50), prose("<p>ab <img src=\"a.png\"> cd</p>")])
+  val m = Marks()
+  v.inlineObjects = m
+  v.setItems([box(50), prose("<p>ab <img src=\"a.png\"> cd</p>")])                    // prose put in later has them too
+  val c = Component(v)
+  val told : List<string> = []
+  v.onObjectActivate = { p, at, tag -> told.add("$at $tag") }
+  c.record(400, 300)
+  val p = v.items[1].prose!!
+  val r = p.caretAt(3)!!
+  c.dispatch(Event.Click(r.x + 10, r.y + 5, 2))
+  println(m.at, told)                                          // expect: ["60x30"] ["3 <img src=\"a.png\">"]
+}
+if (true) {
+  // The page changed for another keeps how far it is scrolled; one with no blocks of it forgets them.
+  val (bar, p) = box(30) to prose(paras(80))
+  val body = Html.parse("<body><div style='position: sticky; top: 0'></div><div></div></body>")
+  bar.element = body.children[0] as HtmlElement
+  p.element = body.children[1] as HtmlElement
+  val v = DocView([bar, p])
+  v.page = DocPage(body, Css.parse("body { margin: 0 }"))
+  val s = Scroll(Component(v))
+  val c = Component(s)
+  c.record(400, 300)
+  s.scrollTo(500)
+  c.record(400, 300)
+  print(bar.bounds.y, "")
+  v.page = DocPage(body, Css.parse("body { margin: 0 } p { color: red }"))
+  c.record(400, 300)
+  println(bar.bounds.y == s.scrollY, s.scrollY > 400)          // expect: 500 true true
+}
+if (true) {
+  // Below prose the caret goes to its end, and no paragraph is asked for; below another block one is; and into nothing.
+  fun below(items : List<DocItem>) : string {
+    val v = DocView(items)
+    var asked = 0
+    v.onAppendProse = { asked += 1 }
+    val c = Component(v)
+    c.record(400, 600)
+    c.click(50, 500)
+    return "$asked"
+  }
+  println(below([prose("<p>one</p>")]), below([box(30)]), below([prose("<p>one</p>"), box(30)]), below([]))           // expect: 0 1 1 1
+}
+if (true) {
+  // Brought into view: all of a block, from above and from below.
+  val v = DocView([prose(paras(40)), box(70), prose(paras(40))])
+  val s = Scroll(Component(v))
+  val c = Component(s)
+  c.record(400, 300)
+  v.revealBlock(1)
+  c.record(400, 300)
+  val b = v.items[1].bounds
+  print(b.y + b.height - s.scrollY, "")
+  s.scrollTo(100000)
+  c.record(400, 300)
+  v.revealBlock(1)
+  c.record(400, 300)
+  println(v.items[1].bounds.y - s.scrollY)                     // expect: 300 0
+}
+if (true) {
+  // Only what holds a place over the text covers a jump to it: not what sticks beside it, touching.
+  val covered = ["width: 100px", "width: 300px"].map { css ->
+    val bar = box(40)
+    val p = prose(paras(60) + "<h2 id=\"deep\">Deep</h2>" + paras(60))
+    val body = Html.parse("<body><div style='display: grid; grid-template-columns: 100px 1fr'><div style='position: sticky; top: 0; $css'></div><div></div></div></body>")
+    val row = body.children[0] as HtmlElement
+    bar.element = row.children[0] as HtmlElement
+    p.element = row.children[1] as HtmlElement
+    val v = DocView([bar, p])
+    v.page = DocPage(body, Css.parse("body { margin: 0 } h2, p { margin: 0 }"))
+    val s = Scroll(Component(v))
+    val c = Component(s)
+    c.record(500, 200)
+    v.revealAnchor("deep")
+    c.record(500, 200)
+    p.prose!!.caretAt(p.prose!!.prose.text().indexOf("Deep"))!!.y - s.scrollY >= 40
+  }
+  println(covered)                                             // expect: [false, true]
+}
+if (true) {
+  // The list of a sheet's cell opens from the mark in the cell, wherever the sheet is.
+  val sheet = SheetView(3, 3)
+  sheet.listColumns = setOf(1)
+  sheet.listFor = { column -> ["one", "two"] }
+  val v = DocView([prose(paras(3)), DocItem(Component(sheet), "")])
+  val c = Component(v)
+  c.record(500, 600)
+  val b = v.items[1].bounds
+  val cell = sheet.cellPlace(0, 1)
+  val x = b.x + cell.x + cell.width - 6
+  println(v.isDropdownTrigger(x, b.y + cell.y + 4), v.isDropdownTrigger(x, b.y + cell.y - 4), v.isDropdownTrigger(x - 40, b.y + cell.y + 4), v.isDropdownTrigger(x, 10))        // expect: true false false false
+}
+if (true) {
+  // The page is on the colour of its body, down to the window's end.
+  val (v, c) = paged([prose("<p>one</p>")], "<div id=a></div>", "body { background: #0a141e }")
+  println(c.record(600, 800).any { it is DrawOp.Rect and (it as DrawOp.Rect).color == Color(10, 20, 30) and (it as DrawOp.Rect).h.toInt() == 800 })        // expect: true
+}
+if (true) {
+  // Where a block goes between two paragraphs, no empty one is left on either side.
+  val p = ProseView("<p>ab</p><p>cd</p>")
+  println([2, 3, 4].map { at -> p.htmlSplitAt(at).first + " " + p.htmlSplitAt(at).second })       // expect: ["<p>ab</p> <p>cd</p>", "<p>ab</p> <p>cd</p>", "<p>ab</p><p>c</p> <p>d</p>"]
+}
+if (true) {
+  // A paragraph more in one prose changes which of the page's are even, in the next prose too; and back.
+  val (a, b) = prose("<p>one</p>") to prose("<p>two</p><p>three</p>")
+  val (v, c) = paged([a, b], "<div id=a></div><div id=b></div>", "p:nth-child(even) { color: #c80000 }")
+  fun red() : string => texts(c, 600, 800).filter { it.color == Color(200, 0, 0) }.map { it.text }.join(",")
+  print(red(), "| ")
+  a.prose!!.caretTo(3)
+  a.prose!!.insertText("\nmore")
+  print(red(), "| ")
+  a.prose!!.undo()
+  println(red())                                               // expect: two | more,three | two
+}

@@ -70,8 +70,15 @@ class HtmlView : Content, HeightForWidth, CursorProvider, TextEditable, TextComp
       if (value == field) { return }
       field = value
       painter.shifts = shiftsOf(boxes)
-      owner?.invalidate()
+      if (!quiet) { owner?.invalidate() }
     }
+  // The same as it is painted, by a host that has no need to be told to paint it.
+  internal fun scrolledTo(top : int) {
+    quiet = true
+    scrollTop = top
+    quiet = false
+  }
+  private var quiet = false
   // Whether a table the pointer is over names its columns A, B, C and its rows 1, 2, 3.
   var showCoordinates = false
 
@@ -177,11 +184,15 @@ class HtmlView : Content, HeightForWidth, CursorProvider, TextEditable, TextComp
   }
 
   private fun relayout() {
+    forgetLayout()
+    owner?.invalidateLayout()
+  }
+  // To be laid out again when it is next asked for; who calls this is being laid out itself.
+  internal fun forgetLayout() {
     if (laidWidth > 0) { lastWidth = laidWidth }
     laidWidth = -1
     spareWidth = -1
     measured.clear()
-    owner?.invalidateLayout()
   }
 
   // ---- Size ----
@@ -223,6 +234,12 @@ class HtmlView : Content, HeightForWidth, CursorProvider, TextEditable, TextComp
     return h
   }
   override fun sizes() : Sizes => Sizes(Size(60, 20), Size(prefWidth, heightForWidth(prefWidth)), Size(int.maxValue, int.maxValue))
+
+  // How narrow what it shows can be, and how wide it would like to be; null for a whole page.
+  internal fun contentWidths() : Pair<int, int>? {
+    freshen?.invoke()
+    return engine.rootWidths()
+  }
 
   // Where the element whose id is `id` begins when the view is `width` wide, from its top; null where
   // no element has it: where a link to #id lands.
@@ -320,8 +337,12 @@ class HtmlView : Content, HeightForWidth, CursorProvider, TextEditable, TextComp
 
   // How far each box is moved down by the scrolling, null where none is.
   private fun shiftsOf(boxes : List<HtmlBox>) : List<int>? {
+    if (movingOf !== boxes) {
+      movingOf = boxes
+      moving = boxes.indices.toList().filter { boxes[it].fixed or boxes[it].style["position"]?.trim()?.lower() == "sticky" }
+    }
     var out : List<int>? = null
-    for (i in 0 ..< boxes.size) {
+    for (i in moving) {
       val b = boxes[i]
       if (b.fixed and scrollTop != 0) {
         out = out ?: List<int>(boxes.size) { 0 }
@@ -346,6 +367,10 @@ class HtmlView : Content, HeightForWidth, CursorProvider, TextEditable, TextComp
     }
     return out
   }
+  // Of which boxes `moving` are those the scrolling may move.
+  private var movingOf : List<HtmlBox>? = null
+  private var moving : List<int> = []
+  internal fun movingBoxes() : view List<int> => moving
   private fun shiftOf(i : int) : int => painter.shifts == null ? 0 : painter.shifts!![i]
 
   // ---- Drawing ----

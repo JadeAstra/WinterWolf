@@ -1,0 +1,483 @@
+// The blocks of a document and the page they stand in: every paragraph of its prose and every other block (a table,
+// a drawing, a map) is laid out in one page by the box engine (HtmlLayout), so that text flows round what floats,
+// margins collapse from one block to the next, and flex rows, grids, sticky and fixed boxes are the page's CSS alone.
+// DocView is the view of it. (JadeUI: JadeDocView.kt, its placing of blocks.)
+
+// One block of a DocView: prose, or a component of the program's with the source it is saved as.
+//
+//   DocItem(ProseView("<p>Some words.</p>"))
+//   DocItem(Component(sheet), "<table>...</table>")
+class DocItem {
+  val component : Component
+  // The prose, where it is that; null for any other block.
+  val prose : ProseView?
+  // What a block that is not prose is saved as; prose is saved as it now reads.
+  var source : string
+  // The CSS of a block's own box in a page the view makes itself: "float: right; width: 40%", "position: sticky; top: 0",
+  // "border: 1px solid silver; padding: 8px". In a page of the program's (DocView.page) its element has what that says.
+  var style : string = ""
+  // What stands for it in the program's page: a block is in that element's box; prose has its paragraphs in the place of
+  // the element, which is best one that is there for that alone, within the column that they are to be in.
+  var element : HtmlElement? = null
+  // Whether it can be made wider and narrower by a grip at its corner while it is selected whole; DocView.onResize is told.
+  var resizable = false
+  // Whether it draws its element's background, borders and padding itself: it then has the room of those too.
+  var ownsBox = false
+
+  fun init(content : ProseView | Component, source : string = "") {
+    this.source = source
+    if (content is ProseView) {
+      prose = content as ProseView
+      component = Component(content as ProseView)
+    } else {
+      prose = null
+      component = content as Component
+    }
+  }
+
+  // What it is saved as.
+  fun html() : string => prose?.toHtml() ?: source
+  // Where it is in the view, from its corner, as last laid out: its box, with borders and padding; of prose, all that its
+  // paragraphs take up. Empty where it does not show.
+  val bounds : Rect
+    get() => place
+
+  internal var place = Rect(0, 0, 0, 0)
+  internal var shown = false
+  // Whether the page keeps it in place in the window as it scrolls, or something it is in.
+  internal var stuck = false
+  // Which of the page's boxes are its own.
+  internal val boxes : List<Range> = []
+  // What stands for it in the view's own page; and how it was last asked its size.
+  internal val slot = HtmlElement("doc-block")
+  internal fun placed() : DocPlaced {
+    if (asked == null) { asked = DocPlaced(this) }
+    return asked!!
+  }
+  private var asked : DocPlaced? = null
+  // How many of its prose's steps to undo the view knows of, and how far under the window's top it was told it is.
+  internal var steps = 0
+  internal var pinned = 0
+
+  // Whether the keyboard goes into it: one that has no use for it is selected as a whole.
+  internal val interactive : bool
+    get() {
+      val c = component.content
+      if (prose != null or c is TextEditable and c.takesText() or c is FocusTarget and c is EdgeEscape) { return true }
+      return c is Block and c.bodyTakesInput
+    }
+  // The component in it that has the keyboard: within a scroll, or a block with a title.
+  internal fun inner() : Component {
+    var at = component
+    for (k in 0 ..< 3) {
+      val c = at.content
+      if (c is Scroll) { at = c.child } else if (c is Block) { at = c.activeChild() } else { break }
+    }
+    return at
+  }
+}
+
+// The page the blocks of a DocView stand in, where the program has one: its <body>, whose elements have the `element` of
+// each block among them, and the style sheet. `ancestors` are the elements round it, its <html>; `viewportWidth` is what
+// `vw` is of, and `targetId` the element :target holds for.
+//
+//   val body = Html.parse("<body><nav></nav><main></main></body>")
+//   ...                                                     // an element put in for each block
+//   view.page = DocPage(body, sheet)
+class DocPage(val body : HtmlElement, val sheet : StyleSheet, val ancestors : view List<CssElement> = [], val viewportWidth : int? = null, val targetId : string? = null)
+
+// What a block of the program's says of its size to the page, and what it last said: the page is laid out again where it
+// would now say something else.
+internal class DocPlaced(private val item : DocItem) : HtmlPlaced {
+  private var width = -1
+  private var height = 0
+  private var said : Pair<int, int>? = null
+  override fun widths() : Pair<int, int> {
+    said = now()
+    return said!!
+  }
+  // The same as it is now, asked for something else.
+  fun now() : Pair<int, int> {
+    val html = item.inner().content
+    val own = html is HtmlView ? html.contentWidths() : null                 // not laid out to know how wide it would be
+    if (own != null) { return own!! }
+    val most = item.component.prefSize().width
+    return Math.min(item.component.minSize().width, most) to most
+  }
+  override fun heightAt(width : int) : int {
+    this.width = width
+    height = tall(width)
+    return height
+  }
+  private fun tall(width : int) : int {
+    val c = item.component.content
+    return Math.max(1, item.component.prefSizeOverride?.height ?: (c is HeightForWidth and width > 0 ? c.heightForWidth(width) : item.component.prefSize().height))
+  }
+  override val drawsFrame : bool
+    get() => item.ownsBox
+  fun isAsSaid() : bool => (width < 0 or tall(width) == height) and (said == null or now() == said!!)
+}
+
+// The page laid out: which boxes are whose, where each block is, and what is at a point.
+internal class DocLayout : HtmlPictures {
+  private val items : view List<DocItem>
+  private var sheet : StyleSheet
+  // The page itself.
+  var page : HtmlView
+    private set
+  private var given : DocPage? = null
+  // The view's own page: its <body>, and the CSS of that.
+  private var body = HtmlElement("body")
+  var bodyStyle = ""
+
+  // Whose root and element are which.
+  private val roots : Map<HtmlElement, DocItem> = {:}
+  private val blocks : Map<HtmlElement, DocItem> = {:}
+  // Of the program's page, the root of the prose now in the place of each element.
+  private val swapped : Map<HtmlElement, HtmlElement> = {:}
+
+  // Whose the page's boxes are: where each run of them begins, in order.
+  private val spans : List<Pair<Range, DocItem>> = []
+  private var known = false
+  private var viewH = 0
+
+  fun init(items : view List<DocItem>, sheet : StyleSheet) {
+    this.items = items
+    this.sheet = sheet
+    page = HtmlView(body, sheet)
+  }
+
+  // ---- The page ----
+
+  // Laid out by another page of the program's, or null for the view's own; and by another style sheet.
+  fun use(given : DocPage?, sheet : StyleSheet, owner : Component?) {
+    for ((el, root) in swapped.toList()) { put(root, el) }
+    swapped.clear()
+    this.given = given
+    this.sheet = sheet
+    val top = page.scrollTop
+    if (given == null) { body = HtmlElement("body") }
+    page = HtmlView(given?.body ?: body, given?.sheet ?: sheet, false, given?.viewportWidth, given?.targetId, given?.ancestors ?: [])
+    page.owner = owner
+    page.viewportHeight = viewH > 0 ? viewH : null
+    page.scrolledTo(top)
+    page.engine.pictures = this
+    page.freshen = { for (it in items) { it.prose?.freshen() } }
+    page.whenLaid = {
+      known = false
+      for (it in items) { it.prose?.laidAgain() }
+    }
+    for (it in items) { stand(it) }
+    fit()
+  }
+  private fun stand(it : DocItem) {
+    it.prose?.standIn(page) {
+      find()
+      it.boxes
+    }
+  }
+
+  // The items are others: those that are new are put in the page, and what stood for those gone goes.
+  fun itemsChanged() {
+    for (it in items) { stand(it) }
+    fit()
+    page.forgetLayout()
+    known = false
+  }
+  private fun fit() {
+    roots.clear()
+    blocks.clear()
+    for (it in items) {
+      if (it.prose != null) { roots[it.prose!!.root] = it } else if (given == null) { blocks[it.slot] = it } else if (it.element != null) { blocks[it.element!!] = it }
+    }
+    if (given == null) { fitOwn() } else { fitGiven() }
+  }
+
+  // In the view's own page: one after another, those that show. Whether any of it is another way than it was.
+  private fun fitOwn() : bool {
+    var other = false
+    fun say(el : HtmlElement, css : string) {
+      if (el.attributes["style"] == css) { return }
+      el.attributes["style"] = css
+      page.engine.changed(el, HtmlChange.all)
+      other = true
+    }
+    say(body, "margin: 0; padding: ${docPad}px; $bodyStyle")
+    val now : List<HtmlNode> = []
+    var begun = false                                      // whether anything is above it that takes up room there
+    for (it in items) {
+      if (!it.component.visible) { continue }
+      if (it.prose == null) { say(it.slot, "margin: ${begun ? docGap : 0}px 0 ${docGap}px; ${it.style}") }
+      now.add(it.prose?.root ?: it.slot)
+      val place = it.prose == null and it.style.contains("position") ? Css.declarations(it.style)["position"] : null
+      if (place != "fixed" and place != "absolute") { begun = true }
+    }
+    if (now.size != body.children.size or !now.indices.all { now[it] === body.children[it] }) {
+      body.children.clear()
+      body.children.addAll(now)
+      page.engine.changed(body, HtmlChange.children)
+      other = true
+    }
+    return other
+  }
+  // In the program's: the root of each prose in the place of its element.
+  private fun fitGiven() {
+    val wanted : Map<HtmlElement, HtmlElement> = {:}
+    for (it in items) { if (it.prose != null and it.element != null) { wanted[it.element!!] = it.prose!!.root } }
+    for ((el, root) in swapped.toList()) {
+      if (wanted[el] === root) { continue }
+      put(root, el)
+      swapped.remove(el)
+    }
+    for ((el, root) in wanted) {
+      if (swapped[el] != null) { continue }
+      if (put(el, root)) { swapped[el] = root }
+    }
+  }
+  // `now` in the place of `old`; false where that is not in the page.
+  private fun put(old : HtmlElement, now : HtmlElement) : bool {
+    val round = holderOf(given!!.body, old)
+    if (round == null) { return false }
+    round!!.children[round!!.children.indexOfFirst { it === old }] = now
+    page.engine.changed(round!!, HtmlChange.children)
+    return true
+  }
+  private fun holderOf(e : HtmlElement, of : HtmlElement) : HtmlElement? {
+    for (c in e.children) {
+      if (c === of) { return e }
+      val found = c is HtmlElement and (c as HtmlElement).tag != Html.fragment ? holderOf(c as HtmlElement, of) : null
+      if (found != null) { return found }
+    }
+    return null
+  }
+
+  // ---- Laying out ----
+
+  // The page forgotten where a block is of another size than it was laid out with, or shows no more.
+  fun refresh() {
+    var other = given == null and fitOwn()
+    for (it in items) {
+      if (it.prose != null) { continue }
+      val html = it.inner().content
+      if (html is HtmlView) {
+        html.viewportHeight = viewH > 0 ? viewH : null
+        if (html.engine.filled != it.ownsBox) {
+          html.engine.filled = it.ownsBox
+          html.forgetLayout()
+        }
+      }
+      if (it.placed().isAsSaid()) { continue }
+      page.engine.changed(given == null ? it.slot : it.element ?: it.slot, HtmlChange.words)
+      other = true
+    }
+    if (other) { page.forgetLayout() }
+  }
+  fun heightAt(width : int) : int {
+    refresh()
+    return page.heightForWidth(Math.max(1, width))
+  }
+  fun layAt(width : int) {
+    refresh()
+    page.layAt(Math.max(1, width))
+    find()
+    for (it in items) {
+      if (it.prose != null) {
+        it.component.bounds = Rect(0, 0, width, page.heightForWidth(Math.max(1, width)))
+      } else if (it.shown) {
+        val r = roomOf(it)
+        it.component.layout(r.width, r.height)
+        it.component.bounds = r
+      }
+    }
+  }
+  // The window's height, and how far the page is scrolled under its top.
+  fun window(height : int) {
+    if (viewH == height) { return }
+    viewH = height
+    page.viewportHeight = height > 0 ? height : null
+  }
+  fun scrolledTo(top : int) {
+    if (top == page.scrollTop) { return }
+    page.scrolledTo(top)
+    if (page.movingBoxes().isEmpty()) { return }
+    known = false
+    for (it in items) { it.prose?.laidAgain() }
+    find()
+    for (it in items) { if (it.prose == null and it.shown) { it.component.bounds = roomOf(it) } }
+  }
+
+  // The place of a block's component: in its borders and padding, but where it draws those.
+  private fun roomOf(it : DocItem) : Rect {
+    val b = page.shownBoxes()[it.boxes[0].start]
+    if (it.ownsBox) { return it.place }
+    val f = page.engine.frameOf(b.style, page.engine.units(b.style), b.w)
+    return Rect(it.place.x + f.left, it.place.y + f.top, Math.max(0, b.w - f.left - f.right), Math.max(0, b.h - f.top - f.bottom))
+  }
+
+  // Where each item is, and which boxes are its own.
+  fun find() {
+    page.laidNow()
+    if (known) { return }
+    known = true
+    spans.clear()
+    for (it in items) {
+      it.boxes.clear()
+      it.shown = false
+      it.stuck = false
+      it.place = Rect(0, 0, 0, 0)
+    }
+    val all = page.shownBoxes()
+    val moving = page.movingBoxes()
+    var next = 0
+    var stuckTo = 0
+    var i = 0
+    while (i < all.size) {
+      val b = all[i]
+      while (next < moving.size and moving[next] <= i) {
+        stuckTo = Math.max(stuckTo, moving[next] + all[moving[next]].count)
+        next += 1
+      }
+      val e = b.element
+      val round = e == null ? null : page.engine.around(e!!)
+      val block = e == null ? null : blocks[e!!]
+      val item = block ?: (round == null ? null : roots[round!!])
+      if (item != null) {
+        add(item!!, i ..< i + b.count, b, i < stuckTo)
+        i += b.count
+        continue
+      }
+      // A line of prose that is in no paragraph is in the box of what the prose is in.
+      for (line in b.lines) {
+        val n = line.runs.firstOrNull { it.node != null }?.node
+        val by = n == null ? null : page.engine.around(n!!)
+        val of = by == null ? null : roots[by!!]
+        if (of != null) {
+          add(of!!, i ..< i + 1, b, i < stuckTo)
+          break
+        }
+      }
+      i += 1
+    }
+  }
+  private fun add(it : DocItem, r : Range, b : HtmlBox, stuck : bool) {
+    val at = Rect(b.x, b.y + page.shiftOfBox(r.start), b.w, b.h)
+    it.place = it.shown ? it.place.union(at) : at
+    it.shown = true
+    if (stuck) { it.stuck = true }
+    it.boxes.add(r)
+    spans.add(r to it)
+  }
+
+  // ---- What is where ----
+
+  // The item whose box is number `i`; null for one of the page's own.
+  private fun itemOfBox(i : int) : DocItem? {
+    var low = 0
+    var high = spans.size
+    while (low < high) {
+      val mid = (low + high) / 2
+      if (spans[mid].first.start <= i) { low = mid + 1 } else { high = mid }
+    }
+    return low > 0 and spans[low - 1].first.contains(i) ? spans[low - 1].second : null
+  }
+
+  // The item seen at (x, y); or beside it, where nothing is over the page there, the one as high up nearest to it.
+  fun itemAt(x : int, y : int) : DocItem? {
+    find()
+    val all = page.shownBoxes()
+    var over : Range? = null                               // something of the page's own that lies over the rest there
+    for ((i, words) in page.painter.at(all, x, y)) {
+      if (words or !all[i].contains(x, y - page.shiftOfBox(i))) { continue }
+      val it = itemOfBox(i)
+      if (it != null) { return over == null or over!!.contains(i) ? it : null }
+      if (over == null and i > 0 and page.engine.isPositioned(all[i].style)) { over = i ..< i + all[i].count }
+    }
+    return beside(x, y, over)
+  }
+  private fun beside(x : int, y : int, within : Range?) : DocItem? {
+    // One that the point is as high as, first: blocks may touch, and each has some room above and below it.
+    for (slack in [0, docGap / 2]) {
+      var best : DocItem? = null
+      var near = int.maxValue
+      for (it in items) {
+        val r = it.place
+        if (!it.shown or y < r.y - slack or y >= r.y + r.height + slack) { continue }
+        if (within == null ? it.stuck : !within!!.contains(it.boxes[0].start)) { continue }
+        val away = x < r.x ? r.x - x : Math.max(0, x - r.x - r.width + 1)
+        if (away < near) {
+          best = it
+          near = away
+        }
+      }
+      if (best != null) { return best }
+    }
+    return null
+  }
+
+  // How much of the window's top would be covered, by what the page holds there, at row `y` were that there, for what is at
+  // `at` and in box `from`: what a jump to it leaves clear.
+  fun coveredAt(y : int, at : Rect) : int {
+    val said = page.engine.jumpPadding()
+    if (said != null) { return said!! }
+    val all = page.shownBoxes()
+    var by = 0
+    for (i in page.movingBoxes()) {
+      val b = all[i]
+      if (b.x >= at.x + at.width or b.x + b.w <= at.x or b.h * 2 > viewH and viewH > 0) { continue }
+      if (b.y <= at.y and b.y + b.h > at.y and !b.fixed) { continue }                        // it is in there itself
+      val top = b.fixed ? b.y : px(CssValues.length(b.style["top"], page.engine.units(b.style), viewH) ?: -1.0)
+      if (top < 0 or top > by or (!b.fixed and b.y > y)) { continue }
+      by = Math.max(by, top + b.h)
+    }
+    return by
+  }
+
+  // Where the element whose id is `id` begins, in the page or in a block of HTML in it; null where there is none.
+  fun rowOf(id : string) : Rect? {
+    find()
+    fun search(e : HtmlElement) : HtmlElement? {
+      if (e.id == id) { return e }
+      for (c in e.children) {
+        val f = c is HtmlElement ? search(c as HtmlElement) : null
+        if (f != null) { return f }
+      }
+      return null
+    }
+    val e = search(page.engine.root)
+    if (e != null) {
+      val r = page.rectOf(e!!, 0)
+      if (r != null) { return r }
+    }
+    for (it in items) {
+      val html = it.inner().content
+      if (it.prose != null or !it.shown or !(html is HtmlView)) { continue }
+      val y = (html as HtmlView).topOf(id, 0)
+      if (y != null) { return Rect(it.place.x, it.component.bounds.y + y!!, it.place.width, 1) }
+    }
+    return null
+  }
+
+  // ---- What the page asks of the blocks ----
+
+  override fun sizeOf(el : HtmlElement) : Size? => el.attributes[ProseTree.pictureTag] == null ? null : proseOf(el)?.pictures?.sizeOf(el)
+  override fun blockOf(el : HtmlElement) : HtmlPlaced? => blocks[el]?.placed()
+  override fun paint(canvas : Canvas, el : HtmlElement, x : int, y : int, w : int, h : int) {
+    val it = blocks[el]
+    if (it == null) {
+      proseOf(el)?.pictures?.paint(canvas, el, x, y, w, h)
+      return
+    }
+    if (!it!!.component.visible or canvas.visibleBounds.intersection(Rect(x, y, w, h)).isEmpty) { return }
+    val on = canvas.sub(x, y, w, h)
+    try { it!!.component.paintInto(on) } finally { on.dispose() }
+  }
+  private fun proseOf(el : HtmlElement) : ProseView? {
+    var e : HtmlElement? = el
+    while (e != null) {
+      val it = roots[e!!]
+      if (it != null) { return it!!.prose }
+      e = page.engine.around(e!!)
+    }
+    return null
+  }
+}

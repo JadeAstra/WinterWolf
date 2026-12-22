@@ -1,0 +1,394 @@
+// A document of the real blocks: tables, pictures, drawings, maths, maps, code and boxes of HTML, in a DocView. (JadeUI:
+// DocViewDelegationTest, DragRepaintTest, GridRowTypingTest, ProseScrollCacheTest, IntraBlockRevealTest, ImageHandlesHideTest;
+// parts of ProseMenuTest, InlineObjectResizeLayoutTest, WideTableScrollTest and MapViewTest.)
+import Jade.*
+
+fun prose(html : string) : DocItem => DocItem(ProseView(html))
+fun wrap(content : Content, source : string = "") : DocItem => DocItem(Component(content), source)
+fun shown(items : List<DocItem>, w : int = 800, h : int = 600) : Pair<DocView, Component> {
+  val v = DocView(items)
+  val c = Component(v)
+  c.record(w, h)
+  return v to c
+}
+fun box(html : string, css : string = "") : HtmlView {
+  val v = HtmlView(html, css)
+  v.editable = true
+  return v
+}
+// How many pixels differ.
+fun differ(a : Image, b : Image) : int {
+  var n = 0
+  for (y in 0 ..< a.height) { for (x in 0 ..< a.width) { if (a[x, y] != b[x, y]) { n += 1 } } }
+  return n
+}
+val drawing = "<svg viewBox='0 0 40 30'><rect width='40' height='30'/></svg>"
+
+// ---- What a block says of itself: its menu, the pointer over it (DocViewDelegationTest) ----
+
+// rightClickingATableOffersTheTablesOwnMenuBeforeTheBlockOperations, aGutterRightClickOffersOnlyTheBlockOperations,
+// theCursorOverProseIsAnIBeamAndOverATableIsNot, theDragGutterShowsTheMoveCursor
+if (true) {
+  val sheet = SheetView(4, 3)
+  val (v, c) = shown([prose("<p>intro paragraph</p>"), wrap(sheet, "<table></table>")])
+  val b = v.items[1].bounds
+  val p = v.items[0].bounds
+  c.dispatch(Event.Context(b.x + 100, b.y + 45, false))
+  val all = v.contextMenu().map { it.label }
+  val own = sheet.contextMenu().map { it.label }
+  println(own.isNotEmpty(), all.take(own.size) == own, all.drop(own.size))      // expect: true true ["Move Up", "Move Down", "Duplicate", "Delete", "Insert Paragraph Below"]
+  c.dispatch(Event.Context(1, b.y + 30, false))
+  println(v.contextMenu().map { it.label })                    // expect: ["Move Up", "Move Down", "Duplicate", "Delete", "Insert Paragraph Below"]
+  println(c.cursorAt(p.x + 30, p.y + 5), c.cursorAt(b.x + 40, b.y + 30), c.cursorAt(1, p.y + 5))                  // expect: text default move
+}
+// imagesAndDrawingsShowTheArrowBetweenProse
+if (true) {
+  val chart = Block("bar(data=T1.A1:B2)", "Chart", view = { s -> Component(SvgView(drawing)) })
+  val (v, c) = shown([prose("<p>above</p>"), wrap(ImageView(null, 40, 30)), wrap(SvgView(drawing)), wrap(chart), prose("<p>below</p>")])
+  println(v.items.map { c.cursorAt(it.bounds.x + 20, it.bounds.y + 10).toString() }.join(" "))           // expect: text default default default text
+}
+// aReadOnlyPageOffersOnlyCopy
+if (true) {
+  val (v, c) = shown([prose("<p>alpha beta gamma</p>"), prose("<p>after</p>")])
+  v.readOnly = true
+  val p = v.items[0].bounds
+  c.dispatch(Event.Context(p.x + 20, p.y + 5, false))
+  println(v.contextMenu().map { it.label })                    // expect: ["Copy", "Select All"]
+}
+
+// ---- Drawn again when it changes, and only then (DragRepaintTest, ProseScrollCacheTest, ImageHandlesHideTest) ----
+
+// Pressed at one place of an item and dragged to another: how many pixels of the frame made of kept pictures are not as
+// a frame drawn afresh has them, and whether the drag changed any.
+fun drag(item : DocItem, x0 : int, y0 : int, x1 : int, y1 : int) : string {
+  val (v, c) = shown([item], 500, 140)
+  v.setFocused(true)
+  c.renderFrame(500, 140)
+  val b = item.bounds
+  c.dispatch(Event.Click(b.x + x0, b.y + y0))
+  c.renderFrame(500, 140)
+  val before = c.renderToImage(500, 140)
+  c.renderFrame(500, 140)
+  c.dispatch(Event.Drag(b.x + x1, b.y + y1))
+  val kept = c.renderFrame(500, 140)
+  val fresh = c.renderToImage(500, 140)
+  return "${differ(kept, fresh)} ${differ(before, fresh) > 0}"
+}
+val html = "<div><p>alpha bravo charlie delta echo</p></div>"
+println(drag(wrap(Block(html, "HTML", view = { s -> Component(box(s)) }, chromeless = true)), 2, 8, 150, 8))    // expect: 0 true
+println(drag(wrap(box(html)), 2, 8, 150, 8))                  // expect: 0 true
+println(drag(prose("<p>alpha bravo charlie delta echo foxtrot</p>"), 2, 8, 150, 8))                              // expect: 0 true
+println(drag(wrap(CodeView("val alpha = bravo + charlie", "kotlin")), 2, 8, 150, 8))                            // expect: 0 true
+println(drag(wrap(SheetView(6, 4)), 60, 45, 260, 95))         // expect: 0 true
+// aHoverHighlightFollowsThePointer
+if (true) {
+  val nav = HtmlView("<nav><a href=\"#a\">One</a><a href=\"#b\">Two</a></nav>", "a { display: block; padding: 4px } a:hover { background: #ff0000 }")
+  val (v, c) = shown([wrap(nav)], 400, 120)
+  c.renderFrame(400, 120)
+  val b = v.items[0].bounds
+  c.dispatch(Event.Hover(b.x + 100, b.y + 10))
+  val kept = c.renderFrame(400, 120)
+  println(differ(kept, c.renderToImage(400, 120)), kept[b.x + 100, b.y + 10] == Color(255, 0, 0))              // expect: 0 true
+}
+// aBoxsCaretBlinks
+if (true) {
+  val wrapped = Block("<div><p>alpha bravo</p></div>", "HTML", view = { s -> Component(box(s)) }, chromeless = true)
+  val (v, c) = shown([wrap(wrapped)], 400, 80)
+  v.setFocused(true)
+  c.renderFrame(400, 80)
+  val b = v.items[0].bounds
+  c.dispatch(Event.Click(b.x + 30, b.y + 8))
+  val on = c.renderFrame(400, 80).copy()
+  v.blinkCaret()
+  val off = c.renderFrame(400, 80)
+  println(differ(on, off) > 0, differ(off, c.renderToImage(400, 80)))                                            // expect: true 0
+}
+// aCachedProseRunShowsTextInEveryScrolledFrame
+if (true) {
+  val s = Scroll(Component(DocView([prose((1 .. 60).map { "<p>Paragraph $it: a sentence of ordinary words, long enough to wrap once or twice.</p>" }.join())])))
+  val c = Component(s)
+  c.renderFrame(400, 300)
+  var stale = 0
+  var frames = 0
+  var last = -1
+  while (s.scrollY != last) {
+    last = s.scrollY
+    c.dispatch(Event.Wheel(100, 100, 450))
+    val kept = c.renderFrame(400, 300)
+    stale += differ(kept, c.renderToImage(400, 300)) > 0 ? 1 : 0
+    frames += 1
+  }
+  println(stale, frames > 5, last > 900)                       // expect: 0 true true
+}
+// clickingSomethingElseHidesThePicturesHandles, theDocumentLosingFocusHidesThem
+if (true) {
+  fun handles(img : Image, b : Rect) : int {
+    var n = 0
+    for (y in b.y ..< b.y + b.height) {
+      for (x in b.x ..< b.x + b.width) {
+        val p = img[x, y]
+        if (p.blue > 150 and p.blue - p.red > 80 and p.blue - p.green > 30) { n += 1 }
+      }
+    }
+    return n
+  }
+  val (v, c) = shown([wrap(ImageView(null, 120, 90)), wrap(SheetView(3, 3))], 600, 600)
+  v.setFocused(true)
+  c.renderFrame(600, 600)
+  val b = v.items[0].bounds
+  val t = v.items[1].bounds
+  c.dispatch(Event.Click(b.x + 40, b.y + 40))
+  print(handles(c.renderFrame(600, 600), b) > 0, "")
+  c.dispatch(Event.Release(b.x + 40, b.y + 40))
+  c.dispatch(Event.Click(t.x + 80, t.y + 40))
+  print(handles(c.renderFrame(600, 600), b), "")
+  c.dispatch(Event.Release(t.x + 80, t.y + 40))
+  c.dispatch(Event.Click(b.x + 40, b.y + 40))
+  print(handles(c.renderFrame(600, 600), b) > 0, "")
+  v.setFocused(false)
+  println(handles(c.renderFrame(600, 600), b))                 // expect: true 0 true 0
+}
+
+// ---- Typing where a grid has put the text (GridRowTypingTest) ----
+
+// A row 300 high above the text in a grid of one column; four keys typed in its sixth paragraph. The text and what is
+// after it stay where they are.
+fun typeBelowARow(grid : string, words : string = "with some words in it") : string {
+  val body = Html.parse("<body style='margin: 0'><div style='$grid'><nav></nav><main style='padding: 20px'><i></i><i></i></main></div></body>")
+  val row = body.children[0] as HtmlElement
+  val main = row.children[1] as HtmlElement
+  val nav = wrap(ImageView(null, 100, 300))
+  nav.element = row.children[0] as HtmlElement
+  val text = prose("<h2>A wider heading</h2>" + (1 .. 12).map { "<p>paragraph $it $words</p>" }.join())
+  text.element = main.children[0] as HtmlElement
+  val after = prose("<p>omega</p>")
+  after.element = main.children[1] as HtmlElement
+  val v = DocView([nav, text, after])
+  v.page = DocPage(body, Css.parse("body { margin: 0 }"))
+  val c = Component(v)
+  c.record(500, 4000)
+  v.setFocused(true)
+  fun placeOf(it : DocItem) : string {
+    val b = it.bounds
+    val r = it.prose!!.caretAt(0)!!
+    return "${b.x} ${b.y} ${b.width} ${b.height} ${r.x} ${r.y}"
+  }
+  val was = placeOf(text) + placeOf(after)
+  val at = text.prose!!.caretAt(text.prose!!.prose.text().indexOf("paragraph 6"))!!
+  val o = text.prose!!
+  o.caretTo(o.prose.text().indexOf("paragraph 6"))
+  v.enterBlock(1)
+  o.caretTo(o.prose.text().indexOf("paragraph 6"))
+  var moved = 0
+  for (k in 0 ..< 4) {
+    c.dispatch(Event.KeyType("b"))
+    c.record(500, 4000)
+    if (placeOf(text) + placeOf(after) != was) { moved += 1 }
+  }
+  return "$moved ${o.prose.text().contains("bbbbparagraph 6")} ${at.y > 400} ${text.bounds.x > 60}"
+}
+println(typeBelowARow("display: grid; grid-template-columns: 1fr"))                                              // expect: 0 true true false
+println(typeBelowARow("display: grid; grid-template-columns: 1fr; justify-items: center", "short"))              // expect: 0 true true true
+
+// ---- A block may ask for a part of itself to be seen (IntraBlockRevealTest) ----
+
+if (true) {
+  val m = MathBlock((1 .. 40).map { "x$it = $it" })
+  val (v, c) = shown([prose("<p>before</p>"), wrap(m)], 600, 400)
+  v.setFocused(true)
+  val b = v.items[1].bounds
+  val line = b.height / 41
+  fun ask(i : int) : Range? {
+    c.dispatch(Event.Click(b.x + 20, b.y + i * line + line / 2))
+    c.dispatch(Event.Release(b.x + 20, b.y + i * line + line / 2))
+    c.layout(600, 400)
+    return v.consumeReveal()
+  }
+  ask(0)
+  val near = ask(1)!!
+  val far = ask(26)!!
+  println(near.start >= b.y + line, far.start - near.start == 25 * line, v.consumeReveal())                       // expect: true true null
+  println(ask(26))                                             // expect: null
+  // In a scroll it is followed down the lines by the keys.
+  val s = Scroll(Component(DocView([prose("<p>before</p>"), wrap(MathBlock((1 .. 40).map { "x$it = $it" }))])))
+  val w = Component(s)
+  w.record(600, 200)
+  val d = s.child.content as DocView
+  d.setFocused(true)
+  val at = d.items[1].bounds
+  s.child.dispatch(Event.Click(at.x + 20, at.y + 5))
+  s.child.dispatch(Event.Release(at.x + 20, at.y + 5))
+  for (k in 0 ..< 30) {
+    s.child.dispatch(Event.KeyPress(Key.down))
+    w.record(600, 200)
+  }
+  println(s.scrollY > 400)                                     // expect: true
+}
+
+// ---- Sized, moved sideways (InlineObjectResizeLayoutTest, WideTableScrollTest) ----
+
+// aBlockPictureMadeSmallerGivesBackItsRoom
+if (true) {
+  var resized = ""
+  val img = ImageView(null, 200, 200, onResize = { w, h -> resized = "$w $h" })
+  val (v, c) = shown([wrap(img), prose("<p>below</p>")], 600, 800)
+  v.setFocused(true)
+  val b = v.items[0].bounds
+  val below = v.items[1].prose!!.caretAt(0)!!.y
+  c.dispatch(Event.Click(b.x + 50, b.y + 50))
+  c.dispatch(Event.Release(b.x + 50, b.y + 50))
+  c.record(600, 800)
+  c.dispatch(Event.Click(b.x + 200, b.y + 200))
+  c.dispatch(Event.Drag(b.x + 100, b.y + 200))
+  c.record(600, 800)
+  print(below - v.items[1].prose!!.caretAt(0)!!.y, "")
+  c.dispatch(Event.Release(b.x + 100, b.y + 200))
+  c.record(600, 800)
+  println(resized, below - v.items[1].prose!!.caretAt(0)!!.y)  // expect: 100 100 100 100
+}
+// inADocumentASidewaysWheelScrollsTheTableAndTheRestScrollsThePage
+if (true) {
+  val sheet = SheetView(6, 30)
+  for (r in 0 ..< 6) { for (k in 0 ..< 30) { sheet.put(r, k, "r${r}c$k") } }
+  val s = Scroll(Component(DocView([wrap(sheet), prose((1 .. 60).map { "<p>paragraph $it</p>" }.join())])))
+  val c = Component(s)
+  c.record(500, 300)
+  val g = (s.child.content as DocView).items[0].bounds
+  c.dispatch(Event.Wheel(g.x + 50, g.y + 30, 0, true, 120))
+  print(sheet.scrollX, s.scrollY, "")
+  c.dispatch(Event.Wheel(g.x + 50, g.y + 30, 120))
+  println(sheet.scrollX, s.scrollY > 0)                        // expect: 120 0 120 true
+}
+// aMapBlockFillsTheDocumentReadingColumn, aVhSizedBlockUpdatesItsHeightOnResizeWithoutARebuild
+if (true) {
+  val map = wrap(MapView([MapPoint(50, 50, "x")]))
+  shown([prose("<p>hi</p>"), map], 1400, 900)
+  print(map.bounds.width > 1000, "")
+  val sized = wrap(MapView([MapPoint(50, 50, "x")]))
+  sized.style = "height: 80vh"
+  val c = Component(Scroll(Component(DocView([prose("<p>hi</p>"), sized]))))
+  c.record(1000, 1000)
+  print(sized.bounds.height, "")
+  c.record(1000, 500)
+  println(sized.bounds.height)                                 // expect: true 800 400
+}
+
+// ---- Laid out at one width ----
+
+// In a scroll, a page is measured beside the bar first: one far higher than the view is laid out at that width alone, the
+// first time as any other; one that fits, over the whole width; one that only just does not, beside the bar. (Before each
+// layout a block is asked at the width it has whether its height is another now.)
+class Asked(val tall : int) : Content, HeightForWidth {
+  override var owner : Component? = null
+  val widths : List<int> = []
+  override fun sizes() : Sizes => Sizes(Size(10, 10), Size(100, tall), Size(int.maxValue, int.maxValue))
+  override fun paint(canvas : Canvas) {}
+  override fun heightForWidth(width : int) : int {
+    if (!(width in widths)) { widths.add(width) }
+    return tall
+  }
+}
+fun askedAt(tall : int) : string {
+  val a = Asked(tall)
+  val s = Scroll(Component(DocView([wrap(a)])))
+  val c = Component(s)
+  c.record(400, 100)
+  val first = a.widths.toList()
+  a.widths.clear()
+  c.record(500, 100)
+  return "$first ${s.child.bounds.width} ${a.widths}"
+}
+println(askedAt(5000))                                         // expect: [364] 488 [364, 464]
+println(askedAt(50))                                           // expect: [364, 376] 500 [376, 476]
+println(askedAt(120))                                          // expect: [364, 376] 488 [376, 464, 476]
+
+// ---- In a window (SteadyStateFrameTest, WindowPositionScrollTest, ElementGeometryTest, BandAwareTest) ----
+
+// aDocumentRendersInASteadyStateFrame: in a grid's cell, drawn with no layout before it as a window's frames are.
+if (true) {
+  val v = DocView([prose("<p>hello world</p>"), wrap(SheetView(3, 3)), prose("<p>second block</p>")])
+  val s = Component(Scroll(Component(v)))
+  val root = grid { row { cell(s, fill = Fill.both, weightX = 1.0, weightY = 1.0) } }
+  root.layout(500, 320)
+  val into = Surface(500, 320)
+  root.renderInto(into, 500, 320, 1.0, 1.0, doLayout = false)
+  println(differ(into.toImage(), root.renderToImage(500, 320)), into.toImage().pixels.toBytes().toList().toSet().size > 5)                 // expect: 0 true
+}
+// aComponentInsideAScrolledViewportShiftsByTheScrollAmount, and theDocViewReportsItsScrollAndAScrollMovesToWhereItIsAsked
+if (true) {
+  val v = DocView((1 .. 30).map { wrap(HtmlView("<p>line $it</p>", "p { margin: 0; height: 40px }")) })
+  val s = Scroll(Component(v))
+  val c = Component(s)
+  val seen : List<int> = []
+  v.onScroll = { seen.add(it) }
+  c.record(300, 200)
+  val last = v.items.last().component
+  val was = last.windowPosition().y
+  s.scrollTo(300)
+  print(s.scrollY, v.scrollTop, seen, was - last.windowPosition().y, "")
+  s.reveal(310, 350)
+  print(s.scrollY, "")
+  s.reveal(900, 940)
+  print(s.scrollY, "")
+  s.reveal(100, 140, "start")
+  print(s.scrollY, "")
+  s.scrollTo(-50)
+  println(s.scrollY)                                           // expect: 300 300 [300] 300 300 740 100 0
+}
+// aTallBlockIsToldWhatIsOnScreen: a table of thousands of rows draws those in the window alone.
+if (true) {
+  val sheet = SheetView(3000, 2)
+  for (r in 0 ..< 3000) { sheet.put(r, 0, "row $r") }
+  val s = Scroll(Component(DocView([prose("<p>above</p>"), wrap(sheet)])))
+  val c = Component(s)
+  c.record(400, 300)
+  s.scrollTo(20000)
+  val texts = c.record(400, 300).filter { it is DrawOp.Text and (it as DrawOp.Text).text.startsWith("row ") }
+  println(texts.size > 8, texts.size < 40, sheet.owner!!.bounds.height > 50000)                                   // expect: true true true
+}
+// replacingTheBlocksAsksForALayout (LayoutRequestTest)
+if (true) {
+  val v = DocView([prose("<p>one</p>")])
+  Component(v).record(300, 100)
+  var asked = 0
+  val hook = { asked += 1 }
+  Jade.onLayoutNeeded(hook)
+  v.setItems([prose("<p>two</p>")])
+  Jade.removeLayoutHook(hook)
+  println(asked > 0)                                           // expect: true
+}
+// inADocumentTheWheelSidewaysScrollsTheBlock (TextAreaHScrollTest)
+if (true) {
+  val a = CodeView("val x = \"a line far longer than the window is wide, so that it has to be moved sideways to be read to its end\"", "kotlin")
+  val s = Scroll(Component(DocView([wrap(a), prose((1 .. 60).map { "<p>paragraph $it</p>" }.join())])))
+  val c = Component(s)
+  fun x() : int => c.record(320, 300).first { it is DrawOp.Text and (it as DrawOp.Text).text.contains("val") }.let { (it as DrawOp.Text).x.toInt() }
+  val was = x()
+  val b = (s.child.content as DocView).items[0].bounds
+  c.dispatch(Event.Wheel(b.x + 50, b.y + 10, 0, true, -100))
+  println(x() - was, s.scrollY)                                // expect: 100 0
+}
+// aBodyThatTakesInputGetsClicksAndKeys (BlockTest)
+if (true) {
+  var chosen = 0
+  var followed = ""
+  val inner = box("<p><a href=\"#x\">link</a> text</p>")
+  inner.onLinkClick = { followed = it }
+  val blk = Block("", "HTML", view = { s -> Component(inner) }, onSelect = { chosen += 1 }, chromeless = true)
+  val c = Component(blk)
+  c.record(300, 60)
+  c.dispatch(Event.Click(8, 12))
+  c.dispatch(Event.Release(8, 12))
+  print(followed, chosen, "")
+  c.dispatch(Event.Click(120, 12))
+  val at = inner.model.caret
+  c.dispatch(Event.KeyType("Q"))
+  println(at > 0, inner.model.text[at])                        // expect: #x 1 true Q
+}
+// aLayoutPassPlacesDocumentBlocksInsideAGridCell (LayoutPassTest)
+if (true) {
+  val v = DocView([prose("<p>hello world</p>"), prose("<p>second block</p>"), wrap(CodeView("val x = 1", "kotlin"))])
+  val root = grid { row { cell(Component(Scroll(Component(v))), fill = Fill.both, weightX = 1.0, weightY = 1.0) } }
+  root.layout(500, 320)
+  println(v.items.map { it.component.bounds.width > 0 and it.component.bounds.height > 0 })                       // expect: [true, true, true]
+}

@@ -1,0 +1,193 @@
+// A page laid out again after a change is as one laid out afresh: what is kept of it from the last time (styles, words,
+// widths, boxes where they stood) shows nowhere. Pages made at random, always the same ones, of blocks, rows, columns,
+// grids and tables with words in them; each is made narrower and wide again, and words of it changed.
+import Jade.*
+var seed = 7
+fun roll(n : int) : int {
+  seed = (seed * 48271) % 2147483647
+  return seed / 16 % n
+}
+fun pick(of : List<string>) : string => of[roll(of.size)]
+fun boxStyle() : string {
+  val s = StringBuilder()
+  if (roll(10) < 3) { s.append("padding:").append(pick(["3px", "5px", "10px"])).append(";") }
+  if (roll(10) < 2) { s.append("border:").append(pick(["1px", "2px", "3px"])).append(" solid;") }
+  if (roll(10) < 3) { s.append("margin:").append(pick(["5px", "10px 0", "0 auto", "3px 7px", "auto"])).append(";") }
+  if (roll(10) < 3) { s.append("width:").append(pick(["50px", "120px", "50%", "30%", "200px"])).append(";") }
+  if (roll(10) < 2) { s.append("height:").append(pick(["30px", "70px", "50%", "100%"])).append(";") }
+  if (roll(10) < 1) { s.append("overflow:hidden;") }
+  if (roll(10) < 1) { s.append("position:relative;left:-7px;") }
+  if (roll(20) < 1) { s.append("position:absolute;") }
+  if (roll(20) < 1) { s.append("float:left;") }
+  return s.toString()
+}
+val leaves = ["<i></i>", "<b></b>", "<b style='width:40px'></b>", "<i></i><i></i>", "two words", "<p>a paragraph of <s>several</s> words</p>", "one <s>word</s> <i></i>", "<p>short</p>"]
+fun node(depth : int) : string {
+  if (depth == 0 or roll(7) == 0) { return pick(leaves) }
+  val kind = roll(5)
+  var s = boxStyle()
+  if (kind == 4) {
+    val cols = 1 + roll(3)
+    val out = StringBuilder()
+    out.append("<table style='$s'>")
+    for (r in 0 .. roll(3)) {
+      out.append("<tr>")
+      for (c in 0 ..< cols) { out.append("<td>").append(node(depth - 1)).append("</td>") }
+      out.append("</tr>")
+    }
+    return out.append("</table>").toString()
+  }
+  if (kind == 1 or kind == 2) {
+    s += kind == 1 ? "display:flex;" : "display:flex;flex-direction:column;"
+    if (roll(3) == 0) { s += "flex-wrap:wrap;" }
+    if (roll(3) == 0) { s += "gap:7px;" }
+    s += "justify-content:" + pick(["center", "flex-end", "space-between", "space-around", "flex-start"]) + ";"
+    s += "align-items:" + pick(["center", "flex-end", "stretch", "baseline"]) + ";"
+  } else if (kind == 3) {
+    s += "display:grid;grid-template-columns:" + pick(["1fr 1fr", "auto 1fr", "100px auto", "repeat(3,1fr)", "auto auto"]) + ";"
+    s += "justify-content:" + pick(["center", "start", "space-around"]) + ";"
+  }
+  val out = StringBuilder()
+  out.append("<div style='$s'>")
+  for (k in 0 .. roll(4)) { out.append(node(depth - 1)) }
+  return out.append("</div>").toString()
+}
+val base = "body { margin: 0 } i { display: inline-block; width: 30px; height: 20px; vertical-align: top } b { display: block; height: 10px } td { padding: 1px } "
+val sheets = ["", "div, p { counter-increment: n } div::before { content: counter(n) ' ' } b::after { content: 'q' }",
+              "td { vertical-align: middle } s { float: left } i:nth-child(2) { position: absolute; right: 0 }"]
+
+// Where every element and word of it is.
+fun dump(v : HtmlView, root : HtmlElement, c : Component, w : int) : string {
+  val out = StringBuilder()
+  fun walk(e : HtmlElement) {
+    val r = v.rectOf(e, w)
+    if (r != null) { out.append("${e.tag} ${r!!.x} ${r!!.y} ${r!!.width} ${r!!.height}, ") }
+    for (k in e.children) { if (k is HtmlElement) { walk(k as HtmlElement) } }
+  }
+  walk(root)
+  for (o in c.record(w, 300)) { if (o is DrawOp.Text) { out.append("${o.text}@${o.x},${o.y} ") } }
+  return out.toString()
+}
+fun wordsOf(root : HtmlElement) : List<HtmlText> => root.texts().filter { it.text.trim() != "" }
+
+val quick = (Program.environment["WW_TEST_QUICK"] ?: "") != ""
+var bad = 0
+var drawn = 0
+for (n in 0 ..< (quick ? 9 : 45)) {
+  val html = "<body><div>" + node(3) + node(2) + "</div></body>"
+  val sheet = base + sheets[n % sheets.size]
+  val root = Html.parse(html)
+  val v = HtmlView(root, sheet, viewportWidth = 400)
+  v.viewportHeight = 300
+  val c = Component(v)
+  val texts = wordsOf(root)
+  val said : Map<int, string> = {:}
+  fun check(step : string, w : int) {
+    val got = dump(v, root, c, w)
+    val again = Html.parse(html)
+    val words = wordsOf(again)
+    for (k in said.keys) { words[k].text = said[k]!! }
+    val v2 = HtmlView(again, sheet, viewportWidth = 400)
+    v2.viewportHeight = 300
+    drawn += got.size > 20 ? 1 : 0
+    if (got != dump(v2, again, Component(v2), w)) {
+      bad += 1
+      println("page $n, $step at $w: $html")
+    }
+  }
+  fun say(i : int, s : string) {
+    texts[i].text = s
+    said[i] = s
+    v.changed(texts[i])
+  }
+  check("first", 400)
+  check("narrower", 310)
+  check("wide again", 400)
+  if (texts.isNotEmpty()) {
+    say(texts.size / 2, texts[texts.size / 2].text + " something longer")
+    check("a text longer", 400)
+    say(texts.size - 1, "x")
+    check("the last one shorter", 400)
+    say(0, "first of all")
+    check("the first one changed", 310)
+  }
+}
+println(bad, drawn > (quick ? 30 : 150))                        // expect: 0 true
+// A row half a pixel along, off to the left: set as it is anywhere else, and as the browsers do.
+{
+  fun at(left : int) : int {
+    val root = Html.parse("<body><div style='position: absolute; left: ${left}px; width: 101px; display: flex; justify-content: center'><b style='width: 40px'></b></div></body>")
+    val v = HtmlView(root, base, viewportWidth = 400)
+    return v.rectOf(root.elements("b")[0], 400)!!.x - left
+  }
+  println(at(0), at(50), at(-300))                               // expect: 31 31 31
+}
+
+// ---- What is kept of a style, of the words gathered and of a place, each where it could be wrong ----
+
+fun page(html : string, css : string) : Pair<HtmlView, HtmlElement> {
+  val root = Html.parse("<body>$html</body>")
+  return HtmlView(root, Css.parse("body, p, div { margin: 0 } $css"), viewportWidth = 400) to root
+}
+fun colorsOf(v : HtmlView) : string => Component(v).record(400, 300).filter { it is DrawOp.Text }.map { it as DrawOp.Text }.map { "${it.text.trim()} ${it.color == Color(200, 0, 0)}" }.join(", ")
+{
+  // Rows that wrap end below the last, the gaps between them counted once each.
+  val (v, root) = page("<section><b></b><b></b><b></b></section><i></i>", "section { display: flex; flex-wrap: wrap; gap: 10px } b { width: 300px; height: 20px } i { display: block; height: 5px }")
+  println(v.rectOf(root.elements("i")[0], 400)!!.y)             // expect: 80
+}
+{
+  // An anchor with an address looks otherwise than one without, whichever comes first, rules or none.
+  for (css in ["", "a { font-weight: bold }"]) {
+    for (html in ["<p><a>one</a> <a href=x>two</a> <a>three</a></p>", "<p><a href=x>one</a> <a>two</a></p>"]) {
+      val (v, root) = page(html, css + " a:link { color: #c80000 }")
+      println(colorsOf(v))
+    }
+  }
+  // expect: one false, two true, three false
+  // expect: one true, two false
+  // expect: one false, two true, three false
+  // expect: one true, two false
+}
+{
+  // Words in a link in a box as wide as they are, which are gathered for its width first: they are the link's still.
+  val (v, root) = page("<a href=there><span>words of it</span></a>", "span { display: inline-block } a:hover { color: #c80000 }")
+  val r = v.rectOf(root.elements("span")[0], 400)!!
+  println(v.linkAt(r.x + 5, r.y + 5))                           // expect: there
+}
+{
+  // Of two alike that are placed, each has what is placed in it.
+  val (v, root) = page("<em><u></u></em><em><u></u></em>", "em { position: relative; display: inline-block; width: 100px; height: 20px } u { position: absolute; left: 7px; top: 3px; width: 5px; height: 5px }")
+  val us = root.elements("u").map { v.rectOf(it, 400)!! }
+  println(us[1].x - us[0].x, us[0].x)                           // expect: 100 7
+}
+{
+  // A number counted twice over a page made wide and narrow begins again.
+  val (v, root) = page("<h2>a</h2><h2>b</h2>", "h2 { counter-increment: n } h2::before { content: counter(n) \" \" }")
+  val c = Component(v)
+  c.record(400, 300)
+  println(c.record(300, 300).filter { it is DrawOp.Text }.map { (it as DrawOp.Text).text.trim() }.join("|"))       // expect: 1|a|2|b
+}
+{
+  // And so in a page without a body, whose width is asked before it is laid out.
+  val v = HtmlView(Html.parse("<div><h2>a</h2><h2>b</h2></div>"), Css.parse("h2 { counter-increment: n } h2::before { content: counter(n) }"))
+  val c = Component(v)
+  c.prefSize()
+  c.record(400, 300)
+  c.record(200, 300)
+  c.prefSize()
+  println(c.record(300, 300).filter { it is DrawOp.Text }.map { (it as DrawOp.Text).text.trim() }.join("|"))       // expect: 1|a|2|b
+}
+{
+  // The space before an inline block is kept, and none is made.
+  val (v, root) = page("<p>ab <b>cd</b></p><p>ab<b>cd</b></p>", "b { display: inline-block; width: 10px }")
+  val xs = root.elements("b").map { v.rectOf(it, 400)!!.x }
+  println(xs[0] > xs[1])                                         // expect: true
+}
+{
+  // Two words alike beside each other have a background each, with the space between them bare; in a border too.
+  fun grounds(css : string) : List<int> {
+    val (v, root) = page("<p><code>one</code> <code>two</code><code>three</code> <i>x</i> <code>four</code></p>", css)
+    return Component(v).record(400, 300).filter { it is DrawOp.Rect }.map { it as DrawOp.Rect }.filter { it.color == Color(200, 0, 0) and it.h.toInt() > 5 }.map { it.w.toInt() }
+  }
+  println(grounds("code { background: #c80000; font: 13px monospace }").size, grounds("code { border-left: 3px solid #c80000 }"))      // expect: 4 [3, 3, 3, 3]
+}

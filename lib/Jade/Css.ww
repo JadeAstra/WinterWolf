@@ -225,15 +225,17 @@ class StyleSheet {
   // size), over what it takes from its parent and under every rule: a rule's shorthand takes their
   // parts away, as margin: 0 does a default's margin-left.
   fun computed(element : CssElement, parent : view Map<string, string> = {:}, inline : string? = null, pseudo : string? = null,
-               defaults : view Map<string, string> = {:}) : Map<string, string> {
+               defaults : view Map<string, string> = {:}) : Map<string, string> => computedOf(rulesOf(element, pseudo), parent, inline, defaults)
+
+  // The rules that hold for an element, the one that wins last. What an element's style comes to is worked out from
+  // these, its parent's and its own style="" and defaults, and nothing else of it.
+  internal fun rulesOf(element : CssElement, pseudo : string? = null) : List<CssRule> {
     val found : List<Pair<int, CssRule>> = []
-    var heavy = false
     fun tryAll(list : List<CssFiled>?) {
       if (list == null) { return }
       for (f in list) {
         if (f.selector.pseudo == pseudo and f.selector.matches(element)) {
           found.add(f.selector.weight * 1000000 + f.rule.order to f.rule)
-          if (f.rule.important.isNotEmpty()) { heavy = true }
         }
       }
     }
@@ -244,18 +246,21 @@ class StyleSheet {
     for (c in element.classes) { tryAll(byClass[c]) }
     // A rule two of whose selectors hold is laid on twice, the last time in its place.
     if (found.size > 1) { found.sortBy { it.first } }
-
+    return found.map { it.second }
+  }
+  internal fun computedOf(found : view List<CssRule>, parent : view Map<string, string>, inline : string?, defaults : view Map<string, string>) : Map<string, string> {
+    val heavy = found.any { it.important.isNotEmpty() }
     val out : Map<string, string> = {:}
     for ((name, value) in parent) { if (Css.isInherited(name)) { out[name] = value } }
     for ((name, value) in defaults) { Css.put(out, name, value) }
     for (entry in found) {
-      for ((name, value) in entry.second.style) { Css.put(out, name, value) }
+      for ((name, value) in entry.style) { Css.put(out, name, value) }
     }
     val own = inline == null or inline == "" ? null : Css.read(Css.bare(inline))
     if (own != null) { for ((name, value) in own.style) { Css.put(out, name, value) } }
     if (heavy) {
       for (entry in found) {
-        for (name in entry.second.important) { Css.put(out, name, entry.second.style[name]!!) }
+        for (name in entry.important) { Css.put(out, name, entry.style[name]!!) }
       }
     }
     if (own != null) { for (name in own.important) { Css.put(out, name, own.style[name]!!) } }
