@@ -1,0 +1,332 @@
+// A ProseDoc as the elements a page is laid out by (HtmlLayout): the same ones ProseDoc.toHtml writes, as a tree
+// and not as text, and where in the document each of its texts begins. After an edit the tree is brought up to
+// date and not made anew: what the edit did not touch stays the element it was, so that a view keeps what it
+// worked out for it, and the view is told what did change. (JadeUI: ProseTree.kt.)
+//
+// Its root is a fragment, whose children are laid out as those of the element the prose is in on its page, so that
+// `section > h2` holds. An empty paragraph has an empty text, and so has a line with nothing on it: a caret can go there.
+
+// A paragraph: from `start` to its end, the element its words are in and which of that's children they are, and
+// how many texts they have.
+private class ProsePara(var start : int, var end : int, var holder : HtmlElement, var kids : List<HtmlNode>, val texts : int, val style : ParaStyle)
+
+// The elements of a part of the document, made as ProseDoc.walk tells of them.
+private class ProseBuilder(private val doc : ProseDoc) : ProseSink {
+  val top = HtmlElement(Html.fragment)
+  private val inside : List<HtmlElement> = [top]
+  val paras : List<ProsePara> = []
+  val nodes : List<HtmlText> = []
+  val starts : List<int> = []
+  val gaps : List<string> = []
+  // How many paragraphs each child of `top` has.
+  val counts : List<int> = []
+  // What stands before the next text.
+  private var gap = ""
+
+  override fun open(tag : string) { enter(ProseTree.made(tag)) }
+  private fun enter(e : HtmlElement) {
+    inside.last().children.add(e)
+    inside.add(e)
+  }
+  override fun close(name : string) { inside.removeLast() }
+
+  override fun words(from : int, to : int) {
+    val holder = inside.last()
+    val had = holder.children.size
+    val first = nodes.size
+    gap = "\n"
+    if (from == to) { add("", from) }
+    val text = doc.text()
+    if (from < to) {
+      doc.walkRuns(from, to, this) { a, b, st ->
+        if (st.obj != null) {
+          for (k in a ..< b) {
+            enter(ProseTree.made(st.obj!!, true))
+            add(ProseDoc.objectChar.toString(), k)
+            inside.removeLast()
+          }
+        } else {
+          var at = a
+          while (true) {
+            var end = at
+            while (end < b and text[end] != ProseDoc.lineBreak) { end += 1 }
+            // A line with nothing on it has a text all the same, before a break or after the last.
+            val bare = at == end and (at == from or text[at - 1] == ProseDoc.lineBreak) and (at < b or at == to)
+            if (end > at or bare) { add(text[at ..< end], at) }
+            if (end >= b) { break }
+            inside.last().children.add(HtmlElement("br"))
+            gap = ProseDoc.lineBreak.toString()
+            at = end + 1
+          }
+        }
+      }
+    }
+    paras.add(ProsePara(from, to, holder, holder.children[had ..].toList(), nodes.size - first, doc.paraStyleAt(from)))
+    if (top.children.size > counts.size) { counts.add(1) } else if (counts.isNotEmpty()) { counts[counts.size - 1] += 1 }
+  }
+  private fun add(text : string, at : int) {
+    val t = HtmlText(text)
+    inside.last().children.add(t)
+    nodes.add(t)
+    starts.add(at)
+    gaps.add(gap)
+    gap = ""
+  }
+}
+
+internal class ProseTree {
+  private val doc : ProseDoc
+  val root = HtmlElement(Html.fragment)
+  // Its texts in order, where each begins in the document, what stands before it there (a paragraph's end, a line
+  // break or nothing; the first has a paragraph's end too), and which of them each is.
+  val nodes : List<HtmlText> = []
+  val starts : List<int> = []
+  val gaps : List<string> = []
+  val places : Map<HtmlText, int> = {:}
+  private val paras : List<ProsePara> = []
+  // How many paragraphs each child of the root has.
+  private val counts : List<int> = []
+  private var revision = 0
+
+  fun init(doc : ProseDoc) {
+    this.doc = doc
+    rebuild(0, 0, 0, doc.length)
+    touched = []
+    revision = doc.revision
+  }
+
+  static {
+    // Marks the element of a picture among the words, with its tag as the document has it.
+    const pictureTag = "data-prose-picture"
+    private val read : Map<string, Map<string, string>> = {:}
+
+    // The element of an opening tag; a picture's is marked.
+    fun made(tag : string, picture : bool = false) : HtmlElement {
+      var attributes = read[tag]
+      if (attributes == null) {
+        attributes = Html.attributes(tag)
+        if (read.size >= 1000) { read.clear() }
+        read[tag] = attributes!!
+      }
+      val own = attributes!!.toMap()
+      if (picture) { own[pictureTag] = tag }
+      return HtmlElement(ProseDoc.nameOf(tag), own)
+    }
+  }
+
+  // What is another way in it than before, the last time it was brought up to date.
+  private var touched : List<Pair<HtmlNode, HtmlChange>> = []
+
+  // Brings it up to date with the document; gives what of it changed, as HtmlView.changed is told it.
+  fun update() : List<Pair<HtmlNode, HtmlChange>> {
+    touched = []
+    if (doc.revision == revision) { return touched }
+    val w = doc.changedSince(revision)
+    revision = doc.revision
+    val length = doc.length
+    if (w == null) {
+      rebuild(0, counts.size, 0, length)
+      return touched
+    }
+    val by = w!![2] - w!![1]
+    val first = paraAt(w!![0])
+    val last = paraAt(w!![1])
+    if (first == last and inOne(first, by)) { return touched }
+    // The children of the root it touched, and one each side: a list or what is round some paragraphs can take in
+    // the one beside it.
+    var at = 0
+    var k = 0
+    while (k < counts.size - 1 and at + counts[k] <= first) {
+      at += counts[k]
+      k += 1
+    }
+    if (k > 0) {
+      k -= 1
+      at -= counts[k]
+    }
+    var to = k
+    var end = at
+    while (to < counts.size and end <= last) {
+      end += counts[to]
+      to += 1
+    }
+    if (to < counts.size) {
+      end += counts[to]
+      to += 1
+    }
+    rebuild(k, to, paras[at].start, paras[end - 1].end + by)
+    return touched
+  }
+
+  // The paragraph `offset` is in, as they were.
+  private fun paraAt(offset : int) : int {
+    var low = 0
+    var high = paras.size
+    while (low < high) {
+      val mid = (low + high) / 2
+      if (paras[mid].start <= offset) { low = mid + 1 } else { high = mid }
+    }
+    return Math.max(0, low - 1)
+  }
+
+  // Paragraph `k` with `by` characters more, where the edit was all in it and it is one paragraph in the same style
+  // still: its words made again and nothing round them, as in a long list. False where it is not so.
+  private fun inOne(k : int, by : int) : bool {
+    val p = paras[k]
+    val end = p.end + by
+    val nl = doc.text().indexOf('\n', p.start)
+    if (end < p.start or (nl < 0 ? doc.length : nl) != end or doc.paraStyleAt(p.start) != p.style) { return false }
+    val at = p.holder.children.indexOfFirst { it === p.kids[0] }
+    if (at < 0) { return false }
+    val b = ProseBuilder(doc)
+    b.words(p.start, end)
+    val swaps = merge(p.holder, at, at + p.kids.size, b.top.children)
+    val q = b.paras[0]
+    q.holder = p.holder
+    put(k, k + 1, b, swaps, by)
+    return true
+  }
+
+  // The root's children from `k` to before `to` made again, of the characters from `from` to before `end`.
+  private fun rebuild(k : int, to : int, from : int, end : int) {
+    val b = ProseBuilder(doc)
+    doc.walk(from, end, b, true)
+    val at = counts.take(k).sum()
+    val many = counts[k ..< to].sum()
+    val by = many == 0 ? 0 : end - paras[at + many - 1].end
+    val swaps = merge(root, k, to, b.top.children)
+    counts.removeRange(k, to)
+    counts.addAll(k, b.counts)
+    put(at, at + many, b, swaps, by)
+  }
+
+  // The paragraphs from `k` to before `to` replaced by those of `b`, and their texts; those after moved on `by`.
+  private fun put(k : int, to : int, b : ProseBuilder, swaps : Map<HtmlNode, HtmlNode>, by : int) {
+    var first = 0
+    for (i in 0 ..< k) { first += paras[i].texts }
+    var many = 0
+    for (i in k ..< to) { many += paras[i].texts }
+    for (i in to ..< paras.size) {
+      paras[i].start += by
+      paras[i].end += by
+    }
+    for (p in b.paras) {
+      val h = swaps[p.holder]
+      if (h != null) { p.holder = h as HtmlElement }
+      p.kids = p.kids.map { swaps[it] ?: it }
+    }
+    paras.removeRange(k, to)
+    paras.addAll(k, b.paras)
+    val fresh = b.nodes.map { (swaps[it] ?: it) as HtmlText }
+    for (i in first ..< first + many) { places.remove(nodes[i]) }
+    for (i in first + many ..< starts.size) { starts[i] += by }
+    if (fresh.size == many) {
+      for (i in 0 ..< many) {
+        nodes[first + i] = fresh[i]
+        starts[first + i] = b.starts[i]
+        gaps[first + i] = b.gaps[i]
+      }
+    } else {
+      nodes.removeRange(first, first + many)
+      nodes.addAll(first, fresh)
+      starts.removeRange(first, first + many)
+      starts.addAll(first, b.starts)
+      gaps.removeRange(first, first + many)
+      gaps.addAll(first, b.gaps)
+    }
+    for (i in first ..< (fresh.size == many ? first + many : nodes.size)) { places[nodes[i]] = i }
+  }
+
+  // ---- What is kept ----
+
+  // `into`'s children from `from` to before `to` made as `now` is, those of them that are the same, or can be made
+  // so, staying the ones they were; gives which of the old ones is there for which new one.
+  private fun merge(into : HtmlElement, from : int, to : int, now : view List<HtmlNode>) : Map<HtmlNode, HtmlNode> {
+    val swaps : Map<HtmlNode, HtmlNode> = {:}
+    mergeInto(into, from, to, now, swaps)
+    return swaps
+  }
+  private fun mergeInto(into : HtmlElement, from : int, to : int, now : view List<HtmlNode>, swaps : Map<HtmlNode, HtmlNode>) {
+    val had = into.children[from ..< to].toList()
+    val most = Math.min(had.size, now.size)
+    var i = 0
+    while (i < most and same(had[i], now[i])) {
+      take(had[i], now[i], swaps)
+      i += 1
+    }
+    var j = 0
+    while (j < most - i and same(had[had.size - 1 - j], now[now.size - 1 - j])) {
+      take(had[had.size - 1 - j], now[now.size - 1 - j], swaps)
+      j += 1
+    }
+    var other = had.size != now.size
+    val made : List<HtmlNode> = []
+    for (k in i ..< now.size - j) {
+      val n = now[k]
+      val o = k < had.size - j ? had[k] : null
+      if (o is HtmlText and n is HtmlText) {
+        val t = o as HtmlText
+        if (t.text != (n as HtmlText).text) {
+          t.text = (n as HtmlText).text
+          touched.add(t to HtmlChange.words)
+        }
+      } else if (o is HtmlElement and n is HtmlElement and alike(o as HtmlElement, n as HtmlElement)) {
+        mergeInto(o as HtmlElement, 0, (o as HtmlElement).children.size, (n as HtmlElement).children, swaps)
+      } else {
+        other = true
+        made.add(n)
+        continue
+      }
+      swaps[n] = o!!
+      made.add(o!!)
+    }
+    if (!other) { return }
+    into.children.removeRange(from + i, to - j)
+    into.children.addAll(from + i, made)
+    touched.add(into to HtmlChange.children)
+  }
+  private fun take(old : HtmlNode, now : HtmlNode, swaps : Map<HtmlNode, HtmlNode>) {
+    swaps[now] = old
+    if (now is HtmlElement) {
+      val a = (old as HtmlElement).children
+      val b = (now as HtmlElement).children
+      for (k in 0 ..< b.size) { take(a[k], b[k], swaps) }
+    }
+  }
+  private fun alike(a : HtmlElement, b : HtmlElement) : bool => a.tag == b.tag and a.attributes == b.attributes
+  private fun same(a : HtmlNode, b : HtmlNode) : bool {
+    if (a is HtmlText and b is HtmlText) { return (a as HtmlText).text == (b as HtmlText).text }
+    if (!(a is HtmlElement and b is HtmlElement) or !alike(a as HtmlElement, b as HtmlElement)) { return false }
+    val x = (a as HtmlElement).children
+    val y = (b as HtmlElement).children
+    return x.size == y.size and (0 ..< x.size).all { same(x[it], y[it]) }
+  }
+
+  // ---- The pictures among the words ----
+
+  // The element of the picture at `offset`; null where there is none.
+  fun pictureAt(offset : int) : HtmlElement? {
+    if (doc.objectAt(offset) == null) { return null }
+    fun find(n : HtmlNode) : HtmlElement? {
+      if (!(n is HtmlElement)) { return null }
+      val e = n as HtmlElement
+      if (e.attributes[pictureTag] != null) { return offsetOf(e) == offset ? e : null }
+      for (c in e.children) {
+        val f = find(c)
+        if (f != null) { return f }
+      }
+      return null
+    }
+    for (kid in paras[paraAt(offset)].kids) {
+      val f = find(kid)
+      if (f != null) { return f }
+    }
+    return null
+  }
+  // Where in the document the picture `e` is; null for another element.
+  fun offsetOf(e : HtmlElement) : int? {
+    if (e.attributes[pictureTag] == null or e.children.isEmpty() or !(e.children[0] is HtmlText)) { return null }
+    val i = places[e.children[0] as HtmlText]
+    return i == null ? null : starts[i!!]
+  }
+}

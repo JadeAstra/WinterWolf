@@ -1,0 +1,361 @@
+// The HTML view's pages changed and drawn a part at a time: after a change only what it touches is laid out
+// again, and only what is in sight is drawn, each as if the whole page had been.
+import Jade.*
+
+// Quick (WW_TEST_QUICK=1, under GC stress, where the whole of it takes many minutes): fewer pages.
+val quick = Program.environment["WW_TEST_QUICK"] == "1"
+
+// ---- Any change, against the page laid out anew ----
+class Dice(var s : int) {
+  fun nextInt(n : int) : int {
+    s = (s * 1103515245 + 12345) % 2147483648
+    return (s / 65536) % n
+  }
+}
+val seed = 1
+val rnd = Dice(seed * 7919)
+val base = "body{margin:0} i{display:inline-block;width:30px;height:20px;vertical-align:top} b{display:block;height:10px} "
+val sheets = [
+  "",
+  "body{counter-reset:n} div{counter-increment:n} div::before{content:counter(n) \". \"} i::after{content:\"*\"}",
+  "div:first-child{padding:4px} b + i{width:50px} div:nth-child(even){background:#eee} :last-child{margin-bottom:3px} td:first-child{padding:5px}",
+  "ol{counter-reset:k} li::before{content:counter(k)} li{counter-increment:k} .x{overflow:hidden;border-radius:4px} .y{position:relative;top:4px} .z{position:absolute;right:0}",
+  ".x{color:#080;font-size:20px} .y b{height:15px} .z{float:left} .x .y{padding:6px} a:hover{color:red}",
+  ".x:hover{background:#ff0;color:#00f} div:hover::before{color:#f0f;content:\"=\"} div::before{content:\"-\"} a:hover *{color:red} .z p{font-size:8vh} .y{height:20vh;box-shadow:3px 3px 4px #000}",
+]
+val bits = ["<i></i>", "<b></b>", "<p>some words here</p>", "<ol><li>one</li><li>two</li></ol>", "<div style='float:right'>fl</div>", "words ", "<div style='display:flex'><i></i><p>in it</p></div>",
+            "<table><tr><td>a</td><td>b c</td></tr></table>", "<a href='#q'>link</a>", "<div style='position:absolute;top:3px'>abs</div>", "<div style='display:grid;grid-template-columns:auto 1fr'><i></i><b></b></div>", "<a href='#w'><div>block <span>link</span></div></a>"]
+val styles = ["", "margin:7px", "float:left", "width:60%", "display:flex", "position:relative;top:5px", "height:40px;overflow:hidden", "position:absolute;left:5px", "clear:both", "display:none", "padding:5%", "text-align:center", "display:inline-block", "position:sticky;top:3px", "opacity:.5"]
+fun <T> of(all : view List<T>) : T => all[rnd.nextInt(all.size)]
+fun shown(v : HtmlView, root : HtmlElement, w : int) : string {
+  val out = StringBuilder()
+  fun walk(e : HtmlElement) {
+    val r = v.rectOf(e, w)
+    out.append(r == null ? "- " : "${r!!.x},${r!!.y},${r!!.width},${r!!.height} ")
+    for (k in e.children) { if (k is HtmlElement) { walk(k as HtmlElement) } }
+  }
+  walk(root)
+  return out.toString()
+}
+val all = Json.read<List<List<string>>>(FilePath("data/html_boxes.json").readText())
+{
+  var checks = 0
+  var wrong = 0
+  for (p in 0 ..< all.size) {
+    if (p % (quick ? 183 : 4) != 1) { continue }
+    val c = all[p]
+    val sheet = base + c[1] + sheets[(p + seed) % sheets.size]
+    val root = Html.parse("<body>${c[2]}</body>")
+    val v = HtmlView(root, sheet, viewportWidth = 400)
+    v.viewportHeight = 300
+    val comp = Component(v)
+    comp.record(400, 300)
+    val done : List<string> = []
+    for (k in 0 ..< 4) {
+      val els = root.elements()
+      if (els.isEmpty()) { break }
+      val e = of(els)
+      val how = rnd.nextInt(6)
+      if (how == 0) {
+        val texts = root.texts()
+        if (texts.isEmpty()) { continue }
+        val t = of(texts)
+        t.text = rnd.nextInt(5) == 0 ? "" : t.text + of([" more", "x", " and a good many words more of it"])
+        done.add("words of a ${t.text.size}")
+        v.changed(t, HtmlChange.words)
+      } else if (how == 1 or how == 2) {
+        val made = Html.parse(of(bits))
+        val at = rnd.nextInt(e.children.size + 1)
+        var n = 0
+        for (kid in made.children) {
+          e.children.add(at + n, kid)
+          n += 1
+        }
+        done.add("$n put in ${e.tag} at $at")
+        v.changed(e, HtmlChange.children)
+      } else if (how == 3 and e.children.isNotEmpty()) {
+        val at = rnd.nextInt(e.children.size)
+        e.children.removeAt(at)
+        done.add("taken from ${e.tag} at $at")
+        v.changed(e, HtmlChange.children)
+      } else if (how == 4) {
+        e.attributes["class"] = of(["x", "y", "z", "x y", ""])
+        done.add("class of ${e.tag} ${e.attributes["class"]}")
+        v.changed(e)
+      } else {
+        val s = of(styles)
+        e.attributes["style"] = (rnd.nextInt(2) == 0 ? "" : (e.attributes["style"] ?: "") + ";") + s
+        done.add("style of ${e.tag} $s")
+        v.changed(e)
+      }
+      val w = of([400, 400, 400, 300])
+      if (rnd.nextInt(3) == 0) { v.heightForWidth(250) }
+      if (rnd.nextInt(8) == 0) { v.viewportHeight = of([300, 200]) }
+      val same = HtmlView(root, sheet, viewportWidth = 400)
+      same.viewportHeight = v.viewportHeight
+      checks += 1
+      val h1 = v.heightForWidth(w)
+      val h2 = same.heightForWidth(w)
+      val a = shown(v, root, w)
+      val b = shown(same, root, w)
+      // The pointer somewhere over both.
+      val over = Event.Hover(rnd.nextInt(w), rnd.nextInt(Math.max(1, Math.min(h1, 200))))
+      v.onEvent(over)
+      same.onEvent(over)
+      val da = comp.record(w, 1200).map { "$it" }.join("\n")
+      val db = Component(same).record(w, 1200).map { "$it" }.join("\n")
+      if (h1 != h2 or a != b or da != db) {
+        wrong += 1
+        if (wrong <= 3) {
+          println("page $p (${c[0]}) sheet ${(p + seed) % sheets.size}, w $w, h $h1 $h2, boxes ${a == b}, drawn ${da == db}: ${done.join("; ")}")
+          println("  ${Html.write(root)[..< Math.min(500, Html.write(root).size)]}")
+          if (a != b) { println("  kept $a\n  new  $b") } else {
+            val x = da.split("\n")
+            val y = db.split("\n")
+            val i = (0 ..< Math.min(x.size, y.size)).firstOrNull { x[it] != y[it] } ?: -1
+            println("  ${x.size} ${y.size} at $i ${i < 0 ? "" : x[i]} | ${i < 0 ? "" : y[i]}")
+          }
+        }
+        break
+      }
+    }
+  }
+  println(wrong, checks > (quick ? 3 : 400))                    // expect: 0 true
+}
+
+// ---- A strip of a page, against the page drawn whole ----
+val looks = [
+  "",
+  "i{box-shadow:0 12px 6px #f00;background:#cde} b{outline:3px solid #00f;outline-offset:5px} div{border:1px solid #888}",
+  "i{background:#acf;opacity:.5} b{background:#fc8} div{background:rgba(0,80,0,.1);filter:blur(1px)}",
+  "div{position:relative;z-index:1;background:#eef} i{position:relative;top:-15px;background:#c44;z-index:-1} b{background:#4a4}",
+  "div{overflow:hidden;border-radius:9px;background:#dfe} i{background:#36c;box-shadow:0 0 9px 3px #000} td{backdrop-filter:blur(3px);background:rgba(255,0,0,.2)}",
+]
+{
+  var pages = 0
+  var wrong = 0
+  for (i in 0 ..< all.size) {
+    if (i % (quick ? 183 : 3) != 1) { continue }
+    val c = all[i]
+    val v = HtmlView("<body>${c[2]}</body>", "body{margin:0} i{display:inline-block;width:30px;height:20px;vertical-align:top} b{display:block;height:10px} " + c[1] + looks[(i / 3) % looks.size], viewportWidth = 400)
+    v.viewportHeight = 300
+    if (i % 2 == 0) { v.scrollTop = 25 }
+    val h = Math.min(400, v.heightForWidth(400) + 30)
+    val whole = Image(400, h)
+    v.paint(whole.canvas())
+    pages += 1
+    var y = 0
+    while (y < h) {
+      val part = Image(400, h)
+      val tall = Math.min(17, h - y)
+      v.paint(part.canvas().clipped(0, y, 400, tall))
+      var bad = 0
+      for (yy in y ..< y + tall) { for (x in 0 ..< 400 step 3) { if (part[x, yy] != whole[x, yy]) { bad += 1 } } }
+      if (bad > 0) {
+        wrong += 1
+        if (wrong < 4) { println("${c[0]} look ${(i / 3) % looks.size} strip $y: $bad pixels") }
+      }
+      y += 17 * 3 + 1
+    }
+  }
+  println(wrong, pages > (quick ? 1 : 150))                      // expect: 0 true
+}
+
+// ---- One change at a time ----
+fun view(html : string, css : string = "") : Pair<HtmlElement, HtmlView> {
+  val root = Html.parse("<body>$html</body>")
+  return root to HtmlView(root, base + css)
+}
+fun words(v : HtmlView, w : int = 400, h : int = 400) : List<string> =>
+  Component(v).record(w, h).filter { it is DrawOp.Text }.map { (it as DrawOp.Text).text }.filter { it.trim() != "" }
+fun at(v : HtmlView, e : HtmlElement, w : int = 400) : string => v.rectOf(e, w)!!.run { "$x,$y,$width,$height" }
+
+// A text's words; an element put in; one taken out; a class. What is below moves.
+{
+  val (root, v) = view("<p>one</p><p>two</p><b></b>", "p { margin: 0; line-height: 20px } .big { line-height: 50px }")
+  val b = root.elements("b")[0]
+  val p = root.elements("p")
+  println(at(v, b))                                              // expect: 0,40,400,10
+  (p[0].children[0] as HtmlText).text = "one " + "word ".repeat(200)
+  v.changed(p[0].children[0], HtmlChange.words)
+  println(v.rectOf(b, 400)!!.y > 60, words(v)[0])                // expect: true one
+  (p[0].children[0] as HtmlText).text = "1"
+  v.changed(p[0].children[0], HtmlChange.words)
+  val more = HtmlElement("p")
+  more.children.add(HtmlText("three"))
+  root.children.add(1, more)
+  v.changed(root, HtmlChange.children)
+  println(at(v, b), words(v))                                    // expect: 0,60,400,10 ["1", "three", "two"]
+  p[1].attributes["class"] = "big"
+  v.changed(p[1])
+  println(at(v, b))                                              // expect: 0,90,400,10
+  root.children.removeAt(0)
+  v.changed(root, HtmlChange.children)
+  println(at(v, b), words(v))                                    // expect: 0,70,400,10 ["three", "two"]
+}
+// A list's numbers, a counter's and :last-child go on to what itself did not change.
+{
+  val (root, v) = view("<ol><li>a</li><li>b</li></ol><h2>c</h2><h2>d</h2>", "h2::before { content: counter(n) } h2 { counter-increment: n } li:last-child { height: 70px }")
+  println(words(v), v.rectOf(root.elements("li")[1], 400)!!.height)      // expect: ["1.", "a", "2.", "b", "1", "c", "2", "d"] 70
+  val li = HtmlElement("li")
+  li.children.add(HtmlText("new"))
+  root.elements("ol")[0].children.add(0, li)
+  v.changed(root.elements("ol")[0], HtmlChange.children)
+  val h = HtmlElement("h2")
+  h.children.add(HtmlText("e"))
+  root.children.add(1, h)
+  v.changed(root, HtmlChange.children)
+  println(words(v))                                              // expect: ["1.", "new", "2.", "a", "3.", "b", "1", "e", "2", "c", "3", "d"]
+  root.elements("ol")[0].attributes["start"] = "5"
+  v.changed(root.elements("ol")[0])
+  println(words(v).take(4))                                      // expect: ["5.", "new", "6.", "a"]
+  root.elements("ol")[0].children.removeAt(2)
+  v.changed(root.elements("ol")[0], HtmlChange.children)
+  println(v.rectOf(root.elements("li")[1], 400)!!.height)        // expect: 70
+}
+// What a node moved elsewhere looks like is of where it is now; and the page's own class.
+{
+  val (root, v) = view("<div class=\"r\"><p>x</p></div><div class=\"s\"></div>", ".r { color: #f00 } .s { color: #00f; padding-left: 30px } .dark { color: #0f0 }")
+  fun ink() : Color => Component(v).record(400, 100).filter { it is DrawOp.Text }.map { (it as DrawOp.Text).color }[0]
+  val p = root.elements("p")[0]
+  val (r, s) = root.elements("div")[0] to root.elements("div")[1]
+  println(ink() == Color(255, 0, 0))                             // expect: true
+  r.children.clear()
+  s.children.add(p)
+  v.changed(r, HtmlChange.children)
+  v.changed(s, HtmlChange.children)
+  println(ink() == Color(0, 0, 255), v.rectOf(p, 400)!!.x)       // expect: true 30
+  s.attributes.remove("class")
+  root.attributes["class"] = "dark"
+  v.changed(s)
+  v.changed(root)
+  println(ink() == Color(0, 255, 0), v.rectOf(p, 400)!!.x)       // expect: true 0
+}
+// Measured at another width meanwhile, the page shown stays as it is.
+{
+  val (root, v) = view("<div style=\"width:200px\"><p>some words</p><i></i></div><p>more</p><div style=\"float:right;width:90px\"><p>in a float</p></div>")
+  val c = Component(v)
+  val was = c.record(400, 300).map { "$it" }
+  val h = v.heightForWidth(230)
+  println(c.record(400, 300).map { "$it" } == was, v.heightForWidth(230) == h, c.record(230, 300).map { "$it" } != was, c.record(400, 300).map { "$it" } == was)   // expect: true true true true
+}
+// What is said by the window's height is said again when that changes.
+{
+  val (root, v) = view("<p>x</p><b></b>", "p { font-size: 10vh; line-height: 1; margin: 0 }")
+  v.viewportHeight = 200
+  print(at(v, root.elements("b")[0]), "")
+  v.viewportHeight = 400
+  println(at(v, root.elements("b")[0]))                          // expect: 0,20,400,10 0,40,400,10
+}
+// A link given another address, and what is in it unchanged, goes there.
+{
+  val (root, v) = view("<a href=\"#one\"><div><p>words</p></div></a><p>more</p>", "a { display: block }")
+  Component(v).record(400, 100)
+  print(v.linkAt(5, 25), "")
+  root.elements("a")[0].attributes["href"] = "#two"
+  v.changed(root.elements("a")[0])
+  Component(v).record(400, 100)
+  println(v.linkAt(5, 25))                                       // expect: #one #two
+}
+// Measured at another width, what is in it is as wide as it was, and is where a page laid out there has it:
+// its floats, what is placed in it, and its shares of the width.
+{
+  fun same(html : string, css : string = "") : bool {
+    val (root, v) = view(html, css)
+    val c = Component(v)
+    val at400 = c.record(400, 300).map { "$it" }
+    val h = v.heightForWidth(230)
+    val stays = c.record(400, 300).map { "$it" } == at400
+    val one = HtmlView(root, base + css)
+    val at230 = c.record(230, 300).map { "$it" }
+    return stays and one.heightForWidth(230) == h and at230 == Component(one).record(230, 300).map { "$it" }
+  }
+  println(same("<section style=\"width:200px;margin-left:9px\"><div style=\"margin-left:7px\"><i style=\"float:left;height:60px;background:red\"></i>text</div><p>beside it</p></section>"),
+          same("<section style=\"width:200px;margin-left:9px;position:relative\"><div style=\"margin-left:7px\"><b style=\"position:absolute;right:0;bottom:0;width:9px;background:red\"></b>text</div><p>more</p></section>"),
+          same("<section style=\"width:200px;display:flex\"><div style=\"margin-left:7px;border:2px solid\"><p>in <i style=\"background:red\"></i></p></div><div style=\"height:80px\"></div></section>"),
+          same("<div class=\"s\"><p>one</p></div><div class=\"s\"><p>two</p></div>", ".s { margin-left: 10%; padding-right: 20%; background: #eee }"),
+          same("<div style=\"width:50%\"><div class=\"s\">x</div></div>", ".s { padding-left: 10%; border: 1px solid }"))      // expect: true true true true true
+}
+// A float in a block kept, moved along with it, and what flows beside it.
+{
+  val (root, v) = view("<div style=\"padding-left:20px\"><p>x</p><div><i style=\"float:left;height:40px\"></i></div><span>beside</span></div>", "p { margin: 0; line-height: 20px }")
+  val span = root.elements("span")[0]
+  print(v.rectOf(span, 400)!!.x, v.rectOf(root.elements("i")[0], 400)!!.y, "")
+  (root.elements("p")[0].children[0] as HtmlText).text = "x " + "word ".repeat(100)
+  v.changed(root.elements("p")[0].children[0], HtmlChange.words)
+  println(v.rectOf(span, 400)!!.x, v.rectOf(root.elements("i")[0], 400)!!.y > 40)             // expect: 50 20 50 true
+}
+// One as wide as its words is as wide as its number, which one put in before it makes longer.
+{
+  val (root, v) = view("<p></p>".repeat(8) + "<div style=\"float:left\"><span></span></div>", "p, span { counter-increment: n } span::before { content: counter(n) }")
+  val d = root.elements("div")[0]
+  val w = v.rectOf(d, 400)!!.width
+  root.children.add(0, HtmlElement("p"))
+  v.changed(root, HtmlChange.children)
+  println(v.rectOf(d, 400)!!.width == 2 * w, words(v))           // expect: true ["10"]
+}
+// A box that hides what is past its edge hides nothing of what comes after it.
+{
+  val (root, v) = view("<p>before</p><div style=\"overflow:hidden;height:10px;border:4px solid #888;border-radius:16px;background:#fff\"><b style=\"height:50px;background:#f00\"></b></div><p>after</p>", "p { margin: 0; line-height: 20px }")
+  val img = Image(400, 80)
+  v.paint(img.canvas())
+  println(words(v))                                              // expect: ["before", "after"]
+  println((40 ..< 60).any { y -> (0 ..< 40).any { x -> img[x, y] == Color(0x22, 0x26, 0x2A) } })       // expect: true
+  // Its corner is round inside its border too.
+  println(img[200, 25] == Color(255, 0, 0), img[5, 24] == Color(255, 0, 0), (40 ..< 58).any { y -> (0 ..< 40).any { x -> img[x, y].red < 128 } })      // expect: true false true
+}
+{
+  val (root, v) = view("<div style=\"overflow:hidden;height:60px;border:4px solid #888;border-radius:16px\"><b style=\"display:block;height:60px;background:#f00\"></b></div>", "")
+  val img = Image(400, 80)
+  v.paint(img.canvas())
+  println(img[8, 8] == Color(255, 0, 0), img[5, 5] == Color(255, 0, 0))        // expect: true false
+}
+// A list's markers stand half a letter's height before its words, however long their number is.
+{
+  val (root, v) = view("<ol start=\"99\"><li>a</li><li>b</li></ol>", "ol { font-size: 20px; padding-left: 60px }")
+  val ts = Component(v).record(400, 200).filter { it is DrawOp.Text }.map { it as DrawOp.Text }
+  println(ts.map { it.text }, ts[0].x > ts[2].x, ts[2].x > 0 and ts[2].x < 40, ts[1].x == ts[3].x)      // expect: ["99.", "a", "100.", "b"] true true true
+}
+// Words and what is drawn round them reach far past a line made thin: each part of the page has its share of them.
+{
+  val made = [
+    "<p>gÅy</p>", "<p>a <code>gÅ</code> b</p>", "<p>a<sup>gÅ</sup><sub>gÅ</sub></p>", "<p>a <ruby>gÅ<rt>xx</rt></ruby></p>", "<p>a <em>gÅ</em></p>", "<ol><li>gÅ</li></ol>",
+    "<p>a <big>gÅ</big></p>", "<p>a <u>gÅ</u> <s>x</s></p>", "<p>a <q>gÅ</q></p>",
+  ]
+  val css = "body { line-height: 1px; padding: 40px } p { margin: 0 } big { font-size: 40px } code { padding: 12px; border: 3px solid #f00; background: #cdf } em { text-emphasis: triangle #f00 } ol { font-size: 24px; margin: 0 } u { text-decoration: underline overline } q { text-shadow: 0 9px 2px #f00, 0 -12px 0 #00f }"
+  val wrong = []
+  for (html in made) {
+    val v = HtmlView("<body>$html</body>", css)
+    val h = 100
+    val whole = Image(200, h)
+    v.heightForWidth(200)
+    v.paint(whole.canvas())
+    var bad = false
+    for (y in 0 ..< h step 3) {
+      val part = Image(200, h)
+      v.paint(part.canvas().clipped(0, y, 200, 3))
+      for (yy in y ..< Math.min(h, y + 3)) { for (x in 0 ..< 200) { if (part[x, yy] != whole[x, yy]) { bad = true } } }
+    }
+    if (bad) { wrong.add(html) }
+  }
+  println(wrong)                                                 // expect: []
+}
+// A long page: what is drawn of it is what is seen, and a letter typed in it is no new layout of it all.
+{
+  val n = quick ? 40 : 600
+  val (root, v) = view((1 .. n).map { "<p>Paragraph $it has <code>some</code> words, enough of them to be broken into more than one line where it stands.</p>" }.join(""))
+  val t0 = Native.nanoTime()
+  val h = v.heightForWidth(400)
+  val first = Native.nanoTime() - t0
+  val t = root.texts()[n]
+  t.text = t.text + "x"
+  v.changed(t, HtmlChange.words)
+  val t1 = Native.nanoTime()
+  v.heightForWidth(400)
+  val again = Native.nanoTime() - t1
+  println(again * 4 < first or quick, h > n * 40, words(v, 400, 200).size < 80)     // expect: true true true
+  // A long list is numbered, and each item found among the others, in one go.
+  val (list, w) = view("<ol>" + "<li>x</li>".repeat(quick ? 30 : 3000) + "</ol>")
+  val t2 = Native.nanoTime()
+  println(w.heightForWidth(400) > (quick ? 400 : 40000), (Native.nanoTime() - t2) / 1000000 < 8000 or quick)     // expect: true true
+}

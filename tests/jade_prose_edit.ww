@@ -1,0 +1,288 @@
+// A ProseView, its second tests (jade_prose_view.ww has the first): undo, formatting, the clipboard, links and
+// looking for a text.
+import Jade.*
+
+fun at(v : ProseView, w : int = 400, h : int = 400) : Pair<ProseView, Component> {
+  val c = Component(v)
+  v.model.setFocused(true)
+  c.record(w, h)
+  return v to c
+}
+fun view(html : string, w : int = 400, css : string = proseCss()) : Pair<ProseView, Component> => at(ProseView(html, css), w)
+fun texts(ops : List<DrawOp>) : List<DrawOp.Text> => ops.filter { it is DrawOp.Text }.map { it as DrawOp.Text }
+fun drawn(html : string, css : string = proseCss(), w : int = 400) : List<DrawOp.Text> => texts(Component(ProseView(html, css)).record(w, 600))
+fun rects(ops : List<DrawOp>, color : Color) : List<DrawOp.Rect> => ops.filter { it is DrawOp.Rect and (it as DrawOp.Rect).color == color }.map { it as DrawOp.Rect }
+fun key(c : Component, k : Key, shift : bool = false, ctrl : bool = false) { c.dispatch(Event.KeyPress(k, shift, ctrl)) }
+fun type(c : Component, s : string) { for (ch in s) { c.dispatch(Event.KeyType(ch.toString())) } }
+fun does(c : Component, k : EditCommand) { c.dispatch(Event.Shortcut(k)) }
+fun click(v : ProseView, c : Component, offset : int, clicks : int = 1, shift : bool = false, ctrl : bool = false) {
+  val r = v.caretAt(offset)!!
+  c.dispatch(Event.Click(r.x + 2, r.y + r.height / 2, clicks, shift, ctrl))
+}
+fun drag(v : ProseView, c : Component, offset : int) {
+  val r = v.caretAt(offset)!!
+  c.dispatch(Event.Drag(r.x + 2, r.y + r.height / 2))
+}
+fun shown(v : ProseView) : string => v.prose.text().replace("\n", "/").replace("\u{2028}", "|").replace("\u{FFFC}", "@")
+Jade.clipboard = MemoryClipboard()
+val quick = Program.environment["WW_TEST_QUICK"] != null        // the collector's stress: less of what is only much
+
+// ---- Undo (JadeProseUndoTest) ----
+// typingCanBeUndoneAndRedone, deleteIsUndoable, oneUndoTakesBackARunOfTyping
+{
+  val (v, c) = view("<p>x</p>")
+  key(c, Key.end)
+  type(c, "hello")
+  key(c, Key.home)
+  type(c, "AB")
+  key(c, Key.delete)
+  key(c, Key.delete)
+  val all = [v.prose.text()]
+  while (v.canUndo) {
+    does(c, EditCommand.undo)
+    all.add(v.prose.text() + "^${v.caret}")
+  }
+  println(all)                                                   // expect: ["ABello", "ABxhello^2", "xhello^0", "x^1"]
+  does(c, EditCommand.redo)
+  does(c, EditCommand.redo)
+  print(v.prose.text(), v.caret, v.canRedo, "")
+  type(c, "!")
+  println(v.prose.text(), v.canRedo)                             // expect: ABxhello 2 true AB!xhello false
+}
+// Formatting, lists, pictures and what a program changes are undone as typing is, the selection back as it was.
+{
+  val (v, c) = view("<h2>Title</h2><p>some words here</p>")
+  val html = v.toHtml()
+  v.select(6, 10)
+  v.toggleBold()
+  v.setColor(Color(0x11, 0x22, 0x33))
+  v.setLink("https://example.com/a?b=1&c=\"2\"")
+  v.toggleList(true)
+  v.setAlign("center")
+  v.setCaretParaId("here")
+  v.insertObject("<img src=\"a.png\">")
+  v.prose.insert(0, "New ", InlineStyle(italic = true))
+  v.edit { p ->
+    p.delete(0, 2)
+    p.applyHeading(0, 1, 1)
+  }
+  println(v.toHtml())                                            // expect: <h1><i>w </i>Title</h1><ol><li id="here" style="text-align:center"><img src="a.png"> words here</li></ol>
+  val was = v.toHtml()
+  var n = 0
+  while (v.canUndo) {
+    v.undo()
+    n += 1
+    if (n == 3) { print(v.selectedText(), "") }
+  }
+  println(n, v.toHtml() == html, v.selectedText())               // expect: some 9 true some
+  while (v.canRedo) { v.redo() }
+  println(v.toHtml() == was)                                     // expect: true
+}
+// No more is kept than the last 200 steps.
+if (quick) { println(200, 50) } else {
+  val (v, c) = view("<p></p>")
+  for (k in 0 ..< 250) { v.edit { it.insert(it.length, "a", InlineStyle()) } }
+  var n = 0
+  while (v.canUndo) {
+    v.undo()
+    n += 1
+  }
+  println(n, v.prose.length)                                     // expect: 200 50
+}
+// A caret after a change made elsewhere in the text moves with its words.
+{
+  val (v, c) = view("<p>one two three</p>")
+  v.select(4, 7)
+  v.prose.insert(0, "zero ", InlineStyle())
+  print(v.selectedText(), "")
+  v.prose.delete(13, 18)
+  print(v.selectedText(), "")
+  v.prose.delete(7, 11)
+  println(v.selectedText(), v.caret)                             // expect: two two o 8
+}
+
+// ---- Formatting (JadeProseFormatTest) ----
+{
+  // boldItalicUnderlineWrapTheSelection, toggleBoldOffRemovesIt, italicTogglesOffAgain, inlineCodeWrapsAndUnwrapsTheSelection
+  val (v, c) = view("<p>hello world</p>")
+  val blue = Color(1, 2, 3)
+  for (f in [{ v.toggleBold() }, { v.toggleItalic() }, { v.toggleUnderline() }, { v.toggleCode() }, { v.setLink("#x") }, { v.setColor(blue) }]) {
+    v.select(6, 11)
+    f()
+    print(v.toHtml()[9 ..], "")
+    f()
+    if (v.toHtml().contains("href")) { v.setLink(null) }
+    if (v.toHtml().contains("font")) { v.setColor(null) }
+    println(v.toHtml() == "<p>hello world</p>")
+  }
+  // expect: <b>world</b></p> true
+  // expect: <i>world</i></p> true
+  // expect: <u>world</u></p> true
+  // expect: <code>world</code></p> true
+  // expect: <a href="#x">world</a></p> true
+  // expect: <font color="#010203">world</font></p> true
+}
+// everyHeadingLevelAndBackToAParagraph, alignmentSetsAnInlineTextAlignStyle
+{
+  val (v, c) = view("<p>Title</p>")
+  val all : List<string> = []
+  for (h in [1, 2, 3, 4, 5, 6, 0]) {
+    v.setHeading(h)
+    all.add(v.toHtml())
+  }
+  println(all.map { it[..< 4] }.join(""))                        // expect: <h1><h2><h3><h4><h5><h6><p>T
+  v.setAlign("center")
+  print(v.toHtml(), "")
+  v.setAlign(null)
+  println(v.toHtml())                                            // expect: <p style="text-align:center">Title</p> <p>Title</p>
+}
+// bulletListWrapsTheParagraphsAndTogglesOff, numberedListIsOrderedAndNumbered
+{
+  val (v, c) = view("<p>one</p><p>two</p>")
+  v.model.selectAll()
+  v.toggleList(false)
+  print(v.toHtml(), "")
+  v.toggleList(true)
+  println(v.toHtml(), texts(c.record(400, 200)).map { it.text }) // expect: <ul><li>one</li><li>two</li></ul> <ol><li>one</li><li>two</li></ol> ["1.", "one", "2.", "two"]
+  v.toggleList(true)
+  println(v.toHtml())                                            // expect: <p>one</p><p>two</p>
+}
+// underlineRendersAndToggles
+{
+  val (v, c) = view("<p>plain words</p>")
+  v.select(6, 11)
+  v.toggleUnderline()
+  v.caretTo(0)
+  val r = rects(c.record(400, 100), ProsePalette.light.ink).filter { it.w > 5 }
+  println(r.size, r[0].x == v.caretAt(6)!!.x, r[0].x + r[0].w == v.caretAt(11)!!.x)                  // expect: 1 true true
+}
+// The paragraph the caret is in, at its end too; its anchor; whether it has words.
+{
+  val (v, c) = view("<h2 id=\"a\">Head</h2><p></p><p id=\"b\">text</p>")
+  println([0, 4, 5, 6, 10].map {
+    v.caretTo(it)
+    "${v.caretParaStyle().heading} ${v.caretParaStyle().id} ${v.caretParagraphHasText()}"
+  })                                                             // expect: ["2 a true", "2 a true", "0 null false", "0 b true", "0 b true"]
+  v.setCaretParaId(null)
+  println(v.toHtml())                                            // expect: <h2 id="a">Head</h2><p></p><p>text</p>
+}
+
+// ---- The clipboard ----
+// selectAllCopyCutAndPaste, copyPutsTheSelectionOnTheClipboard
+{
+  val (v, c) = view("<p>abc<br>d</p><p>e</p>")
+  does(c, EditCommand.selectAll)
+  does(c, EditCommand.copy)
+  print(Json.write(Jade.clipboard.paste()!!.text), "")
+  does(c, EditCommand.cut)
+  print(v.toHtml(), "")
+  does(c, EditCommand.paste)
+  println(v.toHtml())                                            // expect: "abc\nd\ne" <p></p> <p>abc</p><p>d</p><p>e</p>
+  type(c, "f")
+  v.undo()
+  print(v.toHtml().size, "")
+  v.undo()
+  println(v.toHtml())                                            // expect: 26 <p></p>
+}
+// aParagraphsMenuHasTheClipboardThenItsStyles, aRightClickInTheSelectionKeepsItForCut
+{
+  val (v, c) = view("<p>alpha beta gamma</p>")
+  fun menu(offset : int) : List<string> {
+    val r = v.caretAt(offset)!!
+    c.dispatch(Event.Context(r.x + 1, r.y + 5))
+    return v.contextMenu().map { it.label }
+  }
+  println(menu(8), v.caret)                                      // expect: ["Cut", "Copy", "Paste", "Select All", "Normal Text", "Heading 1", "Heading 2", "Heading 3", "Bulleted List", "Numbered List"] 8
+  fun choose(label : string) { v.contextMenu().first { it.label == label }.onClick() }
+  println(v.contextMenu()[0].enabled, v.contextMenu()[2].enabled)                                   // expect: false true
+  v.select(6, 10)
+  menu(8)
+  choose("Cut")
+  print(Jade.clipboard.paste()!!.text, v.prose.text(), "")
+  v.select(0, 3)
+  menu(9)
+  print(v.model.hasSelection, v.caret, "")
+  menu(0)
+  choose("Paste")
+  println(v.prose.text())                                        // expect: beta alpha  gamma false 9 betaalpha  gamma
+  choose("Heading 2")
+  choose("Bulleted List")
+  println(v.toHtml())                                            // expect: <ul><li>betaalpha  gamma</li></ul>
+}
+
+// ---- Links ----
+// aClickReportsALinkAndCtrlClickOrDoubleClickFollowsIt, clickingReportsTheLinkHref
+{
+  val (v, c) = view("<p>see <a href=\"#map\">the map</a> here</p>")
+  val said : List<string> = []
+  v.onLinkClick = { said.add("at $it") }
+  v.onLinkActivate = { said.add("go $it") }
+  click(v, c, 6)
+  print(said, v.caret, "")
+  click(v, c, 6, 1, false, true)
+  click(v, c, 6, 2)
+  click(v, c, 1)
+  println(said)                                                  // expect: ["at #map"] 6 ["at #map", "at #map", "go #map", "at #map", "go #map"]
+  val r = v.caretAt(6)!!
+  print(v.cursorAt(r.x + 1, r.y + 5), "")
+  Jade.shortcutDown = true
+  print(v.cursorAt(r.x + 1, r.y + 5), v.cursorAt(2, r.y + 5), "")
+  Jade.shortcutDown = false
+  println(v.linkAt(r.x + 1, r.y + 5), v.linkAt(2, r.y + 5))      // expect: text hand text #map null
+}
+// cursorOverAnEmptyParagraphDoesNotThrow
+{
+  val (v, c) = view("<p></p>")
+  println(v.linkAt(5, 20), v.cursorAt(5, 20), v.offsetAt(5, 20)) // expect: null text 0
+}
+
+// ---- Looking for a text (JadeProseFindTest) ----
+{
+  // countsOccurrences, highlightsMatchesAmber, emptyQueryHighlightsNothing, theFoundTextIsDrawnOverItsWash
+  val (v, c) = view("<p>first paragraph here</p><p>alpha <b>be</b>ta gamma Alpha</p>")
+  print(v.countMatches("alpha"), v.countMatches("alpha", false), v.countMatches(""), "")
+  v.highlightQuery = "alpha"
+  print(rects(c.record(400, 200), v.highlightColor).size, "")
+  v.highlightQuery = "beta"
+  val ops = c.record(400, 200)
+  val wash = rects(ops, v.highlightColor)
+  val k = ops.indexOf(wash[0])
+  println(wash.size, wash[0].x == v.caretAt(27)!!.x, wash[0].x + wash[0].w == v.caretAt(31)!!.x, texts(ops[k ..]).map { it.text })   // expect: 2 1 0 2 1 true true ["be", "ta"]
+  v.highlightQuery = ""
+  println(rects(c.record(400, 200), v.highlightColor).size)      // expect: 0
+}
+// replaceAllPreservesStyleAndReturnsCount, as one step, the caret staying by its words
+{
+  val (v, c) = view("<p>a <b>cat</b> and a cat here</p>")
+  v.select(16, 20)
+  println(v.replaceAll("cat", "hound"), v.toHtml(), v.selectedText() + ";", v.replaceAll("cow", "x"))   // expect: 2 <p>a <b>hound</b> and a hound here</p> here; 0
+  v.undo()
+  println(v.toHtml(), v.canUndo)                                 // expect: <p>a <b>cat</b> and a cat here</p> false
+}
+{
+  // A caret inside a word that is replaced by a shorter one is at its end; formatting with nothing selected does nothing.
+  val (v, c) = view("<p>a cat and cat</p>")
+  v.caretTo(4)
+  v.replaceAll("cat", "x")
+  print(v.caret, "")
+  v.undo()
+  v.toggleBold()
+  v.toggleItalic()
+  v.toggleUnderline()
+  v.toggleCode()
+  v.setLink("#a")
+  v.setColor(Color(1, 2, 3))
+  println(v.toHtml(), v.canUndo)                                 // expect: 3 <p>a cat and cat</p> false
+  // What an input method composes is kept, and is a step of its own, before anything else is done.
+  v.caretTo(1)
+  v.model.compose("ka", 2)
+  v.setHeading(1)
+  print(v.model.composing == null, v.toHtml(), "")
+  v.undo()
+  v.model.compose("ki", 2)
+  v.undo()
+  println(v.model.composing == null, v.toHtml())                 // expect: true <h1>aka cat and cat</h1> true <p>aka cat and cat</p>
+  v.tabWidth = -1
+  key(c, Key.tab)
+  println(v.prose.length)                                        // expect: 15
+}

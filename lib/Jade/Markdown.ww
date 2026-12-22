@@ -1,0 +1,350 @@
+// Markdown as HTML, to be shown by an HtmlView: a chat's words, a help page. (JadeUI: Markdown.kt.)
+//
+//   markdownView("# Title\n\nSome **bold** words, and a [link](https://example.org).")
+//
+// What it reads is what is written most: headings (#), paragraphs, fenced code, quotes, lists with bullets or
+// numbers and lists in them, tables, rules, and in a line **bold**, *italic*, ~~struck~~, `code`,
+// [links](to) and ![pictures](of). HTML in it is shown as it is written, never taken for elements.
+
+// A run of *, _ or ~ in a line: how many are left of it, and the elements they end and begin.
+private class MarkdownMark(val mark : char, var count : int, val at : int, val opens : bool, val closes : bool) {
+  val long = count
+  var opening = ""
+  var closing = ""
+}
+
+object Markdown {
+  private val rule = Regex("\\s*(-(\\s*-){2,}|\\*(\\s*\\*){2,}|_(\\s*_){2,})\\s*")
+  private val heading = Regex("(#{1,6})\\s+(.*?)(\\s+#+)?\\s*")
+  private val item = Regex("(\\s*)([-*+]|\\d{1,9}[.)])(\\s+(.*))?")
+  private val fence = Regex("\\s{0,3}(```+|~~~+)\\s*([^\\s`]*).*")
+  private val columns = Regex("\\s*\\|?\\s*:?-+:?\\s*(\\|\\s*:?-+:?\\s*)*\\|?\\s*")
+
+  // `md` as a <div> of HTML.
+  fun toHtml(md : string) : string => "<div>" + blocks(md.replace("\r\n", "\n").replace('\t'.toString(), "    ").split("\n"), false) + "</div>"
+
+  // Lines as blocks; `tight`, a paragraph is words alone: that of a list whose items have no line between them.
+  private fun blocks(lines : view List<string>, tight : bool) : string {
+    val out = StringBuilder()
+    var i = 0
+    while (i < lines.size) {
+      val line = lines[i]
+      if (line.isBlank()) {
+        i += 1
+        continue
+      }
+      val f = fence.matchEntire(line)
+      if (f != null) {
+        val mark = f!!.groups[1]!!.value
+        val code = []
+        i += 1
+        while (i < lines.size and !(lines[i].trim().startsWith(mark) and lines[i].trim().all { it == mark[0] })) {
+          code.add(lines[i])
+          i += 1
+        }
+        i += 1
+        val language = f!!.groups[2]?.value ?: ""
+        out.append("<pre><code" + (language == "" ? "" : " class=\"language-${quoted(language)}\"") + ">" + escape(code.join("\n")) + "</code></pre>")
+        continue
+      }
+      if (rule.matches(line)) {
+        out.append("<hr>")
+        i += 1
+        continue
+      }
+      val h = heading.matchEntire(line)
+      if (h != null) {
+        val n = h!!.groups[1]!!.value.size
+        out.append("<h$n>" + inline(h!!.groups[2]?.value ?: "") + "</h$n>")
+        i += 1
+        continue
+      }
+      if (line.trimStart().startsWith(">")) {
+        val inner = []
+        while (i < lines.size and lines[i].trimStart().startsWith(">")) {
+          inner.add(lines[i].trimStart()[1 ..].removePrefix(" "))
+          i += 1
+        }
+        out.append("<blockquote>" + blocks(inner, false) + "</blockquote>")
+        continue
+      }
+      if (item.matches(line)) {
+        i = list(lines, i, out)
+        continue
+      }
+      if (line.contains("|") and i + 1 < lines.size and lines[i + 1].contains("|") and columns.matches(lines[i + 1])) {
+        i = table(lines, i, out)
+        continue
+      }
+      // A paragraph: its lines are one, but where two spaces or a \ end one.
+      val words = StringBuilder()
+      while (i < lines.size and !lines[i].isBlank() and (words.size == 0 or !breaksInto(lines[i]))) {
+        val l = lines[i]
+        val breaks = l.endsWith("  ") or l.endsWith("\\")
+        i += 1
+        val goesOn = i < lines.size and !lines[i].isBlank() and !breaksInto(lines[i])
+        words.append(goesOn ? l.trim().removeSuffix("\\") + (breaks ? "\n" : " ") : l.trim())
+      }
+      val shown = inline(words.toString())
+      out.append(tight ? shown : "<p>$shown</p>")
+    }
+    return out.toString()
+  }
+  private fun startsBlock(line : string) : bool =>
+    fence.matches(line) or rule.matches(line) or heading.matches(line) or item.matches(line) or line.trimStart().startsWith(">")
+
+  // Whether a line ends the paragraph above it: a number does only where it is 1, so that a year that comes
+  // to stand first in a line begins no list, and a bullet only with words after it.
+  private fun breaksInto(line : string) : bool {
+    val m = item.matchEntire(line)
+    if (m == null or rule.matches(line)) { return startsBlock(line) }
+    val mark = m!!.groups[2]!!.value
+    return !(m!!.groups[4]?.value ?: "").isBlank() and (mark.size == 1 or mark[..< mark.size - 1] == "1")
+  }
+
+  // The list that begins at line `from`; gives the line after it. What is indented past an item's marker is in the item.
+  private fun list(lines : view List<string>, from : int, out : StringBuilder) : int {
+    val first = item.matchEntire(lines[from])!!
+    val edge = first.groups[1]!!.value.size
+    val number = first.groups[2]!!.value.removeSuffix(".").removeSuffix(")").toIntOrNull()
+    val items : List<List<string>> = []
+    var loose = false
+    var i = from
+    while (i < lines.size) {
+      val m = item.matchEntire(lines[i])
+      if (m == null or rule.matches(lines[i]) or m!!.groups[1]!!.value.size < edge or m!!.groups[1]!!.value.size > edge + 1) { break }
+      if ((m!!.groups[2]!!.value.size > 1) != (number != null)) { break }     // the other kind of list
+      val mine = [m!!.groups[4]?.value ?: ""]
+      i += 1
+      var blank = false
+      while (i < lines.size) {
+        val l = lines[i]
+        if (l.isBlank()) {
+          blank = true
+          mine.add("")
+        } else {
+          val deep = l.size - l.trimStart().size
+          if (deep <= edge + 1 and (blank or startsBlock(l))) { break }
+          if (blank and deep > edge + 1 and !item.matches(l)) { loose = true }
+          mine.add(l[Math.min(deep, edge + 2) ..])
+          blank = false
+        }
+        i += 1
+      }
+      if (blank and i < lines.size and item.matches(lines[i])) { loose = true }
+      items.add(mine)
+    }
+    out.append(number == null ? "<ul>" : number == 1 ? "<ol>" : "<ol start=\"$number\">")
+    for (it in items) { out.append("<li>" + blocks(it, !loose) + "</li>") }
+    out.append(number == null ? "</ul>" : "</ol>")
+    return i
+  }
+
+  private fun table(lines : view List<string>, from : int, out : StringBuilder) : int {
+    val aligns = cells(lines[from + 1]).map { c -> c.startsWith(":") and c.endsWith(":") ? "center" : c.endsWith(":") ? "right" : "" }
+    fun row(line : string, tag : string) {
+      out.append("<tr>")
+      val all = cells(line)
+      for (k in 0 ..< aligns.size) {
+        out.append("<$tag" + (aligns[k] == "" ? "" : " style=\"text-align: ${aligns[k]}\"") + ">" + inline(all.getOrNull(k) ?: "") + "</$tag>")
+      }
+      out.append("</tr>")
+    }
+    out.append("<table>")
+    row(lines[from], "th")
+    var i = from + 2
+    while (i < lines.size and lines[i].contains("|") and !lines[i].isBlank()) {
+      row(lines[i], "td")
+      i += 1
+    }
+    out.append("</table>")
+    return i
+  }
+  // A table's line cut at its bars, but for one after a \ or in `code`.
+  private fun cells(line : string) : List<string> {
+    val out = []
+    val one = StringBuilder()
+    var code = false
+    val s = line.trim().removePrefix("|")
+    for (i in 0 ..< s.size) {
+      if (s[i] == '`') { code = !code }
+      if (s[i] == '|' and !code and (i == 0 or s[i - 1] != '\\')) {
+        out.add(one.toString().trim())
+        one.clear()
+      } else { one.append(s[i]) }
+    }
+    if (!one.toString().isBlank()) { out.add(one.toString().trim()) }
+    return out
+  }
+
+  // ---- In a line ----
+
+  // The words of a block. Marks for bold and italic are paired once all of them are known, each that ends
+  // something with the last before it that could begin it, as CommonMark has it.
+  private fun inline(s : string) : string {
+    val out : List<string> = []
+    val marks : List<MarkdownMark> = []
+    val partner = partners(s)
+    val words = StringBuilder()
+    fun put(what : string) {
+      out.add(escape(words.toString()))
+      out.add(what)
+      words.clear()
+    }
+    var i = 0
+    while (i < s.size) {
+      val c = s[i]
+      if (c == '\\' and i + 1 < s.size and isPunctuation(s[i + 1])) {
+        words.append(s[i + 1])
+        i += 2
+        continue
+      }
+      if (c == '\n') {
+        put("<br>")
+        i += 1
+        continue
+      }
+      if (c == '`') {
+        val n = runOf(s, i)
+        val end = codeEnd(s, i, n)
+        if (end >= 0) {
+          put("<code>" + escape(s[i + n ..< end].replace("\n", " ").trim()) + "</code>")
+          i = end + n
+          continue
+        }
+        words.append(s[i ..< i + n])
+        i += n
+        continue
+      }
+      val picture = c == '!' and i + 1 < s.size and s[i + 1] == '['
+      if (c == '[' or picture) {
+        val open = picture ? i + 1 : i
+        val close = partner[open] ?: -1
+        val end = close >= 0 and close + 1 < s.size and s[close + 1] == '(' ? partner[close + 1] ?: -1 : -1
+        if (end >= 0) {
+          val inner = s[open + 1 ..< close]
+          val to = quoted(s[close + 2 ..< end].trim().substringBefore(" ").removePrefix("<").removeSuffix(">"))
+          put(picture ? "<img src=\"$to\" alt=\"${quoted(inner)}\">" : "<a href=\"$to\">" + inline(inner) + "</a>")
+          i = end + 1
+          continue
+        }
+      }
+      if (c == '*' or c == '_' or c == '~') {
+        val n = runOf(s, i)
+        val before = i > 0 ? s[i - 1] : ' '
+        val after = i + n < s.size ? s[i + n] : ' '
+        val left = !after.isWhitespace() and (!isPunctuation(after) or before.isWhitespace() or isPunctuation(before))
+        val right = !before.isWhitespace() and (!isPunctuation(before) or after.isWhitespace() or isPunctuation(after))
+        put("")
+        // A _ within a word is a letter of it, as in snake_case.
+        marks.add(MarkdownMark(c, n, out.size - 1, left and (c != '_' or !right or isPunctuation(before)), right and (c != '_' or !left or isPunctuation(after))))
+        i += n
+        continue
+      }
+      words.append(c)
+      i += 1
+    }
+    put("")
+    pair(marks)
+    for (m in marks) { out[m.at] = m.closing + m.mark.toString().repeat(m.count) + m.opening }
+    return out.join("")
+  }
+
+  private fun pair(marks : List<MarkdownMark>) {
+    val open : List<MarkdownMark> = []                   // what could still begin something
+    val none : Map<string, int> = {:}                    // for a kind of mark, below how many of `open` nothing begins it
+    for (m in marks) {
+      while (m.closes and m.count > 0) {
+        val kind = "${m.mark}${m.count % 3}${m.opens}"
+        val least = Math.min(none[kind] ?: 0, open.size)
+        var k = open.size - 1
+        while (k >= least and !fits(open[k], m)) { k -= 1 }
+        if (k < least) {
+          none[kind] = open.size
+          break
+        }
+        val o = open[k]
+        val n = o.count >= 2 and m.count >= 2 ? 2 : 1
+        val tag = m.mark == '~' ? "s" : n == 2 ? "b" : "i"
+        o.opening = "<$tag>" + o.opening
+        m.closing += "</$tag>"
+        o.count -= n
+        m.count -= n
+        while (open.size > (o.count > 0 ? k + 1 : k)) { open.removeLast() }
+        for (key in none.keys.toList()) { none[key] = Math.min(none[key]!!, open.size) }
+      }
+      if (m.opens and m.count > 0) { open.add(m) }
+    }
+  }
+  private fun fits(o : MarkdownMark, m : MarkdownMark) : bool {
+    if (o.mark != m.mark) { return false }
+    if (m.mark == '~') { return o.count == 2 and m.count == 2 }
+    // **a*b**: the one within is no end of the two, nor their beginning.
+    return !((o.closes or m.opens) and (o.long + m.long) % 3 == 0 and (o.long % 3 != 0 or m.long % 3 != 0))
+  }
+
+  // Which ] ends each [, and which ) each (.
+  private fun partners(s : string) : Map<int, int> {
+    val out : Map<int, int> = {:}
+    if (!s.contains("[")) { return out }
+    val square : List<int> = []
+    val round : List<int> = []
+    var i = 0
+    while (i < s.size) {
+      val c = s[i]
+      if (c == '\\') { i += 1 } else if (c == '[') { square.add(i) } else if (c == '(') { round.add(i) } else if (c == ']' or c == ')') {
+        val from = c == ']' ? square : round
+        if (from.isNotEmpty()) { out[from.removeLast()] = i }
+      }
+      i += 1
+    }
+    return out
+  }
+  // How many of the character at `i` there are one after another.
+  private fun runOf(s : string, i : int) : int {
+    var n = 1
+    while (i + n < s.size and s[i + n] == s[i]) { n += 1 }
+    return n
+  }
+  // Where as many ` as the `n` at `i` come again.
+  private fun codeEnd(s : string, i : int, n : int) : int {
+    var j = i + n
+    while (j < s.size) {
+      if (s[j] != '`') {
+        j += 1
+        continue
+      }
+      val m = runOf(s, j)
+      if (m == n) { return j }
+      j += m
+    }
+    return -1
+  }
+  private fun isPunctuation(c : char) : bool => !c.isLetterOrDigit() and !c.isWhitespace()
+  private fun escape(s : string) : string => s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+  private fun quoted(s : string) : string => escape(s).replace("\"", "&quot;")
+}
+
+// What a markdownView is styled by where nothing else is said.
+const markdownCss = """
+  div { color: #1a2420; font-family: sans-serif; font-size: 14px }
+  body, .page { padding: 12px }
+  h1, h2 { color: #0b7d61; margin: 0 0 6px 0 }
+  h1 { font-size: 22px }
+  h2 { font-size: 18px }
+  h3, h4, h5, h6 { font-size: 15px; margin: 0 0 4px 0 }
+  p { margin: 0 0 8px 0 }
+  a { color: #2f83d6 }
+  code { color: #00b355; font-family: monospace }
+  blockquote { color: #5b6b64; margin: 0 0 6px 0; padding: 0 0 0 12px; border-left: 3px solid #d5dedb }
+  ul, ol { margin: 0 0 6px 0; padding: 0 0 0 26px }
+  li { margin: 0 0 2px 0 }
+  li ul, li ol { margin: 0 }
+  pre { background: #f3f6f5; padding: 8px; margin: 0 0 8px 0 }
+  pre code { color: #15302a; font-size: 13px }
+  table { border-collapse: collapse; margin: 0 0 8px 0 }
+  th, td { border: 1px solid #d5dedb; padding: 3px 8px }
+"""
+
+// Markdown shown, styled by `css`, as an HtmlView shows it.
+fun markdownView(md : string, css : string = markdownCss, dark : bool = false) : Component => Component(HtmlView(Markdown.toHtml(md), css, dark))

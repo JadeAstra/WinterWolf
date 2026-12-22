@@ -1,0 +1,331 @@
+// Where the words of a page laid out are, for a text that is kept of them: the caret's place for an offset in
+// that text, the offset at a point, the caret's moves from row to row, and the drawing of the caret, the selection
+// and what an input method composes. The words of an HtmlView being edited (HtmlEditing) and a prose view's are
+// found through it.
+
+// A word on a line: what it shows of the text from `from` to `to`, and `tail` more after it, spaces typed
+// at a text's end, which are no word of any run.
+private class HtmlSpot(val run : HtmlRun, val from : int, val to : int, val tail : int)
+
+// The words of the page on a line: from the first of them to the end of the last, in the model's text. A line has
+// two such rows where a box met among its words has words of its own, which come between them.
+private class HtmlTextRow(val box : int, val line : HtmlLine, val runs : List<HtmlRun>, val from : int, val to : int) {
+  var spots : List<HtmlSpot>? = null
+}
+
+internal class HtmlWords : CaretGeometry {
+  private val engine : HtmlLayout
+  // Lays the page out where it has to be; its boxes; and how far each of them is moved down by the scrolling.
+  private val laid : () -> unit
+  private val boxes : () -> view List<HtmlBox>
+  private val shiftOf : (int) -> int
+
+  // The page's texts, where each begins in the text kept of them, and what stands before it there: a break or a
+  // tab where it is in another block than the one before.
+  var nodes : List<HtmlText> = []
+  var starts : List<int> = []
+  var gaps : List<string> = []
+  var places : Map<HtmlText, int> = {:}
+
+  fun init(engine : HtmlLayout, laid : () -> unit, boxes : () -> view List<HtmlBox>, shiftOf : (int) -> int) {
+    this.engine = engine
+    this.laid = laid
+    this.boxes = boxes
+    this.shiftOf = shiftOf
+  }
+
+  // The page was laid out again, or its texts are others.
+  fun moved() { rows = null }
+
+  private var rows : List<HtmlTextRow>? = null
+  // The lines with words of the page in them, as their words come in it.
+  private fun lines() : List<HtmlTextRow> {
+    laid()
+    if (rows != null) { return rows!! }
+    val out : List<HtmlTextRow> = []
+    var sorted = true
+    val all = boxes()
+    for (i in 0 ..< all.size) {
+      for (line in all[i].lines) {
+        var runs : List<HtmlRun> = []
+        fun add() {
+          if (runs.isEmpty()) { return }
+          val from = fromOf(runs[0])
+          if (out.isNotEmpty() and out.last().from > from) { sorted = false }
+          out.add(HtmlTextRow(i, line, runs, from, endOf(runs.last())))
+          runs = []
+        }
+        var last = -1
+        for (r in line.runs) {
+          if (!isWord(r)) { continue }
+          val n = places[r.node!!]!!
+          if (last >= 0 and n != last and (last + 1 .. n).any { gaps[it] != "" or (it < n and !nodes[it].text.all { c -> isPageSpace(c) }) }) { add() }
+          runs.add(r)
+          last = n
+        }
+        add()
+      }
+    }
+    if (!sorted) { out.sortBy { it.from } }
+    rows = out
+    return out
+  }
+  private fun isWord(r : HtmlRun) : bool => r.node != null and !r.hidden and places.keys.contains(r.node!!)
+  private fun fromOf(r : HtmlRun) : int => starts[places[r.node!!]!!] + r.startInNode
+  private fun endOf(r : HtmlRun) : int => fromOf(r) + Math.min(r.text.size, r.node!!.text.size - r.startInNode) + tailOf(r)
+  // Spaces typed after the last word of a text, there for the caret to go past.
+  private fun tailOf(r : HtmlRun) : int {
+    val n = r.node!!
+    if (!engine.isTyped(n) or r.atom != null) { return 0 }
+    val at = r.startInNode + r.text.size
+    if (at >= n.text.size or n.text[at] == '\n' or !n.text[at ..].all { isPageSpace(it) }) { return 0 }
+    val next = places[n]!! + 1
+    return next < nodes.size and gaps[next] == "" ? 0 : n.text.size - at
+  }
+  private fun spotsOf(row : HtmlTextRow) : List<HtmlSpot> {
+    if (row.spots == null) {
+      row.spots = row.runs.map { r ->
+        val tail = tailOf(r)
+        HtmlSpot(r, fromOf(r), endOf(r) - tail, tail)
+      }
+    }
+    return row.spots!!
+  }
+  private fun lineOf(s : HtmlSpot) : MeasuredLine => metrics(s.run.font).line(s.run.text)
+  private fun spaceOf(s : HtmlSpot) : int => metrics(s.run.font).charWidth(' ') + s.run.tracking
+  // How far right of the word's start the caret before the character `k` of it is.
+  private fun xIn(s : HtmlSpot, k : int) : int {
+    if (s.run.atom != null) { return k <= 0 ? 0 : engine.textWidth(s.run) }
+    val n = Math.min(k, s.run.text.size)
+    if (s.run.tracking == 0) { return lineOf(s).caretX(n) }
+    val fm = metrics(s.run.font)
+    var x = 0
+    for (i in 0 ..< n) { x += fm.charWidth(s.run.text[i]) + s.run.tracking }
+    return x
+  }
+
+  // The last line that begins no later than `offset`, by its number; -1 where there are none.
+  private fun rowAt(offset : int) : int {
+    val all = lines()
+    var low = 0
+    var high = all.size
+    while (low < high) {
+      val mid = (low + high) / 2
+      if (all[mid].from <= offset) { low = mid + 1 } else { high = mid }
+    }
+    return all.isEmpty() ? -1 : Math.max(0, low - 1)
+  }
+  // The word the caret at `offset` stands in or after.
+  private fun spotAt(row : HtmlTextRow, offset : int) : HtmlSpot {
+    var last = spotsOf(row)[0]
+    for (s in spotsOf(row)) {
+      if (s.from > offset) { break }
+      last = s
+      if (offset <= s.to) { break }
+    }
+    return last
+  }
+  private fun xAt(row : HtmlTextRow, offset : int) : int {
+    val s = spotAt(row, offset)
+    val at = Math.max(s.from, offset)
+    val x = engine.textX(s.run) + xIn(s, Math.min(at, s.to) - s.from)
+    // Past it among spaces: as many as there are shown.
+    return at <= s.to ? x : x + spaceOf(s) * (s.tail > 0 ? Math.min(at - s.to, s.tail) : 1)
+  }
+  private fun topOf(row : HtmlTextRow) : int => row.line.y + shiftOf(row.box)
+
+  // Where the caret at `offset` is drawn, as tall as its word's letters; null where the page shows no words.
+  fun caretAt(offset : int) : Rect? {
+    val i = rowAt(offset)
+    if (i < 0) { return null }
+    val row = lines()[i]
+    val s = spotAt(row, offset)
+    val fm = metrics(s.run.font)
+    return Rect(xAt(row, offset), topOf(row) + row.line.ascent - s.run.rise - fm.ascent, 1, fm.ascent + fm.descent)
+  }
+
+  // The line `offset` is on: its top and its bottom.
+  fun lineAt(offset : int) : Range? {
+    val i = rowAt(offset)
+    if (i < 0) { return null }
+    val row = lines()[i]
+    return topOf(row) .. topOf(row) + row.line.height
+  }
+
+  // The place in the text nearest to a point: on the line nearest above or below it, where those beside
+  // each other are as near, on the one it is over; null where there are no words.
+  fun offsetAt(x : int, y : int) : int? {
+    var best : HtmlTextRow? = null
+    var down = int.maxValue
+    var across = int.maxValue
+    for (row in lines()) {
+      val top = topOf(row)
+      val dy = y < top ? top - y : Math.max(0, y - top - row.line.height + 1)
+      if (dy > down) { continue }
+      val dx = beyond(row, x)
+      if (dy < down or dx < across) {
+        best = row
+        down = dy
+        across = dx
+      }
+    }
+    return best == null ? null : nearest(best!!, x)
+  }
+  private fun beyond(row : HtmlTextRow, x : int) : int {
+    val first = row.runs[0]
+    val last = row.runs.last()
+    return x < first.x ? first.x - x : Math.max(0, x - last.x - engine.runWidth(last))
+  }
+  private fun nearest(row : HtmlTextRow, x : int) : int {
+    var best = row.from
+    var far = int.maxValue
+    for (s in spotsOf(row)) {
+      val left = engine.textX(s.run)
+      val w = engine.textWidth(s.run)
+      val away = x < left ? left - x : Math.max(0, x - left - w)
+      if (away >= far) { continue }
+      far = away
+      best = s.from + inWord(s, x - left)
+      if (x > left + w and s.tail > 0) { best = s.to + Math.min(s.tail, (x - left - w + spaceOf(s) / 2) / Math.max(1, spaceOf(s))) }
+    }
+    return best
+  }
+  private fun inWord(s : HtmlSpot, x : int) : int {
+    if (s.run.atom != null) { return x * 2 < engine.textWidth(s.run) ? 0 : 1 }
+    if (s.run.tracking == 0) { return Math.min(lineOf(s).indexAt(x), s.to - s.from) }
+    var k = 0
+    while (k < s.to - s.from and (xIn(s, k) + xIn(s, k + 1)) / 2 < x) { k += 1 }
+    return k
+  }
+
+  // ---- The moves of the caret ----
+
+  override fun rowStart(offset : int) : int => rowAt(offset) < 0 ? 0 : lines()[rowAt(offset)].from
+  override fun rowEnd(offset : int) : int => rowAt(offset) < 0 ? 0 : lines()[rowAt(offset)].to
+  override fun stickyFor(offset : int) : int => caretAt(offset)?.x ?: 0
+  override fun pageRows() : int => 10
+  // The line next above or below, by where it is on the page: a cell's is beside the next cell's, not above it.
+  override fun rowNeighbour(offset : int, delta : int, sticky : int) : int {
+    var at = rowAt(offset)
+    if (at < 0) { return offset }
+    val all = lines()
+    var place = offset
+    for (k in 0 ..< Math.abs(delta)) {
+      val top = topOf(all[at])
+      val mid = top + all[at].line.height / 2
+      var next = -1
+      for (i in 0 ..< all.size) {
+        val m = topOf(all[i]) + all[i].line.height / 2
+        val past = delta < 0 ? topOf(all[i]) + all[i].line.height <= mid : topOf(all[i]) >= mid
+        if (i == at or !past) { continue }
+        if (next < 0) {
+          next = i
+          continue
+        }
+        val best = topOf(all[next]) + all[next].line.height / 2
+        // Two that overlap are beside each other: the one nearer to where the caret is kept.
+        val beside = Math.abs(m - best) * 2 < Math.min(all[i].line.height, all[next].line.height)
+        if (beside ? beyond(all[i], sticky) < beyond(all[next], sticky) : Math.abs(m - mid) < Math.abs(best - mid)) { next = i }
+      }
+      if (next < 0) { break }
+      at = next
+      place = nearest(all[at], sticky)
+    }
+    return place
+  }
+  // The next place the caret can be: past a letter with its marks, and past spaces the page shows as one.
+  override fun beside(offset : int, right : bool) : int {
+    val i = rowAt(offset)
+    if (i < 0) { return offset }
+    val all = lines()
+    val spots = spotsOf(all[i])
+    var j = spots.indexOf(spotAt(all[i], offset))
+    if (right) {
+      if (offset < spots[j].from) { return spots[j].from }
+      if (offset < spots[j].to) { return spots[j].from + step(spots[j], offset - spots[j].from, true) }
+      if (offset < spots[j].to + spots[j].tail) { return offset + 1 }
+      val next = j + 1 < spots.size ? spots[j + 1] : i + 1 < all.size ? spotsOf(all[i + 1])[0] : null
+      if (next == null) { return offset }
+      return next!!.from > offset ? next!!.from : next!!.from + (next!!.to > next!!.from ? step(next!!, 0, true) : 0)
+    }
+    if (offset > spots[j].to) { return offset - spots[j].to <= spots[j].tail ? offset - 1 : spots[j].to }
+    if (offset > spots[j].from) { return spots[j].from + step(spots[j], offset - spots[j].from, false) }
+    val before = j > 0 ? spots[j - 1] : i > 0 ? spotsOf(all[i - 1]).last() : null
+    if (before == null) { return offset }
+    val end = before!!.to + before!!.tail
+    return end < offset ? end : before!!.from + (before!!.to > before!!.from ? step(before!!, before!!.to - before!!.from, false) : 0)
+  }
+  private fun step(s : HtmlSpot, k : int, on : bool) : int {
+    if (s.run.atom != null) { return on ? 1 : 0 }
+    val line = lineOf(s)
+    val next = line.beside(k, on != line.isRightToLeft) ?: (on ? k + 1 : k - 1)
+    return Math.max(0, Math.min(next, s.to - s.from))
+  }
+
+  // ---- Drawing ----
+
+  // What an input method composes underlined, the selection, and the caret, in the colour of the words it is among.
+  fun paint(canvas : Canvas, model : SharedTextModel) {
+    if (lines().isEmpty()) { return }
+    fun underline(r : Range, thick : int) {
+      over(canvas, r.start, r.end + 1) { c, row, x, w, s ->
+        c.color = s.run.color
+        c.fillRect(x, topOf(row) + row.line.ascent - s.run.rise + 2, w, thick)
+      }
+    }
+    if (model.composing != null) { underline(model.composing!!, 1) }
+    if (model.composingChoice != null) { underline(model.composingChoice!!, 2) }
+    if (!model.focused) { return }
+    if (model.hasSelection) {
+      val sel = Palette.selection
+      over(canvas, model.selectionStart, model.selectionEnd) { c, row, x, w, s ->
+        c.color = Color(sel.red, sel.green, sel.blue, 0x88)
+        c.fillRect(x, topOf(row), w, row.line.height)
+      }
+    }
+    if (model.caretVisible) {
+      val at = caretAt(model.caret)!!
+      val row = lines()[rowAt(model.caret)]
+      val c = within(canvas, row)
+      c.color = spotAt(row, model.caret).run.color
+      c.fillRect(at.x, at.y, at.width, at.height)
+    }
+  }
+  // Each line's part of the text from `from` to before `to`, of those the canvas shows: where it begins and how wide it is.
+  private fun over(canvas : Canvas, from : int, to : int, draw : (Canvas, HtmlTextRow, int, int, HtmlSpot) -> unit) {
+    val all = lines()
+    val seen = canvas.visibleBounds
+    var i = Math.max(0, rowAt(from))
+    while (i < all.size and all[i].from <= to) {
+      val row = all[i]
+      i += 1
+      if (row.to < from or topOf(row) + row.line.height <= seen.y or topOf(row) >= seen.y + seen.height) { continue }
+      val s = spotAt(row, Math.max(from, row.from))
+      val a = xAt(row, Math.max(from, row.from))
+      var b = xAt(row, Math.min(to, row.to))
+      if (to > row.to) { b += spaceOf(spotsOf(row).last()) }                     // on past its end
+      if (a != b) { draw(within(canvas, row), row, Math.min(a, b), Math.abs(b - a), s) }
+    }
+  }
+  // The words from `from` to before `to` marked: over a wash of `color`, drawn again so that it does not hide them.
+  fun wash(canvas : Canvas, from : int, to : int, color : Color, drawText : (Canvas, HtmlRun, int, int) -> unit) {
+    over(canvas, from, to) { c, row, x, w, s ->
+      c.color = color
+      c.fillRect(x, topOf(row), w, row.line.height)
+      val on = c.clipped(x, topOf(row), w, row.line.height)
+      for (spot in spotsOf(row)) {
+        if (spot.to <= from or spot.from >= to or spot.run.atom != null) { continue }
+        on.font = spot.run.font
+        on.color = spot.run.color
+        drawText(on, spot.run, engine.textX(spot.run), topOf(row) + row.line.ascent - spot.run.rise)
+      }
+    }
+  }
+  // What is seen of the words of the box the line is in.
+  private fun within(canvas : Canvas, row : HtmlTextRow) : Canvas {
+    val clip = boxes()[row.box].wordClip
+    return clip == null ? canvas : canvas.clipped(clip!!.x, clip!!.y + shiftOf(row.box), clip!!.width, clip!!.height)
+  }
+}
+
+internal fun isPageSpace(c : char) : bool => c == ' ' or c == '\n' or c == '\t' or c == '\r' or c == '\u{C}'

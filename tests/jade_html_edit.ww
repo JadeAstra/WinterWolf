@@ -1,0 +1,530 @@
+// The words of an HTML view edited where they are (HtmlView.editable): a caret, a selection, typing, undo
+// and the clipboard. JadeUI's HtmlBoxEditingTest, and what its view had not: undo, an input method, a caret
+// at the start of a block and in one emptied, moves by row, and spaces shown as one.
+import Jade.*
+
+class Box(val v : HtmlView, val c : Component) {
+  val m : SharedTextModel = v.model
+  var html = ""
+  fun key(k : Key, shift : bool = false, ctrl : bool = false) : string {
+    c.dispatch(Event.KeyPress(k, shift, ctrl))
+    return at()
+  }
+  fun type(s : string) : string {
+    c.dispatch(Event.KeyType(s))
+    return m.text
+  }
+  fun does(e : EditCommand) : string {
+    c.dispatch(Event.Shortcut(e))
+    return m.text
+  }
+  fun click(x : int, y : int, clicks : int = 1, shift : bool = false) : string {
+    c.dispatch(Event.Click(x, y, clicks, shift))
+    return at()
+  }
+  // The text with the caret in it, and the selection's other end.
+  fun at() : string {
+    val a = Math.min(m.caret, m.anchor)
+    val b = Math.max(m.caret, m.anchor)
+    val t = m.text
+    return a == b ? t[0 ..< a] + "|" + t[a ..] : t[0 ..< a] + (m.caret == a ? "|" : "[") + t[a ..< b] + (m.caret == b ? "|" : "]") + t[b ..]
+  }
+  fun caret() : Rect => v.caretAt(m.caret)!!
+  fun rects() : List<DrawOp.Rect> => c.record(400, 200).filter { it is DrawOp.Rect }.map { it as DrawOp.Rect }
+}
+fun box(html : string, css : string = "p { font-size: 13px }", caret : int = 0, editable : bool = true) : Box {
+  val v = HtmlView(html, css)
+  v.editable = editable
+  val c = Component(v)
+  c.record(400, 200)
+  Jade.requestFocus(c)
+  val b = Box(v, c)
+  v.onEdit = { b.html = it }
+  if (editable) { v.model.moveCaret(caret) }
+  return b
+}
+
+// ---- JadeUI's ----
+
+// Its text: that of the whole tree, a line between two blocks, a tab between two cells, a line for a <br>.
+println(box("<p>alpha bravo</p>").m.text)                        // expect: alpha bravo
+println(Json.write(box("<div><p>one </p><p><b>two</b></p></div>").m.text))     // expect: "one \ntwo"
+println(Json.write(box("<table><tr><td>a</td><td>b</td></tr><tr><td><p>c</p></td><td>d</td></tr></table>e<br>f").m.text))     // expect: "a\tb\nc\td\ne\nf"
+println(Json.write(box("<p>a <b>b</b> <i>c</i></p>\n  <p>d<script>x()</script><style>p{}</style><span style=\"display:none\">no</span></p>").m.text))    // expect: "a b c\nd"
+// A click puts the caret where it is; below the text, at its end.
+{
+  val b = box("<p>alpha bravo</p>")
+  println(b.click(0, 8), b.click(390, 8), b.click(b.v.caretAt(3)!!.x, 8))      // expect: |alpha bravo alpha bravo| alp|ha bravo
+  val two = box("<div><p>alpha</p><p>omega</p></div>")
+  println(Json.write(two.click(0, 190)), Json.write(two.click(390, 190)), Json.write(two.click(390, 2)))      // expect: "alpha\n|omega" "alpha\nomega|" "alpha|\nomega"
+}
+// A selection, all of it, and what is copied: spaces of the source as they are shown.
+{
+  Jade.clipboard = MemoryClipboard()
+  val b = box("<div><p>one\n     two</p><p>three</p><pre>a\n  b</pre></div>")
+  b.m.select(0, 3)
+  println(b.m.hasSelection, b.v.selectedText())                  // expect: true one
+  b.does(EditCommand.selectAll)
+  println(Json.write(b.v.selectedText()))                        // expect: "one two\nthree\na\n  b"
+  b.does(EditCommand.copy)
+  println(Jade.clipboard.paste()!!.text == b.v.selectedText())   // expect: true
+}
+// The selection is washed where the letters are, as wide as they are, on each line it is on.
+{
+  val b = box("<p>alpha bravo</p><p>charlie</p>")
+  b.m.select(2, 5)
+  val r = b.rects().filter { it.color.alpha == 0x88 }
+  val x = b.v.caretAt(2)!!.x
+  println(r.size, r[0].x == x, r[0].x + r[0].w == b.v.caretAt(5)!!.x, r[0].w > 5)    // expect: 1 true true true
+  b.m.select(2, 14)
+  val two = b.rects().filter { it.color.alpha == 0x88 }
+  println(two.size, two[0].x == x, two[0].x + two[0].w > b.v.caretAt(11)!!.x, two[1].x == b.v.caretAt(12)!!.x, two[1].x + two[1].w == b.v.caretAt(14)!!.x)    // expect: 2 true true true true
+}
+// The caret: a line one wide, further right at the end of the word, in the words' colour, none without the keyboard.
+{
+  val b = box("<p style=\"color:#123456\">alpha</p>")
+  fun drawn() : List<DrawOp.Rect> => b.rects().filter { it.w == 1 and it.h > 4 }
+  println(drawn().size, drawn()[0].color == Color(0x12, 0x34, 0x56), drawn()[0].x == b.caret().x)     // expect: 1 true true
+  val x = b.caret().x
+  b.m.moveCaret(5)
+  println(b.caret().x > x + 10, b.v.caretAt(3)!!.x > b.v.caretAt(2)!!.x)       // expect: true true
+  b.m.setFocused(false)
+  println(drawn().size)                                          // expect: 0
+}
+// Typing at the caret and over a selection; Backspace, Delete; at either end nothing.
+{
+  val b = box("<p>alpha</p>", caret = 5)
+  println(b.type("!"), b.html)                                   // expect: alpha! <p>alpha!</p>
+  b.m.select(0, 5)
+  println(b.type("omega"), b.m.hasSelection)                     // expect: omega! false
+  println(b.key(Key.backspace), b.key(Key.delete))               // expect: omeg|! omeg|
+  println(b.key(Key.delete), b.key(Key.home), b.key(Key.backspace), b.key(Key.delete), b.html)      // expect: omeg| |omeg |omeg |meg <p>meg</p>
+}
+// The elements round the words stay as they are, and what is typed over several goes into one.
+{
+  val b = box("<p class=\"k\">plain <b>bold</b> tail</p>", caret = 10)
+  println(b.type("er"), b.html)                                  // expect: plain bolder tail <p class="k">plain <b>bolder</b> tail</p>
+  b.m.select(6, 13)
+  println(b.type("X"), b.html)                                   // expect: plain Xtail <p class="k">plain <b>X</b>tail</p>
+  b.m.select(2, 9)
+  println(b.type("Y"), b.html)                                   // expect: plYil <p class="k">plY<b></b>il</p>
+}
+// The arrows, Home, End, by word, and with Shift.
+{
+  val b = box("<p>alpha bravo</p>", caret = 2)
+  println(b.key(Key.right), b.key(Key.left), b.key(Key.end), b.key(Key.home))       // expect: alp|ha bravo al|pha bravo alpha bravo| |alpha bravo
+  println(b.key(Key.right, ctrl = true), b.key(Key.right, shift = true), b.key(Key.right, shift = true))      // expect: alpha |bravo alpha [b|ravo alpha [br|avo
+}
+// Paste and cut.
+{
+  Jade.clipboard = MemoryClipboard()
+  Jade.clipboard.copy(StyledText("X\nY"))
+  val b = box("<p>alpha bravo</p>")
+  println(b.does(EditCommand.paste), b.html)                     // expect: X Yalpha bravo <p>X Yalpha bravo</p>
+  b.m.select(0, 9)
+  println(b.does(EditCommand.cut), Json.write(Jade.clipboard.paste()!!.text))          // expect: bravo "X Yalpha "
+}
+// One that is not editable takes no caret, no typing and no keyboard; a link is followed in either.
+{
+  val b = box("<p>alpha</p>", editable = false)
+  println(b.c.takesKeys(), b.rects().filter { it.w == 1 }.size, b.v.takesTyping, box("<p>a</p>").c.takesKeys())     // expect: false 0 false true
+  b.type("!")
+  b.key(Key.delete)
+  println(texts(b.v), b.html == "")                              // expect: ["alpha"] true
+  val a = box("<p><a href=\"#x\">go</a> on</p>")
+  var went = ""
+  a.v.onLinkClick = { went = it }
+  println(a.click(4, a.caret().y + 4), went)                     // expect: |go on #x
+  went = ""
+  println(a.click(a.v.caretAt(1)!!.x, a.caret().y + 4, shift = true), went == "")        // expect: [g|o on true
+}
+fun texts(v : HtmlView) : List<string> => Component(v).record(400, 200).filter { it is DrawOp.Text }.map { (it as DrawOp.Text).text }
+// A page with no words is no crash.
+{
+  val b = box("<p></p>")
+  println(b.key(Key.backspace), b.click(10, 10), b.type("x") == "", b.v.offsetAt(10, 10) == null, b.v.caretAt(0) == null)       // expect: | | true true true
+}
+
+// ---- And what it had not ----
+
+// The start of a block is another place than the end of the one before; Backspace there joins nothing.
+{
+  val b = box("<p>one</p><p>two</p>", caret = 4)
+  println(b.v.caretAt(3)!!.y < b.caret().y, b.v.caretAt(3)!!.x > b.caret().x)         // expect: true true
+  println(Json.write(b.type("X")), b.html)                       // expect: "one\nXtwo" <p>one</p><p>Xtwo</p>
+  b.key(Key.backspace)
+  println(Json.write(b.key(Key.backspace)), Json.write(b.key(Key.delete)), Json.write(b.key(Key.backspace)), b.html)          // expect: "one|\ntwo" "one\n|two" "one|\ntwo" <p>one</p><p>two</p>
+}
+// Over two blocks each loses its own part, and both stay; undone in one step, words and elements as they were.
+{
+  val b = box("<p>one <b>big</b></p><ul><li>two</li><li>three</li></ul>")
+  b.m.select(5, 14)
+  println(Json.write(b.type("X")), b.html)                       // expect: "one bX\n\nree" <p>one <b>bX</b></p><ul><li></li><li>ree</li></ul>
+  println(Json.write(b.does(EditCommand.undo)), b.html)          // expect: "one big\ntwo\nthree" <p>one <b>big</b></p><ul><li>two</li><li>three</li></ul>
+  println(Json.write(b.does(EditCommand.redo)), b.html)          // expect: "one bX\n\nree" <p>one <b>bX</b></p><ul><li></li><li>ree</li></ul>
+  // The one emptied keeps its line, and can be typed in.
+  b.m.moveCaret(7)
+  val at = b.caret()
+  println(at.y > b.v.caretAt(6)!!.y, at.y < b.v.caretAt(8)!!.y)  // expect: true true
+  println(Json.write(b.type("again")), b.html)                   // expect: "one bX\nagain\nree" <p>one <b>bX</b></p><ul><li>again</li><li>ree</li></ul>
+  println(Json.write(b.does(EditCommand.undo)), Json.write(b.does(EditCommand.undo)))          // expect: "one bX\n\nree" "one big\ntwo\nthree"
+}
+// Taken from inside several elements and undone, each has its own again.
+{
+  val b = box("<p>a<b>b</b><i>c</i>d</p>")
+  b.m.select(0, 4)
+  println(b.key(Key.backspace), b.html, b.type("z"), b.html)     // expect: | <p><b></b><i></i></p> z <p>z<b></b><i></i></p>
+  b.does(EditCommand.undo)
+  println(b.does(EditCommand.undo), b.html)                      // expect: abcd <p>a<b>b</b><i>c</i>d</p>
+}
+// Spaces of the source that show as one are passed, and taken, as one; one typed at the end shows.
+{
+  val b = box("<p>one\n      two</p>", caret = 3)
+  println(Json.write(b.key(Key.right)), Json.write(b.key(Key.left)))      // expect: "one\n      |two" "one|\n      two"
+  b.key(Key.right)
+  println(b.key(Key.backspace), b.html)                          // expect: one|two <p>onetwo</p>
+  b.key(Key.end)
+  val x = b.caret().x
+  b.type(" ")
+  println(b.caret().x > x, Json.write([b.key(Key.left), b.key(Key.end), b.key(Key.home)]))       // expect: true ["onetwo| ", "onetwo |", "|onetwo "]
+}
+// Up and down by where the lines are: down a table's column, keeping the place across; off the page's edges
+// what it is in is asked, and else the caret goes to its end.
+{
+  val b = box("<table><tr><td>aaaa</td><td>bbbb</td></tr><tr><td>c</td><td>dddd</td></tr></table>", "td { padding: 4px; width: 100px }", 7)
+  println(Json.write(b.key(Key.down)), Json.write(b.key(Key.up)))      // expect: "aaaa\tbbbb\nc\tdd|dd" "aaaa\tbb|bb\nc\tdddd"
+  var asked = ""
+  fun ask(up : bool) : bool {
+    asked += up ? "up " : "down "
+    return true
+  }
+  b.v.onEscape = { ask(it) }
+  b.key(Key.up)
+  b.m.moveCaret(b.m.length)
+  b.key(Key.right)
+  println(asked, Json.write(b.at()))                             // expect: up down  "aaaa\tbbbb\nc\tdddd|"
+  b.v.onEscape = null
+  b.m.moveCaret(14)
+  println(Json.write(b.key(Key.down)))                           // expect: "aaaa\tbbbb\nc\tdddd|"
+  b.v.enterFromEdge(true)
+  println(b.m.caret)                                             // expect: 0
+}
+// A long paragraph is broken into rows: Home and End are the row's, a double click a word, a triple a row, and a drag selects.
+{
+  val b = box("<p>" + "word ".repeat(60).trim() + "</p>", caret = 2)
+  b.key(Key.end)
+  val end = b.m.caret
+  println(end > 20 and end < 200, b.key(Key.home)[0], b.caret().y == b.v.caretAt(end)!!.y)      // expect: true | true
+  b.key(Key.down)
+  println(b.m.caret == end + 1, b.caret().y > b.v.caretAt(0)!!.y)      // expect: true true
+  val at = b.v.caretAt(7)!!
+  b.click(at.x, at.y + 3, 2)
+  println(b.m.selectionStart, b.m.selectionEnd)                  // expect: 5 9
+  b.click(at.x, at.y + 3, 3)
+  println(b.m.selectionStart, b.m.selectionEnd == end)           // expect: 0 true
+  b.click(at.x, at.y + 3)
+  b.c.dispatch(Event.Drag(b.v.caretAt(end + 3)!!.x, b.v.caretAt(end + 3)!!.y + 3))
+  println(b.m.anchor, b.m.caret == end + 3)                      // expect: 7 true
+}
+// In what keeps its line breaks Enter makes one, and an empty line has a place; elsewhere Enter does nothing.
+{
+  val b = box("<p>x</p><pre>ab\n\ncd</pre>", "", 5)
+  println(b.v.caretAt(4)!!.y < b.caret().y, b.caret().y < b.v.caretAt(6)!!.y, b.v.caretAt(6)!!.x == b.caret().x)       // expect: true true true
+  b.m.moveCaret(8)
+  b.key(Key.enter)
+  println(Json.write(b.html), b.caret().y > b.v.caretAt(8)!!.y)  // expect: "<p>x</p><pre>ab\n\ncd\n</pre>" true
+  b.m.moveCaret(1)
+  b.key(Key.enter)
+  println(Json.write(b.m.text))                                  // expect: "x\nab\n\ncd\n"
+}
+// What an input method composes shows in the page, and the host is told once it is typed.
+{
+  val b = box("<p>ab</p>", caret = 1)
+  println(b.v.composedIn() === b.m, b.v.caretPlace()!!.x == b.caret().x)       // expect: true true
+  b.m.compose("ni", 2)
+  println(texts(b.v), b.html == "", b.rects().filter { it.h == 1 }.size)          // expect: ["anib"] true 1
+  b.m.endComposing()
+  b.type("你")
+  println(b.html, texts(b.v))                                    // expect: <p>a你b</p> ["a你b"]
+}
+// Changed by the program meanwhile, its text is the page's again; and no longer edited, it is as it was.
+{
+  val root = Html.parse("<p>one</p>")
+  val v = HtmlView(root, "")
+  v.editable = true
+  v.model.moveCaret(3)
+  val p = HtmlElement("p")
+  p.children.add(HtmlText("two"))
+  root.children.add(p)
+  v.changed(root, HtmlChange.children)
+  println(Json.write(v.model.text), v.model.caret, v.model.canUndo)           // expect: "one\ntwo" 3 false
+  val h = v.heightForWidth(300)
+  v.model.select(4, 7)
+  v.model.deleteBackward()
+  println(v.heightForWidth(300) == h)                            // expect: true
+  v.editable = false
+  println(v.heightForWidth(300) < h)                             // expect: true
+}
+// Scrolled to as it is typed at.
+{
+  val v = HtmlView("<p>line</p>".repeat(60), "")
+  v.editable = true
+  val s = Scroll(Component(v))
+  val c = Component(s)
+  c.record(300, 100)
+  v.model.moveCaret(v.model.length)
+  v.onEvent(Event.KeyType("!"))
+  c.record(300, 100)
+  println(s.scrollY > 500)                                       // expect: true
+}
+
+// ---- The finer points ----
+
+// Letters set apart: the caret and a click are where they are drawn. A click beside a table's cells is in the nearer.
+{
+  val b = box("<p>alpha</p>", "p { letter-spacing: 7px }")
+  println((0 .. 5).all { k -> b.v.offsetAt(b.v.caretAt(k)!!.x, 8) == k }, b.v.caretAt(5)!!.x - b.v.caretAt(0)!!.x > 50)     // expect: true true
+  val t = box("<table><tr><td>aaaa</td><td>bbbb</td></tr><tr><td>cccc</td><td>dddd</td></tr></table>", "td { width: 100px }")
+  val y = t.v.caretAt(0)!!.y + 4
+  println(t.v.offsetAt(t.v.caretAt(4)!!.x + 9, y), t.v.offsetAt(t.v.caretAt(5)!!.x - 9, y))      // expect: 4 5
+  t.m.moveCaret(1)
+  println(Json.write(t.key(Key.down)), Json.write(t.key(Key.up)))      // expect: "aaaa\tbbbb\nc|ccc\tdddd" "a|aaa\tbbbb\ncccc\tdddd"
+}
+// A double click and a drag take whole words; the other button leaves a selection it is in, and else moves the caret.
+{
+  val b = box("<p>alpha bravo charlie</p>")
+  fun x(k : int) : int => b.v.caretAt(k)!!.x + 1
+  b.click(x(7), 8, 2)
+  b.c.dispatch(Event.Drag(x(14), 8))
+  println(b.at())                                                // expect: alpha [bravo charlie|
+  b.click(x(14), 8, 2)
+  b.c.dispatch(Event.Drag(x(1), 8))
+  println(b.at())                                                // expect: |alpha bravo charlie]
+  b.m.select(6, 19)
+  b.c.dispatch(Event.Context(x(8), 8))
+  print(b.at(), "")
+  b.c.dispatch(Event.Context(x(1), 8))
+  println(b.at())                                                // expect: alpha [bravo charlie| a|lpha bravo charlie
+}
+// Its menu, and the pointer over it.
+{
+  Jade.clipboard = MemoryClipboard()
+  val b = box("<p>alpha <a href=\"#x\">link</a></p>")
+  fun menu() : List<string> => b.v.contextMenu().filter { it.enabled }.map { it.label }
+  print(menu(), "")
+  b.m.selectAll()
+  print(menu(), "")
+  b.v.contextMenu()[1].onClick()
+  println(menu())                                                // expect: ["Select All"] ["Cut", "Copy", "Select All"] ["Cut", "Copy", "Paste", "Select All"]
+  println(b.v.cursorAt(5, 8), b.v.cursorAt(b.v.caretAt(8)!!.x, 8))             // expect: text hand
+  b.v.editable = false
+  println(b.v.cursorAt(5, 8), b.v.contextMenu(), b.v.composedIn())             // expect: default [] null
+  println(box("<p></p>").v.composedIn(), box("<p></p>").v.contextMenu().filter { it.enabled }.size)        // expect: null 1
+}
+// Copied from a block's edge, and from the space before a word.
+{
+  val b = box("<p>one\n two</p><p>three</p>")
+  b.m.select(3, 8)
+  print(Json.write(b.v.selectedText()), "")
+  b.m.select(8, 14)
+  print(Json.write(b.v.selectedText()), "")
+  b.m.select(9, 14)
+  println(Json.write(b.v.selectedText()))                        // expect: " two" "\nthree" "three"
+  b.m.select(9, 14)
+  val r = b.rects().filter { it.color.alpha == 0x88 }
+  println(r.size, r[0].x + r[0].w == b.v.caretAt(14)!!.x)        // expect: 1 true
+}
+// A selection from a block's very start; and one taken out in the model itself, which no block's edge holds up.
+{
+  val b = box("<p>one</p><p>two</p><p>three</p>")
+  b.m.select(4, 11)
+  println(Json.write(b.type("X")), b.html)                       // expect: "one\nX\nee" <p>one</p><p>X</p><p>ee</p>
+  b.m.undo()
+  b.m.select(1, 5)
+  b.m.insert("Z")
+  println(Json.write(b.m.text), b.html)                          // expect: "oZwo\nthree" <p>oZ</p><p>wo</p><p>three</p>
+  b.m.undo()
+  println(Json.write(b.m.text), b.html)                          // expect: "one\ntwo\nthree" <p>one</p><p>two</p><p>three</p>
+}
+// Spaces typed at the end of a text: a place after each, from either side, and for a click past them.
+{
+  val b = box("<p>one</p><p>two</p>", caret = 3)
+  b.type(" ")
+  b.type(" ")
+  println(Json.write(b.key(Key.left)), Json.write(b.key(Key.left)), Json.write(b.key(Key.right)))      // expect: "one | \ntwo" "one|  \ntwo" "one | \ntwo"
+  b.m.moveCaret(6)
+  println(Json.write(b.key(Key.left)), Json.write(b.key(Key.right)), Json.write(b.click(300, 4)))      // expect: "one  |\ntwo" "one  \n|two" "one  |\ntwo"
+}
+// Laid out anew by a key and asked where a row ends before it is drawn, it is as wide as it was.
+{
+  val v = HtmlView("<p>" + "word ".repeat(40).trim() + "</p>", "")
+  v.editable = true
+  val c = Component(v)
+  c.record(150, 300)
+  v.model.moveCaret(0)
+  c.dispatch(Event.KeyType("x"))
+  c.dispatch(Event.KeyPress(Key.end))
+  val end = v.model.caret
+  c.record(150, 300)
+  v.model.moveCaret(0)
+  c.dispatch(Event.KeyPress(Key.end))
+  println(v.model.caret == end, end < 40)                        // expect: true true
+}
+// A box that stays in the window as the page is scrolled takes its caret with it; what is past the edge of a box that hides it shows none.
+{
+  val b = box("<p>one</p><div style=\"position:fixed;top:5px;left:200px\">two</div>")
+  val y = b.v.caretAt(5)!!.y
+  b.v.scrollTop = 40
+  println(b.v.caretAt(5)!!.y - y, b.v.caretAt(1)!!.y < y + 20)   // expect: 40 true
+}
+// A tree given is the page told, with its root; and a line break that ends a text takes no room till it is typed in.
+{
+  val v = HtmlView(Html.parse("<section><pre>ab\n</pre></section>"), "")
+  var got = ""
+  v.onEdit = { got = it }
+  val h = v.heightForWidth(200)
+  v.editable = true
+  println(v.heightForWidth(200) == h)                            // expect: true
+  v.model.moveCaret(0)
+  v.model.insert("x")
+  println(Json.write(got), v.heightForWidth(200) > h)            // expect: "<section><pre>xab\n</pre></section>" true
+}
+// A character that stands for a picture elsewhere is one of the page's here; a ruby's reading is not among its words.
+{
+  val b = box("<p>a\u{FFFC}<ruby>b<rt>no</rt></ruby>c</p>", caret = 4)
+  println(b.m.length, b.type("d").size, b.html == "<p>a\u{FFFC}<ruby>b<rt>no</rt></ruby>cd</p>")           // expect: 4 5 true
+}
+// Brought into view once for a key, not held there.
+{
+  val v = HtmlView("<p>line</p>".repeat(60), "")
+  v.editable = true
+  val s = Scroll(Component(v))
+  val c = Component(s)
+  c.record(300, 100)
+  println(s.scrollY)                                             // expect: 0
+  v.model.moveCaret(v.model.length)
+  v.onEvent(Event.KeyType("!"))
+  c.record(300, 100)
+  s.scrollTo(0)
+  c.record(300, 100)
+  println(s.scrollY)                                             // expect: 0
+}
+
+// The break between two blocks taken out alone, in the model itself, then typed at.
+{
+  val b = box("<p>one</p><p>two</p>")
+  b.m.select(3, 4)
+  b.m.deleteBackward()
+  println(Json.write(b.m.text), b.html)                          // expect: "onetwo" <p>one</p><p>two</p>
+  b.m.moveCaret(6)
+  b.m.insert("!")
+  println(Json.write(b.m.text), b.html)                          // expect: "onetwo!" <p>one</p><p>two!</p>
+}
+// What is being composed is underlined just under its line's foot; spaces typed after words set apart are as wide as those between them.
+{
+  val b = box("<p>one</p>", "p { letter-spacing: 9px }", caret = 3)
+  b.type(" ")
+  b.type(" ")
+  val gap = b.v.caretAt(5)!!.x - b.v.caretAt(4)!!.x
+  println(gap > 9, b.v.offsetAt(b.v.caretAt(4)!!.x + 1, 8))        // expect: true 4
+  b.m.compose("x", 1)
+  val at = b.v.caretAt(5)!!
+  println(b.rects().any { it.h <= 2 and it.w > 0 and it.y > at.y + at.height / 2 and it.y <= at.y + at.height })                // expect: true
+}
+
+// Any keys, clicks and commands on the pages of html_boxes.json, with words in them: the page has what the
+// text has, the caret is always somewhere, and all of it undone gives the page back as it was. The arrows go
+// through every place from one end to the other, and back by the same ones.
+// Quick (WW_TEST_QUICK=1, under GC stress, where the whole of it takes many minutes): fewer pages.
+val quick = Program.environment["WW_TEST_QUICK"] == "1"
+class Dice(var s : int) {
+  fun nextInt(n : int) : int {
+    s = (s * 1103515245 + 12345) % 2147483648
+    return (s / 65536) % n
+  }
+}
+{
+  val rnd = Dice(6007)
+  fun <T> of(all : view List<T>) : T => all[rnd.nextInt(all.size)]
+  val keys = [Key.left, Key.right, Key.up, Key.down, Key.home, Key.end, Key.backspace, Key.backspace, Key.delete, Key.delete, Key.enter]
+  var wrong = 0
+  var edits = 0
+  fun bad(page : int, what : string) {
+    wrong += 1
+    if (wrong <= 5) { println("page $page: $what") }
+  }
+  Jade.clipboard = MemoryClipboard()
+  val all = Json.read<List<List<string>>>(FilePath("data/html_boxes.json").readText())
+  for (p in 0 ..< all.size) {
+    if (p % (quick ? 183 : 7) != 3) { continue }
+    // Words in its boxes, which most of the pages have none in.
+    val html = "<body>" + all[p][2].replace("<i></i>", of(["<i>ab</i>", "wo rd ", "<span>x</span> <em>y</em>"])).replace("<b></b>", of(["<b>some  words here</b>", "<pre>a\n\nb</pre>", "tail\n   end<br>", "<p>é👍🏽z</p>"])) + "</body>"
+    val v = HtmlView(html, "i{display:inline-block;width:30px} " + all[p][1])
+    val before = Html.write(Html.parse(html))
+    var now = before
+    v.onEdit = { now = it }
+    v.editable = true
+    val c = Component(v)
+    c.record(400, 400)
+    v.model.setFocused(true)
+    val m = v.model
+    val text = m.text
+    if (text == "") { continue }
+    // Along it from its start: each place further on, each found by a click at it, and back by the same ones.
+    m.moveCaret(0)
+    val places = []
+    for (k in 0 ..< text.size + 2) {
+      c.dispatch(Event.KeyPress(Key.right))
+      if (places.isNotEmpty() and m.caret == places.last()) { break }
+      places.add(m.caret)
+      if (places.size > 1 and places.last() <= places[places.size - 2]) {
+        bad(p, "right from ${places[places.size - 2]} to ${places.last()} in ${Json.write(text)}")
+        break
+      }
+    }
+    if (places.isNotEmpty() and places.last() != text.size and !text[places.last() ..].isBlank()) { bad(p, "right ends at ${places.last()} of ${text.size} ${Json.write(text)}") }
+    var i = places.size - 1
+    while (i > 0) {
+      c.dispatch(Event.KeyPress(Key.left))
+      if (m.caret != places[i - 1]) {
+        bad(p, "left from ${places[i]} to ${m.caret}, not ${places[i - 1]} in ${Json.write(text)}")
+        break
+      }
+      i -= 1
+    }
+    for (at in places) {
+      val r = v.caretAt(at)
+      if (r == null) {
+        bad(p, "no caret at $at")
+        break
+      }
+    }
+    // Anything done to it, and all of it undone.
+    for (k in 0 ..< 25) {
+      val how = rnd.nextInt(10)
+      if (how < 3) { c.dispatch(Event.KeyType(of(["a", " ", "XY", "ß"]))) } else if (how < 7) {
+        c.dispatch(Event.KeyPress(of(keys), rnd.nextInt(3) == 0, rnd.nextInt(5) == 0))
+      } else if (how == 7) { c.dispatch(Event.Click(rnd.nextInt(400), rnd.nextInt(300), 1 + rnd.nextInt(3), rnd.nextInt(4) == 0)) } else if (how == 8) {
+        c.dispatch(Event.Shortcut(of([EditCommand.cut, EditCommand.paste, EditCommand.copy, EditCommand.undo, EditCommand.redo])))
+      } else { c.dispatch(Event.Drag(rnd.nextInt(400), rnd.nextInt(300))) }
+      edits += 1
+      if (k % 5 == 0) { c.record(400, 400) }
+      // The page says what the model does: its texts, each as it stands there.
+      var from = 0
+      for (t in Html.parse(now).texts()) {
+        if (t.text.isBlank()) { continue }
+        val f = m.text.indexOf(t.text, from)
+        if (f < 0) {
+          bad(p, "the page has ${Json.write(t.text)}, the text ${Json.write(m.text)}")
+          break
+        }
+        from = f + t.text.size
+      }
+      if (v.caretAt(m.caret) == null) { bad(p, "caret lost") }
+    }
+    while (m.canUndo) { m.undo() }
+    if (now != before or m.text != text) { bad(p, "undone: $now\n   not $before") }
+    while (m.canRedo) { m.redo() }
+  }
+  println(wrong, edits > (quick ? 20 : 100))                                    // expect: 0 true
+}

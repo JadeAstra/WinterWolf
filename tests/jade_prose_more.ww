@@ -1,0 +1,606 @@
+// A ProseView, its third tests (jade_prose_view.ww has the first): pictures among the words, a line's source while
+// Ctrl is held, what the text is in taking keys on, long texts, and what is told, kept and moved.
+import Jade.*
+
+fun at(v : ProseView, w : int = 400, h : int = 400) : Pair<ProseView, Component> {
+  val c = Component(v)
+  v.model.setFocused(true)
+  c.record(w, h)
+  return v to c
+}
+fun view(html : string, w : int = 400, css : string = proseCss()) : Pair<ProseView, Component> => at(ProseView(html, css), w)
+fun texts(ops : List<DrawOp>) : List<DrawOp.Text> => ops.filter { it is DrawOp.Text }.map { it as DrawOp.Text }
+fun drawn(html : string, css : string = proseCss(), w : int = 400) : List<DrawOp.Text> => texts(Component(ProseView(html, css)).record(w, 600))
+fun rects(ops : List<DrawOp>, color : Color) : List<DrawOp.Rect> => ops.filter { it is DrawOp.Rect and (it as DrawOp.Rect).color == color }.map { it as DrawOp.Rect }
+fun key(c : Component, k : Key, shift : bool = false, ctrl : bool = false) { c.dispatch(Event.KeyPress(k, shift, ctrl)) }
+fun type(c : Component, s : string) { for (ch in s) { c.dispatch(Event.KeyType(ch.toString())) } }
+fun does(c : Component, k : EditCommand) { c.dispatch(Event.Shortcut(k)) }
+fun click(v : ProseView, c : Component, offset : int, clicks : int = 1, shift : bool = false, ctrl : bool = false) {
+  val r = v.caretAt(offset)!!
+  c.dispatch(Event.Click(r.x + 2, r.y + r.height / 2, clicks, shift, ctrl))
+}
+fun drag(v : ProseView, c : Component, offset : int) {
+  val r = v.caretAt(offset)!!
+  c.dispatch(Event.Drag(r.x + 2, r.y + r.height / 2))
+}
+fun shown(v : ProseView) : string => v.prose.text().replace("\n", "/").replace("\u{2028}", "|").replace("\u{FFFC}", "@")
+Jade.clipboard = MemoryClipboard()
+val quick = Program.environment["WW_TEST_QUICK"] != null        // the collector's stress: less of what is only much
+
+// ---- Pictures among the words (ProseInlineObjectTest, InlineObjectResizeLayoutTest) ----
+class Boxes : InlineObjects {
+  val painted : List<string> = []
+  override fun size(tag : string) : Size? => Size(60, 30)
+  override fun paint(canvas : Canvas, tag : string, x : int, y : int, w : int, h : int) { painted.add("${w}x$h") }
+}
+{
+  // aPictureIsOneCharacterWideAsItsBox, aClickOnAPictureSelectsIt, aDoubleClickReportsIt
+  val (v, c) = view("<p>ab <img src=\"a.png\"> cd</p>")
+  val b = Boxes()
+  v.inlineObjects = b
+  c.record(400, 200)
+  println(shown(v), b.painted, v.caretAt(4)!!.x - v.caretAt(3)!!.x, v.toHtml())                      // expect: ab @ cd ["60x30"] 60 <p>ab <img src="a.png"> cd</p>
+  val said : List<string> = []
+  v.onObjectActivate = { at, tag -> said.add("$at $tag") }
+  val r = v.caretAt(3)!!
+  c.dispatch(Event.Click(r.x + 30, r.y + 5))
+  print(v.model.selectionStart, v.model.selectionEnd, said, "")
+  c.dispatch(Event.Click(r.x + 30, r.y + 5, 2))
+  println(said)                                                  // expect: 3 4 [] ["3 <img src=\"a.png\">"]
+}
+{
+  // draggingACornerResizesKeepingTheShape, asOneStep
+  val (v, c) = view("<p>ab <img src=\"a.png\"> cd</p>")
+  v.inlineObjects = Boxes()
+  v.select(3, 4)
+  c.record(400, 200)
+  val x = v.caretAt(4)!!.x
+  val blue = rects(c.record(400, 200), Color(0x2D, 0x6C, 0xDF))
+  print(blue.size, "")
+  val (cx, cy) = blue.last().x.toInt() + 3 to blue.last().y.toInt() + 3
+  c.dispatch(Event.Click(cx, cy))
+  c.dispatch(Event.Drag(cx + 60, cy))
+  print(v.toHtml().contains("width"), "")
+  c.dispatch(Event.Release(cx + 60, cy))
+  c.record(400, 200)
+  println(v.toHtml(), v.caretAt(4)!!.x - x)                      // expect: 5 false <p>ab <img src="a.png" width="120" height="60"> cd</p> 60
+  v.undo()
+  println(v.toHtml(), v.canUndo)                                 // expect: <p>ab <img src="a.png"> cd</p> false
+  v.editable = false
+  c.dispatch(Event.Click(cx, cy))
+  c.dispatch(Event.Drag(cx + 60, cy))
+  c.dispatch(Event.Release(cx + 60, cy))
+  println(v.toHtml())                                            // expect: <p>ab <img src="a.png"> cd</p>
+}
+{
+  // insertObject, replaceObject; a picture is typed beside, deleted and copied as a letter is
+  val (v, c) = view("<p>ab</p>")
+  v.inlineObjects = Boxes()
+  v.caretTo(1)
+  v.insertObject("<img src=\"x\">")
+  type(c, "z")
+  println(v.toHtml(), v.caret)                                   // expect: <p>a<img src="x">zb</p> 3
+  println(v.replaceObject(0, "<img src=\"x\">", "<img src=\"y\">"), v.replaceObject(1, "<img src=\"x\">", "<img src=\"w\">"), v.toHtml())   // expect: true false <p>a<img src="y">zb</p>
+  v.select(0, 3)
+  does(c, EditCommand.copy)
+  v.caretTo(4)
+  does(c, EditCommand.paste)
+  println(v.toHtml())                                            // expect: <p>a<img src="y">zba<img src="y">z</p>
+  key(c, Key.backspace)
+  key(c, Key.backspace)
+  println(v.toHtml())                                            // expect: <p>a<img src="y">zba</p>
+}
+{
+  // A picture nobody draws is a grey box of the tag's size.
+  val (w, d) = view("<p>ab <img src=\"a.png\" width=\"50\" height=\"40\"> cd</p>")
+  print(w.caretAt(4)!!.x - w.caretAt(3)!!.x, texts(d.record(400, 200)).size, d.record(400, 200).size > 2, "")
+  // One that changes its size is laid out again when told.
+  val (v, c) = view("<p>ab <img src=\"a.png\"> cd</p>")
+  var wide = 20
+  class Grows(val width : () -> int) : InlineObjects {
+    override fun size(tag : string) : Size? => Size(width(), 10)
+    override fun paint(canvas : Canvas, tag : string, x : int, y : int, w : int, h : int) {}
+  }
+  v.inlineObjects = Grows { wide }
+  c.record(400, 200)
+  print(v.caretAt(4)!!.x - v.caretAt(3)!!.x, "")
+  wide = 90
+  v.picturesChanged()
+  c.record(400, 200)
+  println(v.caretAt(4)!!.x - v.caretAt(3)!!.x)                   // expect: 50 2 true 20 90
+}
+
+// ---- A line's source, while Ctrl is held (ProseSourcePopupTest) ----
+{
+  val (v, c) = view("<p>plain <b>bold</b> text</p><p>second</p>")
+  Jade.windowOpener = HiddenWindowOpener()
+  fun hover(offset : int, ctrl : bool) {
+    val r = v.caretAt(offset)!!
+    c.dispatch(Event.Hover(r.x + 1, r.y + r.height / 2, false, ctrl))
+  }
+  hover(2, false)
+  print(v.sourceText, "")
+  hover(2, true)
+  print(v.sourceText, v.sourcePinned, "")
+  hover(17, true)
+  print(v.sourceText, "")
+  hover(17, false)
+  println(v.sourceText)                                          // expect: null plain <b>bold</b> text false second null
+}
+
+// ---- What the text is in takes keys on (ProseEditingBehaviourTest) ----
+{
+  // anArrowPastAnEdgeAsksToExit, backspaceAtTheStartAsksToMergeBack
+  val (v, c) = view("<p>ab</p><p>cd</p>")
+  val said : List<string> = []
+  v.onExit = { edge, x ->
+    said.add("$edge ${x > 0}")
+    true
+  }
+  v.onMergeBack = {
+    said.add("merge")
+    true
+  }
+  key(c, Key.up)
+  key(c, Key.left)
+  key(c, Key.backspace)
+  v.caretTo(5)
+  key(c, Key.down)
+  key(c, Key.right)
+  key(c, Key.right, true)
+  println(said, v.toHtml(), v.caret)                             // expect: ["up false", "left false", "merge", "down true", "right true"] <p>ab</p><p>cd</p> 5
+  // caretToTopAndBottomLandNearestX
+  val x = v.caretAt(1)!!.x
+  v.caretToTop(x)
+  print(v.caret, "")
+  v.caretToBottom(x)
+  println(v.caret)                                               // expect: 1 4
+}
+{
+  // deleteRange, appendProse, htmlSplitAt
+  val (v, c) = view("<p>one <b>two</b> three</p>")
+  println(v.htmlSplitAt(5))                                      // expect: Pair(first="<p>one <b>t</b></p>", second="<p><b>wo</b> three</p>")
+  v.deleteRange(3, 7)
+  println(v.toHtml(), v.caret)                                   // expect: <p>one three</p> 3
+  v.appendProse(ProseDoc("<p>, <i>four</i></p><p>five</p>"))
+  println(v.toHtml())                                            // expect: <p>one three, <i>four</i></p><p>five</p>
+  v.undo()
+  v.undo()
+  println(v.toHtml())                                            // expect: <p>one <b>two</b> three</p>
+}
+println(resizeOf("<img width=\"5\" src=\"a\" height='7'/>"))     // expect: <img src="a" width="60" height="84">
+fun resizeOf(tag : string) : string {
+  // through a corner dragged nowhere far: the tag keeps what is not its size
+  val v = ProseView("<p>$tag</p>")
+  val c = Component(v)
+  v.model.setFocused(true)
+  v.select(0, 1)
+  val b = rects(c.record(400, 200), Color(0x2D, 0x6C, 0xDF)).last()
+  val (x, y) = b.x.toInt() + 3 to b.y.toInt() + 3
+  c.dispatch(Event.Click(x, y))
+  c.dispatch(Event.Drag(x + 55, y))
+  c.dispatch(Event.Release(x + 55, y))
+  return v.prose.objectAt(0)!!
+}
+{
+  // Letters that are another number of them in small letters are found where they are.
+  val (v, c) = view("<p>\u{130}stanbul CAFÉ café STRASSE straße</p>")
+  println(v.countMatches("café"), v.countMatches("Straße"), v.countMatches("CAFÉ", false), v.replaceAll("café", "tea"), v.prose.text())   // expect: 2 1 1 2 İstanbul tea tea STRASSE straße
+}
+
+// ---- Long prose (ProseVirtualizeTest, TallProsePaintTest) ----
+// Only what is seen is drawn; what is not is as it would be, clicked, or a caret in it.
+{
+  val many = quick ? 40 : 400
+  val html = (1 .. many).map { "<p>Paragraph $it with some ordinary words in it.</p>" }.join("")
+  val v = ProseView(html)
+  val c = Component(v)
+  val h = v.heightForWidth(300)
+  val all = texts(c.record(300, h))
+  val s = Scroll(Component(v))
+  val d = Component(s)
+  d.record(310, 200)
+  s.scrollTo(many * 20)
+  fun line(y : int, t : DrawOp.Text) : string => "${t.x} ${t.y.toInt() - y} ${t.text}"
+  val some = texts(d.record(310, 200))
+  val want = all.filter { it.y.toInt() > many * 20 + 40 and it.y.toInt() < many * 20 + 160 }.map { line(many * 20, it) }
+  println(all.size == many * 8, some.size < 100, want.size > 10, some.map { line(0, it) }.containsAll(want), v.heightForWidth(300) == h)          // expect: true true true true true
+  s.scrollTo(0)
+  d.record(310, 200)
+  val k = v.prose.text().indexOf("Paragraph ${many * 3 / 4}")
+  val r = v.caretAt(k)!!
+  println(v.offsetAt(r.x, r.y + 3) == k, all.any { it.text == (many * 3 / 4).toString() and Math.abs(it.y.toInt() - r.y) < 27 })                          // expect: true true
+}
+
+// ---- Lists and what else is round paragraphs (ProseNestedListTest, QuoteAndListWrapperTest) ----
+// aContinuationDrawsNoBullet, aMultiParagraphItemDrawsOneBullet, aNestedItemSitsRightOfItsParent
+println(["<ul><li>before<ul><li>child</li></ul>after</li><li>next</li></ul>", "<ul><li>a<p>b</p><p>c</p></li><li>d</li></ul>"].map { h -> drawn(h).count { it.text in ["•", "◦"] } })   // expect: [3, 2]
+{
+  // theTreeHoldsTheWrappers; Enter in a quote's paragraph makes another of the quote
+  val (v, c) = view("<blockquote class=\"note\"><p>one</p><dl><dt>t</dt><dd>d</dd></dl></blockquote><p>z</p>")
+  println(Html.writeInside(v.elements()))                        // expect: <blockquote class="note"><p>one</p><dl><dt>t</dt><dd>d</dd></dl></blockquote><p>z</p>
+  v.caretTo(2)
+  key(c, Key.enter)
+  println(v.toHtml())                                            // expect: <blockquote class="note"><p>on</p><p>e</p><dl><dt>t</dt><dd>d</dd></dl></blockquote><p>z</p>
+}
+// A line's source pinned and edited: Enter hands it back with the caret where the box's was, on that side of a tag.
+{
+  fun over(v : ProseView, c : Component, offset : int) {
+    val r = v.caretAt(offset)!!
+    c.dispatch(Event.Hover(r.x + 1, r.y + r.height / 2, false, true))
+  }
+  fun pin(v : ProseView, c : Component, offset : int, at : int) {
+    over(v, c, offset)
+    val r = v.sourceRect!!
+    c.dispatch(Event.Click(r.x + 2, r.y + r.height / 2, 1, false, true))
+    key(c, Key.home, false, true)
+    for (k in 0 ..< at) { key(c, Key.right) }
+  }
+  // enterPutsTheCaretOnThatSideOfTheTag
+  val (v, c) = view("<p>a<b>bc</b>d</p>")
+  pin(v, c, 2, "a<b>".size)
+  print(v.sourcePinned, "")
+  key(c, Key.enter)
+  print(v.sourceText, v.caret, "")
+  type(c, "X")
+  println(v.toHtml())                                            // expect: true null 1 <p>a<b>Xbc</b>d</p>
+  pin(v, c, 3, 1)
+  key(c, Key.enter)
+  type(c, "Y")
+  println(v.toHtml())                                            // expect: <p>aY<b>Xbc</b>d</p>
+  pin(v, c, 3, "aY<b>Xbc</b".size)
+  key(c, Key.enter)
+  type(c, "Z")
+  println(v.toHtml())                                            // expect: <p>aY<b>Xbc</b>Zd</p>
+  pin(v, c, 3, "aY<".size)
+  key(c, Key.enter)
+  type(c, "W")
+  println(v.toHtml())                                            // expect: <p>aYW<b>Xbc</b>Zd</p>
+  // That style is for what is typed there next, and not once the caret has been elsewhere.
+  pin(v, c, 3, "aYW<b>".size)
+  key(c, Key.enter)
+  key(c, Key.right)
+  key(c, Key.left)
+  type(c, "V")
+  println(v.toHtml())                                            // expect: <p>aYWV<b>Xbc</b>Zd</p>
+}
+{
+  // pinnedItEditsTheLine, and Escape leaves it; aPressElsewhereInTheWindowWritesItBack; aClickOutsideWritesItBack
+  val (v, c) = view("<p>a<b>bc</b>d</p><p>next</p>")
+  fun edit(s : string) {
+    val r = v.caretAt(2)!!
+    c.dispatch(Event.Hover(r.x + 1, r.y + r.height / 2, false, true))
+    val b = v.sourceRect!!
+    c.dispatch(Event.Click(b.x + 2, b.y + b.height / 2, 1, false, true))
+    does(c, EditCommand.selectAll)
+    c.dispatch(Event.KeyType(s))
+  }
+  edit("x<i>y</i>z")
+  key(c, Key.escape)
+  print(v.sourceText, v.toHtml(), "")
+  edit("x<i>y</i>z")
+  key(c, Key.enter)
+  println(v.sourceText, v.toHtml())                              // expect: null <p>a<b>bc</b>d</p><p>next</p> null <p>x<i>y</i>z</p><p>next</p>
+  v.undo()
+  println(v.toHtml(), v.canUndo)                                 // expect: <p>a<b>bc</b>d</p><p>next</p> false
+  edit("Q")
+  val e = v.caretAt(v.prose.length)!!
+  c.dispatch(Event.Click(390, e.y + e.height / 2))
+  println(v.sourceText, v.toHtml(), v.caret)                     // expect: null <p>Q</p><p>next</p> 6
+  // One that cannot be changed shows it and does not pin it; what is typed takes it away.
+  v.editable = false
+  val r = v.caretAt(3)!!
+  c.dispatch(Event.Hover(r.x + 1, r.y + r.height / 2, false, true))
+  val b = v.sourceRect!!
+  c.dispatch(Event.Click(b.x + 2, b.y + 2))
+  println(v.sourcePinned, v.sourceText)                          // expect: false null
+}
+
+// ---- What JadeUI's tests of its pictures and styles had besides ----
+{
+  // theCaretAfterAPictureEndingTheParagraphIsAtItsRight, aWidePictureFitsTheLine, aSelectionAcrossItCoversIt, withoutASizeItIsItsOwn
+  val (v, c) = view("<p>ab<img src=\"x\"></p><p><img src=\"y\" width=\"1000\" height=\"500\"></p><p><img src=\"z\" width=\"90\"></p>", 300)
+  val b = Boxes()
+  v.inlineObjects = b
+  c.record(300, 600)
+  val left = v.caretAt(2)!!.x
+  println(v.caretAt(3)!!.x - left, v.offsetAt(left + 45, v.caretAt(3)!!.y + 5), v.offsetAt(left + 10, v.caretAt(3)!!.y + 5), b.painted)          // expect: 60 3 2 ["60x30", "300x150", "90x45"]
+  v.select(1, 3)
+  val wash = rects(c.record(300, 600), Color(Palette.selection.red, Palette.selection.green, Palette.selection.blue, 0x88))
+  println(wash.size, wash[0].x == v.caretAt(1)!!.x, wash[0].x.toInt() + wash[0].w.toInt() - left)    // expect: 1 true 60
+  // aPictureMadeSmallerGivesBackItsRoom
+  val tall = v.heightForWidth(300)
+  println(v.replaceObject(4, "<img src=\"y\" width=\"1000\" height=\"500\">", "<img src=\"y\" width=\"100\" height=\"50\">"), tall - v.heightForWidth(300))         // expect: true 100
+}
+// aSelfClosingBreakIsNotDropped, aBreakInsideInlineStyleKeepsTheStyle
+println(ProseView("<p>a<br/>b <b>c<br>d</b></p>").toHtml())      // expect: <p>a<br>b <b>c<br>d</b></p>
+{
+  // aJustifiedParagraphsWrappedLinesMeetTheRightEdge; cssTextAlignPositionsTheLine
+  val v = ProseView("<p>${(1 .. 30).map { "w$it" }.join(" ")}</p><p style=\"text-align:right\">r</p>", "p { margin: 0; text-align: justify }")
+  Component(v).record(300, 400)
+  val rows = (0 .. 109).map { v.caretAt(it)!! }.groupBy { it.y }.values.toList()
+  println(rows.size >= 3, rows.take(rows.size - 1).all { r -> r.map { it.x }.max()!! >= 298 }, rows.last().map { it.x }.max()!! < 290, v.caretAt(v.prose.length)!!.x)   // expect: true true true 300
+}
+// theUnderlineOfAnInputMethodsText and codeRunGetsAMonospaceChip
+{
+  val ops = Component(ProseView("<p>a <code>b</code> <kbd>c</kbd> <span class=\"pill\">d</span></p>")).record(400, 100)
+  println(texts(ops)[1].font.family == Font(Font.monospaced, 14).family, ops.count { it is DrawOp.RoundRect })                      // expect: true 4
+}
+
+// ---- What is told, kept and moved ----
+{
+  // An input method that gives up leaves nothing to undo; a change that changes nothing is none.
+  val (v, c) = view("<p>ab cd</p>")
+  v.model.compose("x", 1)
+  v.model.compose("", 0)
+  print(v.canUndo, "")
+  type(c, "y")
+  v.undo()
+  var told = 0
+  v.onChange = { told += 1 }
+  v.edit { }
+  v.caretTo(2)
+  v.toggleBold()
+  println(told, v.canUndo, v.canRedo, v.toHtml())                // expect: false 0 false true <p>ab cd</p>
+  // onCaretMove is of the caret, not of the selection's other end.
+  var moves = 0
+  v.onCaretMove = { moves += 1 }
+  v.select(0, 4)
+  v.select(1, 4)
+  println(moves)                                                 // expect: 1
+  // The caret stays before what is put in at it, and inside a part replaced.
+  v.caretTo(2)
+  v.prose.insert(2, "zz", InlineStyle())
+  print(v.caret, "")
+  v.prose.replaceInline(0, 5, v.prose.readInline("<b>12345678</b>"))
+  println(v.caret, v.toHtml())                                   // expect: 2 2 <p><b>12345678</b>cd</p>
+}
+{
+  // The words are found in the page laid out for other counters.
+  val css = "h2 { margin: 0 } h2::before { counter-increment: s; content: counter(s) \". \" }"
+  val v = ProseView("<h2>A</h2>", css)
+  val c = Component(v)
+  c.record(400, 100)
+  val x = v.caretAt(0)!!.x
+  v.counterStart = {"s": 1000}
+  c.record(400, 100)
+  print(v.caretAt(0)!!.x > x + 20, "")
+  v.model.setFocused(true)
+  key(c, Key.end)
+  type(c, "b")
+  println(texts(c.record(400, 100)).map { it.text })             // expect: true ["1001.", "Ab"]
+}
+{
+  // An undo far from what is seen brings it into view; then the view may be scrolled as one likes.
+  val v = ProseView((1 .. 60).map { "<p>paragraph $it</p>" }.join(""))
+  val s = Scroll(Component(v))
+  val c = Component(s)
+  c.record(300, 200)
+  v.model.setFocused(true)
+  v.caretTo(v.prose.length)
+  v.deleteRange(v.prose.length - 3, v.prose.length)
+  c.record(300, 200)
+  s.scrollTo(0)
+  c.record(300, 200)
+  v.undo()
+  c.record(300, 200)
+  print(s.scrollY > 1000, "")
+  s.scrollTo(0)
+  c.record(300, 200)
+  println(s.scrollY)                                             // expect: true 0
+}
+{
+  // The caret inside a text that is replaced; and the marks of one looked for move as it does.
+  val (v, c) = view("<p>a cat and cat</p>")
+  v.caretTo(4)
+  v.replaceAll("cat", "horse")
+  print(v.caret, "")
+  v.highlightQuery = "horse"
+  c.record(400, 100)
+  v.prose.insert(0, "wide words ", InlineStyle())
+  println(rects(c.record(400, 100), v.highlightColor)[0].x == v.caretAt(13)!!.x)                     // expect: 4 true
+}
+{
+  // Up on the first line goes to its start and down on the last to its end, where nothing takes the caret on.
+  val (v, c) = view("<p>a long first line of text</p><p>ab</p><p>a long first line of text</p>")
+  v.caretTo(9)
+  key(c, Key.up)
+  print(v.caret, "")
+  v.caretTo(33)
+  key(c, Key.down)
+  println(v.caret == v.prose.length)                             // expect: 0 true
+  // The column is kept from the last move only: not past a key that types, nor a click.
+  v.caretTo(14)
+  key(c, Key.down)
+  key(c, Key.backspace)
+  key(c, Key.down)
+  print(v.prose.text()[27 ..< v.caret].size, "")
+  v.caretTo(14)
+  key(c, Key.down)
+  click(v, c, 26)
+  key(c, Key.down)
+  println(v.prose.text()[27 ..< v.caret].size)                   // expect: 2 1
+  // Backspace over a selection made backwards from the end of it takes it out, and joins nothing.
+  var joined = false
+  v.onMergeBack = {
+    joined = true
+    true
+  }
+  v.select(7, 0)
+  key(c, Key.backspace)
+  println(joined, v.prose.text()[..< 5])                         // expect: false first
+}
+{
+  // A picture sized by its left corners; only by a corner, and where it was not moved it keeps its tag; not where it is only read.
+  val (v, c) = view("<p>ab <img src=\"a.png\"> cd</p>")
+  v.inlineObjects = Boxes()
+  fun from(k : int, dx : int, dy : int = 0) : string {
+    v.select(3, 4)
+    val b = rects(c.record(400, 200), Color(0x2D, 0x6C, 0xDF))
+    if (b.size < k + 1) { return "none of ${b.size}" }
+    val x = b[k].x.toInt() + 3
+    val y = b[k].y.toInt() + 3 + dy
+    c.dispatch(Event.Click(x, y))
+    c.dispatch(Event.Drag(x + dx, y))
+    val wide = rects(c.record(400, 200), Color(0x2D, 0x6C, 0xDF)).firstOrNull()?.w
+    c.dispatch(Event.Release(x + dx, y))
+    return "$wide ${v.toHtml()}"
+  }
+  println(from(1, -20))                                          // expect: 80 <p>ab <img src="a.png" width="80" height="40"> cd</p>
+  v.undo()
+  println(from(4, 0))                                            // expect: 60 <p>ab <img src="a.png"> cd</p>
+  from(4, 20, -15)
+  println(v.toHtml())                                            // expect: <p>ab <img src="a.png"> cd</p>
+  v.editable = false
+  println(from(4, 20))                                           // expect: none of 1
+  v.editable = true
+  // It is found after its paragraph was parted.
+  v.caretTo(1)
+  key(c, Key.enter)
+  v.select(4, 5)
+  println(rects(c.record(400, 200), Color(0x2D, 0x6C, 0xDF)).size)                                   // expect: 5
+  v.replaceObject(4, "<img src=\"a.png\">", "<img src=\"b.png\"/>")
+  val b = rects(c.record(400, 200), Color(0x2D, 0x6C, 0xDF)).last()
+  val (x, y) = b.x.toInt() + 3 to b.y.toInt() + 3
+  c.dispatch(Event.Click(x, y))
+  c.dispatch(Event.Drag(x - 30, y))
+  c.dispatch(Event.Release(x - 30, y))
+  println(v.toHtml())                                            // expect: <p>a</p><p>b <img src="b.png" width="30" height="15"/> cd</p>
+}
+{
+  // The source box: it stays while the pointer is in it, over the next line too; none for an empty line; typing takes it away.
+  val (v, c) = view("<p>a<b>bc</b>d</p><p>next line</p><p></p><p>z</p>", css = "p { margin: 0; line-height: 12px; font-size: 10px }")
+  fun over(offset : int) {
+    val r = v.caretAt(offset)!!
+    c.dispatch(Event.Hover(r.x + 1, r.y + r.height / 2, false, true))
+  }
+  over(2)
+  val r = v.sourceRect!!
+  print(r.y + r.height > v.caretAt(6)!!.y + 1, "")
+  c.dispatch(Event.Hover(r.x + 3, r.y + r.height - 1, false, true))
+  print(v.sourceText, v.sourceRect == r, "")
+  type(c, "e")
+  print(v.sourceText, "")
+  v.undo()
+  over(15)
+  println(v.sourceText)                                          // expect: true a<b>bc</b>d true null null
+  // aPressElsewhereInTheWindowWritesItBack: the caret stays where it was. One handed back as it was is no change.
+  v.caretTo(9)
+  over(2)
+  c.dispatch(Event.Click(v.sourceRect!!.x + 2, v.sourceRect!!.y + 5, 1, false, true))
+  Jade.pointerPressed(1000, 1000)
+  print(v.sourceText, v.canUndo, v.caret, "")
+  over(2)
+  c.dispatch(Event.Click(v.sourceRect!!.x + 2, v.sourceRect!!.y + 5, 1, false, true))
+  key(c, Key.home)
+  type(c, "Q")
+  Jade.pointerPressed(1000, 1000)
+  println(v.sourceText, v.toHtml(), v.caret)                     // expect: null false 9 null <p>Qa<b>bc</b>d</p><p>next line</p><p></p><p>z</p> 9
+}
+{
+  // A style chosen in the source box goes with a change made elsewhere.
+  val (v, c) = view("<p>a<b>bc</b>d</p>")
+  val r = v.caretAt(1)!!
+  c.dispatch(Event.Hover(r.x + 1, r.y + r.height / 2, false, true))
+  c.dispatch(Event.Click(v.sourceRect!!.x + 2, v.sourceRect!!.y + 5, 1, false, true))
+  key(c, Key.home)
+  for (k in 0 ..< 4) { key(c, Key.right) }
+  key(c, Key.enter)
+  v.prose.insert(4, "e", InlineStyle())
+  type(c, "f")
+  println(v.toHtml())                                            // expect: <p>af<b>bc</b>de</p>
+}
+{
+  // Spaces before a line break; and a text that a program gives the model whole, which keeps the styles of what stays.
+  val (v, c) = view("<p>a<br>b <b>bold</b></p>")
+  v.caretTo(1)
+  val x = v.caretAt(1)!!.x
+  type(c, "  ")
+  c.record(400, 100)
+  print(v.caretAt(3)!!.x > v.caretAt(2)!!.x, v.caretAt(2)!!.x > x, "")
+  v.model.setText("a\u{2028}new b bold")
+  println(v.toHtml())                                            // expect: true true <p>a<br>new b <b>bold</b></p>
+}
+{
+  // A picture: a double click on its corner opens it; its outline follows a left corner; none is drawn without the focus;
+  // and its corners are where it is at once after an undo.
+  val (v, c) = view("<p>ab <img src=\"a.png\"> cd</p>")
+  v.inlineObjects = Boxes()
+  var opened = 0
+  v.onObjectActivate = { at, tag -> opened += 1 }
+  v.select(3, 4)
+  val blue = Color(0x2D, 0x6C, 0xDF)
+  val all = rects(c.record(400, 200), blue)
+  val x = all.last().x.toInt() + 2
+  val y = all.last().y.toInt() + 2
+  c.dispatch(Event.Click(x, y, 2))
+  print(opened, "")
+  c.dispatch(Event.Click(all[1].x.toInt() + 3, all[1].y.toInt() + 3))
+  c.dispatch(Event.Drag(all[1].x.toInt() - 7, all[1].y.toInt() + 3))
+  val now = rects(c.record(400, 200), blue)[0]
+  print(all[0].x.toInt() - now.x.toInt(), now.w, now.h, "")
+  c.dispatch(Event.Release(all[1].x.toInt() - 7, all[1].y.toInt() + 3))
+  c.record(400, 200)
+  v.undo()
+  c.dispatch(Event.Click(x, y))
+  c.dispatch(Event.Drag(x + 40, y))
+  c.dispatch(Event.Release(x + 40, y))
+  print(v.toHtml(), "")
+  v.model.setFocused(false)
+  println(rects(c.record(400, 200), blue).size)                  // expect: 1 10 70 35 <p>ab <img src="a.png" width="100" height="50"> cd</p> 0
+}
+{
+  // The source box is over the middle of its line, stays as the pointer goes along the line beside it, and goes with the
+  // pointer or once the text is only read. The caret is at the nearer end of an &name; it was in, and among others where it was.
+  val (v, c) = view("<h1>a wide line</h1><p>x</p>", css = "h1 { margin: 30px 0; font-size: 40px; line-height: 50px } p { margin: 40px 0 }")
+  fun over(offset : int) {
+    val r = v.caretAt(offset)!!
+    c.dispatch(Event.Hover(r.x + 1, r.y + 2, false, true))
+  }
+  over(11)
+  val r = v.sourceRect!!
+  print(Math.abs(r.y + r.height / 2 - 55) <= 1, "")
+  over(1)
+  print(v.sourceRect == r, "")
+  c.dispatch(Event.Hover(-1, -1, false, true))
+  print(v.sourceText, "")
+  over(1)
+  v.editable = false
+  print(v.sourceText, "")
+  v.editable = true
+  fun put(s : string, at : int) : int {
+    over(1)
+    val b = v.sourceRect!!
+    c.dispatch(Event.Click(b.x + 2, b.y + b.height / 2, 1, false, true))
+    does(c, EditCommand.selectAll)
+    c.dispatch(Event.KeyType(s))
+    key(c, Key.home, false, true)
+    for (k in 0 ..< at) { key(c, Key.right) }
+    key(c, Key.enter)
+    return v.caret
+  }
+  println([2, 3, 5, 6, 10].map { put("a&amp;bcdefg", it) }, put("a & bcdefghijklmnop; q", 9))         // expect: true true null null [1, 1, 2, 2, 6] 9
+}
+{
+  // A style from the source box is for the first letter typed there: what is taken out after goes on as elsewhere.
+  val (v, c) = view("<p>ab<b>cd</b>e</p>")
+  val r = v.caretAt(1)!!
+  c.dispatch(Event.Hover(r.x + 1, r.y + r.height / 2, false, true))
+  c.dispatch(Event.Click(v.sourceRect!!.x + 2, v.sourceRect!!.y + 5, 1, false, true))
+  key(c, Key.home)
+  for (k in 0 ..< "ab<b>".size) { key(c, Key.right) }
+  key(c, Key.enter)
+  type(c, "X")
+  key(c, Key.backspace)
+  key(c, Key.backspace)
+  type(c, "Y")
+  println(v.toHtml())                                            // expect: <p>aY<b>cd</b>e</p>
+}
+{
+  // The pointer over a link asks to have it drawn as the sheet's a:hover has it.
+  val (v, c) = view("<p><a href=\"#a\">link</a> x</p>", css = "a:hover { color: #ff0000 }")
+  var asked = 0
+  Jade.onRepaintNeeded { asked += 1 }
+  c.dispatch(Event.Hover(3, v.caretAt(1)!!.y + 5))
+  println(asked > 0, texts(c.record(400, 100)).map { it.color == Color(0xff, 0, 0) })                 // expect: true [true, false]
+}

@@ -1,0 +1,134 @@
+// A piece of a view's page as its HTML, in a box over it: shown while Ctrl is held over the page, wrapped over
+// as many rows as it needs, its tags coloured. Where it may be edited a click in it pins it, a small editor:
+// Enter or a press elsewhere hands the text back, Escape leaves it. (JadeUI: SourceEditPopup.kt.)
+
+private val sourceFont = Font(Font.monospaced, 12)
+private const sourcePad = 4                              // where a text area's text begins, from its edge
+
+// `owner` is the component of the view it is shown over: the box stays inside it, since what the pointer does
+// there reaches the view, and is shown on the window's top layer at its place. `onCommit` is given the text,
+// the caret in it, and whether it was Enter that handed it back.
+internal class SourcePopup {
+  val source : string
+  private val owner : () -> Component?
+  val editable : bool
+  private val onCommit : (string, int, bool) -> unit
+  val model : SharedTextModel
+  private val area : TextArea
+  private val box : Component
+  // Where it is over the view.
+  var rect = Rect(0, 0, 0, 0)
+    private set
+  var pinned = false
+    private set
+  // Told when it goes by itself, for a press somewhere else in the window.
+  var whenGone : () -> unit = {}
+  private var inWindow = Rect(0, 0, 0, 0)
+  private val pressed : (int, int) -> unit = { x, y -> pressedAt(x, y) }
+
+  fun init(source : string, owner : () -> Component?, editable : bool, onCommit : (string, int, bool) -> unit) {
+    this.source = source
+    this.owner = owner
+    this.editable = editable
+    this.onCommit = onCommit
+    model = SharedTextModel(source)
+    area = TextArea(model, sourceFont)
+    box = Component(area)
+    area.wrap = true
+    model.setStyleRuns(markup(model.text))
+  }
+
+  // A press outside it: it goes, and one pinned hands its text back.
+  private fun pressedAt(x : int, y : int) {
+    if (inWindow.contains(x, y)) { return }
+    whenGone()
+    hide()
+    if (pinned) { onCommit(model.text, model.caret, false) }
+  }
+
+  // Sizes and places it: no wider than the view, over what it shows (`tall` high from `top`), the pointer at
+  // `x` in its middle.
+  fun place(x : int, top : int, tall : int) {
+    val within = owner()?.bounds
+    val most = within == null or within!!.width <= 0 ? int.maxValue : within!!.width
+    val fm = metrics(sourceFont)
+    val column = Math.max(1, fm.charWidth('m'))
+    val widest = source.split("\n").map { fm.stringWidth(it) }.max() ?: 0
+    area.columns = Math.max(1, (Math.min(widest + 2 * sourcePad + column, most) - 2 * sourcePad) / column)
+    val w = box.prefSize().width
+    val h = area.heightForWidth(w)
+    area.rows = Math.max(1, (h - 2 * sourcePad) / fm.height)
+    box.layout(w, h)
+    val left = Math.max(0, Math.min(x - w / 2, most - w))
+    val lowest = within == null or within!!.height <= 0 ? int.maxValue : within!!.height - h
+    rect = Rect(left, Math.max(0, Math.min(top - (h - tall) / 2, lowest)), w, h)
+  }
+
+  fun show() {
+    val at = owner()?.windowPosition()
+    inWindow = Rect((at?.x ?: 0) + rect.x, (at?.y ?: 0) + rect.y, rect.width, rect.height)
+    Jade.showTip(box, inWindow.x, inWindow.y)
+    Jade.onPointerPressed(pressed)
+    repaint()
+  }
+  fun hide() {
+    Jade.removePointerPressed(pressed)
+    Jade.showTip(null)
+    owner()?.invalidate()
+  }
+
+  // An event the view is given while it is shown: true where it was for this. `closed` is called as it goes.
+  fun takes(event : Event, closed : () -> unit) : bool {
+    if (event is Event.Click) {
+      if (editable and rect.contains(event.x, event.y)) {
+        if (!pinned) {
+          pinned = true
+          model.setFocused(true)
+        }
+        return handOn(Event.Click(event.x - rect.x, event.y - rect.y, event.clicks, event.shift))
+      }
+      closed()
+      if (pinned) { onCommit(model.text, model.caret, false) }
+      return false                                       // the click is the view's too
+    }
+    if (!pinned) { return false }
+    if (event is Event.Drag) { return handOn(Event.Drag(event.x - rect.x, event.y - rect.y, event.shift)) }
+    if (event is Event.KeyPress and event.key == Key.enter) {
+      closed()
+      onCommit(model.text, model.caret, true)
+      return true
+    }
+    if (event is Event.KeyPress and event.key == Key.escape) {
+      closed()
+      return true
+    }
+    return (event is Event.KeyPress or event is Event.KeyType or event is Event.Shortcut) and handOn(event)
+  }
+  private fun handOn(event : Event) : bool {
+    val was = model.text
+    box.dispatch(event)
+    if (model.text != was) { model.setStyleRuns(markup(model.text)) }
+    repaint()
+    return true
+  }
+  private fun repaint() {
+    box.invalidate()
+    owner()?.invalidate()
+  }
+
+  // The colours of a source: each tag, and each &name; in it.
+  private fun markup(s : string) : List<StyleRun> {
+    val out : List<StyleRun> = []
+    var i = 0
+    while (i < s.size) {
+      val end = s[i] == '<' ? s.indexOf(">", i) : s[i] == '&' ? s.indexOf(";", i) : -1
+      if (end < 0 or (s[i] == '&' and end > i + 10)) {
+        i += 1
+        continue
+      }
+      out.add(StyleRun(i, end + 1, s[i] == '<' ? Color(0x2D, 0x6C, 0xDF) : Color(0x9A, 0x5B, 0x00)))
+      i = end + 1
+    }
+    return out
+  }
+}

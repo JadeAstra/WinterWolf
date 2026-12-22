@@ -45,6 +45,41 @@ class ProseEdit(val at : int, val before : ProseSlice, val inserted : int)
 // What changed in one change, for changedSince.
 private value ProseChange(val revision : int, val at : int, val removed : int, val inserted : int)
 
+// What the elements of a document's HTML are told to, in order: written out, or made into a tree.
+internal interface ProseSink {
+  // An opening tag, as it is written.
+  fun open(tag : string)
+  fun close(name : string)
+  // A paragraph's own characters.
+  fun words(from : int, to : int)
+}
+
+private class ProseWriter(private val doc : ProseDoc) : ProseSink {
+  private val out = StringBuilder()
+  // Where each character's text begins, where that is asked for.
+  var at : List<int>? = null
+  val size : int
+    get() => out.size
+  override fun toString() : string => out.toString()
+  override fun open(tag : string) { out.append(tag) }
+  override fun close(name : string) { out.append("</").append(name).append(">") }
+  override fun words(from : int, to : int) {
+    doc.walkRuns(from, to, this) { a, b, st ->
+      val text = doc.text()[a ..< b]
+      if (at == null and st.obj == null) {
+        out.append(HtmlEntities.escapeText(text).replace(ProseDoc.lineBreak.toString(), "<br>"))
+      } else {
+        for (ch in text) {
+          if (at != null) { at!!.add(out.size) }
+          if (ch == ProseDoc.objectChar and st.obj != null) {
+            out.append(st.obj!!)
+          } else if (ch == ProseDoc.lineBreak) { out.append("<br>") } else { out.append(HtmlEntities.escapeText(ch.toString())) }
+        }
+      }
+    }
+  }
+}
+
 class ProseDoc {
   private var content = ""
   private val styles = RunList<InlineStyle>(InlineStyle())
@@ -100,7 +135,7 @@ class ProseDoc {
     private fun esc(s : string) : string => HtmlEntities.escapeText(s)
     private fun escAttr(s : string) : string => esc(s).replace("\"", "&quot;")
     // The name of the element an opening tag (as written, with its <) opens.
-    private fun nameOf(tag : string) : string {
+    internal fun nameOf(tag : string) : string {
       var n = 1
       while (n < tag.size and !tag[n].isWhitespace() and tag[n] != '>' and tag[n] != '/') { n += 1 }
       return tag[1 ..< n].lower()
@@ -641,13 +676,30 @@ class ProseDoc {
 
   // The characters from `lo` to before `hi` as HTML, each paragraph in its element.
   fun htmlOfRange(lo : int, hi : int) : string {
-    val out = StringBuilder()
+    val out = ProseWriter(this)
+    walk(lo, hi, out)
+    return out.toString()
+  }
+
+  // The elements of the characters from `lo` to before `hi`, told to `to` in order: the wrappers, lists and items
+  // paragraphs are in, each kept open across those that share it, and the paragraphs. With `emptyToo` an empty
+  // paragraph is in the style of the break that ends it, as an editor shows it, and not a plain one.
+  internal fun walk(lo : int, hi : int, to : ProseSink, emptyToo : bool = false) {
     // Lists nest: a deeper item is inside the <li> of the one above it. One entry for each open
-    // list, outermost first: whether it is an <ol>. Its <li> is left open for what may nest in it.
+    // list, outermost first: whether it is an <ol>. Its <li> is left open for what may nest in it;
+    // a list whose first item is a deeper one has none yet.
     val lists : List<bool> = []
-    fun closeListsTo(depth : int) {
-      while (lists.size > depth) { out.append("</li>").append(lists.removeAt(lists.size - 1) ? "</ol>" : "</ul>") }
+    val items : List<bool> = []
+    fun closeItem() {
+      if (items.last()) { to.close("li") }
+      items[items.size - 1] = false
     }
+    fun closeList() {
+      closeItem()
+      items.removeLast()
+      to.close(lists.removeAt(lists.size - 1) ? "ol" : "ul")
+    }
+    fun closeListsTo(depth : int) { while (lists.size > depth) { closeList() } }
     // A wrapper opens where its run starts and closes where it ends, lists in it closing first; those
     // two runs share stay open between them.
     var openWrapper : string? = null
@@ -657,9 +709,9 @@ class ProseDoc {
       var common = 0
       while (common < openWrappers.size and common < target.size and openWrappers[common] == target[common]) { common += 1 }
       closeListsTo(0)
-      while (openWrappers.size > common) { out.append("</").append(wrapperTag(openWrappers.removeAt(openWrappers.size - 1))).append(">") }
+      while (openWrappers.size > common) { to.close(wrapperTag(openWrappers.removeAt(openWrappers.size - 1))) }
       for (k in common ..< target.size) {
-        out.append("<").append(target[k][target[k].indexOf(wrapId) + 1 ..]).append(">")
+        to.open("<" + target[k][target[k].indexOf(wrapId) + 1 ..] + ">")
         openWrappers.add(target[k])
       }
       openWrapper = w
@@ -669,8 +721,8 @@ class ProseDoc {
     var from = a
     while (true) {
       val nl = content.indexOf('\n', from)
-      val to = nl < 0 or nl >= b ? b : nl
-      val ps = to > from ? paras[from] : ParaStyle()
+      val end = nl < 0 or nl >= b ? b : nl
+      val ps = end > from ? paras[from] : emptyToo ? paraStyleAt(from) : ParaStyle()
       // A list open outside any wrapper closes too, so that the tags never cross.
       if (ps.wrapper != openWrapper) { wrapTo(ps.wrapper) }
       val attrs = StringBuilder()
@@ -681,48 +733,39 @@ class ProseDoc {
       if (ps.align != null) { styleParts.add("text-align:${ps.align}") }
       if (!styleParts.isEmpty()) { attrs.append(" style=\"${escAttr(styleParts.join("; "))}\"") }
       val at = attrs.toString()
-      fun itemRuns() {
-        if (ps.tag == "p") {
-          out.append("<p$at>")
-          appendRuns(out, from, to, null)
-          out.append("</p>")
-        } else {
-          appendRuns(out, from, to, null)
-        }
+      fun paragraph(tag : string) {
+        to.open("<$tag$at>")
+        to.words(from, end)
+        to.close(tag)
       }
       if (ps.bullet != null) {
         val depth = Math.max(1, ps.indent)
-        if (ps.continues and lists.size >= depth) {
-          // More of the item above, still in its <li>.
-          closeListsTo(depth)
-          itemRuns()
-        } else {
-          closeListsTo(depth)
+        closeListsTo(depth)
+        // One that is more of the item above is in its <li> still.
+        if (!(ps.continues and lists.size == depth and items.last())) {
           if (lists.size == depth) {
-            out.append("</li>")
-            if (lists[lists.size - 1] != ps.ordered) { out.append(lists.removeAt(lists.size - 1) ? "</ol>" : "</ul>") }
+            closeItem()
+            if (lists[lists.size - 1] != ps.ordered) { closeList() }
           }
           while (lists.size < depth) {
-            out.append(ps.ordered ? "<ol>" : "<ul>")
+            to.open(ps.ordered ? "<ol>" : "<ul>")
             lists.add(ps.ordered)
+            items.add(false)
           }
+          items[items.size - 1] = true
           // The item's attributes on the <li>, unless its text is a <p> of its own, which has them.
-          out.append(ps.tag == "p" ? "<li>" : "<li$at>")
-          itemRuns()
+          to.open(ps.tag == "p" ? "<li>" : "<li$at>")
         }
+        if (ps.tag == "p") { paragraph("p") } else { to.words(from, end) }
       } else {
         closeListsTo(0)
-        val tag = ps.tag ?: (ps.heading >= 1 and ps.heading <= 6 ? "h${ps.heading}" : "p")
-        out.append("<$tag$at>")
-        appendRuns(out, from, to, null)
-        out.append("</$tag>")
+        paragraph(ps.tag ?: (ps.heading >= 1 and ps.heading <= 6 ? "h${ps.heading}" : "p"))
       }
-      if (to >= b) { break }
-      from = to + 1
+      if (end >= b) { break }
+      from = end + 1
     }
     closeListsTo(0)
     wrapTo(null)
-    return out.toString()
   }
 
   // The characters from `lo` to `hi` of one paragraph as the HTML a save writes for them, the tags
@@ -731,9 +774,10 @@ class ProseDoc {
   fun inlineHtml(lo : int, hi : int) : Pair<string, List<int>> {
     val a = Math.max(0, Math.min(lo, length))
     val b = Math.max(a, Math.min(hi, length))
-    val at : List<int> = []
-    val out = StringBuilder()
-    appendRuns(out, a, b, at)
+    val out = ProseWriter(this)
+    out.at = []
+    out.words(a, b)
+    val at = out.at!!
     at.add(out.size)
     return Pair(out.toString(), at)
   }
@@ -756,18 +800,18 @@ class ProseDoc {
     put(a, b, ProseSlice(chars.text, chars.styles.slice(0, chars.text.size), p))
   }
 
-  // The runs of one paragraph, each inline element kept open across the runs still inside it, so
-  // that one spanning a change of style is written once: <code>if <em>c</em>:</code>, not three
-  // <code>s. With `at`, where each character's text begins is added to it.
-  private fun appendRuns(out : StringBuilder, lo : int, hi : int, at : List<int>?) {
+  // The runs of one paragraph and the inline elements they are in, told to `to` in order, each element kept open
+  // across the runs still inside it, so that one spanning a change of style is there once:
+  // <code>if <em>c</em>:</code>, not three <code>s.
+  internal fun walkRuns(lo : int, hi : int, to : ProseSink, run : (int, int, InlineStyle) -> unit) {
     val rs = styles.runs(lo, hi)
     val wants = rs.map { elementsOf(it.third) }
     val open : List<string> = []
-    for ((r, run) in rs.withIndex()) {
+    for ((r, one) in rs.withIndex()) {
       val want = wants[r]
       var keep = 0
       while (keep < open.size and open[keep] in want) { keep += 1 }
-      while (open.size > keep) { out.append("</").append(nameOf(open.removeAt(open.size - 1))).append(">") }
+      while (open.size > keep) { to.close(nameOf(open.removeAt(open.size - 1))) }
       // Of those opening here, the one that lasts longest goes outermost, so that it is still open
       // when the shorter ones close; ties in the usual order.
       fun lasts(tag : string) : int {
@@ -778,21 +822,12 @@ class ProseDoc {
       val opening = want.filter { it !in open }
       val order = opening.withIndex().toList().sortedWith { x, y -> x.value == y.value ? 0 : lasts(y.value) != lasts(x.value) ? lasts(y.value) - lasts(x.value) : x.index - y.index }
       for (o in order) {
-        out.append(o.value)
+        to.open(o.value)
         open.add(o.value)
       }
-      val st = run.third
-      val text = content[run.first ..< run.second]
-      if (at == null and st.obj == null) {
-        out.append(esc(text).replace(lineBreak.toString(), "<br>"))
-      } else {
-        for (ch in text) {
-          if (at != null) { at.add(out.size) }
-          if (ch == objectChar and st.obj != null) { out.append(st.obj!!) } else if (ch == lineBreak) { out.append("<br>") } else { out.append(esc(ch.toString())) }
-        }
-      }
+      run(one.first, one.second, one.third)
     }
-    while (!open.isEmpty()) { out.append("</").append(nameOf(open.removeAt(open.size - 1))).append(">") }
+    while (!open.isEmpty()) { to.close(nameOf(open.removeAt(open.size - 1))) }
   }
 
   // The opening tags of the inline elements a run of style `s` is inside, outermost first: a link, a

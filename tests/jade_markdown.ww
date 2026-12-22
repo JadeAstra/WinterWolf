@@ -1,0 +1,251 @@
+// Markdown as HTML (Markdown.toHtml, markdownView), and an HTML view's source shown while Ctrl is held
+// (HtmlView.showsSource). JadeUI's MarkdownTest and HtmlSourcePopupTest, and what they had not.
+import Jade.*
+
+fun md(s : string) : string => Markdown.toHtml(s).removePrefix("<div>").removeSuffix("</div>")
+fun texts(c : Component, w : int = 400) : List<string> => c.record(w, 400).filter { it is DrawOp.Text }.map { (it as DrawOp.Text).text }
+
+// ---- Markdown ----
+println(md("# Title\n\nA **bold** and *italic* and `code` word."))              // expect: <h1>Title</h1><p>A <b>bold</b> and <i>italic</i> and <code>code</code> word.</p>
+println(md("## Two ##\n###### Six\n####### no\n#no"))                           // expect: <h2>Two</h2><h6>Six</h6><p>####### no #no</p>
+println(md("- one\n- two\n\n[site](http://x)"))                                 // expect: <ul><li>one</li><li>two</li></ul><p><a href="http://x">site</a></p>
+println(Json.write(md("```kt\nline1\n\n  a < b\n```\nafter")))                  // expect: "<pre><code class=\"language-kt\">line1\n\n  a &lt; b</code></pre><p>after</p>"
+println(Json.write(md("~~~\n```\nnot ended")))                                  // expect: "<pre><code>```\nnot ended</code></pre>"
+// HTML in it is words, code is kept as it is, and numbers are numbers.
+println(md("use `a < b && c` not <script>"))                                    // expect: <p>use <code>a &lt; b &amp;&amp; c</code> not &lt;script&gt;</p>
+println(md("the value 5 is fine and `*x*` and ``a`b``"))                        // expect: <p>the value 5 is fine and <code>*x*</code> and <code>a`b</code></p>
+// What bold and italic are not: a mark by itself, one within a word, one after a \.
+println(md("2 * 3 * 4, snake_case_name, \\*no\\*, **open, a*b*c"))              // expect: <p>2 * 3 * 4, snake_case_name, *no*, **open, a<i>b</i>c</p>
+println(md("***both*** __b__ _i_ ~~s~~ *a **b** c* **a *b***"))                 // expect: <p><i><b>both</b></i> <b>b</b> <i>i</i> <s>s</s> <i>a <b>b</b> c</i> <b>a <i>b</i></b></p>
+println(md("[a *b* [c]](to(x) \"title\") ![p\"q](i.png) [no] (x)"))             // expect: <p><a href="to(x)">a <i>b</i> [c]</a> <img src="i.png" alt="p&quot;q"> [no] (x)</p>
+// Paragraphs, their lines one but where two spaces end one; quotes with blocks in them; rules.
+println(md("one\ntwo  \nthree\\\nfour\n\nfive"))                                // expect: <p>one two<br>three<br>four</p><p>five</p>
+println(md("> a\n> b\n>\n> - c\n\n---\n* * *"))                                 // expect: <blockquote><p>a b</p><ul><li>c</li></ul></blockquote><hr><hr>
+// Lists: numbered from where they say, one in another, with lines of an item under it, and with paragraphs in them.
+println(md("3. three\n4. four\n- other"))                                       // expect: <ol start="3"><li>three</li><li>four</li></ol><ul><li>other</li></ul>
+println(md("- a\n  more\n  - b\n    1. c\n- d\nlazy"))                          // expect: <ul><li>a more<ul><li>b<ol><li>c</li></ol></li></ul></li><li>d lazy</li></ul>
+println(md("1. a\n\n   second\n2. b\n\nout"))                                   // expect: <ol><li><p>a</p><p>second</p></li><li><p>b</p></li></ol><p>out</p>
+println(md("- a\n\n- b\n\n\n- c\n-\n"))                                         // expect: <ul><li><p>a</p></li><li><p>b</p></li><li><p>c</p></li><li></li></ul>
+// A table, its columns' sides as its second line says.
+println(md("| a | b \\| c |\n|---|:-:|\n| 1 | `x|y` | z |\n| 2 |"))             // expect: <table><tr><th>a</th><th style="text-align: center">b | c</th></tr><tr><td>1</td><td style="text-align: center"><code>x|y</code></td></tr><tr><td>2</td><td style="text-align: center"></td></tr></table>
+println(md("a | b\nno table"), md(""), md("\r\n a\r\nb"))                       // expect: <p>a | b no table</p>  <p>a b</p>
+// What is begun at the very end of a text, or has nothing to end it, is words.
+println(["*", "**", "a_", "`", "``x`", "!", "![", "[x]", "[x](", "[a](b", "\\", "a\\", "~~", "~a~", "*a", "** a**", "*a *", "~~a", "&", "\\a", "\\\\"].map { md(it).removePrefix("<p>").removeSuffix("</p>") }.join(" | "))      // expect: <ul><li></li></ul> | ** | a_ | ` | ``x` | ! | ![ | [x] | [x]( | [a](b | \ | a\ | ~~ | ~a~ | *a | ** a** | *a * | ~~a | &amp; | \a | \
+println(md("#"), md(">"), md("a_b_ _c_d _e_"), md("**a* b"), md("``a\nb``"), md("*`a*`b*"), md("*a\\* b*"))        // expect: <p>#</p> <blockquote></blockquote> <p>a_b_ _c_d <i>e</i></p> <p>*<i>a</i> b</p> <p><code>a b</code></p> <p><i><code>a*</code>b</i></p> <p><i>a* b</i></p>
+println(md("a\n# b\nc\n> d\ne\n- f\n```\ng\n```\nh\n***\ni"))              // expect: <p>a</p><h1>b</h1><p>c</p><blockquote><p>d</p></blockquote><p>e</p><ul><li>f</li></ul><pre><code>g</code></pre><p>h</p><hr><p>i</p>
+println(md(" - a\n  - b\n- c"), md("- a\n***\n1. b\n2. c\n\n   d"), md("- a\n\n  - b"), md("- a\n\n b"))      // expect: <ul><li>a</li><li>b</li></ul><ul><li>c</li></ul> <ul><li>a</li></ul><hr><ol><li><p>b</p></li><li><p>c</p><p>d</p></li></ol> <ul><li>a<ul><li>b</li></ul></li></ul> <ul><li>a</li></ul><p>b</p>
+println(md("a|b\n-|-"), md("a|b\n:-|-:\n1|2\n\n3|4"), md("a | b\n---"))    // expect: <table><tr><th>a</th><th>b</th></tr></table> <table><tr><th>a</th><th style="text-align: right">b</th></tr><tr><td>1</td><td style="text-align: right">2</td></tr></table><p>3|4</p> <p>a | b</p><hr>
+println(md("It was in\n1986. A\n-\nyear\n1. a"), md("*a *b*"), md("**a*b**"), md("*a**b*"), md("**a **b** c**"), md("****a****"), md("*(a)*b _(c)_"), md("~~~a~~~ x~~y~~"))        // expect: <p>It was in 1986. A - year</p><ol><li>a</li></ol> <p>*a <i>b</i></p> <p><b>a*b</b></p> <p><i>a**b</i></p> <p><b>a <b>b</b> c</b></p> <p><b><b>a</b></b></p> <p>*(a)*b <i>(c)</i></p> <pre><code class="language-a~~~"></code></pre>
+println(["**a ", "[", "![", "[a](", "*a _b ", "a* b_ "].map { md(it.repeat(3000)).size })                                           // expect: [12006, 3007, 6007, 12007, 18006, 18006]
+println(md("~~a~ b"), md("~a~~"), md("~~~ ~~a~~"))                              // expect: <p>~~a~ b</p> <p>~a~~</p> <pre><code class="language-~~a~~"></code></pre>
+// Shown: each line of the code, one bullet to an item, the words in their places.
+println(texts(markdownView("```\nfun main() {\n    val x = 1\n}\n```")).size)   // expect: 3
+println(texts(markdownView("# Hi\n\nHello **world**.\n\n1. x\n2. y")))          // expect: ["Hi", "Hello", "world", ".", "1.", "x", "2.", "y"]
+println(texts(markdownView("- one\n- two")))                     // expect: ["•", "one", "•", "two"]
+
+// ---- The source while Ctrl is held ----
+val page = "<div class=\"box\"><ul><li><a href=\"#one\">One</a></li><li><a href=\"#two\">Two</a></li></ul><p>Some <b>bold</b> words.</p></div>"
+class Shown(val v : HtmlView, val c : Component) {
+  // The pointer over the word `word`, Ctrl held or not.
+  fun over(word : string, ctrl : bool = true) : string? {
+    val t = c.record(400, 300).filter { it is DrawOp.Text }.map { it as DrawOp.Text }.first { it.text.contains(word) }
+    c.dispatch(Event.Hover(t.x.toInt() + 2, t.y.toInt() - 4, ctrl = ctrl))
+    return v.sourceText
+  }
+}
+fun shown() : Shown {
+  val v = HtmlView(page, "p { margin: 4px } ul { padding-left: 30px }")
+  v.showsSource = true
+  val c = Component(v)
+  c.record(400, 300)
+  c.layout(400, 300)
+  return Shown(v, c)
+}
+{
+  val s = shown()
+  println(s.over("Two", ctrl = false))                           // expect: null
+  println(s.over("Two"), s.over("bold"))                         // expect: <li><a href="#two">Two</a></li> <p>Some <b>bold</b> words.</p>
+  println(s.v.elementAt(395, 5)!!.tag, s.v.elementAt(5, 290) == null)         // expect: li true
+  s.c.dispatch(Event.Hover(-1, -1))
+  println(s.v.sourceText)                                        // expect: null
+  s.v.showsSource = false
+  println(s.over("Two"))                                         // expect: null
+}
+// With no one to take an edit it only shows: a click on it takes it away, and is the page's.
+{
+  val s = shown()
+  var went = ""
+  s.v.onLinkClick = { went = it }
+  s.over("One")
+  val r = s.v.sourceRect!!
+  val at = s.v.rectOf(s.v.elementAt(35, 5)!!, 400)!!
+  println(r.contains(at.x + 2, at.y + at.height / 2))            // expect: true
+  s.c.dispatch(Event.Click(at.x + 2, at.y + at.height / 2, ctrl = true))
+  println(s.v.sourcePinned, s.v.sourceText, went)                // expect: false null #one
+}
+// Pinned it is an editor: Escape hands nothing back, Enter the element and its new HTML.
+{
+  val s = shown()
+  var got = ""
+  s.v.onSourceEdit = { e, html -> got = e.tag + " " + html }
+  fun pin() {
+    s.over("words")
+    val r = s.v.sourceRect!!
+    s.c.dispatch(Event.Click(r.x + 2, r.y + r.height / 2, ctrl = true))
+    s.c.dispatch(Event.Shortcut(EditCommand.selectAll))
+    s.c.dispatch(Event.KeyType("<p>Other <i>words</i>.</p>"))
+  }
+  pin()
+  println(s.v.sourcePinned, s.v.sourceText)                      // expect: true <p>Other <i>words</i>.</p>
+  println(s.over("Two"))                                         // expect: <p>Other <i>words</i>.</p>
+  s.c.dispatch(Event.KeyPress(Key.escape))
+  println(got == "", s.v.sourceText)                             // expect: true null
+  pin()
+  s.c.dispatch(Event.KeyPress(Key.enter))
+  println(got, s.v.sourceText)                                   // expect: p <p>Other <i>words</i>.</p> null
+}
+// A press elsewhere in the window, which the view never hears of, takes it away, and hands back what was pinned.
+{
+  val s = shown()
+  var got = "none"
+  s.v.onSourceEdit = { e, html -> got = html }
+  s.over("words")
+  val r = s.v.sourceRect!!
+  Jade.pointerPressed(r.x + 2, r.y + 2)
+  println(s.v.sourceText != null)                                // expect: true
+  s.c.dispatch(Event.Click(r.x + 2, r.y + r.height / 2))
+  s.c.dispatch(Event.KeyType("x"))
+  Jade.pointerPressed(r.x + r.width + 50, r.y + r.height + 200)
+  println(s.v.sourceText, got)                                   // expect: null x<p>Some <b>bold</b> words.</p>
+  s.over("Two")
+  got = "none"
+  Jade.pointerPressed(1000, 1000)
+  println(s.v.sourceText, got)                                   // expect: null none
+}
+// It is as wide as its source and over the middle of what it shows, inside the view, on as many rows as it needs; its tags are blue and its names brown.
+{
+  val tree = Html.parse("<div><p>one</p><p>a &amp; b &nope c; <i>" + "word ".repeat(30).trim() + "</i></p><p>end</p></div>")
+  val v = HtmlView(tree, "")
+  v.showsSource = true
+  val c = Component(v)
+  c.record(300, 200)
+  c.layout(300, 200)
+  fun hover(k : HtmlElement, x : int) : Rect {
+    val at = v.rectOf(k, 300)!!
+    c.dispatch(Event.Hover(at.x + x, at.y + 2, ctrl = true))
+    return v.sourceRect!!
+  }
+  val ps = tree.elements("p")
+  val one = hover(ps[0], 100)
+  println(ps.map { it.tag }, one.x > 0, Math.abs(one.x + one.width / 2 - 100) < 2, one.width > 60 and one.width < 150)       // expect: ["p", "p", "p"] true true true
+  val long = hover(ps[1], 1)
+  println(long.x, long.width <= 300, long.height > 3 * one.height, long.y >= 0)       // expect: 0 true true true
+  val low = hover(ps[2], 100)
+  println(low.y + low.height <= 200, low.height == one.height)   // expect: true true
+  val at = v.rectOf(ps[2], 300)!!
+  println(Math.abs(low.y + low.height / 2 - at.y - at.height / 2) < 2, at.y > 60)            // expect: true true
+  // Over the same block it stays, and over itself too.
+  c.dispatch(Event.Hover(low.x + 3, low.y + 1, ctrl = true))
+  println(v.sourceText, v.sourceRect == low)                     // expect: <p>end</p> true
+}
+{
+  var box : Component? = null
+  Jade.onTipNeeded { comp, x, y -> box = comp }
+  val v = HtmlView("<p>a &amp; b &nope c; <i>x</i></p>", "")
+  v.showsSource = true
+  var got = 0
+  v.onSourceEdit = { e, html -> got += 1 }
+  val c = Component(v)
+  c.record(400, 100)
+  c.layout(400, 100)
+  c.dispatch(Event.Hover(5, 8, ctrl = true))
+  fun colours() : string => box!!.record(400, 60).filter { it is DrawOp.Text }.map { it as DrawOp.Text }.filter { it.color == Color(0x2D, 0x6C, 0xDF) or it.color == Color(0x9A, 0x5B, 0x00) }.map { (it.color.blue == 0 ? "~" : "") + it.text }.join(" ")
+  println(v.sourceText, colours())                               // expect: <p>a &amp; b &amp;nope c; <i>x</i></p> <p> ~&amp; ~&amp; <i> </i> </p>
+  // A press in it pins it with its caret there; a drag selects; handed back as it was it is not told.
+  val r = v.sourceRect!!
+  c.dispatch(Event.Click(r.x + 5, r.y + 8))
+  c.dispatch(Event.Drag(r.x + r.width - 2, r.y + 8))
+  c.dispatch(Event.KeyType("<b>"))
+  println(v.sourceText, colours())                               // expect: <b> <b>
+  c.dispatch(Event.KeyPress(Key.escape))
+  c.dispatch(Event.Hover(5, 8, ctrl = true))
+  c.dispatch(Event.Click(r.x + 5, r.y + 8))
+  c.dispatch(Event.KeyPress(Key.enter))
+  println(got, v.sourceText, box == null)                        // expect: 0 null true
+  // A click elsewhere in the view hands back what was pinned.
+  c.dispatch(Event.Hover(5, 8, ctrl = true))
+  c.dispatch(Event.Click(r.x + 5, r.y + 8))
+  c.dispatch(Event.KeyType("y"))
+  c.dispatch(Event.Click(395, 95))
+  println(got, v.sourceText)                                     // expect: 1 null
+}
+// Off unless asked for; and while it only shows, keys are the page's.
+{
+  var over : Component? = null
+  Jade.onTipNeeded { comp, x, y -> over = comp }
+  val v = HtmlView("<p>" + "wide ".repeat(12) + "</p><p>ab</p>", "")
+  v.editable = true
+  val c = Component(v)
+  c.record(400, 100)
+  c.layout(400, 100)
+  c.dispatch(Event.Hover(5, 8, ctrl = true))
+  print(v.sourceText, "")
+  v.showsSource = true
+  v.onSourceEdit = { e, html -> }
+  c.dispatch(Event.Hover(200, 60, ctrl = true))
+  print(v.sourceText, "")
+  v.model.moveCaret(0)
+  c.dispatch(Event.KeyType("x"))
+  println(v.model.text.startsWith("xwide"), v.sourceText)        // expect: null <p>ab</p> true <p>ab</p>
+  // The box is away from the view's left edge: a press and a drag in it are where they are seen to be.
+  val r = v.sourceRect!!
+  over!!.record(r.width, r.height)
+  c.dispatch(Event.Click(r.x + 5, r.y + 8))
+  c.dispatch(Event.Drag(r.x + 5 + metricsOf("<p>"), r.y + 8))
+  c.dispatch(Event.KeyType("[]"))
+  println(r.x > 100, v.sourceText)                               // expect: true []ab</p>
+  println(over!!.prefSize() == Size(r.width, r.height), over!!.record(r.width, r.height).any { it is DrawOp.Line or (it is DrawOp.Rect and (it as DrawOp.Rect).w <= 2) })     // expect: true true
+  c.dispatch(Event.KeyPress(Key.escape))
+}
+fun metricsOf(s : string) : int => TextField(SharedTextModel(), Font(Font.monospaced, 12)).font.width(s, 1)
+// In a window: Ctrl held over a paragraph shows it, a click pins it, and what is typed goes to it and not to the page.
+{
+  Jade.windowOpener = HiddenWindowOpener()
+  val v = HtmlView("<p>first</p><p>second</p>", "p { margin: 10px }")
+  v.showsSource = true
+  v.editable = true
+  var got = ""
+  v.onSourceEdit = { e, html -> got = html }
+  val c = Component(v)
+  val w = Window(grid {
+    row { cell(label("above")) }
+    row { cell(c, fill = Fill.both, weightX = 1.0, weightY = 1.0) }
+  }, "t", 400, 200)
+  w.show()
+  val h = w.handle as WindowHost
+  h.frame()
+  val ctrl = Modifiers.ofBits(2)
+  val none = Modifiers.none
+  val origin = c.windowPosition()
+  val at = v.caretAt(7)!!
+  val x = origin.x + 200
+  val y = origin.y + at.y + 5
+  h.send(RawInput.PointerMove(x, y, 0, 0, [].toSet(), none))
+  h.frame()
+  print(v.sourceText, "")
+  h.send(RawInput.KeyDown(KeyCode.controlLeft, ctrl, false))
+  h.send(RawInput.PointerMove(x + 1, y, 1, 0, [].toSet(), ctrl))
+  h.frame()
+  println(v.sourceText)                                          // expect: null <p>second</p>
+  h.send(RawInput.PointerDown(x, y, PointerButton.left, ctrl, 1))
+  h.send(RawInput.PointerUp(x, y, PointerButton.left, ctrl))
+  h.send(RawInput.KeyUp(KeyCode.controlLeft, none))
+  h.send(RawInput.KeyDown(KeyCode.home, none, false))
+  h.send(RawInput.Text("<hr>"))
+  h.frame()
+  println(v.sourcePinned, v.sourceText, v.model.text == "first\nsecond")         // expect: true <hr><p>second</p> true
+  h.send(RawInput.KeyDown(KeyCode.enter, none, false))
+  h.frame()
+  println(got, v.sourceText)                                     // expect: <hr><p>second</p> null
+  w.close()
+}

@@ -13,15 +13,22 @@
 // A page scrolled by its host says how far in scrollTop, so that position: sticky and fixed boxes keep
 // their places in the window. With `showCoordinates` a table the pointer is over shows the letters of
 // its columns and the numbers of its rows.
+//
+// With `editable` its words can be edited where they are, as those of a text field are: a caret, a
+// selection, typing, undo, the clipboard, an input method. Typing changes the page's texts and never its
+// elements: a paragraph emptied stays one, and the caret goes past the edge of a block without joining it to
+// the next. `onEdit` is told the page's HTML after each change; a link is still followed when clicked.
 
-class HtmlView : Content, HeightForWidth, CursorProvider {
+class HtmlView : Content, HeightForWidth, CursorProvider, TextEditable, TextComposer, TypesInPlace, EdgeEscape, OverlayContent, ContextMenuProvider,
+                 ScrollAware {
   override var owner : Component? = null
   // Told the href of a link clicked: the host goes to an #anchor or opens the page.
   var onLinkClick : (string) -> unit = { href -> }
   // The width it asks to be, where nothing says otherwise.
   var prefWidth = 360
-  private val engine : HtmlLayout
-  private val painter : HtmlPainter
+  internal val engine : HtmlLayout
+  internal val painter : HtmlPainter
+  private val editing : HtmlEditing
   private var boxes : List<HtmlBox> = []
   private var laidWidth = -1
   private var laidHeight = 0
@@ -38,10 +45,12 @@ class HtmlView : Content, HeightForWidth, CursorProvider {
   // read (or built) and a sheet already read, which the views of one page share.
   fun init(html : string | HtmlElement, css : string | StyleSheet, dark : bool = false, viewportWidth : int? = null, targetId : string? = null,
            ancestors : view List<CssElement> = [], counterStart : view Map<string, int> = {:}) {
-    val tree = html is string ? Html.parse(html as string) : html as HtmlElement
+    val (tree, round) = html is string ? Html.parsed(html as string) : html as HtmlElement to false
+    wrapped = round
     val sheet = css is string ? Css.parse(css as string, dark, {:}, viewportWidth) : css as StyleSheet
     engine = HtmlLayout(tree, sheet, viewportWidth, targetId, ancestors, counterStart)
     painter = HtmlPainter(engine)
+    editing = HtmlEditing(this, engine)
   }
 
   // The height of the window, what a body's height: 100vh is of.
@@ -66,7 +75,109 @@ class HtmlView : Content, HeightForWidth, CursorProvider {
   // Whether a table the pointer is over names its columns A, B, C and its rows 1, 2, 3.
   var showCoordinates = false
 
+  // Told that `node` of the tree is no longer as it was shown: a text's words, what is in an element, or an
+  // element's attributes. Who changes the tree says so, a node at a time, and the next layout does again only
+  // what that changes: the rest of the page is moved where it has to be.
+  //
+  //   text.text = "New words"
+  //   view.changed(text, HtmlChange.words)
+  //   list.children.add(item)
+  //   view.changed(list, HtmlChange.children)
+  fun changed(node : HtmlNode, what : HtmlChange = HtmlChange.all) {
+    engine.changed(node, what)
+    relayout()
+    if (editable) { editing.gather() }
+  }
+
+  // ---- Editing ----
+
+  // Whether its words can be edited where they are.
+  var editable = false
+    set(value) {
+      if (value == field) { return }
+      field = value
+      owner?.overlayChanged(value)
+      if (!value) {
+        engine.edited.clear()
+        engine.typedIn.clear()
+      }
+      // A line kept empty in it has room for the caret only while it is edited.
+      for (t in engine.root.texts()) { if (t.text.contains("\n\n") or t.text.isBlank()) { engine.changed(t, HtmlChange.words) } }
+      relayout()
+      if (value) { editing.gather() }
+    }
+  // Told the page's HTML after each edit of its words: all of what the view was given, now as edited.
+  var onEdit : ((string) -> unit)? = null
+  // Asked where a key would take the caret past its first line (true) or its last: true if what it is in took it on.
+  override var onEscape : ((bool) -> bool)? = null
+
+  // The words of the page as they are edited: its texts one after another, a line break between those of
+  // two blocks and a tab between a table's cells. Their caret and selection are the page's.
+  override val model : SharedTextModel
+    get() => editing.model
+  override view fun takesText() : bool => editable
+  override val takesTyping : bool
+    get() => editable
+  override view fun hasOverlay() : bool => editable
+  // The place in `model` nearest to the point (x, y); null for a page with no words.
+  fun offsetAt(x : int, y : int) : int? => editing.words.offsetAt(x, y)
+  // Where the caret would be drawn at `offset` in `model`; null for a page with no words.
+  fun caretAt(offset : int) : Rect? => editing.words.caretAt(offset)
+  // The words selected, as they are shown, or "".
+  fun selectedText() : string => editing.selectedText()
+
+  override fun enterFromEdge(fromTop : bool) {
+    model.moveCaret(fromTop ? 0 : model.length)
+    reveal()
+  }
+  override fun composedIn() : SharedTextModel? => editable and model.length > 0 ? model : null
+  override fun caretPlace() : Rect? => editing.words.caretAt(model.composePlace)
+  override fun paintOverlay(canvas : Canvas) { if (editable) { editing.words.paint(canvas, model) } }
+  override fun contextMenu() : List<MenuItem> => editable ? editing.menu() : []
+
+  // Its root is a <div> that was not in the HTML it was given.
+  private val wrapped : bool
+  internal fun edited() { onEdit?.invoke(wrapped ? Html.writeInside(engine.root) : Html.write(engine.root)) }
+  internal fun wordsChanged() { relayout() }
+  internal fun laidNow() { laid() }
+  internal fun layAt(width : int) { if (width > 0) { layout(width) } else { laid() } }
+  internal fun shownBoxes() : view List<HtmlBox> => boxes
+  internal fun shiftOfBox(i : int) : int => shiftOf(i)
+
+  // Brings the caret into view: the scroll round it takes it at the next layout.
+  internal fun reveal() {
+    revealing = true
+    Jade.requestLayout()
+  }
+  private var revealing = false
+  override fun viewedHeight(px : int) {}
+  override fun viewedWidth(px : int) {}
+  override fun consumeReveal() : Range? {
+    if (!revealing) { return null }
+    revealing = false
+    val at = editable ? editing.words.caretAt(model.caret) : null
+    return at == null ? null : at!!.y .. at!!.y + at!!.height
+  }
+
+  // Told that it was laid out, for who keeps where its words are.
+  internal var whenLaid : (() -> unit)? = null
+  // Called before it is laid out, for who changes its elements only then.
+  internal var freshen : (() -> unit)? = null
+
+  // Which of the engine's layouts the boxes shown, and the spare ones, are from.
+  private var shownFrom = 0
+  private var spareFrom = 0
+  private fun run(width : int, out : List<HtmlBox>, shown : bool) : int {
+    freshen?.invoke()
+    val busy : List<int> = []
+    if (shown and laidWidth > 0) { busy.add(shownFrom) }
+    if (spareWidth > 0 and (!shown or width == prefWidth)) { busy.add(spareFrom) }
+    engine.inUse = busy
+    return engine.layout(width, out)
+  }
+
   private fun relayout() {
+    if (laidWidth > 0) { lastWidth = laidWidth }
     laidWidth = -1
     spareWidth = -1
     measured.clear()
@@ -79,27 +190,33 @@ class HtmlView : Content, HeightForWidth, CursorProvider {
     if (width == laidWidth) { return laidHeight }
     if (width == spareWidth) {
       boxes = spareBoxes
+      shownFrom = spareFrom
       laidHeight = measured[width]!!
       spareWidth = -1
     } else {
       val out : List<HtmlBox> = []
-      laidHeight = engine.layout(width, out)
+      laidHeight = run(width, out, false)
+      shownFrom = engine.layouts
       boxes = out
     }
     laidWidth = width
+    editing.words.moved()
+    whenLaid?.invoke()
     painter.shifts = shiftsOf(boxes)
     return laidHeight
   }
-  private fun laid() { layout(laidWidth > 0 ? laidWidth : prefWidth) }
+  private var lastWidth = -1                 // the width it was last laid out at, by which it is asked of between two layouts
+  private fun laid() { layout(laidWidth > 0 ? laidWidth : lastWidth > 0 ? lastWidth : prefWidth) }
 
   override fun heightForWidth(width : int) : int {
     if (width == laidWidth) { return laidHeight }
     val had = measured[width]
     if (had != null) { return had!! }
     val out : List<HtmlBox> = []
-    val h = engine.layout(width, out)
+    val h = run(width, out, true)
     measured[width] = h
     if (width != prefWidth) {                // what sizes() asks is not where it will be shown
+      spareFrom = engine.layouts
       spareWidth = width
       spareBoxes = out
     }
@@ -110,14 +227,14 @@ class HtmlView : Content, HeightForWidth, CursorProvider {
   // Where the element whose id is `id` begins when the view is `width` wide, from its top; null where
   // no element has it: where a link to #id lands.
   fun topOf(id : string, width : int) : int? {
-    layout(width > 0 ? width : (laidWidth > 0 ? laidWidth : prefWidth))
+    if (width > 0) { layout(width) } else { laid() }
     return boxes.firstOrNull { it.element?.id == id }?.y
   }
 
   // Where `element` is when the view is `width` wide, from its corner: its box, or for an inline one
   // what its words and the boxes among them take up. Null for one that is not here or shows nothing.
   fun rectOf(element : HtmlElement, width : int) : Rect? {
-    layout(width > 0 ? width : (laidWidth > 0 ? laidWidth : prefWidth))
+    if (width > 0) { layout(width) } else { laid() }
     val own = boxes.firstOrNull { it.element === element }
     if (own != null) { return Rect(own!!.x, own!!.y, own!!.w, own!!.h) }
     val inside : Set<HtmlNode> = setOf()
@@ -135,6 +252,70 @@ class HtmlView : Content, HeightForWidth, CursorProvider {
       }
     }
     return r
+  }
+
+  // The element at (x, y): the innermost whose words or box are seen there; null where there is none.
+  fun elementAt(x : int, y : int) : HtmlElement? {
+    laid()
+    for ((i, words) in painter.at(boxes, x, y)) {
+      val r = words ? wordAt(i, x, y) : null
+      val e = r != null and r!!.node != null ? engine.around(r!!.node!!) : words or engine.isHidden(boxes[i].style) ? null : boxes[i].element
+      if (e != null and (e === engine.root or engine.around(e!!) != null)) { return e }
+    }
+    return null
+  }
+
+  // ---- Its source, while Ctrl is held ----
+
+  // Whether, while Ctrl is held over it, the block under the pointer (a paragraph, a list item, a heading)
+  // is shown as its HTML in a box over it.
+  var showsSource = false
+    set(value) {
+      field = value
+      if (!value) { closeSource() }
+    }
+  // Told an element and the HTML it was given in that box, which a click then pins as a small editor: Enter
+  // hands it back, or a press elsewhere, and Escape does not. With none the box only shows.
+  var onSourceEdit : ((HtmlElement, string) -> unit)? = null
+  private var source : SourcePopup? = null
+  private var sourceOf : HtmlElement? = null
+  // The source shown, null while none is; whether it is pinned; where it is over the view.
+  val sourceText : string?
+    get() => source?.model?.text
+  val sourcePinned : bool
+    get() => source?.pinned == true
+  val sourceRect : Rect?
+    get() => source?.rect
+
+  private fun hoverSource(event : view Event.Hover) {
+    val shown = source
+    if (shown != null and (shown!!.pinned or (event.ctrl and shown!!.rect.contains(event.x, event.y)))) { return }
+    var e = showsSource and event.ctrl and event.x >= 0 and event.y >= 0 ? elementAt(event.x, event.y) : null
+    while (e != null and !(e!!.tag in sourceBlocks) and engine.around(e!!) != null) { e = engine.around(e!!) }
+    if (e == null) {
+      closeSource()
+      return
+    }
+    if (e === sourceOf) { return }
+    closeSource()
+    val el = e!!
+    val html = Html.write(el)
+    val made = SourcePopup(html, { owner }, onSourceEdit != null) { text, caret, byEnter -> if (text != html) { onSourceEdit?.invoke(el, text) } }
+    val at = rectOf(el, 0)
+    made.place(event.x, at?.y ?: event.y, at?.height ?: 0)
+    made.whenGone = { if (source === made) { forgetSource() } }
+    source = made
+    sourceOf = el
+    made.show()
+  }
+  private fun forgetSource() {
+    source = null
+    sourceOf = null
+  }
+  private fun closeSource() {
+    val shown = source
+    forgetSource()
+    shown?.hide()
   }
 
   // How far each box is moved down by the scrolling, null where none is.
@@ -233,9 +414,10 @@ class HtmlView : Content, HeightForWidth, CursorProvider {
     return null
   }
 
-  override fun cursorAt(x : int, y : int) : CursorKind => linkAt(x, y) != null ? CursorKind.hand : CursorKind.default
+  override fun cursorAt(x : int, y : int) : CursorKind => linkAt(x, y) != null ? CursorKind.hand : editable ? CursorKind.text : CursorKind.default
 
   override fun onEvent(event : Event) {
+    if (event is Event.Hover) { hoverSource(event) } else if (source != null and source!!.takes(event) { closeSource() }) { return }
     if (event is Event.Hover) {
       painter.hoverX = event.x
       painter.hoverY = event.y
@@ -247,10 +429,24 @@ class HtmlView : Content, HeightForWidth, CursorProvider {
       }
     } else if (event is Event.Click) {
       val href = linkAt(event.x, event.y)
-      if (href != null) { onLinkClick(href!!) }
-    }
+      if (href != null and !(editable and event.shift)) { onLinkClick(href!!) } else if (editable) { editing.press(event) }
+    } else if (!editable) {
+      return
+    } else if (event is Event.Drag) {
+      editing.drag(event)
+    } else if (event is Event.KeyType) {
+      editing.type(event.text)
+    } else if (event is Event.KeyPress) {
+      editing.key(event)
+    } else if (event is Event.Shortcut) {
+      editing.shortcut(event.command)
+    } else if (event is Event.Context) { editing.context(event) }
   }
 }
+
+// The elements whose source is shown whole: the block the pointer is in.
+private val sourceBlocks = setOf("p", "li", "h1", "h2", "h3", "h4", "h5", "h6", "dt", "dd", "td", "th", "pre", "blockquote", "figcaption", "caption",
+                                 "summary", "div", "section", "nav", "header", "footer", "aside", "article", "main", "ul", "ol", "dl", "table", "tr", "figure")
 
 // An HtmlView of `html` styled by `css`, in a Component.
 fun htmlView(html : string, css : string, dark : bool = false, viewportWidth : int? = null, targetId : string? = null,

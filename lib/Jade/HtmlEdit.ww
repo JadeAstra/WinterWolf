@@ -1,0 +1,376 @@
+// The words of a page edited where they are: a caret among them, a selection, typing, undo and the clipboard,
+// of an HtmlView whose `editable` is on. (JadeUI: JadeHtmlView.kt, its caret and typing.)
+//
+// The page's texts, one after another, are the text of a SharedTextModel, as a field's or an area's is, so
+// that undo, an input method and the moves by word are theirs. A line break stands between two texts in
+// different blocks, and a tab between a table's cells: they are in no text of the page, and typing does not
+// take them away, as it changes the words of a page and never its elements. What is changed in the model is
+// written into the page's texts, and the view told which.
+
+// The page's texts as they were cut out of the model's text at one time: what undo goes back to.
+private class HtmlCut(val text : string, val sizes : List<int>, val gaps : List<string>)
+
+internal class HtmlEditing {
+  private val view : HtmlView
+  private val engine : HtmlLayout
+  // The words of the page, one text after another.
+  val model = SharedTextModel()
+  private val keys : CaretKeys
+  private val drags : DragSelector
+
+  // The page's texts, where each begins in the model's text, and what stands before it there: a line
+  // break or a tab where it is in another block than the one before.
+  private var nodes : List<HtmlText>
+    get() => words.nodes
+    set(value) { words.nodes = value }
+  private var starts : List<int>
+    get() => words.starts
+    set(value) { words.starts = value }
+  private var gaps : List<string>
+    get() => words.gaps
+    set(value) { words.gaps = value }
+  // Those, and where they are on the page.
+  val words : HtmlWords
+  private var putting = false
+  // The model's text as the page has it, and its revision then.
+  private var shown = ""
+  private var seen = 0
+  private val past : List<HtmlCut> = []
+  // What the host was last told of.
+  private var told = ""
+
+  fun init(view : HtmlView, engine : HtmlLayout) {
+    this.view = view
+    this.engine = engine
+    this.words = HtmlWords(engine, { view.laidNow() }, { view.shownBoxes() }) { view.shiftOfBox(it) }
+    this.keys = CaretKeys({ model.text }, words, { model.caret }) { offset, extend -> model.moveCaret(offset, extend) }
+    this.drags = DragSelector({ model.text }) { words.rowStart(it) .. words.rowEnd(it) }
+    model.addViewListener { modelChanged() }
+  }
+
+  // ---- The page's texts ----
+
+  // Reads them anew: the page was changed by other than typing.
+  fun gather() {
+    words.moved()
+    view.laidNow()
+    nodes = []
+    gaps = []
+    var gap = ""
+    var between : List<HtmlText> = []                     // space between two words of a block, each in an element of its own
+    fun walk(e : HtmlElement) {
+      for (c in e.children) {
+        if (c is HtmlText) {
+          val t = c as HtmlText
+          if (t.text.all { isPageSpace(it) } and !engine.typedIn.contains(t)) {
+            between.add(t)
+            continue
+          }
+          if (nodes.isNotEmpty() and gap == "") {
+            for (b in between) {
+              gaps.add("")
+              nodes.add(b)
+            }
+          }
+          between = []
+          gaps.add(nodes.isEmpty() ? "" : gap)
+          nodes.add(t)
+          gap = ""
+        } else if (c is HtmlElement) {
+          val el = c as HtmlElement
+          if (el.tag == "br") {
+            gap = "\n"
+            continue
+          }
+          val st = engine.knownStyle(el)
+          if (st == null or el.tag in untold) { continue }
+          val d = engine.displayOf(el, st!!)
+          if (d == "none") { continue }
+          val apart = !(d.startsWith("inline") or d == "contents" or d == "ruby" or d == "none")
+          val cell = d == "table-cell"
+          if (apart and !(cell and gap == "\t")) { gap = cell and gap == "" ? "\t" : "\n" }
+          walk(el)
+          if (apart) { gap = cell ? "\t" : "\n" }
+        }
+      }
+    }
+    walk(engine.root)
+    words.places.clear()
+    engine.edited.clear()
+    val all = StringBuilder()
+    starts = []
+    for (i in 0 ..< nodes.size) {
+      all.append(gaps[i])
+      starts.add(all.size)
+      all.append(nodes[i].text)
+      words.places[nodes[i]] = i
+      engine.edited.add(nodes[i])
+    }
+    val text = all.toString()
+    past.clear()
+    putting = true
+    val (caret, anchor) = model.caret to model.anchor
+    if (text != model.text) {
+      // A character that stands for a picture is one like any other here.
+      model.setText(text, List<string>(text.count { it == objectChar }) { "" })
+      model.select(Math.min(anchor, model.length), Math.min(caret, model.length))
+    }
+    model.forgetSteps()
+    putting = false
+    shown = model.text
+    seen = model.revision
+    told = shown
+    words.moved()
+  }
+
+  private fun modelChanged() {
+    if (putting) { return }
+    if (model.revision != seen) { write() }
+    if (model.composing == null and shown != told) {
+      told = shown
+      view.edited()
+    }
+    Jade.requestRepaint()
+  }
+
+  // What was changed in the model written into the page's texts.
+  private fun write() {
+    val was = shown
+    val now = model.text
+    val (kept, end) = model.changedPart(seen, was)
+    seen = model.revision
+    if (now == was) { return }
+    if (nodes.isEmpty()) {
+      shown = now
+      return
+    }
+    past.add(HtmlCut(was, nodes.map { it.text.size }, gaps.toList()))
+    if (past.size > mostCuts) { past.removeAt(0) }
+    shown = now
+    words.moved()
+    // Undone or done again, each text has what it had.
+    val had = past.lastOrNull { it.text == now }
+    var at = 0
+    if (had != null) {
+      gaps = had!!.gaps.toList()
+      for (i in 0 ..< nodes.size) {
+        at += gaps[i].size
+        starts[i] = at
+        put(i, now[at ..< at + had!!.sizes[i]])
+        at += had!!.sizes[i]
+      }
+      return
+    }
+    // From `kept` to `gone` of the text before is no more, and `added` is there. It goes into the first text
+    // that lost something, or where none did, the first it is at the edge of.
+    val gone = was.size - end
+    val added = now[kept ..< now.size - end]
+    var into = -1
+    for (i in 0 ..< nodes.size) {
+      val a = starts[i]
+      val b = a + nodes[i].text.size
+      if (Math.max(a, kept) < Math.min(b, gone)) {
+        into = i
+        break
+      }
+      if (into < 0 and a <= gone and kept <= b) { into = i }
+    }
+    for (i in 0 ..< nodes.size) {
+      val a = starts[i]
+      val text = nodes[i].text
+      val b = a + text.size
+      if (gaps[i] != "" and kept <= a - 1 and a - 1 < gone) { gaps[i] = "" }
+      at += gaps[i].size
+      starts[i] = at
+      if (i == into or (a < gone and kept < b)) {
+        val from = Math.max(0, Math.min(kept - a, text.size))
+        val to = Math.max(from, Math.min(gone - a, text.size))
+        put(i, text[0 ..< from] + (i == into ? added : "") + text[to ..])
+      }
+      at += nodes[i].text.size
+    }
+  }
+  private fun put(i : int, text : string) {
+    val n = nodes[i]
+    if (n.text == text) { return }
+    n.text = text
+    engine.typedIn.add(n)
+    engine.changed(n, HtmlChange.words)
+    view.wordsChanged()
+  }
+
+  // ---- What is done to them ----
+
+  // The selection, block by block: what stands between two blocks stays.
+  private fun parts(from : int, to : int) : List<Pair<int, int>> {
+    val out : List<Pair<int, int>> = []
+    var a = from
+    for (i in 0 ..< nodes.size) {
+      if (gaps[i] == "" or starts[i] <= from or starts[i] - 1 >= to) { continue }
+      out.add(a to starts[i] - 1)
+      a = starts[i]
+    }
+    out.add(a to to)
+    return out
+  }
+  private fun deleteSelection() {
+    val from = model.selectionStart
+    val all = parts(from, model.selectionEnd)
+    if (all.size == 1) {
+      model.deleteBackward()
+      return
+    }
+    model.compoundEdit {
+      for ((a, b) in all.reversed()) {
+        if (a == b) { continue }
+        model.select(a, b)
+        model.deleteBackward()
+      }
+      model.moveCaret(from)
+    }
+  }
+  fun type(text : string) {
+    if (nodes.isEmpty() or text == "") { return }
+    keys.clearSticky()
+    if (model.hasSelection and parts(model.selectionStart, model.selectionEnd).size > 1) {
+      model.compoundEdit {
+        deleteSelection()
+        model.insert(text)
+      }
+    } else { model.insert(text) }
+    view.reveal()
+  }
+  // Backspace and Delete: the character beside, or all the spaces shown as one; past the edge of a block, only the caret goes.
+  private fun delete(right : bool) {
+    if (model.hasSelection) {
+      deleteSelection()
+      return
+    }
+    val at = model.caret
+    val to = words.beside(at, right)
+    val a = Math.min(at, to)
+    val b = Math.max(at, to)
+    if (a == b) { return }
+    if (parts(a, b).size > 1) {
+      model.moveCaret(to)
+    } else if (b - a > 1 and model.text[a ..< b].all { isPageSpace(it) }) {
+      model.select(a, b)
+      model.deleteBackward()
+    } else if (right) { model.deleteForward() } else { model.deleteBackward() }
+  }
+
+  // The words selected, as they are shown: spaces and line breaks of the page's source are one space,
+  // but in what keeps them.
+  fun selectedText() : string {
+    val from = model.selectionStart
+    val to = model.selectionEnd
+    val out = StringBuilder()
+    for (i in 0 ..< nodes.size) {
+      val a = Math.max(from, starts[i])
+      val b = Math.min(to, starts[i] + nodes[i].text.size)
+      if (gaps[i] != "" and from < starts[i] and starts[i] <= to) { out.append(gaps[i]) }
+      if (a >= b) { continue }
+      val part = shown[a ..< b]
+      out.append(engine.keepsSpaces(nodes[i]) ? part : collapsed(part))
+    }
+    return out.toString()
+  }
+  private fun collapsed(s : string) : string {
+    val out = StringBuilder()
+    var space = false
+    for (c in s) {
+      val blank = isPageSpace(c)
+      if (!(blank and space)) { out.append(blank ? ' ' : c) }
+      space = blank
+    }
+    return out.toString()
+  }
+  fun copy() { if (model.hasSelection) { Jade.clipboard.copy(StyledText(selectedText())) } }
+  private fun cut() {
+    if (!model.hasSelection) { return }
+    copy()
+    deleteSelection()
+  }
+  private fun paste() {
+    val c = Jade.clipboard.paste()
+    if (c != null) { type(keepsLines() ? c!!.plainText().replace("\r", "") : c!!.plainText().replace("\r", "").replace("\n", " ")) }
+  }
+  // Whether a line break typed at the caret would be one on the page.
+  private fun keepsLines() : bool {
+    val i = (0 ..< nodes.size).firstOrNull { model.selectionStart <= starts[it] + nodes[it].text.size }
+    return i != null and engine.keepsSpaces(nodes[i!!])
+  }
+
+  // ---- Events ----
+
+  fun press(event : view Event.Click) {
+    val at = words.offsetAt(event.x, event.y)
+    if (at == null) { return }
+    keys.clearSticky()
+    val range = drags.press(at!!, event.clicks, event.shift)
+    if (range == null) { model.moveCaret(at!!, event.shift) } else { model.select(range!!.start, range!!.end) }
+  }
+  fun drag(event : view Event.Drag) {
+    val at = words.offsetAt(event.x, event.y)
+    if (at == null) { return }
+    val r = drags.drag(at!!)
+    if (drags.granularity == DragSelector.Granularity.char) { model.moveCaret(r.end, true) } else { model.select(r.start, r.end) }
+  }
+  // The other button: a press in the selection keeps it.
+  fun context(event : view Event.Context) {
+    val at = words.offsetAt(event.x, event.y)
+    if (at != null and (event.drag or at!! < model.selectionStart or at!! >= model.selectionEnd)) { model.moveCaret(at!!) }
+  }
+  fun key(event : view Event.KeyPress) {
+    if (nodes.isEmpty()) { return }
+    val before = model.caret
+    if (keys.handle(event.key, event.shift, event.ctrl)) {
+      // One that could not move it is at the page's edge, and what the view is in may take it on.
+      val moves = event.key == Key.up or event.key == Key.down or event.key == Key.left or event.key == Key.right
+      if (moves and model.caret == before and !event.shift) {
+        val back = event.key == Key.up or event.key == Key.left
+        if (view.onEscape?.invoke(back) != true) { model.moveCaret(back ? 0 : model.length) }
+      }
+      view.reveal()
+      return
+    }
+    keys.clearSticky()
+    if (event.key == Key.backspace) {
+      delete(false)
+    } else if (event.key == Key.delete) {
+      delete(true)
+    } else if (event.key == Key.enter and keepsLines()) {
+      type("\n")
+    } else { return }
+    view.reveal()
+  }
+  fun shortcut(c : EditCommand) {
+    if (c == EditCommand.undo) {
+      model.undo()
+    } else if (c == EditCommand.redo) {
+      model.redo()
+    } else if (c == EditCommand.copy) {
+      copy()
+    } else if (c == EditCommand.cut) {
+      cut()
+    } else if (c == EditCommand.paste or c == EditCommand.pasteSeparate) {
+      paste()
+    } else if (c == EditCommand.selectAll) {
+      model.selectAll()
+      return
+    }
+    view.reveal()
+  }
+  fun menu() : List<MenuItem> => [
+    MenuItem("Cut", model.hasSelection) { cut() },
+    MenuItem("Copy", model.hasSelection) { copy() },
+    MenuItem("Paste", Jade.clipboard.paste() != null) { paste() },
+    MenuItem("Select All", model.length > 0) { model.selectAll() },
+  ]
+
+}
+
+// Elements whose text is not the page's to read.
+private val untold = setOf("script", "style", "template", "title", "head", "rt", "rp", "svg", "math", "textarea", "select")
+// As many steps as the model keeps to undo.
+private const mostCuts = 200

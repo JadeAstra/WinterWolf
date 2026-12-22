@@ -45,7 +45,43 @@ bool given(int argc, const Value* args, int i) { return i < argc && !args[i].isN
 
 bool flag(int argc, const Value* args, int i) { return given(argc, args, i) && args[i].truthy(); }
 
-std::string fold(const std::string& s) { return changeCase(s, false); }
+// ---- Compared without case ----
+
+// A character as two are compared without case: in upper and then in lower case, as Kotlin does it,
+// each by itself, so that a place in the text is a place in it folded (lower() makes two characters
+// of İ) and a letter is the same wherever it is (lower() ends a word with ς and not σ).
+uint32_t foldedCharacter(uint32_t c) {
+    if (c < 0x80) return c >= 'A' && c <= 'Z' ? c + 32 : c;
+    return unicode::toLower(unicode::toUpper(c));
+}
+
+std::vector<uint32_t> folded(const ObjString* s) {
+    std::vector<uint32_t> out(s->length);
+    for (size_t i = 0; i < s->length; i++) out[i] = foldedCharacter(s->at(i));
+    return out;
+}
+
+// Whether `part`, folded, is at character `at` of `s`.
+bool isFoldedAt(const ObjString* s, const std::vector<uint32_t>& part, size_t at) {
+    if (at > s->length || part.size() > s->length - at) return false;
+    for (size_t i = 0; i < part.size(); i++)
+        if (foldedCharacter(s->at(at + i)) != part[i]) return false;
+    return true;
+}
+
+// Where `part`, folded, first is at or after character `from` (last, at or before it, when `last`), or -1.
+int64_t findFolded(const ObjString* s, const std::vector<uint32_t>& part, size_t from, bool last = false) {
+    if (part.size() > s->length) return -1;
+    const size_t end = s->length - part.size();
+    if (last) {
+        for (size_t i = std::min(from, end) + 1; i-- > 0;)
+            if (isFoldedAt(s, part, i)) return static_cast<int64_t>(i);
+        return -1;
+    }
+    for (size_t i = from; i <= end; i++)
+        if (isFoldedAt(s, part, i)) return static_cast<int64_t>(i);
+    return -1;
+}
 
 // The byte at which character `index` of `s` starts; the end if there are not that many.
 size_t offsetOfCharacter(std::string_view s, size_t index) {
@@ -460,27 +496,27 @@ void registerStringMethods(VM& vm) {
         if (args[0].isChar() && !flag(argc, args, 1))  // a char looked for where it is, no string made of it
             return Value::boolean(asString(self)->findChar(static_cast<uint32_t>(args[0].as.i), 0) >= 0);
         charAsText(vm, args[0]);
+        const ObjString* part = vm.toText(args[0], "search text");
+        if (flag(argc, args, 1)) return Value::boolean(findFolded(asString(self), folded(part), 0) >= 0);
         const std::string& s = asString(self)->utf8();
-        const std::string& other = vm.toStr(args[0], "search text");
-        if (flag(argc, args, 1)) return Value::boolean(fold(s).find(fold(other)) != std::string::npos);
+        const std::string& other = part->utf8();
         return Value::boolean(s.find(other) != std::string::npos);
     });
 
     vm.defineMethod(T, "startsWith", 1, 2, [](VM& vm, Value self, int argc, Value* args) -> Value {
         charAsText(vm, args[0]);
         const std::string& prefix = vm.toStr(args[0], "prefix");
-        if (flag(argc, args, 1)) {
-            const std::string s = fold(asString(self)->utf8()), p = fold(prefix);
-            return Value::boolean(s.compare(0, p.size(), p) == 0);
-        }
+        if (flag(argc, args, 1)) return Value::boolean(isFoldedAt(asString(self), folded(asString(args[0])), 0));
         return Value::boolean(asString(self)->utf8().compare(0, prefix.size(), prefix) == 0);
     });
 
     vm.defineMethod(T, "endsWith", 1, 2, [](VM& vm, Value self, int argc, Value* args) -> Value {
         charAsText(vm, args[0]);
-        const bool ignoreCase = flag(argc, args, 1);
-        const std::string s = ignoreCase ? fold(asString(self)->utf8()) : asString(self)->utf8();
-        const std::string suffix = ignoreCase ? fold(vm.toStr(args[0], "suffix")) : vm.toStr(args[0], "suffix");
+        const ObjString* text = asString(self);
+        const ObjString* end = vm.toText(args[0], "suffix");
+        if (flag(argc, args, 1)) return Value::boolean(end->length <= text->length && isFoldedAt(text, folded(end), text->length - end->length));
+        const std::string& s = text->utf8();
+        const std::string& suffix = end->utf8();
         return Value::boolean(s.size() >= suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0);
     });
 
@@ -492,13 +528,7 @@ void registerStringMethods(VM& vm) {
         if (args[0].isChar() && !flag(argc, args, 2)) return Value::integer(text->findChar(static_cast<uint32_t>(args[0].as.i), start));
         charAsText(vm, args[0]);
         const ObjString* part = vm.toText(args[0], "search text");
-        if (flag(argc, args, 2)) {
-            const std::string& other = part->utf8();
-            // Changing case keeps the number of characters, so a position in one is a position in the other.
-            const std::string s = fold(text->utf8());
-            const size_t at = s.find(fold(other), offsetOfCharacter(s, start));
-            return Value::integer(at == std::string::npos ? -1 : static_cast<int64_t>(countCharacters(std::string_view(s).substr(0, at))));
-        }
+        if (flag(argc, args, 2)) return Value::integer(findFolded(text, folded(part), start));
         return Value::integer(text->find(part, start));
     });
 
@@ -511,12 +541,7 @@ void registerStringMethods(VM& vm) {
         if (args[0].isChar() && !flag(argc, args, 2)) return Value::integer(text->findChar(static_cast<uint32_t>(args[0].as.i), from, true));
         charAsText(vm, args[0]);
         const ObjString* part = vm.toText(args[0], "search text");
-        if (flag(argc, args, 2)) {
-            const std::string& other = part->utf8();
-            const std::string s = fold(text->utf8());
-            const size_t at = s.rfind(fold(other), offsetOfCharacter(s, from));
-            return Value::integer(at == std::string::npos ? -1 : static_cast<int64_t>(countCharacters(std::string_view(s).substr(0, at))));
-        }
+        if (flag(argc, args, 2)) return Value::integer(findFolded(text, folded(part), from, true));
         return Value::integer(text->find(part, from, true));
     });
 
@@ -532,20 +557,16 @@ void registerStringMethods(VM& vm) {
         std::string result;
         size_t begin = 0;
         if (flag(argc, args, 2)) {
-            // Found in the text with its case folded, by character position, and cut out of the original.
-            const std::string folded = fold(s), target = fold(from);
-            const size_t targetLength = countCharacters(target);
-            size_t searchFrom = 0, charsBefore = 0;
+            const std::vector<uint32_t> target = folded(asString(args[0]));
+            size_t place = 0;  // the character that begins at byte `begin`
             for (;;) {
-                const size_t at = folded.find(target, searchFrom);
-                if (at == std::string::npos) break;
-                charsBefore += countCharacters(std::string_view(folded).substr(searchFrom, at - searchFrom));
-                const size_t cut = text->utf8Offset(charsBefore);
+                const int64_t at = findFolded(text, target, place);
+                if (at < 0) break;
+                const size_t cut = begin + offsetOfCharacter(std::string_view(s).substr(begin), static_cast<size_t>(at) - place);
                 result.append(s, begin, cut - begin);
                 result += to;
-                charsBefore += targetLength;
-                begin = text->utf8Offset(charsBefore);
-                searchFrom = at + target.size();
+                begin = cut + offsetOfCharacter(std::string_view(s).substr(cut), target.size());
+                place = static_cast<size_t>(at) + target.size();
             }
         } else {
             for (;;) {
@@ -562,15 +583,15 @@ void registerStringMethods(VM& vm) {
 
     vm.defineMethod(T, "equals", 1, 2, [](VM&, Value self, int argc, Value* args) -> Value {
         if (!args[0].isString()) return Value::boolean(false);
-        if (flag(argc, args, 1)) return Value::boolean(fold(asString(self)->utf8()) == fold(asString(args[0])->utf8()));
+        if (flag(argc, args, 1)) return Value::boolean(asString(self)->length == asString(args[0])->length && isFoldedAt(asString(self), folded(asString(args[0])), 0));
         return Value::boolean(sameText(asString(self), asString(args[0])));
     });
 
     vm.defineMethod(T, "compareTo", 1, 2, [](VM& vm, Value self, int argc, Value* args) -> Value {
         const ObjString* other = vm.toText(args[0], "text to compare with");
         if (!flag(argc, args, 1)) return Value::integer(compareText(asString(self), other));
-        const int order = fold(asString(self)->utf8()).compare(fold(other->utf8()));
-        return Value::integer((order > 0) - (order < 0));
+        const std::vector<uint32_t> a = folded(asString(self)), b = folded(other);
+        return Value::integer(a < b ? -1 : a == b ? 0 : 1);
     });
 
 

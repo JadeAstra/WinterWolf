@@ -1,0 +1,822 @@
+// Prose that is written where it is read: paragraphs, headings, lists, links, code chips and pictures among the
+// words, laid out from a style sheet as any page is (HtmlLayout), and edited as a word processor's text is.
+//
+//   val view = ProseView("<h2>Title</h2><p>Some <b>bold</b> words.</p>")
+//   view.onChange = { save(view.toHtml()) }
+//   Component(view)
+//
+// The text is a ProseDoc's, `prose`: a paragraph ends at '\n', a line break in one is ProseDoc.lineBreak and a
+// picture ProseDoc.objectChar, and all places are offsets in it. `model` has the same text, for the caret, the
+// selection and an input method. A change made to `prose` itself, not by the view, is shown and can be undone like
+// any other. What an edit changed is all that is laid out again. (JadeUI: JadeProseView.kt, ProseStyler.kt.)
+
+// An edge of the text that a key would take the caret past, for what the view is in to take it on.
+enum ProseEdge { up, down, left, right }
+
+// The colours of proseCss, for a light page and a dark one.
+value ProsePalette(val ink : Color, val muted : Color, val link : Color, val linkSoft : Color, val border : Color, val codeBack : Color, val codeInk : Color,
+                   val keyBack : Color) {
+  static {
+    val light = ProsePalette(Color(0x1C, 0x1E, 0x21), Color(0x5C, 0x66, 0x70), Color(0x2D, 0x6C, 0xDF), Color(0xEA, 0xF1, 0xFD), Color(0xE2, 0xE6, 0xEA),
+                             Color(0xF5, 0xF7, 0xF9), Color(0x11, 0x30, 0x4E), Color(0xF0, 0xF2, 0xF4))
+    val dark = ProsePalette(Color(0xE6, 0xE9, 0xEC), Color(0x98, 0xA3, 0xAD), Color(0x6F, 0xA3, 0xFF), Color(0x1D, 0x27, 0x40), Color(0x2A, 0x2E, 0x33),
+                            Color(0x1D, 0x20, 0x24), Color(0xCF, 0xE2, 0xF5), Color(0x23, 0x26, 0x2B))
+  }
+}
+
+// The style sheet of prose that brings none: `font` for its text, headings larger and bold with a rule over each
+// <h2>, an <h4> small and in capitals, chips round code, keys and class "pill".
+fun proseCss(font : Font = Font(Font.sansSerif, 16), palette : ProsePalette = ProsePalette.light, lineHeight : float = 1.65) : string {
+  fun two(n : int) : string => "0123456789abcdef"[n / 16].toString() + "0123456789abcdef"[n % 16]
+  fun hex(c : Color) : string => "#${two(c.red.toInt())}${two(c.green.toInt())}${two(c.blue.toInt())}"
+  val size = font.size.toFloat()
+  fun px(n : float) : string => "${Math.round(n * 1000) / 1000.0}px"
+  val scales = [2.125, 1.5, 1.156, 0.9375, 0.9, 0.85]
+  val tops = [4, 48, 30, 22, 16, 16]
+  val p = palette
+  return "body { font-family: \"${font.family}\"; font-size: ${px(size)}; line-height: $lineHeight; color: ${hex(p.ink)} }\n" +
+    "p, figure { margin: 12px 0 0 }\n" +
+    (1 .. 6).map { "h$it { font-weight: bold; font-size: ${px(size * scales[it - 1])}; margin: ${tops[it - 1]}px 0 0 }\n" }.join("") +
+    "h2 { border-top: 1px solid ${hex(p.border)}; padding-top: 10px }\n" +
+    "h4 { color: ${hex(p.muted)}; text-transform: uppercase }\nfigcaption { color: ${hex(p.muted)} }\n" +
+    "ul, ol { margin: 0; padding-left: 24px }\nli { margin-top: 5px }\nli > p { margin: 0 }\n" +
+    "a { color: ${hex(p.link)}; text-decoration: underline }\n" +
+    "code, samp, tt { font-family: monospace; font-size: ${px(Math.round(size * 0.85).toFloat())}; background: ${hex(p.codeBack)}; color: ${hex(p.codeInk)}; padding: 1px 5px; border-radius: 5px }\n" +
+    "kbd { font-family: inherit; font-size: ${px(size * 0.8)}; background: ${hex(p.keyBack)}; color: ${hex(p.ink)}; padding: 1px 6px; border-radius: 5px; border: 1px solid ${hex(p.border)} }\n" +
+    ".pill { font-weight: bold; font-size: ${px(size * 0.8)}; background: ${hex(p.linkSoft)}; color: ${hex(p.link)}; padding: 2px 10px; border-radius: 999px }\n"
+}
+
+// A step to undo: its changes, first to last, and the caret and the selection's other end before them.
+private class ProseStep(val caret : int, val anchor : int) {
+  val edits : List<ProseEdit> = []
+  // One more change; one inside what the last put in is made one with it, so that typing a page keeps no more
+  // than the page.
+  fun add(e : ProseEdit) {
+    val a = edits.lastOrNull()
+    if (a != null and e.at >= a!!.at and e.at + e.before.text.size <= a!!.at + a!!.inserted) {
+      edits.removeLast()
+      val n = a!!.inserted - e.before.text.size + e.inserted
+      if (n > 0 or a!!.before.text != "") { edits.add(ProseEdit(a!!.at, a!!.before, n)) }
+    } else if (e.inserted > 0 or e.before.text != "") { edits.add(e) }
+  }
+}
+
+class ProseView : Content, HeightForWidth, CursorProvider, TextEditable, TextComposer, TypesInPlace, EdgeEscape, OverlayContent, ContextMenuProvider,
+                  ScrollAware {
+  override var owner : Component? = null
+    set(value) {
+      field = value
+      page.owner = value
+    }
+  val prose : ProseDoc
+  // Its text, caret and selection. What is typed into it is typed into the prose.
+  override val model = SharedTextModel()
+  private val tree : ProseTree
+  private var page : HtmlView
+  private var words : HtmlWords
+  private var keys : CaretKeys
+  private val drags : DragSelector
+  private val css : StyleSheet
+  private val ancestors : view List<CssElement>
+
+  // `prose` as a document or as its HTML; `css` as text or read already, in its dark form where `dark`; `ancestors`
+  // the elements it is in on its page, outermost first, which it matches and takes its style through.
+  fun init(prose : ProseDoc | string, css : string | StyleSheet = proseCss(), ancestors : view List<CssElement> = [], dark : bool = false) {
+    this.prose = prose is string ? ProseDoc(prose as string) : prose as ProseDoc
+    this.css = css is string ? Css.parse(css as string, dark) : css as StyleSheet
+    this.ancestors = ancestors
+    tree = ProseTree(this.prose)
+    drawing = ProsePictures { inlineObjects }
+    page = HtmlView(tree.root, this.css, ancestors = ancestors)
+    words = HtmlWords(page.engine, { page.laidNow() }, { page.shownBoxes() }) { page.shiftOfBox(it) }
+    keys = CaretKeys({ model.text }, words, { model.caret }) { offset, extend -> model.moveCaret(offset, extend) }
+    drags = DragSelector({ model.text }) { TextNav.lineStart(model.text, it) .. TextNav.lineEnd(model.text, it) }
+    ready()
+    mirror(0, 0)
+    this.prose.onEdit = { told(it) }
+    model.addViewListener { modelChanged() }
+  }
+  private fun ready() {
+    page.engine.allTyped = true
+    page.engine.pictures = drawing
+    page.freshen = { for ((node, what) in tree.update()) { page.engine.changed(node, what) } }
+    page.whenLaid = { words.moved() }
+    words.nodes = tree.nodes
+    words.starts = tree.starts
+    words.gaps = tree.gaps
+    words.places = tree.places
+  }
+
+  // The elements it is laid out as, in one that stands for them: what its style sheet's rules are for.
+  fun elements() : HtmlElement {
+    page.layAt(0)
+    return tree.root
+  }
+
+  // Told after every change of the text or its formatting; not of a caret that moves.
+  var onChange : (() -> unit)? = null
+  // Told when the caret moves, by a click, a key, typing or the program.
+  var onCaretMove : (() -> unit)? = null
+  // Told the address of a link clicked, which only puts the caret in it; and of one to follow: a click with Ctrl,
+  // or a double click.
+  var onLinkClick : ((string) -> unit)? = null
+  var onLinkActivate : ((string) -> unit)? = null
+  // What draws the pictures among the words, and knows how big each is; without it each is a grey box.
+  var inlineObjects : InlineObjects? = null
+    set(value) {
+      field = value
+      picturesChanged()
+    }
+  // Told that a picture was double-clicked: where it is, and its tag.
+  var onObjectActivate : ((int, string) -> unit)? = null
+  // Asked where a key would take the caret past an edge of the text, with how far across the caret is: true where
+  // what the view is in took it on.
+  var onExit : ((ProseEdge, int) -> bool)? = null
+  override var onEscape : ((bool) -> bool)? = null
+  // Asked at Backspace before the first character: true where what the view is in joined it to what is before.
+  var onMergeBack : (() -> bool)? = null
+  // Whether it can be changed. One that cannot is still selected and copied from.
+  var editable = true
+    set(value) {
+      field = value
+      if (!value) { closeSource() }
+    }
+  // The width it asks to be, where nothing says otherwise.
+  var prefWidth : int
+    get() => page.prefWidth
+    set(value) { page.prefWidth = value }
+  // How many spaces Tab puts in, ones a browser keeps.
+  var tabWidth = 4
+  // What is looked for: each place it is at is marked in `highlightColor`.
+  var highlightQuery = ""
+    set(value) {
+      field = value
+      marks = null
+      owner?.invalidate()
+    }
+  private var marks : List<int>? = null
+  private var marksAt = 0
+  var highlightColor = Color(0xFF, 0xE9, 0x8A)
+  // Where the style sheet's counters stand as it begins, by name: numbered headings go on from the page's.
+  var counterStart : view Map<string, int> = {:}
+    set(value) {
+      if (value == field) { return }
+      field = value
+      page = HtmlView(tree.root, css, ancestors = ancestors, counterStart = value)
+      page.owner = owner
+      words = HtmlWords(page.engine, { page.laidNow() }, { page.shownBoxes() }) { page.shiftOfBox(it) }
+      keys = CaretKeys({ model.text }, words, { model.caret }) { offset, extend -> model.moveCaret(offset, extend) }
+      ready()
+      page.wordsChanged()
+    }
+
+  // ---- The text and the model ----
+
+  private var putting = false
+  // The model's revision as the prose has it, and its caret then.
+  private var seen = 0
+  private var shown = ""
+  private var caretWas = 0
+  private var anchorWas = 0
+
+  private val undos : List<ProseStep> = []
+  private val redos : List<ProseStep> = []
+  // The step the changes now made are of; and what kind of typing the last was, where more of it goes on in it.
+  private var step : ProseStep? = null
+  private var going : string? = null
+  // Whether an input method was composing: all of that is one step, what it gives up too.
+  private var composed = false
+  // Whether onChange is still to be told of a change: it waits for an input method to be done.
+  private var untold = false
+
+  // A change made to the prose, by the view or by anyone.
+  private fun told(e : ProseEdit) {
+    if (step != null) {
+      step!!.add(e)
+      return
+    }
+    val s = ProseStep(caretWas, anchorWas)
+    s.add(e)
+    keepStep(s, null)
+    typingAs = null
+    // Places after it move with it.
+    fun moved(at : int) : int => at <= e.at ? at : at >= e.at + e.before.text.size ? at + e.inserted - e.before.text.size : e.at + Math.min(at - e.at, e.inserted)
+    show(moved(model.caret), moved(model.anchor))
+  }
+  private fun keepStep(s : ProseStep, kind : string?) {
+    redos.clear()
+    if (s.edits.isNotEmpty() and undos.lastOrNull() !== s) {
+      undos.add(s)
+      if (undos.size > mostSteps) { undos.removeAt(0) }
+    } else if (s.edits.isEmpty() and undos.lastOrNull() === s) { undos.removeLast() }
+    going = kind
+  }
+  // `make`'s changes as one step; true where there were any.
+  private fun inStep(kind : string?, make : () -> unit) : bool {
+    if (step != null) {
+      make()
+      return true
+    }
+    val goes = kind != null and kind == going and undos.isNotEmpty()
+    val was = prose.revision
+    val s = goes ? undos.last() : ProseStep(caretWas, anchorWas)
+    step = s
+    try { make() } finally { step = null }
+    if (prose.revision == was) { return false }
+    keepStep(s, kind)
+    return true
+  }
+
+  // The model given the prose's text, the caret at `caret`, and the page laid out again.
+  private fun show(caret : int, anchor : int) {
+    mirror(caret, anchor)
+    changedNow()
+  }
+  private fun mirror(caret : int, anchor : int) {
+    putting = true
+    val text = prose.text()
+    val tags : List<string> = []
+    var at = text.indexOf(objectChar)
+    while (at >= 0) {
+      tags.add(prose.objectAt(at) ?: "")
+      at = text.indexOf(objectChar, at + 1)
+    }
+    if (text != model.text or tags != model.objectTags) { model.setText(text, tags) }
+    model.select(anchor, caret)
+    model.forgetSteps()
+    seen = model.revision
+    shown = text
+    putting = false
+    noteCaret()
+  }
+  private fun noteCaret() {
+    val moved = model.caret != caretWas or model.anchor != anchorWas
+    val at = model.caret != caretWas
+    caretWas = model.caret
+    anchorWas = model.anchor
+    if (moved) { owner?.invalidate() }
+    if (at) { onCaretMove?.invoke() }
+  }
+  private fun changedNow() {
+    page.wordsChanged()
+    reveal()
+    untold = true
+    tell()
+  }
+  private fun tell() {
+    if (!untold or model.composing != null) { return }
+    untold = false
+    onChange?.invoke()
+  }
+
+  private fun modelChanged() {
+    if (putting) { return }
+    if (model.revision != seen) { write() } else if (model.caret != caretWas or model.anchor != anchorWas) {
+      going = null
+      typingAs = null
+      noteCaret()
+    }
+    tell()
+    Jade.requestRepaint()
+  }
+  // What was typed into the model, put into the prose.
+  private fun write() {
+    val now = model.text
+    val (kept, end) = model.changedPart(seen, shown)
+    val gone = shown.size - end
+    val added = now[kept ..< now.size - end]
+    seen = model.revision
+    shown = now
+    val style = typingAs
+    typingAs = null
+    val kind = added == "" and !composed ? "delete" : "type"
+    composed = model.composing != null
+    val did = inStep(kind) {
+      if (kept < gone) { prose.delete(kept, gone) }
+      if (added != "") {
+        val st = style ?: prose.typingStyleAt(kept)
+        var at = 0
+        while (at < added.size) {
+          var to = added.indexOf(objectChar, at)
+          if (to < 0) { to = added.size }
+          if (to > at) { prose.insert(kept + at, added[at ..< to], st) }
+          if (to < added.size) {
+            prose.insertObject(kept + to, model.objectAt(kept + to) ?: "", st)
+            to += 1
+          }
+          at = to
+        }
+      }
+    }
+    model.forgetSteps()
+    noteCaret()
+    if (did) { changedNow() }
+  }
+
+  // ---- Undo ----
+
+  val canUndo : bool
+    get() => undos.isNotEmpty()
+  val canRedo : bool
+    get() => redos.isNotEmpty()
+  fun undo() { back(undos, redos) }
+  fun redo() { back(redos, undos) }
+  private fun back(from : List<ProseStep>, to : List<ProseStep>) {
+    model.keepComposing()
+    if (from.isEmpty()) { return }
+    val s = from.removeLast()
+    val made = ProseStep(caretWas, anchorWas)
+    step = made
+    try { for (e in s.edits.reversed()) { prose.undo(e) } } finally { step = null }
+    to.add(made)
+    going = null
+    typingAs = null
+    show(s.caret, s.anchor)
+  }
+
+  // ---- What a program does to it ----
+
+  // `make`'s changes to the prose as one step to undo, the caret staying where it is.
+  fun edit(make : (ProseDoc) -> unit) { change(model.caret, model.anchor, make) }
+  private fun change(caret : int, anchor : int, make : (ProseDoc) -> unit) {
+    model.keepComposing()
+    typingAs = null
+    if (inStep(null) { make(prose) }) { show(caret, anchor) }
+  }
+
+  fun toHtml() : string => prose.toHtml()
+  val caret : int
+    get() => model.caret
+  // Selects from `from` to `to`, where the caret then is.
+  fun select(from : int, to : int) {
+    model.select(from, to)
+    reveal()
+  }
+  fun caretTo(offset : int) { select(offset, offset) }
+  fun selectedText() : string => model.selectedText()
+
+  // Over the selection: each put on, or taken off where all of it has it.
+  fun toggleBold() { overSelection { from, to -> prose.applyBold(from, to) } }
+  fun toggleItalic() { overSelection { from, to -> prose.applyItalic(from, to) } }
+  fun toggleUnderline() { overSelection { from, to -> prose.applyUnderline(from, to) } }
+  fun toggleCode() { overSelection { from, to -> prose.applyCode(from, to) } }
+  // Its colour, and what it links to; null for none.
+  fun setColor(color : Color?) { overSelection { from, to -> prose.setColor(from, to, color) } }
+  fun setLink(url : string?) { overSelection { from, to -> prose.setLink(from, to, url) } }
+  private fun overSelection(make : (int, int) -> unit) { edit { make(model.selectionStart, model.selectionEnd) } }
+  // Of each paragraph the selection or the caret is in: a heading's level, 0 for a paragraph; a list, or none where
+  // all are in one already; its text-align, null for the style sheet's.
+  fun setHeading(level : int) { edit { it.applyHeading(model.selectionStart, model.selectionEnd, level) } }
+  fun toggleList(ordered : bool) { edit { it.applyList(model.selectionStart, model.selectionEnd, ordered) } }
+  fun setAlign(align : string?) { edit { it.applyAlign(model.selectionStart, model.selectionEnd, align) } }
+
+  // The style of the paragraph the caret is in, at its end too; and its anchor.
+  fun caretParaStyle() : ParaStyle => prose.paraStyleAt(model.caret)
+  fun setCaretParaId(id : string?) { edit { it.setParaId(model.caret, id) } }
+  // Whether the caret's paragraph has words: a picture put in there goes among them.
+  fun caretParagraphHasText() : bool =>
+    prose.text()[TextNav.lineStart(prose.text(), model.caret) ..< TextNav.lineEnd(prose.text(), model.caret)].isNotBlank()
+
+  fun insertText(text : string) { model.insert(text) }
+  // A picture, by its tag (<img ...>), at the caret or in place of the selection.
+  fun insertObject(tag : string) { model.insertObject(tag) }
+  // The picture at `at`, or where the text has moved since the first with the tag `tag`, given the tag `now`; false
+  // where it is there no more.
+  fun replaceObject(at : int, tag : string, now : string) : bool {
+    val place = prose.objectAt(at) == tag ? at : (0 ..< prose.length).firstOrNull { prose.objectAt(it) == tag }
+    if (place == null) { return false }
+    edit { it.setObject(place!!, now) }
+    return true
+  }
+  // Told that a picture is another than it was, or as big as it was not.
+  fun picturesChanged() {
+    for ((offset, tag) in picturesIn(0, prose.length)) {
+      val e = pictureAt(offset)
+      if (e != null) { page.engine.changed(e!!, HtmlChange.all) }
+    }
+    page.wordsChanged()
+  }
+  private fun pictureAt(offset : int) : HtmlElement? {
+    page.laidNow()                       // after a change the elements are as they were until then
+    return tree.pictureAt(offset)
+  }
+  private fun picturesIn(from : int, to : int) : List<Pair<int, string>> {
+    val out : List<Pair<int, string>> = []
+    var at = prose.text().indexOf(objectChar, from)
+    while (at >= 0 and at < to) {
+      out.add(at to (prose.objectAt(at) ?: ""))
+      at = prose.text().indexOf(objectChar, at + 1)
+    }
+    return out
+  }
+
+  // Takes out the characters from `from` to before `to`, the caret where they were.
+  fun deleteRange(from : int, to : int) {
+    val a = from.coerceIn(0, prose.length)
+    val b = to.coerceIn(a, prose.length)
+    if (a == b) { caretTo(a) } else { change(a, a) { it.delete(a, b) } }
+  }
+  // All of `other` at the end, its first paragraph going on in the last here.
+  fun appendProse(other : view ProseDoc) { edit { it.appendFrom(other) } }
+  // The HTML of what is before `offset` and of what is after it, for a block to go between.
+  fun htmlSplitAt(offset : int) : Pair<string, string> {
+    val at = offset.coerceIn(0, prose.length)
+    return prose.htmlOfRange(0, at) to prose.htmlOfRange(at, prose.length)
+  }
+
+  // ---- Looking for a text ----
+
+  // How often `query` is in it; and each put another way, in the style it was in: how many there were.
+  fun countMatches(query : string, ignoreCase : bool = true) : int => matches(query, ignoreCase).size
+  fun replaceAll(query : string, replacement : string, ignoreCase : bool = true) : int {
+    val all = matches(query, ignoreCase)
+    if (all.isEmpty()) { return 0 }
+    fun moved(at : int) : int {
+      val before = all.count { it + query.size <= at }
+      val within = all.firstOrNull { it < at and at < it + query.size }
+      return (within == null ? at : within!! + Math.min(at - within!!, replacement.size)) + before * (replacement.size - query.size)
+    }
+    change(moved(model.caret), moved(model.anchor)) {
+      for (at in all.reversed()) {
+        val style = it.styleAt(at)
+        it.delete(at, at + query.size)
+        it.insert(at, replacement, style)
+      }
+    }
+    return all.size
+  }
+  private fun matches(query : string, ignoreCase : bool) : List<int> {
+    val out : List<int> = []
+    if (query == "") { return out }
+    var at = prose.text().indexOf(query, 0, ignoreCase)
+    while (at >= 0) {
+      out.add(at)
+      at = prose.text().indexOf(query, at + query.size, ignoreCase)
+    }
+    return out
+  }
+
+  // ---- Where things are ----
+
+  // The place in the text nearest to the point (x, y).
+  fun offsetAt(x : int, y : int) : int? => words.offsetAt(x, y)
+  // Where the caret would be drawn at `offset`.
+  fun caretAt(offset : int) : Rect? => words.caretAt(offset)
+  // The address of the link at (x, y), or null.
+  fun linkAt(x : int, y : int) : string? => page.linkAt(x, y)
+  // The top of the line `offset` is on when the view is `width` wide: where a link to an anchor lands.
+  fun lineTopOf(offset : int, width : int) : int? {
+    page.layAt(width)
+    return words.lineAt(offset)?.start
+  }
+
+  // The caret put where one from another block comes in: at the first line or the last, `x` across; or at the end
+  // to select back from, as for a press in the empty room below.
+  fun caretToTop(x : int) { enter(0, x) }
+  fun caretToBottom(x : int) { enter(prose.length, x) }
+  private fun enter(offset : int, x : int) {
+    val r = words.lineAt(offset)
+    caretTo(r == null ? offset : words.offsetAt(x, (r!!.start + r!!.end) / 2) ?: offset)
+  }
+  fun pressAtEnd() {
+    drags.press(prose.length, 1, false)
+    caretTo(prose.length)
+  }
+  override fun enterFromEdge(fromTop : bool) { caretTo(fromTop ? 0 : prose.length) }
+
+  // Brings the caret into view: the scroll round it takes it at the next layout.
+  private var revealing = false
+  private var viewHeight = 0
+  private fun reveal() {
+    revealing = true
+    Jade.requestLayout()
+  }
+  override fun viewedHeight(px : int) { viewHeight = px }
+  override fun viewedWidth(px : int) {}
+  override fun consumeReveal() : Range? {
+    if (!revealing) { return null }
+    revealing = false
+    val at = words.caretAt(model.caret)
+    return at == null ? null : at!!.y .. at!!.y + at!!.height
+  }
+
+  // ---- What the window asks ----
+
+  override view fun takesText() : bool => editable
+  override val takesTyping : bool
+    get() => editable
+  override fun composedIn() : SharedTextModel? => editable ? model : null
+  override fun caretPlace() : Rect? => words.caretAt(model.composePlace)
+  override fun cursorAt(x : int, y : int) : CursorKind => Jade.shortcutDown and page.linkAt(x, y) != null ? CursorKind.hand : CursorKind.text
+  override fun heightForWidth(width : int) : int => page.heightForWidth(width)
+  override fun sizes() : Sizes => page.sizes()
+
+  // ---- Drawing ----
+
+  override fun paint(canvas : Canvas) {
+    page.paint(canvas)
+    if (canvas.width <= 0) { return }
+    if (marks == null or marksAt != prose.revision) {
+      marks = matches(highlightQuery, true)
+      marksAt = prose.revision
+    }
+    for (at in marks!!) { words.wash(canvas, at, at + highlightQuery.size, highlightColor) { c, run, x, y -> page.painter.drawText(c, run, x, y) } }
+  }
+  override fun paintOverlay(canvas : Canvas) {
+    words.paint(canvas, model)
+    paintHandles(canvas)
+  }
+
+  // ---- The keyboard ----
+
+  // The style the caret types in, where it came from the source box: until it moves or the text changes.
+  private var typingAs : InlineStyle? = null
+
+  private fun key(event : view Event.KeyPress) {
+    val k = event.key
+    val arrow = k == Key.up or k == Key.down or k == Key.left or k == Key.right
+    val before = model.caret
+    if (keys.handle(k, event.shift, event.ctrl)) {
+      // One that could not move it is at the text's edge, and what the view is in may take it on.
+      if (arrow and model.caret == before and !event.shift) {
+        val back = k == Key.up or k == Key.left
+        val edge = k == Key.up ? ProseEdge.up : k == Key.down ? ProseEdge.down : k == Key.left ? ProseEdge.left : ProseEdge.right
+        if (onExit?.invoke(edge, words.caretAt(before)?.x ?: 0) == true or onEscape?.invoke(back) == true) { return }
+        model.moveCaret(back ? 0 : model.length)
+      }
+      reveal()
+      return
+    }
+    keys.clearSticky()
+    if (!editable) { return }
+    if (k == Key.backspace) {
+      if (model.caret == 0 and !model.hasSelection and onMergeBack?.invoke() == true) { return }
+      delete(false, event.ctrl)
+    } else if (k == Key.delete) {
+      delete(true, event.ctrl)
+    } else if (k == Key.enter) {
+      model.insert(event.shift ? ProseDoc.lineBreak.toString() : "\n")
+    } else if (k == Key.tab) {
+      if (!event.shift and !event.ctrl) { model.insert("\u{A0}".repeat(Math.max(0, tabWidth))) }
+    } else { return }
+    reveal()
+  }
+  // Backspace and Delete, of a word with Ctrl.
+  private fun delete(right : bool, word : bool) {
+    if (word and !model.hasSelection) {
+      val at = model.caret
+      model.select(at, right ? TextNav.nextWordBoundary(model.text, at) : TextNav.prevWordBoundary(model.text, at))
+      if (!model.hasSelection) { return }
+    }
+    if (right) { model.deleteForward() } else { model.deleteBackward() }
+  }
+
+  // ---- The clipboard ----
+
+  // What is selected, with its pictures; a line break in a paragraph is one to other programs too.
+  private fun copy() {
+    if (!model.hasSelection) { return }
+    val c = copyOf(model, inlineObjects)
+    Jade.clipboard.copy(StyledText(c.text.replace(ProseDoc.lineBreak, '\n'), [], c.objects, c.data, c.picture))
+  }
+  private fun cut() {
+    if (!model.hasSelection) { return }
+    copy()
+    model.deleteBackward()
+  }
+  private fun paste(separate : bool) {
+    going = null
+    pasteInto(model, inlineObjects, separate, false)
+    going = null
+  }
+
+  override fun contextMenu() : List<MenuItem> {
+    val out = [MenuItem("Copy", model.hasSelection) { copy() }, MenuItem("Select All", model.length > 0) { model.selectAll() }]
+    if (!editable) { return out }
+    out.add(0, MenuItem("Cut", model.hasSelection) { cut() })
+    out.add(2, MenuItem("Paste", Jade.clipboard.paste() != null) { paste(false) })
+    out.add(MenuItem("Normal Text") { setHeading(0) })
+    for (n in 1 .. 3) { out.add(MenuItem("Heading $n") { setHeading(n) }) }
+    out.add(MenuItem("Bulleted List") { toggleList(false) })
+    out.add(MenuItem("Numbered List") { toggleList(true) })
+    return out
+  }
+
+  // ---- Events ----
+
+  override fun onEvent(event : Event) {
+    if (event is Event.Hover) {
+      hoverSource(event)
+      page.onEvent(event)
+      return
+    }
+    if (source != null and source!!.takes(event) { closeSource() }) { return }
+    if (event is Event.Click) {
+      press(event)
+    } else if (event is Event.Drag) {
+      if (sizing != null) {
+        dragSize(event.x)
+        return
+      }
+      val at = words.offsetAt(event.x, event.y)
+      if (at == null) { return }
+      val r = drags.drag(at!!)
+      model.select(r.start, r.end)
+    } else if (event is Event.Release) {
+      endSize()
+    } else if (event is Event.Context) {
+      // A press in the selection keeps it.
+      val at = words.offsetAt(event.x, event.y)
+      if (at != null and (at!! < model.selectionStart or at!! > model.selectionEnd or !model.hasSelection)) { model.moveCaret(at!!) }
+    } else if (event is Event.KeyType) {
+      closeSource()
+      if (!editable or event.text == "") { return }
+      keys.clearSticky()
+      model.insert(event.text)
+      reveal()
+    } else if (event is Event.KeyPress) {
+      closeSource()
+      key(event)
+    } else if (event is Event.Shortcut) { shortcut(event.command) }
+  }
+  private fun shortcut(c : EditCommand) {
+    if (c == EditCommand.selectAll) {
+      model.selectAll()
+    } else if (c == EditCommand.copy) {
+      copy()
+    } else if (!editable) {
+      return
+    } else if (c == EditCommand.undo) {
+      undo()
+    } else if (c == EditCommand.redo) {
+      redo()
+    } else if (c == EditCommand.cut) {
+      cut()
+    } else if (c == EditCommand.paste or c == EditCommand.pasteSeparate) { paste(c == EditCommand.pasteSeparate) }
+  }
+
+  private fun press(event : view Event.Click) {
+    typingAs = null
+    keys.clearSticky()
+    if (!event.shift) {
+      if (event.clicks < 2 and startSize(event.x, event.y)) { return }
+      val e = page.elementAt(event.x, event.y)
+      val at = e == null ? null : tree.offsetOf(e!!)
+      if (at != null) {
+        select(at!!, at!! + 1)
+        if (event.clicks >= 2) { onObjectActivate?.invoke(at!!, prose.objectAt(at!!) ?: "") }
+        return
+      }
+    }
+    val at = words.offsetAt(event.x, event.y)
+    if (at == null) { return }
+    val range = drags.press(at!!, event.clicks, event.shift)
+    if (range == null) { model.moveCaret(at!!, event.shift) } else { model.select(range!!.start, range!!.end) }
+    val href = page.linkAt(event.x, event.y)
+    if (href == null) { return }
+    onLinkClick?.invoke(href!!)
+    if (event.ctrl or event.clicks >= 2) { onLinkActivate?.invoke(href!!) }
+  }
+
+  // ---- Pictures among the words, sized by their corners ----
+
+  private val drawing : ProsePictures
+  // The corner held of the picture at `offset`: where the press was, how big the picture was, how wide it now is.
+  private var sizing : ProseSizing? = null
+
+  // The one picture selected: where it is on the page.
+  private fun selectedPicture() : Rect? {
+    if (model.selectionEnd - model.selectionStart != 1) { return null }
+    val e = pictureAt(model.selectionStart)
+    return e == null ? null : page.rectOf(e!!, 0)
+  }
+  private fun startSize(x : int, y : int) : bool {
+    val r = editable ? selectedPicture() : null
+    if (r == null) { return false }
+    val right = Math.abs(x - r!!.x - r!!.width) <= cornerSize
+    val left = Math.abs(x - r!!.x) <= cornerSize
+    val top = Math.abs(y - r!!.y) <= cornerSize
+    val bottom = Math.abs(y - r!!.y - r!!.height) <= cornerSize
+    if (!((right or left) and (top or bottom))) { return false }
+    sizing = ProseSizing(model.selectionStart, right, x, r!!.width, r!!.height, r!!.width)
+    return true
+  }
+  // Its shape is kept: a corner at the right makes it wider going right, one at the left going left.
+  private fun dragSize(x : int) {
+    val s = sizing!!
+    s.now = Math.max(8, s.width + (s.right ? x - s.from : s.from - x))
+    owner?.invalidate()
+  }
+  private fun endSize() {
+    val s = sizing
+    if (s == null) { return }
+    sizing = null
+    owner?.invalidate()
+    val tag = prose.objectAt(s!!.offset)
+    if (s!!.now == s!!.width or tag == null) { return }
+    edit { it.setObject(s!!.offset, resizedTag(tag!!, s!!.now, s!!.tall)) }
+  }
+  private fun paintHandles(canvas : Canvas) {
+    val r = model.focused ? selectedPicture() : null
+    if (r == null) { return }
+    val s = sizing
+    val w = s?.now ?: r!!.width
+    val h = s?.tall ?: r!!.height
+    val x = s != null and !s!!.right ? r!!.x + r!!.width - w : r!!.x
+    val y = r!!.y + r!!.height - h
+    canvas.color = Color(0x2D, 0x6C, 0xDF)
+    canvas.drawRect(x, y, w, h)
+    if (!editable) { return }
+    for (cx in [x, x + w]) { for (cy in [y, y + h]) { canvas.fillRect(cx - cornerSize / 2, cy - cornerSize / 2, cornerSize, cornerSize) } }
+  }
+
+  // ---- A line's source, while Ctrl is held ----
+
+  private var source : SourcePopup? = null
+  // The characters it shows.
+  private var sourceFrom = 0
+  private var sourceTo = 0
+  // The source shown of the line under the pointer, null while none is; whether a click pinned it; where it is.
+  val sourceText : string?
+    get() => source?.model?.text
+  val sourcePinned : bool
+    get() => source?.pinned == true
+  val sourceRect : Rect?
+    get() => source?.rect
+
+  private fun hoverSource(event : view Event.Hover) {
+    val had = source
+    if (had != null and (had!!.pinned or (event.ctrl and had!!.rect.contains(event.x, event.y)))) { return }
+    val at = event.ctrl and event.x >= 0 and event.y >= 0 ? words.offsetAt(event.x, event.y) : null
+    if (at == null) {
+      closeSource()
+      return
+    }
+    val from = words.rowStart(at!!)
+    val to = words.rowEnd(at!!)
+    if (had != null and from == sourceFrom and to == sourceTo) { return }
+    closeSource()
+    if (from >= to) { return }
+    val html = prose.inlineHtml(from, to).first
+    val made = SourcePopup(html, { owner }, editable) { text, caret, byEnter -> takeSource(html, text, caret, byEnter) }
+    val line = words.lineAt(at!!)!!
+    made.place(event.x, line.start, line.end - line.start)
+    made.whenGone = { if (source === made) { source = null } }
+    source = made
+    sourceFrom = from
+    sourceTo = to
+    made.show()
+  }
+  private fun closeSource() {
+    val had = source
+    source = null
+    had?.hide()
+  }
+  // The box's text as it was handed back: the line's, where it is another. With Enter the caret goes where the box's
+  // was, and types on that side of a tag beside it.
+  private fun takeSource(was : string, now : string, caret : int, byEnter : bool) {
+    val from = sourceFrom
+    if (now != was) { change(model.caret, model.anchor) { it.replaceInline(from, sourceTo, it.readInline(now)) } }
+    if (!byEnter) { return }
+    var at = caret
+    // In a tag or a &name; it is at the nearer end of it.
+    for ((open, close) in ["<" to ">", "&" to ";"]) {
+      val a = at == 0 ? -1 : now.lastIndexOf(open, at - 1)
+      val b = a < 0 ? -1 : now.indexOf(close, a)
+      if (a >= 0 and b >= at and (open == "<" or b < a + 12)) { at = at - a <= b + 1 - at and at - a < b + 1 - at ? a : b + 1 }
+    }
+    val upTo = prose.readInline(now[0 ..< at] + "\u{2}")
+    model.moveCaret(from + upTo.text.size - 1)
+    typingAs = upTo.styles[upTo.text.size - 1]
+    reveal()
+  }
+}
+
+private const mostSteps = 200
+private const cornerSize = 6
+
+private class ProseSizing(val offset : int, val right : bool, val from : int, val width : int, val height : int, var now : int) {
+  val tall : int
+    get() => Math.max(1, Math.round(height * now / width.toFloat()).toInt())
+}
+
+// The pictures of a prose view's page: those a tag of the document stands for.
+private class ProsePictures(private val objects : () -> InlineObjects?) : HtmlPictures {
+  private val sizes = ObjectBoxes()
+  override fun sizeOf(el : HtmlElement) : Size? {
+    val tag = el.attributes[ProseTree.pictureTag]
+    return tag == null ? null : sizes.of(tag!!, objects())
+  }
+  override fun paint(canvas : Canvas, el : HtmlElement, x : int, y : int, w : int, h : int) {
+    val by = objects()
+    if (by == null) { placeholderObject(canvas, x, y, w, h) } else { by!!.paint(canvas, el.attributes[ProseTree.pictureTag]!!, x, y, w, h) }
+  }
+}
+
+// A picture's tag with another size, the rest of it as it was.
+internal fun resizedTag(tag : string, w : int, h : int) : string {
+  val bare = sizeInTag.replace(tag, "")
+  val end = bare.endsWith("/>") ? bare.size - 2 : bare.size - 1
+  return bare[0 ..< end].trimEnd() + " width=\"$w\" height=\"$h\"" + bare[end ..]
+}
+private val sizeInTag = Regex("(?i)\\s+(?:width|height)\\s*=\\s*(\"[^\"]*\"|'[^']*'|[^\\s>]+)")

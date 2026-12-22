@@ -1,0 +1,116 @@
+// What a ProseView lays out is brought up to date after an edit and not made anew: here random edits, each checked
+// against a view made anew of the same text, which must draw the same and have the caret at the same places; the
+// elements an edit did not touch stay the ones they were; and undone, all is as it began.
+import Jade.*
+
+val quick = Program.environment["WW_TEST_QUICK"] != null
+class Rand(var seed : int) {
+  fun next(n : int) : int {
+    seed = (seed * 1103515 + 12345) % 2147483
+    return Math.abs(seed) % n
+  }
+}
+fun html(n : HtmlNode) : string {
+  if (n is HtmlText) { return "(" + (n as HtmlText).text + ")" }
+  if (!(n is HtmlElement)) { return "?" }
+  val e = n as HtmlElement
+  return "<${e.tag}${e.attributes.entries.map { " ${it.key}=${it.value}" }.join("")}>" + e.children.map { html(it) }.join("") + "</>"
+}
+val pages = [
+  "<h2 id=\"a\">Title of it</h2><p>Some <b>bold</b> words, <i>and <a href=\"#x\">a link</a></i> more.</p><ul><li>one</li><li>two <code>x</code></li></ul><p>end</p>",
+  "<ol><li>a<ul><li>b</li><li>c</li></ul></li><li>d</li></ol><blockquote><p>q1</p><p>q2</p></blockquote><p></p><p>x<br><br>y<br></p>",
+  "<p>one <img src=\"a.png\" width=\"20\" height=\"10\"> two</p><section class=\"s\"><h3>h</h3><p style=\"text-align:center\">c</p></section><p>z</p>",
+  "<p></p>", "<ul>" + (1 .. (quick ? 5 : 12)).map { "<li>item $it</li>" }.join("") + "</ul>"]
+val css = proseCss() + "h2::before { counter-increment: s; content: counter(s) \". \" } li:nth-child(2) { color: #aa0000 } p + p { margin-top: 3px } li:last-child { font-weight: bold }"
+val colors = [null, Color(200, 0, 0), Color(0, 100, 0)]
+
+fun step(p : ProseDoc, r : Rand) : string {
+  val a = r.next(p.length + 1)
+  val b = Math.min(p.length, a + r.next(r.next(3) == 0 ? 40 : 6))
+  val kind = r.next(16)
+  if (kind < 4) { p.insert(a, ["x", " wo rd ", "\n", "\u{2028}", "a\nb\nc", "\u{2028}\n"][r.next(6)], p.typingStyleAt(a)) }
+  if (kind in 4 .. 6) { p.delete(a, b) }
+  if (kind == 7) { p.applyBold(a, b) }
+  if (kind == 8) { p.applyHeading(a, b, r.next(5)) }
+  if (kind == 9) { p.applyList(a, b, r.next(2) == 0) }
+  if (kind == 10) { p.applyAlign(a, b, [null, "center", "right"][r.next(3)]) }
+  if (kind == 11) { p.setLink(a, b, r.next(2) == 0 ? null : "#l") }
+  if (kind == 12) { p.setColor(a, b, colors[r.next(3)]) }
+  if (kind == 13) { p.insertObject(a, "<img src=\"p${r.next(3)}\" width=\"${10 + r.next(30)}\">", p.typingStyleAt(a)) }
+  if (kind == 14) { p.setParaId(Math.min(a, p.length), r.next(2) == 0 ? null : "id$a") }
+  if (kind == 15) { p.appendFrom(ProseDoc("<p>more</p><ul><li>l</li></ul>")) }
+  return "$kind at $a to $b"
+}
+
+var checked = 0
+var wrong = 0
+var kept = 0
+fun compare(v : ProseView, c : Component, what : string) {
+  checked += 1
+  val told = v.prose.onEdit
+  val w = ProseView(v.prose, css)
+  v.prose.onEdit = told
+  val d = Component(w)
+  val same = c.record(300, 900) == d.record(300, 900)
+  val tree = html(v.elements()) == html(w.elements())
+  val carets = (0 .. v.prose.length).all { v.caretAt(it) == w.caretAt(it) }
+  val height = v.heightForWidth(300) == w.heightForWidth(300)
+  if (same and tree and carets and height) { return }
+  wrong += 1
+  if (wrong > 3) { return }
+  println("$what: drawn $same, elements $tree, carets $carets, height $height")
+  if (!tree) {
+    println(html(v.elements()))
+    println(html(w.elements()))
+  }
+}
+for ((n, page) in pages.take(quick ? 3 : 5).withIndex()) {
+  for (round in 0 ..< (quick ? 1 : 8)) {
+    val r = Rand(n * 100 + round + 1)
+    val v = ProseView(page, css)
+    val c = Component(v)
+    val began = v.toHtml()
+    c.record(300, 900)
+    for (k in 0 ..< (quick ? 3 : 40)) {
+      var what = ""
+      // Now and then more than one before it is shown again.
+      for (i in 0 ..< 1 + r.next(8) / 7 * 3) { what += step(v.prose, r) + "; " }
+      compare(v, c, "page $n round $round edit $k: $what")
+    }
+    val ended = v.toHtml()
+    var steps = 0
+    while (v.canUndo) {
+      v.undo()
+      steps += 1
+      if (steps % 7 == 0) { compare(v, c, "page $n round $round undone $steps") }
+    }
+    compare(v, c, "page $n round $round undone")
+    if (v.toHtml() != began) { println("undone: ${v.toHtml()}") }
+    while (v.canRedo) { v.redo() }
+    compare(v, c, "page $n round $round redone")
+    if (v.toHtml() != ended) { println("redone: ${v.toHtml()} for $ended") }
+  }
+}
+println(checked >= (quick ? 15 : 1600), wrong)                   // expect: true 0
+
+// What an edit did not touch stays: a letter in a paragraph leaves every element, a paragraph split all but its own,
+// a letter in a long list each item.
+{
+  val v = ProseView("<h2>a</h2><p>b <b>c</b> d</p><ul><li>e</li><li>f</li><li>g</li></ul><p>h</p>")
+  val c = Component(v)
+  c.record(300, 300)
+  fun all(e : HtmlElement) : List<HtmlElement> => [e] + e.children.filter { it is HtmlElement }.flatMap { all(it as HtmlElement) }
+  fun gone(make : (ProseDoc) -> unit) : string {
+    val was = all(v.elements())
+    make(v.prose)
+    val now = all(v.elements())
+    return "${was.count { o -> !now.any { it === o } }} gone, ${now.count { o -> !was.any { it === o } }} new"
+  }
+  println(gone { it.insert(5, "x", InlineStyle()) })             // expect: 0 gone, 0 new
+  println(gone { it.insert(8, "\n", it.typingStyleAt(8)) })      // expect: 0 gone, 1 new
+  println(gone { it.insert(it.text().indexOf("f"), "f", InlineStyle()) })                            // expect: 0 gone, 0 new
+  println(gone { it.applyHeading(0, 1, 3) })                     // expect: 1 gone, 1 new
+  println(gone { it.delete(it.text().indexOf("\ng"), it.text().indexOf("\ng") + 1) })                // expect: 1 gone, 0 new
+}
+// A text of its own only where a line has nothing on it: not where a line's first word is in another style.
+println(html(ProseView("<p>a<br><b>x</b><br><br>y<br></p><p></p><p>z</p>").elements()))   // expect: <#fragment><p>(a)<br></><b>(x)</><br></>()<br></>(y)<br></>()</><p>()</><p>(z)</></>

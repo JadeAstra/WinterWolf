@@ -1,0 +1,345 @@
+// Prose shown and written in a ProseView: the caret, the selection, typing, undo, formatting, the clipboard, links,
+// looking for a text, pictures among the words and a line's source. JadeUI's tests of its prose view carried over
+// with their names (JadeProseViewTest, JadeProseEditTest, ProseEditingBehaviourTest and the rest that
+// gui-plan.html names), then what they did not test.
+import Jade.*
+
+fun at(v : ProseView, w : int = 400, h : int = 400) : Pair<ProseView, Component> {
+  val c = Component(v)
+  v.model.setFocused(true)
+  c.record(w, h)
+  return v to c
+}
+fun view(html : string, w : int = 400, css : string = proseCss()) : Pair<ProseView, Component> => at(ProseView(html, css), w)
+fun texts(ops : List<DrawOp>) : List<DrawOp.Text> => ops.filter { it is DrawOp.Text }.map { it as DrawOp.Text }
+fun drawn(html : string, css : string = proseCss(), w : int = 400) : List<DrawOp.Text> => texts(Component(ProseView(html, css)).record(w, 600))
+fun rects(ops : List<DrawOp>, color : Color) : List<DrawOp.Rect> => ops.filter { it is DrawOp.Rect and (it as DrawOp.Rect).color == color }.map { it as DrawOp.Rect }
+fun key(c : Component, k : Key, shift : bool = false, ctrl : bool = false) { c.dispatch(Event.KeyPress(k, shift, ctrl)) }
+fun type(c : Component, s : string) { for (ch in s) { c.dispatch(Event.KeyType(ch.toString())) } }
+fun does(c : Component, k : EditCommand) { c.dispatch(Event.Shortcut(k)) }
+fun click(v : ProseView, c : Component, offset : int, clicks : int = 1, shift : bool = false, ctrl : bool = false) {
+  val r = v.caretAt(offset)!!
+  c.dispatch(Event.Click(r.x + 2, r.y + r.height / 2, clicks, shift, ctrl))
+}
+fun drag(v : ProseView, c : Component, offset : int) {
+  val r = v.caretAt(offset)!!
+  c.dispatch(Event.Drag(r.x + 2, r.y + r.height / 2))
+}
+fun shown(v : ProseView) : string => v.prose.text().replace("\n", "/").replace("\u{2028}", "|").replace("\u{FFFC}", "@")
+Jade.clipboard = MemoryClipboard()
+
+// ---- Drawn (JadeProseViewTest) ----
+// wrapsOntoMultipleLinesWhenNarrow
+println(drawn("<p>alpha beta gamma delta epsilon zeta</p>", w = 1000).map { it.y }.distinct().size, drawn("<p>alpha beta gamma delta epsilon zeta</p>", w = 90).map { it.y }.distinct().size > 1)   // expect: 1 true
+// headingsRenderBoldAndLarger, headingScaleMatchesDesignPxTargets
+println((1 .. 6).map { h -> drawn("<h$h>A</h$h>")[0].font.run { "$size $isBold" } })                 // expect: ["34 true", "24 true", "18 true", "15 true", "14 true", "14 true"]
+// boldAndItalicRunsGetTheirOwnFont
+println(drawn("<p>plain <b>strong</b> <i>slanted</i></p>").map { "${it.text} ${it.font.isBold} ${it.font.isItalic}" })   // expect: ["plain false false", "strong true false", "slanted false true"]
+// linksAreColouredAndUnderlined
+{
+  val ops = Component(ProseView("<p>go <a href=\"#x\">here</a></p>")).record(400, 100)
+  val link = texts(ops)[1]
+  println(link.color == ProsePalette.light.link, rects(ops, link.color).map { it.x == link.x and it.y > link.y and it.h == 1 })   // expect: true [true]
+}
+// listBulletsArePaintedWithHangingIndent
+{
+  val t = drawn("<ul><li>one</li><li>two</li></ul>")
+  println(t.map { it.text }, t[0].x < t[1].x, t[1].x)          // expect: ["•", "one", "•", "two"] true 24
+}
+// h4IsAMutedUppercaseEyebrow
+println(drawn("<h4>quiet note</h4>").map { "${it.text} ${it.color == ProsePalette.light.muted}" })  // expect: ["QUIET true", "NOTE true"]
+// The dark palette, another font and size.
+println(drawn("<h2>a</h2><p>b</p>", proseCss(Font(Font.serif, 20), ProsePalette.dark, 2.0)).map { "${it.font.size} ${it.font.family == Font(Font.serif, 20).family} ${it.color == ProsePalette.dark.ink}" })   // expect: ["30 true true", "20 true true"]
+// aListItemIsIndentedByTheListsPadding, listIndentComesFromTheListsPadding
+println(drawn("<ul><li>one<ul><li>two</li></ul></li></ul><ol><li>three</li></ol>", "ul { padding-left: 26px; margin: 0 } ol { padding: 0 0 0 30px; margin: 0 0 0 4px } li { margin: 0 }")
+        .filter { it.text.size > 2 }.map { it.x })                // expect: [26, 52, 34]
+// lineHeightIsReadPerElement
+{
+  val (v, c) = view("<h1>a</h1><h2>b</h2><h3>c</h3><h4>d</h4><p>f</p>", css = "body { font-size: 16px; line-height: 1.5 } h1, h2, h3, h4, p { font-size: 20px; margin: 0 } " +
+                    "h1 { line-height: 1.1 } h2 { line-height: 30px } h3 { line-height: 2em } h4 { line-height: 150% }")
+  println([0, 2, 4, 6, 8].map { v.lineTopOf(it, 400) }, v.heightForWidth(400))                       // expect: [0, 22, 52, 92, 122] 152
+}
+// cssTextTransformUppercasesWords: the document keeps what was typed.
+{
+  val (v, c) = view("<h4>quiet</h4>", css = "h4 { text-transform: uppercase }")
+  println(texts(c.record(400, 100))[0].text, v.toHtml())         // expect: QUIET <h4>quiet</h4>
+}
+// A fragment is laid out inside its ancestors, whose own ::before is not its.
+{
+  val section = CssElement("section", null, [])
+  val v = ProseView("<h2>Head</h2>", "section > h2 { margin: 30px 0 40px; color: #aa0000 } section::before { content: \"GEN\" }", [section])
+  val t = texts(Component(v).record(400, 300))
+  println(t.map { it.text }, t[0].color == Color(0xaa, 0, 0), v.lineTopOf(0, 400), v.heightForWidth(400) < 90)   // expect: ["Head"] true 30 true
+}
+// Its counters go on from the page's.
+{
+  val v = ProseView("<h2>A</h2><p>x</p><h2>B</h2>", "h2::before { counter-increment: s; content: counter(s) \". \" }")
+  println(texts(Component(v).record(400, 300)).map { it.text })  // expect: ["1.", "A", "x", "1.", "B"]
+  v.counterStart = {"s": 4}
+  println(texts(Component(v).record(400, 300)).map { it.text })  // expect: ["5.", "A", "x", "6.", "B"]
+  // aKeptHeadingIsRenumbered
+  v.setHeading(0)
+  println(texts(Component(v).record(400, 300)).map { it.text })  // expect: ["A", "x", "5.", "B"]
+}
+
+// ---- The caret, by the pointer and the keys (JadeProseEditTest, ProseEditingBehaviourTest) ----
+// offsetAtMapsAPointBackToACharacterOffset, clickPlacesTheCaretAndShiftClickExtends
+{
+  val (v, c) = view("<p>hello</p>")
+  println(v.offsetAt(0, 20), v.offsetAt(1000, 20))               // expect: 0 5
+  c.dispatch(Event.Click(0, 20))
+  println(v.caret, v.model.hasSelection)                         // expect: 0 false
+  c.dispatch(Event.Click(1000, 20, 1, true))
+  println(v.selectedText())                                      // expect: hello
+}
+// clickingAWordOnAWrappedLineLandsOnThatWord, what measures it meanwhile changing nothing.
+{
+  val names = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet", "kilo", "lima", "mike", "november"]
+  val (v, c) = view("<p>${names.join(" ")}</p>", 200)
+  val t = texts(c.record(200, 400))
+  v.sizes()
+  println(t.map { it.y }.distinct().size > 2, t.map { w : DrawOp.Text -> v.offsetAt(w.x.toInt() + 1, w.y.toInt() - 3) == v.prose.text().indexOf(w.text) }.distinct())   // expect: true [true]
+}
+// heightForWidthGrowsAsTheWidthNarrows
+{
+  val v = ProseView("<p>${(1 .. 40).map { "word$it" }.join(" ")}</p>")
+  println(v.heightForWidth(150) > v.heightForWidth(600))         // expect: true
+}
+// doubleClickSelectsAWordTripleClickSelectsTheLine, aDragAfterADoubleClickExtendsByWholeWords
+{
+  val (v, c) = view("<p>alpha beta gamma delta</p>")
+  click(v, c, 7, 2)
+  print(v.selectedText(), "")
+  drag(v, c, 19)
+  print(v.selectedText(), "")
+  drag(v, c, 2)
+  println(v.selectedText())                                      // expect: beta beta gamma delta alpha beta
+  click(v, c, 7, 3)
+  println(v.selectedText())                                      // expect: alpha beta gamma delta
+}
+// aDragAfterATripleClickExtendsByWholeLines
+{
+  val (v, c) = view("<p>first line here</p><p>second line there</p><p>third</p>")
+  click(v, c, 3, 3)
+  print(v.selectedText().replace("\n", "/"), "")
+  drag(v, c, 20)
+  println(v.selectedText().replace("\n", "/"))                   // expect: first line here first line here/second line there
+}
+// dragExtendsTheSelection
+{
+  val (v, c) = view("<p>hello there</p>")
+  click(v, c, 6)
+  drag(v, c, 2)
+  println(v.selectedText(), v.caret)                             // expect: llo  2
+}
+// ctrlArrowMovesByWord, ctrlShiftArrowsExtendTheSelectionByWord
+{
+  val (v, c) = view("<p>alpha beta gamma</p>")
+  for (k in 0 ..< 2) { key(c, Key.right, true, true) }
+  print(v.model.selectionStart, v.model.selectionEnd, "")
+  key(c, Key.left, true, true)
+  println(v.model.selectionEnd)                                  // expect: 0 11 6
+  key(c, Key.end, false, true)
+  key(c, Key.left, false, true)
+  println(v.caret)                                               // expect: 11
+}
+// homeAndEndGoToLineBounds, upAndDownMoveByVisualRow
+{
+  val (v, c) = view("<p>one</p><p>two</p>")
+  key(c, Key.end, false, true)
+  val end = v.caret
+  key(c, Key.home)
+  print(end, v.caret, "")
+  key(c, Key.end)
+  key(c, Key.up)
+  print(v.caret, "")
+  key(c, Key.down)
+  println(v.caret)                                               // expect: 7 4 3 7
+}
+// upAndDownMoveByVisualRowToTheNearestColumn, in a paragraph that wraps
+{
+  val (v, c) = view("<p>${(1 .. 30).map { "w$it" }.join(" ")}</p>", 200)
+  val from = v.prose.text().indexOf("w5")
+  v.caretTo(from)
+  val a = v.caretAt(v.caret)!!
+  key(c, Key.down)
+  val b = v.caretAt(v.caret)!!
+  key(c, Key.up)
+  println(b.y > a.y and b.y - a.y < 2 * 27, Math.abs(b.x - a.x) <= 10, v.caret == from)               // expect: true true true
+}
+// upAndDownThroughAShortLineKeepTheColumn
+{
+  val (v, c) = view("<p>a long first line of text</p><p>ab</p><p>a long first line of text</p>")
+  v.caretTo(14)
+  key(c, Key.down)
+  print(v.caret, "")
+  key(c, Key.down)
+  println(v.caret)                                               // expect: 28 43
+}
+// Every place in it, one at a time there and back; an empty paragraph and an empty line are places too.
+{
+  val (v, c) = view("<p>ab</p><p></p><ul><li>c<br><br>d</li></ul><p><br>e<br></p>")
+  val on : List<int> = [0]
+  while (on.size < 30) {
+    key(c, Key.right)
+    if (v.caret == on.last()) { break }
+    on.add(v.caret)
+  }
+  println(shown(v), v.prose.length, on)                          // expect: ab//c||d/|e| 12 [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+  val ys = on.map { v.caretAt(it)!!.y }
+  println(ys.map { y -> ys.distinct().indexOf(y) })              // expect: [0, 0, 0, 1, 2, 2, 3, 4, 4, 5, 6, 6, 7]
+  for (k in 0 ..< 12) { key(c, Key.left) }
+  println(v.caret)                                               // expect: 0
+}
+// theCaretIsPaintedOnlyWhileFocused
+{
+  val (v, c) = view("<p>alpha beta</p>")
+  v.caretTo(3)
+  val r = v.caretAt(3)!!
+  fun carets() : int => c.record(400, 100).count { it is DrawOp.Rect and (it as DrawOp.Rect).x == r.x and (it as DrawOp.Rect).y == r.y and (it as DrawOp.Rect).w == 1 }
+  print(carets(), "")
+  v.model.setFocused(false)
+  print(carets(), "")
+  v.model.setFocused(true)
+  v.select(1, 3)
+  println(carets())                                              // expect: 1 0 1
+}
+// selectionAcrossWordsHasNoGapsAtTheSpaces, selectionWashIsPaintedBehindTheSelectedRun
+{
+  val (v, c) = view("<p>alpha <b>bravo</b> charlie delta</p>")
+  val sel = Color(Palette.selection.red, Palette.selection.green, Palette.selection.blue, 0x88)
+  v.select(0, 5)
+  print(rects(c.record(400, 100), sel).size, "")
+  v.model.selectAll()
+  val w = rects(c.record(400, 100), sel)
+  val t = texts(c.record(400, 100))
+  println(w.size, w[0].x == t[0].x, w[0].x + w[0].w > t.last().x)                                    // expect: 1 1 true true
+}
+// editingRequestsTheViewportRevealTheCaret
+{
+  val v = ProseView((1 .. 60).map { "<p>paragraph $it</p>" }.join(""))
+  val s = Scroll(Component(v))
+  val c = Component(s)
+  c.record(300, 200)
+  v.model.setFocused(true)
+  v.caretTo(v.prose.length)
+  c.record(300, 200)
+  println(s.scrollY > 1000, texts(c.record(300, 200)).last().text)                                   // expect: true 60
+}
+
+// ---- Typing ----
+// typingInsertsAtTheCaret, typingContinuesThePrecedingStyle, typingReplacesTheSelection
+{
+  val (v, c) = view("<p><b>bo</b>ld</p>")
+  key(c, Key.right)
+  key(c, Key.right)
+  type(c, "X")
+  println(v.toHtml(), v.caret)                                   // expect: <p><b>boX</b>ld</p> 3
+  v.select(1, 4)
+  type(c, "yz")
+  println(v.toHtml(), v.model.hasSelection)                      // expect: <p><b>byz</b>d</p> false
+}
+// backspaceAndDeleteRemoveCharacters, ctrlBackspaceDeletesAWord
+{
+  val (v, c) = view("<p>alpha beta gamma</p>")
+  key(c, Key.end)
+  key(c, Key.backspace)
+  key(c, Key.home)
+  key(c, Key.delete)
+  print(v.prose.text() + ";", "")
+  key(c, Key.end)
+  key(c, Key.backspace, false, true)
+  key(c, Key.home)
+  key(c, Key.delete, false, true)
+  println(v.prose.text() + ";")                                  // expect: lpha beta gamm; beta ;
+}
+// enterSplitsTheParagraph, shiftEnterBreaksTheLine, shiftEnterInAListItemDoesNotStartANewItem
+{
+  val (v, c) = view("<p>ab</p><ul><li>cd</li></ul>")
+  key(c, Key.right)
+  key(c, Key.enter)
+  key(c, Key.right)
+  key(c, Key.enter, true)
+  v.caretTo(v.prose.length - 1)
+  key(c, Key.enter, true)
+  println(v.toHtml())                                            // expect: <p>a</p><p>b<br></p><ul><li>c<br>d</li></ul>
+  key(c, Key.enter)
+  println(v.toHtml())                                            // expect: <p>a</p><p>b<br></p><ul><li>c<br></li><li>d</li></ul>
+}
+// aBrokenListItemDrawsOneBullet, theLineAfterABreakIsBelowAndAligned, theBreakCharacterIsNotDrawn
+{
+  val t = drawn("<ul><li>one<br>two</li></ul>")
+  println(t.map { it.text }, t[2].y > t[1].y, t[2].x == t[1].x)  // expect: ["•", "one", "two"] true true
+}
+// tabPutsInSpaces
+{
+  val (v, c) = view("<p>ab</p>")
+  key(c, Key.right)
+  key(c, Key.tab)
+  print(v.toHtml(), "")
+  v.tabWidth = 2
+  key(c, Key.tab)
+  key(c, Key.tab, true)
+  println(v.prose.length)                                        // expect: <p>a&nbsp;&nbsp;&nbsp;&nbsp;b</p> 8
+}
+// Spaces typed at the end of a line and between words show the caret past them.
+{
+  val (v, c) = view("<p>ab</p>")
+  key(c, Key.end)
+  val x = v.caretAt(2)!!.x
+  type(c, "  ")
+  c.record(400, 100)
+  print(v.caretAt(3)!!.x > x, v.caretAt(4)!!.x - v.caretAt(3)!!.x == v.caretAt(3)!!.x - x, "")
+  type(c, "c")
+  println(v.toHtml())                                            // expect: true true <p>ab  c</p>
+}
+// onChangeFiresOnEditsOnly; and onCaretMove at every move
+{
+  val (v, c) = view("<p>ab</p>")
+  var edits = 0
+  var moves = 0
+  v.onChange = { edits += 1 }
+  v.onCaretMove = { moves += 1 }
+  key(c, Key.right)
+  print(edits, moves, "")
+  type(c, "x")
+  println(edits, moves)                                          // expect: 0 1 1 2
+  v.setHeading(1)
+  v.setHeading(1)
+  println(edits, moves)                                          // expect: 3 2
+}
+// An input method's text: shown as it is composed, told of once, and one step with nothing left of it when given up.
+{
+  val (v, c) = view("<p>a<b>b</b>c</p>")
+  var told : List<string> = []
+  v.onChange = { told.add(v.toHtml()) }
+  v.caretTo(2)
+  v.model.compose("k", 1)
+  v.model.compose("ka", 2)
+  println(v.toHtml(), told, rects(c.record(400, 100), ProsePalette.light.ink).size > 0)              // expect: <p>a<b>bka</b>c</p> [] true
+  v.caretTo(4)
+  println(told)                                                  // expect: ["<p>a<b>bka</b>c</p>"]
+  v.model.compose("x", 1)
+  v.model.compose("", 0)
+  v.undo()
+  println(v.toHtml(), v.canUndo)                                 // expect: <p>a<b>b</b>c</p> false
+}
+// One that cannot be changed is still read: selected, copied, its caret moved.
+{
+  val (v, c) = view("<p>ab cd</p>")
+  v.editable = false
+  type(c, "x")
+  key(c, Key.delete)
+  key(c, Key.enter)
+  does(c, EditCommand.paste)
+  click(v, c, 4, 2)
+  does(c, EditCommand.copy)
+  does(c, EditCommand.cut)
+  println(v.toHtml(), Jade.clipboard.paste()?.text, v.contextMenu().map { it.label })                // expect: <p>ab cd</p> cd ["Copy", "Select All"]
+}
+// The default sheet's boxes: a rule over an <h2>, the room between items, none before a paragraph that is all of one.
+{
+  val v = ProseView("<p>a</p><h2>b</h2><ul><li>c</li><li><p>d</p></li></ul>")
+  val ops = Component(v).record(400, 300)
+  println(rects(ops, ProsePalette.light.border).map { "${it.w} ${it.h}" }, [0, 2, 4, 6].map { v.lineTopOf(it, 400) })                 // expect: ["400 1"] [12, 97, 142, 173]
+}

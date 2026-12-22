@@ -701,10 +701,104 @@ A page its host scrolls says how far in `scrollTop`, so that sticky and fixed bo
 window, whose height is `viewportHeight`. With `showCoordinates` a table under the pointer shows the letters
 of its columns and the numbers of its rows.
 
+**Changing a page.** A page kept as a tree can be changed while it is shown: change the tree, and say which node
+is no longer as it was. Only what that changes is laid out again, and the rest is moved where it has to be, so a
+word changed in a page of a thousand paragraphs is shown within a frame:
+
+```ww
+text.text = "New words"
+view.changed(text, HtmlChange.words)          // a text's words
+list.children.add(item)
+view.changed(list, HtmlChange.children)       // what is in an element
+link.attributes["class"] = "seen"
+view.changed(link)                            // anything about it
+```
+
+**Editing its words.** With `editable` the words of the page can be edited where they are, as a text field's are: a
+caret, a selection across blocks, undo, the clipboard, an input method, the menu of the other button. `onEdit` is
+told the page's HTML after each change, all of what the view was given, as edited:
+
+```ww
+view.editable = true
+view.onEdit = { html -> save(html) }
+```
+
+Typing changes the page's texts and never its elements: a paragraph emptied stays, a selection over several blocks
+taken out leaves the blocks, and Backspace at the start of one goes to the end of the one before it without joining
+them. Enter makes a line only where the page keeps line breaks (`<pre>`). A link is still followed by a click; Shift
+and a click selects in it. `model` is the text of the page as a `SharedTextModel`, its blocks parted by line breaks
+and its cells by tabs; `caretAt(offset)` and `offsetAt(x, y)` say where each of its places is, and `selectedText()`
+gives the selection. `onEscape` and `enterFromEdge` hand the caret to and from what is round the view. An element
+with no words in it can't be typed in.
+
+**Its source.** With `showsSource`, holding Ctrl over the page shows the block under the pointer (a paragraph, a list
+item, a cell) as its HTML, in a box over it. With `onSourceEdit` set as well a click on that box makes it a small
+editor: Enter or a click elsewhere hands the element and its new HTML to `onSourceEdit`, for the program to put in
+its page, and Escape does not. `elementAt(x, y)` is the element at a point.
+
 Not as a browser: there are no scrollbars (what overflows a box that scrolls is cut off), a flex column does
 not wrap, `columns`, `display: contents`, `transform` and `position: sticky` by anything but `top` are passed
 over, an absolutely placed box is not dimmed by the opacity of an element it is not placed in, and sizes are
 in whole pixels, so that words in a column of a third of a page can wrap a word earlier or later.
+
+Markdown is shown as the page it stands for:
+
+```ww
+Window(markdownView("# Notes\n\n- some **bold** words\n- and [a link](https://example.org)"), "Notes", 480, 360).show()
+```
+
+`Markdown.toHtml(text)` gives the HTML alone. It reads headings (`#`), paragraphs, fenced code, quotes, lists with
+bullets or numbers and lists in lists, tables, rules, and in a line `**bold**`, `*italic*`, `~~struck~~`, `` `code` ``,
+links and pictures. HTML in the text is shown as it is written, never taken for elements. Not read: headings
+underlined with `===`, code by indenting, links defined elsewhere, footnotes. `markdownCss` is what a view is styled
+by where no other CSS is given.
+
+### Prose written where it is read
+
+`ProseView` is an editor of rich text: paragraphs, headings, lists, links, code and pictures, shown as they will be
+read and typed into there. It takes and gives HTML, and what it did not change it gives back as it was:
+
+```ww
+import Jade.*
+
+val view = ProseView("<h2>Notes</h2><p>Some <b>bold</b> words and <a href='#two'>a link</a>.</p><ul><li>one</li></ul>")
+view.onChange = { println(view.toHtml()) }
+Window(scroll(Component(view)), "Notes", 480, 360).show()
+```
+
+The keys are a word processor's. Enter begins a paragraph or a list's next item, Shift+Enter a line in it, Tab puts in
+`tabWidth` spaces that a browser keeps; what is typed goes on in the style of the letter before it. A double click takes
+a word and a third press the paragraph, and a drag then goes on by those. Undo takes back a run of typing, or one
+change of any other kind, with the caret and the selection as they were; the last 200 steps are kept. The menu of the
+other button has the clipboard, normal text, headings 1 to 3 and the two lists. With `editable = false` it can only be
+read, selected and copied.
+
+A program does the same over the selection with `toggleBold()`, `toggleItalic()`, `toggleUnderline()`, `toggleCode()`,
+`setColor(color)` and `setLink(url)`, and to the paragraphs it touches with `setHeading(level)`, `toggleList(ordered)`
+and `setAlign(align)`. `insertText` and `insertObject(tag)` put in at the caret; `caretParaStyle()` tells what the
+caret's paragraph is. `edit { prose -> ... }` makes any changes to the document as one step to undo. The document is
+`view.prose`, a `ProseDoc`, and may be changed by itself too: the view shows it. One view shows a document at a time,
+as it takes the document's `onEdit` for itself.
+
+- **Its look** is a style sheet, `ProseView(html, css)`: rules are laid out as `HtmlView` lays them out. Without one it
+  is `proseCss()`, which can be made for another font and for a dark page, `proseCss(font, ProsePalette.dark)`.
+  `ancestors` are the elements round it in its page, and `counterStart` where the sheet's counters stand as it begins.
+- **Links**: a click puts the caret in one and calls `onLinkClick`; with Ctrl, or a double click, `onLinkActivate` is
+  called to follow it. The pointer is a hand over one only while Ctrl is held.
+- **Pictures among the words** are drawn by `inlineObjects` (see above). A click selects one, a double click calls
+  `onObjectActivate`, and dragging a corner makes it larger or smaller in its shape, written to its tag's `width` and
+  `height`. `picturesChanged()` says that one has become another.
+- **Looking for a text**: `highlightQuery` marks each place it is at, `countMatches` counts them, and `replaceAll` puts
+  another text there in the style that was.
+- **A line's source**: while Ctrl is held the line under the pointer is shown as its HTML, in a box over it. A click
+  makes that box an editor: Enter or a click elsewhere puts the line back as it now is, Escape leaves it. After Enter the
+  caret is where it was in the box, on that side of a tag, so that typing goes on in bold or out of it.
+- **In a page of other blocks**, `onExit(edge, x)` is asked where an arrow key would take the caret out, `onMergeBack`
+  at Backspace before the first letter, and `caretToTop(x)`, `caretToBottom(x)` put the caret in from outside.
+  `htmlSplitAt(offset)`, `appendProse` and `deleteRange` part and join the text of two.
+
+What an edit did not touch is not laid out again: in a text of 2,000 paragraphs a letter typed is shown in 2 ms, where the
+whole of it takes 2 seconds the first time.
 
 ### Windows laid out by a file
 
