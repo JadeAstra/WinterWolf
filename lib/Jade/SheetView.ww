@@ -1,0 +1,1929 @@
+// A sheet: letters over its columns, numbers beside its rows, and cells to choose, type in, fill, move and
+// size. (JadeUI: sheet/JadeSheet.kt.)
+//
+//   val s = SheetView(1000, 20) { edits -> for (e in edits) { save(e.cell, e.text) } }
+//   s.put(0, 0, "Name")
+//   s[1, 2] = SheetCell("3", source = "=1+2", bold = true)
+//
+// The program owns what the cells mean: it works formulas out, tells the sheet what each comes to
+// (SheetCell.text, with the formula as `source`), and hears from onEdits what the user typed, pasted or
+// cleared. What it gives no answer for is not offered: with no onMerge there is no Merge Cells in the
+// menu, with no onFill no handle to fill by.
+//
+// Only what is in view is drawn, and rows and columns are found without counting the ones before them, so
+// that a sheet of ten thousand rows moves as one of ten does. In a scroll it is as tall as all its rows;
+// what is wider than it is shown moves sideways within it, by the bar along its bottom.
+
+internal const sheetNumbersW = 46          // the room of the rows' numbers
+private const defaultColumn = 84
+private const borderGrab = 3               // how near a header's border a press sizes its column or row
+private const leastColumn = 16
+private const leastRow = 12
+private const chevronZone = 16             // the right end of a cell that opens its list of values
+internal const sheetHandle = 6             // the square that fills
+private const moveRim = 8                  // the rim within what is chosen that picks it up
+private const leastPicture = 16
+
+// What a press began, until it is let go.
+private enum SheetDrag { none, nothing, cells, lines, fill, move, size, point, editor, bar }
+// What a place in a sheet is on.
+private enum SheetPart { outside, corner, letters, numbers, cells }
+
+class SheetView : Content, Container, FocusTarget, TextEditable, TextComposer, TabAware, ScrollAware, Pinnable, HeightForWidth, DropdownProvider,
+              ContextMenuProvider, EdgeEscape, CursorProvider, WheelTarget, Described {
+  override var owner : Component? = null
+  override var onEscape : ((bool) -> bool)? = null
+
+  // ---- What the program is told, and asked ----
+
+  // Told of what the user did to the cells, all at once: one typed in, a block pasted, a range cleared.
+  // The sheet shows the new text already.
+  var onEdits : (view List<SheetEdit>) -> unit
+  // Told of the current cell when what is chosen changes; and as a press or a drag that chose it is let go.
+  var onSelectionChange : (CellAt) -> unit = {}
+  var onSelectionDone : () -> unit = {}
+  // Told of the text in the editor in a cell and where its caret is, as either changes; and that the edit
+  // was given up. A formula bar shows the same text by them.
+  var onEditingText : (string, int) -> unit = { text, caret -> }
+  var onEditCancel : () -> unit = {}
+  // Told why something was refused: "A1 is locked — unlock it to edit".
+  var onRefused : (string) -> unit = {}
+  // F2 where no one cell can be edited in place: many chosen, or one the program fills in itself. The
+  // program edits them in its formula bar.
+  var onEditElsewhere : () -> unit = {}
+  // Told of a header's edit: a column, a row (which one) or the whole table given a rule for its cells.
+  // None can be edited while it is null. `defaultText` is what the edit starts from, and onDefaultClear is
+  // told of Delete on one.
+  var onDefaultEdit : ((SheetScope, int, string) -> unit)? = null
+  var defaultText : (SheetScope, int) -> string = { scope, line -> "" }
+  var onDefaultClear : (SheetScope, int) -> unit = { scope, line -> }
+  // Whether a column's or a row's rule has any say here: not where one formula fills the table, whose own
+  // can still be edited.
+  var lineDefaults = true
+
+  // Asked to put a number of rows or columns in before one, or to take some out; to ask the user how many
+  // first; to sort by a column (true for upwards); to filter by one, and to stop; and to say what may be
+  // typed in one.
+  var onInsert : ((SheetScope, int, int) -> unit)? = null
+  var onRemove : ((SheetScope, int, int) -> unit)? = null
+  var onInsertAsk : ((SheetScope, int) -> unit)? = null
+  var onSort : ((int, bool) -> unit)? = null
+  var onFilter : ((int) -> unit)? = null
+  var onClearFilter : ((int) -> unit)? = null
+  var onValidate : ((int) -> unit)? = null
+  // Asked to fill cells from the first row of them down (true), or from the first column across.
+  var onFill : ((CellRange, bool) -> unit)? = null
+  // Asked to make cells one, and to take the merge a cell is in apart: the program sets `merges`.
+  var onMerge : ((CellRange) -> unit)? = null
+  var onUnmerge : ((CellAt) -> unit)? = null
+  // Asked to move cells or copy them, their first to another place: true when it did, and they are then
+  // chosen there. A move leaves formulas as they are written, and what named the cells names them where they
+  // went; a copy shifts what its formulas name, as a paste does.
+  var onMove : ((SheetMove) -> bool)? = null
+  // Told as cells are cut, before they are emptied, so that the program can keep what the clipboard does not.
+  var onCut : (CellRange) -> unit = {}
+  // Whether a text pasted is of cells cut in another sheet; and asked to move those here, true when it did.
+  var isCutElsewhere : (string) -> bool = { false }
+  var onMoveIn : (CellAt, string) -> bool = { to, text -> false }
+  // Told of what is copied, and asked for a formula pasted so many rows down and columns across from where
+  // it was copied.
+  var onCopied : (SheetCopy) -> unit = {}
+  var shiftFormula : (string, int, int) -> string = { text, rows, columns -> text }
+  // Asked to lock cells (true) or unlock them; and to settle which of a row's and a column's rule a cell in
+  // `conflicts` goes by (true for the row's).
+  var onLock : ((view List<CellAt>, bool) -> unit)? = null
+  var onResolve : ((CellAt, bool) -> unit)? = null
+  // Told as the pointer comes on a cell whose formula failed, with why and where the pointer is; null as it
+  // leaves.
+  var onErrorHover : (string?, int, int) -> unit = { why, x, y -> }
+  // Told of a column's width or a row's height that the user set.
+  var onColumnResize : (int, int) -> unit = { column, width -> }
+  var onRowResize : (int, int) -> unit = { row, height -> }
+  // Told how many rows and columns are to stay in place, after the sheet has done it.
+  var onFreeze : (int, int) -> unit = { rows, columns -> }
+  // Asked to work the table's one-time formula out again: in the corner's menu while it is set.
+  var onRegenerate : (() -> unit)? = null
+  // Asked to hide the headers while the sheet is not in use (true) or to show them always: offered by the
+  // menu while it is set.
+  var onHeadersChoice : ((bool) -> unit)? = null
+  // Shows a cell's picture larger: in the menu of a cell with one.
+  var onViewPicture : ((CellAt, string) -> unit)? = null
+  // Told as the pointer moves over the editor in a cell: the place in its text (-1 as it leaves) and where
+  // the pointer is in the sheet; and of the name underlined under it while Shift is held (editorLinks).
+  var onEditorHover : ((int, int, int) -> unit)? = null
+  var onEditorLinkHover : ((TextLink?, int, int) -> unit)? = null
+  // The arrows, while a cell of another sheet that the program put in with insertReference is pointed at:
+  // how many rows and columns, and whether Shift stretches. True when it moved it.
+  var onPointArrow : ((int, int, bool) -> bool)? = null
+  // What completes a formula as it is typed in a cell, or null.
+  var completer : Completer? = null
+  // What the menu says to work the table out again, and after what cannot be done to cells the program
+  // fills in.
+  var regenerateLabel = "Regenerate"
+  var filledNote = "(AUTOFILL)"
+
+  // ---- What it is made of ----
+
+  internal val store = SheetStore()
+  internal val across : SheetAxis
+  internal val down : SheetAxis
+  internal val chosen : SheetSelection
+  internal val boxes = ObjectBoxes()
+  private var measuredScale : Number = 0
+  private var pictureCells = 0             // how many cells have pictures
+  private var fits : Map<int, int> = {:}   // the widest text in a column, while columns fit what is in them
+  private var fontsKept : Map<int, Font> = {:}
+  private var shownKept : Map<CellAt, ShownText> = {:}
+  private var merged : Map<CellAt, CellRange> = {:}
+  private var updating = false
+
+  private val editor : TextField
+  internal val editorComp : Component
+  private val pointed : PointedReference
+  private val popup : CompletionPopup
+  private val hbar : HScrollBar
+  // The cell being edited, or the header whose rule is.
+  var editingCell : CellAt? = null
+    private set
+  var editingDefault : SheetScope? = null
+    private set
+  private var defaultLine = 0
+  private var typedIn = false              // the edit began by typing over the cell, not by opening it
+  private var openedText = ""             // what the cell held, which the edit is measured against
+  private var openedObjects : view List<string> = []
+  private var toldText = ""
+  private var toldCaret = -1
+  private var armedRevision = -1           // an operator was just typed, so that an arrow points at a cell
+  private var armedCaret = -1
+  private var pointFrom : CellAt? = null   // the cells pointed at with the mouse or the arrows
+  private var pointTo = CellAt(0, 0)
+
+  private var viewW = 0
+  private var viewH = 0
+  internal var pin = 0                     // how far the view's top is past the sheet's
+  private var viewportH = -1               // the height of the scroll it is in, or -1
+  private var reveal : CellAt? = null
+  private var pointerOver = false
+  private var toldError : string? = null
+
+  private var drag = SheetDrag.none
+  private var dragAxis = SheetScope.column
+  private var sizing = -1                  // the line being sized
+  private var sizeFrom = 0
+  private var sizeWas = 0
+  private var sizeOwn : int? = null      // its own size before, for Escape to put back
+  internal var fillTo : CellAt? = null     // the cell the fill handle has been drawn to
+  internal var moveTo : CellAt? = null     // where the cells being moved would go
+  private var moveFrom = CellAt(0, 0)      // the cell they were picked up by
+  private var movePress : Event.Click? = null
+  internal var moveCopies = false
+  internal var movePointer = Point(0, 0)
+  private var cutCells : CellRange? = null // the cells cut here, until a paste moves them
+  private var copied : SheetCopy? = null
+  private var menuPart = SheetPart.cells   // what the right button was pressed on
+  private var menuCell = CellAt(0, 0)
+  private var menuOfEditor = false
+  private var beforeMenu = CellAt(0, 0)    // the current cell, before a press on the corner chose the table
+
+  fun init(rows : int = 20, columns : int = 8, onEdits : (view List<SheetEdit>) -> unit = {}) {
+    this.onEdits = onEdits
+    across = SheetAxis(leastColumn)
+    down = SheetAxis(leastRow)
+    across.count = Math.max(columns, 0)
+    across.each = defaultColumn
+    down.count = Math.max(rows, 0)
+    chosen = SheetSelection(down.count, across.count)
+    editor = TextField(SharedTextModel(), theme.font)
+    editorComp = Component(editor)
+    pointed = PointedReference(editor.model)
+    popup = CompletionPopup(overlayAt {
+      val at = editPlace()
+      val o = owner
+      if (at == null or o == null) { null } else {
+        val from = o.windowPosition()
+        from.x + at.x to from.y + at.y + at.height
+      }
+    })
+    val sheet = this
+    hbar = HScrollBar(object : HScrollBar.Host {
+      override val viewW : int
+        get() => sheet.viewW
+      override val viewH : int
+        get() => sheet.viewH
+      override val contentW : int
+        get() => sheet.contentWidth()
+      override var hScroll : int
+        get() => sheet.scrollX
+        set(value) { sheet.scrollTo(value) }
+      override val pageW : int
+        get() => Math.max(sheet.viewW - sheet.frozenRight(), defaultColumn)
+      override val barBottom : int
+        get() => sheet.barBottom()
+      override fun repaint() { sheet.owner?.invalidate() }
+    })
+    editor.model.addListener { editorChanged() }
+    editor.model.addCaretListener { editorChanged() }
+    editor.onHover = { at, x, y ->
+      val place = editPlace()
+      if (at < 0 or place == null) { onEditorHover?.invoke(-1, x, y) } else { onEditorHover?.invoke(at, place.x + x, place.y + y) }
+    }
+    editor.onLinkHover = { link, x, y ->
+      val place = editPlace()
+      onEditorLinkHover?.invoke(link, (place?.x ?: 0) + x, (place?.y ?: 0) + y)
+      owner?.invalidate()
+    }
+  }
+
+  // ---- Its cells ----
+
+  // How many rows and columns it has. Cells past the last are kept, and are there again when it grows.
+  var rows : int
+    get() => down.count
+    set(value) { resize(value, columns) }
+  var columns : int
+    get() => across.count
+    set(value) { resize(rows, value) }
+  private fun resize(rows : int, columns : int) {
+    if (rows == this.rows and columns == this.columns) { return }
+    val taller = rows != this.rows
+    down.count = Math.max(rows, 0)
+    across.count = Math.max(columns, 0)
+    chosen.resize(this.rows, this.columns)
+    if (taller) { refit() }
+    stretch()
+    widthsChanged()
+  }
+
+  // A cell, and setting one.
+  op [](row : int, column : int) : SheetCell => store.at(row, column)
+  op []=(row : int, column : int, cell : SheetCell) { put(row, column, cell) }
+  // The text a cell shows.
+  fun text(row : int, column : int) : string => store.textAt(row, column)
+  // Empties every cell.
+  fun clear() {
+    store.clear()
+    pictureCells = 0
+    allChanged()
+  }
+  // Runs `change`, which sets many cells, and takes them all in at once.
+  fun update(change : () -> unit) {
+    if (updating) {
+      change()
+      return
+    }
+    updating = true
+    try { change() } finally {
+      updating = false
+      allChanged()
+    }
+  }
+  private fun allChanged() {
+    if (updating) { return }
+    refit()
+    needRowHeights()
+    contentChanged()
+  }
+
+  // Sets a cell: to a text with no look of its own, or to a SheetCell.
+  fun put(row : int, column : int, cell : SheetCell | string) {
+    val fitting = across.natural != null and !updating
+    val old = store.styledAt(row, column)
+    val oldText = fitting ? store.textAt(row, column) : ""
+    val had = old != null and !old.objects.isEmpty()
+    val has = cell is SheetCell and !cell.objects.isEmpty()
+    if (had != has) { pictureCells += has ? 1 : -1 }
+    store.put(row, column, cell)
+    if (updating) { return }
+    if (had != has) { needRowHeights() }
+    if (fitting) { fitChanged(row, column, old, oldText) }
+    down.naturalChanged(row)
+    contentChanged()
+  }
+  private fun contentChanged() {
+    if (down.natural != null or across.natural != null) { owner?.invalidateLayout() } else { owner?.invalidate() }
+  }
+  private fun repaint() { owner?.invalidate() }
+
+  // ---- How it looks ----
+
+  // A change of any of these shows at once.
+  var theme : SheetTheme = SheetTheme()
+    set(value) {
+      field = value
+      editor.font = value.font
+      measuresChanged()
+    }
+  // Long text goes on more lines, its row as tall as they need, in place of being cut short with "…".
+  var wrap = false
+    set(value) {
+      if (field == value) { return }
+      field = value
+      needRowHeights()
+      owner?.invalidateLayout()
+    }
+  // Every column is as wide as what is in it, between half and four times an ordinary one.
+  var fitColumns = false
+    set(value) {
+      if (field == value) { return }
+      field = value
+      fits = {:}
+      across.natural = value ? { column -> fitted(column).coerceIn(defaultColumn / 2, defaultColumn * 4) } : null
+      widthsChanged()
+    }
+  // Columns with no width of their own share the sheet's width, never narrower than an ordinary one.
+  var stretchColumns = false
+    set(value) {
+      if (field == value) { return }
+      field = value
+      stretch()
+      widthsChanged()
+    }
+  // Cells that are one: the first of each shows over all of it, and the others are not there.
+  var merges : view List<CellRange> = []
+    set(value) {
+      field = value
+      merged = {:}
+      for (area in value) { if (!area.isCell) { for (cell in area.cells()) { merged[cell] = area } } }
+      down.naturalChanged()
+      contentChanged()
+    }
+  // Rows not shown: the ones a filter leaves out.
+  var hiddenRows : view Set<int>
+    get() => down.hidden
+    set(value) {
+      down.hidden = value
+      refit()
+      owner?.invalidateLayout()
+    }
+  // What a search looks for: the cells it is in (SheetCell.matches) are marked.
+  var findText = ""
+    set(value) {
+      field = value
+      repaint()
+    }
+  // The first rows and columns that stay in place while the rest move under them.
+  var frozenRows = 0
+    set(value) {
+      field = Math.max(value, 0)
+      repaint()
+    }
+  var frozenColumns = 0
+    set(value) {
+      field = Math.max(value, 0)
+      repaint()
+    }
+  // Columns whose cells have a list of values to choose from, and the list for one.
+  var listColumns : view Set<int> = setOf()
+    set(value) {
+      field = value
+      repaint()
+    }
+  var listFor : (int) -> view List<string> = { column -> [] }
+  // Columns that are filtered now, so that the menu offers to stop.
+  var filteredColumns : view Set<int> = setOf()
+  // Cells that a row's rule and a column's rule both have a value for: greyed.
+  var conflicts : view Set<CellAt> = setOf()
+    set(value) {
+      field = value
+      repaint()
+    }
+  // Cells outlined because something elsewhere names them.
+  var marks : view List<SheetMark> = []
+    set(value) {
+      field = value
+      repaint()
+    }
+  // Shown in the letters' corner: what the program calls the sheet.
+  var label = ""
+    set(value) {
+      if (field == value) { return }
+      field = value
+      repaint()
+    }
+  // Whether the letters and numbers always show, or only while the sheet is in use or under the pointer.
+  // Their room is there either way, so that nothing moves as they come and go.
+  var headersAlways = true
+    set(value) {
+      field = value
+      repaint()
+    }
+  // Whether it is the sheet in use, of the ones in a document: only that one shows what is chosen.
+  var active = true
+    set(value) {
+      if (field == value) { return }
+      field = value
+      repaint()
+    }
+  // Whether what is chosen is outlined as the cells a formula bar edits.
+  var linked = false
+    set(value) {
+      field = value
+      repaint()
+    }
+  // Shown over all of the sheet in place of cells that are no longer right; null for none.
+  var error : string? = null
+    set(value) {
+      field = value
+      repaint()
+    }
+  // The text of another editor shown in the current cell; null for the cell's own.
+  var preview : SheetPreview? = null
+    set(value) {
+      if (field == value) { return }
+      field = value
+      repaint()
+    }
+  // How round the table's corners are while its headers do not show.
+  var cornerRadius = 0
+    set(value) {
+      field = Math.max(value, 0)
+      repaint()
+    }
+  // What the program knows of the pictures among the cells' words.
+  var inlineObjects : InlineObjects? = null
+    set(value) {
+      field = value
+      editor.inlineObjects = value
+      shownKept = {:}
+      refit()
+      down.naturalChanged()
+      owner?.invalidateLayout()
+    }
+  // What names in the editor in a cell link to.
+  var editorLinks : TextLinks?
+    get() => editor.links
+    set(value) { editor.links = value }
+
+  internal val showsHeaders : bool
+    get() => headersAlways or pointerOver or active
+
+  // Keeps the first rows and columns in place, and says so.
+  fun freeze(rows : int, columns : int) {
+    frozenRows = rows
+    frozenColumns = columns
+    onFreeze(frozenRows, frozenColumns)
+  }
+
+  // ---- What is chosen ----
+
+  // The current cell: the one that keys type in.
+  val current : CellAt
+    get() => chosen.current
+  // The rectangle chosen, or the current cell's where cells here and there are.
+  val selection : CellRange
+    get() => chosen.area()
+  // Whether columns, rows or the table were chosen as such, by their headers; null for cells, whatever they
+  // cover.
+  val scope : SheetScope?
+    get() => chosen.scope
+  // Every cell chosen; and the columns and the rows chosen as such.
+  fun selectedCells() : List<CellAt> => isBare ? [] : chosen.cells()
+  fun selectedColumns() : List<int> => chosen.linesChosen(SheetScope.column)
+  fun selectedRows() : List<int> => chosen.linesChosen(SheetScope.row)
+  fun isSelected(row : int, column : int) : bool => chosen.contains(row, column)
+  // Whether it is one cell; and whether it is one rectangle, or columns or rows with none left out between.
+  val isOneCell : bool
+    get() => chosen.isCell()
+  val isSolid : bool
+    get() => chosen.isSolid()
+  // What it is called: "Cell A1", "Cells A1:B3", "Cells A1+D3", "Column B", "Rows 1:3", "Table".
+  val selectionName : string
+    get() => chosen.name()
+  private val isBare : bool                // there is no cell in it
+    get() => down.count == 0 or across.count == 0
+
+  // Chooses a cell or a rectangle of them, brings it into view, and tells onSelectionChange.
+  fun select(row : int, column : int) { choose(CellAt(row, column), null, true) }
+  fun select(cells : CellRange) {
+    if (isBare) { return }
+    chosen.select(cells.start)
+    chosen.extend(CellAt(cells.bottom, cells.right))
+    selected(true)
+  }
+  // Draws the choice out to a cell.
+  fun extendTo(row : int, column : int) {
+    if (!isBare and chosen.extend(CellAt(row, column))) { selected(true) }
+  }
+  // Chooses a column, a row, or the table, as its header does; and every cell, as cells.
+  fun selectColumn(column : int) { choose(CellAt(0, column), SheetScope.column, true) }
+  fun selectRow(row : int) { choose(CellAt(row, 0), SheetScope.row, true) }
+  fun selectTable() { choose(CellAt(0, 0), SheetScope.table, false) }
+  fun selectAll() {
+    if (isBare) { return }
+    chosen.select(CellAt(0, 0))
+    chosen.extend(CellAt(rows - 1, columns - 1))
+    selected(false)
+  }
+
+  private fun choose(cell : CellAt, scope : SheetScope?, show : bool) {
+    if (isBare) { return }
+    chosen.select(cell, scope)
+    selected(show)
+  }
+  private fun selected(show : bool) {
+    preview = null
+    if (show) { bringIntoView(chosen.end) }
+    repaint()
+    onSelectionChange(chosen.current)
+  }
+
+  // ---- Where everything is ----
+
+  internal fun headerHeight() : int => metrics(theme.font).height + theme.padding * 2
+  private fun measuresChanged() {
+    measuredScale = Jade.layoutScale
+    fontsKept = {:}
+    shownKept = {:}
+    down.each = headerHeight()
+    refit()
+    needRowHeights()
+    owner?.invalidateLayout()
+  }
+  private fun measured() { if (measuredScale != Jade.layoutScale) { measuresChanged() } }
+
+  private fun stretch() {
+    across.each = stretchColumns and columns > 0 and viewW > 0 ? Math.max((viewW - sheetNumbersW - 1) / columns, defaultColumn) : defaultColumn
+  }
+  private fun widthsChanged() {
+    down.naturalChanged()
+    scrollTo(scrollX)
+    owner?.invalidateLayout()
+  }
+  // Rows have heights of their own while text goes on more lines or a cell has a picture.
+  private fun needRowHeights() {
+    val need = wrap or pictureCells > 0
+    if (need != (down.natural != null)) { down.natural = need ? { row -> heightNeeded(row) } : null } else { down.naturalChanged() }
+  }
+
+  internal fun contentWidth() : int => sheetNumbersW + across.total() + 1
+  internal fun frozenRight() : int => sheetNumbersW + across.start(frozenColumns)
+  // How far the columns are moved to the left.
+  var scrollX = 0
+    private set
+  // Moves the columns so that they are that far to the left, or as far as they go; true where they moved.
+  fun scrollTo(x : int) : bool {
+    val next = viewW == 0 ? 0 : x.coerceIn(0, Math.max(contentWidth() - viewW, 0))
+    if (next == scrollX) { return false }
+    scrollX = next
+    repaint()
+    return true
+  }
+
+  // Whether the first rows are held over the ones that have moved under them.
+  internal fun isPinned() : bool =>
+    pin > 0 and frozenRows > 0 and frozenRows < rows and pin < down.total() - down.start(frozenRows)
+  // Where the letters are, and where a column and a row begin.
+  internal fun headerTop() : int => isPinned() ? pin : 0
+  fun columnLeft(column : int) : int => sheetNumbersW + across.start(column) - (column < frozenColumns ? 0 : scrollX)
+  fun rowTop(row : int) : int => headerHeight() + down.start(row) + (row < frozenRows ? headerTop() : 0)
+  fun columnWidth(column : int) : int => across.size(column)
+  fun rowHeight(row : int) : int => down.size(row)
+  // Where a cell is: all of it, where it is merged with others.
+  fun cellPlace(row : int, column : int) : Rect {
+    val area = mergeAt(row, column) ?: CellRange(row, column, row, column)
+    return Rect(columnLeft(area.left), rowTop(area.top), across.start(area.right + 1) - across.start(area.left), down.start(area.bottom + 1) - down.start(area.top))
+  }
+  internal fun mergeAt(row : int, column : int) : CellRange? => merged.isEmpty() ? null : merged[CellAt(row, column)]
+  // A rectangle and the merges it touches: what it looks to cover.
+  internal fun whole(area : CellRange) : CellRange {
+    var now = area
+    var grew = !merged.isEmpty()
+    while (grew) {
+      grew = false
+      for (m in merges) {
+        if (m.overlaps(now) and !(now.contains(m.start) and now.contains(CellAt(m.bottom, m.right)))) {
+          now = CellRange(Math.min(now.top, m.top), Math.min(now.left, m.left), Math.max(now.bottom, m.bottom), Math.max(now.right, m.right))
+          grew = true
+        }
+      }
+    }
+    return now
+  }
+
+  // The line at a place: -1 in the headers, and past the last the count of them.
+  private fun columnAt(x : int) : int => x < sheetNumbersW ? -1 : across.lineAt(x - sheetNumbersW + (x < frozenRight() ? 0 : scrollX))
+  private fun rowAt(y : int) : int {
+    val top = headerHeight()
+    val at = y - headerTop()
+    if (isPinned() and at >= 0 and at < top + down.start(frozenRows)) { return at < top ? -1 : down.lineAt(at - top) }
+    return y < top ? -1 : down.lineAt(y - top)
+  }
+  private fun partAt(x : int, y : int) : SheetPart {
+    if (x < 0 or y < 0) { return SheetPart.outside }
+    val row = rowAt(y)
+    if (row >= rows) { return SheetPart.outside }
+    if (x < sheetNumbersW) { return row < 0 ? SheetPart.corner : SheetPart.numbers }
+    if (columnAt(x) >= columns) { return SheetPart.outside }
+    return row < 0 ? SheetPart.letters : SheetPart.cells
+  }
+  // The cell at a place in the sheet, a merged one's first; null where there is none.
+  fun cellAt(x : int, y : int) : CellAt? {
+    if (partAt(x, y) != SheetPart.cells) { return null }
+    val cell = CellAt(rowAt(y), columnAt(x))
+    return mergeAt(cell.row, cell.column)?.start ?: cell
+  }
+  // The cell nearest to a place; past the left, the last column that has moved out of view there.
+  private fun nearestCell(x : int, y : int) : CellAt {
+    val row = rowAt(y).coerceIn(0, Math.max(rows - 1, 0))
+    val shown = row in hiddenRows ? down.shownBeside(row, -1) ?: down.shownBeside(row, 1) ?: row : row
+    val column = x < sheetNumbersW and scrollX > 0 ? across.lineAt(across.start(frozenColumns) + scrollX - 1) : columnAt(x)
+    return CellAt(shown, column.coerceIn(0, Math.max(columns - 1, 0)))
+  }
+
+  // ---- What a cell's text needs ----
+
+  // The sheet's font, in the bold and italic of a cell.
+  internal fun fontOf(cell : view SheetCell?) : Font {
+    val bold = cell != null and (cell.bold or cell.header)
+    val italic = cell != null and cell.italic
+    val f = theme.font
+    if (!bold and !italic) { return f }
+    return fontsKept.getOrPut((bold ? 1 : 0) + (italic ? 2 : 0)) { Font(f.name, f.size, bold = bold or f.isBold, italic = italic or f.isItalic) }
+  }
+
+  // How big a cell's pictures are in the room there is for it: each its own size where they fit beside the
+  // words, else all made smaller, but never too small to see; and no taller than a height the user gave the
+  // row leaves them.
+  internal fun pictureSizes(row : int, cell : view SheetCell, font : Font, room : int) : List<Size> {
+    val own = down.ownOf(row)
+    val tallest = own == null ? int.maxValue : Math.max(own - theme.padding * 2 - metrics(font).descent, 1)
+    val all = cell.objects.map { boxes.of(it, inlineObjects) }
+    val wide = all.sumOf { it.width }
+    val left = room - metrics(font).stringWidth(cell.text.replace(objectChar.toString(), ""))
+    val target = Math.max(left, leastPicture * all.size)
+    val most = wide <= target ? 1.0 : target / wide.toFloat()
+    return all.map {
+      val by = Math.min(most, tallest / it.height.toFloat())
+      by >= 1.0 ? it : Size(Math.max(Math.round(it.width * by).toInt(), 1), Math.max(Math.round(it.height * by).toInt(), 1))
+    }
+  }
+
+  // The height a row needs.
+  private fun heightNeeded(row : int) : int {
+    var need = headerHeight()
+    for (column in 0 ..< columns) {
+      val text = store.textAt(row, column)
+      if (text == "") { continue }
+      val area = mergeAt(row, column)
+      if (area != null and (area.rows > 1 or area.left != column)) { continue }
+      val cell = store.styledAt(row, column)
+      if (!wrap and (cell == null or cell.objects.isEmpty())) { continue }
+      need = Math.max(need, shownText(row, column, text, cell, area).height + theme.padding * 2)
+    }
+    return need
+  }
+
+  // The width that shows all of a column, and its letters.
+  private fun fitted(column : int) : int {
+    var widest = fits[column]
+    if (widest == null) {
+      var most = 0
+      for (row in 0 ..< rows) { if (!(row in hiddenRows)) { most = Math.max(most, textWidth(row, store.textAt(row, column), store.styledAt(row, column))) } }
+      fits[column] = most
+      widest = most
+    }
+    return Math.max(widest!! + theme.padding * 2, metrics(theme.font).stringWidth(CellRefs.columnName(column)) + theme.padding * 4)
+  }
+  private fun textWidth(row : int, text : string, cell : view SheetCell?) : int {
+    if (text == "") { return 0 }
+    val font = fontOf(cell)
+    if (cell == null or cell.objects.isEmpty()) { return metrics(font).stringWidth(text) }
+    return metrics(font).stringWidth(text.replace(objectChar.toString(), "")) + pictureSizes(row, cell, font, defaultColumn * 4 - theme.padding * 2).sumOf { it.width }
+  }
+  private fun refit() {
+    if (across.natural == null) { return }
+    fits = {:}
+    across.naturalChanged()
+    down.naturalChanged()
+  }
+  // A cell of a column that fits what is in it changed: the others are looked at again only where this one
+  // was the widest.
+  private fun fitChanged(row : int, column : int, old : view SheetCell?, oldText : string) {
+    val widest = fits[column]
+    if (widest == null) { return }
+    val now = textWidth(row, store.textAt(row, column), store.styledAt(row, column))
+    if (now > widest) {
+      fits[column] = now
+    } else if (now < widest and textWidth(row, oldText, old) == widest) {
+      fits.remove(column)
+    } else {
+      return
+    }
+    across.naturalChanged(column)
+    down.naturalChanged()
+  }
+
+  // A cell's text as it is shown, kept while the cell stays as it is.
+  internal fun shownText(row : int, column : int, text : string, cell : view SheetCell?, area : CellRange?) : ShownText {
+    val at = CellAt(row, column)
+    val width = area == null ? across.size(column) : across.start(area.right + 1) - across.start(area.left)
+    val room = Math.max(width - theme.padding * 2, 8)
+    val font = fontOf(cell)
+    val pictured = cell != null and !cell.objects.isEmpty()
+    val kept = pictured ? null : shownKept[at]
+    if (kept != null and kept.text == text and kept.room == room and kept.font === font and kept.wrapped == wrap) { return kept }
+    val made = ShownText(text, room, font, wrap, pictured ? pictureSizes(row, cell!!, font, room) : [])
+    if (!pictured) {
+      if (shownKept.size > 6000) { shownKept.clear() }
+      shownKept[at] = made
+    }
+    return made
+  }
+
+  // ---- Its size, and the scroll it is in ----
+
+  override fun sizes() : Sizes {
+    measured()
+    // Stretched columns do not ask for the room they were given.
+    val stretched = fitColumns ? 0 : (across.each - defaultColumn) * Math.max(columns - across.ownAll().size, 0)
+    return Sizes(Size(sheetNumbersW + defaultColumn * 2, headerHeight() * 4), Size(contentWidth() - stretched, headerHeight() + down.total() + 1),
+                 Size(int.maxValue, int.maxValue))
+  }
+  override fun heightForWidth(width : int) : int {
+    measured()
+    fitTo(width)
+    return headerHeight() + down.total() + 1
+  }
+  private fun fitTo(width : int) {
+    if (width == viewW) { return }
+    viewW = width
+    val each = across.each
+    stretch()
+    if (across.each != each) { down.naturalChanged() }
+    scrollTo(scrollX)
+  }
+  override fun layoutChildren(width : int, height : int) {
+    measured()
+    fitTo(width)
+    viewH = height
+    placeEditor()
+  }
+  // The editor over the cell being edited is the sheet's own, which the keyboard and the pointer come to
+  // through it.
+  override fun shownChildren() : List<Component> => []
+  override fun heldChildren() : List<Component> => isEditing ? [editorComp] : []
+  override fun childAtPoint(px : int, py : int) : PositionalChild? => null
+  // While rows are held in place, or the bar is held in view, what is drawn moves with no change to the sheet.
+  override fun keepsPicture() : bool => !isPinned() and !(hbar.shown(viewW) and barBottom() != viewH)
+  override fun takeWheel(event : Event.Wheel) : bool => wheel(event)
+
+  override fun viewportHeight(px : int) { viewportH = px }
+  override fun viewportWidth(px : int) {}
+  override fun scrollOffset(px : int) { pin = px }
+  override fun pinTopOffset(px : int) { pin = px }
+  // The bar is along the sheet's bottom, or the bottom of what is seen of it.
+  internal fun barBottom() : int => viewportH < 0 ? viewH : Math.min(viewH, pin + viewportH)
+  internal fun paintBar(canvas : Canvas) { hbar.paint(canvas, barBottom(), Color(0xEEEEEE), Color(0xB4BCB8)) }
+
+  // Brings a cell into view: across by itself, down through what it is in.
+  private fun bringIntoView(cell : CellAt) {
+    reveal = cell
+    if (viewportH >= 0) { Jade.requestLayout() }          // the scroll takes it at the next one
+    if (cell.column < frozenColumns or viewW <= 0) { return }
+    val left = sheetNumbersW + across.start(cell.column)
+    val right = left + across.size(cell.column)
+    if (left < frozenRight() + scrollX) {
+      scrollTo(left - frozenRight())
+    } else if (right > viewW + scrollX) {
+      scrollTo(Math.min(right - viewW, left - frozenRight()))
+    }
+  }
+  override fun consumeReveal() : Range? {
+    val cell = reveal
+    if (cell == null) { return null }
+    reveal = null
+    val held = frozenRows > 0 and frozenRows < rows
+    if (cell.row < frozenRows and isPinned()) { return null }
+    val top = headerHeight() + down.start(cell.row)
+    // Clear of the rows held over it, and of the bar; the first row with the letters over it.
+    val from = cell.row == 0 ? 0 : held and cell.row >= frozenRows ? top - headerHeight() - down.start(frozenRows) : top
+    return from .. top + down.size(cell.row) + (viewportH >= 0 and hbar.shown(viewW) ? HScrollBar.height : 0)
+  }
+
+  override fun paint(canvas : Canvas) { SheetPainter(this, canvas).paint() }
+
+  // The cells that a formula names, to outline: the one being edited, here or where its text is shown from,
+  // else the current cell's own.
+  internal fun namedCells() : List<CellReference> {
+    val shown = preview
+    val formula = isEditing ? editor.model.text : shown != null ? shown.text : active and isOneCell ? store.styledAt(current.row, current.column)?.source : null
+    if (formula == null or !formula.startsWith("=")) { return [] }
+    // Each of them once, however often it is named.
+    val seen : Set<CellRange> = setOf()
+    return CellRefs.references(formula).filter { seen.add(it.cells) }
+  }
+
+  // ---- Editing in place ----
+
+  override val model : SharedTextModel
+    get() => editor.model
+  val isEditing : bool
+    get() => editingCell != null or editingDefault != null
+  // What is in the editor; "" while there is none.
+  val editingText : string
+    get() => isEditing ? editor.model.text : ""
+  override fun composedIn() : SharedTextModel? => isEditing ? editor.model : null
+  override fun caretPlace() : Rect? {
+    val at = editor.caretPlace()
+    val place = editPlace()
+    return at == null or place == null ? null : Rect(at.x + place.x, at.y + place.y, at.width, at.height)
+  }
+
+  // Where the editor is in the sheet, or null.
+  internal fun editPlace() : Rect? {
+    val cell = editingCell
+    if (cell != null) { return cellPlace(cell.row, cell.column) }
+    val scope = editingDefault
+    if (scope == null) { return null }
+    // Over its header, wide enough to write in and within the sheet.
+    val w = Math.max(Math.min(defaultColumn * 3, viewW - sheetNumbersW), defaultColumn)
+    val x = scope == SheetScope.column ? columnLeft(defaultLine) : sheetNumbersW
+    return Rect(Math.max(Math.min(x, viewW - w), 0), scope == SheetScope.row ? rowTop(defaultLine) : headerTop(), w, headerHeight())
+  }
+  // The part of the sheet the editor shows in: a cell's goes under the columns and rows held in place.
+  internal fun editClip() : Rect {
+    val cell = editingCell
+    if (cell == null) { return Rect(0, 0, viewW, viewH) }
+    val left = cell.column < frozenColumns ? sheetNumbersW : frozenRight()
+    val top = headerTop() + headerHeight() + (cell.row < frozenRows or !isPinned() ? 0 : down.start(frozenRows))
+    return Rect(left, top, Math.max(viewW - left, 0), Math.max(viewH - top, 0))
+  }
+  internal fun placeEditor() {
+    val at = editPlace()
+    if (at == null) { return }
+    editorComp.layout(at.width, at.height)
+    editorComp.bounds = at
+  }
+  private fun overEditor(x : int, y : int) : bool {
+    val at = editPlace()
+    return at != null and at.contains(x, y) and editClip().contains(x, y)
+  }
+
+  // Opens a cell for editing, its text there to be changed; not one that refuses it.
+  fun startEdit(row : int, column : int) {
+    finishEdit()
+    if (row != current.row or column != current.column or !isOneCell) { select(row, column) }
+    if (!isBare and !refuses(current)) { open(false) }
+  }
+  // Opens the current cell; `over` where what is typed takes the place of what is in it.
+  private fun open(over : bool) {
+    val cell = store.at(current.row, current.column)
+    editingCell = current
+    typedIn = over
+    openedText = cell.editable
+    openedObjects = cell.source != null ? [] : cell.objects
+    begin(over ? "" : openedText, over ? [] : openedObjects)
+    bringIntoView(current)
+  }
+  private fun openDefault(scope : SheetScope, line : int) {
+    editingDefault = scope
+    defaultLine = line
+    typedIn = false
+    openedText = defaultText(scope, line)
+    openedObjects = []
+    begin(openedText, [])
+    editor.model.selectAll()
+    onEditingText(editor.model.text, editor.model.caret)
+  }
+  private fun begin(text : string, objects : view List<string>) {
+    pointed.forget()
+    pointFrom = null
+    armedRevision = -1
+    preview = null
+    editorComp.background = theme.cellBackground
+    editorComp.foreground = theme.cellText
+    toldText = text
+    toldCaret = text.size
+    editor.model.setText(text, objects)
+    editor.model.forgetSteps()             // undoing goes back to what the cell held, never to another's text
+    editor.model.setFocused(true)
+    placeEditor()
+    owner?.attachChildren()
+    repaint()
+  }
+  private fun close() {
+    if (!isEditing) { return }
+    editingCell = null
+    editingDefault = null
+    pointFrom = null
+    popup.hide()
+    editor.model.setFocused(false)
+    owner?.attachChildren()
+    repaint()
+  }
+
+  // Ends an edit, keeping what was typed; true where there was one.
+  fun finishEdit() : bool {
+    val cell = editingCell
+    val scope = editingDefault
+    if (cell == null and scope == null) { return false }
+    val text = editor.model.text
+    val objects = editor.model.objectTags.toList()
+    close()
+    if (scope != null) {
+      onDefaultEdit?.invoke(scope, defaultLine, text)
+    } else if (text != openedText or objects != openedObjects) {
+      // Left as it was, or typed over with what it held, nothing is written: a value that the cell has from
+      // its column stays the column's.
+      keep([SheetEdit(cell!!, text, objects)])
+    }
+    return true
+  }
+  // Ends it leaving the cell as it was.
+  fun cancelEdit() {
+    if (!isEditing) { return }
+    close()
+    onEditCancel()
+  }
+  // Ends it with nothing said, as the program goes on with the same text elsewhere.
+  fun handOverEdit() { close() }
+
+  // Shows what was done to the cells, and tells of it.
+  private fun keep(edits : view List<SheetEdit>) {
+    if (edits.isEmpty()) { return }
+    if (edits.size > 50) { update { write(edits) } } else { write(edits) }
+    onEdits(edits)
+  }
+  private fun write(edits : view List<SheetEdit>) {
+    for (e in edits) {
+      // The cell's look stays; what was said of its old text does not.
+      put(e.cell.row, e.cell.column, store.at(e.cell.row, e.cell.column).copy(text = e.text, source = null, error = null, codeWords = [], objects = e.objects))
+    }
+  }
+
+  // Whether a cell takes no edits: says why to onRefused. For a program's own edits too.
+  fun refuses(cell : CellAt) : bool {
+    val held = store.styledAt(cell.row, cell.column)
+    if (held == null or !held.refusesEdits) { return false }
+    onRefused(held.locked ? "${CellRefs.nameOf(cell)} is locked — unlock it to edit" : "${CellRefs.nameOf(cell)} is filled in by a formula")
+    return true
+  }
+
+  private fun editorChanged() {
+    editor.model.setStyleRuns(isEditing ? CellRefs.runs(editor.model.text) : [])
+    if (!isEditing) { return }
+    val text = editor.model.text
+    val caret = editor.model.caret
+    if (text == toldText and caret == toldCaret) { return }
+    val moved = text == toldText
+    toldText = text
+    toldCaret = caret
+    if (moved) { popup.caretMovedTo(caret) } else { repaint() }   // the cells its formula names are outlined
+    onEditingText(text, caret)
+  }
+  private fun offer(asked : bool = false) {
+    popup.refresh(completer, { editor.model.text to editor.model.caret }, { text, at ->
+      editor.model.setText(text, editor.model.objectTags)
+      editor.model.moveCaret(at)
+    }, asked)
+  }
+  // What is offered for what is typed.
+  val completions : view List<string>
+    get() => popup.choices
+
+  // Puts a picture in, known by its tag: at the caret of an edit, else after what the current cell holds.
+  // False where the cell takes none.
+  fun insertObject(tag : string) : bool {
+    if (isEditing) {
+      editor.model.insertObject(tag)
+      return true
+    }
+    if (isBare or refuses(current)) { return false }
+    val cell = store.at(current.row, current.column)
+    if (cell.source != null) {
+      onRefused("${CellRefs.nameOf(current)} holds a formula: edit it to put a picture in its text")
+      return false
+    }
+    keep([SheetEdit(current, cell.text + objectChar, cell.objects + [tag])])
+    return true
+  }
+
+  // ---- Pointing at cells in a formula ----
+
+  // Whether a click on a cell, here or in another sheet, puts its name in the formula being edited in place
+  // of ending the edit.
+  val isPointing : bool
+    get() => editingCell != null and pointed.pointing
+  // Puts a reference in, in place of the one put in just before: a cell of another sheet the user pointed at.
+  fun insertReference(reference : string) {
+    if (!isEditing) { return }
+    pointFrom = null
+    pointed.put(reference)
+  }
+  private fun point(from : CellAt, to : CellAt) {
+    pointFrom = from
+    pointTo = to
+    pointed.put(CellRefs.nameOf(CellRefs.between(from, to)))
+  }
+  // An operator typed in a formula: the arrows point at a cell next.
+  private fun arm() {
+    val m = editor.model
+    val typed = m.text.startsWith("=") and m.caret > 0 and pointsAfter.contains(m.text[m.caret - 1])
+    armedRevision = typed ? m.revision : -1
+    armedCaret = m.caret
+  }
+  // An arrow while a formula is edited: true where it pointed at a cell.
+  private fun pointBy(down : int, right : int, stretch : bool) : bool {
+    if (editingCell == null) { return false }
+    val from = pointFrom
+    var start = pointTo
+    if (pointed.stands) {
+      if (from == null) { return onPointArrow?.invoke(down, right, stretch) == true }
+    } else if (armedRevision == editor.model.revision and armedCaret == editor.model.caret) {
+      start = editingCell!!
+    } else {
+      return false
+    }
+    val to = beside(start, down, right, false)
+    point(stretch and from != null and pointed.stands ? from : to, to)
+    bringIntoView(to)
+    return true
+  }
+
+  // ---- Moving about ----
+
+  // The cell next to one, or with `far` the last that way: past rows that are hidden and what is merged with it.
+  private fun beside(cell : CellAt, down : int, right : int, far : bool) : CellAt {
+    val area = mergeAt(cell.row, cell.column) ?: CellRange(cell.row, cell.column, cell.row, cell.column)
+    var row = cell.row
+    var column = cell.column
+    if (down != 0) { row = this.down.shownBeside(far ? (down > 0 ? rows : -1) : (down > 0 ? area.bottom : area.top), far ? -down : down) ?: row }
+    if (right != 0) { column = far ? (right > 0 ? columns - 1 : 0) : ((right > 0 ? area.right : area.left) + right).coerceIn(0, columns - 1) }
+    return CellAt(row, column)
+  }
+  private fun move(down : int, right : int, stretch : bool = false, far : bool = false) {
+    if (isBare) { return }
+    if (stretch) {
+      val to = beside(chosen.end, down, right, far)
+      extendTo(to.row, to.column)
+      return
+    }
+    val to = beside(current, down, right, far)
+    choose(mergeAt(to.row, to.column)?.start ?: to, null, true)
+  }
+  // Come to by an arrow from what is over it or under it.
+  override fun enterFromEdge(fromTop : bool) { select((fromTop ? down.shownBeside(-1, 1) : down.shownBeside(rows, -1)) ?: 0, 0) }
+  override fun acceptsTab() : bool => true
+
+  override fun onEvent(event : Event) {
+    if (event is Event.Click) {
+      press(event)
+    } else if (event is Event.Drag) {
+      dragTo(event)
+    } else if (event is Event.Release) {
+      letGo(event)
+    } else if (event is Event.Hover) {
+      hover(event)
+    } else if (event is Event.Context) {
+      context(event)
+    } else if (event is Event.KeyPress) {
+      key(event)
+    } else if (event is Event.KeyType) {
+      type(event)
+    } else if (event is Event.Shortcut) {
+      command(event)
+    }
+  }
+
+  private fun type(event : Event.KeyType) {
+    if (!isEditing) {
+      if (isBare or refuses(current)) { return }
+      open(true)
+    }
+    editorComp.dispatch(event)
+    arm()
+    offer()
+  }
+
+  private fun key(event : Event.KeyPress) {
+    // Escape puts down what is being dragged: cells where they were, a border where it was, no fill.
+    if (event.key == Key.escape and (drag == SheetDrag.move or drag == SheetDrag.size or drag == SheetDrag.fill)) {
+      if (drag == SheetDrag.move) { dropMove() }
+      if (drag == SheetDrag.size) {
+        if (dragAxis == SheetScope.column) { setColumnWidth(sizing, sizeOwn) } else { setRowHeight(sizing, sizeOwn) }
+      }
+      fillTo = null
+      drag = SheetDrag.nothing
+      repaint()
+      return
+    }
+    if (isEditing) { keyInEditor(event) } else if (!isBare) { keyInCells(event) }
+  }
+
+  private fun arrow(key : Key) : Pair<int, int> =>
+    (key == Key.up ? -1 : key == Key.down ? 1 : 0) to (key == Key.left ? -1 : key == Key.right ? 1 : 0)
+
+  private fun keyInEditor(event : Event.KeyPress) {
+    val key = event.key
+    if (popup.key(key)) { return }
+    val inCell = editingCell != null
+    val (byRow, byColumn) = arrow(key)
+    if (key == Key.escape) {
+      cancelEdit()
+    } else if (key == Key.enter or key == Key.tab) {
+      finishEdit()
+      val by = event.shift ? -1 : 1
+      if (inCell) { move(key == Key.enter ? by : 0, key == Key.enter ? 0 : by) }
+    } else if (byRow != 0 or byColumn != 0) {
+      if (pointBy(byRow, byColumn, event.shift)) { return }
+      // Up and down end the edit; left and right only where a value was typed over the cell, for in a cell
+      // opened to be changed, and in a formula, they move the caret.
+      if (inCell and (byRow != 0 or (typedIn and !editor.model.text.startsWith("=")))) {
+        finishEdit()
+        move(byRow, byColumn)
+      } else {
+        editorComp.dispatch(event)
+      }
+    } else {
+      editorComp.dispatch(event)
+      if ((key == Key.backspace or key == Key.delete) and popup.isOpen) { offer() }
+    }
+  }
+
+  private fun keyInCells(event : Event.KeyPress) {
+    val key = event.key
+    val (byRow, byColumn) = arrow(key)
+    if (byRow != 0 or byColumn != 0) {
+      // Past the first row or the last the keyboard goes on to what is over the sheet, or under it.
+      if (byRow != 0 and !event.shift and !event.ctrl and beside(current, byRow, 0, false).row == current.row) {
+        onEscape?.invoke(byRow < 0)
+      } else {
+        move(byRow, byColumn, event.shift, event.ctrl)
+      }
+    } else if (key == Key.tab) {
+      move(0, event.shift ? -1 : 1)
+    } else if (key == Key.home or key == Key.end or ((key == Key.pageUp or key == Key.pageDown) and viewportH > 0)) {
+      val from = event.shift ? chosen.end : current
+      var row = from.row
+      var column = from.column
+      if (key == Key.home or key == Key.end) {
+        column = key == Key.home ? 0 : columns - 1
+        if (event.ctrl) { row = beside(from, key == Key.home ? -1 : 1, 0, true).row }
+      } else {
+        // As many rows as are in view, less the one that stays to read on from.
+        val page = Math.max(viewportH - headerHeight() * 2, headerHeight())
+        row = down.lineAt(Math.max(down.start(row) + (key == Key.pageUp ? -page : page), 0)).coerceIn(0, rows - 1)
+      }
+      if (event.shift) { extendTo(row, column) } else { select(row, column) }
+    } else if (key == Key.enter) {
+      if (!refuses(current)) { open(false) }
+    } else if (key == Key.f2) {
+      editChosen()
+    } else if (key == Key.delete or key == Key.backspace) {
+      clearChosen()
+    }
+  }
+
+  // F2: a cell in place; the rule of the one header chosen, over it; else the program's own editor.
+  private fun editChosen() {
+    val scope = chosen.scope
+    if (isOneCell) {
+      // One filled in by a formula can be read in the program's editor, and copied from there.
+      val cell = store.at(current.row, current.column)
+      if (cell.readOnly and !cell.locked) { onEditElsewhere() } else if (!refuses(current)) { open(false) }
+    } else if (scope == SheetScope.table and onDefaultEdit != null) {
+      openDefault(SheetScope.table, 0)
+    } else if (scope != null and onDefaultEdit != null and chosen.linesChosen(scope).size == 1) {
+      if (lineDefaults) { openDefault(scope, chosen.linesChosen(scope)[0]) }
+    } else {
+      onEditElsewhere()
+    }
+  }
+
+  // Delete: every cell chosen is emptied, and the rule of a column or a row chosen as such goes too, or it
+  // would fill them again.
+  private fun clearChosen() {
+    val scope = chosen.scope
+    if (scope == SheetScope.table) {
+      onDefaultClear(SheetScope.table, 0)
+    } else if (scope != null) {
+      for (line in chosen.linesChosen(scope)) { onDefaultClear(scope, line) }
+    }
+    val edits : List<SheetEdit> = []
+    var kept : CellAt? = null
+    for (cell in selectedCells()) {
+      val held = store.at(cell.row, cell.column)
+      if (held.refusesEdits) {
+        if (kept == null) { kept = cell }
+      } else if (held.text != "" or held.source != null) {
+        edits.add(SheetEdit(cell, ""))
+      }
+    }
+    if (edits.isEmpty() and kept != null) { refuses(kept) }     // else the key would seem to do nothing
+    keep(edits)
+  }
+
+  private fun command(event : Event.Shortcut) {
+    val c = event.command
+    if (isEditing) {
+      if (c == EditCommand.complete) {
+        offer(true)
+      } else if (c != EditCommand.fillDown and c != EditCommand.fillRight) {
+        editorComp.dispatch(event)
+        popup.hide()
+      }
+    } else if (isBare) {
+      return
+    } else if (c == EditCommand.copy) {
+      copy()
+    } else if (c == EditCommand.cut) {
+      cut()
+    } else if (c == EditCommand.paste or c == EditCommand.pasteSeparate) {
+      paste(separate = c == EditCommand.pasteSeparate)
+    } else if (c == EditCommand.selectAll) {
+      selectAll()
+    } else if (c == EditCommand.fillDown or c == EditCommand.fillRight) {
+      fill(c == EditCommand.fillDown)
+    }
+  }
+
+  // ---- The pointer ----
+
+  override fun wheel(event : view Event.Wheel) : bool => hbar.wheel(event)
+
+  // The column or the row whose border a place in the headers is on: inside its last pixels, so that the
+  // first of the next one still chooses that.
+  private fun borderAt(x : int, y : int) : Pair<SheetScope, int>? {
+    val part = partAt(x, y)
+    if (part == SheetPart.letters) {
+      val column = columnAt(x)
+      return x >= columnLeft(column) + across.size(column) - borderGrab ? SheetScope.column to column : null
+    }
+    if (part == SheetPart.numbers) {
+      val row = rowAt(y)
+      return y >= rowTop(row) + down.size(row) - borderGrab ? SheetScope.row to row : null
+    }
+    return null
+  }
+  // Whether what is chosen can be filled from, and whether it is cells that can be picked up.
+  internal fun hasHandle() : bool => onFill != null and active and isSolid and !isBare and !isEditing
+  private fun canMove() : bool => onMove != null and active and isSolid and !isBare and !isEditing and scope == null
+  private fun chosenPlace() : Rect {
+    val area = whole(selection)
+    val left = columnLeft(area.left)
+    val top = rowTop(area.top)
+    return Rect(left, top, columnLeft(area.right) + across.size(area.right) - left, rowTop(area.bottom) + down.size(area.bottom) - top)
+  }
+  private fun onHandle(x : int, y : int) : bool {
+    if (!hasHandle()) { return false }
+    val at = chosenPlace()
+    val left = at.x + at.width - sheetHandle / 2
+    val top = at.y + at.height - sheetHandle / 2
+    if (x < left - 1 or x > left + sheetHandle + 1 or y < top - 1 or y > top + sheetHandle + 1) { return false }
+    // Not where the cell it stands on has moved under the columns or the rows held in place.
+    val area = whole(selection)
+    return (area.right < frozenColumns or left > frozenRight() - sheetHandle) and
+      (area.bottom < frozenRows or !isPinned() or top > headerTop() + headerHeight() + down.start(frozenRows) - sheetHandle)
+  }
+  // On the rim within what is chosen, a third of a small one, so that its middle is still a cell to press.
+  private fun onRim(x : int, y : int) : bool {
+    if (!canMove() or onHandle(x, y)) { return false }
+    val cell = cellAt(x, y)
+    if (cell == null or !whole(selection).contains(cell)) { return false }
+    val at = chosenPlace()
+    val wide = Math.min(moveRim, at.width / 3)
+    val high = Math.min(moveRim, at.height / 3)
+    return x < at.x + wide or x >= at.x + at.width - wide or y < at.y + high or y >= at.y + at.height - high
+  }
+
+  override fun cursorAt(x : int, y : int) : CursorKind {
+    if (hbar.over(x, y)) { return CursorKind.default }
+    if (overEditor(x, y)) { return CursorKind.text }
+    val border = borderAt(x, y)
+    if (border != null) { return border.first == SheetScope.column ? CursorKind.resizeH : CursorKind.resizeV }
+    return onRim(x, y) ? CursorKind.move : CursorKind.default
+  }
+
+  private fun press(event : Event.Click) {
+    if (drag == SheetDrag.move) { dropMove() }           // one that was never let go is over
+    fillTo = null
+    drag = SheetDrag.nothing
+    val x = event.x
+    val y = event.y
+    if (hbar.press(x, y)) {
+      drag = SheetDrag.bar
+      return
+    }
+    if (isEditing) {
+      val at = editPlace()!!
+      if (overEditor(x, y)) {
+        editorComp.dispatch(event.copy(x = x - at.x, y = y - at.y))
+        drag = SheetDrag.editor
+        return
+      }
+      val hit = isPointing ? cellAt(x, y) : null
+      if (hit != null) {
+        point(hit, hit)
+        drag = SheetDrag.point
+        return
+      }
+      finishEdit()
+    }
+    // The handle stands on the last cell chosen, so it comes before a press on that.
+    if (!event.shift and !event.ctrl and onHandle(x, y)) {
+      fillTo = CellAt(selection.bottom, selection.right)
+      drag = SheetDrag.fill
+      return
+    }
+    if (!event.shift and event.clicks < 2 and onRim(x, y)) {
+      moveFrom = nearestCell(x, y)
+      moveTo = selection.start
+      moveCopies = event.ctrl
+      movePress = event
+      movePointer = Point(x, y)
+      drag = SheetDrag.move
+      return
+    }
+    val border = borderAt(x, y)
+    if (border != null) {
+      val (axis, line) = border
+      if (axis == SheetScope.column and event.clicks >= 2) {
+        // As wide as what is in it.
+        val w = fitted(line)
+        if (!fitColumns) { fits = {:} }                  // nothing keeps it right then
+        setColumnWidth(line, w)
+        onColumnResize(line, across.size(line))
+        return
+      }
+      dragAxis = axis
+      sizing = line
+      sizeFrom = axis == SheetScope.column ? x : y
+      sizeWas = axis == SheetScope.column ? across.size(line) : down.size(line)
+      sizeOwn = axis == SheetScope.column ? across.ownOf(line) : down.ownOf(line)
+      drag = SheetDrag.size
+      return
+    }
+    val part = partAt(x, y)
+    if (part == SheetPart.corner) {
+      selectTable()
+    } else if (part == SheetPart.letters) {
+      pressLine(SheetScope.column, columnAt(x), event)
+    } else if (part == SheetPart.numbers) {
+      pressLine(SheetScope.row, rowAt(y), event)
+    } else if (part == SheetPart.cells) {
+      pressCell(event)
+    }
+  }
+
+  // A press on a letter or a number: Ctrl adds it or takes it out, Shift draws the choice out to it.
+  private fun pressLine(axis : SheetScope, line : int, event : Event.Click) {
+    if (event.ctrl) {
+      chosen.toggleLine(axis, line)
+    } else {
+      if (!event.shift) { chosen.select(CellAt(line, line), axis) }
+      else {
+        if (scope != axis) { chosen.select(current, axis) }
+        chosen.extend(CellAt(line, line))
+      }
+      drag = SheetDrag.lines
+      dragAxis = axis
+    }
+    selected(false)
+  }
+
+  private fun pressCell(event : Event.Click) {
+    val cell = cellAt(event.x, event.y)
+    if (cell == null) { return }
+    if (event.ctrl) {
+      chosen.toggle(cell)
+      selected(false)
+      return
+    }
+    drag = SheetDrag.cells
+    if (event.shift) {
+      if (scope != null) { chosen.select(current) }
+      chosen.extend(cell)
+      selected(false)
+      return
+    }
+    choose(cell, null, false)
+    if (event.clicks >= 2 and !refuses(cell)) {
+      open(false)
+      // The caret where it was pressed, as a text field puts it.
+      val at = editPlace()!!
+      editorComp.dispatch(Event.Click(event.x - at.x, event.y - at.y))
+      drag = SheetDrag.editor
+    }
+  }
+
+  private fun dragTo(event : Event.Drag) {
+    val x = event.x
+    val y = event.y
+    if (drag == SheetDrag.bar) {
+      hbar.drag(x)
+    } else if (drag == SheetDrag.editor) {
+      val at = editPlace()
+      if (at != null) { editorComp.dispatch(event.copy(x = x - at.x, y = y - at.y)) }
+    } else if (drag == SheetDrag.size) {
+      if (dragAxis == SheetScope.column) { setColumnWidth(sizing, sizeWas + x - sizeFrom) } else { setRowHeight(sizing, sizeWas + y - sizeFrom) }
+    } else if (drag != SheetDrag.none and drag != SheetDrag.nothing) {
+      val to = nearestCell(x, y)
+      if (drag == SheetDrag.fill) {
+        fillTo = to
+        repaint()
+      } else if (drag == SheetDrag.move) {
+        // The block keeps its shape, and stays within the sheet.
+        val area = selection
+        moveTo = CellAt((area.top + to.row - moveFrom.row).coerceIn(0, rows - area.rows), (area.left + to.column - moveFrom.column).coerceIn(0, columns - area.columns))
+        movePointer = Point(x, y)
+        repaint()
+      } else if (drag == SheetDrag.point) {
+        if (to != pointTo and pointed.stands) { point(pointFrom!!, to) }
+      } else if (chosen.extend(to)) {
+        selected(false)
+      }
+      follow(x, y, to)
+    }
+  }
+  // A drag out past what is seen of the sheet brings what is there into view; one within it moves nothing.
+  private fun follow(x : int, y : int, to : CellAt) {
+    val lines = drag == SheetDrag.lines
+    if ((!lines or dragAxis == SheetScope.column) and (x >= viewW or x < sheetNumbersW)) {
+      bringIntoView(to)
+    } else if ((!lines or dragAxis == SheetScope.row) and viewportH >= 0 and (y >= pin + viewportH or y < pin)) {
+      reveal = to
+      Jade.requestLayout()
+    }
+  }
+
+  private fun letGo(event : Event.Release) {
+    val was = drag
+    drag = SheetDrag.none
+    if (was == SheetDrag.bar) {
+      hbar.release()
+    } else if (was == SheetDrag.size) {
+      if (dragAxis == SheetScope.column) {
+        if (across.size(sizing) != sizeWas) { onColumnResize(sizing, across.size(sizing)) }
+      } else if (down.size(sizing) != sizeWas) {
+        onRowResize(sizing, down.size(sizing))
+      }
+    } else if (was == SheetDrag.fill) {
+      endFill()
+    } else if (was == SheetDrag.move) {
+      endMove()
+    } else if (was == SheetDrag.cells or was == SheetDrag.lines) {
+      onSelectionDone()
+    }
+  }
+
+  private fun hover(event : Event.Hover) {
+    hbar.hover(event.x, event.y)
+    val inside = event.x >= 0 and event.y >= 0 and event.x < columnLeft(columns) and event.y < headerHeight() + down.total()
+    if (inside != pointerOver) {
+      pointerOver = inside
+      if (!headersAlways and !active) { repaint() }
+    }
+    val at = editPlace()
+    if (at != null) { editorComp.dispatch(overEditor(event.x, event.y) ? event.copy(x = event.x - at.x, y = event.y - at.y) : Event.Hover(-1, -1)) }
+    val cell = cellAt(event.x, event.y)
+    val why = cell == null ? null : store.styledAt(cell.row, cell.column)?.error
+    if (why != toldError) {
+      toldError = why
+      onErrorHover(why, event.x, event.y)
+    }
+  }
+
+  // ---- Widths and heights the user sets ----
+
+  // The width a column was given, or the height a row was; null where it has only what it would have.
+  fun ownColumnWidth(column : int) : int? => across.ownOf(column)
+  fun ownRowHeight(row : int) : int? => down.ownOf(row)
+  // Gives one, or with null takes it back.
+  fun setColumnWidth(column : int, width : int?) {
+    across.setOwn(column, width)
+    widthsChanged()
+  }
+  fun setRowHeight(row : int, height : int?) {
+    down.setOwn(row, height)
+    owner?.invalidateLayout()
+  }
+  // All of them at once, as a document has them.
+  fun setSizes(widths : view Map<int, int>, heights : view Map<int, int>) {
+    if (widths == across.ownAll() and heights == down.ownAll()) { return }
+    across.setAllOwn(widths)
+    down.setAllOwn(heights)
+    widthsChanged()
+  }
+
+  // ---- Filling and moving ----
+
+  // Fills what is chosen from its first row down, or from its first column across.
+  fun fill(down : bool) {
+    val area = selection
+    if (isSolid and (down ? area.rows : area.columns) > 1) { onFill?.invoke(area, down) }
+  }
+  private fun endFill() {
+    val to = fillTo
+    fillTo = null
+    repaint()
+    if (to == null) { return }
+    val area = selection
+    val below = to.row - area.bottom
+    val beside = to.column - area.right
+    if (below <= 0 and beside <= 0) { return }           // drawn back into the cells: given up
+    // Down or across, whichever it was drawn further.
+    val down = below >= beside
+    val filled = down ? CellRange(area.top, area.left, to.row, area.right) : CellRange(area.top, area.left, area.bottom, to.column)
+    chosen.select(filled.start)
+    chosen.extend(CellAt(filled.bottom, filled.right))
+    selected(false)
+    onFill?.invoke(filled, down)
+  }
+
+  private fun dropMove() {
+    moveTo = null
+    repaint()
+  }
+  private fun endMove() {
+    val to = moveTo
+    val pressed = movePress
+    dropMove()
+    if (to != null and to != selection.start) {
+      moveCells(SheetMove(selection, to, copy = moveCopies))
+    } else if (pressed != null) {
+      // Let go where it was picked up, it was a press on that cell.
+      pressCell(pressed)
+      drag = SheetDrag.none
+      onSelectionDone()
+    }
+  }
+  // True where the program moved them.
+  private fun moveCells(move : SheetMove) : bool {
+    val there = move.from.moved(move.to.row - move.from.top, move.to.column - move.from.left)
+    if (moveRefused(there, move.copy or move.cut ? null : move.from)) { return false }
+    if (onMove?.invoke(move) != true) { return false }
+    select(there)
+    return true
+  }
+  // Whether cells cannot go to `to`, or be taken from `from`: says why.
+  private fun moveRefused(to : CellRange, from : CellRange?) : bool {
+    for (area in from == null ? [to] : [to, from]) {
+      for (cell in area.cells()) { if (refuses(cell)) { return true } }
+      if (merges.any { it.overlaps(area) }) {
+        onRefused("Merged cells cannot be moved — unmerge them first")
+        return true
+      }
+    }
+    return false
+  }
+
+  // ---- The clipboard ----
+
+  // Copies what is chosen as tables are, a tab between cells: each one's formula where it has one. Cells here
+  // and there are copied as the rows and the columns they are in.
+  fun copy() {
+    if (isBare) { return }
+    cutCells = null
+    val area = selection
+    val solid = isSolid
+    val all = solid ? [] : chosen.cells()
+    val rows = solid ? (area.top .. area.bottom).toList() : all.map { it.row }.toSet().toList().sorted()
+    val columns = solid ? (area.left .. area.right).toList() : all.map { it.column }.toSet().toList().sorted()
+    val tags : List<string> = []
+    val lines : List<List<string>> = []
+    for (r in rows) {
+      val line : List<string> = []
+      for (c in columns) {
+        val taken = solid or chosen.contains(r, c)
+        val cell = store.at(r, c)
+        line.add(taken ? cell.editable : "")
+        if (taken and cell.source == null) { for (tag in cell.objects) { tags.add(tag) } }
+      }
+      lines.add(line)
+    }
+    val text = SheetText.write(lines)
+    val data : Map<string, Bytes> = {:}
+    for (tag in tags) {
+      val bytes = data.keys.contains(tag) ? null : inlineObjects?.data(tag)
+      if (bytes != null) { data[tag] = bytes }
+    }
+    // One picture and nothing else is a picture to other programs.
+    val alone = tags.size == 1 and text == objectChar.toString() ? data[tags[0]] : null
+    Jade.clipboard.copy(StyledText(text, [], tags, data, alone))
+    val now = SheetCopy(rows, columns, text)
+    copied = now
+    onCopied(now)
+  }
+
+  // Copies the cells and empties them. The next paste here moves them, once.
+  fun cut() {
+    if (isBare) { return }
+    val block = canMove() ? selection : null
+    copy()
+    if (block != null) {
+      val locked = block.cells().firstOrNull { store.styledAt(it.row, it.column)?.refusesEdits == true }
+      if (locked != null) {
+        refuses(locked)
+        return
+      }
+      onCut(block)
+    }
+    clearChosen()
+    cutCells = block
+  }
+
+  // Pastes at what is chosen: over and over where it is larger than what was copied. `separate` gives
+  // pictures copies of their own.
+  fun paste(separate : bool = false) {
+    val clip = Jade.clipboard.paste()
+    if (clip == null or isBare) { return }
+    val area = selection
+    if (clip.text == "") {
+      // A picture from another program, in the cell's place.
+      val picture = clip.picture
+      if (picture == null or refuses(current)) { return }
+      val tag = inlineObjects?.picture(picture)
+      if (tag != null) { keep([SheetEdit(current, objectChar.toString(), [tag])]) }
+      return
+    }
+    val last = copied
+    val own = last != null and last.text == clip.text ? last : null
+    val cutHere = cutCells
+    if (own != null and cutHere != null) {
+      val there = cutHere.moved(Math.max(Math.min(area.top, rows - cutHere.rows), 0) - cutHere.top, Math.max(Math.min(area.left, columns - cutHere.columns), 0) - cutHere.left)
+      // Where they may not go, nothing is pasted, and they can still be pasted elsewhere; where the program
+      // does not move them, they are pasted as text.
+      if (moveRefused(there, null)) { return }
+      cutCells = null
+      if (moveCells(SheetMove(cutHere, there.start, cut = true))) { return }
+    }
+    val block = SheetText.read(clip.text, own != null)
+    val high = block.size
+    val wide = block.map { it.size }.max()
+    if (isCutElsewhere(clip.text)) {
+      moveIn(clip.text, high, wide)
+      return
+    }
+    // Each cell's pictures, in the order they were copied: known here already, or taken in.
+    val known = inlineObjects
+    var next = 0
+    val pictures = block.map { line -> line.map { text ->
+      val found : List<string> = []
+      for (i in 0 ..< text.count { it == objectChar }) {
+        val tag = clip.objects.getOrNull(next)
+        next += 1
+        if (tag != null) { found.add(known == null ? tag : separate ? known.separate(tag, clip.data[tag]) : known.adopt(tag, clip.data[tag])) }
+      }
+      found
+    } }
+    // As many times as it takes to cover what is chosen, and not past that where it is more than once.
+    val downs = (area.rows + high - 1) / high
+    val rights = (area.columns + wide - 1) / wide
+    val bottom = Math.min(downs > 1 ? area.bottom : area.top + high - 1, rows - 1)
+    val right = Math.min(rights > 1 ? area.right : area.left + wide - 1, columns - 1)
+    val edits : List<SheetEdit> = []
+    var refused : CellAt? = null
+    for (row in area.top .. bottom) {
+      val fromRow = (row - area.top) % high
+      val line = block[fromRow]
+      for (column in area.left .. right) {
+        val fromColumn = (column - area.left) % wide
+        if (fromColumn >= line.size) { continue }
+        val cell = CellAt(row, column)
+        if (store.styledAt(row, column)?.refusesEdits == true) {
+          if (refused == null) { refused = cell }
+          continue
+        }
+        val tags = pictures[fromRow][fromColumn]
+        var text = line[fromColumn]
+        if (own != null and text.startsWith("=")) { text = shiftFormula(text, row - own.rows[fromRow], column - own.columns[fromColumn]) }
+        if (tags.isEmpty()) { text = text.replace(objectChar.toString(), "") }
+        edits.add(SheetEdit(cell, text, tags, CellAt(fromRow, fromColumn)))
+      }
+    }
+    if (edits.isEmpty() and refused != null) { refuses(refused) }
+    keep(edits)
+  }
+
+  // Cells cut in another sheet: moved, never pasted as mere text.
+  private fun moveIn(text : string, high : int, wide : int) {
+    if (high > rows or wide > columns) {
+      onRefused("The cut cells do not fit in this table")
+      return
+    }
+    val to = CellAt(Math.min(selection.top, rows - high), Math.min(selection.left, columns - wide))
+    val there = CellRange(to.row, to.column, to.row + high - 1, to.column + wide - 1)
+    if (!moveRefused(there, null) and onMoveIn(to, text)) { select(there) }
+  }
+
+  // ---- A cell's list of values ----
+
+  override val dropdownItems : view List<string>
+    get() => current.column in listColumns ? listFor(current.column) : []
+  override val dropdownSelected : int
+    get() => dropdownItems.indexOf(store.textAt(current.row, current.column))
+  override fun dropdownChoose(index : int) {
+    val value = dropdownItems.getOrNull(index)
+    if (value != null and !refuses(current)) { keep([SheetEdit(current, value)]) }
+  }
+  // A press on the mark at a cell's right end: the cell is chosen, and its list opens under it.
+  override fun isDropdownTrigger(x : int, y : int) : bool {
+    if (listColumns.isEmpty() or hbar.over(x, y) or overEditor(x, y) or isPointing) { return false }
+    val cell = cellAt(x, y)
+    if (cell == null or !(cell.column in listColumns)) { return false }
+    val at = cellPlace(cell.row, cell.column)
+    if (x < at.x + at.width - chevronZone or store.styledAt(cell.row, cell.column)?.refusesEdits == true or listFor(cell.column).isEmpty()) { return false }
+    finishEdit()
+    choose(cell, null, false)
+    return true
+  }
+  override fun dropdownPlace() : Rect? => cellPlace(current.row, current.column)
+
+  // ---- The menu ----
+
+  private fun context(event : Event.Context) {
+    val at = editPlace()
+    if (!event.drag) { menuOfEditor = overEditor(event.x, event.y) }
+    if (menuOfEditor) {
+      if (at != null) { editorComp.dispatch(event.copy(x = event.x - at.x, y = event.y - at.y)) }
+      return
+    }
+    if (event.drag) { return }
+    finishEdit()
+    menuPart = partAt(event.x, event.y)
+    // What is pressed is chosen first, unless it is among what is chosen already.
+    if (menuPart == SheetPart.corner) {
+      beforeMenu = current
+      selectTable()
+    } else if (menuPart == SheetPart.letters) {
+      menuCell = CellAt(0, columnAt(event.x))
+      if (!(menuCell.column in selectedColumns())) { choose(menuCell, SheetScope.column, false) }
+    } else if (menuPart == SheetPart.numbers) {
+      menuCell = CellAt(rowAt(event.y), 0)
+      if (!(menuCell.row in selectedRows())) { choose(menuCell, SheetScope.row, false) }
+    } else if (menuPart == SheetPart.cells) {
+      menuCell = cellAt(event.x, event.y)!!
+      if (!chosen.contains(menuCell.row, menuCell.column)) { choose(menuCell, null, false) }
+    }
+  }
+
+  override fun contextMenu() : List<MenuItem> {
+    if (menuOfEditor) { return editor.contextMenu() }
+    val items : List<MenuItem> = []
+    if (menuPart == SheetPart.outside) { return items }
+    val fixed = store.at(current.row, current.column).refusesEdits
+    if (menuPart == SheetPart.letters) {
+      lineItems(items, SheetScope.column, fixed)
+      columnItems(items, menuCell.column)
+    } else if (menuPart == SheetPart.numbers) {
+      lineItems(items, SheetScope.row, fixed)
+    } else if (menuPart == SheetPart.corner) {
+      val at = beforeMenu
+      items.add(MenuItem("Freeze Panes to Selection", at.row > 0 or at.column > 0) { freeze(at.row, at.column) })
+      items.add(MenuItem("Unfreeze Panes", frozenRows > 0 or frozenColumns > 0) { freeze(0, 0) })
+      items.add(MenuItem("Copy Table") {
+        selectAll()
+        copy()
+      })
+      val again = onRegenerate
+      if (again != null) { items.add(MenuItem(regenerateLabel) { again() }) }
+    } else {
+      cellItems(items, menuCell, fixed)
+    }
+    val lock = onLock
+    if (lock != null) {
+      // Each only where there is something for it to do.
+      val cells = selectedCells()
+      val locked = cells.count { store.styledAt(it.row, it.column)?.locked == true }
+      if (locked < cells.size) { items.add(MenuItem(cells.size > 1 ? "Lock ${cells.size} Cells" : "Lock Cell") { lock(cells, true) }) }
+      if (locked > 0) { items.add(MenuItem(locked > 1 ? "Unlock $locked Cells" : "Unlock Cell") { lock(cells, false) }) }
+    }
+    if (menuPart == SheetPart.cells) { cellEndItems(items, menuCell, fixed) }
+    val headers = onHeadersChoice
+    if (headers != null) {
+      val hide = headersAlways
+      items.add(MenuItem(hide ? "Hide Headers When Not Focused" : "Always Show Headers") { headers(hide) })
+    }
+    return items
+  }
+
+  // Putting lines in and taking them out, as many as are chosen. What cannot be done to cells the program
+  // fills in is shown greyed, with why.
+  private fun lineItems(items : List<MenuItem>, axis : SheetScope, fixed : bool) {
+    val lines = chosen.linesChosen(axis)
+    val n = lines.size
+    val first = lines[0]
+    val last = lines[^1]
+    val inColumns = axis == SheetScope.column
+    val word = inColumns ? "Column" : "Row"
+    val several = n > 1 ? "$n ${word}s" : word
+    val note = fixed ? " $filledNote" : ""
+    val insert = onInsert
+    if (insert != null) {
+      items.add(MenuItem("Insert $several ${inColumns ? "Before" : "Above"}$note", !fixed) { insert(axis, first, n) })
+      items.add(MenuItem("Insert $several ${inColumns ? "After" : "Below"}$note", !fixed) { insert(axis, last + 1, n) })
+    }
+    val ask = onInsertAsk
+    if (ask != null and n == 1) { items.add(MenuItem("Insert multiple…$note", !fixed) { ask(axis, first) }) }
+    val remove = onRemove
+    if (remove != null) {
+      val name = n > 1 ? "" : inColumns ? " " + CellRefs.columnName(first) : " ${first + 1}"
+      items.add(MenuItem("Delete $several$name$note", !fixed) {
+        // Each run of them, from the last, so that the ones before stay where they are.
+        var end = n - 1
+        while (end >= 0) {
+          var start = end
+          while (start > 0 and lines[start - 1] == lines[start] - 1) { start -= 1 }
+          remove(axis, lines[start], end - start + 1)
+          end = start - 1
+        }
+      })
+    }
+  }
+
+  private fun columnItems(items : List<MenuItem>, column : int) {
+    val sort = onSort
+    if (sort != null) {
+      items.add(MenuItem("Sort Ascending") { sort(column, true) })
+      items.add(MenuItem("Sort Descending") { sort(column, false) })
+    }
+    val filter = onFilter
+    if (filter != null) { items.add(MenuItem("Filter…") { filter(column) }) }
+    val validate = onValidate
+    if (validate != null) { items.add(MenuItem("Data validation…") { validate(column) }) }
+    val unfilter = onClearFilter
+    if (unfilter != null) { items.add(MenuItem("Clear filter", column in filteredColumns) { unfilter(column) }) }
+  }
+
+  private fun cellItems(items : List<MenuItem>, cell : CellAt, fixed : bool) {
+    items.add(MenuItem("Copy") { copy() })
+    items.add(MenuItem("Paste", !fixed) { paste() })
+    val merge = onMerge
+    if (merge != null) {
+      val area = selection
+      items.add(MenuItem("Merge Cells", !fixed and isSolid and !area.isCell) { merge(area) })
+    }
+    val unmerge = onUnmerge
+    if (unmerge != null) { items.add(MenuItem("Unmerge Cells", !fixed and mergeAt(cell.row, cell.column) != null) { unmerge(cell) }) }
+    val validate = onValidate
+    if (validate != null) { items.add(MenuItem("Data validation for column ${CellRefs.columnName(cell.column)}…", !fixed) { validate(cell.column) }) }
+  }
+  private fun cellEndItems(items : List<MenuItem>, cell : CellAt, fixed : bool) {
+    val resolve = onResolve
+    if (resolve != null and cell in conflicts and !fixed) {
+      items.add(MenuItem("Use row value") { resolve(cell, true) })
+      items.add(MenuItem("Use column value") { resolve(cell, false) })
+    }
+    val view = onViewPicture
+    val held = store.at(cell.row, cell.column).objects
+    if (view != null and !held.isEmpty()) { items.add(MenuItem("View Picture…") { view(cell, held[0]) }) }
+  }
+
+  // What a program driving the window reads it by.
+  override fun description() : string => isEditing ? editingText : "$selectionName: ${store.textAt(current.row, current.column)}"
+}
+
+// A sheet; `onEdit` is told of each cell the user changes, with its new text.
+fun sheetView(rows : int = 20, columns : int = 8, onEdit : (CellAt, string) -> unit = { cell, text -> }) : Component =>
+  Component(SheetView(rows, columns) { edits -> for (e in edits) { onEdit(e.cell, e.text) } })
+
+// Cells as text, as spreadsheets give them to each other: a tab between cells, a line for each row. One with
+// a tab or a line break in it, or that starts with a quotation mark, is put in quotation marks, its own
+// doubled.
+internal object SheetText {
+  fun write(lines : view List<view List<string>>) : string => lines.map { line -> line.map { quoted(it) }.join("\t") }.join("\n")
+  private fun quoted(text : string) : string =>
+    text.contains("\t") or text.contains("\n") or text.contains("\r") or text.startsWith("\"") ? "\"" + text.replace("\"", "\"\"") + "\"" : text
+
+  // The cells in a text. Many programs end one with a line break, which is no row of its own; `whole` where
+  // the text is this sheet's own, which does not.
+  fun read(text : string, whole : bool = false) : List<List<string>> {
+    val rows : List<List<string>> = []
+    var line : List<string> = []
+    var at = 0
+    while (true) {
+      var stop = at < text.size and text[at] == '"' ? closing(text, at) : -1
+      if (stop < 0) {
+        stop = at
+        while (stop < text.size and !ends(text[stop])) { stop += 1 }
+        line.add(text[at ..< stop])
+      } else {
+        line.add(text[at + 1 ..< stop - 1].replace("\"\"", "\""))
+      }
+      if (stop < text.size and text[stop] == '\t') {
+        at = stop + 1
+        continue
+      }
+      rows.add(line)
+      line = []
+      if (stop >= text.size) { return rows }
+      at = stop + (text[stop] == '\r' and stop + 1 < text.size and text[stop + 1] == '\n' ? 2 : 1)
+      if (!whole and at >= text.size) { return rows }
+    }
+  }
+  private fun ends(c : char) : bool => c == '\t' or c == '\n' or c == '\r'
+  // Just past the quotation mark that closes the one at `from`, where a cell ends there; else -1, and the
+  // mark is a part of the text.
+  private fun closing(text : string, from : int) : int {
+    var at = from + 1
+    while (at < text.size) {
+      if (text[at] == '"') {
+        if (at + 1 == text.size or ends(text[at + 1])) { return at + 1 }
+        if (text[at + 1] != '"') { return -1 }
+        at += 1
+      }
+      at += 1
+    }
+    return -1
+  }
+}

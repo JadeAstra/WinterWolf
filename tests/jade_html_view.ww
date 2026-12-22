@@ -1,0 +1,637 @@
+// The HTML view (HtmlView), its first step: the cascade, block and inline flow, lists, drawing,
+// links and hover. JadeUI's JadeHtmlViewTest, HtmlBoxLayoutTest, JadeHtmlMeasureTest,
+// HoverRestyleTest and LetterSpacingTest, carried over with their names, but for what waits for the
+// next steps: tables, grid, flex, positioning and clipping (step 30), and editing (step 31).
+import Jade.*
+
+fun ops(html : string, css : string, w : int = 600, h : int = 400) : List<DrawOp> => Component(HtmlView(html, css)).record(w, h)
+fun textsOf(all : view List<DrawOp>) : List<DrawOp.Text> => all.filter { it is DrawOp.Text }.map { it as DrawOp.Text }
+fun texts(html : string, css : string, w : int = 600, h : int = 400) : List<DrawOp.Text> => textsOf(ops(html, css, w, h))
+fun text(html : string, css : string, word : string, w : int = 600) : DrawOp.Text => texts(html, css, w).first { it.text == word }
+fun image(html : string, css : string, w : int = 400, h : int = 300) : Image => Component(HtmlView(html, css)).renderToImage(w, h)
+fun fills(all : view List<DrawOp>, color : Color) : bool => all.any { it is DrawOp.Rect and (it as DrawOp.Rect).fill and (it as DrawOp.Rect).color == color }
+val red = Color(255, 0, 0)
+val green = Color(0, 255, 0)
+val blue = Color(0, 0, 255)
+
+// ---- JadeHtmlViewTest ----
+// rendersStyledTextRunsWithCascadeColours
+{
+  val ts = texts("<div><h1>Title</h1><p>Hello <b>world</b></p></div>", "h1 { color: #ff0000; font-size: 20px } p { color: #101010 }", 300, 200)
+  println(ts.map { it.text }, ts.first { it.text == "Title" }.color == red)    // expect: ["Title", "Hello", "world"] true
+}
+// boldTagRendersBoldFont
+{
+  val ts = texts("<p>a <b>b</b></p>", "p { color: #000000 }", 200, 80)
+  println(ts.first { it.text == "b" }.font.isBold, ts.first { it.text == "a" }.font.isBold)    // expect: true false
+}
+// parentBackgroundPaintsUnderChildText: a box's background before its children's text, or it covers them.
+{
+  val all = ops("<div class=\"box\"><p>Hello</p></div>", ".box { background: #00ff00; padding: 6px }", 140, 60)
+  val bg = all.indexOfFirst { it is DrawOp.Rect and (it as DrawOp.Rect).fill and (it as DrawOp.Rect).color == green }
+  val tx = all.indexOfFirst { it is DrawOp.Text and (it as DrawOp.Text).text == "Hello" }
+  println(bg >= 0 and bg < tx)                                  // expect: true
+}
+// paintsBackgroundBoxFromClassRule
+{
+  println(image("<div class=\"card\">Hi</div>", ".card { background: #00ff00; padding: 8px }", 120, 60)[3, 3] == green)   // expect: true
+}
+// theadCellsRenderBold
+{
+  val ts = texts("<table><thead><tr><th>H</th></tr></thead><tbody><tr><td>d</td></tr></tbody></table>", "", 200, 120)
+  println(ts.first { it.text == "H" }.font.isBold, ts.first { it.text == "d" }.font.isBold)   // expect: true false
+}
+// clickingALinkFiresOnLinkClickAndShowsAHandCursor
+{
+  val v = HtmlView("<nav><a href=\"#overview\">Overview</a> <a href=\"https://x\">Ext</a></nav>", "")
+  var clicked : string? = null
+  v.onLinkClick = { clicked = it }
+  val c = Component(v)
+  val link = textsOf(c.record(300, 80)).first { it.text == "Overview" }
+  val lx = link.x.toInt() + 2
+  val ly = link.y.toInt() - 3
+  c.dispatch(Event.Click(lx, ly))
+  println(clicked, v.cursorAt(lx, ly), v.cursorAt(lx, ly + 40))   // expect: #overview hand default
+}
+// hoveringALinkAppliesItsHoverStyle
+{
+  val c = Component(HtmlView("<nav><a href=\"#x\">Link</a></nav>", "a { color: #2d6cdf } a:hover { color: #ff0000; background: #eeeeee }"))
+  val link = textsOf(c.record(300, 80)).first { it.text == "Link" }
+  print(link.color == Color(0x2d, 0x6c, 0xdf), "")
+  c.dispatch(Event.Hover(link.x.toInt() + 2, link.y.toInt() - 3))
+  val all = c.record(300, 80)
+  println(textsOf(all).first { it.text == "Link" }.color == red, fills(all, Color(0xee, 0xee, 0xee)))   // expect: true true true
+}
+// capitalizeUpperCasesEachWordsFirstLetter
+{
+  println(texts("<p>the (east) wind iPhone</p>", "p { text-transform: capitalize }", 400, 100).map { it.text })   // expect: ["The", "(East)", "Wind", "IPhone"]
+}
+// widthQueriesUseTheHostsViewportWidth
+{
+  val css = "p { color: #000000 } @media (max-width: 700px) { p { color: #cc0000 } }"
+  fun colour(w : int?) : Color => textsOf(Component(HtmlView("<p>x</p>", css, viewportWidth = w)).record(300, 100))[0].color
+  println(colour(600) == Color(0xcc, 0, 0), colour(900) == Color.black, colour(null) == Color.black)   // expect: true true true
+}
+// targetRulesFollowTheHostsTarget
+{
+  val css = "nav { display: none } nav:target { display: block }"
+  fun words(target : string?) : List<string> => textsOf(Component(HtmlView("<nav id=\"toc\"><a href=\"#a\">Alpha</a></nav>", css, targetId = target)).record(300, 100)).map { it.text }
+  println(words(null), words("toc"), words("elsewhere"))       // expect: [] ["Alpha"] []
+}
+// anInlineElementWithDisplayNoneIsNotDrawn
+{
+  println(texts("<p>shown <a class=\"x\" href=\"#\">hidden</a> too</p>", "a.x { display: none }", 300, 100).map { it.text })   // expect: ["shown", "too"]
+}
+
+// ---- HtmlBoxLayoutTest ----
+// inheritanceReachesEveryLevel
+{
+  println(text("<header><div><p>deep</p></div></header>", "body { color: #f8fafc }", "deep").color == Color(0xf8, 0xfa, 0xfc))   // expect: true
+}
+// lengthsInTheirUnits: rem is the root's size, em the parent's; a heading's defaults a browser's.
+{
+  print(text("<div><h1>Big</h1></div>", "h1 { font-size: 2.5rem }", "Big").font.size, "")
+  print(text("<div><p><span>em</span></p></div>", "p { font-size: 20px } span { font-size: 1.5em }", "em").font.size, "")
+  println(text("<div><h1>H</h1></div>", "div { font-size: 15px }", "H").font.size, text("<div><h1>H</h1></div>", "", "H").font.isBold)   // expect: 40 30 30 true
+}
+// theFontShorthandIsRead
+{
+  val t = text("<p>x</p>", "p { font: bold 18px/1.5 serif }", "x")
+  println(t.font.size, t.font.isBold)                           // expect: 18 true
+}
+// textAlignCentresInheritedLines
+{
+  val x = text("<header><p>mid</p></header>", "header { text-align: center }", "mid", 600).x
+  println(x >= 270 and x <= 310)                                // expect: true
+}
+// marginsCollapse: siblings' to the larger, 10px of line and 20px, not 40.
+{
+  val ts = texts("<div><p>one</p><p>two</p></div>", "p { margin: 20px 0; font-size: 10px; line-height: 10px }")
+  println(ts.first { it.text == "two" }.y - ts.first { it.text == "one" }.y)   // expect: 30
+}
+// gradientsAndTranslucentColours
+{
+  val img = image("<div class=\"g\"></div>", ".g { height: 50px; background: linear-gradient(to right, #ff0000, #0000ff) }", 200, 60)
+  val left = img[2, 25]
+  val right = img[197, 25]
+  print(left.red.toInt() > 200 and left.blue.toInt() < 60 and right.blue.toInt() > 200 and right.red.toInt() < 60, "")
+  val a = image("<div class=\"t\"></div>", ".t { height: 50px; background: rgba(255, 0, 0, 0.5) }", 100, 60)
+  println(Math.abs(a[50, 25].alpha.toInt() - 128) <= 2)         // expect: true true
+}
+// bordersPerSideAndOutlines: one side's border, dashed; an outline brought in by a negative offset.
+{
+  val img = image("<div class=\"b\"></div>", ".b { height: 40px; border-bottom: 2px dashed #ff0000 }", 200, 60)
+  print(img[1, 41] == red, img[1, 1] == red, "")
+  val o = image("<div class=\"o\"></div>", ".o { height: 60px; outline: 4px solid #00ff00; outline-offset: -10px }", 200, 80)
+  println(o[100, 7] == green)                                   // expect: true false true
+}
+// nthChildMatches
+{
+  val ts = texts("<div><p>a</p><p>b</p><p>c</p></div>", "p:nth-child(odd) { color: #ff0000 } p:nth-child(2) { color: #0000ff }")
+  println(ts.map { it.color == red ? "red" : (it.color == blue ? "blue" : "?") })   // expect: ["red", "blue", "red"]
+}
+// inlineStyleApplies: an element's style="" beats the sheet, and can make an inline element a block.
+{
+  val ts = texts("<div>a <small style=\"display:block; color:#00ff00\">note</small></div>", "small { color: #ff0000 }")
+  val note = ts.first { it.text == "note" }
+  println(note.color == green, note.y > ts.first { it.text == "a" }.y)   // expect: true true
+}
+// rubyAndEmphasisMarks
+{
+  val ts = texts("<p>x <ruby>Base<rt>ANN</rt></ruby> <span class=\"e\">ab</span></p>", ".e { text-emphasis: triangle #ff0000 }")
+  val base = ts.first { it.text == "Base" }
+  val ann = ts.first { it.text == "ANN" }
+  println(ann.y < base.y - base.font.size / 2, ann.font.size < base.font.size, ts.count { it.text == "▲" and it.color == red })   // expect: true true 2
+}
+// listMarkers
+{
+  println(texts("<ul><li>a</li></ul>", "").any { it.text == "•" }, texts("<ol><li>a</li><li>b</li></ol>", "").any { it.text == "2." },
+          texts("<ul><li>a</li></ul>", "ul { list-style: none }").any { it.text == "•" })   // expect: true true false
+}
+// lineBreaksAndSpacing: <br> breaks the line; white-space: pre keeps the author's; no space where the markup has none.
+{
+  val ts = texts("<p>one<br>two</p>", "")
+  print(ts.first { it.text == "two" }.y > ts.first { it.text == "one" }.y, "")
+  val pre = texts("<pre>a  b\nc</pre>", "")
+  print(pre.any { it.text == "a  b" } and pre.first { it.text == "c" }.y > pre.first { it.text == "a  b" }.y, "")
+  val tight = texts("<p><b>bold</b>, next</p>", "")
+  val bold = tight.first { it.text == "bold" }
+  println(tight.first { it.text == "," }.x == bold.x + bold.font.width("bold"))   // expect: true true true
+}
+// linksAreUnderlinedByDefault
+{
+  fun underlined(css : string) : bool => ops("<p><a href=\"#x\">go</a></p>", css, 200, 60).any { it is DrawOp.Rect and (it as DrawOp.Rect).fill and (it as DrawOp.Rect).color == red and (it as DrawOp.Rect).h <= 2 }
+  println(underlined("a { color: #ff0000 }"), underlined("a { color: #ff0000; text-decoration: none }"))   // expect: true false
+}
+// aShorthandResetsEarlierLonghands: the page's padding: 0 beats a browser's padding-left: 40px.
+{
+  println(text("<ol><li>item</li></ol>", "ol { padding: 0; list-style: none }", "item").x < 5)   // expect: true
+}
+// aBoxMatchesAndInheritsThroughItsAncestors: nav.toc ol matches its root, and it inherits from them.
+{
+  val css = "nav.toc { color: #00ff00 } nav.toc ol { padding: 0; list-style: none }"
+  val v = HtmlView("<ol><li>item</li></ol>", css, ancestors = [CssElement("nav", classes = ["toc"])])
+  val t = textsOf(Component(v).record(400, 100)).first { it.text == "item" }
+  println(t.x < 5, t.color == green)                            // expect: true true
+}
+// aSpaceBetweenTagsIsKept (its writing back waits for editing)
+{
+  val ts = texts("<p><b>one</b> <i>two</i></p>", "")
+  val one = ts.first { it.text == "one" }
+  println(ts.first { it.text == "two" }.x > one.x + one.font.width("one"))   // expect: true
+}
+// aBlockLinkIsStillALink: its words, and its padding.
+{
+  val v = HtmlView("<nav><a href=\"#one\">One</a><a href=\"#two\">Two</a></nav>", "a { display: block; padding: 6px 40px 6px 8px }")
+  val c = Component(v)
+  var went : string? = null
+  v.onLinkClick = { went = it }
+  val two = textsOf(c.record(400, 200)).first { it.text == "Two" }
+  c.dispatch(Event.Click(two.x.toInt() + 2, two.y.toInt() - 3))
+  print(went, "")
+  went = null
+  c.dispatch(Event.Click(300, two.y.toInt() - 3))
+  println(went)                                                 // expect: #two #two
+}
+// beforeAndAfterWithCounters: a contents list numbered by ::before and counters, a raised mark by ::after.
+{
+  val css = "ol { counter-reset: s; list-style: none; padding: 0 } li { counter-increment: s } li a::before { content: counter(s) \". \"; color: #888888 }" +
+            " .gm::after { content: \" GM\"; color: #ff0000; font-size: 9px; vertical-align: super }"
+  val ts = texts("<ol><li><a href=\"#a\">Alpha</a></li><li><a class=\"gm\" href=\"#b\">Beta</a></li></ol>", css)
+  val beta = ts.first { it.text == "Beta" }
+  val gm = ts.first { it.text == "GM" }
+  print(ts.first { it.text == "1." }.color == Color(0x88, 0x88, 0x88), ts.any { it.text == "2." }, gm.color == red, "")
+  println(gm.x > beta.x and gm.y < beta.y - 2, ts.first { it.text == "1." }.x < ts.first { it.text == "Alpha" }.x)   // expect: true true true true true
+}
+
+// ---- JadeHtmlMeasureTest ----
+{
+  val html = "<p>" + (1 .. 40).map { "word$it" }.join(" ") + "</p>"
+  val v = HtmlView(html, "")
+  print(v.heightForWidth(200) > v.heightForWidth(800), "")     // aNarrowerWidthIsTaller
+  val first = v.heightForWidth(300)
+  v.heightForWidth(700)
+  println(v.heightForWidth(300) == first)                       // expect: true true
+}
+
+// ---- HoverRestyleTest: :hover restyles any element, not only a link ----
+fun paintHovering(v : HtmlView, x : int, y : int) : List<DrawOp> {
+  val c = Component(v)
+  c.record(200, 100)
+  if (x >= 0) { c.dispatch(Event.Hover(x, y)) }
+  return c.record(200, 100)
+}
+val card = ".card { background: #00ff00 } .card:hover { background: #ff0000 }"
+// aNonLinkBoxTakesItsHoverBackground
+{
+  println(fills(paintHovering(HtmlView("<div class=\"card\">Hi</div>", card), -1, -1), green), fills(paintHovering(HtmlView("<div class=\"card\">Hi</div>", card), 10, 5), red))   // expect: true true
+}
+// thePointerHasToBeInsideTheBox
+{
+  val all = paintHovering(HtmlView("<div class=\"card\">Hi</div>", card), 10, 90)
+  println(fills(all, green), fills(all, red))                   // expect: true false
+}
+// aHoverBorderIsPickedUpToo
+{
+  val all = paintHovering(HtmlView("<div class=\"card\">Hi</div>", ".card { border: 1px solid #00ff00 } .card:hover { border: 1px solid #ff0000 }"), 10, 5)
+  println(all.any { it is DrawOp.Rect and (it as DrawOp.Rect).color == red })   // expect: true
+}
+// hoverTextColourAppliesToANonLinkInline
+{
+  val c = Component(HtmlView("<p>a <span class=\"k\">word</span></p>", ".k { color: #0000ff } .k:hover { color: #ff0000 }"))
+  c.record(200, 100)
+  val x = textsOf(c.record(200, 100)).first { it.text == "word" }.x
+  c.dispatch(Event.Hover(x.toInt() + 2, 6))
+  println(textsOf(c.record(200, 100)).first { it.text == "word" }.color == red)   // expect: true
+}
+// anElementWithNoHoverRuleIsUnaffected
+{
+  println(fills(paintHovering(HtmlView("<div class=\"card\">Hi</div>", ".card { background: #00ff00 }"), 10, 5), green))   // expect: true
+}
+// anAncestorsHoverAppliesWhileAChildIsPointedAt
+{
+  println(fills(paintHovering(HtmlView("<div class=\"card\"><p>Hi</p></div>", ".card:hover { background: #ff0000 }"), 10, 5), red))   // expect: true
+}
+// linkHoverStillWorks
+{
+  val c = Component(HtmlView("<p><a href=\"#x\">link</a></p>", "a { color: #0000ff } a:hover { color: #ff0000 }"))
+  c.record(200, 100)
+  val run = textsOf(c.record(200, 100)).first { it.text == "link" }
+  c.dispatch(Event.Hover(run.x.toInt() + 2, run.y.toInt() - 2))
+  println(textsOf(c.record(200, 100)).first { it.text == "link" }.color == red)   // expect: true
+}
+// theWholeLinkLightsUp: every word of it, and for a block link from anywhere in its box.
+{
+  val inline = Component(HtmlView("<p><a href=\"#x\">Document modes</a></p>", "a { color: #000000 } a:hover { color: #ff0000 }"))
+  val doc = textsOf(inline.record(300, 60)).first { it.text == "Document" }
+  inline.dispatch(Event.Hover(doc.x.toInt() + 2, doc.y.toInt() - 3))
+  print(textsOf(inline.record(300, 60)).first { it.text == "modes" }.color == red, "")
+  val block = Component(HtmlView("<nav><a href=\"#x\">Document modes</a></nav>", "a { display: block; padding: 4px; color: #000000 } a:hover { color: #ff0000 }"))
+  val t = textsOf(block.record(300, 60)).first { it.text == "Document" }
+  block.dispatch(Event.Hover(250, t.y.toInt() - 3))
+  println(textsOf(block.record(300, 60)).filter { it.text == "Document" or it.text == "modes" }.all { it.color == red })   // expect: true true
+}
+
+// ---- LetterSpacingTest: letter-spacing tracks text, and wrapping and links measure it tracked ----
+fun glyphs(html : string, css : string, w : int = 400) : List<DrawOp.Text> => texts(html, css, w, 200)
+// trackedTextPaintsOneGlyphAtATime
+{
+  println(glyphs("<p>abc</p>", "p { color: #000000 }").map { it.text }, glyphs("<p>abc</p>", "p { color: #000000; letter-spacing: 4px }").map { it.text })   // expect: ["abc"] ["a", "b", "c"]
+}
+// eachGlyphIsAdvancedByItsWidthPlusTheTracking
+{
+  val g = glyphs("<p>abc</p>", "p { color: #000000; font-size: 13px; letter-spacing: 4px }")
+  println((1 ..< g.size).all { g[it].x - g[it - 1].x > 4 })     // expect: true
+}
+// trackingIsInheritedFromAnAncestor
+{
+  println(glyphs("<div class=\"toc\"><p>abc</p></div>", ".toc { letter-spacing: 3px }").map { it.text })   // expect: ["a", "b", "c"]
+}
+// aTrackedWordWrapsOnItsTrackedWidth
+{
+  println(glyphs("<p>aaaa bbbb</p>", "p { color: #000000; font-size: 13px; letter-spacing: 9px }", 120).map { it.y }.distinct().size >= 2)   // expect: true
+}
+// anUntrackedDocumentDrawsExactlyAsBefore
+{
+  println(glyphs("<p>Hello there</p>", "p { color: #000000 }").map { it.text })   // expect: ["Hello", "there"]
+}
+// aTrackedLinkIsStillHitAcrossItsWholeWidth
+{
+  val v = HtmlView("<p><a href=\"#x\">abcdefgh</a></p>", "p { letter-spacing: 5px }")
+  val c = Component(v)
+  c.record(400, 100)
+  var hit : string? = null
+  v.onLinkClick = { hit = it }
+  c.dispatch(Event.Click(70, 8))
+  println(hit)                                                  // expect: #x
+}
+
+// ---- Then what JadeUI did not test, and where this differs from it ----
+fun w(t : DrawOp.Text, s : string = t.text) : int => t.font.width(s).toInt()
+// Counters begun again in a list inside a list are its own and end with it; the outer list's go on
+// (JadeUI's counted on across them: 1, 1, 2, 3).
+{
+  println(texts("<ol><li>a<ol><li>b</li><li>c</li></ol></li><li>d</li></ol>", "ol { counter-reset: n; list-style: none } li { counter-increment: n } li::before { content: counters(n, \".\") \" \" }").map { it.text })   // expect: ["1", "a", "1.1", "b", "1.2", "c", "2", "d"]
+}
+// A list's numbers as a browser counts them: from <ol start>, and on from an item's value= (JadeUI
+// numbered each item by its place).
+{
+  print(texts("<ol><li value=4>a</li><li>b</li><li value=10>c</li><li>d</li></ol>", "ol { list-style-type: upper-roman }").map { it.text }, "")
+  println(texts("<ol start=3><li>a</li><li>b</li></ol>", "").map { it.text })   // expect: ["IV.", "a", "V.", "b", "X.", "c", "XI.", "d"] ["3.", "a", "4.", "b"]
+}
+// A no-break space joins the words either side of it.
+{
+  println(texts("<p>a&nbsp;b c</p>", "").map { it.text.replace("\u{A0}", "_") })   // expect: ["a_b", "c"]
+}
+// margin: 0 auto centres a narrower box; one auto margin pushes it to the other side.
+{
+  println(text("<div class=c>x</div>", ".c { width: 100px; margin: 0 auto }", "x", 400).x, text("<div class=c>x</div>", ".c { width: 100px; margin-left: auto }", "x", 400).x)   // expect: 150 300
+}
+// Justified: every line but the last reaches the right edge; the last is left as it is.
+{
+  val ts = texts("<p>aaa bbb ccc ddd eee fff ggg hhh</p>", "p { text-align: justify; width: 100px; font-size: 10px; margin: 0 }")
+  val first = ts.filter { it.y == ts[0].y }
+  val last = ts.filter { it.y == ts.last().y }
+  println(ts.map { it.y }.distinct().size >= 2, first.last().x + w(first.last()) == 100, last[1].x == last[0].x + w(last[0]) + w(last[0], " "))   // expect: true true true
+}
+// white-space: pre-line keeps the newlines and runs the spaces together.
+{
+  val ts = texts("<p>a  b\nc</p>", "p { white-space: pre-line; margin: 0 }")
+  println(ts.map { it.text }, ts[1].x == ts[0].x + w(ts[0]) + w(ts[0], " "), ts[2].y > ts[0].y, ts[2].x)   // expect: ["a", "b", "c"] true true 0
+}
+// text-indent moves the first line in; word-spacing widens each space.
+{
+  val ts = texts("<p>a b</p>", "p { text-indent: 30px; word-spacing: 20px; margin: 0 }")
+  println(ts[0].x, ts[1].x == 30 + w(ts[0]) + w(ts[0], " ") + 20)   // expect: 30 true
+}
+// position: relative moves what is drawn, not the flow.
+{
+  val plain = text("<div>x</div>", "", "x")
+  val moved = texts("<div class=r>x</div><p>y</p>", ".r { position: relative; left: 10px; top: 5px }")
+  println(moved[0].x == plain.x + 10, moved[0].y == plain.y + 5, moved[1].y == texts("<div>x</div><p>y</p>", "")[1].y)   // expect: true true true
+}
+// box-sizing: border-box counts the padding and border in the width; max-width and min-height hold.
+{
+  val v = HtmlView("<div class=b>x</div>", ".b { width: 100px; padding: 10px; border: 5px solid red; box-sizing: border-box; min-height: 50px; max-width: 80px }")
+  val t = textsOf(Component(v).record(400, 300))[0]
+  println(v.heightForWidth(400), t.x, ops("<div class=b>x</div>", ".b { width: 100px; padding: 10px; border: 5px solid #ff0000; box-sizing: border-box; max-width: 80px }").any { it is DrawOp.Rect and (it as DrawOp.Rect).x == 75 and (it as DrawOp.Rect).color == red })   // expect: 50 15 true
+}
+// A <body> root has a browser's 8px margin, collapsed with its first and last children's (a <p>'s
+// 15px), where any other root leaves its own and its children's margins to the document round it.
+{
+  val body = text("<body><p>x</p></body>", "", "x")
+  val div = text("<div><p>x</p></div>", "", "x")
+  println(body.x, body.y - div.y, HtmlView("<body><p>x</p></body>", "").heightForWidth(400) - HtmlView("<div><p>x</p></div>", "").heightForWidth(400))   // expect: 8 15 30
+}
+// A fragment root: its children laid out as those of what is round it, its loose text in lines too.
+{
+  val frag = HtmlElement(Html.fragment)
+  frag.children.add(HtmlText("loose "))
+  val p = HtmlElement("p")
+  p.children.add(HtmlText("para"))
+  frag.children.add(p)
+  val ts = textsOf(Component(HtmlView(frag, Css.parse(""))).record(400, 300))
+  println(ts.map { it.text }, ts[0].x, ts[1].y > ts[0].y)       // expect: ["loose", "para"] 0 true
+}
+// Where an element begins (where a link to #id lands): below the paragraph and the larger margin, an
+// h2's 0.83em of its 22.5px.
+{
+  val v = HtmlView("<div><p>a</p><h2 id=two>b</h2></div>", "")
+  println(v.topOf("two", 400) == HtmlView("<div><p>a</p></div>", "").heightForWidth(400) + 19, v.topOf("none", 400))   // expect: true null
+}
+// An inline element's box: its background round its text, its side padding room either side.
+{
+  val all = ops("<p>a <code>x</code></p>", "code { background: #eeeeee; padding: 0 4px; border-radius: 3px }")
+  val x = textsOf(all).first { it.text == "x" }
+  val chip = all.filter { it is DrawOp.RoundRect }.map { it as DrawOp.RoundRect }
+  println(chip.size, chip[0].x == x.x - 4, chip[0].w == w(x) + 8, chip[0].color == Color(0xee, 0xee, 0xee))   // expect: 1 true true true
+}
+// line-through and overline, in the text's colour or the one text-decoration names.
+{
+  val all = ops("<p><s>a</s> <span class=o>b</span></p>", ".o { text-decoration: overline #00ff00 }")
+  val rects = all.filter { it is DrawOp.Rect }.map { it as DrawOp.Rect }
+  val a = textsOf(all)[0]
+  println(rects.size, rects[0].w == w(a), rects[0].color == htmlInk(), rects[1].color == green, rects[1].y < rects[0].y)   // expect: 2 true true true true
+}
+fun htmlInk() : Color => Color(0x22, 0x26, 0x2A)
+// A text shadow with no blur: the words again, moved, in its colour, under them.
+{
+  val ts = texts("<p class=s>t</p>", ".s { text-shadow: 2px 3px #ff0000 }")
+  println(ts.size, ts[0].color == red, ts[0].x == ts[1].x + 2, ts[0].y == ts[1].y + 3)   // expect: 2 true true true
+}
+// A box shadow with no blur, behind the box, rounded with it; a rounded border, a ring a pixel at a time.
+{
+  val all = ops("<div class=k>k</div>", ".k { box-shadow: 4px 4px #ff0000; border: 2px solid #0000ff; border-radius: 6px; height: 20px }", 200, 100)
+  val r = all.filter { it is DrawOp.RoundRect }.map { it as DrawOp.RoundRect }
+  println(r.map { "${it.x},${it.y} ${it.w}x${it.h} ${it.fill}" }, r[0].color == red, r[1].color == blue)   // expect: ["4,4 200x24 true", "0,0 199x23 false", "1,1 197x21 false"] true true
+}
+// line-height in em made px for the text in it, and a bare number times each text's own size.
+{
+  val em = texts("<p>a<br>b</p>", "p { line-height: 2em; font-size: 10px; margin: 0 }")
+  val bare = texts("<p>a<br>b</p>", "p { line-height: 3; font-size: 10px; margin: 0 }")
+  println(em[1].y - em[0].y, bare[1].y - bare[0].y)             // expect: 20 30
+}
+// <sub>: smaller, and below the line; <sup>'s like it above (the ::after test).
+{
+  val ts = texts("<p>H<sub>2</sub>O</p>", "p { margin: 0 }")
+  println(ts[1].y > ts[0].y, ts[1].font.size < ts[0].font.size, ts[2].y == ts[0].y)   // expect: true true true
+}
+// <font color> is a hint the sheet overrides, as a browser takes it.
+{
+  println(texts("<p><font color=red>a</font><font color=red class=g>b</font></p>", ".g { color: #00ff00 }").map { it.color == red ? "red" : "green" })   // expect: ["red", "green"]
+}
+// var(--x) and inherit.
+{
+  print(texts("<p class=v>x</p>", ":root { --c: #00ff00 } .v { color: var(--c) }")[0].color == green, "")
+  println(texts("<div class=a><p class=i>x</p></div>", ".a { color: #ff0000 } .i { color: #0000ff } .a .i { color: inherit }")[0].color == red)   // expect: true true
+}
+// <mark>: a browser's yellow behind it.
+{
+  println(ops("<p><mark>m</mark></p>", "").any { it is DrawOp.Rect and (it as DrawOp.Rect).color == Color(255, 255, 0) })   // expect: true
+}
+// Drawn, changed, and drawn again as a window draws, nothing thrown away: only the view's own word
+// that it changed makes the picture change.
+fun pixels(s : Surface) => s.toImage().pixels.toBytes()
+fun rendersDifferentlyAfter(c : Component, w : int, h : int, change : () -> unit) : bool {
+  val target = Surface(w, h)
+  c.layout(w, h)
+  c.renderInto(target, w, h, 1.0, 1.0, true)
+  val before = pixels(target)
+  change()
+  c.renderInto(target, w, h, 1.0, 1.0, false)
+  return pixels(target) != before
+}
+fun rects(all : view List<DrawOp>) : List<DrawOp.Rect> => all.filter { it is DrawOp.Rect }.map { it as DrawOp.Rect }
+fun box(r : DrawOp.Rect) : string => "${r.x},${r.y} ${r.w}x${r.h}"
+// Emphasis marks are spaced as the tracked letters are; ruby text sits just over its base.
+{
+  val ts = texts("<p><span class=e>aa</span></p>", ".e { text-emphasis: dot #ff0000; letter-spacing: 6px }")
+  val marks = ts.filter { it.text == "•" }
+  print(marks.size, marks[1].x - marks[0].x == w(ts[0], "a") + 6, "")
+  val r = texts("<p>x <ruby>Base<rt>ANN</rt></ruby></p>", "")
+  val base = r.first { it.text == "Base" }
+  val ann = r.first { it.text == "ANN" }
+  println(ann.y == base.y - base.font.ascent - ann.font.descent - 1)   // expect: 2 true true
+}
+// A ruby over words that wrap: its text over the first line's; one over nothing, nothing.
+{
+  print(texts("<p>x <ruby>Base two<rt>A</rt></ruby></p>", "p { width: 50px }").map { it.text }, "")
+  println(texts("<p><ruby><rt>x</rt></ruby>y</p>", "").map { it.text })   // expect: ["x", "Base", "A", "two"] ["y"]
+}
+// A double border: two lines of a third each; dotted and dashed, a dash and a gap the same, the last cut short.
+{
+  println(rects(ops("<div class=d></div>", ".d { border: 3px double #ff0000; width: 20px; height: 10px }", 100, 50)).map { box(it) })   // expect: ["0,0 26x1", "0,2 26x1", "23,0 1x16", "25,0 1x16", "0,13 26x1", "0,15 26x1", "0,0 1x16", "2,0 1x16"]
+  print(rects(ops("<div class=t></div>", ".t { border-top: 1px dotted #ff0000; width: 9px; height: 4px }", 100, 50)).map { box(it) }, "")
+  println(rects(ops("<div class=t></div>", ".t { border-top: 1px dashed #ff0000; width: 8px; height: 4px }", 100, 50)).map { box(it) })   // expect: ["0,0 1x1", "2,0 1x1", "4,0 1x1", "6,0 1x1", "8,0 1x1"] ["0,0 3x1", "6,0 2x1"]
+}
+// An outline pushed out by its offset, round the border box.
+{
+  println(rects(ops("<div class=o></div>", ".o { outline: 2px solid #00ff00; outline-offset: 3px; width: 20px; height: 10px; margin-left: 10px }", 100, 50)).map { box(it) })   // expect: ["5,-5 30x2", "33,-5 2x20", "5,13 30x2", "5,-5 2x20"]
+}
+// Carved borders: outset lit above and to the left, shaded below and to the right; inset the other way.
+{
+  val out = rects(ops("<div class=c></div>", ".c { border: 2px outset #808080; width: 20px; height: 10px }", 100, 50))
+  val inset = rects(ops("<div class=c></div>", ".c { border: 2px inset #808080; width: 20px; height: 10px }", 100, 50))
+  println(out.map { it.color.red.toInt() }, inset.map { it.color.red.toInt() })   // expect: [128, 76, 76, 128] [76, 128, 128, 76]
+}
+// The a:hover chip: 2px wider than the word either side, the line's height.
+{
+  val c = Component(HtmlView("<p><a href=\"#x\">Link</a></p>", "a:hover { background: #eeeeee }"))
+  val t = textsOf(c.record(300, 80))[0]
+  c.dispatch(Event.Hover(t.x.toInt() + 2, t.y.toInt() - 3))
+  val chip = rects(c.record(300, 80)).first { it.color == Color(0xee, 0xee, 0xee) }
+  println(chip.x == t.x - 2, chip.w == w(t) + 4, chip.h > t.font.size)   // expect: true true true
+}
+// A gradient down the box by default: red at the top, blue at the bottom.
+{
+  val img = image("<div class=g></div>", ".g { height: 50px; background: linear-gradient(#ff0000, #0000ff) }", 100, 60)
+  println(img[50, 1].red.toInt() > 200 and img[50, 1].blue.toInt() < 60, img[50, 48].blue.toInt() > 200 and img[50, 48].red.toInt() < 60)   // expect: true true
+}
+// A blurred box shadow spreads either side alike; a blurred text shadow is there, in its colour.
+{
+  val img = image("<div class=w><div class=s></div></div>", ".w { padding: 30px } .s { box-shadow: 0 0 8px #ff0000; width: 40px; height: 40px }", 120, 100)
+  print(img[27, 50].alpha.toInt() > 0, img[73, 50].alpha.toInt() > 0, img[27, 50].alpha == img[72, 50].alpha, img[5, 50].alpha.toInt(), "")
+  val t = image("<p class=s>MM</p>", ".s { text-shadow: 0 0 3px #ff0000; font-size: 30px; margin: 0 }", 120, 60)
+  var reddish = 0
+  for (y in 0 ..< 60) { for (x in 0 ..< 120) { if (t[x, y].red.toInt() > 120 and t[x, y].green.toInt() < 90 and t[x, y].alpha.toInt() > 40) { reddish += 1 } } }
+  println(reddish > 20)                                         // expect: true true true 0 true
+}
+// An inline box drawn from its padding and border above the letters to theirs below; an underline below the baseline.
+{
+  val all = ops("<p>a <code>x</code></p>", "code { background: #eeeeee; padding: 2px 4px; border: 1px solid #000000 }")
+  val x = textsOf(all).first { it.text == "x" }
+  val chip = rects(all).first { it.color == Color(0xee, 0xee, 0xee) }
+  print(chip.y == x.y - x.font.ascent - 3, chip.h == x.font.ascent + x.font.descent + 6, "")
+  val u = ops("<p><u>a</u></p>", "")
+  println(rects(u)[0].y > textsOf(u)[0].y)                      // expect: true true true
+}
+// A fragment's first child keeps its margin above, which nothing round it holds.
+{
+  val frag = HtmlElement(Html.fragment)
+  val p = HtmlElement("p")
+  p.children.add(HtmlText("x"))
+  frag.children.add(p)
+  println(textsOf(Component(HtmlView(frag, Css.parse(""))).record(400, 300))[0].y - text("<div><p>x</p></div>", "", "x").y)   // expect: 15
+}
+// An <a> with no href is no link: no link colour, no line under it, no hand.
+{
+  val v = HtmlView("<p><a name=x>plain</a></p>", "")
+  val all = Component(v).record(300, 60)
+  val t = textsOf(all)[0]
+  println(t.color == htmlInk(), rects(all).size, v.cursorAt(t.x.toInt() + 2, t.y.toInt() - 3))   // expect: true 0 default
+}
+// <i> is italic, <b> bold and not; weight 600 and above bold, 500 not.
+{
+  val ts = texts("<p><i>i</i> <b>b</b> <span class=s>s</span> <span class=m>m</span></p>", ".s { font-weight: 600 } .m { font-weight: 500 }")
+  println(ts.map { "${it.font.isItalic}${it.font.isBold}" })   // expect: ["truefalse", "falsetrue", "falsetrue", "falsefalse"]
+}
+// A list item whose first child is a block: its marker on that block's first line.
+{
+  val ts = texts("<ul><li><p>x</p></li></ul>", "")
+  println(ts.first { it.text == "•" }.y == ts.first { it.text == "x" }.y)   // expect: true
+}
+// Padding narrows the room the lines have, either side; right-aligned lines end at it.
+{
+  val c = text("<div class=b>x</div>", ".b { padding: 0 50px; text-align: center }", "x", 400)
+  val r = text("<div class=r>x</div>", ".r { padding-right: 30px; text-align: right }", "x", 400)
+  val e = text("<p>x</p>", "p { text-align: right; margin: 0 }", "x", 400)
+  println(c.x == 50 + (300 - w(c)) / 2, r.x + w(r) == 370, e.x + w(e) == 400)   // expect: true true true
+}
+// A first child's margin stays inside a box with padding above; margins collapse through boxes in
+// between, and across white space between blocks.
+{
+  print(text("<div class=p><p>x</p></div>", ".p { padding-top: 10px }", "x").y - text("<div><p>x</p></div>", "", "x").y, "")
+  val css = "p { margin: 20px 0; font-size: 10px; line-height: 10px }"
+  val nested = texts("<section><div><p>one</p></div><div><p>two</p></div></section>", css)
+  val spaced = texts("<div><p>one</p>\n  <p>two</p></div>", css)
+  println(nested[1].y - nested[0].y, spaced[1].y - spaced[0].y)   // expect: 25 30 30
+}
+// A justified line ended by <br> is not stretched; an empty line between two <br>s is a line.
+{
+  val j = texts("<p>aa b<br>cc</p>", "p { text-align: justify; width: 200px }")
+  print(j[1].x == j[0].x + w(j[0]) + w(j[0], " "), "")
+  val two = texts("<p>a<br>b</p>", "")
+  val three = texts("<p>a<br><br>b</p>", "")
+  println(three[1].y - three[0].y == 2 * (two[1].y - two[0].y))   // expect: true true
+}
+// content: none makes nothing.
+{
+  println(texts("<p>x</p>", "p::before { content: none } p::after { content: \"!\" }").map { it.text })   // expect: ["x", "!"]
+}
+// A line height in em is worked out where it is said, and handed down in px.
+{
+  val ts = texts("<div><p>a<br>b</p></div>", "div { line-height: 2em; font-size: 10px } p { font-size: 20px; margin: 0 }")
+  println(ts[1].y - ts[0].y)                                    // expect: 20
+}
+// :target holds for the element the host names, inside the root too, and for no other with an id.
+{
+  fun colour(target : string?) : bool => textsOf(Component(HtmlView("<div><p id=a>x</p></div>", "p:target { color: #ff0000 }", targetId = target)).record(300, 60))[0].color == red
+  println(colour(null), colour("a"), colour("b"))              // expect: false true false
+}
+// white-space: nowrap keeps a line whole.
+{
+  println(texts("<p>aaa bbb ccc</p>", "p { white-space: nowrap; width: 30px }").map { it.y }.distinct().size)   // expect: 1
+}
+// Emphasis marks and a ruby make room above the line; a line under the text does not.
+{
+  fun tall(html : string, css : string = "") : int => HtmlView(html, css).heightForWidth(300)
+  val plain = tall("<p>ab</p>")
+  println(tall("<p><span class=e>ab</span></p>", ".e { text-emphasis: dot }") > plain, tall("<p><ruby>ab<rt>x</rt></ruby></p>") > plain, tall("<p><u>ab</u></p>") == plain)   // expect: true true true
+}
+// position: relative with one side said moves along it alone.
+{
+  val plain = text("<div>x</div>", "", "x")
+  val moved = text("<div class=r>x</div>", ".r { position: relative; left: 7px }", "x")
+  println(moved.x - plain.x, moved.y - plain.y)                 // expect: 7 0
+}
+// topOf at no width is at the width it asks to be.
+{
+  val v = HtmlView("<div><p>a b c d e f g h i j k l m n o p q r s t u v w x y z a b c d e f g h i j k l m n o p q</p><h2 id=t>b</h2></div>", "")
+  println(v.topOf("t", 0) == v.topOf("t", 360), v.topOf("t", 100)!! > v.topOf("t", 360)!!)   // expect: true true
+}
+// The pointer at a link's very first pixel lights it; light changing is drawn, and the same light is not drawn again.
+{
+  val c = Component(HtmlView("<p>a <a href=\"#x\">Link</a> b</p>", "a:hover { color: #ff0000 }"))
+  val t = textsOf(c.record(300, 80)).first { it.text == "Link" }
+  c.dispatch(Event.Hover(t.x.toInt(), t.y.toInt() - 3))
+  print(textsOf(c.record(300, 80)).first { it.text == "Link" }.color == red, "")
+  val d = Component(HtmlView("<p>a <a href=\"#x\">Link</a> b</p>", "a:hover { color: #ff0000 }"))
+  val l = textsOf(d.record(300, 80)).first { it.text == "Link" }
+  print(rendersDifferentlyAfter(d, 300, 80) { d.dispatch(Event.Hover(l.x.toInt() + 2, l.y.toInt() - 3)) }, "")
+  println(rendersDifferentlyAfter(d, 300, 80) { d.dispatch(Event.Hover(l.x.toInt() + 4, l.y.toInt() - 3)) })   // expect: true true false
+}
+// The dark form of a sheet only when asked for.
+{
+  val css = "p { color: #000000 } @media (prefers-color-scheme: dark) { p { color: #ff0000 } }"
+  println(texts("<p>x</p>", css)[0].color == red, textsOf(Component(HtmlView("<p>x</p>", css, true)).record(200, 60))[0].color == red)   // expect: false true
+}
+// Away from a block link, no link: no hand, nothing followed.
+{
+  val v = HtmlView("<nav><a href=\"#one\">One</a></nav><p>x</p>", "a { display: block }")
+  val c = Component(v)
+  var went : string? = null
+  v.onLinkClick = { went = it }
+  val x = textsOf(c.record(300, 200)).first { it.text == "x" }
+  c.dispatch(Event.Click(x.x.toInt() + 1, x.y.toInt() - 3))
+  c.dispatch(Event.Click(10, 190))
+  println(went, v.cursorAt(10, 190))                            // expect: null default
+}
+// A relative box's background and its inline boxes move with its words.
+{
+  val all = ops("<div class=r>a <code>x</code></div>", ".r { position: relative; left: 10px; top: 5px; background: #ff0000; height: 30px } code { background: #00ff00 }")
+  val still = ops("<div class=r>a <code>x</code></div>", ".r { background: #ff0000; height: 30px } code { background: #00ff00 }")
+  fun at(ops : List<DrawOp>, c : Color) : string { val r = rects(ops).first { it.color == c }; return "${r.x},${r.y}" }
+  println(at(all, red), at(still, red), textsOf(all).first { it.text == "x" }.x - rects(all).first { it.color == green }.x == textsOf(still).first { it.text == "x" }.x - rects(still).first { it.color == green }.x)   // expect: 10,5 0,0 true
+}
+// Justified, a line of one word that is not the last stays where it begins.
+{
+  val ts = texts("<p>aaaaaa bbbbbbbbbbbb</p>", "p { text-align: justify; width: 60px; font-size: 10px; margin: 0 }")
+  println(ts.map { it.x })                                      // expect: [0, 0]
+}
+// Asked where a link is before it is drawn, a view is laid out at the width it would ask for.
+{
+  val words = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen"
+  val v = HtmlView("<p>$words <a href=\"#end\">end</a></p>", "p { margin: 0 }")
+  val drawn = textsOf(Component(HtmlView("<p>$words <a href=\"#end\">end</a></p>", "p { margin: 0 }")).record(360, 200)).first { it.text == "end" }
+  println(v.linkAt(drawn.x.toInt() + 2, drawn.y.toInt() - 3))   // expect: #end
+}

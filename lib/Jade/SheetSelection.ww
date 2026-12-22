@@ -1,0 +1,192 @@
+// What is chosen in a sheet: cells, or whole columns, whole rows or all of it, which are not the same
+// thing as the cells they happen to cover, for a program that gives a column a rule of its own.
+
+// A rectangle from the current cell to the one it was drawn out to, and what Ctrl and a click added
+// beside it. Once a cell is taken out of the rectangle, all that is chosen is in `cells`.
+internal class SheetSelection {
+  var rows : int
+  var columns : int
+  var current = CellAt(0, 0)
+    private set
+  var end = CellAt(0, 0)                 // the rectangle's far corner
+    private set
+  var scope : SheetScope? = null
+    private set
+  var solid = true                       // whether the rectangle is chosen, or only the rest
+    private set
+  val moreColumns : Set<int> = setOf()
+  val moreRows : Set<int> = setOf()
+  val moreCells : Set<CellAt> = setOf()
+
+  fun init(rows : int, columns : int) {
+    this.rows = rows
+    this.columns = columns
+  }
+
+  private fun row(r : int) : int => r.coerceIn(0, Math.max(rows - 1, 0))
+  private fun column(c : int) : int => c.coerceIn(0, Math.max(columns - 1, 0))
+
+  // The sheet has another number of rows or columns: what is chosen stays within it, and a whole
+  // column stays a whole one.
+  fun resize(rows : int, columns : int) {
+    this.rows = rows
+    this.columns = columns
+    current = CellAt(row(current.row), column(current.column))
+    end = CellAt(row(end.row), column(end.column))
+    if (scope == SheetScope.table) { end = CellAt(row(rows - 1), column(columns - 1)) }
+    for (c in moreColumns.toList()) { if (c >= columns) { moreColumns.remove(c) } }
+    for (r in moreRows.toList()) { if (r >= rows) { moreRows.remove(r) } }
+    for (cell in moreCells.toList()) { if (cell.row >= rows or cell.column >= columns) { moreCells.remove(cell) } }
+    if (!solid and moreColumns.isEmpty() and moreRows.isEmpty() and moreCells.isEmpty()) { solid = true }
+  }
+
+  // The rectangle: every row of it for columns chosen as such, every column for rows.
+  view fun area() : CellRange {
+    val box = CellRefs.between(current, end)
+    if (scope == null) { return box }
+    val bottom = Math.max(rows - 1, 0)
+    val right = Math.max(columns - 1, 0)
+    if (scope == SheetScope.column) { return CellRange(0, box.left, bottom, box.right) }
+    if (scope == SheetScope.row) { return CellRange(box.top, 0, box.bottom, right) }
+    return CellRange(0, 0, bottom, right)
+  }
+  // Whether it is the rectangle and nothing beside it.
+  view fun isSolid() : bool => solid and moreColumns.isEmpty() and moreRows.isEmpty() and moreCells.isEmpty()
+  // Whether it is one cell, chosen as a cell.
+  view fun isCell() : bool => scope == null and isSolid() and current == end
+
+  view fun contains(r : int, c : int) : bool =>
+    (solid and area().contains(CellAt(r, c))) or c in moreColumns or r in moreRows or (!moreCells.isEmpty() and CellAt(r, c) in moreCells)
+
+  fun select(cell : CellAt, scope : SheetScope? = null) {
+    moreColumns.clear()
+    moreRows.clear()
+    moreCells.clear()
+    solid = true
+    this.scope = scope
+    current = scope == SheetScope.table ? CellAt(0, 0) : CellAt(scope == SheetScope.column ? 0 : row(cell.row), scope == SheetScope.row ? 0 : column(cell.column))
+    end = scope == SheetScope.table ? CellAt(row(rows - 1), column(columns - 1)) : current
+  }
+  // Draws the rectangle out to `cell`: to its column where columns are chosen, to its row for rows. True
+  // where that changed what is chosen.
+  fun extend(cell : CellAt) : bool {
+    if (scope == SheetScope.table) { return false }
+    val to = CellAt(scope == SheetScope.column ? 0 : row(cell.row), scope == SheetScope.row ? 0 : column(cell.column))
+    if (to == end and solid) { return false }
+    solid = true
+    end = to
+    return true
+  }
+
+  // ---- Ctrl and a click ----
+
+  // Adds a cell, or takes it out: columns or rows chosen turn into their cells first. The last cell stays.
+  fun toggle(cell : CellAt) {
+    if (solid or !moreColumns.isEmpty() or !moreRows.isEmpty()) {
+      val all = cells()
+      select(current)
+      for (each in all) { moreCells.add(each) }
+      solid = false
+    }
+    if (cell in moreCells) {
+      if (moreCells.size > 1) { moreCells.remove(cell) }
+      if (!(current in moreCells)) { current = moreCells.first() }
+    } else {
+      moreCells.add(cell)
+      current = cell                     // the newest is the current one
+    }
+    end = current
+    if (moreCells.size == 1) { select(current) }
+  }
+
+  // Adds a column, or a row, or takes it out. A cell alone gives way to it; cells chosen stay beside it.
+  fun toggleLine(axis : SheetScope, line : int) {
+    if (scope == SheetScope.table) { return }
+    val at = axis == SheetScope.column ? CellAt(0, line) : CellAt(line, 0)
+    if (isCell()) {
+      select(at, axis)
+      return
+    }
+    val more = axis == SheetScope.column ? moreColumns : moreRows
+    if (scope != axis) {
+      // Rows and a column: no longer rows, but all that is in either.
+      if (scope != null) {
+        for (each in linesChosen(scope!!)) { (scope == SheetScope.column ? moreColumns : moreRows).add(each) }
+        solid = false
+        scope = null
+      }
+      if (line in more) { more.remove(line) } else { more.add(line) }
+      if (!solid and moreCells.isEmpty() and (moreRows.isEmpty() or moreColumns.isEmpty())) { chooseLines(moreRows.isEmpty() ? SheetScope.column : SheetScope.row) }
+      return
+    }
+    val chosen = linesChosen(axis)
+    if (line in chosen) {
+      if (chosen.size == 1) { return }
+      chosen.remove(line)
+    } else {
+      chosen.add(line)
+    }
+    more.clear()
+    for (each in chosen) { more.add(each) }
+    chooseLines(axis)
+  }
+  // Makes the lines beside the rectangle the ones chosen: a run of them is the rectangle again.
+  private fun chooseLines(axis : SheetScope) {
+    val more = (axis == SheetScope.column ? moreColumns : moreRows).toList().sorted()
+    val now = axis == SheetScope.column ? current.column : current.row
+    val first = now in more ? now : more[0]
+    val run = more[^1] - more[0] == more.size - 1
+    val at = { line : int -> axis == SheetScope.column ? CellAt(0, line) : CellAt(line, 0) }
+    select(at(run ? more[0] : first), axis)
+    if (run) {
+      end = at(more[^1])
+      if (first == more[^1]) { end = current; current = at(first) }
+    } else {
+      for (line in more) { if (line != first) { (axis == SheetScope.column ? moreColumns : moreRows).add(line) } }
+    }
+  }
+
+  // The columns, or the rows, chosen as such, in order; none where cells are chosen.
+  view fun linesChosen(axis : SheetScope) : List<int> {
+    val box = area()
+    val found : List<int> = scope != axis ? [] : axis == SheetScope.column ? (box.left .. box.right).toList() : (box.top .. box.bottom).toList()
+    for (line in axis == SheetScope.column ? moreColumns : moreRows) { found.add(line) }
+    return found.sorted()
+  }
+
+  // ---- What it comes to ----
+
+  // Every cell chosen, each once: the rectangle's row by row, then what is beside it.
+  view fun cells() : List<CellAt> {
+    if (isSolid()) { return area().cells() }
+    val found : Set<CellAt> = setOf()
+    if (solid) { for (cell in area().cells()) { found.add(cell) } }
+    for (c in moreColumns) { for (r in 0 ..< rows) { found.add(CellAt(r, c)) } }
+    for (r in moreRows) { for (c in 0 ..< columns) { found.add(CellAt(r, c)) } }
+    for (cell in moreCells) { found.add(cell) }
+    return found.toList()
+  }
+
+  // What it is called: "Cell A1", "Cells A1:B3" for every cell between, "Cells A1+B3" for those two;
+  // "Column B", "Columns A:C", "Rows 1+3", "Table". Columns and rows together are only "Cells".
+  view fun name() : string {
+    if (scope == SheetScope.table) { return "Table" }
+    if (scope == null and (!moreColumns.isEmpty() or !moreRows.isEmpty())) { return "Cells" }
+    if (scope != null) {
+      val lines = linesChosen(scope!!)
+      val word = scope == SheetScope.column ? "Column" : "Row"
+      val names = { line : int -> scope == SheetScope.column ? CellRefs.columnName(line) : (line + 1).toString() }
+      if (lines.size == 1) { return "$word ${names(lines[0])}" }
+      if (lines[^1] - lines[0] == lines.size - 1) { return "${word}s ${names(lines[0])}:${names(lines[^1])}" }
+      return "${word}s ${lines.map { names(it) }.join("+")}"
+    }
+    if (solid) {
+      val box = area()
+      return (box.isCell ? "Cell " : "Cells ") + CellRefs.nameOf(box)
+    }
+    val all = moreCells.toList().sortedBy { it.row * 1000000 + it.column }
+    val shown = all.size > mostNamed ? all[0 ..< mostNamed] : all
+    return "Cells " + shown.map { CellRefs.nameOf(it) }.join("+") + (all.size > mostNamed ? "+…" : "")
+  }
+}
+private const mostNamed = 100             // a name longer than this many cells is not read

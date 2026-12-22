@@ -72,7 +72,7 @@ ww doc <file>... [-o <page.html>]  a reference page of the files' declarations, 
 ww lib [<folder>] [--replace]      write the libraries ww carries (Jade) out as files, to
                                    change them; --std <folder>: the standard library's, to read
 ww --version                       the version, and where each library comes from
-ww --licenses                      ww's licence, and Unicode's, whose data it carries
+ww --licenses                      ww's licence, Unicode's, whose data it carries, and Lucide's, for Jade's icons
 ww --help [<command or option>]    every command and option; more on one of them
 ```
 

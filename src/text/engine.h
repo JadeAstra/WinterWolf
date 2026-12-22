@@ -61,6 +61,7 @@ struct LineStyle {
     Direction direction = Direction::ByText;
     int tab = 0;             // the room a tab takes, in device pixels, and
     int object = 0;          // the room an object takes that stands among the letters (U+FFFC)
+    std::vector<int> objects{};  // where each has its own: the k-th's; those past them take `object`
     bool operator==(const LineStyle&) const = default;
 };
 

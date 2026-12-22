@@ -1,0 +1,314 @@
+// A text file of any size, read where it is: only the lines that show are read, and where the
+// lines are is found by an index of the file made on another core while the first are already
+// shown. (JadeUI: JadeLargeTextView.kt.)
+
+private const largePad = 6
+// Of a longer line only so many bytes are read: a line of megabytes would be laid out whole.
+private const longestLine = 16384
+private const largeTabWidth = 4          // columns a tab shows as
+private val largeTextFont = Font(Font.monospaced, 13)
+
+// Shows a text file, its lines numbered, to be read but not changed: a log of many gigabytes opens
+// at once. What is indexed so far shows and can be moved through while the rest is
+// (startIndexing); the wheel, the bars and the arrow, page, Home and End keys move through it, Left
+// and Right along lines too long to fit.
+//
+// The file stays open until close(), which the program calls once the view is no longer shown.
+class LargeTextView : Content, FocusTarget, WheelTarget, AutoCloseable {
+  override var owner : Component? = null
+
+  // Where the file's lines are, as far as is known: for a program that finds a place in the file
+  // and asks which line it is on.
+  val index : LineIndex
+  private val source : PagedFile
+
+  var font : Font = largeTextFont
+    set(value) {
+      field = value
+      owner?.invalidateLayout()
+    }
+  // The line a search found, from 0, marked with a band; -1 for none.
+  var highlightLine = -1
+    set(value) {
+      field = value
+      owner?.invalidate()
+    }
+  // What was searched for, marked more strongly wherever it is in that line, in small letters or
+  // capitals; null for nothing.
+  var highlightQuery : string? = null
+    set(value) {
+      field = value
+      owner?.invalidate()
+    }
+  // Why the file could not be read or indexed, or null: a drive that has gone.
+  var readError : string? = null
+    private set
+
+  private val rows : RowScroll
+  private val hbar : HScrollBar
+  private var indexing : Job<int>? = null
+  private var closed = false
+
+  // The lines last read, laid out for the font and the screen: the same ones are not read again.
+  private var lines : List<MeasuredLine> = []
+  private var linesFrom = -1
+  private var linesFont : Font? = null
+  private var linesScale : Number = 0
+  // The widest line met so far, which is how far the view can go sideways.
+  private var widest = 0
+  private var scrollX = 0
+  private var gutter = 0                 // as last painted: the numbers' width,
+  private var textW = 0                  // the text's beside them,
+  private var viewH = 0                  // and the height
+
+  // Opens the file, which stays open until close(). `eager` has all of it indexed before it
+  // returns, which for a small file is no time; else startIndexing() does it on another core, and
+  // nothing shows before it is called (largeTextView(file) calls it).
+  fun init(file : FilePath | string, eager : bool = false) throws IOException {
+    this.source = PagedFile(file)
+    this.index = LineIndex(file)
+    this.rows = RowScroll({ index.lineCount }) { owner?.invalidate() }
+    val view = this
+    this.hbar = HScrollBar(object : HScrollBar.Host {
+      override val viewW : int
+        get() => view.textW
+      override val viewH : int
+        get() => view.viewH
+      override val contentW : int
+        get() => view.widest + largePad * 2
+      override var hScroll : int
+        get() => view.scrollX
+        set(value) { view.moveAcross(value) }
+      override val pageW : int
+        get() => view.textW
+      override fun repaint() { view.owner?.invalidate() }
+    })
+    if (eager) { index.build() }
+  }
+
+  // Finds where the file's lines are, on another core: the view shows more of them as they are
+  // found, and is painted again each time. The job finishes with how many there are.
+  fun startIndexing() : Job<int> {
+    val under = indexing
+    if (under != null and !under.isDone) { return under }
+    val job = index.buildInBackground { owner?.invalidate() }
+    indexing = job
+    job.onError { error ->
+      readError = error.message ?: "the file could not be read"
+      owner?.invalidate()
+    }
+    return job
+  }
+
+  // Whether every line has been found, how many have, and the file's size.
+  val isIndexed : bool
+    get() => index.complete
+  val lineCount : int
+    get() => index.lineCount
+  val byteLength : int
+    get() => source.length
+
+  // The first line that shows, from 0.
+  val firstVisibleRow : int
+    get() => rows.top
+
+  // The lines that show, each after its number. For a program that keeps in words what was open,
+  // to show where the file has gone.
+  fun visibleLines() : List<string> {
+    val digits = numberDigits()
+    return lines.take(rows.shown).mapIndexed { i, line -> (linesFrom + i + 1).toString().padStart(digits) + "  " + line.text }
+  }
+
+  // ---- What a search found ----
+
+  // Moves so that `line` is in the middle, with what is around it above and below; as near as the
+  // file's first and last lines let it.
+  fun scrollToLine(line : int) {
+    rows.top = line - rows.shown / 2
+  }
+  // Shows `line` with `query` marked in it: all that a search does with what it found.
+  fun showHit(line : int, query : string?) {
+    highlightLine = line
+    highlightQuery = query
+    scrollToLine(line)
+  }
+  // Marks nothing any more.
+  fun clearHit() {
+    highlightLine = -1
+    highlightQuery = null
+  }
+
+  // Stops the index if it is still being made and lets go of the file. The view shows what it
+  // last did, and no more.
+  override fun close() {
+    if (closed) { return }
+    closed = true
+    indexing?.cancel()
+    source.close()
+  }
+
+  // ---- Reading ----
+
+  // `count` lines from `from`, each laid out. The first is found with the index, the rest by
+  // reading on from it.
+  private fun read(from : int, count : int) {
+    if (from == linesFrom and count == lines.size and linesFont === font and linesScale == Jade.layoutScale) { return }
+    if (closed) { return }
+    if (linesFont !== font or linesScale != Jade.layoutScale) { widest = 0 }
+    linesFont = font
+    linesScale = Jade.layoutScale
+    val fm = metrics(font)
+    val tab = fm.charWidth(' ') * largeTabWidth
+    val made : List<MeasuredLine> = []
+    try {
+      var at = index.lineStartOffset(from, source)
+      for (row in from ..< from + count) {
+        val bytes = lineBytes(at)
+        val ended = at + bytes.size >= source.length or source.byteAt(at + bytes.size) == 10
+        made.add(fm.line(textOf(bytes, !ended), tabWidth = tab))
+        // A line longer than is read of it: the index knows where the next one starts.
+        if (row + 1 < from + count) { at = ended ? at + bytes.size + 1 : index.lineStartOffset(row + 1, source) }
+      }
+      readError = null
+    } catch (e : IOException) {
+      readError = e.message ?: "the file could not be read"   // what was read shows; fewer than asked for, it is tried again
+    }
+    lines = made
+    linesFrom = from
+    for (line in made) { widest = Math.max(widest, line.width) }
+  }
+  // The bytes from `at` up to the line's end, or the longest that is read of one.
+  private fun lineBytes(at : int) : Bytes throws IOException {
+    var size = 256
+    while (true) {
+      val bytes = source.bytesAt(at, size)
+      val end = bytes.indexOf(10)
+      if (end >= 0) { return bytes[0 ..< end] }
+      if (bytes.size < size or size >= longestLine) { return bytes }
+      size *= 4
+    }
+  }
+  // A line's bytes as text. Cut short, it is cut between letters, not within one's bytes.
+  private fun textOf(bytes : Bytes, cut : bool) : string {
+    var end = bytes.size
+    if (cut) {
+      // The last letter's first byte says how many it has: 110, 1110 or 11110 in its high bits.
+      var start = end - 1
+      while (start > 0 and start > end - 4 and bytes[start].toInt() / 64 == 2) { start -= 1 }
+      val first = bytes[start].toInt()
+      if (start + (first >= 240 ? 4 : first >= 224 ? 3 : first >= 192 ? 2 : 1) > end) { end = start }
+    } else if (end > 0 and bytes[end - 1].toInt() == 13) {
+      end -= 1                           // Windows' line ends
+    }
+    return (end == bytes.size ? bytes : bytes[0 ..< end]).decodeToString()
+  }
+
+  // ---- Painting ----
+
+  private fun numberDigits() : int => Math.max(4, lineCount.toString().size)
+
+  override fun sizes() : Sizes {
+    val fm = metrics(font)
+    val wide = fm.stringWidth("0".repeat(80)) + largePad * 2 + RowScroll.barWidth
+    return Sizes(Size(240, fm.height * 4), Size(wide, fm.height * 24), Size(int.maxValue, int.maxValue))
+  }
+
+  override fun paint(canvas : Canvas) {
+    val fm = metrics(font)
+    val rowH = fm.height
+    val digits = numberDigits()
+    viewH = canvas.height
+    gutter = fm.stringWidth("0".repeat(digits)) + largePad * 2
+    // The lines are read before it is known whether one is too wide to fit, which takes the
+    // sideways bar's height off them: read again then, one or two fewer.
+    var count = 0
+    for (time in 0 ..< 2) {
+      val barH = widest + largePad * 2 > textW ? HScrollBar.height : 0
+      count = rows.laidOut(canvas.width, canvas.height - barH, rowH)
+      textW = Math.max(canvas.width - gutter - (rows.barShown() ? RowScroll.barWidth : 0), 0)
+      read(rows.top, count)
+    }
+    scrollX = scrollX.coerceIn(0, maxAcross())
+
+    canvas.color = Palette.surface
+    canvas.fillRect(0, 0, canvas.width, canvas.height)
+    canvas.font = font
+    canvas.color = Palette.fg(0x889990)
+    for (i in 0 ..< Math.min(count, lines.size)) {
+      val number = (rows.top + i + 1).toString()
+      canvas.drawString(number, gutter - largePad - fm.stringWidth(number), i * rowH + fm.ascent)
+    }
+    canvas.color = Palette.line(0xE2E9E6)
+    canvas.drawLine(gutter - largePad / 2, 0, gutter - largePad / 2, canvas.height)
+    val text = canvas.sub(gutter, 0, textW, canvas.height)
+    try {
+      text.font = font
+      paintLines(text, fm, count)
+      hbar.paint(text, canvas.height, Palette.bg(0xF0F0F0), Palette.line(0xB0B0B0))
+    } finally {
+      text.dispose()
+    }
+    rows.paintBar(canvas)
+  }
+
+  private fun paintLines(canvas : Canvas, fm : view TextUnits, count : int) {
+    val left = largePad - scrollX
+    val rowH = fm.height
+    for (i in 0 ..< Math.min(count, lines.size)) {
+      val line = lines[i]
+      if (rows.top + i == highlightLine) {
+        // The band is on the text only: under the number too it would look like a line chosen.
+        canvas.color = Palette.bg(0xFFF4C2)
+        canvas.fillRect(0, i * rowH, canvas.width, rowH)
+        val query = highlightQuery
+        if (query != null and query.isNotEmpty()) {
+          canvas.color = Palette.bg(0xFFD24A)
+          var at = line.text.indexOf(query, 0, true)
+          while (at >= 0) {
+            for (span in line.spans(at, at + query.size)) { canvas.fillRect(left + span.left, i * rowH, span.right - span.left, rowH) }
+            at = line.text.indexOf(query, at + query.size, true)
+          }
+        }
+      }
+      canvas.color = Palette.ink
+      canvas.drawString(line.layout, left, i * rowH + fm.ascent)
+    }
+  }
+
+  // ---- The pointer and the keys ----
+
+  private fun maxAcross() : int => Math.max(widest + largePad * 2 - textW, 0)
+  private fun moveAcross(x : int) {
+    val kept = x.coerceIn(0, maxAcross())
+    if (kept == scrollX) { return }
+    scrollX = kept
+    owner?.invalidate()
+  }
+
+  override fun wheel(event : view Event.Wheel) : bool => hbar.wheel(event) or rows.wheel(event)
+
+  override fun onEvent(event : Event) {
+    if (event is Event.Click) {
+      if (!rows.press(event.x, event.y)) { hbar.press(event.x - gutter, event.y) }
+    } else if (event is Event.Drag) {
+      if (!hbar.drag(event.x - gutter)) { rows.drag(event.y) }
+    } else if (event is Event.Release) {
+      hbar.release()
+      rows.release()
+    } else if (event is Event.Hover) {
+      hbar.hover(event.x - gutter, event.y)
+    } else if (event is Event.KeyPress) {
+      if (rows.key(event.key)) { return }
+      val step = metrics(font).charWidth(' ') * 8
+      if (event.key == Key.left) { moveAcross(scrollX - step) } else if (event.key == Key.right) { moveAcross(scrollX + step) }
+    }
+  }
+}
+
+// A view of a text file of any size, its lines found on another core. Its content is the
+// LargeTextView, to be closed once it is no longer shown.
+fun largeTextView(file : FilePath | string) : Component throws IOException {
+  val view = LargeTextView(file)
+  view.startIndexing()
+  return Component(view)
+}

@@ -1,0 +1,225 @@
+// Pictures among a field's and an area's words (InlineObjects, M10's part six): each at its own size, the
+// caret, a click and a selection by it, and the clipboard. From JadeUI's TextFieldObjectsTest; what it
+// asks of the model itself is in jade_text.ww too.
+import Jade.*
+
+val o = "\u{FFFC}"
+val tag = "<img src=\"a.png\" width=\"20\" height=\"10\">"
+val font = Font(Font.sansSerif, 13)
+fun w(text : string) : int => LineLayout(text, font).width
+
+class Pictures(val own : Size? = Size(40, 40)) : InlineObjects {
+  val painted : List<string> = []
+  override fun size(tag : string) : Size? => tag.contains("gone") ? null : own
+  override fun paint(canvas : Canvas, tag : string, x : int, y : int, w : int, h : int) {
+    painted.add("$x,$y ${w}x$h")
+    canvas.color = Color(1, 2, 3)
+    canvas.fillRect(x, y, w, h)
+  }
+  override fun data(tag : string) : Bytes? => tag.contains("a.png") ? Bytes([1, 2, 3]) : null
+  override fun adopt(tag : string, data : Bytes?) : string => "adopted $tag ${data?.size}"
+  override fun separate(tag : string, data : Bytes?) : string => "separate $tag ${data?.size}"
+  override fun picture(bytes : Bytes) : string? => bytes.size == 0 ? null : "taken ${bytes.size}"
+  fun last(c : Component, wide : int, tall : int) : List<string> {
+    painted.clear()
+    c.record(wide, tall)
+    return painted.toList()
+  }
+}
+fun rects(c : Component, wide : int, tall : int) : List<DrawOp.Rect> => c.record(wide, tall).filter { it is DrawOp.Rect }.map { it as DrawOp.Rect }
+
+// theModelKeepsEachObjectsTagInStepWithTheText
+{
+  val m = SharedTextModel()
+  m.setText("a${o}b${o}c", ["<1>", "<2>"])
+  println(m.objectAt(1), m.objectAt(3), m.objectAt(0))         // expect: <1> <2> null
+  m.moveCaret(2)
+  m.deleteBackward()
+  println(m.text == "ab${o}c", m.objectTags)                   // expect: true ["<2>"]
+  m.undo()
+  println(m.objectTags)                                        // expect: ["<1>", "<2>"]
+  m.moveCaret(0)
+  m.insertObject("<0>")
+  println(m.objectTags)                                        // expect: ["<0>", "<1>", "<2>"]
+  m.select(1, 4)
+  m.insert("x")
+  println(m.text == "${o}x${o}c", m.objectTags)                // expect: true ["<0>", "<2>"]
+}
+// typedOrPastedTextNeverBringsAnObject
+{
+  val m = SharedTextModel()
+  m.insert("a${o}b")
+  m.insertStyled("${o}c", [])
+  println(m.text)                                              // expect: abc
+  m.setText("x${o}y$o", ["<1>"])
+  println(m.text == "x${o}y")                                  // expect: true
+}
+
+val f = TextField(font = font)
+val pics = Pictures()
+f.inlineObjects = pics
+f.model.setText("ab${o}cd", [tag])
+val c = Component(f)
+// itIsDrawnAtItsSizeAndTheCaretStepsPastIt
+println(pics.last(c, 300, 40) == ["${4 + w("ab")},${(40 - font.lineHeight) / 2 + font.ascent - 10} 20x10"])       // expect: true
+f.model.moveCaret(3)
+f.model.setFocused(true)
+println(rects(c, 300, 40).last { it.fill and it.w == 1 }.x - 4 - w("ab"))         // expect: 20
+// aClickOnItsRightHalfGoesAfterIt
+c.dispatch(Event.Click(4 + w("ab") + 15, 20))
+print(f.model.caret)
+c.dispatch(Event.Click(4 + w("ab") + 5, 20))
+println("", f.model.caret)                                     // expect: 3 2
+// inAOneLineFieldItIsShrunkToTheLine, by its own shape
+f.model.setText("a$o", ["<img src=\"b.png\">"])
+println(pics.last(c, 300, 24) == ["${4 + w("a")},4 16x16"])   // expect: true
+// Each its own width: the words after two of different sizes stand past both.
+// Both stand on the letters' line, where it is when there are none.
+f.model.setText("a${o}b${o}c", ["<img width=30 height=8>", "<img width='12px' height=16>"])
+val onLine = (40 - font.lineHeight) / 2 + font.ascent
+println(pics.last(c, 300, 40) == ["${4 + w("a")},${onLine - 8} 30x8", "${4 + w("a") + 30 + w("b")},${onLine - 16} 12x16"])   // expect: true
+// A tall one takes the letters beside it down, as far as their tails leave room.
+fun letters(tall : int) : int {
+  f.model.setText("a$o", ["<img width=10 height=$tall>"])
+  return (c.record(300, 40).first { it is DrawOp.Text } as DrawOp.Text).y.toInt()
+}
+println(letters(5) == (40 - font.lineHeight) / 2 + font.ascent, letters(28) - letters(5) >= 4, letters(300) == 40 - 4 - font.descent)    // expect: true true true
+f.model.setText("a${o}b${o}c", ["<img width=30 height=8>", "<img width='12px' height=16>"])
+f.model.moveCaret(5)
+println(rects(c, 300, 40).last { it.fill and it.w == 1 }.x == 4 + 30 + 12 + w("abc"))      // expect: true
+println(f.sizes().pref.width >= 30 + 12 + w("abc"))         // expect: true
+// In a line that runs from right to left the first is at the right.
+f.model.setText("א${o}ב$o", ["<img width=30 height=8>", "<img width=12 height=16>"])
+println(pics.last(c, 300, 40).map { it.split(" ")[1] }, 296 - w("א") - 30 == pics.painted[0].split(",")[0].toInt(), 296 - w("אב") - 42 == pics.painted[1].split(",")[0].toInt())    // expect: ["30x8", "12x16"] true true
+
+// How big: its tag's sides, one alone in the picture's own shape, else its own, else 24 square.
+fun sizeOf(tag : string, own : Size? = Size(40, 20)) : string {
+  val p = Pictures(own)
+  val field = TextField(font = font)
+  field.inlineObjects = p
+  field.model.setText(o, [tag])
+  return p.last(Component(field), 900, 400)[0].split(" ")[1]
+}
+println(["<img>", "<img width=100>", "<img height=100>", "<img width=100 height=7>", "<img width='50%'>", "<img width=-5>", "<img width=0>", "<img WIDTH='10.6PX'>", "<img src=gone>", "<img src=gone width=10>", "not a tag"].map { sizeOf(it) })
+// expect: ["40x20", "100x50", "200x100", "100x7", "40x20", "40x20", "40x20", "11x6", "24x24", "10x10", "40x20"]
+println(sizeOf("<img>", Size(0, 10)), sizeOf("<img>", Size(9, 900)), sizeOf("<img>", Size(1, 3000)))       // expect: 24x24 4x392 1x392
+
+// A picture whose size has changed is placed anew.
+class Grows : InlineObjects {
+  var wide = 10
+  override fun size(tag : string) : Size? => Size(wide, 10)
+  override fun paint(canvas : Canvas, tag : string, x : int, y : int, w : int, h : int) {}
+}
+{
+  val g = Grows()
+  val field = TextField(font = font)
+  field.inlineObjects = g
+  field.model.setText("${o}a", ["<img>"])
+  field.model.moveCaret(2)
+  field.model.setFocused(true)
+  val on = Component(field)
+  fun caret() : int => rects(on, 300, 40).last { it.fill and it.w == 1 }.x.toInt() - 4 - w("a")
+  val before = caret()
+  g.wide = 25
+  println(before, caret())                                     // expect: 10 25
+}
+// With nothing to draw them, a grey box each.
+{
+  val field = TextField(font = font)
+  field.model.setText("a$o", [tag])
+  println(rects(Component(field), 300, 40).filter { it.w == 20 and it.h == 10 }.size)            // expect: 1
+}
+// A picture that is selected is tinted, one beside it is not.
+{
+  val field = TextField(font = font)
+  field.inlineObjects = Pictures()
+  field.model.setText("$o$o", [tag, tag])
+  field.model.select(1, 2)
+  field.model.setFocused(true)
+  val i = Component(field).renderFrame(100, 30)
+  val s = i.width / 100
+  println(i[14 * s, 14 * s] == Color(1, 2, 3), i[34 * s, 14 * s] == Color(1, 2, 3), i[34 * s, 14 * s].blue > 40)      // expect: true false true
+}
+
+// ---- The clipboard ----
+Jade.clipboard = MemoryClipboard()
+fun keys(on : Component, command : EditCommand) { on.dispatch(Event.Shortcut(command)) }
+{
+  f.model.setText("a${o}b", [tag])
+  f.model.selectAll()
+  keys(c, EditCommand.copy)
+  val copied = Jade.clipboard.paste()!!
+  println(copied.objects == [tag], copied.data[tag])           // expect: true Bytes[1, 2, 3]
+  f.model.setText("")
+  keys(c, EditCommand.paste)
+  println(f.model.text == "a${o}b", f.model.objectTags)        // expect: true ["adopted <img src=\"a.png\" width=\"20\" height=\"10\"> 3"]
+  f.model.setText("")
+  keys(c, EditCommand.pasteSeparate)
+  println(f.model.objectTags)                                  // expect: ["separate <img src=\"a.png\" width=\"20\" height=\"10\"> 3"]
+  f.model.setText("x$o", ["<img src=other>"])
+  f.model.selectAll()
+  keys(c, EditCommand.cut)
+  println(f.model.text.isEmpty(), Jade.clipboard.paste()!!.data.size)      // expect: true 0
+  Jade.clipboard.copy(StyledText("", picture = Bytes([7, 7])))
+  keys(c, EditCommand.paste)
+  println(f.model.objectTags)                                  // expect: ["taken 2"]
+  Jade.clipboard.copy(StyledText("", picture = Bytes(0)))
+  keys(c, EditCommand.paste)
+  println(f.model.objectTags.size)                             // expect: 1
+  // A field that knows of none takes the words alone.
+  Jade.clipboard.copy(StyledText("a${o}b", [], [tag]))
+  val bare = Component(TextField())
+  keys(bare, EditCommand.paste)
+  println((bare.content as TextField).model.text)              // expect: ab
+}
+
+// ---- An area ----
+val area = TextArea(font = font)
+val ap = Pictures()
+area.inlineObjects = ap
+val ac = Component(area)
+area.model.setText("one\na${o}b$o\n$o", ["<img width=30 height=8>", "<img width=300 height=300>", "<img width=5 height=5>"])
+val line = font.lineHeight
+val at = ap.last(ac, 400, 200)
+println(at.map { it.split(" ")[1] } == ["30x8", "${line}x$line", "5x5"], at.map { it.split(" ")[0].split(",")[0].toInt() } == [4 + w("a"), 4 + w("ab") + 30, 4])     // expect: true true
+println(at.map { (it.split(" ")[0].split(",")[1].toInt() - 4) / line })                 // expect: [1, 1, 2]
+// It wraps by the pictures' widths, and the caret and a click go by them.
+area.wrap = true
+area.model.setText("$o $o $o", ["<img width=60 height=8>", "<img width=60 height=8>", "<img width=60 height=8>"])
+println(ap.last(ac, 150, 200).map { (it.split(" ")[0].split(",")[1].toInt() - 4) / line })                 // expect: [0, 0, 1]
+area.wrap = false
+area.model.setText("${o}a", ["<img width=60 height=8>"])
+ac.record(300, 100)
+ac.dispatch(Event.Click(4 + 50, 8))
+println(area.model.caret)                                      // expect: 1
+// Each line's own pictures; and their sizes are asked again when who knows of them is set again.
+area.model.setText("$o\n${o}a", ["<img width=60 height=8>", "<img height=10>"])
+ac.record(300, 100)
+fun caretIn() : int {
+  area.model.moveCaret(4)
+  area.model.setFocused(true)
+  return rects(ac, 300, 100).last { it.fill and it.w == 1 }.x.toInt() - 4 - w("a")
+}
+print(caretIn())
+area.inlineObjects = Pictures(Size(40, 20))
+print(" ", caretIn())
+area.wrap = true
+area.inlineObjects = Pictures(Size(60, 20))
+ac.record(300, 100)
+println("", caretIn())                                         // expect: 10  20 30
+area.model.setText("$o $o", ["<img height=10>", "<img height=10>"])
+fun rowsOf(p : Pictures) : int {
+  area.inlineObjects = p
+  return p.last(ac, 120, 200).map { (it.split(" ")[0].split(",")[1].toInt() - 4) / line }.max() + 1
+}
+println(rowsOf(Pictures(Size(20, 10))), rowsOf(Pictures(Size(80, 10))), rowsOf(Pictures(Size(20, 10))))     // expect: 1 2 1
+area.wrap = false
+area.inlineObjects = ap
+area.model.selectAll()
+Jade.clipboard.copy(StyledText("p\r\n$o", [], [tag], mapOf(tag to Bytes([1]))))
+keys(ac, EditCommand.pasteSeparate)
+println(area.model.objectTags, area.model.lineCount)           // expect: ["separate <img src=\"a.png\" width=\"20\" height=\"10\"> 1"] 2
+area.model.selectAll()
+Jade.clipboard.copy(StyledText("p\n$o", [], [tag], mapOf(tag to Bytes([1]))))
+keys(ac, EditCommand.paste)
+println(area.model.text == "p\n$o", area.model.objectTags)     // expect: true ["adopted <img src=\"a.png\" width=\"20\" height=\"10\"> 1"]

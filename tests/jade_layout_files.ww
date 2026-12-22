@@ -1,0 +1,333 @@
+// needs windows: it draws on the graphics card
+// Grids laid out by files beside the program (LayoutFiles.ww, Jade.overrideRoot): JadeUI's own
+// tests, OverrideTest, CommandsTest and RobustnessTest, with their names, then ours: what JadeUI
+// got wrong, each marked, and what it did not test.
+import Jade.*
+
+val failed = []
+var checks = 0
+fun same(what : string, got : any?, want : any?) {
+  checks += 1
+  if (!(got == want)) { failed.add("$what: got $got, wanted $want") }
+}
+fun yes(what : string, condition : bool) {
+  checks += 1
+  if (!condition) { failed.add(what) }
+}
+
+val home = FilePath.createTempDirectory("jadelayout")
+var folders = 0
+// A new folder with those files in it, which is then where layouts are looked for.
+fun folder(files : view Map<string, string>) : FilePath {
+  folders += 1
+  val dir = home.resolve("$folders")
+  dir.mkdir()
+  for (name in files.keys) { dir.resolve(name).writeText(files[name] as string) }
+  Jade.overrideRoot = dir
+  return dir
+}
+fun fixed(id : string, text : string = id) : Component => label(text).withId(id).preferredSize(Size(20, 10)).minimumSize(Size(20, 10))
+fun stacked(id : string, vararg parts : Component) : Component {
+  val all = parts.toList()
+  return grid(id) { for ((i, part) in all.withIndex()) { add(part, i, 0) } }
+}
+fun boundsOf(c : Component) : List<int> => [c.bounds.x, c.bounds.y, c.bounds.width, c.bounds.height]
+fun pane(c : Component) : GridPane => c.content as GridPane
+
+// ---- JadeUI's tests ----
+
+{
+  // overrideRearrangesComponentsByIdInsteadOfCode
+  folder({"form.ovr": "<view id=\"form\"><row><cell><ref id=\"a\"/></cell><cell><ref id=\"b\"/></cell></row></view>"})
+  val a = fixed("a")
+  val b = fixed("b")
+  stacked("form", a, b).layout(200, 100)
+  same("beside each other", [boundsOf(a), boundsOf(b)], [[0, 0, 20, 10], [20, 0, 20, 10]])
+}
+{
+  // missingOverrideFileFallsBackToCodeLayout
+  folder({:})
+  val a = fixed("a")
+  val b = fixed("b")
+  stacked("form", a, b).layout(200, 100)
+  same("one under the other", [a.bounds.y, b.bounds.y], [0, 10])
+}
+{
+  // overrideAddsInlineLabelAndAppliesSizeOverride
+  folder({"v.ovr": "<view id=\"v\"><row><cell><label>Name:</label></cell><cell><ref id=\"f\" prefw=\"80\"/></cell></row></view>"})
+  val f = fixed("f")
+  stacked("v", f).layout(300, 40)
+  same("as wide as asked, as high as it was", [f.bounds.width, f.bounds.height], [80, 10])
+  yes("after the words", f.bounds.x > 0)
+}
+{
+  // exportWritesOvrThenConsumesTheCommandLeavingOnlyHeader
+  val dir = folder({"commands": "export\n"})
+  stacked("scr", fixed("a"), fixed("b")).layout(200, 100)
+  same("written", dir.resolve("scr.ovr").readText(), """<view id="scr">
+  <row>
+    <cell col="0"><ref id="a"/></cell>
+  </row>
+  <row>
+    <cell col="0"><ref id="b"/></cell>
+  </row>
+</view>
+""")
+  val commands = dir.resolve("commands").readText()
+  yes("what there is to say", commands.startsWith("# jade commands"))
+  yes("done and gone", commands.lines().none { !it.isBlank() and !it.startsWith("#") })
+}
+{
+  // exportedOvrReproducesTheCodeLayout
+  val build = { ->
+    val a = fixed("a")
+    val b = fixed("b")
+    val c = fixed("c")
+    val g = grid("scr") {
+      insets = Insets(1, 2, 3, 4)
+      hgap = 5
+      vgap = 6
+      add(a, 0, 1, colSpan = 2, fill = Fill.horizontal, weightX = 1.5)
+      add(b, 2, 0, rowSpan = 2, anchor = Anchor.southeast, fill = Fill.vertical)
+      add(c, 3, 2, weightY = 2.0, anchor = Anchor.north)
+    }
+    g.layout(200, 100)
+    [a, b, c].map { boundsOf(it) }
+  }
+  folder({:})
+  val byCode = build()
+  val dir = folder({"commands": "export"})
+  same("the same", build(), byCode)
+  yes("from the file: ${dir.resolve("scr.ovr").readText()}", dir.resolve("scr.ovr").readText().contains("insets=\"1,2,3,4\" hgap=\"5\" vgap=\"6\""))
+  same("and read again", build(), byCode)
+}
+{
+  // defaultExportKeepsExistingFileButOverwriteReplacesIt
+  val text = "<view id=\"scr\"><row><cell><ref id=\"a\"/></cell></row></view>"
+  val dir = folder({"scr.ovr": text, "commands": "export\n"})
+  stacked("scr", fixed("a")).layout(200, 100)
+  same("kept", dir.resolve("scr.ovr").readText(), text)
+  dir.resolve("commands").writeText("export overwrite\n")
+  Jade.overrideRoot = dir
+  stacked("scr", fixed("a")).layout(200, 100)
+  yes("written anew", dir.resolve("scr.ovr").readText().contains("col=\"0\""))
+}
+{
+  // checkFlagsDanglingRefAndOrphanedComponent
+  val dir = folder({"scr.ovr": "<view id=\"scr\"><row><cell><ref id=\"ghost\"/></cell></row></view>", "commands": "check\n"})
+  stacked("scr", fixed("real")).layout(200, 100)
+  same("both", dir.resolve("scr.ovr").readText(), """<view id="scr"><row><cell><ref id="ghost"/></cell></row></view>
+
+<!-- jade check:
+     <ref id="ghost"> is no component of the code's, or one already placed
+     "real" is not placed here, so it is not shown
+-->
+""")
+}
+// RobustnessTest, by its tests' names: each still draws, by the code's layout or by what the file
+// can be made to mean.
+val broken : Map<string, string> = {
+  "malformedXmlFallsBackAndRenders": "<view><row><cell>",
+  "emptyFileFallsBackAndRenders": "",
+  "refToNonExistentIdRenders": "<view id=\"scr\"><row><cell><ref id=\"does-not-exist\"/></cell></row></view>",
+  "negativeAndZeroSpansRender": "<view id=\"scr\"><row><cell col=\"-5\" colspan=\"0\" rowspan=\"-3\"><ref id=\"a\"/></cell></row></view>",
+  "hugeColumnIndexRenders": "<view id=\"scr\"><row><cell col=\"999999999\"><ref id=\"a\"/></cell></row></view>",
+  "garbageAttributesRender": "<view id=\"scr\" insets=\"huh\" hgap=\"?\"><row><cell col=\"q\" colspan=\"w\" fill=\"zz\" anchor=\"!!\" weightx=\"NaN\" weighty=\"-1\"><ref id=\"a\"/></cell></row></view>",
+  "unknownElementsRender": "<view id=\"scr\"><banana/><row><cell><frog id=\"x\"/></cell></row><potato/></view>",
+  "deeplyGarbledStillRenders": "<view id=\"scr\"><row><cell colspan=\"99999999\" rowspan=\"99999999\" weightx=\"1e400\"><ref id=\"a\"/></cell><cell col=\"-1\"><label>&lt;ok&gt;</label></cell></row></view>"
+}
+val shownBy : Map<string, List<string>> = {:}
+for (name in broken.keys) {
+  folder({"scr.ovr": broken[name] as string})
+  val root = stacked("scr", label("A").withId("a"))
+  same(name, root.renderToImage(200, 100).width, 200)
+  shownBy[name] = root.record(200, 100).filter { it is DrawOp.Text }.map { (it as DrawOp.Text).text }
+}
+same("what each shows", shownBy.values.toList(), [["A"], ["A"], ["«does-not-exist»"], ["A"], ["A"], ["A"], ["?frog"], ["A", "<ok>"]])
+{
+  // malformedCommandsDoNotCrash
+  val dir = folder({"commands": "export blah\nnonsense-directive\nexport overwrite comment-differences\ncheck\n   \n"})
+  same("drawn", stacked("scr", label("A").withId("a")).renderToImage(200, 100).width, 200)
+  same("what is not known stays", dir.resolve("commands").readText().lines().filter { !it.isBlank() and !it.startsWith("#") }, ["nonsense-directive"])
+  same("nothing wrong with what was exported", dir.resolve("scr.ovr").readText().lines().filter { it.contains("check") }, ["<!-- jade check: nothing wrong -->"])
+}
+
+// ---- What JadeUI got wrong ----
+
+{
+  // A component with no id was left out of the file that was exported, a comment in its place,
+  // and so vanished; a label's words were copied into it, and no longer changed with the program's.
+  val dir = folder({"commands": "export"})
+  val words = label("Ready -- or not")
+  val field = textField("x")
+  val g = grid("scr") { row { cell(words); cell(field) } }
+  g.layout(300, 60)
+  same("each by its place", dir.resolve("scr.ovr").readText().lines().filter { it.contains("<cell") }.map { it.trim() },
+       ["<cell col=\"0\"><ref id=\"#1\"/></cell> <!-- Label \"Ready - - or not\" -->", "<cell col=\"1\"><ref id=\"#2\"/></cell> <!-- TextField -->"])
+  same("both there", pane(g).shownChildren().map { it === words or it === field }, [true, true])
+  (words.content as Label).text = "Done"
+  same("the program's own words", g.record(300, 60).filter { it is DrawOp.Text }.map { (it as DrawOp.Text).text }, ["Done", "x"])
+}
+{
+  // Two with one id: only the first was ever shown, twice.
+  val dir = folder({"commands": "export"})
+  val one = fixed("a", "one")
+  val two = fixed("a", "two")
+  val g = stacked("scr", one, two)
+  g.layout(200, 100)
+  same("each", [one.bounds.y, two.bounds.y], [0, 10])
+  dir.resolve("scr.ovr").writeText("<view><row><cell><ref id=\"a\"/></cell><cell><ref id=\"a\"/></cell></row></view>")
+  pane(g).invalidateOverride()
+  same("the second is not there again", g.record(200, 100).filter { it is DrawOp.Text }.map { (it as DrawOp.Text).text }, ["one", "«a»"])
+}
+{
+  // What a file did to a component stayed after the file was changed, or taken away.
+  val dir = folder({"scr.ovr": "<view><row><cell><ref id=\"a\" bg=\"#F00\" fg=\"00ff00\" prefw=\"80\" minh=\"30\" maxh=\"40\"/></cell></row></view>"})
+  val a = fixed("a")
+  val g = stacked("scr", a)
+  g.layout(200, 100)
+  same("restyled", [a.background, a.foreground, a.prefSize(), a.minSize(), a.maxSize().height], [Color(0xFF0000), Color(0x00FF00), Size(80, 10), Size(20, 30), 40])
+  dir.resolve("scr.ovr").writeText("<view><row><cell><ref id=\"a\" prefh=\"33\"/></cell></row></view>")
+  pane(g).invalidateOverride()
+  g.layout(200, 100)
+  same("as the file now says, and no more", [a.background, a.foreground, a.prefSize(), a.minSize()], [null, null, Size(20, 33), Size(20, 10)])
+  dir.resolve("scr.ovr").delete()
+  pane(g).invalidateOverride()
+  g.layout(200, 100)
+  same("as the code has it", [a.prefSize(), a.maxSizeOverride], [Size(20, 10), null])
+  dir.resolve("scr.ovr").writeText("<view><row><cell><ref id=\"a\" bg=\"#123456\"/></cell></row></view>")
+  pane(g).invalidateOverride()
+  g.layout(200, 100)
+  same("again", a.background, Color(0x123456))
+  Jade.overrideRoot = null
+  g.layout(200, 100)
+  same("with no folder any more", a.background, null)
+}
+{
+  // Tab went to fields that the file does not show; and what the file adds belonged to nothing.
+  folder({"scr.ovr": "<view><row><cell><ref id=\"b\"/></cell><cell><label>of the file's</label></cell></row></view>"})
+  val a = textField("a").withId("a")
+  val b = textField("b").withId("b")
+  val g = stacked("scr", a, b)
+  g.layout(300, 60)
+  same("one field to go to", g.focusables().map { it.id }, ["b"])
+  val added = pane(g).shownChildren()[1]
+  yes("the file's label is the grid's", added.parent === g)
+  yes("the one not shown is still the grid's", a.parent === g)
+  same("under the pointer", [pane(g).childAt(b.bounds.x + 2, b.bounds.y + 2)?.id, pane(g).childAt(299, 59)?.id], ["b", null])
+  yes("the label too", pane(g).childAt(added.bounds.x + 2, added.bounds.y + 2) === added)
+}
+{
+  // Every paint, and every move of the pointer, asked the disk about the file.
+  val dir = folder({"scr.ovr": "<view><row><cell><ref id=\"a\" bg=\"#123456\"/></cell></row></view>"})
+  val a = fixed("a")
+  val b = fixed("b")
+  val g = stacked("scr", a, b)
+  g.layout(200, 100)
+  dir.resolve("scr.ovr").writeText("<view><row><cell><ref id=\"a\"/></cell><cell><ref id=\"b\"/></cell></row></view>")
+  same("not looked at again at once", pane(g).shownChildren().size, 1)
+  g.record(200, 100)
+  same("nor when painted at once", pane(g).shownChildren().size, 1)
+  Thread.sleep(600.milliseconds)
+  // A changed file is taken up by a paint, placed and all.
+  val ops : List<DrawOp> = []
+  pane(g).paint(RecordingCanvas(200, 100, ops))
+  same("half a second later", ops.filter { it is DrawOp.Text }.map { (it as DrawOp.Text).text }, ["a", "b"])
+  same("and as it now says", a.background, null)
+  same("placed", boundsOf(b), [20, 0, 20, 10])
+}
+{
+  // A file that could not be read was said to place nothing, not why.
+  val dir = folder({"scr.ovr": "<view>\n  <row><cell></row>\n</view>", "commands": "check"})
+  stacked("scr", fixed("a")).layout(200, 100)
+  val said = dir.resolve("scr.ovr").readText().lines().first { it.contains("cannot be read") }
+  yes("where it is wrong: $said", said.contains("line 2"))
+}
+{
+  // A check left the grids it looked at in half their room; an id with two hyphens spoilt the file.
+  val dir = folder({"scr.ovr": "<view><row><cell><ref id=\"a--b\"/></cell><cell><ref id=\"wide\"/></cell></row></view>\n\n<!-- jui check:\n  - old\n-->\n", "commands": "check"})
+  dir.resolve("other.ovr").writeText("<view><row><cell weightx=\"1\"><ref id=\"x\"/></cell></row></view>")
+  Jade.overrideRoot = null
+  val x = fixed("x")
+  val other = stacked("other", x)
+  other.layout(200, 100)
+  Jade.overrideRoot = dir
+  val wide = fixed("wide").minimumSize(Size(60, 10)).maximumSize(Size(40, 50))
+  val g = stacked("scr", wide)
+  g.layout(200, 100)
+  val text = dir.resolve("scr.ovr").readText()
+  same("what is wrong", text.lines().filter { it.startsWith("     ") }.map { it.trim().split(", when")[0] },
+       ["<ref id=\"a- -b\"> is no component of the code's, or one already placed", "\"wide\" is at least 60 wide and at most 40",
+        "\"wide\" is pressed to 20 wide, below its 60"])
+  same("the old one gone", text.contains("old"), false)
+  yes("still XML", Xml.parse(text).root.name == "view")
+  same("back in its room", [boundsOf(x), other.bounds.width], [[90, 0, 20, 10], 200])
+}
+{
+  // The commands file was written again at every start, though nothing in it had changed.
+  val dir = folder({"commands": "check"})
+  stacked("scr", fixed("a")).layout(200, 100)
+  dir.resolve("commands").setLastModified(Instant.parse("2020-01-01T00:00:00Z"))
+  Jade.overrideRoot = dir
+  stacked("scr", fixed("a")).layout(200, 100)
+  same("left as it is", dir.resolve("commands").info().lastModified, Instant.parse("2020-01-01T00:00:00Z"))
+}
+
+// ---- What it did not test ----
+
+{
+  // Another folder at once; a file with nothing in it; the next column that is free; and what is
+  // exported in the order it stands, whatever order it was put in.
+  val dir = folder({"scr.ovr": "<view/>"})
+  val parts = ["a", "b", "c"].map { fixed(it) }
+  val g = grid("scr") {
+    add(parts[0], 0, 1)
+    add(parts[1], 0, 0)
+    add(parts[2], 1, 0)
+  }
+  g.layout(200, 100)
+  same("the code's", parts.map { [it.bounds.x, it.bounds.y] }, [[20, 0], [0, 0], [0, 10]])
+  val next = folder({"scr.ovr": """<view><row><cell/><cell rowspan="2"><ref id="a"/></cell><cell><ref id="b"/></cell></row>
+    <row><cell><spacer w="30" h="1"/></cell><cell><ref id="c"/></cell></row></view>"""})
+  g.layout(200, 100)
+  same("the other folder's", parts.map { it.bounds.x }, [30, 50, 50])
+  next.resolve("scr.ovr").delete()
+  next.resolve("commands").writeText("export")
+  Jade.overrideRoot = next
+  pane(g).invalidateOverride()
+  g.layout(200, 100)
+  same("in order", next.resolve("scr.ovr").readText().lines().filter { it.contains("<ref") }.map { it.split("\"")[3] }, ["b", "a", "c"])
+}
+
+{
+  // Every attribute, in capitals or not; the next free column under one that spans down.
+  folder({"scr.ovr": """<VIEW insets="5" vgap="2" hgap="3">
+  <Row><Cell rowspan="2" fill="V"><Ref id="a"/></Cell><cell fill="both" weightx="1" weighty="1"><ref id="b"/></cell></Row>
+  <row><cell anchor="SE" col="2"><ref id="c"/></cell><cell><spacer w="7" h="9"/></cell></row>
+  <row><cell/><cell colspan="2" fill="h" anchor="n"><ref id="d"/></cell></row>
+</VIEW>"""})
+  val parts = ["a", "b", "c", "d"].map { fixed(it).maximumSize(Size(500, 20)) }
+  val g = grid("scr") { for (part in parts) { add(part, 0, 0) } }
+  g.layout(200, 100)
+  same("placed", parts.map { boundsOf(it) }, [[5, 34, 20, 20], [28, 28, 134, 20], [165, 73, 20, 10], [28, 85, 157, 10]])
+}
+{
+  // Only a grid that is named, in the folder there is; and given one after it has been shown.
+  Jade.overrideRoot = null
+  val a = fixed("a")
+  val b = fixed("b")
+  val g = stacked("late", a, b)
+  g.layout(200, 100)
+  same("no folder", b.bounds.y, 10)
+  folder({"late.ovr": "<view><row><cell><ref id=\"b\"/></cell></row></view>", "null.ovr": "<view><row><cell/></row></view>"})
+  g.layout(200, 100)
+  same("a folder after", b.bounds.y, 0)
+  same("only what it places", pane(g).shownChildren().map { it.id }, ["b"])
+  val nameless = grid { add(fixed("z"), 0, 0) }
+  nameless.layout(100, 100)
+  same("one without a name", pane(nameless).shownChildren().map { it.id }, ["z"])
+  same("the code's cells are the code's", pane(g).children.map { it.id }, ["a", "b"])
+}
+
+home.deleteRecursively()
+println("layout files: $checks checks, $failed")   // expect: layout files: 60 checks, []

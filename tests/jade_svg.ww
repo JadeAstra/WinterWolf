@@ -1,0 +1,630 @@
+// needs windows: it draws on the graphics card
+// SVG pictures (Svg), the widget that shows one (SvgView) and the toolbar's icons (ToolbarIcons).
+// JadeUI's SvgFeaturesTest, SvgRendererTest, SvgUseGradientMarkerTest, SvgThemeVarsTest, SvgViewTest,
+// SvgTextSelectionTest and ToolbarIconsTest, carried over with their names; then what they did not
+// test, and its faults.
+import Jade.*
+
+// Quick (WW_TEST_QUICK=1, under GC stress, where the whole of it takes many minutes): shorter.
+val quick = Program.environment["WW_TEST_QUICK"] == "1"
+val failed = []
+var checks = 0
+fun same(what : string, got : any?, want : any?) {
+  checks += 1
+  if (!(got == want)) { failed.add("$what: got $got, wanted $want") }
+}
+fun yes(what : string, condition : bool) {
+  checks += 1
+  if (!condition) { failed.add(what) }
+}
+fun svg(body : string, attrs : string = "") : string =>
+  "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' viewBox='0 0 100 100'$attrs>$body</svg>"
+fun render(body : string, attrs : string = "") : Image => Svg.render(svg(body, attrs), 100, 100)
+fun rgb(i : Image, x : int, y : int) : int => i[x, y].argb & 0xFFFFFF
+fun inked(i : Image, x : int, y : int) : bool => i[x, y].alpha.toInt() > 0x80
+fun red(i : Image, x : int, y : int) : int => i[x, y].red.toInt()
+fun blue(i : Image, x : int, y : int) : int => i[x, y].blue.toInt()
+fun inkedIn(i : Image, x0 : int, y0 : int, x1 : int, y1 : int) : int {
+  var n = 0
+  for (y in y0 ..< y1) { for (x in x0 ..< x1) { if (inked(i, x, y)) { n += 1 } } }
+  return n
+}
+// The text a picture draws, and what it drew it on.
+fun drawn(markup : string, w : int = 100, h : int = 100) : Pair<Image, List<SvgText>> {
+  val image = Image(w, h)
+  val texts : List<SvgText> = []
+  Svg.parse(markup)?.draw(image.canvas(), w, h, texts = texts)
+  return image to texts
+}
+
+// ---- SvgFeaturesTest ----
+
+{
+  val a = render("<path d='M 10 50 A 40 40 0 0 1 90 50' stroke='#000' stroke-width='4' fill='none'/>")
+  val b = render("<path d='M 10 50 a 40 40 0 0 1 80 0' stroke='#000' stroke-width='4' fill='none'/>")
+  same("anEllipticalArcDrawsTheArc", [inked(a, 50, 10), inked(a, 50, 50), inked(b, 50, 10), inked(b, 50, 50)], [true, false, true, false])
+}
+{
+  val i = render("<rect x='0' y='0' width='40' height='40'/><rect x='60' y='0' width='40' height='40' fill='#0000ff'/><line x1='0' y1='80' x2='100' y2='80' stroke-width='6'/>",
+                 " fill='#00ff00' stroke='#ff0000'")
+  same("theRootsPresentationAttributesAreInherited", [rgb(i, 20, 20), rgb(i, 80, 20), rgb(i, 50, 80)], [0x00FF00, 0x0000FF, 0xFF0000])
+}
+{
+  val i = render("<g transform='translate(50,0)'><g transform='translate(0,50) scale(2)'><rect width='10' height='10' fill='#ff0000'/></g></g>")
+  same("nestedGroupTransformsCompose", [rgb(i, 60, 60), inked(i, 5, 5), inked(i, 75, 75)], [0xFF0000, false, false])
+}
+{
+  val i = render("<line x1='0' y1='50' x2='100' y2='50' stroke='#000' stroke-width='4' stroke-dasharray='10 10'/>")
+  same("aDashArrayLeavesGaps", [inked(i, 5, 50), inked(i, 15, 50), inked(i, 25, 50)], [true, false, true])
+}
+{
+  fun capped(cap : string) : Image => render("<line x1='30' y1='50' x2='70' y2='50' stroke='#000' stroke-width='20' stroke-linecap='$cap'/>")
+  fun joined(join : string) : int => inkedIn(render("<polyline points='20,90 50,30 80,90' stroke='#000' stroke-width='14' fill='none' stroke-linejoin='$join'/>"), 40, 0, 60, 24)
+  same("capsAndJoinsShapeTheStroke", [inked(capped("butt"), 25, 50), inked(capped("square"), 25, 50), inked(capped("round"), 25, 50), inked(capped("round"), 21, 42)], [false, true, true, false])
+  yes("a miter's point is above a bevel's corner", joined("miter") > joined("bevel") + 10)
+}
+{
+  fun line(marker : string) : Image => render("<line x1='10' y1='50' x2='90' y2='50' stroke='#000' stroke-width='2'$marker/>")
+  val with = line(" marker-end='url(#a)'")
+  same("markerEndDrawsAnArrowheadAtTheEnd", [inked(with, 81, 47), inked(line(""), 81, 47), inked(with, 19, 47)], [true, false, false])
+}
+for (bad in ["<svg><rect", "not svg at all", "<svg viewBox='0 0 10 10'><rect width='5'></svg>", "", "<?xml?>"]) {
+  same("malformedInputDrawsNothingAndNeverThrows: $bad", inkedIn(Svg.render(bad, 100, 100), 0, 0, 100, 100), 0)
+}
+{
+  val (i, texts) = drawn(svg("<defs><rect width='100' height='100' fill='#ff0000'/></defs><title>Title text</title><desc>Description</desc>" +
+    "<marker id='m'><rect width='100' height='100' fill='#0000ff'/></marker><text x='5' y='90'>shown</text>"))
+  same("definitionsAndMetadataAreNotPainted", [inkedIn(i, 0, 0, 100, 60), texts.map { it.text }], [0, ["shown"]])
+}
+{
+  val secret = FilePath("jade_svg_secret.txt")
+  secret.writeText("TOPSECRET42")
+  val (i, texts) = drawn("<?xml version=\"1.0\"?><!DOCTYPE svg [<!ENTITY x SYSTEM \"file:///${secret.absolute.toString().replace("\\", "/")}\"><!ENTITY hi \"hello\"><!ENTITY y PUBLIC 'a>b' 'jade_svg_secret.txt'>]>" +
+    svg("<rect width='20' height='20' fill='#00ff00'/><text x='5' y='50'>&hi;</text><text x='5' y='90'>&x;&y;</text>"))
+  secret.delete()
+  same("anEntityNamingAFileIsNotRead", [texts.map { it.text }, rgb(i, 10, 10)], [["hello"], 0x00FF00])
+}
+
+// ---- SvgRendererTest ----
+
+same("intrinsicSizeFromViewBox", [Svg.parse("<svg viewBox='0 0 40 30'></svg>")!!.width, Svg.parse("<svg viewBox='0 0 40 30'></svg>")!!.height, Svg.parse("not svg at all")], [40.0, 30.0, null])
+same("fillsRectWithSolidColour", rgb(Svg.render("<svg viewBox='0 0 10 10'><rect x='0' y='0' width='10' height='10' fill='#ff0000'/></svg>", 100, 100), 50, 50), 0xFF0000)
+same("resolvesCssVarWithFallback", rgb(render("<rect width='100' height='100' fill='var(--nope, #00ff00)'/>"), 30, 30), 0x00FF00)
+same("stylesheetClassSelectorFillsThroughTheSharedCascade", rgb(render("<style>.box { fill: #ff0000 }</style><rect class='box' width='100' height='100'/>"), 30, 30), 0xFF0000)
+same("stylesheetSpecificityIdBeatsClass", rgb(render("<style>#r { fill: #ff0000 } .box { fill: #00ff00 }</style><rect id='r' class='box' width='100' height='100'/>"), 30, 30), 0xFF0000)
+same("stylesheetVarResolvesFromTheDocumentTheme", rgb(Svg.render(svg("<style>rect { fill: var(--fg) }</style><rect width='100' height='100'/>"), 60, 60, {"--fg": "#ff0000"}), 30, 30), 0xFF0000)
+same("collectsTextRunsForSelection", drawn("<svg viewBox='0 0 100 20'><text x='5' y='15'>Hello</text></svg>", 200, 40).second.map { it.text }, ["Hello"])
+
+// ---- SvgUseGradientMarkerTest ----
+
+{
+  val i = render("<defs><rect id='r' width='10' height='10'/></defs><use href='#r' x='20' y='0' fill='#ff0000'/><use xlink:href='#r' x='40' y='0' fill='#0000ff'/>")
+  same("useDrawsTheElementItNamesWhereItStands", [rgb(i, 25, 5), rgb(i, 45, 5), inked(i, 5, 5)], [0xFF0000, 0x0000FF, false])
+}
+{
+  val i = render("<symbol id='s' viewBox='0 0 10 10'><rect width='10' height='10' fill='#00ff00'/></symbol><use href='#s' x='50' y='50' width='40' height='40'/>")
+  same("aSymbolIsFittedIntoTheUsesBox", [rgb(i, 88, 88), inked(i, 45, 45), inked(i, 5, 5)], [0x00FF00, false, false])
+}
+{
+  val i = render("<g id='g'><rect width='10' height='10' fill='#ff0000'/><use href='#g' x='20'/></g>")
+  same("aUseOfItsOwnAncestorStops", [rgb(i, 5, 5), inked(i, 25, 5)], [0xFF0000, false])
+}
+{
+  val i = render("<linearGradient id='g'><stop offset='0' stop-color='#ff0000'/><stop offset='100%' stop-color='#0000ff'/></linearGradient><rect x='0' y='0' width='100' height='50' fill='url(#g)'/>")
+  yes("aLinearGradientRunsAcrossTheShape", red(i, 1, 25) > 240 and blue(i, 1, 25) < 15 and blue(i, 98, 25) > 240 and red(i, 98, 25) < 15 and red(i, 50, 25) in 100 .. 160 and blue(i, 50, 25) in 100 .. 160)
+}
+{
+  val i = render("<linearGradient id='base'><stop offset='0' style='stop-color:#ff0000'/><stop offset='1' style='stop-color:#0000ff'/></linearGradient>" +
+    "<linearGradient id='g' href='#base' gradientTransform='rotate(90)'/><rect width='100' height='100' fill='url(#g)'/>")
+  yes("aGradientsTransformStyleAndHrefCount", red(i, 50, 1) > 240 and blue(i, 50, 98) > 240)
+}
+{
+  val i = render("<radialGradient id='g'><stop offset='0' stop-color='#ffffff'/><stop offset='1' stop-color='#000000'/></radialGradient><circle cx='50' cy='50' r='50' fill='url(#g)'/>")
+  yes("aRadialGradientSpreadsFromTheCentre", red(i, 50, 50) > 240 and red(i, 50, 2) < 30)
+}
+{
+  val i = render("<linearGradient id='g' gradientUnits='userSpaceOnUse' x1='0' y1='0' x2='100' y2='0'><stop offset='0' stop-color='#ff0000'/><stop offset='1' stop-color='#0000ff'/></linearGradient>" +
+    "<rect x='0' width='20' height='20' fill='url(#g)'/><rect x='80' width='20' height='20' fill='url(#g)'/>")
+  yes("userSpaceGradientSpansTheDrawing", red(i, 18, 10) > 180 and blue(i, 82, 10) > 180)
+}
+{
+  val i = render("<linearGradient id='one'><stop offset='0.5' stop-color='#00ff00'/></linearGradient><rect width='40' height='40' fill='url(#one)'/>" +
+    "<rect x='50' width='40' height='40' fill='url(#nope) #ff0000'/><rect y='50' width='40' height='40' stroke='url(#one)' stroke-width='6' fill='none'/>")
+  same("oneStopIsPlainAndAMissingGradientFallsBack", [rgb(i, 20, 20), rgb(i, 70, 20), rgb(i, 1, 70)], [0x00FF00, 0xFF0000, 0x00FF00])
+}
+val box = "<marker id='m' markerUnits='userSpaceOnUse' markerWidth='10' markerHeight='10' refX='0' refY='5' orient='auto'><rect width='10' height='10' fill='#ff0000'/></marker>"
+{
+  val i = render(box + "<line x1='10' y1='50' x2='80' y2='50' stroke='#000000' marker-end='url(#m)'/>")
+  same("aMarkerIsDrawnFromItsOwnShapeAtTheEnd", [rgb(i, 85, 50), rgb(i, 85, 46), inked(i, 85, 40), rgb(i, 15, 50) == 0xFF0000], [0xFF0000, 0xFF0000, false, false])
+}
+{
+  val i = render(box + "<line x1='50' y1='10' x2='50' y2='70' stroke='#000000' marker-end='url(#m)'/>")
+  same("orientAutoTurnsItWithTheLine", [rgb(i, 50, 75), rgb(i, 55, 65) == 0xFF0000], [0xFF0000, false])
+}
+{
+  val line = "<line x1='20' y1='50' x2='80' y2='50' stroke='#000000' marker-start='url(#m)'/>"
+  same("startMarkersAndReverse", [rgb(render(box.replace("orient='auto'", "orient='auto-start-reverse'") + line), 15, 50), rgb(render(box + line), 25, 50)], [0xFF0000, 0xFF0000])
+}
+{
+  val i = render("<marker id='d' markerUnits='userSpaceOnUse' markerWidth='6' markerHeight='6' refX='3' refY='3'><circle cx='3' cy='3' r='3' fill='#0000ff'/></marker>" +
+    "<polyline points='10,50 50,50 50,90' fill='none' stroke='#000000' marker-mid='url(#d)'/>")
+  same("midMarkersSitOnTheVerticesBetween", [rgb(i, 50, 50), rgb(i, 10, 50) == 0xFF, rgb(i, 50, 89) == 0xFF], [0x0000FF, false, false])
+}
+{
+  val m = "<marker id='v' viewBox='0 0 100 100' markerWidth='5' markerHeight='5' refX='0' refY='50'><rect width='200' height='100' fill='#ff0000'/></marker>"
+  val line = "<line x1='10' y1='50' x2='60' y2='50' stroke='#000000' stroke-width='2' marker-end='url(#v)'/>"
+  val i = render(m + line)
+  val half = render(m.replace("width='200'", "width='50'") + line)
+  same("strokeWidthUnitsViewBoxAndClip", [rgb(i, 69, 50), rgb(i, 72, 50) == 0xFF0000, rgb(half, 62, 50), rgb(half, 67, 50) == 0xFF0000], [0xFF0000, false, 0xFF0000, false])
+}
+{
+  val i = render("<marker id='c' markerUnits='userSpaceOnUse' markerWidth='10' markerHeight='10' refX='0' refY='5'><rect width='10' height='10' fill='context-stroke'/></marker>" +
+    "<line x1='10' y1='30' x2='70' y2='30' stroke='#00ff00' marker-end='url(#c)'/><line x1='10' y1='70' x2='70' y2='70' stroke='#0000ff' marker-end='url(#c)'/>")
+  same("contextStrokeIsTheLinesColour", [rgb(i, 75, 30), rgb(i, 75, 70)], [0x00FF00, 0x0000FF])
+}
+{
+  val i = render(box + "<path d='M 10 70 C 10 10 50 10 50 70' fill='none' stroke='#000000' marker-end='url(#m)'/>")
+  same("aCurvesMarkerFollowsItsTangent", [rgb(i, 50, 77), rgb(i, 57, 70) == 0xFF0000], [0xFF0000, false])
+}
+same("aMidMarkerBisectsTheCorner", rgb(render(box + "<polyline points='10,50 50,50 50,90' fill='none' stroke='#000000' marker-mid='url(#m)'/>"), 53, 57), 0xFF0000)
+
+// ---- SvgThemeVarsTest, SvgViewTest ----
+
+val wide = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 100\"><style>.b{fill:var(--code-bg)}</style><rect class=\"b\" x=\"0\" y=\"0\" width=\"200\" height=\"100\"/></svg>"
+{
+  val v = SvgView(wide)
+  val c = Component(v)
+  same("aDrawingUsesItsPagesVariables: the defaults", rgb(c.renderToImage(200, 100), 100, 50), 0xF4F5F7)
+  v.themeVars = {"--code-bg": "#1b1e22"}
+  same("aDrawingUsesItsPagesVariables", rgb(c.renderToImage(200, 100), 100, 50), 0x1B1E22)
+  same("aDrawingIsAsTallAsItIsAtItsWidth", [v.heightForWidth(100), v.heightForWidth(400), v.heightForWidth(0)], [50, 100, 1])
+}
+val redSquare = "<svg viewBox='0 0 10 10'><rect width='10' height='10' fill='#ff0000'/></svg>"
+same("preferredSizeComesFromViewBox", svgView("<svg viewBox='0 0 64 48'></svg>").prefSize(), Size(64, 48))
+{
+  val ops = svgView(redSquare).record(50, 40)
+  same("paintsExactlyOneImageOpSizedToTheViewport", ops.map { it is DrawOp.Image ? "${it.w} ${it.h}" : "other" }, ["50 40"])
+  same("rendersActualPixelsThroughTheView", rgb(svgView(redSquare).renderToImage(30, 30), 15, 15), 0xFF0000)
+}
+{
+  val v = SvgView(redSquare)
+  v.failure = "#NAME?"
+  val c = Component(v)
+  val i = c.renderToImage(200, 120)
+  val said = c.record(200, 120).filter { it is DrawOp.Text }.map { (it as DrawOp.Text).text }
+  yes("aFailureGreysTheStaleDrawingAndPutsTheErrorOverIt", said == ["error: #NAME?"] and red(i, 100, 100) == 255 and blue(i, 100, 100) in 150 .. 254 and rgb(i, 1, 1) == 0)
+  v.failure = null
+  same("and off again", rgb(c.renderToImage(200, 120), 100, 100), 0xFF0000)
+}
+{
+  val v = SvgView("<svg xmlns='http://www.w3.org/2000/svg' width='200' height='100'/>")
+  val before = v.heightForWidth(100)
+  v.svg = "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'/>"
+  same("theSizeIsReadOncePerDrawing", [before, v.heightForWidth(100)], [50, 100])
+}
+
+// ---- SvgTextSelectionTest ----
+
+val words = "<svg viewBox=\"0 0 200 100\" xmlns=\"http://www.w3.org/2000/svg\">\n  <text x=\"10\" y=\"20\">alpha</text>\n  <text x=\"10\" y=\"60\">beta</text>\n</svg>"
+fun view(w : int = 200, h : int = 100) : Pair<SvgView, Component> {
+  Jade.clipboard = MemoryClipboard()
+  val v = SvgView(words)
+  val c = Component(v)
+  c.record(w, h)
+  return v to c
+}
+{
+  val (v, c) = view()
+  same("paintingCollectsTheTextRuns", v.textRuns(), ["alpha", "beta"])
+  c.dispatch(Event.Click(20, 15))
+  same("clickingARunSelectsIt", v.selectedText(), "alpha")
+  c.dispatch(Event.Click(180, 90))
+  same("clickingEmptySpaceClearsTheSelection", v.selectedText(), "")
+  c.dispatch(Event.Click(2, 2))
+  c.dispatch(Event.Drag(190, 95))
+  same("draggingRubberBandsEveryRunItTouches", v.selectedText(), "alpha\nbeta")
+  fun lines() : int => c.record(200, 100).count { it is DrawOp.Rect and !it.fill }
+  same("and shows its band until it is let go", [lines(), { c.dispatch(Event.Release(190, 95)); lines() }()], [1, 0])
+  c.dispatch(Event.Click(20, 55))
+  c.dispatch(Event.Click(20, 15, 1, true))
+  same("shiftClickAddsToTheSelection", v.selectedText(), "alpha\nbeta")
+  c.dispatch(Event.Click(20, 55, 1, true))
+  same("and takes away one that is picked", v.selectedText(), "alpha")
+  c.dispatch(Event.Click(20, 55))
+  c.dispatch(Event.Shortcut(EditCommand.copy))
+  same("ctrlCCopiesTheSelection", Jade.clipboard.paste()?.text, "beta")
+}
+{
+  val (v, c) = view()
+  Jade.clipboard.copy(StyledText("previous"))
+  c.dispatch(Event.Shortcut(EditCommand.copy))
+  same("ctrlCWithNothingSelectedLeavesTheClipboardAlone", Jade.clipboard.paste()?.text, "previous")
+  c.dispatch(Event.Shortcut(EditCommand.selectAll))
+  same("ctrlATakesEveryRun", v.selectedText(), "alpha\nbeta")
+  v.clearTextSelection()
+  same("cleared", v.selectedText(), "")
+}
+{
+  val (v, c) = view()
+  c.dispatch(Event.Click(20, 15))
+  v.svg = words.replace("alpha", "gamma")
+  c.record(200, 100)
+  same("reRenderingDropsAStaleSelection", [v.selectedText(), v.textRuns()], ["", ["gamma", "beta"]])
+}
+{
+  val (v, c) = view()
+  c.dispatch(Event.Click(20, 15))
+  for (i in 0 .. 2) { c.record(200, 100) }
+  val kept = v.selectedText()
+  c.record(300, 150)
+  same("theDrawingIsRenderedAgainOnlyWhenItsMarkupOrSizeChanges", [kept, v.selectedText()], ["alpha", ""])
+  c.dispatch(Event.Click(30, 22))
+  same("in its new place", v.selectedText(), "alpha")
+  v.svg = words.replace("beta", "gamma")
+  c.record(300, 150)
+  same("and new markup", v.selectedText(), "")
+}
+
+// ---- ToolbarIconsTest ----
+
+val fg = Color(0x333A40)
+{
+  // Three of them when quick, where the eleven take a minute.
+  val icons = [ToolbarIcons.newDoc(fg), ToolbarIcons.open(fg), ToolbarIcons.toc(fg)]
+  if (!quick) {
+    icons.addAll([ToolbarIcons.save(fg), ToolbarIcons.saveClean(fg), ToolbarIcons.table(fg), ToolbarIcons.image(fg), ToolbarIcons.math(fg), ToolbarIcons.script(fg),
+      ToolbarIcons.chart(fg), ToolbarIcons.hex(fg)])
+  }
+  fun ink(i : Image) : int { var n = 0; for (y in 0 ..< i.height) { for (x in 0 ..< i.width) { if (i[x, y].alpha.toInt() != 0) { n += 1 } } }; return n }
+  yes("everyIconRendersSomething", icons.all { it.width == 24 and it.height == 24 and ink(it) >= 10 })
+  fun any(i : Image, what : (Color) -> bool) : bool { for (y in 0 ..< i.height) { for (x in 0 ..< i.width) { if (i[x, y].alpha.toInt() > 0 and what(i[x, y])) { return true } } }; return false }
+  yes("saveShowsRedCrossAndSaveCleanShowsGreenCheck", any(ToolbarIcons.save(fg, 32)) { it.red.toInt() > 120 and it.green.toInt() < 90 and it.blue.toInt() < 90 }
+      and any(ToolbarIcons.saveClean(fg, 32)) { it.green.toInt() > 100 and it.red.toInt() < 110 and it.blue.toInt() < 110 })
+  yes("recolourUsesTheGivenColour", any(ToolbarIcons.toc(Color.blue, 32)) { it.blue.toInt() > 150 and it.red.toInt() < 120 and it.green.toInt() < 120 })
+}
+{
+  val c = Color(0x333333)
+  for ((name, i) in [("table" to ToolbarIcons.table(c, 48)), ("image" to ToolbarIcons.image(c, 48)), ("math" to ToolbarIcons.math(c, 48)), ("script" to ToolbarIcons.script(c, 48)), ("chart" to ToolbarIcons.chart(c, 48))]) {
+    yes("theInsertGlyphsCarryAPlusBadge: $name", inked(i, 38, 38) and inked(i, 38, 32) and inked(i, 32, 38) and i[34, 34].alpha.toInt() == 0 and i[42, 42].alpha.toInt() == 0)
+  }
+}
+{
+  val c = Color(0x2060C0)
+  val markup = ToolbarIcons.svg("hex")
+  val hex = ToolbarIcons.hex(c, 48)
+  val outline = ToolbarIcons.render(markup[..< markup.indexOf("<text")] + "</svg>", c, 48)
+  same("the hexagon's middle is empty without the label", inkedIn(outline, 14, 20, 35, 33), 0)
+  yes("theHexGlyphCarriesALabel", inkedIn(hex, 14, 20, 35, 33) > 20)
+  var other = 0
+  for (y in 20 .. 32) { for (x in 14 .. 34) { if (hex[x, y].alpha.toInt() == 255 and rgb(hex, x, y) != 0x2060C0) { other += 1 } } }
+  same("in the icon's colour", other, 0)
+}
+
+// ---- What JadeUI's did not test, and what it got wrong ----
+// Each of these was drawn by a browser too (Edge 159, 2026-12-21), and the two compared.
+
+// What is inked at some points of a picture, as colours; null for nothing.
+fun at(body : string, points : List<Pair<int, int>>, attrs : string = "") : List<string?> {
+  val i = render(body, attrs)
+  return points.map { inked(i, it.first, it.second) ? rgb(i, it.first, it.second).toString(16).padStart(6, '0') : null }
+}
+fun near(what : string, got : Color, r : int, g : int, b : int, a : int) =>
+  yes("$what: got $got ${got.alpha}", Math.abs(got.red.toInt() - r) <= 2 and Math.abs(got.green.toInt() - g) <= 2 and Math.abs(got.blue.toInt() - b) <= 2 and Math.abs(got.alpha.toInt() - a) <= 2)
+
+// S and T go on from the curve before; JadeUI began them straight.
+same("S and T", at("<path d='M10 50 C10 10 40 10 40 50 S70 90 70 50' fill='none' stroke='#f00' stroke-width='3'/>", [55 to 80, 46 to 74, 50 to 60]), ["ff0000", "ff0000", null])
+same("T", at("<path d='M10 90 Q25 60 40 90 T70 90' fill='none' stroke='#f00' stroke-width='3' transform='translate(0 -30)'/>", [25 to 45, 55 to 75]), ["ff0000", "ff0000"])
+// A path is drawn as far as it is right; JadeUI's threw.
+same("a path with a mistake", at("<path d='M10 10 L90 10 L90 60 L x 5 5' fill='#080'/><path d='M10 80h20v10h-1e1z' fill='#f00'/><path d='L 5 5' stroke='red'/>", [80 to 30, 30 to 50, 25 to 87, 12 to 88]), ["008800", null, "ff0000", null])
+same("a polyline is filled", at("<polyline points='10,10 90,10 50,60 7' fill='#fd0'/>", [50 to 30, 10 to 40]), ["ffdd00", null])
+same("inside twice is outside", at("<path d='M10 10H60V60H10Z M20 20H50V50H20Z' fill-rule='evenodd'/><path d='M50 50H95V95H50Z M60 60H85V85H60Z' fill='#f00'/>", [15 to 15, 35 to 35, 70 to 70]), ["000000", null, "ff0000"])
+// Colours of one another's parts, and see-through as one.
+{
+  val i = render("<g opacity='.5'><circle cx='40' cy='50' r='30' fill='red'/><circle cx='60' cy='50' r='30' fill='blue'/></g><rect x='5' y='5' width='30' height='20' fill='green' stroke='black' stroke-width='6' opacity='.5'/>" +
+    "<rect x='60' y='1' width='30' height='15' fill='green' fill-opacity='.3' stroke='black' stroke-opacity='.6' stroke-width='6'/><g opacity='50%'><g opacity='.5'><rect y='90' width='10' height='10'/></g></g>")
+  near("a group", i[50, 60], 0, 0, 255, 128)
+  near("and its other", i[20, 50], 255, 0, 0, 128)
+  near("under its line", i[7, 15], 0, 0, 0, 128)
+  near("inside it", i[20, 15], 0, 128, 0, 128)
+  near("each its own", i[75, 8], 0, 128, 0, 77)
+  near("one in another", i[5, 95], 0, 0, 0, 64)
+  same("not there", inkedIn(render("<g opacity='0'><rect width='99' height='99'/></g><rect opacity='0' width='99' height='99' fill='red'/><rect width='99' height='99' fill-opacity='0'/>"), 0, 0, 100, 100), 0)
+}
+{
+  // The same on a canvas of one and a half pixels a unit, and through a transform of its own.
+  val i = Image(150, 150)
+  val c = i.canvasAt(100, 100, 1.5)
+  c.translate(50, 50)
+  Svg.parse(svg("<g opacity='.5'><rect width='60' height='60' fill='red'/><rect x='30' width='60' height='60' fill='red'/></g>"))!!.draw(c, 50, 50)
+  near("on a denser canvas", i[96, 90], 255, 0, 0, 128)
+  same("and no more of it", [i[72, 90].alpha.toInt(), i[74, 74].alpha.toInt(), i[96, 122].alpha.toInt(), c.transform.translateX], [0, 0, 0, 50.0])
+}
+// Boxes, rounded by either radius.
+same("ry alone rounds", at("<rect x='5' y='5' width='40' height='30' ry='12' fill='#f00'/><rect x='55' y='5' width='40' height='30' rx='90' ry='4'/>", [6 to 6, 25 to 6, 75 to 6, 57 to 6, 56 to 20]), [null, "ff0000", "000000", null, "000000"])
+same("boxes of no size", inkedIn(render("<rect width='0' height='9'/><rect width='-9' height='9'/><circle r='-4' cx='9' cy='9'/><ellipse rx='4' ry='0'/><rect width='9'/>"), 0, 0, 100, 100), 0)
+// A corner sharper than SVG's 4 is cut off; Java's was 10.
+same("miter limits", at("<path d='M10 90 L20 10 L30 90' fill='none' stroke='#000' stroke-width='6'/><path d='M50 90 L60 30 L70 90' fill='none' stroke='#000' stroke-width='6' stroke-miterlimit='20'/>", [20 to 4, 20 to 12, 60 to 20]), [null, "000000", "000000"])
+same("dashes", at("<path d='M0 20H100' stroke='#000' stroke-width='4' stroke-dasharray='10' stroke-dashoffset='10'/><path d='M0 40H100' stroke='#000' stroke-width='4' stroke-dasharray='10%,-3'/>" +
+  "<path d='M0 60H100' stroke='#000' stroke-width='4' stroke-dasharray='0 0'/><path d='M0 80H100' stroke='#000' stroke-width='4' stroke-dasharray='5 1em' font-size='10'/>", [5 to 20, 15 to 20, 15 to 40, 15 to 60, 3 to 80, 10 to 80]),
+  [null, "000000", "000000", "000000", "000000", null])
+same("lengths", at("<rect x='10%' y='10%' width='50%' height='40%' fill='#f00'/><circle cx='80%' cy='50%' r='10%'/><rect x='.1in' y='60' width='10mm' height='1em' font-size='8'/>", [12 to 12, 58 to 48, 62 to 48, 80 to 58, 11 to 62, 46 to 66, 48 to 66, 20 to 70]),
+  ["ff0000", "ff0000", null, "000000", "000000", "000000", null, null])
+// Turned, slanted, and numbers in every form.
+same("transforms", at("<rect width='20' height='20' fill='red' transform='matrix(1 .2 -.3 1 30 10)'/><rect width='20' height='20' fill='lime' transform='translate(60 10) skewX(20) scale(1 1.5)'/>" +
+  "<rect width='20' height='20' fill='blue' transform='translate(30,70)rotate(45)'/><rect width='1e1' height='10' x='7e1' y='70' transform='rotate(90,70,70)'/>", [26 to 28, 48 to 14, 62 to 12, 88 to 38, 30 to 90, 18 to 72, 62 to 75, 75 to 75]),
+  ["ff0000", "ff0000", "00ff00", "00ff00", "0000ff", null, "000000", null])
+// The sheet wins over the attributes, as in CSS; JadeUI had it the other way.
+same("a sheet over attributes", at("<style>.a{fill:red} g>.a:first-child{fill:blue} .h{display:none} .i{fill:inherit}</style><g fill='lime'><rect class='a' fill='yellow' width='30' height='30'/><rect class='a' x='40' width='30' height='30' fill='yellow'/>" +
+  "<rect class='h' width='99' height='99'/><rect class='i' y='40' width='30' height='30' fill='yellow'/><rect class='a' style='fill:#123' x='40' y='40' width='30' height='30'/></g>", [10 to 10, 50 to 10, 10 to 50, 50 to 50, 90 to 90]), ["0000ff", "ff0000", "00ff00", "112233", null])
+same("seen or not", at("<style>q{fill:red}</style><rect width='30' height='30' visibility='hidden'/><g visibility='hidden'><rect x='40' width='30' height='30'/><rect y='40' width='30' height='30' visibility='visible'/></g><g display='none'><rect width='99' height='99'/></g>",
+  [10 to 10, 50 to 10, 10 to 50, 90 to 90]), [null, null, "000000", null])
+same("currentColor", at("<g color='green'><rect width='30' height='30' fill='currentColor'/></g><rect x='40' width='30' height='30' fill='currentColor'/><rect y='40' width='30' height='30' fill='nonsense'/><rect x='40' y='40' width='30' height='30' fill='none' stroke='none'/>",
+  [10 to 10, 50 to 10, 10 to 50, 50 to 50]), ["008000", "22262a", "000000", null])
+same("the page's own --fg", rgb(Svg.render(svg("<rect width='99' height='99' fill='currentColor'/>"), 50, 50, {"--fg": "#00f"}), 9, 9), 0x0000FF)
+{
+  // Read again for other variables, and not for the same.
+  val p = Svg.parse(svg("<rect width='99' height='99' fill='var(--fg)'/>"))!!
+  fun with(color : string) : int { val i = Image(9, 9); p.draw(i.canvas(), 9, 9, {"--fg": color}); return rgb(i, 4, 4) }
+  same("another page", [with("red"), with("blue"), with("blue")], [0xFF0000, 0x0000FF, 0x0000FF])
+}
+// Gradients: a hard edge, a see-through stop, a focus, reflected and repeated, on a line, on a slant.
+{
+  val i = render("<linearGradient id='a' x2='1' y2='0'><stop offset='.5' stop-color='red'/><stop offset='.5' stop-color='lime' stop-opacity='.5'/><stop offset='.2' stop-color='blue' stop-opacity='.5'/></linearGradient><rect width='100' height='20' fill='url(#a)'/>" +
+    "<radialGradient id='b' fx='.2' fy='.2'><stop stop-color='white'/><stop offset='1' stop-color='#036'/></radialGradient><circle cx='20' cy='45' r='20' fill='url(#b)'/>" +
+    "<linearGradient id='c' x2='.25'><stop stop-color='red'/><stop offset='1' stop-color='blue'/></linearGradient><linearGradient id='r' href='#c' spreadMethod='reflect'/><linearGradient id='s' href='#c' spreadMethod='repeat'/>" +
+    "<rect y='70' width='100' height='10' fill='url(#c)'/><rect y='80' width='100' height='10' fill='url(#r)'/><rect y='90' width='100' height='10' fill='url(#s)'/>" +
+    "<path d='M60 30 L95 65' stroke='url(#c)' stroke-width='5'/><path d='M50 30 V65' stroke='url(#c) lime' stroke-width='5'/>")
+  near("before the edge", i[48, 9], 255, 0, 0, 255)
+  near("a stop out of its order, half there", i[70, 9], 0, 0, 255, 128)
+  yes("its focus", red(i, 8, 33) > 230 and red(i, 20, 45) < 200)
+  same("pad", [red(i, 40, 75) < 5, red(i, 90, 75) < 5], [true, true])
+  same("reflect", [red(i, 25, 85) < 15, red(i, 49, 85) > 240, red(i, 75, 85) < 15], [true, true, true])
+  same("repeat", [red(i, 23, 95) < 25, red(i, 26, 95) > 230, red(i, 48, 95) < 25], [true, true, true])
+  yes("on a line", red(i, 62, 32) > 180 and red(i, 85, 55) < 5)
+  same("on one with no width", rgb(i, 50, 45), 0x00FF00)
+}
+same("gradients that are none", at("<linearGradient id='e'/><linearGradient id='f' href='#g'/><linearGradient id='g' href='#f'/><pattern id='p'/><rect width='30' height='30' fill='url(#e) red'/><rect x='40' width='30' height='30' fill='url(#f)'/>" +
+  "<rect y='40' width='30' height='30' fill='url(#p) red'/><rect x='40' y='40' width='30' height='30' fill='url(#p)'/>", [10 to 10, 50 to 10, 10 to 50, 50 to 50]), [null, null, "ff0000", null])
+same("a gradient of no length", at("<linearGradient id='l' x1='1' x2='1'><stop stop-color='red'/><stop offset='1' stop-color='lime'/></linearGradient><radialGradient id='z' r='0' href='#l'/><rect width='30' height='30' fill='url(#l)'/><rect x='40' width='30' height='30' fill='url(#z)'/>",
+  [10 to 10, 50 to 10]), ["00ff00", "00ff00"])
+// Pictures in pictures, and clips.
+same("one in another", at("<svg x='10' y='10' width='40' height='40' viewBox='0 0 20 10'><rect width='20' height='10' fill='red'/><circle cx='10' cy='5' r='7' fill='blue'/></svg>" +
+  "<svg x='55' y='10' width='40' height='30' viewBox='0 0 20 10' preserveAspectRatio='xMinYMax slice'><rect width='20' height='10' fill='red'/><circle cx='10' cy='5' r='5' fill='blue'/></svg>" +
+  "<svg x='10' y='60' width='80' height='30' viewBox='0 0 10 10' preserveAspectRatio='none'><circle cx='5' cy='5' r='5'/></svg><svg x='90' y='90' width='5' height='5'><circle r='50%'/><rect width='99' height='99' fill='lime'/></svg>" +
+  "<svg x='60' y='92' width='5' height='5' overflow='visible'><rect width='20' height='4' fill='lime'/></svg>",
+  [12 to 25, 12 to 15, 30 to 18, 60 to 15, 85 to 15, 97 to 15, 20 to 75, 12 to 62, 92 to 92, 97 to 92, 75 to 94]), ["ff0000", null, "0000ff", "ff0000", "0000ff", null, "000000", null, "00ff00", null, "00ff00"])
+same("a symbol fills what there is", at("<symbol id='s' viewBox='0 0 10 10'><circle cx='5' cy='5' r='6' fill='currentColor'/></symbol><use href='#s' color='red'/><use href='#s' x='70' width='20' color='blue'/>", [50 to 4, 3 to 3, 80 to 50, 80 to 30]), ["ff0000", null, "0000ff", "ff0000"])
+same("clips", at("<clipPath id='c'><circle cx='30' cy='30' r='25'/><rect x='30' y='30' width='30' height='10'/></clipPath><rect width='70' height='70' fill='red' clip-path='url(#c)'/>" +
+  "<clipPath id='d' clipPathUnits='objectBoundingBox'><path d='M0 0L1 .5L0 1z'/></clipPath><g clip-path='url(#d)'><rect x='55' y='60' width='40' height='30' fill='blue'/></g><clipPath id='n'/><rect x='80' width='20' height='20' clip-path='url(#n)'/>" +
+  "<rect x='80' y='30' width='20' height='20' clip-path='url(#nothing)'/><clipPath id='u'><use href='#k' x='5'/></clipPath><rect id='k' y='80' width='10' height='10' fill='none'/><rect y='75' width='40' height='25' clip-path='url(#u)' fill='lime'/>",
+  [30 to 10, 8 to 8, 56 to 35, 56 to 45, 60 to 75, 90 to 62, 90 to 75, 90 to 10, 90 to 40, 10 to 85, 2 to 85, 10 to 78]), ["ff0000", null, "ff0000", null, "0000ff", null, "0000ff", null, "000000", "00ff00", null, null])
+{
+  val two = Image(4, 2, Color.red)
+  two[3, 0] = Color.blue
+  val data = "data:image/png;base64,${Base64.encode(two.encode(ImageFormat.png))}"
+  same("a picture inside", at("<image x='10' y='10' width='80' height='30' href='$data'/><image x='10' y='50' width='40' height='40' preserveAspectRatio='xMinYMin' xlink:href='$data'/><image href='file.png' width='9' height='9'/><image href='data:image/png;base64,AAAA' width='9' height='9'/>",
+    [30 to 25, 15 to 25, 86 to 25, 15 to 55, 15 to 75, 5 to 5]), ["ff0000", null, null, "ff0000", null, null])
+}
+// Markers on an arc's ends and not inside it, on every corner of a polygon, and none that are not asked for.
+{
+  val dot = "<marker id='o' markerUnits='userSpaceOnUse' markerWidth='6' markerHeight='6' refX='3' refY='3'><circle cx='3' cy='3' r='3' fill='red'/></marker>"
+  same("an arc is one piece", at(dot + "<path d='M10 50 A40 40 0 0 1 90 50 L90 90' fill='none' stroke='#000' marker-mid='url(#o)'/>", [50 to 12, 90 to 50, 10 to 50]), [null, "ff0000", null])
+  same("a polygon's", at(dot + "<polygon points='10,60 40,60 25,90' fill='none' marker='url(#o)'/><path d='M60 10h30' marker-start='none' stroke='#000'/>", [10 to 60, 40 to 60, 25 to 90, 60 to 12]), ["ff0000", "ff0000", "ff0000", null])
+  same("turned by degrees", at("<marker id='t' markerUnits='userSpaceOnUse' markerWidth='20' markerHeight='4' refY='2' orient='90'><rect width='20' height='4' fill='red'/></marker><path d='M10 10H50' stroke='#000' marker-end='url(#t)'/>", [50 to 25, 65 to 10]), ["ff0000", null])
+}
+// Text: its pieces, places, lines and spaces.
+{
+  val (i, texts) = drawn(svg("<g font-family='Arial'><text x='5' y='20' font-size='14'>Plain\n   <tspan fill='red' font-weight='bold'>bold</tspan> end </text><text x='50' y='40' font-size='10' text-anchor='middle'>mid</text><text x='95' y='55' font-size='10' text-anchor='end'>end</text>" +
+    "<text font-size='8' y='70'><tspan x='5'>one</tspan><tspan x='5' dy='10'>two  spaces</tspan></text><text x='50' y='90' font-size='8' xml:space='preserve'>a  b</text><text visibility='hidden'>no</text><text> </text></g>"), 400, 400)
+  same("lines of text", texts.map { it.text }, ["Plain bold end", "mid", "end", "one", "two spaces", "a  b", "no"])
+  val t = texts
+  same("where they are", [Math.round(t[0].x), Math.round(t[1].x + t[1].width / 2.0), Math.round(t[2].x + t[2].width), Math.round(t[4].y - t[3].y)], [20, 200, 380, 40])
+  yes("as high as their letters", t[0].y > 20 and t[0].y < 40 and t[0].height > 50 and t[0].height < 80)
+  var reds = 0
+  for (x in 0 ..< 400 step (quick ? 8 : 1)) { for (y in 30 ..< 82 step (quick ? 4 : 1)) { if (red(i, x, y) > 200 and inked(i, x, y)) { reds += 1 } } }
+  yes("in its colour", reds > (quick ? 3 : 100))
+  // As wide as they are drawn, at any size.
+  val ratio = drawn(svg("<text x='0' y='50' font-size='1' font-family='Arial'>What is written small</text>"), 1000, 1000).second[0].width / 1000.0
+  yes("spaced for the size they come out at: $ratio", ratio > 0.08 and ratio < 0.11)
+}
+{
+  fun rows(attrs : string, how : string = "") : Pair<int, int> {
+    val i = Svg.render(svg("<text x='10' y='50' font-size='20' font-family='Arial' $attrs>H</text>", how), 100, 100)
+    var first = -1
+    var last = -1
+    for (y in 0 ..< 100) { if (inkedIn(i, 0, y, 100, y + 1) > 0) { if (first < 0) { first = y }; last = y } }
+    return first to last
+  }
+  val plain = rows("")
+  yes("on its line", plain.second in 48 .. 50 and plain.first in 34 .. 37)
+  yes("about its line", rows("dominant-baseline='middle'").second in 53 .. 56 and rows("dominant-baseline='central'").first in 41 .. 44)
+  yes("under its line", rows("dominant-baseline='hanging'").first in 49 .. 53 and rows("dominant-baseline='text-after-edge'").second < 48)
+  same("drawn round", at("<text x='0' y='80' font-size='90' font-family='Arial' font-weight='bold' fill='none' stroke='red' stroke-width='2'>I</text>", [12 to 50]), [null])
+  yes("its outline", inkedIn(render("<text x='0' y='80' font-size='90' font-family='Arial' font-weight='bold' fill='none' stroke='red' stroke-width='2'>I</text>"), 0, 0, 100, 100) > 100)
+  yes("the line first", inkedIn(render("<text x='5' y='60' font-size='40' stroke='red' stroke-width='8' paint-order='stroke' fill='lime'>I</text>"), 0, 0, 100, 100) > 300)
+  same("over its line", at("<rect x='20' y='20' width='50' height='50' fill='lime' stroke='red' stroke-width='10' paint-order='stroke'/><rect x='20' y='80' width='50' height='10' fill='lime' stroke='red' stroke-width='6'/>", [22 to 40, 17 to 40, 22 to 85]), ["00ff00", "ff0000", "ff0000"])
+}
+{
+  // Text in what is see-through is where it is in the whole.
+  val t = drawn(svg("<g opacity='.5' transform='translate(20 20)'><text font-size='10' x='10' y='20'>a</text><text font-size='10' x='10' y='40' transform='rotate(90 10 40)'>bbb</text></g>")).second
+  same("in a group", [t.map { it.text }, Math.round(t[0].x), Math.round(t[0].y + t[0].height) in 41 .. 44, t[1].height > t[1].width], [["a", "bbb"], 30, true, true])
+}
+// Its size: its own before its viewBox's, one side alone in its shape, and a browser's otherwise.
+same("sizes", ["width='80' height='40' viewBox='0 0 10 10'", "width='80' viewBox='0 0 20 10'", "height='1in' viewBox='0 0 20 10'", "width='100%' height='50%' viewBox='0 0 20 10'", "", "width='7' height='3'", "viewBox='0 0 0 5'", "viewBox='1 2 3'"]
+  .map { val p = Svg.parse("<svg $it></svg>")!!; "${p.width} ${p.height}" }, ["80.0 40.0", "80.0 40.0", "192.0 96.0", "20.0 10.0", "300.0 150.0", "7.0 3.0", "300.0 150.0", "300.0 150.0"])
+same("its shape kept", [inkedIn(Svg.render("<svg viewBox='0 0 20 10'><rect width='20' height='10'/></svg>", 100, 100), 0, 0, 100, 100), inkedIn(Svg.render("<svg preserveAspectRatio='xMidYMin' viewBox='-5 -5 20 10'><rect x='-5' y='-5' width='20' height='10'/></svg>", 100, 100), 0, 0, 100, 50)], [5000, 5000])
+// Markup that is not good XML is read as in a page.
+same("not good XML", at("<g><rect width='30' height='30' fill=red><text>a & b</text></g></rect>", [10 to 10]), ["ff0000"])
+same("with a prefix", inkedIn(Svg.render("<svg:svg xmlns:svg='http://www.w3.org/2000/svg' viewBox='0 0 10 10'><svg:rect width='10' height='10'/></svg:svg>", 10, 10), 0, 0, 10, 10), 100)
+same("no picture", [Svg.parse("<html><svg/></html>"), Svg.parse("<p>a"), Svg.parse("<svg/>") == null], [null, null, false])
+// No picture takes for ever, or falls over.
+{
+  var uses = "<g id='a0'><rect width='9' height='9'/></g>"
+  for (i in 1 .. (quick ? 2 : 15)) { uses += "<g id='a$i'>" + "<use href='#a${i - 1}'/>".repeat(10) + "</g>" }
+  same("ten times ten times ten", inkedIn(render(uses.replace("<g id='a0'>", "<g id='a0' fill='red'>")), 0, 0, 100, 100) > 0, true)
+  same("very deep", inkedIn(render("<g>".repeat(quick ? 401 : 3000) + "<rect width='9' height='9'/>" + "</g>".repeat(quick ? 401 : 3000)), 0, 0, 100, 100), 0)
+  same("too many dashes", at("<path d='M0 50H100' stroke='#000' stroke-width='4' stroke-dasharray='.0001'/>", [50 to 50]), ["000000"])
+  same("numbers past all size", at("<path d='M0 0L1e300 1e300L5 1e999' stroke='red'/><rect width='1e300' height='5'/><circle r='1e12'/><rect width='9' height='9' transform='scale(1e200)'/><text x='1e300'>a</text><text font-size='1e30'>b</text><rect y='90' width='9' height='9'/>", [4 to 95]), ["000000"])
+  same("no size at all", [drawn(svg("<rect width='9' height='9' transform='scale(0)'/><g transform='scale(0)' clip-path='url(#c)' opacity='.5'><text>a</text></g><clipPath id='c'><rect width='9' height='9'/></clipPath>")).second.size, Svg.render(svg("<rect width='9' height='9'/>"), 1, 1).width], [0, 1])
+}
+
+// ---- The finer points ----
+
+fun ink(markup : string) : int => inkedIn(render(markup), 0, 0, 100, 100)
+fun picture(markup : string) : Bytes => render(markup).encode(ImageFormat.png)
+fun alike(what : string, a : string, b : string) => yes(what, picture(a) == picture(b))
+same("text before it", Svg.parse("x <svg/>"), null)
+alike("the longer transforms", "<rect width='9' height='9' transform='translateX(20) translateY(30) skewY(20)'/>", "<rect width='9' height='9' transform='matrix(1 0 0 1 20 30) matrix(1 .36397023 0 1 0 0)'/>")
+alike("an empty link", "<rect id='r' width='20' height='20'/><use href='' xlink:href='#r' x='50'/>", "<rect id='r' width='20' height='20'/><use href='#r' x='50'/>")
+alike("the first of two with one id", "<g id='a'/><rect id='a' width='20' height='20'/><use href='#a' x='50'/>", "<rect width='20' height='20'/>")
+{
+  // Where a picture stands in a box that is not its shape.
+  fun place(how : string, w : int, h : int) : string {
+    val i = Svg.render("<svg viewBox='0 0 10 10' preserveAspectRatio='$how'><rect width='10' height='10'/></svg>", w, h)
+    return [5, 50, 95].map { inked(i, w == 100 ? it : 10, h == 100 ? it : 10) ? "x" : "-" }.join("")
+  }
+  same("across", ["xMinYMid", "xMidYMid", "xMaxYMid"].map { place(it, 100, 20) }, ["x--", "-x-", "--x"])
+  same("down", ["xMidYMin", "xMidYMid", "xMidYMax meet"].map { place(it, 20, 100) }, ["x--", "-x-", "--x"])
+}
+// Styles.
+same("names set on an element", at("<g style='--c:red'><rect width='30' height='30' fill='var(--c)'/></g><rect x='50' width='30' height='30' fill='var(--c, blue)'/>", [9 to 9, 60 to 9]), ["ff0000", "0000ff"])
+same("a stroke that is none", at("<g stroke='red' stroke-width='9'><path d='M0 20H99' stroke='nonsense'/><path d='M0 60H99' stroke='none'/></g>", [50 to 20, 50 to 60]), ["ff0000", null])
+near("a line half there", render("<path d='M0 20H99' stroke='red' stroke-width='9' stroke-opacity='50%'/>")[50, 20], 255, 0, 0, 128)
+same("which is first", at("<rect x='20' y='20' width='50' height='50' fill='lime' stroke='red' stroke-width='10' paint-order='fill stroke'/>", [22 to 40]), ["ff0000"])
+same("a clip's own rule", at("<clipPath id='c'><path d='M0 0H90V90H0Z M20 20H60V60H20Z' clip-rule='evenodd'/></clipPath><rect width='99' height='99' clip-path='url(#c)'/>", [10 to 10, 40 to 40]), ["000000", null])
+same("a clip's hidden part", at("<clipPath id='c'><rect width='30' height='30'/><rect x='50' width='30' height='30' display='none'/></clipPath><rect width='99' height='99' clip-path='url(#c)'/>", [10 to 10, 60 to 10]), ["000000", null])
+same("cut in the shape's own box, its line not counted", at("<clipPath id='c' clipPathUnits='objectBoundingBox'><rect width='.5' height='1'/></clipPath><rect x='20' y='20' width='40' height='40' stroke='red' stroke-width='20' clip-path='url(#c)'/>", [38 to 40, 42 to 40, 15 to 40, 22 to 15]), ["000000", null, null, null])
+alike("a transform in a style", "<rect width='9' height='9' style='transform:translate(30px,20px)'/>", "<rect x='30' y='20' width='9' height='9'/>")
+{
+  val bold = ink("<text y='50' font-size='30' font-weight='700'>Hill</text>")
+  same("weights", [ink("<text y='50' font-size='30' font-weight='bold'>Hill</text>") == bold, ink("<text y='50' font-size='30' font-weight='500'>Hill</text>") < bold], [true, true])
+  alike("a font in one", "<text y='50' style='font:italic bold 30px Arial'>Hill</text>", "<text y='50' font-size='30' font-style='oblique' font-weight='bold' font-family='Arial'>Hill</text>")
+  yes("slanted", picture("<text y='50' font-style='italic'>Hill</text>") != picture("<text y='50'>Hill</text>"))
+  same("spaces kept by a style", drawn(svg("<text y='50' style='white-space:pre'>a   b</text>")).second[0].text, "a   b")
+}
+alike("lengths by the font's size, whichever is first", "<path d='M0 50H90' style='stroke-width:1em;stroke:red;font-size:20px'/>", "<path d='M0 50H90' stroke='red' stroke-width='20'/>")
+same("a share of a picture not square", inkedIn(Svg.render("<svg viewBox='0 0 200 100'><circle cx='100' cy='50' r='10%'/></svg>", 200, 100), 80, 50, 120, 51), 32)
+alike("round ends of a line of no length", "<path d='M50 50h0' stroke='#000' stroke-width='40' stroke-linecap='round'/>", "<path d='M50 50L50 50' stroke='#000' stroke-width='40' stroke-linecap='round'/>")
+yes("and there", ink("<path d='M50 50z' stroke='#000' stroke-width='40' stroke-linecap='round'/>") > 1200)
+same("the point of a corner, in a group", at("<g opacity='.9'><path d='M10 90 L50 40 L90 90' fill='red' stroke='#000' stroke-width='30' stroke-miterlimit='10'/></g>", [50 to 19]), ["000000"])
+same("rx alone rounds", at("<rect width='40' height='40' rx='20'/>", [2 to 2, 20 to 2]), [null, "000000"])
+same("a polygon's last side", at("<polygon points='10,10 90,10 90,90' fill='none' stroke='red' stroke-width='6'/><polyline points='10,20 10,90 80,90' fill='none' stroke='blue' stroke-width='6'/>", [60 to 60, 40 to 50]), ["ff0000", null])
+same("a link's shapes", at("<a href='https://example.com'><rect width='30' height='30'/></a>", [9 to 9]), ["000000"])
+same("the whole of it", [inkedIn(render("<rect width='99' height='99'/>", " display='none'"), 0, 0, 100, 100), render("<rect width='99' height='99'/>", " opacity='.5'")[50, 50].alpha.toInt()], [0, 128])
+{
+  // Lines at another size, turned over, and stretched one way.
+  val i = Svg.render(svg("<path d='M10 10H90' stroke='red' stroke-width='6' stroke-dasharray='20 10' stroke-dashoffset='5'/><path d='M0 5V45' transform='translate(20 40) scale(4 1)' stroke='lime' stroke-width='4'/>" +
+    "<path d='M50 0H90' transform='translate(0 60) scale(1 -2)' stroke='blue' stroke-width='4'/>"), 200, 200)
+  same("lines at twice the size", [[21, 20], [48, 20], [52, 20], [68, 20], [72, 20], [30, 15], [30, 25], [30, 13], [30, 27]].map { inked(i, it[0], it[1]) }, [true, true, false, false, true, true, true, false, false])
+  same("stretched", [[40, 100], [54, 100], [26, 100], [58, 100], [140, 120], [140, 113], [140, 127], [140, 110]].map { inked(i, it[0], it[1]) }, [true, true, true, false, true, true, true, false])
+}
+// Gradients.
+same("a stop's colour by its gradient's", at("<linearGradient id='g' color='red'><stop stop-color='currentColor'/></linearGradient><rect width='30' height='30' fill='url(#g)'/>", [9 to 9]), ["ff0000"])
+{
+  val i = render("<radialGradient id='g'><stop stop-color='red'/><stop offset='1' stop-color='red'/><stop offset='1' stop-color='lime'/></radialGradient><rect width='100' height='100' fill='url(#g)'/>")
+  same("two at the end", [rgb(i, 50, 10), rgb(i, 3, 3)], [0xFF0000, 0x00FF00])
+  val f = render("<radialGradient id='f' fy='.1'><stop stop-color='white'/><stop offset='1'/></radialGradient><rect width='100' height='100' fill='url(#f)'/>")
+  val h = render("<radialGradient id='h' cy='.1'><stop stop-color='white'/><stop offset='1'/></radialGradient><rect width='100' height='100' fill='url(#h)'/>")
+  yes("no focus but its middle", red(h, 50, 10) > 230 and red(h, 50, 50) < 80)
+  yes("fy alone", red(f, 50, 10) > 230 and red(f, 50, 50) < 200)
+  same("one squeezed to nothing", ink("<linearGradient id='g' gradientTransform='scale(0)'><stop/><stop offset='1'/></linearGradient><rect width='99' height='99' fill='url(#g)'/>"), 0)
+}
+// Pictures and symbols.
+same("shares inside another's units", at("<svg width='100' height='100' viewBox='0 0 10 10'><rect width='50%' height='50%'/></svg>", [40 to 40, 60 to 40, 40 to 60]), ["000000", null, null])
+same("in what has no size", ink("<g transform='scale(0)'><svg width='9' height='9' viewBox='0 0 5 5'><rect width='99' height='99'/></svg></g>"), 0)
+same("a use's size for an <svg>", at("<defs><svg id='s' width='10' height='10' viewBox='0 0 10 10'><rect width='10' height='10'/></svg></defs><use href='#s' width='80' height='80'/><use href='#s' x='90' y='90'/>", [70 to 70, 85 to 85, 95 to 95]), ["000000", null, "000000"])
+near("a symbol half there", render("<symbol id='s' opacity='.5'><rect width='50' height='50'/></symbol><use href='#s'/>")[20, 20], 0, 0, 0, 128)
+{
+  val red = "data:image/png;base64,${Base64.encode(Image(20, 10, Color.red).encode(ImageFormat.png))}"
+  same("a picture's own size, its shape, and hidden", at("<image href='$red'/><image x='40' width='40' href='$red'/><image x='40' y='40' height='40' href='$red'/><image y='40' visibility='hidden' width='20' height='20' href='$red'/>",
+    [19 to 9, 21 to 9, 79 to 19, 60 to 22, 98 to 79, 99 to 82, 5 to 45]), ["ff0000", null, "ff0000", null, "ff0000", null, null])
+}
+// Markers.
+{
+  val m = "<marker id='m' markerWidth='4' markerHeight='4' refX='2' refY='2'><rect width='4' height='4' fill='red'/><path d='M0 1H1V2' marker-end='url(#m)' marker-start='url(#m)'/></marker>"
+  same("one that uses itself, and one handed down", at(m, [50 to 50], " marker-end='url(#m)'"), [null])
+  same("not on another's own", at(m + "<path d='M10 50H50' stroke='#000' stroke-width='2' marker-end='url(#m)'/>", [53 to 53, 58 to 50]), ["ff0000", null])
+  val plain = "<marker id='u' markerUnits='userSpaceOnUse' markerWidth='6' markerHeight='6' refX='3' refY='3'><rect width='6' height='6' fill='context-fill'/></marker>"
+  same("in the picture's units, in the shape's fill", at(plain + "<path d='M10 50H50' stroke='#000' fill='lime' stroke-width='4' marker-end='url(#u)'/>", [52 to 47, 55 to 50]), ["00ff00", null])
+  same("its colour", at(plain.replace("context-fill", "context-stroke") + "<path d='M10 50H50' color='blue' stroke='currentColor' marker-end='url(#u)'/>", [52 to 48]), ["0000ff"])
+  same("none handed down", at(plain + "<g marker-start='url(#u)' marker-end='url(#u)' fill='red'><path d='M10 50H50'/><path d='M10 70H50' marker-start='none' marker-end='none'/></g>", [10 to 50, 50 to 50, 10 to 70, 50 to 70, 46 to 70]), ["ff0000", "ff0000", null, null, null])
+  same("a plain arrowhead in the line's colour", at("<path d='M10 50H80' stroke='red' stroke-width='4' marker-end='arrow'/>", [70 to 53]), ["ff0000"])
+}
+// Text.
+{
+  fun boxes(body : string) : List<SvgText> => drawn(svg(body), 1000, 1000).second
+  val a = boxes("<text y='50'>ab</text>")[0]
+  same("a step to the side", [Math.round(boxes("<text y='50' dx='10'>ab</text>")[0].x), Math.round(boxes("<text y='50'>ab<tspan dx='10'>ab</tspan></text>")[0].width - 2 * a.width)], [100, 100])
+  same("one step, not two", Math.round(boxes("<text y='50'><tspan dx='10'>ab</tspan>ab</text>")[0].width - 2 * a.width), 0)
+  same("a place ends a step", Math.round(boxes("<text y='50'><tspan dx='10'/><tspan x='20'>ab</tspan></text>")[0].x), 200)
+  same("no space at an end", [boxes("<text y='50'>ab </text>")[0].width, boxes("<text y='50'>ab<tspan> </tspan></text>")[0].width], [a.width, a.width])
+  same("nor at a place", boxes("<text y='50'>ab<tspan x='50'> ab</tspan></text>")[1].width, a.width)
+  same("each by its own anchor", boxes("<text y='50'>ab<tspan x='50' text-anchor='end'>ab</tspan></text>").map { Math.round(it.x) }, [0, 500 - Math.round(a.width)])
+  same("a link in it, and what is not shown", boxes("<text y='50'>a<a href='x'>b</a><tspan display='none'>c</tspan><title>d</title></text>").map { it.text }, ["ab"])
+  same("only spaces", boxes("<text y='50' xml:space='preserve'>   </text>").size, 0)
+  same("hidden, it takes its room", [ink("<text y='50' visibility='hidden'>ab</text>"), Math.round(boxes("<text y='50'>ab<tspan visibility='hidden'>ab</tspan></text>")[0].width - 2 * a.width)], [0, 0])
+  same("of no size", drawn(svg("<text y='50' transform='scale(0)'>ab</text>")).second.size, 0)
+  same("dashes of nothing", ink("<text y='50' stroke='red' stroke-dasharray='0 0'>ab</text>") > 0, true)
+  // The line over the letter, unless it is asked for under it.
+  val over = render("<text x='0' y='95' font-size='100' font-weight='bold' fill='lime' stroke='red' stroke-width='6'>I</text>")
+  val under = render("<text x='0' y='95' font-size='100' font-weight='bold' fill='lime' stroke='red' stroke-width='6' paint-order='stroke'>I</text>")
+  fun greens(i : Image) : int { var n = 0; for (y in 0 .. 99) { for (x in 0 .. 99) { if (rgb(i, x, y) == 0x00FF00 and inked(i, x, y)) { n += 1 } } }; return n }
+  yes("the line over it", greens(over) > 100 and greens(under) > greens(over) + 200)
+  val text = "What is written small, and drawn large"
+  val wide = drawn(svg("<text y='50' font-size='.5' font-family='Arial'>$text</text>"), 10000, 10000).second[0].width
+  yes("spaced for the size it is drawn at", Math.abs(wide / Font("Arial", 50).width(text) - 1.0) < 0.002)
+}
+
+// ---- The widget ----
+
+{
+  // Drawn at the pixels of a denser screen, and picked in units.
+  val v = SvgView(words)
+  val c = Component(v)
+  val i = c.renderToImage(200, 100, 2.0)
+  same("on a denser screen", [i.width, v.textRuns()], [400, ["alpha", "beta"]])
+  c.dispatch(Event.Click(20, 15))
+  same("picked there", v.selectedText(), "alpha")
+  same("no picture is 100 by 100", [Component(SvgView("none")).prefSize(), SvgView("none").heightForWidth(50), Component(SvgView("none")).record(50, 50).size], [Size(100, 100), 50, 0])
+  yes("the same variables again draw nothing anew", { v.themeVars = {:}; c.dispatch(Event.Click(20, 15)); c.renderToImage(200, 100, 2.0); v.selectedText() == "alpha" }())
+}
+{
+  val v = SvgView(words)
+  val c = Component(v)
+  c.renderToImage(200, 100)
+  yes("another scale is drawn anew", c.renderToImage(200, 100, 3.0) == Component(SvgView(words)).renderToImage(200, 100, 3.0))
+  c.dispatch(Event.Click(15, 57))
+  same("in units, at three pixels each", v.selectedText(), "beta")
+  v.svg = words
+  c.renderToImage(200, 100, 3.0)
+  same("the same markup again changes nothing", v.selectedText(), "beta")
+  same("text on text: the one on top", { val w = SvgView("<svg viewBox='0 0 100 50'><text y='30'>under</text><text y='30'>over</text></svg>"); val d = Component(w); d.record(100, 50); d.dispatch(Event.Click(5, 25)); w.selectedText() }(), "over")
+}
+{
+  // What changes it has it painted again.
+  val v = SvgView("<svg viewBox='0 0 100 50'><rect width='99' height='50' fill='var(--fg)'/><text y='30'>text</text></svg>")
+  val c = Component(v)
+  var before = c.renderFrame(100, 50)
+  same("nothing done", c.renderFrame(100, 50) == before, true)
+  for ((what, f) in ["a pick" to { c.dispatch(Event.Click(5, 25)) }, "a click on nothing" to { c.dispatch(Event.Click(90, 5)) }, "the page's colours" to { v.themeVars = {"--fg": "#abcdef"} }, "a failure" to { v.failure = "no" },
+                     "new markup" to { v.svg = "<svg viewBox='0 0 100 50'><rect width='50' height='50'/></svg>" }]) {
+    f()
+    val now = c.renderFrame(100, 50)
+    yes("painted again: $what", now != before)
+    before = now
+  }
+  var asked = 0
+  val hook = { asked += 1 }
+  Jade.onRepaintNeeded(hook)
+  v.failure = "another"
+  yes("a failure asks for it too", asked > 0)
+  Jade.removeRepaintHook(hook)
+  val g = grid { row { cell(c) } }
+  val size = g.prefSize()
+  v.svg = "<svg viewBox='0 0 300 200'/>"
+  yes("and what it is in, laid out again", size != g.prefSize())
+}
+same("an icon that is none", { try { ToolbarIcons.svg("nothing"); "" } catch (e : IllegalArgumentException) { e.message } }(), "there is no icon named 'nothing'")
+same("twelve icons", ToolbarIcons.names.size, 12)
+
+println("svg: $checks checks,", failed)   // expect: svg: 213 checks, []

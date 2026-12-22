@@ -88,7 +88,9 @@ class __Stroker(val stroke : Stroke, val pixels : float, val out : Path) {
   }
 
   // Lines through the points: a band for each piece, a join at each point between two, and caps
-  // at the ends of an open one.
+  // at the ends of an open one. Between the pieces of a curve, whose turns are too small to show
+  // the difference, the gap on the outside of the turn is cut across, as a part of the band: a
+  // long line is mostly these, so they go straight into the path.
   private fun line(points : view List<float>, corners : view List<bool>, closed : bool) {
     val n = corners.size
     if (n == 0) { return }
@@ -96,18 +98,73 @@ class __Stroker(val stroke : Stroke, val pixels : float, val out : Path) {
       dot(points[0], points[1], 1.0, 0.0)
       return
     }
+    val h = half
+    val verbs = out.verbs
+    val coords = out.coords
     val bands = closed ? n : n - 1
+    val joins = closed ? n : n - 2        // how many of them end in one
+    var x0 = points[0]
+    var y0 = points[1]
+    var x1 = points[2]
+    var y1 = points[3]
+    // This piece's way and length, and the next one's.
+    var length = Math.sqrt((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0))
+    var dx = length > 0.0 ? (x1 - x0) / length : 0.0
+    var dy = length > 0.0 ? (y1 - y0) / length : 0.0
     for (i in 0 ..< bands) {
-      val j = (i + 1) % n
-      band(points[2 * i], points[2 * i + 1], points[2 * j], points[2 * j + 1])
-    }
-    // Joins: at every point of a closed contour, between the ends of an open one.
-    val from = closed ? 0 : 1
-    val to = closed ? n : n - 1
-    for (i in from ..< to) {
-      val p = (i + n - 1) % n
-      val q = (i + 1) % n
-      join(points[2 * p], points[2 * p + 1], points[2 * i], points[2 * i + 1], points[2 * q], points[2 * q + 1], corners[i])
+      var x2 = x1
+      var y2 = y1
+      if (i < joins) {
+        val k = 2 * (i + 2 < n ? i + 2 : i + 2 - n)
+        x2 = points[k]
+        y2 = points[k + 1]
+      }
+      val next = Math.sqrt((x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1))
+      val ex = next > 0.0 ? (x2 - x1) / next : 0.0
+      val ey = next > 0.0 ? (y2 - y1) / next : 0.0
+      if (length > 0.0) {
+        val nx = -dy * h
+        val ny = dx * h
+        val corner = corners[i + 1 < n ? i + 1 : 0]
+        val turn = corner ? 0.0 : dx * ey - dy * ex
+        verbs.add(0)
+        coords.add(x0 - nx)
+        coords.add(y0 - ny)
+        verbs.add(1)
+        coords.add(x1 - nx)
+        coords.add(y1 - ny)
+        if (turn > 1e-12) {
+          verbs.add(1)
+          coords.add(x1 + ey * h)
+          coords.add(y1 - ex * h)
+          verbs.add(1)
+          coords.add(x1)
+          coords.add(y1)
+        } else if (turn < -1e-12) {
+          verbs.add(1)
+          coords.add(x1)
+          coords.add(y1)
+          verbs.add(1)
+          coords.add(x1 - ey * h)
+          coords.add(y1 + ex * h)
+        }
+        verbs.add(1)
+        coords.add(x1 + nx)
+        coords.add(y1 + ny)
+        verbs.add(1)
+        coords.add(x0 + nx)
+        coords.add(y0 + ny)
+        verbs.add(4)
+        out.beganAt(x0 - nx, y0 - ny)
+        if (corner) { join(x0, y0, x1, y1, x2, y2) }
+      }
+      x0 = x1
+      y0 = y1
+      x1 = x2
+      y1 = y2
+      length = next
+      dx = ex
+      dy = ey
     }
     if (!closed) {
       cap(points[0], points[1], points[2], points[3])
@@ -126,19 +183,9 @@ class __Stroker(val stroke : Stroke, val pixels : float, val out : Path) {
     }
   }
 
-  // The band of a straight piece from (x0, y0) to (x1, y1).
-  private fun band(x0 : float, y0 : float, x1 : float, y1 : float) {
-    val length = Math.hypot(x1 - x0, y1 - y0)
-    if (length == 0.0) { return }
-    val nx = -(y1 - y0) / length * half
-    val ny = (x1 - x0) / length * half
-    polygon([x0 + nx, y0 + ny, x1 + nx, y1 + ny, x1 - nx, y1 - ny, x0 - nx, y0 - ny])
-  }
-
-  // Where the piece from (ax, ay) to (px, py) meets the one on to (bx, by): the gap on the
-  // outside of the turn filled by the stroke's join at a corner of the path, and cut across
-  // between the pieces of a curve, whose turns are too small to show the difference.
-  private fun join(ax : float, ay : float, px : float, py : float, bx : float, by : float, corner : bool) {
+  // At a corner of the path, where the piece from (ax, ay) to (px, py) meets the one on to
+  // (bx, by): the gap on the outside of the turn filled by the stroke's join.
+  private fun join(ax : float, ay : float, px : float, py : float, bx : float, by : float) {
     val l1 = Math.hypot(px - ax, py - ay)
     val l2 = Math.hypot(bx - px, by - py)
     if (l1 == 0.0 or l2 == 0.0) { return }
@@ -155,7 +202,7 @@ class __Stroker(val stroke : Stroke, val pixels : float, val out : Path) {
     val ay2 = py + d1x * half * side
     val bx2 = px - d2y * half * side
     val by2 = py + d2x * half * side
-    val kind = corner ? stroke.join : LineJoin.bevel
+    val kind = stroke.join
     if (kind == LineJoin.round) {
       disc(px, py)
       return

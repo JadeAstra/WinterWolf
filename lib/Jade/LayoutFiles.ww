@@ -1,0 +1,413 @@
+// A grid laid out by a file beside the program instead of by its code, so that a window can be
+// rearranged and restyled without touching the program; and the file of commands that writes
+// such files and checks them. (JadeUI: Overrides.kt, Commands.kt.)
+//
+//   Jade.overrideRoot = FilePath("jade")       // before the windows are made
+//   grid("login") { row { cell(label("Name:")); cell(name.withId("name")) } }
+//
+// is then laid out by jade/login.ovr, if it is there:
+//
+//   <view id="login" insets="8" hgap="6">
+//     <row><cell><ref id="name" prefw="200"/></cell></row>
+//     <row><cell><label>Your name, as on your card</label></cell></row>
+//   </view>
+//
+// <ref id> is a component the code made, by its id, or by "#3" the third the code put in the
+// grid; <label> is words of the file's own and <spacer w h> room. A <cell> may have col, colspan,
+// rowspan, fill (h, v, both), anchor (n, s, e, w, nw, ne, sw, se), weightx and weighty, as
+// GridPane.add has them; what is in it bg and fg ("#RRGGBB"), and prefw, prefh, minw, minh, maxw
+// and maxh. A component the file does not place is not shown. A file that cannot be read changes
+// nothing: the code's layout stands, and the `check` command says what is wrong with it.
+//
+// The file `commands` in the same folder is read once, when the first grid is laid out: a command
+// to a line, for the grids there are by then, and each is taken out once done. `export` writes a
+// file for every named grid that has none, as the code lays it out; `check` notes in those there
+// are what is wrong with them.
+
+private const mostTracks = 4096          // a column or a span further than that is held to it
+
+// How a component looked before a file restyled it.
+private class Before(val component : Component) {
+  val background = component.background
+  val foreground = component.foreground
+  val least = component.minSizeOverride
+  val liked = component.prefSizeOverride
+  val most = component.maxSizeOverride
+  fun restore() {
+    component.background = background
+    component.foreground = foreground
+    component.minSizeOverride = least
+    component.prefSizeOverride = liked
+    component.maxSizeOverride = most
+  }
+}
+
+// What a grid knows of the file written for it: the layout in it, and which state of the file
+// that was read from.
+internal class LayoutFile(private val grid : GridPane) {
+  private var layout : ResolvedLayout? = null
+  private var state : string? = null     // the file read last: which, when it was changed, how large
+  private var folder : FilePath? = null
+  private var looked = float.negativeInfinity
+  private var restyled : List<Before> = []
+
+  // The layout written for the grid, or null where its own stands. With `look` the file is looked
+  // at again, though not more than twice a second; without, what was read last stands (nothing,
+  // before the grid is first laid out). `changed` hears when it is another than before.
+  fun current(look : bool, changed : () -> unit) : ResolvedLayout? {
+    if (!look) { return layout }
+    val root = Jade.overrideRoot
+    val id = grid.viewId
+    if (root == null or id == null) {
+      if (state != null) {
+        forget()
+        changed()
+      }
+      return null
+    }
+    val now = clock()
+    if (state != null and root == folder and now - looked < 0.5) { return layout }
+    looked = now
+    folder = root
+    LayoutCommands.runOnce(root)
+    val file = root.resolve("$id.ovr")
+    val found = stateOf(file)
+    if (found == state) { return layout }
+    val first = state == null
+    forget()
+    state = found
+    layout = read(file)
+    if (!first or layout != null) { changed() }
+    return layout
+  }
+
+  // Forgets what was read, and puts the components back as the code had them.
+  fun forget() {
+    for (before in restyled) { before.restore() }
+    restyled = []
+    layout = null
+    state = null
+  }
+
+  private fun stateOf(file : FilePath) : string {
+    try {
+      if (!file.isFile()) { return "$file" }
+      val info = file.info()
+      return "$file ${info.lastModified} ${info.size}"
+    } catch (e : IOException) {
+      return "$file"
+    }
+  }
+
+  private fun read(file : FilePath) : ResolvedLayout? {
+    if (!file.isFile()) { return null }
+    try {
+      val made = build(Xml.parse(file.readText()).root)
+      if (made.cells.isNotEmpty()) { return made }
+    } catch (e : XmlException) {
+      // half written, or by hand and wrong: the check command says where
+    } catch (e : IOException) {
+      // gone, or not to be read
+    }
+    return null
+  }
+
+  private fun build(tag : XmlElement) : ResolvedLayout {
+    val left = LayoutFiles.named(grid)    // those not yet placed: a component is in one place only
+    val cells : List<GridPane.Cell> = []
+    var row = 0
+    for (rowTag in LayoutFiles.inside(tag, "row")) {
+      var col = 0
+      for (cellTag in LayoutFiles.inside(rowTag, "cell")) {
+        val given = LayoutFiles.whole(cellTag.attr("col"))
+        val across = (LayoutFiles.whole(cellTag.attr("colspan")) ?: 1).coerceIn(1, mostTracks)
+        val down = (LayoutFiles.whole(cellTag.attr("rowspan")) ?: 1).coerceIn(1, mostTracks)
+        if (given != null) { col = given.coerceIn(0, mostTracks) }
+        else { col = Math.min(LayoutFiles.freeFrom(cells, row, col), mostTracks) }
+        val inside = cellTag.elements().firstOrNull()
+        val component = LayoutFiles.component(inside, left)
+        if (inside != null) { restyle(component, inside) }
+        cells.add(GridPane.Cell(component, row, col, down, across, LayoutFiles.fillOf(cellTag.attr("fill")), LayoutFiles.anchorOf(cellTag.attr("anchor")),
+                                LayoutFiles.weight(cellTag.attr("weightx")), LayoutFiles.weight(cellTag.attr("weighty"))))
+        col += across
+      }
+      row += 1
+    }
+    return ResolvedLayout(cells, LayoutFiles.insetsOf(tag.attr("insets")), LayoutFiles.whole(tag.attr("hgap")) ?: 0, LayoutFiles.whole(tag.attr("vgap")) ?: 0)
+  }
+
+  private fun restyle(component : Component, tag : XmlElement) {
+    restyled.add(Before(component))
+    val background = LayoutFiles.colorOf(tag.attr("bg"))
+    val foreground = LayoutFiles.colorOf(tag.attr("fg"))
+    if (background != null) { component.background = background }
+    if (foreground != null) { component.foreground = foreground }
+    component.prefSizeOverride = sized(tag, "pref", component.prefSize()) ?: component.prefSizeOverride
+    component.minSizeOverride = sized(tag, "min", component.minSize()) ?: component.minSizeOverride
+    component.maxSizeOverride = sized(tag, "max", component.maxSize()) ?: component.maxSizeOverride
+  }
+  // The size the attributes `which`w and `which`h give, the one left out as it is now; null where
+  // neither is given.
+  private fun sized(tag : XmlElement, which : string, now : Size) : Size? {
+    val w = LayoutFiles.whole(tag.attr(which + "w"))
+    val h = LayoutFiles.whole(tag.attr(which + "h"))
+    return w == null and h == null ? null : Size(w ?: now.width, h ?: now.height)
+  }
+}
+
+internal object LayoutFiles {
+  // What each of a grid's components is called in its file: by its id, and by its place among
+  // those the code put in ("#1" the first).
+  fun named(grid : GridPane) : Map<string, Component> {
+    val names : Map<string, Component> = {:}
+    for ((i, child) in grid.children.withIndex()) {
+      names["#${i + 1}"] = child
+      val id = child.id
+      if (id != null and !(id in names.keys)) { names[id] = child }
+    }
+    return names
+  }
+
+  // Takes one of them out by a name it has, and its other name with it; null if there is none.
+  fun take(left : Map<string, Component>, name : string) : Component? {
+    val found = left[name]
+    if (found != null) {
+      for (other in left.keys.toList()) {
+        if (left[other] === found) { left.remove(other) }
+      }
+    }
+    return found
+  }
+
+  // What a cell's tag stands for; `left` has the components not placed yet.
+  fun component(tag : XmlElement?, left : Map<string, Component>) : Component {
+    if (tag == null) { return Component(Spacer()) }
+    when (tag.name.lower()) {
+      "ref" -> {
+        val id = tag.attr("id") ?: ""
+        return take(left, id) ?: label("«$id»")
+      }
+      "label" -> return label(tag.text.trim())
+      "spacer" -> return Component(Spacer(whole(tag.attr("w")) ?: 0, whole(tag.attr("h")) ?: 0))
+      else -> return label("?${tag.name}")
+    }
+  }
+
+  // The elements in one, of a name in capitals or not.
+  fun inside(tag : XmlElement, name : string) : List<XmlElement> => tag.elements().filter { it.name.lower() == name }
+
+  // The first column from `col` on that none of the cells so far covers in that row.
+  fun freeFrom(cells : view List<GridPane.Cell>, row : int, col : int) : int {
+    var at = col
+    var moved = true
+    while (moved) {
+      moved = false
+      for (c in cells) {
+        if (row >= c.row and row < c.row + c.rowSpan and at >= c.col and at < c.col + c.colSpan) {
+          at = c.col + c.colSpan
+          moved = true
+        }
+      }
+    }
+    return at
+  }
+
+  fun whole(text : string?) : int? => text?.trim()?.toIntOrNull()
+  fun weight(text : string?) : float {
+    val w = text?.trim()?.toFloatOrNull() ?: 0.0
+    return w.isFinite() and w > 0 ? w : 0.0
+  }
+  // One number for all four sides, or four: top, left, bottom, right.
+  fun insetsOf(text : string?) : Insets {
+    val sides = (text ?: "").replace(',', ' ').split().map { whole(it) }
+    if (sides.any { it == null }) { return Insets(0, 0, 0, 0) }
+    val given = sides.map { it as int }
+    if (given.size == 1) { return Insets(given[0], given[0], given[0], given[0]) }
+    return given.size == 4 ? Insets(given[0], given[1], given[2], given[3]) : Insets(0, 0, 0, 0)
+  }
+  fun fillOf(text : string?) : Fill {
+    return when ((text ?: "").trim().lower()) {
+      "h", "horizontal" -> Fill.horizontal
+      "v", "vertical" -> Fill.vertical
+      "both" -> Fill.both
+      else -> Fill.none
+    }
+  }
+  fun anchorOf(text : string?) : Anchor {
+    return when ((text ?: "").trim().lower()) {
+      "n", "north" -> Anchor.north
+      "s", "south" -> Anchor.south
+      "e", "east" -> Anchor.east
+      "w", "west" -> Anchor.west
+      "nw", "northwest" -> Anchor.northwest
+      "ne", "northeast" -> Anchor.northeast
+      "sw", "southwest" -> Anchor.southwest
+      "se", "southeast" -> Anchor.southeast
+      else -> Anchor.center
+    }
+  }
+  // "#RRGGBB" or "#RGB", the # left out or not.
+  fun colorOf(text : string?) : Color? {
+    var digits = (text ?: "").trim().removePrefix("#")
+    if (digits.size == 3) { digits = digits.map { "$it$it" }.join("") }
+    if (digits.size != 6) { return null }
+    val rgb = digits.toIntOrNull(16)
+    return rgb == null or rgb < 0 ? null : Color(rgb)
+  }
+
+  // ---- Writing one ----
+
+  // The grid as its code lays it out, for a file that then changes nothing until it is edited.
+  // Every component is there by name, one with no id by its place, with what it is beside it.
+  fun written(grid : GridPane) : string {
+    val out = StringBuilder()
+    out.append("<view id=\"").append(escaped(grid.viewId ?: "")).append("\"")
+    val i = grid.insets
+    if (i != Insets(0, 0, 0, 0)) { out.append(" insets=\"${i.top},${i.left},${i.bottom},${i.right}\"") }
+    if (grid.hgap != 0) { out.append(" hgap=\"${grid.hgap}\"") }
+    if (grid.vgap != 0) { out.append(" vgap=\"${grid.vgap}\"") }
+    out.append(">\n")
+    val places = grid.cells.withIndex().toList()
+    for (row in 0 ..< GridPane.numRows(grid.cells)) {
+      val inRow = places.filter { it.value.row == row }.sortedBy { it.value.col }
+      if (inRow.isEmpty()) {
+        out.append("  <row/>\n")
+        continue
+      }
+      out.append("  <row>\n")
+      for (at in inRow) {
+        val cell = at.value
+        out.append("    <cell col=\"${cell.col}\"")
+        if (cell.colSpan != 1) { out.append(" colspan=\"${cell.colSpan}\"") }
+        if (cell.rowSpan != 1) { out.append(" rowspan=\"${cell.rowSpan}\"") }
+        if (cell.fill != Fill.none) { out.append(" fill=\"${cell.fill.name}\"") }
+        if (cell.anchor != Anchor.center) { out.append(" anchor=\"${cell.anchor.name}\"") }
+        if (cell.weightX != 0) { out.append(" weightx=\"${cell.weightX}\"") }
+        if (cell.weightY != 0) { out.append(" weighty=\"${cell.weightY}\"") }
+        val id = cell.component.id
+        if (id != null and grid.children.first { it.id == id } === cell.component) { out.append("><ref id=\"").append(escaped(id)).append("\"/></cell>\n") }
+        else { out.append("><ref id=\"#${at.index + 1}\"/></cell> <!-- ").append(inComment(described(cell.component))).append(" -->\n") }
+      }
+      out.append("  </row>\n")
+    }
+    out.append("</view>\n")
+    return out.toString()
+  }
+  private fun escaped(text : string) : string => text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+  // What a component is, for someone reading the file: its class, and its words where it has any.
+  fun described(component : Component) : string {
+    val c = component.content
+    val words = c is Label ? c.text : (c is Button ? c.text : "")
+    return c#.name + (words.isBlank() ? "" : " \"${words.lines()[0]}\"")
+  }
+  // Text for inside a comment, which may hold no two hyphens together.
+  fun inComment(text : string) : string => text.replace("--", "- -").replace("--", "- -")
+}
+
+// The file `commands` of a layout folder.
+internal object LayoutCommands {
+  private const header = """# jade commands: one to a line. Each is done once, when the program starts, and then taken out.
+# export [overwrite] [comment-differences]
+#   Writes <grid's id>.ovr files that say what the code does. By itself: only for grids that
+#   have none yet. overwrite: in place of those there are, too. comment-differences: notes in
+#   those there are how they differ from the code, and still writes the missing ones.
+# check
+#   Notes in the .ovr files there are what is wrong with them: XML that cannot be read, a <ref>
+#   to nothing or to one component twice, components that are not placed (and so not shown), and
+#   components pressed smaller than they can be.
+"""
+
+  // Does what the folder's `commands` says, the first time it is asked to for that folder.
+  fun runOnce(root : FilePath) {
+    val here = Jade.here()
+    if (here.commandsRun) { return }
+    here.commandsRun = true
+    try {
+      val file = root.resolve("commands")
+      if (file.isFile()) { run(root, file) }
+    } catch (e) {
+      // It is a tool for whoever arranges the windows: nothing in it stops the program.
+    }
+  }
+
+  private fun run(root : FilePath, file : FilePath) throws IOException {
+    val was = file.readText()
+    val kept : List<string> = []
+    for (line in was.lines()) {
+      if (line.isBlank() or line.trim().startsWith("#")) { continue }
+      if (!done(line, root)) { kept.add(line) }      // one that is not known stays
+    }
+    val now = header + (kept.isEmpty() ? "" : "\n" + kept.join("\n") + "\n")
+    if (now != was) { file.writeText(now) }
+  }
+
+  // Does one, for each named grid there is; whether it is one of ours.
+  private fun done(line : string, root : FilePath) : bool {
+    val words = line.lower().split()
+    if (words[0] != "export" and words[0] != "check") { return false }
+    for (grid in Jade.registeredGrids()) {
+      try {
+        val file = root.resolve("${grid.viewId}.ovr")
+        val there = file.exists()
+        if (words[0] == "export" and (!there or "overwrite" in words)) { file.writeText(LayoutFiles.written(grid)) }
+        else if (there and (words[0] == "check" or "comment-differences" in words)) { note(file, problems(grid, file)) }
+      } catch (e) {
+        // one that cannot be written leaves the others to be
+      }
+    }
+    return true
+  }
+
+  private fun problems(grid : GridPane, file : FilePath) : List<string> throws IOException {
+    val found : List<string> = []
+    val refs : List<string> = []
+    try {
+      for (row in LayoutFiles.inside(Xml.parse(file.readText()).root, "row")) {
+        for (cell in LayoutFiles.inside(row, "cell")) {
+          val tag = cell.elements().firstOrNull()
+          if (tag != null and tag.name.lower() == "ref") { refs.add(tag.attr("id") ?: "") }
+        }
+      }
+    } catch (e : XmlException) {
+      return ["it cannot be read, so the code's layout is shown: ${e.message}"]
+    }
+    val left = LayoutFiles.named(grid)
+    for (ref in refs) {
+      if (LayoutFiles.take(left, ref) == null) { found.add("<ref id=\"$ref\"> is no component of the code's, or one already placed") }
+    }
+    for ((i, child) in grid.children.withIndex()) {
+      if ("#${i + 1}" in left.keys) { found.add("${called(child, i)} is not placed here, so it is not shown") }
+      val least = child.minSize()
+      val most = child.maxSize()
+      if (least.width > most.width) { found.add("${called(child, i)} is at least ${least.width} wide and at most ${most.width}") }
+      if (least.height > most.height) { found.add("${called(child, i)} is at least ${least.height} high and at most ${most.height}") }
+    }
+    // Laid out in half of what it needs: what is pressed below its least size then.
+    val least = grid.sizes().min
+    grid.layout(Math.max(1, least.width / 2), Math.max(1, least.height / 2))
+    val shown = grid.shownChildren()
+    for ((i, child) in grid.children.withIndex()) {
+      if (shown.none { it === child }) { continue }
+      val its = child.minSize()
+      val at = child.bounds
+      if (at.width < its.width) { found.add("${called(child, i)} is pressed to ${at.width} wide, below its ${its.width}, when there is less room than ${least.width}") }
+      if (at.height < its.height) { found.add("${called(child, i)} is pressed to ${at.height} high, below its ${its.height}, when there is less room than ${least.height}") }
+    }
+    val room = grid.owner?.bounds
+    if (room != null) { grid.layout(room.width, room.height) }     // back to the room it has
+    return found
+  }
+  private fun called(child : Component, index : int) : string => child.id == null ? "#${index + 1} (${LayoutFiles.described(child)})" : "\"${child.id}\""
+
+  // Puts what was found at the end of the file, in place of what an earlier check (JadeUI's too)
+  // put there.
+  private fun note(file : FilePath, problems : view List<string>) throws IOException {
+    val was = file.readText()
+    val body = was.replace(Regex("(?s)\\s*<!-- (jui|jade) check:.*?-->"), "").trimEnd()
+    val out = StringBuilder(body).append("\n\n<!-- jade check:")
+    if (problems.isEmpty()) { out.append(" nothing wrong") }
+    for (problem in problems) { out.append("\n     ").append(LayoutFiles.inComment(problem)) }
+    out.append(problems.isEmpty() ? " -->\n" : "\n-->\n")
+    if (out.toString() != was) { file.writeText(out.toString()) }
+  }
+}

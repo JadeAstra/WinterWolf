@@ -69,6 +69,7 @@ the processor, on any thread, so a worker can draw a thumbnail.
 | `getOrNull(x, y)` | a pixel, or null outside |
 | `pixels` | all of them as a `Grid<Color>`, to read: the image's own, with no copy |
 | `editPixels { pixels -> }` | all of them to change, in the block |
+| `put(part, x, y)` | another image's pixels in place of its own there, just as they are, see-through ones too; what falls outside is left out |
 | `canvas()`, `canvasAt(width, height, scale)` | something to draw on it with |
 | `crop(x, y, w, h)`, `copy()`, `==`, `inkBox(background)`, `size` | `inkBox` is the `Rect` outside which every pixel is the background |
 
@@ -162,7 +163,8 @@ line.stops                        // every place a caret may stand
 
 `direction` says which way it runs where its first letter should not decide
 (`LineLayout.directionOf(paragraph)` for each line of a paragraph), `tabWidth` how much room a
-tab takes, `objectWidth` how much is left for a picture that stands among the letters as U+FFFC,
+tab takes, `objectWidth` how much is left for a picture that stands among the letters as U+FFFC
+(`objectWidths` for each its own, in the order they are read),
 and `scale` is as below. `glyphs` lists the glyphs for a program that draws or writes text itself.
 `canvas.drawString(line, x, y, from, to)` draws only some of its characters, where they stand in
 the whole: that is how a line is drawn in several colours with its letters still joined.

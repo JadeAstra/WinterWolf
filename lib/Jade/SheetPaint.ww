@@ -1,0 +1,477 @@
+// Draws a sheet: what is in view of it and nothing else. The rows and columns that stay in place are parts
+// of their own, each drawn as the rest is and cut to its place, so that a colour, a selection or a merged
+// cell shows alike in all of them.
+
+private val chosenInk = Color(0x0FA47F)
+private val chosenWash = Color(0xE7F5F0)
+private val filledInk = Color(0x8A9490)            // text the program fills in
+private val foundBack = Color(0xFFE98A)
+private val foundInk = Color(0x202020)
+private val conflictBack = Color(0xE4E4E4)
+private val frozenLine = Color(0x6B7A74)
+private val lockInk = Color(0xB07A2A)
+private val linkInk = Color(0x2D6CDF)
+private const lockTab = 5
+
+private fun over(color : Color, alpha : int) : Color => Color(color.red, color.green, color.blue, alpha)
+
+// A cell's text as it is shown in the room there is for it: on one line cut short to fit, or on as many as
+// it takes; with its pictures, on one.
+internal class ShownText {
+  val text : string
+  val room : int
+  val font : Font
+  val wrapped : bool
+  val lines : List<Pair<string, int>>      // each line, and its width
+  val pictured : MeasuredLine?             // the line, where it has pictures, and their sizes
+  val sizes : view List<Size>
+  val ascent : int                         // from its top to its first line's foot
+  val height : int
+
+  fun init(text : string, room : int, font : Font, wrapped : bool, sizes : view List<Size>) {
+    this.text = text
+    this.room = room
+    this.font = font
+    this.wrapped = wrapped
+    this.sizes = sizes
+    val fm = metrics(font)
+    val flat = text.contains("\n") and (!wrapped or !sizes.isEmpty()) ? text.replace("\r\n", " ").replace('\n', ' ') : text
+    pictured = sizes.isEmpty() ? null : fm.line(flat, objectWidths = sizes.map { it.width })
+    ascent = sizes.isEmpty() ? fm.ascent : Math.max(fm.ascent, sizes.map { it.height }.max())
+    if (!sizes.isEmpty()) {
+      lines = [flat to pictured!!.width]
+      height = ascent + fm.descent
+      return
+    }
+    val width = fm.stringWidth(flat)
+    if (!wrapped) {
+      val shown = width <= room ? flat : elide(flat, font, room)
+      lines = [shown to (shown == flat ? width : fm.stringWidth(shown))]
+    } else if (width <= room and !text.contains("\n")) {
+      lines = [text to width]
+    } else {
+      val scale = fm.scale
+      lines = font.breakLines(text, room * scale, scale, true).map { text[it.start ..< it.end] to Math.ceil(it.width / scale.toFloat()).toInt() }
+    }
+    height = fm.height * lines.size
+  }
+}
+
+// A part of the sheet that moves as one: where it is on the canvas, the rows and columns in view in it, and
+// how far it has moved from where the sheet's own places are.
+private class SheetZone(val place : Rect, val rows : Range, val columns : Range, val moveX : int, val moveY : int)
+
+internal class SheetPainter(val sheet : SheetView, val given : Canvas) {
+  private var canvas : Canvas = given
+  private val theme = sheet.theme
+  private val across = sheet.across
+  private val down = sheet.down
+  private val chosen = sheet.chosen
+  private val headerH = sheet.headerHeight()
+  private val fm = metrics(sheet.theme.font)
+  private val named = sheet.namedCells()
+
+  fun paint() {
+    val w = given.width
+    val h = given.height
+    val said = sheet.error
+    if (said != null) {
+      canvas.color = Color(0x1A1A1A)
+      canvas.fillRect(0, 0, w, h)
+      canvas.font = theme.font
+      canvas.color = Color(0xFF6B6B)
+      canvas.drawString(elide(said, theme.font, w - 16), 8, 8 + fm.ascent)
+      return
+    }
+    val headers = sheet.showsHeaders
+    val right = Math.min(sheetNumbersW + across.total() - sheet.scrollX, w)
+    val bottom = headerH + down.total()
+    val table = Rect(sheetNumbersW, headerH, Math.max(right - sheetNumbersW, 0), Math.max(Math.min(bottom, h) - headerH, 0))
+    val round = headers ? 0 : Math.min(sheet.cornerRadius, Math.min(table.width, table.height) / 2)
+    if (round > 0) { canvas = given.clipped(__roundRectPath(table.x, table.y, table.width + 1, table.height + 1, round * 2, round * 2)) }
+    canvas.color = theme.cellBackground
+    canvas.fillRect(0, 0, w, h)
+
+    // The part that moves, then what stays in place, over it.
+    val pinned = sheet.isPinned()
+    val bandTop = sheet.headerTop() + headerH
+    val bandBottom = bandTop + down.start(sheet.frozenRows)
+    val frozenRight = Math.min(sheet.frozenRight(), w)
+    val zones : List<SheetZone> = []
+    for (band in pinned ? [false, true] : [false]) {
+      val top = band ? bandTop : pinned ? bandBottom : headerH
+      val high = (band ? bandBottom : h) - top
+      val rows = band ? 0 .. sheet.frozenRows - 1 : (pinned ? sheet.frozenRows : 0) .. sheet.rows - 1
+      val moveY = band ? sheet.pin : 0
+      addZone(zones, Rect(frozenRight, top, w - frozenRight, high), rows, sheet.frozenColumns .. sheet.columns - 1, -sheet.scrollX, moveY)
+      addZone(zones, Rect(sheetNumbersW, top, frozenRight - sheetNumbersW, high), rows, 0 .. Math.min(sheet.frozenColumns, sheet.columns) - 1, 0, moveY)
+    }
+    for (z in zones) { paintZone(z, canvas.clipped(z.place.x, z.place.y, z.place.width, z.place.height)) }
+    if (headers) { paintHeaders(zones, right, bandTop, bandBottom, pinned) }
+    // Beside the rows and columns that stay in place.
+    canvas.color = frozenLine
+    val left = headers ? 0 : sheetNumbersW
+    if (sheet.frozenRows > 0 and sheet.frozenRows < sheet.rows) { canvas.fillRect(left, bandBottom - 1, right - left, 2) }
+    if (sheet.frozenColumns > 0 and sheet.frozenColumns < sheet.columns and sheet.frozenRight() < w) {
+      canvas.fillRect(sheet.frozenRight() - 1, headers ? 0 : headerH, 2, bottom - (headers ? 0 : headerH))
+    }
+    if (round > 0) {
+      canvas = given
+      canvas.color = theme.gridLine
+      canvas.drawRoundRect(table.x, table.y, table.width, table.height, round * 2, round * 2)
+    }
+    sheet.paintBar(canvas)
+    val editing = sheet.editPlace()
+    if (editing != null) {
+      sheet.placeEditor()
+      val part = sheet.editClip()
+      val sub = canvas.clipped(part.x, part.y, part.width, part.height).sub(editing.x, editing.y, editing.width, editing.height)
+      try { sheet.editorComp.paintInto(sub) } finally { sub.dispose() }
+    }
+  }
+
+  // Adds a part, with the lines of it that are in view; nothing where none are.
+  private fun addZone(zones : List<SheetZone>, place : Rect, rows : Range, columns : Range, moveX : int, moveY : int) {
+    val seen = canvas.visibleBounds
+    val top = Math.max(place.y, seen.y)
+    val low = Math.min(place.y + place.height, seen.y + seen.height)
+    val left = Math.max(place.x, seen.x)
+    val right = Math.min(place.x + place.width, seen.x + seen.width)
+    if (low <= top or right <= left) { return }
+    val firstRow = Math.max(down.lineAt(Math.max(top - headerH - moveY, 0)), rows.start)
+    val lastRow = Math.min(down.lineAt(low - 1 - headerH - moveY), rows.end)
+    val firstColumn = Math.max(across.lineAt(Math.max(left - sheetNumbersW - moveX, 0)), columns.start)
+    val lastColumn = Math.min(across.lineAt(right - 1 - sheetNumbersW - moveX), columns.end)
+    if (firstRow <= lastRow and firstColumn <= lastColumn) { zones.add(SheetZone(place, firstRow .. lastRow, firstColumn .. lastColumn, moveX, moveY)) }
+  }
+
+  // Where some cells are, in a part's own places.
+  private fun placeOf(z : SheetZone, area : CellRange) : Rect {
+    val x = across.start(area.left)
+    val y = down.start(area.top)
+    return Rect(sheetNumbersW + x + z.moveX, headerH + y + z.moveY, across.start(area.right + 1) - x, down.start(area.bottom + 1) - y)
+  }
+
+  private fun paintZone(z : SheetZone, canvas : Canvas) {
+    val washed = sheet.active and !sheet.isEditing
+    val find = sheet.findText
+    val merges : List<CellRange> = []
+    for (m in sheet.merges) { if (!m.isCell and m.overlaps(CellRange(z.rows.start, z.columns.start, z.rows.end, z.columns.end))) { merges.add(m) } }
+    // The colours of the cells.
+    for (r in z.rows) {
+      val h = down.size(r)
+      if (h == 0) { continue }
+      val y = headerH + down.start(r) + z.moveY
+      for (c in z.columns) {
+        if (!merges.isEmpty() and sheet.mergeAt(r, c) != null) { continue }
+        paintBack(canvas, r, c, sheetNumbersW + across.start(c) + z.moveX, y, across.size(c), h, washed, find)
+      }
+    }
+    // The lines: over the first row shown and before the first column, then after each.
+    canvas.color = theme.gridLine
+    val top = headerH + down.start(z.rows.start) + z.moveY
+    val low = headerH + down.start(z.rows.end + 1) + z.moveY
+    val left = sheetNumbersW + across.start(z.columns.start) + z.moveX
+    val right = sheetNumbersW + across.start(z.columns.end + 1) + z.moveX
+    canvas.drawLine(left, top, left, low)
+    for (c in z.columns) {
+      val x = sheetNumbersW + across.start(c + 1) + z.moveX
+      canvas.drawLine(x, top, x, low)
+    }
+    canvas.drawLine(left, top, right, top)
+    for (r in z.rows) {
+      if (down.size(r) == 0) { continue }
+      val y = headerH + down.start(r + 1) + z.moveY
+      canvas.drawLine(left, y, right, y)
+    }
+    for (m in merges) {
+      val at = placeOf(z, m)
+      canvas.color = theme.cellBackground
+      canvas.fillRect(at.x, at.y, at.width, at.height)
+      paintBack(canvas, m.top, m.left, at.x, at.y, at.width, at.height, washed, find)
+      canvas.color = theme.gridLine
+      canvas.drawRect(at.x, at.y, at.width, at.height)
+    }
+    // What is in them.
+    for (r in z.rows) {
+      if (down.size(r) == 0) { continue }
+      for (c in z.columns) {
+        if (!merges.isEmpty() and sheet.mergeAt(r, c) != null) { continue }
+        paintCell(canvas, r, c, null, placeOf(z, CellRange(r, c, r, c)))
+      }
+    }
+    for (m in merges) { paintCell(canvas, m.top, m.left, m, placeOf(z, m)) }
+    paintOver(canvas, z)
+  }
+
+  private fun paintBack(canvas : Canvas, r : int, c : int, x : int, y : int, w : int, h : int, washed : bool, find : string) {
+    val cell = sheet.store.styledAt(r, c)
+    var back : Color? = null
+    if (!sheet.conflicts.isEmpty() and CellAt(r, c) in sheet.conflicts) {
+      back = conflictBack
+    } else if (cell != null) {
+      back = cell.background ?: (cell.header ? theme.headingBackground : null)
+    }
+    if (find != "" and sheet.store.at(r, c).matches(find)) { back = foundBack }
+    if (back != null) {
+      canvas.color = back!!
+      canvas.fillRect(x, y, w, h)
+    }
+    if (washed and chosen.contains(r, c)) {
+      // Over a colour of its own, or on a dark page, one that lets it through.
+      canvas.color = back != null ? over(chosenInk, 0x80) : theme.isDark ? over(chosenInk, 0x48) : chosenWash
+      canvas.fillRect(x, y, w, h)
+    }
+  }
+
+  private fun paintCell(canvas : Canvas, r : int, c : int, merge : CellRange?, at : Rect) {
+    val pad = theme.padding
+    val cell = sheet.store.styledAt(r, c)
+    val text = sheet.store.textAt(r, c)
+    val here = CellAt(r, c)
+    val shownElsewhere = here == sheet.editingCell or (sheet.preview != null and here == sheet.current)
+    if (text != "" and !shownElsewhere) {
+      val shown = sheet.shownText(r, c, text, cell, merge)
+      val to = shown.height + pad * 2 > at.height ? canvas.clipped(at.x, at.y, at.width, at.height) : canvas
+      paintText(to, shown, cell, at, sheet.findText != "" and sheet[r, c].matches(sheet.findText))
+    }
+    if (cell != null) {
+      if (cell.border > 1) {
+        canvas.color = theme.gridLine
+        for (k in 0 ..< cell.border) { canvas.drawRect(at.x + k, at.y + k, at.width - k * 2, at.height - k * 2) }
+      }
+      if (cell.locked) {
+        canvas.color = lockInk
+        canvas.fillRect(at.x + at.width - lockTab - 1, at.y + 1, lockTab, lockTab)
+      }
+    }
+    if (c in sheet.listColumns) {
+      canvas.font = theme.font
+      canvas.color = theme.headerText
+      canvas.drawString("▼", at.x + at.width - 12, at.y + pad + fm.ascent)
+    }
+    if (sheet.linked and chosen.contains(r, c)) {
+      canvas.color = linkInk
+      for (k in 0 ..< 2) { canvas.drawRect(at.x + k, at.y + k, at.width - k * 2, at.height - k * 2) }
+    }
+  }
+
+  private fun paintText(canvas : Canvas, shown : ShownText, cell : view SheetCell?, at : Rect, found : bool) {
+    val pad = theme.padding
+    val align = cell?.align ?: SheetAlign.left
+    val ink = found ? foundInk : cell?.foreground ?: (cell != null and cell.readOnly ? filledInk : theme.cellText)
+    canvas.font = shown.font
+    var baseline = at.y + pad + shown.ascent
+    val pictured = shown.pictured
+    val step = metrics(shown.font).height
+    for ((line, width) in shown.lines) {
+      val x = align == SheetAlign.right ? at.x + at.width - pad - width : align == SheetAlign.center ? at.x + (at.width - width) / 2 : at.x + pad
+      if (pictured != null) {
+        canvas.color = ink
+        canvas.drawString(pictured.layout, x, baseline)
+        sheet.boxes.paint(canvas, pictured, cell!!.objects, sheet.inlineObjects, x, baseline, at.y, int.maxValue, shown.sizes)
+      } else {
+        // A chip behind each word of code; none on a text cut short, which may not have the word.
+        if (cell != null and !cell.codeWords.isEmpty() and line == shown.text) {
+          val laid = metrics(shown.font).line(line)
+          canvas.color = theme.codeBackground
+          for (word in cell.codeWords) {
+            val from = word == "" ? -1 : line.indexOf(word)
+            if (from >= 0) { for (s in laid.spans(from, from + word.size)) { canvas.fillRect(x + s.left - 2, baseline - shown.ascent - 1, s.width + 4, step) } }
+          }
+        }
+        canvas.color = ink
+        canvas.drawString(line, x, baseline)
+      }
+      if (cell != null and cell.underline) {
+        canvas.color = ink
+        canvas.drawLine(x, baseline + 2, x + width, baseline + 2)
+      }
+      baseline += step
+    }
+  }
+
+  // What goes over the cells: another editor's text, what is chosen, where a drag would leave it, and what a
+  // formula names.
+  private fun paintOver(canvas : Canvas, z : SheetZone) {
+    val current = sheet.current
+    val preview = sheet.preview
+    if (preview != null and !sheet.isEditing) { paintPreview(canvas, preview, placeOf(z, sheet.mergeAt(current.row, current.column) ?: CellRange(current.row, current.column, current.row, current.column))) }
+    if (sheet.active and sheet.rows > 0 and sheet.columns > 0) {
+      canvas.color = chosenInk
+      val area = sheet.whole(sheet.selection)
+      if (chosen.isSolid()) {
+        val at = placeOf(z, area)
+        canvas.drawRect(at.x, at.y, at.width, at.height)
+        if (sheet.hasHandle()) { canvas.fillRect(at.x + at.width - sheetHandle / 2, at.y + at.height - sheetHandle / 2, sheetHandle, sheetHandle) }
+      } else if (!chosen.moreCells.isEmpty()) {
+        val at = placeOf(z, sheet.mergeAt(current.row, current.column) ?: CellRange(current.row, current.column, current.row, current.column))
+        canvas.drawRect(at.x, at.y, at.width, at.height)
+      }
+      val fill = sheet.fillTo
+      if (fill != null) {
+        val at = placeOf(z, CellRange(Math.min(area.top, fill.row), Math.min(area.left, fill.column), Math.max(area.bottom, fill.row), Math.max(area.right, fill.column)))
+        canvas.drawRect(at.x - 1, at.y - 1, at.width + 2, at.height + 2)
+      }
+      val move = sheet.moveTo
+      if (move != null) {
+        val at = placeOf(z, sheet.selection.moved(move.row - sheet.selection.top, move.column - sheet.selection.left))
+        canvas.color = over(chosenInk, 0x30)
+        canvas.fillRect(at.x, at.y, at.width, at.height)
+        canvas.color = chosenInk
+        canvas.drawRect(at.x - 1, at.y - 1, at.width + 2, at.height + 2)
+        canvas.drawRect(at.x, at.y, at.width, at.height)
+        if (sheet.moveCopies) {
+          // A + beside the pointer: the cells stay, and are copied.
+          val p = sheet.movePointer
+          canvas.fillRect(p.x + 10, p.y + 12, 9, 3)
+          canvas.fillRect(p.x + 13, p.y + 9, 3, 9)
+        }
+      }
+    }
+    for (reference in named) { outline(canvas, z, reference.cells, reference.color) }
+    for (mark in sheet.marks) { outline(canvas, z, mark.cells, mark.color) }
+  }
+  private fun outline(canvas : Canvas, z : SheetZone, cells : CellRange, color : Color) {
+    if (cells.bottom >= sheet.rows or cells.right >= sheet.columns) { return }
+    val at = placeOf(z, sheet.whole(cells))
+    canvas.color = color
+    canvas.drawRect(at.x, at.y, at.width, at.height)
+  }
+
+  private fun paintPreview(canvas : Canvas, preview : SheetPreview, at : Rect) {
+    val pad = theme.padding
+    val to = canvas.clipped(at.x + 1, at.y + 1, Math.max(at.width - 1, 0), Math.max(at.height - 1, 0))
+    to.color = theme.cellBackground
+    to.fillRect(at.x, at.y, at.width, at.height)
+    val laid = fm.line(preview.text)
+    val caret = preview.caret?.coerceIn(0, preview.text.size)
+    // Moved along so that the caret is in the cell.
+    val room = Math.max(at.width - pad * 2, 1)
+    val x = at.x + pad - (caret == null ? 0 : Math.max(laid.caretX(caret!!) - room, 0))
+    val high = Math.max(at.height - pad * 2, 1)
+    val end = preview.anchor?.coerceIn(0, preview.text.size)
+    val picked = caret != null and end != null and end != caret
+    if (picked) {
+      to.color = over(linkInk, 0x40)
+      for (s in laid.spans(Math.min(end!!, caret!!), Math.max(end!!, caret!!))) { to.fillRect(x + s.left, at.y + pad, Math.max(s.width, 1), high) }
+    }
+    to.font = theme.font
+    var from = 0
+    for (run in CellRefs.runs(preview.text) + [StyleRun(preview.text.size, preview.text.size, theme.cellText)]) {
+      if (run.start > from) {
+        to.color = theme.cellText
+        to.drawString(laid.layout, x, at.y + pad + fm.ascent, from, run.start)
+      }
+      if (run.end > run.start) {
+        to.color = run.color
+        to.drawString(laid.layout, x, at.y + pad + fm.ascent, run.start, run.end)
+      }
+      from = run.end
+    }
+    // No caret within what is picked: it would look like another place to type.
+    if (caret != null and !picked and preview.caretVisible) {
+      to.color = theme.cellText
+      to.fillRect(x + laid.caretX(caret!!), at.y + pad, 1, high)
+    }
+  }
+
+  // The letters and the numbers: blue where a column, a row or the table is chosen as such, green beside the
+  // cells that are.
+  private fun paintHeaders(zones : List<SheetZone>, right : int, bandTop : int, bandBottom : int, pinned : bool) {
+    val top = bandTop - headerH
+    val dark = theme.isDark
+    val blue = dark ? over(linkInk, 0x70) : Color(0xCFE0F3)
+    val green = dark ? over(chosenInk, 0x60) : Color(0xD8ECE2)
+    val shown = sheet.active and sheet.rows > 0 and sheet.columns > 0
+    val area = sheet.selection
+    val table = shown and chosen.scope == SheetScope.table
+    val columnsPicked : Set<int> = setOf()
+    val rowsPicked : Set<int> = setOf()
+    if (shown) { for (cell in chosen.moreCells) { columnsPicked.add(cell.column); rowsPicked.add(cell.row) } }
+    val cells = shown and chosen.solid and chosen.scope == null
+    canvas.font = theme.font
+
+    // The numbers, in the parts one over the other; each part's once.
+    var done = -1
+    for (z in zones) {
+      if (z.place.y == done) { continue }
+      done = z.place.y
+      val c = canvas.clipped(0, z.place.y, sheetNumbersW + 1, z.place.height)
+      c.font = theme.font
+      val from = headerH + down.start(z.rows.start) + z.moveY
+      val low = headerH + down.start(z.rows.end + 1) + z.moveY
+      c.color = theme.headerBackground
+      c.fillRect(0, from, sheetNumbersW, low - from)
+      for (r in z.rows) {
+        val h = down.size(r)
+        if (h == 0) { continue }
+        val y = headerH + down.start(r) + z.moveY
+        val picked = shown and (table or (chosen.scope == SheetScope.row and r >= area.top and r <= area.bottom) or r in chosen.moreRows)
+        val beside = (cells and r >= area.top and r <= area.bottom) or r in rowsPicked
+        if (picked or beside) {
+          c.color = picked ? blue : green
+          c.fillRect(0, y, sheetNumbersW, h)
+        }
+        c.color = theme.gridLine
+        c.drawLine(0, y + h, sheetNumbersW, y + h)
+        val number = (r + 1).toString()
+        c.color = picked or beside ? chosenInk : theme.headerText
+        (h < fm.height + theme.padding ? c.clipped(0, y, sheetNumbersW, h) : c).drawString(number, sheetNumbersW - fm.stringWidth(number) - 4, y + Math.min(theme.padding, Math.max(h - fm.height, 0)) + fm.ascent)
+      }
+      c.color = theme.gridLine
+      c.drawLine(0, from, 0, low)
+      c.drawLine(sheetNumbersW, from, sheetNumbersW, low)
+    }
+
+    // The letters, in the parts side by side.
+    val seen = canvas.visibleBounds
+    if (seen.y >= bandTop + 1 or seen.y + seen.height <= top) { return }
+    val drawn : List<int> = []
+    for (z in zones) {
+      if (z.place.x in drawn) { continue }
+      drawn.add(z.place.x)
+      val c = canvas.clipped(z.place.x, top, z.place.width, headerH + 1)
+      c.font = theme.font
+      val from = sheetNumbersW + across.start(z.columns.start) + z.moveX
+      val end = sheetNumbersW + across.start(z.columns.end + 1) + z.moveX
+      c.color = theme.headerBackground
+      c.fillRect(from, top, end - from, headerH)
+      for (column in z.columns) {
+        val w = across.size(column)
+        val x = sheetNumbersW + across.start(column) + z.moveX
+        val picked = shown and (table or (chosen.scope == SheetScope.column and column >= area.left and column <= area.right) or column in chosen.moreColumns)
+        val over = (cells and column >= area.left and column <= area.right) or column in columnsPicked
+        if (picked or over) {
+          c.color = picked ? blue : green
+          c.fillRect(x, top, w, headerH)
+        }
+        c.color = theme.gridLine
+        c.drawLine(x, top, x, top + headerH)
+        val name = CellRefs.columnName(column)
+        c.color = picked or over ? chosenInk : theme.headerText
+        c.drawString(name, x + (w - fm.stringWidth(name)) / 2, top + theme.padding + fm.ascent)
+      }
+      c.color = theme.gridLine
+      c.drawLine(end, top, end, top + headerH)
+      c.drawLine(from, top, end, top)
+      c.drawLine(from, top + headerH, end, top + headerH)
+    }
+    // The corner.
+    canvas.color = table ? blue : theme.headerBackground
+    if (table and dark) {
+      canvas.color = theme.headerBackground
+      canvas.fillRect(0, top, sheetNumbersW, headerH)
+      canvas.color = blue
+    }
+    canvas.fillRect(0, top, sheetNumbersW, headerH)
+    canvas.color = theme.gridLine
+    canvas.drawRect(0, top, sheetNumbersW, headerH)
+    if (sheet.label != "") {
+      val name = elide(sheet.label, theme.font, sheetNumbersW - 4)
+      canvas.font = theme.font
+      canvas.color = theme.headerText
+      canvas.drawString(name, (sheetNumbersW - fm.stringWidth(name)) / 2, top + theme.padding + fm.ascent)
+    }
+  }
+}

@@ -1,0 +1,520 @@
+// The formula bar: what is chosen (Cell B3), and the text behind it to edit. (JadeUI:
+// sheet/JadeFormulaBar.kt.)
+
+private val barFont = Font(Font.sansSerif, 13)
+private const nameWidth = 132             // the name's room
+private const expandWidth = 26            // the ... button's
+private const barPad = 6
+private const fieldPad = 4                // where a field's text starts in it
+private const noteGap = 8                 // between a text and the note after it
+private const partGap = 6                 // between the value and the formatting
+
+private fun nameBack() : Color => Palette.bg(0xF0F2F4)
+private fun nameInk() : Color => Palette.fg(0x5B6B64)
+private fun greyBack() : Color => Palette.bg(0xF4F5F6)       // what cannot be typed in looks it before it is tried
+private fun greyInk() : Color => Palette.fg(0x808890)
+private fun inheritedInk() : Color => Palette.fg(0xA0A8B0)
+private fun barLine() : Color => Palette.line(0xD5DDD9)
+private fun linkInk() : Color => Palette.fg(0x2D6CDF)
+
+// Shows the name and the text of what the program points it at with setTarget: a cell chosen in a
+// sheet, a line of mathematics. Enter gives the text edited to onCommit, Escape says the edit is
+// given up. A formula's references have the colours they have in the sheet. While its caret is where
+// a reference can go, a click on a cell should put one in rather than choose the cell: isPointing
+// says so to the program, whose cells they are, and insertReference puts it in.
+class FormulaBar : Content, Container, FocusTarget, FocusAware, FocusHolder, TextEditable, TextComposer, CursorProvider, ContextMenuProvider {
+  override var owner : Component? = null
+
+  // What is being edited, as it is shown at the left; "" for nothing.
+  var name = ""
+    private set
+  // Whether the text can be edited. What cannot be is greyed, and can still be chosen and copied.
+  var editable = true
+    private set
+  // A word after the value that is no part of it (JadeUI's "(AUTOFILL)"); "" for none.
+  var note = ""
+    private set
+  // What the value and the formatting take from elsewhere where the target does not set them.
+  var inheritedValue : FormulaSplit.Inherited? = null
+    private set
+  var inheritedFormat : FormulaSplit.Inherited? = null
+    private set
+
+  // Told of the text on Enter; that the edit is given up on Escape; and of the text each time it is
+  // edited, never as a target is shown.
+  var onCommit : (string) -> unit = {}
+  var onCancel : () -> unit = {}
+  var onInput : (string) -> unit = {}
+  // Told as it gets and loses the keyboard.
+  var onFocusChange : (bool) -> unit = {}
+  // Where the keyboard goes when Enter is done with the bar: the program gives it back to what is
+  // edited. Null leaves it here.
+  var onLeave : (() -> unit)? = null
+  // Opens a larger editor: a ... button at the right, shown while this is set and something is
+  // edited.
+  var onExpand : (() -> unit)? = null
+    set(value) {
+      field = value
+      owner?.invalidateLayout()
+    }
+  // Told as the pointer moves over the value: the place in its text (-1 once it has left) and where
+  // the pointer is in the bar.
+  var onHover : ((int, int, int) -> unit)? = null
+  // Told of the name underlined under the pointer while Shift is held (links), or null, likewise.
+  var onLinkHover : ((TextLink?, int, int) -> unit)? = null
+  // What names in the value link to (TextLink).
+  var links : TextLinks?
+    get() => value.links
+    set(found) { value.links = found }
+  // The link underlined now, if any.
+  val hoveredLink : TextLink?
+    get() => value.hoveredLink
+  // What completes the value as it is typed (a formula's names), or null; the formatting completes the
+  // split's names after a #.
+  var completer : Completer? = null
+  // What the program knows of the pictures among the value's words.
+  var inlineObjects : InlineObjects?
+    get() => value.inlineObjects
+    set(known) { value.inlineObjects = known }
+  // Whether a press at a place in a component is on a cell that can be pointed at: with the caret where
+  // a reference can go, such a press leaves the keyboard here.
+  var pointTarget : (Component, int, int) -> bool = { pressed, x, y -> false }
+  // How a source is shown in two parts, its value and its formatting; the formatting has the last
+  // quarter of the field. Null, and for a target not said to carry any, it is shown whole.
+  var split : FormulaSplit? = null
+  // Whether its outline is the colour of the outline round the cells it edits.
+  var linked = false
+    set(value) {
+      field = value
+      owner?.invalidate()
+    }
+
+  private val value : TextField
+  private val formatting : TextField
+  private val valueComp : Component
+  private val formatComp : Component
+  private var parts : FormulaSplit.Parts? = null
+  private var original = ""                // the source shown, which parts left as they were join to
+  private var inFormat = false             // the formatting has the keys
+  private var focused = false
+  private var loading = false              // the program is showing something, not the user typing
+  private var toldValue = ""               // what onInput was last told of
+  private var toldFormat = ""
+  private val pointed : PointedReference
+  private val popup : CompletionPopup
+
+  fun init(font : Font = barFont) {
+    value = TextField(SharedTextModel(), font)
+    formatting = TextField(SharedTextModel(), font)
+    valueComp = Component(value)
+    formatComp = Component(formatting)
+    pointed = PointedReference(value.model)
+    popup = CompletionPopup(overlayAt {
+      val o = owner
+      if (o == null) { null } else {
+        val at = o.windowPosition()
+        at.x + (editingFormat ? formatComp : valueComp).bounds.x to at.y + o.bounds.height
+      }
+    })
+    value.model.addListener {
+      value.model.setStyleRuns(editable ? CellRefs.runs(value.model.text) : [])
+      changed()
+    }
+    formatting.model.addListener { changed() }
+    value.onHover = { at, x, y -> onHover?.invoke(at, at < 0 ? x : x + valueComp.bounds.x, y) }
+    value.onLinkHover = { link, x, y -> onLinkHover?.invoke(link, x + valueComp.bounds.x, y) }
+  }
+
+  // ---- What it shows ----
+
+  // Shows `source` as the text of `name`. `formatted` says that it carries formatting, shown in a part
+  // of its own: `format` where the program keeps the two apart, else what `split` finds in the
+  // source. `objects` are the tags of the pictures among the value's words.
+  fun setTarget(name : string, source : string, editable : bool = true, note : string = "", formatted : bool = false, format : string? = null,
+                inheritedValue : FormulaSplit.Inherited? = null, inheritedFormat : FormulaSplit.Inherited? = null, objects : view List<string> = []) {
+    val two = !formatted ? null : (format == null ? split?.split(source) : FormulaSplit.Parts(source, format, 0, source.size))
+    // A value of its own is all there is of it; formatting adds up, so that what is inherited is
+    // still named after a target's own.
+    show(name, source, two, editable, note, two != null and two.value == "" ? inheritedValue : null, two == null ? null : inheritedFormat, objects)
+  }
+
+  // Shows nothing.
+  fun clear() { show("", "", null, true, "", null, null, []) }
+
+  private fun show(name : string, source : string, two : FormulaSplit.Parts?, editable : bool, note : string, inheritedValue : FormulaSplit.Inherited?,
+                   inheritedFormat : FormulaSplit.Inherited?, objects : view List<string>) {
+    this.name = name
+    this.editable = editable
+    this.note = note
+    this.inheritedValue = inheritedValue
+    this.inheritedFormat = inheritedFormat
+    parts = two
+    original = source
+    useFormat(false)
+    popup.hide()
+    hideMirrorCaret()
+    pointed.forget()
+    val given = two == null ? "" : two.format
+    quietly {
+      value.model.setText(inheritedValue?.text ?: two?.value ?: source, inheritedValue == null ? objects : [])
+      formatting.model.setText(given == "" ? inheritedFormat?.text ?: "" : given)
+    }
+    toldValue = value.model.text
+    toldFormat = formatting.model.text
+    // Undoing goes back to what the target was when it was shown, never to the one before it.
+    value.model.forgetSteps()
+    formatting.model.forgetSteps()
+    owner?.invalidateLayout()
+  }
+
+  // What it shows, as the source it stands for: the value and the formatting joined.
+  val text : string
+    get() {
+      val p = parts
+      if (p == null) { return value.model.text }
+      val (v, f) = ownParts() ?: p.value to p.format
+      return split?.join(v, f, original, p) ?: v
+    }
+  // The value as it is shown, the whole source where it is not in two parts; and the formatting.
+  val shownValue : string
+    get() => value.model.text
+  val format : string
+    get() => formatting.model.text
+  // Whether it is shown in two parts, and whether the keys go to the formatting.
+  val isSplit : bool
+    get() => parts != null
+  val editingFormat : bool
+    get() => parts != null and inFormat
+
+  // The value and the formatting the target has of its own, as edited, for a program that keeps the two
+  // apart: a part still showing just what it inherits is not the target's. Null when not in two parts.
+  view fun ownParts() : Pair<string, string>? {
+    val p = parts
+    if (p == null) { return null }
+    return (inherits(value, inheritedValue) ? p.value : value.model.text) to (inherits(formatting, inheritedFormat) ? p.format : formatting.model.text)
+  }
+  private view fun inherits(part : TextField, from : FormulaSplit.Inherited?) : bool => from != null and part.model.text == from.text
+
+  // Puts a source, or the two parts, in as if typed, for a larger editor of the same text. onInput is
+  // told once.
+  fun setText(source : string) {
+    val two = parts == null ? null : split?.split(source)
+    if (two != null) {
+      parts = two
+      original = source
+    }
+    quietly {
+      value.model.setText(two?.value ?: source)
+      if (two != null) { formatting.model.setText(two.format) }
+    }
+    changed()
+  }
+  fun setParts(value : string, format : string) {
+    quietly {
+      this.value.model.setText(value)
+      if (parts != null) { formatting.model.setText(format) }
+    }
+    changed()
+  }
+
+  // Changes the parts as the program does: onInput is not told.
+  private fun quietly(change : () -> unit) {
+    loading = true
+    try { change() } finally { loading = false }
+  }
+  // The text was changed: told, unless a target is being shown.
+  private fun changed() {
+    if (loading) { return }
+    if (value.model.text == toldValue and formatting.model.text == toldFormat) { return }
+    toldValue = value.model.text
+    toldFormat = formatting.model.text
+    if (editable) { onInput(text) }
+  }
+
+  // ---- The keyboard ----
+
+  override val model : SharedTextModel
+    get() => value.model
+  // The text of the formatting, as `model` is the value's.
+  val formatModel : SharedTextModel
+    get() => formatting.model
+  val isFocused : bool
+    get() => focused
+  private fun active() : TextField => editingFormat ? formatting : value
+  private fun activeComp() : Component => editingFormat ? formatComp : valueComp
+
+  // The window gives the keyboard to the value; it is passed on while the formatting has the keys.
+  override fun setFocused(focused : bool) {
+    if (this.focused == focused) { return }
+    this.focused = focused
+    if (editingFormat) {
+      formatting.model.setFocused(focused)
+      if (focused) { value.model.setFocused(false) }
+    }
+    if (!focused) { popup.hide() }
+    onFocusChange(focused)
+  }
+  // The formatting's caret, which the window knows nothing of.
+  override fun blinkCaret() : bool {
+    if (!editingFormat) { return false }
+    formatting.model.toggleCaret()
+    return true
+  }
+  override fun caretGeneration() : int => editingFormat ? formatting.model.length * 65536 + formatting.model.caret + 1 : 0
+  override fun showCaretSolid() { if (editingFormat) { formatting.model.showCaret() } }
+
+  private fun useFormat(format : bool) {
+    val now = format and parts != null
+    if (inFormat == now) { return }
+    inFormat = now
+    if (!now) { popup.hide() }
+    if (focused) {
+      formatting.model.setFocused(now)
+      value.model.setFocused(!now)
+    }
+  }
+
+  // Takes the keyboard, with all the value chosen: what is typed takes its place, and Ctrl+C copies
+  // it, one that cannot be edited too.
+  fun startEdit() {
+    useFormat(false)
+    val o = owner
+    if (o == null) { setFocused(true) } else { Jade.requestFocus(o) }
+    value.model.selectAll()
+  }
+
+  // Enter is done with the bar: the program has the keyboard back, and nothing is pointed at.
+  private fun leave() {
+    val back = onLeave
+    if (back == null) { return }
+    pointed.forget()
+    useFormat(false)
+    back()
+    setFocused(false)                    // at once, whether or not the program moves it
+  }
+
+  // ---- Pointing at cells ----
+
+  // Whether a click on a cell should put a reference in: the bar has the keyboard and a formula whose
+  // caret is where one can go.
+  val isPointing : bool
+    get() => focused and editable and !editingFormat and pointed.pointing
+  // Puts a reference in at the caret, in place of the one put in just before.
+  fun insertReference(reference : string) { pointed.put(reference) }
+  override fun holdsFocusOnPress(pressed : Component, x : int, y : int) : bool => isPointing and pointTarget(pressed, x, y)
+
+  // Shows a caret at a place in the source while the bar has not the keyboard: that of the same text
+  // being edited in its cell. It is in the part the place falls in.
+  fun showMirrorCaret(at : int) {
+    val p = parts
+    val there = p != null and at >= p.formatStart and p.format != ""
+    val on = there ? formatting : value
+    hideMirrorCaret()
+    on.persistentHighlight = true
+    on.model.setCaretVisible(true)
+    on.model.moveCaret((at - (p == null ? 0 : there ? p.formatStart : p.valueStart)).coerceIn(0, on.model.length))
+  }
+  // Shows and hides that caret, to blink with the one it stands for.
+  fun setMirrorCaretVisible(visible : bool) {
+    for (part in [value, formatting]) {
+      if (part.persistentHighlight and part.model.caretVisible != visible) { part.model.setCaretVisible(visible) }
+    }
+  }
+  fun hideMirrorCaret() {
+    if (!value.persistentHighlight and !formatting.persistentHighlight) { return }
+    value.persistentHighlight = false
+    formatting.persistentHighlight = false
+    Jade.requestRepaint()
+  }
+
+  // ---- Completing what is typed ----
+
+  // What is offered for what is typed before the caret; empty when nothing is.
+  val completions : view List<string>
+    get() => popup.choices
+  private fun offer(asked : bool = false) {
+    val part = active()
+    popup.refresh(editingFormat ? FormatCompletion.completer(split?.formatNames ?: []) : completer, { part.model.text to part.model.caret }, { t, at ->
+      part.model.setText(t, part.model.objectTags)
+      part.model.moveCaret(at)
+    }, asked)
+  }
+
+  // ---- Size, place and painting ----
+
+  override fun sizes() : Sizes {
+    val h = Math.max(value.sizes().pref.height, 24)
+    return Sizes(Size(nameWidth + 80, h), Size(nameWidth + 400, h), Size(int.maxValue, h))
+  }
+  private fun hasButton() : bool => onExpand != null and name != ""
+  private fun buttonLeft() : int => (owner?.bounds?.width ?: 0) - expandWidth
+
+  override fun layoutChildren(width : int, height : int) {
+    val left = nameWidth + barPad
+    val room = Math.max(width - left - (hasButton() ? expandWidth : barPad), 1)
+    // The value has three quarters, the formatting the last one, with a line between.
+    val valueW = parts == null ? room : Math.max(room * 3 / 4 - partGap / 2, 1)
+    val formatW = parts == null ? 0 : Math.max(room - valueW - partGap, 1)
+    valueComp.layout(valueW, height)
+    valueComp.bounds = Rect(left, 0, valueW, height)
+    formatComp.layout(formatW, height)
+    formatComp.bounds = Rect(left + valueW + partGap, 0, formatW, height)
+  }
+  // The parts are the bar's own, which the keyboard and the pointer come to through it.
+  override fun shownChildren() : List<Component> => []
+  override fun heldChildren() : List<Component> => [valueComp, formatComp]
+  override fun childAtPoint(px : int, py : int) : PositionalChild? => null
+  private fun overFormat(x : int) : bool => parts != null and x >= formatComp.bounds.x - partGap / 2 and x < formatComp.bounds.x + formatComp.bounds.width
+  private fun overValue(x : int) : bool => x >= valueComp.bounds.x and !overFormat(x) and !(hasButton() and x >= buttonLeft())
+
+  // What cannot be edited is greyed, and so is what is inherited, in the part's own style.
+  private fun look() {
+    val ink = editable ? null : greyInk()
+    valueComp.background = editable ? null : greyBack()
+    formatComp.background = valueComp.background
+    valueComp.foreground = inherits(value, inheritedValue) ? inheritedInk() : ink
+    formatComp.foreground = inherits(formatting, inheritedFormat) ? inheritedInk() : ink
+  }
+
+  override fun paint(canvas : Canvas) {
+    look()
+    val w = canvas.width
+    val h = canvas.height
+    canvas.color = nameBack()
+    canvas.fillRect(0, 0, nameWidth, h)
+    canvas.color = nameInk()
+    canvas.font = value.font
+    val fm = canvas.measure("", value.font)
+    val baseline = (h - fm.height) / 2 + fm.ascent
+    if (name != "") { canvas.drawString(elide(name, value.font, nameWidth - barPad * 2), barPad, baseline) }
+    if (!editable) {
+      canvas.color = greyBack()
+      canvas.fillRect(nameWidth, 0, w - nameWidth, h)
+    }
+    paintPart(canvas, valueComp)
+    val fromValue = inheritedValue
+    if (note != "") {
+      paintNote(canvas, note, value, valueComp.bounds)
+    } else if (fromValue != null and inherits(value, fromValue)) {
+      paintNote(canvas, "(${fromValue.from})", value, valueComp.bounds)
+    }
+    if (parts != null) {
+      canvas.color = barLine()
+      val x = formatComp.bounds.x - partGap / 2
+      canvas.drawLine(x, 3, x, h - 4)
+      paintPart(canvas, formatComp)
+      val from = inheritedFormat
+      if (from != null) {
+        paintNote(canvas, inherits(formatting, from) ? "(${from.from})" : "(+ ${from.from}: ${from.text})", formatting, formatComp.bounds)
+      }
+    }
+    if (hasButton()) {
+      val x = w - expandWidth
+      canvas.color = barLine()
+      canvas.drawLine(x, 0, x, h)
+      canvas.color = nameInk()
+      canvas.font = value.font
+      canvas.drawString("…", x + (expandWidth - canvas.measure("…", value.font).width) / 2, baseline)
+    }
+    canvas.color = barLine()
+    canvas.drawLine(nameWidth, 0, nameWidth, h)
+    // The outline last, over the parts, which paint their whole height: it goes round all of the bar.
+    if (linked) { canvas.color = linkInk() }
+    for (k in 0 ..< (linked ? 2 : 1)) { canvas.drawRect(k, k, w - 1 - k * 2, h - 1 - k * 2) }
+  }
+  private fun paintPart(canvas : Canvas, part : Component) {
+    val b = part.bounds
+    val sub = canvas.sub(b.x, b.y, b.width, b.height)
+    try { part.paintInto(sub) } finally { sub.dispose() }
+  }
+
+  // A note, greyed, in the room beside a part's text, cut short where it does not fit and left out where
+  // hardly any does: it never covers the text.
+  private fun paintNote(canvas : Canvas, note : string, part : TextField, at : Rect) {
+    val font = value.font
+    val taken = part.model.text == "" ? fieldPad : fieldPad + part.textWidth() + noteGap
+    val room = at.width - taken - fieldPad
+    var shown = note
+    if (canvas.measure(note, font).width > room) {
+      var n = note.size - 1
+      while (n > 3 and canvas.measure(note[0 ..< n] + "…", font).width > room) { n -= 1 }
+      if (n <= 3) { return }
+      shown = note[0 ..< n] + "…"
+    }
+    // Before the text where that runs from right to left, and ends at the right.
+    val x = part.runsLeft() ? at.x + at.width - taken - canvas.measure(shown, font).width : at.x + taken
+    val fm = canvas.measure("", font)
+    canvas.color = greyInk()
+    canvas.font = font
+    canvas.drawString(shown, x, (at.height - fm.height) / 2 + fm.ascent)
+  }
+
+  // ---- Events ----
+
+  override fun cursorAt(x : int, y : int) : CursorKind => overValue(x) or overFormat(x) ? CursorKind.text : CursorKind.default
+  override fun composedIn() : SharedTextModel? => editable ? active().model : null
+  override fun caretPlace() : Rect? {
+    val at = active().caretPlace()
+    return at == null ? null : Rect(at.x + activeComp().bounds.x, at.y, at.width, at.height)
+  }
+  // The field's own menu, all of it or, where nothing can be edited, what only reads.
+  override fun contextMenu() : List<MenuItem> =>
+    active().contextMenu().filter { editable or it.label == "Copy" or it.label == "Select All" }
+
+  // Puts the keys in the part at x; false where neither is.
+  private fun chooseAt(x : int) : bool {
+    if (!overValue(x) and !overFormat(x)) { return false }
+    useFormat(overFormat(x))
+    return true
+  }
+
+  override fun onEvent(event : Event) {
+    if (event is Event.Click) {
+      if (hasButton() and event.x >= buttonLeft()) {
+        onExpand?.invoke()
+      } else if (chooseAt(event.x)) {
+        activeComp().dispatch(Event.Click(event.x - activeComp().bounds.x, event.y, event.clicks, event.shift, event.ctrl))
+        popup.caretMovedTo(active().model.caret)
+      }
+    } else if (event is Event.Context) {
+      if (event.drag or chooseAt(event.x)) { activeComp().dispatch(Event.Context(event.x - activeComp().bounds.x, event.y, event.drag)) }
+    } else if (event is Event.Drag) {
+      activeComp().dispatch(Event.Drag(event.x - activeComp().bounds.x, event.y, event.shift))
+    } else if (event is Event.Hover) {
+      valueComp.dispatch(overValue(event.x) ? Event.Hover(event.x - valueComp.bounds.x, event.y, event.shift, event.ctrl) : Event.Hover(-1, -1))
+    } else if (event is Event.KeyPress) {
+      if (popup.key(event.key)) { return }
+      if (event.key == Key.enter) {
+        if (editable) { onCommit(text) }
+        leave()
+      } else if (event.key == Key.escape) {
+        onCancel()
+      } else if (event.key == Key.backspace or event.key == Key.delete) {
+        if (!editable) { return }
+        activeComp().dispatch(event)
+        if (popup.isOpen) { offer() }
+      } else {
+        activeComp().dispatch(event)
+        popup.caretMovedTo(active().model.caret)
+      }
+    } else if (event is Event.KeyType) {
+      if (!editable) { return }
+      activeComp().dispatch(event)
+      offer()
+    } else if (event is Event.Shortcut) {
+      if (event.command == EditCommand.complete) {
+        if (editable) { offer(true) }
+      } else if (editable or event.command == EditCommand.copy or event.command == EditCommand.selectAll) {
+        activeComp().dispatch(event)
+        popup.hide()
+      }
+    }
+  }
+}
+
+// A formula bar; `onCommit` is told of the text on Enter.
+fun formulaBar(onCommit : (string) -> unit = {}) : Component {
+  val bar = FormulaBar()
+  bar.onCommit = onCommit
+  return Component(bar)
+}

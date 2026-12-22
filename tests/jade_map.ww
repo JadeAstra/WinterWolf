@@ -1,0 +1,735 @@
+// needs windows: it draws on the graphics card
+// The map (MapView): JadeUI's own tests, MapViewTest, with their names (the two of a map in a
+// document wait for DocView), then the view's own: what JadeUI got wrong, each marked, and what
+// it did not test.
+import Jade.*
+
+val failed = []
+var checks = 0
+fun same(what : string, got : any?, want : any?) {
+  checks += 1
+  if (!(got == want)) { failed.add("$what: got $got, wanted $want") }
+}
+fun yes(what : string, condition : bool) {
+  checks += 1
+  if (!condition) { failed.add(what) }
+}
+fun near(what : string, got : Number, want : Number, within : Number = 0.001) { yes("$what: $got, not $want", Math.abs(got - want) <= within) }
+
+fun shown(v : MapView, w : int = 200, h : int = 200) : Component {
+  val c = Component(v)
+  c.record(w, h)
+  return c
+}
+fun texts(c : Component, w : int = 200, h : int = 200) : List<string> => c.record(w, h).filter { it is DrawOp.Text }.map { (it as DrawOp.Text).text }
+// The markers drawn: each is a picture, 9 units each way, its middle 4 in from its corner.
+fun markers(c : Component, w : int = 200, h : int = 200) : List<DrawOp.Image> => c.record(w, h).filter { it is DrawOp.Image }.map { it as DrawOp.Image }
+fun polys(c : Component, w : int = 200, h : int = 200) : List<DrawOp.Poly> => c.record(w, h).filter { it is DrawOp.Poly }.map { it as DrawOp.Poly }
+fun click(c : Component, x : int, y : int, shift : bool = false) {
+  c.dispatch(Event.Click(x, y, 1, shift))
+  c.dispatch(Event.Release(x, y, shift))
+}
+fun drag(c : Component, x : int, y : int, toX : int, toY : int) {
+  c.dispatch(Event.Click(x, y))
+  c.dispatch(Event.Drag((x + toX) / 2, (y + toY) / 2))
+  c.dispatch(Event.Drag(toX, toY))
+  c.dispatch(Event.Release(toX, toY))
+}
+fun square(label : string = "", left : float = 0.0, editable : bool = true) : MapShape =>
+  MapShape([left, left + 100, left + 100, left], [0, 0, 100, 100], label = label, editable = editable)
+val red = Color(0xCC2020)
+
+// ---- JadeUI's tests ----
+
+{
+  // hoveringAMarkerShowsItsLabelAndFieldsAsATooltip
+  val c = shown(MapView([MapPoint(5, 5, "Rivertown", ["biome" to "forest", "blank" to " "])]))
+  c.dispatch(Event.Hover(100, 100))
+  same("a marker's name and fields", texts(c), ["Rivertown", "biome: forest"])
+  c.dispatch(Event.Hover(-1, -1))
+  same("the pointer gone", texts(c), [])
+}
+{
+  // aFarAwayMarkerIsCulledUntilPannedToButBothFitInitially
+  val c = shown(MapView([MapPoint(0, 0, "a"), MapPoint(1000, 1000, "b")]))
+  same("both fit", markers(c).size, 2)
+  c.dispatch(Event.Click(100, 100))
+  for (i in 0 ..< 50) { c.dispatch(Event.Drag(100, 100 - i * 40)) }
+  same("panned away", markers(c).size, 0)
+}
+{
+  // shapesDrawAsPolygonsAndPolylinesBeneathTheMarkers
+  val v = MapView([MapPoint(50, 50, "town")])
+  v.shapes = [square(), MapShape([10, 50, 90], [10, 60, 20], closed = false)]
+  val c = shown(v)
+  same("a border closed, a river open", polys(c).map { it.closed }, [true, false])
+  val ops = c.record(200, 200)
+  yes("shapes below markers", ops.indexOfLast { it is DrawOp.Poly } < ops.indexOfFirst { it is DrawOp.Image })
+}
+{
+  // hoveringInsideARegionShowsItsTooltip
+  val v = MapView()
+  v.shapes = [MapShape([0, 100, 100, 0], [0, 0, 100, 100], label = "Winterhal", fields = ["people" to "Yuki-onna"])]
+  val c = shown(v)
+  c.dispatch(Event.Hover(100, 100))
+  same("a region's name and fields", texts(c), ["Winterhal", "people: Yuki-onna"])
+}
+{
+  // aDerivedShapeIsDrawnButNotSelectable
+  val v = MapView()
+  v.shapes = [square("land", editable = false)]
+  v.editable = true
+  val c = shown(v)
+  same("drawn", polys(c).size, 1)
+  click(c, 100, 100)
+  same("not chosen", v.selectedShape, null)
+  c.dispatch(Event.Hover(100, 100))
+  same("not named", texts(c), ["Pan", "Draw"])
+}
+{
+  // aFilledShapeFillsBeforeItStrokes
+  val v = MapView()
+  v.shapes = [MapShape([0, 100, 100], [0, 0, 100], fill = Color(0xEEF5FF), stroke = red)]
+  same("filled, then its line", polys(shown(v)).map { Pair(it.fill, it.color) }, [Pair(true, Color(0xEEF5FF)), Pair(false, red)])
+}
+{
+  // theMapClaimsTheWheelSoTheZoomIsNotStolenByThePageScroll
+  val v = MapView([MapPoint(0, 0, "a"), MapPoint(100, 100, "b")])
+  val c = shown(v)
+  yes("taken", v.wheel(Event.Wheel(100, 100, -40)))
+  for (i in 0 ..< 12) { v.wheel(Event.Wheel(100, 100, -40)) }
+  same("zoomed in past both", markers(c).size, 0)
+}
+{
+  // zoomOutAnchorsOnTheCentreWhileZoomInStillTracksTheCursor
+  val at = { c : Component -> markers(c)[0].x + 4 }
+  val out = MapView([MapPoint(0, 0, "hub")])
+  val c = shown(out)
+  near("fits to the middle", at(c), 100)
+  for (i in 0 ..< 5) { out.wheel(Event.Wheel(10, 10, 40)) }
+  near("zoomed out about the middle", at(c), 100)
+  val into = MapView([MapPoint(0, 0, "hub")])
+  val d = shown(into)
+  for (i in 0 ..< 3) { into.wheel(Event.Wheel(10, 10, -40)) }
+  near("zoomed in about the pointer", at(d), 10 + 90 * Math.pow(1.15, 3))
+}
+{
+  // draggingAMarkerMovesItAndReportsTheNewPosition
+  val p = MapPoint(50, 50, "Rivertown")
+  val v = MapView([p])
+  val told = []
+  v.editable = true
+  v.onPointMoved = { told.add(it) }
+  val c = shown(v)
+  drag(c, 100, 100, 140, 100)
+  near("moved by 40 of 120 to the unit", p.x, 50 + 40 / 120.0)
+  near("not down", p.y, 50)
+  same("told once", told.map { it === p }, [true])
+}
+{
+  // theDrawToolTracesAFreehandRegionAndReportsASimplifiedOutline
+  val v = MapView([MapPoint(50, 50, "hub")])
+  v.editable = true
+  val made = []
+  v.onShapeCreated = { xs, ys -> made.add(Pair(xs, ys)) }
+  val c = shown(v)
+  c.dispatch(Event.Click(88, 17))
+  same("the Draw button", v.tool, MapTool.draw)
+  c.dispatch(Event.Release(88, 17))
+  val path = [40 to 40, 45 to 40, 60 to 40, 80 to 40, 80 to 60, 80 to 80, 60 to 80, 40 to 80, 40 to 60]
+  c.dispatch(Event.Click(40, 40))
+  for ((x, y) in path) { c.dispatch(Event.Drag(x, y)) }
+  yes("shown as it is drawn", polys(c).any { !it.closed and it.xs.size == 10 })
+  c.dispatch(Event.Release(40, 60))
+  same("told once", made.size, 1)
+  val (xs, ys) = made[0] as Pair<List<float>, List<float>>
+  // 120 pixels to the unit, the marker at (100, 100).
+  same("its corners", (0 ..< xs.size).map { i -> Pair(Math.round(100 + (xs[i] - 50) * 120), Math.round(100 + (ys[i] - 50) * 120)) },
+       [Pair(40, 40), Pair(80, 40), Pair(80, 80), Pair(40, 80), Pair(40, 60)])
+  same("nothing left of it", polys(c).size, 0)
+}
+{
+  // aShiftDrawnStrokePinsToRegionVerticesAsAGapBorder
+  val v = MapView([MapPoint(300, 300, "far")])
+  v.shapes = [square("R")]
+  v.editable = true
+  v.tool = MapTool.draw
+  val borders = []
+  val made = []
+  v.onBorderDrawn = { xs, ys -> borders.add([xs.first(), ys.first(), xs.last(), ys.last()]) }
+  v.onShapeCreated = { xs, ys -> made.add(xs) }
+  val c = shown(v)
+  c.dispatch(Event.Click(42, 42, 1, true))
+  c.dispatch(Event.Drag(60, 30, true))
+  c.dispatch(Event.Drag(78, 42, true))
+  yes("where it would go", c.record(200, 200).any { it is DrawOp.Oval and it.color == Color(0x1F9EE8) })
+  c.dispatch(Event.Release(78, 42, true))
+  same("from corner to corner", borders, [[0.0, 0.0, 100.0, 0.0]])
+  same("no region", made.size, 0)
+  c.dispatch(Event.Click(42, 42, 1, true))
+  c.dispatch(Event.Drag(60, 30))
+  c.dispatch(Event.Drag(78, 42))
+  c.dispatch(Event.Release(78, 42))
+  same("Shift at one end only", [borders.size, made.size], [1, 1])
+}
+{
+  // clickingAMarkerSelectsItAndTheDeleteButtonRequestsItsRemoval
+  val v = MapView([MapPoint(50, 50, "Rivertown")])
+  v.editable = true
+  var deletes = 0
+  v.onDeleteSelected = { deletes += 1 }
+  val c = shown(v)
+  c.dispatch(Event.Click(146, 17))
+  c.dispatch(Event.Release(146, 17))
+  same("no button with nothing chosen", deletes, 0)
+  click(c, 100, 100)
+  same("chosen", v.selectedPoint?.label, "Rivertown")
+  same("the button", texts(c), ["Pan", "Draw", "Delete"])
+  c.dispatch(Event.Click(146, 17))
+  c.dispatch(Event.Release(146, 17))
+  same("pressed", deletes, 1)
+  same("still chosen until the program takes it out", v.selectedPoint?.label, "Rivertown")
+}
+{
+  // draggingABorderVertexReshapesTheShape
+  val s = square()
+  val v = MapView()
+  val told = []
+  v.shapes = [s]
+  v.editable = true
+  v.onShapeMoved = { told.add(it) }
+  val c = shown(v)
+  click(c, 100, 100)
+  drag(c, 40, 40, 60, 55)
+  near("the corner's x", s.xs[0], 20 / 1.2)
+  near("the corner's y", s.ys[0], 15 / 1.2)
+  same("the others", s.xs.toList()[1 ..< 4], [100.0, 100.0, 0.0])
+  same("told once, of it", told.map { l -> (l as List<MapShape>).map { it === s } }, [[true]])
+}
+{
+  // draggingASharedBorderVertexReshapesBothRegions
+  val west = square("West")
+  val east = square("East", 100.0)
+  val v = MapView()
+  val told = []
+  v.shapes = [west, east]
+  v.editable = true
+  v.onShapeMoved = { l -> told.add(l.map { it.label }) }
+  val c = shown(v, 300, 300)
+  v.selectedShape = west
+  // 1.1 pixels to the unit: West's second corner is in the middle, at (150, 95).
+  same("two squares stand out", c.record(300, 300).filter { it is DrawOp.Rect and it.fill and it.color == Color(0x1F9EE8) }.size, 2)
+  drag(c, 150, 95, 170, 105)
+  near("West's corner", west.xs[1], 100 + 20 / 1.1)
+  same("East's with it", [east.xs[0], east.ys[0]], [west.xs[1], west.ys[1]])
+  same("both told together", told, [["West", "East"]])
+}
+{
+  // draggingTheBodyOfASelectedRegionRelocatesTheWholeOutline
+  val s = square("Land")
+  val v = MapView()
+  v.shapes = [s]
+  v.editable = true
+  var told = 0
+  v.onShapeMoved = { told += 1 }
+  val c = shown(v)
+  click(c, 100, 100)
+  drag(c, 100, 100, 120, 110)
+  same("each corner by as much", s.xs.map { Math.round(it * 1.2) }, [20, 140, 140, 20])
+  same("down too", s.ys.map { Math.round(it * 1.2) }, [10, 10, 130, 130])
+  same("told once", told, 1)
+}
+{
+  // aTooltipNeverDrawsPastTheMapEdges
+  val v = MapView([MapPoint(0, 0, "L"), MapPoint(100, 100, "A fairly long tooltip label sitting near the edge")])
+  val c = shown(v)
+  c.dispatch(Event.Hover(160, 160))
+  val box = c.record(200, 200).first { it is DrawOp.RoundRect and it.fill } as DrawOp.RoundRect
+  yes("inside: $box", box.x >= 0 and box.y >= 0 and box.x + box.w <= 200 and box.y + box.h <= 200)
+}
+{
+  // anUnselectedRegionsVerticesArePanHandlesNotDragHandles
+  val s = square()
+  val v = MapView([MapPoint(50, 50, "t")])
+  var told = 0
+  v.shapes = [s]
+  v.editable = true
+  v.onShapeMoved = { told += 1 }
+  val c = shown(v)
+  val before = markers(c)[0].x
+  c.dispatch(Event.Hover(40, 40))
+  drag(c, 40, 40, 80, 40)
+  same("the region as it was", s.xs.toList(), [0.0, 100.0, 100.0, 0.0])
+  same("nothing told", told, 0)
+  near("the map moved instead", markers(c)[0].x, before + 40)
+}
+{
+  // clickingARegionSelectsItAndClickingAwayDropsIt
+  val s = square("Winterhal")
+  val v = MapView()
+  v.shapes = [s]
+  v.editable = true
+  var told = 0
+  v.onSelect = { told += 1 }
+  val c = shown(v)
+  click(c, 100, 100)
+  yes("chosen", v.selectedShape === s)
+  click(c, 3, 190)
+  same("dropped", v.selectedShape, null)
+  same("told of both", told, 2)
+}
+{
+  // editingIsOffByDefaultSoADragStillPans
+  val p = MapPoint(50, 50, "x")
+  val v = MapView([p])
+  var told = 0
+  v.onPointMoved = { told += 1 }
+  val c = shown(v)
+  drag(c, 100, 100, 140, 100)
+  same("the marker as it was", p.x, 50.0)
+  same("nothing told", told, 0)
+  near("the map moved", markers(c)[0].x + 4, 140)
+}
+{
+  // doubleClickOpensTheSpecEditor
+  val v = MapView([MapPoint(0, 0, "x")])
+  var opened = 0
+  v.onActivate = { opened += 1 }
+  val c = shown(v)
+  c.dispatch(Event.Click(50, 50, 2))
+  same("told", opened, 1)
+}
+
+// ---- What JadeUI got wrong ----
+
+{
+  // A click that shakes by a pixel or two moved the marker, and wrote the move to the document.
+  val p = MapPoint(50, 50, "x")
+  val v = MapView([p])
+  v.editable = true
+  var told = 0
+  v.onPointMoved = { told += 1 }
+  val c = shown(v)
+  c.dispatch(Event.Click(100, 100))
+  c.dispatch(Event.Drag(102, 99))
+  c.dispatch(Event.Release(102, 99))
+  same("a shaky click moves nothing", [p.x, told], [50.0, 0])
+  yes("and chooses", v.selectedPoint === p)
+  drag(c, 100, 100, 100, 103)
+  same("3 units do", told, 1)
+}
+{
+  // Taken hold of off its middle, a marker or a corner jumped to the pointer.
+  val p = MapPoint(50, 50, "x")
+  val v = MapView([p])
+  v.editable = true
+  val c = shown(v)
+  drag(c, 105, 96, 125, 96)
+  near("moved as far as the pointer", p.x, 50 + 20 / 120.0)
+  near("and no further", p.y, 50)
+  val s = square()
+  val w = MapView()
+  w.shapes = [s]
+  w.editable = true
+  w.selectedShape = s
+  val d = shown(w)
+  drag(d, 45, 36, 57, 36)
+  near("a corner too", s.xs[0], 10)
+  near("across only", s.ys[0], 0)
+}
+{
+  // First shown with no room (in a pane not yet open), it never fitted what it held.
+  val v = MapView([MapPoint(1000, 1000, "x")])
+  val c = Component(v)
+  c.record(0, 0)
+  same("not fitted yet", v.place, null)
+  near("fitted once there is room", markers(c)[0].x + 4, 100)
+}
+{
+  // In less room than its margins, everything was one point.
+  val v = MapView([MapPoint(0, 0, "a"), MapPoint(100, 100, "b")])
+  val c = shown(v, 60, 60)
+  near("half the room", markers(c, 60, 60)[1].x - markers(c, 60, 60)[0].x, 30)
+  // One place that is no number spoilt the rest.
+  val w = MapView([MapPoint(0, 0, "a"), MapPoint(100, 100, "b"), MapPoint(float.positiveInfinity, float.nan, "c")])
+  near("beside a place that is none", markers(shown(w))[1].x + 4, 160)
+}
+{
+  // Refreshed without it, what was chosen stayed chosen: Delete then asked to take out a marker
+  // that had gone; and its name stayed on the screen.
+  val p = MapPoint(50, 50, "x")
+  val s = square("Land")
+  val v = MapView([p])
+  v.editable = true
+  v.shapes = [s]
+  val c = shown(v)
+  v.selectedPoint = p
+  c.dispatch(Event.Hover(100, 100))
+  same("named", texts(c)[0], "x")
+  v.points = [p, MapPoint(60, 60, "y")]
+  yes("kept while it is there", v.selectedPoint === p)
+  v.points = [MapPoint(50, 50, "x")]
+  same("gone with it", v.selectedPoint, null)
+  same("nor named", texts(c), ["Pan", "Draw"])
+  v.selectedShape = s
+  c.dispatch(Event.Hover(70, 70))
+  same("the region named", texts(c)[0], "Land")
+  v.shapes = [s, square("Other", 400.0)]
+  yes("a shape kept", v.selectedShape === s)
+  v.shapes = [square("Land")]
+  same("a shape gone", v.selectedShape, null)
+  same("nor named", texts(c), ["Pan", "Draw"])
+}
+{
+  // The one drag held while the map is given new things ends if what it holds has gone.
+  val p = MapPoint(50, 50, "x")
+  val v = MapView([p])
+  v.editable = true
+  var told = 0
+  v.onPointMoved = { told += 1 }
+  v.onShapeMoved = { told += 1 }
+  val c = shown(v)
+  c.dispatch(Event.Click(100, 100))
+  c.dispatch(Event.Drag(120, 100))
+  v.points = [MapPoint(50, 50, "x")]
+  c.dispatch(Event.Drag(140, 100))
+  c.dispatch(Event.Release(140, 100))
+  same("a marker gone is not told of", told, 0)
+  val s = square()
+  v.shapes = [s]
+  v.points = []
+  v.place = null
+  c.record(200, 200)
+  v.selectedShape = s
+  c.dispatch(Event.Click(100, 100))
+  c.dispatch(Event.Drag(120, 100))
+  v.shapes = [square()]
+  c.dispatch(Event.Release(140, 100))
+  same("nor a shape", told, 0)
+}
+{
+  // Choosing a marker from the program left the shape chosen too, so that Delete was one or the
+  // other.
+  val p = MapPoint(50, 50, "x")
+  val v = MapView([p])
+  v.shapes = [square()]
+  v.selectedShape = v.shapes[0]
+  v.selectedPoint = p
+  same("one at a time", v.selectedShape, null)
+  v.selectedShape = v.shapes[0]
+  same("either way", v.selectedPoint, null)
+}
+{
+  // The wheel turned sideways zoomed out; every turn, however small, zoomed a whole step.
+  val v = MapView([MapPoint(0, 0, "a")])
+  shown(v)
+  val was = v.place
+  same("sideways is not its", v.wheel(Event.Wheel(100, 100, 0, deltaX = 40)), false)
+  same("and changes nothing", v.place, was)
+  for (i in 0 ..< 4) { v.wheel(Event.Wheel(100, 100, -10)) }
+  near("four quarters are one step", (v.place as MapPlace).scale, 120 * 1.15)
+}
+{
+  // Zoomed far in, places overflowed: lines went astray, and markers far off counted as near.
+  val v = MapView([MapPoint(0, 0, "a"), MapPoint(1e6, 0, "b")])
+  v.shapes = [MapShape([-1e6, 1e6, 1e6, -1e6], [-1e6, -1e6, 1e6, 1e6], fill = red),
+              MapShape([-1e6, 1e6, 2e6, 1e6], [-1e6, 1e6, 0, -2e6], closed = false)]
+  val c = shown(v)
+  v.place = MapPlace(1e6, -0.0001, -0.0001)
+  val drawn = polys(c)
+  same("the region covers the view", [drawn[0].xs.min(), drawn[0].xs.max(), drawn[0].ys.min(), drawn[0].ys.max()], [-100.0, 300.0, -100.0, 300.0])
+  same("the river's one piece in view", drawn[2].xs.map { Math.round(it) }, [-100, 300])
+  same("its ends on its line", drawn[2].ys.map { Math.round(it) }, [-100, 300])
+  same("three lines and a fill", drawn.size, 3)
+  same("one marker", markers(c).size, 1)
+  c.dispatch(Event.Hover(4, 100))
+  same("nothing but the river near", texts(c), [])
+  val pixels = c.renderFrame(200, 200)
+  same("the fill on the card", pixels.pixels[150, 20], red)
+  // Half of it in view: cut at the sides that are far, not at the one that shows.
+  v.place = MapPlace(1e6, 1e6 - 0.0001, 0.0)
+  same("its own side", polys(c)[0].xs.map { Math.round(it) }.toSet(), setOf(-100, 100))
+}
+{
+  // A line drawn out and back along itself lost its far end.
+  val v = MapView([MapPoint(50, 50, "hub")])
+  v.editable = true
+  v.tool = MapTool.draw
+  val made = []
+  v.onShapeCreated = { xs, ys -> made.add(xs.map { Math.round(100 + (it - 50) * 120) }) }
+  val c = shown(v)
+  c.dispatch(Event.Click(60, 60))
+  for (x in [150, 100, 80]) { c.dispatch(Event.Drag(x, 60)) }
+  c.dispatch(Event.Drag(80, 90))
+  c.dispatch(Event.Release(80, 90))
+  same("the far end kept", made, [[60, 150, 80, 80]])
+}
+{
+  // A name longer than the map ran out of it.
+  val v = MapView([MapPoint(0, 0, "A town whose name is very much longer than all of the map is wide")])
+  val c = shown(v)
+  c.dispatch(Event.Hover(100, 100))
+  val name = texts(c)[0]
+  yes("cut to fit: $name", name.startsWith("A town whose") and name.endsWith("…") and name.size < 40)
+  val box = c.record(200, 200).first { it is DrawOp.RoundRect and it.fill } as DrawOp.RoundRect
+  yes("nearly as wide as the map: $box", box.w <= 200 and box.w > 180)
+}
+{
+  // On a map that is only looked at, a click on a marker chose the region under it.
+  val p = MapPoint(50, 50, "town")
+  val v = MapView([p])
+  v.shapes = [square("Land")]
+  val c = shown(v)
+  click(c, 100, 100)
+  yes("the marker", v.selectedPoint === p)
+  click(c, 60, 60)
+  yes("the region", v.selectedShape === v.shapes[0] and v.selectedPoint == null)
+  same("no corners to move", c.record(200, 200).filter { it is DrawOp.Rect and it.fill }.size, 1)
+}
+
+// ---- What it did not test ----
+
+{
+  // Only what is in view is drawn, and a name turns back from the map's edges.
+  val v = MapView([MapPoint(0, 0, "a town by the edge"), MapPoint(100, 100, "a town by the edge")])
+  v.shapes = [MapShape([0, 10], [0, 0], closed = false)]
+  val c = shown(v)
+  same("a river in view", polys(c).size, 1)
+  v.place = MapPlace(1.2, 60.0, 10.0)
+  same("and out of it", polys(c).size, 0)
+  val box = { x : int, y : int ->
+    c.dispatch(Event.Hover(x, y))
+    c.record(200, 200).first { it is DrawOp.RoundRect and it.fill } as DrawOp.RoundRect
+  }
+  v.place = MapPlace(1.2, -40.0, 0.0)
+  val right = box(168, 120)
+  yes("to the left of a marker on the right: $right", right.x + right.w <= 168 - 8 and right.y + right.h < 120)
+  v.place = MapPlace(1.2, 90.0, 95.0)
+  val under = box(12, 6)
+  yes("under one at the top: $under", under.x > 12 and under.y > 6 + 4)
+}
+{
+  // Two in one place: the one on top, which is the later.
+  val v = MapView([MapPoint(50, 50, "under"), MapPoint(50, 50, "over")])
+  val c = shown(v)
+  c.dispatch(Event.Hover(100, 100))
+  same("a marker", texts(c), ["over"])
+  v.points = []
+  v.shapes = [square("under"), square("over")]
+  v.place = null
+  c.record(200, 200)
+  c.dispatch(Event.Hover(100, 100))
+  same("a region", texts(c), ["over"])
+  c.dispatch(Event.Hover(100, 40))
+  same("a border", texts(c), ["over"])
+  c.dispatch(Event.Hover(36, 100))
+  same("just outside it on the left", texts(c), ["over"])
+}
+{
+  // The corners of a shape that is only drawn are not taken hold of with another's, nor marked,
+  // nor drawn to.
+  val s = square()
+  val under = MapShape([0, 100, 100, 0], [0, 0, 100, 100], editable = false)
+  val beside = square("", 100.0)
+  val v = MapView()
+  v.editable = true
+  v.shapes = [under, s]
+  v.selectedShape = s
+  val c = shown(v)
+  val blue = { -> c.record(200, 200).filter { it is DrawOp.Rect and it.fill and it.color == Color(0x1F9EE8) }.size }
+  same("none stands out", blue(), 0)
+  drag(c, 40, 40, 60, 40)
+  same("only its own moves", [under.xs[0], Math.round(s.xs[0] * 1.2)], [0.0, 20])
+  v.shapes = [s, beside]
+  same("two do beside another", blue(), 2)
+  drag(c, 100, 100, 110, 110)
+  same("none once it is moved away", blue(), 0)
+  v.shapes = [MapShape([50, 60], [50, 60], editable = false)]
+  v.tool = MapTool.draw
+  c.dispatch(Event.Hover(100, 100, true))
+  same("nothing to draw to", c.record(200, 200).filter { it is DrawOp.Oval }.size, 0)
+  v.shapes = [s]
+  c.dispatch(Event.Hover(100, 100, true))
+  same("a corner to draw to", c.record(200, 200).filter { it is DrawOp.Oval }.size, 1)
+  v.tool = MapTool.pan
+  same("not with the other tool", c.record(200, 200).filter { it is DrawOp.Oval }.size, 0)
+}
+{
+  // A region drawn round to where it began; and a line there and back with nothing beside it.
+  val v = MapView([MapPoint(50, 50, "hub")])
+  v.editable = true
+  v.tool = MapTool.draw
+  val made = []
+  v.onShapeCreated = { xs, ys -> made.add(xs.map { Math.round(100 + (it - 50) * 120) }) }
+  val c = shown(v)
+  c.dispatch(Event.Click(40, 40))
+  for ((x, y) in [80 to 40, 80 to 80, 40 to 80, 40 to 40]) { c.dispatch(Event.Drag(x, y)) }
+  c.dispatch(Event.Release(40, 40))
+  same("round", made, [[40, 80, 80, 40, 40]])
+  c.dispatch(Event.Click(60, 60))
+  for (x in [150, 100, 80]) { c.dispatch(Event.Drag(x, 60)) }
+  c.dispatch(Event.Release(80, 60))
+  same("there and back", made.last(), [60, 150, 80])
+}
+{
+  // A river that leaves the view and comes back is two lines, near as they are.
+  val v = MapView([MapPoint(0, 0, "a")])
+  v.shapes = [MapShape([0, 1e6, 0], [0, 0, 100], closed = false)]
+  val c = shown(v)
+  v.place = MapPlace(1.0, -50.0, -50.0)
+  same("two pieces", polys(c).map { p -> p.xs.map { Math.round(it) } }, [[50, 300], [300, 50]])
+}
+{
+  // Drawn sharp at each density of the screen; and in thousands of colours.
+  val points = (0 ..< 5).map { MapPoint(it * 7, it * 3, "$it", color = red) }
+  val at = { v : MapView, scale : Number ->
+    val s = Surface(200, 200, scale)
+    v.paint(s.canvas())
+    s.toImage()
+  }
+  val v = MapView(points)
+  at(v, 1)
+  yes("at twice the density", at(v, 2) == at(MapView(points), 2))
+  yes("and at one and a quarter", at(v, 1.25) == at(MapView(points), 1.25))
+  val many = MapView((0 ..< 4000).map { MapPoint(it % 80 * 20, it / 80 * 20, "", color = Color(0x400000 + it * 16)) })
+  many.place = MapPlace(1.0, 0.0, 0.0)
+  val seen = at(many, 1).pixels
+  same("the 645th's colour", seen[100, 160], Color(0x400000 + 645 * 16))
+}
+
+{
+  // How it is being looked at, put back on a map made anew; and kept when it is given new things.
+  val v = MapView([MapPoint(0, 0, "a"), MapPoint(100, 100, "b")])
+  val c = shown(v)
+  v.wheel(Event.Wheel(30, 40, -80))
+  val was = v.place
+  v.points = [MapPoint(0, 0, "a"), MapPoint(9000, 9000, "b")]
+  c.record(200, 200)
+  same("kept when refreshed", v.place, was)
+  val w = MapView([MapPoint(0, 0, "a"), MapPoint(100, 100, "b")])
+  w.place = was
+  shown(w)
+  same("put back", w.place, was)
+  w.place = null
+  same("fitted again", markers(Component(w)).map { Math.round(it.x + 4) }, [40, 160])
+  // The first things after nothing are fitted, though it was shown empty.
+  val e = MapView()
+  val d = shown(e)
+  same("nothing to fit", e.place, null)
+  e.shapes = [square()]
+  same("fitted", polys(d)[0].xs.map { Math.round(it) }, [40, 160, 160, 40])
+}
+{
+  // The smallest region wins, and a line pointed at over the region it crosses.
+  val v = MapView()
+  val land = square("Land")
+  val inner = MapShape([40, 60, 60, 40], [40, 40, 60, 60], label = "Inner")
+  val river = MapShape([0, 100], [80, 80], closed = false, label = "River")
+  v.shapes = [inner, land, river]
+  val c = shown(v)
+  val named = { x : int, y : int ->
+    c.dispatch(Event.Hover(x, y))
+    texts(c).firstOrNull()
+  }
+  same("inside both", named(100, 100), "Inner")
+  same("inside one", named(70, 100), "Land")
+  same("on the river", named(70, 133), "River")
+  same("6 units off it", named(70, 130), "River")
+  same("8 units off it", named(70, 128), "Land")
+  same("just outside the border", named(166, 60), "Land")
+  same("well outside", named(170, 60), null)
+  // An open one is not closed by its ends, nor inside itself.
+  v.shapes = [MapShape([0, 100, 100], [0, 0, 100], closed = false, label = "Coast")]
+  same("between its ends", named(100, 100), null)
+}
+{
+  // Each marker in its own colour, in the order given, the later ones over the earlier.
+  val v = MapView([MapPoint(0, 0, "a", color = red), MapPoint(100, 0, "b"), MapPoint(50, 0, "c", color = Color(0x20A040)), MapPoint(50, 0, "d", color = red)])
+  val c = shown(v)
+  val seen = c.renderFrame(200, 200).pixels
+  same("their colours", [seen[40, 100], seen[160, 100], seen[100, 100]], [red, Color(0x2D6CDF), red])
+  val ring = seen[36, 100]
+  yes("a darker ring: $ring", ring.red < 160 and ring.red > 100)
+  v.points = [MapPoint(0, 0, "a"), MapPoint(100, 0, "b", color = red)]
+  val then = c.renderFrame(200, 200).pixels
+  same("changed with the points", [then[40, 100], then[160, 100]], [Color(0x2D6CDF), red])
+  v.selectedPoint = v.points[0]
+  same("a ring round the chosen", c.record(200, 200).filter { it is DrawOp.Oval }.map { Math.round((it as DrawOp.Oval).x) }, [33])
+}
+{
+  // Everything it does shows by itself.
+  val s = square("Land")
+  val p = MapPoint(10, 10, "a")
+  val v = MapView([p])
+  v.shapes = [s]
+  val c = Component(v)
+  var before = c.renderFrame(200, 200)
+  val shows = { what : string, act : () -> unit ->
+    act()
+    val after = c.renderFrame(200, 200)
+    yes("$what shows", after != before)
+    before = after
+  }
+  shows("editable") { v.editable = true }
+  shows("the tool") { v.tool = MapTool.draw }
+  shows("the tool again") { v.tool = MapTool.pan }
+  shows("a marker chosen") { v.selectedPoint = p }
+  shows("a shape chosen") { v.selectedShape = s }
+  shows("a corner moved") { drag(c, 160, 160, 150, 140) }
+  shows("the shape moved") { drag(c, 100, 100, 110, 110) }
+  shows("a marker moved") { drag(c, 52, 52, 82, 62) }
+  shows("the map moved") { drag(c, 10, 190, 30, 180) }
+  shows("the wheel") { v.wheel(Event.Wheel(20, 20, 40)) }
+  shows("a name") { c.dispatch(Event.Hover(110, 110)) }
+  shows("the name following") { c.dispatch(Event.Hover(114, 112)) }
+  shows("the name gone") { c.dispatch(Event.Hover(-1, -1)) }
+  v.tool = MapTool.draw
+  before = c.renderFrame(200, 200)
+  shows("a corner to begin at") { c.dispatch(Event.Hover(20, 150, true)) }
+  shows("the line to it following") { c.dispatch(Event.Hover(24, 150, true)) }
+  shows("Shift let go") { c.dispatch(Event.Hover(24, 150)) }
+  c.dispatch(Event.Click(20, 150))
+  shows("a line drawn") { c.dispatch(Event.Drag(60, 170)) }
+  shows("the line gone") { c.dispatch(Event.Release(60, 170)) }
+  shows("new points") { v.points = [] }
+  shows("new shapes") { v.shapes = [] }
+}
+{
+  // The pointer's look.
+  val v = MapView([MapPoint(50, 50, "a")])
+  v.shapes = [square()]
+  val c = shown(v)
+  same("over a marker", c.cursorAt(100, 100), CursorKind.hand)
+  same("elsewhere", c.cursorAt(70, 70), CursorKind.move)
+  same("where a button would be", c.cursorAt(20, 15), CursorKind.move)
+  v.editable = true
+  same("over a button", c.cursorAt(20, 15), CursorKind.hand)
+  same("over a corner of nothing chosen", c.cursorAt(40, 40), CursorKind.move)
+  same("where Delete would be", c.cursorAt(146, 17), CursorKind.move)
+  v.selectedShape = v.shapes[0]
+  same("over a corner", c.cursorAt(40, 40), CursorKind.hand)
+  same("over Delete", c.cursorAt(146, 17), CursorKind.hand)
+  v.tool = MapTool.draw
+  same("drawing", c.cursorAt(70, 70), CursorKind.crosshair)
+}
+{
+  // Told what cannot be.
+  same("a shape's lists", try { MapShape([0, 1], [0]).toString() } catch (e : IllegalArgumentException) { e.message }, "a shape of 2 places across and 1 down")
+  same("as text", [MapPoint(1, 2, "a").toString(), square("b").toString()], ["MapPoint(a at 1.0, 2.0)", "MapShape(b, 4 corners)"])
+  // A shape keeps its own corners.
+  val xs = [0.0, 1.0]
+  val s = MapShape(xs, [0, 1])
+  xs[0] = 9.0
+  same("its own", s.xs.toList(), [0.0, 1.0])
+  val c = mapView([MapPoint(0, 0, "a")])
+  same("its builder", (c.content as MapView).points.size, 1)
+  // Shapes of one point and of none are nothing to draw or to point at.
+  val v = MapView([MapPoint(0, 0, "a")])
+  v.shapes = [MapShape([], []), MapShape([0], [0], label = "dot")]
+  val d = shown(v)
+  same("nothing drawn", polys(d).size, 0)
+  d.dispatch(Event.Hover(120, 100))
+  same("nor named", texts(d), [])
+}
+
+println("a map: $checks checks, $failed")   // expect: a map: 168 checks, []

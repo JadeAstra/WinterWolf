@@ -1,0 +1,587 @@
+// needs windows: it paints
+// Mathematics: a formula laid out and drawn (MathTypeset, MathView), and a block of lines edited where
+// they stand (MathBlock). JadeUI's MathViewTest, JadeMathBlockTest, MathBlockGrowTest,
+// MathErrorMarkTest and MathLineMenuTest, and Snips' MathTypesetTest, carried over with their names;
+// then what they did not test, and JadeUI's faults.
+import Jade.*
+
+val failed = []
+var checks = 0
+fun same(what : string, got : any?, want : any?) {
+  checks += 1
+  if (!(got == want)) { failed.add("$what: got $got, wanted $want") }
+}
+fun yes(what : string, condition : bool) {
+  checks += 1
+  if (!condition) { failed.add(what) }
+}
+
+val serif = Font(Font.serif, 20)
+fun lay(text : string) : MathBox => MathTypeset.layout(text, serif)
+fun texts(ops : List<DrawOp>) : List<string> => ops.filter { it is DrawOp.Text }.map { (it as DrawOp.Text).text }
+// The letters a formula is drawn with, left to right as laid out.
+fun drawn(text : string) : string => texts(mathView(text).record(900, 300)).join(" ")
+
+// ---- MathViewTest, and Snips' MathTypesetTest ----
+
+yes("fractionIsTallerThanASimpleTerm", lay("a/b").height > lay("a").height and lay("a/b").width > 0 and lay("a/b").ascent > 0)
+yes("superscriptRaisesAscent", lay("x^2").ascent > lay("x").ascent)
+yes("garbageFallsBackToPlainTextBox", lay(")(+").width > 0 and !MathTypeset.parses(")(+") and drawn(")(+") == ")(+")
+{
+  // Drawn as letters and lines now, sharp at any scale, not as one picture of them.
+  val comp = mathView("a/b + sqrt(c)")
+  same("viewRendersFormula", texts(comp.record(240, 80)), ["a", "b", "+", "c"])
+  val img = comp.renderToImage(240, 80)
+  var painted = 0
+  for (pixel in img.pixels) { if (pixel.alpha != 0) { painted += 1 } }
+  yes("viewRendersFormulaPixels", painted > 50)
+}
+for (e in ["x + 1", "f(x) = x * 2", "S4.double(x)", "z = g(3)", "pi * r^2", "2x", "2(x + 4)", "3x^2", "(a + b)(c + d)", "[1, 2, 3]"]) {
+  yes("laysOutBasicExpressions $e", MathTypeset.parses(e) and lay(e).width > 0 and lay(e).height > 0)
+}
+yes("sqrtAddsHeightAboveRadicand", lay("sqrt(x)").ascent > lay("x").ascent)
+yes("vectorAndMatrixLayOut", lay("[[1, 2], [3, 4]]").height > lay("[1, 2]").height)
+
+// ---- What is written, and how it is drawn ----
+
+same("signs", drawn("alpha*b - c <= d >= e != f <> g == h = i < j > k + 1"), "α · b − c ≤ d ≥ e ≠ f ≠ g = h = i < j > k + 1")
+same("less than nothing, and plus", drawn("-x + +2 - -y"), "− x + 2 − − y")
+same("names", drawn("Delta v_1 = v_alpha_2 + M1.area + _q"), "Δ v 1 = v alpha_2 + M1.area + _q")
+same("calls", drawn("gamma() + f_1(x, -2)"), "γ (  ) + f 1 ( x , − 2 )")
+same("numbers", drawn(".5 + 12.25"), ".5 + 12.25")
+same("a call of another kind", [drawn("sqrt(a, b)"), drawn("_(2)")], ["sqrt ( a , b )", "_ ( 2 )"])
+same("a bar groups", drawn("(a + b)/(2c)"), "a + b 2 c")
+same("not only a part of what is over it", drawn("(a)(b)/c"), "( a ) ( b ) c")
+for (bad in ["", " ", "x +", "x <", "(x", "f(x", "f(x,", "[1, 2", "x y)", "x^", "x_", "a # b", "2 / ", "* 2", "-", "[1,]", "x _"]) {
+  val formula = bad == "x_"                  // a name that ends so
+  same("no formula: '$bad'", MathTypeset.parses(bad), formula)
+  same("so it is its text: '$bad'", drawn(bad), bad)
+}
+// What follows what is under it stands to its right, over and under its middle.
+fun placeOf(text : string, part : string) : MathPlace {
+  val at = text.indexOf(part)
+  return lay(text).find(at, at + part.size)!!
+}
+fun widthOf(text : string) : float => lay(text).width
+same("where a name is", placeOf("total = nosuch + 1", "nosuch").right - placeOf("total = nosuch + 1", "nosuch").left, widthOf("nosuch"))
+yes("after what is before it", placeOf("total = nosuch + 1", "nosuch").left > widthOf("total") + widthOf("="))
+yes("over the bar", placeOf("1 + nosuch/2", "nosuch").bottom < 0 and placeOf("1 + 2/nosuch", "nosuch").bottom > lay("a").descent)
+yes("raised and lowered", placeOf("x^n", "n").bottom < placeOf("x", "x").bottom and placeOf("x_(n)", "n").bottom > placeOf("x", "x").bottom)
+yes("in a matrix, a call, a root", placeOf("[[1, 2], [3, bad]]", "bad").left > placeOf("[[1, 2], [3, bad]]", "3").right and
+    placeOf("f(1, bad)", "bad").left > placeOf("f(1, bad)", "1").right and placeOf("sqrt(bad)", "bad").left > 10)
+same("a word drawn as a sign", placeOf("2 + alpha", "alph"), placeOf("2 + alpha", "alpha"))
+same("nor its middle", placeOf("2 + alpha", "ph"), placeOf("2 + alpha", "alpha"))
+same("part of a name", placeOf("total", "ta"), MathPlace(widthOf("to"), widthOf("tota"), lay("a").descent))
+same("over the wider", placeOf("1/total", "total").left, 3.0)
+same("in a line that is no formula", placeOf("nosuch +", "such").left, lay("no )").find(0, 2)!!.right)
+same("nowhere", [lay("a + b").find(5, 9), lay("a + b").find(1, 2), lay("a + b").find(0, 0)], [null, null, null])
+same("the whole", [lay("a + b").from, lay("a + b").to], [0, 5])
+
+// JadeUI: x_(n+1) was a call of x_; the name of f_1(x) had its _ drawn; two things multiplied
+// were drawn as one.
+same("under x, not a call", drawn("x_(n + 1)^2 + x_ (3)"), "x ( n + 1 ) 2 + x ( 3 )")
+yes("lowered", placeOf("x_(n + 1)", "n").right - placeOf("x_(n + 1)", "n").left < widthOf("n"))
+yes("apart", widthOf("2 3") > widthOf("23") and widthOf("a b") > widthOf("ab") and widthOf("x2 y") > widthOf("x2y") and widthOf("a .5") > widthOf("a") + widthOf(".5") and
+    widthOf("x^n m") > widthOf("x^n") + widthOf("m"))
+yes("together", widthOf("2x") == widthOf("2") + widthOf("x") and widthOf("2 (x)") == widthOf("2(x)"))
+// JadeUI: parentheses in what is small were as large as the line's; round what is tall they
+// grew to 2.4 times the letters at most, and stood too low.
+yes("small in what is small", placeOf("x^(2)", "(2)").right - placeOf("x^(2)", "(2)").left < widthOf("(2)"))
+for (tall in ["(a/b)", "f([[1, 2], [3, 4], [5, 6], [7, 8], [9, 10]])"]) {
+  val inner = tall.startsWith("f") ? tall[2 ..< tall.size - 1] : tall[1 ..< tall.size - 1]
+  same("as tall as what they hold $tall", [lay(tall).ascent, lay(tall).descent], [lay("($inner)").ascent, lay(inner).descent])
+}
+{
+  // Their colour reaches from the top of what they hold to its bottom.
+  val c = mathView("([[1], [2], [3], [4], [5]])")
+  val b = (c.content as MathView).box()
+  val h = Math.ceil(b.height).toInt() + 12
+  val img = c.renderToImage(200, h)
+  val inked = (0 ..< h).filter { y -> (6 ..< 13).any { x -> img[x, y].alpha > 60 } }
+  yes("drawn that tall: ${inked.first()} to ${inked.last()} of $h", inked.first() <= 14 and inked.last() >= h - 15 and inked.size > (inked.last() - inked.first()) * 0.9)
+}
+yes("a power at the top of what is tall", placeOf("(a/b)^2", "2").bottom < placeOf("x^2", "2").bottom and placeOf("x^2", "2").bottom == placeOf("(x)^2", "2").bottom)
+// JadeUI threw, or ran out of stack, on what is very deep or long: too deep is its text.
+same("deep", [MathTypeset.parses("(".repeat(90) + "a" + ")".repeat(90)), MathTypeset.parses("(".repeat(5000) + "a" + ")".repeat(5000)),
+              MathTypeset.parses("-".repeat(5000) + "a"), MathTypeset.parses("2" + "/2".repeat(90)), MathTypeset.parses("2" + "/2".repeat(3000)),
+              MathTypeset.parses("(".repeat(150) + "a" + ")".repeat(150))], [true, false, false, true, false, false])
+yes("long", MathTypeset.parses("a" + " + (a)".repeat(3000)) and lay("a" + " + a".repeat(3000)).width > 3000 * widthOf("a"))
+same("an empty bracket", [lay("[]").ascent > 0, lay("[]").descent > 0, drawn("[]"), drawn("[[], [1]]")], [true, true, "", "1"])
+
+{
+  // JadeUI's view went on showing the old formula, font or colour.
+  val v = MathView("a")
+  val c = Component(v)
+  val root = grid { row { cell(c) } }
+  root.layout(200, 100)
+  val before = root.renderFrame(200, 100)
+  v.color = Color.red
+  yes("another colour", root.renderFrame(200, 100) != before)
+  v.text = "a/b"
+  same("another formula", texts(root.record(200, 100)), ["a", "b"])
+  val size = c.prefSize()
+  v.font = Font(Font.serif, 40)
+  yes("another font", c.prefSize().width > size.width)
+  same("its size", c.prefSize(), Size(Math.ceil(v.box().width).toInt() + 12, Math.ceil(v.box().height).toInt() + 12))
+  // In the middle of the height it has; at the top when that is not enough.
+  fun lineOf(h : int) : float => (Component(MathView("a")).record(100, h).first { it is DrawOp.Text } as DrawOp.Text).y.toFloat()
+  same("in the middle", [lineOf(200) - lineOf(100), lineOf(4) - lineOf(1)], [50.0, 0.0])
+  // Measured again for another scale of the screen.
+  val sum = "total + 1 + f(x) + i + j + area/2 + r^2 + il"
+  val wide = Component(MathView(sum))
+  val once = wide.prefSize().width
+  Jade.layoutScale = 1.37
+  val other = wide.prefSize().width
+  same("at another scale", other, Component(MathView(sum)).prefSize().width)
+  Jade.layoutScale = 1
+  yes("and that is another size", other != once)
+  same("and back", wide.prefSize().width, once)
+}
+
+// ---- JadeMathBlockTest ----
+
+class Fixture {
+  val edits : List<Pair<int, string>> = []
+  val chosen : List<Pair<int, string>> = []
+  val typed : List<Pair<int, string>> = []
+  var structure : List<string>? = null
+  val block : MathBlock
+  val c : Component
+  fun init(source : List<string> = ["a = 1"]) {
+    block = MathBlock(source, onEdit = { l, s -> edits.add(l to s) }, onSelect = { l, s -> chosen.add(l to s) })
+    block.onLinesChanged = { structure = it }
+    block.onEditingText = { l, s -> typed.add(l to s) }
+    c = Component(block)
+    layout()
+  }
+  fun layout() { c.layout(400, c.prefSize().height) }
+  fun lineH() : int => c.prefSize().height / (block.source().size + 1)
+  fun clickRow(row : int, clicks : int = 1) {
+    layout()
+    c.dispatch(Event.Click(3, row * lineH() + lineH() / 2, clicks))        // beside an open editor, not in it
+  }
+  fun rightClick(row : int) {
+    layout()
+    c.dispatch(Event.Context(20, row * lineH() + lineH() / 2))
+  }
+  fun choose(label : string) { block.contextMenu().first { it.label == label }.onClick() }
+  fun type(s : string) { c.dispatch(Event.KeyType(s)) }
+  fun press(k : Key) { c.dispatch(Event.KeyPress(k)) }
+  fun shown() : List<string> => texts(c.record(400, c.prefSize().height))
+}
+
+same("rendersEveryLineTypeset", Fixture(["a/b", "x^2", "[[1,2],[3,4]]"]).shown(), ["a", "b", "x", "2", "1", "2", "3", "4", "+"])
+{
+  val f = Fixture(["a", "b", "c"])
+  same("the first is chosen", f.block.selected, 0)
+  f.press(Key.down)
+  same("down", f.block.selected, 1)
+  f.press(Key.enter)
+  f.type("Z")
+  f.press(Key.enter)
+  same("keyboardSelectsAndEnterEditsCommit", [f.edits, f.block.source()], [[1 to "Z"], ["a", "Z", "c"]])
+}
+{
+  val f = Fixture(["2 + 2", "sqrt(2)"])
+  f.block.setResults(["4", "1.4142"], [false, true])
+  same("setResultsRenders", f.shown(), ["2", "+", "2", "→ 4", "2", "→ 1.4142", "+"])
+}
+
+// ---- MathBlockGrowTest ----
+
+{
+  val f = Fixture(["a = 1", "b = 2"])
+  same("thereIsARowPastTheLastLineToClick", f.c.prefSize().height, 3 * f.lineH())
+}
+{
+  val f = Fixture()
+  f.clickRow(1)
+  f.type("b = 2")
+  f.press(Key.enter)
+  same("clickingTheBlankRowAddsALine", [f.block.source(), f.structure, f.edits], [["a = 1", "b = 2"], ["a = 1", "b = 2"], []])
+  f.type("c = 3")
+  f.press(Key.enter)
+  same("enterAdvancesAndKeepsAddingLines", f.block.source(), ["a = 1", "b = 2", "c = 3"])
+  f.press(Key.enter)
+  same("enterOnAnEmptyTrailingRowStopsWithoutLeavingABlank", [f.block.source(), f.block.editingLine, f.block.selected], [["a = 1", "b = 2", "c = 3"], -1, 3])
+}
+{
+  val f = Fixture(["a = 1", "b = 2"])
+  f.clickRow(0, 2)
+  f.type("a = 9")
+  f.press(Key.enter)
+  same("enterInTheMiddleMovesToTheNextExistingLine", [f.edits, f.block.editingLine], [[0 to "a = 9"], 1])
+  f.type("b = 8")
+  f.press(Key.enter)
+  same("the next was open", f.block.source(), ["a = 9", "b = 8"])
+}
+{
+  val f = Fixture()
+  val left : List<bool> = []
+  f.block.onEscape = { up ->
+    left.add(up)
+    true
+  }
+  f.press(Key.down)
+  same("on the blank row", left, [])
+  f.press(Key.down)
+  same("arrowDownReachesTheBlankRowThenLeavesTheBlock", left, [false])
+  f.press(Key.up)
+  f.press(Key.up)
+  f.press(Key.left)
+  f.press(Key.right)
+  f.press(Key.escape)
+  same("and by the others", left, [false, true, true, false, false])
+  f.block.onEscape = { up ->
+    left.add(up)
+    up
+  }
+  f.press(Key.escape)
+  same("up where there is nothing under it", left[5 ..], [false, true])
+  same("told as it went", f.chosen, [1 to "", 0 to "a = 1"])
+}
+{
+  val f = Fixture(["a = 1", "b = 2", "c = 3"])
+  f.clickRow(1)
+  f.press(Key.delete)
+  same("deletingALineReportsTheWholeNewSourceNotOneLine", [f.block.source(), f.structure, f.edits], [["a = 1", "c = 3"], ["a = 1", "c = 3"], []])
+  same("the next is chosen", [f.block.selected, f.chosen.last()], [1, 1 to "c = 3"])
+  f.press(Key.backspace)
+  same("at the end the one before", [f.block.selected, f.chosen.last()], [0, 0 to "a = 1"])
+  f.press(Key.delete)
+  same("never the last", f.block.source(), ["a = 1"])
+  f.press(Key.down)
+  f.press(Key.delete)
+  same("nor the empty row", [f.block.source(), f.block.selected], [["a = 1"], 1])
+}
+{
+  val f = Fixture(["a = 1", "b = 2"])
+  f.clickRow(1)
+  same("one click only chooses", f.block.editingLine, -1)
+  f.press(Key.f2)
+  f.type("b = 7")
+  f.press(Key.enter)
+  same("f2EditsTheSelectedLineLikeAGrid", f.block.source(), ["a = 1", "b = 7"])
+}
+
+// ---- MathErrorMarkTest ----
+
+fun reddish(p : Color) : bool => p.red > 120 and p.red.toInt() - p.green > 50 and p.red.toInt() - p.blue > 50
+fun redColumns(b : MathBlock, h : int = 120) : List<int> {
+  val img = Component(b).renderToImage(400, h)
+  return (0 ..< 400).filter { x -> (0 ..< h).any { y -> reddish(img[x, y]) } }
+}
+fun marked(line : string, name : string?, result : string? = null, wrong : bool = true) : MathBlock {
+  val b = MathBlock([line])
+  b.setResults([result], [wrong], [name])
+  return b
+}
+{
+  val whole = redColumns(marked("total = nosuch + 1", null))
+  val token = redColumns(marked("total = nosuch + 1", "nosuch"))
+  yes("namingTheTokenNarrowsTheMark", token.isNotEmpty() and token.size < whole.size)
+  val at = placeOf("total = nosuch + 1", "nosuch")
+  yes("theMarkStartsAfterTheTextPrecedingTheToken", Math.abs(token.first() - 8 - at.left) <= 2 and Math.abs(token.last() - 8 - at.right) <= 3)
+  same("anUnknownTokenFallsBackToTheWholeLine", redColumns(marked("total = 1 + 1", "not-in-this-line")), redColumns(marked("total = 1 + 1", null)))
+  same("anEmptyTokenAlsoFallsBack", redColumns(marked("total = 1 + 1", "")), redColumns(marked("total = 1 + 1", null)))
+  same("aGoodLineIsNotMarkedAtAll", redColumns(marked("total = 2 + 2", null, "4", false)), [])
+  same("nor for a name", redColumns(marked("total = 2 + 2", "total", "4", false)), [])
+  yes("anErrorLinesResultIsRedNotMutedGrey", redColumns(marked("total = nosuch", "nosuch", "#NAME?")).last() > widthOf("total = nosuch") + 36)
+}
+{
+  val b = MathBlock(["ok = 1", "bad = nosuch"])
+  b.setResults(["1", null], [false, true], [null, "nosuch"])
+  val img = Component(b).renderToImage(400, 160)
+  val rowH = b.sizes().pref.height / 3
+  val rows = [0, 1].map { r -> (r * rowH ..< (r + 1) * rowH).any { y -> (0 ..< 400).any { x -> reddish(img[x, y]) } } }
+  same("onlyTheFailingLineOfSeveralIsMarked", rows, [false, true])
+  b.setResults(["1"], [false])
+  yes("theBlockStillPaintsWithNoTokenListAtAll", Component(b).record(400, 120).isNotEmpty())
+}
+{
+  // JadeUI found the name by its letters alone, so "a" was marked in "area"; and measured what is
+  // before it as one line, so under a bar or over it the mark was to the right of it.
+  val b = redColumns(marked("area = b + a", "a"))
+  yes("a word of its own", Math.abs(b.first() - 8 - placeOf("area = b + a", " a").left) <= 2 or b.first() > widthOf("area = b"))
+  val over = redColumns(marked("(bad + 1)/(1234567 + b)", "b"))
+  yes("under the bar", over.first() - 8 > placeOf("(bad + 1)/(1234567 + b)", "1234567").right)
+  same("only within another", redColumns(marked("area = 2", "a")), redColumns(marked("area = 2", null)))
+  yes("after a sign", redColumns(marked("x = b\$ + 1", "\$")).size < redColumns(marked("x = b\$ + 1", null)).size)
+  yes("beside a sign", redColumns(marked("x = \$a", "\$")).size < redColumns(marked("x = \$a", null)).size)
+}
+
+// ---- MathLineMenuTest ----
+
+{
+  val f = Fixture(["a = 1", "b = 2"])
+  f.rightClick(1)
+  same("the right-click picks its line", f.block.selected, 1)
+  same("its menu", f.block.contextMenu().map { it.label }, ["Insert Line Above", "Insert Line Below", "Delete Line"])
+  f.choose("Insert Line Above")
+  same("open for typing, not part of the block yet", [f.block.editingLine, f.structure], [1, null])
+  f.type("c = 3")
+  f.press(Key.enter)
+  same("aLineIsPutInAbove", f.structure, ["a = 1", "c = 3", "b = 2"])
+  f.press(Key.escape)
+  f.rightClick(0)
+  f.choose("Insert Line Below")
+  f.type("d = 4")
+  f.press(Key.escape)
+  same("cancelled: gone again", [f.block.source(), f.block.selected, f.block.editingLine], [["a = 1", "c = 3", "b = 2"], 0, -1])
+  f.choose("Insert Line Below")
+  f.type("d = 4")
+  f.clickRow(3)
+  same("a click elsewhere commits it", f.structure, ["a = 1", "d = 4", "c = 3", "b = 2"])
+}
+{
+  val f = Fixture(["a = 1", "b = 2"])
+  f.rightClick(0)
+  f.choose("Insert Line Above")
+  f.press(Key.enter)
+  same("anEmptyNewLineIsDropped", [f.block.source(), f.structure, f.block.editingLine], [["a = 1", "b = 2"], null, -1])
+}
+{
+  val f = Fixture(["a = 1", "b = 2"])
+  f.block.setResults(["1", "2"])
+  f.rightClick(1)
+  f.choose("Insert Line Above")
+  same("resultsStayWithTheirLines", [f.block.resultText(2), f.block.resultText(1)], ["→ 2", null])
+  f.press(Key.escape)
+  same("and go back", f.block.resultText(1), "→ 2")
+}
+{
+  val f = Fixture(["a = 1", "b = 2"])
+  f.rightClick(0)
+  f.choose("Insert Line Above")
+  f.block.setSource(["x = 1", "y = 2"])
+  same("the edit is given up", f.block.editingLine, -1)
+  f.block.startEdit(0)
+  f.block.model.setText("")
+  f.press(Key.enter)
+  same("newSourceForgetsAnOpenNewLine", f.block.source(), ["", "y = 2"])
+  // One that has an empty line where the new one was: that is a line of its own.
+  f.press(Key.escape)
+  f.rightClick(0)
+  f.choose("Insert Line Above")
+  f.block.setSource(["", "y = 2"])
+  f.block.startEdit(0)
+  f.press(Key.enter)
+  same("nor takes an empty line for it", f.block.source(), ["", "y = 2"])
+}
+{
+  val f = Fixture(["a = 1", "b = 2"])
+  f.rightClick(0)
+  f.choose("Delete Line")
+  same("deleteLineTakesTheLineOut", f.structure, ["b = 2"])
+  f.rightClick(0)
+  same("butNeverTheLast", f.block.contextMenu().map { it.enabled }, [true, true, false])
+  f.rightClick(1)
+  same("on the trailing row: only a line above", f.block.contextMenu().map { it.enabled }, [true, false, false])
+  f.choose("Insert Line Above")
+  f.type("z")
+  f.press(Key.enter)
+  same("which is typing there", f.block.source(), ["b = 2", "z"])
+}
+
+// ---- What they did not test ----
+
+{
+  // JadeUI left what a line came to where it was when a line over it was deleted.
+  val f = Fixture(["a = 1", "b = 2", "c = x"])
+  f.block.setResults(["1", "2", "#NAME?"], [false, false, true], [null, null, "x"])
+  f.clickRow(0)
+  f.press(Key.delete)
+  same("after a delete", [0, 1, 2].map { f.block.resultText(it) }, ["→ 2", "→ #NAME?", null])
+  // And with new lines, where they were by number: now with the same line, wherever it is.
+  f.block.setSource(["new", "c = x", "b = 2", "b = 2"])
+  same("after new lines", [0, 1, 2, 3].map { f.block.resultText(it) }, [null, "→ #NAME?", "→ 2", null])
+  same("with nothing chosen past them", f.block.selected, 0)
+  f.block.select(4)
+  f.block.setSource(["b = 2"])
+  same("the last", [f.block.selected, f.block.resultText(0)], [0, "→ 2"])
+  f.block.setSource([])
+  same("none", [f.block.selected, f.shown()], [-1, ["+"]])
+  f.press(Key.enter)
+  same("nothing to open", f.block.editingLine, -1)
+  f.press(Key.down)
+  f.press(Key.enter)
+  f.type("q")
+  f.press(Key.enter)
+  same("a first line", f.block.source(), ["q"])
+  same("no result to say", [f.block.resultText(0), f.block.resultText(9)], [null, null])
+  f.block.setResults([" "])
+  same("nor blank", f.block.resultText(0), null)
+}
+{
+  // The menu's Delete with a line open: JadeUI left the editor over the next line, and wrote into it.
+  val f = Fixture(["a = 1", "b = 2", "c = 3"])
+  f.clickRow(0, 2)
+  f.type("zzz")
+  f.choose("Delete Line")
+  same("deleted while open", [f.block.source(), f.block.editingLine], [["b = 2", "c = 3"], -1])
+  f.press(Key.enter)
+  f.press(Key.enter)
+  same("nothing written over", f.block.source(), ["b = 2", "c = 3"])
+  f.press(Key.escape)
+  f.structure = null
+  f.rightClick(1)
+  f.choose("Insert Line Above")
+  f.choose("Delete Line")
+  same("a new one deleted was never there", [f.block.source(), f.structure, f.block.editingLine, f.block.selected], [["b = 2", "c = 3"], null, -1, 1])
+  f.choose("Insert Line Above")
+  f.block.select(0)
+  f.choose("Delete Line")
+  same("nor stays when another is", [f.block.source(), f.block.selected], [["c = 3"], 0])
+}
+{
+  // A press under a new line that was left empty: it goes, and those under it come up; the one
+  // pressed is chosen, not the next.
+  val f = Fixture(["a = 1", "b = 2", "c = 3"])
+  f.rightClick(0)
+  f.choose("Insert Line Below")
+  f.clickRow(2)
+  same("the one pressed", [f.block.source(), f.block.selected, f.chosen.last()], [["a = 1", "b = 2", "c = 3"], 1, 1 to "b = 2"])
+  f.choose("Insert Line Above")
+  f.choose("Insert Line Below")
+  same("one at a time", [f.block.source(), f.block.editingLine], [["a = 1", "", "b = 2", "c = 3"], 1])
+}
+{
+  // What is typed is told, and what Escape goes back to; the caret moving is nothing typed.
+  val f = Fixture(["a = 1"])
+  f.press(Key.enter)
+  same("opened", f.typed, [])
+  f.press(Key.end)
+  f.type("0")
+  f.press(Key.left)
+  same("typed", f.typed, [0 to "a = 10"])
+  f.press(Key.escape)
+  same("gone back", [f.typed.last(), f.block.source(), f.edits, f.block.selected], [0 to "a = 1", ["a = 1"], [], 0])
+  // The window has already given the block the keyboard.
+  val two = Fixture(["a = 1", "b = 2"])
+  two.block.model.setFocused(true)
+  two.press(Key.enter)
+  two.type("q")
+  two.press(Key.escape)
+  same("with the keyboard before", two.typed.last(), 0 to "a = 1")
+  f.press(Key.enter)
+  f.press(Key.home)
+  f.press(Key.up)
+  same("its own keys while open", [f.block.editingLine, f.block.selected], [0, 0])
+}
+{
+  // Typed somewhere else and shown here.
+  val f = Fixture(["a = 1", "b = 2"])
+  f.block.previewLine(1, "b = 2/3")
+  same("shown", [f.shown(), f.block.previewText(1), f.block.previewText(0), f.block.source()], [["a", "=", "1", "b", "=", "2", "3", "+"], "b = 2/3", null, ["a = 1", "b = 2"]])
+  f.clickRow(0)
+  f.press(Key.delete)
+  same("with its line", f.block.previewText(0), "b = 2/3")
+  f.block.previewLine(0, null)
+  same("the line again", [f.shown(), f.block.previewText(0), f.block.previewText(-1)], [["b", "=", "2", "+"], null, null])
+  f.block.previewLine(7, "x")
+  same("no such line", f.block.previewText(7), null)
+}
+{
+  // The rows: the tallest line's height for all, and where a point falls.
+  val f = Fixture(["a", "[[1], [2], [3]]", "b"])
+  yes("as tall as the tallest", f.lineH() >= Math.ceil(lay("[[1], [2], [3]]").height) + 14 and f.lineH() < lay("[[1], [2], [3]]").height + 16)
+  same("which line", [-1, 0, f.lineH() - 1, f.lineH(), 3 * f.lineH() - 1, 3 * f.lineH(), 9999].map { f.block.lineAt(it) }, [-1, 0, 0, 1, 2, -1, -1])
+  f.c.dispatch(Event.Context(5, f.lineH() + 5, drag = true))
+  same("the other button dragged", f.chosen, [])
+  f.c.dispatch(Event.Click(5, -4))
+  same("over the top", f.chosen, [])
+  f.c.dispatch(Event.Click(5, 9999))
+  same("under the last is the empty row", [f.block.selected, f.block.editingLine], [3, 3])
+  f.block.font = Font(Font.serif, 40)
+  yes("another font", f.lineH() > 100)
+  val narrow = Fixture(["a"])
+  val before = narrow.c.prefSize().width
+  narrow.block.setResults(["12345"])
+  yes("room for the result", narrow.c.prefSize().width >= before + 28 + widthOf("12345"))
+}
+{
+  // The first line being chosen is nothing to scroll to. Another scale of the screen, other rows.
+  same("nothing asked for yet", Fixture(["a"]).block.consumeReveal(), null)
+  val f = Fixture(["a/b"])
+  val once = f.block.lineAt(f.lineH() - 1)
+  val row = f.lineH()
+  Jade.layoutScale = 1.37
+  same("another scale", [f.lineH(), f.block.lineAt(f.lineH() - 1), f.block.lineAt(f.lineH())], [Fixture(["a/b"]).lineH(), 0, -1])
+  yes("which is another height", f.lineH() != row)
+  Jade.layoutScale = 1
+}
+{
+  // Only the rows in view are drawn.
+  val long = Fixture((0 ..< 500).map { "x$it" })
+  val whole = Component(long.block)
+  val view = scroll(whole)
+  view.layout(300, 200)
+  yes("a screenful: ${texts(view.record(300, 200)).size}", texts(view.record(300, 200)).size < 12)
+  long.block.select(400)
+  view.layout(300, 200)
+  yes("the line chosen comes into view", texts(view.record(300, 200)).contains("x400"))
+  long.block.select(400)
+  same("asked for once", long.block.consumeReveal(), null)
+}
+{
+  // The dotted outline, the tag and the colours.
+  val f = Fixture(["a", "b"])
+  f.block.cornerLabel = "M1"
+  f.block.markedLines = [1 to Color.blue, 5 to Color.blue]
+  val img = f.c.renderToImage(200, 3 * f.lineH())
+  yes("the tag", f.shown().contains("M1"))
+  same("dotted", [0, 1, 2, 3, 4].map { img[it, f.lineH()] == Color.blue }, [true, true, false, false, true])
+  same("down its sides", [0, 1, 2, 3, 4].map { img[199, f.lineH() + it] == Color.blue }, [true, true, false, false, true])
+  same("chosen and not", [img[100, 4], img[100, 2 * f.lineH() + 4]], [Color(0xE7F5F0), Color.white])
+  f.block.select(2)
+  same("the empty row chosen", f.c.renderToImage(200, 3 * f.lineH())[100, 2 * f.lineH() + 4], Color(0xE7F5F0))
+}
+{
+  // The editor is a component over the line: the pointer there is its own, the keyboard the block's.
+  val f = Fixture(["alpha + beta", "b"])
+  same("closed", [f.c.childComponents().size, f.c.cursorAt(50, 10)], [0, CursorKind.default])
+  f.clickRow(0, 2)
+  f.layout()
+  val mid = f.lineH() / 2
+  f.c.dispatch(Event.Drag(3, mid + f.lineH()))
+  f.c.dispatch(Event.Hover(3, mid + f.lineH()))
+  same("the pointer elsewhere is not the editor's", [f.block.model.selectionStart, f.block.model.selectionEnd], [0, 12])
+  same("open", [f.c.childComponents().size, f.c.cursorAt(50, mid), f.c.cursorAt(3, mid), f.c.cursorAt(50, mid + f.lineH())], [1, CursorKind.text, CursorKind.default, CursorKind.default])
+  val editor = f.c.childComponents()[0]
+  same("the room it has", [editor.bounds.x, editor.bounds.width], [8, 384])
+  same("the keyboard stays", [focusAfterPress(f.c, f.c.componentPathAt(50, mid), 50, mid) === f.c, focusAfterPress(null, f.c.componentPathAt(50, mid), 50, mid) === f.c,
+                              focusAfterPress(null, f.c.componentPathAt(3, mid), 3, mid) === f.c], [true, true, true])
+  f.c.dispatch(Event.Click(390, mid))
+  same("a press in it moves its caret", [f.block.editingLine, f.block.model.caret, f.block.model.hasSelection], [0, 12, false])
+  f.c.dispatch(Event.Shortcut(EditCommand.selectAll))
+  same("its shortcuts", f.block.model.selectionEnd, 12)
+  yes("its menu", (editor.content as ContextMenuProvider).contextMenu().any { it.label == "Paste" })
+  f.c.record(400, 200)
+  same("an input method's text", [f.block.composedIn() === f.block.model, f.block.caretPlace()!!.y > 0, f.block.caretPlace()!!.x > 8], [true, true, true])
+  f.press(Key.escape)
+  same("and closed", [f.block.composedIn(), f.block.caretPlace(), f.c.childComponents().size], [null, null, 0])
+  yes("nothing typed goes in", {
+    f.type("q")
+    f.block.source() == ["alpha + beta", "b"]
+  }())
+}
+{
+  // Come to by an arrow: the first line from above, the last from under.
+  val f = Fixture(["a", "b", "c"])
+  f.block.select(1)
+  f.block.enterFromEdge(true)
+  f.block.enterFromEdge(false)
+  same("from the edges", f.chosen, [0 to "a", 2 to "c"])
+}
+{
+  // The builders.
+  var told = ""
+  val c = mathBlock(["a"], { i, s -> told = "$i $s" })
+  c.layout(300, 100)
+  c.dispatch(Event.KeyPress(Key.enter))
+  c.dispatch(Event.KeyType("b"))
+  c.dispatch(Event.KeyPress(Key.enter))
+  same("mathBlock", told, "0 b")
+}
+
+println("math: $checks checks,", failed)   // expect: math: 199 checks, []

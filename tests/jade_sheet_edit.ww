@@ -1,0 +1,647 @@
+// Pointing at cells while a formula is typed in a sheet, completing it, filling and moving cells (JadeUI:
+// sheet/JadeSheetPointModeTest.kt, PointRangeTest, FillHandleTest, JadeSheetFillChordTest,
+// SheetMoveCellsTest, CompletionPopupTest, FormatCompletionTest), with what is new here.
+import Jade.*
+
+Jade.clipboard = MemoryClipboard()
+
+class Shown {
+  val edits : List<string> = []
+  val s : SheetView
+  val c : Component
+  fun init(rows : int = 8, columns : int = 6) {
+    s = SheetView(rows, columns)
+    c = Component(s)
+    s.onEdits = { all -> edits.add(all.map { "${CellRefs.nameOf(it.cell)}=${it.text}" }.join(" ")) }
+    c.record(700, 400)
+  }
+  fun ops() : List<DrawOp> => c.record(700, 400)
+  fun key(key : Key, shift : bool = false, ctrl : bool = false) { c.dispatch(Event.KeyPress(key, shift, ctrl)) }
+  fun type(text : string) { for (ch in text) { c.dispatch(Event.KeyType(ch.toString())) } }
+  fun cmd(command : EditCommand) { c.dispatch(Event.Shortcut(command)) }
+  fun x(column : int) : int => s.columnLeft(column) + 30
+  fun y(row : int) : int => s.rowTop(row) + rowH / 2
+  fun click(row : int, column : int, ctrl : bool = false) {
+    c.dispatch(Event.Click(x(column), y(row), 1, false, ctrl))
+    c.dispatch(Event.Release(x(column), y(row)))
+  }
+  fun press(row : int, column : int) { c.dispatch(Event.Click(x(column), y(row))) }
+  fun drag(row : int, column : int) { c.dispatch(Event.Drag(x(column), y(row))) }
+  fun text() : string => s.editingText
+  fun outlined(color : Color) : List<string> =>
+    ops().filter { it is DrawOp.Rect and !it.fill and it.color == color }.map { it as DrawOp.Rect }.map { CellRefs.nameOf(s.cellAt((it.x + 2).toInt(), (it.y + 2).toInt())!!) }
+  fun at() : string => CellRefs.nameOf(s.current)
+  fun name() : string => s.selectionName
+}
+val rowH = Shown().s.rowHeight(0)
+val first = CellRefs.colors[0]
+
+// ---- What a formula names ----
+{
+  val v = Shown()
+  v.type("=A1+A1*B2")
+  val runs = v.s.model.styleRuns.map { "${v.text()[it.start ..< it.end]} ${CellRefs.colors.indexOf(it.color)}" }
+  println(runs, v.outlined(first), v.outlined(CellRefs.colors[1]))   // expect: ["A1 0", "A1 0", "B2 1"] ["A1"] ["B2"]
+  v.key(Key.escape)
+  v.type("A1 plain")
+  println(v.s.model.styleRuns, v.outlined(first))                // expect: [] []
+  v.key(Key.enter)
+  // Outlined while the formula's cell is only chosen, too, and not once another is.
+  v.s[2, 2] = SheetCell("3", source = "=A1+B2")
+  v.s.select(2, 2)
+  println(v.s.isEditing, v.outlined(first), v.outlined(CellRefs.colors[1]))   // expect: false ["A1"] ["B2"]
+  v.s.select(3, 3)
+  println(v.outlined(first))                                     // expect: []
+  // A reference to a cell past the sheet's end is not outlined.
+  v.s[3, 3] = SheetCell("0", source = "=Z99+A1")
+  println(v.outlined(first), v.outlined(CellRefs.colors[1]))     // expect: [] ["A1"]
+}
+
+// ---- Pointing with the mouse ----
+{
+  val v = Shown()
+  v.type("=")
+  println(v.s.isPointing)                                        // expect: true
+  v.click(3, 1)
+  println(v.text(), v.s.isEditing, v.at())                       // expect: =B4 true A1
+  // Another click points again, in place of the first; typing ends it, and the next is added.
+  v.click(2, 2)
+  print(v.text(), "")
+  v.type("+")
+  v.click(2, 2)
+  println(v.text())                                              // expect: =C3 =C3+C3
+  // A drag points at what it goes over, either way, and back to one cell.
+  v.type("*")
+  v.press(3, 3)
+  v.drag(5, 3)
+  print(v.text(), "")
+  v.drag(5, 5)
+  print(v.text(), "")
+  v.drag(3, 3)
+  print(v.text(), "")
+  v.c.dispatch(Event.Release(v.x(3), v.y(3)))
+  v.type("-")
+  v.press(5, 3)
+  v.drag(3, 3)
+  println(v.text())                                              // expect: =C3+C3*D4:D6 =C3+C3*D4:F6 =C3+C3*D4 =C3+C3*D4-D4:D6
+  v.c.dispatch(Event.Release(v.x(3), v.y(3)))
+  // A press on the cell being edited is a press in its text.
+  v.press(0, 0)
+  v.c.dispatch(Event.Release(v.x(0), v.y(0)))
+  v.type("!")
+  print(v.text().contains("!"), v.text().endsWith("!"), "")
+  v.cmd(EditCommand.undo)
+  v.key(Key.enter)
+  println(v.edits, v.outlined(first))                            // expect: true false ["A1==C3+C3*D4-D4:D6"] []
+}
+{
+  // With the caret after a reference it does not point: a click ends the edit and chooses that cell.
+  val v = Shown()
+  v.s[2, 2] = SheetCell("0", source = "=A1")
+  v.s.select(2, 2)
+  v.key(Key.f2)
+  println(v.s.isPointing)                                        // expect: false
+  v.click(4, 1)
+  println(v.s.isEditing, v.at(), v.edits)                        // expect: false B5 []
+  v.s.select(2, 2)
+  v.key(Key.f2)
+  v.type("+")
+  v.click(4, 1)
+  print(v.text(), "")
+  v.click(5, 1)
+  println(v.text())                                              // expect: =A1+B5 =A1+B6
+  // A click on the cell being edited is a click in its text.
+  v.click(2, 2)
+  println(v.text(), v.s.isEditing)                               // expect: =A1+B6 true
+  // A plain value never points.
+  v.key(Key.escape)
+  v.s.select(0, 0)
+  v.type("1+")
+  println(v.s.isPointing)                                        // expect: false
+}
+
+// ---- Pointing with the arrows ----
+for (trigger in ["=", "=1+", "=sum(", "=max(1,", "=sum(A1:", "=a&", "=1<"]) {
+  val v = Shown()
+  v.s.select(2, 2)
+  v.type(trigger)
+  v.key(Key.down)
+  print(v.s.isEditing, v.text() == trigger + "C4", "")
+  v.key(Key.right)
+  print(v.text() == trigger + "D4", "")
+}
+println(".")   // expect: true true true true true true true true true true true true true true true true true true true true true .
+{
+  val v = Shown()
+  v.s.select(2, 2)
+  v.type("=1+")
+  v.key(Key.up)
+  v.key(Key.up, shift = true)
+  print(v.text(), "")
+  // A plain arrow is one cell again; at the edge it stays, still pointing.
+  v.key(Key.left)
+  for (i in 0 ..< 9) { v.key(Key.up) }
+  print(v.text(), "")
+  v.key(Key.left)
+  v.key(Key.left)
+  println(v.text(), v.s.isEditing)                               // expect: =1+C1:C2 =1+B1 =1+A1 true
+  // A key between the operator and the arrow: the arrows are the caret's again.
+  v.key(Key.escape)
+  v.type("=1+")
+  v.key(Key.home)
+  v.key(Key.right)
+  println(v.text(), v.s.model.caret)                             // expect: =1+ 1
+  // And so after a bracket closes; a caret moved onto an operator points at nothing.
+  v.key(Key.end)
+  v.key(Key.backspace)
+  v.type(")")
+  v.key(Key.left)
+  println(v.text(), v.s.model.caret)                             // expect: =1) 2
+  v.key(Key.escape)
+  v.s[2, 2] = SheetCell("0", source = "=S1.f()")
+  v.key(Key.f2)
+  v.key(Key.left)
+  v.key(Key.down)
+  println(v.s.isEditing, v.at(), v.edits)                        // expect: false C4 []
+}
+{
+  // After a click, the arrows move what was pointed at; with Shift they stretch it, as a drag one short is mended.
+  val v = Shown(6, 4)
+  v.s.startEdit(5, 3)
+  v.type("=sum(")
+  v.click(0, 0)
+  v.key(Key.down)
+  print(v.text(), "")
+  for (i in 0 ..< 3) { v.key(Key.down, shift = true) }
+  print(v.text(), "")
+  v.press(0, 0)
+  v.drag(1, 0)
+  v.c.dispatch(Event.Release(v.x(0), v.y(1)))
+  v.key(Key.down, shift = true)
+  print(v.text(), "")
+  v.key(Key.down)
+  print(v.text(), "")
+  v.click(1, 1)
+  v.key(Key.left)
+  println(v.text())                                              // expect: =sum(A2 =sum(A2:A5 =sum(A1:A3 =sum(A4 =sum(A2
+  // Hidden rows and merged cells are stepped over as when choosing.
+  v.s.hiddenRows = setOf(2)
+  v.key(Key.down)
+  print(v.text(), "")
+  v.s.hiddenRows = setOf()
+  v.s.merges = [CellRange(4, 0, 4, 1)]
+  v.key(Key.down)
+  v.key(Key.right)
+  println(v.text())                                              // expect: =sum(A4 =sum(C5
+}
+{
+  // A reference the program put in for a cell of another sheet: the arrows are the program's.
+  val v = Shown()
+  val asked : List<string> = []
+  var moves = true
+  v.s.onPointArrow = { rows, columns, stretch -> asked.add("$rows $columns $stretch"); moves }
+  v.type("=")
+  v.s.insertReference("T2.B3")
+  v.key(Key.down)
+  v.key(Key.right, shift = true)
+  print(v.text(), asked, "")
+  moves = false
+  v.key(Key.up)
+  println(v.s.isEditing, v.at())                                 // expect: =T2.B3 ["1 0 false", "0 1 true"] false A1
+  // Another put in replaces the last while it stands.
+  v.s.select(1, 1)
+  v.type("=")
+  v.s.insertReference("T2.B3")
+  v.s.insertReference("T2.C4")
+  v.type("+")
+  v.s.insertReference("T3.A1")
+  println(v.text())                                              // expect: =T2.C4+T3.A1
+  // Nothing to put it in.
+  v.key(Key.escape)
+  v.s.insertReference("T9.A1")
+  println(v.s.isEditing, v.text() == "")                         // expect: false true
+}
+
+// ---- Completing ----
+{
+  val v = Shown()
+  v.s.completer = FormatCompletion.completer(["sum", "sumif"])
+  v.type("=1 #s")
+  print(v.s.completions, "")
+  v.key(Key.left)
+  print(v.s.completions, "")
+  v.key(Key.end)
+  v.cmd(EditCommand.complete)
+  print(v.s.completions, "")
+  v.key(Key.down)
+  v.key(Key.enter)
+  println(v.text(), v.s.isEditing, v.s.completions)              // expect: ["sum", "sumif"] [] ["sum", "sumif"] =1 #sumif= true []
+  // Escape closes the list, not the edit; the next Escape gives the edit up.
+  v.type(" #s")
+  v.key(Key.escape)
+  print(v.s.isEditing, "")
+  v.key(Key.escape)
+  println(v.s.isEditing, v.edits)                                // expect: true false []
+  // A column's rule is completed too.
+  v.s.onDefaultEdit = { scope, line, text -> }
+  v.s.selectColumn(0)
+  v.key(Key.f2)
+  v.type("#s")
+  println(v.s.editingDefault, v.s.completions)                   // expect: column ["sum", "sumif"]
+}
+
+// ---- Filling ----
+class Fills {
+  val all : List<string> = []
+  val v : Shown
+  fun init(v : Shown) {
+    this.v = v
+    v.s.onFill = { cells, down -> all.add("${CellRefs.nameOf(cells)} ${down ? "down" : "right"}") } }
+  // A point on the handle at the corner of what is chosen.
+  fun handle() : Point {
+    val area = v.s.selection
+    val corner = v.s.cellPlace(area.bottom, area.right)
+    return Point(corner.x + corner.width - 1, corner.y + corner.height - 1)
+  }
+}
+{
+  val v = Shown(10, 6)
+  val f = Fills(v)
+  v.s.select(0, 0)
+  var h = f.handle()
+  println(v.s.cursorAt(h.x, h.y), v.ops().filter { it is DrawOp.Rect and it.fill and it.w == 6 and it.h == 6 }.size)   // expect: default 1
+  v.c.dispatch(Event.Click(h.x, h.y))
+  v.c.dispatch(Event.Drag(h.x + 5, h.y + rowH * 3))
+  // While it is drawn, the cells it would fill are outlined.
+  println(v.ops().filter { it is DrawOp.Rect and !it.fill and it.h == rowH * 4 + 2 }.size)   // expect: 1
+  v.c.dispatch(Event.Release(h.x + 5, h.y + rowH * 3))
+  println(f.all, v.name())                                       // expect: ["A1:A4 down"] Cells A1:A4
+  // Across, whichever way it went further; drawn back into the cells, nothing.
+  h = f.handle()
+  v.c.dispatch(Event.Click(h.x, h.y))
+  v.c.dispatch(Event.Drag(h.x + 84 * 3, h.y + rowH))
+  v.c.dispatch(Event.Release(h.x + 84 * 3, h.y + rowH))
+  h = f.handle()
+  v.c.dispatch(Event.Click(h.x, h.y))
+  v.c.dispatch(Event.Release(h.x, h.y))
+  v.c.dispatch(Event.Click(h.x, h.y))
+  v.c.dispatch(Event.Drag(v.x(0), v.y(0)))
+  v.c.dispatch(Event.Release(v.x(0), v.y(0)))
+  println(f.all, v.name())                                       // expect: ["A1:A4 down", "A1:D4 right"] Cells A1:D4
+  // Away from it, a press chooses as ever; cells here and there have none; nor has a sheet with no one to fill.
+  v.click(0, 2)
+  print(v.at(), "")
+  v.click(3, 4, ctrl = true)
+  h = f.handle()
+  v.c.dispatch(Event.Click(h.x, h.y))
+  v.c.dispatch(Event.Drag(h.x, h.y + 60))
+  v.c.dispatch(Event.Release(h.x, h.y + 60))
+  print(f.all.size, "")
+  v.s.onFill = null
+  v.s.select(0, 0)
+  println(v.ops().filter { it is DrawOp.Rect and it.fill and it.w == 6 and it.h == 6 }.size)   // expect: C1 2 0
+}
+{
+  // Escape while the handle is drawn fills nothing, and the outline goes.
+  val v = Shown(10, 6)
+  val f = Fills(v)
+  v.s.select(0, 0)
+  val h = f.handle()
+  v.c.dispatch(Event.Click(h.x, h.y))
+  v.c.dispatch(Event.Drag(h.x + 5, h.y + rowH * 3))
+  v.key(Key.escape)
+  print(v.ops().filter { it is DrawOp.Rect and !it.fill and it.h == rowH * 4 + 2 }.size, "")
+  v.c.dispatch(Event.Release(h.x + 5, h.y + rowH * 3))
+  println(f.all, v.name())                                       // expect: 0 [] Cell A1
+}
+{
+  // Ctrl+D and Ctrl+R: down from the first row, right from the first column, and only over more than one.
+  val v = Shown(5, 5)
+  val f = Fills(v)
+  v.cmd(EditCommand.fillDown)
+  v.key(Key.down, shift = true)
+  v.key(Key.down, shift = true)
+  v.cmd(EditCommand.fillDown)
+  v.cmd(EditCommand.fillRight)
+  v.key(Key.right, shift = true)
+  v.cmd(EditCommand.fillRight)
+  v.s.fill(true)
+  println(f.all)                                                 // expect: ["A1:A3 down", "A1:B3 right", "A1:B3 down"]
+  // Its handle is not where the cell it stands on has gone under columns held in place.
+  v.s.select(0, 1)
+  v.s.frozenColumns = 1
+  v.ops()
+  v.c.layout(150, 400)
+  v.s.scrollTo(100)
+  val h = f.handle()
+  v.c.dispatch(Event.Click(h.x, h.y))
+  v.c.dispatch(Event.Drag(h.x, h.y + rowH * 2))
+  v.c.dispatch(Event.Release(h.x, h.y + rowH * 2))
+  println(f.all.size, v.at())                                    // expect: 3 A1
+}
+
+// ---- Moving cells ----
+class Moves {
+  val all : List<string> = []
+  var accept = true
+  val v : Shown
+  fun init(v : Shown) {
+    this.v = v
+    v.s.onMove = { m -> all.add("${CellRefs.nameOf(m.from)}>${CellRefs.nameOf(m.to)}${m.copy ? " copy" : ""}${m.cut ? " cut" : ""}"); accept } }
+}
+fun left(v : Shown, column : int) : int => v.s.columnLeft(column)
+{
+  val v = Shown(6, 5)
+  for (r in 0 ..< 6) { for (c in 0 ..< 5) { v.s.put(r, c, "r${r}c$c") } }
+  val m = Moves(v)
+  v.s.select(CellRange(1, 1, 2, 2))
+  val mid = v.y(1)
+  println(v.s.cursorAt(left(v, 1) + 1, mid), v.s.cursorAt(left(v, 1) + 7, mid), v.s.cursorAt(v.x(2), v.s.rowTop(3) - 2), v.s.cursorAt(v.x(1) + 20, v.y(2) - 3))
+  // expect: move move move default
+  println(v.s.cursorAt(v.x(2), v.s.rowTop(3) + 1), v.s.cursorAt(left(v, 1) - 2, mid), v.s.cursorAt(left(v, 1) + 30, v.s.rowTop(1) + 2))   // expect: default default move
+  v.s.selectRow(1)
+  println(v.s.cursorAt(left(v, 0) + 1, mid))                     // expect: default
+  // Picked up by its rim and let go elsewhere: the program moves it, and it is chosen there.
+  v.s.select(CellRange(1, 1, 2, 1))
+  v.c.dispatch(Event.Click(left(v, 1) + 1, mid))
+  v.c.dispatch(Event.Drag(v.x(3), v.y(3)))
+  v.c.dispatch(Event.Release(v.x(3), v.y(3)))
+  println(m.all, v.name())                                       // expect: ["B2:B3>D4"] Cells D4:D5
+  // However far past the edge, it keeps its shape within the sheet.
+  v.c.dispatch(Event.Click(left(v, 3) + 1, v.y(3)))
+  v.c.dispatch(Event.Drag(690, 390))
+  v.c.dispatch(Event.Release(690, 390))
+  println(m.all.last(), v.name())                                // expect: D4:D5>E5 Cells E5:E6
+}
+{
+  val v = Shown(6, 5)
+  val m = Moves(v)
+  v.s.select(1, 1)
+  // With Ctrl it is copied: where it would go is washed and outlined, and a + is by the pointer.
+  v.c.dispatch(Event.Click(left(v, 1) + 1, v.y(1), 1, false, true))
+  v.c.dispatch(Event.Drag(v.x(3), v.y(4)))
+  val ops = v.ops().filter { it is DrawOp.Rect }.map { it as DrawOp.Rect }
+  println(ops.any { it.fill and it.color.alpha == 0x30 and it.x == left(v, 3) and it.y == v.s.rowTop(4) }, ops.any { !it.fill and it.x == left(v, 3) - 1 and it.y == v.s.rowTop(4) - 1 }, ops.count { it.fill and it.w == 9 and it.h == 3 })
+  // expect: true true 1
+  // The + is two bars crossing at their middles.
+  val bar = ops.first { it.fill and it.w == 9 and it.h == 3 }
+  val upright = ops.first { it.fill and it.w == 3 and it.h == 9 }
+  println(upright.x + 1 == bar.x + 4, upright.y + 4 == bar.y + 1)   // expect: true true
+  // Escape puts it down where it was.
+  v.key(Key.escape)
+  v.c.dispatch(Event.Release(v.x(3), v.y(4)))
+  println(m.all, v.ops().any { it is DrawOp.Rect and it.fill and it.color.alpha == 0x30 })   // expect: [] false
+  v.c.dispatch(Event.Click(left(v, 1) + 1, v.y(1), 1, false, true))
+  v.c.dispatch(Event.Drag(v.x(3), v.y(4)))
+  v.c.dispatch(Event.Release(v.x(3), v.y(4)))
+  println(m.all, v.ops().any { it is DrawOp.Rect and it.fill and it.color.alpha == 0x30 })   // expect: ["B2>D5 copy"] false
+  // Let go where it was picked up, it was a press: the cell under it is chosen. A double press edits it.
+  v.s.select(CellRange(1, 1, 2, 2))
+  v.c.dispatch(Event.Click(left(v, 1) + 1, v.y(2)))
+  v.c.dispatch(Event.Release(left(v, 1) + 1, v.y(2)))
+  print(m.all.size, v.name(), "")
+  v.c.dispatch(Event.Click(left(v, 1) + 1, v.y(2), 2))
+  println(v.s.isEditing)                                         // expect: 1 Cell B3 true
+  v.key(Key.escape)
+  // The program saying no leaves it where it was.
+  m.accept = false
+  v.s.select(1, 1)
+  v.c.dispatch(Event.Click(left(v, 1) + 1, v.y(1)))
+  v.c.dispatch(Event.Drag(v.x(3), v.y(3)))
+  v.c.dispatch(Event.Release(v.x(3), v.y(3)))
+  println(m.all.last(), v.name())                                // expect: B2>D4 Cell B2
+  // Ours: with no program to move cells there is no rim, and a drag from there chooses as from anywhere.
+  v.s.onMove = null
+  println(v.s.cursorAt(left(v, 1) + 1, v.y(1)))                  // expect: default
+  v.c.dispatch(Event.Click(left(v, 1) + 1, v.y(1)))
+  v.c.dispatch(Event.Drag(v.x(3), v.y(3)))
+  v.c.dispatch(Event.Release(v.x(3), v.y(3)))
+  println(v.name())                                              // expect: Cells B2:D4
+}
+{
+  // Merged cells where it goes, or where it comes from, and locked ones, refuse it and say why.
+  val v = Shown(6, 5)
+  val m = Moves(v)
+  val said : List<string> = []
+  v.s.onRefused = { said.add(it) }
+  v.s.merges = [CellRange(3, 2, 4, 3)]
+  v.s.select(1, 1)
+  v.c.dispatch(Event.Click(left(v, 1) + 1, v.y(1)))
+  v.c.dispatch(Event.Drag(v.x(3), v.y(4)))
+  v.c.dispatch(Event.Release(v.x(3), v.y(4)))
+  v.s.merges = [CellRange(2, 1, 3, 1)]
+  v.s.select(CellRange(1, 1, 2, 1))
+  print(v.name(), "")
+  v.c.dispatch(Event.Click(left(v, 1) + 1, v.y(1)))
+  v.c.dispatch(Event.Drag(v.x(3), v.y(1)))
+  v.c.dispatch(Event.Release(v.x(3), v.y(1)))
+  v.s.merges = []
+  v.s[4, 4] = SheetCell("", locked = true)
+  v.s.select(1, 1)
+  v.c.dispatch(Event.Click(left(v, 1) + 1, v.y(1)))
+  v.c.dispatch(Event.Drag(v.x(4), v.y(4)))
+  v.c.dispatch(Event.Release(v.x(4), v.y(4)))
+  println(m.all, said)
+  // expect: Cells B2:B3 [] ["Merged cells cannot be moved — unmerge them first", "Merged cells cannot be moved — unmerge them first", "E5 is locked — unlock it to edit"]
+}
+{
+  // The fill handle at the corner keeps its own drag.
+  val v = Shown(6, 5)
+  val m = Moves(v)
+  val f = Fills(v)
+  v.s.select(1, 1)
+  val h = f.handle()
+  println(v.s.cursorAt(h.x, h.y))                                // expect: default
+  v.c.dispatch(Event.Click(h.x, h.y))
+  v.c.dispatch(Event.Drag(v.x(1), v.y(4)))
+  v.c.dispatch(Event.Release(v.x(1), v.y(4)))
+  println(f.all, m.all)                                          // expect: ["B2:B5 down"] []
+}
+{
+  // A cut's paste is the same move, once; the next paste is a copy.
+  val v = Shown(6, 5)
+  for (r in 0 ..< 6) { for (c in 0 ..< 5) { v.s.put(r, c, "r${r}c$c") } }
+  val m = Moves(v)
+  var cut = ""
+  v.s.onCut = { cut = CellRefs.nameOf(it) }
+  v.s.select(0, 0)
+  v.cmd(EditCommand.cut)
+  print(v.s.text(0, 0) == "", cut, "")
+  v.s.select(2, 2)
+  v.cmd(EditCommand.paste)
+  print(m.all, v.at(), "")
+  v.s.select(3, 3)
+  v.cmd(EditCommand.paste)
+  println(m.all.size, v.s.text(3, 3))                            // expect: true A1 ["A1>C3 cut"] C3 1 r0c0
+  // Too near the edge, it goes as near as it can; where it may not go, nothing is pasted, and it can still be
+  // pasted elsewhere.
+  v.s.select(CellRange(0, 0, 1, 1))
+  v.cmd(EditCommand.cut)
+  v.s.select(5, 4)
+  v.cmd(EditCommand.paste)
+  print(m.all.last(), "")
+  v.s.select(CellRange(0, 0, 1, 1))
+  v.cmd(EditCommand.cut)
+  v.s[0, 4] = SheetCell("kept", locked = true)
+  v.s.select(0, 3)
+  v.cmd(EditCommand.paste)
+  println(m.all.size, v.s.text(0, 3), v.s.text(0, 4))            // expect: A1:B2>D5 cut 2 r0c3 kept
+  // The program not moving them, they are pasted as text.
+  m.accept = false
+  v.s.select(1, 0)
+  v.cmd(EditCommand.paste)
+  println(v.edits.last().startsWith("A2="), m.all.size)          // expect: true 3
+  // A locked cell among those cut: copied only, and why.
+  val said : List<string> = []
+  v.s.onRefused = { said.add(it) }
+  m.accept = true
+  v.s.select(CellRange(0, 3, 0, 4))
+  v.cmd(EditCommand.cut)
+  println(v.s.text(0, 3), said)                                  // expect: r0c3 ["E1 is locked — unlock it to edit"]
+}
+{
+  // Cut in another sheet: the program is asked to move them in, within the sheet; a locked cell refuses it, and
+  // nothing is pasted as text.
+  val v = Shown(6, 5)
+  for (r in 0 ..< 6) { for (c in 0 ..< 5) { v.s.put(r, c, "r${r}c$c") } }
+  Jade.clipboard.copy(StyledText("a\tb\nc\td"))
+  val asked : List<string> = []
+  v.s.isCutElsewhere = { it == "a\tb\nc\td" }
+  v.s.onMoveIn = { to, text -> asked.add(CellRefs.nameOf(to)); true }
+  v.s.select(5, 1)
+  v.cmd(EditCommand.paste)
+  println(asked, v.name())                                       // expect: ["B5"] Cells B5:C6
+  v.s[0, 0] = SheetCell("r0c0", locked = true)
+  v.s.select(0, 0)
+  v.cmd(EditCommand.paste)
+  print(asked.size, v.s.text(0, 0), v.edits, "")
+  // Larger than the sheet, it does not fit.
+  val small = Shown(1, 1)
+  val said : List<string> = []
+  small.s.onRefused = { said.add(it) }
+  small.s.isCutElsewhere = { true }
+  small.cmd(EditCommand.paste)
+  println(said)                                                  // expect: 1 r0c0 [] ["The cut cells do not fit in this table"]
+}
+
+// ---- The completion list itself (JadeUI: CompletionPopupTest, FormatCompletionTest) ----
+class Recorded : CompletionPopup.Display {
+  var list : view List<string> = []
+  var index = -1
+  var hides = 0
+  var can = true
+  var pick : (int) -> unit = { i -> }
+  override fun show(choices : view List<string>, index : int, pick : (int) -> unit) : bool {
+    if (!can) { return false }
+    list = choices
+    this.index = index
+    this.pick = pick
+    return true
+  }
+  override fun hide() {
+    hides += 1
+    list = []
+  }
+}
+val startingS = object : Completer {
+  override fun candidates(text : string, caret : int, asked : bool) : List<string> => text[0 ..< caret].endsWith("S") ? ["S1", "S2", "SUM"] : []
+  override fun accept(text : string, caret : int, choice : string) : Pair<string, int>? => (text[0 ..< caret - 1] + choice + text[caret ..< text.size]) to caret - 1 + choice.size
+}
+class Field {
+  var text = "=S"
+  var caret = 2
+  fun read() : Pair<string, int> => text to caret
+  fun write(t : string, c : int) {
+    text = t
+    caret = c
+  }
+}
+{
+  // The arrows choose, no further than the ends; Enter puts the choice in and closes it, and is the field's then.
+  val d = Recorded()
+  val p = CompletionPopup(d)
+  val f = Field()
+  p.refresh(startingS, { f.read() }, { t, c -> f.write(t, c) })
+  print(d.list, d.index, "")
+  p.key(Key.down)
+  print(d.index, "")
+  p.key(Key.up)
+  p.key(Key.up)
+  print(d.index, "")
+  for (i in 0 ..< 3) { p.key(Key.down) }
+  print(p.highlighted, p.key(Key.enter), f.text, f.caret, p.isOpen, d.hides, "")
+  println(p.key(Key.enter))                                      // expect: ["S1", "S2", "SUM"] 0 1 0 2 true =SUM 4 false 1 false
+}
+{
+  // A click on one puts it in; Escape closes it with nothing put in; other keys are the field's.
+  val d = Recorded()
+  val p = CompletionPopup(d)
+  val f = Field()
+  p.refresh(startingS, { f.read() }, { t, c -> f.write(t, c) })
+  d.pick(1)
+  print(f.text, "")
+  f.write("=S", 2)
+  p.refresh(startingS, { f.read() }, { t, c -> f.write(t, c) })
+  print(p.key(Key.escape), p.isOpen, f.text, "")
+  p.refresh(startingS, { f.read() }, { t, c -> f.write(t, c) })
+  println(p.key(Key.left), p.isOpen)                             // expect: =S2 true false =S false true
+}
+{
+  // The caret where it was offered keeps it open; moved, it closes. Where it could not be shown, it is not hidden
+  // either: what is there may be another's.
+  val d = Recorded()
+  val p = CompletionPopup(d)
+  val f = Field()
+  p.refresh(startingS, { f.read() }, { t, c -> f.write(t, c) })
+  p.caretMovedTo(2)
+  print(p.isOpen, "")
+  p.caretMovedTo(1)
+  print(p.isOpen, d.hides, "")
+  val none = Recorded()
+  none.can = false
+  val q = CompletionPopup(none)
+  q.refresh(startingS, { f.read() }, { t, c -> f.write(t, c) })
+  q.key(Key.escape)
+  println(none.hides)                                            // expect: true false 1 0
+}
+{
+  // A format's names after a #: those that begin with what is typed, all after a bare #, none once the = is there or
+  // the caret is not right after the name; put in with its =.
+  val names = ["bg", "fg", "b", "bw", "background", "bold"]
+  print(FormatCompletion.candidates("#b", 2, names), FormatCompletion.candidates("#fg=1 #", 7, names) == names, "")
+  print(FormatCompletion.candidates("#bg=", 4, names), FormatCompletion.candidates("#b x", 4, names), "")
+  println(FormatCompletion.accept("#b #fg=1", 2, "bg"), FormatCompletion.accept("bg", 2, "bg"))
+  // expect: ["bg", "bw", "background", "bold"] true [] [] Pair(first="#bg= #fg=1", second=4) null
+}
+
+// ---- More of pointing, completing and the border ----
+{
+  // With the caret at the start of a formula nothing is pointed at: Down ends the edit.
+  val v = Shown()
+  v.s.select(2, 2)
+  v.type("=1+")
+  v.key(Key.home)
+  v.key(Key.down)
+  println(v.s.isEditing, v.at(), v.edits)                        // expect: false C4 ["C3==1+"]
+}
+{
+  // A completer that offers only when asked: typing shows nothing, Ctrl+Space does.
+  val v = Shown()
+  v.s.completer = object : Completer {
+    override fun candidates(text : string, caret : int, asked : bool) : List<string> => asked ? ["only"] : []
+    override fun accept(text : string, caret : int, choice : string) : Pair<string, int>? => null
+  }
+  v.type("=o")
+  print(v.s.completions, "")
+  v.cmd(EditCommand.complete)
+  println(v.s.completions)                                       // expect: [] ["only"]
+}
+{
+  // The border to pick cells up by is as wide inside on the right as on the left.
+  val v = Shown(6, 5)
+  Moves(v)
+  v.s.select(CellRange(1, 1, 2, 2))
+  val right = v.s.columnLeft(3)
+  println(v.s.cursorAt(right - 8, v.y(1)), v.s.cursorAt(right - 9, v.y(1)), v.s.cursorAt(v.x(1), v.s.rowTop(3) - 8), v.s.cursorAt(v.x(1), v.s.rowTop(3) - 9))
+  // expect: move default move default
+}

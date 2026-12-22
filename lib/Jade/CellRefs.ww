@@ -1,0 +1,134 @@
+// The cells a formula names: finding them in its text, the colour each is shown in, and
+// putting one in where the caret is. The sheet, the editor in its cells and the formula bar all
+// go by this, so that a reference has one colour wherever it shows. (JadeUI: sheet/CellRefs.kt.)
+
+// A cell of a sheet, counted from 0: A1 is CellAt(0, 0), B1 CellAt(0, 1).
+value CellAt(val row : int, val column : int)
+
+// A rectangle of cells, its last row and column in it.
+value CellRange(val top : int, val left : int, val bottom : int, val right : int) {
+  val rows : int
+    get() => bottom - top + 1
+  val columns : int
+    get() => right - left + 1
+  // Whether it is one cell.
+  val isCell : bool
+    get() => top == bottom and left == right
+  // Its first cell.
+  val start : CellAt
+    get() => CellAt(top, left)
+  view fun contains(cell : CellAt) : bool => cell.row >= top and cell.row <= bottom and cell.column >= left and cell.column <= right
+  view fun overlaps(other : CellRange) : bool => top <= other.bottom and other.top <= bottom and left <= other.right and other.left <= right
+  // The same size, `rows` further down and `columns` further right.
+  view fun moved(rows : int, columns : int) : CellRange => CellRange(top + rows, left + columns, bottom + rows, right + columns)
+  // Its cells, row by row.
+  view fun cells() : List<CellAt> {
+    val out : List<CellAt> = []
+    for (r in top .. bottom) { for (c in left .. right) { out.add(CellAt(r, c)) } }
+    return out
+  }
+}
+
+// A reference in a formula: where its text is, the cells it names, and its colour.
+data CellReference(val range : Range, val cells : CellRange, val color : Color)
+
+object CellRefs {
+  // The colours references are given, in the order the cells they name first come.
+  val colors : view List<Color> = [Color(0x1F77B4), Color(0xD62728), Color(0x2CA02C), Color(0x9467BD), Color(0xFF7F0E), Color(0x17BECF)]
+
+  // Text between quotation marks is passed over whole; a cell of another table (T1.A1, Sheet2!A1),
+  // a part of a longer name and a function (LOG10(...)) are none of this table's cells.
+  private val finder = Regex("\"[^\"]*\"?|'[^']*'!|(?<![\\p{L}\\p{N}_.\$!])(\\\$?[A-Za-z]+\\\$?[0-9]+)(?::(\\\$?[A-Za-z]+\\\$?[0-9]+))?(?![\\p{L}\\p{N}_.(]|!(?!=))")
+  private val cellName = Regex("\\\$?([A-Za-z]+)\\\$?([0-9]+)")
+
+  // The letters of a column counted from 0: 0 is A, 26 is AA.
+  fun columnName(column : int) : string {
+    var n = column
+    var name = ""
+    while (n >= 0) {
+      name = "${'A' + n % 26}$name"
+      n = n / 26 - 1
+    }
+    return name
+  }
+
+  // The column its letters name, in either case, or -1 for a name no sheet reaches.
+  fun columnOf(name : string) : int {
+    if (name == "" or name.size > 6) { return -1 }
+    var n = 0
+    for (c in name.upper()) {
+      if (c < 'A' or c > 'Z') { return -1 }
+      n = n * 26 + (c - 'A') + 1
+    }
+    return n - 1
+  }
+
+  // A cell's name: CellAt(2, 1) is "B3"; and a rectangle's, "B3:C4", or the cell's where it is one.
+  fun nameOf(cell : CellAt) : string => columnName(cell.column) + (cell.row + 1)
+  fun nameOf(cells : CellRange) : string =>
+    cells.isCell ? nameOf(cells.start) : nameOf(cells.start) + ":" + nameOf(CellAt(cells.bottom, cells.right))
+
+  // The cell a name says, `$B$3` and `b3` as `B3`; null where it is not a cell's name.
+  fun cellOf(name : string) : CellAt? {
+    val m = cellName.matchEntire(name)
+    if (m == null) { return null }
+    val column = columnOf(m.groupValues[1])
+    val row = m.groupValues[2].toIntOrNull() ?: 0
+    return row > 0 and column >= 0 ? CellAt(row - 1, column) : null
+  }
+
+  // The cells `formula` names, in the order they are written; the same cells always in one colour.
+  fun references(formula : string) : List<CellReference> {
+    val colorOf : Map<CellRange, Color> = {:}
+    val found : List<CellReference> = []
+    for (m in finder.findAll(formula)) {
+      if (m.groupValues[1] == "") { continue }
+      val a = cellOf(m.groupValues[1])
+      val b = m.groupValues[2] == "" ? a : cellOf(m.groupValues[2])
+      if (a == null or b == null) { continue }
+      val cells = between(a, b)
+      found.add(CellReference(m.range, cells, colorOf.getOrPut(cells) { colors[colorOf.size % colors.size] }))
+    }
+    return found
+  }
+
+  // The rectangle with these two cells at its corners.
+  fun between(a : CellAt, b : CellAt) : CellRange =>
+    CellRange(Math.min(a.row, b.row), Math.min(a.column, b.column), Math.max(a.row, b.row), Math.max(a.column, b.column))
+
+  // The colours of a formula's references as its text is shown in; none where it is no formula.
+  internal fun runs(text : string) : List<StyleRun> =>
+    text.startsWith("=") ? references(text).map { StyleRun(it.range.start, it.range.end + 1, it.color) } : []
+}
+
+// What, typed in a formula, makes a click on a cell put the cell's name in rather than end the edit.
+internal const pointsAfter = "=+-*/^&<>(,:"
+
+// The reference last put in a formula by pointing at a cell: the next one pointed at takes its
+// place. It stands until something else is done to the text, or the caret is moved.
+internal class PointedReference(val model : SharedTextModel) {
+  private var start = -1
+  private var text = ""
+
+  // Whether it is still there, with the caret after it.
+  val stands : bool
+    get() => start >= 0 and model.caret == start + text.size and !model.hasSelection and
+      model.length >= start + text.size and model.text[start ..< start + text.size] == text
+
+  // Whether a click on a cell points at it: the text is a formula, with the caret after an operator, a
+  // bracket or a comma, or after the reference last put in.
+  val pointing : bool
+    get() {
+      val t = model.text
+      return t.startsWith("=") and (stands or (model.caret > 0 and pointsAfter.contains(t[model.caret - 1])))
+    }
+
+  // Puts `reference` in at the caret, or in place of the last one.
+  fun put(reference : string) {
+    if (stands) { model.select(start, start + text.size) }
+    start = model.selectionStart
+    text = reference
+    model.insert(reference)
+  }
+  fun forget() { start = -1 }
+}

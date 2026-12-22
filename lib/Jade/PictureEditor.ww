@@ -1,0 +1,1088 @@
+// A picture's editor: the tools over the picture, the layers beside it, and the buttons (PictureEditor).
+// What it edits, and how, is PictureEdit's. (JadeUI: image/JadePictureEditor.kt.)
+//
+//   val editor = PictureEditor(PictureEdit(Image.load("photo.jpg")))
+//   editor.onSave = { result, separate -> viewer.show(PictureInfo("photo.png", result.picture, "PNG", 0, 1)) }
+//   Window(editor.component, "photo.jpg", 1200, 800).show()
+//
+// Every tool shows what it will do before the click and while it is dragged, pixel for pixel. Undo is
+// the editor's own (Ctrl+Z, Ctrl+Y), and nothing reaches the program until Save.
+
+// What an edit comes to: `picture`, the layers shown laid together (an Animation where an animation was
+// edited); and where there is more to keep, `layers`, each layer's pixels, the bottom one first, and
+// `layersText`, their description, from which PictureEdit.read makes the edit again. Both are null for
+// one plain layer.
+class EditResult(val picture : Image | Animation, val layers : List<Image>?, val layersText : string?)
+
+// What a press on the picture does. (Its hint is said under the picture while it is in use.)
+enum EditTool { cursor, select, pen, highlighter, brush, eraser, line, arrow, box, ellipse, text, fill, picker }
+
+private val toolLabels : List<string> = ["Cursor", "Select", "Pen", "Highlighter", "Brush", "Eraser", "Line", "Arrow", "Box", "Ellipse", "Text", "Fill", "Picker"]
+private val toolHints : List<string> = [
+  "Click markup to pick it (Shift+click for more); drag to move it, Delete to take it away, double-click text to change it",
+  "Drag a rectangle; drag inside it to move it, its squares to size it (Shift keeps its shape), the circle to turn it (Shift: by 15°)",
+  "Draw freehand on the picture, a hard line",
+  "Mark over the picture, see-through",
+  "Paint on the picture, soft at the edge",
+  "Clear the editable layers to see-through",
+  "Drag from end to end: a line you can move and change later",
+  "Drag from the tail to the point",
+  "Drag from corner to corner",
+  "Drag from corner to corner",
+  "Click where the text goes",
+  "Fill the area of like colour",
+  "Take a colour from the picture"]
+
+private const ghostSize = 80.0       // on the view: a box, an ellipse or an arrow put down by a click
+private const handleReach = 8.0      // on the view: how near a selection's handle answers the pointer
+private const turnGap = 26.0         // on the view: how far over a selection the circle that turns it is
+private val markBlue = Color(0x2D6CDF)
+
+private fun apart(a : PicturePoint, b : PicturePoint) : float => Math.hypot(a.x - b.x, a.y - b.y)
+
+// What is held of the selection.
+private enum Grab { none, marquee, move, resize, turn }
+// Where a selection is: its middle, its size and its turn.
+private value Placed(val cx : float, val cy : float, val w : float, val h : float, val angle : float) {
+  // A place of its own turned frame, from its middle, in the picture; and the other way.
+  fun at(x : float, y : float) : PicturePoint {
+    val c = Math.cos(angle)
+    val s = Math.sin(angle)
+    return PicturePoint(cx + x * c - y * s, cy + x * s + y * c)
+  }
+  fun own(p : PicturePoint) : PicturePoint {
+    val c = Math.cos(angle)
+    val s = Math.sin(angle)
+    return PicturePoint((p.x - cx) * c + (p.y - cy) * s, (p.y - cy) * c - (p.x - cx) * s)
+  }
+}
+// One of the squares that size a selection: which way it pulls, and where it is.
+private value Handle(val x : int, val y : int, val at : PicturePoint)
+
+class PictureEditor {
+  val edit : PictureEdit
+  val canvas : PictureCanvas
+  // The whole editor; and what takes the keys in it: the picture.
+  val component : Component
+  val focusTarget : Component
+
+  // Save was pressed, or Save as a Separate Picture (`separate`), offered where the picture is used in
+  // more than one place.
+  var onSave : (EditResult, bool) -> unit = { result, separate -> }
+  // The edits are dropped.
+  var onCancel : () -> unit = {}
+  // Revert to Original was pressed, offered where the picture was edited before: the program goes back
+  // to the picture as it first came in.
+  var onRevert : () -> unit = {}
+
+  // The tool in use. Leaving Select puts down what was lifted.
+  var tool : EditTool = EditTool.pen
+    set(value) {
+      if (value != EditTool.select and field == EditTool.select) { edit.clearSelection() }
+      edit.endStroke()
+      drawing.clear()
+      field = value
+      if (value != EditTool.cursor) { picked.clear() }
+      hint.text = toolHints[value.ordinal]
+      repaint()
+    }
+  // The colour that new markup and paint take. The markup picked takes it too.
+  var color : Color = Color(0xE53935)
+    set(value) {
+      field = value
+      val those = livePicked()
+      if (!those.isEmpty()) { edit.restyleShapes(those, color = value) }
+      repaint()
+    }
+  // How wide lines and strokes are, in the picture's pixels. The markup picked takes it too.
+  var width = 4.0
+    set(value) {
+      field = value
+      val those = livePicked()
+      if (!those.isEmpty()) { edit.restyleShapes(those, width = value) }
+      repaint()
+    }
+
+  // The markup picked with the Cursor: one piece, or more with Shift+click.
+  val picked : List<ShapeRef> = []
+  // That picked last which is still on the picture.
+  val selected : ShapeRef?
+    get() => livePicked().lastOrNull()
+  private fun livePicked() : List<ShapeRef> => picked.filter { r -> edit.layers.any { it === r.layer } and r.isThere }
+
+  // The layer that the layer buttons act on, its row marked.
+  var current : int
+    private set
+
+  // The guides (an eraser's outline, a picker's loupe, frames and handles); off where the picture as it
+  // is shown before is compared with the picture after.
+  var guides = true
+
+  private val hint = Label("")
+  private val brightness = Slider(0.5)
+  private val contrast = Slider(0.5)
+  private val saturation = Slider(0.5)
+  private val adjustRow : Component
+  private val toolStrip : Component
+  private val swatchStrip : Component
+  private val layerRows = GridPane(hgap = 4, vgap = 2)
+  private val opacity = Slider(1.0)
+  private val opacityLabel = Label("")
+  private var sliding = false                    // the opacity's thumb is held: its moves are one step
+  private val strip : FrameStrip
+  private val stripRow : Component
+  private val selectionButtons : List<Component>
+  private val revertButton : Component
+  private val hasOriginal : bool
+  private val shared : bool
+
+  // The shape being drawn, its two ends.
+  private val drawing : List<PicturePoint> = []
+  private var moveFrom : PicturePoint? = null
+  private var moved = false
+  // Where the pointer is over the picture with no button held.
+  private var hovering : PicturePoint? = null
+  // What the tool would do, worked out anew when something it depends on has changed.
+  private var patchKnown = false
+  private var patchNow : PicturePatch? = null
+  private var fillMask : Mask? = null
+  private var stroking = false
+
+  private var grab = Grab.none
+  private var grabHandle : Handle? = null
+  private var grabFrom = PicturePoint(0.0, 0.0)
+  private var grabStart = Placed(0.0, 0.0, 0.0, 0.0, 0.0)
+  private var marqueeFrom : PicturePoint? = null
+  private var marqueeTo : PicturePoint? = null
+
+  // The names being asked for, by layer.
+  private val renames : List<Pair<PictureLayer, DialogHandle<PromptSpec>>> = []
+  private var rowsShown : List<any?> = []
+
+  fun init(edit : PictureEdit, hasOriginal : bool = false, shared : bool = false) {
+    this.edit = edit
+    this.hasOriginal = hasOriginal
+    this.shared = shared
+    current = edit.layers.size - 1
+    canvas = PictureCanvas(edit.shown())
+    focusTarget = Component(canvas)
+    strip = FrameStrip(edit)
+    adjustRow = makeAdjustRow()
+    adjustRow.visible = false
+    toolStrip = grid {
+      hgap = 3
+      row {
+        for (t in EditTool.entries) { cell(Component(Chip(toolLabels[t.ordinal], { tool == t }, { tool = t })).tooltip(toolHints[t.ordinal])) }
+        cell(label(""), fill = Fill.horizontal, weightX = 1.0)
+      }
+    }
+    swatchStrip = grid {
+      hgap = 3
+      row {
+        for (c in PictureEditor.swatches) { cell(Component(Swatch(c, { color == c }, { color = c }))) }
+        cell(button("Colour…") { askColor() }.tooltip("Any colour, by its code"))
+        cell(label("  Width"))
+        for (w in PictureEditor.widths) { cell(Component(Chip("${w.toInt()}", { width == w }, { width = w })).tooltip("${w.toInt()} px")) }
+        cell(label(""), fill = Fill.horizontal, weightX = 1.0)
+      }
+    }
+    val crop = button("Crop") { edit.cropToSelection() }.tooltip("Cut the picture down to the selection")
+    selectionButtons = [crop, button("Delete") { edit.deleteSelection() }.tooltip("Clear the selection to see-through (Delete)"),
+      button("Fill") { if (!edit.fillSelection(color)) { noLayer() } }.tooltip("Paint the selection the colour"),
+      button("Copy") { copySelection() }.tooltip("Copy the selection (Ctrl+C)"), button("Cut") { cutSelection() }.tooltip("Copy the selection and clear it (Ctrl+X)")]
+    revertButton = button("Revert Markup") { edit.revertShapes(livePicked()) }.tooltip("Put the picked markup back as it was before the selection moved it")
+    stripRow = makeStripRow()
+    stripRow.visible = edit.loops != null
+    component = grid {
+      hgap = 6
+      vgap = 6
+      row { cell(toolStrip, colSpan = 2, fill = Fill.horizontal, weightX = 1.0, anchor = Anchor.west) }
+      row {
+        cell(buttons([button("⟲ Turn Left") { edit.rotate(false) }, button("⟳ Turn Right") { edit.rotate(true) }, button("Flip ⇔") { edit.flip(true) }.tooltip("Left to right"),
+          button("Flip ⇕") { edit.flip(false) }.tooltip("Top to bottom"), button("Resize…") { askResize() }, crop,
+          button("Adjust…") { toggleAdjust() }.tooltip("Brightness, contrast, saturation, grey, invert"),
+          button("Undo") { undo() }.tooltip("Ctrl+Z"), button("Redo") { redo() }.tooltip("Ctrl+Y")]), colSpan = 2, fill = Fill.horizontal, weightX = 1.0, anchor = Anchor.west)
+      }
+      row {
+        cell(buttons(selectionButtons[1 ..] + [button("Paste") { pasteSelection() }.tooltip("A picture from the clipboard, as a selection to move (Ctrl+V)"), revertButton]),
+             colSpan = 2, fill = Fill.horizontal, weightX = 1.0, anchor = Anchor.west)
+      }
+      row { cell(swatchStrip, colSpan = 2, fill = Fill.horizontal, weightX = 1.0, anchor = Anchor.west) }
+      row { cell(adjustRow, colSpan = 2, fill = Fill.horizontal, weightX = 1.0, anchor = Anchor.west) }
+      row {
+        cell(focusTarget, fill = Fill.both, weightX = 1.0, weightY = 1.0)
+        cell(makeLayersPanel(), fill = Fill.vertical, anchor = Anchor.north)
+      }
+      row { cell(stripRow, colSpan = 2, fill = Fill.horizontal, weightX = 1.0, anchor = Anchor.west) }
+      row { cell(makeFoot(), colSpan = 2, fill = Fill.horizontal, weightX = 1.0) }
+    }
+    for (s in [brightness, contrast, saturation]) { s.onChange = { v -> repaint() } }
+    opacity.onChange = { v ->
+      if (edit.setOpacity(current, v, step = !sliding)) { sliding = true }
+    }
+    opacity.onRelease = { sliding = false }
+    canvas.tool = EditorHand(this)
+    canvas.onZoom = { patchKnown = false }
+    edit.onChange = { area -> refresh(area) }
+    showLayers()
+    tool = EditTool.pen
+  }
+
+  private fun buttons(of : view List<Component>) : Component => grid {
+    hgap = 6
+    row {
+      for (b in of) { cell(b) }
+      cell(label(""), fill = Fill.horizontal, weightX = 1.0)
+    }
+  }
+  private fun makeAdjustRow() : Component => buttons([label("Brightness"), Component(brightness), label("Contrast"), Component(contrast), label("Saturation"),
+    Component(saturation), button("Apply") { applyAdjust() }.tooltip("Apply these to the picture"), button("Reset") { setAdjust(0, 0, 0) },
+    button("Greyscale") { edit.greyscale() }, button("Invert") { edit.invert() }])
+  private fun makeFoot() : Component => grid {
+    hgap = 6
+    row {
+      cell(Component(hint), fill = Fill.horizontal, weightX = 1.0, anchor = Anchor.west)
+      if (hasOriginal) { cell(button("Revert to Original") { onRevert() }.tooltip("The picture as it first came in, every edit gone")) }
+      cell(button("Cancel") { cancel() })
+      if (shared) { cell(button("Save as a Separate Picture") { onSave(result(), true) }.tooltip("Only the place it was opened from changes")) }
+      cell(button("Save") { onSave(result(), false) }.tooltip(shared ? "Every place it is used changes" : "Put the edits in the document"))
+    }
+  }
+  private fun makeStripRow() : Component => grid {
+    hgap = 4
+    vgap = 4
+    row { cell(Component(strip), fill = Fill.horizontal, weightX = 1.0) }
+    row {
+      cell(buttons([button("Add Frame") { edit.addFrame() }.tooltip("A frame after this one, like it"),
+        button("Add Clear") { edit.addFrame(clear = true) }.tooltip("A clear frame after this one"),
+        button("Delete Frame") { edit.deleteFrame(edit.frame) }.tooltip("Take this frame away"),
+        button("Earlier") { edit.moveFrame(edit.frame, -1) }.tooltip("Move this frame before the one in front of it"),
+        button("Later") { edit.moveFrame(edit.frame, 1) }.tooltip("Move this frame after the one behind it"),
+        button("Delay…") { askDelay(false) }.tooltip("How long this frame shows"),
+        button("Every Delay…") { askDelay(true) }.tooltip("How long every frame shows")]), fill = Fill.horizontal, weightX = 1.0, anchor = Anchor.west)
+    }
+  }
+  private fun makeLayersPanel() : Component => grid {
+    vgap = 6
+    row { cell(Component(layerRows), fill = Fill.horizontal, weightX = 1.0, anchor = Anchor.north) }
+    row { cell(Component(opacityLabel), anchor = Anchor.west) }
+    row { cell(Component(opacity), fill = Fill.horizontal, weightX = 1.0) }
+    row {
+      cell(grid {
+        hgap = 4
+        vgap = 4
+        row {
+          cell(button("Add") { choose(edit.addLayer(current)) }.tooltip("A new clear layer above the chosen one"), fill = Fill.horizontal, weightX = 1.0)
+          cell(button("Delete") { edit.deleteLayer(current) }.tooltip("Take the chosen layer away"), fill = Fill.horizontal, weightX = 1.0)
+        }
+        row {
+          cell(button("Up") { choose(edit.moveLayer(current, 1)) }.tooltip("Move the chosen layer up"), fill = Fill.horizontal, weightX = 1.0)
+          cell(button("Down") { choose(edit.moveLayer(current, -1)) }.tooltip("Move the chosen layer down"), fill = Fill.horizontal, weightX = 1.0)
+        }
+        row {
+          cell(button("Rename…") { askName(current) }.tooltip("Give the chosen layer another name"), fill = Fill.horizontal, weightX = 1.0)
+          cell(button("Merge Down") { merge() }.tooltip("Merge the chosen layer into the one below"), fill = Fill.horizontal, weightX = 1.0)
+        }
+      }, fill = Fill.horizontal, weightX = 1.0)
+    }
+    row { cell(label(""), weightY = 1.0) }
+  }
+
+  // ---- Shown again ----
+
+  // The picture changed: in `area`, or anywhere.
+  private fun refresh(area : Rect?) {
+    canvas.showEdited(edit.shown(), area)
+    if (area == null or !area!!.isEmpty) { fillMask = null }
+    strip.changed()
+    showLayers()
+    repaint()
+  }
+  private fun repaint() {
+    patchKnown = false
+    // What can be done now: the selection's buttons with a selection, Revert with moved markup picked.
+    val has = edit.hasSelection
+    for (b in selectionButtons) { able(b, has) }
+    able(revertButton, livePicked().any { it.shape.before != null })
+    focusTarget.invalidate()
+    toolStrip.invalidate()
+    swatchStrip.invalidate()
+  }
+  private fun able(b : Component, now : bool) {
+    if (b.enabled != now) {
+      b.enabled = now
+      b.invalidate()
+    }
+  }
+  // Said when a tool that adds has no layer to add to.
+  private fun noLayer() {
+    hint.text = "Tick a layer shown and editable to draw on it"
+    repaint()
+  }
+
+  // ---- Brightness, contrast and saturation: seen as the sliders move, done by Apply ----
+
+  private fun amount(s : view Slider) : int => Math.round((s.value - 0.5) * 200).toInt()
+  fun toggleAdjust() {
+    adjustRow.visible = !adjustRow.visible
+    if (!adjustRow.visible) { setAdjust(0, 0, 0) }
+    Jade.requestLayout()
+  }
+  // Puts the sliders at these, each from -100 to 100.
+  fun setAdjust(brightness : int, contrast : int, saturation : int) {
+    this.brightness.value = brightness / 200.0 + 0.5
+    this.contrast.value = contrast / 200.0 + 0.5
+    this.saturation.value = saturation / 200.0 + 0.5
+    repaint()
+  }
+  // Does what the sliders say, as one step.
+  fun applyAdjust() {
+    val b = amount(brightness)
+    val c = amount(contrast)
+    val s = amount(saturation)
+    setAdjust(0, 0, 0)
+    edit.adjust(b, c, s)
+  }
+
+  // ---- What the tool would do ----
+
+  private fun markKind() : MarkKind? => when (tool) {
+    EditTool.line -> MarkKind.line
+    EditTool.arrow -> MarkKind.arrow
+    EditTool.box -> MarkKind.box
+    EditTool.ellipse -> MarkKind.ellipse
+    EditTool.text -> MarkKind.text
+    else -> null
+  }
+  private fun strokeStyle() : StrokeStyle? => when (tool) {
+    EditTool.pen -> StrokeStyle.pen
+    EditTool.highlighter -> StrokeStyle.highlighter
+    EditTool.brush -> StrokeStyle.brush
+    EditTool.eraser -> StrokeStyle.eraser
+    else -> null
+  }
+  private fun textSize() : int => Math.max(12, (width * 5).toInt())
+
+  // What a click at `p` without a drag puts down: a size that can be read at this zoom.
+  fun ghost(kind : MarkKind, p : PicturePoint) : MarkShape {
+    val s = ghostSize / canvas.zoom
+    val points = when (kind) {
+      MarkKind.arrow -> [PicturePoint(p.x + s * 0.7, p.y + s * 0.7), p]
+      MarkKind.line -> [PicturePoint(p.x - s / 2, p.y), PicturePoint(p.x + s / 2, p.y)]
+      MarkKind.box, MarkKind.ellipse -> [PicturePoint(p.x - s / 2, p.y - s * 0.35), PicturePoint(p.x + s / 2, p.y + s * 0.35)]
+      else -> [p]
+    }
+    return MarkShape(kind, points, color, width, kind == MarkKind.text ? "Text" : "", textSize())
+  }
+  // What the drag so far makes; what a click would, when it has hardly moved.
+  private fun dragged(kind : MarkKind) : MarkShape? {
+    if (drawing.isEmpty() or kind == MarkKind.text) { return null }
+    return drawing.size > 1 and apart(drawing[0], drawing[1]) >= 2 / canvas.zoom ? MarkShape(kind, drawing, color, width) : ghost(kind, drawing[0])
+  }
+
+  internal fun patch() : PicturePatch? {
+    if (!patchKnown) {
+      patchKnown = true
+      val e = effect()
+      patchNow = e == null ? null : edit.preview(e!!)
+    }
+    return patchNow
+  }
+  private fun adjusting() : bool => amount(brightness) != 0 or amount(contrast) != 0 or amount(saturation) != 0
+  private fun effect() : PictureEffect? {
+    if (adjusting()) { return PictureEffect.Adjust(amount(brightness), amount(contrast), amount(saturation)) }
+    if (stroking) { return null }                          // it is on the picture already
+    val at = hovering
+    val kind = markKind()
+    if (kind != null) {
+      val shape = dragged(kind!!) ?: (at == null ? null : ghost(kind!!, at!!))
+      return shape == null ? null : PictureEffect.AddShape(shape!!)
+    }
+    if (at == null) { return null }
+    val style = strokeStyle()
+    if (style != null) { return PictureEffect.Stroke([at!!], color, width, style!!) }
+    if (tool == EditTool.fill) {
+      val mask = maskAt(at!!)
+      return mask == null ? null : PictureEffect.Fill(mask!!, color)
+    }
+    return null
+  }
+  // What a fill at `p` would take, worked out again only outside what the last one found.
+  private fun maskAt(p : PicturePoint) : Mask? {
+    val x = Math.floor(p.x).toInt()
+    val y = Math.floor(p.y).toInt()
+    if (x < 0 or y < 0 or x >= edit.width or y >= edit.height) { return null }
+    val had = fillMask
+    if (had != null and inMask(had!!, p)) { return had }
+    fillMask = edit.fillRegion(x, y)
+    return fillMask
+  }
+
+  // ---- The pointer on the picture ----
+
+  internal fun press(p : PicturePoint, clicks : int, shift : bool) : bool {
+    drawing.clear()
+    moved = false
+    patchKnown = false
+    if (tool == EditTool.cursor) { return cursorPress(p, clicks, shift) }
+    if (tool == EditTool.select) { return selectPress(p) }
+    if (tool == EditTool.text) {
+      addText(p)
+    } else if (tool == EditTool.fill) {
+      val mask = maskAt(p)
+      if (edit.target() == null) {
+        noLayer()
+      } else if (mask != null) {
+        edit.fill(p.x.toInt(), p.y.toInt(), color, region = mask)
+      }
+    } else if (tool == EditTool.picker) {
+      val c = pickAt(p)
+      if (c != null) { color = c!! }
+    } else {
+      val style = strokeStyle()
+      if (style == null) {
+        drawing.add(p)
+      } else {
+        stroking = edit.beginStroke(p, color, width, style!!)
+        if (!stroking) { noLayer() }
+      }
+    }
+    return true
+  }
+  private fun cursorPress(p : PicturePoint, clicks : int, shift : bool) : bool {
+    val hit = edit.shapeAt(p.x, p.y, 5 / canvas.zoom)
+    if (shift) {
+      if (hit != null and !picked.remove(hit!!)) { picked.add(hit!!) }
+      repaint()
+      return true
+    }
+    if (hit == null) {                                     // nothing there: the press pans
+      picked.clear()
+      repaint()
+      return false
+    }
+    if (!picked.contains(hit!!)) {
+      picked.clear()
+      picked.add(hit!!)
+    }
+    repaint()
+    if (clicks >= 2 and hit!!.shape.kind == MarkKind.text) {
+      changeText(hit!!)
+      return true
+    }
+    moveFrom = p
+    return true
+  }
+
+  internal fun drag(p : PicturePoint, shift : bool) {
+    patchKnown = false
+    if (hovering != null) { hovering = p }
+    if (tool == EditTool.cursor) {
+      val from = moveFrom
+      val those = livePicked()
+      if (from == null or those.isEmpty()) { return }
+      moveFrom = p
+      edit.moveShapes(those, p.x - from!!.x, p.y - from!!.y, step = !moved)
+      moved = true
+    } else if (tool == EditTool.select) {
+      selectDrag(p, shift)
+    } else if (stroking) {
+      edit.extendStroke([p])
+    } else if (!drawing.isEmpty()) {
+      if (drawing.size > 1) { drawing[1] = p } else { drawing.add(p) }
+    }
+  }
+
+  internal fun release() {
+    patchKnown = false
+    moveFrom = null
+    if (stroking) {
+      stroking = false
+      edit.endStroke()
+      return
+    }
+    if (tool == EditTool.select) {
+      selectRelease()
+      return
+    }
+    val kind = markKind()
+    val shape = kind == null ? null : dragged(kind!!)
+    drawing.clear()
+    if (shape != null and !edit.addShape(shape!!)) { noLayer() }
+  }
+
+  internal fun hover(p : PicturePoint?) {
+    hovering = p
+    // The colours as the sliders have them are the same wherever the pointer is, and so is a fill inside
+    // what it would take: neither is worked out again for a move.
+    if (adjusting() or (tool == EditTool.fill and p != null and patchNow != null and fillMask != null and inMask(fillMask!!, p!!))) { return }
+    patchKnown = false
+  }
+  private fun inMask(m : Mask, p : PicturePoint) : bool {
+    val x = Math.floor(p.x).toInt()
+    val y = Math.floor(p.y).toInt()
+    return x >= 0 and y >= 0 and x < edit.width and y < edit.height and m[x, y]
+  }
+
+  // The colour shown at a place; null off the picture.
+  private fun pickAt(p : PicturePoint) : Color? => edit.pick(Math.floor(p.x).toInt(), Math.floor(p.y).toInt())
+
+  internal fun key(event : Event) : bool {
+    if (event is Event.Shortcut) {
+      when (event.command) {
+        EditCommand.undo -> undo()
+        EditCommand.redo -> redo()
+        EditCommand.paste -> pasteSelection()
+        EditCommand.copy -> { return tool == EditTool.select and copySelection() }
+        EditCommand.cut -> {
+          if (tool != EditTool.select) { return false }
+          cutSelection()
+        }
+        else -> { return false }
+      }
+      return true
+    }
+    if (event is Event.KeyPress) {
+      val away = event.key == Key.delete or event.key == Key.backspace
+      if (tool == EditTool.select and edit.hasSelection) {
+        if (away) {
+          edit.deleteSelection()
+          return true
+        }
+        if (event.key == Key.escape or event.key == Key.enter) {
+          edit.clearSelection()
+          return true
+        }
+      }
+      if (away and !livePicked().isEmpty()) {
+        val those = livePicked()
+        picked.clear()
+        edit.removeShapes(those)
+        return true
+      }
+      if (event.key == Key.escape and !picked.isEmpty()) {
+        picked.clear()
+        repaint()
+        return true
+      }
+    }
+    if (event is Event.KeyType and edit.loops != null and (event.text == "," or event.text == ".")) {
+      edit.chooseFrame(edit.frame + (event.text == "," ? -1 : 1))
+      return true
+    }
+    return false
+  }
+
+  internal fun cursorOver(p : PicturePoint) : CursorKind {
+    if (tool == EditTool.cursor) { return edit.shapeAt(p.x, p.y, 5 / canvas.zoom) != null ? CursorKind.move : CursorKind.default }
+    val g = tool == EditTool.select ? placed() : null
+    if (g == null) { return CursorKind.crosshair }
+    val near = handleReach / canvas.zoom
+    if (apart(turnHandle(g!!), p) <= near) { return CursorKind.hand }
+    val h = handles(g!!).firstOrNull { apart(it.at, p) <= near }
+    if (h != null) {
+      // Which way it pulls, as it is turned: an eighth of a turn to each of the four pointers.
+      val way = (Math.round((Math.atan2(h!!.y.toFloat(), h!!.x.toFloat()) + g!!.angle) / (Math.pi / 4)).toInt() % 4 + 4) % 4
+      return [CursorKind.resizeH, CursorKind.resizeNwse, CursorKind.resizeV, CursorKind.resizeNesw][way]
+    }
+    return edit.selectionOutline()!!.contains(p.x, p.y) ? CursorKind.move : CursorKind.crosshair
+  }
+
+  // ---- The guides ----
+
+  internal fun drawGuides(canvas : Canvas, zoom : float) {
+    if (!guides) { return }
+    val hair = 1 / zoom
+    val at = hovering
+    if (at != null) {
+      if (tool == EditTool.eraser and !stroking) {
+        // Where it reaches: over what is clear already its patch shows nothing.
+        canvas.color = Color(0, 0, 0, 120)
+        canvas.stroke = Stroke(hair)
+        canvas.draw(PictureEdit.strokeArea([at!!], width * 2))
+      } else if (tool == EditTool.picker) {
+        val c = pickAt(at!!)
+        if (c != null) {
+          val r = 14 / zoom
+          val loupe = Oval(at!!.x + 20 / zoom - r, at!!.y - 20 / zoom - r, r * 2, r * 2)
+          canvas.color = c!!
+          canvas.fill(loupe)
+          canvas.color = Color.white
+          canvas.stroke = Stroke(hair * 3)
+          canvas.draw(loupe)
+          canvas.color = Color.black
+          canvas.stroke = Stroke(hair)
+          canvas.draw(loupe)
+        }
+      } else if (tool == EditTool.cursor) {
+        val under = edit.shapeAt(at!!.x, at!!.y, 5 / zoom)
+        if (under != null and !picked.contains(under!!)) {
+          canvas.color = markBlue.withAlpha(140)
+          canvas.stroke = Stroke(hair)
+          canvas.draw(under!!.shape.bounds())
+        }
+      }
+    }
+    if (tool == EditTool.select) { selectGuides(canvas, zoom) }
+    // The frames of the markup picked, and a faint one where Revert puts what a selection moved.
+    for (r in livePicked()) {
+      val was = r.shape.before
+      if (was != null) {
+        canvas.color = markBlue.withAlpha(90)
+        canvas.stroke = Stroke(hair, LineCap.butt, dashes = [4 * hair, 3 * hair])
+        canvas.draw(was!!.bounds())
+      }
+      canvas.color = markBlue
+      canvas.stroke = Stroke(hair * 1.5)
+      canvas.draw(r.shape.bounds())
+    }
+  }
+
+  // ---- The Select tool: a rectangle, then moved, sized and turned by its handles ----
+
+  private fun placed() : Placed? {
+    val f = edit.floating
+    if (f != null) { return Placed(f!!.cx, f!!.cy, f!!.w, f!!.h, f!!.angle) }
+    val s = edit.selection
+    return s == null ? null : Placed(s!!.centerX, s!!.centerY, s!!.width.toFloat(), s!!.height.toFloat(), 0.0)
+  }
+  private fun handles(g : Placed) : List<Handle> {
+    val out : List<Handle> = []
+    for (y in -1 .. 1) {
+      for (x in -1 .. 1) { if (x != 0 or y != 0) { out.add(Handle(x, y, g.at(x * g.w / 2, y * g.h / 2))) } }
+    }
+    return out
+  }
+  private fun turnHandle(g : Placed) : PicturePoint => g.at(0.0, -g.h / 2 - turnGap / canvas.zoom)
+
+  private fun selectPress(p : PicturePoint) : bool {
+    val g = placed()
+    if (g != null) {
+      val near = handleReach / canvas.zoom
+      grabHandle = handles(g!!).firstOrNull { apart(it.at, p) <= near }
+      grab = apart(turnHandle(g!!), p) <= near ? Grab.turn : grabHandle != null ? Grab.resize : edit.selectionOutline()!!.contains(p.x, p.y) ? Grab.move : Grab.none
+      if (grab != Grab.none) {
+        grabFrom = p
+        grabStart = g!!
+        return true
+      }
+    }
+    edit.clearSelection()                                  // outside it: what was lifted is put down, and another begun
+    grab = Grab.marquee
+    marqueeFrom = p
+    marqueeTo = p
+    return true
+  }
+
+  private fun selectDrag(p : PicturePoint, shift : bool) {
+    val from = grabStart
+    if (grab == Grab.marquee) {
+      marqueeTo = p
+    } else if (grab == Grab.move) {
+      val x = from.cx + p.x - grabFrom.x
+      val y = from.cy + p.y - grabFrom.y
+      edit.moveFloating {
+        cx = x
+        cy = y
+      }
+    } else if (grab == Grab.turn) {
+      var turned = Math.atan2(p.y - from.cy, p.x - from.cx) + Math.pi / 2
+      if (shift) { turned = Math.round(turned / (Math.pi / 12)) * (Math.pi / 12) }
+      val a = turned
+      edit.moveFloating { angle = a }
+    } else if (grab == Grab.resize) {
+      // In its own turned frame: the side or the corner across from the one pulled stays where it is.
+      val q = from.own(p)
+      val hx = grabHandle!!.x
+      val hy = grabHandle!!.y
+      val ax = -hx * from.w / 2
+      val ay = -hy * from.h / 2
+      var across = hx != 0 ? Math.max(1.0, (q.x - ax) * hx) : from.w
+      var down = hy != 0 ? Math.max(1.0, (q.y - ay) * hy) : from.h
+      if (shift and hx != 0 and hy != 0) {
+        val k = Math.max(across / from.w, down / from.h)
+        across = from.w * k
+        down = from.h * k
+      }
+      edit.placeFloating(from.at(hx != 0 ? ax + hx * across / 2 : 0.0, hy != 0 ? ay + hy * down / 2 : 0.0), across, down)
+    }
+  }
+
+  private fun selectRelease() {
+    if (grab == Grab.marquee) {
+      val a = marqueeFrom!!
+      val b = marqueeTo!!
+      val x = Math.round(Math.min(a.x, b.x)).toInt()
+      val y = Math.round(Math.min(a.y, b.y)).toInt()
+      val r = Rect(x, y, Math.round(Math.abs(b.x - a.x)).toInt(), Math.round(Math.abs(b.y - a.y)).toInt())
+      marqueeFrom = null
+      marqueeTo = null
+      grab = Grab.none
+      edit.select(r.width >= 2 and r.height >= 2 ? r : null)      // one smaller was not meant
+    }
+    grab = Grab.none
+    repaint()
+  }
+
+  private fun selectGuides(canvas : Canvas, zoom : float) {
+    val hair = 1 / zoom
+    fun outline(s : Path) {
+      canvas.color = Color.white
+      canvas.stroke = Stroke(hair)
+      canvas.draw(s)
+      canvas.color = Color.black
+      canvas.stroke = Stroke(hair, LineCap.butt, dashes = [5 * hair, 4 * hair])
+      canvas.draw(s)
+    }
+    val a = marqueeFrom
+    val b = marqueeTo
+    if (grab == Grab.marquee and a != null and b != null) {
+      outline(Path().moveTo(a!!.x, a!!.y).lineTo(b!!.x, a!!.y).lineTo(b!!.x, b!!.y).lineTo(a!!.x, b!!.y).close())
+      return
+    }
+    val g = placed()
+    if (g == null) { return }
+    outline(edit.selectionOutline()!!)
+    val turn = turnHandle(g!!)
+    val top = g!!.at(0.0, -g!!.h / 2)
+    val side = handleReach / zoom * 0.8
+    canvas.color = Palette.selectBlue
+    canvas.stroke = Stroke(hair)
+    canvas.draw(Path().moveTo(top.x, top.y).lineTo(turn.x, turn.y))
+    for (h in handles(g!!)) {
+      val x = h.at.x - side / 2
+      val y = h.at.y - side / 2
+      spot(canvas, Path().moveTo(x, y).lineTo(x + side, y).lineTo(x + side, y + side).lineTo(x, y + side).close())
+    }
+    spot(canvas, Oval(turn.x - side / 2, turn.y - side / 2, side, side))
+  }
+  private fun spot(canvas : Canvas, shape : Shape) {
+    canvas.color = Color.white
+    canvas.fill(shape)
+    canvas.color = Palette.selectBlue
+    canvas.draw(shape)
+  }
+
+  // Copies what is selected as it is shown: a picture, which other programs paste too. False with
+  // nothing selected.
+  fun copySelection() : bool {
+    val image = edit.selectionImage()
+    if (image == null) { return false }
+    Jade.clipboard.copy(StyledText("", picture = image!!.toPng()))
+    return true
+  }
+  fun cutSelection() { if (copySelection()) { edit.deleteSelection() } }
+  // Puts the clipboard's picture in as a selection in the middle of what is in view, to be moved where it
+  // goes. False when there is none, or no layer for it.
+  fun pasteSelection() : bool {
+    val bytes = Jade.clipboard.paste()?.picture
+    if (bytes == null) { return false }
+    var image : Image? = null
+    try {
+      image = Image.load(bytes!!)
+    } catch (e : IOException) {
+      return false
+    }
+    val (x, y) = canvas.toPicture(focusTarget.bounds.width / 2, focusTarget.bounds.height / 2)
+    tool = EditTool.select
+    if (!edit.paste(image!!, x.coerceIn(0.0, edit.width.toFloat()), y.coerceIn(0.0, edit.height.toFloat()))) {
+      noLayer()
+      return false
+    }
+    return true
+  }
+
+  // ---- What is asked for ----
+
+  private fun addText(p : PicturePoint) {
+    Jade.inputDialog.prompt(PromptSpec("Text", "The text to put on the picture", draftKey = "picture-text:new")) { t ->
+      if (t != null and !t!!.isBlank() and !edit.addShape(MarkShape(MarkKind.text, [p], color, width, t!!, textSize()))) { noLayer() }
+    }
+  }
+  private fun changeText(ref : ShapeRef) {
+    Jade.inputDialog.prompt(PromptSpec("Text", "The text on the picture", ref.shape.text, draftKey = "picture-text:${ref.shape.id}")) { t ->
+      // It may have gone while it was asked for (undone, its layer deleted): there is then nothing to change.
+      if (t != null and ref.isThere) { if (t!!.isBlank()) { edit.removeShapes([ref]) } else { edit.restyleShapes([ref], text = t!!) } }
+    }
+  }
+
+  // Asks for a new size, "640 x 480", or a width alone, the shape then kept: the picture's, or the
+  // selection's where there is one.
+  fun askResize() {
+    val g = placed()
+    val w0 = g == null ? edit.width : Math.round(g!!.w).toInt()
+    val h0 = g == null ? edit.height : Math.round(g!!.h).toInt()
+    Jade.inputDialog.prompt(PromptSpec("Resize", "New size in pixels: width × height, or a width alone", "$w0 × $h0", draftKey = "picture-resize")) { answer ->
+      if (answer != null) { resizeTo(answer!!) }
+    }
+  }
+  private fun resizeTo(answer : string) {
+    val numbers = Regex("\\d+").findAll(answer).map { it.value.toIntOrNull() ?: 0 }.toList()
+    if (numbers.isEmpty()) { return }
+    // Of what there is now, which may not be what it was when it was asked.
+    val now = placed()
+    val shape = now == null ? edit.height.toFloat() / edit.width : now!!.h / now!!.w
+    val w = numbers[0]
+    val h = numbers.size > 1 ? numbers[1] : Math.max(1, Math.round(w * shape).toInt())
+    if (w >= 1 and w <= 20000 and h >= 1 and h <= 20000) { edit.resize(w, h) }
+  }
+  // Asks for a colour by its code.
+  fun askColor() {
+    val code = "#" + [color.red, color.green, color.blue].map { it.toInt().toString(16).padStart(2, '0') }.join("")
+    Jade.inputDialog.prompt(PromptSpec("Colour", "A colour code, like #e53935", code, draftKey = "picture-colour")) { answer ->
+      val hex = answer == null ? "" : answer!!.trim().trimStart('#')
+      if (hex.size == 6 and hex.toIntOrNull(16) != null) { color = Color(hex.toInt(16)) }
+    }
+  }
+  // Asks how long the frame shows, or every frame, in thousandths of a second.
+  fun askDelay(every : bool) {
+    val f = edit.frames[edit.frame]
+    Jade.inputDialog.prompt(PromptSpec(every ? "Every Frame's Delay" : "Frame's Delay", "How long it shows, in milliseconds", "${f.delay.inWholeMilliseconds}",
+                                       draftKey = every ? "picture-delays" : "picture-delay:${f.id}")) { answer ->
+      val ms = answer?.trim()?.toIntOrNull()
+      val at = edit.frames.indexOfFirst { it === f }
+      if (ms != null and ms!! >= 0 and ms!! <= 655350 and (every or at >= 0)) { edit.setDelay(every ? null : at, Duration(ms!! * 1000000)) }
+    }
+  }
+
+  fun undo() { edit.undo() }
+  fun redo() { edit.redo() }
+
+  // What the edit comes to; a selection is put down first.
+  fun result() : EditResult {
+    edit.endStroke()
+    edit.clearSelection()
+    val picture = edit.animation() ?: edit.flattened()
+    return edit.layered ? EditResult(picture, edit.layerImages(), edit.layersText()) : EditResult(picture, null, null)
+  }
+
+  // Drops the edits, asking first when there are any.
+  fun cancel() {
+    if (!edit.changed) {
+      onCancel()
+      return
+    }
+    Jade.choiceDialog.choose(ChoiceSpec("Discard edits", "Discard your edits to this picture?", ["Discard", "Keep Editing"], draftKey = "picture-discard")) { c ->
+      if (c == 0) { onCancel() }
+    }
+  }
+
+  // ---- The layers: a row each, the top one first ----
+
+  // Chooses the layer the layer buttons act on.
+  fun choose(i : int) {
+    current = i.coerceIn(0, edit.layers.size - 1)
+    showLayers()
+  }
+  private fun merge() {
+    val i = current
+    if (edit.mergeDown(i)) { choose(i - 1) } else if (i > 0) { hint.text = "Show both layers to merge them" }
+  }
+
+  // The rows made again, when what they show has changed.
+  private fun showLayers() {
+    current = current.coerceIn(0, edit.layers.size - 1)
+    followRenames()
+    val now : List<any?> = [edit.frame, current]
+    for (l in edit.layers) { now.addAll([l.id, l.name, l.visible, l.editable, l.opacity]) }
+    if (now == rowsShown) { return }
+    rowsShown = now
+    for (c in layerRows.children.toList()) { layerRows.remove(c) }
+    layerRows.add(label("Show"), 0, 0)
+    layerRows.add(label("Edit"), 0, 1)
+    layerRows.add(label("Layer"), 0, 2, anchor = Anchor.west)
+    val n = edit.layers.size
+    for (row in 0 ..< n) {
+      val i = n - 1 - row
+      val l = edit.layers[i]
+      layerRows.add(checkBox("", l.visible) { on -> edit.setVisible(i, on) }.tooltip("Show ${l.name}"), row + 1, 0)
+      layerRows.add(checkBox("", l.editable) { on -> edit.setEditable(i, on) }.tooltip("Let the tools change ${l.name}"), row + 1, 1)
+      layerRows.add(Component(Chip(l.name, { current == i }, { choose(i) }, wide = true, onDouble = { askName(i) }))
+                      .tooltip("Choose ${l.name} for the layer buttons; double-click to rename it"), row + 1, 2, fill = Fill.horizontal, weightX = 1.0)
+    }
+    val solid = edit.layers[current].opacity
+    if (opacity.value != solid) { opacity.value = solid }
+    opacityLabel.text = "Opacity ${Math.round(solid * 100).toInt()}%"
+    Jade.requestLayout()
+  }
+
+  private fun nameSpec(l : PictureLayer) : PromptSpec => PromptSpec("Rename Layer", "The layer's name", l.name, draftKey = "rename-layer:${l.id}")
+  private fun askName(i : int) {
+    val l = edit.layers.getOrNull(i)
+    if (l == null) { return }
+    val h = Jade.inputDialog.prompt(nameSpec(l!!)) { name ->
+      // The layer may have moved while its name was asked for: it is renamed where it is now.
+      val at = edit.layers.indexOfFirst { it === l }
+      if (name != null and at >= 0) { edit.renameLayer(at, name!!) }
+    }
+    if (h.open) { renames.add(Pair(l!!, h)) }
+  }
+  // A layer whose name is being asked for was renamed some other way, and the prompt follows it; or was
+  // deleted, and the prompt says so and commits nothing.
+  private fun followRenames() {
+    renames.removeAll { !it.second.open }
+    for ((l, h) in renames) { if (edit.layers.any { it === l }) { h.update(nameSpec(l)) } else { h.detach("This layer was deleted.") } }
+  }
+
+  static {
+    val swatches : view List<Color> = [Color(0xE53935), Color(0xFB8C00), Color(0xFDD835), Color(0x43A047), Color(0x1E88E5), Color(0x8E24AA), Color.black, Color(0x757575), Color.white]
+    val widths : view List<float> = [2.0, 4.0, 8.0, 16.0]
+  }
+}
+
+// The editor's hand on the picture.
+private class EditorHand(val editor : PictureEditor) : PictureTool {
+  override fun press(x : float, y : float, clicks : int, shift : bool) : bool => editor.press(PicturePoint(x, y), clicks, shift)
+  override fun drag(x : float, y : float, shift : bool) { editor.drag(PicturePoint(x, y), shift) }
+  override fun release(x : float, y : float) { editor.release() }
+  override fun hover(x : float, y : float) { editor.hover(PicturePoint(x, y)) }
+  override fun left() { editor.hover(null) }
+  override fun patch() : PicturePatch? => editor.patch()
+  override fun preview(canvas : Canvas, zoom : float) { editor.drawGuides(canvas, zoom) }
+  override fun key(event : Event) : bool => editor.key(event)
+  override fun cursor(x : float, y : float) : CursorKind => editor.cursorOver(PicturePoint(x, y))
+}
+
+// A small button that shows whether it is the one chosen; `wide`, as wide as its cell, its text at the left.
+private class Chip(val text : string, val on : () -> bool, val onClick : () -> unit, val wide : bool = false, val onDouble : (() -> unit)? = null) : Content {
+  override var owner : Component? = null
+
+  override fun sizes() : Sizes {
+    val m = metrics(defaultFont)
+    val d = Size(m.stringWidth(text) + 14, m.height + 8)
+    return Sizes(d, wide ? Size(Math.max(d.width, 120), d.height) : d, wide ? Size(int.maxValue, d.height) : d)
+  }
+  override fun paint(canvas : Canvas) {
+    val chosen = on()
+    canvas.color = chosen ? Palette.selection : Palette.headerBg
+    canvas.fillRoundRect(0, 0, canvas.width - 1, canvas.height - 1, 6, 6)
+    canvas.color = chosen ? Palette.selectBlue : Palette.border
+    canvas.drawRoundRect(0, 0, canvas.width - 1, canvas.height - 1, 6, 6)
+    canvas.color = Palette.ink
+    canvas.font = defaultFont
+    val m = canvas.measure(text, defaultFont)
+    canvas.drawString(text, wide ? 7 : (canvas.width - m.width) / 2, (canvas.height - m.height) / 2 + m.ascent)
+  }
+  override fun onEvent(event : Event) {
+    if (event is Event.Click) {
+      if (event.clicks >= 2 and onDouble != null) { onDouble!!() } else { onClick() }
+      owner?.invalidate()
+    }
+  }
+}
+
+// A colour to choose, ringed when it is the one in use.
+private class Swatch(val color : Color, val on : () -> bool, val onClick : () -> unit) : Content {
+  override var owner : Component? = null
+
+  override fun sizes() : Sizes => Sizes(Size(22, 22), Size(22, 22), Size(22, 22))
+  override fun paint(canvas : Canvas) {
+    canvas.color = color
+    canvas.fillRect(3, 3, canvas.width - 6, canvas.height - 6)
+    if (on()) {
+      canvas.color = Palette.selectBlue
+      canvas.drawRect(0, 0, canvas.width - 1, canvas.height - 1)
+      canvas.drawRect(1, 1, canvas.width - 3, canvas.height - 3)
+    } else {
+      canvas.color = Palette.border
+      canvas.drawRect(2, 2, canvas.width - 5, canvas.height - 5)
+    }
+  }
+  override fun onEvent(event : Event) {
+    if (event is Event.Click) {
+      onClick()
+      owner?.invalidate()
+    }
+  }
+}
+
+// A frame, its lowest layer's pixels as they were when it was made small, and the small picture.
+private class FrameThumb(val frame : PictureFrame, val pixels : Image, val image : Image)
+
+private const thumbHeight = 54
+private const thumbGap = 6
+
+// An animation's frames side by side, each small, with its number and how long it shows: a press chooses
+// the one to edit, and the wheel moves along them.
+private class FrameStrip(val edit : PictureEdit) : Content, WheelTarget {
+  override var owner : Component? = null
+  // Each frame small, made when it is first seen, and again when it has changed: in place, as only the
+  // one being edited is, or by getting other pixels, as each does when the picture is cut or turned.
+  private val thumbs : List<FrameThumb> = []
+  private val stale : List<PictureFrame> = []
+  private var offset = 0
+  private var follow = true                      // the frame edited is to be in view
+  private var w = 0
+
+  private val across : int
+    get() => (thumbHeight * edit.width / edit.height).coerceIn(16, thumbHeight * 3)
+
+  fun changed() {
+    val f = edit.frames[edit.frame]
+    if (!stale.any { it === f }) { stale.add(f) }
+    follow = true
+    owner?.invalidate()
+  }
+
+  override fun sizes() : Sizes {
+    val d = Size(200, thumbHeight + metrics(defaultFont).height + 10)
+    return Sizes(d, d, Size(int.maxValue, d.height))
+  }
+
+  private fun thumb(i : int) : Image {
+    val f = edit.frames[i]
+    val at = thumbs.indexOfFirst { it.frame === f }
+    if (at >= 0 and !stale.any { it === f } and thumbs[at].pixels === f.layers[0].pixels and thumbs[at].image.width == across) { return thumbs[at].image }
+    stale.removeAll { it === f }
+    val made = FrameThumb(f, f.layers[0].pixels, edit.flattenedFrame(i).scaled(across, thumbHeight))
+    if (at >= 0) { thumbs[at] = made } else { thumbs.add(made) }
+    return made.image
+  }
+
+  override fun paint(canvas : Canvas) {
+    w = canvas.width
+    val step = across + thumbGap
+    val n = edit.frames.size
+    thumbs.removeAll { t -> !edit.frames.any { it === t.frame } }
+    if (follow) {
+      follow = false
+      val x = edit.frame * step
+      if (x < offset) { offset = x } else if (x + step + thumbGap > offset + w) { offset = x + step + thumbGap - w }
+    }
+    offset = offset.coerceIn(0, Math.max(0, n * step + thumbGap - w))
+    canvas.font = defaultFont
+    for (i in offset / step ..< n) {
+      val x = thumbGap / 2 + i * step - offset
+      if (x >= w) { break }
+      canvas.color = Color.white
+      canvas.fillRect(x + 1, 3, across, thumbHeight)
+      canvas.draw(thumb(i), x + 1, 3)
+      val here = i == edit.frame
+      canvas.color = here ? Palette.selectBlue : Palette.border
+      canvas.drawRect(x, 2, across + 1, thumbHeight + 1)
+      if (here) { canvas.drawRect(x - 1, 1, across + 3, thumbHeight + 3) }
+      canvas.color = Palette.ink
+      val c = canvas.clipped(x, 0, across + 2, canvas.height)
+      val text = "${i + 1} · ${edit.frames[i].delay.inWholeMilliseconds} ms"
+      val m = c.measure(text, defaultFont)
+      c.drawString(text, x + Math.max(0, (across + 2 - m.width) / 2), thumbHeight + 7 + m.ascent)
+    }
+  }
+
+  override fun wheel(event : view Event.Wheel) : bool {
+    val most = Math.max(0, edit.frames.size * (across + thumbGap) + thumbGap - w)
+    val to = (offset + (event.deltaX != 0 ? event.deltaX : event.deltaY)).coerceIn(0, most)
+    if (to == offset) { return false }
+    offset = to
+    owner?.invalidate()
+    return true
+  }
+  override fun onEvent(event : Event) {
+    if (event is Event.Click) {
+      val i = (event.x + offset - thumbGap / 2) / (across + thumbGap)
+      if (event.x + offset >= thumbGap / 2 and i < edit.frames.size) { edit.chooseFrame(i) }
+    } else if (event is Event.Wheel) {
+      wheel(event)
+    }
+  }
+}

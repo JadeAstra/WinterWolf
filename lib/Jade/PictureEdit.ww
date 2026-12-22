@@ -1,0 +1,1498 @@
+// A picture being edited, with no window: its layers, the markup on them, a selection lifted and
+// moved, the painting tools, and an undo that keeps only what each step changed. PictureEditor is the
+// widget over it. (JadeUI: image/PictureEdit.kt.)
+//
+//   val edit = PictureEdit(Image.load("photo.jpg"))
+//   edit.addShape(MarkShape(MarkKind.arrow, [PicturePoint(10.0, 10.0), PicturePoint(90.0, 60.0)], Color.red, 4.0))
+//   edit.crop(Rect(0, 0, 400, 300))
+//   edit.undo()
+//   edit.flattened().save("photo.png")
+//
+// An animation is edited a frame at a time: each frame has layers of its own, and what changes the
+// picture's size or turns it changes every frame.
+
+// A place in a picture, in its pixels, from its top left corner.
+value PicturePoint(val x : float, val y : float)
+
+// Markup drawn over a picture, which can be moved, sized and changed later. Freehand strokes are the
+// picture's own pixels (StrokeStyle), not markup: pen and highlighter are read from pictures marked up
+// when they were, and drawn as they were then.
+enum MarkKind { pen, highlighter, arrow, box, ellipse, text, line }
+
+// How a freehand stroke goes on the pixels: a pen's hard line, a highlighter's see-through band, a soft
+// brush, an eraser.
+enum StrokeStyle { pen, highlighter, brush, eraser }
+
+private const markFont = Font.sansSerif
+
+// Names what a dialog is about (its draftKey) for as long as the program runs.
+private var idsGiven = 0
+private fun nextId() : int {
+  idsGiven += 1
+  return idsGiven
+}
+
+// How far (x, y) is from the line between two places.
+private fun lineDistance(a : PicturePoint, b : PicturePoint, x : float, y : float) : float {
+  val dx = b.x - a.x
+  val dy = b.y - a.y
+  val long = dx * dx + dy * dy
+  val t = long == 0.0 ? 0.0 : (((x - a.x) * dx + (y - a.y) * dy) / long).coerceIn(0.0, 1.0)
+  return Math.hypot(x - a.x - t * dx, y - a.y - t * dy)
+}
+
+// The whole pixels some places stand among, `reach` round them.
+private fun around(points : view List<PicturePoint>, reach : float) : Rect {
+  var l = points[0].x
+  var t = points[0].y
+  var r = l
+  var b = t
+  for (p in points) {
+    l = Math.min(l, p.x)
+    r = Math.max(r, p.x)
+    t = Math.min(t, p.y)
+    b = Math.max(b, p.y)
+  }
+  val x = Math.floor(l - reach).toInt()
+  val y = Math.floor(t - reach).toInt()
+  return Rect(x, y, Math.ceil(r + reach).toInt() - x, Math.ceil(b + reach).toInt() - y)
+}
+
+private fun wider(r : Rect, by : int) : Rect => Rect(r.x - by, r.y - by, r.width + by * 2, r.height + by * 2)
+private fun both(a : Rect?, b : Rect?) : Rect? => a == null ? b : (b == null ? a : a!!.union(b!!))
+
+// One piece of markup, in the picture's pixels: an arrow, a line, a box or an ellipse has two points, its
+// ends or its corners; text its top left corner, `text` and `size`, the height of its letters. Drawn in
+// `color`, lines `width` across.
+class MarkShape {
+  internal val id = nextId()
+  val kind : MarkKind
+  var points : List<PicturePoint>
+  var color : Color
+  var width : float
+  var text : string
+  var size : int
+  // How it was before a moved selection last took it with it: what Revert puts back. Null when none has.
+  var before : MarkShape? = null
+
+  fun init(kind : MarkKind, points : view List<PicturePoint>, color : Color, width : float = 3.0, text : string = "", size : int = 20) {
+    if (points.isEmpty()) { throw IllegalArgumentException("markup has a point at least") }
+    this.kind = kind
+    this.points = points.toList()
+    this.color = color
+    this.width = width
+    this.text = text
+    this.size = size
+  }
+
+  view fun copy() : MarkShape {
+    val made = MarkShape(kind, points, color, width, text, size)
+    val b = before
+    if (b != null) { made.before = MarkShape(b.kind, b.points, b.color, b.width, b.text, b.size) }
+    return made
+  }
+  // Whether it is drawn as `other` is.
+  internal view fun looksAs(other : view MarkShape) : bool =>
+    kind == other.kind and points == other.points and color == other.color and width == other.width and text == other.text and size == other.size
+  // Made as `other` is.
+  internal fun become(other : view MarkShape) {
+    points = other.points.toList()
+    color = other.color
+    width = other.width
+    text = other.text
+    size = other.size
+    before = other.copy().before
+  }
+
+  view fun font() : Font => Font(markFont, size, bold = true)
+
+  // The pixels it stands on, with a little room round its lines.
+  view fun bounds() : Rect {
+    if (kind == MarkKind.text) {
+      val f = font()
+      val p = points[0]
+      return around([p, PicturePoint(p.x + Math.max(4, f.offsets(text)[^1]), p.y + f.lineHeight)], 0.0)
+    }
+    return around(points, (kind == MarkKind.highlighter ? width * 4 : width) / 2 + 2)
+  }
+  // Those it can be drawn on: an arrow's head reaches past its line.
+  view fun drawnBounds() : Rect =>
+    wider(bounds(), kind == MarkKind.arrow ? (width * 4 + 8).toInt() : (kind == MarkKind.text ? size / 2 + 2 : 2))
+
+  // Whether (x, y) is on it: on its line, within `slack` of it; anywhere in a text.
+  view fun hit(x : float, y : float, slack : float = 5.0) : bool {
+    val near = slack + (kind == MarkKind.highlighter ? width * 4 : width) / 2
+    if (kind == MarkKind.text) { return bounds().contains(x, y) }
+    var line : view List<PicturePoint> = points
+    if (kind == MarkKind.box or kind == MarkKind.ellipse) {
+      val a = points[0]
+      val b = points[^1]
+      line = kind == MarkKind.box ? [a, PicturePoint(b.x, a.y), b, PicturePoint(a.x, b.y), a] : (0 .. 48).map { i ->
+        PicturePoint((a.x + b.x) / 2 + (b.x - a.x) / 2 * Math.cos(i * Math.pi / 24), (a.y + b.y) / 2 + (b.y - a.y) / 2 * Math.sin(i * Math.pi / 24))
+      }
+    }
+    if (line.size == 1) { return lineDistance(line[0], line[0], x, y) <= near }
+    for (i in 1 ..< line.size) { if (lineDistance(line[i - 1], line[i], x, y) <= near) { return true } }
+    return false
+  }
+
+  fun moveBy(dx : float, dy : float) { points = points.map { p -> PicturePoint(p.x + dx, p.y + dy) } }
+
+  // Draws it, in the picture's pixels.
+  view fun draw(canvas : Canvas) {
+    canvas.save()
+    canvas.color = color
+    canvas.stroke = Stroke(width, LineCap.round, LineJoin.round)
+    val a = points[0]
+    val b = points[^1]
+    when (kind) {
+      MarkKind.pen -> canvas.fill(PictureEdit.strokeArea(points, width))
+      MarkKind.highlighter -> {
+        canvas.color = color.withAlpha(96)
+        canvas.fill(PictureEdit.strokeArea(points, width * 4, round = false))
+      }
+      MarkKind.line -> canvas.fill(PictureEdit.strokeArea([a, b], width))
+      MarkKind.arrow -> {
+        val angle = Math.atan2(b.y - a.y, b.x - a.x)
+        val long = width * 4 + 6
+        canvas.fill(PictureEdit.strokeArea([a, b], width))
+        canvas.fill(Path().moveTo(b.x, b.y).lineTo(b.x - long * Math.cos(angle - 0.45), b.y - long * Math.sin(angle - 0.45))
+                      .lineTo(b.x - long * Math.cos(angle + 0.45), b.y - long * Math.sin(angle + 0.45)).close())
+      }
+      MarkKind.box, MarkKind.ellipse -> {
+        val x = Math.min(a.x, b.x)
+        val y = Math.min(a.y, b.y)
+        val w = Math.abs(b.x - a.x)
+        val h = Math.abs(b.y - a.y)
+        val outline = Path()
+        if (kind == MarkKind.box) {
+          outline.moveTo(x, y).lineTo(x + w, y).lineTo(x + w, y + h).lineTo(x, y + h).close()
+        } else if (w > 0.0 and h > 0.0) {
+          outline.moveTo(x, y + h / 2).arcTo(w / 2, h / 2, 0, false, true, x + w, y + h / 2).arcTo(w / 2, h / 2, 0, false, true, x, y + h / 2).close()
+        } else {
+          outline.moveTo(x, y).lineTo(x + w, y + h)
+        }
+        canvas.fill(Stroke(width, LineCap.round, LineJoin.round).outline(outline))
+      }
+      MarkKind.text -> {
+        val f = font()
+        canvas.font = f
+        canvas.drawString(text, a.x, a.y + f.ascent)
+      }
+    }
+    canvas.restore()
+  }
+}
+
+// One layer: its own pixels, as large as the picture, and its own markup over them; shown when `visible`,
+// changed by the tools when `editable`, laid on the ones under it at `opacity`, 0 to 1.
+class PictureLayer {
+  internal val id = nextId()
+  var name : string
+  // The edit changes it in place: what is to be kept is copied first.
+  var pixels : Image
+  val shapes : List<MarkShape>
+  var visible : bool
+  var editable : bool
+  var opacity : float
+
+  fun init(name : string, pixels : Image, shapes : view List<MarkShape> = [], visible : bool = true, editable : bool = true, opacity : float = 1.0) {
+    this.name = name
+    this.pixels = pixels
+    this.shapes = shapes.map { it.copy() }
+    this.visible = visible
+    this.editable = editable
+    this.opacity = opacity
+  }
+
+  fun copy() : PictureLayer => PictureLayer(name, pixels.copy(), shapes, visible, editable, opacity)
+
+  // Its pixels with its markup drawn over them, in a picture of its own.
+  fun rendered() : Image {
+    val made = pixels.copy()
+    for (s in shapes) { s.draw(made.canvas()) }
+    return made
+  }
+}
+
+// One frame of the picture: its layers, the one at the bottom first, and how long it shows where the
+// picture is an animation. A still picture has one.
+class PictureFrame {
+  internal val id = nextId()
+  val layers : List<PictureLayer>
+  var delay : Duration
+
+  fun init(layers : List<PictureLayer>, delay : Duration = Duration(100000000)) {
+    if (layers.isEmpty()) { throw IllegalArgumentException("a frame has a layer at least") }
+    this.layers = layers
+    this.delay = delay
+  }
+}
+
+// What was lifted off one layer.
+internal class LiftedPiece(val layer : PictureLayer, var image : Image)
+// A piece of markup lifted with it, and as it was then.
+internal class LiftedShape(val shape : MarkShape, val was : MarkShape)
+
+// A selection lifted off its layers, to be moved: what was in `source` on each, now `w` by `h` with its
+// middle at (cx, cy), turned by `angle` radians, and flipped.
+class Floating {
+  val source : Rect
+  internal val pieces : List<LiftedPiece>
+  internal val shapes : List<LiftedShape>
+  var cx : float
+  var cy : float
+  var w : float
+  var h : float
+  var angle = 0.0
+  var flipX = false
+  var flipY = false
+
+  internal fun init(source : Rect, pieces : List<LiftedPiece>, shapes : List<LiftedShape>) {
+    this.source = source
+    this.pieces = pieces
+    this.shapes = shapes
+    cx = source.centerX
+    cy = source.centerY
+    w = source.width.toFloat()
+    h = source.height.toFloat()
+  }
+
+  // Whether each of its pixels goes on one of the picture's: at its own size, turned by quarters.
+  internal val exact : bool
+    get() {
+      val q = angle / (Math.pi / 2)
+      return Math.abs(q - Math.round(q)) < 1e-9 and w == source.width.toFloat() and h == source.height.toFloat()
+    }
+
+  // From the lifted pieces' own pixels to the picture's. At its own size and turned by quarters, onto
+  // whole pixels, so that what is only moved is not blurred.
+  fun transform() : Transform {
+    var c = Math.cos(angle)
+    var s = Math.sin(angle)
+    val whole = exact
+    if (whole) {
+      c = Math.round(c).toFloat()
+      s = Math.round(s).toFloat()
+    }
+    val sx = (flipX ? -1.0 : 1.0) * w / source.width
+    val sy = (flipY ? -1.0 : 1.0) * h / source.height
+    val x = cx - (c * sx * source.width - s * sy * source.height) / 2
+    val y = cy - (s * sx * source.width + c * sy * source.height) / 2
+    return Transform(c * sx, s * sx, -s * sy, c * sy, whole ? Math.round(x).toFloat() : x, whole ? Math.round(y).toFloat() : y)
+  }
+
+  // Where it is in the picture now.
+  fun outline() : Path =>
+    Path().moveTo(0, 0).lineTo(source.width, 0).lineTo(source.width, source.height).lineTo(0, source.height).close().transformed(transform())
+
+  // The pixels it, and the markup that goes with it, can be drawn on.
+  internal fun area() : Rect {
+    var r = wider(outline().bounds, 2)
+    for (s in shapes) { r = r.union(s.shape.drawnBounds()) }
+    return r
+  }
+}
+
+// A piece of markup found on the picture: the layer it is on and the shape itself. Two are the same when
+// their shape is.
+class ShapeRef(val layer : PictureLayer, val shape : MarkShape) {
+  // Whether it is still on its layer.
+  val isThere : bool
+    get() => layer.shapes.any { it === shape }
+  op ==(other : any?) : bool => other is ShapeRef and other.shape === shape
+  fun hashCode() : int => shape.kind.ordinal
+}
+
+// What a tool is about to do, for PictureEdit.preview: drawn by the same code as the edit itself.
+interface PictureEffect {
+  // A freehand stroke on the layer that is drawn on; an eraser's on every one that is worked on.
+  class Stroke(val points : view List<PicturePoint>, val color : Color, val width : float, val style : StrokeStyle) : PictureEffect
+  // Markup added.
+  class AddShape(val shape : MarkShape) : PictureEffect
+  // The colours changed (PictureEdit.adjust).
+  class Adjust(val brightness : int, val contrast : int, val saturation : int) : PictureEffect
+  // The pixels of a mask painted.
+  class Fill(val mask : Mask, val color : Color) : PictureEffect
+}
+
+// ---- What undo keeps ----
+
+internal class ShapeState(val shape : MarkShape, val was : MarkShape)
+internal class LayerState(val layer : PictureLayer) {
+  val name = layer.name
+  val pixels = layer.pixels
+  val visible = layer.visible
+  val editable = layer.editable
+  val opacity = layer.opacity
+  val shapes : List<ShapeState> = layer.shapes.map { ShapeState(it, it.copy()) }
+
+  fun restore() {
+    layer.name = name
+    layer.pixels = pixels
+    layer.visible = visible
+    layer.editable = editable
+    layer.opacity = opacity
+    layer.shapes.clear()
+    for (s in shapes) {
+      s.shape.become(s.was)
+      layer.shapes.add(s.shape)
+    }
+  }
+}
+internal class FrameState(val frame : PictureFrame) {
+  val delay = frame.delay
+  val layers : List<LayerState> = frame.layers.map { LayerState(it) }
+
+  fun restore() {
+    frame.delay = delay
+    frame.layers.clear()
+    for (l in layers) {
+      l.restore()
+      frame.layers.add(l.layer)
+    }
+  }
+}
+
+private const tileSide = 256
+
+// The parts of one picture that a step has changed in place, as they were: squares of it.
+internal class KeptTiles(val image : Image) {
+  val tiles : Map<int, Image> = {:}
+  private val across = (image.width + tileSide - 1) / tileSide
+
+  fun x(key : int) : int => key % across * tileSide
+  fun y(key : int) : int => key / across * tileSide
+  fun now(key : int) : Image => image.crop(x(key), y(key), Math.min(tileSide, image.width - x(key)), Math.min(tileSide, image.height - y(key)))
+
+  // Keeps what `r` touches, if it is not kept yet.
+  fun touch(r : Rect) {
+    for (ty in r.y / tileSide .. (r.y + r.height - 1) / tileSide) {
+      for (tx in r.x / tileSide .. (r.x + r.width - 1) / tileSide) {
+        val key = ty * across + tx
+        if (!tiles.keys.contains(key)) { tiles[key] = now(key) }
+      }
+    }
+  }
+  // The part `r` as it was before the step.
+  fun original(r : Rect) : Image {
+    val made = image.crop(r.x, r.y, r.width, r.height)
+    for (ty in r.y / tileSide .. (r.y + r.height - 1) / tileSide) {
+      for (tx in r.x / tileSide .. (r.x + r.width - 1) / tileSide) {
+        val tile = tiles[ty * across + tx]
+        if (tile != null) { made.put(tile, tx * tileSide - r.x, ty * tileSide - r.y) }
+      }
+    }
+    return made
+  }
+  fun restore() { for ((key, tile) in tiles) { image.put(tile, x(key), y(key)) } }
+}
+
+// The picture as it was before one step: how its frames and layers stood, and the squares of their
+// pixels that the step then changed.
+internal class EditStep(val frames : List<FrameState>, val frame : int, val loops : int?) {
+  val kept : List<KeptTiles> = []
+  var bytes = 0
+
+  // The squares kept of `image`; null for a picture that was not there before the step, which needs none.
+  fun tilesOf(image : Image) : KeptTiles? {
+    for (k in kept) { if (k.image === image) { return k } }
+    for (f in frames) {
+      for (l in f.layers) {
+        if (l.pixels === image) {
+          val made = KeptTiles(image)
+          kept.add(made)
+          return made
+        }
+      }
+    }
+    return null
+  }
+  // What looks different between this and `other`, the picture before and after the step was taken back:
+  // the squares of its layers' pixels and the markup that differ; null for all of it.
+  fun apart(other : view EditStep) : Rect? {
+    val a = frames.getOrNull(frame)?.layers
+    val b = other.frames.getOrNull(other.frame)?.layers
+    if (frame != other.frame or a == null or b == null or a!!.size != b!!.size) { return null }
+    var area : Rect? = null
+    for (i in 0 ..< a!!.size) {
+      val l = a!![i]
+      val m = b!![i]
+      if (l.pixels !== m.pixels or l.visible != m.visible or l.opacity != m.opacity) { return null }
+      if (l.shapes.size != m.shapes.size or (0 ..< l.shapes.size).any { !l.shapes[it].was.looksAs(m.shapes[it].was) }) {
+        for (s in l.shapes) { area = both(area, s.was.drawnBounds()) }
+        for (s in m.shapes) { area = both(area, s.was.drawnBounds()) }
+      }
+      for (k in kept) {
+        if (k.image === l.pixels) { for (key in k.tiles.keys) { area = both(area, Rect(k.x(key), k.y(key), tileSide, tileSide)) } }
+      }
+    }
+    return area ?: Rect(0, 0, 0, 0)
+  }
+  // The step is over: the squares that came to nothing let go, and what the rest take counted, with
+  // the pictures it alone still holds.
+  fun close(live : view List<PictureFrame>) {
+    bytes = 0
+    for (k in kept) {
+      for (key in k.tiles.keys.toList()) {
+        val tile = k.tiles[key]!!
+        if (tile == k.now(key)) { k.tiles.remove(key) } else { bytes += tile.width * tile.height * 4 }
+      }
+    }
+    for (f in frames) {
+      for (l in f.layers) {
+        if (!live.any { g -> g.layers.any { it.pixels === l.pixels } }) { bytes += l.pixels.width * l.pixels.height * 4 }
+      }
+    }
+  }
+}
+
+// A stroke being drawn.
+private class LiveStroke(val layers : List<PictureLayer>, val color : Color, val width : float, val style : StrokeStyle) {
+  val points : List<PicturePoint> = []
+}
+
+// ---- The edit ----
+
+class PictureEdit {
+  // Its frames, one for a still picture, and the one being edited.
+  val frames : List<PictureFrame>
+  var frame = 0
+    private set
+  // How many times an animation plays over, 0 for ever; null for a still picture.
+  var loops : int? = null
+    private set
+
+  // Told after every change, undo and redo too: the part of the picture that looks different, or null
+  // for all of it.
+  var onChange : (Rect?) -> unit = { area -> }
+  // The most undo keeps, in bytes, and in steps; the last step is always kept.
+  var undoBytes = 512 * 1024 * 1024
+  var undoSteps = 200
+
+  // The rectangle chosen and not lifted yet, in the picture's pixels; and the selection once it is
+  // lifted, being moved, sized, turned, flipped or recoloured.
+  var selection : Rect? = null
+    private set
+  var floating : Floating? = null
+    private set
+
+  private val undos : List<EditStep> = []
+  private val redos : List<EditStep> = []
+  private var dropped = false                   // steps have been let go: it can no longer be undone to its start
+  private var live : LiveStroke? = null
+  private var composite : Image? = null
+
+  // `picture` with one layer, the Background, and `shapes` over it; an animation's frames each so.
+  fun init(picture : Image | Animation, shapes : view List<MarkShape> = []) {
+    if (picture is Animation) {
+      loops = picture.loops
+      frames = picture.frames.map { PictureFrame([PictureLayer(PictureEdit.background, it.image.copy(), shapes)], it.delay) }
+    } else {
+      frames = [PictureFrame([PictureLayer(PictureEdit.background, (picture as Image).copy(), shapes)])]
+    }
+  }
+
+  // The layers of the frame being edited, the bottom one first.
+  val layers : List<PictureLayer>
+    get() => frames[frame].layers
+  val width : int
+    get() => layers[0].pixels.width
+  val height : int
+    get() => layers[0].pixels.height
+  private val all : Rect
+    get() => Rect(0, 0, width, height)
+
+  // The layer what is added goes on: the topmost that is shown and editable; null when none is.
+  fun target() : PictureLayer? => layers.lastOrNull { it.editable and it.visible }
+  // The layers the eraser, a flip and the colours change: every one shown and editable.
+  fun worked() : List<PictureLayer> => layers.filter { it.editable and it.visible }
+
+  // ---- What it looks like ----
+
+  // The picture as it is shown: the layers that are visible, each with its markup, at its opacity. It
+  // is the edit's own, and changes as the edit does: it is to be looked at, and flattened() to be kept.
+  fun shown() : Image {
+    val one = onlyPlain()
+    if (one != null) { return one }
+    val had = composite
+    if (had != null) { return had }
+    val made = compose(layers, all, null)
+    composite = made
+    return made
+  }
+  // A picture of its own of what is shown.
+  fun flattened() : Image {
+    val s = shown()
+    return s.copy()
+  }
+  // The same of a frame, which need not be the one being edited.
+  fun flattenedFrame(i : int) : Image => i == frame ? flattened() : compose(frames[i].layers, all, null)
+
+  // The one layer that is all there is to see, when it is.
+  private fun onlyPlain() : Image? {
+    if (floating != null) { return null }
+    var found : PictureLayer? = null
+    for (l in layers) {
+      if (l.visible) {
+        if (found != null) { return null }
+        found = l
+      }
+    }
+    return found != null and found!!.opacity >= 1.0 and found!!.shapes.isEmpty() ? found!!.pixels : null
+  }
+
+  // `area` of the picture has changed, or all of it.
+  private fun done(area : Rect? = null) {
+    val r = area?.intersection(all)
+    if (area == null or onlyPlain() != null) {
+      composite = null
+    } else if (composite != null and !r!!.isEmpty) {
+      composite!!.put(compose(layers, r!!, null), r!!.x, r!!.y)
+    }
+    onChange(r)
+  }
+
+  // Part `r` of layers laid one on another, with `effect` done to those it touches.
+  private fun compose(of : view List<PictureLayer>, r : Rect, effect : PictureEffect?) : Image {
+    var out : Image? = null
+    val top = effect == null ? null : target()
+    for (l in of) {
+      if (!l.visible or l.opacity <= 0.0) { continue }
+      val touched = effect != null and (onEvery(effect) ? l.editable : l === top)
+      if (out == null and l.opacity >= 1.0) {
+        out = part(l, r, touched ? effect : null)
+        continue
+      }
+      if (out == null) { out = Image(r.width, r.height) }
+      val c = out!!.canvas()
+      if (!touched and floating == null and !l.shapes.any { it.drawnBounds().intersects(r) }) {
+        c.drawPart(l.pixels, r.x, r.y, r.width, r.height, 0, 0, r.width, r.height, alpha = l.opacity)
+      } else {
+        c.draw(part(l, r, touched ? effect : null), 0, 0, alpha = l.opacity)
+      }
+    }
+    return out ?: Image(r.width, r.height)
+  }
+
+  // Part `r` of one layer with all that is on it.
+  private fun part(l : PictureLayer, r : Rect, effect : PictureEffect?) : Image {
+    var px = l.pixels.crop(r.x, r.y, r.width, r.height)
+    val f = floating
+    if (f == null and effect is PictureEffect.Adjust) { px = PictureEdit.adjusted(px, effect.brightness, effect.contrast, effect.saturation) }
+    val c = px.canvas()
+    c.translate(-r.x, -r.y)
+    if (f != null) {
+      for (p in f.pieces) {
+        if (p.layer !== l) { continue }
+        drawPiece(c, effect is PictureEffect.Adjust ? PictureEdit.adjusted(p.image, effect.brightness, effect.contrast, effect.saturation) : p.image, f)
+      }
+    }
+    if (effect is PictureEffect.Stroke) { PictureEdit.paintStroke(c, effect.points, effect.color, effect.width, effect.style) }
+    if (effect is PictureEffect.Fill) { paintMask(px, r, effect.mask, effect.color) }
+    for (s in l.shapes) { if (s.drawnBounds().intersects(r)) { s.draw(c) } }
+    if (effect is PictureEffect.AddShape) { effect.shape.draw(c) }
+    return px
+  }
+  private fun drawPiece(c : Canvas, image : Image, f : Floating) {
+    c.save()
+    c.interpolation = f.exact ? Interpolation.nearest : Interpolation.bilinear
+    c.transform = f.transform().then(c.transform)
+    c.draw(image, 0, 0)
+    c.restore()
+  }
+  private fun paintMask(px : Image, r : Rect, mask : view Mask, color : Color) {
+    val part = Mask(mask.pixels[r.x ..< r.x + r.width, r.y ..< r.y + r.height])
+    px.editPixels { it.fill(color, where = part) }
+  }
+
+  // What the picture will look like once `effect` is done, where it changes: worked out on a copy of
+  // only that part by what does it, so that what a tool shows before is what it does. Null when it
+  // would change nothing.
+  fun preview(effect : PictureEffect) : PicturePatch? {
+    if (target() == null) { return null }
+    val r = areaOf(effect)?.intersection(all)
+    if (r == null or r!!.isEmpty) { return null }
+    return PicturePatch(compose(layers, r!!, effect), r!!.x, r!!.y)
+  }
+  // Whether an effect is on every layer shown and editable, and not only on the one drawn on.
+  private fun onEvery(effect : PictureEffect?) : bool =>
+    effect is PictureEffect.Adjust or (effect is PictureEffect.Stroke and (effect as PictureEffect.Stroke).style == StrokeStyle.eraser)
+  private fun areaOf(effect : PictureEffect) : Rect? => when (effect) {
+    is PictureEffect.Adjust -> floating != null ? floating!!.area() : selection ?: all
+    is PictureEffect.Stroke -> PictureEdit.strokeBounds(effect.points, effect.width, effect.style)
+    is PictureEffect.AddShape -> effect.shape.drawnBounds()
+    is PictureEffect.Fill -> effect.mask.bounds
+    else -> null
+  }
+
+  // ---- Undo ----
+
+  val canUndo : bool
+    get() => !undos.isEmpty()
+  val canRedo : bool
+    get() => !redos.isEmpty()
+  // Whether anything has been done to it since it was opened, and not all undone.
+  val changed : bool
+    get() => dropped or !undos.isEmpty()
+  // What undo and redo keep now, in bytes.
+  val undoSize : int
+    get() {
+      var sum = 0
+      for (s in undos) { sum += s.bytes }
+      for (s in redos) { sum += s.bytes }
+      return sum
+    }
+
+  private fun state() : EditStep => EditStep(frames.map { FrameState(it) }, frame, loops)
+
+  // The picture as it is becomes a step to go back to; what was lifted is put down first. A program that
+  // changes a layer's shapes itself calls it before, and touched after.
+  fun checkpoint() {
+    endStroke()
+    commitFloating()
+    closeStep()
+    undos.add(state())
+    redos.clear()
+    while (undos.size > 1 and (undos.size > undoSteps or undoSize > undoBytes)) {
+      undos.removeAt(0)
+      dropped = true
+    }
+  }
+  private fun closeStep() { if (!undos.isEmpty()) { undos[^1].close(frames) } }
+  // Markup was changed by the program: what stands in `area` is drawn again.
+  fun touched(area : Rect? = null) { done(area) }
+
+  // Takes back the last step. A selection being moved is put down first, so that the whole move goes.
+  fun undo() { back(undos, redos) }
+  fun redo() { back(redos, undos) }
+  private fun back(from : List<EditStep>, to : List<EditStep>) {
+    endStroke()
+    commitFloating()
+    selection = null
+    if (from.isEmpty()) { return }
+    closeStep()
+    val step = from.removeAt(from.size - 1)
+    val now = state()
+    for (k in step.kept) {
+      val other = now.tilesOf(k.image) ?: KeptTiles(k.image)
+      if (!now.kept.any { it === other }) { now.kept.add(other) }
+      for (key in k.tiles.keys) { other.tiles[key] = k.now(key) }
+    }
+    for (k in step.kept) { k.restore() }
+    frames.clear()
+    for (f in step.frames) {
+      f.restore()
+      frames.add(f.frame)
+    }
+    frame = step.frame
+    loops = step.loops
+    val area = step.apart(now)
+    now.close(frames)
+    to.add(now)
+    done(area)
+  }
+
+  // Changes part `r` of a layer's pixels: `paint` is given that part and a canvas on it in the
+  // picture's places.
+  private fun change(l : PictureLayer, r : Rect, paint : (Image, Canvas) -> unit) {
+    if (r.isEmpty) { return }
+    undos[^1].tilesOf(l.pixels)?.touch(r)
+    val px = l.pixels.crop(r.x, r.y, r.width, r.height)
+    val c = px.canvas()
+    c.translate(-r.x, -r.y)
+    paint(px, c)
+    l.pixels.put(px, r.x, r.y)
+  }
+
+  // ---- A selection ----
+
+  val hasSelection : bool
+    get() => selection != null or floating != null
+
+  // The outline of what is selected: the lifted piece where it is now, or the rectangle.
+  fun selectionOutline() : Path? {
+    val f = floating
+    if (f != null) { return f.outline() }
+    val s = selection
+    return s == null ? null : Path().moveTo(s.x, s.y).lineTo(s.x + s.width, s.y).lineTo(s.x + s.width, s.y + s.height).lineTo(s.x, s.y + s.height).close()
+  }
+
+  // Selects `r`, as much of it as is in the picture; null for nothing. What was lifted is put down first.
+  fun select(r : Rect?) {
+    commitFloating()
+    val s = r?.intersection(all)
+    selection = s == null or s!!.isEmpty ? null : s
+    done(Rect(0, 0, 0, 0))
+  }
+
+  // Lifts the selection off every layer shown and editable: its pixels there are cut out, and the markup
+  // that is even partly inside goes with it, still markup. All that follows until it is put down is one
+  // step. Each such markup keeps how it was, for revertShapes. Null when nothing is selected.
+  fun lift() : Floating? {
+    if (floating != null) { return floating }
+    val s = selection
+    if (s == null) { return null }
+    checkpoint()
+    val pieces : List<LiftedPiece> = []
+    val shapes : List<LiftedShape> = []
+    for (l in worked()) {
+      pieces.add(LiftedPiece(l, l.pixels.crop(s.x, s.y, s.width, s.height)))
+      change(l, s) { px, c -> px.put(Image(px.width, px.height), 0, 0) }
+      for (shape in l.shapes) {
+        if (shape.bounds().intersects(s)) {
+          val was = shape.copy()
+          was.before = null
+          shape.before = was
+          shapes.add(LiftedShape(shape, was))
+        }
+      }
+    }
+    selection = null
+    val made = Floating(s, pieces, shapes)
+    composite = null
+    floating = made
+    return made
+  }
+
+  // Changes the lifted selection (its place, its size, its turn, its flips), lifting it first; its
+  // markup follows.
+  fun moveFloating(change : Floating.() -> unit) {
+    val f = lift()
+    if (f == null) { return }
+    val from = f.area()
+    f.change()
+    val t = f.transform()
+    val sx = f.w / f.source.width
+    val sy = f.h / f.source.height
+    for (s in f.shapes) {
+      s.shape.points = s.was.points.map {
+        val (x, y) = t.apply(it.x - f.source.x, it.y - f.source.y)
+        PicturePoint(x, y)
+      }
+      s.shape.width = Math.max(1.0, s.was.width * (sx + sy) / 2)
+      s.shape.size = Math.max(4, Math.round(s.was.size * sy).toInt())
+    }
+    done(from.union(f.area()))
+  }
+
+  // Puts what was lifted down where it is, onto its layers. The selection ends.
+  fun commitFloating() {
+    val f = floating
+    if (f == null) { return }
+    val r = wider(f.outline().bounds, 2).intersection(all)
+    floating = null
+    for (p in f.pieces) { if (layers.any { it === p.layer }) { change(p.layer, r) { px, c -> drawPiece(c, p.image, f) } } }
+    done(f.area())
+  }
+  fun clearSelection() {
+    commitFloating()
+    if (selection != null) {
+      selection = null
+      done(Rect(0, 0, 0, 0))
+    }
+  }
+
+  // Clears what is selected to see-through on every layer shown and editable; its markup goes with it.
+  fun deleteSelection() {
+    val f = lift()
+    if (f == null) { return }
+    val area = f.area()
+    floating = null
+    for (s in f.shapes) { for (l in layers) { l.shapes.removeAll { it === s.shape } } }
+    done(area)
+  }
+
+  // Paints what is selected in `color` on the layer that is drawn on; it stays selected. False when
+  // there is no such layer, or nothing selected.
+  fun fillSelection(color : Color) : bool {
+    val area = selectionOutline()
+    val l = target()
+    if (area == null or l == null) { return false }
+    checkpoint()
+    val r = wider(area!!.bounds, 1).intersection(all)
+    change(l!!, r) { px, c ->
+      c.color = color
+      c.fill(area!!)
+    }
+    val s = area!!.bounds.intersection(all)
+    selection = s.isEmpty ? null : s
+    done(r)
+    return true
+  }
+
+  // Cuts the picture down to what is selected.
+  fun cropToSelection() {
+    val area = selectionOutline()
+    if (area == null) { return }
+    commitFloating()
+    selection = null
+    crop(area!!.bounds)
+  }
+
+  // What is selected as it is shown, clear outside its outline: what Copy puts on the clipboard.
+  fun selectionImage() : Image? {
+    val area = selectionOutline()
+    val r = area?.bounds?.intersection(all)
+    if (area == null or r == null or r!!.isEmpty) { return null }
+    val cut = shown().crop(r!!.x, r!!.y, r!!.width, r!!.height)
+    if (floating == null or floating!!.exact) { return cut }
+    val made = Image(r!!.width, r!!.height)
+    made.canvas().clipped(area!!.transformed(Transform.translation(-r!!.x, -r!!.y))).draw(cut, 0, 0)
+    return made
+  }
+
+  // Puts a picture in as a new selection on the layer that is drawn on, its middle at (cx, cy) or the
+  // picture's (as near as whole pixels allow, so that it is not blurred), to be moved where it goes.
+  // False when there is no such layer.
+  fun paste(image : Image, cx : float? = null, cy : float? = null) : bool {
+    commitFloating()
+    val l = target()
+    if (l == null) { return false }
+    checkpoint()
+    selection = null
+    val f = Floating(Rect(0, 0, image.width, image.height), [LiftedPiece(l, image.copy())], [])
+    f.cx = Math.floor((cx ?: width / 2.0) - image.width / 2.0 + 0.5) + image.width / 2.0
+    f.cy = Math.floor((cy ?: height / 2.0) - image.height / 2.0 + 0.5) + image.height / 2.0
+    composite = null
+    floating = f
+    done(f.area())
+    return true
+  }
+
+  // ---- The layers ----
+
+  // A new clear layer over layer `at`, or over the topmost; where it is.
+  fun addLayer(at : int? = null) : int {
+    checkpoint()
+    val i = ((at ?: layers.size - 1) + 1).coerceIn(1, layers.size)
+    var n = layers.size + 1
+    while (layers.any { it.name == "Layer $n" }) { n += 1 }
+    layers.add(i, PictureLayer("Layer $n", Image(width, height)))
+    done(Rect(0, 0, 0, 0))
+    return i
+  }
+  // Takes layer `i` away; never the last one.
+  fun deleteLayer(i : int) {
+    if (layers.size <= 1 or i < 0 or i >= layers.size) { return }
+    checkpoint()
+    layers.removeAt(i)
+    done()
+  }
+  // Moves layer `i` up by `by`, or down below 0; where it is then.
+  fun moveLayer(i : int, by : int) : int {
+    if (i < 0 or i >= layers.size) { return i }
+    val to = (i + by).coerceIn(0, layers.size - 1)
+    if (to == i) { return i }
+    checkpoint()
+    layers.add(to, layers.removeAt(i))
+    done()
+    return to
+  }
+  fun renameLayer(i : int, name : string) {
+    val l = layers.getOrNull(i)
+    if (l == null or name.isBlank() or name == l!!.name) { return }
+    checkpoint()
+    l!!.name = name.trim()
+    done(Rect(0, 0, 0, 0))
+  }
+  fun setVisible(i : int, visible : bool) {
+    val l = layers.getOrNull(i)
+    if (l == null or l!!.visible == visible) { return }
+    checkpoint()
+    l!!.visible = visible
+    done()
+  }
+  fun setEditable(i : int, editable : bool) {
+    val l = layers.getOrNull(i)
+    if (l == null or l!!.editable == editable) { return }
+    checkpoint()
+    l!!.editable = editable
+    done(Rect(0, 0, 0, 0))
+  }
+  // Sets how solid layer `i` is. With `step` false it goes on with the step before: the moves of a
+  // slider after its first. False when it was so already.
+  fun setOpacity(i : int, opacity : float, step : bool = true) : bool {
+    val l = layers.getOrNull(i)
+    val v = opacity.coerceIn(0.0, 1.0)
+    if (l == null or l!!.opacity == v) { return false }
+    if (step) { checkpoint() }
+    l!!.opacity = v
+    done()
+    return true
+  }
+
+  // Merges layer `i` into the one under it, which looks as the two did: markup stays markup where that
+  // shows the same, and is drawn into the pixels where it does not (on a layer not wholly solid, and
+  // under pixels of the other). False, and nothing done, when either of them is hidden, or there is no
+  // layer under it.
+  fun mergeDown(i : int) : bool {
+    if (i < 1 or i >= layers.size) { return false }
+    val top = layers[i]
+    val below = layers[i - 1]
+    if (!top.visible or !below.visible) { return false }
+    checkpoint()
+    // Laid over a layer that is not solid, the two together are a solid one.
+    var keep = below.opacity >= 1.0
+    if (keep and !below.shapes.isEmpty()) {
+      var r = below.shapes[0].drawnBounds()
+      for (s in below.shapes) { r = r.union(s.drawnBounds()) }
+      r = r.intersection(all)
+      keep = r.isEmpty or top.pixels.crop(r.x, r.y, r.width, r.height).inkBox() == null
+    }
+    val solid = top.opacity >= 1.0
+    val made = below.opacity >= 1.0 ? below.pixels.copy() : Image(width, height)
+    val c = made.canvas()
+    if (below.opacity < 1.0) { c.draw(below.rendered(), 0, 0, alpha = below.opacity) } else if (!keep) { for (s in below.shapes) { s.draw(c) } }
+    c.draw(solid ? top.pixels : top.rendered(), 0, 0, alpha = top.opacity)
+    below.pixels = made
+    below.opacity = 1.0
+    if (!keep) { below.shapes.clear() }
+    if (solid) { below.shapes.addAll(top.shapes) }
+    layers.removeAt(i)
+    done()
+    return true
+  }
+
+  // ---- The frames of an animation ----
+
+  // Edits another frame. No step: undoing a change goes to the frame it was made in.
+  fun chooseFrame(i : int) {
+    if (i == frame or i < 0 or i >= frames.size) { return }
+    endStroke()
+    commitFloating()
+    selection = null
+    frame = i
+    done()
+  }
+  // A frame after this one, like it, or clear; it is then the one edited. A still picture becomes an
+  // animation by it.
+  fun addFrame(clear : bool = false) {
+    checkpoint()
+    val from = frames[frame]
+    val made = clear ? PictureFrame([PictureLayer(PictureEdit.background, Image(width, height))], from.delay) : PictureFrame(from.layers.map { it.copy() }, from.delay)
+    frames.add(frame + 1, made)
+    frame += 1
+    if (loops == null) { loops = 0 }
+    done()
+  }
+  // Takes a frame away; never the last one.
+  fun deleteFrame(i : int) {
+    if (frames.size <= 1 or i < 0 or i >= frames.size) { return }
+    checkpoint()
+    frames.removeAt(i)
+    if (frame > i or frame >= frames.size) { frame -= 1 }
+    done()
+  }
+  // Moves a frame `by` places later, or earlier; the one edited stays the one edited.
+  fun moveFrame(i : int, by : int) {
+    if (i < 0 or i >= frames.size) { return }
+    val to = (i + by).coerceIn(0, frames.size - 1)
+    if (to == i) { return }
+    checkpoint()
+    val editing = frames[frame]
+    frames.add(to, frames.removeAt(i))
+    for (k in 0 ..< frames.size) { if (frames[k] === editing) { frame = k } }
+    done(Rect(0, 0, 0, 0))
+  }
+  // How long a frame shows; every frame with `i` null.
+  fun setDelay(i : int?, delay : Duration) {
+    val those = i == null ? frames.toList() : (i!! >= 0 and i!! < frames.size ? [frames[i!!]] : [])
+    if (!those.any { it.delay != delay }) { return }
+    checkpoint()
+    for (f in those) { f.delay = delay }
+    done(Rect(0, 0, 0, 0))
+  }
+
+  // ---- Its shape ----
+
+  // Every layer of every frame, its pixels through `pixels` and its markup through `t`.
+  private fun reshape(pixels : (Image) -> Image, t : Transform, shape : (MarkShape) -> unit = { s -> }) {
+    for (f in frames) {
+      for (l in f.layers) { through(l, pixels, t, shape) }
+    }
+    done()
+  }
+  private fun through(l : PictureLayer, pixels : (Image) -> Image, t : Transform, shape : (MarkShape) -> unit) {
+    l.pixels = pixels(l.pixels)
+    for (s in l.shapes) {
+      s.points = s.points.map {
+        val (x, y) = t.apply(it.x, it.y)
+        PicturePoint(x, y)
+      }
+      shape(s)
+    }
+  }
+
+  // Turned a quarter: the whole picture, or the selection when there is one.
+  fun rotate(clockwise : bool) {
+    if (hasSelection) {
+      moveFloating { angle += clockwise ? Math.pi / 2 : -Math.pi / 2 }
+      return
+    }
+    checkpoint()
+    val t = clockwise ? Transform(0.0, 1.0, -1.0, 0.0, height.toFloat(), 0.0) : Transform(0.0, -1.0, 1.0, 0.0, 0.0, width.toFloat())
+    reshape({ it.transformed(t, Interpolation.nearest) }, t)
+  }
+
+  // Flipped, left to right or top to bottom: the layers shown and editable, or the selection, which is
+  // mirrored as it is seen (a turned one then turns the other way).
+  fun flip(horizontal : bool) {
+    if (hasSelection) {
+      moveFloating {
+        if (horizontal) { flipX = !flipX } else { flipY = !flipY }
+        angle = -angle
+      }
+      return
+    }
+    val those = worked()
+    if (those.isEmpty()) { return }
+    checkpoint()
+    val t = horizontal ? Transform(-1.0, 0.0, 0.0, 1.0, width.toFloat(), 0.0) : Transform(1.0, 0.0, 0.0, -1.0, 0.0, height.toFloat())
+    for (l in those) { through(l, { it.transformed(t, Interpolation.nearest) }, t, { s -> }) }
+    done()
+  }
+
+  // Cut down to `r`, as much of it as is in the picture: every layer.
+  fun crop(r : Rect) {
+    val c = r.intersection(all)
+    if (c.isEmpty or (c.width == width and c.height == height)) { return }
+    checkpoint()
+    reshape({ it.crop(c.x, c.y, c.width, c.height) }, Transform.translation(-c.x, -c.y))
+  }
+
+  private fun sizeFloating(across : float, down : float) {
+    moveFloating {
+      w = across
+      h = down
+    }
+  }
+  // Puts the lifted selection's middle at `middle`, `across` by `down`.
+  internal fun placeFloating(middle : PicturePoint, across : float, down : float) {
+    moveFloating {
+      cx = middle.x
+      cy = middle.y
+      w = across
+      h = down
+    }
+  }
+  // Made `w` by `h` pixels, its markup with it: every layer, or the selection when there is one.
+  fun resize(w : int, h : int) {
+    if (w < 1 or h < 1) { return }
+    if (hasSelection) {
+      sizeFloating(w.toFloat(), h.toFloat())
+      return
+    }
+    if (w == width and h == height) { return }
+    checkpoint()
+    val sx = w.toFloat() / width
+    val sy = h.toFloat() / height
+    reshape({ it.scaled(w, h, Interpolation.bicubic) }, Transform.scaling(sx, sy)) { s ->
+      s.width = Math.max(1.0, s.width * (sx + sy) / 2)
+      s.size = Math.max(4, Math.round(s.size * sy).toInt())
+    }
+  }
+
+  // ---- Its colours: the layers shown and editable, or the selection's pixels ----
+
+  // Its brightness, contrast and saturation, each from -100 to 100; 0 leaves it as it is.
+  fun adjust(brightness : int, contrast : int, saturation : int) {
+    if (brightness == 0 and contrast == 0 and saturation == 0) { return }
+    recolour { PictureEdit.adjusted(it, brightness, contrast, saturation) }
+  }
+  fun greyscale() { recolour { it.greyscale() } }
+  fun invert() { recolour { it.inverted() } }
+  private fun recolour(how : (Image) -> Image) {
+    if (hasSelection) {
+      val f = lift()!!
+      for (p in f.pieces) { p.image = how(p.image) }
+      done(f.area())
+      return
+    }
+    val those = worked()
+    if (those.isEmpty()) { return }
+    checkpoint()
+    for (l in those) { l.pixels = how(l.pixels) }
+    done()
+  }
+
+  // ---- Painting ----
+
+  // A freehand stroke through `points`, `width` across, on the layer that is drawn on; an eraser's, twice
+  // as wide, clears every layer shown and editable. False when there is no layer for it.
+  fun stroke(points : view List<PicturePoint>, color : Color, width : float, style : StrokeStyle = StrokeStyle.pen) : bool {
+    if (points.isEmpty() or !beginStroke(points[0], color, width, style)) { return false }
+    extendStroke(points[1 ..])
+    endStroke()
+    return true
+  }
+
+  // The same as it is drawn: begun at a place, taken on through others, and ended. It is on the picture
+  // from the start, and one step.
+  fun beginStroke(at : PicturePoint, color : Color, width : float, style : StrokeStyle = StrokeStyle.pen) : bool {
+    val l = target()
+    if (l == null) { return false }
+    checkpoint()
+    live = LiveStroke(style == StrokeStyle.eraser ? worked() : [l], color, width, style)
+    extendStroke([at])
+    return true
+  }
+  fun extendStroke(more : view List<PicturePoint>) {
+    val s = live
+    if (s == null or more.isEmpty()) { return }
+    // Only what the new part can reach is painted again: the whole stroke, there, on what was under it.
+    val new : List<PicturePoint> = s!!.points.isEmpty() ? [] : [s!!.points[^1]]
+    new.addAll(more)
+    s!!.points.addAll(more)
+    val r = PictureEdit.strokeBounds(new, s!!.width, s!!.style).intersection(all)
+    if (r.isEmpty) { return }
+    val near = PictureEdit.runsNear(s!!.points, PictureEdit.reach(s!!.width, s!!.style) / 2 + 3, r)
+    for (l in s!!.layers) {
+      val kept = undos[^1].tilesOf(l.pixels)
+      if (kept == null) { continue }
+      kept!!.touch(r)
+      val px = kept!!.original(r)
+      val c = px.canvas()
+      c.translate(-r.x, -r.y)
+      PictureEdit.paintRuns(c, near, s!!.color, s!!.width, s!!.style)
+      l.pixels.put(px, r.x, r.y)
+    }
+    done(r)
+  }
+  fun endStroke() { live = null }
+
+  // The pixels of like colour joined to (x, y) in the picture as it is shown, each part of each within
+  // `tolerance`: what a fill there takes. Null outside the picture.
+  fun fillRegion(x : int, y : int, tolerance : int = 32) : Mask? =>
+    x < 0 or y < 0 or x >= width or y >= height ? null : shown().floodRegion(x, y, tolerance)
+  // Fills them with `color` on the layer that is drawn on, in place of what they were there. `region` is
+  // what fillRegion gave for the place, when it is already known.
+  fun fill(x : int, y : int, color : Color, tolerance : int = 32, region : Mask? = null) : bool {
+    val l = target()
+    val mask = l == null ? null : region ?: fillRegion(x, y, tolerance)
+    val r = mask?.bounds
+    if (l == null or r == null) { return false }
+    checkpoint()
+    change(l!!, r!!) { px, c -> paintMask(px, r!!, mask!!, color) }
+    done(r)
+    return true
+  }
+
+  // The colour shown at (x, y); null outside the picture.
+  fun pick(x : int, y : int) : Color? => shown().getOrNull(x, y)
+
+  // ---- Markup ----
+
+  // Adds it to the layer that is drawn on. False when there is none.
+  fun addShape(shape : MarkShape) : bool {
+    val l = target()
+    if (l == null) { return false }
+    checkpoint()
+    l.shapes.add(shape)
+    done(shape.drawnBounds())
+    return true
+  }
+  // The topmost markup at (x, y) on a layer shown and editable.
+  fun shapeAt(x : float, y : float, slack : float = 5.0) : ShapeRef? {
+    for (i in layers.size - 1 downTo 0) {
+      val l = layers[i]
+      if (!l.editable or !l.visible) { continue }
+      val found = l.shapes.lastOrNull { it.hit(x, y, slack) }
+      if (found != null) { return ShapeRef(l, found) }
+    }
+    return null
+  }
+  // Every piece of markup of the frame, bottom layer first.
+  val allShapes : List<MarkShape>
+    get() => layers.flatMap { it.shapes }
+
+  // Changes markup as one step, or going on with the step before.
+  private fun reshapeMarks(refs : view List<ShapeRef>, step : bool, how : (ShapeRef) -> unit) {
+    val those = refs.filter { it.isThere }
+    if (those.isEmpty()) { return }
+    if (step) { checkpoint() }
+    var area : Rect? = null
+    for (r in those) {
+      area = both(area, r.shape.drawnBounds())
+      how(r)
+      area = both(area, r.shape.drawnBounds())
+    }
+    done(area)
+  }
+  // Moves it. With `step` false it goes on with the step before: a drag after its first move.
+  fun moveShapes(refs : view List<ShapeRef>, dx : float, dy : float, step : bool = true) { reshapeMarks(refs, step) { it.shape.moveBy(dx, dy) } }
+  fun removeShapes(refs : view List<ShapeRef>) { reshapeMarks(refs, true) { r -> r.layer.shapes.removeAll { it === r.shape } } }
+  fun removeShape(ref : ShapeRef) { removeShapes([ref]) }
+  // Its colour, or its lines' width, or a text's words.
+  fun restyleShapes(refs : view List<ShapeRef>, color : Color? = null, width : float? = null, text : string? = null) {
+    reshapeMarks(refs, true) {
+      if (color != null) { it.shape.color = color!! }
+      if (width != null) { it.shape.width = width!! }
+      if (text != null) { it.shape.text = text!! }
+    }
+  }
+  // Puts markup back as it was before a moved selection last took it.
+  fun revertShapes(refs : view List<ShapeRef>) {
+    reshapeMarks(refs.filter { it.shape.before != null }, true) {
+      val was = it.shape.before!!
+      it.shape.points = was.points.toList()
+      it.shape.width = was.width
+      it.shape.size = was.size
+      it.shape.before = null
+    }
+  }
+
+  // ---- To keep ----
+
+  // The animation it comes to; null for a still picture.
+  fun animation() : Animation? {
+    val n = loops
+    if (n == null) { return null }
+    commitFloating()
+    val made : List<AnimationFrame> = []
+    for (i in 0 ..< frames.size) { made.add(AnimationFrame(flattenedFrame(i), frames[i].delay)) }
+    return Animation(made, n!!)
+  }
+
+  // Whether there is more to keep than the picture itself: more than one layer, markup, a hidden layer,
+  // or one not wholly solid.
+  val layered : bool
+    get() => frames.any { f -> f.layers.size > 1 or f.layers.any { !it.shapes.isEmpty() or !it.visible or it.opacity < 1.0 } }
+
+  // Its layers described: their names, boxes, opacity and markup, as JSON, to be kept beside the picture
+  // with each layer's pixels (layerImages, in the same order). An animation's are a frame's each.
+  // PictureEdit.read makes the edit again.
+  fun layersText() : string {
+    if (loops == null) { return PictureEdit.writeLayers(layers) }
+    return "{\"loops\":$loops,\"frames\":[\n" + frames.map { "{\"delay\":${it.delay.inWholeMilliseconds},\"layers\":${PictureEdit.writeLayers(it.layers)}}" }.join(",\n") + "\n]}"
+  }
+  fun layerImages() : List<Image> => frames.flatMap { f -> f.layers.map { it.pixels.copy() } }
+
+  static {
+    // The name of the layer a picture is opened as.
+    val background = "Background"
+
+    // An edit of layers, the bottom one first, each its own size.
+    fun ofLayers(layers : view List<PictureLayer>) : PictureEdit {
+      val made = PictureEdit(Image(1, 1))
+      made.frames[0] = PictureFrame(layers.map { it.copy() })
+      return made
+    }
+
+    // A picture with its brightness, contrast and saturation changed, each from -100 to 100: what an
+    // editor shows as its sliders move, and then does.
+    fun adjusted(image : Image, brightness : int, contrast : int, saturation : int) : Image {
+      val add = brightness * 1.275
+      val c = (100.0 + contrast) / 100.0
+      val table : List<int> = (0 .. 255).map { Math.round((it + add - 128) * c * c + 128).toInt().coerceIn(0, 255) }
+      // Into another picture: a map of a grid onto itself takes five times as long (2026-12-21).
+      val made = Image(image.width, image.height)
+      made.editPixels { image.pixels.mapChannels(table, table, table, into = it) }
+      return saturation == 0 ? made : made.adjusted(saturation = (100.0 + saturation) / 100.0)
+    }
+
+    // ---- Strokes ----
+
+    // How wide a stroke in each style is.
+    internal fun reach(width : float, style : StrokeStyle) : float => style == StrokeStyle.highlighter ? width * 4 : (style == StrokeStyle.eraser ? width * 2 : width)
+
+    // The pixels a stroke can touch.
+    fun strokeBounds(points : view List<PicturePoint>, width : float, style : StrokeStyle) : Rect => around(points, reach(width, style) / 2 + 3)
+
+    // The area a stroke through `points`, `width` across, covers, its ends round or cut off; a single
+    // point is a dot, or a square.
+    fun strokeArea(points : view List<PicturePoint>, width : float, round : bool = true) : Path => runsArea([points], width, round)
+
+    internal fun runsArea(runs : view List<view List<PicturePoint>>, width : float, round : bool) : Path {
+      val lines = Path()
+      val dots = Path()
+      for (run in runs) {
+        var last = run[0]
+        var moved = false
+        for (p in run) {
+          if (p == last) { continue }
+          if (!moved) { lines.moveTo(last.x, last.y) }
+          moved = true
+          lines.lineTo(p.x, p.y)
+          last = p
+        }
+        if (moved) { continue }
+        val h = width / 2
+        if (round) {
+          dots.moveTo(last.x - h, last.y).arcTo(h, h, 0, false, true, last.x + h, last.y).arcTo(h, h, 0, false, true, last.x - h, last.y).close()
+        } else {
+          dots.moveTo(last.x - h, last.y - h).lineTo(last.x + h, last.y - h).lineTo(last.x + h, last.y + h).lineTo(last.x - h, last.y + h).close()
+        }
+      }
+      return lines.isEmpty ? dots : Stroke(width, round ? LineCap.round : LineCap.butt, LineJoin.round).outline(lines)
+    }
+
+    // The parts of a stroke that can touch `r`, `by` being how far it reaches from its points.
+    internal fun runsNear(points : view List<PicturePoint>, by : float, r : Rect) : List<List<PicturePoint>> {
+      if (points.size == 1) { return [[points[0]]] }
+      val runs : List<List<PicturePoint>> = []
+      var run : List<PicturePoint>? = null
+      for (i in 1 ..< points.size) {
+        val a = points[i - 1]
+        val b = points[i]
+        if (Math.max(a.x, b.x) + by < r.x or Math.min(a.x, b.x) - by > r.x + r.width or Math.max(a.y, b.y) + by < r.y or Math.min(a.y, b.y) - by > r.y + r.height) {
+          run = null
+        } else {
+          if (run == null) {
+            run = [a]
+            runs.add(run!!)
+          }
+          run!!.add(b)
+        }
+      }
+      return runs
+    }
+
+    // Paints a stroke: the pen's hard line; the highlighter's see-through band, four times as wide, laid
+    // on once so that it is no darker where it crosses itself; the soft brush, fading to its edge; the
+    // eraser, clearing a band twice as wide.
+    internal fun paintStroke(c : Canvas, points : view List<PicturePoint>, color : Color, width : float, style : StrokeStyle) { paintRuns(c, [points], color, width, style) }
+    internal fun paintRuns(c : Canvas, runs : view List<view List<PicturePoint>>, color : Color, width : float, style : StrokeStyle) {
+      if (runs.isEmpty()) { return }
+      c.save()
+      c.color = color
+      when (style) {
+        StrokeStyle.pen -> c.fill(runsArea(runs, width, true))
+        StrokeStyle.highlighter -> {
+          c.color = color.withAlpha(96)
+          c.fill(runsArea(runs, width * 4, false))
+        }
+        StrokeStyle.brush -> {
+          // Rings from the edge in, each less see-through than the one round it, under a solid middle.
+          val rings = 5
+          for (k in rings downTo 1) {
+            c.color = color.withAlpha((255 * (1.0 - (k - 1).toFloat() / rings) * 0.35).toInt().coerceIn(20, 255))
+            c.fill(runsArea(runs, width * (0.5 + 0.5 * k / rings), true))
+          }
+          c.color = color
+          c.fill(runsArea(runs, width * 0.5, true))
+        }
+        StrokeStyle.eraser -> {
+          c.composite = Composite.clear
+          c.fill(runsArea(runs, width * 2, true))
+        }
+      }
+      c.restore()
+    }
+
+    // ---- As JSON ----
+
+    // Markup as JSON: [{"kind":"box","color":"#rrggbbaa","width":3,"size":20,"points":[[x,y],...]}, ...], a
+    // text's with its "text".
+    fun writeMarkup(shapes : view List<MarkShape>) : string => "[\n" + shapes.map { s ->
+      val points = s.points.map { "[${number(it.x)},${number(it.y)}]" }.join(",")
+      val color = [s.color.red, s.color.green, s.color.blue, s.color.alpha].map { it.toInt().toString(16).padStart(2, '0') }.join("")
+      "{\"kind\":\"${s.kind.name}\",\"color\":\"#$color\",\"width\":${number(s.width)},\"size\":${s.size},\"points\":[$points]" +
+        (s.kind == MarkKind.text ? ",\"text\":${Json.write(s.text)}" : "") + "}"
+    }.join(",\n") + "\n]"
+
+    // Layers as JSON, the bottom one first: [{"name":"Background","visible":true,"editable":true,"opacity":1,
+    // "shapes":[...]}, ...].
+    fun writeLayers(layers : view List<PictureLayer>) : string => "[\n" + layers.map {
+      "{\"name\":${Json.write(it.name)},\"visible\":${it.visible},\"editable\":${it.editable},\"opacity\":${number(it.opacity)},\"shapes\":${writeMarkup(it.shapes)}}"
+    }.join(",\n") + "\n]"
+
+    // To a thousandth, with no more digits than it needs.
+    private fun number(v : float) : string {
+      val whole = Math.round(v * 1000).toInt()
+      val sign = whole < 0 ? "-" : ""
+      val a = Math.abs(whole)
+      return a % 1000 == 0 ? "$sign${a / 1000}" : "$sign${a / 1000}.${(a % 1000).toString().padStart(3, '0').trimEnd('0')}"
+    }
+
+    private fun parsed(json : string?) : any? {
+      if (json == null) { return null }
+      try {
+        return Json.read<any?>(json!!)
+      } catch (e : JsonParseException) {
+        return null
+      }
+    }
+
+    // The markup writeMarkup wrote; a piece that cannot be read is left out.
+    fun readMarkup(json : string?) : List<MarkShape> => shapesOf(parsed(json))
+    private fun shapesOf(from : any?) : List<MarkShape> {
+      val out : List<MarkShape> = []
+      if (!(from is List<any?>)) { return out }
+      for (o in from as List<any?>) {
+        if (!(o is Map<string, any?>)) { continue }
+        val m = o as Map<string, any?>
+        val kind = MarkKind.entries.firstOrNull { it.name == "${m["kind"]}".lower() }
+        val color = hexColor(m["color"])
+        val points : List<PicturePoint> = []
+        val list = m["points"]
+        if (list is List<any?>) {
+          for (p in list) {
+            if (p is List<any?> and p.size == 2 and p[0] is Number and p[1] is Number) { points.add(PicturePoint((p[0] as Number).toFloat(), (p[1] as Number).toFloat())) }
+          }
+        }
+        if (kind == null or color == null or points.isEmpty()) { continue }
+        out.add(MarkShape(kind!!, points, color!!, numberOf(m["width"], 3.0), m["text"] is string ? m["text"] as string : "", numberOf(m["size"], 20.0).toInt()))
+      }
+      return out
+    }
+    private fun numberOf(v : any?, other : float) : float => v is Number ? v.toFloat() : other
+    private fun hexColor(v : any?) : Color? {
+      if (!(v is string)) { return null }
+      val hex = (v as string).trimStart('#')
+      if (hex.size != 6 and hex.size != 8) { return null }
+      val parts : List<int> = []
+      for (i in 0 ..< hex.size step 2) {
+        val n = hex[i ..< i + 2].toIntOrNull(16)
+        if (n == null) { return null }
+        parts.add(n!!)
+      }
+      return Color(parts[0], parts[1], parts[2], parts.size > 3 ? parts[3] : 255)
+    }
+
+    // The edit that layersText described, over each layer's pixels in the same order; one whose picture
+    // is missing or of another size is clear. Null when the text cannot be read.
+    fun read(json : string?, images : view List<Image?>) : PictureEdit? {
+      val first = images.firstOrNull { it != null }
+      val top = parsed(json)
+      if (first == null) { return null }
+      var at = 0
+      fun layersFrom(list : any?) : List<PictureLayer> {
+        val out : List<PictureLayer> = []
+        if (!(list is List<any?>)) { return out }
+        for (o in list as List<any?>) {
+          val image = images.getOrNull(at)
+          at += 1
+          if (!(o is Map<string, any?>)) { continue }
+          val m = o as Map<string, any?>
+          val fits = image != null and image!!.width == first!!.width and image!!.height == first!!.height
+          out.add(PictureLayer(m["name"] is string ? m["name"] as string : "Layer ${out.size + 1}", fits ? image!!.copy() : Image(first!!.width, first!!.height),
+                               shapesOf(m["shapes"]), m["visible"] != false, m["editable"] != false, numberOf(m["opacity"], 1.0).coerceIn(0.0, 1.0)))
+        }
+        return out
+      }
+      val made = PictureEdit(Image(1, 1))
+      if (top is Map<string, any?>) {
+        val frames : List<PictureFrame> = []
+        val list = top["frames"]
+        if (list is List<any?>) {
+          for (f in list) {
+            if (!(f is Map<string, any?>)) { continue }
+            val layers = layersFrom((f as Map<string, any?>)["layers"])
+            val ms = numberOf((f as Map<string, any?>)["delay"], 100.0)
+            if (!layers.isEmpty()) { frames.add(PictureFrame(layers, Duration(Math.max(0, ms.toInt()) * 1000000))) }
+          }
+        }
+        if (frames.isEmpty()) { return null }
+        made.frames.clear()
+        made.frames.addAll(frames)
+        made.loops = Math.max(0, numberOf(top["loops"], 0.0).toInt())
+        return made
+      }
+      val layers = layersFrom(top)
+      if (layers.isEmpty()) { return null }
+      made.frames[0] = PictureFrame(layers)
+      return made
+    }
+  }
+}

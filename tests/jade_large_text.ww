@@ -1,0 +1,392 @@
+// needs windows: it draws on the graphics card
+// The large text view (LargeTextView): JadeUI's own tests, JadeLargeTextViewTest and
+// LargeTextHitTest, with their names, then the view's own: what JadeUI got wrong, each marked,
+// and what it did not test.
+import Jade.*
+
+val failed = []
+var checks = 0
+fun same(what : string, got : any?, want : any?) {
+  checks += 1
+  if (!(got == want)) { failed.add("$what: got $got, wanted $want") }
+}
+fun yes(what : string, condition : bool) {
+  checks += 1
+  if (!condition) { failed.add(what) }
+}
+
+val views : List<LargeTextView> = []
+val files : List<FilePath> = []
+fun written(text : string | Bytes) : FilePath {
+  val file = FilePath.createTempFile("jadelarge", ".txt")
+  if (text is string) { file.writeText(text) } else { file.writeBytes(text) }
+  files.add(file)
+  return file
+}
+// A file of several megabytes, and of a few pages in the quick form (WW_TEST_QUICK=1, under GC stress,
+// where making it alone takes minutes).
+val quick = Program.environment["WW_TEST_QUICK"] == "1"
+val many = quick ? 6000 : 300000
+fun numbered(lines : int) : FilePath => written((0 ..< lines).map { "line $it" }.join("\n") + "\n")
+fun opened(file : FilePath, w : int = 400, h : int = 100) : Component {
+  val v = LargeTextView(file, true)
+  views.add(v)
+  val c = Component(v)
+  c.record(w, h)
+  return c
+}
+fun viewOf(c : Component) : LargeTextView => c.content as LargeTextView
+fun top(c : Component) : int => viewOf(c).firstVisibleRow
+fun press(c : Component, key : Key) { c.dispatch(Event.KeyPress(key)) }
+fun drawnTexts(c : Component, w : int = 400, h : int = 100) : List<DrawOp.Text> => c.record(w, h).filter { it is DrawOp.Text }.map { it as DrawOp.Text }
+fun texts(c : Component, w : int = 400, h : int = 100) : List<string> => drawnTexts(c, w, h).map { it.text }
+
+// -- JadeLargeTextViewTest --
+
+fun indexesAndRendersOnlyVisibleLines() {
+  val c = opened(numbered(1000))
+  yes("indexed", viewOf(c).isIndexed)
+  same("its lines", viewOf(c).lineCount, 1000)
+  yes("the first line drawn", texts(c).contains("line 0"))
+  yes("one far down is not", !texts(c).contains("line 500"))
+}
+indexesAndRendersOnlyVisibleLines()
+
+fun scrollbarDragScrolls() {
+  val c = opened(numbered(1000), 500)
+  c.dispatch(Event.Click(496, 92))
+  yes("near the bar's bottom, down", top(c) > 0)
+  c.dispatch(Event.Drag(496, 2))
+  same("dragged to the top", top(c), 0)
+  c.dispatch(Event.Release(496, 2))
+}
+scrollbarDragScrolls()
+
+fun scrollsThroughLines() {
+  val c = opened(numbered(1000))
+  same("at the top", top(c), 0)
+  c.dispatch(Event.Wheel(10, 10, 40))
+  yes("the wheel", top(c) > 0)
+  press(c, Key.end)
+  yes("End", top(c) > 900)
+  press(c, Key.home)
+  same("Home", top(c), 0)
+  press(c, Key.pageDown)
+  yes("Page Down", texts(c).any { it.startsWith("line ") and it != "line 0" })
+}
+scrollsThroughLines()
+
+fun aGutterNumbersEachVisibleLine() {
+  val c = opened(numbered(5000), 500, 120)
+  viewOf(c).scrollToLine(4200)
+  val drawn = drawnTexts(c, 500, 120)
+  val body = drawn.first { it.text == "line 4200" }
+  val number = drawn.firstOrNull { it.text == "4201" }
+  yes("line 4200 is numbered 4201", number != null)
+  same("on the same row", number!!.y, body.y)
+  yes("left of the text", number.x < body.x)
+}
+aGutterNumbersEachVisibleLine()
+
+fun theViewerIsReadOnly() {
+  val file = numbered(50)
+  val before = file.readBytes()
+  val c = opened(file, 400, 200)
+  val was = texts(c, 400, 200)
+  c.dispatch(Event.Click(100, 20))
+  c.dispatch(Event.KeyType("abc"))
+  for (key in [Key.backspace, Key.delete, Key.enter]) { press(c, key) }
+  for (command in [EditCommand.paste, EditCommand.cut]) { c.dispatch(Event.Shortcut(command)) }
+  same("nothing changed on the screen", texts(c, 400, 200), was)
+  same("nor on the disk", file.readBytes(), before)
+}
+theViewerIsReadOnly()
+
+// -- LargeTextHitTest --
+
+val band = Palette.bg(0xFFF4C2)
+val tint = Palette.bg(0xFFD24A)
+fun hitFile() : FilePath => written((0 ..< 200).map { it == 100 ? "line $it has a needle in it\n" : "line $it is ordinary\n" }.join(""))
+fun bands(c : Component, color : Color) : List<DrawOp.Rect> =>
+  c.record(700, 400).filter { it is DrawOp.Rect and it.fill and it.color == color }.map { it as DrawOp.Rect }
+
+fun aHitLineIsBanded() {
+  val c = opened(hitFile(), 700, 400)
+  viewOf(c).showHit(100, "needle")
+  same("the found line has a band", bands(c, band).size, 1)
+}
+aHitLineIsBanded()
+
+fun withNoHitNothingIsBanded() {
+  same("no band", bands(opened(hitFile(), 700, 400), band).size, 0)
+}
+withNoHitNothingIsBanded()
+
+fun theMatchedTextIsTintedMoreStrongly() {
+  val c = opened(hitFile(), 700, 400)
+  viewOf(c).showHit(100, "needle")
+  same("the word itself", bands(c, tint).size, 1)
+}
+theMatchedTextIsTintedMoreStrongly()
+
+fun theMatchTintIsOnlyAsWideAsTheMatch() {
+  val c = opened(hitFile(), 700, 400)
+  viewOf(c).showHit(100, "needle")
+  val font = Font(Font.monospaced, 13)
+  val mark = bands(c, tint)[0]
+  yes("narrower than the band", mark.w < bands(c, band)[0].w)
+  val line = drawnTexts(c, 700, 400).first { it.text.contains("needle") }
+  same("over the word", mark.x, line.x + font.width("line 100 has a "))
+  same("and as wide", mark.w, font.width("needle"))
+}
+theMatchTintIsOnlyAsWideAsTheMatch()
+
+fun theBandDoesNotRunUnderTheLineNumberGutter() {
+  val c = opened(hitFile(), 700, 400)
+  viewOf(c).showHit(100, "needle")
+  val number = drawnTexts(c, 700, 400).first { it.text == "101" }
+  yes("it starts right of the numbers", bands(c, band)[0].x > number.x + Font(Font.monospaced, 13).width("101"))
+}
+theBandDoesNotRunUnderTheLineNumberGutter()
+
+fun everyOccurrenceOnTheLineIsTinted() {
+  val c = opened(written("AA bb aa cc AA\n" + "filler\n".repeat(80)), 700, 400)
+  viewOf(c).showHit(0, "aa")
+  same("all three, in capitals too", bands(c, tint).size, 3)
+}
+everyOccurrenceOnTheLineIsTinted()
+
+fun theHitIsCentredNotPinnedNearTheTop() {
+  val c = opened(hitFile(), 700, 400)
+  viewOf(c).scrollToLine(100)
+  yes("about the middle: ${top(c)}", top(c) >= 75 and top(c) <= 96)
+}
+theHitIsCentredNotPinnedNearTheTop()
+
+fun aHitNearTheStartSimplySitsWhereItFalls() {
+  val c = opened(hitFile(), 700, 400)
+  viewOf(c).scrollToLine(1)
+  same("at the top", top(c), 0)
+}
+aHitNearTheStartSimplySitsWhereItFalls()
+
+fun aHitPastTheEndLandsAtTheBottom() {
+  val c = opened(numbered(50), 700, 400)
+  viewOf(c).scrollToLine(9000)
+  yes("within the file: ${top(c)}", top(c) > 0 and top(c) <= 50)
+  yes("the last line shows", texts(c, 700, 400).contains("line 49"))
+}
+aHitPastTheEndLandsAtTheBottom()
+
+fun clearingTheHitRemovesTheBand() {
+  val c = opened(hitFile(), 700, 400)
+  viewOf(c).showHit(100, "needle")
+  viewOf(c).clearHit()
+  same("no band", bands(c, band).size, 0)
+}
+clearingTheHitRemovesTheBand()
+
+fun aHitWithNoQueryStillBandsTheLine() {
+  val c = opened(hitFile(), 700, 400)
+  for (query in [null, ""]) {
+    viewOf(c).showHit(100, query)
+    same("the line", bands(c, band).size, 1)
+    same("nothing in it", bands(c, tint).size, 0)
+  }
+}
+aHitWithNoQueryStillBandsTheLine()
+
+fun theFileSizeIsReadableForAStatusBar() {
+  val file = hitFile()
+  same("its size", viewOf(opened(file)).byteLength, file.size())
+}
+theFileSizeIsReadableForAStatusBar()
+
+// -- The view's own --
+
+// JadeUI: lines found by the index while the view was still showed only once something else had it
+// painted. Here the view is shown before anything is indexed, and nothing is asked of it after.
+suspend fun itGrowsAsTheIndexDoes() {
+  val c = largeTextView(numbered(many))
+  views.add(viewOf(c))
+  var asked = 0
+  val hook = { asked += 1 }
+  Jade.onRepaintNeeded(hook)
+  val before = c.renderFrame(400, 100)
+  yes("not indexed yet", !viewOf(c).isIndexed)
+  val job = viewOf(c).startIndexing()
+  yes("the same job, not another", viewOf(c).startIndexing() === job)
+  same("all of its lines", job.get(), many)
+  Jade.removeRepaintHook(hook)
+  yes("painted again as they came: $asked", asked >= (quick ? 1 : 3))
+  yes("the bar is there now", c.renderFrame(400, 100) != before)
+  press(c, Key.end)
+  yes("and the last line", texts(c).contains("line ${many - 1}"))
+}
+itGrowsAsTheIndexDoes()
+
+// What moves it has it painted again (JadeUI: not by the wheel or a key, until something else did).
+fun whatMovesIsPaintedAgain() {
+  val c = opened(hitFile())
+  var before = c.renderFrame(400, 100)
+  val changed = { what : string ->
+    val now = c.renderFrame(400, 100)
+    yes("painted again: $what", now != before)
+    before = now
+  }
+  c.dispatch(Event.Wheel(10, 10, 40))
+  changed("the wheel")
+  press(c, Key.end)
+  changed("End")
+  viewOf(c).scrollToLine(100)
+  changed("moved to a line")
+  viewOf(c).highlightLine = 100
+  changed("a line marked")
+  viewOf(c).highlightQuery = "needle"
+  changed("and what was looked for")
+}
+whatMovesIsPaintedAgain()
+
+// JadeUI kept the file open for good: on Windows it could not be deleted while the program ran.
+fun closingLetsTheFileGo() {
+  // Longer than the pages that are read at once, so that its end is not at hand.
+  val file = numbered(20000)
+  val c = Component(LargeTextView(file, true))
+  val shown = texts(c)
+  viewOf(c).close()
+  viewOf(c).close()                              // again: nothing
+  same("what it last showed stays", texts(c), shown)
+  press(c, Key.end)
+  texts(c)
+  same("nothing more is read", viewOf(c).readError, null)
+
+  // A folder with an open file in it cannot be renamed on Windows.
+  val folder = FilePath.createTempDirectory("jadelarge")
+  val inside = folder.resolve("log.txt")
+  inside.writeText("one\ntwo\n")
+  val held = LargeTextView(inside, true)
+  Component(held).record(400, 100)
+  held.close()
+  val moved = FilePath(folder.text + "-moved")
+  folder.moveTo(moved)
+  same("the file was let go", moved.resolve("log.txt").readText(), "one\ntwo\n")
+  moved.deleteRecursively()
+
+  // Closed while it is being indexed: the index stops, with nothing said of it.
+  val big = numbered(many)
+  val v = LargeTextView(big)
+  val job = v.startIndexing()
+  v.close()
+  yes("the index stopped", job.isCancelled)
+  same("with nothing wrong", v.readError, null)
+}
+closingLetsTheFileGo()
+
+// JadeUI drew what fitted of a long line, with no way to the rest of it.
+fun longLinesAreReadSideways() {
+  val long = (0 ..< 300).map { "word$it" }.join(" ")
+  val c = opened(written("short\n$long\n" + "more\n".repeat(50)), 400, 120)
+  val at = { drawnTexts(c, 400, 120).first { it.text == "short" }.x }
+  val start = at()
+  yes("there is a bar along the bottom", c.record(400, 120).any { it is DrawOp.Rect and it.fill and it.h == 8 and it.y == 112 })
+  same("the wheel sideways", c.dispatchWheel(Event.Wheel(100, 50, 0, false, 40)), true)
+  same("moves the lines", at(), start - 40)
+  same("with Shift too", c.dispatchWheel(Event.Wheel(100, 50, 40, true)), true)
+  same("further", at(), start - 80)
+  same("not down", top(c), 0)
+  press(c, Key.left)
+  yes("Left goes back", at() > start - 80)
+  for (i in 0 ..< 400) { press(c, Key.right) }
+  val line = drawnTexts(c, 400, 120).first { it.text.startsWith("word0 ") }
+  same("to the line's end and no further", line.x + Font(Font.monospaced, 13).width(long), 400 - 10 - 6)
+  // The thumb dragged: the pointer goes on past the view's edge.
+  c.dispatch(Event.Click(385, 116))
+  c.dispatch(Event.Drag(-50, 300))
+  same("dragged back to the start", at(), start)
+  same("and not down", top(c), 0)
+  c.dispatch(Event.Release(-50, 300))
+  c.dispatch(Event.Drag(200, 300))
+  same("let go, it moves no more", at(), start)
+  // At a line's end the view made wider keeps to it; in a smaller font it goes no further than that needs.
+  val end = { w : int -> drawnTexts(c, w, 120).first { it.text.startsWith("word0 ") } }
+  for (i in 0 ..< 400) { press(c, Key.right) }
+  same("wider, at the line's end still", end(700).x + Font(Font.monospaced, 13).width(long), 700 - 10 - 6)
+  viewOf(c).font = Font(Font.monospaced, 8)
+  end(400)
+  for (i in 0 ..< 900) { press(c, Key.right) }
+  same("in a smaller font too", end(400).x + Font(Font.monospaced, 8).width(long), 400 - 10 - 6)
+  viewOf(c).font = Font(Font.monospaced, 13)
+  end(400)
+  // The last line is not under the bar.
+  press(c, Key.end)
+  val last = drawnTexts(c, 400, 120).filter { it.text == "more" }.last()
+  yes("the last line is above the bar: ${last.y}", last.y <= 112)
+  same("lines that fit have no bar", opened(numbered(50), 400, 120).record(400, 120).filter { it is DrawOp.Rect and it.h == 8 }.size, 0)
+}
+longLinesAreReadSideways()
+
+// The first painting is as the next ones are: what the lines need is known only once they are read.
+fun theFirstPaintingIsRight() {
+  for (text in ["short\n" + "word ".repeat(200) + "\n" + "more\n".repeat(50), "short\n".repeat(50)]) {
+    val v = LargeTextView(written(text), true)
+    views.add(v)
+    val c = Component(v)
+    val first = c.record(400, 120)
+    same("nothing moves at the second", c.record(400, 120), first)
+  }
+}
+theFirstPaintingIsRight()
+
+// A tab is as wide as four spaces, and a match past one is marked where it is drawn.
+fun tabsAndWideLetters() {
+  val font = Font(Font.monospaced, 13)
+  val c = opened(written("a\tneedle\n日本 needle\n"), 400, 100)
+  viewOf(c).showHit(0, "needle")
+  val left = drawnTexts(c).first { it.text.startsWith("a") }.x
+  val mark = c.record(400, 100).first { it is DrawOp.Rect and it.color == tint } as DrawOp.Rect
+  same("past a tab", mark.x, left + font.width("00000"))
+  viewOf(c).showHit(1, "needle")
+  val wide = c.record(400, 100).first { it is DrawOp.Rect and it.color == tint } as DrawOp.Rect
+  same("past wide letters", wide.x, left + font.width("日本 "))
+}
+tabsAndWideLetters()
+
+// Windows' line ends, no line end at the end, empty lines, nothing at all.
+fun lineEnds() {
+  same("Windows' line ends", viewOf(opened(written("one\r\n\r\nthree"))).visibleLines(), ["   1  one", "   2  ", "   3  three"])
+  same("an empty file is one empty line", viewOf(opened(written(""))).visibleLines(), ["   1  "])
+  val c = opened(written("a\nb\n"))
+  same("a last line end ends the last line", viewOf(c).lineCount, 2)
+  for (key in [Key.end, Key.pageDown, Key.down]) { press(c, key) }
+  same("all of them fit", top(c), 0)
+}
+lineEnds()
+
+// Of a line past the longest, its start: cut between letters. The lines after it are their own.
+fun aVeryLongLine() {
+  val c = opened(written("é".repeat(30000) + "\nx" + "é".repeat(30000) + "\n" + "日".repeat(9000) + "\n" + "x".repeat(16382) + "😀!\nafter\n"), 400, 100)
+  val lines = viewOf(c).visibleLines()
+  same("the lines", lines.size, 5)
+  same("8192 letters of two bytes", lines[0][6 ..], "é".repeat(8192))
+  same("one byte along, the last letter left out", lines[1][6 ..], "x" + "é".repeat(8191))
+  same("three bytes each", lines[2][6 ..], "日".repeat(5461))
+  same("and four", lines[3][6 ..], "x".repeat(16382))
+  same("the next line", lines[4], "   5  after")
+}
+aVeryLongLine()
+
+// The index is a line for each 4096: lines either side of one, and far past it.
+fun farDown() {
+  val c = opened(numbered(20000))
+  for (line in [4094, 4096, 4097, 12288, 19999]) {
+    viewOf(c).scrollToLine(line)
+    yes("line $line", texts(c).contains("line $line"))
+  }
+}
+farDown()
+
+for (v in views) { v.close() }
+for (f in files) {
+  if (f.exists()) { f.delete() }
+}
+println("the large text view:", checks, "checks,", failed)   // expect: the large text view: 84 checks, []

@@ -1,0 +1,354 @@
+// The box engine's drawing: each box's shadow, background, gradient, borders and outline, then its
+// list marker and its words, with the boxes of inline elements round them, their lines, shadows,
+// emphasis marks and rubies. (JadeUI: JadeHtmlView.kt, its painting.)
+
+internal class HtmlPainter {
+  private val layout : HtmlLayout
+  // Where the pointer is, (-1, -1) when it is not over the view, and the hover groups it lights.
+  var hoverX = -1
+  var hoverY = -1
+  var hoveredGroups : Set<int> = setOf()
+  private val shadows : Map<string, Image> = {:}
+
+  fun init(layout : HtmlLayout) { this.layout = layout }
+
+  // One box, moved by (dx, dy).
+  fun paintBox(c : Canvas, b : HtmlBox, dx : int, dy : int) {
+    // :hover holds for every element the pointer is in, not only the innermost.
+    val hs = b.hoverStyle
+    val st = hs != null and b.contains(hoverX, hoverY) ? hs!! : b.style
+    val u = CssUnits(b.fontPx, layout.rootPx, layout.viewportWidth, layout.viewportHeight)
+    val x = b.x + dx
+    val y = b.y + dy
+    val ink = layout.colorOf(st["color"]) ?: htmlDefaultInk
+    if (b.w > 0 and b.h > 0) {
+      val radius = radiusOf(st, u, b.w, b.h)
+      val all = CssValues.shadows(st["box-shadow"], u, Color(0, 0, 0, 90))
+      for (i in (0 ..< all.size).reversed()) { if (!all[i].inset) { paintShadow(c, x, y, b.w, b.h, radius, all[i]) } }
+      val bg = layout.backgroundColor(st)
+      if (bg != null) {
+        c.color = bg!!
+        fillShape(c, x, y, b.w, b.h, radius)
+      }
+      val g = CssValues.gradient(st["background-image"] ?: st["background"], ink)
+      if (g != null) { paintGradient(c, x, y, b.w, b.h, g!!, radius) }
+      paintBorders(c, x, y, b.w, b.h, st, u, radius, ink)
+      paintOutline(c, x, y, b.w, b.h, st, u, ink)
+    }
+    val mk = b.marker
+    if (mk != null) {
+      c.font = mk.font
+      c.color = mk.color
+      c.drawString(mk.text, mk.x + dx, mk.baseline + dy)
+    }
+    for (line in b.lines) {
+      for (i in 0 ..< line.runs.size) { paintRun(c, line, i, dx, dy) }
+    }
+  }
+
+  private fun paintRun(c : Canvas, line : HtmlLine, i : int, dx : int, dy : int) {
+    val run = line.runs[i]
+    val fm = metrics(run.font)
+    val w = layout.textWidth(run)
+    val x = layout.textX(run) + dx
+    val top = line.y + dy
+    val baseline = top + line.ascent - run.rise
+    val d = run.deco
+    val next = i + 1 < line.runs.size ? line.runs[i + 1] : null
+    // A line runs on through the space to the next word of the same element.
+    fun reach(same : (HtmlDeco) -> Color?) : int {
+      val nd = next?.deco
+      return next != null and nd != null and d != null and same(nd!!) == same(d!!) ? layout.textX(next!!) - layout.textX(run) : w
+    }
+    // The inline boxes that begin on this line at this run: each drawn once, round all its text on the line.
+    if (d != null) {
+      val prev = i > 0 ? line.runs[i - 1].deco : null
+      for (box in d.boxes) {
+        if (prev == null or !prev!!.boxes.any { it === box }) { paintInlineBox(c, line, i, box, baseline, dx) }
+      }
+    }
+    val hovering = (run.hoverColor != null or run.hoverBg != null) and run.hoverGroup != 0 and run.hoverGroup in hoveredGroups
+    if (hovering and run.hoverBg != null) {                  // an a:hover background chip
+      c.color = run.hoverBg!!
+      c.fillRect(x - 2, top, w + 4, line.height)
+    }
+    c.font = run.font
+    if (d != null) {
+      for (k in (0 ..< d.shadows.size).reversed()) {
+        val s = d.shadows[k]
+        val blur = px(s.blur)
+        if (blur <= 0) {
+          c.color = s.color
+          drawText(c, run, x + px(s.dx), baseline + px(s.dy))
+        } else {
+          // A soft text shadow: the words drawn aside in its colour, blurred, and put under them.
+          val pad = blur * 2
+          val img = Image(w + 2 * pad, fm.ascent + fm.descent + 2 * pad)
+          val ic = img.canvas()
+          ic.font = run.font
+          ic.color = s.color
+          drawText(ic, run, pad, pad + fm.ascent)
+          c.draw(img.blurred(blur), x + px(s.dx) - pad, baseline + px(s.dy) - fm.ascent - pad)
+        }
+      }
+    }
+    c.color = hovering and run.hoverColor != null ? run.hoverColor!! : run.color
+    drawText(c, run, x, baseline)
+    if (d == null) { return }
+    val thick = Math.max(1, px(run.font.size.toFloat() / 14.0))
+    val u = d.underline
+    if (u != null) {
+      c.color = u!!
+      c.fillRect(x, baseline + Math.max(1, fm.descent / 3), reach { it.underline }, thick)
+    }
+    val s = d.strike
+    if (s != null) {
+      c.color = s!!
+      c.fillRect(x, baseline - px(fm.ascent * 0.3), reach { it.strike }, thick)
+    }
+    val o = d.overline
+    if (o != null) {
+      c.color = o!!
+      c.fillRect(x, baseline - fm.ascent, reach { it.overline }, thick)
+    }
+    val mark = d.emphasis
+    if (mark != null) {
+      // A mark over the middle of every character, as text-emphasis sets them.
+      val mf = layout.markFont(run.font)
+      val mm = metrics(mf)
+      c.font = mf
+      c.color = d.emphasisColor ?: run.color
+      var gx = x
+      for (ch in run.text) {
+        val cw = fm.charWidth(ch)
+        if (!ch.isWhitespace()) { c.drawString(mark!!, gx + (cw - mm.stringWidth(mark!!)) / 2, baseline - fm.ascent - 1) }
+        gx += cw + run.tracking
+      }
+    }
+    val ruby = d.ruby
+    if (ruby != null) {
+      // The annotation, centred over the words it is for.
+      val rf = d.rubyFont ?: layout.markFont(run.font)
+      val rm = metrics(rf)
+      val last = i + d.rubyRuns - 1 < line.runs.size ? line.runs[i + d.rubyRuns - 1] : run
+      val span = layout.textX(last) + layout.textWidth(last) - layout.textX(run)
+      c.font = rf
+      c.color = d.rubyColor ?: run.color
+      c.drawString(ruby!!, x + (span - rm.stringWidth(ruby!!)) / 2, baseline - fm.ascent - rm.descent - 1)
+    }
+  }
+
+  // Inline box `box` on `line`, from run `from` to the last still in it: its background, rounded as
+  // its border-radius says, and its borders, the edges it opens or closes with only where it does.
+  private fun paintInlineBox(c : Canvas, line : HtmlLine, from : int, box : HtmlInlineBox, baseline : int, dx : int) {
+    var to = from
+    while (to + 1 < line.runs.size and line.runs[to + 1].deco != null and line.runs[to + 1].deco!!.boxes.any { it === box }) { to += 1 }
+    val first = line.runs[from]
+    val last = line.runs[to]
+    var left = first.x
+    if (first.opens.any { it === box }) {
+      for (b in first.opens) {
+        if (b === box) { break }
+        left += b.before
+      }
+      left += box.ml
+    }
+    var right = last.x + layout.runWidth(last)
+    if (last.closes.any { it === box }) {
+      for (k in (0 ..< last.closes.size).reversed()) {
+        if (last.closes[k] === box) { break }
+        right -= last.closes[k].after
+      }
+      right -= box.mr
+    }
+    val fm = metrics(box.font)
+    val x = left + dx
+    val y = baseline - fm.ascent - box.pt - box.bt
+    val w = right - left
+    val h = fm.ascent + fm.descent + box.pt + box.pb + box.bt + box.bb
+    if (w <= 0) { return }
+    val radius = radiusOf(box.style, box.units, w, h)
+    val bg = box.bg
+    if (bg != null) {
+      c.color = bg!!
+      fillShape(c, x, y, w, h, radius)
+    }
+    paintBorders(c, x, y, w, h, box.style, box.units, radius, layout.colorOf(box.style["color"]) ?: htmlDefaultInk)
+  }
+
+  // A run's text; tracked, a character at a time, each moved on by its width and the tracking.
+  private fun drawText(c : Canvas, run : HtmlRun, x : int, baseline : int) {
+    if (run.tracking == 0) {
+      c.drawString(run.text, x, baseline)
+      return
+    }
+    val fm = metrics(run.font)
+    var gx = x
+    for (ch in run.text) {
+      c.drawString(ch.toString(), gx, baseline)
+      gx += fm.charWidth(ch) + run.tracking
+    }
+  }
+
+  // border-radius in px: its first corner, a % of the shorter side, no more than half that side.
+  private fun radiusOf(st : HtmlStyle, u : CssUnits, w : int, h : int) : int {
+    val said = st["border-radius"]
+    if (said == null) { return 0 }
+    val first = CssValues.words(said!!.substringBefore("/")).firstOrNull()
+    if (first == null) { return 0 }
+    val len = CssValues.length(first, u, Math.min(w, h))
+    return len == null ? 0 : px(len!!).coerceIn(0, Math.min(w, h) / 2)
+  }
+
+  private fun fillShape(c : Canvas, x : int, y : int, w : int, h : int, radius : int) {
+    if (radius > 0) { c.fillRoundRect(x, y, w, h, radius * 2, radius * 2) } else { c.fillRect(x, y, w, h) }
+  }
+
+  // A shadow: the box's shape moved and grown by its spread, its blur a real Gaussian one, as CSS
+  // draws it. A blurred one is made once for each size and colour.
+  private fun paintShadow(c : Canvas, x : int, y : int, w : int, h : int, radius : int, s : CssShadow) {
+    val spread = px(s.spread)
+    val bx = x + px(s.dx) - spread
+    val by = y + px(s.dy) - spread
+    val bw = w + 2 * spread
+    val bh = h + 2 * spread
+    val blur = px(s.blur)
+    c.color = s.color
+    if (blur <= 0) {
+      fillShape(c, bx, by, bw, bh, radius)
+      return
+    }
+    if (bw <= 0 or bh <= 0) { return }
+    val key = "$bw,$bh,$radius,${s.color},$blur"
+    var img = shadows[key]
+    if (img == null) {
+      val pad = blur * 2
+      val shape = Image(bw + 2 * pad, bh + 2 * pad)
+      val sc = shape.canvas()
+      sc.color = s.color
+      fillShape(sc, pad, pad, bw, bh, radius)
+      img = shape.blurred(blur)
+      shadows[key] = img!!
+    }
+    c.draw(img!!, bx - blur * 2, by - blur * 2)
+  }
+
+  // A linear-gradient across the box, its corners rounded to the box's.
+  private fun paintGradient(c : Canvas, x : int, y : int, w : int, h : int, g : CssGradient, radius : int) {
+    // CSS: the line runs through the middle at the angle (0deg up), long enough that the corners
+    // take the end colours.
+    val a = Math.toRadians(g.angle)
+    val sx = Math.sin(a)
+    val sy = -Math.cos(a)
+    val half = (Math.abs(w * sx) + Math.abs(h * sy)) / 2.0
+    val cx = x + w / 2.0
+    val cy = y + h / 2.0
+    val n = g.stops.size
+    if (n == 1) {
+      c.color = g.stops[0].color
+      fillShape(c, x, y, w, h, radius)
+      return
+    }
+    val at : List<Number> = []
+    for (i in 0 ..< n) {
+      val s = g.stops[i]
+      var f = s.at == null ? i.toFloat() / (n - 1) : (s.px ? (half > 0 ? s.at!! / (2 * half) : 0.0) : s.at!!)
+      f = Math.max(0.0, Math.min(1.0, f))
+      if (i > 0 and f <= at[i - 1].toFloat()) { f = Math.min(1.0, at[i - 1].toFloat() + 0.0001) }
+      at.add(f)
+    }
+    val x1 = cx - sx * half
+    val y1 = cy - sy * half
+    var x2 = cx + sx * half
+    val y2 = cy + sy * half
+    if (x1 == x2 and y1 == y2) { x2 += 1 }
+    c.paint = LinearGradient(x1, y1, x2, y2, at, g.stops.map { it.color }, g.repeating ? CycleMethod.repeat : CycleMethod.pad)
+    fillShape(c, x, y, w, h, radius)
+    c.color = Color.black
+  }
+
+  private fun paintBorders(c : Canvas, x : int, y : int, w : int, h : int, st : HtmlStyle, u : CssUnits, radius : int, ink : Color) {
+    val sides = ["top", "right", "bottom", "left"].map { CssValues.border(st.props, it, u, ink) }
+    if (!sides.any { it.shown }) { return }
+    val s0 = sides[0]
+    if (radius > 0 and sides.all { it.shown and it.width == s0.width and it.style == s0.style and it.color == s0.color }) {
+      // A rounded border, a ring of a pixel at a time (a dashed one is drawn solid here).
+      c.color = s0.color
+      for (i in 0 ..< Math.max(1, px(s0.width))) {
+        val arc = Math.max(0, (radius - i) * 2)
+        c.drawRoundRect(x + i, y + i, w - 1 - 2 * i, h - 1 - 2 * i, arc, arc)
+      }
+      return
+    }
+    for (i in 0 ..< 4) { if (sides[i].shown) { edge(c, x, y, w, h, i, sides[i]) } }
+  }
+
+  // One side of a border (0 top, 1 right, 2 bottom, 3 left) in its style.
+  private fun edge(c : Canvas, x : int, y : int, w : int, h : int, side : int, b : CssBorder) {
+    val bw = Math.max(1, px(b.width))
+    // The styles that look carved light the top and left and shade the bottom and right, or the other way.
+    val lit = side == 0 or side == 3
+    c.color = when (b.style) {
+      "outset", "ridge" -> lit ? b.color : shade(b.color)
+      "inset", "groove" -> lit ? shade(b.color) : b.color
+      else -> b.color
+    }
+    var ex = x
+    var ey = y
+    var ew = w
+    var eh = h
+    if (side == 0) {
+      eh = bw
+    } else if (side == 1) {
+      ex = x + w - bw
+      ew = bw
+    } else if (side == 2) {
+      ey = y + h - bw
+      eh = bw
+    } else { ew = bw }
+    val horizontal = side == 0 or side == 2
+    if (b.style == "dashed" or b.style == "dotted") {
+      val dash = b.style == "dotted" ? bw : Math.max(3, bw * 3)
+      val len = horizontal ? ew : eh
+      var p = 0
+      while (p < len) {
+        val l = Math.min(dash, len - p)
+        if (horizontal) { c.fillRect(ex + p, ey, l, eh) } else { c.fillRect(ex, ey + p, ew, l) }
+        p += dash * 2
+      }
+    } else if (b.style == "double" and bw >= 3) {
+      val t = Math.max(1, bw / 3)
+      if (horizontal) {
+        c.fillRect(ex, ey, ew, t)
+        c.fillRect(ex, ey + eh - t, ew, t)
+      } else {
+        c.fillRect(ex, ey, t, eh)
+        c.fillRect(ex + ew - t, ey, t, eh)
+      }
+    } else { c.fillRect(ex, ey, ew, eh) }
+  }
+
+  private fun shade(c : Color) : Color => Color((c.red.toInt() * 0.6).toInt(), (c.green.toInt() * 0.6).toInt(), (c.blue.toInt() * 0.6).toInt(), c.alpha.toInt())
+
+  // outline: a line round the border box, pushed out (or, negative, in) by outline-offset.
+  private fun paintOutline(c : Canvas, x : int, y : int, w : int, h : int, st : HtmlStyle, u : CssUnits, ink : Color) {
+    val whole = st["outline"]
+    val (w0, s0, c0) = whole == null ? Triple<float?, string?, Color?>(null, null, null) : CssValues.line(whole!!, u, ink)
+    val style = st["outline-style"]?.trim()?.lower() ?: s0
+    if (style == null or style == "none" or style == "hidden") { return }
+    val sw = st["outline-width"]
+    val width = (sw == null ? null : CssValues.line(sw!!, u, ink).first) ?: w0 ?: 3.0
+    val sc = st["outline-color"]
+    val color = (sc == null ? null : DocTheme.color(sc!!)) ?: c0 ?: ink
+    val ow = Math.max(1, px(width))
+    val off = px(CssValues.length(st["outline-offset"], u) ?: 0.0)
+    val g = off + ow
+    val ox = x - g
+    val oy = y - g
+    val ow2 = w + 2 * g
+    val oh = h + 2 * g
+    if (ow2 <= 0 or oh <= 0) { return }
+    val b = CssBorder(ow.toFloat(), style!!, color)
+    for (side in 0 ..< 4) { edge(c, ox, oy, ow2, oh, side, b) }
+  }
+}

@@ -1,0 +1,226 @@
+// A value for each character kept as runs (RunList, the model under a document's styles). What matters
+// is not only the values read back but that the runs stay as few as the values allow: without the
+// merging, editing would split them until there was one a character. JadeUI's RunListTest, carried
+// over with its names; then what it did not test.
+import Jade.*
+
+fun dump(r : RunList<string>) : string => (0 ..< r.size).map { r[it] }.join("")
+fun of(s : string) : RunList<string> {
+  val r = RunList<string>(".")
+  for (c in s) { r.append(c.toString()) }
+  return r
+}
+
+// ---- What it is for ----
+// equalNeighboursCollapseIntoOneRun
+{
+  val r = of("aaaaaaaaaa")
+  println(dump(r), r.size, r.runCount)                          // expect: aaaaaaaaaa 10 1
+}
+// aRunPerDistinctStretch
+{
+  val r = of("aaabbc")
+  println(r.runCount, dump(r))                                  // expect: 3 aaabbc
+}
+// appendingARunIsCheapAndStillOneRun: a million alike are one run.
+{
+  val r = RunList<string>(".")
+  r.append("x", 1000000)
+  println(r.size, r.runCount, r[999999])                        // expect: 1000000 1 x
+}
+
+// ---- Reading ----
+// outOfRangeGivesTheDefault
+{
+  val r = of("abc")
+  println(r[-1], r[3], RunList<string>(".")[0])                 // expect: . . .
+}
+// randomAccessAgreesWithSequentialAccess: reads in order use the last run; others search.
+{
+  val r = of("aaabbbbccddddddeff")
+  val inOrder = dump(r)
+  println(inOrder)                                              // expect: aaabbbbccddddddeff
+  println([17, 0, 9, 3, 16, 1, 8, 7].map { r[it] }.join(""))    // expect: fadbfacc
+  println([17, 0, 9, 3, 16, 1, 8, 7].all { r[it] == inOrder[it].toString() })   // expect: true
+}
+
+// ---- Putting in ----
+// insertingInTheMiddleSplitsTheRun
+{
+  val r = of("aaaa")
+  r.insert(2, "b", 2)
+  println(dump(r), r.runCount)                                  // expect: aabbaa 3
+}
+// insertingTheSameValueDoesNotAddARun: typing goes on in the style already there.
+{
+  val r = of("aaaa")
+  r.insert(2, "a", 1)
+  println(dump(r), r.runCount)                                  // expect: aaaaa 1
+}
+// insertingAtEitherEndWorks
+{
+  val r = of("bbb")
+  r.insert(0, "a", 2)
+  r.insert(r.size, "c", 2)
+  println(dump(r), r.runCount)                                  // expect: aabbbcc 3
+}
+// typingOneCharacterAtATimeStaysOneRun
+{
+  val r = RunList<string>(".")
+  for (i in 0 ..< 500) { r.insert(r.size, "x", 1) }
+  println(r.size, r.runCount)                                   // expect: 500 1
+}
+
+// ---- Taking out ----
+// removingARangeClosesTheGap
+{
+  val r = of("aabbcc")
+  r.removeRange(2, 4)
+  println(dump(r), r.runCount)                                  // expect: aacc 2
+}
+// removingWhatSeparatedTwoEqualRunsMergesThem
+{
+  val r = of("aabbaa")
+  print(r.runCount, "")
+  r.removeRange(2, 4)
+  println(dump(r), r.runCount)                                  // expect: 3 aaaa 1
+}
+// removingEverythingEmptiesIt
+{
+  val r = of("abc")
+  r.removeRange(0, 3)
+  println(r.size, r.runCount, r[0])                             // expect: 0 0 .
+}
+// removingNothingChangesNothing
+{
+  val r = of("abc")
+  r.removeRange(2, 2)
+  r.removeRange(5, 9)
+  r.removeRange(2, 1)
+  println(dump(r))                                              // expect: abc
+}
+
+// ---- Changing ----
+// updatingARangeSplitsAtItsEdges
+{
+  val r = of("aaaaaa")
+  r.updateRange(2, 4) { "b" }
+  println(dump(r), r.runCount)                                  // expect: aabbaa 3
+}
+// updatingToTheNeighbourValueMerges
+{
+  val r = of("aabbcc")
+  r.updateRange(2, 4) { "a" }
+  println(dump(r), r.runCount)                                  // expect: aaaacc 2
+}
+// updatingTheWholeThingLeavesOneRun
+{
+  val r = of("abcdef")
+  print(r.runCount, "")
+  r.updateRange(0, r.size) { "z" }
+  println(dump(r), r.runCount)                                  // expect: 6 zzzzzz 1
+}
+// setTouchesOneCharacter, and a place outside is passed over.
+{
+  val r = of("aaaa")
+  r[1] = "b"
+  print(dump(r), "")
+  r[99] = "z"
+  r.set(-1, "z")
+  println(dump(r))                                              // expect: abaa abaa
+}
+
+// ---- all ----
+// allTestsEveryCharacterInTheRange
+{
+  val r = of("aaabbb")
+  println(r.all(0, 3) { it == "a" }, r.all(0, 4) { it == "a" }, r.all(3, 6) { it == "b" }, r.all(2, 2) { false })   // expect: true false true true
+}
+
+// ---- appendAll ----
+// appendAllJoinsTwoListsAndMergesAtTheSeam
+{
+  val a = of("aab")
+  a.appendAll(of("bcc"))
+  println(dump(a), a.runCount)                                  // expect: aabbcc 3
+}
+
+// ---- Under much editing, always as a plain list would be ----
+// manyRandomEditsStayConsistentWithAPlainList: a list of a value a character does the same; their sizes
+// are compared at every step, and at the end the values, and that no two runs side by side are alike.
+{
+  var seed = 42
+  fun next(n : int) : int {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    return seed / 65536 % n
+  }
+  val run = RunList<string>(".")
+  val plain : List<string> = []
+  var sizesWrong = 0
+  val kinds = ["a", "b", "c"]
+  for (step in 0 ..< 600) {
+    val k = next(4)
+    if (k == 0) {
+      val at = next(plain.size + 1)
+      val v = kinds[next(3)]
+      val n = 1 + next(4)
+      run.insert(at, v, n)
+      for (i in 0 ..< n) { plain.add(at, v) }
+    } else if (k == 1 and !plain.isEmpty()) {
+      val lo = next(plain.size)
+      val hi = Math.min(lo + 1 + next(3), plain.size)
+      run.removeRange(lo, hi)
+      plain.removeRange(lo, hi)
+    } else if (k == 2 and !plain.isEmpty()) {
+      val lo = next(plain.size)
+      val hi = Math.min(lo + 1 + next(5), plain.size)
+      val v = kinds[next(3)]
+      run.updateRange(lo, hi) { v }
+      for (i in lo ..< hi) { plain[i] = v }
+    } else if (k == 3) {
+      val v = kinds[next(3)]
+      run.append(v, 2)
+      plain.add(v)
+      plain.add(v)
+    }
+    if (plain.size != run.size) { sizesWrong += 1 }
+  }
+  val fewest = (0 ..< plain.size).count { it == 0 or plain[it] != plain[it - 1] }
+  println(sizesWrong, plain.join("") == dump(run), run.runCount == fewest, run.runCount < plain.size, plain.size > 300)   // expect: 0 true true true true
+}
+
+// ---- What JadeUI did not test ----
+// The runs of a stretch, cut to it; none of an empty one.
+{
+  val r = of("aabbbc")
+  println(r.runs(1, 5).map { "${it.first}-${it.second}${it.third}" }, r.runs(3, 3), r.runs().size)   // expect: ["1-2a", "2-5b"] [] 3
+}
+// Put in past the end goes at the end; before the start, at the start; nothing put in changes nothing.
+{
+  val r = of("ab")
+  r.insert(9, "c", 1)
+  r.insert(-4, "z", 1)
+  r.insert(1, "q", 0)
+  r.append("q", 0)
+  println(dump(r), r.runCount)                                  // expect: zabc 4
+}
+// Changing a stretch to what it was keeps one run, and the cursor of reads in order is right after edits.
+{
+  val r = of("aaabbb")
+  r.updateRange(0, 6) { it }
+  print(r.runCount, "")
+  print(r[5], r[0], "")
+  r.removeRange(0, 3)
+  println(r[0], r[2], r[3])                                     // expect: 2 b a b b .
+}
+// A slice is a list of its own, and put back where it came from gives the list it was.
+{
+  val r = of("aabbbcd")
+  val part = r.slice(1, 5)
+  print(dump(part), part.runCount, "")
+  r.removeRange(1, 5)
+  r.insertAll(1, part)
+  print(dump(r), r.runCount, "")
+  r.insertAll(99, of("dd"))
+  println(dump(r), r.runCount, "[" + dump(r.slice(3, 3)) + "]")   // expect: abbb 2 aabbbcd 4 aabbbcddd 4 []
+}

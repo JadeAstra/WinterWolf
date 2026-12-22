@@ -1,0 +1,122 @@
+// Pictures among words. Each is one character of a text (U+FFFC) that the text's model keeps a tag for,
+// `<img src="map.png" width="120">` say (SharedTextModel.objectTags); a program says how big each is and
+// draws it, for text fields, text areas, the cells of a sheet and documents alike.
+
+// What a program knows of the pictures among its words, each known by its tag. Without one a picture is
+// as big as its tag says, or 24 square, and drawn as a grey box.
+//
+//   class Photos : InlineObjects {
+//     override fun size(tag : string) : Size? => photoOf(tag)?.let { Size(it.width, it.height) }
+//     override fun paint(canvas : Canvas, tag : string, x : int, y : int, w : int, h : int) {
+//       canvas.draw(photoOf(tag)!!, x, y, w, h)
+//     }
+//   }
+//   field.inlineObjects = Photos()
+interface InlineObjects {
+  // A picture's own size; null where there is none to tell by (one that is missing).
+  fun size(tag : string) : Size?
+  // Draws it into the place `w` by `h` at (`x`, `y`).
+  fun paint(canvas : Canvas, tag : string, x : int, y : int, w : int, h : int)
+  // Its file's bytes, which a copy takes along so that another document can have it; null for none.
+  fun data(tag : string) : Bytes? => null
+  // The tag to put in for one that is pasted: for a picture of this document's the same one again, for
+  // another's one taken in from `data`.
+  fun adopt(tag : string, data : Bytes?) : string => tag
+  // The same with Paste Special: a picture of its own, so that changing the one leaves the other.
+  fun separate(tag : string, data : Bytes?) : string => tag
+  // A new picture from one that another program copied (a PNG's bytes): its tag; null to take none.
+  fun picture(bytes : Bytes) : string? => null
+}
+
+// How big pictures show, for a widget: what each tag says is read once.
+internal class ObjectBoxes {
+  private val said : Map<string, Pair<int?, int?>> = {:}
+
+  // The size the picture `tag` shows at: as its tag says, one side alone in the picture's own shape; or
+  // its own size; and no taller than `most`, in its shape.
+  fun of(tag : string, objects : InlineObjects?, most : int = int.maxValue) : Size {
+    val (w, h) = whole(tag, objects)
+    return h <= most or most <= 0 ? Size(w, h) : Size(Math.max(1, Math.round(w * most / h.toFloat()).toInt()), most)
+  }
+  private fun whole(tag : string, objects : InlineObjects?) : Pair<int, int> {
+    var known = said[tag]
+    if (known == null) {
+      val a = Html.attributes(tag)
+      known = side(a["width"]) to side(a["height"])
+      if (said.size >= 1000) { said.clear() }
+      said[tag] = known!!
+    }
+    val (w, h) = known!!
+    if (w != null and h != null) { return w!! to h!! }
+    val own = objects?.size(tag)
+    val nw = own != null and own!!.width > 0 and own!!.height > 0 ? own!!.width : 24
+    val nh = own != null and own!!.width > 0 and own!!.height > 0 ? own!!.height : 24
+    if (w != null) { return w!! to Math.max(1, Math.round(w!! * nh / nw.toFloat()).toInt()) }
+    if (h != null) { return Math.max(1, Math.round(h!! * nw / nh.toFloat()).toInt()) to h!! }
+    return nw to nh
+  }
+  // A side in pixels, "120" or "120px"; null for any other.
+  private fun side(text : string?) : int? {
+    val n = text?.trim()?.lower()?.removeSuffix("px")?.toFloatOrNull()
+    return n == null or !(n!! > 0.0 and n!! < 100000.0) ? null : Math.max(1, Math.round(n!!).toInt())
+  }
+
+  // Draws the pictures of a line laid out with their widths, its left end at `left`: each standing on the
+  // baseline, or as low as it must to have its top no higher than `top`. `sizes` where the line was laid
+  // out with others than their own.
+  fun paint(canvas : Canvas, line : MeasuredLine, tags : view List<string>, objects : InlineObjects?, left : int, baseY : int, top : int, most : int,
+            sizes : view List<Size>? = null) {
+    if (tags.isEmpty()) { return }
+    var at = line.text.indexOf(objectChar)
+    var k = 0
+    while (at >= 0 and k < tags.size) {
+      val s = sizes?.getOrNull(k) ?: of(tags[k], objects, most)
+      for (p in line.spans(at, at + 1)) {
+        val y = Math.max(baseY - s.height, top)
+        if (objects == null) { placeholderObject(canvas, left + p.left, y, s.width, s.height) } else { objects!!.paint(canvas, tags[k], left + p.left, y, s.width, s.height) }
+      }
+      k += 1
+      at = line.text.indexOf(objectChar, at + 1)
+    }
+  }
+}
+
+// What is selected in `model`, to copy, its pictures' files with it.
+internal fun copyOf(model : SharedTextModel, objects : InlineObjects?) : StyledText {
+  val s = model.styledSelection()
+  if (objects == null or s.objects.isEmpty()) { return s }
+  val data : Map<string, Bytes> = {:}
+  for (tag in s.objects) {
+    val bytes = data.keys.contains(tag) ? null : objects!!.data(tag)
+    if (bytes != null) { data[tag] = bytes!! }
+  }
+  return StyledText(s.text, s.runs, s.objects, data, s.picture)
+}
+
+// Puts what was copied in at the caret: its colours with it, and its pictures where `objects` knows what
+// to do with them; `separate` for Paste Special. In a text of one line a space stands for each line break, so that
+// the colours still fall on their characters.
+internal fun pasteInto(model : SharedTextModel, objects : InlineObjects?, separate : bool, oneLine : bool) {
+  val c = Jade.clipboard.paste()
+  if (c == null) { return }
+  if (c.text.isEmpty()) {
+    val alone = c.picture
+    val tag = alone == null ? null : objects?.picture(alone!!)
+    if (tag != null) { model.insertObject(tag!!) }
+    return
+  }
+  val text = oneLine ? c.text.replace('\n', ' ').replace('\r', ' ') : c.text
+  if (c.objects.isEmpty() or objects == null) {
+    model.insertStyled(text, c.runs)
+    return
+  }
+  model.insertRich(text, c.runs, c.objects.map { separate ? objects!!.separate(it, c.data[it]) : objects!!.adopt(it, c.data[it]) })
+}
+
+// A picture that nothing draws: a grey box, so that the text round it still reads.
+internal fun placeholderObject(canvas : Canvas, x : int, y : int, w : int, h : int) {
+  canvas.color = Color(0xE8, 0xE8, 0xE8)
+  canvas.fillRect(x, y, w, h)
+  canvas.color = Color(0xB0, 0xB0, 0xB0)
+  canvas.drawRect(x, y, w - 1, h - 1)
+}

@@ -245,6 +245,7 @@
 {"__jade.font", "*"},
 {"__jade.image", "*"},
 {"__jade.imageCard", "0"},
+{"__jade.images", "*"},
 {"__jade.line", "*"},
 {"__jade.lineWidth", "*"},
 {"__jade.nanos", ""},

@@ -603,12 +603,22 @@ class WindowHost : WindowHandle {
       showDueTip()
       changed = true
     }
+    if (running) {
+      for (w in home.waking.filter { it.at <= now }) {
+        home.waking.remove(w)
+        w.what.timeCame(now)
+        changed = true
+      }
+    }
     return changed
   }
 
   private fun blinking() : bool => windowFocused and ((focusedTextModel?.focused ?: false) or focusedAware != null) and Jade.caretBlinkTime > 0
   // How long the caret shows, then hides (Jade.caretBlinkTime), in nanoseconds.
   private fun blinkNanos() : int => Jade.caretBlinkTime * 1000000
+
+  // Something asked to be told of a time (Jade.wakeAt): the timer looked at again.
+  internal fun timeAsked() { armTimer(Native.nanoTime()) }
 
   // One timer, for whatever is due soonest; none when nothing is, and none in a hidden window.
   private fun armTimer(now : int) {
@@ -618,6 +628,7 @@ class WindowHost : WindowHandle {
     if (held is HoldRepeat) { next = now + holdFrameNs }
     if (blinking() and (next < 0 or nextBlinkAt < next)) { next = nextBlinkAt }
     if (tipDueAt >= 0 and (next < 0 or tipDueAt < next)) { next = tipDueAt }
+    for (w in home.waking) { if (next < 0 or w.at < next) { next = w.at } }
     timer?.cancel()
     timer = null
     if (next < 0) { return }
@@ -853,8 +864,9 @@ class WindowHost : WindowHandle {
     // A press on a drop-down's trigger opens its list below it, at least as wide as it.
     val dropdown = target?.component?.content
     if (left and target != null and dropdown is DropdownProvider and dropdown.isDropdownTrigger(x - target.offsetX, y - target.offsetY)) {
-      sc.openDropdownMenu(dropdown.dropdownItems, dropdown.dropdownSelected, target.offsetX, target.offsetY + target.component.bounds.height,
-                          target.component.bounds.width) { dropdown.dropdownChoose(it) }
+      val under = dropdown.dropdownPlace() ?: Rect(0, 0, target.component.bounds.width, target.component.bounds.height)
+      sc.openDropdownMenu(dropdown.dropdownItems, dropdown.dropdownSelected, target.offsetX + under.x, target.offsetY + under.y + under.height,
+                          under.width) { dropdown.dropdownChoose(it) }
       return
     }
     if (button == PointerButton.left) {

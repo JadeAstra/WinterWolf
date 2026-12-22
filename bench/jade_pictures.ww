@@ -1,0 +1,66 @@
+// Pictures (M10 part five) against the plan's target: a 12-megapixel photo opened, zoomed, adjusted and
+// flood-filled, each well within a second, and undo not keeping 2 GB. A made-up 4000 by 3000 photo (no two
+// rows alike, a black line down it for the fill to stop at) in the editor and the viewer, each in a hidden
+// window of 1200 by 800; each step followed by a frame. Times in milliseconds, the middle of those repeated
+// and the slowest (plans/M10-speed.html).
+import Jade.*
+val opener = HiddenWindowOpener()
+Jade.windowOpener = opener
+val photo = Image(4000, 3000)
+photo.editPixels { g -> for (y in 0 ..< 3000) { for (x in 0 ..< 4000) { g[x, y] = Color((x / 16 + (x * 7 ^ y * 3) % 9) & 255, (y / 12 + (x ^ y) % 7) & 255, ((x + y) / 28) & 255) } } }
+for (y in 0 ..< 3000) { photo[2500, y] = Color.black }
+fun time(what : string, times : int, f : () -> unit) {
+  val each : List<float> = []
+  for (i in 0 ..< times) { val s = clock(); f(); each.add((clock() - s).toFloat() * 1000) }
+  each.sort()
+  println(what.padEnd(44), "${Math.round(each[each.size / 2] * 10) / 10.0} ms", times > 1 ? "worst ${Math.round(each[^1] * 10) / 10.0}" : "")
+}
+fun h() : WindowHost => opener.opened[^1] as WindowHost
+var ed : PictureEditor? = null
+time("opened in the editor and drawn", 1) {
+  ed = PictureEditor(PictureEdit(photo))
+  Window(ed!!.component, "p", 1200, 800, exitOnClose = false).show()
+  h().frame()
+}
+val e = ed!!
+time("viewer opened and drawn", 1) {
+  val v = PictureViewer(PictureInfo("p", photo, "PNG", 5, 1))
+  Window(v.component, "p", 1200, 800, exitOnClose = false).show()
+  h().frame()
+}
+val host = opener.opened[0] as WindowHost
+time("zoomed a step and drawn", 12) { e.canvas.zoomStep(1); host.frame() }
+e.canvas.fitToView()
+host.frame()
+var n = 0
+fun over(x : int, y : int) { val v = e.canvas.toView(x.toFloat(), y.toFloat()); e.focusTarget.dispatch(Event.Hover(v.x, v.y)) }
+e.width = 16.0
+time("pen: pointer moved, its dot shown", 40) { n += 1; over(500 + n * 20, 900); host.frame() }
+val v0 = e.canvas.toView(300.0, 300.0)
+e.focusTarget.dispatch(Event.Click(v0.x, v0.y))
+time("pen: a stroke drawn on by a move", 60) { n += 1; val v = e.canvas.toView(300.0 + n * 25, 300.0 + n * 9); e.focusTarget.dispatch(Event.Drag(v.x, v.y)); host.frame() }
+e.focusTarget.dispatch(Event.Release(v0.x, v0.y))
+fun kept(after : string) {        // a step is counted once it is over
+  e.edit.checkpoint()
+  println("undo keeps, after $after", Math.round(e.edit.undoSize / 104857.6) / 10.0, "MB")
+}
+kept("the stroke")
+time("undone", 1) { e.undo(); host.frame() }
+e.setAdjust(20, 10, 0)
+time("brightness: a slider moved, shown", 5) { n += 1; e.setAdjust(n % 50, 10, 0); host.frame() }
+time("brightness applied", 1) { e.applyAdjust(); host.frame() }
+kept("the whole picture changed")
+time("undone", 1) { e.undo(); host.frame() }
+e.setAdjust(0, 0, 0)
+e.tool = EditTool.fill
+time("fill: pointer in, what it takes shown", 1) { over(600, 600); host.frame() }
+time("fill: pointer moved inside it", 10) { n += 1; over(600 + n, 600); host.frame() }
+time("filled", 1) { val v = e.canvas.toView(600.0, 600.0); e.focusTarget.dispatch(Event.Click(v.x, v.y)); host.frame() }
+time("undone", 1) { e.undo(); host.frame() }
+time("turned a quarter", 1) { e.edit.rotate(true); host.frame() }
+e.undo()
+e.tool = EditTool.select
+e.edit.select(Rect(500, 500, 1500, 1200))
+time("selection lifted and moved", 1) { e.edit.moveFloating { cx += 20.0 }; host.frame() }
+time("selection moved on", 10) { e.edit.moveFloating { cx += 20.0 }; host.frame() }
+time("selection moved on, turned", 5) { e.edit.moveFloating { angle += 0.1 }; host.frame() }

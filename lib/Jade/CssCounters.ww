@@ -1,0 +1,206 @@
+// CSS's counters, and the text `content` makes, in the order of the page. A page laid out in
+// pieces takes them all through one of these, so that the fourth section is numbered 4 and not as
+// the first of its piece. (JadeUI: CssCounters.kt.)
+//
+//   val counters = CssCounters()
+//   counters.enter({"counter-increment": "section"})
+//   println(counters.content("counter(section) \". \""))                 // 1.
+
+// What laying out an element of a page and all in it does to the counters, in order: kept, it can
+// be done again without asking the sheet again (CssCounters.run).
+class CountPlan {
+  // A style's counter properties; null where an element is entered or left.
+  internal val steps : List<view Map<string, string>?> = []
+  internal val opens : List<bool> = []
+}
+
+class CssCounters {
+  // Each counter's values, the outermost first: a list in a list that begins its counter again has
+  // its own, until it ends. With each, how deep it began.
+  private val all : Map<string, List<Pair<int, int>>> = {:}
+  private var depth = 0
+
+  fun init(start : view Map<string, int> = {:}) {
+    for ((name, value) in start) { all[name] = [0 to value] }
+  }
+
+  // A counter's value now, 0 for one there is none of.
+  fun value(name : string) : int => all[name]?.lastOrNull()?.second ?: 0
+  // Every counter's, to begin a piece laid out by itself from.
+  fun snapshot() : Map<string, int> {
+    val out : Map<string, int> = {:}
+    for ((name, values) in all) { if (values.isNotEmpty()) { out[name] = values.last().second } }
+    return out
+  }
+
+  // Does what a style says to the counters: counter-reset, counter-increment, counter-set. It is
+  // the style of an element, or of its ::before or ::after.
+  fun enter(style : view Map<string, string>) {
+    for ((name, n) in pairs(style["counter-reset"], 0)) {
+      val values = all.getOrPut(name) { [] }
+      if (values.isNotEmpty() and values.last().first >= depth) { values.removeLast() }
+      values.add(depth to n)
+    }
+    for ((name, n) in pairs(style["counter-increment"], 1)) { set(name, value(name) + n) }
+    for ((name, n) in pairs(style["counter-set"], 0)) { set(name, n) }
+  }
+  private fun set(name : string, n : int) {
+    val values = all.getOrPut(name) { [] }
+    if (values.isEmpty()) { values.add(depth to n) } else { values[values.size - 1] = values.last().first to n }
+  }
+  // Before what is in an element, and after it: a counter begun in between ends with it.
+  fun open() { depth += 1 }
+  fun close() {
+    for (values in all.values) {
+      while (values.isNotEmpty() and values.last().first >= depth and depth > 0) { values.removeLast() }
+    }
+    depth = Math.max(0, depth - 1)
+  }
+
+  private fun pairs(text : string?, otherwise : int) : List<Pair<string, int>> {
+    val out : List<Pair<string, int>> = []
+    if (text == null) { return out }
+    val words = CssValues.words(text)
+    var i = 0
+    while (i < words.size) {
+      val n = i + 1 < words.size ? words[i + 1].toIntOrNull() : null
+      if (words[i] != "none") { out.add(words[i] to (n ?: otherwise)) }
+      i += n == null ? 1 : 2
+    }
+    return out
+  }
+
+  // The text a `content` makes: its strings, counter() and counters() in their list style, attr()
+  // of `attributes`, and quotes. Null for none.
+  fun content(text : string?, attributes : view Map<string, string> = {:}) : string? {
+    if (text == null) { return null }
+    val out = StringBuilder()
+    for (word in CssValues.words(spaced(text))) {
+      if (word == "/") { break }         // what comes after is for those who cannot see it
+      val lower = word.lower()
+      if (word[0] == '"' or word[0] == '\'') {
+        if (word.size > 1 and word.endsWith(word[0].toString())) { out.append(CssValues.unquoted(word).replace("\n", " ")) }
+      } else if (lower == "open-quote") {
+        out.append("“")
+      } else if (lower == "close-quote") {
+        out.append("”")
+      } else if (word.endsWith(")") and word.contains("(")) {
+        val open = word.indexOf('(')
+        val given = CssValues.list(word[open + 1 ..< word.size - 1])
+        val what = lower[..< open]
+        if (given.isEmpty()) { continue }
+        if (what == "attr") { out.append(attributes[given[0]] ?: "") }
+        if (what == "counter") { out.append(CssCounters.format(value(given[0]), given.getOrNull(1) ?: "decimal")) }
+        if (what == "counters") {
+          val style = given.getOrNull(2) ?: "decimal"
+          val values = all[given[0]] ?: []
+          out.append((values.isEmpty() ? [0] : values.map { it.second }).map { CssCounters.format(it, style) }.join(CssValues.unquoted(given.getOrNull(1) ?: "")))
+        }
+      }
+    }
+    return out.isEmpty() ? null : out.toString()
+  }
+  // With a space round each string and after each ), where a value may leave them out.
+  private fun spaced(text : string) : string {
+    val out = StringBuilder()
+    var i = 0
+    while (i < text.size) {
+      val c = text[i]
+      val end = c == '"' or c == '\'' ? Css.quoted(text, i) : (c == '(' ? Math.min(Css.closing(text, i) + 1, text.size) : 0)
+      if (end == 0) {
+        out.append(c)
+        i += 1
+        continue
+      }
+      if (c != '(') { out.append(" ") }
+      out.append(text[i ..< end]).append(" ")
+      i = end
+    }
+    return out.toString()
+  }
+
+  // Goes through an element of a page and all in it as the page counts: each one's own style, its
+  // ::before's, what is in it, its ::after's. `parent` is what it is in, for `section > h2`.
+  fun walk(element : HtmlElement, sheet : StyleSheet, parent : CssElement? = null) => run(CssCounters.plan(element, sheet, parent))
+  fun run(plan : view CountPlan) {
+    for (i in 0 ..< plan.steps.size) {
+      val style = plan.steps[i]
+      if (style != null) { enter(style!!) } else if (plan.opens[i]) { open() } else { close() }
+    }
+  }
+
+  static {
+    // What `walk` does, to be done again and again: nothing in it depends on the counters.
+    fun plan(element : HtmlElement, sheet : StyleSheet, parent : CssElement? = null, index : int = 0, siblings : int = 0) : CountPlan {
+      val plan = CountPlan()
+      add(plan, CssElement.of(element, parent, index, siblings), element, sheet)
+      return plan
+    }
+    private fun add(plan : CountPlan, at : CssElement, element : HtmlElement, sheet : StyleSheet) {
+      step(plan, sheet.computed(at, inline = element.attributes["style"]))
+      val from = plan.steps.size
+      plan.steps.add(null)
+      plan.opens.add(true)
+      if (sheet.hasPseudo) { step(plan, sheet.computed(at, pseudo = "before")) }
+      val inside = element.children.filter { it is HtmlElement }
+      var last : CssElement? = null
+      for (i in 0 ..< inside.size) {
+        val child = inside[i] as HtmlElement
+        last = CssElement.of(child, at, i + 1, inside.size, last)
+        add(plan, last!!, child, sheet)
+      }
+      if (sheet.hasPseudo) { step(plan, sheet.computed(at, pseudo = "after")) }
+      if (plan.steps.size == from + 1) {
+        // Nothing in it counts.
+        plan.steps.removeLast()
+        plan.opens.removeLast()
+        return
+      }
+      plan.steps.add(null)
+      plan.opens.add(false)
+    }
+    private fun step(plan : CountPlan, style : Map<string, string>) {
+      if (style["counter-reset"] == null and style["counter-increment"] == null and style["counter-set"] == null) { return }
+      plan.steps.add(style)
+      plan.opens.add(false)
+    }
+
+    // A number in a list style: decimal, lower-alpha, upper-roman and the others of these. One the
+    // style has no writing for is in decimal, as in a browser.
+    fun format(n : int, style : string) : string {
+      when (style.lower()) {
+        "none" -> { return "" }
+        "decimal-leading-zero" -> { return n >= 0 and n < 10 ? "0$n" : (n < 0 and n > -10 ? "-0${-n}" : "$n") }
+        "lower-alpha", "lower-latin" -> { return alpha(n).lower() }
+        "upper-alpha", "upper-latin" -> { return alpha(n) }
+        "lower-roman" -> { return roman(n).lower() }
+        "upper-roman" -> { return roman(n) }
+        else -> { return "$n" }
+      }
+    }
+    private fun alpha(n : int) : string {
+      if (n < 1) { return "$n" }
+      var left = n
+      var out = ""
+      while (left > 0) {
+        left -= 1
+        out = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"[left % 26].toString() + out
+        left /= 26
+      }
+      return out
+    }
+    private val romans = [1000 to "M", 900 to "CM", 500 to "D", 400 to "CD", 100 to "C", 90 to "XC", 50 to "L", 40 to "XL", 10 to "X", 9 to "IX", 5 to "V", 4 to "IV", 1 to "I"]
+    private fun roman(n : int) : string {
+      if (n < 1 or n > 3999) { return "$n" }
+      var left = n
+      val out = StringBuilder()
+      for ((value, letters) in romans) {
+        while (left >= value) {
+          out.append(letters)
+          left -= value
+        }
+      }
+      return out.toString()
+    }
+  }
+}

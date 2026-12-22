@@ -1,0 +1,495 @@
+// CSS: the cascade, its values, its counters and a page's theme (Css, CssValues, CssCounters,
+// DocTheme). JadeUI's CssTest, CssIndexTest, CssValuesTest, CssCountersTest and DocThemeTest,
+// carried over with their names (what those of counters ask of a document comes with DocView);
+// then what they did not test, and its faults.
+import Jade.*
+
+// Quick (WW_TEST_QUICK=1, under GC stress, where the whole of it takes many minutes): shorter.
+val quick = Program.environment["WW_TEST_QUICK"] == "1"
+val failed = []
+var checks = 0
+fun same(what : string, got : any?, want : any?) {
+  checks += 1
+  if (!(got == want)) { failed.add("$what: got $got, wanted $want") }
+}
+fun yes(what : string, condition : bool) {
+  checks += 1
+  if (!condition) { failed.add(what) }
+}
+fun near(what : string, got : float?, want : float) { yes("$what: got $got, wanted $want", got != null and Math.abs(got!! - want) < 1e-6) }
+fun of(sheet : StyleSheet, element : CssElement, name : string) : string? => sheet.computed(element)[name]
+fun el(tag : string, id : string? = null, classes : List<string> = [], parent : CssElement? = null, attributes : Map<string, string> = {:}, index : int = 0,
+       siblings : int = 0, previous : CssElement? = null) : CssElement => CssElement(tag, id, classes, parent, attributes, index, siblings, previous)
+fun refused(what : () -> any?) : bool {
+  try { what() } catch (e : IllegalArgumentException) { return true }
+  return false
+}
+
+// ---- CssTest ----
+
+{
+  val ss = Css.parse("p { color: black } .box { color: red } #x { color: blue }")
+  same("tagClassIdSelectorsMatch", [of(ss, el("p"), "color"), of(ss, el("div", classes = ["box"]), "color"), of(ss, el("div", id = "x"), "color"), of(ss, el("span"), "color")],
+       ["black", "red", "blue", null])
+}
+{
+  val ss = Css.parse("#a { color: id } .c { color: cls } div { color: tag }")
+  same("specificityWinsOverSourceOrder", of(ss, el("div", "a", ["c"]), "color"), "id")
+  same("ButOrderBreaksTies", of(Css.parse(".c { color: first } .c { color: second }"), el("div", classes = ["c"]), "color"), "second")
+}
+{
+  val ss = Css.parse("nav a { color: navlink } main > p { color: mainpara }")
+  val main = el("main")
+  same("descendantAndChildCombinators", [of(ss, el("a", parent = el("ul", parent = el("nav"))), "color"), of(ss, el("p", parent = main), "color"),
+                                         of(ss, el("p", parent = el("section", parent = main)), "color")], ["navlink", "mainpara", null])
+}
+{
+  val ss = Css.parse("pre.code { background: codebg }")
+  same("compoundSelectorRequiresAllParts", [of(ss, el("pre", classes = ["code"]), "background"), of(ss, el("pre"), "background"), of(ss, el("div", classes = ["code"]), "background")],
+       ["codebg", null, null])
+}
+{
+  val css = ":root { --bg: #ffffff; --fg: #111 }@media (prefers-color-scheme: dark) { :root { --bg: #15171a } }body { background: var(--bg); color: var(--fg) }"
+  same("rootVarsResolve", of(Css.parse(css), el("body"), "background"), "#ffffff")
+  same("AndDarkMediaOverrides", [of(Css.parse(css, dark = true), el("body"), "background"), of(Css.parse(css, dark = true), el("body"), "color")], ["#15171a", "#111"])
+}
+same("varFallbackUsedWhenUndefined", of(Css.parse("p { color: var(--missing, #abc) }"), el("p"), "color"), "#abc")
+{
+  val out = {"--fg": "#123456"}
+  same("seedVarsSupplyRootVariablesFromOutsideTheSheet", [of(Css.parse("p { color: var(--fg) }", variables = out), el("p"), "color"),
+       of(Css.parse(":root { --fg: #abcdef } p { color: var(--fg) }", variables = out), el("p"), "color")], ["#123456", "#abcdef"])
+}
+{
+  val ss = Css.parse("a { color: #fff } a:hover { color: #f00; background: #222 }")
+  val a = el("a")
+  same("hoverRulesApplyOnlyWhenHovered", [of(ss, a, "color"), of(ss, a, "background")], ["#fff", null])
+  a.hovered = true
+  same("hovered", [of(ss, a, "color"), of(ss, a, "background")], ["#f00", "#222"])
+}
+{
+  val ss = Css.parse("body { color: green; font-weight: bold; background: white } p { background: yellow }")
+  val p = ss.computed(el("p", parent = el("body")), ss.computed(el("body")))
+  same("inheritablePropertiesFlowDownUnlessOverridden", [p["color"], p["font-weight"], p["background"]], ["green", "bold", "yellow"])
+  same("the rest does not", ss.computed(el("b"), ss.computed(el("body")))["background"], null)
+}
+{
+  val css = "p { color: black } @media (max-width: 700px) { p { color: red } } @media (min-width: 1000px) { p { color: blue } }"
+  same("widthQueriesHoldAgainstTheViewportWidth", [600, 800, 1200, null, 700, 1000].map { of(Css.parse(css, width = it), el("p"), "color") },
+       ["red", "black", "blue", "black", "red", "blue"])
+}
+{
+  fun colour(query : string, w : int = 800, dark : bool = false) : string? =>
+    of(Css.parse("p { color: black } @media $query { p { color: red } }", dark = dark, width = w), el("p"), "color")
+  same("mediaTypesAndCombinations", [colour("screen"), colour("all"), colour("print"), colour("screen and (max-width: 50em)"), colour("screen and (max-width: 40em)"),
+       colour("not print"), colour("print, (min-width: 500px)"), colour("(prefers-color-scheme: dark) and (min-width: 500px)", dark = true), colour("(hover: hover)")],
+       ["red", "red", "black", "red", "black", "red", "red", "red", "black"])
+  same("others of these", [colour("(prefers-color-scheme: light)"), colour("(prefers-color-scheme: light)", dark = true), colour("(width: 800px)"), colour("(width: 799px)"),
+       colour("only screen"), colour("(orientation: landscape)"), colour("(orientation: portrait)"), colour("not (min-width: 900px)"), colour("(min-width: wide)"), colour("")],
+       ["red", "black", "red", "black", "red", "red", "black", "red", "black", "red"])
+}
+{
+  val ss = Css.parse("@media (max-width: 700px) { p { color: red } }", width = 900)
+  same("sameMediaAtTellsWhetherAWidthChangeMatters", [ss.sameAt(900, 750), ss.sameAt(900, 650), Css.parse("p { color: red }").sameAt(900, 300), ss.sameAt(null, 600)],
+       [true, false, true, false])
+}
+{
+  val ss = Css.parse("nav { display: none } nav:target { display: block } #toc:target { color: red }")
+  val nav = el("nav", "toc")
+  same("targetAppliesOnlyToTheTargetedElement", of(ss, nav, "display"), "none")
+  nav.target = true
+  same("the target", [of(ss, nav, "display"), of(ss, nav, "color"), of(ss, el("nav", "other"), "color")], ["block", "red", null])
+}
+{
+  val ss = Css.parse("h1, h2 { color: red } #x, p { color: group } .c { color: cls }")
+  same("aGroupSelectorAppliesToEachMemberAtItsOwnSpecificity", [of(ss, el("h1"), "color"), of(ss, el("h2"), "color"), of(ss, el("h3"), "color"),
+       of(ss, el("p", classes = ["c"]), "color"), of(ss, el("div", "x", ["c"]), "color")], ["red", "red", null, "cls", "group"])
+}
+{
+  val ss = Css.parse("p { margin: 4px } * { margin: 0; color: grey }")
+  same("theUniversalSelectorMatchesEverythingAtZeroSpecificity", [of(ss, el("span"), "color"), of(ss, el("span"), "margin"), of(ss, el("p"), "margin")], ["grey", "0", "4px"])
+}
+{
+  val a = el("a", attributes = {"href": "#overview", "lang": "en-GB", "rel": "next prev"})
+  fun m(selector : string) : bool => Css.selectors(selector)[0].matches(a)
+  same("attributeSelectorsMatchTheirOperators", ["a[href]", "a[href^=\"#\"]", "a[href^=\"http\"]", "[href\$=view]", "[href*='verv']", "[rel~=prev]", "[rel~=pre]", "[lang|=en]",
+       "[href=\"#OVERVIEW\" i]", "[href=\"#OVERVIEW\"]", "[title]", "[lang|=e]", "[ href = '#overview' s ]", "[href^='']", "[href*='']", "[href\$='']", "[rel~='']"].map { m(it) },
+       [true, true, false, true, true, true, false, true, true, false, false, false, true, false, false, false, false])
+  yes("class is an attribute", Css.selectors("[class~=b]")[0].matches(el("p", classes = ["a", "b"])) and Css.selectors("[id=x]")[0].matches(el("p", "x")))
+  val ss = Css.parse("nav a[href^=\"#\"] { color: red } a { color: blue }")
+  same("in the cascade", [of(ss, el("a", attributes = {"href": "#x"}, parent = el("nav")), "color"), of(ss, el("a", attributes = {"href": "/x"}, parent = el("nav")), "color")], ["red", "blue"])
+}
+{
+  val ul = el("ul")
+  val first = el("li", classes = ["a"], parent = ul)
+  val second = el("li", parent = ul, previous = first)
+  val third = el("li", classes = ["c"], parent = ul, previous = second)
+  fun m(selector : string, e : CssElement) : bool => Css.selectors(selector).any { it.matches(e) }
+  same("siblingCombinatorsAndNotMatch", [m("li.a + li", second), m("li.a + li", third), m("li.a ~ li", third), m("li.c ~ li", first), m("li:not(.a)", second), m("li:not(.a, .c)", third),
+       m("ul > li.c, p", third), m(":root", ul), m(":root", first), m("ul>li.a+li", second), m("li.a ~ li ~ li", third), m("li.a ~ li ~ li", second)],
+       [true, false, true, false, true, false, true, true, false, true, true, false])
+  same("not counts its argument", ["li:not(#x.y)", "a.b#c[d]:hover", "*", "li:first-child a", ":root", ":not(p, .a)"].map { Css.selectors(it)[0].weight }, [1001001, 1003001, 0, 1002, 1000, 1000])
+}
+same("querySelectorsRejectWhatTheyCannotRead", ["", "a,", "a[", "a[href", "a:focus", "a::first-line", "a >", ">", "a..b", "[x^]", "a:not(", "a:nth-child(x)", "a::before b", "a:", "a)", "[x='1]", "a:is(b)", "#", "a & b"]
+     .filter { bad -> !refused { Css.selectors(bad) } }, [])
+{
+  val ss = Css.parse("a:focus { color: red } a { color: blue } a[x=\"1,2\"], b { color: green }")
+  same("where the cascade passes over", [of(ss, el("a"), "color"), of(ss, el("b"), "color")], ["blue", "green"])
+}
+
+// ---- CssIndexTest ----
+
+{
+  val sheet = Css.parse("""
+    :root { --c: #123456 }
+    * { box-sizing: border-box }
+    p { margin: 4px; color: var(--c) }
+    P.lead { font-weight: bold }
+    .note { padding: 2px }
+    .note.wide { width: 90% }
+    #main { max-width: 800px }
+    div#main > p { margin: 0 }
+    ul li { list-style: square }
+    li + li { border-top: 1px solid }
+    li ~ li { color: red }
+    li:first-child { font-style: italic }
+    li:nth-child(2n+1) { background: #eee }
+    a[href^="#"] { text-decoration: none }
+    a:hover { color: blue }
+    :not(.note) > span { color: green }
+    .toc a::before { content: "> " }
+    h2::after { content: "" }
+    section .note p { font-size: 12px }
+    [data-x] { outline: 1px dotted }
+    :target { background: yellow }
+    p, .note p, #main p, #main .note p { letter-spacing: 1px }
+    .note p { letter-spacing: 2px; color: teal !important }
+    """)
+  // The style by asking every selector there is.
+  fun byAll(e : CssElement, pseudo : string?) : Map<string, string> {
+    val found = []
+    for (rule in sheet.rules) {
+      val weights = rule.selectors.filter { it.pseudo == pseudo and it.matches(e) }.map { it.weight }
+      if (weights.isNotEmpty()) { found.add([weights.maxOrNull()!!, found.size, rule]) }
+    }
+    val sorted = found.sortedWith { a, b -> a[0] != b[0] ? a[0] - b[0] : a[1] - b[1] }
+    val out = {:}
+    for (one in sorted) { for ((name, value) in (one[2] as CssRule).style) { out[name] = value } }
+    for (one in sorted) { for (name in (one[2] as CssRule).important) { out[name] = (one[2] as CssRule).style[name]!! } }
+    for (name in out.keys.toList()) { out[name] = sheet.resolve(out[name]) }
+    return out
+  }
+  var seed = 3
+  fun some(n : int) : int {
+    seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+    return (seed >> 8) % n
+  }
+  val tags = ["p", "P", "div", "li", "a", "span", "h2", "section", "ul"]
+  var compared = 0
+  var different = 0
+  for (round in 0 ..< (quick ? 3 : 500)) {
+    var parent : CssElement? = null
+    var previous : CssElement? = null
+    for (deep in 0 ..< 1 + some(4)) {
+      val e = CssElement(tags[some(tags.size)], some(5) == 0 ? "main" : null, ["note", "wide", "lead", "toc", "x"].filter { some(4) == 0 }, parent,
+                         some(2) == 0 ? {"href": "#a", "data-x": "1"} : {:}, 1 + some(3), 4, deep > 0 and some(2) == 0 ? previous : null)
+      e.target = some(10) == 0
+      for (hovered in [false, true]) {
+        e.hovered = hovered
+        for (pseudo in [null, "before", "after"]) {
+          compared += 1
+          if (sheet.computed(e, pseudo = pseudo) != byAll(e, pseudo)) { different += 1 }
+        }
+      }
+      previous = e
+      parent = e
+    }
+  }
+  same("theIndexGivesWhatTryingEverySelectorGives", [different, compared > (quick ? 10 : 700)], [0, true])
+}
+
+// ---- CssValuesTest ----
+
+val u = CssUnits(10, 16, 1000)
+{
+  same("lengthsInTheirUnits", ["12px", "2em", "1.5rem", "12pt", "10vw", "0", "auto", "12"].map { CssValues.length(it, u) }, [12.0, 20.0, 24.0, 16.0, 100.0, 0.0, null, null])
+  same("of something", ["25%", "calc(100% - 20px)", "calc(2 * 2em)"].map { CssValues.length(it, u, 200) }, [50.0, 180.0, 40.0])
+  same("fontSizesByKeywordAndRelativeToTheParent", [CssValues.fontSize("1.5em", 16), CssValues.fontSize("50%", 16), CssValues.fontSize("2rem", 20), CssValues.fontSize("small", 20)], [24.0, 8.0, 32.0, 13.0])
+  same("sidesFromShorthandAndLonghands", CssValues.sides({"margin": "1em auto", "margin-bottom": "4px"}, "margin", u, 100), CssSides(10.0, null, 4.0, null))
+}
+{
+  val red = Color(255, 0, 0)
+  same("bordersInAnyOrderWithLonghandsOnTop", CssValues.border({"border": "#ff0000 dashed 2px", "border-top-width": "5px"}, "top", u, Color.black), CssBorder(5.0, "dashed", red))
+  yes("a width with no style draws nothing", !CssValues.border({"border-width": "3px"}, "left", u, Color.black).shown)
+  same("currentColor", CssValues.border({"border-bottom": "1px solid"}, "bottom", u, Color.blue).color, Color.blue)
+}
+{
+  val g = CssValues.gradient("linear-gradient(45deg, #ff007f, #ff9500 80%)")!!
+  same("gradients", [g.angle, g.stops, g.repeating], [45.0, [CssStop(Color(0xFF007F)), CssStop(Color(0xFF9500), 0.8)], false])
+  same("ShadowsAndTracks", CssValues.shadows("0 2px 4px rgba(0,0,0,0.5)", u, Color.black), [CssShadow(0.0, 2.0, 4.0, Color(0, 0, 0, 128))])
+  yes("tracks", CssValues.tracks("200px repeat(2, 1fr) minmax(100px, auto)", u, 800).size == 4 and CssValues.tracks("repeat(auto-fit, minmax(300px, 1fr))", u, 800)[0] is CssRepeatTrack)
+}
+same("coloursWithAlphaAndHsl", ["rgba(255, 255, 255, 0.1)", "rgb(0 0 0 / 50%)", "hsl(0, 100%, 50%)", "hsla(120, 100%, 25%, 0.25)"].map { DocTheme.color(it) },
+     [Color(255, 255, 255, 26), Color(0, 0, 0, 128), Color(255, 0, 0), Color(0, 128, 0, 64)])
+{
+  val sheet = Css.parse("li:first-child { color: red } li:nth-child(2n) { color: blue } li:last-child { font-weight: bold } li:nth-child( -n + 1 ) { x: y }")
+  fun li(i : int) : Map<string, string> => sheet.computed(el("li", index = i, siblings = 3))
+  same("structuralSelectorsMatchByPosition", [li(1), li(2), li(3), li(0)], [{"color": "red", "x": "y"}, {"color": "blue"}, {"font-weight": "bold"}, {:}])
+  fun which(selector : string) : List<int> => (1 .. 7).filter { Css.selectors(selector)[0].matches(el("li", index = it, siblings = 7)) }.toList()
+  same("places", ["odd", "even", "3", "2n+1", "3n - 1", "-n+3", "n", "n+5", "-2n+5", "0n+2", "+3n"].map { which(":nth-child($it)") },
+       [[1, 3, 5, 7], [2, 4, 6], [3], [1, 3, 5, 7], [2, 5], [1, 2, 3], [1, 2, 3, 4, 5, 6, 7], [5, 6, 7], [1, 3, 5], [2], [3, 6]])
+  same("from the end", [which(":nth-last-child(2)"), which(":only-child"), Css.selectors(":only-child")[0].matches(el("li", index = 1, siblings = 1))], [[6], [], true])
+}
+
+// ---- CssCountersTest ----
+
+{
+  val c = CssCounters({"sec": 3})
+  same("contentStringsCountersAndAttrs", [c.content("counter(sec) \" · \""), CssCounters({"x": 4}).content("counter(x, lower-roman) \".\""), c.content("\"see \" attr(title)", {"title": "Map"}),
+       c.content("open-quote \"q\" close-quote"), c.content("none"), c.content("normal"), c.content(null), c.content("\"\"")], ["3 · ", "iv.", "see Map", "“q”", null, null, null, null])
+  val sheet = Css.parse("main { counter-reset: sec } section > h2::before { counter-increment: sec; content: counter(sec) }")
+  val counted = CssCounters()
+  counted.walk(Html.parse("<main><section><h2>A</h2></section><section><h2>B</h2></section></main>"), sheet)
+  same("resetsIncrementsAndAWalk", [counted.value("sec"), counted.snapshot()], [2, {"sec": 2}])
+}
+
+// ---- DocThemeTest ----
+
+{
+  val doc = """<html><head><style>
+      :root { --bg: #ffffff; --fg: #111 }
+      @media (prefers-color-scheme: dark) { :root { --bg: #15171a } }
+    </style></head><body>hi</body></html>"""
+  same("extractsRootVarsAndAppliesDarkOverride", [DocTheme.forDocument(doc, false), DocTheme.forDocument(doc, true)], [{"--bg": "#ffffff", "--fg": "#111"}, {"--bg": "#15171a", "--fg": "#111"}])
+  same("treatsBareCssWithoutStyleTagsAsCss", DocTheme.forDocument(":root { --accent: #0fa47f }", false)["--accent"], "#0fa47f")
+  same("parsesColourForms", ["#f00", "#0fa47f", "green", "rgb(10, 20, 30)", "transparent", null].map { DocTheme.color(it) }, [Color(255, 0, 0), Color(0x0FA47F), Color(0, 128, 0), Color(10, 20, 30), null, null])
+}
+
+// ---- JadeUI's faults, and what it did not test ----
+
+same("after an @import", of(Css.parse("@charset \"utf-8\"; @import url(a;b.css); @import 'x{y'; p { color: red } @font-face { src: url(x) } @keyframes a { from { x: y } } b { color: blue }"), el("p"), "color"), "red")
+same("and after a block passed over", of(Css.parse("@font-face { src: url(x) } @keyframes a { from { x: y } } b { color: blue }"), el("b"), "color"), "blue")
+{
+  // A :hover says as much as a class: a.x after it does not undo it.
+  val a = el("a", classes = ["x"])
+  a.hovered = true
+  same("hover counts", of(Css.parse("a.x:hover { color: hovered } a.x { color: plain }"), a, "color"), "hovered")
+  same("what is in what is hovered", of(Css.parse("a:hover b { color: red }"), el("b", parent = a), "color"), "red")
+}
+{
+  // --names are handed down, from wherever they are given.
+  val ss = Css.parse(":root { --c: red; --w: var(--c) } .dark { --c: white } p { color: var(--c); background: var(--w) } i { color: var(--none) } u { margin: var(--none) }")
+  val dark = ss.computed(el("div", classes = ["dark"], parent = el("html")))
+  val p = el("p", parent = el("div"))
+  same("from another than the root", [ss.computed(p, dark)["color"], ss.computed(p, dark)["background"], of(ss, p, "color")], ["white", "red", "red"])
+  same("one there is none of", [ss.computed(el("i"), {"color": "green"})["color"], of(ss, el("i"), "color"), of(ss, el("u"), "margin")], ["green", null, null])
+  same("the root itself is styled", of(Css.parse(":root { font-size: 18px; --a: 1 } html { color: red }"), el("html"), "font-size"), "18px")
+  same("another's --names are not the page's", Css.parse(".x { --a: 1 } html.y { --b: 2 } * { --c: 3 }").variables, {"--c": "3"})
+  same("a colour in it", [of(Css.parse("p { color: var(--x, rgb(1, 2, 3)) }"), el("p"), "color"), of(Css.parse("p { color: var(--x, var(--y, blue)) }"), el("p"), "color"),
+       of(Css.parse(":root { --a: 1px } p { margin: var(--a) calc(var(--a) * 2) var( --a )}"), el("p"), "margin")], ["rgb(1, 2, 3)", "blue", "1px calc(1px * 2) 1px"])
+  // JadeUI ran out of stack.
+  same("one that names itself", [of(Css.parse(":root { --a: var(--a) } p { color: var(--a) }"), el("p"), "color"), of(Css.parse(":root { --a: var(--b); --b: var(--a) } p { color: var(--b, red) }"), el("p"), "color")], [null, null])
+  val steps = quick ? 3 : 19
+  var bomb = ":root { --a0: ${"0123456789".repeat(quick ? 1000 : 1)};"
+  for (i in 1 .. steps) { bomb += "--a$i: var(--a${i - 1}) var(--a${i - 1}) var(--a${i - 1}) var(--a${i - 1});" }
+  val t = clock()
+  same("one that grows", of(Css.parse(bomb + "} p { color: var(--a$steps) }"), el("p"), "color"), null)
+  yes("soon said: ${clock() - t}", quick or clock() - t < 3.0)
+}
+{
+  val ss = Css.parse("p { color: red !important; margin: 1px ! IMPORTANT } #x { color: blue; margin: 2px } p { color: green !important; color: gray }")
+  same("important", [of(ss, el("p", "x"), "color"), of(ss, el("p", "x"), "margin")], ["green", "1px"])
+  same("its own style", [ss.computed(el("p", "x"), inline = "color: pink; padding: 3px")["color"], ss.computed(el("div", "x"), inline = "color: pink /* ; */")["color"],
+       ss.computed(el("p"), inline = "color: pink !important")["color"], ss.computed(el("i"), inline = "padding: 3px")["padding"]], ["green", "pink", "pink", "3px"])
+}
+{
+  val ss = Css.parse("a { color: inherit; margin: inherit; padding: 1px } b { color: initial } i { color: unset; margin: unset } a.x { padding: Initial }")
+  val up = {"color": "red", "margin": "4px"}
+  same("inherit, initial and unset", [ss.computed(el("a"), up), ss.computed(el("b"), up), ss.computed(el("i"), up), ss.computed(el("a", classes = ["x"]))],
+       [{"color": "red", "padding": "1px", "margin": "4px"}, {:}, {"color": "red"}, {:}])
+}
+// A property others are part of, written after them.
+same("margin after margin-top", [Css.declarations("margin-top: 5px; margin: 0"), Css.declarations("margin: 0; margin-top: 5px"), Css.declarations("font-size: 9px; font: 12px Arial"),
+     Css.declarations("background-color: red; background: none"), Css.declarations("border-top-color: red; border: 1px solid")],
+     [{"margin": "0"}, {"margin": "0", "margin-top": "5px"}, {"font": "12px Arial"}, {"background": "none"}, {"border": "1px solid"}])
+{
+  fun colours(css : string) : List<Color> => ["top", "right", "bottom", "left"].map { CssValues.border(Css.declarations(css), it, u, Color.black).color }
+  val red = Color(255, 0, 0)
+  val blue = Color(0, 0, 255)
+  same("border-top after border-color", colours("border: 1px solid; border-color: red; border-top: 1px solid blue"), [blue, red, red, red])
+  same("and before it", colours("border: 1px solid; border-top: 1px solid blue; border-color: red"), [red, red, red, red])
+  same("two and four", [colours("border-color: red blue; border-style: solid"), colours("border-color: red blue black; border-style: solid"), colours("border-top-color: blue; border-left: 2px dotted red")],
+       [[red, blue, red, blue], [red, blue, Color.black, blue], [blue, Color.black, Color.black, red]])
+  same("seen through", colours("border: 1px solid transparent; border-left-color: currentColor"), [Color.clear, Color.clear, Color.clear, Color.black])
+  same("widths", ["thin solid", "medium solid", "thick solid", "solid", "-3px solid", "4px hidden", "4px"].map { CssValues.border({"border": it}, "top", u, Color.black).width }, [1.0, 3.0, 5.0, 3.0, 0.0, 0.0, 0.0])
+  same("a side by itself takes none of border's", CssValues.border({"border": "4px dashed red", "border-top": "solid"}, "top", u, Color.black), CssBorder(3.0, "solid", Color.black))
+}
+same("sides by where the text begins", [Css.declarations("margin-block: 1px 2px; padding-inline: 3px"), Css.declarations("margin-inline-start: 4px; margin-left: 5px; padding-block-end: 6px")],
+     [{"margin-top": "1px", "margin-bottom": "2px", "padding-left": "3px", "padding-right": "3px"}, {"margin-left": "5px", "padding-bottom": "6px"}])
+same("one to four", ["1px", "1px 2px", "1px 2px 3px", "1px 2px 3px 4px", ""].map { CssValues.sides({"padding": it}, "padding", u) },
+     [CssSides(1.0, 1.0, 1.0, 1.0), CssSides(1.0, 2.0, 1.0, 2.0), CssSides(1.0, 2.0, 3.0, 2.0), CssSides(1.0, 2.0, 3.0, 4.0), CssSides(0.0, 0.0, 0.0, 0.0)])
+// What is in a string or brackets divides nothing.
+same("a ; in brackets", Css.declarations("background: url(data:image/png;base64,AA==); content: \"a;b}\"; COLOR: Red; --Big: X; x; : y; z:"),
+     {"background": "url(data:image/png;base64,AA==)", "content": "\"a;b}\"", "color": "Red", "--Big": "X"})
+same("a } in a string", of(Css.parse("a::before { content: '}' } /* p { } '*/ p { color: red /* ; } */; margin: 0 }"), el("p"), "margin"), "0")
+same("a comment in a string", of(Css.parse("p { content: \"/* no */\" } /* yes"), el("p"), "content"), "\"/* no */\"")
+same("a rule in a rule", of(Css.parse("p { color: red; & b { color: blue; margin: 1px } margin: 2px } i { color: green }"), el("i"), "color"), "green")
+same("left open", [of(Css.parse("p { color: red"), el("p"), "color"), of(Css.parse("} p { color: red }"), el("p"), "color"), Css.parse("p").rules.size, Css.parse("@media (").rules.size], ["red", "red", 0, 0])
+same("names in any letters", [of(Css.parse("P.Note { color: red }"), el("p", classes = ["Note"]), "color"), of(Css.parse("p.note { color: red }"), el("p", classes = ["Note"]), "color"),
+     of(Css.parse("linearGradient { color: red }"), el("linearGradient"), "color")], ["red", null, "red"])
+same("escaped names", [of(Css.parse(".a\\:b { color: red }"), el("p", classes = ["a:b"]), "color"), of(Css.parse("#\\31 23 { color: red }"), el("p", "123"), "color")], ["red", "red"])
+same("in each other", of(Css.parse("@media screen { @media (min-width: 5px) { p { color: red } } }", width = 10), el("p"), "color"), "red")
+yes("without an end", Css.parse("@media screen {".repeat(quick ? 25 : 3000)).rules.isEmpty() and Css.parse("a:not(".repeat(quick ? 25 : 3000)).rules.isEmpty())
+
+// Lengths.
+same("every unit", ["1pc", "1in", "2.54cm", "25.4mm", "101.6q", "2ex", "2ch", "10vh", "10vmin", "10vmax", "50%", "1e1px", "+5px", "-.5em", "5PX", "1.px", "px", "", "1px 2px", "1e999px", "--1px"]
+     .map { CssValues.length(it, CssUnits(10, 16, 1000, 500)) }, [16.0, 96.0, 96.0, 96.0, 96.0, 10.0, 10.0, 50.0, 50.0, 100.0, null, 10.0, 5.0, -5.0, 5.0, null, null, null, null, null, null])
+same("without a window", ["1vw", "1vh", "1vmin", "1vmax"].map { CssValues.length(it, CssUnits(10)) }, [null, null, null, null])
+for ((text, want) in {"calc(2 * (1em + 3px))": 26.0, "calc(10px + 5px * 2 - 4px / 2)": 18.0, "calc(1px + 2)": null, "calc(3)": null, "calc(2px * 3px)": null, "calc(3 / 2px)": null, "calc(10px / 0)": null,
+                      "calc(1px +2px)": null, "calc(1px - -2px)": 3.0, "min(10px, 2em, 3rem)": 10.0, "max(1em, 5%)": 10.0, "clamp(10px, 50%, 40px)": 40.0, "clamp(1px, 2px)": null, "calc(": null, "calc()": null,
+                      "calc(1px": null, "calc(-1 * 2px)": -2.0, "calc(calc(1px) + 1px)": 2.0, "calc(1px) 2px": null, "max(1px, 2)": null, "calc(1 + 1)": null, "calc(1 * 0px)": 0.0, "foo(1px)": null}) {
+  same(text, CssValues.length(text, u, 100), want)
+}
+same("deep", CssValues.length("calc(" + "(".repeat(quick ? 40 : 5000) + "1px" + ")".repeat(quick ? 41 : 5001), u), null)
+same("font sizes", ["xx-small", "x-small", "medium", "large", "x-large", "xx-large", "xxx-large", "smaller", "larger", "inherit", "-3px", "what", " SMALL "].map { CssValues.fontSize(it, 12) },
+     [9.0, 10.0, 16.0, 18.0, 24.0, 32.0, 48.0, 10.0, 12 * 1.2, 12.0, 0.0, 12.0, 13.0])
+same("with none", CssValues.fontSize(null, 12), 12.0)
+{
+  val there = Fonts.families()[0]
+  fun font(text : string) : string { val f = CssValues.font(text); return f.isEmpty() ? "none" : ["font-style", "font-weight", "font-size", "line-height", "font-family"].map { f[it]!! }.join("|") }
+  same("a font in one", ["italic 700 12px/1.5 'My Font', serif", "12px Arial", "BOLD Oblique 1.2EM / 2 Arial", "normal small-caps semi-condensed lighter larger Georgia, serif", "300 .5in serif",
+      "bold", "12px", "bold Arial", "", "italic bold 12 Arial", "12px/ Arial"].map { font(it) },
+    ["italic|700|12px|1.5|'My Font', serif", "normal|normal|12px|normal|Arial", "oblique|bold|1.2em|2|Arial", "normal|lighter|larger|normal|Georgia, serif", "normal|300|.5in|normal|serif",
+      "none", "none", "none", "none", "none", "none"])
+  same("fonts", ["'No Such, Font', \"$there\", serif", "Nothing, serif", "ui-monospace", "system-ui, serif", "Nothing", ""].map { CssValues.fontFamily(it) },
+       [there, Font.serif, Font.monospaced, Font.sansSerif, Font.sansSerif, Font.sansSerif])
+}
+same("words", [CssValues.words("a  b(c d) 'e f' [g h] i"), CssValues.list("a b, f(c, d), 'e, f',, g"), CssValues.words(" ")], [["a", "b(c d)", "'e f'", "[g h]", "i"], ["a b", "f(c, d)", "'e, f'", "g"], []])
+
+// Gradients. (JadeUI lost a clear colour, a place in px and a second place.)
+{
+  val white = Color.white
+  same("a gradient's colours", CssValues.gradient("url(x), Repeating-Linear-Gradient(TO TOP LEFT, transparent, white 10px 50%, currentColor 1.5em, what)", Color.red),
+       CssGradient(315.0, [CssStop(Color.clear), CssStop(white, 10.0, true), CssStop(white, 0.5), CssStop(Color.red, 24.0, true)], true))
+  same("its directions", ["to top", "to right", "to bottom", "to left", "to top right", "to right bottom", "to bottom left", "to left top", "0.25turn", "50grad", "-45deg", "to nowhere"]
+       .map { CssValues.gradient("linear-gradient($it, red, blue)")!!.angle }, [0.0, 90.0, 180.0, 270.0, 45.0, 135.0, 225.0, 315.0, 90.0, 45.0, -45.0, 180.0])
+  near("in radians", CssValues.gradient("linear-gradient(1rad, red)")!!.angle, 57.29577951308232)
+  same("none", ["none", "radial-gradient(red, blue)", "linear-gradient()", "linear-gradient(45deg)", "linear-gradient(", null].map { CssValues.gradient(it) }, [null, null, null, null, null, null])
+}
+same("shadows", CssValues.shadows("inset 1px 2px red, 3px, 1px 2px 3px 4px, rgb(1, 2, 3) 5px 6px -7px", u, Color.blue),
+     [CssShadow(1.0, 2.0, 0.0, Color(255, 0, 0), 0.0, true), CssShadow(1.0, 2.0, 3.0, Color.blue, 4.0), CssShadow(5.0, 6.0, 0.0, Color(1, 2, 3))])
+same("no shadows", [CssValues.shadows("none", u, Color.blue).size, CssValues.shadows(null, u, Color.blue).size], [0, 0])
+{
+  fun shown(t : CssTrack) : string {
+    if (t is CssFixedTrack) { return "${t.px}" }
+    if (t is CssShareTrack) { return "${t.share}fr" }
+    if (t is CssBetweenTrack) { return "${shown(t.least)}..${shown(t.most)}" }
+    if (t is CssRepeatTrack) { return "${t.fit ? "fit" : "fill"}(${t.tracks.map { shown(it) }.join(" ")})" }
+    return "auto"
+  }
+  same("tracks of every kind", ["[a b] 200px [c] 25% 1.5fr auto", "repeat(2, 10px 1fr)", "repeat(auto-fit, minmax(300px, 1fr))", "REPEAT(auto-fill, 5em)", "minmax(min-content, fit-content(20px))", "none", "repeat(", "minmax(1px)", "xfr", "-1fr"]
+       .map { text -> CssValues.tracks(text, u, 800).map { shown(it) }.join(" ") },
+       ["200.0 200.0 1.5fr auto", "10.0 1.0fr 10.0 1.0fr", "fit(300.0..1.0fr)", "fill(50.0)", "auto..auto", "", "", "", "", "0.0fr"])
+  same("no more than so many", CssValues.tracks("repeat(900, repeat(900, repeat(900, 1fr)))", u).size, 1000)
+}
+
+// What the breakages found untried.
+{
+  val e = el("p", classes = ["c"], attributes = {"a": "One TWO"})
+  same("in any case", ["[a~=two i]", "[a~=two]", "[a='one two' i]", "[a^=ONE i]", "[a~=TWO s]"].map { q -> Css.selectors(q)[0].matches(e) }, [true, false, true, true, true])
+  same("the last of two as heavy", [of(Css.parse(".c { color: a } [a] { color: b }"), e, "color"), of(Css.parse("[a] { color: b } .c { color: a }"), e, "color")], ["b", "a"])
+  same("a side's own colour kept", Css.declarations("border-color: red; border-left-color: blue; border-top: 1px solid"), {"border-left-color": "blue", "border-right-color": "red", "border-bottom-color": "red", "border-top": "1px solid"})
+  same("a rule in a rule", Css.declarations("color: red; & b { x: y }; margin: 0"), {"color": "red", "margin": "0"})
+  same("very deep", [Css.parse("@media all { ".repeat(quick ? 40 : 20000)).rules.size, refused { Css.selectors(":not(".repeat(quick ? 30 : 500) + "p" + ")".repeat(quick ? 30 : 500)) }, Css.selectors(":not(:not(p))")[0].matches(e)], [0, true, true])
+  same("a { in an address", of(Css.parse("@import url(a{{b); p { color: red }"), e, "color"), "red")
+  same("nothing counts in an address", Css.declarations("a: url(b;c/*d) e; f: url( 'g)h;' ); i: (url(j{k) l; m)"), {"a": "url(b;c/*d) e", "f": "url( 'g)h;' )", "i": "(url(j{k) l; m)"})
+  same("how it lies", [null, 900].map { of(Css.parse("@media (orientation: landscape) { p { color: red } }", width = it), e, "color") }, [null, "red"])
+  same("not closed", ["[a=\"b\n]", "[a=\"", "[a=\"b]", ":not(p", ":nth-child(2n 1)", ":nth-child(2n1)"].map { q -> refused { Css.selectors(q) } }, [true, true, true, true, true, true])
+  same("a string ends with its line", Css.declarations("a: 'x\n; color: red")["color"], "red")
+}
+
+{
+  val u = CssUnits(10, 16, 200, 400)
+  same("the larger side", CssValues.length("1vmax", u), 4.0)
+  same("a border has all its parts from one", CssValues.border({"border": "4px solid red", "border-top": "blue"}, "top", u, Color.black).width, 0.0)
+  same("sums that are none", ["calc(1px 2px)", "calc(1px+2px)", "calc(1px + 2)", "min(1px, 2)", "calc(1px, 2px)", "calc(min(1px, 5px, 9px)", "min(1px, 5px) 3", "calc(foo(1px, 2px, 3px))", "calc(1px+ 2px)", "calc(2 + 1px)", "min(2, 1px)"].map { CssValues.length(it, u) }.filter { it != null }, [])
+  same("the least wins", CssValues.length("clamp(9px, 5px, 3px)", u), 9.0)
+  same("side by side in brackets", CssValues.length("calc(" + "(1px) + ".repeat(60) + "0px)", u), 60.0)
+  same("words", CssValues.words("a (b [c d] e) [f g] 'h i'"), ["a", "(b [c d] e)", "[f g]", "'h i'"])
+  same("nothing repeated", CssValues.tracks("repeat(auto-fill, x)", u).size, 0)
+  same("repeats too deep", CssValues.tracks("repeat(1, ".repeat(quick ? 12 : 3000) + "1px" + ")".repeat(quick ? 12 : 3000), u).size, 0)
+  same("colours that are none", ["rgb(1, 2, 3, 4, 5)", "rgb(1, 2, 3", "hsl(0, 50%, 50"].map { DocTheme.color(it) }, [null, null, null])
+  same("one deeper than it can be", DocTheme.color("hsl(0, 300%, 75%)"), DocTheme.color("hsl(0, 100%, 75%)"))
+  same("no media said", DocTheme.forDocument("<style media=' '>:root { --a: 1 }</style>", false), {"--a": "1"})
+
+  val c = CssCounters()
+  c.enter({"counter-reset": "none"})
+  same("none is no counter", c.snapshot(), {:})
+  same("counters", [c.content("counters(x, '.')"), c.content("counter()"), c.content("a'b'c")], ["0", null, "b"])
+  val page = Html.parse("<div><p></p><p></p><p><i></i></p></div>")
+  val sheet = Css.parse("p + p { counter-increment: later } p:nth-child(1) { counter-increment: second } p::after { counter-increment: after 3 }")
+  val counted = CssCounters({"later": 0, "second": 0, "after": 0})
+  counted.walk(page, sheet)
+  same("the next, the first, and after", counted.snapshot(), {"later": 2, "second": 1, "after": 9})
+}
+
+// Counters: a list in a list has its own. (JadeUI had one for them all.)
+{
+  val sheet = Css.parse("ol { counter-reset: item } li { counter-increment: item } li::before { content: counters(item, '.') }")
+  val page = Html.parse("<div><ol><li>a<ol><li>b<li>c</ol><li>d</ol><ol><li>e</ol></div>")
+  // Each item's number, going through the page as it is laid out.
+  val c = CssCounters()
+  val seen = []
+  fun go(e : HtmlElement, parent : CssElement?) {
+    val at = CssElement.of(e, parent)
+    c.enter(sheet.computed(at))
+    c.open()
+    val before = sheet.computed(at, pseudo = "before")
+    val made = c.content(before["content"])
+    if (made != null) { seen.add(made) }
+    for (child in e.children) { if (child is HtmlElement) { go(child, at) } }
+    c.close()
+  }
+  go(page, null)
+  same("numbered in each other", seen, ["1", "1.1", "1.2", "2", "1"])
+  val walked = CssCounters({"item": 7, "x": 1})
+  walked.walk(page, sheet)
+  same("as they were when it ends", walked.snapshot(), {"item": 7, "x": 1})
+  val plan = CssCounters.plan(Html.parse("<p style='counter-increment: a 2'><b></b></p>"), Css.parse("b { color: red }"))
+  val again = CssCounters()
+  again.run(plan)
+  again.run(plan)
+  same("done again", again.value("a"), 4)
+}
+{
+  val c = CssCounters()
+  c.enter({"counter-reset": "a 5 b", "counter-increment": "a b -2 c", "counter-set": "d 9"})
+  same("several at once", c.snapshot(), {"a": 6, "b": -2, "c": 1, "d": 9})
+  c.enter({"counter-reset": "none", "counter-set": "a 1"})
+  same("set", [c.value("a"), c.value("nothing")], [1, 0])
+  same("escapes and what is not text", [c.content("'\\201C a\\A b' \"\\\"\""), c.content("\"a\"counter(a)\"b\""), c.content("url(\"x\") 'y'"), c.content("'a' / 'read out'"), c.content("counter(a"), c.content("\"\\")],
+       ["“a b\"", "a1b", "y", "a", null, null])
+  same("list styles", [3, 28, 702, 703].map { CssCounters.format(it, "lower-alpha") }, ["c", "ab", "zz", "aaa"])
+  same("others", [CssCounters.format(1994, "upper-roman"), CssCounters.format(7, "decimal-leading-zero"), CssCounters.format(-7, "decimal-leading-zero"), CssCounters.format(12, "decimal-leading-zero"),
+       CssCounters.format(2, "Upper-Latin"), CssCounters.format(5, "none"), CssCounters.format(5, "disc")], ["MCMXCIV", "07", "-07", "12", "B", "", "5"])
+  same("what a style has no writing for", [CssCounters.format(0, "lower-alpha"), CssCounters.format(-3, "upper-roman"), CssCounters.format(4000, "upper-roman")], ["0", "-3", "4000"])
+}
+
+// Colours.
+same("148 names", [DocTheme.colorNames.size, DocTheme.colorNames.toSet().size, DocTheme.colorNames.filter { DocTheme.color(it) == null }], [148, 148, []])
+same("some", ["RebeccaPurple", " gray ", "slategrey", "lime", "tomato"].map { DocTheme.color(it) }, [Color(0x663399), Color(0x808080), Color(0x708090), Color(0x00FF00), Color(0xFF6347)])
+same("in every form", ["#F00A", "#ff000080", "rgb(100%, 0%, 50%)", "rgb(300, -5, 1.6)", "hsl(120deg 100% 50% / .5)", "hsl(-120, 100%, 50%)", "hsl(.5turn, 100%, 50%)", "hsl(0, 0%, 50%)", "RGB(1,2,3)", "hsl(60, 200%, 50%)"].map { DocTheme.color(it) },
+     [Color(255, 0, 0, 170), Color(255, 0, 0, 128), Color(255, 0, 128), Color(255, 0, 2), Color(0, 255, 0, 128), Color(0, 0, 255), Color(0, 255, 255), Color(128, 128, 128), Color(1, 2, 3), Color(255, 255, 0)])
+same("none", ["", "#", "#12", "#12345", "#ggg", "#1234567", "rgb(1, 2)", "rgb(a, b, c)", "rgb(1px, 2, 3)", "rgb(1, 2, 3", "hsl(x, 1%, 1%)", "hwb(1 2 3)", "none", "colour", "rgb(1,2,3,x)"].map { DocTheme.color(it) }.filter { it != null }, [])
+same("a page's sheets", DocTheme.forDocument("<style>:root { --a: 1 }</style><STYLE media='print'>:root { --a: 2 }</STYLE><style media=\"screen\">:root { --b: 3 }</style >", false), {"--a": "1", "--b": "3"})
+same("at a width", DocTheme.stylesheet("<style>@media (max-width: 500px) { :root { --a: 1 } }</style>", false, 400).variables, {"--a": "1"})
+
+// A browser's defaults (for HtmlView): over what is inherited, under every rule; a rule's shorthand
+// takes their parts away.
+{
+  val sheet = Css.parse("p { margin: 0 } .x { color: red }")
+  val got = sheet.computed(el("p", classes = ["x"]), {"color": "blue", "font-size": "10px"}, null, null, {"margin-left": "40px", "color": "green", "font-weight": "bold"})
+  same("defaults", [got["margin-left"], got["margin"], got["color"], got["font-weight"], got["font-size"]], [null, "0", "red", "bold", "10px"])
+  same("defaults over what is inherited", sheet.computed(el("q"), {"color": "blue"}, null, null, {"color": "green"})["color"], "green")
+}
+
+println("css: $checks checks,", failed)   // expect: css: 161 checks, []

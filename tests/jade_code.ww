@@ -1,0 +1,374 @@
+// needs windows: it paints
+// Code in colours (CodeHighlighter, CodeView): JadeUI's own tests, CodeHighlighterTest and
+// JadeCodeViewTest, with their names, then this one's own: what JadeUI got wrong, each marked, code
+// inside strings, WinterWolf's own language, and that only the lines an edit reaches are read again.
+import Jade.*
+
+val failed = []
+var checks = 0
+fun same(what : string, got : any?, want : any?) {
+  checks += 1
+  if (!(got == want)) { failed.add("$what: got $got, wanted $want") }
+}
+fun yes(what : string, condition : bool) {
+  checks += 1
+  if (!condition) { failed.add(what) }
+}
+
+val keyword = CodeRole.keyword
+val text = CodeRole.string
+val comment = CodeRole.comment
+val number = CodeRole.number
+
+// What the first place of `part` in the code is coloured as; null for left plain.
+fun roleAt(code : string, lang : string?, part : string) : CodeRole? {
+  val at = code.indexOf(part)
+  return CodeHighlighter.tokenize(code, lang).firstOrNull { at >= it.start and at < it.end }?.role
+}
+// Each coloured piece, as its text and its kind's letter.
+fun pieces(code : string, lang : string?) : List<string> => CodeHighlighter.tokenize(code, lang).map { "${it.role.name[0]}:${code[it.start ..< it.end]}" }
+
+// -- CodeHighlighterTest --
+
+fun classifiesPython() {
+  val code = "def f(n):\n    x = 5.5  # half\n    return \"hi\""
+  same("def", roleAt(code, "python", "def"), keyword)
+  same("return", roleAt(code, "python", "return"), keyword)
+  same("5.5", roleAt(code, "python", "5.5"), number)
+  same("# half", roleAt(code, "python", "# half"), comment)
+  same("a string", roleAt(code, "python", "\"hi\""), text)
+  same("a name is plain", roleAt(code, "python", "f(n)"), null)
+}
+classifiesPython()
+
+fun blockCommentsAndKeywordsForJsAndKotlin() {
+  same("a comment", roleAt("a /* if */ b", "javascript", "/* if */"), comment)
+  same("nothing in it is anything else", pieces("a /* if 5 \"x\" */ b", "javascript"), ["c:/* if 5 \"x\" */"])
+  same("const", roleAt("const x = 1", "javascript", "const"), keyword)
+  same("fun", roleAt("fun g() {}", "kotlin", "fun"), keyword)
+  same("val", roleAt("val y = 2", "kotlin", "val"), keyword)
+}
+blockCommentsAndKeywordsForJsAndKotlin()
+
+fun pythonTripleQuotedStringSpansLines() {
+  val code = "x = \"\"\"a\n\n# \"b\"\"\"\ny = 1"
+  same("one string, over the lines", pieces(code, "python"), ["s:\"\"\"a\n\n# \"b\"\"\"", "n:1"])
+}
+pythonTripleQuotedStringSpansLines()
+
+fun builtinsAreLoadedFromLangResourcesIncludingAliases() {
+  same("the languages there are", CodeHighlighter.languages(), ["winterwolf", "python", "javascript", "kotlin", "snippy", "css", "plain"])
+  same("py", roleAt("def f()", "py", "def"), keyword)
+  same("js", roleAt("const x", "js", "const"), keyword)
+  same("kt, written otherwise", roleAt("fun g()", " KT ", "fun"), keyword)
+  same("ww", roleAt("fun g()", "ww", "fun"), keyword)
+}
+builtinsAreLoadedFromLangResourcesIncludingAliases()
+
+fun plainLanguageColoursNothingButNumbersAndStrings() {
+  same("def", roleAt("def x = 1", "plain", "def"), null)
+  same("words", pieces("hello world", "plain"), [])
+  same("a number and what is quoted", pieces("say \"hi\" 5 times", "plain"), ["s:\"hi\"", "n:5"])
+  // JadeUI: the rest of the line was a string from the apostrophe on.
+  same("an apostrophe is not a quote in text", pieces("don't say 5", null), ["n:5"])
+  same("a language there is not", pieces("def x = 1", "cobol"), ["n:1"])
+}
+plainLanguageColoursNothingButNumbersAndStrings()
+
+fun classifiesCss() {
+  val code = "/* page */\n:root { --bg: #12141a; }\n@media (prefers-color-scheme: light) {\n" +
+    "  nav.toc a:hover { font-size: 13.5px; border: 1px solid var(--line); content: \"a{b\"; }\n" +
+    "  li::marker { color: red }\n  #main { color: red }\n}\n#fade { color: #fade; }\nq:first-child { color: red }"
+  same("a comment", roleAt(code, "css", "/* page */"), comment)
+  same("a property of one's own", roleAt(code, "css", "--bg"), keyword)
+  same("a colour", roleAt(code, "css", "#12141a"), number)
+  same("@media", roleAt(code, "css", "@media"), keyword)
+  same("a property, hyphen and all", roleAt(code, "css", "font-size"), keyword)
+  same("a length", roleAt(code, "css", "13.5px"), number)
+  same("solid", roleAt(code, "css", "solid"), keyword)
+  same("a brace in a string opens nothing", roleAt(code, "css", "\"a{b\""), text)
+  same("a selector is not a property", roleAt(code, "css", "nav.toc"), null)
+  same("nor is a word used as a value", roleAt(code, "css", "var(--line)"), null)
+  same("an id is not a colour", roleAt(code, "css", "#fade {"), null)
+  same("the same letters as a value are", roleAt(code, "css", "#fade;"), number)
+  same("a selector's :first-child", roleAt(code, "css", "q:first-child"), null)
+  same("li::marker", roleAt(code, "css", "li::marker"), null)
+  same("an id that is no colour", roleAt(code, "css", "#main"), null)
+  // JadeUI: inside @media's braces a:hover was a property, #fade a colour; and -1px was not a number.
+  same("a:hover inside @media", roleAt(code, "css", "a:hover"), null)
+  same("an id inside @media that could be a colour", roleAt("@media print {\n  #fade { color: red }\n}", "css", "#fade"), null)
+  same("less than nothing", roleAt("a { margin: -1px }", "css", "1px"), number)
+}
+classifiesCss()
+
+// -- JadeCodeViewTest --
+
+val blue = Color(0x15, 0x65, 0xC0)
+val green = Color(0x0A, 0x7D, 0x2C)
+fun colorOf(view : CodeView, part : string) : Color? {
+  val at = view.model.text.indexOf(part)
+  return view.model.styleRuns.firstOrNull { at >= it.start and at < it.end }?.color
+}
+
+fun colorsKeywordsNumbersAndStrings() {
+  val view = CodeView("fun f() { val x = 5; return \"hi\" }", "kotlin")
+  same("fun", colorOf(view, "fun"), blue)
+  same("val", colorOf(view, "val"), blue)
+  same("5", colorOf(view, "5"), Color(0x0B, 0x7D, 0x61))
+  same("a string", colorOf(view, "\"hi\""), green)
+  same("a name", colorOf(view, "x ="), null)
+}
+colorsKeywordsNumbersAndStrings()
+
+fun recolorsAfterAnEdit() {
+  val view = CodeView("x = 1", "kotlin")
+  yes("no keywords yet", view.model.styleRuns.none { it.color == blue })
+  view.model.setText("val x = 1")
+  same("val, as soon as it is there", colorOf(view, "val"), blue)
+}
+recolorsAfterAnEdit()
+
+fun changingLanguageRelexes() {
+  val view = CodeView("def g(): pass", "kotlin")
+  same("not Kotlin's", colorOf(view, "def"), null)
+  view.lang = "python"
+  same("Python's", colorOf(view, "def"), blue)
+}
+changingLanguageRelexes()
+
+// -- This one's own --
+
+// Code inside a string is code, strings in it and braces too.
+fun codeInsideStrings() {
+  same("WinterWolf", pieces("val s = \"a \${f(\"x\", {1})} b\"", "ww"), ["k:val", "s:\"a ", "s:\"x\"", "n:1", "s: b\""])
+  same("Kotlin", pieces("\"\${if (a) 1 else \"\${2}\"}\"", "kotlin"), ["s:\"", "k:if", "n:1", "k:else", "s:\"", "n:2", "s:\"", "s:\""])
+  same("JavaScript, in ` alone", pieces("`a\${1}b` + \"\${1}\"", "js"), ["s:`a", "n:1", "s:b`", "s:\"\${1}\""])
+  same("a backslash before it", pieces("\"\\\${1}\"", "ww"), ["s:\"\\\${1}\""])
+  same("over a line's end", pieces("`a\${\n  1 }\nb` 2", "js"), ["s:`a", "n:1", "s:b`", "n:2"])
+  same("not in Python", pieces("\"\${1}\"", "python"), ["s:\"\${1}\""])
+}
+codeInsideStrings()
+
+fun strings() {
+  same("one that is not closed ends with its line", pieces("\"abc\nval", "ww"), ["s:\"abc", "k:val"])
+  same("a \\ and a quote", pieces("\"a\\\"b\" 1", "ww"), ["s:\"a\\\"b\"", "n:1"])
+  same("a \\ at the line's end goes on", pieces("'a\\\nb' 1", "js"), ["s:'a\\\nb'", "n:1"])
+  // JadeUI: JavaScript's ` ended with its line, and Kotlin had no strings of three quotes.
+  same("JavaScript's ` over lines", pieces("`a\nif\n` 1", "js"), ["s:`a\nif\n`", "n:1"])
+  same("Kotlin's three quotes", pieces("\"\"\"a \" \\\nb\"\"\" 1", "kt"), ["s:\"\"\"a \" \\\nb\"\"\"", "n:1"])
+  same("a \\ in raw ones is only a \\", pieces("\"\"\"a\\\"\"\" 1", "ww"), ["s:\"\"\"a\\\"\"\"", "n:1"])
+  same("and in Python's not", pieces("\"\"\"a\\\"\"\"\" 1", "py"), ["s:\"\"\"a\\\"\"\"\"", "n:1"])
+  same("a quote before a raw string's last three", pieces("\"\"\"a\"\"\"\" 1", "ww"), ["s:\"\"\"a\"\"\"\"", "n:1"])
+  same("nothing between quotes", pieces("\"\" 1", "ww"), ["s:\"\"", "n:1"])
+}
+strings()
+
+fun comments() {
+  same("to the line's end", pieces("1 // if \"\n2", "ww"), ["n:1", "c:// if \"", "n:2"])
+  same("over lines", pieces("/* a\n\nif */ 1", "ww"), ["c:/* a\n\nif */", "n:1"])
+  same("never closed", pieces("/* a\nif", "ww"), ["c:/* a\nif"])
+  same("Kotlin's one inside another", pieces("/* a /* b */ c */ 1", "kt"), ["c:/* a /* b */ c */", "n:1"])
+  same("over lines too", pieces("/* /*\n*/ if\n*/ 1", "kt"), ["c:/* /*\n*/ if\n*/", "n:1"])
+  same("WinterWolf's not", pieces("/* a /* b */ c 1", "ww"), ["c:/* a /* b */", "n:1"])
+}
+comments()
+
+fun numbers() {
+  // JadeUI: a range was one number, and an exponent's sign ended one.
+  same("a range is two", pieces("1..10", "ww"), ["n:1", "n:10"])
+  same("0..<n", pieces("0..<n", "ww"), ["n:0"])
+  same("an exponent", pieces("1.5e-3 + 2E+4", "ww"), ["n:1.5e-3", "n:2E+4"])
+  same("hexadecimal, and what is added to it", pieces("0x1E+1", "ww"), ["n:0x1E", "n:1"])
+  same("1_000.toFloat()", pieces("1_000.toFloat()", "ww"), ["n:1_000"])
+  same("a digit in a name", pieces("x1 = y", "ww"), [])
+}
+numbers()
+
+fun winterWolfsWords() {
+  same("types, written small", pieces("var x : int8? = f(string)", "ww"), ["k:var", "k:int8", "k:string"])
+  same("words that declare", pieces("private data P(val x : float) { static { } }", "ww"), ["k:private", "k:data", "k:val", "k:float", "k:static"])
+  // The same words as names: a setter's value, a field called data or type.
+  same("and as names", pieces("set(value) { data = value\ntype.data(static) }", "ww"), [])
+  same("as a name before a word that joins", pieces("if (data is Point and value in type)", "ww"), ["k:if", "k:is", "k:and", "k:in"])
+  same("not it, field, get and set", pieces("it field get set", "ww"), [])
+  same("a member's name is a name", pieces("key.in.class is x.if", "ww"), ["k:is"])
+  same("after a range it is not one", pieces("0..if", "ww"), ["n:0", "k:if"])
+}
+winterWolfsWords()
+
+// Languages of one's own: registered, or in files.
+fun languagesOfOnesOwn() {
+  same("no name, no language", CodeHighlighter.parse("keywords = a b"), null)
+  CodeHighlighter.register(CodeHighlighter.parse("name = Mine\naliases = m1, m2\n; a word = not read\n// nor = this\nkeywords = foo,bar baz\nword-chars = -\nline-comment = #\nquotes = '\nof-a-later-jade = 1")!!)
+  same("the last of the languages", CodeHighlighter.languages().last(), "mine")
+  same("by another name", pieces("foo foo-bar bar # x\n'a' \"b\" foo_ foo_1", "m2"), ["k:foo", "k:bar", "c:# x", "s:'a'"])
+  CodeHighlighter.register(CodeLanguage("python", keywords = Set(["zap"])))
+  same("in place of one there was", pieces("def zap", "python"), ["k:zap"])
+  same("once in the list", CodeHighlighter.languages().count { it == "python" }, 1)
+  CodeHighlighter.clearCustom()
+  same("as before", pieces("def zap", "python"), ["k:def"])
+  yes("and ours gone", !CodeHighlighter.languages().contains("mine"))
+
+  val folder = FilePath.createTempDirectory("jadelang").resolve("lang")
+  same("no folder, none", CodeHighlighter.loadLangFolder(folder), 0)
+  CodeHighlighter.ensureLangFolder(folder)
+  val example = folder.resolve("example.lang.txt")
+  same("the example is not read as one", CodeHighlighter.loadLangFolder(folder), 0)
+  // What the example says a language may have is read as that, its remarks taken off.
+  val shown = CodeHighlighter.parse(example.readText().lines().filter { it.startsWith("; ") and it.contains(" = ") }.map { it[2 ..].split("  ;")[0] }.join("\n"))!!
+  same("the example's language", shown.name to shown.aliases, "mylang" to ["ml", "ml2"])
+  same("and what it has", [shown.quotes, shown.templates, shown.templateQuotes, shown.multilineQuotes, shown.wordChars, shown.blockComment],
+       ["\"'", "\${" to "}", "`", "`", "-", "/*" to "*/"])
+  yes("all of it", shown.nestedComments and shown.tripleStrings and !shown.rawTriples and shown.properties and shown.hexColors and shown.declarationWords.size == 2 and shown.joiningWords.size == 4)
+  example.writeText("mine")
+  CodeHighlighter.ensureLangFolder(folder)
+  same("a folder that is there is left alone", example.readText(), "mine")
+  folder.resolve("b.lang").writeText("name = bee\nkeywords = buzz")
+  folder.resolve("A.LANG").writeText("name = ay\nkeywords = yes")
+  folder.resolve("none.lang").writeText("keywords = lost")
+  folder.resolve("folder.lang").mkdir()
+  same("two of them", CodeHighlighter.loadLangFolder(folder), 2)
+  same("read", pieces("buzz", "bee") + pieces("yes", "ay"), ["k:buzz", "k:yes"])
+  CodeHighlighter.clearCustom()
+  folder.deleteRecursively()
+}
+languagesOfOnesOwn()
+
+fun asHtml() {
+  val escape = { s : string -> s.replace("&", "&amp;").replace("<", "&lt;") }
+  same("in spans", CodeHighlighter.toHtml("if (a < 5) \"<b>\" // &", "ww", escape),
+       "<span class=\"tk-k\">if</span> (a &lt; <span class=\"tk-n\">5</span>) <span class=\"tk-s\">\"&lt;b>\"</span> <span class=\"tk-c\">// &amp;</span>")
+  same("nothing to colour", CodeHighlighter.toHtml("a < b", "plain", escape), "a &lt; b")
+}
+asHtml()
+
+// After any edit the colours are what colouring the whole text afresh gives.
+fun runsOf(view : CodeView) : List<StyleRun> => view.model.styleRuns.toList()
+fun afresh(view : CodeView) : List<StyleRun> => runsOf(CodeView(view.model.text, view.lang))
+fun editsColourWhatTheyReach() {
+  val view = CodeView("val a = 1\nval b = \"x\"\nval c = 3\nval d = 4\n", "ww")
+  val m = view.model
+  val edit = { what : string, change : () -> unit ->
+    change()
+    same(what, runsOf(view), afresh(view))
+  }
+  edit("a letter in a word") {
+    m.moveCaret(2)
+    m.insert("x")
+  }
+  edit("undone") { m.undo() }
+  edit("done again") { m.redo() }
+  edit("a comment opened: all below it") {
+    m.moveCaret(0)
+    m.insert("/* ")
+  }
+  same("one comment to the end", view.model.styleRuns.count { it.color != codeColor(comment) }, 0)
+  edit("closed two lines on") {
+    m.moveCaret(m.text.indexOf("val c"))
+    m.insert("*/ ")
+  }
+  same("code from there on", colorOf(view, "val c"), blue)
+  edit("lines put in") { m.insert("1\n2 \"\"\"\n3\n") }
+  edit("and taken out, over several") {
+    m.select(5, m.text.indexOf("3\n"))
+    m.insert("")
+    m.deleteBackward()
+  }
+  edit("the whole text another") { m.setText("fun f() {\n  return 5\n}\n") }
+  edit("only its middle") { m.setText("fun f() {\n  val s = \"\"\"\n  return 5\n}\n") }
+  edit("nothing left") {
+    m.selectAll()
+    m.deleteBackward()
+  }
+  edit("begun again") { m.insert("val x = 5") }
+  for (k in 0 ..< 30) { m.insert(k % 7 == 0 ? "\n" : k % 5 == 0 ? "\"" : "a") }
+  same("after thirty keys", runsOf(view), afresh(view))
+  for (k in 0 ..< 30) { m.undo() }
+  same("and back", runsOf(view), afresh(view))
+  edit("many edits as one") {
+    m.compoundEdit {
+      for (k in 0 ..< 20) { m.insert("if /* $k */\n") }
+    }
+  }
+}
+editsColourWhatTheyReach()
+
+// CSS counts braces, which are its lines' business far below too.
+fun bracesInCss() {
+  val view = CodeView("a {\n  color: red\n}\nb { margin: 0 }", "css")
+  same("a property", colorOf(view, "color"), blue)
+  view.model.moveCaret(3)
+  view.model.deleteBackward()
+  same("not outside braces", colorOf(view, "color"), null)
+  same("as afresh", runsOf(view), afresh(view))
+}
+bracesInCss()
+
+// An edit gives new runs only to the lines it reaches: the others are the ones they were.
+fun onlyTheLinesReached() {
+  val view = CodeView((0 ..< 200).map { "val x$it = $it" }.join("\n"), "ww")
+  val before = runsOf(view)
+  view.model.moveCaret(view.model.text.indexOf("val x100"))
+  view.model.moveCaret(view.model.caret + 8)
+  view.model.insert(" ")
+  val after = runsOf(view)
+  same("as many", after.size, before.size)
+  same("those above it", (0 ..< 200).all { after[it] === before[it] }, true)
+  same("those below it one further on", (202 ..< 400).all { after[it].start == before[it].start + 1 }, true)
+  // A model two views show is coloured once, for both.
+  val twice = CodeView(view.model, "ww")
+  same("a second view of it", runsOf(twice), runsOf(view))
+  view.model.insert("if ")
+  same("and after an edit", runsOf(twice), afresh(twice))
+}
+onlyTheLinesReached()
+
+// What is drawn: each stretch in its colour, the first of a row found by search. And a dark one.
+fun whatIsDrawn() {
+  val view = CodeView("val a = 1\n".repeat(400) + "if \"x\" z", "ww")
+  val shown = scroll(Component(view))
+  shown.layout(400, 100)
+  (shown.content as Scroll).scrollTo(int.maxValue)
+  val drawn = shown.record(400, 100).filter { it is DrawOp.Text }.map { it as DrawOp.Text }
+  yes("only the rows that show: ${drawn.size}", drawn.size < 60)
+  same("the last row, piece by piece", drawn[drawn.size - 4 ..].map { it.text to it.color },
+       ["if" to blue, " " to Color(0x1A, 0x24, 0x20), "\"x\"" to green, " z" to Color(0x1A, 0x24, 0x20)])
+  view.dark = true
+  same("dark, in colours for it", colorOf(view, "if"), codeColor(keyword, true))
+  yes("which are others", codeColor(keyword, true) != blue)
+  val dark = shown.record(400, 100)
+  yes("on a dark background", dark.any { it is DrawOp.Rect and it.fill and it.color == Color(0x1E, 0x22, 0x27) })
+  same("its plain text light", (dark.filter { it is DrawOp.Text }.last() as DrawOp.Text).color, Color(0xDD, 0xE2, 0xE6))
+  view.dark = false
+  same("and back", colorOf(view, "if"), blue)
+}
+whatIsDrawn()
+
+// Runs that cover one another, which a program may set, are drawn as they were: the last one wins.
+fun runsOverOneAnother() {
+  val red = Color(200, 0, 0)
+  val model = SharedTextModel("abcdef\nghijkl")
+  val area = Component(TextArea(model))
+  model.setStyleRuns([StyleRun(0, 9, red), StyleRun(2, 4, blue)])
+  val drawn = { area.record(300, 100).filter { it is DrawOp.Text }.map { it as DrawOp.Text }.map { it.text to it.color } }
+  val ink = Palette.ink
+  same("the last over the first", drawn(), ["ab" to red, "cd" to blue, "ef" to red, "gh" to red, "ijkl" to ink])
+  model.moveCaret(3)
+  model.insert("X")
+  same("moved with the text", drawn(), ["ab" to red, "cXd" to blue, "ef" to red, "gh" to red, "ijkl" to ink])
+  // One over a line's end is not in the next row; a letter typed at a run's end is in it.
+  model.setText("abcdef\nghijkl")
+  model.setStyleRuns([StyleRun(0, 7, red), StyleRun(9, 11, blue)])
+  same("a run to the line's end and over it", drawn(), ["abcdef" to red, "gh" to ink, "ij" to blue, "kl" to ink])
+  model.moveCaret(11)
+  model.insert("Y")
+  same("typed at a run's end", drawn(), ["abcdef" to red, "gh" to ink, "ijY" to blue, "kl" to ink])
+  // The colours stay with the characters a new text has in common with the old.
+  model.setText("abcXdef\nghijkl")
+  model.setStyleRuns([StyleRun(1, 3, red), StyleRun(8, 10, blue)])
+  model.setText("abcXdZZZef\nghijkl")
+  same("through setText", model.styleRuns.map { model.text[it.start ..< it.end] to it.color }, ["bc" to red, "gh" to blue])
+}
+runsOverOneAnother()
+
+println("code in colours:", checks, "checks,", failed)   // expect: code in colours: 136 checks, []

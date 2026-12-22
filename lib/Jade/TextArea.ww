@@ -206,6 +206,24 @@ class TextArea : Content, ScrollAware, ContextMenuProvider, TextEditable, TextCo
   // A text cursor over the text; the arrow over the bar, which is no place for a caret.
   override fun cursorAt(x : int, y : int) : CursorKind => !wrap and hbar.over(x, y) ? CursorKind.default : CursorKind.text
 
+  // What the program knows of the pictures among the words (the model's objectTags), as a TextField has:
+  // each shows at its size, no taller than a line. Set again when their sizes change.
+  var inlineObjects : InlineObjects? = null
+    set(value) {
+      field = value
+      lineWRevision = -1
+      rowsRevision = -1
+      rowKeptRevision = -1
+      owner?.invalidate()
+    }
+  private val boxes = ObjectBoxes()
+  // How wide each of those from `a` up to `b` is.
+  private fun objectWidths(a : int, b : int) : List<int> {
+    if (model.objectTags.isEmpty()) { return [] }
+    val most = metrics(font).height
+    return model.objectsIn(a, b).map { boxes.of(it, inlineObjects, most).width }
+  }
+
   // ---- Measuring ----
 
   // How wide each line is, kept and, after an edit, measured again only where the edit was: the
@@ -232,7 +250,8 @@ class TextArea : Content, ScrollAware, ContextMenuProvider, TextEditable, TextCo
   private fun measureLine(fm : view TextUnits, text : string, starts : view List<int>, i : int) : int {
     val end = i + 1 < starts.size ? starts[i + 1] - 1 : text.size
     val line = text[starts[i]..<end]
-    return line.indexOf('\t') < 0 ? fm.stringWidth(line) : fm.line(line, tabWidth = fm.charWidth(' ') * tabWidth).width
+    if (line.indexOf('\t') < 0 and line.indexOf(objectChar) < 0) { return fm.stringWidth(line) }
+    return fm.line(line, tabWidth = fm.charWidth(' ') * tabWidth, objectWidths = objectWidths(starts[i], end)).width
   }
 
   private fun lineWidths() : List<int> {
@@ -273,7 +292,7 @@ class TextArea : Content, ScrollAware, ContextMenuProvider, TextEditable, TextCo
   // The text from `a` up to `b`, within one line, laid out, a tab as four spaces.
   private fun laidOut(a : int, b : int) : MeasuredLine {
     val fm = metrics(font)
-    return fm.line(model.text[a..<b], directionAt(a), fm.charWidth(' ') * tabWidth)
+    return fm.line(model.text[a..<b], directionAt(a), fm.charWidth(' ') * tabWidth, objectWidths = objectWidths(a, b))
   }
 
   // The row last asked about, which is most often the one clicked or moved along again.
@@ -511,7 +530,6 @@ class TextArea : Content, ScrollAware, ContextMenuProvider, TextEditable, TextCo
     paintCurrentLine(canvas, text, rowRanges, lineH)
     val defaultColor = foregroundOverride ?: style.foreground ?: (themed ? Palette.ink : Color(0x1A, 0x24, 0x20))
     val runs = model.styleRuns
-    val textLen = text.size
     for (i in shownRows(canvas, rowRanges, lineH)) {
       val r = rowRanges[i]
       val baseY = areaPad + i * lineH + fm.ascent
@@ -522,17 +540,14 @@ class TextArea : Content, ScrollAware, ContextMenuProvider, TextEditable, TextCo
         canvas.drawString(laid.layout, left, baseY)
       } else {
         // Each run of one colour where it stands in the row, so that letters join and are spaced
-        // across them. Only the runs that touch this row: a coloured file has one for every word.
-        val rowRuns = runs.filter { it.start < r.end and it.end > r.start }
-        var j = r.start
-        while (j < r.end) {
-          val col = colorAt(rowRuns, j, textLen, defaultColor)
-          var k = j + 1
-          while (k < r.end and colorAt(rowRuns, k, textLen, defaultColor) == col) { k += 1 }
-          canvas.color = col
-          canvas.drawString(laid.layout, left, baseY, j - r.start, k - r.start)
-          j = k
+        // across them. Only the runs over this row are met: a coloured file has one for every word.
+        model.eachColor(r.start, r.end, defaultColor) { from, to, color ->
+          canvas.color = color
+          canvas.drawString(laid.layout, left, baseY, from - r.start, to - r.start)
         }
+      }
+      if (!model.objectTags.isEmpty()) {
+        boxes.paint(canvas, laid, model.objectsIn(r.start, r.end), inlineObjects, left, baseY, areaPad + i * lineH, lineH)
       }
     }
     paintSquiggles(canvas, rowRanges, tx, lineH, fm.ascent)
@@ -771,7 +786,7 @@ class TextArea : Content, ScrollAware, ContextMenuProvider, TextEditable, TextCo
       } else if (c == EditCommand.cut) {
         cut()
       } else if (c == EditCommand.paste or c == EditCommand.pasteSeparate) {
-        paste()                           // text has no pictures: a plain paste
+        pasteInto(model, inlineObjects, c == EditCommand.pasteSeparate, oneLine = false)
       } else if (c == EditCommand.selectAll) {
         model.selectAll()
       } else if (c == EditCommand.complete) {
@@ -884,25 +899,20 @@ class TextArea : Content, ScrollAware, ContextMenuProvider, TextEditable, TextCo
   }
 
   private fun copy() {
-    if (model.hasSelection) { Jade.clipboard.copy(model.styledSelection()) }
+    if (model.hasSelection) { Jade.clipboard.copy(copyOf(model, inlineObjects)) }
   }
   private fun cut() {
     if (model.hasSelection) {
-      Jade.clipboard.copy(model.styledSelection())
+      copy()
       model.deleteBackward()
     }
-  }
-  private fun paste() {
-    val c = Jade.clipboard.paste()
-    if (c == null) { return }
-    model.insertStyled(c.text, c.runs)   // lines and all
   }
 
   override fun contextMenu() : List<MenuItem> {
     val items = []
     if (!readOnly) { items.add(MenuItem("Cut", model.hasSelection) { cut() }) }
     items.add(MenuItem("Copy", model.hasSelection) { copy() })
-    if (!readOnly) { items.add(MenuItem("Paste", Jade.clipboard.paste() != null) { paste() }) }
+    if (!readOnly) { items.add(MenuItem("Paste", Jade.clipboard.paste() != null) { pasteInto(model, inlineObjects, false, oneLine = false) }) }
     items.add(MenuItem("Select All", model.length > 0) { model.selectAll() })
     return items
   }

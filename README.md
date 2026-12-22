@@ -99,6 +99,7 @@ terms, without the attribution the license otherwise asks for. The full text is 
 WinterWolf's Unicode tables are made from Unicode's data files, under the
 [Unicode License v3](LICENSE-Unicode.txt). It asks that its text go with the data, so the text is
 built into `ww.exe` and into every program built with it: there is nothing to add to a program you
-pass on. `ww --licenses` prints it.
+pass on. `ww --licenses` prints it. The same is done for the icons in Jade's `ToolbarIcons`, which are
+[Lucide's](LICENSE-Lucide.txt).
 
 Copyright 2026 Jade.

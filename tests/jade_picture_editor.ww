@@ -1,0 +1,599 @@
+// needs windows: it opens windows
+// The picture editor (M10, part five): its tools under the pointer, what each shows before it is done
+// against what is then done, the selection's handles, the layers' panel, a film's frames, the clipboard
+// and the dialogs. From JadeUI's JadePictureEditorTest, ExactPreviewTest and the editor's parts of
+// PictureLayersTest and PictureSelectionTest.
+import Jade.*
+
+fun hx(c : Color) : string => [c.alpha, c.red, c.green, c.blue].map { it.toInt().toString(16).padStart(2, '0') }.join("")
+fun pt(x : Number, y : Number) : PicturePoint => PicturePoint(x.toFloat(), y.toFloat())
+fun box(x0 : Number, y0 : Number, x1 : Number, y1 : Number) : MarkShape => MarkShape(MarkKind.box, [pt(x0, y0), pt(x1, y1)], Color.blue, 2.0)
+fun differ(a : Image, b : Image) : int {
+  if (a == b) { return 0 }                             // told quickly, which matters under GC stress
+  if (a.width != b.width or a.height != b.height) { return -1 }
+  var n = 0
+  for (y in 0 ..< a.height) { for (x in 0 ..< a.width) { if (a[x, y] != b[x, y]) { n += 1 } } }
+  return n
+}
+
+// The program's answers to what is asked, and what was asked.
+var typed : string? = null
+var chosen : int? = null
+val asked : List<string> = []
+class Answers : NoInputDialog, ChoiceDialog {
+  override fun prompt(spec : view PromptSpec, onResult : (string?) -> unit) : DialogHandle<PromptSpec> {
+    asked.add("${spec.title}: ${spec.initial}")
+    onResult(typed)
+    return super.prompt(spec) { it -> }
+  }
+  override fun choose(spec : view ChoiceSpec, onResult : (int?) -> unit) : DialogHandle<ChoiceSpec> {
+    asked.add(spec.title)
+    onResult(chosen)
+    return NoChoiceDialog().choose(spec) { it -> }
+  }
+  override fun pick(spec : view PickSpec, onResult : (PickResult?) -> unit) : DialogHandle<PickSpec> => NoChoiceDialog().pick(spec, onResult)
+}
+Jade.inputDialog = Answers()
+Jade.choiceDialog = Answers()
+Jade.clipboard = MemoryClipboard()
+
+val wide = 1200
+val tall = 760
+fun edited(e : PictureEdit, zoom : float = 1.0, hasOriginal : bool = false, shared : bool = false) : PictureEditor {
+  val ed = PictureEditor(e, hasOriginal, shared)
+  ed.component.renderFrame(wide, tall)
+  ed.canvas.zoomTo(zoom)
+  return ed
+}
+fun editor(picture : Image = Image(200, 100, Color.white)) : PictureEditor => edited(PictureEdit(picture))
+fun frame(ed : PictureEditor) : Image => ed.component.renderFrame(wide, tall)
+// A press at a place in the picture, a drag through the rest, and let go at the last.
+fun press(ed : PictureEditor, points : List<PicturePoint>, shift : bool = false, letGo : bool = true) {
+  val v = points.map { ed.canvas.toView(it.x, it.y) }
+  ed.focusTarget.dispatch(Event.Click(v[0].x, v[0].y, 1, shift))
+  for (p in v[1 ..]) { ed.focusTarget.dispatch(Event.Drag(p.x, p.y, shift)) }
+  if (letGo) { ed.focusTarget.dispatch(Event.Release(v[^1].x, v[^1].y)) }
+}
+fun hover(ed : PictureEditor, x : Number, y : Number) {
+  val v = ed.canvas.toView(x.toFloat(), y.toFloat())
+  ed.focusTarget.dispatch(Event.Hover(v.x, v.y))
+}
+fun leave(ed : PictureEditor) { ed.focusTarget.dispatch(Event.Hover(-1, -1)) }
+// The colour of the window over a place in the picture.
+fun seen(ed : PictureEditor, i : Image, x : Number, y : Number) : string {
+  val v = ed.canvas.toView(x.toFloat(), y.toFloat())
+  val o = ed.focusTarget.windowPosition()
+  return hx(i[v.x + o.x, v.y + o.y])
+}
+fun base(ed : PictureEditor) : Image => ed.edit.layers[0].pixels
+fun texts(ed : PictureEditor) : List<DrawOp.Text> => ed.component.record(wide, tall).filter { it is DrawOp.Text }.map { it as DrawOp.Text }
+fun click(ed : PictureEditor, text : string) {
+  val t = texts(ed).first { it.text == text }
+  ed.component.click(t.x.toInt() + 3, t.y.toInt() - 4)
+}
+fun buttonOf(ed : PictureEditor, text : string) : Component => ed.component.descendants().first { it.content is Button and (it.content as Button).text == text }
+
+println("-- the pen on the pixels, a line as markup")  // expect: -- the pen on the pixels, a line as markup
+val e = editor()
+e.color = Color.red
+press(e, [pt(10, 10), pt(50, 10), pt(90, 20)])
+println(e.edit.allShapes.size, hx(base(e)[30, 10]), e.result().layers)    // expect: 0 ffff0000 null
+e.tool = EditTool.line
+press(e, [pt(10, 50), pt(150, 50)])
+println(e.edit.allShapes[0].kind, hx(base(e)[80, 50]), hx(e.edit.flattened()[80, 50]), e.result().layersText != null)   // expect: line ffffffff ffff0000 true
+
+println("-- from corner to corner")                    // expect: -- from corner to corner
+val c = editor()
+for (t in [EditTool.box, EditTool.arrow, EditTool.ellipse]) {
+  c.tool = t
+  press(c, [pt(20, 20), pt(60, 70)])
+}
+println(c.edit.allShapes.map { it.kind })              // expect: [box, arrow, ellipse]
+c.tool = EditTool.box
+press(c, [pt(50, 50)])                                 // a click puts down the box it showed
+val put = c.edit.allShapes[^1].bounds()
+println(c.edit.allShapes.size, put.centerX, put.centerY)                  // expect: 4 50.0 50.0
+// Put down with a click it is a size that can be read at the zoom: 80 units across.
+val z = edited(PictureEdit(Image(60, 40, Color.white)), 4.0)
+z.tool = EditTool.box
+press(z, [pt(30, 20)])
+val pts = z.edit.allShapes[0].points
+println(Math.abs(pts[1].x - pts[0].x))                 // expect: 20.0
+
+println("-- text")                                     // expect: -- text
+val t1 = editor()
+typed = "Look here"
+t1.tool = EditTool.text
+press(t1, [pt(30, 40)])
+println(t1.edit.allShapes[0].text)                     // expect: Look here
+typed = "Changed"
+t1.tool = EditTool.cursor
+val over = t1.canvas.toView(32.0, 45.0)
+t1.focusTarget.dispatch(Event.Click(over.x, over.y, 2))
+println(t1.edit.allShapes[0].text, asked)              // expect: Changed ["Text: ", "Text: Look here"]
+typed = null
+t1.tool = EditTool.text
+press(t1, [pt(10, 10)])
+println(t1.edit.allShapes.size)                        // expect: 1
+typed = ""
+t1.tool = EditTool.cursor
+t1.focusTarget.dispatch(Event.Click(over.x, over.y, 2))
+println(t1.edit.allShapes.size)                        // expect: 0
+
+println("-- the cursor")                               // expect: -- the cursor
+val m = editor()
+m.tool = EditTool.box
+press(m, [pt(20, 20), pt(60, 60)])
+m.tool = EditTool.cursor
+press(m, [pt(20, 40), pt(25, 45), pt(30, 50)])         // its left edge taken, and moved
+println(m.selected?.shape === m.edit.allShapes[0], m.edit.allShapes[0].points[0].x)     // expect: true 30.0
+m.color = Color.green
+m.width = 8.0
+println(hx(m.edit.allShapes[0].color), m.edit.allShapes[0].width)         // expect: ff00ff00 8.0
+m.focusTarget.dispatch(Event.KeyPress(Key.delete))
+println(m.edit.allShapes.size)                         // expect: 0
+m.focusTarget.dispatch(Event.Shortcut(EditCommand.undo))
+println(m.edit.allShapes.size)                         // expect: 1
+m.focusTarget.dispatch(Event.Shortcut(EditCommand.redo))
+println(m.edit.allShapes.size)                         // expect: 0
+// Back past the width, the colour, the move, which was one step, and the box.
+for (i in 0 ..< 4) { m.undo() }
+println(m.edit.allShapes.size, m.edit.allShapes[0].points[0].x, m.selected != null)     // expect: 1 20.0 false
+m.undo()
+println(m.edit.allShapes.size, m.selected, m.edit.canUndo)                // expect: 0 null false
+// A press on nothing pans, and lets go of what was picked.
+val pan = edited(PictureEdit(Image(3000, 3000, Color.white), [box(1490, 1490, 1500, 1500)]))
+pan.tool = EditTool.cursor
+press(pan, [pt(1490, 1495)])
+println(pan.picked.size)                               // expect: 1
+val from = pan.canvas.pictureRect()
+press(pan, [pt(1520, 1510), pt(1500, 1500)])
+println(pan.picked.size, pan.canvas.pictureRect().x - from.x, pan.canvas.pictureRect().y - from.y)      // expect: 0 -20 -10
+
+println("-- on the pixels")                            // expect: -- on the pixels
+val b = editor()
+b.color = Color.blue
+b.tool = EditTool.brush
+press(b, [pt(10, 50), pt(190, 50)])
+println(hx(base(b)[100, 50]))                          // expect: ff0000ff
+b.tool = EditTool.eraser
+press(b, [pt(100, 50)])
+println(base(b)[100, 50].alpha)                        // expect: 0
+b.color = Color.yellow
+b.tool = EditTool.fill
+press(b, [pt(5, 5)])
+println(hx(base(b)[150, 10]))                          // expect: ffffff00
+b.color = Color.black
+b.tool = EditTool.picker
+press(b, [pt(150, 10)])
+println(hx(b.color))                                   // expect: ffffff00
+// With no layer to draw on it says so, and does nothing.
+b.edit.setEditable(0, false)
+val none : List<bool> = []
+for (t in [EditTool.pen, EditTool.fill, EditTool.box]) {
+  b.tool = t
+  press(b, [pt(50, 50)])
+  none.add(texts(b).any { it.text == "Tick a layer shown and editable to draw on it" })
+}
+println(none, b.edit.allShapes.size)                   // expect: [true, true, true] 0
+
+println("-- asked for")                                // expect: -- asked for
+val r = editor()
+asked.clear()
+typed = "100 x 30"
+r.askResize()
+println(r.edit.width, r.edit.height)                   // expect: 100 30
+typed = "50"
+r.askResize()
+println(r.edit.width, r.edit.height)                   // expect: 50 15
+for (wrong in ["", "wide", "0 x 5", "30000 x 4"]) {
+  typed = wrong
+  r.askResize()
+}
+println(r.edit.width, r.edit.height, asked[1])         // expect: 50 15 Resize: 100 × 30
+typed = "#00ff00"
+r.askColor()
+println(hx(r.color), asked[^1])                        // expect: ff00ff00 Colour: #e53935
+typed = "nonsense"
+r.askColor()
+println(hx(r.color))                                   // expect: ff00ff00
+
+println("-- the colours as the sliders move")          // expect: -- the colours as the sliders move
+val a = edited(PictureEdit(Image(40, 40, Color(0x806040))))
+click(a, "Adjust…")
+println(texts(a).any { it.text == "Brightness" })      // expect: true
+a.setAdjust(50, 20, -30)
+val showed = frame(a)
+println(hx(base(a)[0, 0]), seen(a, showed, 20, 20) == hx(PictureEdit.adjusted(Image(1, 1, Color(0x806040)), 50, 20, -30)[0, 0]), a.edit.changed)   // expect: ff806040 true false
+click(a, "Apply")
+println(differ(showed, frame(a)) > 0, seen(a, frame(a), 20, 20) == seen(a, showed, 20, 20), hx(base(a)[0, 0]) == seen(a, showed, 20, 20))         // expect: true true true
+a.setAdjust(10, 0, 0)
+click(a, "Adjust…")                                    // put away, the sliders go back
+println(seen(a, frame(a), 20, 20) == hx(base(a)[0, 0]), texts(a).any { it.text == "Brightness" })       // expect: true false
+
+println("-- saved, dropped, put back")                 // expect: -- saved, dropped, put back
+val did : List<string> = []
+val plain = editor()
+plain.onCancel = { did.add("cancel") }
+println(texts(plain).any { it.text == "Save as a Separate Picture" or it.text == "Revert to Original" })            // expect: false
+asked.clear()
+plain.cancel()
+plain.edit.flip(true)
+chosen = 1
+plain.cancel()
+println(did, asked)                                    // expect: ["cancel"] ["Discard edits"]
+chosen = 0
+plain.cancel()
+println(did)                                           // expect: ["cancel", "cancel"]
+did.clear()
+val all = edited(PictureEdit(Image(200, 100, Color.white)), 1.0, true, true)
+all.onSave = { result, separate -> did.add("save $separate ${(result.picture as Image).width} ${result.layersText}") }
+all.onRevert = { did.add("revert") }
+click(all, "Save")
+click(all, "Save as a Separate Picture")
+click(all, "Revert to Original")
+println(did)                                           // expect: ["save false 200 null", "save true 200 null", "revert"]
+// What is saved is the program's own: painting on after it changes nothing of it.
+val own = editor()
+val kept = own.result().picture as Image
+own.tool = EditTool.pen
+press(own, [pt(50, 50)])
+println(hx(kept[50, 50]), hx(base(own)[50, 50]))       // expect: ffffffff ffe53935
+
+// ---- What is shown before the click, and while it is dragged, is what is then done ----
+println("-- shown as it will be")                      // expect: -- shown as it will be
+val gradient = Image(60, 40)
+for (y in 0 ..< 40) { for (x in 0 ..< 60) { gradient[x, y] = Color(x * 4, y * 6, 128) } }
+fun clicked(tool : EditTool, zoom : float, x : float, y : float, setUp : (PictureEdit) -> unit = { it -> }) : int {
+  val made = PictureEdit(gradient)
+  setUp(made)
+  val ed = edited(made, zoom)
+  ed.tool = tool
+  ed.color = Color(200, 30, 40)
+  ed.width = 5.0
+  ed.guides = false                                    // an outline and a loupe are not the picture
+  val steps = made.undoSize
+  hover(ed, x, y)
+  val before = frame(ed)
+  press(ed, [pt(x, y)])
+  leave(ed)
+  return made.changed ? differ(before, frame(ed)) : -2
+}
+fun dragged(tool : EditTool, zoom : float, points : List<PicturePoint>, setUp : (PictureEdit) -> unit = { it -> }) : int {
+  val made = PictureEdit(gradient)
+  setUp(made)
+  val ed = edited(made, zoom)
+  ed.tool = tool
+  ed.color = Color(30, 160, 40)
+  ed.width = 4.0
+  press(ed, points, letGo = false)
+  val before = frame(ed)
+  val v = ed.canvas.toView(points[^1].x, points[^1].y)
+  ed.focusTarget.dispatch(Event.Release(v.x, v.y))
+  leave(ed)
+  return made.changed ? differ(before, frame(ed)) : -2
+}
+println([clicked(EditTool.pen, 6.0, 20.0, 15.0), clicked(EditTool.pen, 1.0, 20.0, 15.0), clicked(EditTool.brush, 6.0, 20.0, 15.0), clicked(EditTool.highlighter, 6.0, 20.0, 15.0),
+         clicked(EditTool.box, 4.0, 30.0, 20.0), clicked(EditTool.ellipse, 2.5, 30.0, 20.0), clicked(EditTool.fill, 3.0, 2.0, 2.0), clicked(EditTool.eraser, 6.0, 30.0, 20.0)])   // expect: [0, 0, 0, 0, 0, 0, 0, 0]
+val path = [pt(5, 5), pt(25, 18), pt(50, 30)]
+println([dragged(EditTool.pen, 6.0, path), dragged(EditTool.highlighter, 3.0, path), dragged(EditTool.brush, 0.5, path), dragged(EditTool.arrow, 4.0, [pt(5, 5), pt(40, 30)])])     // expect: [0, 0, 0, 0]
+// An eraser over a locked Background shows the Background, not the chequerboard.
+fun locked(e : PictureEdit) {
+  e.addLayer()
+  e.stroke([pt(5, 20), pt(55, 20)], Color.yellow, 10.0)
+  e.setEditable(0, false)
+}
+println([dragged(EditTool.eraser, 6.0, [pt(10, 20), pt(30, 20)], locked), clicked(EditTool.eraser, 6.0, 40.0, 20.0, locked)])     // expect: [0, 0]
+// A patch put in and taken out again leaves nothing behind, small as the picture is drawn too.
+val clean = edited(PictureEdit(gradient), 0.25)
+val untouched = frame(clean)
+clean.tool = EditTool.brush
+val begun = frame(clean)
+for (x in 5 .. 55 step 7) {
+  hover(clean, x, 20)
+  frame(clean)
+}
+leave(clean)
+println(differ(begun, frame(clean)))                   // expect: 0
+
+println("-- under the pointer")                        // expect: -- under the pointer
+val h = editor()
+h.color = Color(0, 160, 0)
+h.width = 8.0
+h.tool = EditTool.brush
+hover(h, 60, 50)
+println(seen(h, frame(h), 60, 50), hx(base(h)[60, 50]))                   // expect: ff00a000 ffffffff
+press(h, [pt(20, 50), pt(120, 50)], letGo = false)
+println(seen(h, frame(h), 90, 50))                     // expect: ff00a000
+leave(h)
+h.focusTarget.dispatch(Event.Release(0, 0))
+h.undo()
+println(seen(h, frame(h), 60, 50))                     // expect: ffffffff
+h.tool = EditTool.eraser
+hover(h, 100, 50)
+val cleared = frame(h)
+println((0 .. 6).any { seen(h, cleared, 100 + it, 50) == "ffcccccc" })    // expect: true
+h.tool = EditTool.box
+h.color = Color.red
+h.width = 4.0
+hover(h, 100, 50)
+println(seen(h, frame(h), h.ghost(MarkKind.box, pt(100, 50)).bounds().x + 3.5, 50), h.edit.allShapes.size)         // expect: ffff0000 0
+val walled = Image(200, 100, Color.white)
+for (y in 0 ..< 100) { walled[100, y] = Color.black }
+val f = editor(walled)
+f.tool = EditTool.fill
+f.color = Color.yellow
+hover(f, 20, 20)
+val filled = frame(f)
+println(seen(f, filled, 80, 80), seen(f, filled, 150, 80), hx(base(f)[80, 80]))   // expect: ffffff00 ffffffff ffffffff
+hover(f, 150, 20)                                      // past the wall: the other side
+val otherSide = frame(f)
+println(seen(f, otherSide, 80, 80), seen(f, otherSide, 150, 80))          // expect: ffffffff ffffff00
+hover(f, 20, 20)                                       // the picture changes under the pointer: what it would take does too
+frame(f)
+f.edit.stroke([pt(50, 0), pt(50, 99)], Color.black, 3.0)
+hover(f, 20, 20)
+val again = frame(f)
+println(seen(f, again, 30, 80), seen(f, again, 80, 80))                   // expect: ffffff00 ffffffff
+// Let go, a tool shows what it would do there, not where it was pressed.
+f.tool = EditTool.box
+hover(f, 60, 40)
+press(f, [pt(60, 40), pt(150, 60)])
+val beside = f.ghost(MarkKind.box, pt(150, 60)).bounds()
+println(seen(f, frame(f), beside.x + 3.5, 60), seen(f, frame(f), f.ghost(MarkKind.box, pt(60, 40)).bounds().x + 3.5, 46))      // expect: ffffff00 ffffffff
+val pk = Image(200, 100, Color.white)
+for (y in 0 ..< 100) { for (x in 0 ..< 50) { pk[x, y] = Color(0x3355AA) } }
+val k = editor(pk)
+k.tool = EditTool.picker
+hover(k, 45, 60)                                       // the loupe beside it, over the white
+println(seen(k, frame(k), 65, 40))                     // expect: ff3355aa
+
+// ---- Select ----
+println("-- a selection and its handles")              // expect: -- a selection and its handles
+// 100 by 60 white, a red square at (10..19, 10..19) on Layer 2 over it, the Background locked.
+fun squared() : PictureEdit {
+  val made = PictureEdit(Image(100, 60, Color.white))
+  made.addLayer()
+  for (y in 10 ..< 20) { for (x in 10 ..< 20) { made.layers[1].pixels[x, y] = Color.red } }
+  made.setEditable(0, false)
+  return made
+}
+val s = edited(squared(), 4.0)
+println(buttonOf(s, "Crop").enabled)                   // expect: false
+s.tool = EditTool.select
+press(s, [pt(10, 10), pt(20, 20)])
+println(s.edit.selection, buttonOf(s, "Crop").enabled) // expect: Rect(10, 10, 10 x 10) true
+press(s, [pt(15, 15), pt(45, 15)])                     // inside: moved
+println(hx(s.edit.flattened()[45, 15]))                // expect: ffff0000
+val lifted = s.edit.floating!!
+press(s, [pt(50, 20), pt(60, 30)])                     // its lower right square: sized, the corner across staying
+println(lifted.w, lifted.h, lifted.cx - lifted.w / 2)  // expect: 20.0 20.0 40.0
+press(s, [pt(50, 10.0 - 26.0 / 4), pt(80, 31)], true)  // the circle over it: turned 110 degrees, to a step of 15
+println(Math.round(lifted.angle * 180 / Math.pi).toInt())                 // expect: 105
+val pointer = s.canvas.toView(lifted.cx, lifted.cy)
+println(s.canvas.cursorAt(pointer.x, pointer.y), s.canvas.cursorAt(5, 5)) // expect: move crosshair
+s.focusTarget.dispatch(Event.KeyPress(Key.enter))
+println(s.edit.floating)                               // expect: null
+// A side pulled with Shift, or without: a corner keeps the shape with it.
+s.edit.select(Rect(20, 20, 20, 10))
+press(s, [pt(40, 30), pt(60, 31)], true)
+println(s.edit.floating!!.w, s.edit.floating!!.h)      // expect: 40.0 20.0
+press(s, [pt(5, 50), pt(8, 58)])                       // outside it: put down, and another begun
+println(s.edit.floating, s.edit.selection)             // expect: null Rect(5, 50, 3 x 8)
+press(s, [pt(90, 5)])                                  // a click alone: none
+println(s.edit.selection)                              // expect: null
+press(s, [pt(90, 5), pt(91, 6)])                       // nor one of a pixel, which was not meant
+println(s.edit.selection)                              // expect: null
+// Saved while it is lifted, it is put down in its layer first.
+val sv = edited(squared())
+sv.edit.select(Rect(10, 10, 10, 10))
+sv.edit.moveFloating { cx += 30.0 }
+println(sv.result().layers!![1].inkBox(), sv.edit.floating)               // expect: Rect(40, 10, 10 x 10) null
+
+println("-- its markup picked and put back")           // expect: -- its markup picked and put back
+val marked = squared()
+marked.layers[1].shapes.addAll([box(12, 12, 16, 16), box(30, 30, 34, 34)])
+val two = marked.layers[1].shapes.toList()
+val v = edited(marked, 4.0)
+v.tool = EditTool.select
+press(v, [pt(10, 10), pt(40, 40)])
+press(v, [pt(25, 25), pt(65, 25)])                     // both 40 to the right
+v.tool = EditTool.cursor                               // puts it down
+println(v.edit.floating, buttonOf(v, "Revert Markup").enabled)            // expect: null false
+press(v, [pt(52, 14)])
+press(v, [pt(74, 32)], true)
+println(v.picked.size, buttonOf(v, "Revert Markup").enabled)              // expect: 2 true
+click(v, "Revert Markup")
+println(two.map { it.points[0].x }, buttonOf(v, "Revert Markup").enabled) // expect: [12.0, 30.0] false
+press(v, [pt(12, 14)], true)                           // picked, and with Shift let go again
+press(v, [pt(12, 14)], true)
+println(v.picked.size)                                 // expect: 2
+
+println("-- the clipboard")                            // expect: -- the clipboard
+val cb = edited(squared(), 4.0)
+println(cb.pasteSelection())                           // expect: false
+cb.tool = EditTool.select
+press(cb, [pt(10, 10), pt(20, 20)])
+cb.focusTarget.dispatch(Event.Shortcut(EditCommand.copy))
+println(Image.load(Jade.clipboard.paste()!!.picture!!).width)             // expect: 10
+cb.focusTarget.dispatch(Event.Shortcut(EditCommand.cut))
+println(cb.edit.layers[1].pixels[15, 15].alpha)        // expect: 0
+cb.focusTarget.dispatch(Event.Shortcut(EditCommand.paste))
+println(cb.edit.floating != null, cb.edit.floating!!.cx, cb.edit.floating!!.cy)   // expect: true 50.0 30.0
+cb.focusTarget.dispatch(Event.KeyPress(Key.delete))
+println(cb.edit.floating)                              // expect: null
+
+// What a lifted selection shows as it is moved is what putting it down makes.
+val mv = edited(squared(), 4.0)
+mv.guides = false
+mv.tool = EditTool.select
+press(mv, [pt(10, 10), pt(20, 20)])
+press(mv, [pt(15, 15), pt(37.3, 21.6)])
+mv.edit.moveFloating {
+  angle = 0.4
+  w = 13.0
+}
+val moving = mv.focusTarget.renderFrame(mv.focusTarget.bounds.width, mv.focusTarget.bounds.height)
+mv.edit.commitFloating()
+println(differ(moving, mv.focusTarget.renderFrame(mv.focusTarget.bounds.width, mv.focusTarget.bounds.height)))      // expect: 0
+
+// ---- The layers' panel ----
+println("-- the layers")                               // expect: -- the layers
+val l = editor()
+println(texts(l).any { it.text == "Background" }, l.current)              // expect: true 0
+click(l, "Add")
+println(l.edit.layers.size, l.current)                 // expect: 2 1
+typed = "Ink"
+click(l, "Rename…")
+println(l.edit.layers[1].name)                         // expect: Ink
+click(l, "Down")
+println(l.edit.layers.map { it.name }, l.current)      // expect: ["Ink", "Background"] 0
+// The top row's boxes, shown and editable: the Background's, after the move.
+fun ticks() : List<Component> => l.component.descendants().filter { it.content is CheckBox }
+fun tick(i : int) {
+  frame(l)
+  val c = ticks()[i]
+  val p = c.windowPosition()
+  l.component.click(p.x + 8, p.y + c.bounds.height / 2)
+}
+tick(0)
+println(l.edit.layers[1].visible, l.edit.layers[1].editable)              // expect: false true
+tick(1)
+println(l.edit.layers[1].visible, l.edit.layers[1].editable)              // expect: false false
+click(l, "Merge Down")
+click(l, "Background")
+click(l, "Merge Down")                                 // a layer that is hidden is not merged, and it says why
+println(l.edit.layers.size, texts(l).any { it.text == "Show both layers to merge them" })       // expect: 2 true
+// The opacity slider dragged is one step.
+frame(l)
+val thumb = l.component.descendants().filter { it.content is Slider }.last()
+val sp = thumb.windowPosition()
+val undone = l.edit.layers[l.current].opacity
+l.component.dispatch(Event.Click(sp.x + thumb.bounds.width - 9, sp.y + 12))      // where it is already: nothing
+thumb.dispatch(Event.Drag(100, 12))
+thumb.dispatch(Event.Drag(60, 12))
+thumb.dispatch(Event.Drag(50, 12))
+thumb.dispatch(Event.Release(50, 12))
+println(undone, l.edit.layers[l.current].opacity < 0.5, texts(l).any { it.text.startsWith("Opacity") and it.text != "Opacity 100%" })   // expect: 1.0 true true
+l.undo()
+println(l.edit.layers[l.current].opacity, l.edit.layers[1].editable)      // expect: 1.0 false
+for (x in [90, 40]) {                                  // two drags are two steps
+  thumb.dispatch(Event.Click(x + 5, 12))
+  thumb.dispatch(Event.Drag(x, 12))
+  thumb.dispatch(Event.Release(x, 12))
+}
+val second1 = l.edit.layers[l.current].opacity
+l.undo()
+val first1 = l.edit.layers[l.current].opacity
+l.undo()
+println(second1 < first1, first1 < 1.0, l.edit.layers[l.current].opacity) // expect: true true 1.0
+
+println("-- a name asked for in a window")             // expect: -- a name asked for in a window
+// The real dialog, in a hidden window: it follows the layer it is about.
+val opener = HiddenWindowOpener()
+Jade.windowOpener = opener
+Dialogs.install()
+val n = editor()
+n.edit.addLayer()
+val windowOf = Window(n.component, "Edit", wide, tall, exitOnClose = false)
+windowOf.show()
+fun shows() : List<string> {
+  val w = opener.opened[^1] as WindowHost
+  w.frame()
+  return w.window.root.record(w.window.root.bounds.width, w.window.root.bounds.height).filter { it is DrawOp.Text }.map { it as DrawOp.Text }.map { it.text }
+}
+fun pressIn(text : string) {
+  val w = opener.opened[^1] as WindowHost
+  w.frame()
+  val c = w.window.root.descendants().first { it.content is Button and (it.content as Button).text == text }
+  val p = c.windowPosition()
+  w.send(RawInput.PointerDown(p.x + 4, p.y + 4, PointerButton.left, Modifiers.none))
+  w.send(RawInput.PointerUp(p.x + 4, p.y + 4, PointerButton.left, Modifiers.none))
+}
+n.choose(1)
+click(n, "Rename…")
+println(opener.opened.size, shows().any { it == "Layer 2" })              // expect: 2 true
+n.edit.renameLayer(1, "Sky")                           // named some other way: the prompt has the new name
+println(shows().any { it == "Sky" })                   // expect: true
+n.edit.moveLayer(1, -1)                                // moved while it is asked: named where it is now
+val field = (opener.opened[^1] as WindowHost).window.root.descendants().first { it.content is TextField }
+(field.content as TextEditable).model.setText("Ground")
+pressIn("OK")
+println(n.edit.layers.map { it.name })                 // expect: ["Ground", "Background"]
+n.choose(0)
+click(n, "Rename…")
+n.edit.deleteLayer(0)
+println(shows().any { it.startsWith("This layer was deleted") })          // expect: true
+
+// ---- A film ----
+println("-- a film's frames")                          // expect: -- a film's frames
+fun ms(t : int) : Duration => Duration(t * 1000000)
+val film = editor()
+println(film.component.descendants().any { it.content is Button and (it.content as Button).text == "Add Frame" })   // expect: false
+val g = edited(PictureEdit(Animation([AnimationFrame(Image(40, 30, Color.red), ms(50)), AnimationFrame(Image(40, 30, Color.green), ms(70)), AnimationFrame(Image(40, 30, Color.blue), ms(90))])))
+println(texts(g).filter { it.text.endsWith(" ms") }.map { it.text })      // expect: ["1 · 50 ms", "2 · 70 ms", "3 · 90 ms"]
+val second = texts(g).first { it.text == "2 · 70 ms" }
+g.component.click(second.x.toInt() + 4, second.y.toInt() - 30)            // its small picture
+println(g.edit.frame, seen(g, frame(g), 20, 15))       // expect: 1 ff00ff00
+g.focusTarget.dispatch(Event.KeyType("."))
+println(g.edit.frame, seen(g, frame(g), 20, 15))       // expect: 2 ff0000ff
+g.tool = EditTool.pen
+g.width = 16.0
+press(g, [pt(20, 15)])
+leave(g)
+val third = texts(g).first { it.text == "3 · 90 ms" }
+val strips = frame(g)                                  // its small picture is painted on too
+println((0 .. 40).any { hx(strips[third.x.toInt() + it, third.y.toInt() - 40]) == "ffe53935" })         // expect: true
+click(g, "Add Frame")
+click(g, "Earlier")
+println(g.edit.frame, texts(g).filter { it.text.endsWith(" ms") }.size)   // expect: 2 4
+Jade.inputDialog = Answers()
+asked.clear()
+typed = "120"
+click(g, "Delay…")
+typed = "x"
+click(g, "Every Delay…")
+val made = g.result().picture as Animation
+println(asked, made.frames.map { "${it.delay.inWholeMilliseconds} ${hx(it.image[20, 15])}" })   // expect: ["Frame's Delay: 90", "Every Frame's Delay: 120"] ["50 ffff0000", "70 ff00ff00", "120 ffe53935", "90 ffe53935"]
+click(g, "Delete Frame")
+println(g.edit.frames.size, g.edit.frame)              // expect: 3 2
+{
+  // Two frames painted on before either small picture is drawn again.
+  val two = edited(PictureEdit(Animation([AnimationFrame(Image(40, 30, Color.red), ms(50)), AnimationFrame(Image(40, 30, Color.green), ms(70))])))
+  for (i in 0 .. 1) {
+    two.edit.chooseFrame(i)
+    two.edit.stroke([pt(20, 15)], Color.blue, 16.0)
+  }
+  val now = frame(two)
+  println(["1 · 50 ms", "2 · 70 ms"].map { name ->
+    val t = texts(two).first { it.text == name }
+    (0 .. 40).any { hx(now[t.x.toInt() + it, t.y.toInt() - 40]) == "ff0000ff" }
+  })                                                   // expect: [true, true]
+}
+{
+  // Turned: the small pictures of the frames that are not being edited are turned too.
+  val half = Image(30, 30, Color.red)
+  for (y in 0 ..< 15) { for (x in 0 ..< 30) { half[x, y] = Color.green } }          // the upper half
+  val sides = edited(PictureEdit(Animation([AnimationFrame(half, ms(50)), AnimationFrame(half.copy(), ms(70))])))
+  // The first small picture near its corners: the upper two, the lower two.
+  fun corners() : List<string> {
+    val t = texts(sides).first { it.text == "1 · 50 ms" }
+    val i = frame(sides)
+    return [8 to 58, 40 to 58, 8 to 24, 40 to 24].map { (x, up) -> hx(i[t.x.toInt() + x, t.y.toInt() - up])[2 ..] }
+  }
+  frame(sides)
+  sides.edit.chooseFrame(1)
+  println(corners())                                      // expect: ["00ff00", "00ff00", "ff0000", "ff0000"]
+  sides.edit.rotate(true)
+  println(corners())                                      // expect: ["ff0000", "00ff00", "ff0000", "00ff00"]
+}
+// Many frames: the strip moves along to the one edited, and the wheel moves it.
+val many = edited(PictureEdit(Animation((0 ..< 60).map { AnimationFrame(Image(40, 30, Color(it * 4, 0, 0)), ms(100)) })))
+fun strip(ed : PictureEditor) : List<string> => texts(ed).filter { it.text.endsWith(" ms") }.map { it.text.split(" ")[0] }
+println(strip(many)[0], strip(many).size < 20)         // expect: 1 true
+many.edit.chooseFrame(59)
+println(strip(many)[^1])                               // expect: 60
+val on = texts(many).first { it.text.startsWith("60 ") }
+many.component.dispatch(Event.Wheel(on.x.toInt(), on.y.toInt() - 30, -2000))
+println(strip(many)[^1] != "60")                       // expect: true
+Jade.closeAllDialogs()

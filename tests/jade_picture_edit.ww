@@ -1,0 +1,683 @@
+// A picture being edited, with no window (M10, part five): the layers, the markup, the painting, a
+// selection lifted and moved, the frames of an animation, and undo. From JadeUI's PictureEditTest,
+// PictureLayersTest and PictureSelectionTest.
+import Jade.*
+
+fun hx(c : Color) : string => [c.alpha, c.red, c.green, c.blue].map { it.toInt().toString(16).padStart(2, '0') }.join("")
+fun at(i : Image, x : int, y : int) : string => hx(i[x, y])
+fun pt(x : Number, y : Number) : PicturePoint => PicturePoint(x.toFloat(), y.toFloat())
+fun where(p : PicturePoint) : string => "${p.x},${p.y}"
+fun box(x0 : Number, y0 : Number, x1 : Number, y1 : Number) : MarkShape => MarkShape(MarkKind.box, [pt(x0, y0), pt(x1, y1)], Color.blue, 2.0)
+fun differ(a : Image, b : Image) : int {
+  if (a == b) { return 0 }                             // told quickly, which matters under GC stress
+  if (a.width != b.width or a.height != b.height) { return -1 }
+  var n = 0
+  for (y in 0 ..< a.height) { for (x in 0 ..< a.width) { if (a[x, y] != b[x, y]) { n += 1 } } }
+  return n
+}
+// 40 by 20, white, with a red pixel at (1, 2).
+fun pic() : Image {
+  val i = Image(40, 20, Color.white)
+  i[1, 2] = Color.red
+  return i
+}
+fun base(e : PictureEdit) : Image => e.layers[0].pixels
+
+println("-- its shape")                                // expect: -- its shape
+val turned = PictureEdit(pic(), [box(1, 2, 5, 6)])
+turned.rotate(true)
+println(turned.width, turned.height, at(base(turned), 17, 1), where(turned.allShapes[0].points[0]))   // expect: 20 40 ffff0000 18.0,1.0
+turned.rotate(false)
+println(turned.width, turned.height, at(base(turned), 1, 2), where(turned.allShapes[0].points[0]))    // expect: 40 20 ffff0000 1.0,2.0
+val flipped = PictureEdit(pic(), [box(1, 2, 5, 6)])
+flipped.flip(true)
+println(at(base(flipped), 38, 2), where(flipped.allShapes[0].points[0]))     // expect: ffff0000 39.0,2.0
+flipped.flip(false)
+println(at(base(flipped), 38, 17), where(flipped.allShapes[0].points[0]))    // expect: ffff0000 39.0,18.0
+val cropped = PictureEdit(pic(), [box(5, 5, 10, 10)])
+cropped.crop(Rect(1, 2, 100, 5))                       // kept inside the picture
+println(cropped.width, cropped.height, at(base(cropped), 0, 0), where(cropped.allShapes[0].points[0]))   // expect: 39 5 ffff0000 4.0,3.0
+cropped.crop(Rect(0, 0, 39, 5))                        // the whole picture: nothing to do
+cropped.undo()
+println(cropped.width, cropped.canUndo)                // expect: 40 false
+val sized = PictureEdit(pic(), [box(10, 10, 20, 20)])
+sized.resize(80, 40)
+println(sized.width, sized.height, where(sized.allShapes[0].points[0]), sized.allShapes[0].width)        // expect: 80 40 20.0,20.0 4.0
+sized.resize(80, 40)
+sized.resize(0, 5)
+sized.undo()
+println(sized.width, sized.canUndo)                    // expect: 40 false
+
+println("-- its colours")                              // expect: -- its colours
+val tan = PictureEdit(Image(4, 4, Color(0x806040)))
+tan.adjust(40, 0, 0)
+println(at(base(tan), 0, 0))                           // expect: ffb39373
+tan.adjust(0, 0, -100)
+val g = base(tan)[0, 0]
+println(Math.abs(g.red - g.blue) <= 1)                 // expect: true
+tan.invert()
+val inv = base(tan)[0, 0].red
+tan.invert()
+println(inv + base(tan)[0, 0].red)                     // expect: 255
+val one = PictureEdit(Image(1, 1, Color.red))
+one.greyscale()
+println(at(base(one), 0, 0))                           // expect: ff363636
+one.undo()
+one.adjust(0, 0, 0)
+println(one.canUndo, at(base(one), 0, 0))              // expect: false ffff0000
+// Contrast pushed the tones apart, and past the ends they stay at the ends.
+println(at(PictureEdit.adjusted(Image(1, 1, Color(200, 100, 20)), 0, 60, 0), 0, 0), at(PictureEdit.adjusted(Image(1, 1, Color(200, 100, 20)), 100, 0, 0), 0, 0))  // expect: ffff3800 ffffe494
+
+println("-- painted")                                  // expect: -- painted
+val p = PictureEdit(pic())
+println(p.stroke([pt(10, 10), pt(30, 10)], Color.green, 4.0))       // expect: true
+println(at(base(p), 20, 10), at(base(p), 20, 2))       // expect: ff00ff00 ffffffff
+p.stroke([pt(20, 10)], Color.black, 6.0, StrokeStyle.eraser)
+println(base(p)[20, 10].alpha, at(base(p), 12, 10))    // expect: 0 ff00ff00
+// A highlighter is see-through, once however often it crosses itself; and a stroke of no points is none.
+val hl = PictureEdit(pic())
+hl.stroke([pt(5, 10), pt(30, 10), pt(5, 10), pt(30, 10)], Color.black, 1.0, StrokeStyle.highlighter)
+println(at(base(hl), 20, 10), hl.stroke([], Color.black, 1.0))      // expect: ff9f9f9f false
+val wall = Image(10, 10, Color.white)
+for (y in 0 ..< 10) { wall[5, y] = Color.black }
+val fillIn = PictureEdit(wall)
+println(fillIn.fill(1, 1, Color.yellow), fillIn.fill(30, 1, Color.yellow))          // expect: true false
+println(at(base(fillIn), 4, 9), at(base(fillIn), 5, 5), at(base(fillIn), 8, 8), hx(fillIn.pick(0, 0)!!), fillIn.pick(10, 0))   // expect: ffffff00 ff000000 ffffffff ffffff00 null
+// The picture given is not the one edited.
+println(at(wall, 1, 1))                                // expect: ffffffff
+
+println("-- undone")                                   // expect: -- undone
+val u = PictureEdit(pic())
+println(u.canUndo, u.changed)                          // expect: false false
+u.flip(true)
+u.addShape(box(1, 1, 2, 2))
+println(u.changed)                                     // expect: true
+u.undo()
+println(u.allShapes.size, at(base(u), 38, 2))          // expect: 0 ffff0000
+u.undo()
+println(at(base(u), 1, 2), u.canUndo, u.changed)       // expect: ffff0000 false false
+u.redo()
+u.redo()
+println(u.allShapes.size, u.canRedo)                   // expect: 1 false
+u.removeShape(ShapeRef(u.layers[0], u.allShapes[0]))
+println(u.allShapes.size)                              // expect: 0
+u.undo()
+println(u.allShapes.size)                              // expect: 1
+u.moveShapes([ShapeRef(u.layers[0], u.allShapes[0])], 3.0, 0.0)
+u.moveShapes([ShapeRef(u.layers[0], u.allShapes[0])], 3.0, 0.0, step = false)
+println(where(u.allShapes[0].points[0]), u.canRedo)    // expect: 7.0,1.0 false
+u.undo()
+println(where(u.allShapes[0].points[0]))               // expect: 1.0,1.0
+
+// Undo keeps the squares a step changed, not the whole picture; and goes back and forward to the same pixels.
+println("-- what undo keeps")                          // expect: -- what undo keeps
+// Quick (WW_TEST_QUICK=1, under GC stress, where the whole of it takes many minutes): smaller pictures.
+val quick = Program.environment["WW_TEST_QUICK"] == "1"
+val bw = quick ? 600 : 1500
+val bh = quick ? 300 : 1000
+val big = PictureEdit(Image(bw, bh, Color.white))
+val states : List<Image> = [big.flattened()]
+big.stroke([pt(40, 40), pt(60, 60)], Color.red, 6.0)
+big.checkpoint()                                       // the stroke's step is over, and is counted
+println(big.undoSize)                                  // expect: 262144
+big.undo()
+states.add(big.flattened())
+big.stroke([pt(20, bh / 2), pt(bw - 100, bh / 2 + 20)], Color.blue, 6.0, StrokeStyle.brush)
+states.add(big.flattened())
+big.fill(bw / 2, 20, Color(0x224466))
+states.add(big.flattened())
+big.addShape(MarkShape(MarkKind.arrow, [pt(100, 100), pt(bw / 2, bh - 50)], Color.green, 5.0))
+states.add(big.flattened())
+big.rotate(true)
+states.add(big.flattened())
+val right : List<int> = []
+for (i in 4 downTo 0) {
+  big.undo()
+  right.add(differ(big.flattened(), states[i]))
+}
+println(right, big.canUndo)                            // expect: [0, 0, 0, 0, 0] false
+right.clear()
+for (i in 1 .. 5) {
+  big.redo()
+  right.add(differ(big.flattened(), states[i]))
+}
+println(right, big.canRedo)                            // expect: [0, 0, 0, 0, 0] false
+// Where a step came to nothing nothing is kept.
+val side = quick ? 270 : 600
+val white = PictureEdit(Image(side, side, Color.white))
+white.stroke([pt(10, 10), pt(side - 5, side - 100)], Color.white, 9.0)
+white.checkpoint()
+println(white.undoSize)                                // expect: 0
+// No more is kept than asked, but always the last step; a picture whose first steps are gone is still changed.
+val few = PictureEdit(pic())
+few.undoSteps = 3
+for (i in 0 ..< 6) { few.stroke([pt(i * 5, 5)], Color.red, 2.0) }
+var back = 0
+while (few.canUndo) {
+  few.undo()
+  back += 1
+}
+println(back, few.changed)                             // expect: 3 true
+val little = PictureEdit(Image(side, side, Color.white))
+little.undoBytes = 1000
+for (i in 0 ..< 4) { little.invert() }
+back = 0
+while (little.canUndo) {
+  little.undo()
+  back += 1
+}
+println(back)                                          // expect: 1
+val none = PictureEdit(pic())
+none.undoSteps = 0
+none.invert()
+println(none.canUndo)                                  // expect: true
+
+println("-- markup")                                   // expect: -- markup
+val m = PictureEdit(pic(), [box(5, 5, 15, 15)])
+println(at(m.flattened(), 5, 10), at(base(m), 5, 10))  // expect: ff0000ff ffffffff
+println(m.shapeAt(5.0, 10.0)?.shape === m.allShapes[0], m.shapeAt(10.0, 10.0, 2.0))   // expect: true null
+println(PictureEdit(pic()).flattened() == pic())       // expect: true
+// An ellipse is held by its line, not by its corners nor its middle (JadeUI's was held by its box's).
+val round = PictureEdit(Image(100, 100, Color.white), [MarkShape(MarkKind.ellipse, [pt(10, 10), pt(90, 90)], Color.blue, 2.0)])
+println([pt(10, 50), pt(12, 12), pt(50, 50), pt(22, 22)].map { round.shapeAt(it.x, it.y, 3.0) != null })   // expect: [true, false, false, true]
+// Text by all of it, a line and an arrow anywhere along them.
+val words = PictureEdit(Image(100, 100, Color.white), [MarkShape(MarkKind.text, [pt(10, 10)], Color.red, 2.0, "Hello", 20), MarkShape(MarkKind.line, [pt(0, 90), pt(90, 90)], Color.red, 2.0)])
+println(words.shapeAt(30.0, 20.0)?.shape?.text, words.shapeAt(45.0, 88.0)?.shape?.kind, words.shapeAt(45.0, 70.0))   // expect: Hello line null
+words.restyleShapes([ShapeRef(words.layers[0], words.allShapes[0])], color = Color.green, text = "Bye")
+println(words.allShapes[0].text, hx(words.allShapes[0].color), words.allShapes[0].width)    // expect: Bye ff00ff00 2.0
+words.undo()
+println(words.allShapes[0].text, hx(words.allShapes[0].color))    // expect: Hello ffff0000
+// All that is drawn of a piece is inside what it says it is drawn on.
+val long : List<string> = []
+for (kind in MarkKind.entries) {
+  val s = MarkShape(kind, [pt(60, 50), pt(140, 110)], Color.red, 9.0, "Wjgpq|ÅÇ", 30)
+  val clear = Image(200, 200)
+  s.draw(clear.canvas())
+  val ink = clear.inkBox()!!
+  long.add("${s.drawnBounds().contains(ink)}")
+}
+val across = MarkShape(MarkKind.arrow, [pt(20, 100), pt(180, 100)], Color.red, 9.0)     // its head is wider than its line
+val headed = Image(200, 200)
+across.draw(headed.canvas())
+long.add("${across.drawnBounds().contains(headed.inkBox()!!)}")
+println(long)                                          // expect: ["true", "true", "true", "true", "true", "true", "true", "true"]
+
+println("-- kept as JSON")                             // expect: -- kept as JSON
+val shapes = [MarkShape(MarkKind.pen, [pt(1, 2), pt(3.5, 4.25)], Color(10, 20, 30, 200), 3.0),
+  MarkShape(MarkKind.text, [pt(7, 8)], Color.red, 2.0, "say \"hi\"\nback\\slash", 24), box(0, 0, 9, 9)]
+val json = PictureEdit.writeMarkup(shapes)
+println(json.split("\n")[1])                           // expect: {"kind":"pen","color":"#0a141ec8","width":3,"size":20,"points":[[1,2],[3.5,4.25]]},
+println(json.contains("\"text\":\"say \\\"hi\\\"\\nback\\\\slash\""))    // expect: true
+val again = PictureEdit.readMarkup(json)
+println(PictureEdit.writeMarkup(again) == json, again[1].text == shapes[1].text, again[0].color.alpha, again[1].size)   // expect: true true 200 24
+println(PictureEdit.readMarkup("not json").size, PictureEdit.readMarkup(null).size, PictureEdit.readMarkup("[{\"kind\":\"box\"},7,{\"kind\":\"star\",\"color\":\"#ffffff\",\"points\":[[1,2]]}]").size)   // expect: 0 0 0
+println(PictureEdit(pic()).layered, PictureEdit(pic(), shapes).layered)   // expect: false true
+
+println("-- layers")                                   // expect: -- layers
+val e = PictureEdit(Image(40, 20, Color.white))
+println(e.addLayer(0), e.layers.map { it.name }, at(e.layers[1].pixels, 5, 5))      // expect: 1 ["Background", "Layer 2"] 00000000
+e.stroke([pt(5, 10), pt(35, 10)], Color.red, 4.0)
+println(at(e.layers[1].pixels, 20, 10), at(e.layers[0].pixels, 20, 10), at(e.flattened(), 20, 10))   // expect: ffff0000 ffffffff ffff0000
+e.addShape(box(1, 1, 9, 9))
+println(e.layers.map { it.shapes.size })               // expect: [0, 1]
+val lock = PictureEdit(Image(40, 20, Color.white))
+lock.addLayer()
+lock.stroke([pt(5, 10), pt(35, 10)], Color.red, 6.0)
+lock.setEditable(0, false)
+lock.stroke([pt(20, 10)], Color.black, 8.0, StrokeStyle.eraser)
+println(at(lock.layers[1].pixels, 20, 10), at(lock.layers[0].pixels, 20, 10))       // expect: 00ff0000 ffffffff
+lock.setEditable(0, true)
+lock.stroke([pt(20, 10)], Color.black, 8.0, StrokeStyle.eraser)
+println(at(lock.layers[0].pixels, 20, 10))             // expect: 00ffffff
+val hidden = PictureEdit(Image(40, 20, Color.white))
+hidden.addLayer()
+hidden.stroke([pt(20, 10)], Color.red, 6.0)
+hidden.setVisible(1, false)
+println(at(hidden.flattened(), 20, 10), hidden.target() === hidden.layers[0])       // expect: ffffffff true
+hidden.setEditable(0, false)
+hidden.layers[1].shapes.add(box(1, 1, 5, 5))
+hidden.layers[0].shapes.add(box(10, 1, 15, 5))
+println(hidden.shapeAt(1.0, 3.0), hidden.shapeAt(10.0, 3.0))                // expect: null null
+println(hidden.target(), hidden.stroke([pt(1, 1)], Color.green, 2.0), hidden.addShape(box(1, 1, 2, 2)), hidden.fill(1, 1, Color.green), hidden.paste(pic()))   // expect: null false false false false
+val both = PictureEdit(Image(40, 20, Color.white))
+both.addLayer()
+both.stroke([pt(2, 2)], Color.red, 2.0)
+both.layers[0].pixels[1, 1] = Color.black
+both.setEditable(0, false)
+both.flip(true)
+println(at(both.layers[0].pixels, 1, 1), both.layers[1].pixels[37, 2].alpha > 0)    // expect: ff000000 true
+both.invert()
+println(at(both.layers[0].pixels, 1, 1))               // expect: ff000000
+both.rotate(true)
+println(both.layers.map { "${it.pixels.width}x${it.pixels.height}" })               // expect: ["20x40", "20x40"]
+both.crop(Rect(0, 0, 10, 10))
+both.resize(30, 30)
+println(both.layers.map { "${it.pixels.width}x${it.pixels.height}" })               // expect: ["30x30", "30x30"]
+
+println("-- solid, moved, named, merged")              // expect: -- solid, moved, named, merged
+val alone = PictureEdit(Image(4, 4, Color.white))      // one layer, see-through
+alone.setOpacity(0, 0.4)
+println(at(alone.shown(), 1, 1))                       // expect: 66ffffff
+val o = PictureEdit(Image(40, 20, Color.white))
+o.addLayer()
+o.fill(5, 5, Color.black)
+println(o.setOpacity(1, 0.5), o.setOpacity(1, 0.5), at(o.flattened(), 5, 5))        // expect: true false ff7f7f7f
+o.renameLayer(1, " Shade ")
+o.renameLayer(1, "  ")
+println(o.layers[1].name, o.moveLayer(1, -1), o.layers[0].name, o.moveLayer(0, -1)) // expect: Shade 0 Shade 0
+o.moveLayer(0, 1)
+o.addShape(box(1, 1, 9, 9))
+var was = o.flattened()
+println(o.mergeDown(1), o.layers.size, differ(was, o.flattened()), o.layers[0].shapes.size)     // expect: true 1 0 0
+o.deleteLayer(0)
+println(o.layers.size, o.mergeDown(0))                 // expect: 1 false
+o.addLayer()
+o.addShape(MarkShape(MarkKind.pen, [pt(3, 3)], Color.red))
+was = o.flattened()
+println(o.mergeDown(1), o.layers[0].shapes.size, differ(was, o.flattened()))        // expect: true 1 0
+o.undo()
+println(o.layers.size, o.layers[1].shapes.size, differ(was, o.flattened()))         // expect: 2 1 0
+// Merging changes nothing to be seen, whatever the two are (JadeUI: markup under the upper layer's pixels came
+// up over them, a see-through lower layer made the upper one see-through too).
+var changedBy : List<int> = []
+for (k in 0 ..< 6) {
+  val z = PictureEdit(Image(40, 20, Color(0x88BB44)), [box(5, 5, 20, 15)])
+  z.addLayer()
+  z.stroke(k < 4 ? [pt(3, 10), pt(37, 10)] : [pt(30, 10), pt(37, 10)], Color.red, 6.0)     // over the other's markup, or beside it
+  z.addShape(box(15, 3, 30, 12))
+  if (k == 1 or k == 3 or k == 5) { z.setOpacity(0, 0.4) }
+  if (k == 2 or k == 3) { z.setOpacity(1, 0.7) }
+  val before = z.flattened()
+  z.mergeDown(1)
+  val after = z.flattened()
+  var most = 0
+  for (y in 0 ..< 20) {
+    for (x in 0 ..< 40) {
+      for ((a, b) in [Pair(before[x, y].red, after[x, y].red), Pair(before[x, y].green, after[x, y].green), Pair(before[x, y].alpha, after[x, y].alpha)]) { most = Math.max(most, Math.abs(a - b).toInt()) }
+    }
+  }
+  changedBy.add(most)
+}
+println(changedBy.map { it <= 1 })                     // expect: [true, true, true, true, true, true]
+// A layer that is not shown is not merged: what it hides would show, or be lost.
+val hid = PictureEdit(Image(4, 4, Color.white))
+hid.addLayer()
+hid.setVisible(1, false)
+println(hid.mergeDown(1), hid.layers.size)             // expect: false 2
+
+println("-- layers as JSON")                           // expect: -- layers as JSON
+val written = PictureEdit(Image(40, 20, Color.white))
+written.addLayer()
+written.renameLayer(1, "Notes \"1\"")
+written.setOpacity(1, 0.25)
+written.layers[1].shapes.add(MarkShape(MarkKind.text, [pt(2, 3)], Color.red, 2.0, "hi", 14))
+written.setVisible(1, false)
+written.setEditable(0, false)
+println(written.layered)                                     // expect: true
+val r = PictureEdit.read(written.layersText(), written.layerImages())!!
+println(r.layers.map { "${it.name} ${it.visible} ${it.editable} ${it.opacity} ${it.shapes.size}" })   // expect: ["Background true false 1.0 0", "Notes \"1\" false true 0.25 1"]
+println(r.layers[1].shapes[0].text, r.width, differ(r.flattened(), written.flattened()), r.changed)          // expect: hi 40 0 false
+println(PictureEdit.read("nonsense", written.layerImages()), PictureEdit.read("[]", written.layerImages()), PictureEdit.read(written.layersText(), []))   // expect: null null null
+// A layer whose picture is missing, or of another size, is clear.
+val part = PictureEdit.read(written.layersText(), [Image(40, 20, Color.white), Image(3, 3, Color.red)])!!
+println(part.layers[1].pixels.width, at(part.layers[1].pixels, 1, 1))     // expect: 40 00000000
+
+// ---- A selection ----
+println("-- lifted and moved")                         // expect: -- lifted and moved
+// 100 by 60 white, a red square at (10..19, 10..19) on Layer 2 over it, the Background locked.
+fun picture() : PictureEdit {
+  val made = PictureEdit(Image(100, 60, Color.white))
+  made.addLayer()
+  for (y in 10 ..< 20) { for (x in 10 ..< 20) { made.layers[1].pixels[x, y] = Color.red } }
+  made.setEditable(0, false)
+  return made
+}
+val s = picture()
+s.layers[0].pixels[15, 15] = Color.green               // on the locked Background
+s.select(Rect(10, 10, 10, 10))
+println(s.selection, s.hasSelection)                   // expect: Rect(10, 10, 10 x 10) true
+s.moveFloating { cx += 40.0 }
+println(at(s.flattened(), 55, 15), at(s.flattened(), 15, 15), at(s.layers[1].pixels, 15, 15))   // expect: ffff0000 ff00ff00 00000000
+s.commitFloating()
+println(at(s.layers[1].pixels, 55, 15), s.floating, s.hasSelection)       // expect: ffff0000 null false
+s.undo()
+println(at(s.layers[1].pixels, 15, 15), at(s.layers[1].pixels, 55, 15))   // expect: ffff0000 00000000
+// Undone while it is moving, then redone: the move comes back whole.
+s.select(Rect(10, 10, 10, 10))
+s.moveFloating { cx += 40.0 }
+s.undo()
+println(at(s.layers[1].pixels, 15, 15), at(s.layers[1].pixels, 55, 15))   // expect: ffff0000 00000000
+s.redo()
+println(at(s.layers[1].pixels, 15, 15), at(s.layers[1].pixels, 55, 15))   // expect: 00000000 ffff0000
+// On a picture of one plain layer too it is seen as it moves, and as its colours change.
+val single = PictureEdit(pic())
+single.select(Rect(0, 0, 5, 5))
+single.moveFloating { cx += 20.0 }
+println(at(single.shown(), 21, 2), at(single.shown(), 1, 2))              // expect: ffff0000 00000000
+single.invert()
+println(at(single.shown(), 21, 2))                     // expect: ff00ffff
+// Moved by part of a pixel it lands on whole ones, not blurred (JadeUI's was).
+val exact = picture()
+exact.select(Rect(10, 10, 10, 10))
+exact.moveFloating {
+  cx += 30.4
+  cy += 5.3
+}
+exact.commitFloating()
+println(exact.layers[1].pixels.inkBox(), at(exact.layers[1].pixels, 40, 15), at(exact.layers[1].pixels, 49, 24))   // expect: Rect(40, 15, 10 x 10) ffff0000 ffff0000
+
+println("-- sized, turned, flipped, recoloured")       // expect: -- sized, turned, flipped, recoloured
+val s1 = picture()
+s1.select(Rect(10, 10, 10, 10))
+s1.moveFloating {
+  w = 20.0
+  h = 20.0
+}
+println(at(s1.flattened(), 6, 6))                      // expect: ffff0000
+val s2 = picture()
+s2.layers[1].pixels[19, 10] = Color.blue               // the square's top right
+s2.select(Rect(10, 10, 10, 10))
+s2.flip(true)
+s2.commitFloating()
+println(at(s2.layers[1].pixels, 10, 10), at(s2.layers[1].pixels, 19, 10), s2.width)    // expect: ff0000ff ffff0000 100
+val s3 = picture()
+s3.layers[1].pixels[19, 10] = Color.blue
+s3.select(Rect(10, 10, 10, 10))
+s3.rotate(true)
+s3.commitFloating()
+println(at(s3.layers[1].pixels, 19, 19), at(s3.layers[1].pixels, 19, 10))   // expect: ff0000ff ffff0000
+s3.select(Rect(10, 10, 10, 10))
+s3.moveFloating { angle = 0.4 }
+s3.flip(true)                                          // a turned one is mirrored as it is seen
+println(s3.floating!!.angle, s3.floating!!.flipX)      // expect: -0.4 true
+val s4 = picture()
+s4.layers[1].pixels[50, 50] = Color.red
+s4.select(Rect(10, 10, 10, 10))
+s4.invert()
+s4.commitFloating()
+println(at(s4.layers[1].pixels, 15, 15), at(s4.layers[1].pixels, 50, 50))   // expect: ff00ffff ffff0000
+// Sized to what is asked for, by the toolbar's Resize.
+val s5 = picture()
+s5.select(Rect(10, 10, 10, 10))
+s5.resize(4, 6)
+println(s5.width, s5.floating!!.w, s5.floating!!.h)    // expect: 100 4.0 6.0
+
+println("-- its markup")                               // expect: -- its markup
+val k = picture()
+val inside = box(12, 12, 16, 16)
+val partly = box(18, 18, 40, 40)
+val outside = box(60, 40, 70, 50)
+val third = box(11, 11, 13, 13)
+k.layers[1].shapes.addAll([inside, partly, outside, third])
+k.select(Rect(10, 10, 10, 10))
+k.moveFloating { cx += 30.0 }
+k.commitFloating()
+println([inside, partly, outside].map { it.points[0].x }, k.layers[1].shapes.any { it === inside })   // expect: [42.0, 48.0, 60.0] true
+k.revertShapes([ShapeRef(k.layers[1], inside), ShapeRef(k.layers[1], partly)])
+println([inside, partly, third].map { it.points[0].x }, inside.before, third.before != null)          // expect: [12.0, 18.0, 41.0] null true
+k.undo()
+println(k.layers[1].shapes[0].points[0].x)             // expect: 42.0
+
+println("-- cleared, filled, cut out, copied")         // expect: -- cleared, filled, cut out, copied
+val d = picture()
+d.layers[1].shapes.add(box(12, 12, 16, 16))
+d.select(Rect(10, 10, 10, 10))
+val copy = d.selectionImage()!!
+println(copy.width, at(copy, 8, 8))                    // expect: 10 ffff0000
+d.deleteSelection()
+println(at(d.layers[1].pixels, 15, 15), d.layers[1].shapes.size, d.hasSelection)        // expect: 00000000 0 false
+d.select(Rect(30, 30, 5, 5))
+println(d.fillSelection(Color.green), at(d.layers[1].pixels, 32, 32), at(d.layers[1].pixels, 35, 32), d.hasSelection)   // expect: true ff00ff00 00000000 true
+println(d.paste(copy, 70.0, 30.0))                     // expect: true
+{
+  // Its corner on a whole pixel, wherever the middle is asked for: a paste is not blurred.
+  val p = PictureEdit(Image(20, 20, Color.white))
+  p.paste(Image(3, 4, Color.red), 9.75, 10.4)
+  println(p.floating!!.cx, p.floating!!.cy)            // expect: 9.5 10.0
+  p.commitFloating()
+  println(p.flattened()[8, 8] == Color.red, p.flattened()[10, 11] == Color.red, p.flattened()[7, 8] == Color.white, p.flattened()[11, 11] == Color.white)   // expect: true true true true
+}
+d.commitFloating()
+println(at(d.layers[1].pixels, 73, 33), d.layers[1].pixels.inkBox())      // expect: ffff0000 Rect(30, 25, 45 x 10)
+d.select(Rect(20, 10, 50, 30))
+d.cropToSelection()
+println(d.width, d.height, d.hasSelection)             // expect: 50 30 false
+d.cropToSelection()
+println(d.width)                                       // expect: 50
+// A turned selection's copy is clear outside it.
+val t = picture()
+t.select(Rect(10, 10, 20, 20))
+t.moveFloating { angle = Math.pi / 4 }
+val diamond = t.selectionImage()!!
+println(diamond.width > 26, diamond[0, 0].alpha, diamond[diamond.width / 2, diamond.height / 2].alpha)   // expect: true 0 255
+
+// ---- What is shown before is what is done ----
+println("-- shown before")                             // expect: -- shown before
+fun mixed() : PictureEdit {
+  val i = Image(60, 40)
+  for (y in 0 ..< 40) { for (x in 0 ..< 60) { i[x, y] = Color(x * 4, y * 6, 128) } }
+  val made = PictureEdit(i, [box(20, 10, 50, 30)])
+  made.addLayer()
+  made.stroke([pt(5, 20), pt(55, 20)], Color.yellow, 10.0)
+  made.setOpacity(1, 0.6)
+  return made
+}
+fun patched(e : PictureEdit, effect : PictureEffect) : Image {
+  val i = e.flattened()
+  val p = e.preview(effect)!!
+  i.put(p.image, p.x, p.y)
+  return i
+}
+val path = [pt(5, 5), pt(25.3, 18.7), pt(50, 30), pt(12, 35)]
+val off : List<int> = []
+for (style in StrokeStyle.entries) {
+  val x = mixed()
+  val before = patched(x, PictureEffect.Stroke(path, Color(30, 160, 40), 4.0, style))
+  x.stroke(path, Color(30, 160, 40), 4.0, style)
+  off.add(differ(before, x.flattened()))
+}
+val sh = mixed()
+val arrow = MarkShape(MarkKind.arrow, [pt(5, 5), pt(40, 30)], Color.red, 4.0)
+var before = patched(sh, PictureEffect.AddShape(arrow))
+sh.addShape(arrow)
+off.add(differ(before, sh.flattened()))
+before = patched(sh, PictureEffect.Adjust(20, 30, -40))
+sh.adjust(20, 30, -40)
+off.add(differ(before, sh.flattened()))
+before = patched(sh, PictureEffect.Fill(sh.fillRegion(2, 2)!!, Color.red))
+sh.fill(2, 2, Color.red)
+off.add(differ(before, sh.flattened()))
+println(off)                                           // expect: [0, 0, 0, 0, 0, 0, 0]
+sh.setEditable(0, false)
+sh.setEditable(1, false)
+println(sh.preview(PictureEffect.AddShape(arrow)))     // expect: null
+
+// A stroke drawn a bit at a time is the same as one made at once, and one step; and only what each bit
+// reaches is told as changed.
+println("-- as it is drawn")                           // expect: -- as it is drawn
+val slow : List<int> = []
+for (style in StrokeStyle.entries) {
+  val a = mixed()
+  val b = mixed()
+  a.stroke(path, Color.red, 3.0, style)
+  b.beginStroke(path[0], Color.red, 3.0, style)
+  for (q in path[1 ..]) { b.extendStroke([q]) }
+  b.endStroke()
+  slow.add(differ(a.flattened(), b.flattened()))
+  b.undo()
+  slow.add(differ(b.flattened(), mixed().flattened()))
+}
+// A long scribble that comes back over itself (quick, 12 points: it still crosses itself 20 times).
+val scribble = (0 ..< (quick ? 12 : 40)).map { i -> pt(30 + 25 * Math.sin(i * 1.7), 20 + 16 * Math.cos(i * 2.3)) }
+for (style in StrokeStyle.entries) {
+  val a = mixed()
+  val b = mixed()
+  a.stroke(scribble, Color.red, 7.0, style)
+  b.beginStroke(scribble[0], Color.red, 7.0, style)
+  for (q in scribble[1 ..]) { b.extendStroke([q]) }
+  slow.add(differ(a.flattened(), b.flattened()))
+}
+// One that comes back close by its own edge, but not over its line.
+val near = [pt(10, 5), pt(10, 35), pt(40, 35), pt(40, 20), pt(18, 20)]
+val na = mixed()
+val nb = mixed()
+na.stroke(near, Color.red, 6.0)
+nb.beginStroke(near[0], Color.red, 6.0)
+for (q in near[1 ..]) { nb.extendStroke([q]) }
+slow.add(differ(na.flattened(), nb.flattened()))
+println(slow)                                          // expect: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+val told = PictureEdit(Image(1000, 1000, Color.white))
+val areas : List<Rect?> = []
+told.onChange = { area -> areas.add(area) }
+told.beginStroke(pt(100, 100), Color.red, 4.0)
+told.extendStroke([pt(110, 100)])
+told.extendStroke([pt(300, 100)])
+told.endStroke()
+println(areas)                                         // expect: [Rect(95, 95, 10 x 10), Rect(95, 95, 20 x 10), Rect(105, 95, 200 x 10)]
+// What it says has changed is all that has: the picture kept up by the parts is the whole of it.
+val kept = mixed()
+var mirror = kept.flattened()
+kept.onChange = { area ->
+  if (area == null) {
+    mirror = kept.flattened()
+  } else if (!area!!.isEmpty) {
+    mirror.put(kept.shown().crop(area!!.x, area!!.y, area!!.width, area!!.height), area!!.x, area!!.y)
+  }
+}
+val same : List<int> = []
+fun look() { same.add(differ(mirror, kept.flattened())) }
+kept.stroke(path, Color.green, 5.0, StrokeStyle.brush)
+look()
+kept.addShape(MarkShape(MarkKind.text, [pt(3, 3)], Color.red, 2.0, "Qj", 18))
+look()
+kept.restyleShapes([ShapeRef(kept.layers[1], kept.layers[1].shapes[0])], text = "Longer")
+look()
+kept.select(Rect(5, 5, 20, 20))
+kept.moveFloating { cx += 20.0 }
+look()
+kept.moveFloating {
+  angle = 0.4
+  w = 30.0
+}
+look()
+kept.invert()
+look()
+kept.commitFloating()
+look()
+kept.select(Rect(0, 0, 10, 10))
+kept.deleteSelection()
+look()
+kept.addShape(box(20, 20, 50, 35))
+kept.select(Rect(15, 15, 10, 10))
+kept.moveFloating { cx += 12.0 }
+kept.deleteSelection()                                 // with markup that reaches outside it
+look()
+kept.paste(pic())
+look()
+kept.undo()
+look()
+kept.rotate(true)
+kept.flip(false)
+kept.mergeDown(1)
+kept.undo()
+look()
+while (kept.canUndo) {
+  kept.undo()
+  look()
+}
+while (kept.canRedo) {
+  kept.redo()
+  look()
+}
+println(same.all { it == 0 }, same.size)                                          // expect: true 37
+{
+  // Each thing that can change with no pixel of a layer's changing, there and back; the markup further
+  // apart than the squares that undo keeps.
+  val e = PictureEdit(Image(700, 300, Color.white), [box(20, 20, 60, 50)])
+  e.addLayer()
+  e.stroke([pt(300, 100), pt(400, 100)], Color.red, 20.0)
+  e.addShape(MarkShape(MarkKind.text, [pt(20, 200)], Color.red, 2.0, "Qj", 18))
+  var seen = e.flattened()
+  e.onChange = { area ->
+    if (area == null) { seen = e.flattened() } else if (!area!!.isEmpty) {
+      seen.put(e.shown().crop(area!!.x, area!!.y, area!!.width, area!!.height), area!!.x, area!!.y)
+    }
+  }
+  val mark = ShapeRef(e.layers[0], e.layers[0].shapes[0])
+  val words = ShapeRef(e.layers[1], e.layers[1].shapes[0])
+  val steps : List<() -> unit> = [{ e.setVisible(1, false) }, { e.setOpacity(1, 0.4) }, { e.moveShapes([mark], 500.0, 200.0) }, { e.moveShapes([words], 400.0, -150.0) },
+    { e.restyleShapes([mark], color = Color.green) }, { e.restyleShapes([mark], width = 9.0) }, { e.restyleShapes([words], text = "Longer") }, { e.removeShape(words) },
+    { e.moveLayer(1, -1) }, { e.addLayer() }]
+  val wrong : List<int> = []
+  for ((i, s) in steps.withIndex()) {
+    val before = e.flattened()
+    s()
+    val after = e.flattened()
+    val ok = seen == after
+    e.undo()
+    val back = seen == e.flattened() and seen == before
+    e.redo()
+    if (!ok or !back or seen != after) { wrong.add(i) }
+    e.undo()
+  }
+  println(wrong)                                       // expect: []
+  // A text made larger from its corner: neither its place nor its words change.
+  e.select(e.layers[1].shapes[0].drawnBounds())
+  val large = e.layers[1].shapes[0].size
+  val b = e.flattened()
+  e.moveFloating {
+    w = w * 2
+    h = h * 2
+    cx += source.width / 2.0
+    cy += source.height / 2.0
+  }
+  e.commitFloating()
+  println(e.layers[1].shapes[0].size > large)          // expect: true
+  e.undo()
+  println(seen == b, e.flattened() == b)               // expect: true true
+}
+
+// ---- An animation, a frame at a time ----
+println("-- frames")                                   // expect: -- frames
+fun ms(n : int) : Duration => Duration(n * 1000000)
+val film = PictureEdit(Animation([AnimationFrame(Image(8, 6, Color.red), ms(50)), AnimationFrame(Image(8, 6, Color.green), ms(70))], 3))
+println(film.frames.size, film.frame, film.loops)      // expect: 2 0 3
+film.chooseFrame(1)
+film.stroke([pt(4, 3)], Color.black, 4.0)
+println(at(film.flattenedFrame(0), 4, 3), at(film.flattenedFrame(1), 4, 3))         // expect: ffff0000 ff000000
+film.addFrame()
+film.setDelay(film.frame, ms(200))
+println(film.frame, film.frames.map { it.delay.inWholeMilliseconds }, at(film.shown(), 4, 3))   // expect: 2 [50, 70, 200] ff000000
+film.addFrame(clear = true)
+film.moveFrame(3, -3)
+println(film.frame, at(film.flattenedFrame(0), 4, 3), at(film.flattenedFrame(1), 4, 3))         // expect: 0 00000000 ffff0000
+film.rotate(true)
+val out = film.animation()!!
+println(out.width, out.height, out.loops, out.frames.map { it.delay.inWholeMilliseconds })      // expect: 6 8 3 [200, 50, 70, 200]
+film.chooseFrame(3)
+film.undo()                                            // the turn: made while the first was edited
+println(film.frame, film.width)                        // expect: 0 8
+film.deleteFrame(0)
+println(film.frames.size, film.frame, at(film.shown(), 4, 3))             // expect: 3 0 ffff0000
+film.chooseFrame(2)
+film.deleteFrame(0)                                    // one before it: the same one is still edited
+println(film.frame, film.frames.size)                  // expect: 1 2
+film.undo()
+println(film.frame, film.frames.size)                  // expect: 2 3
+film.chooseFrame(1)
+film.deleteFrame(0)
+println(film.frame)                                    // expect: 0
+film.undo()
+film.chooseFrame(2)
+film.addLayer()
+film.addShape(box(1, 1, 5, 4))
+val filmBack = PictureEdit.read(film.layersText(), film.layerImages())!!
+println(filmBack.frames.map { "${it.layers.size}:${it.delay.inWholeMilliseconds}" }, filmBack.loops, differ(filmBack.flattenedFrame(2), film.flattenedFrame(2)))   // expect: ["1:50", "1:70", "2:200"] 3 0
+// A still picture with a frame added is an animation; without, it is none; and the last frame stays.
+val stillOne = PictureEdit(pic())
+println(stillOne.animation(), stillOne.loops)          // expect: null null
+stillOne.deleteFrame(0)
+stillOne.addFrame()
+println(stillOne.animation()!!.frames.size, stillOne.loops)               // expect: 2 0
+stillOne.undo()
+println(stillOne.frames.size, stillOne.animation())    // expect: 1 null

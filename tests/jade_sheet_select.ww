@@ -1,0 +1,710 @@
+// What is chosen in a sheet, by keys, clicks and headers, what it is called, how it shows, and its menu
+// (JadeUI: sheet/SparseSelectionTest.kt, SelectionLabelTest, GridNavAndScopeTest, HeaderTintTest,
+// SelectionDoneTest, ShiftClickNotifyTest, SheetOutsideClickTest, JadeSheetRangeTest,
+// JadeSheetSelectFilterTest), with what is new here.
+import Jade.*
+
+Jade.clipboard = MemoryClipboard()
+
+class Shown {
+  val edits : List<string> = []
+  val told : List<string> = []
+  var done = 0
+  val s : SheetView
+  val c : Component
+  fun init(rows : int = 4, columns : int = 5) {
+    s = SheetView(rows, columns)
+    c = Component(s)
+    s.onEdits = { all -> edits.add(all.map { "${CellRefs.nameOf(it.cell)}=${it.text}" }.join(" ")) }
+    s.onSelectionChange = { told.add(CellRefs.nameOf(it)) }
+    s.onSelectionDone = { done += 1 }
+    c.record(700, 300)
+  }
+  fun ops() : List<DrawOp> => c.record(700, 300)
+  fun key(key : Key, shift : bool = false, ctrl : bool = false) { c.dispatch(Event.KeyPress(key, shift, ctrl)) }
+  fun cmd(command : EditCommand) { c.dispatch(Event.Shortcut(command)) }
+  fun press(x : int, y : int, shift : bool = false, ctrl : bool = false) {
+    c.dispatch(Event.Click(x, y, 1, shift, ctrl))
+    c.dispatch(Event.Release(x, y))
+  }
+  // The middle of a cell, away from the rim that picks what is chosen up.
+  fun cell(row : int, column : int, shift : bool = false, ctrl : bool = false) { press(s.columnLeft(column) + 30, s.rowTop(row) + rowH / 2, shift, ctrl) }
+  fun column(column : int, shift : bool = false, ctrl : bool = false) { press(s.columnLeft(column) + 20, 5, shift, ctrl) }
+  fun row(row : int, shift : bool = false, ctrl : bool = false) { press(10, s.rowTop(row) + rowH / 2, shift, ctrl) }
+  fun name() : string => s.selectionName
+  fun cells() : List<string> => s.selectedCells().map { CellRefs.nameOf(it) }
+  fun menu() : List<string> => s.contextMenu().map { it.label + (it.enabled ? "" : " (off)") }
+  fun choose(label : string) { s.contextMenu().first { it.label == label }.onClick() }
+  fun at() : string => CellRefs.nameOf(s.current)
+}
+val rowH = Shown().s.rowHeight(0)
+val green = Color(0xD8ECE2)
+val blue = Color(0xCFE0F3)
+val wash = Color(0xE7F5F0)
+
+// ---- By keys ----
+{
+  val v = Shown(5, 4)
+  v.key(Key.down)
+  v.key(Key.right)
+  print(v.at(), "")
+  for (i in 0 ..< 10) { v.key(Key.up) }
+  print(v.at(), "")
+  v.key(Key.right, ctrl = true)
+  print(v.at(), "")
+  v.key(Key.down, ctrl = true)
+  print(v.at(), "")
+  v.key(Key.left, ctrl = true)
+  v.key(Key.up, ctrl = true)
+  println(v.at())                                                // expect: B2 B1 D1 D5 A1
+  // Shift draws it out, and a plain arrow is one cell again.
+  v.key(Key.down, shift = true)
+  v.key(Key.right, shift = true)
+  print(v.name(), v.at(), "")
+  v.key(Key.down)
+  print(v.name(), "")
+  // Ctrl and Shift to the edge; Shift past the edge changes nothing.
+  v.key(Key.right, shift = true, ctrl = true)
+  print(v.name(), "")
+  v.key(Key.right, shift = true)
+  println(v.name())                                              // expect: Cells A1:B2 A1 Cell A2 Cells A2:D2 Cells A2:D2
+  // Home, End and with Ctrl the first and last rows; Tab and Shift+Tab stay within the row's ends.
+  v.s.select(2, 2)
+  v.key(Key.home)
+  print(v.at(), "")
+  v.key(Key.end)
+  print(v.at(), "")
+  v.key(Key.home, ctrl = true)
+  print(v.at(), "")
+  v.key(Key.end, ctrl = true, shift = true)
+  print(v.name(), "")
+  v.s.select(1, 0)
+  v.key(Key.tab, shift = true)
+  print(v.at(), "")
+  v.s.select(1, 3)
+  v.key(Key.tab)
+  println(v.at())                                                // expect: A3 D3 A1 Cells A1:D5 A2 D2
+  // Without a scroll round it the page keys do nothing.
+  v.key(Key.pageDown)
+  println(v.at())                                                // expect: D2
+  // Rows that are hidden are stepped over, and merged cells: an arrow lands on a merge's first cell.
+  v.s.hiddenRows = setOf(1, 2)
+  v.s.select(0, 0)
+  v.key(Key.down)
+  print(v.at(), "")
+  v.key(Key.up)
+  print(v.at(), "")
+  v.s.hiddenRows = setOf(4)
+  v.key(Key.down, ctrl = true)
+  print(v.at(), "")
+  v.s.hiddenRows = setOf()
+  v.s.merges = [CellRange(1, 1, 2, 2)]
+  v.s.select(1, 0)
+  v.key(Key.right)
+  print(v.at(), "")
+  v.key(Key.right)
+  print(v.at(), "")
+  v.s.select(3, 2)
+  v.key(Key.up)
+  print(v.at(), "")
+  v.key(Key.up)
+  println(v.at())                                                // expect: A4 A1 A4 B2 D2 B2 B1
+}
+{
+  // Past the first row or the last, the keys go on to what is over the sheet or under it.
+  val v = Shown(3, 3)
+  val left : List<bool> = []
+  v.s.onEscape = { up -> left.add(up); true }
+  v.key(Key.up)
+  v.key(Key.down)
+  v.key(Key.down)
+  v.key(Key.down)
+  v.key(Key.down, shift = true)
+  println(left, v.at(), v.name())                                // expect: [true, false] A3 Cell A3
+  // And come into it from there.
+  v.s.enterFromEdge(true)
+  print(v.at(), "")
+  v.s.hiddenRows = setOf(2)
+  v.s.enterFromEdge(false)
+  println(v.at())                                                // expect: A1 A2
+}
+
+// ---- By clicks ----
+{
+  val v = Shown()
+  v.cell(1, 1)
+  v.cell(2, 3, shift = true)
+  println(v.name(), v.told, v.done)                              // expect: Cells B2:D3 ["B2", "B2"] 2
+  // A drag, told as it goes on and done when let go.
+  v.told.clear()
+  v.done = 0
+  v.c.dispatch(Event.Click(v.s.columnLeft(0) + 30, v.s.rowTop(0) + 5))
+  v.c.dispatch(Event.Drag(v.s.columnLeft(0) + 31, v.s.rowTop(0) + 6))
+  v.c.dispatch(Event.Drag(v.s.columnLeft(1) + 30, v.s.rowTop(2) + 5))
+  v.c.dispatch(Event.Drag(v.s.columnLeft(1) + 31, v.s.rowTop(2) + 6))
+  print(v.done, "")
+  v.c.dispatch(Event.Release(v.s.columnLeft(1) + 30, v.s.rowTop(2) + 5))
+  println(v.name(), v.told, v.done)                              // expect: 0 Cells A1:B3 ["A1", "A1"] 1
+  // A drag out past the sheet takes in what is to the edge.
+  v.c.dispatch(Event.Click(v.s.columnLeft(0) + 30, v.s.rowTop(0) + 5))
+  v.c.dispatch(Event.Drag(1000, 1000))
+  println(v.name())                                              // expect: Cells A1:E4
+  // Sizing a column is no choice.
+  v.done = 0
+  val x = v.s.columnLeft(1) - 1
+  v.c.dispatch(Event.Click(x, 5))
+  v.c.dispatch(Event.Drag(x + 20, 5))
+  v.c.dispatch(Event.Release(x + 20, 5))
+  println(v.done, v.s.columnWidth(0))                            // expect: 0 104
+}
+{
+  // A shift-click after a header's choice draws out cells from the current one.
+  val v = Shown()
+  v.column(2)
+  v.cell(3, 0, shift = true)
+  println(v.name(), v.s.scope)                                   // expect: Cells A1:C4 null
+  // Beside the cells and under them is not the sheet: nothing is chosen there, by a click, a drag, Shift or the menu.
+  v.cell(0, 1)
+  for (p in [Point(650, 5), Point(650, rowH + 5), Point(10, rowH * 6)]) {
+    v.press(p.x, p.y)
+    v.press(p.x, p.y, shift = true)
+    v.c.dispatch(Event.Click(p.x, p.y))
+    v.c.dispatch(Event.Drag(v.s.columnLeft(3), v.s.rowTop(2)))
+    v.c.dispatch(Event.Release(v.s.columnLeft(3), v.s.rowTop(2)))
+    v.c.dispatch(Event.Context(p.x, p.y))
+    print(v.name(), v.menu(), "")
+  }
+  println(".")                                                   // expect: Cell B1 [] Cell B1 [] Cell B1 [] .
+  v.column(4)
+  println(v.name())                                              // expect: Column E
+}
+
+// ---- Headers ----
+{
+  val v = Shown(6, 5)
+  v.column(2)
+  println(v.s.selection, v.name(), v.s.scope, v.s.selectedColumns(), v.s.selectedRows())
+  // expect: CellRange(top=0, left=2, bottom=5, right=2) Column C column [2] []
+  v.row(2)
+  println(v.s.selection, v.name(), v.s.selectedRows())          // expect: CellRange(top=2, left=0, bottom=2, right=4) Row 3 [2]
+  v.press(10, 5)
+  println(v.s.selection, v.name(), v.s.scope)                    // expect: CellRange(top=0, left=0, bottom=5, right=4) Table table
+  // A drag from the corner leaves it the table.
+  v.c.dispatch(Event.Click(10, 5))
+  v.c.dispatch(Event.Drag(v.s.columnLeft(1) + 20, v.s.rowTop(2)))
+  v.c.dispatch(Event.Release(v.s.columnLeft(1) + 20, v.s.rowTop(2)))
+  println(v.name())                                              // expect: Table
+  // Across headers, a run of columns or rows.
+  v.c.dispatch(Event.Click(v.s.columnLeft(0) + 20, 5))
+  v.c.dispatch(Event.Drag(v.s.columnLeft(2) + 20, 5))
+  v.c.dispatch(Event.Drag(v.s.columnLeft(2) + 20, v.s.rowTop(3)))
+  print(v.name(), "")
+  v.c.dispatch(Event.Click(10, v.s.rowTop(0) + 5))
+  v.c.dispatch(Event.Drag(10, v.s.rowTop(2) + 5))
+  v.c.dispatch(Event.Drag(v.s.columnLeft(3), v.s.rowTop(2) + 5))
+  println(v.name())                                              // expect: Columns A:C Rows 1:3
+  // Ctrl+A is every cell, as cells.
+  v.cmd(EditCommand.selectAll)
+  println(v.name(), v.s.scope)                                   // expect: Cells A1:E6 null
+  // A cell drag down all of a column is cells, not the column.
+  v.s.select(0, 1)
+  v.s.extendTo(5, 1)
+  println(v.name(), v.s.selectedColumns())                       // expect: Cells B1:B6 []
+  // From the program.
+  v.s.selectColumn(3)
+  print(v.name(), "")
+  v.s.selectRow(4)
+  print(v.name(), "")
+  v.s.selectTable()
+  print(v.name(), "")
+  v.s.select(CellRange(1, 1, 2, 3))
+  println(v.name())                                              // expect: Column D Row 5 Table Cells B2:D3
+}
+{
+  // A sheet of one cell has its column, its row and itself.
+  val v = Shown(1, 1)
+  v.column(0)
+  print(v.name(), "")
+  v.row(0)
+  print(v.name(), "")
+  v.press(10, 5)
+  println(v.name())                                              // expect: Column A Row 1 Table
+}
+
+// ---- Ctrl ----
+{
+  val v = Shown()
+  v.cell(0, 0)
+  v.cell(2, 3, ctrl = true)
+  v.cell(3, 1, ctrl = true)
+  println(v.name(), v.s.isSolid, v.cells(), v.at())              // expect: Cells A1+D3+B4 false ["A1", "D3", "B4"] B4
+  v.cell(2, 3, ctrl = true)
+  println(v.name())                                              // expect: Cells A1+B4
+  v.cell(3, 1, ctrl = true)
+  println(v.name(), v.s.isSolid, v.at())                         // expect: Cell A1 true A1
+  v.cell(0, 0, ctrl = true)
+  println(v.name())                                              // expect: Cell A1
+  // A plain click is that cell alone again.
+  v.cell(2, 3, ctrl = true)
+  v.cell(1, 1)
+  println(v.cells(), v.s.isSolid)                                // expect: ["B2"] true
+  // A cell taken out of a column, and a cell beside it: cells, no longer the column.
+  v.column(0)
+  v.cell(2, 0, ctrl = true)
+  println(v.cells(), v.s.scope, v.name())                        // expect: ["A1", "A2", "A4"] null Cells A1+A2+A4
+  v.column(0)
+  v.cell(3, 1, ctrl = true)
+  println(v.name(), v.s.selectedColumns())                       // expect: Cells A1+A2+A3+A4+B4 []
+  // Over a hundred cells, the name says there are more.
+  v.s.selectAll()
+  v.cell(0, 0, ctrl = true)
+  val big = Shown(30, 5)
+  big.s.selectAll()
+  big.cell(0, 0, ctrl = true)
+  println(big.name().endsWith("+…"), big.name().split("+").size, big.s.selectedCells().size)   // expect: true 101 149
+}
+{
+  val v = Shown()
+  // Columns here and there; the same again takes one out; a plain click is one again.
+  v.column(0)
+  v.column(2, ctrl = true)
+  print(v.name(), v.s.selectedColumns(), v.s.isSolid, v.s.selection, "")
+  v.column(2, ctrl = true)
+  print(v.name(), v.s.isSolid, "")
+  v.column(2, ctrl = true)
+  v.column(3)
+  println(v.name())                                              // expect: Columns A+C [0, 2] false CellRange(top=0, left=0, bottom=3, right=0) Column A true Column D
+  // Ours: from a lone cell, Ctrl on a header is that column; Ctrl on one of a run takes it out, though not the
+  // last; columns that meet are a run.
+  v.cell(1, 0)
+  v.column(0, ctrl = true)
+  print(v.name(), "")
+  v.column(1, ctrl = true)
+  v.column(2, ctrl = true)
+  print(v.name(), "")
+  v.column(1, ctrl = true)
+  print(v.name(), "")
+  v.column(0, ctrl = true)
+  v.column(2, ctrl = true)
+  print(v.name(), "")
+  v.column(2, ctrl = true)
+  println(v.name())                                              // expect: Column A Columns A:C Columns A+C Column C Column C
+  // Rows alike.
+  v.row(0)
+  v.row(2, ctrl = true)
+  print(v.name(), v.s.selectedRows(), "")
+  v.row(2, ctrl = true)
+  print(v.name(), "")
+  v.row(2, ctrl = true)
+  v.row(3)
+  println(v.name())                                              // expect: Rows 1+3 [0, 2] Row 1 Row 4
+  // A column and a row are only cells, all that is in either.
+  v.s.select(0, 0)
+  v.column(2, ctrl = true)
+  v.row(2, ctrl = true)
+  println(v.name(), v.s.scope, v.s.selectedCells().size, v.s.isSelected(2, 4), v.s.isSelected(1, 1))   // expect: Cells null 8 true false
+  // A cell chosen by the program starts clean.
+  v.s.select(1, 1)
+  println(v.name(), v.s.isSolid)                                 // expect: Cell B2 true
+  // The table takes no Ctrl.
+  v.press(10, 5)
+  v.column(1, ctrl = true)
+  println(v.name())                                              // expect: Table
+}
+
+// ---- How it shows ----
+{
+  // Washed, also what Ctrl added, and not what was taken out; outlined where it is one rectangle.
+  val v = Shown()
+  fun washed() : List<string> => v.ops().filter { it is DrawOp.Rect and it.fill and it.color == wash }.map { it as DrawOp.Rect }.map { CellRefs.nameOf(v.s.cellAt((it.x + 2).toInt(), (it.y + 2).toInt())!!) }
+  v.s.select(0, 0)
+  v.s.extendTo(1, 1)
+  println(washed())                                              // expect: ["A1", "B1", "A2", "B2"]
+  v.column(0)
+  v.column(2, ctrl = true)
+  println(washed())                                              // expect: ["A1", "C1", "A2", "C2", "A3", "C3", "A4", "C4"]
+  v.column(2, ctrl = true)
+  println(washed())                                              // expect: ["A1", "A2", "A3", "A4"]
+  v.row(1)
+  v.row(3, ctrl = true)
+  println(washed().size, washed().all { it.endsWith("2") or it.endsWith("4") })   // expect: 10 true
+  fun outlines() : List<DrawOp.Rect> => v.ops().filter { it is DrawOp.Rect and !it.fill and it.color == Color(0x0FA47F) }.map { it as DrawOp.Rect }
+  // Cells here and there: the current one is outlined.
+  v.cell(0, 0)
+  v.cell(2, 2, ctrl = true)
+  println(outlines().map { "${it.x},${it.y == v.s.rowTop(2)}" })   // expect: ["214,true"]
+  // A sheet not in use shows nothing chosen.
+  v.s.select(1, 1)
+  print(outlines().size, washed().size, "")
+  v.s.active = false
+  println(outlines().size, washed().size)                        // expect: 1 1 0 0
+}
+{
+  // Headers: green beside cells chosen, blue where columns, rows or the table are chosen as such.
+  val v = Shown(5, 3)
+  fun header(x : int, y : int, w : int) : Color? => v.ops().filter { it is DrawOp.Rect and it.fill }.map { it as DrawOp.Rect }.lastOrNull { it.x == x and it.y == y and it.w == w }?.color
+  fun tint(c : Color?) : string => c == green ? "green" : c == blue ? "blue" : "-"
+  fun columnTint(column : int) : string => tint(header(46 + column * 84, 0, 84))
+  fun rowTint(row : int) : string => tint(header(0, rowH * (row + 1), 46))
+  v.s.select(1, 0)
+  v.s.extendTo(2, 1)
+  println((0 .. 2).map { columnTint(it) }, (0 .. 4).map { rowTint(it) })   // expect: ["green", "green", "-"] ["-", "green", "green", "-", "-"]
+  v.column(1)
+  println((0 .. 2).map { columnTint(it) }, rowTint(0))           // expect: ["-", "blue", "-"] -
+  v.column(0, ctrl = true)
+  println((0 .. 2).map { columnTint(it) }, rowTint(0))           // expect: ["blue", "blue", "-"] -
+  v.press(10, 5)
+  println(columnTint(0), columnTint(2), rowTint(0), rowTint(4), tint(header(0, 0, 46)))   // expect: blue blue blue blue blue
+  // Cells here and there tint the headers of each.
+  v.cell(0, 0)
+  v.cell(3, 2, ctrl = true)
+  println((0 .. 2).map { columnTint(it) }, (0 .. 4).map { rowTint(it) })   // expect: ["green", "-", "green"] ["green", "-", "-", "green", "-"]
+  // And their letters and numbers go green with them.
+  println(v.ops().filter { it is DrawOp.Text and it.color == Color(0x0FA47F) }.map { (it as DrawOp.Text).text })   // expect: ["1", "4", "A", "C"]
+}
+
+// ---- Delete ----
+{
+  val v = Shown(6, 5)
+  for (r in 0 ..< 6) { for (c in 0 ..< 5) { v.s.put(r, c, "r${r}c$c") } }
+  val cleared : List<string> = []
+  v.s.onDefaultClear = { scope, line -> cleared.add("$scope $line") }
+  v.column(2)
+  v.key(Key.delete)
+  println(cleared, v.edits, v.s.text(3, 2) == "")                // expect: ["column 2"] ["C1= C2= C3= C4= C5= C6="] true
+  v.row(1)
+  v.row(3, ctrl = true)
+  v.key(Key.backspace)
+  println(cleared, v.edits.size, v.edits.last().split(" ").size)   // expect: ["column 2", "row 1", "row 3"] 2 8
+  v.press(10, 5)
+  v.key(Key.delete)
+  println(cleared.last(), v.edits.last().split(" ").size)        // expect: table 0 16
+  // Cells that happen to cover a column clear no rule; cells here and there are all emptied, at once.
+  cleared.clear()
+  for (r in 0 ..< 6) { for (c in 0 ..< 5) { v.s.put(r, c, "x") } }
+  v.s.select(0, 1)
+  v.s.extendTo(5, 1)
+  v.key(Key.delete)
+  v.cell(0, 0)
+  v.cell(5, 4, ctrl = true)
+  v.key(Key.delete)
+  println(cleared, v.edits.last(), v.s.text(0, 0) == "", v.s.text(5, 4) == "", v.s.text(5, 3))   // expect: [] A1= E6= true true x
+  // A locked cell among them stays, and is passed over without a word; alone it says why.
+  val said : List<string> = []
+  v.s.onRefused = { said.add(it) }
+  v.s[1, 0] = SheetCell("kept", locked = true)
+  v.s.select(0, 0)
+  v.s.extendTo(1, 0)
+  v.s.put(0, 0, "x")
+  v.key(Key.delete)
+  print(v.edits.last(), v.s.text(1, 0), said, "")
+  v.key(Key.delete)
+  println(said)                                                  // expect: A1= kept [] ["A2 is locked — unlock it to edit"]
+}
+
+// ---- F2 on headers ----
+{
+  val v = Shown(3, 3)
+  var elsewhere = 0
+  v.s.onEditElsewhere = { elsewhere += 1 }
+  // With no program to take a rule, none is edited.
+  v.s.selectColumn(1)
+  v.key(Key.f2)
+  println(v.s.isEditing, elsewhere)                              // expect: false 1
+  val rules : List<string> = []
+  v.s.onDefaultEdit = { scope, line, text -> rules.add("$scope $line $text") }
+  v.s.defaultText = { scope, line -> scope == SheetScope.table ? "=T" : "=x$line" }
+  v.key(Key.f2)
+  println(v.s.editingDefault, v.s.editingText, v.s.model.selectionStart, v.s.model.caret)   // expect: column =x1 0 3
+  v.c.dispatch(Event.KeyType("7"))
+  v.key(Key.enter)
+  println(rules, v.s.isEditing, v.at())                          // expect: ["column 1 7"] false B1
+  // A row's, and a click elsewhere keeps what was typed; Escape gives it up.
+  v.s.selectRow(2)
+  v.key(Key.f2)
+  v.c.dispatch(Event.KeyType("8"))
+  v.cell(0, 0)
+  v.s.selectTable()
+  v.key(Key.f2)
+  v.key(Key.escape)
+  println(rules, v.s.isEditing)                                  // expect: ["column 1 7", "row 2 8"] false
+  // Where a column's and a row's rule have no say, only the table's is edited.
+  v.s.lineDefaults = false
+  v.s.selectColumn(1)
+  v.key(Key.f2)
+  print(v.s.isEditing, "")
+  v.s.selectRow(1)
+  v.key(Key.f2)
+  print(v.s.isEditing, "")
+  v.press(10, 5)
+  v.key(Key.f2)
+  println(v.s.isEditing, v.s.editingDefault, elsewhere)          // expect: false false true table 1
+  v.key(Key.escape)
+  // Two columns, and cells: the program's own editor.
+  v.column(0)
+  v.column(1, shift = true)
+  v.key(Key.f2)
+  v.s.select(CellRange(0, 0, 1, 1))
+  v.key(Key.f2)
+  println(elsewhere, v.s.isEditing)                              // expect: 3 false
+}
+
+// ---- The menu ----
+{
+  val v = Shown(6, 5)
+  v.s.select(1, 1)
+  v.c.dispatch(Event.Context(v.s.columnLeft(1) + 10, v.s.rowTop(1) + 5))
+  println(v.menu())                                              // expect: ["Copy", "Paste"]
+  // What the program does is offered once it says it does it.
+  val asked : List<string> = []
+  v.s.onInsert = { axis, at, n -> asked.add("insert $axis $at $n") }
+  v.s.onRemove = { axis, at, n -> asked.add("remove $axis $at $n") }
+  v.s.onInsertAsk = { axis, at -> asked.add("ask $axis $at") }
+  v.s.onSort = { column, up -> asked.add("sort $column $up") }
+  v.s.onFilter = { asked.add("filter $it") }
+  v.s.onClearFilter = { asked.add("unfilter $it") }
+  v.s.onValidate = { asked.add("validate $it") }
+  v.s.onMerge = { asked.add("merge ${CellRefs.nameOf(it)}") }
+  v.s.onUnmerge = { asked.add("unmerge ${CellRefs.nameOf(it)}") }
+  v.s.onLock = { cells, lock -> asked.add("lock ${cells.size} $lock") }
+  v.s.onResolve = { cell, row -> asked.add("resolve ${CellRefs.nameOf(cell)} $row") }
+  v.s.onViewPicture = { cell, tag -> asked.add("view $tag") }
+  v.s.onRegenerate = { asked.add("regenerate") }
+  v.s.onHeadersChoice = { asked.add("hide $it") }
+  println(v.menu())                                              // expect: ["Copy", "Paste", "Merge Cells (off)", "Unmerge Cells (off)", "Data validation for column B…", "Lock Cell", "Hide Headers When Not Focused"]
+  // Right-clicked within what is chosen, it stays chosen.
+  v.s.select(CellRange(1, 1, 2, 2))
+  v.c.dispatch(Event.Context(v.s.columnLeft(2) + 10, v.s.rowTop(2) + 5))
+  println(v.name(), v.menu().take(3))                            // expect: Cells B2:C3 ["Copy", "Paste", "Merge Cells"]
+  v.choose("Merge Cells")
+  v.choose("Lock 4 Cells")
+  v.s.merges = [CellRange(1, 1, 2, 2)]
+  v.s[1, 1] = SheetCell("", locked = true)
+  v.s.conflicts = setOf(CellAt(4, 4))
+  v.s[4, 4] = SheetCell("\u{FFFC}", objects = ["sun"])
+  v.c.dispatch(Event.Context(v.s.columnLeft(1) + 10, v.s.rowTop(2) + 5))
+  println(v.name(), v.menu())                                    // expect: Cells B2:C3 ["Copy", "Paste (off)", "Merge Cells (off)", "Unmerge Cells (off)", "Data validation for column B… (off)", "Lock 4 Cells", "Unlock Cell", "Hide Headers When Not Focused"]
+  v.choose("Unlock Cell")
+  v.c.dispatch(Event.Context(v.s.columnLeft(4) + 10, v.s.rowTop(4) + 5))
+  println(v.menu().drop(5))                                      // expect: ["Lock Cell", "Use row value", "Use column value", "View Picture…", "Hide Headers When Not Focused"]
+  v.choose("Use column value")
+  v.choose("View Picture…")
+  v.s[1, 1] = SheetCell("")
+  v.c.dispatch(Event.Context(v.s.columnLeft(1) + 10, v.s.rowTop(2) + 5))
+  v.choose("Unmerge Cells")
+  // A column's: inserting and deleting at the first of those chosen, sorting by the one pressed.
+  v.column(1)
+  v.column(3, shift = true)
+  v.c.dispatch(Event.Context(v.s.columnLeft(2) + 10, 5))
+  println(v.name(), v.menu())
+  // expect: Columns B:D ["Insert 3 Columns Before", "Insert 3 Columns After", "Delete 3 Columns", "Sort Ascending", "Sort Descending", "Filter…", "Data validation…", "Clear filter (off)", "Lock 18 Cells", "Hide Headers When Not Focused"]
+  for (label in ["Insert 3 Columns Before", "Insert 3 Columns After", "Delete 3 Columns", "Sort Descending", "Filter…", "Data validation…"]) { v.choose(label) }
+  // A row's, chosen upward; and one alone has its own name and asks how many.
+  v.row(3)
+  v.row(1, shift = true)
+  v.c.dispatch(Event.Context(10, v.s.rowTop(2) + 5))
+  println(v.name(), v.menu().take(3))                            // expect: Rows 2:4 ["Insert 3 Rows Above", "Insert 3 Rows Below", "Delete 3 Rows"]
+  v.choose("Insert 3 Rows Above")
+  v.c.dispatch(Event.Context(10, v.s.rowTop(5) + 5))
+  println(v.name(), v.menu().take(4))                            // expect: Row 6 ["Insert Row Above", "Insert Row Below", "Insert multiple…", "Delete Row 6"]
+  v.choose("Insert multiple…")
+  // Rows here and there go out a run at a time, from the last.
+  v.row(0)
+  v.row(1, ctrl = true)
+  v.row(4, ctrl = true)
+  v.c.dispatch(Event.Context(10, v.s.rowTop(4) + 5))
+  v.choose("Delete 3 Rows")
+  // A filtered column may stop being.
+  v.s.filteredColumns = setOf(4)
+  v.c.dispatch(Event.Context(v.s.columnLeft(4) + 10, 5))
+  v.choose("Clear filter")
+  // The corner: freezing to where the current cell was, and copying the table.
+  v.s.select(2, 1)
+  v.c.dispatch(Event.Context(10, 5))
+  println(v.name(), v.menu())                                    // expect: Table ["Freeze Panes to Selection", "Unfreeze Panes (off)", "Copy Table", "Regenerate", "Lock 30 Cells", "Hide Headers When Not Focused"]
+  v.s.onFreeze = { r, c -> asked.add("freeze $r $c") }
+  v.choose("Freeze Panes to Selection")
+  v.choose("Regenerate")
+  v.s.put(0, 0, "a")
+  v.choose("Copy Table")
+  println(v.s.frozenRows, v.s.frozenColumns, Jade.clipboard.paste()!!.text.split("\n").size, v.name())   // expect: 2 1 6 Cells A1:E6
+  v.c.dispatch(Event.Context(10, 5))
+  v.choose("Unfreeze Panes")
+  v.s.headersAlways = false
+  v.choose("Always Show Headers")
+  println(asked)
+  // expect: ["merge B2:C3", "lock 4 true", "lock 4 false", "resolve E5 false", "view sun", "unmerge B2", "insert column 1 3", "insert column 4 3", "remove column 1 3", "sort 2 false", "filter 2", "validate 2", "insert row 1 3", "ask row 5", "remove row 4 1", "remove row 0 2", "unfilter 4", "freeze 2 1", "regenerate", "freeze 0 0", "hide false"]
+  // Cells the program fills in: greyed, and why.
+  v.s.regenerateLabel = "Work it out again"
+  v.s.filledNote = "(filled)"
+  v.s[0, 0] = SheetCell("1", readOnly = true)
+  v.c.dispatch(Event.Context(v.s.columnLeft(0) + 10, 5))
+  println(v.menu().take(4))                                      // expect: ["Insert Column Before (filled) (off)", "Insert Column After (filled) (off)", "Insert multiple… (filled) (off)", "Delete Column A (filled) (off)"]
+  v.c.dispatch(Event.Context(10, 5))
+  println(v.menu()[3])                                           // expect: Work it out again
+}
+
+// ---- The clipboard ----
+{
+  val v = Shown(6, 5)
+  v.s.put(0, 0, "a")
+  v.s.put(0, 1, "b")
+  v.s.put(1, 0, "c")
+  v.s[1, 1] = SheetCell("3", source = "=1+2")
+  v.s.select(CellRange(0, 0, 1, 1))
+  var copied = ""
+  v.s.onCopied = { copied = "${it.rows} ${it.columns}" }
+  v.cmd(EditCommand.copy)
+  println(Jade.clipboard.paste()!!.text == "a\tb\nc\t=1+2", copied)   // expect: true [0, 1] [0, 1]
+  // Tabs, line breaks and a leading quotation mark go in quotation marks, which other programs read alike.
+  v.s.put(2, 0, "tab\there")
+  v.s.put(2, 1, "two\nlines")
+  v.s.put(2, 2, "\"quoted\" and \"\"")
+  v.s.put(2, 3, "plain \"inside\"")
+  v.s.select(CellRange(2, 0, 2, 3))
+  v.cmd(EditCommand.copy)
+  val text = Jade.clipboard.paste()!!.text
+  println(text.split("\n")[0])                                   // expect: "tab	here"	"two
+  println(text.split("\n")[1])                                   // expect: lines"	"""quoted"" and """""	plain "inside"
+  v.s.select(4, 0)
+  v.cmd(EditCommand.paste)
+  println((0 .. 3).map { v.s.text(4, it) == v.s.text(2, it) }, v.s.text(5, 0) == "")   // expect: [true, true, true, true] true
+  // Other programs' text: a closing line break is no row, CRLF is one break, and a quotation mark that closes
+  // nothing is a part of the text.
+  Jade.clipboard.copy(StyledText("x\ty\r\nz\t\"w\n"))
+  v.s.select(2, 1)
+  v.cmd(EditCommand.paste)
+  println(v.edits.last())                                        // expect: B3=x C3=y B4=z C4="w
+  Jade.clipboard.copy(StyledText("\"half open\tq\n\n"))
+  v.cmd(EditCommand.paste)
+  println(v.edits.last())                                        // expect: B3="half open C3=q B4=
+}
+{
+  // Cells here and there are copied as the rows and the columns they are in.
+  val v = Shown(6, 5)
+  for (r in 0 ..< 6) { for (c in 0 ..< 5) { v.s.put(r, c, "${CellRefs.nameOf(CellAt(r, c))}") } }
+  v.cell(0, 0)
+  v.cell(2, 3, ctrl = true)
+  v.cmd(EditCommand.copy)
+  println(Jade.clipboard.paste()!!.text.replace("\t", "|").replace("\n", "/"))   // expect: A1|/|D3
+  // Pasted, each formula moved by how far its own cell went.
+  val shifts : List<string> = []
+  v.s.shiftFormula = { text, rows, columns -> shifts.add("$text $rows $columns"); text + "'" }
+  v.s.put(0, 0, "=A1")
+  v.s.put(2, 3, "=D3")
+  v.cell(0, 0)
+  v.cell(2, 3, ctrl = true)
+  v.cmd(EditCommand.copy)
+  v.s.select(3, 1)
+  v.cmd(EditCommand.paste)
+  println(shifts, v.edits.last())                                // expect: ["=A1 3 1", "=D3 2 -1"] B4==A1' C4= B5= C5==D3'
+  // One cell over many fills all of them, each moved its own way; a block no bigger writes once.
+  shifts.clear()
+  v.s.select(0, 0)
+  v.cmd(EditCommand.copy)
+  v.s.select(CellRange(1, 0, 3, 0))
+  v.cmd(EditCommand.paste)
+  println(shifts, v.edits.last())                                // expect: ["=A1 1 0", "=A1 2 0", "=A1 3 0"] A2==A1' A3==A1' A4==A1'
+  v.s.put(0, 0, "x")
+  v.s.put(1, 0, "y")
+  v.s.select(CellRange(0, 0, 1, 0))
+  v.cmd(EditCommand.copy)
+  v.s.select(3, 0)
+  v.cmd(EditCommand.paste)
+  println(v.edits.last())                                        // expect: A4=x A5=y
+  // Over three rows of two columns, a block of two rows goes over and over, the second time in part.
+  v.s.select(CellRange(0, 2, 2, 3))
+  v.cmd(EditCommand.paste)
+  println(v.edits.last())                                        // expect: C1=x D1=x C2=y D2=y C3=x D3=x
+  // Near the edge, what goes past it is left out.
+  v.s.select(5, 4)
+  v.cmd(EditCommand.paste)
+  println(v.edits.last())                                        // expect: E6=x
+  // Text from elsewhere is not moved: no formula is.
+  shifts.clear()
+  Jade.clipboard.copy(StyledText("=B2"))
+  v.cmd(EditCommand.paste)
+  println(shifts, v.edits.last())                                // expect: [] E6==B2
+}
+{
+  // Cut: copied, then emptied, at once.
+  val v = Shown(6, 5)
+  v.s.put(0, 0, "a")
+  v.s.put(0, 1, "b")
+  var cut = ""
+  v.s.onCut = { cut = CellRefs.nameOf(it) }
+  v.s.select(CellRange(0, 0, 0, 1))
+  v.cmd(EditCommand.cut)
+  println(Jade.clipboard.paste()!!.text == "a\tb", v.edits, cut == "")   // expect: true ["A1= B1="] true
+  // A paste over cells that take none says why, and writes the rest.
+  val said : List<string> = []
+  v.s.onRefused = { said.add(it) }
+  v.s[0, 0] = SheetCell("spill", readOnly = true)
+  Jade.clipboard.copy(StyledText("new"))
+  v.s.select(0, 0)
+  v.cmd(EditCommand.paste)
+  print(v.s.text(0, 0), v.edits.size, said, "")
+  Jade.clipboard.copy(StyledText("n\tm"))
+  v.cmd(EditCommand.paste)
+  println(v.edits.last(), said.size)                             // expect: spill 1 ["A1 is filled in by a formula"] B1=m 1
+  // Cut from cells among which one takes no edits empties the others.
+  v.s.put(1, 0, "c")
+  v.s.select(CellRange(0, 0, 1, 0))
+  v.cmd(EditCommand.cut)
+  println(v.edits.last(), v.s.text(0, 0))                        // expect: A2= spill
+}
+
+// ---- More of choosing, the headers and pasting ----
+{
+  // Shift on a header from a cell: the columns from the current cell's to it.
+  val v = Shown(4, 5)
+  v.cell(1, 1)
+  v.column(3, shift = true)
+  print(v.name(), "")
+  v.row(0)
+  v.row(2, shift = true)
+  println(v.name())                                              // expect: Columns B:D Rows 1:3
+  // Rows chosen by their numbers are blue, the first of them too; the corner only for the whole table.
+  fun header(x : int, y : int, w : int) : Color? => v.ops().filter { it is DrawOp.Rect and it.fill }.map { it as DrawOp.Rect }.lastOrNull { it.x == x and it.y == y and it.w == w }?.color
+  v.row(1)
+  v.row(2, shift = true)
+  print((0 .. 3).map { header(0, v.s.rowTop(it), 46) == blue }, header(0, 0, 46) == blue, "")
+  v.cell(0, 0)
+  println(header(0, 0, 46) == blue)                              // expect: [false, true, true, false] false false
+  // Lines chosen past the end of a sheet made smaller are no longer chosen.
+  v.row(1)
+  v.row(3, ctrl = true)
+  v.s.rows = 3
+  println(v.s.selectedRows())                                    // expect: [1]
+}
+{
+  // One cell pasted over two, and three rows over six that begin lower down: as often as it takes.
+  val v = Shown(8, 3)
+  v.s.put(0, 0, "a")
+  v.s.select(0, 0)
+  v.cmd(EditCommand.copy)
+  v.s.select(CellRange(1, 0, 2, 0))
+  v.cmd(EditCommand.paste)
+  print(v.edits.last(), "")
+  Jade.clipboard.copy(StyledText("p\nq\nr"))
+  v.s.select(CellRange(1, 1, 6, 1))
+  v.cmd(EditCommand.paste)
+  println(v.edits.last())                                        // expect: A2=a A3=a B2=p B3=q B4=r B5=p B6=q B7=r
+}
+{
+  // A cell that is one picture and nothing else is copied as that picture too; one with words beside it is not.
+  val v = Shown(2, 2)
+  v.s.inlineObjects = object : InlineObjects {
+    override fun size(tag : string) : Size? => Size(10, 10)
+    override fun paint(canvas : Canvas, tag : string, x : int, y : int, w : int, h : int) {}
+    override fun data(tag : string) : Bytes? => Bytes([7, 8])
+  }
+  v.s[0, 0] = SheetCell("\u{FFFC}", objects = ["<img src=\"a.png\">"])
+  v.s[0, 1] = SheetCell("a\u{FFFC}", objects = ["<img src=\"b.png\">"])
+  v.s.select(0, 0)
+  v.cmd(EditCommand.copy)
+  print(Jade.clipboard.paste()!!.picture?.size, "")
+  v.s.select(0, 1)
+  v.cmd(EditCommand.copy)
+  println(Jade.clipboard.paste()!!.picture?.size, Jade.clipboard.paste()!!.objects)   // expect: 2 null ["<img src=\"b.png\">"]
+}

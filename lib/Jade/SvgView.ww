@@ -1,0 +1,178 @@
+// An SVG picture as a widget, its text there to be picked and copied. (JadeUI: SvgView.kt.)
+//
+//   Component(SvgView("<svg viewBox='0 0 200 100'><text x='10' y='40'>alpha</text></svg>"))
+//
+// It is drawn once at the pixels of the screen it is on, as large as fits with its shape kept, and
+// again only when its markup, its size or its page's colours change. A click picks the text under
+// the pointer, with Shift one more; a drag picks what it touches; Ctrl+C copies, Ctrl+A picks all.
+
+// A picture drawn at a size, kept until it is asked for at another.
+internal class SvgKept {
+  private var kept : Image? = null
+  private var of : SvgPicture? = null
+  private var variables : view Map<string, string> = {:}
+  private var w = 0
+  private var h = 0
+  private var scale : Number = 0
+  // The text in it, in units.
+  var texts : List<SvgText> = []
+
+  // The picture `width` by `height` units at `scale` pixels to the unit.
+  fun image(picture : SvgPicture, width : int, height : int, at : Number, colors : view Map<string, string>) : Image {
+    val had = kept
+    if (had != null and of === picture and w == width and h == height and scale == at and variables == colors) { return had }
+    val s = at.toFloat()
+    val made = Image(Math.max(1, Math.ceil(width * s).toInt()), Math.max(1, Math.ceil(height * s).toInt()))
+    val found : List<SvgText> = []
+    picture.draw(made.canvas(), width * s, height * s, colors, found)
+    texts = found.map { SvgText(it.text, it.x / s, it.y / s, it.width / s, it.height / s) }
+    kept = made
+    of = picture
+    w = width
+    h = height
+    scale = at
+    variables = colors.toMap()
+    return made
+  }
+}
+
+class SvgView : Content, HeightForWidth, OverlayContent {
+  override var owner : Component? = null
+  // The markup of the picture shown.
+  var svg : string = ""
+    set(value) {
+      if (value != field or picture == null) {
+        field = value
+        picture = Svg.parse(value)
+        owner?.invalidateLayout()
+      }
+    }
+  // Why the picture could not be made anew, or null. Set, the last one that could stays, greyed,
+  // with "error: " and the reason over it.
+  var failure : string? = null
+    set(value) {
+      field = value
+      owner?.invalidate()
+    }
+  // The --names of the page it is in, which var(--fg) in it stands for; Svg.defaults for the rest.
+  var themeVars : view Map<string, string> = {:}
+    set(value) {
+      if (value != field) {
+        field = value.toMap()
+        owner?.invalidate()
+      }
+    }
+  private var picture : SvgPicture? = null
+  private val kept = SvgKept()
+  // The picked ones of kept.texts, by number, and what they were picked from.
+  private var picked : List<int> = []
+  private var pickedOf : List<SvgText>? = null
+  private var band : Rect? = null
+  private var pressX = 0
+  private var pressY = 0
+
+  fun init(svg : string, themeVars : view Map<string, string> = {:}) {
+    this.themeVars = themeVars
+    this.svg = svg
+  }
+
+  // ---- Its size ----
+
+  // Its own size, in whole units: 100 by 100 for markup that is no picture.
+  private fun whole() : Size {
+    val p = picture
+    return p == null ? Size(100, 100) : Size(Math.max(1, Math.round(p!!.width).toInt()), Math.max(1, Math.round(p!!.height).toInt()))
+  }
+  override fun sizes() : Sizes => Sizes(Size(8, 8), whole(), Size(int.maxValue, int.maxValue))
+  // As tall as the picture is at that width, and no taller than its own size.
+  override fun heightForWidth(width : int) : int {
+    val own = whole()
+    return Math.max(1, Math.round(own.height.toFloat() * Math.min(width, own.width) / own.width).toInt())
+  }
+
+  // ---- Text ----
+
+  // The lines of text in it as it was drawn last.
+  fun textRuns() : List<string> => kept.texts.map { it.text }
+  // The text picked, a line each, in the order the picture has them; "" for none.
+  fun selectedText() : string => now().map { kept.texts[it].text }.join("\n")
+  fun selectAllText() { pick((0 ..< kept.texts.size).toList()) }
+  fun clearTextSelection() {
+    band = null
+    pick([])
+  }
+  // What is picked, of the texts there are now: a picture drawn anew has nothing picked.
+  private fun now() : List<int> => pickedOf === kept.texts ? picked : []
+  private fun pick(which : List<int>) {
+    picked = which.sorted()
+    pickedOf = kept.texts
+    owner?.invalidate()
+  }
+
+  // ---- Drawing ----
+
+  override fun paint(canvas : Canvas) {
+    val p = picture
+    if (p == null or canvas.width <= 0 or canvas.height <= 0) { return }
+    canvas.draw(kept.image(p!!, canvas.width, canvas.height, canvas.deviceScaleX, themeVars), 0, 0, canvas.width, canvas.height)
+  }
+  // Over the picture: what is picked, the band drawn round it, and why there is no new picture.
+  override fun paintOverlay(canvas : Canvas) {
+    canvas.color = Color(0x2D, 0x6C, 0xDF, 0x40)
+    for (i in now()) {
+      val t = kept.texts[i]
+      canvas.fillRect(t.x, t.y, t.width, t.height)
+    }
+    val b = band
+    if (b != null) {
+      canvas.color = Color(0x2D6CDF)
+      canvas.drawRect(b.x, b.y, b.width, b.height)
+    }
+    val reason = failure
+    if (reason == null) { return }
+    canvas.color = Color(0xFF, 0xFF, 0xFF, 0xB0)
+    canvas.fillRect(0, 0, canvas.width, canvas.height)
+    val font = Font(Font.monospaced, 12, bold = true)
+    val text = "error: $reason"
+    val m = canvas.measure(text, font)
+    canvas.color = Color.black
+    canvas.fillRect(0, 0, Math.min(m.width + 12, canvas.width), m.height + 6)
+    canvas.color = Color(0xFF5555)
+    canvas.font = font
+    canvas.drawString(text, 6, 3 + m.ascent)
+  }
+
+  // ---- Events ----
+
+  // It does not take the keyboard to itself: in a document it is a thing that is picked whole.
+  override fun onEvent(event : Event) {
+    if (event is Event.Click) {
+      pressX = event.x
+      pressY = event.y
+      band = null
+      var at = -1
+      for (i in 0 ..< kept.texts.size) { if (kept.texts[i].contains(event.x, event.y)) { at = i } }
+      val had = now()
+      if (at < 0) {
+        if (had.isNotEmpty()) { pick([]) }
+      } else if (!event.shift) {
+        pick([at])
+      } else { pick(at in had ? had.filter { it != at } : had + at) }
+    } else if (event is Event.Drag) {
+      val b = Rect(Math.min(pressX, event.x), Math.min(pressY, event.y), Math.abs(event.x - pressX), Math.abs(event.y - pressY))
+      band = b
+      pick((0 ..< kept.texts.size).filter { i -> kept.texts[i].touches(b.x, b.y, b.width, b.height) })
+    } else if (event is Event.Release) {
+      if (band != null) {
+        band = null
+        owner?.invalidate()
+      }
+    } else if (event is Event.Shortcut) {
+      if (event.command == EditCommand.selectAll) { selectAllText() }
+      val text = selectedText()
+      if (event.command == EditCommand.copy and text != "") { Jade.clipboard.copy(StyledText(text)) }
+    }
+  }
+}
+
+fun svgView(svg : string, themeVars : view Map<string, string> = {:}) : Component => Component(SvgView(svg, themeVars))

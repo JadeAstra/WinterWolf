@@ -1,0 +1,815 @@
+// The text of a prose block, with the style of each character and of each paragraph, read from
+// HTML and written back to it; what a document's paragraphs are edited as. A paragraph ends at
+// '\n'; a line break inside one is ProseDoc.lineBreak (U+2028), a picture among the words
+// ProseDoc.objectChar (U+FFFC) with its tag in its style. Places are character offsets, so a
+// style never moves the text.
+//
+//   val d = ProseDoc("<h2 id=intro>Hello</h2><p>a <b>bold</b> word</p>")
+//   d.text()                 "Hello\na bold word"
+//   d.applyItalic(6, 7)
+//   d.toHtml()               <h2 id="intro">Hello</h2><p><i>a</i> <b>bold</b> word</p>
+//
+// Every change can be taken back: `onEdit` is told of each with what it replaced (a ProseEdit),
+// and `undo(edit)` puts that back, telling `onEdit` of the change that undoes it in turn. A
+// change of style is recorded as one of text, so formatting is undone like typing (the user,
+// 2026-11-08: undo by edit records). Inline elements the model does not know (sup, sub, mark, a
+// span with a style...) are kept round the characters they were round and written back as they
+// were. JadeUI's ProseDoc, carried over; the differences are in gui-plan.html, section 6.6.
+
+// A character's style: the inline elements it is inside. `span` is the token of an inline box the
+// page's CSS styles: ".x" for <span class="x">, else the element's name (code, kbd, samp, tt).
+// `strong` and `em` say the bold or italic was written so, not as <b> or <i>. `obj` is the tag of the
+// picture a ProseDoc.objectChar stands for. `inside` is the opening tags, as written, of the other
+// inline elements round it, outermost first, between ProseDoc.wrapSep.
+value InlineStyle(val bold : bool = false, val italic : bool = false, val underline : bool = false, val color : Color? = null,
+                  val link : string? = null, val span : string? = null, val strong : bool = false, val em : bool = false,
+                  val obj : string? = null, val inside : string? = null)
+
+// A paragraph's style. `heading` is 0 for a paragraph, 1 to 6 for <h1> to <h6>; `id` its anchor;
+// `cls` its classes; `bullet` the list's mark ("•" or "3."), `indent` how deep the list is and
+// `ordered` whether it is an <ol>; `tag` the element it is written as when that is neither (<p> in
+// an item, figcaption, dt, dd); `wrapper` the elements round a run of paragraphs (figure,
+// blockquote, dl), each as "<n>" ProseDoc.wrapId "<its opening tag's inside>", outermost first,
+// between ProseDoc.wrapSep, the number telling two in a row apart; `align` a text-align the author
+// set; `continues` that it is more of the list item before it; `style` the rest of its own style.
+value ParaStyle(val heading : int = 0, val id : string? = null, val cls : string? = null, val bullet : string? = null, val indent : int = 0,
+                val ordered : bool = false, val tag : string? = null, val wrapper : string? = null, val align : string? = null,
+                val continues : bool = false, val style : string? = null)
+
+// A piece of a document as it was: its characters and their styles.
+class ProseSlice(val text : string, val styles : RunList<InlineStyle>, val paras : RunList<ParaStyle>)
+
+// One change: the `inserted` characters at `at` stand where `before` was.
+class ProseEdit(val at : int, val before : ProseSlice, val inserted : int)
+
+// What changed in one change, for changedSince.
+private value ProseChange(val revision : int, val at : int, val removed : int, val inserted : int)
+
+class ProseDoc {
+  private var content = ""
+  private val styles = RunList<InlineStyle>(InlineStyle())
+  private val paras = RunList<ParaStyle>(ParaStyle())
+  private val changes : List<ProseChange> = []
+  private var htmlKept : string? = null
+  private var htmlKeptAt = -1
+
+  // Told of each change as it is made, with what it replaced.
+  var onEdit : ((ProseEdit) -> unit)? = null
+
+  // One more at every change of the text or its styles.
+  var revision = 0
+    private set
+
+  fun init(html : string = "") { read(html) }
+
+  val length : int
+    get() => content.size
+
+  fun text() : string => content
+
+  static {
+    // Between the parts of a ParaStyle.wrapper or an InlineStyle.inside.
+    val wrapSep = '\u{1F}'
+    // Between a wrapper's number and its tag.
+    val wrapId = '\u{1E}'
+    // A line break inside a paragraph: what <br> is read as and written back as.
+    val lineBreak = '\u{2028}'
+    // A picture among the words, its tag in its style's obj.
+    val objectChar = '\u{FFFC}'
+    private val edge = '\u{1}'            // round inline HTML read alone, so its spaces at either end stay
+    private const most = 64                 // changes kept for changedSince
+    private val spaces = Regex("[ \\t\\r\\n]+")
+    private val colorIn = Regex("color\\s*[=:]\\s*[\"']?#?([0-9a-fA-F]{6})")
+    private val alignments = setOf("left", "center", "right", "justify")
+    private val boxes = setOf("code", "kbd", "samp", "tt")
+    // Inline elements kept as written, though the model does not know them.
+    private val keptInline = setOf("abbr", "bdi", "bdo", "big", "cite", "data", "del", "dfn", "ins", "mark", "q", "s", "small", "strike",
+                                   "sub", "sup", "time", "var")
+
+    // The name of one wrapper of a ParaStyle.wrapper: blockquote for 3␞blockquote class="note".
+    fun wrapperTag(part : string) : string {
+      val tag = part[part.indexOf(wrapId) + 1 ..]
+      var n = 0
+      while (n < tag.size and !tag[n].isWhitespace() and tag[n] != '/') { n += 1 }
+      return tag[0 ..< n].lower()
+    }
+    // The names of the elements a ParaStyle.wrapper puts a paragraph in, outermost first.
+    fun wrapperTags(wrapper : string?) : List<string> => wrapper == null ? [] : wrapper.split(wrapSep.toString()).map { wrapperTag(it) }
+
+    private fun hex2(n : int) : string => (n < 16 ? "0" : "") + n.toString(16)
+    private fun esc(s : string) : string => HtmlEntities.escapeText(s)
+    private fun escAttr(s : string) : string => esc(s).replace("\"", "&quot;")
+    // The name of the element an opening tag (as written, with its <) opens.
+    private fun nameOf(tag : string) : string {
+      var n = 1
+      while (n < tag.size and !tag[n].isWhitespace() and tag[n] != '>' and tag[n] != '/') { n += 1 }
+      return tag[1 ..< n].lower()
+    }
+  }
+
+  // ---- Reading ----
+
+  fun styleAt(i : int) : InlineStyle => styles[i]
+
+  // The style of the paragraph `offset` is in.
+  fun paraStyleAt(offset : int) : ParaStyle => paras[Math.max(0, Math.min(offset, length - 1))]
+
+  // The style typing at `offset` takes: that of the character before, picture or not; else none.
+  fun typingStyleAt(offset : int) : InlineStyle => offset > 0 ? styleAt(offset - 1).copy(obj = null) : InlineStyle()
+
+  // The tag of the picture at `offset`, or null where the character is text.
+  fun objectAt(offset : int) : string? => offset >= 0 and offset < length and content[offset] == objectChar ? styles[offset].obj : null
+
+  // The paragraph style text put in at `offset` takes: at a paragraph's start its own (JadeUI took the
+  // one before's, so typing at the start of a paragraph after a heading made it a heading); else that
+  // of the character before.
+  private fun typingParaAt(offset : int) : ParaStyle {
+    if (offset < length and (offset == 0 or content[offset - 1] == '\n')) { return paras[offset] }
+    if (offset >= 1 and offset <= length) { return paras[offset - 1] }
+    return ParaStyle()
+  }
+
+  // Where the paragraph that holds `offset` starts, and where it ends (its '\n', or the end).
+  private fun paraStart(offset : int) : int => offset <= 0 ? 0 : content.lastIndexOf('\n', offset - 1) + 1
+  private fun paraEnd(offset : int) : int {
+    val nl = content.indexOf('\n', Math.max(0, offset))
+    return nl < 0 ? length : nl
+  }
+
+  // The anchor of the paragraph at `offset`, or null.
+  fun paraIdAt(offset : int) : string? => paraStyleAt(offset).id
+
+  // Where the paragraph whose anchor is `id` starts, or null: where a link to #id goes.
+  fun offsetOfParaId(id : string) : int? {
+    var start = 0
+    while (start <= length) {
+      if (start < length and paraStyleAt(start).id == id) { return start }
+      val nl = content.indexOf('\n', start)
+      if (nl < 0) { return null }
+      start = nl + 1
+    }
+    return null
+  }
+
+  // What changed since `since`, as one window: from `lo` to before what was then `oldHi` is now `lo`
+  // to before `newHi`. [lo, oldHi, newHi]; [] when nothing did; null when that is not known (too many
+  // changes ago, or a revision it never had): then anything may have.
+  fun changedSince(since : int) : List<int>? {
+    if (since == revision) { return [] }
+    if (since > revision or changes.isEmpty() or changes[0].revision > since + 1) { return null }
+    var lo = int.maxValue
+    var hi = int.minValue
+    var moved = 0
+    for (c in changes) {
+      if (c.revision <= since) { continue }
+      val cEnd = c.at + c.inserted
+      if (hi == int.minValue) {
+        lo = c.at
+        hi = cEnd
+      } else {
+        val after = hi <= c.at ? hi : hi >= c.at + c.removed ? hi - c.removed + c.inserted : cEnd
+        lo = Math.min(lo, c.at)
+        hi = Math.max(after, cEnd)
+      }
+      moved += c.inserted - c.removed
+    }
+    return [lo, hi - moved, hi]
+  }
+
+  // ---- Changing ----
+
+  // The characters from `lo` to before `hi`, as they are, styles and all.
+  fun slice(lo : int, hi : int) : ProseSlice {
+    val a = Math.max(0, Math.min(lo, length))
+    val b = Math.max(a, Math.min(hi, length))
+    return ProseSlice(content[a ..< b], styles.slice(a, b), paras.slice(a, b))
+  }
+
+  // Each change goes through here: `hi - lo` characters from `lo` become `inserted`.
+  private fun change(lo : int, hi : int, inserted : int, make : () -> unit) {
+    val before = onEdit == null ? null : slice(lo, hi)
+    revision += 1
+    changes.add(ProseChange(revision, lo, hi - lo, inserted))
+    if (changes.size > most) { changes.removeAt(0) }
+    make()
+    val told = onEdit
+    if (told != null) { told(ProseEdit(lo, before!!, inserted)) }
+  }
+
+  // `slice` in place of the characters from `lo` to before `hi`, as one change.
+  fun put(lo : int, hi : int, piece : view ProseSlice) {
+    val a = Math.max(0, Math.min(lo, length))
+    val b = Math.max(a, Math.min(hi, length))
+    change(a, b, piece.text.size) {
+      content = content[0 ..< a] + piece.text + content[b ..]
+      styles.removeRange(a, b)
+      paras.removeRange(a, b)
+      styles.insertAll(a, piece.styles)
+      paras.insertAll(a, piece.paras)
+    }
+  }
+
+  // `edit` taken back: what it replaced put back. `onEdit` is told of that change, which redoes it.
+  fun undo(edit : view ProseEdit) { put(edit.at, edit.at + edit.inserted, edit.before) }
+
+  // `s` put in at `offset` in `style`, in the paragraph's style there.
+  fun insert(offset : int, s : string, style : InlineStyle) {
+    // A picture's tag belongs to its own character alone.
+    if (style.obj != null and s.any { it != objectChar }) {
+      insert(offset, s, style.copy(obj = null))
+      return
+    }
+    val at = Math.max(0, Math.min(offset, length))
+    change(at, at, s.size) {
+      val para = typingParaAt(at)
+      content = content[0 ..< at] + s + content[at ..]
+      styles.insert(at, style, s.size)
+      paras.insert(at, para, s.size)
+    }
+  }
+
+  fun delete(lo : int, hi : int) {
+    val a = Math.max(0, Math.min(lo, length))
+    val b = Math.max(a, Math.min(hi, length))
+    change(a, b, 0) {
+      content = content[0 ..< a] + content[b ..]
+      styles.removeRange(a, b)
+      paras.removeRange(a, b)
+    }
+  }
+
+  // The picture `tag` (an <img ...>) put in at `offset`, in the style typing there would take.
+  fun insertObject(offset : int, tag : string, style : InlineStyle = typingStyleAt(offset)) {
+    insert(offset, objectChar.toString(), style.copy(obj = tag))
+  }
+
+  // The picture at `offset` given the tag `tag`: a new size, picture or words for it.
+  fun setObject(offset : int, tag : string) {
+    if (objectAt(offset) == null) { return }
+    change(offset, offset + 1, 1) { styles.updateRange(offset, offset + 1) { it.copy(obj = tag) } }
+  }
+
+  // All of `other` at the end, no break put between: two paragraphs made one again.
+  fun appendFrom(other : view ProseDoc) {
+    val at = length
+    change(at, at, other.length) {
+      content = content + other.content
+      styles.appendAll(other.styles)
+      paras.appendAll(other.paras)
+    }
+  }
+
+  // Each paragraph from the one `lo` is in to the one `hi` is in changed by `f`.
+  private fun restyleParas(lo : int, hi : int, f : (ParaStyle) -> ParaStyle) {
+    val start = paraStart(lo)
+    val end = paraEnd(hi)
+    change(start, end, end - start) { paras.updateRange(start, end, f) }
+  }
+
+  // The heading level (0 for none) of each paragraph from `lo` to `hi`.
+  fun applyHeading(lo : int, hi : int, level : int) {
+    if (length == 0) { return }
+    restyleParas(lo, hi) { it.copy(heading = level) }
+  }
+
+  // A list, numbered when `ordered`, made of each paragraph from `lo` to `hi`; or, where they are all
+  // already items of that kind of list, the list taken away. Numbered as they stand; a save writes a
+  // real <ol>, which a browser numbers again.
+  fun applyList(lo : int, hi : int, ordered : bool) {
+    if (length == 0) { return }
+    val start = paraStart(lo)
+    val end = paraEnd(hi)
+    var all = start < end
+    for (i in start ..< end) {
+      if (content[i] != '\n' and (paras[i].bullet == null or paras[i].ordered != ordered)) {
+        all = false
+        break
+      }
+    }
+    change(start, end, end - start) {
+      if (all) {
+        paras.updateRange(start, end) { it.copy(bullet = null, indent = 0, ordered = false) }
+      } else {
+        var n = 1
+        var from = start
+        while (from < end) {
+          val nl = content.indexOf('\n', from)
+          val to = nl < 0 or nl > end ? end : nl
+          val mark = ordered ? "$n." : "•"
+          n += 1
+          paras.updateRange(from, to) { it.copy(bullet = mark, indent = 1, ordered = ordered) }
+          from = to + 1
+        }
+      }
+    }
+  }
+
+  // The text-align (left, center, right, justify; null for the page's own) of each paragraph from `lo` to `hi`.
+  fun applyAlign(lo : int, hi : int, align : string?) {
+    if (length == 0) { return }
+    restyleParas(lo, hi) { it.copy(align = align) }
+  }
+
+  // The anchor of the paragraph at `offset`; none for null or a blank one.
+  fun setParaId(offset : int, id : string?) {
+    if (length == 0) { return }
+    val v = id == null or id.isBlank() ? null : id.trim()
+    restyleParas(offset, offset) { it.copy(id = v) }
+  }
+
+  // Bold, italic or underline over `lo` to `hi`: off where all of it has it, else on. Turned off, the
+  // bold or italic forgets it was <strong> or <em>, so that no two runs alike to the eye stay apart;
+  // turned on over plain text it is <b> or <i>.
+  fun applyBold(lo : int, hi : int) { toggle(lo, hi, { it.bold }) { s, on -> s.copy(bold = on, strong = on and s.strong) } }
+  fun applyItalic(lo : int, hi : int) { toggle(lo, hi, { it.italic }) { s, on -> s.copy(italic = on, em = on and s.em) } }
+  fun applyUnderline(lo : int, hi : int) { toggle(lo, hi, { it.underline }) { s, on -> s.copy(underline = on) } }
+
+  // Inline code over `lo` to `hi`: taken away where all of it is code, else made code.
+  fun applyCode(lo : int, hi : int) {
+    if (lo >= hi) { return }
+    val all = styles.all(lo, hi) { it.span == "code" }
+    restyle(lo, hi) { it.copy(span = all ? null : "code") }
+  }
+
+  fun setColor(lo : int, hi : int, color : Color?) { restyle(lo, hi) { it.copy(color = color) } }
+
+  fun setLink(lo : int, hi : int, url : string?) {
+    val v = url == null or url.isBlank() ? null : url
+    restyle(lo, hi) { it.copy(link = v) }
+  }
+
+  private fun toggle(lo : int, hi : int, has : (InlineStyle) -> bool, make : (InlineStyle, bool) -> InlineStyle) {
+    if (lo >= hi) { return }
+    val on = !styles.all(lo, hi, has)
+    restyle(lo, hi) { make(it, on) }
+  }
+  private fun restyle(lo : int, hi : int, f : (InlineStyle) -> InlineStyle) {
+    val a = Math.max(0, Math.min(lo, length))
+    val b = Math.max(a, Math.min(hi, length))
+    if (a >= b) { return }
+    change(a, b, b - a) { styles.updateRange(a, b, f) }
+  }
+
+  // ---- Read from HTML ----
+
+  private fun read(html : string) {
+    val parts : List<string> = []         // the text, a piece at a time: joined at the end
+    var last = '\u{0}'                    // its last character, 0 for none
+    var bold = 0
+    var italic = 0
+    var strong = 0
+    var em = 0
+    var underline = 0
+    var heading = 0
+    var paraId : string? = null
+    var paraAlign : string? = null
+    var paraInline : string? = null
+    var paraCls : string? = null
+    var paraTag : string? = null
+    var wrapper : string? = null
+    val wrappers : List<string> = []
+    var wrapCount = 0
+    var liBullet : string? = null
+    var liIndent = 0
+    var liOrdered = false
+    var liContinues = false
+    var liStarted = false
+    val colors : List<Color?> = []
+    val hrefs : List<string?> = []
+    val spans : List<string?> = []        // the open boxes, null for a span that is none
+    val kept : List<string?> = []         // the open elements kept as written, null for none
+    val spanKept : List<bool> = []        // for each open span: whether it is kept as written
+    val lists : List<List<int>> = []      // each open <ul> or <ol>: [1 for <ol>, its count]
+    val parentItems : List<ParaStyle?> = []   // for each open list, the item it is in (bullet, indent, ordered), or null
+
+    fun setWrapper() { wrapper = wrappers.isEmpty() ? null : wrappers.join(wrapSep.toString()) }
+    fun style() : InlineStyle {
+      val k = kept.filter { it != null }
+      return InlineStyle(bold > 0, italic > 0, underline > 0, colors.lastOrNull(), hrefs.lastOrNull(), spans.lastOrNull { it != null },
+                         strong > 0, em > 0, null, k.isEmpty() ? null : k.join(wrapSep.toString()))
+    }
+    fun para() : ParaStyle => ParaStyle(heading, paraId, paraCls, liBullet, liIndent, liOrdered, paraTag, wrapper, paraAlign, liContinues, paraInline)
+    fun readParaAttrs(e : HtmlElement) {
+      // All its classes, its id, its alignment apart and the rest of its style beside it.
+      val classes = e.classes()
+      paraCls = classes.isEmpty() ? null : classes.join(" ")
+      paraId = e.attributes["id"]
+      val decls = (e.attributes["style"] ?: "").split(";").map { it.trim() }.filter { !it.isEmpty() }
+      val isAlign = { d : string -> d.substringBefore(":").trim().lower() == "text-align" }
+      val a = decls.lastOrNull { isAlign(it) }?.substringAfter(":")?.trim()?.lower()
+      paraAlign = a != null and a in alignments ? a : null
+      val rest = decls.filter { !isAlign(it) }
+      paraInline = rest.isEmpty() ? null : rest.join("; ")
+    }
+    fun clearParaAttrs() {
+      paraCls = null
+      paraId = null
+      paraAlign = null
+      paraInline = null
+    }
+    fun add(piece : string, st : InlineStyle, p : ParaStyle) {
+      if (piece.isEmpty()) { return }
+      parts.add(piece)
+      styles.append(st, piece.size)
+      paras.append(p, piece.size)
+      last = piece[piece.size - 1]
+    }
+    // Spaces as HTML has them: each run one space, also across the pieces of text either side of a tag or a
+    // comment (JadeUI kept two there); none at a paragraph's or a line's start.
+    fun addText(t : string) {
+      var s = t.replace(spaces, " ")
+      if (s.startsWith(" ") and (last == '\u{0}' or last == '\n' or last == lineBreak or last == ' ')) { s = s[1 ..] }
+      if (s.isEmpty()) { return }
+      add(s, style(), para())
+      if (liBullet != null) { liStarted = true }
+    }
+    fun breakPara(h : int) {
+      add("\n", InlineStyle(), h == 0 ? para() : ParaStyle(h, paraId, paraCls, wrapper = wrapper, align = paraAlign, style = paraInline))
+    }
+    fun ended() : bool => last == '\u{0}' or last == '\n'
+    fun lineBreakHere() {
+      // The space before a <br> ends a line, where HTML does not show it.
+      if (last == ' ') {
+        val p = parts[parts.size - 1]
+        if (p.size == 1) { parts.removeAt(parts.size - 1) } else { parts[parts.size - 1] = p[0 ..< p.size - 1] }
+        styles.removeRange(styles.size - 1, styles.size)
+        paras.removeRange(paras.size - 1, paras.size)
+        last = parts.isEmpty() ? '\u{0}' : parts[parts.size - 1][parts[parts.size - 1].size - 1]
+      }
+      add(lineBreak.toString(), style(), para())
+    }
+    fun written(e : HtmlElement) : string => e.start >= 0 and e.openEnd > e.start ? html[e.start ..< e.openEnd] : "<${e.tag}>"
+    fun colorOf(tag : string) : Color? {
+      val m = colorIn.find(tag)
+      if (m == null) { return null }
+      return Color(m.groups[1]!!.value.toInt(16))
+    }
+
+    fun open(e : HtmlElement) {
+      val name = e.tag
+      if (name == "b") { bold += 1 }
+      else if (name == "strong") { bold += 1; strong += 1 }
+      else if (name == "i") { italic += 1 }
+      else if (name == "em") { italic += 1; em += 1 }
+      else if (name == "u") { underline += 1 }
+      else if (name == "font") { colors.add(colorOf(written(e))) }
+      else if (name == "span") {
+        // A span with only classes is the page's box; one with more (a style, a title) is kept as written.
+        val more = e.attributes.keys.any { it != "class" }
+        spanKept.add(more)
+        if (more) {
+          kept.add(written(e))
+        } else {
+          val first = e.classes().firstOrNull()
+          spans.add(first == null ? null : ".$first")
+        }
+      }
+      else if (name in boxes) { spans.add(name) }
+      else if (name == "a") { hrefs.add(e.attributes["href"]) }
+      else if (name in keptInline or name.contains("-")) { kept.add(written(e)) }
+      else if (name.size == 2 and name[0] == 'h' and name[1] >= '1' and name[1] <= '6') {
+        heading = name[1].code - '0'.code
+        readParaAttrs(e)
+      }
+      else if (name == "p") {
+        // A <p> in a list item is another paragraph of the item: it ends the item's text before it, and
+        // goes on with the item unless it is the item's first text.
+        if (liBullet != null) {
+          if (!ended()) { breakPara(0) }
+          liContinues = liStarted
+          paraTag = "p"
+        }
+        readParaAttrs(e)
+      }
+      else if (name == "figcaption") {
+        paraTag = "figcaption"
+        readParaAttrs(e)
+      }
+      else if (name == "dt" or name == "dd") {
+        if (!ended()) { breakPara(0) }
+        paraTag = name
+        readParaAttrs(e)
+      }
+      else if (name == "figure" or name == "blockquote" or name == "dl") {
+        // Round a run of paragraphs, not one: recorded on each paragraph inside, written again round the run.
+        if (!ended()) { breakPara(0) }
+        var inside = written(e)
+        inside = inside[1 ..< (inside.endsWith(">") ? inside.size - 1 : inside.size)].trim()
+        if (inside.endsWith("/")) { inside = inside[0 ..< inside.size - 1].trim() }
+        wrappers.add("$wrapCount$wrapId$inside")
+        wrapCount += 1
+        setWrapper()
+      }
+      else if (name == "ul" or name == "ol") {
+        // A list in an item is under it: the item's own text ends here, and its state is kept for what
+        // may follow the list in the item.
+        if (liBullet != null) {
+          if (!ended()) { breakPara(0) }
+          parentItems.add(ParaStyle(bullet = liBullet, indent = liIndent, ordered = liOrdered))
+        } else {
+          parentItems.add(null)
+        }
+        lists.add([name == "ol" ? 1 : 0, 0])
+      }
+      else if (name == "li") {
+        val top = lists.lastOrNull() ?: [0, 0]
+        liIndent = Math.max(1, lists.size)
+        liOrdered = top[0] == 1
+        if (liOrdered) {
+          top[1] += 1
+          liBullet = "${top[1]}."
+        } else {
+          liBullet = "•"
+        }
+        liContinues = false
+        liStarted = false
+        readParaAttrs(e)
+      }
+      else if (name == "br") { lineBreakHere() }
+      else if (name == "img") {
+        var tag = written(e)
+        tag = tag[1 ..< (tag.endsWith(">") ? tag.size - 1 : tag.size)].trimEnd()
+        if (tag.endsWith("/")) { tag = tag[0 ..< tag.size - 1].trimEnd() }
+        add(objectChar.toString(), style().copy(obj = "<$tag>"), para())
+      }
+    }
+
+    fun close(e : HtmlElement) {
+      val name = e.tag
+      if (name == "b") { bold = Math.max(0, bold - 1) }
+      else if (name == "strong") { bold = Math.max(0, bold - 1); strong = Math.max(0, strong - 1) }
+      else if (name == "i") { italic = Math.max(0, italic - 1) }
+      else if (name == "em") { italic = Math.max(0, italic - 1); em = Math.max(0, em - 1) }
+      else if (name == "u") { underline = Math.max(0, underline - 1) }
+      else if (name == "font") { colors.removeLastOrNull() }
+      else if (name == "span") {
+        if (spanKept.removeLastOrNull() == true) { kept.removeLastOrNull() } else { spans.removeLastOrNull() }
+      }
+      else if (name in boxes) { spans.removeLastOrNull() }
+      else if (name == "a") { hrefs.removeLastOrNull() }
+      else if (name in keptInline or name.contains("-")) { kept.removeLastOrNull() }
+      else if (name.size == 2 and name[0] == 'h' and name[1] >= '1' and name[1] <= '6') {
+        breakPara(heading)
+        heading = 0
+        clearParaAttrs()
+      }
+      else if (name == "p") {
+        breakPara(0)
+        clearParaAttrs()
+        if (liBullet != null) { paraTag = null }
+      }
+      else if (name == "figcaption") {
+        breakPara(0)
+        paraTag = null
+        clearParaAttrs()
+      }
+      else if (name == "dt" or name == "dd") {
+        if (!ended()) { breakPara(0) }
+        paraTag = null
+        clearParaAttrs()
+      }
+      else if (name == "figure" or name == "blockquote" or name == "dl") {
+        if (!ended()) { breakPara(0) }
+        val k = wrappers.indexOfLast { wrapperTag(it) == name }
+        if (k >= 0) {
+          while (wrappers.size > k) { wrappers.removeAt(wrappers.size - 1) }
+          setWrapper()
+        }
+      }
+      else if (name == "ul" or name == "ol") {
+        lists.removeLastOrNull()
+        // Back in the item round the list: text before its end goes on with it, with no bullet.
+        val item = parentItems.removeLastOrNull()
+        if (item != null) {
+          liBullet = item.bullet
+          liIndent = item.indent
+          liOrdered = item.ordered
+          liContinues = true
+          liStarted = true
+        }
+      }
+      else if (name == "li") {
+        // An item ends its paragraph only where it has one: after a list in it, it has ended already.
+        if (!ended()) { breakPara(0) }
+        liBullet = null
+        liIndent = 0
+        liOrdered = false
+        liContinues = false
+        clearParaAttrs()
+      }
+    }
+
+    fun walk(n : HtmlNode) {
+      if (n is HtmlText) {
+        addText(n.text)
+      } else if (n is HtmlElement) {
+        open(n)
+        for (c in n.children) { walk(c) }
+        if (n.tag != "br" and n.tag != "img") { close(n) }
+      }
+    }
+    for (n in Html.parseAll(html)) { walk(n) }
+    content = parts.join("")
+    // No blank at either end; a no-break space and a line break are content, not blanks.
+    val blank = { c : char -> c.isWhitespace() and c != '\u{A0}' and c != lineBreak }
+    var a = 0
+    while (a < content.size and blank(content[a])) { a += 1 }
+    var b = content.size
+    while (b > a and blank(content[b - 1])) { b -= 1 }
+    if (b < content.size) {
+      styles.removeRange(b, content.size)
+      paras.removeRange(b, content.size)
+    }
+    if (a > 0) {
+      styles.removeRange(0, a)
+      paras.removeRange(0, a)
+    }
+    content = content[a ..< b]
+  }
+
+  // ---- Written as HTML ----
+
+  // The document as HTML, kept from the last time until it changes.
+  fun toHtml() : string {
+    val known = htmlKept
+    if (known != null and htmlKeptAt == revision) { return known }
+    val made = htmlOfRange(0, length)
+    htmlKept = made
+    htmlKeptAt = revision
+    return made
+  }
+
+  // The characters from `lo` to before `hi` as HTML, each paragraph in its element.
+  fun htmlOfRange(lo : int, hi : int) : string {
+    val out = StringBuilder()
+    // Lists nest: a deeper item is inside the <li> of the one above it. One entry for each open
+    // list, outermost first: whether it is an <ol>. Its <li> is left open for what may nest in it.
+    val lists : List<bool> = []
+    fun closeListsTo(depth : int) {
+      while (lists.size > depth) { out.append("</li>").append(lists.removeAt(lists.size - 1) ? "</ol>" : "</ul>") }
+    }
+    // A wrapper opens where its run starts and closes where it ends, lists in it closing first; those
+    // two runs share stay open between them.
+    var openWrapper : string? = null
+    val openWrappers : List<string> = []
+    fun wrapTo(w : string?) {
+      val target = w == null ? [] : w.split(wrapSep.toString())
+      var common = 0
+      while (common < openWrappers.size and common < target.size and openWrappers[common] == target[common]) { common += 1 }
+      closeListsTo(0)
+      while (openWrappers.size > common) { out.append("</").append(wrapperTag(openWrappers.removeAt(openWrappers.size - 1))).append(">") }
+      for (k in common ..< target.size) {
+        out.append("<").append(target[k][target[k].indexOf(wrapId) + 1 ..]).append(">")
+        openWrappers.add(target[k])
+      }
+      openWrapper = w
+    }
+    val a = Math.max(0, Math.min(lo, length))
+    val b = Math.max(a, Math.min(hi, length))
+    var from = a
+    while (true) {
+      val nl = content.indexOf('\n', from)
+      val to = nl < 0 or nl >= b ? b : nl
+      val ps = to > from ? paras[from] : ParaStyle()
+      // A list open outside any wrapper closes too, so that the tags never cross.
+      if (ps.wrapper != openWrapper) { wrapTo(ps.wrapper) }
+      val attrs = StringBuilder()
+      if (ps.id != null) { attrs.append(" id=\"${escAttr(ps.id!!)}\"") }
+      if (ps.cls != null) { attrs.append(" class=\"${escAttr(ps.cls!!)}\"") }
+      val styleParts : List<string> = []
+      if (ps.style != null) { styleParts.add(ps.style!!) }
+      if (ps.align != null) { styleParts.add("text-align:${ps.align}") }
+      if (!styleParts.isEmpty()) { attrs.append(" style=\"${escAttr(styleParts.join("; "))}\"") }
+      val at = attrs.toString()
+      fun itemRuns() {
+        if (ps.tag == "p") {
+          out.append("<p$at>")
+          appendRuns(out, from, to, null)
+          out.append("</p>")
+        } else {
+          appendRuns(out, from, to, null)
+        }
+      }
+      if (ps.bullet != null) {
+        val depth = Math.max(1, ps.indent)
+        if (ps.continues and lists.size >= depth) {
+          // More of the item above, still in its <li>.
+          closeListsTo(depth)
+          itemRuns()
+        } else {
+          closeListsTo(depth)
+          if (lists.size == depth) {
+            out.append("</li>")
+            if (lists[lists.size - 1] != ps.ordered) { out.append(lists.removeAt(lists.size - 1) ? "</ol>" : "</ul>") }
+          }
+          while (lists.size < depth) {
+            out.append(ps.ordered ? "<ol>" : "<ul>")
+            lists.add(ps.ordered)
+          }
+          // The item's attributes on the <li>, unless its text is a <p> of its own, which has them.
+          out.append(ps.tag == "p" ? "<li>" : "<li$at>")
+          itemRuns()
+        }
+      } else {
+        closeListsTo(0)
+        val tag = ps.tag ?: (ps.heading >= 1 and ps.heading <= 6 ? "h${ps.heading}" : "p")
+        out.append("<$tag$at>")
+        appendRuns(out, from, to, null)
+        out.append("</$tag>")
+      }
+      if (to >= b) { break }
+      from = to + 1
+    }
+    closeListsTo(0)
+    wrapTo(null)
+    return out.toString()
+  }
+
+  // The characters from `lo` to `hi` of one paragraph as the HTML a save writes for them, the tags
+  // open at `lo` opened at the start and those open at `hi` closed at the end; and where in it each
+  // character's text begins, and one more: its end. What a view shows as the text's source.
+  fun inlineHtml(lo : int, hi : int) : Pair<string, List<int>> {
+    val a = Math.max(0, Math.min(lo, length))
+    val b = Math.max(a, Math.min(hi, length))
+    val at : List<int> = []
+    val out = StringBuilder()
+    appendRuns(out, a, b, at)
+    at.add(out.size)
+    return Pair(out.toString(), at)
+  }
+
+  // Inline HTML, as inlineHtml gives it, read as a paragraph's characters and their styles, exactly:
+  // no space at either end dropped, as a whole paragraph's would be.
+  fun readInline(html : string) : ProseSlice {
+    val d = ProseDoc("$edge$html$edge")
+    return d.slice(1, d.length - 1)
+  }
+
+  // `chars` (as readInline gives them) in place of the characters from `lo` to before `hi`, as one
+  // change, in the paragraph's style there.
+  fun replaceInline(lo : int, hi : int, chars : view ProseSlice) {
+    val a = Math.max(0, Math.min(lo, length))
+    val b = Math.max(a, Math.min(hi, length))
+    val para = typingParaAt(a)
+    val p = RunList<ParaStyle>(ParaStyle())
+    p.append(para, chars.text.size)
+    put(a, b, ProseSlice(chars.text, chars.styles.slice(0, chars.text.size), p))
+  }
+
+  // The runs of one paragraph, each inline element kept open across the runs still inside it, so
+  // that one spanning a change of style is written once: <code>if <em>c</em>:</code>, not three
+  // <code>s. With `at`, where each character's text begins is added to it.
+  private fun appendRuns(out : StringBuilder, lo : int, hi : int, at : List<int>?) {
+    val rs = styles.runs(lo, hi)
+    val wants = rs.map { elementsOf(it.third) }
+    val open : List<string> = []
+    for ((r, run) in rs.withIndex()) {
+      val want = wants[r]
+      var keep = 0
+      while (keep < open.size and open[keep] in want) { keep += 1 }
+      while (open.size > keep) { out.append("</").append(nameOf(open.removeAt(open.size - 1))).append(">") }
+      // Of those opening here, the one that lasts longest goes outermost, so that it is still open
+      // when the shorter ones close; ties in the usual order.
+      fun lasts(tag : string) : int {
+        var n = 0
+        while (r + n < rs.size and tag in wants[r + n]) { n += 1 }
+        return n
+      }
+      val opening = want.filter { it !in open }
+      val order = opening.withIndex().toList().sortedWith { x, y -> x.value == y.value ? 0 : lasts(y.value) != lasts(x.value) ? lasts(y.value) - lasts(x.value) : x.index - y.index }
+      for (o in order) {
+        out.append(o.value)
+        open.add(o.value)
+      }
+      val st = run.third
+      val text = content[run.first ..< run.second]
+      if (at == null and st.obj == null) {
+        out.append(esc(text).replace(lineBreak.toString(), "<br>"))
+      } else {
+        for (ch in text) {
+          if (at != null) { at.add(out.size) }
+          if (ch == objectChar and st.obj != null) { out.append(st.obj!!) } else if (ch == lineBreak) { out.append("<br>") } else { out.append(esc(ch.toString())) }
+        }
+      }
+    }
+    while (!open.isEmpty()) { out.append("</").append(nameOf(open.removeAt(open.size - 1))).append(">") }
+  }
+
+  // The opening tags of the inline elements a run of style `s` is inside, outermost first: a link, a
+  // box, those kept as written, bold, italic, underline, a colour. The order one newly opened takes;
+  // one already open stays where it is.
+  private fun elementsOf(s : InlineStyle) : List<string> {
+    val out : List<string> = []
+    if (s.link != null) { out.add("<a href=\"${s.link!!.replace("&", "&amp;").replace("\"", "&quot;")}\">") }
+    if (s.span != null) { out.add(s.span!!.startsWith(".") ? "<span class=\"${escAttr(s.span!![1 ..])}\">" : "<${s.span}>") }
+    if (s.inside != null) { out.addAll(s.inside!!.split(wrapSep.toString())) }
+    if (s.bold) { out.add(s.strong ? "<strong>" : "<b>") }
+    if (s.italic) { out.add(s.em ? "<em>" : "<i>") }
+    if (s.underline) { out.add("<u>") }
+    if (s.color != null) {
+      val c = s.color!!
+      out.add("<font color=\"#${hex2(c.red.toInt())}${hex2(c.green.toInt())}${hex2(c.blue.toInt())}\">")
+    }
+    return out
+  }
+}

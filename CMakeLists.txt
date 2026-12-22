@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.20)
 # M3.5 is 0.3.5, M4 is 0.4.0, M5 is 0.5.0, M6 is 0.6.0, M6.5 is 0.6.5, M6.6 is 0.6.6, M6.6.2 is
 # 0.6.6.2, M6.7 is 0.6.7, M7 is 0.7.0, M8 is 0.8.0, M9.5 (native code, plans/native-plan.html) is 0.9.5.
 # Between milestones each minor build counts up after it (the user, 2026-11-17): 0.9.5001, 0.9.5002...
-project(WinterWolf VERSION 0.9.50382 LANGUAGES CXX)
+project(WinterWolf VERSION 0.9.50383 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -74,6 +74,14 @@ add_custom_command(
   DEPENDS "${CMAKE_SOURCE_DIR}/LICENSE-Unicode.txt" "${CMAKE_SOURCE_DIR}/cmake/embed_text.cmake"
   COMMENT "Packing Unicode's licence"
   VERBATIM)
+# And Lucide's, for the icons in lib/Jade/ToolbarIcons.ww, which goes where Jade does.
+add_custom_command(
+  OUTPUT "${CMAKE_BINARY_DIR}/lucide_license.cpp"
+  COMMAND ${CMAKE_COMMAND} "-DOUT=${CMAKE_BINARY_DIR}/lucide_license.cpp" "-DFILE=${CMAKE_SOURCE_DIR}/LICENSE-Lucide.txt"
+          -DNAME=kLucideLicense -P "${CMAKE_SOURCE_DIR}/cmake/embed_text.cmake"
+  DEPENDS "${CMAKE_SOURCE_DIR}/LICENSE-Lucide.txt" "${CMAKE_SOURCE_DIR}/cmake/embed_text.cmake"
+  COMMENT "Packing Lucide's licence"
+  VERBATIM)
 
 # The executable in three parts (M6.5 part 5, D161): what every program needs to run, Jade's
 # window with the text engine and the image codecs, and the compiler side with the ww command.
@@ -99,6 +107,7 @@ add_library(ww_core OBJECT
   src/regex.cpp
   src/unicode.cpp
   "${CMAKE_BINARY_DIR}/unicode_license.cpp"
+  "${CMAKE_BINARY_DIR}/lucide_license.cpp"
   src/regex_api.cpp
   src/timezone.cpp
   src/weak.cpp

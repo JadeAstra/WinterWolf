@@ -1,0 +1,1207 @@
+// SVG pictures, read once and drawn at any size: shapes, paths, text, gradients, markers, <use> and
+// <symbol>, clip paths, pictures inside them, and a <style> sheet through Css. (JadeUI:
+// SvgRenderer.kt.)
+//
+//   val picture = Svg.parse("<svg viewBox='0 0 10 10'><circle cx='5' cy='5' r='4' fill='teal'/></svg>")!!
+//   picture.draw(canvas, 200, 200)
+//   val icon = Svg.render(markup, 24, 24, {"--fg": "#ffffff"})
+//
+// Not drawn: masks, filters, patterns (the colour after url(#p) is taken), text along a path,
+// animation, HTML inside a picture, and any file or address it names: nothing is fetched.
+
+// Text a picture drew, and the box round it, in the units of the canvas: for picking and copying it.
+class SvgText(val text : string, val x : float, val y : float, val width : float, val height : float) {
+  view fun contains(px : Number, py : Number) : bool => px >= x and py >= y and px < x + width and py < y + height
+  view fun touches(rx : Number, ry : Number, rw : Number, rh : Number) : bool => rx < x + width and ry < y + height and rx + rw > x and ry + rh > y
+}
+
+object Svg {
+  // What var(--fg) and the like are in a picture whose page does not say.
+  val defaults : view Map<string, string> = {"--fg": "#22262a", "--bg": "#ffffff", "--muted": "#667085", "--accent": "#2d6cdf", "--border": "#ccd2da",
+    "--code-bg": "#f4f5f7", "--panel": "#fafbfc"}
+
+  // A picture read; null for what is none. Markup that is not good XML is read as a browser reads
+  // a picture inside a page: a bare & or an element left open does not lose the rest.
+  fun parse(markup : string) : SvgPicture? {
+    val text = markup.trim()
+    if (!text.startsWith("<")) { return null }
+    var root : SvgElement? = null
+    try {
+      // An entity in a file is never read: it stands for nothing.
+      root = SvgElement.ofXml(Xml.parse(text.contains("<!ENTITY") ? outside.replace(text, "<!ENTITY \$1 \"\">") : text).root)
+    } catch (e : XmlException) {
+      for (node in Html.parseAll(text)) {
+        if (node is HtmlElement) {
+          root = SvgElement.ofHtml(node)
+          break
+        }
+      }
+    }
+    return root == null or root!!.tag != "svg" ? null : SvgPicture(root!!)
+  }
+  private val outside = Regex("<!ENTITY\\s+([^\\s%]\\S*)\\s+(?:SYSTEM|PUBLIC)(?:\\s*(?:\"[^\"]*\"|'[^']*'))+[^>]*>")
+
+  // A picture drawn on a clear image of that size, as large as fits; clear all over for what is none.
+  fun render(markup : string, width : int, height : int, variables : view Map<string, string> = {:}) : Image {
+    val image = Image(width, height)
+    parse(markup)?.draw(image.canvas(), width, height, variables)
+    return image
+  }
+
+  // The numbers in a text, whatever is between them.
+  internal fun numbers(text : string) : List<float> {
+    val out : List<float> = []
+    var i = 0
+    while (i < text.size) {
+      val end = CssValues.number(text, i)
+      if (end == i) {
+        i += 1
+        continue
+      }
+      out.add(text[i ..< end].toFloatOrNull() ?: 0.0)
+      i = end
+    }
+    return out
+  }
+
+  // translate(), scale(), rotate(), skewX(), skewY() and matrix(), one inside another as written.
+  internal fun transform(text : string?) : Transform {
+    var t = Transform.identity
+    if (text == null) { return t }
+    for (one in transforms.findAll(text)) {
+      val n = numbers(one.groups[2]!!.value)
+      val a = n.getOrNull(0) ?: 0.0
+      val b = n.getOrNull(1) ?: 0.0
+      when (one.groups[1]!!.value.lower()) {
+        "translate" -> { t = t.translate(a, b) }
+        "translatex" -> { t = t.translate(a, 0) }
+        "translatey" -> { t = t.translate(0, a) }
+        "scale" -> { if (n.isNotEmpty()) { t = t.scale(a, n.size > 1 ? b : a) } }
+        "rotate" -> { t = t.rotate(Math.toRadians(a), n.size > 2 ? b : 0.0, n.size > 2 ? n[2] : 0.0) }
+        "skewx" -> { t = t.shear(Math.tan(Math.toRadians(a)), 0) }
+        "skewy" -> { t = t.shear(0, Math.tan(Math.toRadians(a))) }
+        "matrix" -> { if (n.size >= 6) { t = Transform(a, b, n[2], n[3], n[4], n[5]).then(t) } }
+        else -> { }
+      }
+    }
+    return t
+  }
+  private val transforms = Regex("([a-zA-Z]+)\\s*\\(([^)]*)\\)")
+
+  // The id that url(#id) or href="#id" names.
+  internal fun named(text : string?) : string? {
+    val s = (text ?: "").trim()
+    if (s.startsWith("#")) { return s.size > 1 ? s[1 ..] : null }
+    if (!s.lower().startsWith("url(")) { return null }
+    val inside = CssValues.unquoted(s[4 ..< Css.closing(s, 3)].trim())
+    return inside.startsWith("#") and inside.size > 1 ? inside[1 ..] : null
+  }
+}
+
+// ---- What a picture is made of ----
+
+// An element, its name without a prefix. A run of text is one named "#text".
+internal class SvgElement {
+  val tag : string
+  val attributes : view Map<string, string>
+  val parent : SvgElement?
+  val css : CssElement
+  val children : List<SvgElement> = []
+  val words : string
+
+  fun init(name : string, attributes : view Map<string, string>, parent : SvgElement?, index : int, siblings : int, previous : SvgElement?, words : string = "") {
+    this.tag = name[name.lastIndexOf(':') + 1 ..]
+    this.attributes = attributes
+    this.parent = parent
+    this.words = words
+    this.css = CssElement(tag, attributes["id"], (attributes["class"] ?: "").split(Html.spaces).filter { it != "" }, parent?.css, attributes, index, siblings, previous?.css)
+  }
+  static {
+    private const deepest = 400
+    fun ofXml(from : XmlElement, parent : SvgElement? = null, index : int = 1, siblings : int = 1, previous : SvgElement? = null, depth : int = 0) : SvgElement {
+      val made = SvgElement(from.name, from.attributes, parent, index, siblings, previous)
+      if (depth >= deepest) { return made }
+      val count = from.children.count { it is XmlElement }
+      var last : SvgElement? = null
+      var i = 0
+      for (child in from.children) {
+        if (child is XmlElement) {
+          i += 1
+          last = ofXml(child, made, i, count, last, depth + 1)
+          made.children.add(last!!)
+        } else if (child is XmlText) { made.children.add(SvgElement("#text", {:}, made, 0, 0, null, child.text)) }
+      }
+      return made
+    }
+    fun ofHtml(from : HtmlElement, parent : SvgElement? = null, index : int = 1, siblings : int = 1, previous : SvgElement? = null) : SvgElement {
+      val made = SvgElement(from.tag, from.attributes, parent, index, siblings, previous)
+      val count = from.children.count { it is HtmlElement }
+      var last : SvgElement? = null
+      var i = 0
+      for (child in from.children) {
+        if (child is HtmlElement) {
+          i += 1
+          last = ofHtml(child, made, i, count, last)
+          made.children.add(last!!)
+        } else if (child is HtmlText) { made.children.add(SvgElement("#text", {:}, made, 0, 0, null, child.text)) }
+      }
+      return made
+    }
+  }
+
+  // An attribute, null where it is missing or empty.
+  view fun attribute(name : string) : string? {
+    val text = attributes[name]
+    return text == null or text.isBlank() ? null : text
+  }
+  fun link() : string? => Svg.named(attribute("href") ?: attribute("xlink:href"))
+  fun text() : string => tag == "#text" ? words : children.map { it.text() }.join("")
+  // What a viewBox says: x, y, width and height; null without a good one.
+  fun viewBox() : List<float>? {
+    val n = Svg.numbers(attribute("viewBox") ?: "")
+    return n.size >= 4 and n[2] > 0.0 and n[3] > 0.0 and n.all { it.isFinite() } ? n : null
+  }
+  // From the units of a viewBox to a box `w` by `h`, by preserveAspectRatio.
+  fun fitted(box : List<float>, w : float, h : float) : Transform {
+    val how = (attribute("preserveAspectRatio") ?: "").trim()
+    val sx = w / box[2]
+    val sy = h / box[3]
+    if (how.lower() == "none") { return Transform.translation(-box[0], -box[1]).then(Transform.scaling(sx, sy)) }
+    val s = how.lower().endsWith("slice") ? Math.max(sx, sy) : Math.min(sx, sy)
+    val x = how.startsWith("xMin") ? 0.0 : (how.startsWith("xMax") ? 1.0 : 0.5)
+    val y = how.contains("YMin") ? 0.0 : (how.contains("YMax") ? 1.0 : 0.5)
+    return Transform.translation(-box[0], -box[1]).then(Transform.scaling(s)).then(Transform.translation((w - box[2] * s) * x, (h - box[3] * s) * y))
+  }
+}
+
+// A picture as Svg.parse read it.
+class SvgPicture {
+  private val root : SvgElement
+  private val ids : Map<string, SvgElement> = {:}
+  private val css : string
+  // The size it asks for: its width and height; with one of them, the other in the shape of its
+  // viewBox; with neither, the viewBox's own; or 300 by 150, as a browser gives one that says nothing.
+  val width : float
+  val height : float
+  private var made : List<SvgItem>? = null
+  private var madeFor : view Map<string, string> = {:}
+
+  internal fun init(root : SvgElement) {
+    this.root = root
+    val sheets = StringBuilder()
+    gather(root, sheets)
+    css = sheets.toString()
+    val box = root.viewBox()
+    val w = size(root.attribute("width"))
+    val h = size(root.attribute("height"))
+    if (w != null and h != null) {
+      width = w!!
+      height = h!!
+    } else if (box == null) {
+      width = w ?: 300.0
+      height = h ?: 150.0
+    } else {
+      width = w ?: (h == null ? box!![2] : h!! * box!![2] / box!![3])
+      height = h ?: (w == null ? box!![3] : w!! * box!![3] / box!![2])
+    }
+  }
+  // A size in px; null for one that is a share of what the picture is in.
+  private fun size(text : string?) : float? {
+    val px = SvgLook().length(text, null)
+    return px != null and px!! > 0.0 and px!! < 1e7 ? px : null
+  }
+  private fun gather(e : SvgElement, sheets : StringBuilder) {
+    val id = e.attributes["id"]
+    if (id != null and !(id in ids.keys)) { ids[id] = e }
+    if (e.tag == "style") { sheets.append(e.text()).append("\n") }
+    for (child in e.children) { gather(child, sheets) }
+  }
+
+  // Draws it `width` by `height` units, as large as fits with its shape kept. `variables` are the
+  // --names of the page it is in, over Svg.defaults. The text it draws is put into `texts`.
+  fun draw(canvas : Canvas, width : Number, height : Number, variables : view Map<string, string> = {:}, texts : List<SvgText>? = null) {
+    val w = width.toFloat()
+    val h = height.toFloat()
+    if (!(w > 0.0 and h > 0.0)) { return }
+    val box = root.viewBox() ?: [0.0, 0.0, this.width, this.height]
+    var items = made
+    if (items == null or madeFor != variables) {
+      items = SvgMaker(root, ids, Css.parse(css, variables = Svg.defaults + variables), box).made
+      made = items
+      madeFor = variables.toMap()
+    }
+    canvas.save()
+    val to = root.fitted(box, w, h).then(canvas.transform)
+    val hits = texts == null ? null : SvgHits(texts!!, to)
+    for (item in items!!) { item.draw(canvas, to, hits) }
+    canvas.restore()
+  }
+}
+
+// ---- Styles ----
+
+// What something is filled or drawn with, as written: a gradient by its id, or a colour.
+private class SvgInk(val id : string?, val color : Color?, val current : bool = false)
+
+// An element's style: what is handed down, and what is its own.
+private class SvgLook {
+  var fill = SvgInk(null, Color.black)
+  var stroke = SvgInk(null, null)
+  var fillAlpha = 1.0
+  var strokeAlpha = 1.0
+  var evenOdd = false
+  var clipEvenOdd = false
+  var width = 1.0
+  var miter = 4.0
+  var cap = LineCap.butt
+  var join = LineJoin.miter
+  var dashes : List<Number>? = null
+  var dashFrom = 0.0
+  var strokeFirst = false
+  var markerStart : string? = null
+  var markerMid : string? = null
+  var markerEnd : string? = null
+  var family = Font.sansSerif
+  var size = 16.0
+  var bold = false
+  var italic = false
+  var anchor = "start"
+  var baseline = "auto"
+  var spaces = false                 // kept as they are written
+  var color = Color.black
+  var visible = true
+  var variables : view Map<string, string> = {:}
+  // The viewport percentages are of.
+  var across = 100.0
+  var down = 100.0
+  // Its own.
+  var opacity = 1.0
+  var shown = true
+  var clip : string? = null
+  var overflow = false
+  var transform : string? = null
+  var stop = SvgInk(null, Color.black)
+  var stopAlpha = 1.0
+
+  // One for what is in the element of this one.
+  fun inside() : SvgLook {
+    val n = SvgLook()
+    for (name in handedDown) { n.take(name, this) }
+    n.variables = variables
+    n.across = across
+    n.down = down
+    return n
+  }
+  static {
+    val handedDown = ["fill", "stroke", "fill-opacity", "stroke-opacity", "fill-rule", "clip-rule", "stroke-width", "stroke-miterlimit", "stroke-linecap", "stroke-linejoin",
+      "stroke-dasharray", "stroke-dashoffset", "paint-order", "marker-start", "marker-mid", "marker-end", "font-family", "font-size", "font-weight", "font-style", "text-anchor",
+      "dominant-baseline", "white-space", "color", "visibility"]
+    // The attributes that are properties of a style; first those that others are measured by.
+    val leading = ["color", "font", "font-size"]
+    val properties = leading + handedDown.filter { !(it in leading) } + ["marker", "opacity", "display", "clip-path", "overflow", "stop-color", "stop-opacity"]
+    // What `inherit` in a sheet comes to: itself, for `set`. (Of what a sheet hands down by itself
+    // it would come to that unasked.)
+    val echo : view Map<string, string> = properties.filter { !Css.isInherited(it) }.associate { it to "inherit" }
+  }
+
+  // A property as another style has it.
+  fun take(name : string, from : SvgLook) {
+    when (name) {
+      "fill" -> { fill = from.fill }
+      "stroke" -> { stroke = from.stroke }
+      "fill-opacity" -> { fillAlpha = from.fillAlpha }
+      "stroke-opacity" -> { strokeAlpha = from.strokeAlpha }
+      "fill-rule" -> { evenOdd = from.evenOdd }
+      "clip-rule" -> { clipEvenOdd = from.clipEvenOdd }
+      "stroke-width" -> { width = from.width }
+      "stroke-miterlimit" -> { miter = from.miter }
+      "stroke-linecap" -> { cap = from.cap }
+      "stroke-linejoin" -> { join = from.join }
+      "stroke-dasharray" -> { dashes = from.dashes }
+      "stroke-dashoffset" -> { dashFrom = from.dashFrom }
+      "paint-order" -> { strokeFirst = from.strokeFirst }
+      "marker-start" -> { markerStart = from.markerStart }
+      "marker-mid" -> { markerMid = from.markerMid }
+      "marker-end" -> { markerEnd = from.markerEnd }
+      "font-family" -> { family = from.family }
+      "font-size" -> { size = from.size }
+      "font-weight" -> { bold = from.bold }
+      "font-style" -> { italic = from.italic }
+      "text-anchor" -> { anchor = from.anchor }
+      "dominant-baseline" -> { baseline = from.baseline }
+      "white-space" -> { spaces = from.spaces }
+      "color" -> { color = from.color }
+      "visibility" -> { visible = from.visible }
+      "opacity" -> { opacity = from.opacity }
+      "clip-path" -> { clip = from.clip }
+      "stop-color" -> { stop = from.stop }
+      "stop-opacity" -> { stopAlpha = from.stopAlpha }
+      else -> { }
+    }
+  }
+
+  // A property as it is written; one that is no good leaves it as it was. `from` is the style of
+  // what the element is in, `context` that of the shape a marker is on.
+  fun set(name : string, text : string, from : SvgLook, context : SvgLook?) {
+    val v = text.trim()
+    val low = v.lower()
+    if (low == "inherit" or low == "unset") {
+      take(name, from)
+      return
+    }
+    when (name) {
+      "fill" -> { fill = ink(v, context) ?: fill }
+      "stroke" -> { stroke = ink(v, context) ?: stroke }
+      "stop-color" -> { stop = ink(v, context) ?: stop }
+      "color" -> { color = low == "currentcolor" ? from.color : DocTheme.color(v) ?: color }
+      "fill-opacity" -> { fillAlpha = share(v) ?: fillAlpha }
+      "stroke-opacity" -> { strokeAlpha = share(v) ?: strokeAlpha }
+      "stop-opacity" -> { stopAlpha = share(v) ?: stopAlpha }
+      "opacity" -> { opacity = share(v) ?: opacity }
+      "fill-rule" -> { evenOdd = low == "evenodd" }
+      "clip-rule" -> { clipEvenOdd = low == "evenodd" }
+      "stroke-width" -> { width = Math.max(0.0, length(v, diagonal()) ?: width) }
+      "stroke-miterlimit" -> { miter = Math.max(1.0, length(v, null) ?: miter) }
+      "stroke-linecap" -> { cap = low == "round" ? LineCap.round : (low == "square" ? LineCap.square : LineCap.butt) }
+      "stroke-linejoin" -> { join = low == "round" ? LineJoin.round : (low == "bevel" ? LineJoin.bevel : LineJoin.miter) }
+      "stroke-dasharray" -> { dashes = dashesOf(low) }
+      "stroke-dashoffset" -> { dashFrom = length(v, diagonal()) ?: dashFrom }
+      "paint-order" -> { strokeFirst = low.contains("stroke") and (!low.contains("fill") or low.indexOf("stroke") < low.indexOf("fill")) }
+      "marker" -> { for (one in ["marker-start", "marker-mid", "marker-end"]) { set(one, v, from, context) } }
+      "marker-start" -> { markerStart = low == "none" or low == "" ? null : v }
+      "marker-mid" -> { markerMid = low == "none" or low == "" ? null : v }
+      "marker-end" -> { markerEnd = low == "none" or low == "" ? null : v }
+      "font-family" -> { family = CssValues.fontFamily(v) }
+      "font-size" -> { size = CssValues.number(v, 0) == v.size and v != "" ? v.toFloatOrNull() ?: size : CssValues.fontSize(v, from.size) }
+      "font-weight" -> { bold = low == "bold" or low == "bolder" or (v.toIntOrNull() ?: 0) >= 600 }
+      "font-style" -> { italic = low == "italic" or low.startsWith("oblique") }
+      "font" -> { for ((part, value) in CssValues.font(v)) { set(part, value, from, context) } }
+      "text-anchor" -> { anchor = low }
+      "dominant-baseline" -> { baseline = low }
+      "white-space" -> { spaces = low.startsWith("pre") }
+      "visibility" -> { visible = low == "visible" }
+      "display" -> { shown = low != "none" }
+      "clip-path" -> { clip = Svg.named(v) }
+      "overflow" -> { overflow = low == "visible" }
+      "transform" -> { transform = v }
+      else -> { }
+    }
+  }
+
+  private fun ink(v : string, context : SvgLook?) : SvgInk? {
+    val low = v.lower()
+    if (low.startsWith("url(")) {
+      val after = v[Math.min(v.size, Css.closing(v, 3) + 1) ..].trim()
+      val other = after == "" ? null : ink(after, null)
+      return SvgInk(Svg.named(v), other?.color, other?.current ?: false)
+    }
+    if (low == "none" or low == "transparent") { return SvgInk(null, null) }
+    if (low == "currentcolor") { return SvgInk(null, null, true) }
+    if (low == "context-stroke" or low == "context-fill") {
+      if (context == null) { return SvgInk(null, null) }
+      val taken = low == "context-stroke" ? context!!.stroke : context!!.fill
+      return taken.current ? SvgInk(taken.id, context!!.color) : taken
+    }
+    val color = DocTheme.color(v)
+    return color == null ? null : SvgInk(null, color)
+  }
+  private fun share(v : string) : float? {
+    val end = CssValues.number(v, 0)
+    if (end == 0) { return null }
+    val n = v[..< end].toFloatOrNull() ?: 0.0
+    return Math.max(0.0, Math.min(1.0, v[end ..].trim() == "%" ? n / 100.0 : n))
+  }
+  private fun dashesOf(v : string) : List<Number>? {
+    val out : List<Number> = []
+    var sum = 0.0
+    for (one in v.replace(",", " ").split(Html.spaces)) {
+      if (one == "") { continue }
+      val n = length(one, diagonal())
+      if (n == null or !(n!! >= 0.0)) { return null }
+      out.add(n!!)
+      sum += n!!
+    }
+    return sum > 0.0 ? out : null
+  }
+  // What a percentage is of that is neither across nor down.
+  fun diagonal() : float => Math.sqrt((across * across + down * down) / 2.0)
+
+  // A length in the picture's units: a number, or one with a unit, a % being of `of`. Null for none.
+  fun length(text : string?, of : float?) : float? {
+    if (text == null) { return null }
+    val s = text.trim()
+    val end = CssValues.number(s, 0)
+    val n = end == 0 ? null : s[..< end].toFloatOrNull()
+    if (end == s.size and end > 0) { return n != null and n!!.isFinite() ? n : null }
+    // What else is after a number does not count: "10 20" is 10.
+    return CssValues.length(s, CssUnits(size, 16, across, down), of) ?: (s.endsWith("%") ? null : n)
+  }
+
+  fun font(scale : float) : Font => Font(family, size * scale, bold, italic)
+}
+
+// ---- What is drawn ----
+
+// The corners of a box, made larger by what is added.
+private class SvgBox {
+  var x0 = 1e300
+  var y0 = 1e300
+  var x1 = -1e300
+  var y1 = -1e300
+  fun isAny() : bool => x1 >= x0
+  fun width() : float => x1 - x0
+  fun height() : float => y1 - y0
+  fun add(x : float, y : float) {
+    x0 = Math.min(x0, x)
+    y0 = Math.min(y0, y)
+    x1 = Math.max(x1, x)
+    y1 = Math.max(y1, y)
+  }
+  // Another box, through a transform and `more` larger on each side before it.
+  fun addBox(other : SvgBox, through : Transform = Transform.identity, more : float = 0.0) {
+    if (!other.isAny()) { return }
+    for (x in [other.x0 - more, other.x1 + more]) {
+      for (y in [other.y0 - more, other.y1 + more]) {
+        val (px, py) = through.apply(x, y)
+        add(px, py)
+      }
+    }
+  }
+  // Round a path: where its curves run, not where their control points are.
+  fun addPath(path : Path, pixels : float) {
+    val lines = path.flatten(pixels)
+    var i = 0
+    while (i < lines.size) {
+      val end = i + 1 + 2 * lines[i].toInt()
+      i += 1
+      while (i < end) {
+        add(lines[i], lines[i + 1])
+        i += 2
+      }
+    }
+    if (!isAny()) { for (v in path.vertices()) { add(v.x, v.y) } }
+  }
+  fun isSane() : bool => isAny() and x0 > -1e9 and y0 > -1e9 and x1 < 1e9 and y1 < 1e9
+}
+
+// The texts drawn, wherever they are drawn first: in units of the whole.
+private class SvgHits(val texts : List<SvgText>, val to : Transform)
+
+// Paint ready to fill with: a colour, or a gradient with the way from its units to the shape's.
+private class SvgPaint(val paint : Paint, val space : Transform? = null) {
+  // The same with a share of its alpha.
+  fun faded(share : float) : SvgPaint {
+    if (share >= 1.0) { return this }
+    fun less(c : Color) : Color => Color(c.red, c.green, c.blue, Math.round(c.alpha.toInt() * share).toByte())
+    val p = paint
+    if (p is Color) { return SvgPaint(less(p)) }
+    if (p is LinearGradient) { return SvgPaint(LinearGradient(p.x1, p.y1, p.x2, p.y2, p.fractions, p.colors.map { less(it) }, p.cycle), space) }
+    val r = p as RadialGradient
+    return SvgPaint(RadialGradient(r.cx, r.cy, r.radius, r.fractions, r.colors.map { less(it) }, r.cycle, r.fx, r.fy), space)
+  }
+  // Fills a path with it, `through` taking the path to the canvas.
+  fun fill(c : Canvas, path : Path, through : Transform) {
+    val p = paint
+    val from = space
+    if (from == null) {
+      c.transform = through
+      c.color = p as Color
+      c.fill(path)
+      return
+    }
+    if (from!!.determinant == 0.0) { return }
+    c.transform = from!!.then(through)
+    c.paint = p
+    c.fill(path.transformed(from!!.inverse()))
+    c.color = Color.black
+  }
+}
+
+// Something drawn. `to` takes the picture's units to the canvas's; what has an `at` is in units of
+// its own, which that takes to the picture's.
+private abstract class SvgItem {
+  abstract fun draw(c : Canvas, to : Transform, hits : SvgHits?)
+  // Round it all, in the picture's units.
+  abstract fun box() : SvgBox
+}
+
+private fun stretchOf(t : Transform) : float => Math.sqrt(Math.abs(t.determinant))
+// How finely a line's curves are cut, at so many pixels to the unit: to within a tenth of a pixel,
+// in half the pieces Stroke would make for a hundredth.
+private fun fineness(pixels : float) : float => Math.max(1e-6, pixels / 4.0)
+
+private class SvgShape(val path : Path, val at : Transform, val extent : SvgBox, val pen : Stroke, var fill : SvgPaint?, var stroke : SvgPaint?,
+                       val strokeFirst : bool) : SvgItem() {
+  override fun draw(c : Canvas, to : Transform, hits : SvgHits?) {
+    val through = at.then(to)
+    if (strokeFirst) { outline(c, through) }
+    fill?.fill(c, path, through)
+    if (!strokeFirst) { outline(c, through) }
+  }
+  private fun outline(c : Canvas, through : Transform) {
+    val ink = stroke
+    if (ink == null) { return }
+    val stretch = stretchOf(through)
+    // Where only its size, place and turn change, the path is moved and then followed: it has far
+    // fewer points than its outline.
+    val t = through
+    val near = 1e-9 * stretch
+    if (ink!!.space == null and stretch > 0.0 and
+        ((Math.abs(t.scaleX - t.scaleY) <= near and Math.abs(t.shearX + t.shearY) <= near) or (Math.abs(t.scaleX + t.scaleY) <= near and Math.abs(t.shearX - t.shearY) <= near))) {
+      var dashes : List<Number>? = null
+      if (pen.dashes != null) {
+        dashes = []
+        for (one in pen.dashes!!) { dashes!!.add(one.toFloat() * stretch) }
+      }
+      val drawn = Stroke(pen.width.toFloat() * stretch, pen.cap, pen.join, pen.miterLimit, dashes, pen.dashPhase.toFloat() * stretch)
+      ink!!.fill(c, drawn.outline(path.transformed(t), fineness(c.deviceScaleX)), Transform.identity)
+    } else { ink!!.fill(c, pen.outline(path, fineness(stretch * c.deviceScaleX)), through) }
+  }
+  override fun box() : SvgBox {
+    val b = SvgBox()
+    // A corner reaches out as far as its miter may; a square end, half as far again as the line.
+    b.addBox(extent, at, stroke == null ? 0.0 : pen.width.toFloat() / 2.0 * Math.max(1.5, pen.join == LineJoin.miter ? pen.miterLimit.toFloat() : 1.0))
+    return b
+  }
+}
+
+private class SvgImage(val picture : Image, val at : Transform) : SvgItem() {
+  override fun draw(c : Canvas, to : Transform, hits : SvgHits?) {
+    c.transform = at.then(to)
+    c.draw(picture, 0, 0)
+  }
+  override fun box() : SvgBox {
+    val b = SvgBox()
+    val all = SvgBox()
+    all.add(0.0, 0.0)
+    all.add(picture.width.toFloat(), picture.height.toFloat())
+    b.addBox(all, at)
+    return b
+  }
+}
+
+// A piece of a line of text in one style, moved from where it would be.
+private class SvgRun(val text : string, val look : SvgLook, val dx : float, val y : float)
+
+// A line of text, or a part of one that has a place of its own.
+private class SvgLine(val runs : List<SvgRun>, val x : float, val anchor : string, val at : Transform, val maker : SvgMaker) : SvgItem() {
+  override fun draw(c : Canvas, to : Transform, hits : SvgHits?) {
+    val through = at.then(to)
+    val stretch = stretchOf(through)
+    if (!(stretch > 0.0)) { return }
+    // Each run in a font of the size it comes out at, so that its letters are spaced for it.
+    var x = start(stretch, c.deviceScaleX)
+    val round = SvgBox()
+    for (run in runs) {
+      val look = run.look
+      val k = scaleOf(look, stretch)
+      val font = look.font(k)
+      val w = widthOf(font, run.text, c.deviceScaleX) / k
+      x += run.dx
+      val y = run.y + dropOf(look, font) / k
+      val box = SvgBox()
+      box.add(x, y - font.ascent / k)
+      box.add(x + w, y + font.descent / k)
+      round.addBox(box)
+      val fill = maker.paint(look.fill, look.fillAlpha, look, box)
+      val stroke = look.width > 0.0 ? maker.paint(look.stroke, look.strokeAlpha, look, box) : null
+      val plain = fill != null and fill!!.space == null
+      val outline = stroke != null or (fill != null and !plain) ?
+        font.outline(run.text, x * k, y * k, c.deviceScaleX).transformed(Transform.scaling(1.0 / k)) : null
+      for (first in [true, false]) {
+        if (first == look.strokeFirst) {
+          if (stroke != null) { stroke!!.fill(c, maker.pen(look, null).outline(outline!!, fineness(stretch * c.deviceScaleX)), through) }
+        } else if (plain) {
+          c.transform = whole(Transform.scaling(1.0 / k).then(through))
+          c.color = fill!!.paint as Color
+          c.font = font
+          c.drawString(run.text, x * k, y * k)
+        } else if (fill != null) { fill!!.fill(c, outline!!, through) }
+      }
+      x += w
+    }
+    val text = runs.map { it.text }.join("").trim()
+    if (hits != null and text != "") {
+      val b = SvgBox()
+      b.addBox(round, at.then(hits!!.to))
+      hits!!.texts.add(SvgText(text, b.x0, b.y0, b.width(), b.height()))
+    }
+  }
+  private fun scaleOf(look : SvgLook, stretch : float) : float => Math.min(stretch, 2000.0 / Math.max(look.size, 1e-6))
+  private fun widthOf(font : Font, text : string, scale : float) : float => font.width(text, scale) / scale
+  // Where the line begins, by its anchor.
+  private fun start(stretch : float, scale : float) : float {
+    if (anchor != "middle" and anchor != "end") { return x }
+    var all = 0.0
+    for (run in runs) {
+      val k = scaleOf(run.look, stretch)
+      all += run.dx + widthOf(run.look.font(k), run.text, scale) / k
+    }
+    return x - (anchor == "end" ? all : all / 2.0)
+  }
+  // How far below its place the baseline is.
+  private fun dropOf(look : SvgLook, font : Font) : float => when (look.baseline) {
+    "middle" -> font.xHeight / 2.0
+    "central" -> (font.ascent - font.descent) / 2.0
+    "hanging" -> font.ascent * 0.8
+    "text-before-edge", "text-top" -> font.ascent.toFloat()
+    "text-after-edge", "ideographic", "text-bottom" -> -font.descent.toFloat()
+    else -> 0.0
+  }
+  // A transform that only moves, as one that says so: text through it is drawn as any other is.
+  private fun whole(t : Transform) : Transform =>
+    Math.abs(t.scaleX - 1.0) < 1e-6 and Math.abs(t.scaleY - 1.0) < 1e-6 and Math.abs(t.shearX) < 1e-6 and Math.abs(t.shearY) < 1e-6 ?
+      Transform.translation(t.translateX, t.translateY) : t
+  override fun box() : SvgBox {
+    // As it is laid out at its own size, with room round it for what it is at another.
+    var x = start(1.0, 1.0)
+    val all = SvgBox()
+    for (run in runs) {
+      val look = run.look
+      val w = widthOf(look.font(1.0), run.text, 1.0)
+      x += run.dx
+      all.add(x - look.size - w * 0.1, run.y - look.size * 2.0 - look.width)
+      all.add(x + look.size + w * 1.1, run.y + look.size * 2.0 + look.width)
+      x += w
+    }
+    val b = SvgBox()
+    b.addBox(all, at)
+    return b
+  }
+}
+
+// Things drawn together before they are laid on: see-through as one, or cut to a shape.
+private class SvgLayer(val items : List<SvgItem>, val opacity : float, val clip : Path?, val clipAt : Transform) : SvgItem() {
+  override fun draw(c : Canvas, to : Transform, hits : SvgHits?) {
+    val b = SvgBox()
+    b.addBox(box(), to)
+    c.transform = Transform.identity
+    val pixels = c.deviceTransform
+    val seen = c.visibleBounds
+    val l = Math.floor(Math.max(b.x0, seen.x.toFloat()) * pixels.scaleX + pixels.translateX).toInt()
+    val t = Math.floor(Math.max(b.y0, seen.y.toFloat()) * pixels.scaleY + pixels.translateY).toInt()
+    val r = Math.ceil(Math.min(b.x1, (seen.x + seen.width).toFloat()) * pixels.scaleX + pixels.translateX).toInt()
+    val d = Math.ceil(Math.min(b.y1, (seen.y + seen.height).toFloat()) * pixels.scaleY + pixels.translateY).toInt()
+    if (!b.isAny() or r <= l or d <= t) { return }
+    val image = Image(r - l, d - t)
+    val there = to.then(pixels).then(Transform.translation(-l, -t))
+    for (item in items) { item.draw(image.canvas(), there, hits) }
+    var on = c
+    if (clip != null) {
+      c.transform = clipAt.then(to)
+      on = c.clipped(clip!!)
+    }
+    on.transform = pixels.inverse()
+    on.draw(image, l, t, alpha = opacity)
+  }
+  private var round : SvgBox? = null
+  override fun box() : SvgBox {
+    val had = round
+    if (had != null) { return had!! }
+    val b = SvgBox()
+    for (item in items) { b.addBox(item.box()) }
+    if (clip != null) {
+      val inside = SvgBox()
+      inside.addPath(clip!!, 1.0)
+      val edge = SvgBox()
+      edge.addBox(inside, clipAt)
+      b.x0 = Math.max(b.x0, edge.x0)
+      b.y0 = Math.max(b.y0, edge.y0)
+      b.x1 = Math.min(b.x1, edge.x1)
+      b.y1 = Math.min(b.y1, edge.y1)
+    }
+    round = b
+    return b
+  }
+}
+
+// ---- From elements to what is drawn ----
+
+// Works out what a picture's elements draw, once for a set of variables.
+private class SvgMaker {
+  val ids : Map<string, SvgElement>
+  val sheet : StyleSheet
+  val made : List<SvgItem> = []
+  private val fine : float               // how many pieces a unit's length of a curve is worth
+  private var first = SvgLook()          // the picture's own style, which a marker's content begins from
+  private var count = 0                  // of elements drawn, <use> after <use>
+  private var uses = 0
+  private var context : SvgLook? = null
+  private const mostElements = 300000
+
+  fun init(root : SvgElement, ids : Map<string, SvgElement>, sheet : StyleSheet, box : List<float>) {
+    this.ids = ids
+    this.sheet = sheet
+    fine = 1000.0 / Math.max(box[2], box[3])
+    val base = SvgLook()
+    base.variables = sheet.variables
+    base.color = DocTheme.color(sheet.variables["--fg"]) ?: Color.black
+    base.across = box[2]
+    base.down = box[3]
+    first = styled(root, base)
+    if (first.shown) {
+      val inner : List<SvgItem> = []
+      for (child in root.children) { add(child, first, Transform.identity, inner) }
+      together(first, inner, Transform.identity, made)
+    }
+  }
+
+  // An element's style, `from` being that of what it is in: what its attributes say, then the
+  // sheet, then its own style="".
+  fun styled(e : SvgElement, from : SvgLook) : SvgLook {
+    val look = from.inside()
+    for (name in SvgLook.properties) {
+      val text = e.attributes[name]
+      if (text == null) { continue }
+      val value = text!!.contains("var(") ? sheet.resolve(text!!, look.variables) : text
+      if (value != null) { look.set(name, value!!, from, context) }
+    }
+    if (e.attributes["xml:space"] == "preserve") { look.spaces = true }
+    look.transform = e.attributes["transform"]
+    val own = e.attributes["style"]
+    if (own != null or sheet.rules.isNotEmpty()) {
+      val said = sheet.computed(e.css, look.variables + SvgLook.echo, own)
+      val variables = said.filter { it.key.startsWith("--") }
+      if (variables.isNotEmpty()) { look.variables = variables }
+      for (name in SvgLook.leading) { if (name in said.keys) { look.set(name, said[name]!!, from, context) } }
+      for ((name, value) in said) { if (!name.startsWith("--") and !(name in SvgLook.leading)) { look.set(name, value, from, context) } }
+    }
+    return look
+  }
+
+  private fun add(e : SvgElement, from : SvgLook, at : Transform, out : List<SvgItem>) {
+    if (!(e.tag in drawn) or count >= mostElements) { return }
+    count += 1
+    val look = styled(e, from)
+    if (!look.shown) { return }
+    val here = Svg.transform(look.transform).then(at)
+    val inner : List<SvgItem> = []
+    val x = look.length(e.attribute("x"), look.across) ?: 0.0
+    val y = look.length(e.attribute("y"), look.down) ?: 0.0
+    val w = look.length(e.attribute("width"), look.across)
+    val h = look.length(e.attribute("height"), look.down)
+    if (e.tag == "g" or e.tag == "a" or e.tag == "switch") {
+      for (child in e.children) { add(child, look, here, inner) }
+    } else if (e.tag == "svg") {
+      viewport(e, look, here, x, y, w ?: look.across, h ?: look.down, inner)
+    } else if (e.tag == "use") {
+      use(e, look, here, x, y, inner)
+    } else if (e.tag == "text") {
+      SvgTextReader(this, look, here, inner).read(e)
+    } else if (e.tag == "image") {
+      image(e, look, here, x, y, w, h, inner)
+    } else {
+      val path = outlineOf(e, look)
+      if (path != null) { shape(path!!, look, here, e.tag, inner) }
+    }
+    together(look, inner, here, out)
+  }
+  private val drawn = setOf("g", "a", "switch", "svg", "use", "text", "image", "rect", "circle", "ellipse", "line", "polyline", "polygon", "path")
+
+  // An element's things put with the others, as one where it is see-through or cut to a shape.
+  private fun together(look : SvgLook, inner : List<SvgItem>, here : Transform, out : List<SvgItem>) {
+    if (inner.isEmpty() or look.opacity <= 0.0) { return }
+    val cut = look.clip == null ? null : ids[look.clip!!]
+    var clip : Path? = null
+    if (cut != null and cut!!.tag == "clipPath") {
+      clip = clipOf(cut!!, here, inner)
+      if (clip!!.isEmpty) { return }
+    }
+    if (clip == null and look.opacity >= 1.0) {
+      out.addAll(inner)
+      return
+    }
+    val only = inner[0]
+    if (clip == null and inner.size == 1 and only is SvgShape and (only.fill == null or only.stroke == null)) {
+      // One thing filled, or one line drawn: no two parts of it lie on each other.
+      only.fill = only.fill?.faded(look.opacity)
+      only.stroke = only.stroke?.faded(look.opacity)
+      out.add(only)
+      return
+    }
+    out.add(SvgLayer(inner, look.opacity, clip, here))
+  }
+  // Every shape in a <clipPath> together, in the units of what it cuts.
+  private fun clipOf(cut : SvgElement, here : Transform, inner : List<SvgItem>) : Path {
+    var units = Svg.transform(cut.attribute("transform"))
+    if (cut.attribute("clipPathUnits") == "objectBoundingBox") {
+      if (here.determinant == 0.0) { return Path() }
+      val back = here.inverse()
+      val b = SvgBox()
+      for (item in inner) { if (item is SvgShape) { b.addBox(item.extent, item.at.then(back)) } else { b.addBox(item.box(), back) } }
+      units = units.then(Transform.scaling(b.width(), b.height())).then(Transform.translation(b.x0, b.y0))
+    }
+    val shapes : List<Shape> = []
+    val base = styled(cut, first)
+    for (child in cut.children) {
+      var e = child
+      var own = styled(e, base)
+      if (!own.shown) { continue }
+      var place = Svg.transform(own.transform).then(units)
+      if (e.tag == "use") {
+        val ref = ids[e.link() ?: ""]
+        if (ref == null) { continue }
+        place = Transform.translation(own.length(e.attribute("x"), own.across) ?: 0.0, own.length(e.attribute("y"), own.down) ?: 0.0).then(place)
+        e = ref!!
+        own = styled(e, own)
+        place = Svg.transform(own.transform).then(place)
+      }
+      val path = outlineOf(e, own)
+      if (path == null) { continue }
+      val placed = path!!.transformed(place)
+      placed.fillRule = own.clipEvenOdd ? FillRule.evenOdd : FillRule.nonZero
+      shapes.add(placed)
+    }
+    if (shapes.isEmpty()) { return Path() }
+    return shapes.size == 1 ? shapes[0] as Path : Path.unionOf(shapes, fine * 4.0)
+  }
+
+  // ---- Shapes ----
+
+  // The outline of a shape's element; null for one that has none.
+  private fun outlineOf(e : SvgElement, look : SvgLook) : Path? {
+    fun x(name : string) : float => look.length(e.attribute(name), look.across) ?: 0.0
+    fun y(name : string) : float => look.length(e.attribute(name), look.down) ?: 0.0
+    if (e.tag == "rect") {
+      val l = x("x")
+      val t = y("y")
+      val w = x("width")
+      val h = y("height")
+      if (!(w > 0.0 and h > 0.0)) { return null }
+      // One radius alone is both.
+      val a = look.length(e.attribute("rx"), look.across)
+      val b = look.length(e.attribute("ry"), look.down)
+      val rx = Math.min(w / 2.0, Math.max(0.0, a ?: b ?: 0.0))
+      val ry = Math.min(h / 2.0, Math.max(0.0, b ?: a ?: 0.0))
+      if (rx == 0.0 or ry == 0.0) { return Path().moveTo(l, t).lineTo(l + w, t).lineTo(l + w, t + h).lineTo(l, t + h).close() }
+      val path = Path().moveTo(l + rx, t).lineTo(l + w - rx, t).arcTo(rx, ry, 0, false, true, l + w, t + ry)
+      path.lineTo(l + w, t + h - ry).arcTo(rx, ry, 0, false, true, l + w - rx, t + h)
+      path.lineTo(l + rx, t + h).arcTo(rx, ry, 0, false, true, l, t + h - ry)
+      return path.lineTo(l, t + ry).arcTo(rx, ry, 0, false, true, l + rx, t).close()
+    }
+    if (e.tag == "circle" or e.tag == "ellipse") {
+      val r = look.length(e.attribute("r"), look.diagonal())
+      val a = look.length(e.attribute("rx"), look.across)
+      val b = look.length(e.attribute("ry"), look.down)
+      val rx = (e.tag == "circle" ? r : a ?: b) ?: 0.0
+      val ry = (e.tag == "circle" ? r : b ?: a) ?: 0.0
+      if (!(rx > 0.0 and ry > 0.0)) { return null }
+      val cx = x("cx")
+      val cy = y("cy")
+      val path = Path().moveTo(cx + rx, cy).arcTo(rx, ry, 0, false, true, cx, cy + ry).arcTo(rx, ry, 0, false, true, cx - rx, cy)
+      return path.arcTo(rx, ry, 0, false, true, cx, cy - ry).arcTo(rx, ry, 0, false, true, cx + rx, cy).close()
+    }
+    if (e.tag == "line") { return Path().moveTo(x("x1"), y("y1")).lineTo(x("x2"), y("y2")) }
+    if (e.tag == "polyline" or e.tag == "polygon") {
+      val n = Svg.numbers(e.attribute("points") ?: "")
+      if (n.size < 4) { return null }
+      val path = Path().moveTo(n[0], n[1])
+      for (i in 1 ..< n.size / 2) { path.lineTo(n[2 * i], n[2 * i + 1]) }
+      return e.tag == "polygon" ? path.close() : path
+    }
+    if (e.tag != "path") { return null }
+    val path = Path.parse(e.attribute("d") ?: "", partial = true)
+    return path.isEmpty ? null : path
+  }
+
+  private fun shape(path : Path, look : SvgLook, at : Transform, tag : string, out : List<SvgItem>) {
+    val extent = SvgBox()
+    extent.addPath(path, fine)
+    if (!extent.isSane() or !look.visible) { return }
+    if (look.evenOdd) { path.fillRule = FillRule.evenOdd }
+    val fill = tag == "line" ? null : paint(look.fill, look.fillAlpha, look, extent)
+    val stroke = look.width > 0.0 ? paint(look.stroke, look.strokeAlpha, look, extent) : null
+    if (fill != null or stroke != null) { out.add(SvgShape(path, at, extent, pen(look, path), fill, stroke, look.strokeFirst)) }
+    val marked = look.markerStart != null or look.markerMid != null or look.markerEnd != null
+    if (marked and (tag == "line" or tag == "path" or tag.startsWith("poly"))) { markers(path, look, at, out) }
+  }
+
+  // How a style's lines are drawn. Dashes that would be too many along `path` are left out.
+  fun pen(look : SvgLook, path : Path?) : Stroke {
+    var dashes = look.dashes
+    if (dashes != null and path != null) {
+      var long = 0.0
+      val v = path!!.vertices()
+      for (i in 1 ..< v.size) { long += Math.hypot(v[i].x - v[i - 1].x, v[i].y - v[i - 1].y) }
+      if (long / dashes!!.sumOf { it.toFloat() } * dashes!!.size > 100000.0) { dashes = null }
+    }
+    return Stroke(look.width, look.cap, look.join, look.miter, dashes, look.dashFrom)
+  }
+
+  // ---- Paint ----
+
+  // What an ink is, to paint something in `box` with; null for nothing.
+  fun paint(ink : SvgInk, alpha : float, look : SvgLook, box : SvgBox) : SvgPaint? {
+    if (alpha <= 0.0) { return null }
+    val g = ink.id == null ? null : ids[ink.id!!]
+    if (g != null and (g!!.tag == "linearGradient" or g!!.tag == "radialGradient")) {
+      val chain = chainOf(g!!)
+      val stops = stopsOf(chain, look)
+      if (stops.isEmpty()) { return null }
+      val found = gradient(g!!.tag, chain, stops, look, box)
+      if (found != null) { return found!!.faded(alpha) }
+    }
+    val color = ink.current ? look.color : ink.color
+    return color == null ? null : SvgPaint(color!!).faded(alpha)
+  }
+  // A gradient and those its href leads to, the nearest first.
+  private fun chainOf(e : SvgElement) : List<SvgElement> {
+    val chain : List<SvgElement> = []
+    var at : SvgElement? = e
+    while (at != null and chain.size < 8 and at!!.tag.endsWith("Gradient") and !chain.any { it === at }) {
+      chain.add(at!!)
+      val next = at!!.link()
+      at = next == null ? null : ids[next!!]
+    }
+    return chain
+  }
+  // The stops of the nearest that has any: how far along, and the colour.
+  private fun stopsOf(chain : List<SvgElement>, look : SvgLook) : List<Pair<float, Color>> {
+    val out : List<Pair<float, Color>> = []
+    for (e in chain) {
+      val own = styled(e, look)
+      for (stop in e.children) {
+        if (stop.tag != "stop") { continue }
+        val s = styled(stop, own)
+        val c = s.stop.current ? s.color : s.stop.color ?: Color.clear
+        out.add(Math.max(0.0, Math.min(1.0, s.length(stop.attribute("offset"), 1.0) ?: 0.0)) to Color(c.red, c.green, c.blue, Math.round(c.alpha.toInt() * s.stopAlpha).toByte()))
+      }
+      if (out.isNotEmpty()) { return out }
+    }
+    return out
+  }
+  private fun gradient(kind : string, chain : List<SvgElement>, stops : List<Pair<float, Color>>, look : SvgLook, box : SvgBox) : SvgPaint? {
+    if (stops.size == 1) { return SvgPaint(stops[0].second) }
+    fun said(name : string) : string? {
+      for (one in chain) {
+        val text = one.attribute(name)
+        if (text != null) { return text!!.trim() }
+      }
+      return null
+    }
+    val boxed = said("gradientUnits") != "userSpaceOnUse"
+    if (boxed and !(box.width() > 0.0 and box.height() > 0.0)) { return null }
+    // A place: a share of the box, or a length in the shape's units.
+    fun place(name : string, otherwise : string, of : float) : float => look.length(said(name) ?: otherwise, boxed ? 1.0 : of) ?: 0.0
+    var space = Svg.transform(said("gradientTransform"))
+    if (boxed) { space = space.then(Transform.scaling(box.width(), box.height())).then(Transform.translation(box.x0, box.y0)) }
+    // Each a hair after the one before: a hard edge is two at one place, and one that is before the
+    // one it comes after counts as there with it.
+    val fractions : List<Number> = []
+    var last = -1.0
+    for (stop in stops) {
+      last = Math.max(stop.first, last + 1e-7)
+      fractions.add(last)
+    }
+    if (last > 1.0) { for (i in 0 ..< fractions.size) { fractions[i] = fractions[i] / last } }
+    val colors = stops.map { it.second }
+    val spread = said("spreadMethod")
+    val cycle = spread == "reflect" ? CycleMethod.reflect : (spread == "repeat" ? CycleMethod.repeat : CycleMethod.pad)
+    if (kind == "linearGradient") {
+      val x1 = place("x1", "0%", look.across)
+      val y1 = place("y1", "0%", look.down)
+      val x2 = place("x2", "100%", look.across)
+      val y2 = place("y2", "0%", look.down)
+      return x1 == x2 and y1 == y2 ? SvgPaint(colors.last()) : SvgPaint(LinearGradient(x1, y1, x2, y2, fractions, colors, cycle), space)
+    }
+    val cx = place("cx", "50%", look.across)
+    val cy = place("cy", "50%", look.down)
+    val r = place("r", "50%", look.diagonal())
+    if (!(r > 0.0)) { return SvgPaint(colors.last()) }
+    val fx = said("fx") == null ? cx : place("fx", "50%", look.across)
+    val fy = said("fy") == null ? cy : place("fy", "50%", look.down)
+    return SvgPaint(RadialGradient(cx, cy, r, fractions, colors, cycle, fx, fy), space)
+  }
+
+  // ---- Elements inside others ----
+
+  // What is in an <svg> or a <symbol>, fitted into its box and cut to it.
+  private fun viewport(e : SvgElement, look : SvgLook, at : Transform, x : float, y : float, w : float, h : float, out : List<SvgItem>) {
+    if (!(w > 0.0 and h > 0.0)) { return }
+    val box = e.viewBox()
+    val place = Transform.translation(x, y).then(at)
+    look.across = box == null ? w : box!![2]
+    look.down = box == null ? h : box!![3]
+    val inside = box == null ? place : e.fitted(box!!, w, h).then(place)
+    val inner : List<SvgItem> = []
+    for (child in e.children) { add(child, look, inside, inner) }
+    if (look.overflow) { out.addAll(inner) } else { cutTo(inner, w, h, place, out) }
+  }
+  // Things cut to a box `w` by `h` at the start of `at`, unless they are all inside it.
+  private fun cutTo(inner : List<SvgItem>, w : float, h : float, at : Transform, out : List<SvgItem>) {
+    if (inner.isEmpty() or at.determinant == 0.0) { return }
+    val all = SvgBox()
+    for (item in inner) { all.addBox(item.box(), at.inverse()) }
+    if (all.x0 >= -1e-6 and all.y0 >= -1e-6 and all.x1 <= w + 1e-6 and all.y1 <= h + 1e-6) {
+      out.addAll(inner)
+    } else { out.add(SvgLayer(inner, 1.0, Path().moveTo(0, 0).lineTo(w, 0).lineTo(w, h).lineTo(0, h).close(), at)) }
+  }
+
+  private fun use(e : SvgElement, look : SvgLook, at : Transform, x : float, y : float, out : List<SvgItem>) {
+    val ref = ids[e.link() ?: ""]
+    if (ref == null or uses >= 16) { return }
+    // One inside what it uses would go on for ever.
+    var up : SvgElement? = e
+    while (up != null) {
+      if (up === ref) { return }
+      up = up!!.parent
+    }
+    uses += 1
+    if (ref!!.tag == "symbol" or ref!!.tag == "svg") {
+      count += 1
+      val own = styled(ref!!, look)
+      fun side(name : string, of : float) : float => look.length(e.attribute(name) ?: (ref!!.tag == "svg" ? ref!!.attribute(name) : null), of) ?: of
+      if (own.shown and count < mostElements) {
+        val inner : List<SvgItem> = []
+        viewport(ref!!, own, at, x, y, side("width", look.across), side("height", look.down), inner)
+        together(own, inner, at, out)
+      }
+    } else { add(ref!!, look, Transform.translation(x, y).then(at), out) }
+    uses -= 1
+  }
+
+  private fun image(e : SvgElement, look : SvgLook, at : Transform, x : float, y : float, w : float?, h : float?, out : List<SvgItem>) {
+    val link = (e.attribute("href") ?: e.attribute("xlink:href") ?: "").trim()
+    val comma = link.indexOf(',')
+    if (!look.visible or comma < 0) { return }
+    val kind = link[..< comma].lower()
+    if (!kind.startsWith("data:image/") or !kind.endsWith(";base64")) { return }
+    var loaded : Image? = null
+    try { loaded = Image.load(Base64.decode(link[comma + 1 ..].split(Html.spaces).join(""))) } catch (bad : Exception) { return }
+    val picture = loaded!!
+    val pw = picture.width.toFloat()
+    val ph = picture.height.toFloat()
+    if (pw == 0.0 or ph == 0.0) { return }
+    val width = w ?: (h == null ? pw : h!! * pw / ph)
+    val height = h ?: width * ph / pw
+    if (!(width > 0.0 and height > 0.0)) { return }
+    val place = Transform.translation(x, y).then(at)
+    cutTo([SvgImage(picture, e.fitted([0.0, 0.0, pw, ph], width, height).then(place))], width, height, place, out)
+  }
+
+  // ---- Markers ----
+
+  // A shape's markers: at its first point, at its last, and at each between.
+  private fun markers(path : Path, look : SvgLook, at : Transform, out : List<SvgItem>) {
+    // None in a marker's own content: one that used itself would go on for ever.
+    val points = path.vertices()
+    if (points.size < 2 or context != null) { return }
+    for (i in 0 ..< points.size) {
+      val isLast = i == points.size - 1
+      val which = i == 0 ? look.markerStart : (isLast ? look.markerEnd : look.markerMid)
+      if (which == null or count >= mostElements) { continue }
+      val p = points[i]
+      val into = p.into
+      val away = p.out
+      var angle = (i == 0 ? away ?: into : into ?: away) ?: 0.0
+      // Halfway between the way in and the way out.
+      if (i > 0 and !isLast and into != null and away != null) { angle = Math.atan2(Math.sin(into!!) + Math.sin(away!!), Math.cos(into!!) + Math.cos(away!!)) }
+      val marker = ids[Svg.named(which) ?: ""]
+      if (marker != null and marker!!.tag == "marker") {
+        mark(marker!!, p, angle, i == 0, look, at, out)
+      } else if (isLast) { arrowhead(p, angle, look, at, out) }
+    }
+  }
+  private fun mark(m : SvgElement, p : PathVertex, along : float, isFirst : bool, on : SvgLook, at : Transform, out : List<SvgItem>) {
+    // A marker is styled by what it is written in; its content may ask for the paint of the shape.
+    val was = context
+    context = on
+    val look = styled(m, first)
+    fun number(name : string, otherwise : float, of : float) : float => look.length(m.attribute(name), of) ?: otherwise
+    val w = number("markerWidth", 3.0, look.across)
+    val h = number("markerHeight", 3.0, look.down)
+    if (look.shown and w > 0.0 and h > 0.0) {
+      val orient = (m.attribute("orient") ?: "").trim()
+      var angle = along
+      if (orient == "auto-start-reverse") {
+        if (isFirst) { angle += Math.pi }
+      } else if (orient != "auto") { angle = Math.toRadians(look.length(orient, null) ?: 0.0) }
+      val unit = m.attribute("markerUnits") == "userSpaceOnUse" ? 1.0 : on.width
+      val box = m.viewBox()
+      val fit = box == null ? Transform.identity : m.fitted(box!!, w, h)
+      val (rx, ry) = fit.apply(number("refX", 0.0, look.across), number("refY", 0.0, look.down))
+      // From the marker's box to the picture: its reference point on the shape's.
+      val place = Transform.translation(-rx, -ry).then(Transform.scaling(unit)).then(Transform.rotation(angle)).then(Transform.translation(p.x, p.y)).then(at)
+      val inner : List<SvgItem> = []
+      for (child in m.children) { add(child, look, fit.then(place), inner) }
+      if (look.overflow) { out.addAll(inner) } else { cutTo(inner, w, h, place, out) }
+    }
+    context = was
+  }
+  // A plain arrowhead, for a marker-end that names no marker (marker-end="arrow").
+  private fun arrowhead(p : PathVertex, along : float, look : SvgLook, at : Transform, out : List<SvgItem>) {
+    val long = look.width * 3.5 + 4.0
+    val path = Path().moveTo(p.x, p.y)
+    for (side in [-0.4, 0.4]) { path.lineTo(p.x - long * Math.cos(along + side), p.y - long * Math.sin(along + side)) }
+    path.close()
+    val extent = SvgBox()
+    extent.addPath(path, fine)
+    val fill = paint(look.stroke, look.strokeAlpha, look, extent) ?: paint(look.fill, look.fillAlpha, look, extent)
+    if (fill != null) { out.add(SvgShape(path, at, extent, Stroke(1), fill, null, false)) }
+  }
+}
+
+// Reads a <text>, with the <tspan>s in it, into lines.
+private class SvgTextReader(val maker : SvgMaker, val look : SvgLook, val at : Transform, val out : List<SvgItem>) {
+  private var runs : List<SvgRun> = []
+  private var x = 0.0
+  private var y = 0.0
+  private var dx = 0.0
+  private var anchor = "start"
+  private var afterSpace = true
+
+  fun read(e : SvgElement) {
+    anchor = look.anchor
+    part(e, look)
+    end()
+  }
+  private fun end() {
+    if (runs.isNotEmpty() and !runs.last().look.spaces and runs.last().text.endsWith(" ")) {
+      val last = runs.removeLast()
+      if (last.text.size > 1) { runs.add(SvgRun(last.text[..< last.text.size - 1], last.look, last.dx, last.y)) }
+    }
+    if (runs.isNotEmpty()) { out.add(SvgLine(runs, x, anchor, at, maker)) }
+    runs = []
+  }
+  // The first number of a list: the places of single letters are not kept.
+  private fun moved(e : SvgElement, name : string, own : SvgLook, of : float) : float? =>
+    own.length((e.attribute(name) ?: "").replace(",", " ").trim().split(Html.spaces)[0], of)
+  private fun part(e : SvgElement, own : SvgLook) {
+    val left = moved(e, "x", own, own.across)
+    if (left != null) {
+      end()
+      x = left!!
+      dx = 0.0
+      afterSpace = true
+      anchor = own.anchor
+    }
+    y = moved(e, "y", own, own.down) ?: y
+    dx += moved(e, "dx", own, own.across) ?: 0.0
+    y += moved(e, "dy", own, own.down) ?: 0.0
+    for (child in e.children) {
+      if (child.tag == "#text") {
+        words(child.words, own)
+      } else if (child.tag == "tspan" or child.tag == "a") {
+        val style = maker.styled(child, own)
+        if (style.shown) { part(child, style) }
+      }
+    }
+  }
+  private fun words(text : string, own : SvgLook) {
+    val made = StringBuilder()
+    for (c in text) {
+      val space = c == ' ' or c == '\n' or c == '\t' or c == '\r'
+      if (space and afterSpace and !own.spaces) { continue }
+      made.append(space ? ' ' : c)
+      afterSpace = space
+    }
+    if (made.isEmpty()) { return }
+    // What is hidden takes its place all the same.
+    if (!own.visible) {
+      own.fill = SvgInk(null, null)
+      own.stroke = SvgInk(null, null)
+    }
+    runs.add(SvgRun(made.toString(), own, dx, y))
+    dx = 0.0
+  }
+}

@@ -480,6 +480,7 @@
 {"jade.font", SandboxClass::Inside, "on the graphics card, the sandbox's own pictures alone (part 5)"},
 {"jade.image", SandboxClass::Inside, "on the graphics card, the sandbox's own pictures alone (part 5)"},
 {"jade.imageCard", SandboxClass::Inside, "on the graphics card, the sandbox's own pictures alone (part 5)"},
+{"jade.images", SandboxClass::Inside, "on the graphics card, the sandbox's own pictures alone (part 5)"},
 {"jade.line", SandboxClass::Inside, "on the graphics card, the sandbox's own pictures alone (part 5)"},
 {"jade.lineWidth", SandboxClass::Inside, "on the graphics card, the sandbox's own pictures alone (part 5)"},
 {"jade.nanos", SandboxClass::Inside, "the sandbox's clock (part 4)"},

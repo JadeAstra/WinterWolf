@@ -1,0 +1,982 @@
+// A map to look round in: markers over regions, rivers and coasts, moved by dragging and zoomed by
+// the wheel, with what is under the pointer named beside it. With `editable` the markers and
+// outlines are moved on the map itself and new ones drawn. (JadeUI: JadeMapView.kt.)
+//
+//   val map = MapView([MapPoint(120, 80, "Rivertown", ["biome" to "forest"])])
+//   map.shapes = [MapShape([0, 300, 300, 0], [0, 0, 200, 200], label = "Winterhal")]
+//   val component = Component(map)
+//
+// Places are in the map's own measure, any at all; x grows to the right and y downwards. Only
+// what is in view is drawn, so tens of thousands of markers stay within a frame.
+
+// What a drag does on a map that can be edited: looks round and moves what is there, or draws the
+// outline of a new region.
+enum MapTool { pan, draw }
+
+private const markerRadius = 4
+private const markerSize = 2 * markerRadius + 1     // a marker's ring goes round that many units
+private const reach = 8                             // how near the pointer a marker or a corner is under it
+private const outlineReach = 7
+private const cornerHalf = 3                        // half the size of the square on a corner
+private const snapRadius = 12
+private const steady = 3                            // a press that moves less than this is a click
+private const wheelNotch = 40.0                     // what one click of the wheel turns
+private const zoomStep = 1.15
+private const smallestScale = 1e-9
+private const largestScale = 1e9
+private const beyond = 4000.0                       // how far outside the view an outline goes before it is cut
+
+private const markerBlue = 0x2D6CDF
+private const accent = 0xE86C1F
+private const sharedBlue = 0x1F9EE8
+private val tipFont = Font(Font.sansSerif, 12)
+private val tipTitleFont = Font(Font.sansSerif, 12, bold = true)
+
+// One marker: where it is, its name, what else is said of it when the pointer is over it, and its
+// colour (blue when null). `layer` is the program's own, for grouping. A drag on the map moves it;
+// after moving one from the program, call the component's invalidate().
+class MapPoint {
+  var x : float
+  var y : float
+  val label : string
+  val fields : List<Pair<string, string>>
+  val color : Color?
+  val layer : string
+
+  fun init(x : Number, y : Number, label : string, fields : view List<Pair<string, string>> = [], color : Color? = null, layer : string = "") {
+    this.x = x.toFloat()
+    this.y = y.toFloat()
+    this.label = label
+    this.fields = fields.toList()
+    this.color = color
+    this.layer = layer
+  }
+  override fun toString() : string => "MapPoint($label at $x, $y)"
+}
+
+// A line through the points (`xs[i]`, `ys[i]`): closed, the border of a region or a lake; open, a
+// river or a coast. `stroke` is its colour and `fill` what a closed one is filled with. The
+// pointer inside a closed one, or on the line of any, names it as it does a marker.
+//
+// With `editable` false it is only drawn, not chosen, named or moved: a continent made up of the
+// regions on it.
+class MapShape {
+  private val across : List<float>
+  private val down : List<float>
+  val closed : bool
+  val stroke : Color?
+  val fill : Color?
+  val label : string
+  val fields : List<Pair<string, string>>
+  val layer : string
+  val editable : bool
+
+  // Its corners' places now, which a drag on the map changes.
+  val xs : view List<float>
+    get() => across
+  val ys : view List<float>
+    get() => down
+
+  // The box round it, worked out when first asked for after a change.
+  private var boxed = false
+  internal var left = 0.0
+  internal var top = 0.0
+  internal var right = 0.0
+  internal var bottom = 0.0
+
+  fun init(xs : view List<Number>, ys : view List<Number>, closed : bool = true, stroke : Color? = null, fill : Color? = null, label : string = "",
+           fields : view List<Pair<string, string>> = [], layer : string = "", editable : bool = true) {
+    if (xs.size != ys.size) { throw IllegalArgumentException("a shape of ${xs.size} places across and ${ys.size} down") }
+    this.across = xs.map { it.toFloat() }
+    this.down = ys.map { it.toFloat() }
+    this.closed = closed
+    this.stroke = stroke
+    this.fill = fill
+    this.label = label
+    this.fields = fields.toList()
+    this.layer = layer
+    this.editable = editable
+  }
+
+  internal fun measured() : MapShape {
+    if (!boxed) {
+      boxed = true
+      left = across.min() ?: 0.0
+      right = across.max() ?: 0.0
+      top = down.min() ?: 0.0
+      bottom = down.max() ?: 0.0
+    }
+    return this
+  }
+  internal fun put(corner : int, x : float, y : float) {
+    across[corner] = x
+    down[corner] = y
+    boxed = false
+  }
+
+  // Whether (`x`, `y`) is inside its line: a line from there to the right crosses it an odd number
+  // of times.
+  fun contains(x : float, y : float) : bool {
+    val box = measured()
+    if (x < box.left or x > box.right or y < box.top or y > box.bottom) { return false }
+    var inside = false
+    var j = across.size - 1
+    for (i in 0 ..< across.size) {
+      if ((down[i] > y) != (down[j] > y) and x < (across[j] - across[i]) * (y - down[i]) / (down[j] - down[i]) + across[i]) { inside = !inside }
+      j = i
+    }
+    return inside
+  }
+  override fun toString() : string => "MapShape($label, ${across.size} corners)"
+}
+
+// How a map is being looked at: how many units on the screen one of the map's measure takes, and
+// what place is at the view's top left corner.
+data MapPlace(val scale : float, val x : float, val y : float)
+
+// What the button went down on.
+private enum Held { nothing, view, marker, corner, body, drawing }
+
+// The map itself. It fits what it is given into its room when first shown; given new points and
+// shapes later, it stays where it was being looked at.
+class MapView : Content, WheelTarget, DragTarget, CursorProvider {
+  override var owner : Component? = null
+
+  // Told when something is chosen by a click, or nothing: `selectedPoint` and `selectedShape` say
+  // what.
+  var onSelect : (() -> unit)? = null
+  // Told of a double click.
+  var onActivate : (() -> unit)? = null
+  // Told when the Delete button is pressed, which shows while something is chosen: the program
+  // takes it out of what it gives the map.
+  var onDeleteSelected : (() -> unit)? = null
+  // Told once a marker has been moved: its x and y are where it now is.
+  var onPointMoved : ((MapPoint) -> unit)? = null
+  // Told once outlines have been changed, of all of them together: a border two regions have in
+  // common is moved in both.
+  var onShapeMoved : ((List<MapShape>) -> unit)? = null
+  // Told of a region drawn with the draw tool, by its corners: as few of them as keep its shape.
+  var onShapeCreated : ((List<float>, List<float>) -> unit)? = null
+  // Told instead when Shift was held at both ends of the line drawn: it then goes from one corner
+  // of a region to another, exactly, and is a border to close along what is already there.
+  var onBorderDrawn : ((List<float>, List<float>) -> unit)? = null
+
+  // Whether markers and outlines can be moved, and new ones drawn, on the map.
+  var editable = false
+    set(value) {
+      field = value
+      held = Held.nothing
+      owner?.invalidate()
+    }
+  // What a drag does while the map is editable. The buttons in its corner choose it, too.
+  var tool = MapTool.pan
+    set(value) {
+      field = value
+      snapTo = null
+      owner?.invalidate()
+    }
+
+  // The markers. New ones that no longer have the one that was chosen leave nothing chosen.
+  var points : List<MapPoint>
+    get() => markers
+    set(value) {
+      fitIfFirst(value.isNotEmpty())
+      markers = value
+      markerParts = null
+      if (value.none { it === chosenPoint }) { chosenPoint = null }
+      if (value.none { it === hoverPoint }) { hoverPoint = null }
+      if (held == Held.marker and value.none { it === heldPoint }) { held = Held.nothing }
+      owner?.invalidate()
+    }
+  // The outlines, drawn under the markers, the first lowest.
+  var shapes : List<MapShape>
+    get() => outlines
+    set(value) {
+      fitIfFirst(value.isNotEmpty())
+      outlines = value
+      shared = null
+      if (value.none { it === chosenShape }) { chosenShape = null }
+      if (value.none { it === hoverShape }) { hoverShape = null }
+      if ((held == Held.corner or held == Held.body) and value.none { it === heldShape }) { held = Held.nothing }
+      owner?.invalidate()
+    }
+
+  // The marker chosen, with a ring round it, or null. Choosing one lets go of a shape.
+  var selectedPoint : MapPoint?
+    get() => chosenPoint
+    set(value) {
+      chosenPoint = value
+      if (value != null) { chosenShape = null }
+      owner?.invalidate()
+    }
+  // The shape chosen, whose corners can be moved while the map is editable, or null: only a chosen
+  // one's, so that a drag that starts on a border looks round. Choosing one lets go of a marker.
+  var selectedShape : MapShape?
+    get() => chosenShape
+    set(value) {
+      chosenShape = value
+      shared = null
+      if (value != null) { chosenPoint = null }
+      owner?.invalidate()
+    }
+
+  // How the map is being looked at, to put it back later on a map made anew; null before it has
+  // been shown with something on it. Set to null, it fits what it holds again.
+  var place : MapPlace?
+    get() => fitted ? MapPlace(scale, originX, originY) : null
+    set(value) {
+      fitted = value != null
+      if (value != null) {
+        scale = value.scale.coerceIn(smallestScale, largestScale)
+        originX = value.x
+        originY = value.y
+      }
+      owner?.invalidate()
+    }
+
+  private var markers : List<MapPoint>
+  private var outlines : List<MapShape> = []
+  private var chosenPoint : MapPoint? = null
+  private var chosenShape : MapShape? = null
+
+  private var scale = 1.0
+  private var originX = 0.0
+  private var originY = 0.0
+  private var fitted = false
+  private var width = 0
+  private var height = 0
+
+  private var hoverPoint : MapPoint? = null
+  private var hoverShape : MapShape? = null
+  private var hoverX = 0
+  private var hoverY = 0
+
+  // The press being held: what it is on, where it began, and whether it has moved enough to be a
+  // drag.
+  private var held = Held.nothing
+  private var moved = false
+  private var pressX = 0
+  private var pressY = 0
+  private var heldPoint : MapPoint? = null
+  private var heldShape : MapShape? = null
+  private var heldCorners : List<Pair<MapShape, int>> = []  // every corner at the place taken hold of
+  // Where what is held was when the button went down (for the view, the place at its corner).
+  private var startXs : List<float> = []
+  private var startYs : List<float> = []
+
+  // The line being drawn, in the map's measure.
+  private val drawnXs : List<float> = []
+  private val drawnYs : List<float> = []
+  private var startSnapped = false
+  private var snapTo : Pair<float, float>? = null
+  private var snapX = 0
+  private var snapY = 0
+
+  // The chosen shape's corners that another shape has too.
+  private var shared : Set<int>? = null
+
+  // The markers' picture, a part for each colour, and which part each marker is.
+  private var markerSheet : Image? = null
+  private var sheetScale = 0.0
+  private var sheetAcross = 1
+  private var sheetDown = 1
+  private var markerParts : List<int>? = null
+
+  fun init(points : List<MapPoint> = []) { this.markers = points }
+
+  override fun sizes() : Sizes => Sizes(Size(120, 90), Size(560, 360), Size(int.maxValue, int.maxValue))
+
+  // ---- Places ----
+
+  private fun toX(x : Number) : float => (x - originX) * scale
+  private fun toY(y : Number) : float => (y - originY) * scale
+  private fun mapX(x : Number) : float => originX + x / scale
+  private fun mapY(y : Number) : float => originY + y / scale
+
+  // The first things a map is given are fitted into it, though it has been shown empty.
+  private fun fitIfFirst(any : bool) {
+    if (any and markers.isEmpty() and outlines.isEmpty()) { fitted = false }
+  }
+
+  // Scales and places the map so that all it holds is in view, in the middle.
+  private fun fit() {
+    var left = float.positiveInfinity
+    var right = float.negativeInfinity
+    var top = float.positiveInfinity
+    var bottom = float.negativeInfinity
+    val take = { x : float, y : float ->
+      if (x.isFinite() and y.isFinite()) {
+        left = Math.min(left, x)
+        right = Math.max(right, x)
+        top = Math.min(top, y)
+        bottom = Math.max(bottom, y)
+      }
+    }
+    for (p in markers) { take(p.x, p.y) }
+    for (s in outlines) {
+      if (s.xs.isNotEmpty()) {
+        val box = s.measured()
+        take(box.left, box.top)
+        take(box.right, box.bottom)
+      }
+    }
+    if (left > right or width <= 0 or height <= 0) { return }
+    fitted = true
+    val roomX = width - 2 * Math.min(40, width / 4)
+    val roomY = height - 2 * Math.min(40, height / 4)
+    scale = Math.min(roomX / Math.max(right - left, 1.0), roomY / Math.max(bottom - top, 1.0)).coerceIn(smallestScale, largestScale)
+    originX = (left + right) / 2 - width / (2 * scale)
+    originY = (top + bottom) / 2 - height / (2 * scale)
+  }
+
+  // ---- Painting ----
+
+  override fun paint(canvas : Canvas) {
+    width = canvas.width
+    height = canvas.height
+    if (!fitted) { fit() }
+    canvas.color = Palette.bg(0xF4F6F8)
+    canvas.fillRect(0, 0, width, height)
+    for (s in outlines) { paintShape(canvas, s) }
+    paintMarkers(canvas)
+    val chosen = chosenShape
+    if (editable and chosen != null) { paintCorners(canvas, chosen) }
+    paintDrawing(canvas)
+    canvas.color = Palette.line(0xD0D5DB)
+    canvas.drawRect(0, 0, width - 1, height - 1)
+    val point = hoverPoint
+    val shape = hoverShape
+    if (point != null) {
+      paintTip(canvas, toX(point.x), toY(point.y), point.label, point.fields)
+    } else if (shape != null and (!shape.label.isBlank() or shape.fields.isNotEmpty())) {
+      paintTip(canvas, hoverX, hoverY, shape.label, shape.fields)
+    }
+    if (editable) { paintTools(canvas) }
+  }
+
+  private fun paintShape(canvas : Canvas, s : MapShape) {
+    if (s.xs.size < 2) { return }
+    val box = s.measured()
+    val left = toX(box.left)
+    val right = toX(box.right)
+    val top = toY(box.top)
+    val bottom = toY(box.bottom)
+    if (!(right >= 0 and left <= width and bottom >= 0 and top <= height)) { return }
+    var xs = s.xs.minusEach(originX).timesEach(scale)
+    var ys = s.ys.minusEach(originY).timesEach(scale)
+    val chosen = s === chosenShape
+    val line = chosen ? Color(accent) : s.stroke ?: Palette.line(0x8A94A0)
+    canvas.lineWidth = chosen ? 2 : 1
+    val far = left < -beyond or top < -beyond or right > width + beyond or bottom > height + beyond
+    if (s.closed) {
+      if (far) {
+        // Cut well outside the view, so that the cut itself does not show.
+        val (cutXs, cutYs) = cutPolygon(xs, ys, -100.0, -100.0, width + 100.0, height + 100.0)
+        xs = cutXs
+        ys = cutYs
+      }
+      val fill = s.fill
+      if (fill != null) {
+        canvas.color = fill
+        canvas.fillPolygon(xs, ys)
+      }
+      canvas.color = line
+      canvas.drawPolygon(xs, ys)
+    } else {
+      canvas.color = line
+      if (far) {
+        for ((cutXs, cutYs) in cutLine(xs, ys, -100.0, -100.0, width + 100.0, height + 100.0)) { canvas.drawPolyline(cutXs, cutYs) }
+      } else {
+        canvas.drawPolyline(xs, ys)
+      }
+    }
+    canvas.lineWidth = 1
+  }
+
+  // The markers, all in one call: a picture of one in each colour there is, put where they are.
+  private fun paintMarkers(canvas : Canvas) {
+    if (markers.isEmpty()) { return }
+    val parts = markerParts
+    if (parts == null or sheetScale != canvas.scale.toFloat()) { makeMarkers(canvas.scale.toFloat()) }
+    val sheet = markerSheet as Image
+    val ox = originX
+    val oy = originY
+    val s = scale
+    canvas.drawEach(sheet, markers.map { (it.x - ox) * s - markerRadius }, markers.map { (it.y - oy) * s - markerRadius },
+                    sheet.width / sheetAcross / sheetScale, sheet.height / sheetDown / sheetScale, markerParts, sheetAcross, sheetDown)
+    val chosen = chosenPoint
+    if (chosen != null) {
+      val ring = markerRadius + 3
+      canvas.color = Color(accent)
+      canvas.drawOval(toX(chosen.x) - ring, toY(chosen.y) - ring, 2 * ring, 2 * ring)
+    }
+  }
+  private fun makeMarkers(forScale : float) {
+    val places : Map<Color, int> = {:}
+    val blue = Color(markerBlue)
+    markerParts = markers.map { places.getOrPut(it.color ?: blue) { places.size } }
+    sheetScale = forScale
+    sheetAcross = Math.ceil(Math.sqrt(places.size.toFloat())).toInt()
+    sheetDown = (places.size + sheetAcross - 1) / sheetAcross
+    val pixels = Math.ceil(markerSize * forScale).toInt()
+    val sheet = Image(sheetAcross * pixels, sheetDown * pixels)
+    for ((color, part) in places) {
+      paintMarker(sheet, part % sheetAcross * pixels, part / sheetAcross * pixels, forScale, color)
+    }
+    markerSheet = sheet
+  }
+
+  // A square on each corner of the chosen shape; one that another shape has too stands out, since
+  // moving it moves both.
+  private fun paintCorners(canvas : Canvas, s : MapShape) {
+    val common = shared ?: sharedCorners(s)
+    shared = common
+    for (i in 0 ..< s.xs.size) {
+      val x = Math.round(toX(s.xs[i])).toInt()
+      val y = Math.round(toY(s.ys[i])).toInt()
+      if (x >= -cornerHalf and x <= width + cornerHalf and y >= -cornerHalf and y <= height + cornerHalf) {
+        canvas.color = Color(i in common ? sharedBlue : accent)
+        canvas.fillRect(x - cornerHalf, y - cornerHalf, 2 * cornerHalf, 2 * cornerHalf)
+        if (i in common) {
+          canvas.color = Color(accent)
+          canvas.drawRect(x - cornerHalf - 1, y - cornerHalf - 1, 2 * cornerHalf + 2, 2 * cornerHalf + 2)
+        }
+      }
+    }
+  }
+
+  private fun paintDrawing(canvas : Canvas) {
+    if (held == Held.drawing and drawnXs.size >= 2) {
+      canvas.color = Color(accent)
+      canvas.drawPolyline(drawnXs.minusEach(originX).timesEach(scale), drawnYs.minusEach(originY).timesEach(scale))
+    }
+    // With Shift: where the line's end would go.
+    val to = snapTo
+    if (to != null) {
+      val x = toX(to.first)
+      val y = toY(to.second)
+      canvas.color = Color(sharedBlue)
+      canvas.drawLine(snapX, snapY, x, y)
+      canvas.drawOval(x - snapRadius, y - snapRadius, 2 * snapRadius, 2 * snapRadius)
+    }
+  }
+
+  // The name of what is at (`x`, `y`) and what is said of it, beside it and inside the map.
+  private fun paintTip(canvas : Canvas, x : Number, y : Number, label : string, fields : view List<Pair<string, string>>) {
+    val lines = [label.isBlank() ? "(unnamed)" : label]
+    for ((name, text) in fields) {
+      if (!text.isBlank()) { lines.add("$name: $text") }
+    }
+    val font = { i : int -> i == 0 ? tipTitleFont : tipFont }
+    val tall = canvas.measure("Mg", tipFont)
+    val step = tall.height + 2
+    var wide = 0
+    for (i in 0 ..< lines.size) {
+      lines[i] = shortened(canvas, lines[i], font(i), width - 16)
+      wide = Math.max(wide, canvas.measure(lines[i], font(i)).width)
+    }
+    val w = wide + 16
+    val h = lines.size * step + 8
+    val gap = markerRadius + 6
+    var left = Math.round(x).toInt() + gap
+    var top = Math.round(y).toInt() - h - 6
+    if (left + w > width) { left -= 2 * gap + w }
+    if (top < 0) { top = Math.round(y).toInt() + gap }
+    left = left.coerceIn(0, Math.max(0, width - w))
+    top = top.coerceIn(0, Math.max(0, height - h))
+    canvas.color = Color(0x242A31)
+    canvas.fillRoundRect(left, top, w, h, 8, 8)
+    canvas.color = Color(0x11151A)
+    canvas.drawRoundRect(left, top, w, h, 8, 8)
+    for (i in 0 ..< lines.size) {
+      canvas.color = Color(i == 0 ? 0xFFFFFF : 0xC9D1DA)
+      canvas.font = font(i)
+      canvas.drawString(lines[i], left + 8, top + 4 + tall.ascent + i * step)
+    }
+  }
+
+  // ---- The buttons in the corner ----
+
+  private fun toolRect(which : MapTool) : Rect => Rect(6 + which.ordinal * 56, 6, 52, 22)
+  // The Delete button, which is there while something is chosen.
+  private fun deleteRect() : Rect? => editable and (chosenShape != null or chosenPoint != null) ? Rect(118, 6, 56, 22) : null
+  private fun toolAt(x : int, y : int) : MapTool? => editable ? MapTool.entries.firstOrNull { toolRect(it).contains(x, y) } : null
+  private fun onDelete(x : int, y : int) : bool => deleteRect()?.contains(x, y) == true
+
+  private fun paintTools(canvas : Canvas) {
+    paintButton(canvas, toolRect(MapTool.pan), "Pan", tool == MapTool.pan ? Color(markerBlue) : null)
+    paintButton(canvas, toolRect(MapTool.draw), "Draw", tool == MapTool.draw ? Color(markerBlue) : null)
+    val delete = deleteRect()
+    if (delete != null) { paintButton(canvas, delete, "Delete", Color(0xC0392B)) }
+  }
+  private fun paintButton(canvas : Canvas, at : Rect, label : string, lit : Color?) {
+    canvas.color = lit ?: Palette.bg(0xFFFFFF)
+    canvas.fillRoundRect(at.x, at.y, at.width, at.height, 6, 6)
+    canvas.color = Palette.line(0xB4BCC6)
+    canvas.drawRoundRect(at.x, at.y, at.width, at.height, 6, 6)
+    canvas.color = lit != null ? Color.white : Palette.fg(0x3A424C)
+    canvas.font = tipFont
+    val m = canvas.measure(label, tipFont)
+    canvas.drawString(label, at.x + (at.width - m.width) / 2, at.y + (at.height - m.height) / 2 + m.ascent)
+  }
+
+  // ---- What is at a place on the screen ----
+  // Of two as near, the later, which is drawn over the other.
+
+  private fun markerAt(x : int, y : int) : MapPoint? {
+    var best : MapPoint? = null
+    var least = (reach * reach).toFloat()
+    val px = mapX(x)
+    val py = mapY(y)
+    for (p in markers) {
+      val dx = (p.x - px) * scale
+      val dy = (p.y - py) * scale
+      val far = dx * dx + dy * dy
+      if (far <= least) {
+        least = far
+        best = p
+      }
+    }
+    return best
+  }
+
+  // The corner of the chosen shape under the pointer, or -1.
+  private fun cornerAt(x : int, y : int) : int {
+    val s = chosenShape
+    var best = -1
+    if (s == null) { return best }
+    var least = (reach * reach).toFloat()
+    for (i in 0 ..< s.xs.size) {
+      val dx = toX(s.xs[i]) - x
+      val dy = toY(s.ys[i]) - y
+      val far = dx * dx + dy * dy
+      if (far <= least) {
+        least = far
+        best = i
+      }
+    }
+    return best
+  }
+
+  // The shape a click there is on: the one whose line is under the pointer, a river across a
+  // region too, else the smallest that it is inside.
+  private fun shapeAt(x : int, y : int) : MapShape? {
+    val px = mapX(x)
+    val py = mapY(y)
+    val margin = outlineReach / scale
+    var onLine : MapShape? = null
+    var least = margin * margin
+    var inside : MapShape? = null
+    var smallest = float.positiveInfinity
+    for (s in outlines) {
+      val n = s.xs.size
+      if (!s.editable or n < 2) { continue }
+      val box = s.measured()
+      if (px < box.left - margin or px > box.right + margin or py < box.top - margin or py > box.bottom + margin) { continue }
+      for (i in 0 ..< (s.closed ? n : n - 1)) {
+        val j = i + 1 < n ? i + 1 : 0
+        val far = fromSegment(px, py, s.xs[i], s.ys[i], s.xs[j], s.ys[j])
+        if (far <= least) {
+          least = far
+          onLine = s
+        }
+      }
+      if (s.closed) {
+        val area = (box.right - box.left) * (box.bottom - box.top)
+        if (area <= smallest and s.contains(px, py)) {
+          smallest = area
+          inside = s
+        }
+      }
+    }
+    return onLine ?: inside
+  }
+
+  // The corner of a region nearest to a place on the screen, however far.
+  private fun nearestCorner(x : int, y : int) : Pair<float, float>? {
+    val px = mapX(x)
+    val py = mapY(y)
+    var best : Pair<float, float>? = null
+    var least = float.positiveInfinity
+    for (s in outlines) {
+      if (!s.editable) { continue }
+      for (i in 0 ..< s.xs.size) {
+        val dx = s.xs[i] - px
+        val dy = s.ys[i] - py
+        if (dx * dx + dy * dy < least) {
+          least = dx * dx + dy * dy
+          best = Pair(s.xs[i], s.ys[i])
+        }
+      }
+    }
+    return best
+  }
+
+  // Every corner of a shape that can be edited at just that place: regions with a border in common
+  // have the same corners along it.
+  private fun cornersOn(x : float, y : float) : List<Pair<MapShape, int>> {
+    val found : List<Pair<MapShape, int>> = []
+    for (s in outlines) {
+      val box = s.measured()
+      if (!s.editable or x < box.left or x > box.right or y < box.top or y > box.bottom) { continue }
+      for (i in 0 ..< s.xs.size) {
+        if (s.xs[i] == x and s.ys[i] == y) { found.add(Pair(s, i)) }
+      }
+    }
+    return found
+  }
+  private fun sharedCorners(s : MapShape) : Set<int> {
+    val box = s.measured()
+    val others : Set<Pair<float, float>> = setOf()
+    for (o in outlines) {
+      val its = o.measured()
+      if (o === s or !o.editable or its.right < box.left or its.left > box.right or its.bottom < box.top or its.top > box.bottom) { continue }
+      for (i in 0 ..< o.xs.size) { others.add(Pair(o.xs[i], o.ys[i])) }
+    }
+    val found : Set<int> = setOf()
+    for (i in 0 ..< s.xs.size) {
+      if (Pair(s.xs[i], s.ys[i]) in others) { found.add(i) }
+    }
+    return found
+  }
+
+  // ---- What happens ----
+
+  // Turned away, the map comes nearer, about what the pointer is on. Turned back, it goes further
+  // off about the middle of the view, so that what was in a corner comes in from it.
+  override fun wheel(event : view Event.Wheel) : bool {
+    if (event.deltaY == 0) { return false }
+    val nearer = event.deltaY < 0
+    val x = nearer ? event.x : width / 2
+    val y = nearer ? event.y : height / 2
+    val px = mapX(x)
+    val py = mapY(y)
+    scale = (scale * Math.pow(zoomStep, -event.deltaY / wheelNotch)).coerceIn(smallestScale, largestScale)
+    originX = px - x / scale
+    originY = py - y / scale
+    owner?.invalidate()
+    return true
+  }
+
+  override fun onEvent(event : Event) {
+    if (event is Event.Wheel) { wheel(event) }
+    else if (event is Event.Click) { pressed(event) }
+    else if (event is Event.Drag) { dragged(event) }
+    else if (event is Event.Release) { released(event) }
+    else if (event is Event.Hover) { hovered(event) }
+  }
+
+  private fun pressed(event : Event.Click) {
+    held = Held.nothing
+    moved = false
+    val button = toolAt(event.x, event.y)
+    if (button != null) {
+      tool = button
+      return
+    }
+    if (onDelete(event.x, event.y)) {
+      onDeleteSelected?.invoke()
+      return
+    }
+    if (event.clicks >= 2) {
+      onActivate?.invoke()
+      return
+    }
+    pressX = event.x
+    pressY = event.y
+    if (editable and tool == MapTool.draw) {
+      held = Held.drawing
+      drawnXs.clear()
+      drawnYs.clear()
+      val from = event.shift ? nearestCorner(event.x, event.y) : null
+      startSnapped = from != null
+      if (from != null) { drawTo(from.first, from.second) }
+      drawTo(mapX(event.x), mapY(event.y))
+      return
+    }
+    if (editable and takeHold(event.x, event.y)) { return }
+    held = Held.view
+    startXs = [originX]
+    startYs = [originY]
+  }
+  private fun drawTo(x : float, y : float) {
+    drawnXs.add(x)
+    drawnYs.add(y)
+  }
+
+  // On a map that can be edited, takes hold of the marker there, else of the corner of the chosen
+  // shape, else of the chosen shape itself.
+  private fun takeHold(x : int, y : int) : bool {
+    val marker = markerAt(x, y)
+    if (marker != null) {
+      held = Held.marker
+      heldPoint = marker
+      startXs = [marker.x]
+      startYs = [marker.y]
+      return true
+    }
+    val s = chosenShape
+    if (s == null) { return false }
+    val corner = cornerAt(x, y)
+    if (corner >= 0) {
+      held = Held.corner
+      heldShape = s
+      heldCorners = cornersOn(s.xs[corner], s.ys[corner])
+      startXs = [s.xs[corner]]
+      startYs = [s.ys[corner]]
+      return true
+    }
+    if (shapeAt(x, y) === s) {
+      held = Held.body
+      heldShape = s
+      startXs = s.xs.toList()
+      startYs = s.ys.toList()
+      return true
+    }
+    return false
+  }
+
+  private fun dragged(event : Event.Drag) {
+    if (held == Held.drawing) {
+      drawTo(mapX(event.x), mapY(event.y))
+      snapTo = event.shift ? nearestCorner(event.x, event.y) : null
+      snapX = event.x
+      snapY = event.y
+      owner?.invalidate()
+      return
+    }
+    if (held == Held.nothing) { return }
+    val dx = event.x - pressX
+    val dy = event.y - pressY
+    if (!moved and Math.abs(dx) < steady and Math.abs(dy) < steady) { return }
+    moved = true
+    val byX = dx / scale
+    val byY = dy / scale
+    when (held) {
+      Held.view -> {
+        originX = startXs[0] - byX
+        originY = startYs[0] - byY
+      }
+      Held.marker -> {
+        val p = heldPoint as MapPoint
+        p.x = startXs[0] + byX
+        p.y = startYs[0] + byY
+      }
+      Held.corner -> {
+        for ((s, i) in heldCorners) { s.put(i, startXs[0] + byX, startYs[0] + byY) }
+      }
+      else -> {
+        val s = heldShape as MapShape
+        for (i in 0 ..< startXs.size) { s.put(i, startXs[i] + byX, startYs[i] + byY) }
+        shared = null
+      }
+    }
+    owner?.invalidate()
+  }
+
+  private fun released(event : Event.Release) {
+    val was = held
+    held = Held.nothing
+    if (was == Held.drawing) {
+      finishDrawing(event)
+    } else if (!moved) {
+      // A click chooses what it is on, or nothing.
+      if (was != Held.nothing) {
+        val marker = markerAt(event.x, event.y)
+        if (marker != null) { selectedPoint = marker }
+        else {
+          selectedPoint = null
+          selectedShape = shapeAt(event.x, event.y)
+        }
+        onSelect?.invoke()
+      }
+    } else if (was == Held.marker) {
+      onPointMoved?.invoke(heldPoint as MapPoint)
+    } else if (was == Held.corner) {
+      onShapeMoved?.invoke(heldCorners.map { it.first }.distinct())
+    } else if (was == Held.body) {
+      onShapeMoved?.invoke([heldShape as MapShape])
+    }
+    moved = false
+    heldPoint = null
+    heldShape = null
+    heldCorners = []
+    startXs = []
+    startYs = []
+  }
+
+  private fun finishDrawing(event : Event.Release) {
+    drawTo(mapX(event.x), mapY(event.y))
+    val end = event.shift ? nearestCorner(event.x, event.y) : null
+    if (end != null) { drawTo(end.first, end.second) }
+    snapTo = null
+    val (xs, ys) = simplifiedLine(drawnXs, drawnYs, 3.0 / scale)
+    drawnXs.clear()
+    drawnYs.clear()
+    owner?.invalidate()
+    val border = onBorderDrawn
+    if (border != null and startSnapped and end != null) { border(xs, ys) }
+    else if (xs.size >= 3) { onShapeCreated?.invoke(xs, ys) }
+  }
+
+  private fun hovered(event : Event.Hover) {
+    val here = event.x >= 0
+    hoverX = event.x
+    hoverY = event.y
+    val snapping = here and editable and tool == MapTool.draw and event.shift
+    val was = snapTo
+    snapTo = snapping ? nearestCorner(event.x, event.y) : null
+    snapX = event.x
+    snapY = event.y
+    // A marker before the region it is on: the smaller of the two is what was aimed at.
+    val point = here ? markerAt(event.x, event.y) : null
+    val shape = here and point == null ? shapeAt(event.x, event.y) : null
+    val changed = point !== hoverPoint or shape !== hoverShape
+    hoverPoint = point
+    hoverShape = shape
+    // A shape's name follows the pointer.
+    if (changed or shape != null or was != null or snapTo != null) { owner?.invalidate() }
+  }
+
+  override fun cursorAt(x : int, y : int) : CursorKind {
+    if (toolAt(x, y) != null or onDelete(x, y)) { return CursorKind.hand }
+    if (editable and tool == MapTool.draw) { return CursorKind.crosshair }
+    return markerAt(x, y) != null or (editable and cornerAt(x, y) >= 0) ? CursorKind.hand : CursorKind.move
+  }
+}
+
+// A map of those markers, as a component.
+fun mapView(points : List<MapPoint> = []) : Component => Component(MapView(points))
+
+// One marker in that colour, `scale` pixels to the unit, its corner at pixel (`left`, `top`) of
+// the picture: a disc, and a darker ring round it.
+private fun paintMarker(sheet : Image, left : int, top : int, scale : float, color : Color) {
+  val c = sheet.canvasAt(sheet.width, sheet.height, 1)
+  c.transform = Transform.scaling(scale).then(Transform.translation(left, top))
+  c.color = color
+  c.fillOval(0, 0, 2 * markerRadius, 2 * markerRadius)
+  c.color = Color((color.red * 0.62).toInt(), (color.green * 0.62).toInt(), (color.blue * 0.62).toInt(), color.alpha)
+  c.drawOval(0, 0, 2 * markerRadius, 2 * markerRadius)
+}
+
+// The square of how far (`x`, `y`) is from the straight line between two points.
+private fun fromSegment(x : float, y : float, x1 : float, y1 : float, x2 : float, y2 : float) : float {
+  val dx = x2 - x1
+  val dy = y2 - y1
+  val long = dx * dx + dy * dy
+  val along = long <= 0 ? 0.0 : (((x - x1) * dx + (y - y1) * dy) / long).coerceIn(0.0, 1.0)
+  val awayX = x - x1 - along * dx
+  val awayY = y - y1 - along * dy
+  return awayX * awayX + awayY * awayY
+}
+
+// A line with as few of its points as keep every one of them within `tolerance` of it, the first
+// and the last among them (Ramer, Douglas and Peucker's way).
+private fun simplifiedLine(xs : view List<float>, ys : view List<float>, tolerance : float) : Pair<List<float>, List<float>> {
+  val keep = xs.map { false }
+  if (xs.isNotEmpty()) {
+    keep[0] = true
+    keep[xs.size - 1] = true
+  }
+  val waiting = [Pair(0, xs.size - 1)]
+  while (waiting.isNotEmpty()) {
+    val (a, b) = waiting.removeLast()
+    var furthest = -1
+    var far = tolerance * tolerance
+    for (i in a + 1 ..< b) {
+      val away = fromSegment(xs[i], ys[i], xs[a], ys[a], xs[b], ys[b])
+      if (away > far) {
+        far = away
+        furthest = i
+      }
+    }
+    if (furthest >= 0) {
+      keep[furthest] = true
+      waiting.add(Pair(a, furthest))
+      waiting.add(Pair(furthest, b))
+    }
+  }
+  val outXs : List<float> = []
+  val outYs : List<float> = []
+  for (i in 0 ..< xs.size) {
+    if (keep[i]) {
+      outXs.add(xs[i])
+      outYs.add(ys[i])
+    }
+  }
+  return Pair(outXs, outYs)
+}
+
+// The part of a polygon inside a rectangle: cut along one side after another (Sutherland and
+// Hodgman's way).
+private fun cutPolygon(xs : List<float>, ys : List<float>, left : float, top : float, right : float, bottom : float) : Pair<List<float>, List<float>> {
+  var inXs = xs
+  var inYs = ys
+  for (side in 0 ..< 4) {
+    val outXs : List<float> = []
+    val outYs : List<float> = []
+    // How far inside that side a point is.
+    val within = { x : float, y : float -> side == 0 ? x - left : (side == 1 ? right - x : (side == 2 ? y - top : bottom - y)) }
+    var j = inXs.size - 1
+    for (i in 0 ..< inXs.size) {
+      val here = within(inXs[i], inYs[i])
+      val before = within(inXs[j], inYs[j])
+      if ((here >= 0) != (before >= 0)) {
+        val t = before / (before - here)
+        outXs.add(inXs[j] + (inXs[i] - inXs[j]) * t)
+        outYs.add(inYs[j] + (inYs[i] - inYs[j]) * t)
+      }
+      if (here >= 0) {
+        outXs.add(inXs[i])
+        outYs.add(inYs[i])
+      }
+      j = i
+    }
+    inXs = outXs
+    inYs = outYs
+  }
+  return Pair(inXs, inYs)
+}
+
+// The parts of a line inside a rectangle, each a line of its own.
+private fun cutLine(xs : List<float>, ys : List<float>, left : float, top : float, right : float, bottom : float) : List<Pair<List<float>, List<float>>> {
+  val found : List<Pair<List<float>, List<float>>> = []
+  var joined = false
+  for (i in 1 ..< xs.size) {
+    val x = xs[i - 1]
+    val y = ys[i - 1]
+    val dx = xs[i] - x
+    val dy = ys[i] - y
+    // From where to where along this piece it is inside all four sides.
+    var from = 0.0
+    var to = 1.0
+    for (side in 0 ..< 4) {
+      val inward = side == 0 ? dx : (side == 1 ? -dx : (side == 2 ? dy : -dy))
+      val within = side == 0 ? x - left : (side == 1 ? right - x : (side == 2 ? y - top : bottom - y))
+      if (inward > 0) { from = Math.max(from, -within / inward) }
+      else if (inward < 0) { to = Math.min(to, -within / inward) }
+      else if (within < 0) { to = -1.0 }
+    }
+    if (from > to) {
+      joined = false
+      continue
+    }
+    if (!joined) { found.add(Pair([x + dx * from], [y + dy * from])) }
+    found.last().first.add(x + dx * to)
+    found.last().second.add(y + dy * to)
+    joined = to >= 1
+  }
+  return found
+}
+
+// `text`, or as much of its start as fits in `room` with "..." after it.
+private fun shortened(canvas : Canvas, text : string, font : Font, room : int) : string {
+  if (canvas.measure(text, font).width <= room) { return text }
+  var fits = 0
+  var over = text.size
+  while (over - fits > 1) {
+    val middle = (fits + over) / 2
+    if (canvas.measure(text[0 ..< middle] + "…", font).width <= room) { fits = middle } else { over = middle }
+  }
+  return text[0 ..< fits] + "…"
+}

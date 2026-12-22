@@ -1,0 +1,395 @@
+// How big a sheet's columns and rows are, the first ones held in place, moving it sideways, and pictures in
+// its cells (JadeUI: sheet/HeaderResizeTest.kt, JadeSheetFreezePinTest, WideTableScrollTest,
+// SheetCellPicturesTest), with what is new here.
+import Jade.*
+
+val o = "\u{FFFC}"
+
+class Shown {
+  val edits : List<string> = []
+  val s : SheetView
+  val c : Component
+  val width : int
+  val height : int
+  fun init(rows : int = 4, columns : int = 3, width : int = 600, height : int = 300) {
+    this.width = width
+    this.height = height
+    s = SheetView(rows, columns)
+    c = Component(s)
+    s.onEdits = { all -> edits.add(all.map { "${CellRefs.nameOf(it.cell)}=${it.text}${it.objects}" }.join(" ")) }
+    c.record(width, height)
+  }
+  fun ops() : List<DrawOp> => c.record(width, height)
+  fun texts() : List<DrawOp.Text> => ops().filter { it is DrawOp.Text }.map { it as DrawOp.Text }
+  fun xOf(text : string) : int => texts().first { it.text == text }.x.toInt()
+  fun key(key : Key) { c.dispatch(Event.KeyPress(key)) }
+  fun type(text : string) { for (ch in text) { c.dispatch(Event.KeyType(ch.toString())) } }
+  fun wheel(deltaY : int, shift : bool = false, deltaX : int = 0) { c.dispatch(Event.Wheel(100, 50, deltaY, shift, deltaX)) }
+  fun at() : string => CellRefs.nameOf(s.current)
+  fun tall(row : int) : int => s.rowTop(row + 1) - s.rowTop(row)
+}
+val rowH = Shown().s.rowHeight(0)
+
+// ---- Sizing by the headers ----
+{
+  val v = Shown()
+  v.s.put(0, 1, "a much longer label than the default width allows")
+  val x = v.s.columnLeft(1) - 1
+  val y = v.s.rowTop(0) / 2
+  print(v.s.cursorAt(x, y), v.s.cursorAt(x + 20, y), v.s.cursorAt(x + 1, y), v.s.cursorAt(x - 2, y), v.s.cursorAt(x - 3, y), "")
+  // Between the numbers, a row's; in the cells, neither.
+  println(v.s.cursorAt(10, v.s.rowTop(2) - 1), v.s.cursorAt(x, v.s.rowTop(1) + 4))   // expect: resizeH default default resizeH default resizeV default
+  val told : List<string> = []
+  v.s.onColumnResize = { column, width -> told.add("$column $width") }
+  v.s.onRowResize = { row, height -> told.add("row $row $height") }
+  v.c.dispatch(Event.Click(x, y))
+  v.c.dispatch(Event.Drag(x + 40, y))
+  print(told, v.s.columnWidth(0), "")
+  v.c.dispatch(Event.Release(x + 40, y))
+  println(told, v.s.columnLeft(1) == v.s.columnLeft(0) + 124, CellRefs.nameOf(v.s.cellAt(v.s.columnLeft(1) + 2, v.s.rowTop(0) + 2)!!), v.at())
+  // expect: [] 124 ["0 124"] true B1 A1
+  // No narrower than the least; a double press fits it to what is in it.
+  v.c.dispatch(Event.Click(v.s.columnLeft(1) - 1, y))
+  v.c.dispatch(Event.Drag(0, y))
+  v.c.dispatch(Event.Release(0, y))
+  print(v.s.columnWidth(0), "")
+  val bx = v.s.columnLeft(2) - 1
+  v.c.dispatch(Event.Click(bx, y, 2))
+  println(v.s.columnWidth(1) > 84 * 2, told.last() == "1 ${v.s.columnWidth(1)}")   // expect: 16 true true
+  // A row: by its number's lower edge, and no lower than the least.
+  val ry = v.s.rowTop(2) - 1
+  v.c.dispatch(Event.Click(10, ry))
+  v.c.dispatch(Event.Drag(10, ry + 25))
+  v.c.dispatch(Event.Release(10, ry + 25))
+  print(v.tall(1) == rowH + 25, told.last() == "row 1 ${rowH + 25}", "")
+  v.c.dispatch(Event.Click(10, v.s.rowTop(2) - 1))
+  v.c.dispatch(Event.Drag(10, 0))
+  v.c.dispatch(Event.Release(10, 0))
+  println(v.tall(1), v.edits)                                    // expect: true true 12 []
+  // Escape while sizing puts it back.
+  v.c.dispatch(Event.Click(v.s.columnLeft(3) - 1, y))
+  v.c.dispatch(Event.Drag(v.s.columnLeft(3) + 50, y))
+  print(v.s.columnWidth(2), "")
+  v.key(Key.escape)
+  v.c.dispatch(Event.Release(v.s.columnLeft(3) + 50, y))
+  print(v.s.columnWidth(2), told.size, v.s.ownColumnWidth(2), "")
+  // One sized before goes back to that.
+  v.s.setRowHeight(3, 30)
+  v.c.dispatch(Event.Click(10, v.s.rowTop(4) - 1))
+  v.c.dispatch(Event.Drag(10, v.s.rowTop(4) + 40))
+  v.key(Key.escape)
+  v.c.dispatch(Event.Release(10, v.s.rowTop(4) + 40))
+  println(v.s.rowHeight(3), told.size)                           // expect: 135 84 5 null 30 5
+}
+{
+  // Sizes the program keeps come back as they were; let go of, a column is as wide as the rest again.
+  val v = Shown()
+  v.s.setSizes({2: 150}, {0: 40})
+  print(v.s.columnWidth(2), v.s.rowHeight(0), v.s.ownColumnWidth(2), v.s.ownColumnWidth(1), "")
+  v.s.setColumnWidth(2, null)
+  v.s.setRowHeight(0, null)
+  println(v.s.columnWidth(2), v.s.rowHeight(0) == rowH, v.s.ownColumnWidth(2))   // expect: 150 40 150 null 84 true null
+  // A hidden row has no border to pull: the line above the next is the row's before it.
+  val told : List<int> = []
+  v.s.onRowResize = { row, height -> told.add(row) }
+  v.s.hiddenRows = setOf(1)
+  v.c.dispatch(Event.Click(10, v.s.rowTop(2) - 1))
+  v.c.dispatch(Event.Drag(10, v.s.rowTop(2) + 10))
+  v.c.dispatch(Event.Release(10, v.s.rowTop(2) + 10))
+  println(told)                                                  // expect: [0]
+}
+
+// ---- The first rows held in place ----
+{
+  val v = Shown(24, 4, 400, 700)
+  v.s.frozenRows = 1
+  v.s.put(0, 0, "Name")
+  v.s.pinTopOffset(160)
+  val ys = v.texts().filter { it.text == "A" or it.text == "Name" }.map { "${it.text} ${it.y.toInt() >= 160 and it.y.toInt() <= 160 + rowH * 3}" }
+  println(ys)                                                    // expect: ["Name true", "A true"]
+  v.s.pinTopOffset(0)
+  print(v.texts().count { it.text == "A" }, "")
+  // Moved past what it holds, it no longer holds them.
+  v.s.pinTopOffset(rowH * 30)
+  print(v.texts().count { it.text == "A" }, "")
+  v.s.frozenRows = 0
+  v.s.pinTopOffset(160)
+  println(v.texts().count { it.text == "A" })                    // expect: 1 1 1
+  // A click on the held rows chooses them, not the ones under them.
+  v.s.frozenRows = 2
+  v.s.pinTopOffset(160)
+  v.ops()
+  print(v.s.rowTop(1) > 160, "")
+  v.c.dispatch(Event.Click(60, v.s.rowTop(1) + 2))
+  v.c.dispatch(Event.Release(60, v.s.rowTop(1) + 2))
+  println(v.at())                                                // expect: true A2
+}
+
+// ---- Moving sideways ----
+fun wide(frozen : int = 0) : Shown {
+  val v = Shown(6, 30, 400, 200)
+  for (r in 0 ..< 6) { for (c in 0 ..< 30) { v.s.put(r, c, "r${r}c$c") } }
+  v.s.frozenColumns = frozen
+  v.ops()
+  return v
+}
+{
+  val v = wide()
+  print(v.s.scrollX, "")
+  v.wheel(120)
+  print(v.s.scrollX, "")
+  v.wheel(120, shift = true)
+  print(v.s.scrollX, "")
+  for (i in 0 ..< 80) { v.wheel(200, shift = true) }
+  val end = v.s.scrollX
+  v.wheel(200, shift = true)
+  print(end == v.s.scrollX, end == 46 + 30 * 84 + 1 - 400, "")
+  for (i in 0 ..< 50) { v.wheel(-200, shift = true) }
+  println(v.s.scrollX)                                           // expect: 0 0 120 true true 0
+  // A swipe sideways needs no Shift.
+  v.wheel(0, true, 120)
+  print(v.s.scrollX, "")
+  v.wheel(0, false, -40)
+  println(v.s.scrollX)                                           // expect: 120 80
+  // The same point is a later column once it has moved.
+  v.s.scrollTo(0)
+  v.c.dispatch(Event.Click(100, 30))
+  print(v.at(), "")
+  v.wheel(240, shift = true)
+  v.c.dispatch(Event.Click(100, 30))
+  println(v.at())                                                // expect: A1 D1
+  // The view follows what is chosen, to the last column, and back.
+  v.s.select(0, 25)
+  print(v.s.scrollX > 0, v.s.columnLeft(25) + 84 <= 400, "")
+  v.s.select(0, 29)
+  print(v.s.columnLeft(29) + 84 <= 400, "")
+  v.key(Key.home)
+  println(v.s.scrollX)                                           // expect: true true true 0
+  // A drag past the right edge chooses to the last column it can reach.
+  v.c.dispatch(Event.Click(100, v.s.rowTop(2) + rowH / 2))
+  v.c.dispatch(Event.Drag(9999, v.s.rowTop(2) + rowH / 2))
+  println(v.s.selection.left < v.s.selection.right)              // expect: true
+}
+{
+  // One that fits does not move.
+  val v = Shown(3, 3)
+  v.wheel(200, shift = true)
+  println(v.s.scrollX, v.s.scrollTo(50))                         // expect: 0 false
+}
+{
+  // Columns held in place stay where they were, drawn and pressed, while the rest move.
+  val v = wide(2)
+  val held = v.xOf("r1c1")
+  val free = v.xOf("r1c4")
+  v.wheel(80, shift = true)
+  print(v.s.scrollX, held == v.xOf("r1c1"), v.xOf("r1c4") == free - 80, "")
+  v.wheel(240, shift = true)
+  v.c.dispatch(Event.Click(60, 30))
+  print(v.at(), "")
+  // Choosing a column under them brings it out from under them.
+  v.s.select(0, 3)
+  println(v.s.columnLeft(3) >= v.s.columnLeft(2) + 84)           // expect: 80 true true A1 true
+}
+{
+  // The bar along the bottom: its thumb drags, a press beside it moves a page, and it chooses no cells.
+  val v = wide()
+  val barY = 200 - 4
+  v.c.dispatch(Event.Click(10, barY))
+  print(v.s.scrollX, "")
+  v.c.dispatch(Event.Drag(400, barY))
+  v.c.dispatch(Event.Release(400, barY))
+  val end = v.s.scrollX
+  print(end > 1500, v.at(), "")
+  v.c.dispatch(Event.Click(10, barY))
+  v.c.dispatch(Event.Release(10, barY))
+  println(end - v.s.scrollX == 400 - 46, v.s.cursorAt(10, barY))   // expect: 0 true A1 true default
+  // It darkens under the pointer.
+  fun thumb() : Color => v.ops().filter { it is DrawOp.Rect }.map { it as DrawOp.Rect }.last { it.y.toInt() == 200 - 8 and it.h.toInt() == 8 }.color
+  val rest = thumb()
+  v.c.dispatch(Event.Hover(10, 200 - 4))
+  print(thumb() != rest, "")
+  v.c.dispatch(Event.Hover(-1, -1))
+  println(thumb() == rest)                                       // expect: true true
+  // Laid out at its own height, the bar lies over the last row's border: the bar's arrow, not the row's.
+  val h = v.s.sizes().pref.height
+  v.c.record(400, h)
+  println(v.s.cursorAt(5, h - 2))                                // expect: default
+}
+{
+  // In a page that scrolls: sideways the sheet takes the wheel, up and down the page does.
+  val v = wide()
+  val page = Scroll(grid {
+    row { cell(v.c, fill = Fill.horizontal, weightX = 1.0) }
+    row { cell(Component(TextArea(SharedTextModel((1 .. 60).map { "paragraph $it" }.join("\n")))), fill = Fill.horizontal, weightX = 1.0) }
+  })
+  val root = Component(page)
+  root.layout(500, 300)
+  root.record(500, 300)
+  root.dispatch(Event.Wheel(80, 30, 0, true, 120))
+  print(v.s.scrollX, page.scrollY, "")
+  root.dispatch(Event.Wheel(80, 30, 120))
+  println(v.s.scrollX, page.scrollY > 0)                         // expect: 120 0 120 true
+}
+
+// ---- Pictures in cells ----
+class Pictures(val own : Size = Size(16, 40)) : InlineObjects {
+  val painted : List<List<int>> = []
+  override fun size(tag : string) : Size? => own
+  override fun paint(canvas : Canvas, tag : string, x : int, y : int, w : int, h : int) { painted.add([x, y, w, h]) }
+}
+fun pictured(p : Pictures = Pictures()) : Shown {
+  val v = Shown(3, 3)
+  v.s.inlineObjects = p
+  v.s[1, 1] = SheetCell("ok $o done", objects = ["<img src=\"a.png\">"])
+  v.s.put(0, 0, "plain")
+  v.ops()
+  return v
+}
+{
+  // Drawn among the words at its own size, the row as tall as it needs; the others keep theirs.
+  val p = Pictures()
+  val v = pictured(p)
+  v.ops()
+  val last = p.painted.last()
+  println(last[2], last[3], v.tall(1) >= 40, v.tall(0) == rowH, last[1] >= v.s.rowTop(1) and last[1] + 40 <= v.s.rowTop(2))
+  // expect: 16 40 true true true
+}
+{
+  // Beside a wide picture the words keep their room: the picture is made smaller, its shape kept.
+  val p = Pictures(Size(400, 400))
+  val v = Shown(3, 3, 600, 600)
+  v.s.inlineObjects = p
+  v.s.setColumnWidth(1, 160)
+  v.s[1, 1] = SheetCell("${o}hello", objects = ["<img src=\"a.png\">"])
+  // (The picture is a gap in the line drawn, the words after it.)
+  val hello = v.texts().first { it.text == "${o}hello" }
+  val q = p.painted.last()
+  val helloW = (hello.font as Font).width("hello")
+  print(q[0] + q[2] + helloW <= v.s.columnLeft(1) + 160, q[0] == hello.x.toInt(), q[2] == q[3], v.tall(1) >= q[3] and v.tall(1) < q[3] + 30, "")
+  v.s.setColumnWidth(1, 300)
+  v.ops()
+  print(p.painted.last()[2] > q[2], "")
+  v.s.setColumnWidth(1, 30)
+  v.ops()
+  println(p.painted.last()[2])                                   // expect: true true true true true 16
+}
+{
+  // A row whose height was set keeps it, and its pictures fit inside; let go, it grows to hold them.
+  val p = Pictures(Size(100, 100))
+  val v = Shown(3, 3)
+  v.s.inlineObjects = p
+  v.s.setRowHeight(1, 25)
+  v.s[1, 0] = SheetCell(o, objects = ["<img src=\"a.png\">"])
+  v.ops()
+  val q = p.painted.last()
+  print(v.tall(1), q[1] >= v.s.rowTop(1) and q[1] + q[3] <= v.s.rowTop(2), q[2] == q[3], "")
+  v.s.setRowHeight(1, null)
+  v.ops()
+  println(v.tall(1) >= p.painted.last()[3], p.painted.last()[3] > 40)   // expect: 25 true true true true
+}
+{
+  // One put in later grows its row, and the sheet; taken out, the row is as it was.
+  val v = Shown(3, 3)
+  v.s.inlineObjects = Pictures()
+  val before = v.tall(0)
+  val tallBefore = v.s.sizes().pref.height
+  print(v.s.insertObject("<img src=\"a.png\">"), v.edits, "")
+  v.ops()
+  print(v.tall(0) >= 40, v.s.sizes().pref.height - tallBefore == v.tall(0) - before, "")
+  v.s.put(0, 0, "")
+  v.ops()
+  println(v.tall(0) == before)                                   // expect: true ["A1=￼[\"<img src=\\\"a.png\\\">\"]"] true true true
+}
+{
+  // No wider than its column, its shape kept.
+  val p = Pictures(Size(1000, 500))
+  val v = pictured(p)
+  v.c.record(600, 600)
+  val q = p.painted.last()
+  println(q[2] < 84, Math.abs(q[2] / 2.0 - q[3]) <= 1)           // expect: true true
+}
+{
+  // The editor opens with them and keeps them; Backspace takes one, its tag with it.
+  val v = pictured()
+  v.s.select(1, 1)
+  v.key(Key.f2)
+  v.type("!")
+  v.key(Key.enter)
+  v.s.select(1, 1)
+  v.key(Key.f2)
+  for (i in 0 ..< 7) { v.key(Key.backspace) }
+  v.key(Key.enter)
+  println(v.edits)                                               // expect: ["B2=ok ￼ done![\"<img src=\\\"a.png\\\">\"]", "B2=ok []"]
+}
+{
+  // Put in at the end of a chosen cell, or at the caret while one is edited.
+  val v = pictured()
+  v.s.select(0, 0)
+  print(v.s.insertObject("<img src=\"b.png\">"), "")
+  v.s.select(0, 1)
+  v.type("ab")
+  v.key(Key.enter)
+  v.s.select(0, 1)
+  v.key(Key.f2)
+  v.key(Key.left)
+  print(v.s.insertObject("<img src=\"c.png\">"), "")
+  v.key(Key.enter)
+  println(v.edits)
+  // expect: true true ["A1=plain￼[\"<img src=\\\"b.png\\\">\"]", "B1=ab[]", "B1=a￼b[\"<img src=\\\"c.png\\\">\"]"]
+  // Not in a formula's cell, nor one that refuses edits; each says why.
+  val said : List<string> = []
+  v.s.onRefused = { said.add(it) }
+  v.s[2, 2] = SheetCell("3", source = "=1+2")
+  v.s[2, 1] = SheetCell("x", locked = true)
+  v.s.select(2, 2)
+  print(v.s.insertObject("<img src=\"b.png\">"), "")
+  v.s.select(2, 1)
+  println(v.s.insertObject("<img src=\"b.png\">"), said)
+  // expect: false false ["C3 holds a formula: edit it to put a picture in its text", "B3 is locked — unlock it to edit"]
+}
+{
+  // Fitting a column counts its pictures.
+  val v = Shown(1, 1)
+  v.s.inlineObjects = Pictures(Size(150, 20))
+  v.s.fitColumns = true
+  v.s[0, 0] = SheetCell("a$o", objects = ["<img src=\"w.png\">"])
+  v.ops()
+  println(v.s.columnWidth(0) >= 150)                             // expect: true
+}
+
+// ---- More of sizes and moving sideways ----
+{
+  // Sizes given for columns alone, the rows' as they were.
+  val v = Shown()
+  v.s.setSizes({1: 100}, {:})
+  print(v.s.columnWidth(1), "")
+  // A block chosen by the program far to the right is brought into view.
+  val w = wide()
+  w.s.select(CellRange(0, 26, 1, 27))
+  print(w.s.scrollX > 0, w.s.columnLeft(27) + 84 <= 400, "")
+  // The rule of the last column is edited over its header, within the sheet.
+  w.s.onDefaultEdit = { scope, line, text -> }
+  w.s.selectColumn(29)
+  w.key(Key.f2)
+  w.ops()
+  println(w.s.editingDefault, w.s.cursorAt(395, 5), w.s.cursorAt(400 - 84 * 3 + 2, 5))   // expect: 100 true true column text text
+}
+{
+  // Rows held in place over the others are drawn there once; the next row, moved away under them, is not drawn in
+  // their band.
+  val v = Shown(24, 4, 400, 700)
+  for (r in 0 ..< 24) { v.s.put(r, 0, "row $r") }
+  v.s.frozenRows = 1
+  v.s.pinTopOffset(160)
+  println(v.texts().count { it.text == "row 0" }, v.texts().count { it.text == "row 1" })   // expect: 1 0
+}
+{
+  // A column moved in under those held in place is not drawn over them (JadeUI's was).
+  val v = wide(2)
+  v.s[1, 4] = SheetCell("under", background = Color.red)
+  v.s.scrollTo(84 * 2 + 20)
+  val shot = v.c.renderFrame(400, 200)
+  val y = v.s.rowTop(1) + 5
+  println(v.s.columnLeft(4) < v.s.columnLeft(1) + 84, shot.get(v.s.columnLeft(1) + 80, y) == Color.red, shot.get(v.s.columnLeft(4) + 40, y) == Color.red)
+  // expect: true false true
+}

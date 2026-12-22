@@ -1,0 +1,405 @@
+// HTML read into a tree and written back: tolerant, as browsers are, of what is left open, crossed
+// or only half written. (JadeUI: Html.kt.)
+//
+//   val page = Html.parse("<ul><li>One<li>Two</ul>")
+//   for (item in page.elements("li")) { println(item.text) }
+//   println(Html.write(page))                  // <ul><li>One</li><li>Two</li></ul>
+
+// A piece of a page: text, an element or a comment, and where in the source it was read from: up to
+// `end`, just after it. Both are -1 for one a program made.
+abstract class HtmlNode(var start : int = -1, var end : int = -1)
+
+// Text, its character references already read.
+class HtmlText(var text : string) : HtmlNode()
+
+class HtmlComment(var text : string) : HtmlNode()
+
+// An element: its name in small letters (as written inside <svg>, where capitals count) and its
+// attributes, in order.
+class HtmlElement(val tag : string, val attributes : Map<string, string> = {:}) : HtmlNode() {
+  val children : List<HtmlNode> = []
+  // Where in the source its opening tag ends and its closing one begins: what is between is its
+  // children's. -1 for one a program made.
+  var openEnd = -1
+  var closeStart = -1
+
+  val id : string?
+    get() => attributes["id"]
+  // Its classes, as its class attribute now has them.
+  private var classText = ""
+  private var classList : view List<string> = []
+  fun classes() : view List<string> {
+    val now = attributes["class"] ?: ""
+    if (now != classText) {
+      classText = now
+      classList = now.split(Html.spaces).filter { it != "" }.distinct()
+    }
+    return classList
+  }
+
+  // The elements in it, at any depth, in the order they stand; those of one name with `tag`.
+  fun elements(tag : string? = null) : List<HtmlElement> {
+    val out : List<HtmlElement> = []
+    collect(out, tag)
+    return out
+  }
+  private fun collect(out : List<HtmlElement>, tag : string?) {
+    for (child in children) {
+      if (child is HtmlElement) {
+        if (tag == null or child.tag == tag) { out.add(child) }
+        child.collect(out, tag)
+      }
+    }
+  }
+  // The pieces of text in it, in order: what can be edited of it.
+  fun texts() : List<HtmlText> {
+    val out : List<HtmlText> = []
+    collectTexts(out)
+    return out
+  }
+  private fun collectTexts(out : List<HtmlText>) {
+    for (child in children) {
+      if (child is HtmlText) { out.add(child) } else if (child is HtmlElement) { child.collectTexts(out) }
+    }
+  }
+  // All its text together.
+  val text : string
+    get() {
+      val out = StringBuilder()
+      addText(out)
+      return out.toString()
+    }
+  private view fun addText(out : StringBuilder) {
+    for (child in children) {
+      if (child is HtmlText) { out.append(child.text) } else if (child is HtmlElement) { child.addText(out) }
+    }
+  }
+}
+
+object Html {
+  // The tag of an element that stands for its children alone: written as them, laid out as if they
+  // were in what is round it.
+  const fragment = "#fragment"
+
+  internal val spaces = Regex("[ \\t\\n\\r\\f]+")
+  private const deepest = 400            // elements in one another; what is deeper goes beside
+
+  private val voids = setOf("area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr")
+  // Their text is not markup; that of the first is not even references.
+  private val raw = setOf("script", "style", "iframe", "xmp")
+  private val rawText = setOf("textarea", "title")
+
+  // What an opening tag closes, if it is left open, and what it does not look past for it.
+  private val rows = setOf("tr", "td", "th")
+  private val groups = setOf("thead", "tbody", "tfoot", "caption", "colgroup", "tr", "td", "th")
+  private val listEdges = setOf("ul", "ol", "menu", "dl", "table", "td", "th", "blockquote", "section", "article", "aside", "nav", "main", "header",
+                                "footer", "details", "figure", "fieldset", "form", "button", "object", "template")
+  private val tableEdges = setOf("table", "template")
+  private val paragraphEdges = setOf("table", "td", "th", "caption", "button", "object", "template")
+  private val closes : Map<string, Set<string>> = {
+    "li": setOf("li"), "dt": setOf("dt", "dd"), "dd": setOf("dt", "dd"), "td": setOf("td", "th"), "th": setOf("td", "th"), "tr": rows,
+    "thead": groups, "tbody": groups, "tfoot": groups, "caption": groups, "colgroup": groups,
+    "option": setOf("option"), "optgroup": setOf("option", "optgroup"),
+  }
+  private val closesParagraph = setOf("address", "article", "aside", "blockquote", "center", "details", "dialog", "dir", "div", "dl", "dt", "dd", "fieldset",
+    "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hgroup", "hr", "li", "main", "menu", "nav", "ol", "p", "pre",
+    "search", "section", "summary", "table", "ul")
+  private val headings = setOf("h1", "h2", "h3", "h4", "h5", "h6")
+  private val tableParts = setOf("table", "thead", "tbody", "tfoot", "tr", "td", "th", "caption", "colgroup")
+  private val cells = setOf("td", "th", "caption")
+
+  // ---- Reading ----
+
+  // The one element of `html`, or a <div> of all there is in it if there are more, or text. Its
+  // comments are left out unless `comments`.
+  fun parse(html : string, comments : bool = false) : HtmlElement {
+    val nodes = parseAll(html, comments)
+    val real = nodes.filter { !(it is HtmlText and it.text.isBlank()) and !(it is HtmlComment) }
+    if (real.size == 1) {
+      val only = real[0]
+      if (only is HtmlElement) { return only }
+    }
+    val all = HtmlElement("div")
+    all.children.addAll(nodes)
+    return all
+  }
+
+  // All there is in `html`, in order. A <!DOCTYPE> and what is like it are passed over; a < that
+  // begins no tag is text, as is a tag the text ends in the middle of.
+  fun parseAll(html : string, comments : bool = false) : List<HtmlNode> => HtmlReader(html, comments).read()
+
+  // The attributes of the tag at the start of `tag`, with or without its <: each one's first value.
+  fun attributes(tag : string) : Map<string, string> {
+    val at = tag.startsWith("<") ? tag : "<$tag"
+    return HtmlReader(at.trimEnd().endsWith(">") ? at : at + ">", false).openTag(0, false)?.element?.attributes ?: {:}
+  }
+
+  // ---- Writing ----
+
+  // A node as HTML.
+  fun write(node : HtmlNode) : string {
+    val out = StringBuilder()
+    writeTo(node, out, false)
+    return out.toString()
+  }
+  // What is in an element, as HTML.
+  fun writeInside(element : HtmlElement) : string {
+    val out = StringBuilder()
+    for (child in element.children) { writeTo(child, out, element.tag in raw) }
+    return out.toString()
+  }
+  private fun writeTo(node : HtmlNode, out : StringBuilder, asItIs : bool) {
+    if (node is HtmlText) {
+      out.append(asItIs ? node.text : HtmlEntities.escapeText(node.text))
+    } else if (node is HtmlComment) {
+      out.append("<!--").append(node.text).append("-->")
+    } else if (node is HtmlElement) {
+      val bare = node.tag == fragment
+      if (!bare) {
+        out.append("<").append(node.tag)
+        for ((name, value) in node.attributes) { out.append(" ").append(name).append("=\"").append(HtmlEntities.escapeAttribute(value)).append("\"") }
+        out.append(">")
+      }
+      if (node.tag in voids) { return }
+      for (child in node.children) { writeTo(child, out, node.tag in raw) }
+      if (!bare) { out.append("</").append(node.tag).append(">") }
+    }
+  }
+
+  internal fun isVoid(tag : string) : bool => tag in voids
+  // 2 for text that is only text, 1 for text with references, 0 for markup.
+  internal fun rawness(tag : string) : int => tag in raw ? 2 : (tag in rawText ? 1 : 0)
+
+  // How many of the elements open, the innermost last, stay open when `tag` opens.
+  internal fun kept(open : List<HtmlElement>, tag : string) : int {
+    var keep = open.size
+    val ends = closes[tag]
+    if (ends != null) {
+      val edges = tag in tableParts ? tableEdges : listEdges
+      // The outermost of what it closes: a cell with its row, for a <tr>.
+      for (i in open.size - 1 downTo 1) {
+        if (open[i].tag in edges) { break }
+        if (open[i].tag in ends) { keep = i }
+      }
+    }
+    if (tag in closesParagraph) {
+      for (i in keep - 1 downTo 1) {
+        if (open[i].tag in paragraphEdges) { break }
+        if (open[i].tag == "p") {
+          keep = i
+          break
+        }
+      }
+      if (tag in headings and keep > 1 and open[keep - 1].tag in headings) { keep -= 1 }
+    }
+    return keep
+  }
+  // Which of the elements open `</tag>` closes, or -1: one inside a table's cell closes nothing
+  // outside it.
+  internal fun closed(open : List<HtmlElement>, tag : string) : int {
+    for (i in open.size - 1 downTo 1) {
+      if (open[i].tag.lower() == tag) { return i }
+      if (open[i].tag in cells and !(tag in tableParts)) { return -1 }
+      if (open[i].tag == "table" and tag in tableParts) { return -1 }
+    }
+    return -1
+  }
+  internal const depth = deepest
+}
+
+private class HtmlOpenTag(val element : HtmlElement, val alone : bool, val end : int)
+
+private class HtmlReader(val s : string, val comments : bool) {
+  private val root = HtmlElement("#root")
+  private val open = [root]
+  // Those too deep to be opened, whose closing tags close nothing.
+  private val beside : List<string> = []
+  private var drawings = 0               // how many <svg> and <math> are open
+
+  fun read() : List<HtmlNode> {
+    var from = 0                         // where the text not yet taken begins
+    var i = s.indexOf('<')
+    while (i >= 0) {
+      val next = i + 1 < s.size ? s[i + 1] : ' '
+      var end = -1                       // after what is at i, if it is anything but text
+      if (next == '!' or next == '?') {
+        text(from, i)
+        end = passed(i)
+      } else if (next == '/') {
+        val gt = s.indexOf('>', i)
+        val name = gt < 0 ? "" : nameAt(i + 2)
+        if (name != "") {
+          text(from, i)
+          close(name.lower(), i, gt + 1)
+          end = gt + 1
+        }
+      } else if (next.isLetter()) {
+        val tag = openTag(i, drawings > 0)
+        if (tag != null) {
+          text(from, i)
+          end = begin(tag, i)
+        }
+      }
+      if (end >= 0) { from = end }
+      i = s.indexOf('<', end >= 0 ? end : i + 1)
+    }
+    text(from, s.size)
+    while (open.size > 1) { finish(s.size, s.size) }
+    return root.children
+  }
+
+  private fun text(from : int, to : int) {
+    if (from >= to) { return }
+    val node = HtmlText(HtmlEntities.decode(s[from ..< to]))
+    node.start = from
+    node.end = to
+    open.last().children.add(node)
+  }
+
+  // Past a comment, a <!DOCTYPE>, a CDATA section or a <?...>, whose text is what a drawing has in it.
+  private fun passed(i : int) : int {
+    if (starts("<!--", i)) {
+      val end = s.indexOf("-->", i + 4)
+      val to = end < 0 ? s.size : end + 3
+      if (comments) {
+        val node = HtmlComment(s[i + 4 ..< (end < 0 ? s.size : end)])
+        node.start = i
+        node.end = to
+        open.last().children.add(node)
+      }
+      return to
+    }
+    if (drawings > 0 and starts("<![CDATA[", i)) {
+      val end = s.indexOf("]]>", i + 9)
+      val to = end < 0 ? s.size : end
+      if (to > i + 9) {
+        val node = HtmlText(s[i + 9 ..< to])
+        node.start = i
+        node.end = end < 0 ? to : end + 3
+        open.last().children.add(node)
+      }
+      return end < 0 ? s.size : end + 3
+    }
+    val gt = s.indexOf('>', i)
+    return gt < 0 ? s.size : gt + 1
+  }
+  private fun starts(what : string, at : int) : bool => at + what.size <= s.size and s[at ..< at + what.size] == what
+
+  private fun nameAt(from : int) : string {
+    if (from >= s.size or !s[from].isLetter()) { return "" }
+    var i = from
+    while (i < s.size and !isEdge(s[i])) { i += 1 }
+    return s[from ..< i]
+  }
+  private fun isEdge(c : char) : bool => c.isWhitespace() or c == '>' or c == '/'
+
+  private fun close(name : string, at : int, end : int) {
+    val i = beside.lastIndexOf(name)
+    if (i >= 0) {
+      beside.removeAt(i)
+      return
+    }
+    val place = Html.closed(open, name)
+    if (place < 0) { return }
+    while (open.size > place + 1) { finish(at, at) }
+    finish(at, end)
+  }
+  private fun finish(at : int, end : int) {
+    val element = open.removeAt(open.size - 1)
+    element.closeStart = at
+    element.end = end
+    if (isDrawing(element)) { drawings -= 1 }
+    if (open.size < Html.depth) { beside.clear() }
+  }
+  private fun isDrawing(element : HtmlElement) : bool => element.tag == "svg" or element.tag == "math"
+
+  // Puts in what a tag opens, and says where reading goes on.
+  private fun begin(tag : HtmlOpenTag, at : int) : int {
+    val element = tag.element
+    if (drawings == 0) {
+      val keep = Html.kept(open, element.tag)
+      while (open.size > keep) { finish(at, at) }
+    }
+    element.start = at
+    element.openEnd = tag.end
+    open.last().children.add(element)
+    val rawness = Html.rawness(element.tag)
+    if (tag.alone or Html.isVoid(element.tag)) {
+      element.closeStart = tag.end
+      element.end = tag.end
+      return tag.end
+    }
+    if (rawness > 0) {
+      val close = closingOf(element.tag, tag.end)
+      val to = close < 0 ? s.size : close
+      if (to > tag.end) {
+        val inside = s[tag.end ..< to]
+        val node = HtmlText(rawness == 2 ? inside : HtmlEntities.decode(inside))
+        node.start = tag.end
+        node.end = to
+        element.children.add(node)
+      }
+      val gt = s.indexOf('>', to)
+      element.closeStart = to
+      element.end = gt < 0 ? s.size : gt + 1
+      return element.end
+    }
+    if (open.size > Html.depth) {
+      element.closeStart = tag.end
+      element.end = tag.end
+      beside.add(element.tag.lower())
+      return tag.end
+    }
+    open.add(element)
+    if (isDrawing(element)) { drawings += 1 }
+    return tag.end
+  }
+  private fun closingOf(tag : string, from : int) : int {
+    var i = s.indexOf("</", from)
+    while (i >= 0) {
+      if (nameAt(i + 2).lower() == tag) { return i }
+      i = s.indexOf("</", i + 2)
+    }
+    return -1
+  }
+
+  // The tag that opens at `at`, or null if the text ends within it. Names are in small letters
+  // unless `asWritten`.
+  fun openTag(at : int, asWritten : bool) : HtmlOpenTag? {
+    val written = nameAt(at + 1)
+    val name = asWritten ? written : written.lower()
+    val drawn = asWritten or name == "svg"
+    val attributes : Map<string, string> = {:}
+    var i = at + 1 + written.size
+    while (true) {
+      while (i < s.size and (s[i].isWhitespace() or (s[i] == '/' and !starts("/>", i)))) { i += 1 }
+      if (i >= s.size) { return null }
+      if (s[i] == '>') { return HtmlOpenTag(HtmlElement(name, attributes), false, i + 1) }
+      if (s[i] == '/') { return HtmlOpenTag(HtmlElement(name, attributes), true, i + 2) }
+      val first = i
+      i += 1                             // an = here is part of the name
+      while (i < s.size and !isEdge(s[i]) and s[i] != '=') { i += 1 }
+      val key = drawn ? s[first ..< i] : s[first ..< i].lower()
+      var after = i
+      while (after < s.size and s[after].isWhitespace()) { after += 1 }
+      var value = ""
+      if (after < s.size and s[after] == '=') {
+        i = after + 1
+        while (i < s.size and s[i].isWhitespace()) { i += 1 }
+        if (i >= s.size) { return null }
+        val quote = s[i]
+        if (quote == '"' or quote == '\'') {
+          val end = s.indexOf(quote, i + 1)
+          if (end < 0) { return null }
+          value = s[i + 1 ..< end]
+          i = end + 1
+        } else {
+          val begins = i
+          while (i < s.size and !s[i].isWhitespace() and s[i] != '>') { i += 1 }
+          value = s[begins ..< i]
+        }
+      }
+      if (!(key in attributes.keys)) { attributes[key] = HtmlEntities.decode(value, true) }
+    }
+  }
+}

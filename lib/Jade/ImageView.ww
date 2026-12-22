@@ -1,0 +1,487 @@
+// A picture as a widget: a document's <img>, shown at a size of its own, sized by its handles.
+// (JadeUI: image/JadeImageView.kt.)
+//
+//   imageView("map.png", width = 320, base = FilePath("docs"))
+//
+// Pressed, it shows a frame and eight handles; a handle dragged sizes it, its shape kept, and
+// onResize hears the size the user left it at. An animation plays while it is in view. A picture
+// that cannot be read leaves its room, with its alt text in it.
+
+// ---- Reading a picture from where a document says it is ----
+
+object PictureSource {
+  // The picture `src` names: a data: address, a file, or a path from `base`, the folder of the
+  // document it stands in. An Image, an Animation for a file of several frames, or an SvgPicture.
+  // An IOException, saying why, where there is none to be had; pictures on the web are not fetched.
+  fun load(src : string, base : FilePath? = null) : Image | Animation | SvgPicture throws IOException {
+    if (src[0 ..< Math.min(5, src.size)].lower() == "data:") { return fromData(src) }
+    val file = fileOf(src, base)
+    if (!file.isFile()) { throw IOException("there is no file $file") }
+    if (file.name.lower().endsWith(".svg")) { return drawingIn(file.readText()) }
+    return decoded(file.readBytes())
+  }
+
+  // The picture in a file's bytes, an animation where it has more frames than one.
+  fun decoded(data : Bytes) : Image | Animation throws IOException {
+    val format = ImageFormat.of(data)
+    if (format != ImageFormat.gif and format != ImageFormat.webp) { return Image.load(data) }
+    val all = Animation.load(data)
+    return all.frames.size > 1 ? all : all.frames[0].image
+  }
+
+  private fun fromData(src : string) : Image | Animation | SvgPicture throws IOException {
+    val comma = src.indexOf(',')
+    if (comma < 0) { throw IOException("a data: address has a comma before its data") }
+    val head = src[5 ..< comma].lower()
+    val body = src[comma + 1 ..]
+    var data = Bytes(0)
+    if (head.trimEnd().endsWith(";base64")) {
+      try {
+        data = Base64.decode(body.contains("%") ? decode(body).decodeToString() : body)
+      } catch (e : IllegalArgumentException) {
+        throw IOException("the data: address's Base64 cannot be read: ${e.message}")
+      }
+    } else {
+      data = decode(body)
+    }
+    return head.startsWith("image/svg") ? drawingIn(data.decodeToString()) : decoded(data)
+  }
+  private fun drawingIn(markup : string) : SvgPicture throws IOException {
+    val made = Svg.parse(markup)
+    if (made == null) { throw IOException("there is no SVG drawing in it") }
+    return made
+  }
+
+  // Where the file is. A name is looked for as it is written before its %20 and the like are read.
+  private fun fileOf(src : string, base : FilePath?) : FilePath throws IOException {
+    val colon = src.indexOf(':')
+    if (colon > 1) {
+      val scheme = src[0 ..< colon].lower()
+      if (scheme != "file") { throw IOException("pictures are read from files and data: addresses, not $scheme:") }
+      var path = src[colon + 1 ..]
+      if (path.startsWith("//")) {
+        path = path[2 ..]
+        if (path.startsWith("localhost/")) { path = path[9 ..] }
+      }
+      // file:///C:/pictures/a.png: the drive, without the slash before it.
+      if (path.size > 2 and path[0] == '/' and path[2] == ':') { path = path[1 ..] }
+      return FilePath(decode(path).decodeToString())
+    }
+    val raw = place(src, base)
+    if (!src.contains("%") or raw.isFile()) { return raw }
+    return place(decode(src).decodeToString(), base)
+  }
+  private fun place(path : string, base : FilePath?) : FilePath throws IOException {
+    val file = FilePath(path)
+    if (file.isAbsolute) { return file }
+    if (base == null) { throw IOException("$path is a relative path, and there is no folder to find it in") }
+    return FilePath(base, path)
+  }
+
+  // The bytes an address's text stands for: %41 an A, the rest as UTF-8.
+  private fun decode(text : string) : Bytes {
+    if (!text.contains("%")) { return text.toBytes() }
+    val from = text.toBytes()
+    val out : List<int> = []
+    var i = 0
+    while (i < from.size) {
+      val b = from[i].toInt()
+      val high = b == 0x25 and i + 2 < from.size ? hex(from[i + 1].toInt()) : -1
+      val low = high >= 0 ? hex(from[i + 2].toInt()) : -1
+      if (low >= 0) {
+        out.add(high * 16 + low)
+        i += 3
+      } else {
+        out.add(b)
+        i += 1
+      }
+    }
+    return Bytes(out)
+  }
+  private fun hex(c : int) : int {
+    if (c >= 0x30 and c <= 0x39) { return c - 0x30 }
+    val l = c | 0x20
+    return l >= 0x61 and l <= 0x66 ? l - 0x57 : -1
+  }
+}
+
+// ---- A picture drawn at any size ----
+
+// Where a picture is drawn much smaller than it is, one smooth step reads only a few of the pixels
+// each new one covers, and thin lines break up into dots. So halves of it are kept, each made once
+// from the one before, and it is drawn from the smallest that is still larger than what is wanted.
+internal class Shrunk(val image : Image) {
+  private val levels : List<Image> = [image]
+
+  // Drawn with its top left corner at (x, y), `across` and `down` units to one of its pixels.
+  fun draw(canvas : Canvas, x : float, y : float, across : float, down : float = across) {
+    val onScreen = Math.min(across, down) * canvas.deviceScaleX
+    var k = 0
+    while (onScreen * (1 << (k + 1)) <= 1.0 and level(k).width > 1 and level(k).height > 1) { k += 1 }
+    val most = Surface.largestSide()
+    while (level(k).width > most or level(k).height > most) { k += 1 }   // more than the card can hold
+    val from = level(k)
+    val s = (1 << k).toFloat()
+    // At twice its size and up its pixels are shown as they are.
+    val before = canvas.interpolation
+    if (onScreen >= 2.0) { canvas.interpolation = Interpolation.nearest }
+    canvas.drawPart(from, 0, 0, image.width / s, image.height / s, x, y, image.width * across, image.height * down)
+    canvas.interpolation = before
+  }
+
+  private fun level(k : int) : Image {
+    while (levels.size <= k) {
+      val from = levels[levels.size - 1]
+      val made = Image((from.width + 1) / 2, (from.height + 1) / 2)
+      Shrunk.halve(from, made, Rect(0, 0, made.width, made.height))
+      levels.add(made)
+    }
+    return levels[k]
+  }
+
+  // The picture changed in `area`: that part of each half made again.
+  fun changed(area : Rect) {
+    var l = area.x
+    var t = area.y
+    var r = area.x + area.width
+    var b = area.y + area.height
+    for (k in 1 ..< levels.size) {
+      l = l / 2
+      t = t / 2
+      r = Math.min((r + 1) / 2, levels[k].width)
+      b = Math.min((b + 1) / 2, levels[k].height)
+      if (r > l and b > t) { Shrunk.halve(levels[k - 1], levels[k], Rect(l, t, r - l, b - t)) }
+    }
+  }
+
+  static {
+    // The part `r` of `to`, half the size of `from`: each pixel the mean of the four it stands for,
+    // each weighed by its alpha. At an odd edge the last row or column counts twice.
+    internal fun halve(from : Image, to : Image, r : Rect) {
+      val x = r.x * 2
+      val y = r.y * 2
+      val w = Math.min(r.width * 2, from.width - x)
+      val h = Math.min(r.height * 2, from.height - y)
+      var part = from.crop(x, y, w, h)
+      if (w < r.width * 2 or h < r.height * 2) {
+        val even = Image(r.width * 2, r.height * 2)
+        val c = even.canvas()
+        c.interpolation = Interpolation.nearest
+        c.draw(part, 0, 0)
+        if (w < r.width * 2) { c.drawPart(part, w - 1, 0, 1, h, w, 0, 1, h) }
+        if (h < r.height * 2) { c.drawPart(even.crop(0, h - 1, r.width * 2, 1), 0, 0, r.width * 2, 1, 0, h, r.width * 2, 1) }
+        part = even
+      }
+      to.put(part.scaled(r.width, r.height), r.x, r.y)
+    }
+  }
+}
+
+// ---- An animation, playing ----
+
+// Which frame of an animation shows, and when the next does. What shows it says so each time it is
+// painted (shown), so that it moves on only while it is in view; `changed` is called at each new
+// frame.
+internal class Playing(val animation : Animation, private val changed : () -> unit) : Timed {
+  // The frame showing, from 0.
+  var frame = 0
+    private set
+  var paused = false
+    set(value) {
+      if (field == value) { return }
+      field = value
+      due = -1
+      if (!value and ended) {                      // played again after its end
+        ended = false
+        played = 0
+        frame = 0
+      }
+      changed()
+    }
+  // Its count of times played has come to its end.
+  var ended = false
+    private set
+  private var played = 0
+  private var due = -1
+  private var on = -1
+  // The frame showing, in a picture of the player's own that each frame is put into: the graphics
+  // card then holds one picture for an animation, however many frames it has.
+  private val screen : Shrunk = Shrunk(Image(animation.width, animation.height))
+
+  fun picture() : Shrunk {
+    if (on != frame) {
+      on = frame
+      screen.image.put(animation.frames[frame].image, 0, 0)
+      screen.changed(Rect(0, 0, animation.width, animation.height))
+    }
+    return screen
+  }
+
+  // How long a frame shows, in nanoseconds: browsers take a hundredth of a second or less, which
+  // many old GIFs say, to mean a tenth.
+  private fun delay() : int {
+    val ms = animation.frames[frame].delay.inWholeMilliseconds
+    return (ms <= 10 ? 100 : ms) * 1000000
+  }
+
+  fun shown() {
+    if (paused or ended or animation.frames.size < 2) { return }
+    if (due < 0) { due = Native.nanoTime() + delay() }
+    Jade.wakeAt(due, this)
+  }
+
+  override fun timeCame(now : int) {
+    if (paused or ended or due < 0) { return }
+    if (frame + 1 < animation.frames.size) {
+      frame += 1
+    } else {
+      played += 1
+      if (animation.loops > 0 and played >= animation.loops) {
+        ended = true
+        changed()
+        return
+      }
+      frame = 0
+    }
+    // In step with the frame before, unless it is long past (out of view, or slow to draw).
+    due = Math.max(due + delay(), now)
+    changed()
+  }
+
+  // One frame on, or back, and held there.
+  fun step(by : int) {
+    val n = animation.frames.size
+    paused = true
+    ended = false
+    frame = ((frame + by) % n + n) % n
+    changed()
+  }
+}
+
+// ---- The widget ----
+
+private const pad = 5
+private const handleSize = 8
+private const smallest = 24
+
+class ImageView : Content, FocusAware, FocusTarget, HeightForWidth, OverlayContent {
+  override var owner : Component? = null
+  // What it shows: the document's own words for it.
+  val src : string?
+  // Told the size the user sized it to, once they let go.
+  var onResize : (int, int) -> unit
+  // Told of a double click on it: a program shows it large.
+  var onActivate : (() -> unit)? = null
+  // What is written in its place when it cannot be shown.
+  var alt : string? = null
+    set(value) {
+      field = value
+      owner?.invalidate()
+    }
+  // No wider than the room it is given (CSS's max-width: 100%): a wider picture shrinks, its shape
+  // kept.
+  var fitToWidth = false
+    set(value) {
+      if (field != value) {
+        field = value
+        owner?.invalidateLayout()
+      }
+    }
+  // Why it could not be read; null when it was, or when there is no src.
+  val loadError : string?
+
+  // The size it is shown at: what a document writes as its width and height.
+  var width : int
+    private set
+  var height : int
+    private set
+
+  private val still : Shrunk?
+  private val playing : Playing?
+  private val drawing : SvgPicture?
+  private val drawn = SvgKept()
+
+  private var selected = false
+  // The handle held: which way it pulls, across and down; (0, 0) for none.
+  private var pullX = 0
+  private var pullY = 0
+  private var pressX = 0
+  private var pressY = 0
+  private var startW = 0
+  private var startH = 0
+  private var shownW = 0
+  private var shownH = 0
+
+  // `width` and `height` as the document gives them: with one, the other follows in the picture's
+  // shape; with neither (0) its own size. `base` is the folder a relative `src` is found in.
+  // `picture` is the picture itself where the program has read it already (kept once, however many
+  // places show it); `src` is then not read.
+  fun init(src : string?, width : int = 0, height : int = 0, onResize : (int, int) -> unit = { w, h -> }, base : FilePath? = null,
+           picture : Image | Animation | SvgPicture | null = null) {
+    this.src = src
+    this.onResize = onResize
+    var got : Image | Animation | SvgPicture | null = picture
+    var problem : string? = null
+    if (got == null and src != null and !src!!.isBlank()) {
+      try {
+        got = PictureSource.load(src!!.trim(), base)
+      } catch (e : IOException) {
+        problem = e.message
+      }
+    }
+    if (got is Image and (got.width == 0 or got.height == 0)) {
+      got = null
+      problem = "the picture has no pixels"
+    }
+    loadError = problem
+    still = got is Image ? Shrunk(got) : null
+    playing = got is Animation ? Playing(got) { owner?.invalidate() } : null
+    drawing = got is SvgPicture ? got : null
+    val w = still?.image?.width?.toFloat() ?: playing?.animation?.width?.toFloat() ?: drawing?.width ?: 160.0
+    val h = still?.image?.height?.toFloat() ?: playing?.animation?.height?.toFloat() ?: drawing?.height ?: 120.0
+    this.width = whole(width > 0 ? width.toFloat() : (height > 0 ? height * w / h : w))
+    this.height = whole(height > 0 ? height.toFloat() : (width > 0 ? width * h / w : h))
+  }
+  private fun whole(v : float) : int => Math.max(1, Math.round(v).toInt())
+
+  // Whether it is an animation that is playing, and may be stopped.
+  var paused : bool
+    get() => playing?.paused ?: false
+    set(value) {
+      val p = playing
+      if (p != null) { p!!.paused = value }
+    }
+  // The frame of an animation that shows, from 0.
+  val frame : int
+    get() => playing?.frame ?: 0
+
+  // ---- Its size ----
+
+  // How large it is in room `room` wide.
+  private fun shown(room : int) : Size {
+    val most = room - pad * 2
+    if (!fitToWidth or most <= 0 or width <= most) { return Size(width, height) }
+    return Size(most, whole(height.toFloat() * most / width))
+  }
+  override fun heightForWidth(width : int) : int => shown(width).height + pad * 2
+  override fun sizes() : Sizes {
+    val own = Size(width + pad * 2, height + pad * 2)
+    return Sizes(Size(Math.min(own.width, smallest + pad * 2), Math.min(own.height, smallest + pad * 2)), own, own)
+  }
+
+  // ---- Drawing ----
+
+  override fun paint(canvas : Canvas) {
+    val size = shown(canvas.width)
+    shownW = size.width
+    shownH = size.height
+    if (playing != null) { return }               // drawn over, as it moves (paintOverlay)
+    val picture = still
+    if (picture != null) {
+      draw(canvas, picture!!)
+    } else if (drawing != null) {
+      canvas.draw(drawn.image(drawing!!, shownW, shownH, canvas.deviceScaleX, {:}), pad, pad, shownW, shownH)
+    } else {
+      val box = canvas.clipped(pad, pad, shownW, shownH)
+      box.color = Color(0xEEEEEE)
+      box.fillRect(pad, pad, shownW, shownH)
+      box.color = Color.gray
+      val said = alt
+      box.drawString(said == null or said!!.isBlank() ? "[ image ]" : said!!, pad + 8, pad + 20)
+    }
+  }
+  private fun draw(canvas : Canvas, s : Shrunk) {
+    val picture = s.image
+    // Its own width and height apart: a document may stretch it.
+    s.draw(canvas.clipped(pad, pad, shownW, shownH), pad.toFloat(), pad.toFloat(), shownW.toFloat() / picture.width, shownH.toFloat() / picture.height)
+  }
+
+  // An animation's frame, asked for the next only where it can be seen; and the frame and handles.
+  override fun paintOverlay(canvas : Canvas) {
+    val p = playing
+    if (p != null) {
+      draw(canvas, p!!.picture())
+      if (!canvas.visibleBounds.isEmpty) { p!!.shown() }
+    }
+    if (!selected) { return }
+    canvas.color = Palette.selectBlue
+    canvas.drawRect(pad, pad, shownW, shownH)
+    for (at in handles()) {
+      canvas.color = Color.white
+      canvas.fillRect(at.x - handleSize / 2, at.y - handleSize / 2, handleSize, handleSize)
+      canvas.color = Palette.selectBlue
+      canvas.drawRect(at.x - handleSize / 2, at.y - handleSize / 2, handleSize, handleSize)
+    }
+  }
+
+  // The middles of the handles: the corners and the middles of the sides.
+  private fun handles() : List<Point> {
+    val out : List<Point> = []
+    for (y in -1 .. 1) {
+      for (x in -1 .. 1) { if (x != 0 or y != 0) { out.add(Point(pad + shownW * (x + 1) / 2, pad + shownH * (y + 1) / 2)) } }
+    }
+    return out
+  }
+
+  // ---- Events ----
+
+  override fun setFocused(focused : bool) {
+    if (selected == focused) { return }
+    if (!focused) { letGo() }
+    selected = focused
+    owner?.invalidate()
+  }
+
+  override fun onEvent(event : Event) {
+    if (event is Event.Click) {
+      if (!selected) {
+        selected = true
+        owner?.invalidate()
+      }
+      pullX = 0
+      pullY = 0
+      for (y in -1 .. 1) {
+        for (x in -1 .. 1) {
+          if (x == 0 and y == 0) { continue }
+          if (Math.abs(event.x - pad - shownW * (x + 1) / 2) <= handleSize and Math.abs(event.y - pad - shownH * (y + 1) / 2) <= handleSize) {
+            pullX = x
+            pullY = y
+          }
+        }
+      }
+      if (pullX != 0 or pullY != 0) {
+        pressX = event.x
+        pressY = event.y
+        startW = shownW
+        startH = shownH
+      } else if (event.clicks >= 2) {
+        val told = onActivate
+        if (told != null) { told!!() }
+      }
+    } else if (event is Event.Drag) {
+      if (pullX == 0 and pullY == 0) { return }
+      // A handle pulled away from the picture's middle makes it larger, whichever side it is on.
+      val by = pullX != 0 ? (startW + pullX * (event.x - pressX)).toFloat() / startW : (startH + pullY * (event.y - pressY)).toFloat() / startH
+      val scale = Math.max(by, smallest.toFloat() / Math.max(startW, startH))
+      sizeTo(whole(startW * scale), whole(startH * scale))
+    } else if (event is Event.Release) {
+      letGo()
+    }
+  }
+  private fun sizeTo(w : int, h : int) {
+    if (w == width and h == height) { return }
+    width = w
+    height = h
+    owner?.invalidateLayout()      // what is below it moves with its edge
+  }
+  private fun letGo() {
+    if (pullX == 0 and pullY == 0) { return }
+    pullX = 0
+    pullY = 0
+    if (width != startW or height != startH) { onResize(width, height) }
+  }
+}
+
+fun imageView(src : string?, width : int = 0, height : int = 0, onResize : (int, int) -> unit = { w, h -> }, base : FilePath? = null,
+              picture : Image | Animation | SvgPicture | null = null) : Component =>
+  Component(ImageView(src, width, height, onResize, base, picture))

@@ -30,7 +30,8 @@ class GridPane : Content, Container {
       owner?.invalidate()
     }
 
-  // A name for the grid, under which a layout written for it outside the program is found.
+  // A name for the grid, under which a layout written for it outside the program is found: with
+  // Jade.overrideRoot a folder, the file of that name there ending in .ovr (LayoutFiles.ww).
   var viewId : string? = null
     set(value) {
       field = value
@@ -107,11 +108,24 @@ class GridPane : Content, Container {
 
   fun isOccupied(row : int, col : int) : bool => occupied.contains(GridPane.key(row, col))
 
-  // A layout written for the grid outside the program takes the place of the one built
-  // here. (Those files are read from a later milestone on; until then there is none.)
-  fun invalidateOverride() {}
-  private fun effective() : ResolvedLayout => ResolvedLayout(cellList, insets, hgap, vgap)
-  internal fun effectiveComponents() : List<Component> => effective().cells.map { it.component }
+  // Has the file written for the grid read again at once: a file changed while the program runs
+  // is otherwise noticed when the grid is next laid out or painted, within half a second.
+  fun invalidateOverride() {
+    fromFile.forget()
+    owner?.invalidate()
+    Jade.requestLayout()
+  }
+  private val fromFile = LayoutFile(this)
+  private var placedBy : ResolvedLayout? = null     // the file's layout the cells were last placed by
+
+  // A layout written for the grid outside the program, which takes the place of the one built
+  // here; null where there is none. With `look` it is asked for afresh.
+  private fun written(look : bool) : ResolvedLayout? => fromFile.current(look) {
+    owner?.attachChildren()
+    owner?.invalidate()
+    Jade.requestLayout()
+  }
+  private fun effective(look : bool = true) : ResolvedLayout => written(look) ?: ResolvedLayout(cellList, insets, hgap, vgap)
 
   override fun sizes() : Sizes {
     val e = effective()
@@ -135,6 +149,7 @@ class GridPane : Content, Container {
 
   override fun paint(canvas : Canvas) {
     val e = effective()
+    if (written(false) !== placedBy) { layout(canvas.width, canvas.height) }    // the file has changed since
     for (cell in e.cells) {
       val comp = cell.component
       if (!comp.visible) { continue }
@@ -152,6 +167,7 @@ class GridPane : Content, Container {
   // Places every cell's component in a grid of this size.
   fun layout(width : int, height : int) {
     val e = effective()
+    placedBy = written(false)
     val nc = GridPane.numCols(e.cells)
     val nr = GridPane.numRows(e.cells)
     if (nc == 0 or nr == 0) { return }
@@ -170,14 +186,16 @@ class GridPane : Content, Container {
   // The component at a point: the last one added, if several overlap.
   // As a container (Component asks it).
   override fun layoutChildren(width : int, height : int) => layout(width, height)
-  override fun shownChildren() : List<Component> => cells.map { it.component }
+  override fun shownChildren() : List<Component> => effective(false).cells.map { it.component }
+  // The code's own, though the file may not place them all, and the file's.
+  override fun heldChildren() : List<Component> => cellList.map { it.component } + shownChildren()
   override fun childAtPoint(px : int, py : int) : PositionalChild? {
     val hit = childAt(px, py)
     return hit == null ? null : PositionalChild(hit, hit.bounds.x, hit.bounds.y)
   }
 
   fun childAt(x : int, y : int) : Component? {
-    val found = effective().cells.lastOrNull { it.component.visible and it.component.bounds.contains(x, y) }
+    val found = effective(false).cells.lastOrNull { it.component.visible and it.component.bounds.contains(x, y) }
     return found?.component
   }
 

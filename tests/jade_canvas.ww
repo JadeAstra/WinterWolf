@@ -289,6 +289,123 @@ sh.drawPart(stamp, 0, 0, 3, 6, 22, 3, 3, 6)
 val shp = sheet.toImage()
 println(shp[5, 5] == black, shp[14, 5] == black, shp[3, 3] == white, shp[23, 5] == black, shp[26, 5] == white, shp.crop(3, 3, 6, 6) == shp.crop(12, 3, 6, 6))   // expect: true true true true true true
 
+// -- One picture at many places --
+// Two parts across and two down: red, green, blue, yellow.
+val quarters = Image(6, 4)
+val qc = quarters.canvas()
+for ((i, color) in [Color.red, Color.green, Color.blue, Color.yellow].withIndex()) {
+  qc.color = color
+  qc.fillRect(i % 2 * 3, i / 2 * 2, 3, 2)
+}
+// Drawn one by one, and all at once: on the card, in memory, and in a part of a canvas; through a
+// turn, a stretch and a mode of laying over that has each kind of canvas do it another way.
+val placesX = [2, 10, 18, -1, 28, 40]
+val placesY = [2, 4, 2, 8, 9, 3]
+val which = [0, 1, 2, 3, 0, 1]
+fun together(c : Canvas, how : (Canvas) -> unit, once : bool) {
+  val part = c.sub(1, 1, 28, 18)
+  how(part)
+  if (once) {
+    part.drawEach(quarters, placesX, placesY)
+    part.drawEach(quarters, placesX, placesY, 6, 4, which, 2, 2)
+    part.drawEach(quarters, placesX, placesY, parts = which, partsAcross = 2, partsDown = 2, alpha = 0.5)
+    part.drawEach(quarters, placesX, placesY, 3, 3, [0, 1, 2, 3, 4, 5], 3, 2)
+  } else {
+    for (i in 0 ..< 6) { part.draw(quarters, placesX[i], placesY[i]) }
+    for (i in 0 ..< 6) { part.drawPart(quarters, which[i] % 2 * 3, which[i] / 2 * 2, 3, 2, placesX[i], placesY[i], 6, 4) }
+    for (i in 0 ..< 6) { part.drawPart(quarters, which[i] % 2 * 3, which[i] / 2 * 2, 3, 2, placesX[i], placesY[i], 3, 2, 0.5) }
+    for (i in 0 ..< 6) { part.drawPart(quarters, i % 3 * 2, i / 3 * 2, 2, 2, placesX[i], placesY[i], 3, 3) }
+  }
+}
+val ways : Map<string, (Canvas) -> unit> = {
+  "plain": { c -> }, "moved": { c -> c.translate(2, 3) }, "stretched": { c -> c.transform = Transform.scaling(2) },
+  "turned": { c -> c.rotate(0.5) }, "in squares": { c -> c.interpolation = Interpolation.nearest },
+  "clearing": { c -> c.composite = Composite.clear }
+}
+for ((name, how) in ways) {
+  val onCard = [true, false].map { once ->
+    val s = stage(30, 20)
+    together(s.canvas(), how, once)
+    s.toImage()
+  }
+  val inMemory = [true, false].map { once ->
+    val image = Image(30, 20, Color.white)
+    together(image.canvas(), how, once)
+    image
+  }
+  println(name, onCard[0] == onCard[1], inMemory[0] == inMemory[1], onCard[0] != stage(30, 20).toImage())
+}
+// expect: plain true true true
+// expect: moved true true true
+// expect: stretched true true true
+// expect: turned true true true
+// expect: in squares true true true
+// expect: clearing true true true
+// All the same size, wherever they fall between pixels; a surface does as well as an image; none is nothing.
+val between = Surface(20, 6, 1.5)
+val xc = between.canvas()
+xc.drawEach(Surface.of(Image(3, 3, Color.red)), [0, 5, 10.4, 15.7], [1, 1, 1, 1], 3, 3)
+xc.drawEach(quarters, [], [])
+val row = between.toImage()
+println((0 ..< 30).map { x -> row[x, 3].alpha == 255 ? "#" : "." }.join(""))   // expect: #####...#####...#####...#####.
+println(attempt { xc.drawEach(quarters, [1, 2], [1]) }, attempt { xc.drawEach(quarters, [1], [1], parts = [4], partsAcross = 2, partsDown = 2) },
+        attempt { xc.drawEach(quarters, [1], [1], parts = [-1]) })   // expect: 2 places across and 1 down part 4 of a picture of 2 by 2 part -1 of a picture of 1 by 1
+println(attempt { xc.drawEach(quarters, [1], [1], parts = [0, 0]) }, attempt { xc.drawEach(quarters, [1], [1], partsDown = 0) })   // expect: 2 parts for 1 places a picture has at least 1 part each way, not 1 by 0
+// Those outside the canvas are not sent to the card at all.
+xc.useForDrawing()
+Native.flush()
+val sent = Native.counters()[0]
+xc.drawEach(quarters, (0 ..< 1000).map { it * 10 - 500 }, (0 ..< 1000).map { 1 })
+Native.flush()
+println(Native.counters()[0] - sent)   // expect: 2
+
+// -- Magnified in squares --
+// At a whole number of pixels to one of its own the card's squares are memory's, wherever the part taken
+// begins and however solid it is drawn; between them only where the two are as near (M10, part five).
+val fine = Image(24, 16)
+fine.editPixels { p -> for (y in 0 ..< 16) { for (x in 0 ..< 24) { p[x, y] = Color(x * 10, y * 15, (x * y) & 255, x % 5 == 0 ? 0 : 255) } } }
+fun squares(c : Canvas, by : float) {
+  c.interpolation = Interpolation.nearest
+  c.drawPart(fine, 0, 0, 24, 16, 1, 2, 24 * by, 16 * by)
+  c.drawPart(fine, 5, 3, 7, 9, 50, 40, 7 * by, 9 * by, alpha = 0.5)
+}
+val apart : List<int> = []
+for (by in [1.0, 2.0, 3.0, 7.0]) {
+  val s = stage(180, 130)
+  squares(s.canvas(), by)
+  val image = Image(180, 130, Color.white)
+  squares(image.canvas(), by)
+  val got = s.toImage()
+  var n = 0
+  for (y in 0 ..< 130) {
+    for (x in 0 ..< 180) {
+      val a = got[x, y]
+      val b = image[x, y]
+      if (Math.max(Math.abs(a.red - b.red), Math.max(Math.abs(a.green - b.green), Math.abs(a.blue - b.blue))) > 1) { n += 1 }
+    }
+  }
+  apart.add(n)
+}
+println(apart)   // expect: [0, 0, 0, 0]
+// Turned, it is drawn in squares too.
+val spun = stage(60, 60)
+val spunCanvas = spun.canvas()
+spunCanvas.interpolation = Interpolation.nearest
+spunCanvas.translate(50, 5)
+spunCanvas.rotate(Math.pi / 2)
+val pairOf = Image(2, 1, Color.red)
+pairOf[1, 0] = Color.blue
+spunCanvas.draw(pairOf, 0, 0, 40, 20)
+val spunSeen = spun.toImage()
+println([Point(40, 10), Point(40, 24), Point(40, 26), Point(40, 40)].map { spunSeen[it.x, it.y] == Color.red ? "red" : (spunSeen[it.x, it.y] == Color.blue ? "blue" : "mixed") })   // expect: ["red", "red", "blue", "blue"]
+// A picture whose pixels are put in place (Image.put) is drawn as it now is, no more of it sent.
+val live = Image(64, 64, Color.white)
+val liveStage = stage(64, 64)
+liveStage.canvas().draw(live, 0, 0)
+live.put(Image(8, 8, Color.red), 10, 20)
+liveStage.canvas().draw(live, 0, 0)
+println(liveStage.toImage() == live)   // expect: true
+
 // -- Surfaces from images, to files, and their end --
 val from = Image(5, 4, Color(0x336699))
 from[1, 1] = Color(0x80FF0000, true)

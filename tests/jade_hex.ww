@@ -1,0 +1,410 @@
+// needs windows: it draws on the graphics card
+// The hex view (HexView): JadeUI's own tests, HexEditOverlayTest and JadeHexViewTest, with their
+// names, then the view's own: what JadeUI got wrong, each marked, and what it did not test.
+import Jade.*
+
+val failed = []
+var checks = 0
+fun same(what : string, got : any?, want : any?) {
+  checks += 1
+  if (!(got == want)) { failed.add("$what: got $got, wanted $want") }
+}
+fun yes(what : string, condition : bool) {
+  checks += 1
+  if (!condition) { failed.add(what) }
+}
+
+// A source that cannot be written, as a file is.
+class FixedSource(private val bytes : Bytes) : ByteSource {
+  override val length : int
+    get() => bytes.size
+  override fun byteAt(offset : int) : int => offset < 0 or offset >= bytes.size ? -1 : bytes[offset].toInt()
+}
+fun view(source : ByteSource, editable : bool = true, height : int = 120) : Component {
+  val c = Component(HexView(source, editable))
+  c.record(700, height)
+  return c
+}
+fun hexOf(c : Component) : HexView => c.content as HexView
+fun type(c : Component, text : string) {
+  for (letter in text) { c.dispatch(Event.KeyType(letter.toString())) }
+}
+fun press(c : Component, key : Key) { c.dispatch(Event.KeyPress(key)) }
+fun texts(c : Component, w : int, h : int) : List<DrawOp.Text> => c.record(w, h).filter { it is DrawOp.Text }.map { it as DrawOp.Text }
+
+// -- HexEditOverlayTest --
+
+fun anUnmutableSourceCanStillBeEdited() {
+  val c = view(FixedSource(Bytes([0x48, 0x65, 0x6C])))
+  type(c, "4A")
+  yes("the edit kept, though the source cannot be written", hexOf(c).hasUnsavedEdits())
+  same("and in the changed bytes", hexOf(c).changedBytes(), [0 to 0x4A])
+}
+anUnmutableSourceCanStillBeEdited()
+
+fun theSourceItselfIsNeverTouched() {
+  val source = FixedSource(Bytes([0x48, 0x65, 0x6C]))
+  type(view(source), "4A")
+  same("the file is written only by a save", source.byteAt(0), 0x48)
+}
+theSourceItselfIsNeverTouched()
+
+fun anEditThatRestoresTheOriginalValueDropsOutOfTheDiff() {
+  val c = view(FixedSource(Bytes([0x48, 0x65])))
+  type(c, "48")
+  same("nothing changed", hexOf(c).changedBytes(), [])
+  // JadeUI said there was something unsaved still.
+  yes("and nothing to save", !hexOf(c).hasUnsavedEdits())
+}
+anEditThatRestoresTheOriginalValueDropsOutOfTheDiff()
+
+fun savingClearsTheOverlaySoTheViewShowsTheFileAgain() {
+  val c = view(FixedSource(Bytes([0x48, 0x65])))
+  type(c, "4A")
+  yes("unsaved", hexOf(c).hasUnsavedEdits())
+  hexOf(c).markSaved()
+  yes("saved", !hexOf(c).hasUnsavedEdits())
+  same("nothing to write", hexOf(c).changedBytes(), [])
+}
+savingClearsTheOverlaySoTheViewShowsTheFileAgain()
+
+fun anInMemorySourceIsStillWrittenThrough() {
+  val source = InMemoryByteSource(Bytes(16))
+  type(view(source), "48")
+  same("the bytes in memory are changed", source.byteAt(0), 0x48)
+}
+anInMemorySourceIsStillWrittenThrough()
+
+fun onChangeFiresPerNibbleSoAHostCanMarkTheTabDirty() {
+  var told = 0
+  val c = Component(HexView(FixedSource(Bytes(16)), true) { told += 1 })
+  c.record(700, 120)
+  type(c, "48")
+  same("told of each digit", told, 2)
+}
+onChangeFiresPerNibbleSoAHostCanMarkTheTabDirty()
+
+fun aReadOnlyViewIgnoresTyping() {
+  val c = view(FixedSource(Bytes([0x48])), false)
+  type(c, "4")
+  yes("nothing typed", !hexOf(c).hasUnsavedEdits())
+}
+aReadOnlyViewIgnoresTyping()
+
+fun homeAndEndMoveTheCursorWhileEditing() {
+  val c = view(FixedSource(Bytes(16 * 40)))
+  press(c, Key.end)
+  same("End: the last byte", hexOf(c).cursorOffset, 16 * 40 - 1)
+  press(c, Key.home)
+  same("Home: the first", hexOf(c).cursorOffset, 0)
+}
+homeAndEndMoveTheCursorWhileEditing()
+
+fun homeAndEndOnlyScrollAReadOnlyView() {
+  val c = view(FixedSource(Bytes(16 * 40)), false)
+  press(c, Key.end)
+  yes("End scrolls", hexOf(c).firstVisibleRow > 0)
+  same("with no cursor to move", hexOf(c).cursorOffset, 0)
+}
+homeAndEndOnlyScrollAReadOnlyView()
+
+// -- JadeHexViewTest --
+
+fun rendersOffsetHexAndAsciiForFirstRow() {
+  val drawn = texts(hexView("Hello".toBytes()), 700, 60).map { it.text }
+  yes("the place: $drawn", drawn.contains("00000000"))
+  yes("the bytes: $drawn", drawn.any { it.startsWith("48 65 6C 6C 6F") })
+  yes("the characters: $drawn", drawn.any { it.startsWith("Hello") })
+}
+rendersOffsetHexAndAsciiForFirstRow()
+
+fun manyBytes() : Bytes {
+  val made = Bytes(16 * 100)
+  for (i in 0 ..< made.size) { made[i] = (i % 251).toByte() }
+  return made
+}
+fun onlyVisibleRowsArePainted() {
+  val places = texts(hexView(manyBytes()), 700, 80).filter { it.text.size == 8 and it.text.all { c -> "0123456789ABCDEF".contains(c) } }
+  yes("a few of the 100 rows: ${places.size}", places.size >= 1 and places.size <= 12)
+}
+onlyVisibleRowsArePainted()
+
+fun scrollbarDragScrollsToPosition() {
+  val c = view(InMemoryByteSource(Bytes(16 * 100)), false, 80)
+  c.dispatch(Event.Click(696, 74))               // on the bar, near its bottom
+  yes("moved down", hexOf(c).firstVisibleRow > 0)
+  c.dispatch(Event.Drag(696, 2))
+  same("dragged to the top", hexOf(c).firstVisibleRow, 0)
+  c.dispatch(Event.Release(696, 2))
+}
+scrollbarDragScrollsToPosition()
+
+fun editTypingHexDigitsWritesNibblesAndAdvances() {
+  val source = InMemoryByteSource(Bytes(16))
+  val c = view(source, true, 80)
+  type(c, "48")
+  same("the byte", source.byteAt(0), 0x48)
+  same("on to the next", hexOf(c).cursorOffset, 1)
+  type(c, "z")
+  same("what is no digit does nothing", hexOf(c).cursorOffset, 1)
+}
+editTypingHexDigitsWritesNibblesAndAdvances()
+
+fun clickPositionsCursorAndArrowsMoveIt() {
+  val c = view(InMemoryByteSource(Bytes(16 * 100)), true, 80)
+  c.dispatch(Event.Click(200, 5))
+  val start = hexOf(c).cursorOffset
+  yes("in the first row: $start", start >= 0 and start <= 15)
+  press(c, Key.right)
+  same("Right", hexOf(c).cursorOffset, start + 1)
+  for (i in 0 ..< 60) { press(c, Key.down) }
+  same("Down, sixty times", hexOf(c).cursorOffset, start + 1 + 60 * 16)
+  yes("the view follows", hexOf(c).firstVisibleRow > 0)
+}
+clickPositionsCursorAndArrowsMoveIt()
+
+// Where the pieces of row `row` are drawn: the bytes and the characters.
+fun columnsOf(c : Component, row : int) : List<DrawOp.Text> => texts(c, 700, 100).chunked(3)[row]
+fun clickingAsciiColumnSelectsCorrespondingByte() {
+  val c = view(InMemoryByteSource(Bytes(64)), true, 100)
+  val font = Font(Font.monospaced, 13)
+  val rowH = c.prefSize().height / 20
+  val x = columnsOf(c, 2)[2].x.toInt() + font.width("00000") + font.width("0") / 2
+  c.dispatch(Event.Click(x, 2 * rowH + rowH / 2))
+  same("character 5 of row 2", hexOf(c).cursorOffset, 2 * 16 + 5)
+}
+clickingAsciiColumnSelectsCorrespondingByte()
+
+fun wheelAndKeysScrollThroughRows() {
+  val c = view(InMemoryByteSource(Bytes(16 * 100)), false, 80)
+  val top = { hexOf(c).firstVisibleRow }
+  same("at the top", top(), 0)
+  c.dispatch(Event.Wheel(10, 10, 40))
+  yes("the wheel moves down", top() > 0)
+  press(c, Key.home)
+  same("Home", top(), 0)
+  press(c, Key.end)
+  val end = top()
+  yes("End", end > 0)
+  press(c, Key.up)
+  same("Up", top(), end - 1)
+  press(c, Key.down)
+  same("Down", top(), end)
+  press(c, Key.down)
+  same("no further", top(), end)
+}
+wheelAndKeysScrollThroughRows()
+
+fun byteDiffCapturesOnlyGenuinelyChangedBytes() {
+  val c = view(InMemoryByteSource("Hello".toBytes()), true, 80)
+  type(c, "4A")
+  hexOf(c).cursorOffset = 4
+  type(c, "6F")                                  // what it was
+  same("only the byte that differs", hexOf(c).changedBytes(), [0 to 0x4A])
+  hexOf(c).markSaved()
+  yes("saved", !hexOf(c).hasUnsavedEdits())
+}
+byteDiffCapturesOnlyGenuinelyChangedBytes()
+
+fun writeByteDiffRewritesOnlyChangedBytesOnDisk() {
+  val file = FilePath.createTempFile("hexdiff", ".bin")
+  file.writeBytes("Hello".toBytes())
+  val source = PagedFile(file)
+  val c = view(source)
+  type(c, "4A")
+  hexOf(c).cursorOffset = 2
+  type(c, "78")
+  same("two bytes written", writeByteDiff(file, hexOf(c).changedBytes()), 2)
+  same("and only those", file.readText(), "Jexlo")
+  // JadeUI's view went on showing the pages it had read before the save.
+  hexOf(c).markSaved()
+  yes("the view shows them, from the file", hexOf(c).visibleLines()[0].contains("4A 65 78 6C 6F"))
+  source.close()
+  file.delete()
+}
+writeByteDiffRewritesOnlyChangedBytesOnDisk()
+
+// -- The view's own --
+
+// JadeUI: another source was shown with the last one's edits over it, and could be scrolled past
+// its end.
+fun anotherSourceStartsAfresh() {
+  val c = view(FixedSource(Bytes(16 * 100)), true, 80)
+  press(c, Key.end)
+  type(c, "AB")
+  yes("far down", hexOf(c).firstVisibleRow > 0)
+  hexOf(c).source = FixedSource(Bytes([1, 2, 3]))
+  same("at the top", hexOf(c).firstVisibleRow, 0)
+  same("the cursor too", hexOf(c).cursorOffset, 0)
+  yes("nothing unsaved", !hexOf(c).hasUnsavedEdits())
+  same("its own bytes", hexOf(c).visibleLines(), ["00000000  " + "01 02 03".padEnd(49) + " ..."])
+}
+anotherSourceStartsAfresh()
+
+// JadeUI: a view whose rows were moved by the wheel or a key was not painted again until something
+// else asked for it, nor was a byte typed. Here the kept picture is what says so.
+fun whatMovesIsPaintedAgain() {
+  val c = hexView(manyBytes(), true)
+  var before = c.renderFrame(700, 90)
+  val changed = { what : string ->
+    val now = c.renderFrame(700, 90)
+    yes("painted again: $what", now != before)
+    before = now
+  }
+  same("the same with nothing done", c.renderFrame(700, 90) == before, true)
+  c.dispatch(Event.Wheel(10, 10, 40))
+  changed("the wheel")
+  c.dispatch(Event.Click(696, 80))
+  changed("the bar")
+  c.dispatch(Event.Release(696, 80))
+  press(c, Key.right)
+  changed("the cursor")
+  type(c, "f")
+  changed("a digit")
+  hexOf(c).markSaved()
+  changed("saved, the byte no longer red")
+  hexOf(c).editable = false
+  changed("no cursor when it cannot be edited")
+}
+whatMovesIsPaintedAgain()
+
+// A byte typed over is red in both places, and only it.
+fun whatIsTypedIsRed() {
+  val c = view(FixedSource("Hello".toBytes()), true, 80)
+  val red = Palette.fg(0xC02020)
+  same("nothing red to begin with", texts(c, 700, 80).filter { it.color == red }.size, 0)
+  hexOf(c).cursorOffset = 1
+  type(c, "4A")
+  same("the byte and its character", texts(c, 700, 80).filter { it.color == red }.map { it.text }, ["4A", "J"])
+  same("the rest beside it", texts(c, 700, 80).filter { it.color != red }.map { it.text }, ["00000000", "48", "H", "6C", "l", "6C", "l", "6F", "o"])
+}
+whatIsTypedIsRed()
+
+// The wheel's small turns add up, and at an end it is left for what the view is in.
+fun theWheelByWholeRows() {
+  val c = view(InMemoryByteSource(manyBytes()), false, 80)
+  for (i in 0 ..< 40) { c.dispatchWheel(Event.Wheel(10, 10, 1)) }
+  val slowly = hexOf(c).firstVisibleRow
+  press(c, Key.home)
+  c.dispatchWheel(Event.Wheel(10, 10, 40))
+  same("forty small turns as one of forty", slowly, hexOf(c).firstVisibleRow)
+  press(c, Key.home)
+  yes("at the top the wheel up is not used", !c.dispatchWheel(Event.Wheel(10, 10, -40)))
+  yes("down is", c.dispatchWheel(Event.Wheel(10, 10, 40)))
+  press(c, Key.end)
+  yes("at the bottom down is not", !c.dispatchWheel(Event.Wheel(10, 10, 40)))
+}
+theWheelByWholeRows()
+
+// Every byte is where it is clicked, in both places, the gap after the eighth included.
+fun everyByteIsFoundWhereItIsDrawn() {
+  val c = view(InMemoryByteSource(manyBytes()), true, 100)
+  val font = Font(Font.monospaced, 13)
+  val hexAt = columnsOf(c, 0)[1].x.toInt()
+  val textAt = columnsOf(c, 0)[2].x.toInt()
+  for (place in 0 ..< 16) {
+    val column = place * 3 + (place >= 8 ? 1 : 0)
+    c.dispatch(Event.Click(hexAt + font.width("0".repeat(column + 1)), 4))
+    same("byte $place by its digits", hexOf(c).cursorOffset, place)
+    hexOf(c).cursorOffset = 40
+    c.dispatch(Event.Click(textAt + font.width("0".repeat(place)) + 3, 4))
+    same("byte $place by its character", hexOf(c).cursorOffset, place)
+    hexOf(c).cursorOffset = 40
+  }
+  // The cursor's mark is over its digits and its character, the next digit's underline under it.
+  for (place in [0, 7, 8, 15]) {
+    hexOf(c).cursorOffset = place
+    val marks = c.record(700, 100).filter { it is DrawOp.Rect and it.fill and it.x > 0 and it.x < 690 }.map { it as DrawOp.Rect }
+    val column = place * 3 + (place >= 8 ? 1 : 0)
+    same("the mark on byte $place", marks.map { it.x }, [hexAt + font.width("0".repeat(column)), textAt + font.width("0".repeat(place)),
+                                                         hexAt + font.width("0".repeat(column)), textAt + font.width("0".repeat(place))])
+    same("byte $place is under its mark", hexOf(c).visibleLines()[0][10 + column ..< 12 + column], (place.toString(16).padStart(2, '0')).upper())
+    type(c, "1")
+    val half = c.record(700, 100).filter { it is DrawOp.Rect and it.fill and it.h == 2 }.map { it as DrawOp.Rect }
+    same("the second digit next in byte $place", half[0].x, hexAt + font.width("0".repeat(column + 1)))
+  }
+  hexOf(c).cursorOffset = 40
+  c.dispatch(Event.Click(10, 4))
+  same("a press on the place chooses nothing", hexOf(c).cursorOffset, 40)
+}
+everyByteIsFoundWhereItIsDrawn()
+
+// Up and down keep the column, stopping where there is no row to go to; pages too.
+fun theCursorKeepsItsColumn() {
+  val c = view(InMemoryByteSource(Bytes(16 * 50 + 4)), true, 80)
+  hexOf(c).cursorOffset = 9
+  press(c, Key.up)
+  same("Up in the first row stays", hexOf(c).cursorOffset, 9)
+  for (i in 0 ..< 30) { press(c, Key.pageDown) }
+  same("pages down to the last row with that column", hexOf(c).cursorOffset, 49 * 16 + 9)
+  press(c, Key.down)
+  same("the short last row has none there", hexOf(c).cursorOffset, 49 * 16 + 9)
+  for (i in 0 ..< 30) { press(c, Key.pageUp) }
+  same("and back up", hexOf(c).cursorOffset, 9)
+  press(c, Key.left)
+  same("Left", hexOf(c).cursorOffset, 8)
+}
+theCursorKeepsItsColumn()
+
+// No bytes, and bytes that cannot be read.
+class BrokenSource : ByteSource {
+  var broken = true
+  override val length : int
+    get() => 40
+  override fun byteAt(offset : int) : int throws IOException {
+    if (broken) { throw IOException("the drive is gone") }
+    return offset < 40 ? 0x41 : -1
+  }
+}
+fun nothingToShowAndNothingToRead() {
+  val none = hexView(Bytes(0), true)
+  same("no rows of no bytes", texts(none, 700, 80).size, 0)
+  none.dispatch(Event.Click(200, 5))
+  for (key in [Key.end, Key.down, Key.pageDown, Key.right, Key.home]) { press(none, key) }
+  type(none, "4")
+  same("no cursor to move", hexOf(none).cursorOffset, 0)
+  yes("nothing typed", !hexOf(none).hasUnsavedEdits())
+
+  val source = BrokenSource()
+  val c = view(source)
+  same("why it could not be read", hexOf(c).readError, "the drive is gone")
+  yes("its places say so", texts(c, 700, 80).any { it.text.startsWith("?? ??") })
+  type(c, "4")
+  yes("and take no typing", !hexOf(c).hasUnsavedEdits())
+  source.broken = false
+  yes("read again when it can be", texts(c, 700, 80).any { it.text.startsWith("41 41") })
+  same("with nothing wrong", hexOf(c).readError, null)
+}
+nothingToShowAndNothingToRead()
+
+// A place past 32 bits: more digits, and the thumb long enough to hold. Only what shows is read.
+class HugeSource : ByteSource {
+  var read = 0
+  override val length : int
+    get() => 40000000000
+  override fun byteAt(offset : int) : int {
+    read += 1
+    return offset % 256
+  }
+}
+fun aFileOfManyGigabytes() {
+  val source = HugeSource()
+  val c = view(source, true, 80)
+  press(c, Key.end)
+  same("the last byte", hexOf(c).cursorOffset, 39999999999)
+  val drawn = texts(c, 760, 80)
+  yes("its place in full: ${drawn.map { it.text }}", drawn.any { it.text == "9502F8FF0" })
+  same("room for it before the bytes", drawn[1].x - drawn[0].x, Font(Font.monospaced, 13).width("9502F8FF0  "))
+  val thumb = c.record(760, 80).first { it is DrawOp.RoundRect } as DrawOp.RoundRect
+  yes("a thumb that can be held: ${thumb.h}", thumb.h >= 14 and thumb.y + thumb.h <= 80)
+  source.read = 0
+  c.dispatch(Event.Click(756, 78))
+  c.dispatch(Event.Drag(756, 40))
+  texts(c, 760, 80)
+  yes("only what shows is read: ${source.read}", source.read < 500)
+  val middle = hexOf(c).firstVisibleRow
+  yes("half way down: $middle", middle > 1000000000 and middle < 1500000000)
+}
+aFileOfManyGigabytes()
+
+println("the hex view:", checks, "checks,", failed)   // expect: the hex view: 124 checks, []

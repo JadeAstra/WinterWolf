@@ -324,6 +324,7 @@ canvas, with the meanings they have in Java:
 | `drawString(line, x, y, from, to)` | a `LineLayout`, or the characters of a text from one up to another, where they stand in the whole |
 | `draw(picture, x, y)`, `draw(picture, x, y, w, h, alpha = 1.0)` | an `Image` or a `Surface`, at its size or scaled, as see-through as `alpha` |
 | `drawPart(picture, sx, sy, sw, sh, x, y, w, h)` | a part of one, given in its own pixels |
+| `drawEach(picture, xs, ys, w, h, parts, partsAcross, partsDown)` | one at every place of two lists, in one call: tens of thousands of markers or sprites in a few milliseconds; with `parts`, a part of a sheet at each |
 | `draw(shape)`, `fill(shape)` | a `Rect`, an `Oval`, an `Arc` or a `Line` |
 | `clearRect(x, y, w, h)` | makes pixels clear again |
 | `measure(text, font = this.font)` | a `TextMetrics`: `width`, `ascent`, `descent`, `height` |
@@ -402,8 +403,300 @@ Window(root, "Settings", 420, 220).show()
 | `table(columns, rows, editable) { row -> }` (`onEdit` is told of a cell changed), `tree(roots) { node -> }` | |
 | `tabs("One" to a, "Two" to b)`, `split(first, second)`, `scroll(child)` | |
 | `barChart(values, labels)`, `lineChart(series)`, `pieChart(values)`, `treemap(root)` | |
+| `codeView(source, lang)` | a text area with code coloured: `"winterwolf"`, `"python"`, `"javascript"`, `"kotlin"`, `"snippy"`, `"css"` |
+| `largeTextView(file)`, `hexView(source, editable)` | a file of any size, as lines and as bytes |
+| `mapView(points)` | a map to move round in and edit |
+| `mathView(formula)`, `mathBlock(lines) { line, text -> }` | mathematics, shown, and written line by line |
+| `svgView(markup)` | an SVG picture, its text there to be picked and copied |
+| `Component(SheetView(rows, columns))`, `Component(FormulaBar())` | a spreadsheet's grid, and the line that edits its cells' formulas |
 | `grid { }` | rows and cells, described above |
 
 `Dialogs` has the dialogs that ask for text, a choice, an image or a form (the file dialogs are in `Chrome.ww`); `screen(content, menuBar)` puts
 menus above a window's content. `examples/launcher.ww` shows nearly all of it in one window, and
 `examples/dialog_showcase.ww` every dialog.
+
+### Code
+
+`CodeView` is a `TextArea` whose text is coloured as code. An edit colours again only the lines it
+reaches, so a key typed in a file of 5,000 lines takes about 2 ms. `CodeHighlighter.toHtml(source,
+lang)` gives the same colours as HTML, and `tokenize` the pieces.
+
+A language is a few lines of data (a `.lang` file), so a user can add one:
+`CodeHighlighter.ensureLangFolder()` makes the folder `.jade/lang` in the user's own, with an example
+that says what can be written, and `CodeHighlighter.loadLangFolder()` reads what is there. A program
+adds its own with `CodeHighlighter.register(CodeHighlighter.parse(text)!!)`.
+
+### Files of any size
+
+`largeTextView(file)` shows a text file by lines, reading only those in view. Where its lines start is
+found off the main thread (3 GB a second from a file already in memory), and until that is done the view
+shows what it has. A `LargeTextView` made by itself shows nothing before `startIndexing()`, unless it was
+made with `eager = true`, which finds them all first. It keeps its file open until `close()`. `scrollToLine`, `showHit` and `highlightQuery` are for a program that
+searches. `HexView(source, editable)` shows any `ByteSource`, a file through `PagedFile(file)` or
+`Bytes`; what is typed is kept apart until `changedBytes()` is written.
+
+### A map
+
+```ww
+import Jade.*
+
+val map = MapView([MapPoint(120, 80, "Rivertown", ["biome" to "forest"]), MapPoint(260, 140, "Harrow", color = Color(0xCC2020))])
+map.shapes = [MapShape([0, 300, 300, 0], [0, 0, 200, 200], fill = Color(0xE4EEDC), label = "Winterhal")]
+map.editable = true
+map.onPointMoved = { point -> println("${point.label} is now at ${point.x}, ${point.y}") }
+Window(Component(map), "A map", 700, 500).show()
+```
+
+Places are in any measure, y downwards. A drag moves the map and the wheel zooms it; the pointer on a
+marker, a line or a region names it. With `editable`, markers, the corners of the chosen region and the
+region itself are dragged, a border two regions share moving in both, and the Draw button traces a new
+one (`onShapeCreated`). The program is told what was done and keeps the data: it gives the map new
+`points` and `shapes`, which leave it where it was being looked at.
+
+### Mathematics
+
+`mathView("a/b + sqrt(x_1^2)")` sets a formula as a book does: fractions stacked, powers raised, roots
+and brackets as tall as what they hold. It is written as for a calculator, not in LaTeX: `+ - * /`, `^`,
+`_`, comparisons, calls, `sqrt(...)`, rows in square brackets (`[[1, 2], [3, 4]]`) and Greek letters by
+name. What is no formula, or not one yet, is shown as its text.
+
+`MathBlock` holds lines of them, each edited where it stands. The program works them out: it is told of
+each edit (`onEdit`, and `onLinesChanged` for a line put in or taken out) and answers with
+`setResults(results, wrong, wrongNames)`, which puts a value after each line and marks in red what is
+wrong with one.
+
+### SVG pictures and icons
+
+```ww
+import Jade.*
+
+val markup = "<svg viewBox='0 0 200 100'><circle cx='50' cy='50' r='40' fill='var(--accent)'/><text x='100' y='55'>alpha</text></svg>"
+val view = svgView(markup)                          // a widget; a click or a drag picks text, Ctrl+C copies it
+val icon = Svg.render(markup, 48, 24)               // an Image
+val picture = Svg.parse(markup)!!                   // read once, for drawing often, at any size
+println(picture.width, picture.height)              // 200.0 100.0
+picture.draw(icon.canvas(), 48, 24, {"--accent": "crimson"})
+```
+
+What is drawn: shapes, paths, text and its `<tspan>`s, gradients, markers, `<use>` and `<symbol>`, clip
+paths, pictures inside as `data:`, one `<svg>` in another, and a `<style>` sheet. Not masks, filters,
+patterns, text along a path or animation; and no file or address that a picture names is read.
+`var(--fg)` and the like are what the program gives, or `Svg.defaults`. An `SvgView` is as tall as its
+picture at the width it has, up to the picture's own size.
+
+`ToolbarIcons` has icons for buttons in any colour, drawn sharp at any size: `newDoc`, `open`, `save`
+(with a cross, for what is not saved yet), `saveClean`, `table`, `image`, `math`, `script`, `chart`, `hex`
+and `toc`. `ToolbarIcons.render(markup, color, size, badge)` draws any other that is in `currentColor`,
+as those of [Lucide](https://lucide.dev), where these are from, are. (An image is so many pixels:
+ask for one of `size` times the window's scale.)
+
+### Pictures
+
+```ww
+import Jade.*
+
+val photo = Image.load("photo.jpg")
+val inPage = imageView("photo.jpg", width = 320, base = FilePath("pages"))   // in a document, sized by its handles
+val viewer = PictureViewer(PictureInfo("photo.jpg", photo, "JPEG", 482110, 1))
+val editor = PictureEditor(PictureEdit(photo))
+viewer.onEdit = { Window(editor.component, "photo.jpg", 1200, 800).show() }
+editor.onSave = { result, separate -> viewer.show(PictureInfo("photo.png", result.picture, "PNG", 0, 1)) }
+Window(viewer.component, "photo.jpg", 900, 700).show()
+```
+
+An `ImageView` shows a picture named by a path, a `file:` or a `data:` address (not one on the web), or
+one given to it: an `Image`, an `Animation`, which plays, or an `SvgPicture`. With one of `width` and
+`height` the other follows; `fitToWidth` keeps it inside its column; `alt` is written where it cannot be
+shown, and `loadError` says why. `onResize` hears the size its user pulled it to, `onActivate` a double
+click.
+
+A `PictureCanvas` is a picture to look at: the wheel, `+` and `-` zoom it, a drag pans it, `0` fits it,
+`1` shows it at its own size; from twice its size its pixels are squares, and clear ones show a
+chequerboard. An animation is stopped and started by Space, `,` and `.` stepping through its frames.
+`PictureViewer` puts buttons and a line about the picture round one; a button is there once the program
+has given what it does (`onStep`, `onCopy`, `onSaveAs`, `onEdit`).
+
+`PictureEditor` draws, erases, fills, crops, turns, sizes and adjusts; its lines, arrows, boxes, ellipses
+and texts stay markup, to be moved and changed later; Select lifts a part to be moved, sized and turned.
+It has layers, and an animation's frames below. Each tool shows exactly what it will do before the click.
+`onSave` is given an `EditResult`: the picture, and, where there is more to keep than one plain layer,
+`layers` and `layersText`, from which `PictureEdit.read(layersText, layers)` goes on where it was left.
+
+`PictureEdit` is the editor's work with no window, for a program that marks up or changes pictures itself:
+
+```ww
+import Jade.*
+
+val edit = PictureEdit(Image.load("map.png"))
+edit.addShape(MarkShape(MarkKind.arrow, [PicturePoint(20.0, 20.0), PicturePoint(180.0, 90.0)], Color.red, 4.0))
+edit.crop(Rect(0, 0, 400, 300))
+edit.undo()                                         // one step each; what a step changed is kept, not the whole picture
+edit.flattened().save("marked.png")
+```
+
+A tool of a program's own over a `PictureCanvas` is a `PictureTool`: it hears the pointer in the
+picture's own pixels, and shows what it would do as a `PicturePatch`, a part of the picture as it would
+look. A widget that shows something moving is a `Timed`, woken by `Jade.wakeAt(time, it)`.
+
+### Pictures among words
+
+A text can have pictures among its words, each one character of it (U+FFFC) for which the text's model keeps
+a tag: `model.setText("Take \u{FFFC} and go", ["<img src='key.png' height='14'>"])`, or
+`model.insertObject(tag)` at the caret. Deleting, undoing and copying take the tag along; text that is typed or
+pasted never brings one of its own. What a tag stands for is the program's to say, as an `InlineObjects`: a
+picture's own `size(tag)`, `paint(...)`, its file's `data(tag)` for the clipboard, and which tag a pasted one
+gets (`adopt`, `separate` for Paste Special, and `picture` for one from another program).
+
+```ww
+import Jade.*
+
+val key = Image(20, 10, Color(0xC09020))
+class Pictures : InlineObjects {
+  override fun size(tag : string) : Size? => Size(key.width, key.height)
+  override fun paint(canvas : Canvas, tag : string, x : int, y : int, w : int, h : int) { canvas.draw(key, x, y, w, h) }
+}
+val field = TextField(SharedTextModel())
+field.inlineObjects = Pictures()
+field.model.setText("Take \u{FFFC} and go", ["<img src='key.png' height='14'>"])
+Window(Component(field), "A field", 300, 60).show()
+```
+
+It shows as big as its tag's `width` and `height` say (one alone, in the picture's shape), else at its own size,
+and in a `TextField` or a `TextArea` no taller than the line. Without an `InlineObjects` it is a grey box.
+
+### Sheets and formulas
+
+`SheetView(rows, columns)` is a spreadsheet's grid: letters and numbers round it, cells chosen with the mouse
+and the keys, edited where they stand, copied, pasted, filled and moved. It holds what is shown and works
+nothing out: each edit goes to `onEdits`, and the program answers by putting cells back.
+
+```ww
+import Jade.*
+
+val prices = SheetView(rows = 6, columns = 3)
+prices.update {
+  prices.put(0, 0, SheetCell("Item", header = true))
+  prices.put(0, 1, SheetCell("Price", header = true))
+  prices.put(1, 0, "Rope")
+  prices.put(1, 1, SheetCell("12", align = SheetAlign.right))
+  prices.put(2, 1, SheetCell("12", source = "=sum(B2:B2)", align = SheetAlign.right))
+}
+prices.onEdits = { edits -> for (e in edits) { prices.put(e.cell.row, e.cell.column, e.text) } }
+prices.fitColumns = true
+Window(Component(prices), "Prices", 400, 220).show()
+```
+
+A cell is a `SheetCell`: its text, the `source` an edit shows in place of it (`"=sum(B2:B2)"` behind
+`"12"`), colours, bold, italic, underline, alignment, a heading's look, `readOnly` (worked out, nobody types
+in it), `locked` (a tab in its corner; the user unlocks it), a thicker border, an `error` told to
+`onErrorHover`, words drawn as code, text a search looks in, and the pictures among its words. A plain
+string is a cell of no more than its text. An edit keeps the cell's look and drops its error.
+
+How it looks is `theme` (a `SheetTheme`, with a dark one). `wrap` breaks long text onto more lines, the rows
+growing; `fitColumns` makes each column as wide as what is in it (at least 42, at most 336) and
+`stretchColumns` spreads the columns over the width it is given. `merges` joins cells into one,
+`hiddenRows` hides rows, `findText` marks the cells that hold it, `frozenRows` and `frozenColumns` keep
+the first ones in place (the rows over a page that scrolls, the columns over the sheet's own sideways
+movement), `conflicts` and `marks` outline cells, `linked` outlines what is chosen in blue, and `label`
+goes in the corner. With `headersAlways` false the letters and numbers show only while the pointer is
+over it or it is `active`, and its corners are rounded.
+
+The keys move as in any spreadsheet: arrows, with Shift to stretch and Ctrl to the end, Home and End,
+pages, Tab and Enter; what is typed starts an edit over the cell, F2 or a double press opens it to be
+changed. Enter, Tab and the arrows of a value typed over keep it and move on, Escape gives it up, and a
+cell left as it was is not written. Ctrl with a press adds cells, columns or rows to what is chosen.
+Delete empties what is chosen, in one call of `onEdits`. A column's or row's header, F2 on it, edits the
+rule the program keeps for that line (`onDefaultEdit`). Each change of the current cell is told to
+`onSelectionChange`, the end of a drag to `onSelectionDone`.
+
+A formula is edited with its references in colour and the cells they name outlined in the same colour,
+also while its cell is merely chosen. Where a reference can go (after `=`, an operator, a bracket or a
+comma), a press on a cell puts its name in, a drag a range, and the arrows point at the cell beside it,
+Shift stretching it; another press points again in place of the last, a key typed ends it.
+`insertReference` puts in one the program pointed at elsewhere (a cell of another sheet), and then
+`onPointArrow` has the arrows. `completer` completes names as they are typed, Ctrl+Space shows all.
+
+Copying writes tab-separated text, quoted where it must be; pasting tiles it over what is chosen, repeating
+it in part at the edges, each formula moved by `shiftFormula` as far as its own cell moved. With `onFill`,
+a handle at the corner of what is chosen fills down or across as far as it is drawn, as do Ctrl+D and
+Ctrl+R. With `onMove`, cells picked up by their border are moved, or copied with Ctrl, and a cut's paste
+is the same move, once; `onMoveIn` takes cells cut in another sheet. Merged and locked cells refuse a move
+and say why to `onRefused`. Escape puts down what is being dragged.
+
+Column and row borders in the headers are dragged to size them, a double press fits a column; the program
+is told on release (`onColumnResize`, `onRowResize`) and gives saved sizes back with `setSizes`. A sheet
+wider than its place moves sideways by Shift with the wheel, a sideways swipe, or the bar under it, and
+follows the current cell. A column of `listColumns` has a list of values (`listFor`) that opens under the
+cell. The right button's menu offers what the program has hooks for: merging, locking, inserting and
+removing lines, sorting, filtering, validating, freezing, regenerating. Pictures among a cell's words
+(`inlineObjects`, `insertObject`) grow its row, or shrink to fit one whose height was set, and leave the
+words their room.
+
+`FormulaBar` is the line above a sheet that edits the current cell's source, as Snips has it: the cell's
+name at the left (`setTarget`), the source with its references coloured, a part of its own for a cell's
+`#`-formatting (`split`, a `FormulaSplit`), what a cell inherits shown greyed until it is changed, and a
+`...` button for a larger editor (`onExpand`). It points at cells as the sheet does while it has the keys
+(`isPointing`, `insertReference`), shows the caret of the same text edited in its cell
+(`showMirrorCaret`), and tells `onInput`, `onCommit` and `onCancel`. `CellRefs` names cells and ranges
+(`nameOf`, `cellOf`, `columnName`) and finds the references in a formula with their colours.
+
+### HTML and CSS
+
+The pieces Jade's documents are made from, for a program that reads or changes pages:
+
+```ww
+import Jade.*
+
+val page = Html.parse("<style>.note { color: teal }</style><ul><li class=note>One<li>Two & three</ul>")
+println(Html.write(page.elements("ul")[0]))         // <ul><li class="note">One</li><li>Two &amp; three</li></ul>
+val sheet = DocTheme.stylesheet(Html.write(page))
+println(sheet.computed(CssElement("li", classes = ["note"]))["color"])      // teal
+```
+
+`Html` reads as a browser does what is left open, crossed or half written, and knows where in the
+source each piece was. `Css` gives an element's style: selectors by weight, `!important`, `@media`,
+`var()`, what is handed down. `CssValues` reads what a style says: lengths and `calc()`, margins,
+borders, gradients, shadows, the tracks of a grid. `CssCounters` numbers sections as `counter-increment`
+asks. `DocTheme.color` reads a colour as CSS writes it. `computed` takes, besides, what a browser gives an
+element before any rule (`defaults`), over what it takes from its parent and under every rule.
+
+A page shown, styled by nothing but its CSS, as a browser shows it:
+
+```ww
+val view = HtmlView("<h1>Notes</h1><p>See <a href='#two'>the second</a>.</p>", "h1 { color: teal } a:hover { color: red }")
+view.onLinkClick = { href -> println("go to $href") }
+Window(Component(view), "A page", 480, 360).show()
+```
+
+`HtmlView` lays its page out at the width it is given: blocks top to bottom, the margins between them
+collapsing as CSS has them, and the words in lines, broken where a word no longer fits, with `text-align`,
+`text-indent`, `line-height`, `white-space`, `letter-spacing` and `word-spacing`. Inline elements keep
+their backgrounds, borders and padding round their words; lines under, through and over text, shadows,
+emphasis marks and ruby are drawn; list items have their markers, numbered from `<ol start>` and an
+item's `value`, and `::before` and `::after` their content, with counters that begin again in a list in a
+list. A box draws its shadow, background, gradient, borders (rounded, dashed, dotted, double and carved)
+and outline. `:hover` holds for every element the pointer is in, and a link lights up whole; a click on a
+link (or on a block link's padding) calls `onLinkClick` with its `href`, and the pointer over one is a
+hand. `viewportWidth` is the width `@media` asks about, the window's; `targetId` the element `:target`
+holds for; `ancestors` the elements round the view in its page, which its root matches and takes its style
+through. A view can be given a tree already read and a sheet already read, `HtmlView(tree, sheet)`, as the
+views of one page share theirs, and a tree whose root is an `Html.fragment` lays its children out as if
+in what is round it. `topOf(id, width)` is where an element begins. Floats, inline blocks, flex, grid,
+tables, absolute positions and clipping are still to come: until then such an element is laid out as a
+block.
+
+### Windows laid out by a file
+
+With `Jade.overrideRoot = FilePath("layouts")` set before the windows are made, a grid named
+`grid("login") { ... }` is laid out by `layouts/login.ovr`, if there is one, in place of the program:
+
+```xml
+<view id="login" insets="8" hgap="6">
+  <row><cell><ref id="name" prefw="200"/></cell><cell><ref id="ok"/></cell></row>
+  <row><cell colspan="2" anchor="w"><label>As on your card</label></cell></row>
+</view>
+```
+
+A line `export` in the folder's `commands` file writes one for every named grid when the program is next
+started, saying what the code does, to begin from; `check` notes in each what is wrong with it. A file
+that cannot be read changes nothing.

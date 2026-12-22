@@ -1,0 +1,135 @@
+// What a sheet is made of: its cells and how they look, the colours of the whole, and what it tells the
+// program that owns the values. (JadeUI: sheet/JadeSheet.kt.)
+
+// How a cell's text stands in it.
+enum SheetAlign { left, center, right }
+
+// What a press on a header chooses: columns, rows, or the corner's whole table.
+enum SheetScope { column, row, table }
+
+// One cell. A plain one is only its text; a program that works formulas out gives what the cell comes to
+// as `text` and the formula as `source`, which is what editing it shows.
+data SheetCell(
+  val text : string = "",
+  // What an edit in place shows and keeps, where it is not the text: "=1+2" behind "3".
+  val source : string? = null,
+  val background : Color? = null,
+  val foreground : Color? = null,
+  val bold : bool = false,
+  val italic : bool = false,
+  val underline : bool = false,
+  val align : SheetAlign = SheetAlign.left,
+  // A heading within the sheet: bold, on the theme's heading colour.
+  val header : bool = false,
+  // Worked out by the program, so that nobody can type in it.
+  val readOnly : bool = false,
+  // Kept from being changed by the user, who can unlock it: shown by a tab in its corner.
+  val locked : bool = false,
+  // How thick its border is; 1 is the ordinary grid line.
+  val border : int = 1,
+  // Why its formula failed, told to onErrorHover while the pointer is on it.
+  val error : string? = null,
+  // Words of the text that are code, each drawn on a chip.
+  val codeWords : view List<string> = [],
+  // More that a search looks in, and that is not shown.
+  val findText : string? = null,
+  // The tags of the pictures among the text, one for each object character in it.
+  val objects : view List<string> = []) {
+
+  // Whether it is no more than its text, and whether it is nothing at all.
+  val isPlain : bool
+    get() => source == null and background == null and foreground == null and !bold and !italic and !underline and align == SheetAlign.left and
+      !header and !readOnly and !locked and border == 1 and error == null and codeWords.isEmpty() and findText == null and objects.isEmpty()
+  val isEmpty : bool
+    get() => text == "" and isPlain
+  // What an edit of it shows.
+  val editable : string
+    get() => source ?: text
+  // Whether an edit of it is refused.
+  val refusesEdits : bool
+    get() => readOnly or locked
+
+  // Whether `query` is in it, in small letters or capitals: in its text, its formula, or what else a
+  // search looks in. A program that counts what a search finds goes by this too.
+  view fun matches(query : string) : bool =>
+    query != "" and (text.contains(query, ignoreCase = true) or source?.contains(query, ignoreCase = true) == true or findText?.contains(query, ignoreCase = true) == true)
+}
+
+// Cells outlined in a colour: what a formula edited somewhere else names here.
+data SheetMark(val cells : CellRange, val color : Color)
+
+// Another editor's text shown in the current cell as it is typed there: a formula bar's, with its caret
+// and the other end of its selection. `caretVisible` lets the caret blink in step with the other one.
+data SheetPreview(val text : string, val caret : int? = null, val anchor : int? = null, val caretVisible : bool = true)
+
+// A cell's new text, with the tags of the pictures in it. A paste says which cell of what was pasted it
+// came from, counted from that block's own first cell.
+data SheetEdit(val cell : CellAt, val text : string, val objects : view List<string> = [], val pastedFrom : CellAt? = null)
+
+// Cells to be moved, or copied, so that the first of them is at `to`. `cut` where they were cut: they are
+// empty already, and the program kept what they were when onCut told it.
+data SheetMove(val from : CellRange, val to : CellAt, val copy : bool = false, val cut : bool = false)
+
+// What was copied: the rows and columns the cells are in, which leave out those between where cells
+// here and there were chosen, and the text on the clipboard.
+data SheetCopy(val rows : view List<int>, val columns : view List<int>, val text : string)
+
+// The colours and measures of a sheet, which a document sets from its own styles. The same in the dark
+// theme: a sheet is a document's page, not the program's furniture.
+data SheetTheme(
+  val cellBackground : Color = Color.white,
+  val cellText : Color = Color(0x1A2420),
+  val gridLine : Color = Color(0xD5DDD9),
+  // The letters over the columns and the numbers beside the rows.
+  val headerBackground : Color = Color(0xECECEC),
+  val headerText : Color = Color(0x5B6B64),
+  // A heading cell of the sheet's own (SheetCell.header).
+  val headingBackground : Color = Color(0xF5F7F9),
+  val font : Font = Font(Font.sansSerif, 12),
+  // The room round a cell's text, on each side.
+  val padding : int = 4,
+  // Behind a word of code.
+  val codeBackground : Color = Color(0xF0F0F2)) {
+  // Whether its page is dark, so that what is laid over it has to let light text show through.
+  val isDark : bool
+    get() => 0.299 * cellBackground.red + 0.587 * cellBackground.green + 0.114 * cellBackground.blue < 128
+}
+
+// The cells of a sheet, a list for each row that has any: a plain cell is only its string.
+internal class SheetStore {
+  private val rows : List<List<any?>?> = []
+
+  view fun at(row : int, column : int) : SheetCell {
+    val held = heldAt(row, column)
+    return held == null ? blankCell : held is SheetCell ? held : SheetCell(held as string)
+  }
+  view fun textAt(row : int, column : int) : string {
+    val held = heldAt(row, column)
+    return held == null ? "" : held is SheetCell ? held.text : held as string
+  }
+  // The cell where it is more than its text, else null.
+  view fun styledAt(row : int, column : int) : SheetCell? {
+    val held = heldAt(row, column)
+    return held is SheetCell ? held : null
+  }
+  private view fun heldAt(row : int, column : int) : any? {
+    val line = row >= 0 and row < rows.size ? rows[row] : null
+    return line != null and column >= 0 and column < line.size ? line[column] : null
+  }
+
+  fun put(row : int, column : int, cell : SheetCell | string) {
+    val held : any? = cell is string ? (cell == "" ? null : cell) : cell.isPlain ? (cell.text == "" ? null : cell.text) : cell
+    if (row < 0 or column < 0) { return }
+    if (held == null and heldAt(row, column) == null) { return }
+    while (rows.size <= row) { rows.add(null) }
+    var line = rows[row]
+    if (line == null) {
+      line = []
+      rows[row] = line
+    }
+    while (line!!.size <= column) { line!!.add(null) }
+    line!![column] = held
+  }
+  fun clear() { rows.clear() }
+}
+private val blankCell = SheetCell()

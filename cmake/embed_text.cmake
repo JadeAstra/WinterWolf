@@ -1,5 +1,6 @@
 # Turns a text file into a C++ file holding its text, as a string of one name in namespace ww, for
-# what every ww, and every program ww builds, carries inside itself (LICENSE-Unicode.txt).
+# what every ww, and every program ww builds, carries inside itself (LICENSE-Unicode.txt,
+# LICENSE-Lucide.txt).
 #   cmake -DOUT=<file.cpp> -DFILE=<file.txt> -DNAME=<kName> -P embed_text.cmake
 cmake_minimum_required(VERSION 3.20)
 

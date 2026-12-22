@@ -1,0 +1,550 @@
+// A picture to look at: zoomed, panned, stepped through (PictureCanvas), and the viewer round it, with
+// its buttons and the line that says what the picture is (PictureViewer). An editor uses the same
+// canvas, with a tool that takes the pointer (PictureTool). (JadeUI: image/JadePictureViewer.kt.)
+//
+//   val viewer = PictureViewer(PictureInfo("map.png", Image.load("map.png"), "PNG", 48211, 2))
+//   Window(viewer.component, "map.png", 900, 700).show()
+
+// What a viewer shows of a picture: its name, the picture (an Image, or an Animation, which plays), its
+// file's type ("PNG"), its size in bytes, and how many places in its document use it.
+class PictureInfo(val name : string, val picture : Image | Animation, val type : string, val bytes : int, val uses : int) {
+  val width : int
+    get() => picture is Image ? (picture as Image).width : (picture as Animation).width
+  val height : int
+    get() => picture is Image ? (picture as Image).height : (picture as Animation).height
+}
+
+// A part of a picture as it is to look: its pixels, and where in the picture its top left corner goes.
+class PicturePatch(val image : Image, val x : int, val y : int)
+
+// What an editor does with the pointer over a PictureCanvas (draw, choose, take a colour), in the
+// picture's own pixels. A press it takes (true) is its until the button is let go; one it leaves pans
+// the picture.
+interface PictureTool {
+  fun press(x : float, y : float, clicks : int, shift : bool) : bool
+  fun drag(x : float, y : float, shift : bool) {}
+  fun release(x : float, y : float) {}
+  // The pointer over the picture with no button held; and once it has left it.
+  fun hover(x : float, y : float) {}
+  fun left() {}
+  // What the tool would do, as pixels: a part of the picture as it will look, shown in the picture's
+  // place, so what is seen before is what is done, pixel for pixel. The same patch while nothing
+  // changes; null for none.
+  fun patch() : PicturePatch? => null
+  // The tool's guides drawn over the picture: outlines, handles, a loupe. The canvas is in the
+  // picture's own pixels, `zoom` of the view's to each (1 / zoom is one unit of the view), and clipped
+  // to the picture. What the tool does to the picture is its patch.
+  fun preview(canvas : Canvas, zoom : float) {}
+  // A key while the picture has the keyboard; true when it was used.
+  fun key(event : Event) : bool => false
+  fun cursor(x : float, y : float) : CursorKind => CursorKind.default
+}
+
+private const pad = 12              // left round a fitted picture
+private const check = 8             // a square of the chequerboard, in units
+private const minZoom = 0.02
+private const maxZoom = 32.0
+private val stops : List<float> = [0.02, 0.05, 0.1, 0.125, 0.25, 0.333, 0.5, 0.667, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 24.0, 32.0]
+private val backdrop = Color(0x3A3D40)
+private val squares : Image = makeSquares()
+private const squaresSide = 64      // of the picture of the chequerboard, a pixel to a square
+
+private fun makeSquares() : Image {
+  val made = Image(squaresSide, squaresSide, Color.white)
+  made.editPixels { grid ->
+    for (y in 0 ..< grid.height) {
+      for (x in 0 ..< grid.width) { if ((x + y) % 2 == 0) { grid[x, y] = Color(0xCCCCCC) } }
+    }
+  }
+  return made
+}
+
+// A picture zoomed (the wheel, towards the pointer; + and -; 0 for the whole of it, 1 for its own size)
+// and panned by dragging it. Fitted, a large picture shows whole and a small one at its own size; a
+// double click goes between fitted and its own size there. Left and Right ask for the picture before
+// or after (onStep). An animation plays while it is in view: Space stops it and starts it, and the
+// comma and the full stop show the frame before and the frame after.
+class PictureCanvas : Content, OverlayContent, WheelTarget, DragTarget, FocusTarget, CursorProvider {
+  override var owner : Component? = null
+  // Told when the zoom changes, and when another frame shows.
+  var onZoom : () -> unit = {}
+  // Told of Left (-1) and Right (1).
+  var onStep : (int) -> unit = { by -> }
+  // What the pointer does when an editor is using it; null pans and zooms only.
+  var tool : PictureTool? = null
+    set(value) {
+      field = value
+      toolHeld = false
+      showPatch(null)
+      owner?.invalidate()
+    }
+
+  private var still : Image
+  private var playing : Playing? = null
+  // What is drawn: the picture, or, once a tool has shown a patch, a copy of it with the patch in it.
+  private var shown : Shrunk
+  private var patchOn : PicturePatch? = null
+
+  // Whether the picture is fitted to the view; else it is at `zoom`, panned.
+  var fit = true
+    private set
+  private var zoomed = 1.0
+  private var offX = 0.0            // the picture's left in the view when it is not centred
+  private var offY = 0.0
+  private var w = 0
+  private var h = 0
+  private var toolHeld = false
+  // The pan under way: where the pointer was pressed, and where the picture was.
+  private var panning = false
+  private var pressX = 0
+  private var pressY = 0
+  private var fromX = 0
+  private var fromY = 0
+
+  fun init(picture : Image | Animation) {
+    still = Image(1, 1)
+    shown = Shrunk(still)
+    take(picture)
+  }
+  private fun take(picture : Image | Animation) {
+    if (picture is Animation) {
+      playing = Playing(picture) {
+        onZoom()
+        owner?.invalidate()
+      }
+      still = picture.frames[0].image
+    } else {
+      playing = null
+      still = picture as Image
+    }
+    shown = Shrunk(still)
+    patchOn = null
+  }
+
+  // The picture shown, or an animation's frame showing. Another picture is shown fitted.
+  val image : view Image
+    get() {
+      val p = playing
+      return p == null ? still : p!!.animation.frames[p!!.frame].image
+    }
+  fun show(picture : Image | Animation) {
+    take(picture)
+    fit = true
+    changed()
+  }
+  // Shows `img` in the picture's place, zoom and pan kept: an edit of the same picture. `area` is the
+  // part of it that changed, where the picture shown is the same one changed in place, or one that
+  // differs from it only there; the whole when it is null. A picture of another size keeps the zoom,
+  // and is kept inside the view.
+  fun showEdited(img : Image, area : Rect? = null) {
+    showPatch(null)
+    val resized = img.width != still.width or img.height != still.height
+    playing = null
+    val own = shown.image !== still
+    if (area != null and !resized and (own or img === still)) {
+      if (!area!!.isEmpty) {
+        if (own) { shown.image.put(img.crop(area!!.x, area!!.y, area!!.width, area!!.height), area!!.x, area!!.y) }
+        shown.changed(area!!)
+      }
+    } else {
+      shown = Shrunk(img)
+    }
+    still = img
+    if (resized and !fit) { clampPan() }
+    owner?.invalidate()
+  }
+
+  // The tool's patch in place of the one before it, which goes back to what the picture is there.
+  private fun showPatch(patch : PicturePatch?) {
+    if (patch === patchOn) { return }
+    val old = patchOn
+    if (old != null and !(patch != null and Rect(patch!!.x, patch!!.y, patch!!.image.width, patch!!.image.height).contains(Rect(old.x, old.y, old.image.width, old.image.height)))) {
+      val area = Rect(old.x, old.y, old.image.width, old.image.height).intersection(Rect(0, 0, still.width, still.height))
+      shown.image.put(still.crop(area.x, area.y, area.width, area.height), area.x, area.y)
+      shown.changed(area)
+    }
+    patchOn = patch
+    if (patch == null) { return }
+    if (shown.image === still) { shown = Shrunk(still.copy()) }
+    val area = Rect(patch!!.x, patch!!.y, patch!!.image.width, patch!!.image.height).intersection(Rect(0, 0, still.width, still.height))
+    if (area.isEmpty) { return }
+    shown.image.put(patch!!.image, patch!!.x, patch!!.y)
+    shown.changed(area)
+  }
+
+  // ---- An animation ----
+
+  // Whether what is shown is an animation; whether it is stopped; which frame shows, from 0, and how
+  // many it has.
+  val animated : bool
+    get() => playing != null
+  var paused : bool
+    get() => playing == null or playing!!.paused or playing!!.ended
+    set(value) {
+      val p = playing
+      if (p == null) { return }
+      if (!value and p!!.ended) { p!!.paused = true }     // played again from its start
+      p!!.paused = value
+    }
+  val frame : int
+    get() => playing?.frame ?: 0
+  val frameCount : int
+    get() => playing?.animation?.frames?.size ?: 1
+  // Shows the frame `by` after this one, or before it, and stops there.
+  fun stepFrame(by : int) { playing?.step(by) }
+
+  // ---- Where the picture is ----
+
+  // The scale it is drawn at: when fitted, its own or less, so that it is whole; else the one zoomed to.
+  val zoom : float
+    get() => fit ? fitZoom() : zoomed
+  private fun fitZoom() : float {
+    if (w <= 0 or h <= 0) { return 1.0 }
+    return Math.max(minZoom, Math.min(1.0, Math.min((w - pad * 2).toFloat() / still.width, (h - pad * 2).toFloat() / still.height)))
+  }
+  // Where it is drawn, in the view.
+  fun pictureRect() : Rect {
+    val z = zoom
+    val sw = still.width * z
+    val sh = still.height * z
+    val x = sw <= w or fit ? (w - sw) / 2 : offX
+    val y = sh <= h or fit ? (h - sh) / 2 : offY
+    return Rect(Math.round(x).toInt(), Math.round(y).toInt(), Math.round(sw).toInt(), Math.round(sh).toInt())
+  }
+  // A place in the view as a place in the picture, in its pixels, and the other way.
+  fun toPicture(vx : int, vy : int) : Pair<float, float> {
+    val r = pictureRect()
+    val z = zoom
+    return Pair((vx - r.x) / z, (vy - r.y) / z)
+  }
+  fun toView(px : float, py : float) : Point {
+    val r = pictureRect()
+    val z = zoom
+    return Point(Math.round(r.x + px * z).toInt(), Math.round(r.y + py * z).toInt())
+  }
+
+  // Zooms to `z`, the picture's place under (ax, ay) of the view staying there; its middle when they
+  // are not given.
+  fun zoomTo(z : float, ax : int? = null, ay : int? = null) {
+    val x = ax ?: w / 2
+    val y = ay ?: h / 2
+    val r = pictureRect()
+    val old = zoom
+    val px = (x - r.x) / old
+    val py = (y - r.y) / old
+    zoomed = z.coerceIn(minZoom, maxZoom)
+    fit = false
+    offX = x - px * zoomed
+    offY = y - py * zoomed
+    clampPan()
+    changed()
+  }
+  // One step in, or with `by` below 0 out. The steps stop at the round scales (50%, 100%, 200%), so
+  // that its own size is always one on the way.
+  fun zoomStep(by : int, ax : int? = null, ay : int? = null) {
+    val z = zoom
+    zoomTo(by > 0 ? stops.firstOrNull { it > z * 1.01 } ?: maxZoom : stops.lastOrNull { it < z / 1.01 } ?: minZoom, ax, ay)
+  }
+  fun fitToView() {
+    fit = true
+    changed()
+  }
+  private fun clampPan() {
+    val sw = still.width * zoomed
+    val sh = still.height * zoomed
+    offX = sw <= w ? (w - sw) / 2 : offX.coerceIn(w - sw, 0.0)
+    offY = sh <= h ? (h - sh) / 2 : offY.coerceIn(h - sh, 0.0)
+  }
+  private fun changed() {
+    onZoom()
+    owner?.invalidate()
+  }
+
+  // ---- Drawing ----
+
+  override fun sizes() : Sizes => Sizes(Size(120, 90), Size(640, 480), Size(int.maxValue, int.maxValue))
+
+  override fun paint(canvas : Canvas) {
+    if (w != canvas.width or h != canvas.height) {
+      val before = zoom
+      w = canvas.width
+      h = canvas.height
+      if (!fit) { clampPan() }
+      if (zoom != before) { onZoom() }
+    }
+    canvas.color = backdrop
+    canvas.fillRect(0, 0, w, h)
+  }
+
+  // The picture over its chequerboard, whose squares show through where it is clear; then the guides.
+  override fun paintOverlay(canvas : Canvas) {
+    if (w <= 0 or h <= 0) { return }
+    val t = tool
+    if (t != null) { showPatch(t!!.patch()) }
+    val r = pictureRect()
+    val z = zoom
+    val c = canvas.clipped(Rect(r.x, r.y, r.width, r.height).intersection(Rect(0, 0, w, h)))
+    val seen = c.visibleBounds
+    if (seen.isEmpty) { return }
+    val p = playing
+    c.save()
+    c.interpolation = Interpolation.nearest
+    val side = squaresSide * check
+    var y = r.y + (seen.y - r.y) / side * side
+    while (y < seen.y + seen.height) {
+      var x = r.x + (seen.x - r.x) / side * side
+      while (x < seen.x + seen.width) {
+        c.draw(squares, x, y, side, side)
+        x += side
+      }
+      y += side
+    }
+    c.restore()
+    (p == null ? shown : p!!.picture()).draw(c, r.x.toFloat(), r.y.toFloat(), z)
+    if (p != null) { p!!.shown() }
+    if (t != null) {
+      c.save()
+      c.translate(r.x, r.y)
+      c.transform = c.transform.scale(z)
+      t!!.preview(c, z)
+      c.restore()
+    }
+  }
+
+  // ---- The pointer and the keys ----
+
+  // Whether the picture is larger than the view, so that a drag moves it.
+  private val pannable : bool
+    get() => still.width * zoom > w + 0.5 or still.height * zoom > h + 0.5
+
+  override fun wheel(event : view Event.Wheel) : bool {
+    if (event.deltaY == 0) { return false }
+    zoomStep(event.deltaY < 0 ? 1 : -1, event.x, event.y)
+    return true
+  }
+
+  override fun onEvent(event : Event) {
+    val t = tool
+    if (event is Event.Wheel) {
+      wheel(event)
+    } else if (event is Event.Click) {
+      panning = false
+      if (t != null) {
+        val (x, y) = toPicture(event.x, event.y)
+        toolHeld = t!!.press(x, y, event.clicks, event.shift)
+        if (toolHeld) {
+          owner?.invalidate()
+          return
+        }
+      } else if (event.clicks >= 2) {
+        if (fit) { zoomTo(1.0, event.x, event.y) } else { fitToView() }
+        return
+      }
+      val r = pictureRect()
+      panning = true
+      pressX = event.x
+      pressY = event.y
+      fromX = r.x
+      fromY = r.y
+    } else if (event is Event.Drag) {
+      if (toolHeld) {
+        val (x, y) = toPicture(event.x, event.y)
+        t?.drag(x, y, event.shift)
+        owner?.invalidate()
+      } else if (panning and pannable) {
+        if (fit) {
+          zoomed = zoom
+          fit = false
+        }
+        offX = (fromX + event.x - pressX).toFloat()
+        offY = (fromY + event.y - pressY).toFloat()
+        clampPan()
+        owner?.invalidate()
+      }
+    } else if (event is Event.Release) {
+      panning = false
+      if (toolHeld) {
+        toolHeld = false
+        val (x, y) = toPicture(event.x, event.y)
+        t?.release(x, y)
+        owner?.invalidate()
+      }
+    } else if (event is Event.Hover) {
+      if (t != null) {
+        if (event.x < 0) {
+          t!!.left()
+        } else {
+          val (x, y) = toPicture(event.x, event.y)
+          t!!.hover(x, y)
+        }
+        owner?.invalidate()
+      }
+    } else if (t != null and t!!.key(event)) {
+      owner?.invalidate()
+    } else if (event is Event.KeyPress) {
+      if (event.key == Key.left) { onStep(-1) } else if (event.key == Key.right) { onStep(1) }
+    } else if (event is Event.KeyType) {
+      when (event.text) {
+        "+", "=" -> zoomStep(1)
+        "-" -> zoomStep(-1)
+        "0" -> fitToView()
+        "1" -> zoomTo(1.0)
+        " " -> paused = !paused
+        "," -> stepFrame(-1)
+        "." -> stepFrame(1)
+        else -> {}
+      }
+    }
+  }
+
+  override fun cursorAt(x : int, y : int) : CursorKind {
+    val t = tool
+    if (t != null) {
+      val (px, py) = toPicture(x, y)
+      return t!!.cursor(px, py)
+    }
+    return pannable ? CursorKind.move : CursorKind.default
+  }
+}
+
+fun pictureCanvas(picture : Image | Animation) : Component => Component(PictureCanvas(picture))
+
+// The picture with its buttons over it (the picture before and after, the zoom, Copy, Save As, and Edit
+// where there is an editor; an animation's own) and under it the line that says what it is. The program
+// does what the buttons ask, and shows another picture with show.
+class PictureViewer {
+  var info : PictureInfo
+    private set
+  val canvas : PictureCanvas
+  // The whole viewer; and what takes the keys in it: the picture.
+  val component : Component
+  val focusTarget : Component
+
+  // The document's picture before (-1) or after (1); null hides the two buttons.
+  var onStep : ((int) -> unit)? = null
+    set(value) {
+      field = value
+      showButtons()
+    }
+  var onCopy : (() -> unit)? = null
+    set(value) {
+      field = value
+      showButtons()
+    }
+  var onSaveAs : (() -> unit)? = null
+    set(value) {
+      field = value
+      showButtons()
+    }
+  // Asked to edit it; null hides the button, as with the others.
+  var onEdit : (() -> unit)? = null
+    set(value) {
+      field = value
+      showButtons()
+    }
+
+  private val line = Label("")
+  private val previous : Component
+  private val next : Component
+  private val copyButton : Component
+  private val saveButton : Component
+  private val edit : Component
+  private val play : Component
+  private val playButton : Button
+  private val frameBack : Component
+  private val frameOn : Component
+
+  fun init(info : PictureInfo) {
+    this.info = info
+    canvas = PictureCanvas(info.picture)
+    focusTarget = Component(canvas)
+    playButton = Button("Pause", { canvas.paused = !canvas.paused })
+    play = Component(playButton).tooltip("Stop the animation, or play it (Space)")
+    frameBack = button("Frame −") { canvas.stepFrame(-1) }.tooltip("The frame before (,)")
+    frameOn = button("Frame +") { canvas.stepFrame(1) }.tooltip("The frame after (.)")
+    previous = button("◀ Previous") { step(-1) }.tooltip("The document's previous picture (Left)")
+    next = button("Next ▶") { step(1) }.tooltip("The document's next picture (Right)")
+    copyButton = button("Copy") { ask(onCopy) }.tooltip("Copy the picture")
+    saveButton = button("Save As…") { ask(onSaveAs) }.tooltip("Save the picture as a file")
+    edit = button("Edit") { ask(onEdit) }.tooltip("Crop it, mark it up, adjust it or paint on it")
+    component = grid {
+      hgap = 6
+      vgap = 6
+      row {
+        cell(grid {
+          hgap = 6
+          row {
+            cell(previous)
+            cell(next)
+            cell(button("−") { canvas.zoomStep(-1) }.tooltip("Zoom out (-)"))
+            cell(button("+") { canvas.zoomStep(1) }.tooltip("Zoom in (+)"))
+            cell(button("Fit") { canvas.fitToView() }.tooltip("The whole picture (0)"))
+            cell(button("100%") { canvas.zoomTo(1.0) }.tooltip("Its own size (1)"))
+            cell(play)
+            cell(frameBack)
+            cell(frameOn)
+            cell(copyButton)
+            cell(saveButton)
+            cell(label(""), fill = Fill.horizontal, weightX = 1.0)
+            cell(edit)
+          }
+        }, fill = Fill.horizontal, weightX = 1.0, anchor = Anchor.west)
+      }
+      row { cell(focusTarget, fill = Fill.both, weightX = 1.0, weightY = 1.0) }
+      row { cell(Component(line), fill = Fill.horizontal, weightX = 1.0, anchor = Anchor.west) }
+    }
+    canvas.onZoom = { say() }
+    canvas.onStep = { by -> step(by) }
+    showButtons()
+    say()
+  }
+  private fun step(by : int) {
+    val told = onStep
+    if (told != null) { told!!(by) }
+  }
+  private fun ask(what : (() -> unit)?) { if (what != null) { what!!() } }
+  private fun showButtons() {
+    previous.visible = onStep != null
+    next.visible = onStep != null
+    copyButton.visible = onCopy != null
+    saveButton.visible = onSaveAs != null
+    edit.visible = onEdit != null
+    for (b in [play, frameBack, frameOn]) { b.visible = canvas.animated }
+    Jade.requestLayout()
+  }
+  private fun say() {
+    line.text = describe()
+    val wanted = canvas.paused ? "Play" : "Pause"
+    if (playButton.text != wanted) { playButton.text = wanted }
+  }
+
+  // Shows another picture, fitted.
+  fun show(next : PictureInfo) {
+    info = next
+    canvas.show(next.picture)
+    showButtons()
+    say()
+  }
+
+  // What the line says: the name, the size in pixels, the type, the file's size, its uses, an
+  // animation's frame, and the zoom.
+  fun describe() : string {
+    val uses = info.uses == 0 ? "not used" : info.uses == 1 ? "used once" : "used in ${info.uses} places"
+    val parts = [info.name, "${info.width} × ${info.height} px", info.type, PictureViewer.sizeText(info.bytes), uses]
+    if (canvas.animated) { parts.add("frame ${canvas.frame + 1} of ${canvas.frameCount}") }
+    parts.add("${Math.round(canvas.zoom * 100).toInt()}%")
+    return parts.join("  ·  ")
+  }
+
+  static {
+    // A file's size as people read it: 512 B, 3.4 KB, 1.2 MB.
+    fun sizeText(bytes : int) : string {
+      if (bytes < 1024) { return "$bytes B" }
+      return bytes < 1024 * 1024 ? "${tenths(bytes / 1024.0)} KB" : "${tenths(bytes / 1048576.0)} MB"
+    }
+    private fun tenths(v : float) : string {
+      val t = Math.round(v * 10).toInt()
+      return "${t / 10}.${t % 10}"
+    }
+  }
+}

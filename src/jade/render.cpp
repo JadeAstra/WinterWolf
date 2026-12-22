@@ -88,6 +88,11 @@ void main() {
         frag = color * texture(uTex, vUv).r;
     } else if (kind < 4.5) {
         frag = texture(uTex, vUv) * vColor.a;
+    } else if (kind > 5.5) {
+        // The one pixel of the picture this place falls in, not mixed with its neighbours. A place on
+        // the line between two is the second's, as in memory, whichever way the division fell.
+        vec2 size = vec2(textureSize(uTex, 0));
+        frag = texelFetch(uTex, ivec2(clamp(floor(vUv * size + 0.001), vec2(0.0), size - 1.0)), 0) * vColor.a;
     } else {
         // A picture tinted (Frostfang's sprites): its colours, already multiplied by its alpha,
         // multiplied by the tint's.
@@ -717,10 +722,10 @@ int Renderer::text(const text::Line& line, int x, int baseline, uint32_t rgba, u
     return line.width;
 }
 
-void Renderer::image(int source, float srcLeft, float srcTop, float srcRight, float srcBottom, float left, float top, float right, float bottom, float alpha) {
+void Renderer::image(int source, float srcLeft, float srcTop, float srcRight, float srcBottom, float left, float top, float right, float bottom, float alpha, bool nearest) {
     Surface* from = surface(source);
     if (from == nullptr || source == target_ || right <= left || bottom <= top) return;
-    push((left + right) / 2, (top + bottom) / 2, (right - left) / 2, (bottom - top) / 2, 4, 0, 0, 0,
+    push((left + right) / 2, (top + bottom) / 2, (right - left) / 2, (bottom - top) / 2, nearest ? 6.0f : 4.0f, 0, 0, 0,
          0xFFFFFF00u | static_cast<uint32_t>(std::lround(std::clamp(alpha, 0.0f, 1.0f) * 255)), from->texture);
     Instance& made = batch_.back();
     made.u0 = srcLeft / static_cast<float>(from->width);

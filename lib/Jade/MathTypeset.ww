@@ -1,0 +1,532 @@
+// Mathematics set as it is in a book: a fraction stacked, a power raised, a root under its sign,
+// a matrix in its brackets. (JadeUI: MathTypeset.kt and JadeMathView.kt.)
+//
+//   mathView("a/b + sqrt(c)")
+//   mathView("[[1, 2], [3, 4]]")
+//   mathView("x_1^2 + alpha <= 2(x + 4)")
+//
+// What is written is a calculator's formula, not LaTeX: numbers, names, + - * /, ^ and _,
+// comparisons, calls, sqrt(...) and rows in square brackets. Greek letters go by their names. It
+// is only drawn; working it out is the program's. A line that is no formula, or not one yet, is
+// drawn as the text it is.
+
+private val greekNames = {
+  "pi": "π", "theta": "θ", "alpha": "α", "beta": "β", "gamma": "γ", "delta": "δ",
+  "epsilon": "ε", "lambda": "λ", "mu": "μ", "sigma": "σ", "phi": "φ", "omega": "ω",
+  "rho": "ρ", "tau": "τ", "nabla": "∇", "infinity": "∞", "inf": "∞",
+  "Delta": "Δ", "Sigma": "Σ", "Omega": "Ω", "Phi": "Φ", "Gamma": "Γ", "Theta": "Θ",
+}
+private val drawnAs = { "-": "−", "*": "·", "<=": "≤", ">=": "≥", "!=": "≠", "<>": "≠", "==": "=" }
+private const deepest = 100        // how deep one thing may stand in another
+
+object MathTypeset {
+  // `text` laid out in `font`, for the scale of the screen now laid out for.
+  fun layout(text : string, font : Font) : MathBox {
+    val node = MathParser(text).parse()
+    val setter = MathSetter(text, font)
+    return node == null ? setter.letters(text, font.size, 0, text.size) : setter.box(node, font.size)
+  }
+
+  // Whether `text` is a formula, rather than only the text it is.
+  fun parses(text : string) : bool => MathParser(text).parse() != null
+}
+
+// Something laid out: how wide it is, and how far it goes above the line it stands on and below.
+class MathBox {
+  val width : float
+  val ascent : float
+  val descent : float
+  val height : float
+    get() => ascent + descent
+  // Where in the text it was written, from the first letter to after the last.
+  val from : int
+  val to : int
+  internal val parts : view List<MathPart>
+  internal val text : string?                       // of one that is letters
+  private val font : Font?
+  private val draws : ((Canvas, float, float) -> unit)?
+
+  internal fun init(width : Number, ascent : Number, descent : Number, from : int, to : int, parts : view List<MathPart> = [],
+                    text : string? = null, font : Font? = null, draws : ((Canvas, float, float) -> unit)? = null) {
+    this.width = width.toFloat()
+    this.ascent = ascent.toFloat()
+    this.descent = descent.toFloat()
+    this.from = from
+    this.to = to
+    this.parts = parts
+    this.text = text
+    this.font = font
+    this.draws = draws
+  }
+
+  // Draws it in the canvas's colour, its left side at `x`, standing on the line at `baseline`.
+  fun paint(canvas : Canvas, x : Number, baseline : Number) {
+    val letters = text
+    if (letters != null) {
+      canvas.font = font!!
+      canvas.drawString(letters, x, baseline)
+    }
+    draws?.invoke(canvas, x.toFloat(), baseline.toFloat())
+    for (part in parts) { part.box.paint(canvas, x + part.x, baseline + part.y) }
+  }
+
+  // Where what is written from one place in the text up to another is drawn, measured from this
+  // box's left side and the line it stands on; null if nothing of it is.
+  fun find(from : int, to : int) : MathPlace? {
+    if (from >= this.to or to <= this.from) { return null }
+    val letters = text
+    if (letters != null) {
+      if (letters.size != this.to - this.from) { return MathPlace(0.0, width, descent) }      // a sign for a word
+      val fm = metrics(font!!)
+      val left = fm.stringWidth(letters[0 ..< Math.max(from - this.from, 0)])
+      val right = fm.stringWidth(letters[0 ..< Math.min(to - this.from, letters.size)])
+      return MathPlace(left.toFloat(), right.toFloat(), descent)
+    }
+    var found : MathPlace? = null
+    for (part in parts) {
+      val at = part.box.find(from, to)
+      if (at == null) { continue }
+      val left = at.left + part.x
+      val right = at.right + part.x
+      val bottom = at.bottom + part.y
+      found = found == null ? MathPlace(left, right, bottom) : MathPlace(Math.min(found.left, left), Math.max(found.right, right), Math.max(found.bottom, bottom))
+    }
+    return found
+  }
+}
+
+// Where something in a formula is drawn: from `left` to `right` of the formula's own left side, and
+// how far below its line it ends (less than nothing for what is raised above it).
+data MathPlace(val left : float, val right : float, val bottom : float)
+
+// A box in another: how far right of the other's side it is, and how far below its line.
+internal class MathPart(val box : MathBox, val x : float, val y : float)
+
+// ---- What is written ----
+
+private enum MathKind { number, name, op, chain, negative, paren, call, fraction, power, sub, root, row, matrix }
+
+private class MathNode(val kind : MathKind, val from : int, val to : int, val items : view List<MathNode> = [], val text : string = "") {
+  val depth : int = 1 + (items.map { it.depth }.maxOrNull() ?: 0)
+}
+
+// Reads a formula; each part gives null where the text is not one.
+private class MathParser(val s : string) {
+  private var i = 0
+  private var deep = 0
+
+  fun parse() : MathNode? {
+    val e = comparison()
+    skip()
+    return i < s.size ? null : e
+  }
+
+  private fun skip() { while (i < s.size and s[i].isWhitespace()) { i += 1 } }
+  private fun peek() : char {
+    skip()
+    return i < s.size ? s[i] : ' '
+  }
+  private fun eat(c : char) : bool {
+    if (peek() != c) { return false }
+    i += 1
+    return true
+  }
+
+  // Terms with signs between them, as one row however many there are.
+  private fun chain(first : MathNode?, sign : () -> string?, next : () -> MathNode?) : MathNode? {
+    if (first == null) { return null }
+    val items = [first]
+    while (true) {
+      skip()
+      val at = i
+      val op = sign()
+      if (op == null) { return row(items) }
+      i += op.size
+      items.add(MathNode(MathKind.op, at, i, [], op))
+      val term = next()
+      if (term == null) { return null }
+      items.add(term)
+    }
+  }
+  private fun row(items : List<MathNode>) : MathNode =>
+    items.size == 1 ? items[0] : MathNode(MathKind.chain, items[0].from, items[items.size - 1].to, items)
+
+  private fun comparison() : MathNode? =>
+    chain(sum(), { ["<=", ">=", "!=", "<>", "==", "=", "<", ">"].firstOrNull { s[i ..< Math.min(i + it.size, s.size)] == it } }, { sum() })
+
+  private fun sum() : MathNode? => chain(product(), { i < s.size and (s[i] == '+' or s[i] == '-') ? "${s[i]}" : null }, { product() })
+
+  // Factors, with * or nothing between them; all of them before a / are over what is after it.
+  private fun product() : MathNode? {
+    val first = signed()
+    if (first == null) { return null }
+    var items = [first]
+    while (true) {
+      val c = peek()
+      val over = c == '/'
+      if (over or c == '*') {
+        if (!over) { items.add(MathNode(MathKind.op, i, i + 1, [], "*")) }
+        i += 1
+      } else if (!(c.isDigit() or c.isLetter() or c == '(' or c == '.')) {
+        return row(items)
+      }
+      val factor = signed()
+      if (factor == null) { return null }
+      if (over) {
+        val top = row(items)
+        items = [MathNode(MathKind.fraction, top.from, factor.to, [top, factor])]
+        if (items[0].depth > deepest) { return null }
+      } else {
+        items.add(factor)
+      }
+    }
+  }
+
+  private fun signed() : MathNode? {
+    while (eat('+')) {}
+    val from = i
+    if (deep >= deepest) { return null }
+    deep += 1
+    try {
+      if (!eat('-')) { return power() }
+      val e = signed()
+      return e == null ? null : MathNode(MathKind.negative, from, e.to, [e])
+    } finally { deep -= 1 }
+  }
+
+  private fun power() : MathNode? {
+    val base = lowered()
+    if (base == null or !eat('^')) { return base }
+    val raised = signed()
+    return raised == null ? null : MathNode(MathKind.power, base.from, raised.to, [base, raised])
+  }
+
+  private fun lowered() : MathNode? {
+    val base = atom()
+    if (base == null or !eat('_')) { return base }
+    val low = atom()
+    return low == null ? null : MathNode(MathKind.sub, base.from, low.to, [base, low])
+  }
+
+  private fun atom() : MathNode? {
+    val c = peek()
+    val from = i
+    if (c == '(') {
+      i += 1
+      val e = comparison()
+      return e == null or !eat(')') ? null : MathNode(MathKind.paren, from, i, [e])
+    }
+    if (c == '[') {
+      i += 1
+      val cells = list(']')
+      if (cells == null) { return null }
+      // Rows in brackets are a matrix; anything else in them is one row.
+      val rows = cells.isNotEmpty() and cells.all { it.kind == MathKind.matrix } ? cells.flatMap { it.items } : [MathNode(MathKind.row, from, i, cells)]
+      return MathNode(MathKind.matrix, from, i, rows)
+    }
+    if (c.isDigit() or c == '.') {
+      while (i < s.size and (s[i].isDigit() or s[i] == '.')) { i += 1 }
+      return MathNode(MathKind.number, from, i, [], s[from ..< i])
+    }
+    return c.isLetter() or c == '_' ? named() : null
+  }
+
+  // What is between commas, up to `end`.
+  private fun list(end : char) : List<MathNode>? {
+    val out : List<MathNode> = []
+    if (eat(end)) { return out }
+    while (true) {
+      val e = comparison()
+      if (e == null) { return null }
+      out.add(e)
+      if (eat(end)) { return out }
+      if (!eat(',')) { return null }
+    }
+  }
+
+  private fun named() : MathNode? {
+    val from = i
+    while (i < s.size and (s[i].isLetterOrDigit() or s[i] == '_' or s[i] == '.')) { i += 1 }
+    val name = MathNode(MathKind.name, from, i, [], s[from ..< i])
+    if (peek() != '(') { return name }
+    if (name.text.size > 1 and name.text.endsWith("_")) {     // x_(n + 1): what is lowered under x, not a call
+      i = name.to - 1
+      return MathNode(MathKind.name, from, i, [], s[from ..< i])
+    }
+    i += 1
+    val args = list(')')
+    if (args == null) { return null }
+    if (name.text == "sqrt" and args.size == 1) { return MathNode(MathKind.root, from, i, args) }
+    return MathNode(MathKind.call, from, i, [name] + args)
+  }
+}
+
+// ---- Laid out ----
+
+private class MathSetter(val text : string, val font : Font) {
+  // Every size used is one of a few, each a font of its own.
+  private val fonts : Map<float, Font> = {:}
+  private fun fontOf(size : Number) : Font {
+    val key = size.toFloat()
+    var found = fonts[key]
+    if (found == null) {
+      found = size == font.size ? font : font.copy(size = size)
+      fonts[key] = found!!
+    }
+    return found!!
+  }
+
+  private fun small(size : Number) : Number => Math.max(9, size * 0.72)          // over and under a bar
+  private fun smaller(size : Number) : Number => Math.max(8, size * 0.6)         // raised and lowered
+  private fun ruleOf(size : Number) : float => Math.max(1.0, size * 0.055)
+
+  fun letters(s : string, size : Number, from : int, to : int) : MathBox {
+    val f = fontOf(size)
+    val fm = metrics(f)
+    return MathBox(fm.stringWidth(s), fm.ascent, fm.descent, from, to, text = s, font = f)
+  }
+
+  // Boxes side by side on one line, with room before some of them.
+  private fun across(boxes : view List<MathBox>, from : int, to : int, spaces : view List<Number>? = null) : MathBox {
+    val parts = []
+    var x = 0.0
+    for ((i, box) in boxes.withIndex()) {
+      if (spaces != null) { x += spaces[i] }
+      parts.add(MathPart(box, x, 0.0))
+      x += box.width
+    }
+    return MathBox(x, boxes.map { it.ascent }.maxOrNull() ?: 0, boxes.map { it.descent }.maxOrNull() ?: 0, from, to, parts)
+  }
+
+  fun box(n : MathNode, size : Number) : MathBox {
+    val items = n.items
+    return when (n.kind) {
+      MathKind.number -> letters(n.text, size, n.from, n.to)
+      MathKind.name -> name(n, size)
+      MathKind.op -> letters(drawnAs[n.text] ?: n.text, size, n.from, n.to)
+      MathKind.chain -> chain(n, size)
+      MathKind.negative -> across([letters("−", size, n.from, n.from + 1), box(items[0], size)], n.from, n.to)
+      MathKind.paren -> held(box(items[0], size), size, n.from, n.to)
+      MathKind.call -> {
+        val called = name(items[0], size)
+        across([called, held(listed(items[1 ..], size, items[0].to), size, items[0].to, n.to)], n.from, n.to)
+      }
+      MathKind.fraction -> fraction(n, size)
+      MathKind.power -> power(n, size)
+      MathKind.sub -> beside(box(items[0], size), box(items[1], smaller(size)), size * 0.22, n)
+      MathKind.root -> root(n, size)
+      MathKind.row, MathKind.matrix -> matrix(n, size)
+    }
+  }
+
+  // A name, with what is after its first underscore lowered: v_1.
+  private fun name(n : MathNode, size : Number) : MathBox {
+    val s = n.text
+    val u = s.indexOf("_")
+    if (u < 1 or u >= s.size - 1) { return letters(greekNames[s] ?: s, size, n.from, n.to) }
+    val base = s[0 ..< u]
+    val low = s[u + 1 ..]
+    return beside(letters(greekNames[base] ?: base, size, n.from, n.from + u),
+                  letters(greekNames[low] ?: low, smaller(size), n.from + u + 1, n.to), size * 0.22, n)
+  }
+
+  private fun chain(n : MathNode, size : Number) : MathBox {
+    val spaces : List<Number> = []
+    for ((i, item) in n.items.withIndex()) {
+      val before = i == 0 ? null : n.items[i - 1]
+      val apart = before != null and (item.kind == MathKind.op or before.kind == MathKind.op or wouldJoin(before, item))
+      spaces.add(apart ? size * 0.22 : 0)
+    }
+    return across(n.items.map { box(it, size) }, n.from, n.to, spaces)
+  }
+  // Whether two things multiplied would read as one written close together: 2 3, a b.
+  private fun wouldJoin(left : MathNode, right : MathNode) : bool {
+    val next = text[right.from]
+    return next.isDigit() or next == '.' or (next.isLetter() and (left.kind == MathKind.name or text[left.to - 1].isLetter()))
+  }
+
+  private fun listed(args : view List<MathNode>, size : Number, at : int) : MathBox {
+    if (args.isEmpty()) { return letters("", size, at, at) }
+    val boxes : List<MathBox> = []
+    val spaces : List<Number> = []
+    for ((i, arg) in args.withIndex()) {
+      if (i > 0) {
+        boxes.add(letters(",", size, args[i - 1].to, args[i - 1].to + 1))
+        spaces.add(0)
+      }
+      boxes.add(box(arg, size))
+      spaces.add(i > 0 ? size * 0.18 : 0)
+    }
+    return across(boxes, args[0].from, args[args.size - 1].to, spaces)
+  }
+
+  // In parentheses: the font's own round a line of text, drawn as tall as what they hold round more.
+  private fun held(inner : MathBox, size : Number, from : int, to : int) : MathBox {
+    val fm = metrics(fontOf(size))
+    if (inner.height <= fm.height * 1.2) {
+      return across([letters("(", size, from, from + 1), inner, letters(")", size, to - 1, to)], from, to)
+    }
+    return across([curve(inner, size, true, from, from + 1), inner, curve(inner, size, false, to - 1, to)], from, to)
+  }
+  private fun curve(inner : MathBox, size : Number, opens : bool, from : int, to : int) : MathBox {
+    val w = size * 0.36
+    val thick = Math.max(1.0, size * 0.09)
+    val up = inner.ascent
+    val down = inner.descent
+    return MathBox(w, up, down, from, to, draws = { canvas, x, baseline ->
+      val near = opens ? x + w * 0.85 : x + w * 0.15
+      val far = opens ? x + w * 0.15 : x + w * 0.85
+      val inside = opens ? far + thick : far - thick
+      val top = baseline - up
+      val bottom = baseline + down
+      val bend = (bottom - top) * 0.3
+      canvas.fill(Path().moveTo(near, top).curveTo(far, top + bend, far, bottom - bend, near, bottom)
+                  .curveTo(inside, bottom - bend, inside, top + bend, near, top).close())
+    })
+  }
+
+  // The bar groups what is over and under it, so parentheses round all of either are left out.
+  private fun fraction(n : MathNode, size : Number) : MathBox {
+    val over = box(bare(n.items[0]), small(size))
+    val under = box(bare(n.items[1]), small(size))
+    val rule = ruleOf(size)
+    val gap = rule + 2
+    val axis = metrics(fontOf(size)).ascent * 0.32        // how far above the line the bar is
+    val w = Math.max(over.width, under.width) + 6
+    return MathBox(w, axis + gap + over.height, gap + under.height - axis, n.from, n.to, [
+      MathPart(over, (w - over.width) / 2, -axis - gap - over.descent),
+      MathPart(under, (w - under.width) / 2, -axis + gap + under.ascent),
+    ], draws = { canvas, x, baseline -> canvas.fillRect(x, baseline - axis - rule / 2, w, rule) })
+  }
+  private fun bare(n : MathNode) : MathNode => n.kind == MathKind.paren ? n.items[0] : n
+
+  // Raised half a letter, or to the top of what is taller than a line.
+  private fun power(n : MathNode, size : Number) : MathBox {
+    val base = box(n.items[0], size)
+    val raised = box(n.items[1], smaller(size))
+    val tall = base.ascent > metrics(fontOf(size)).ascent * 1.2
+    return beside(base, raised, tall ? Math.min(raised.ascent * 0.7 - base.ascent, -size * 0.5) : -size * 0.5, n)
+  }
+
+  // `second` after `first`, `drop` below its line (above, if less than nothing).
+  private fun beside(first : MathBox, second : MathBox, drop : Number, n : MathNode) : MathBox =>
+    MathBox(first.width + second.width, Math.max(first.ascent, second.ascent - drop), Math.max(first.descent, second.descent + drop), n.from, n.to,
+            [MathPart(first, 0.0, 0.0), MathPart(second, first.width, drop.toFloat())])
+
+  private fun root(n : MathNode, size : Number) : MathBox {
+    val inner = box(n.items[0], size)
+    val rule = ruleOf(size)
+    val sign = (inner.height * 0.6).coerceIn(8.0, 40.0)
+    val room = rule + 2
+    val w = sign + inner.width + 4
+    val up = inner.ascent + room
+    return MathBox(w, up, inner.descent, n.from, n.to, [MathPart(inner, sign + 2, 0.0)], draws = { canvas, x, baseline ->
+      val top = baseline - up + rule / 2
+      canvas.lineWidth = rule
+      canvas.drawPolyline([x, x + sign * 0.35, x + sign * 0.75, x + w],
+                          [baseline + inner.descent * 0.3, baseline + inner.descent - rule / 2, top, top])
+      canvas.lineWidth = 1
+    })
+  }
+
+  private fun matrix(n : MathNode, size : Number) : MathBox {
+    val fm = metrics(fontOf(size))
+    val lineH = fm.height
+    val rows = (n.kind == MathKind.row ? [n] : n.items).map { row -> row.items.map { box(it, size) } }
+    val columns = rows.map { it.size }.max()
+    val gapX = lineH * 0.5
+    val gapY = lineH * 0.25
+    val bracket = lineH * 0.3
+    val side = bracket + lineH * 0.12
+    val wide = (0 ..< columns).map { c -> rows.map { it.size > c ? it[c].width : 0.0 }.max() }
+    val gridW = wide.sum() + Math.max(columns - 1, 0) * gapX
+    val ups = rows.map { row -> row.map { it.ascent }.maxOrNull() ?: fm.ascent.toFloat() }
+    val downs = rows.map { row -> row.map { it.descent }.maxOrNull() ?: fm.descent.toFloat() }
+    val gridH = ups.sum() + downs.sum() + (rows.size - 1) * gapY
+    val axis = lineH * 0.28
+    val up = gridH / 2 + axis
+    val parts = []
+    var y = -up
+    for ((r, row) in rows.withIndex()) {
+      var x = side
+      for ((c, cell) in row.withIndex()) {
+        parts.add(MathPart(cell, x + (wide[c] - cell.width) / 2, y + ups[r]))
+        x += wide[c] + gapX
+      }
+      y += ups[r] + downs[r] + gapY
+    }
+    val w = side * 2 + gridW
+    val rule = ruleOf(size)
+    return MathBox(w, up, gridH / 2 - axis, n.from, n.to, parts, draws = { canvas, x, baseline ->
+      val top = baseline - up
+      for ((edge, inward) in [x to 1, x + w to -1]) {
+        val left = inward > 0 ? edge : edge - rule
+        canvas.fillRect(left, top, rule, gridH)
+        val from = inward > 0 ? edge : edge - bracket
+        canvas.fillRect(from, top, bracket, rule)
+        canvas.fillRect(from, top + gridH - rule, bracket, rule)
+      }
+    })
+  }
+}
+
+// ---- A formula shown ----
+
+private const mathPad = 6
+
+// One formula, at the left and in the middle of the height it has. Its colour is a document's ink,
+// not the theme's.
+class MathView : Content {
+  override var owner : Component? = null
+  // What is written, and the font and colour it is drawn in.
+  var text : string = ""
+    set(value) {
+      field = value
+      kept = null
+      owner?.invalidateLayout()
+    }
+  var font : Font = Font(Font.serif, 22)
+    set(value) {
+      field = value
+      kept = null
+      owner?.invalidateLayout()
+    }
+  var color : Color = Color(0x1A2420)
+    set(value) {
+      field = value
+      owner?.invalidate()
+    }
+  private var kept : MathBox? = null
+  private var keptScale : Number = 0
+
+  fun init(text : string, font : Font = Font(Font.serif, 22), color : Color = Color(0x1A2420)) {
+    this.text = text
+    this.font = font
+    this.color = color
+  }
+
+  // The formula laid out.
+  fun box() : MathBox {
+    val at = kept
+    if (at != null and keptScale == Jade.layoutScale) { return at }
+    val made = MathTypeset.layout(text, font)
+    kept = made
+    keptScale = Jade.layoutScale
+    return made
+  }
+
+  override fun sizes() : Sizes {
+    val b = box()
+    val size = Size(Math.ceil(b.width).toInt() + mathPad * 2, Math.ceil(b.height).toInt() + mathPad * 2)
+    return Sizes(size, size, Size(int.maxValue, int.maxValue))
+  }
+
+  override fun paint(canvas : Canvas) {
+    val b = box()
+    canvas.color = color
+    b.paint(canvas, mathPad, Math.max((canvas.height - b.height) / 2, mathPad) + b.ascent)
+  }
+}
+
+// A formula to show: mathView("x^2").
+fun mathView(text : string) : Component => Component(MathView(text))

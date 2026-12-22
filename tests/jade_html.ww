@@ -1,0 +1,161 @@
+// HTML read into a tree and written back, and its character references (Html, HtmlEntities).
+// JadeUI's HtmlTest, HtmlParseTest and HtmlEntitiesTest, carried over with their names (those of the
+// last that need a document's text come with DocView); then what they did not test, and its faults.
+import Jade.*
+
+// Quick (WW_TEST_QUICK=1, under GC stress, where the whole of it takes many minutes): shorter.
+val quick = Program.environment["WW_TEST_QUICK"] == "1"
+val failed = []
+var checks = 0
+fun same(what : string, got : any?, want : any?) {
+  checks += 1
+  if (!(got == want)) { failed.add("$what: got $got, wanted $want") }
+}
+fun yes(what : string, condition : bool) {
+  checks += 1
+  if (!condition) { failed.add(what) }
+}
+// Read and written back.
+fun again(html : string, comments : bool = false) : string => Html.parseAll(html, comments).map { Html.write(it) }.join("")
+
+// ---- HtmlTest ----
+
+{
+  val el = Html.parse("<nav class=\"toc\"><a href=\"#a\">A</a><a href=\"#b\" class=\"sub\">B</a></nav>")
+  same("serializeRoundTrips", Html.write(el), "<nav class=\"toc\"><a href=\"#a\">A</a><a href=\"#b\" class=\"sub\">B</a></nav>")
+  el.elements("a")[0].attributes["href"] = "#changed"
+  yes("AndReflectsHrefEdit", Html.write(el).contains("href=\"#changed\""))
+  same("textNodesAreCollectedInOrder", Html.parse("<p>Hello <b>bold</b> world</p>").texts().map { it.text }, ["Hello ", "bold", " world"])
+}
+
+// ---- HtmlParseTest ----
+
+same("astralEntitiesSurviveAsSurrogatePairs", Html.parse("<p>&#128512;</p>").text, "😀")
+same("aQuotedAngleBracketDoesNotTruncateTheTag", Html.parse("<p><a title=\"a>b\">link</a></p>").text, "link")
+
+// ---- HtmlEntitiesTest ----
+
+fun d(s : string) : string => HtmlEntities.decode(s)
+same("theTableIsTheWhole of HTML's names", HtmlEntities.size, 2125)
+for ((name, ch) in {"mdash": "—", "rsquo": "’", "nbsp": "\u{A0}", "lt": "<", "gt": ">", "rdquo": "”", "ldquo": "“", "rarr": "→", "hellip": "…",
+                    "amp": "&", "times": "×", "harr": "↔", "ndash": "–", "larr": "←", "middot": "·", "le": "≤", "ge": "≥", "ne": "≠", "deg": "°",
+                    "lowast": "∗", "minus": "−", "equiv": "≡", "plusmn": "±", "thinsp": "\u{2009}", "infin": "∞", "uarr": "↑", "darr": "↓", "check": "✓",
+                    "apos": "'", "zscr": "𝓏", "NotEqualTilde": "≂̸", "CounterClockwiseContourIntegral": "∳"}) {
+  same("everyEntityTheDesignDocumentUsesDecodes $name", d("&$name;"), ch)
+}
+same("namesAreCaseSensitive", d("&Alpha;&alpha;&Dagger;&dagger;"), "Αα‡†")
+same("theLegacyCapitalisedNamesStillDecode", d("&AMP; &LT; &GT; &QUOT; &COPY; &REG;"), "& < > \" © ®")
+same("angleBracketsTakeTheirHtml5CodePoints", d("&lang;x&rang;"), "⟨x⟩")
+same("decimalAndHexReferencesDecode", d("&#8226;&#x2022;&#X2022;"), "•••")
+same("aReferenceAboveTheBasicPlaneDecodesWhole", d("&#128512;&#x1F600;"), "😀😀")
+same("aDecodedReferenceIsNotDecodedAgain", [d("&amp;lt;"), d("&amp;#38;")], ["&lt;", "&#38;"])
+same("anUnknownNameIsLeftAsWritten", d("&xotaname; & x &; &"), "&xotaname; & x &; &")
+same("escapingWritesTheMarkupCharactersAndNamesTheNonBreakingSpace", HtmlEntities.escapeText("a & b <c> 20\u{A0}GB \"q\""), "a &amp; b &lt;c&gt; 20&nbsp;GB \"q\"")
+same("textWithNothingToEscapeIsReturnedUnchanged", HtmlEntities.escapeText("plain — words’ here"), "plain — words’ here")
+same("in an attribute", [HtmlEntities.escapeAttribute("a<b> \"&\" \u{A0}"), HtmlEntities.escapeAttribute("a<b>")], ["a<b> &quot;&amp;&quot; &nbsp;", "a<b>"])
+same("by name", [HtmlEntities.named("mdash"), HtmlEntities.named("nothing")], ["—", null])
+
+// As the HTML standard has them (decided 2026-11-08); JadeUI left all of these as they were written.
+same("no character", d("&#0; &#xD800; &#x110000; &#99999999999999999999;"), "\u{FFFD} \u{FFFD} \u{FFFD} \u{FFFD}")
+same("Windows' own", d("&#128;&#x91;&#159;&#129;"), "€‘Ÿ\u{81}")
+same("other scripts' digits are none", d("&#\u{FF16}\u{FF15};"), "&#\u{FF16}\u{FF15};")
+same("no semicolon", d("&copy 2026, AT&T &amp T, &#65 &#x41g &notit; &notin; &ampersand"), "© 2026, AT&T & T, A Ag ¬it; ∉ &ersand")
+same("but for those that need one", d("&mdash &hellip"), "&mdash &hellip")
+same("nothing after it", d("&# &#x &#xg; &#;"), "&# &#x &#xg; &#;")
+same("in an attribute's value", [HtmlEntities.decode("?a=1&copy=2&copy2&copy;&copy", true), HtmlEntities.decode("&copy=", false)], ["?a=1&copy=2&copy2©©", "©="])
+{
+  // An & before a long word was tried at each of its lengths (the outside port).
+  val t = clock()
+  val n = quick ? 200 : 100000
+  same("a long word", d("&" + "a".repeat(n * 2)).size, n * 2 + 1)
+  same("many", d("&" + "&a".repeat(n)).size, n * 2 + 1)
+  yes("not slow: ${clock() - t}", quick or clock() - t < 1.5)
+}
+
+// ---- What they did not test ----
+
+{
+  val el = Html.parse("<DIV ID=main Class='note  big\tnote' hidden data-x = \"a &amp; b\" data-x=2 =odd /></DIV>")
+  same("attributes in every form", el.attributes.entries.map { "${it.key}|${it.value}" }, ["id|main", "class|note  big\tnote", "hidden|", "data-x|a & b", "=odd|"])
+  same("its name, id and classes", [el.tag, el.id, el.classes().toList()], ["div", "main", ["note", "big"]])
+  el.attributes["class"] = "other"
+  same("as they now are", el.classes().toList(), ["other"])
+  same("none", [HtmlElement("p").classes().size, HtmlElement("p").id], [0, null])
+}
+same("classes with space round them", Html.parse("<p class=' a  b a '>x</p>").classes().toList(), ["a", "b"])
+same("a stroke between them", [again("<a / b=c/d /e>x</a>"), again("a<br/ >b")], ["<a b=\"c/d\" e=\"\">x</a>", "a<br>b"])
+same("an address's &", Html.parse("<a href=\"?a=1&copy=2&amp;b\">x</a>").attributes["href"], "?a=1&copy=2&b")
+same("the attributes of a tag", [Html.attributes("<img src=a.png alt='x > y'>"), Html.attributes("img width=\"20\""), Html.attributes("a href=\"x"), Html.attributes("")],
+     [{"src": "a.png", "alt": "x > y"}, {"width": "20"}, {:}, {:}])
+// JadeUI: a < in text began a tag, a DOCTYPE was an element round all of the page, and a page with
+// one had a <div> round it.
+same("a sign", again("<p>a < b && c <3 <> </ x> d</p>"), "<p>a &lt; b &amp;&amp; c &lt;3 &lt;&gt; &lt;/ x&gt; d</p>")
+same("a whole page", Html.write(Html.parse("<!DOCTYPE html>\n<?xml version='1.0'?><!-- a > b --><html><body>x</body></html>\n")), "<html><body>x</body></html>")
+same("half a tag", [again("a <b"), again("a <b title=\"x"), again("a <b title="), again("a </b"), again("<!-- x"), again("<!x")],
+     ["a &lt;b", "a &lt;b title=\"x", "a &lt;b title=", "a &lt;/b", "", ""])
+same("no element, or more", [Html.write(Html.parse("just <i>x</i>")), Html.write(Html.parse("")), Html.write(Html.parse(" <p>a</p> "))], ["<div>just <i>x</i></div>", "<div></div>", "<p>a</p>"])
+same("one element beside a comment", Html.write(Html.parse("<!-- a --><p>b</p>", true)), "<p>b</p>")
+same("comments, when asked for", [again("a<!-- b --> c", true), again("a<!-- b --> c")], ["a<!-- b --> c", "a c"])
+same("without an end", again("a<br>b<img src=x>c<br/>d<hr></hr>e</br>"), "a<br>b<img src=\"x\">c<br>d<hr>e")
+same("closed at once", again("<div/>a<svg><path d=''/><g/></svg>"), "<div></div>a<svg><path d=\"\"></path><g></g></svg>")
+// Left open: each ends where a browser ends it.
+same("a list", again("<ul><li>a<li>b<ul><li>c</ul>d<li><b>e<li>f</ul>g"), "<ul><li>a</li><li>b<ul><li>c</li></ul>d</li><li><b>e</b></li><li>f</li></ul>g")
+same("terms", again("<dl><dt>a<dd>b<dt>c<dd><dl><dt>d</dl></dl>"), "<dl><dt>a</dt><dd>b</dd><dt>c</dt><dd><dl><dt>d</dt></dl></dd></dl>")
+same("a table", again("<table><thead><tr><th>a<th>b<tbody><tr><td>c<td>d<tr><td><table><tr><td>e</table>f<tfoot><tr><td>g</table>"),
+     "<table><thead><tr><th>a</th><th>b</th></tr></thead><tbody><tr><td>c</td><td>d</td></tr><tr><td><table><tr><td>e</td></tr></table>f</td></tr></tbody><tfoot><tr><td>g</td></tr></tfoot></table>")
+same("paragraphs", again("<p>a<p>b<b>c<div>d</div>e<h1>f<h2>g</h2><p>x<table><tr><td>y<p>z</table>w"),
+     "<p>a</p><p>b<b>c</b></p><div>d</div>e<h1>f</h1><h2>g</h2><p>x</p><table><tr><td>y<p>z</p></td></tr></table>w")
+same("a button's paragraphs", again("<p>a<button>b<p>c</button>d"), "<p>a<button>b<p>c</p></button>d</p>")
+same("choices", again("<select><option>a<option>b<optgroup><option>c</select>"), "<select><option>a</option><option>b</option><optgroup><option>c</option></optgroup></select>")
+same("a div in an item is no edge", again("<ul><li><div>a<li>b</ul>"), "<ul><li><div>a</div></li><li>b</li></ul>")
+same("crossed", again("<p><b>a<i>b</b>c</i>d</p></div>e"), "<p><b>a<i>b</i></b>cd</p>e")
+same("a cell keeps what is in it", again("<div><table><tr><td>a</div>b</td></tr></table>c</div>"), "<div><table><tr><td>ab</td></tr></table>c</div>")
+same("a row's end in a table in it", again("<table><tr><td><table></tr>x</table>y</table>"), "<table><tr><td><table>x</table>y</td></tr></table>")
+// Text that is no markup.
+same("a script", again("<script>if (a < b && c) { x('</b>') }</script><style>a > b { }</style>"), "<script>if (a < b && c) { x('</b>') }</script><style>a > b { }</style>")
+same("its references are none", again("<SCRIPT>a &amp;&amp; b</SCRIPT>c"), "<script>a &amp;&amp; b</script>c")
+same("a field's text", Html.parse("<textarea><b>&amp;</textarea>").text, "<b>&")
+same("written back", again("<title>a &lt; b</title >x"), "<title>a &lt; b</title>x")
+same("left open", again("<script>a < b"), "<script>a < b</script>")
+same("inside alone", [Html.writeInside(Html.parse("<script>a<b</script>")), Html.writeInside(Html.parse("<p>a<b>&lt;</b></p>"))], ["a<b", "a<b>&lt;</b>"])
+// A drawing keeps its capitals, and is closed by none of HTML's rules.
+same("a drawing", again("<P>x<svg viewBox='0 0 1 1'><linearGradient ID='a'/><text>p<p>q</text></svg></P>"),
+     "<p>x<svg viewBox=\"0 0 1 1\"><linearGradient ID=\"a\"></linearGradient><text>p<p>q</p></text></svg></p>")
+same("closed in other letters", again("<svg><clipPath><g></g></CLIPPATH>a</svg><B>b"), "<svg><clipPath><g></g></clipPath>a</svg><b>b</b>")
+same("CDATA", [again("<svg><![CDATA[a<b]]>c</svg>"), again("<p><![CDATA[a]]>c</p>"), again("<svg><![CDATA[a")], ["<svg>a&lt;bc</svg>", "<p>c</p>", "<svg>a</svg>"])
+{
+  // Where each piece is in the source.
+  val s = "a &amp; <ul class=x><li>b<li><i>c</i></ul><br>"
+  fun shown(nodes : view List<HtmlNode>, out : List<string>) {
+    for (n in nodes) {
+      if (n is HtmlElement) {
+        out.add("${s[n.start ..< n.end]} [${s[n.openEnd ..< n.closeStart]}]")
+        shown(n.children, out)
+      } else { out.add(s[n.start ..< n.end]) }
+    }
+  }
+  val out : List<string> = []
+  shown(Html.parseAll(s), out)
+  same("places", out, ["a &amp; ", "<ul class=x><li>b<li><i>c</i></ul> [<li>b<li><i>c</i>]", "<li>b [b]", "b", "<li><i>c</i> [<i>c</i>]", "<i>c</i> [c]", "c", "<br> []"])
+  same("of one made", [HtmlText("x").start, HtmlElement("p").end, HtmlElement("p").openEnd, HtmlElement("p").closeStart], [-1, -1, -1, -1])
+}
+{
+  // A part of a page, written as what is in it.
+  val part = HtmlElement(Html.fragment)
+  part.children.addAll(Html.parseAll("<p>a</p><p>b</p>"))
+  same("a fragment", Html.write(part), "<p>a</p><p>b</p>")
+  same("elements", [Html.parse("<div><p>a<b>c</b></p><p>d</p></div>").elements().map { it.tag }, Html.parse("<div><p>a</p><p>d</p></div>").elements("p").map { it.text }], [["p", "b", "p"], ["a", "d"]])
+}
+{
+  // Very deep: what is past 400 is beside, not in, and all of it is there. (JadeUI ran out of stack.)
+  val levels = quick ? 410 : 5000
+  val el = Html.parse("<b>".repeat(levels) + "x" + "</b>".repeat(levels) + "y")
+  fun depth(e : HtmlElement) : int => 1 + (e.children.filter { it is HtmlElement }.map { depth(it as HtmlElement) }.maxOrNull() ?: 0)
+  same("deep", [depth(el), el.elements().size, el.text], [402, levels, "xy"])
+  same("and closed as it was opened", el.children.size, 2)
+  val left = Html.parseAll("<div>" + "<i>".repeat(400) + "<b>x</div><b>y</b>z")
+  same("deep and left open", [left.size, Html.write(left[1]), Html.write(left[2])], [3, "<b>y</b>", "z"])
+  same("a page as long", Html.parse("<p>a <b>b</b></p>".repeat(quick ? 50 : 20000)).children.size, quick ? 50 : 20000)
+}
+
+println("html: $checks checks,", failed)   // expect: html: 102 checks, []

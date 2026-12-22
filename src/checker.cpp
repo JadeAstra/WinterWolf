@@ -3613,6 +3613,7 @@ struct Checker::Impl {
         if (f->state == 1) return unknownType();
         f->state = 1;
         Type t;
+        ItsApart its(itUsers, true);
         Unit* savedUnit = unit;
         FnCtx* savedCtx = ctx;
         auto savedScopes = std::move(scopes);
@@ -4445,6 +4446,7 @@ struct Checker::Impl {
         auto savedScopes = std::move(scopes);
         auto savedNarrowed = std::move(narrowed);
         TParamsSaved savedParams(*this);
+        ItsApart its(itUsers, !bodyInside);
         scopes.clear();
         narrowed.clear();
         // A function declared inside another reaches its locals and type parameters, as a
@@ -4526,6 +4528,21 @@ struct Checker::Impl {
         std::vector<const Node*> innerUses;
     };
     std::vector<ItUser*> itUsers;
+    // Another body, or a field's first value, checked while a lambda's is, for what it gives: the
+    // lambdas round the name that led there are not round it.
+    struct ItsApart {
+        std::vector<ItUser*>& now;
+        std::vector<ItUser*> kept;
+        const bool apart;
+        ItsApart(std::vector<ItUser*>& now, bool apart) : now(now), apart(apart) {
+            if (apart) kept.swap(now);
+        }
+        ~ItsApart() {
+            if (apart) kept.swap(now);
+        }
+        ItsApart(const ItsApart&) = delete;
+        ItsApart& operator=(const ItsApart&) = delete;
+    };
     std::unordered_set<const Node*> itReported;
     static const std::string& noItName() {
         static const std::string name = "(no it)";
@@ -11964,9 +11981,6 @@ struct Checker::Impl {
         FuncInfo* saved = viewBodyOf;
         std::vector<std::string>* savedLog = quietLog;
         std::vector<std::string> viewed, plain;
-        // Another body: the lambdas round the call that led here are not round it (D55).
-        std::vector<ItUser*> savedIts;
-        savedIts.swap(itUsers);
         viewBodyOf = f;
         quietLog = &viewed;
         silent++;
@@ -11975,7 +11989,6 @@ struct Checker::Impl {
         quietLog = &plain;
         checkFunctionBody(f, nullptr);
         silent--;
-        itUsers.swap(savedIts);
         quietLog = savedLog;
         viewBodyOf = saved;
         // A mistake about what may only be read (D193-D195); another one the first finds alone

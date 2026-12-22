@@ -308,6 +308,7 @@ std::shared_ptr<Line> Font::shapeLine(std::string_view utf8, const LineStyle& st
     };
     std::vector<Item> items;
     uint32_t script = 0;
+    size_t object = 0;  // how many objects came before
     for (size_t from = 0; from < count;) {
         size_t to = from + 1;
         if (!line->plain)
@@ -315,7 +316,8 @@ std::shared_ptr<Line> Font::shapeLine(std::string_view utf8, const LineStyle& st
         uint32_t own = 0;
         for (size_t i = from; i < to && own == 0; i++) own = scriptOf(static_cast<uint32_t>(text[i]));
         const uint8_t level = levels.empty() ? 0 : levels[from];
-        const int room = text[from] == '\t' ? style.tab : text[from] == 0xFFFC ? style.object : 0;
+        const int room = text[from] == '\t' ? style.tab : text[from] != 0xFFFC ? 0 : object < style.objects.size() ? style.objects[object] : style.object;
+        if (!style.objects.empty()) object += static_cast<size_t>(std::count(text.begin() + static_cast<ptrdiff_t>(from), text.begin() + static_cast<ptrdiff_t>(to), char32_t{0xFFFC}));
         if (room > 0) {
             items.push_back({from, to, script, this, level, room});
             from = to;
@@ -496,7 +498,9 @@ struct KeptLines {
     };
     struct Hash {
         size_t operator()(const Key& k) const {
-            return std::hash<std::string_view>()(k.text) ^ (reinterpret_cast<size_t>(k.font) >> 4) * 0x9E3779B97F4A7C15ull ^ static_cast<size_t>(k.style.direction) ^
+            size_t objects = 0;
+            for (int o : k.style.objects) objects = objects * 31 + static_cast<size_t>(o);
+            return std::hash<std::string_view>()(k.text) ^ objects * 8191 ^ (reinterpret_cast<size_t>(k.font) >> 4) * 0x9E3779B97F4A7C15ull ^ static_cast<size_t>(k.style.direction) ^
                    static_cast<size_t>(k.style.tab) * 31 ^ static_cast<size_t>(k.style.object) * 1021;
         }
     };

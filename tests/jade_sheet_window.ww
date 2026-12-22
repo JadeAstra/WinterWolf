@@ -1,0 +1,103 @@
+// needs windows: it opens a window
+// A sheet in a hidden window: a cell's list of values opens under that cell, and the pointer over a cell whose
+// formula failed is told. JadeUI had no tests of these.
+import Jade.*
+
+val none = Modifiers.none
+val opener = HiddenWindowOpener()
+Jade.windowOpener = opener
+
+val edits : List<string> = []
+val s = SheetView(5, 3)
+s.onEdits = { all -> edits.add(all.map { "${CellRefs.nameOf(it.cell)}=${it.text}" }.join(" ")) }
+s.listColumns = setOf(1)
+s.listFor = { column -> ["Apple", "Banana", "Cherry"] }
+s.put(2, 1, "Banana")
+val sheetC = Component(s)
+val top = label("above")
+val main = Window(grid {
+  row { cell(top) }
+  row { cell(sheetC, fill = Fill.both, weightX = 1.0, weightY = 1.0) }
+}, "Sheet", 500, 300, exitOnClose = false)
+main.show()
+val h = opener.opened[0] as WindowHost
+h.frame()
+val at = sheetC.windowPosition()
+fun press(x : int, y : int) {
+  h.send(RawInput.PointerDown(at.x + x, at.y + y, PointerButton.left, none))
+  h.send(RawInput.PointerUp(at.x + x, at.y + y, PointerButton.left, none))
+  h.frame()
+}
+fun move(x : int, y : int) {
+  h.send(RawInput.PointerMove(at.x + x, at.y + y, 1, 1, setOf(), none))
+  h.frame()
+}
+
+// ---- A cell's list ----
+{
+  println(at.y > 0)                                              // expect: true
+  // A press on the mark at the cell's right end chooses the cell and opens the list under it, as wide as it.
+  val cell = s.cellPlace(2, 1)
+  print(s.isDropdownTrigger(cell.x + cell.width - 30, cell.y + 4), s.isDropdownTrigger(cell.x + cell.width - 17, cell.y + 4), s.isDropdownTrigger(cell.x + cell.width - 16, cell.y + 4), "")
+  press(cell.x + cell.width - 6, cell.y + cell.height / 2)
+  val apple = h.screen.popupItemBounds("Apple")
+  println(CellRefs.nameOf(s.current), apple != null, apple?.x == at.x + cell.x, (apple?.y ?: 0) - (at.y + cell.y + cell.height) in 0 .. 3, (apple?.width ?: 0) >= cell.width)
+  // expect: false false true B3 true true true true
+}
+{
+  // The one it holds is ticked; a choice is an edit, and the list closes.
+  print(h.screen.hasPopup(), s.dropdownSelected, "")
+  val cherry = h.screen.popupItemBounds("Cherry")!!
+  h.send(RawInput.PointerDown(cherry.x + 3, cherry.y + 3, PointerButton.left, none))
+  h.send(RawInput.PointerUp(cherry.x + 3, cherry.y + 3, PointerButton.left, none))
+  h.frame()
+  println(edits, h.screen.hasPopup(), s.text(2, 1))           // expect: true 1 ["B3=Cherry"] false Cherry
+}
+{
+  // Elsewhere in the cell, or in another column, or on a locked cell, a press only chooses. One being edited is
+  // finished first.
+  val cell = s.cellPlace(1, 1)
+  press(cell.x + 20, cell.y + cell.height / 2)
+  print(CellRefs.nameOf(s.current), h.screen.hasPopup(), "")
+  val other = s.cellPlace(1, 2)
+  press(other.x + other.width - 6, other.y + other.height / 2)
+  print(CellRefs.nameOf(s.current), h.screen.hasPopup(), "")
+  s[3, 1] = SheetCell("Apple", locked = true)
+  val locked = s.cellPlace(3, 1)
+  press(locked.x + locked.width - 6, locked.y + locked.height / 2)
+  println(CellRefs.nameOf(s.current), h.screen.hasPopup())    // expect: B2 false C2 false B4 false
+  s.select(0, 0)
+  h.send(RawInput.Text("x"))
+  h.frame()
+  print(s.isEditing, "")
+  val first = s.cellPlace(0, 1)
+  press(first.x + first.width - 6, first.y + first.height / 2)
+  print(s.isEditing, h.screen.hasPopup(), edits.last(), CellRefs.nameOf(s.current), "")
+  // Escape closes it.
+  h.send(RawInput.KeyDown(KeyCode.escape, none))
+  h.frame()
+  println(h.screen.hasPopup())                                   // expect: true false true A1=x B1 false
+}
+
+// ---- A formula that failed ----
+{
+  val told : List<string> = []
+  s.onErrorHover = { why, x, y -> told.add("$why") }
+  s[4, 0] = SheetCell("#ERR", source = "=1/0", error = "Division by zero")
+  val cell = s.cellPlace(4, 0)
+  move(cell.x + 10, cell.y + 4)
+  move(cell.x + 20, cell.y + 6)
+  move(cell.x + 10, cell.y - 10)
+  println(told)                                                  // expect: ["Division by zero", "null"]
+}
+// ---- A cell changed in a sheet that wraps ----
+{
+  // Its row grows at the next frame, and the rows under it move down.
+  s.wrap = true
+  h.frame()
+  val below = s.rowTop(4)
+  s.put(3, 2, "a text long enough to need more than one line in its cell")
+  h.frame()
+  println(s.rowTop(4) > below)                                   // expect: true
+}
+main.close()

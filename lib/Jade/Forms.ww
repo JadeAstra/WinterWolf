@@ -225,6 +225,13 @@ internal class PreviewBox : Content {
       field = value
       owner?.invalidate()
     }
+  // An SVG picture shown instead, drawn at the size there is for it.
+  var svg : SvgPicture? = null
+    set(value) {
+      field = value
+      owner?.invalidate()
+    }
+  private val kept = SvgKept()
   // What shows when there is no picture.
   var message : string = ""
     set(value) {
@@ -240,11 +247,14 @@ internal class PreviewBox : Content {
     canvas.color = Palette.border
     canvas.drawRect(0, 0, canvas.width - 1, canvas.height - 1)
     val img = image
-    if (img != null and img.width > 0 and img.height > 0) {
-      val k = Math.min(Math.min((canvas.width - 8).toFloat() / img.width, (canvas.height - 8).toFloat() / img.height), 1.0)
-      val w = Math.max(1, (img.width * k).toInt())
-      val h = Math.max(1, (img.height * k).toInt())
-      canvas.draw(img, (canvas.width - w) / 2, (canvas.height - h) / 2, w, h)
+    val drawing = svg
+    if ((img != null and img.width > 0 and img.height > 0) or drawing != null) {
+      val iw = img != null ? img!!.width.toFloat() : drawing!!.width
+      val ih = img != null ? img!!.height.toFloat() : drawing!!.height
+      val k = Math.min(Math.min((canvas.width - 8) / iw, (canvas.height - 8) / ih), 1.0)
+      val w = Math.max(1, (iw * k).toInt())
+      val h = Math.max(1, (ih * k).toInt())
+      canvas.draw(img ?: kept.image(drawing!!, w, h, canvas.deviceScaleX, {:}), (canvas.width - w) / 2, (canvas.height - h) / 2, w, h)
     } else {
       canvas.color = Palette.disabled
       val m = canvas.measure(message, canvas.font)
@@ -253,8 +263,7 @@ internal class PreviewBox : Content {
   }
 }
 
-// A file or SVG markup, with a preview of what it gives, which the program draws
-// (ImageSpec.renderPreview).
+// A file or SVG markup, with a preview of what it gives.
 internal class ImageSession : DialogSession<ImageSpec, ImageChoice> {
   override val key : string
   protected override val keyed : bool
@@ -328,14 +337,29 @@ internal class ImageSession : DialogSession<ImageSpec, ImageChoice> {
   private fun refresh() {
     val v = value
     var img : Image? = null
+    var drawing : SvgPicture? = null
     if (!v.isBlank()) {
+      val make = spec.renderPreview
       try {
-        img = spec.renderPreview(source, v)
+        img = make == null ? null : make!!(source, v)
       } catch (e : Throwable) {
         img = null
       }
+      if (img == null) {
+        // The program has none: the picture itself.
+        try {
+          if (source == ImageSource.svgCode) {
+            drawing = Svg.parse(v)
+          } else if (FilePath(v).isFile()) {
+            if (v.lower().endsWith(".svg")) { drawing = Svg.parse(FilePath(v).readText()) } else { img = Image.load(FilePath(v)) }
+          }
+        } catch (e : Exception) {
+          drawing = null
+        }
+      }
     }
     preview.image = img
+    preview.svg = drawing
     preview.message = v.isBlank() ? (source == ImageSource.file ? "Choose a picture file" : "Type or paste SVG markup") : "Cannot preview that yet"
   }
 

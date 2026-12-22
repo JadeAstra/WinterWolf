@@ -303,7 +303,11 @@ class SharedTextModel {
     val words = o.isEmpty() and objectTags.isEmpty()
     val same = words ? sameStart(content, t) : 0
     val sameEnd = words ? sameEnding(content, t, Math.min(content.size, t.size) - same) : 0
-    edited(t, same, content.size - sameEnd, t.size - sameEnd)
+    val oldEnd = content.size - sameEnd
+    edited(t, same, oldEnd, t.size - sameEnd)
+    // The colours stay with what is kept, as they do through an edit.
+    shiftRunsForDelete(same, oldEnd)
+    shiftRunsForInsert(same, t.size - sameEnd - same)
     objectTags = o
     caret = t.size
     anchor = caret
@@ -576,12 +580,89 @@ class SharedTextModel {
 
   // The coloured runs over the text (a lexer's, say), shown the same in every view.
   var styleRuns : view List<StyleRun> = []
-    private set
+    private set(value) {
+      field = value
+      runsApart = null
+    }
+  // Whether the runs are in order and none covers another, as a lexer's are, so that those over a
+  // part of the text are found by search; null until it is asked of new ones. (A file of code has a
+  // run for every few characters.)
+  private var runsApart : bool? = null
+  private fun apart() : bool {
+    val known = runsApart
+    if (known != null) { return known }
+    var end = 0
+    var found = true
+    for (r in styleRuns) {
+      if (r.start < end) {
+        found = false
+        break
+      }
+      end = r.end
+    }
+    runsApart = found
+    return found
+  }
+  // The first of runs that are apart that ends past `index`.
+  private fun runPast(index : int) : int {
+    var lo = 0
+    var hi = styleRuns.size
+    while (lo < hi) {
+      val mid = (lo + hi) / 2
+      if (styleRuns[mid].end <= index) { lo = mid + 1 } else { hi = mid }
+    }
+    return lo
+  }
 
   // Puts new runs in place of the old: what a program's lexer calls after each edit.
   fun setStyleRuns(runs : view List<StyleRun>) {
     styleRuns = runs.toList()
     changed()
+  }
+
+  // Puts new runs in place of those between `from` and `to`, the starts of two lines: what a lexer
+  // that reads only the lines an edit changed calls. The rest have moved with their characters.
+  internal fun putStyleRuns(from : int, to : int, runs : view List<StyleRun>) {
+    if (!apart()) {
+      setStyleRuns(styleRuns.filter { it.end <= from } + runs + styleRuns.filter { it.start >= to })
+      return
+    }
+    val a = runPast(from)
+    var b = a
+    while (b < styleRuns.size and styleRuns[b].start < to) { b += 1 }
+    styleRuns = styleRuns[0 ..< a] + runs + styleRuns[b ..]
+    changed()
+  }
+
+  // The colours of the characters from `from` up to `to`, `default` where no run is: `draw` is
+  // given each stretch of one colour, in order.
+  internal fun eachColor(from : int, to : int, default : Color, draw : (int, int, Color) -> unit) {
+    if (!apart()) {
+      val over = styleRuns.filter { it.start < to and it.end > from }
+      var i = from
+      while (i < to) {
+        val color = colorAt(over, i, content.size, default)
+        var j = i + 1
+        while (j < to and colorAt(over, j, content.size, default) == color) { j += 1 }
+        draw(i, j, color)
+        i = j
+      }
+      return
+    }
+    var i = from
+    var k = runPast(from)
+    while (i < to) {
+      val run = styleRuns.getOrNull(k)
+      if (run == null or run.start >= to or run.end > content.size) {
+        draw(i, to, default)
+        return
+      }
+      if (run.start > i) { draw(i, run.start, default) }
+      val end = Math.min(run.end, to)
+      draw(Math.max(run.start, i), end, run.color)
+      i = end
+      k += 1
+    }
   }
 
   // ---- Editing ----
@@ -744,6 +825,13 @@ class SharedTextModel {
     }
   }
 
+  // Forgets every step to undo or redo: what is shown now is another text, not an edit of the last.
+  fun forgetSteps() {
+    undos.clear()
+    redos.clear()
+    mergeToken = null
+  }
+
   val canUndo : bool
     get() => undos.newest != null
   val canRedo : bool
@@ -830,10 +918,18 @@ class SharedTextModel {
   // the run longer, deleting makes it shorter (a program may still put new runs in place).
   private fun shiftRunsForInsert(at : int, len : int) {
     if (styleRuns.isEmpty() or len == 0) { return }
-    styleRuns = styleRuns.map { r ->
+    val moved = { r : StyleRun ->
       at <= r.start ? StyleRun(r.start + len, r.end + len, r.color)   // before it: moved on
         : at <= r.end ? StyleRun(r.start, r.end + len, r.color)       // inside or at its end: longer
         : r
+    }
+    if (apart()) {
+      // Those before it are as they were, and all are as apart as they were.
+      val first = runPast(at - 1)
+      styleRuns = styleRuns[0 ..< first] + styleRuns[first ..].map(moved)
+      runsApart = true
+    } else {
+      styleRuns = styleRuns.map(moved)
     }
   }
 
@@ -841,10 +937,17 @@ class SharedTextModel {
     if (styleRuns.isEmpty() or to <= from) { return }
     val del = to - from
     val adjust = { p : int -> p <= from ? p : p <= to ? from : p - del }
-    styleRuns = styleRuns.mapNotNull { r ->
+    val cut = { r : StyleRun ->
       val ns = adjust(r.start)
       val ne = adjust(r.end)
       ns < ne ? StyleRun(ns, ne, r.color) : null   // a run deleted whole goes
+    }
+    if (apart()) {
+      val first = runPast(from)
+      styleRuns = styleRuns[0 ..< first] + styleRuns[first ..].mapNotNull(cut)
+      runsApart = true
+    } else {
+      styleRuns = styleRuns.mapNotNull(cut)
     }
   }
 }
@@ -965,29 +1068,36 @@ class TextField : Content, ContextMenuProvider, TextEditable, TextComposer, Curs
 
   // ---- Pictures among the words ----
 
-  // A picture among the words shows as a box (the pictures themselves come with M10), no
-  // taller than the line.
-  private fun objectWidth() : int => Math.max(1, Math.min(24, objectMaxHeight()))
+  // What the program knows of the pictures among the words (the model's objectTags): how big each is and
+  // how to draw it. Each shows at its size, no taller than the field's line; without this, as a grey box.
+  var inlineObjects : InlineObjects? = null
+    set(value) {
+      field = value
+      owner?.invalidate()
+    }
+  private val boxes = ObjectBoxes()
+  // The room for them: the line, inside the field's padding.
   private fun objectMaxHeight() : int => (pH > 0 ? pH : metrics(font).height + pad * 2) - pad * 2
+  private fun objectSizes() : List<Size> => model.objectTags.isEmpty() ? [] : model.objectTags.map { boxes.of(it, inlineObjects, objectMaxHeight()) }
 
   // ---- Where each place in the text is ----
 
   // The line laid out, each picture as wide as its box: where the caret, a selection's ends and
-  // the pointer are, and what is drawn. Kept until the text, the font, the scale or the box
-  // changes.
+  // the pointer are, and what is drawn. Kept until the text, the font, the scale or a picture's
+  // width changes.
   private var lineKept : MeasuredLine? = null
   private var lineRevision = -1
+  private var lineBoxes : List<int> = []
   private fun line() : MeasuredLine {
     val kept = lineKept
-    val box = model.text.indexOf(objectChar) < 0 ? 0 : objectWidth()
-    if (kept != null and lineRevision == model.revision and kept.layout.font === font and kept.layout.scale == Jade.layoutScale and lineBox == box) { return kept }
-    val made = metrics(font).line(model.text, objectWidth = box)
+    val widths = objectSizes().map { it.width }
+    if (kept != null and lineRevision == model.revision and kept.layout.font === font and kept.layout.scale == Jade.layoutScale and lineBoxes == widths) { return kept }
+    val made = metrics(font).line(model.text, objectWidths = widths)
     lineKept = made
     lineRevision = model.revision
-    lineBox = box
+    lineBoxes = widths
     return made
   }
-  private var lineBox = 0
 
   // Where the line's left end is in a field `width` wide: at the left, scrolled, or for a line
   // that runs from right to left with room to spare, so that it ends at the right.
@@ -996,24 +1106,24 @@ class TextField : Content, ContextMenuProvider, TextEditable, TextComposer, Curs
     return spare > 0 and line().isRightToLeft ? pad + spare : pad - scrollX
   }
 
-  // Draws the characters from `from` up to `to` where they stand in the line, each in its colour,
-  // a picture as its box.
-  private fun drawSpan(canvas : Canvas, from : int, to : int, baseY : int, colorOf : (int) -> Color) {
+  // How wide the text is, and whether it runs from right to left, for what is drawn beside it.
+  internal fun textWidth() : int => line().width
+  internal fun runsLeft() : bool => line().isRightToLeft
+
+  // Draws the line, each character in its colour and each picture in its place.
+  private fun drawLine(canvas : Canvas, baseY : int, colorOf : (int) -> Color) {
     val laid = line()
-    var i = from
-    while (i < to) {
-      if (laid.text[i] == objectChar) {
-        for (s in laid.spans(i, i + 1)) { placeholderObject(canvas, pTx + s.left, baseY - s.width, s.width, s.width) }
-        i += 1
-        continue
-      }
+    val n = laid.text.size
+    var i = 0
+    while (i < n) {
       val col = colorOf(i)
       var j = i + 1
-      while (j < to and laid.text[j] != objectChar and colorOf(j) == col) { j += 1 }
+      while (j < n and colorOf(j) == col) { j += 1 }
       canvas.color = col
       canvas.drawString(laid.layout, pTx, baseY, i, j)
       i = j
     }
+    boxes.paint(canvas, laid, model.objectTags, inlineObjects, pTx, baseY, pad, objectMaxHeight())
   }
 
   // Where an arrow takes the caret from `offset`: `offset` itself at an end of the line.
@@ -1062,7 +1172,7 @@ class TextField : Content, ContextMenuProvider, TextEditable, TextComposer, Curs
     pH = height
     val laid = line()
     // The line sits low enough to carry its tallest picture; with none, in the middle as text alone is.
-    val tallest = model.objectTags.isEmpty() ? 0 : objectWidth()
+    val tallest = model.objectTags.isEmpty() ? 0 : objectSizes().map { it.height }.max()
     val baseY = Math.max((height - fm.height) / 2 + fm.ascent, Math.min(pad + tallest, height - pad - fm.descent))
     // Scrolled so that the caret (which every mirror shares) shows in this field's width.
     val visible = Math.max(width - pad * 2, 1)
@@ -1083,7 +1193,7 @@ class TextField : Content, ContextMenuProvider, TextEditable, TextComposer, Curs
     } else {
       // In runs of one colour, each where it stands in the line, so that letters join and are
       // spaced across them, and the caret and the selection fall where measured.
-      drawSpan(canvas, 0, text.size, baseY, { colorAt(runs, it, text.size, defaultColor) })
+      drawLine(canvas, baseY, { colorAt(runs, it, text.size, defaultColor) })
     }
   }
 
@@ -1110,7 +1220,15 @@ class TextField : Content, ContextMenuProvider, TextEditable, TextComposer, Curs
       // line, cut to each piece, so that half of two letters joined in one shows as that half.
       val selectedText = Palette.fg(0x111827)
       canvas.font = font
-      for (s in pieces) { drawSpan(canvas.clipped(pTx + s.left, 0, s.width, pH), 0, laid.text.size, pBaseY, { selectedText }) }
+      for (s in pieces) { drawLine(canvas.clipped(pTx + s.left, 0, s.width, pH), pBaseY, { selectedText }) }
+      // A picture covers the highlight: it is tinted instead.
+      if (!model.objectTags.isEmpty()) {
+        val tint = model.focused ? Palette.selection : Palette.bg(0xD5D5D5)
+        canvas.color = Color(tint.red, tint.green, tint.blue, 0x60)
+        for (i in model.selectionStart ..< model.selectionEnd) {
+          if (laid.text[i] == objectChar) { for (s in laid.spans(i, i + 1)) { canvas.fillRect(pTx + s.left, pad, s.width, pH - pad * 2) } }
+        }
+      }
     }
     val caretPx = laid.caretX(model.caret)
     // A caret kept showing for another widget follows caretVisible too, so that it can blink in
@@ -1185,7 +1303,7 @@ class TextField : Content, ContextMenuProvider, TextEditable, TextComposer, Curs
       } else if (c == EditCommand.cut) {
         cut()
       } else if (c == EditCommand.paste or c == EditCommand.pasteSeparate) {
-        paste()
+        pasteInto(model, inlineObjects, c == EditCommand.pasteSeparate, oneLine = true)
       } else if (c == EditCommand.selectAll) {
         model.selectAll()
       }                                   // the grid's chords and completion are not a field's
@@ -1207,27 +1325,19 @@ class TextField : Content, ContextMenuProvider, TextEditable, TextComposer, Curs
   // ---- The clipboard ----
 
   private fun copy() {
-    if (model.hasSelection) { Jade.clipboard.copy(model.styledSelection()) }
+    if (model.hasSelection) { Jade.clipboard.copy(copyOf(model, inlineObjects)) }
   }
   private fun cut() {
     if (model.hasSelection) {
-      Jade.clipboard.copy(model.styledSelection())
+      copy()
       model.deleteBackward()
     }
-  }
-  // Paste, its colours with it; a field's one line takes a space for each line break, so that the
-  // colours still fall on their characters.
-  private fun paste() {
-    val c = Jade.clipboard.paste()
-    if (c == null) { return }
-    if (c.text.isEmpty()) { return }
-    model.insertStyled(c.text.replace('\n', ' ').replace('\r', ' '), c.runs)
   }
 
   override fun contextMenu() : List<MenuItem> => [
     MenuItem("Cut", model.hasSelection) { cut() },
     MenuItem("Copy", model.hasSelection) { copy() },
-    MenuItem("Paste", Jade.clipboard.paste() != null) { paste() },
+    MenuItem("Paste", Jade.clipboard.paste() != null) { pasteInto(model, inlineObjects, false, oneLine = true) },
     MenuItem("Select All", model.length > 0) { model.selectAll() },
   ]
 }
@@ -1240,12 +1350,4 @@ private class FieldRow(val model : SharedTextModel, val field : TextField) : Car
   override fun stickyFor(offset : int) : int => offset
   override fun runsLeft(offset : int) : bool => LineLayout.directionOf(model.text) == TextDirection.rightToLeft
   override fun beside(offset : int, right : bool) : int => field.beside(offset, right)
-}
-
-// A picture among words that cannot be drawn: a grey box, so that the text round it still reads.
-internal fun placeholderObject(canvas : Canvas, x : int, y : int, w : int, h : int) {
-  canvas.color = Color(0xE8, 0xE8, 0xE8)
-  canvas.fillRect(x, y, w, h)
-  canvas.color = Color(0xB0, 0xB0, 0xB0)
-  canvas.drawRect(x, y, w - 1, h - 1)
 }

@@ -271,7 +271,7 @@ class Font {
   // emoji) gives its shape, in one colour. With `from` and `to` only the characters from one up to
   // the other, where they stand in the whole.
   fun outline(text : string | LineLayout, x : Number = 0, y : Number = 0, scale : Number = 1, from : int = 0, to : int = int.maxValue) : Path {
-    val data = (text is LineLayout ? __text.textOutline(engineHandle(scale), text.text, from, to, text.direction.ordinal, text.tabPixels(scale), text.objectPixels(scale))
+    val data = (text is LineLayout ? __text.textOutline(engineHandle(scale), text.text, from, to, text.direction.ordinal, text.tabPixels(scale), text.__objects(scale))
                                    : __text.textOutline(engineHandle(scale), text, from, to, TextDirection.byText.ordinal, 0, 0)) as List<Number>
     val s = scale.toFloat()
     val ox = x.toFloat()
@@ -503,15 +503,19 @@ class LineLayout {
   // The room each object takes that stands among the letters as U+FFFC (a picture, say), left empty
   // for it; with 0 the character is drawn as the font has it.
   val objectWidth : int
+  // The room of each such object where they differ: the k-th of them takes the k-th of these, and
+  // those past the end `objectWidth`.
+  val objectWidths : view List<int>
 
   fun init(text : string, font : Font = Font(Font.sansSerif), direction : TextDirection = TextDirection.byText, scale : Number = 1, tabWidth : int = 0,
-           objectWidth : int = 0) {
+           objectWidth : int = 0, objectWidths : view List<int> = []) {
     this.text = text
     this.font = font
     this.direction = direction
     this.scale = scale
     this.tabWidth = tabWidth
     this.objectWidth = objectWidth
+    this.objectWidths = objectWidths.isEmpty() ? objectWidths : objectWidths.toList()
   }
 
   // What the engine has of it, asked for once: [width, whether it runs left, stops or null,
@@ -520,7 +524,7 @@ class LineLayout {
   private view fun laidOut() : view List<any?> {
     val kept = laid
     if (kept != null) { return kept }
-    val made = __text.lineOf(font.engineHandle(scale), text, direction.ordinal, tabWidth, objectWidth) as List<any?>
+    val made = __text.lineOf(font.engineHandle(scale), text, direction.ordinal, tabWidth, __objects(scale)) as List<any?>
     if (__parallel.owns(this)) { laid = made }
     return made
   }
@@ -654,13 +658,13 @@ class LineLayout {
 
   // The room the text before each character takes, in the order it is read, and that of all of
   // it: what a line is broken by. As font.offsets, with this line's direction, tabs and objects.
-  fun offsets() : List<int> => __text.offsets(font.engineHandle(scale), text, direction.ordinal, tabWidth, objectWidth)
+  fun offsets() : List<int> => __text.offsets(font.engineHandle(scale), text, direction.ordinal, tabWidth, __objects(scale))
 
   // The glyphs the font has for it, in the order they are drawn, from the left: what a program
   // that draws or writes text itself needs, as Java's GlyphVector gives.
   val glyphs : List<LineGlyph>
     get() {
-      val all = __text.lineGlyphs(font.engineHandle(scale), text, direction.ordinal, tabWidth, objectWidth) as List<int>
+      val all = __text.lineGlyphs(font.engineHandle(scale), text, direction.ordinal, tabWidth, __objects(scale)) as List<int>
       val faces : Map<int, Typeface> = {:}
       return (0 ..< all.size / 6).toList().map { i ->
         val at = i * 6
@@ -673,8 +677,14 @@ class LineLayout {
   // The room of a tab and of an object in the pixels of a canvas with `scale` of them to a unit:
   // as they are where that is the scale measured for.
   view fun tabPixels(scale : Number) : int => scale == this.scale ? tabWidth : Math.round(tabWidth * scale / this.scale.toFloat()).toInt()
-  // The same of `objectWidth`: the room of each U+FFFC at `scale`.
-  view fun objectPixels(scale : Number) : int => scale == this.scale ? objectWidth : Math.round(objectWidth * scale / this.scale.toFloat()).toInt()
+  // The same of the k-th object, each a U+FFFC.
+  view fun objectPixels(scale : Number, k : int = 0) : int {
+    val room = k < objectWidths.size ? objectWidths[k] : objectWidth
+    return scale == this.scale ? room : Math.round(room * scale / this.scale.toFloat()).toInt()
+  }
+  // What the engine is told of them: one room for all, or each one's and then that of any others.
+  view fun __objects(scale : Number) : any =>
+    objectWidths.isEmpty() ? objectPixels(scale) : (0 .. objectWidths.size).toList().map { objectPixels(scale, it) }
 
   // The line's text, in its font, in "LineLayout(...)".
   override fun toString() : string => "LineLayout($text, $font)"

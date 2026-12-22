@@ -1,0 +1,505 @@
+// The prose model (ProseDoc): HTML read into characters with styles, edited, and written back. JadeUI's
+// ProseDocTest, ProseHtmlCacheTest, ProseInlineNestingTest, ProseParagraphAttributesTest,
+// ProseStrongEmTest and FigureWrapperTest, carried over with their names; and the model's cases of
+// QuoteAndListWrapperTest, ProseLineBreakTest, ProseNestedListTest and ProseInlineObjectTest (their
+// drawing and typing wait for ProseView). Then what JadeUI did not have: inline elements it did not
+// know kept, every change recorded and undone, and its faults.
+import Jade.*
+
+fun rt(html : string) : string => ProseDoc(html).toHtml()
+fun shown(s : string) : string => s.replace("\n", "|").replace(ProseDoc.lineBreak.toString(), "/").replace(ProseDoc.objectChar.toString(), "@")
+
+// ---- ProseDocTest ----
+// parsesInlineStylesOntoCharacters
+{
+  val d = ProseDoc("<p>a<b>bold</b><i>it</i></p>")
+  println(d.text(), d.styleAt(0).bold, d.styleAt(1).bold, d.styleAt(d.text().indexOf("it")).italic)   // expect: aboldit false true true
+}
+// headingsAndAnchorsRoundTrip
+{
+  val d = ProseDoc("<h2 id=\"intro\">Title</h2><p>body</p>")
+  println(d.paraStyleAt(0).heading, d.paraIdAt(0), d.toHtml())  // expect: 2 intro <h2 id="intro">Title</h2><p>body</p>
+}
+// listsRoundTripWithBulletsAndOrdering
+{
+  val d = ProseDoc("<ul><li>one</li><li>two</li></ul>")
+  val o = ProseDoc("<ol><li>a</li><li>b</li></ol>")
+  println(d.paraStyleAt(0).bullet, d.toHtml(), o.paraStyleAt(0).bullet, o.paraStyleAt(0).ordered)   // expect: • <ul><li>one</li><li>two</li></ul> 1. true
+}
+// inlineBoxesAndLinksAreCaptured
+{
+  val d = ProseDoc("<p>see <code>run()</code> and <a href=\"#x\">here</a></p>")
+  println(d.styleAt(d.text().indexOf("run()")).span, d.styleAt(d.text().indexOf("here")).link)   // expect: code #x
+}
+// togglesStyleOverRangeAndBackAgain
+{
+  val d = ProseDoc("<p>hello</p>")
+  d.applyBold(0, 5)
+  print((0 ..< 5).all { d.styleAt(it).bold }, "")
+  d.applyBold(0, 5)
+  println((0 ..< 5).none { d.styleAt(it).bold })                // expect: true true
+}
+// insertAndDeleteKeepStylesParallel
+{
+  val d = ProseDoc("<p>ab</p>")
+  d.insert(1, "XY", InlineStyle(bold = true))
+  print(d.text(), d.styleAt(1).bold and d.styleAt(2).bold, d.styleAt(3).bold, "")
+  d.delete(1, 3)
+  println(d.text())                                             // expect: aXYb true false ab
+}
+// collapsesSourceWhitespaceLikeHtml
+{
+  val d = ProseDoc("<h1>T</h1>\n   <p>a   b</p>")
+  println(shown(d.text()), d.paraStyleAt(0).heading)            // expect: T|a b 1
+}
+// colorRoundTrips
+{
+  val d = ProseDoc("<p>x</p>")
+  d.setColor(0, 1, Color(0x11, 0x22, 0x33))
+  println(d.toHtml())                                           // expect: <p><font color="#112233">x</font></p>
+}
+// attributesInAnyQuotingAndEveryClassSurvive
+{
+  val d = ProseDoc("<p class='note wide' id=intro>a <a href='#x'>link</a></p>")
+  println(d.paraStyleAt(0).cls, d.paraStyleAt(0).id, d.styleAt(2).link)   // expect: note wide intro #x
+  println(d.toHtml())                                           // expect: <p id="intro" class="note wide">a <a href="#x">link</a></p>
+}
+// aFigureAfterAListStaysOutsideIt
+{
+  val html = "<ul><li>a</li></ul><figure><p>in</p><figcaption>cap</figcaption></figure>"
+  println(rt(html) == html)                                     // expect: true
+}
+// decodesEntities
+println(ProseDoc("<p>a &rarr; b &bull; c</p>").text(), ProseDoc("<p>A&amp;B</p>").text())   // expect: a → b • c A&B
+
+// ---- ProseHtmlCacheTest ----
+// everyChangeEndsTheCache: kept while nothing changes; after each change, what a fresh writing gives.
+{
+  val changes : List<Pair<string, (ProseDoc) -> unit>> = [
+    "insert" to { d -> d.insert(2, "zz", InlineStyle()) }, "delete" to { d -> d.delete(0, 3) },
+    "appendFrom" to { d -> d.appendFrom(ProseDoc("<p>more</p>")) }, "applyHeading" to { d -> d.applyHeading(0, 2, 2) },
+    "applyList" to { d -> d.applyList(0, 2, false) }, "applyAlign" to { d -> d.applyAlign(0, 2, "center") },
+    "setParaId" to { d -> d.setParaId(0, "anchor") }, "applyBold" to { d -> d.applyBold(0, 4) },
+    "applyItalic" to { d -> d.applyItalic(0, 4) }, "applyUnderline" to { d -> d.applyUnderline(0, 4) },
+    "applyCode" to { d -> d.applyCode(0, 4) }, "setColor" to { d -> d.setColor(0, 4, Color.red) },
+    "setLink" to { d -> d.setLink(0, 4, "https://example.com") }]
+  val wrong : List<string> = []
+  for ((name, make) in changes) {
+    val d = ProseDoc("<p>alpha beta</p><p>gamma</p>")
+    val before = d.toHtml()
+    val kept = d.toHtml() === before
+    val rev = d.revision
+    make(d)
+    if (!kept or d.revision == rev or d.toHtml() != d.htmlOfRange(0, d.length) or d.toHtml() == before) { wrong.add(name) }
+  }
+  println(wrong, changes.size)                                  // expect: [] 13
+}
+
+// ---- ProseInlineNestingTest ----
+// codeWithEmphasisInsideItStaysOneCodeElement
+println(rt("<p><code>if <em>condition</em>:</code></p>"))       // expect: <p><code>if <em>condition</em>:</code></p>
+// strongAroundCodeStaysOneStrongElement
+println(rt("<p><strong>a <code>b</code></strong></p>"))         // expect: <p><strong>a <code>b</code></strong></p>
+// aLinkAroundAStyledWordStaysOneLink
+println(rt("<p><a href=\"#x\">see <b>this</b> part</a></p>"))   // expect: <p><a href="#x">see <b>this</b> part</a></p>
+// deeperNestingIsKept
+println(rt("<p><strong>a <em>b <code>c</code> d</em> e</strong></p>"))   // expect: <p><strong>a <em>b <code>c</code> d</em> e</strong></p>
+// adjacentDifferentElementsAreNotMerged
+println(rt("<p><b>a</b><i>b</i></p>"))                          // expect: <p><b>a</b><i>b</i></p>
+// overlappingStylesStillNestProperly
+println(rt("<p><b>a <i>b</i></b><i> c</i></p>"))                // expect: <p><b>a <i>b</i></b><i> c</i></p>
+// nestingIsStableAcrossSaves
+{
+  val once = rt("<p><code>if <em>condition</em>:</code> and <strong>a <code>b</code></strong></p>")
+  println(rt(once) == once)                                     // expect: true
+}
+// theLongerLivedElementOpensOutermost
+println(rt("<p><strong><a href=\"#s\">Session</a> restore</strong></p>"))   // expect: <p><strong><a href="#s">Session</a> restore</strong></p>
+
+// ---- ProseParagraphAttributesTest ----
+// aCentredParagraphIsStillCentredWhenReopened
+{
+  val d = ProseDoc("<p>a</p><p>b</p>")
+  d.applyAlign(2, 3, "center")
+  val saved = d.toHtml()
+  val again = ProseDoc(saved)
+  println(again.paraStyleAt(2).align, again.toHtml() == saved, saved)   // expect: center true <p>a</p><p style="text-align:center">b</p>
+}
+// aParagraphsAnchorIdSurvives
+{
+  val d = ProseDoc("<p id=\"intro\">hello</p>")
+  println(d.paraIdAt(0), d.toHtml())                            // expect: intro <p id="intro">hello</p>
+}
+// aParagraphsInlineStyleSurvives
+println(rt("<p style=\"margin-top: 4px\">x</p>"))               // expect: <p style="margin-top: 4px">x</p>
+// alignmentAndOtherDeclarationsAreSeparatedAndBothWritten
+{
+  val d = ProseDoc("<p style=\"color: red; text-align: right\">x</p>")
+  println(d.paraStyleAt(0).align, d.paraStyleAt(0).style, d.toHtml())   // expect: right color: red <p style="color: red; text-align:right">x</p>
+}
+// aQuoteInsideAnAttributeIsEscaped
+println(rt("<p style=\"font-family: &quot;Segoe UI&quot;\">x</p>"))   // expect: <p style="font-family: &quot;Segoe UI&quot;">x</p>
+// aHeadingsIdStillSurvives
+println(rt("<h2 id=\"top\">T</h2>"))                            // expect: <h2 id="top">T</h2>
+// aListItemsAttributesSurvive
+{
+  val html = "<ul><li id=\"block-links\" class=\"note\">one</li><li>two</li></ul>"
+  println(rt(html) == html, ProseDoc(html).paraIdAt(0))         // expect: true block-links
+}
+// aParagraphInsideAnItemKeepsItsOwnAttributes
+println(rt("<ul><li><p id=\"p1\">one</p></li><li>two</li></ul>"))   // expect: <ul><li><p id="p1">one</p></li><li>two</li></ul>
+// anUnrecognisedAlignmentIsIgnored
+println(ProseDoc("<p style=\"text-align: start\">x</p>").paraStyleAt(0).align)   // expect: null
+
+// ---- ProseStrongEmTest ----
+// strongAndEmAreWrittenBackAsWritten
+println(rt("<p><strong>key</strong> and <em>stress</em></p>"))  // expect: <p><strong>key</strong> and <em>stress</em></p>
+// bAndIAreStillWrittenAsBAndI
+println(rt("<p><b>term</b> and <i>Title</i></p>"))              // expect: <p><b>term</b> and <i>Title</i></p>
+// theTwoKindsStayDistinctSideBySide
+println(rt("<p><b>a</b><strong>b</strong><i>c</i><em>d</em></p>"))   // expect: <p><b>a</b><strong>b</strong><i>c</i><em>d</em></p>
+// strongIsStillBoldAndEmIsStillItalic
+{
+  val d = ProseDoc("<p><strong>x</strong><em>y</em></p>")
+  println(d.styleAt(0).bold and d.styleAt(0).strong, d.styleAt(1).italic and d.styleAt(1).em)   // expect: true true
+}
+// unboldingForgetsItWasStrong
+{
+  val d = ProseDoc("<p><strong>word</strong></p>")
+  d.applyBold(0, 4)
+  print(d.toHtml(), "")
+  d.applyBold(0, 4)
+  println(d.toHtml())                                           // expect: <p>word</p> <p><b>word</b></p>
+}
+// boldAppliedInTheEditorIsB
+{
+  val d = ProseDoc("<p>word</p>")
+  d.applyBold(0, 4)
+  println(d.toHtml())                                           // expect: <p><b>word</b></p>
+}
+// emphasisIsStableAcrossSaves
+{
+  var html = rt("<ul><li><strong>Hex</strong> — a <em>virtualized</em> grid</li></ul>")
+  val first = html
+  for (i in 0 ..< 3) { html = rt(html) }
+  println(first == html, first)                                 // expect: true <ul><li><strong>Hex</strong> — a <em>virtualized</em> grid</li></ul>
+}
+
+// ---- FigureWrapperTest ----
+// aFigureSurvivesARoundTrip
+println(rt("<figure><figcaption>A caption</figcaption></figure>"))   // expect: <figure><figcaption>A caption</figcaption></figure>
+// theFigureEnclosesEveryParagraphOfItsRun
+println(rt("<figure><p>one</p><figcaption>cap</figcaption></figure>"))   // expect: <figure><p>one</p><figcaption>cap</figcaption></figure>
+// theWrapperClosesBeforeContentThatFollowsIt
+println(rt("<figure><figcaption>cap</figcaption></figure><p>after</p>"))   // expect: <figure><figcaption>cap</figcaption></figure><p>after</p>
+// proseWithNoWrapperIsUnchanged
+println(rt("<p>one</p><p>two</p>"))                             // expect: <p>one</p><p>two</p>
+// aParagraphInsideAFigureReportsItsWrapper
+println(ProseDoc.wrapperTags(ProseDoc("<figure><figcaption>cap</figcaption></figure>").paraStyleAt(0).wrapper))   // expect: ["figure"]
+
+// ---- QuoteAndListWrapperTest (the model's) ----
+// aQuoteAndADefinitionListRoundTrip
+{
+  val htmls = ["<blockquote class=\"note\"><p>one</p><p>two</p></blockquote><p>after</p>",
+    "<dl><dt>term</dt><dd>its meaning</dd><dt>other</dt><dd>and <b>its</b></dd></dl>",
+    "<blockquote><p>a</p></blockquote><blockquote><p>b</p></blockquote>",
+    "<blockquote><figure><figcaption>cap</figcaption></figure><p>said</p></blockquote>",
+    "<blockquote><ul><li>x</li><li>y</li></ul></blockquote><p>z</p>"]
+  println(htmls.filter { rt(it) != it })                        // expect: []
+}
+// theShortFormsComeBackWhole
+println(rt("<blockquote>q</blockquote>"))                       // expect: <blockquote><p>q</p></blockquote>
+println(rt("<dl><dt>x<dd>y</dl>"))                              // expect: <dl><dt>x</dt><dd>y</dd></dl>
+println(rt("before<blockquote>q</blockquote>"))                 // expect: <p>before</p><blockquote><p>q</p></blockquote>
+// anEditInsideStaysInside
+{
+  val d = ProseDoc("<blockquote><p>ab</p></blockquote><p>c</p>")
+  d.insert(1, "\n", InlineStyle())
+  d.insert(0, "X", InlineStyle())
+  println(d.toHtml())                                           // expect: <blockquote><p>Xa</p><p>b</p></blockquote><p>c</p>
+}
+
+// ---- ProseLineBreakTest (the model's) ----
+// aBreakInAListItemKeepsItOneItem
+println(rt("<ul><li>one<br>two</li></ul>"))                     // expect: <ul><li>one<br>two</li></ul>
+// aBreakInAParagraphKeepsItOneParagraph
+{
+  val d = ProseDoc("<p>first<br>second</p>")
+  println(shown(d.text()), d.toHtml())                          // expect: first/second <p>first<br>second</p>
+}
+// aSelfClosingBreakIsNotDropped
+println(rt("<p>a<br/>b</p>"), rt("<p>a<br />b</p>"))            // expect: <p>a<br>b</p> <p>a<br>b</p>
+// theSourceWhitespaceAroundABreakIsNotKept
+println(rt("<p>bytes.\n      <br>Edits live</p>"), rt("<p>a <br>\n   b</p>"))   // expect: <p>bytes.<br>Edits live</p> <p>a<br>b</p>
+// aTrailingBreakIsKept
+println(rt("<p>a<br></p>"))                                     // expect: <p>a<br></p>
+// aBreakRoundTripsUnchangedAgainAndAgain
+{
+  var html = rt("<ul><li>Hex <b>grid</b><br>Edits live in an <i>overlay</i></li><li>next</li></ul>")
+  val first = html
+  for (i in 0 ..< 3) { html = rt(html) }
+  println(first == html)                                        // expect: true
+}
+// aBreakInsideInlineStyleKeepsTheStyle
+println(rt("<p><b>a<br>b</b></p>"))                             // expect: <p><b>a<br>b</b></p>
+
+// ---- ProseNestedListTest (the model's) ----
+// aNestedListIsWrittenNested
+{
+  val html = "<ul><li>parent<ul><li>child</li></ul></li><li>sibling</li></ul>"
+  println(rt(html) == html)                                     // expect: true
+}
+// threeLevelsStayThreeLevels
+{
+  val html = "<ul><li>a<ul><li>b<ul><li>c</li><li>d</li></ul></li><li>e</li></ul></li><li>f</li></ul>"
+  println(rt(html) == html)                                     // expect: true
+}
+// theParentsTextIsNotMergedWithItsFirstChild
+{
+  val d = ProseDoc("<ul><li>parent<ul><li>child</li></ul></li></ul>")
+  println(shown(d.text()), d.paraStyleAt(0).indent, d.paraStyleAt(7).indent)   // expect: parent|child 1 2
+}
+// anOrderedListInsideAnUnorderedOneKeepsItsKind
+{
+  val html = "<ul><li>steps<ol><li>one</li><li>two</li></ol></li></ul>"
+  println(rt(html) == html, ProseDoc(html).paraStyleAt("steps\none\n".size).bullet)   // expect: true 2.
+}
+// textAfterANestedListContinuesTheParentItem
+{
+  val html = "<ul><li>before<ul><li>child</li></ul>after</li><li>next</li></ul>"
+  println(rt(html) == html, ProseDoc(html).paraStyleAt("before\nchild\n".size).continues)   // expect: true true
+}
+// closingANestedListLeavesNoEmptyParagraph
+println(rt("<ul><li>a<ul><li>b</li></ul></li></ul><p>after</p>"))   // expect: <ul><li>a<ul><li>b</li></ul></li></ul><p>after</p>
+// indentedSourceSettlesInOneSave
+{
+  val once = rt("<ul>\n  <li>Locked cells. Offers only <em>Unlock</em>.\n    <ul>\n      <li>A locked cell</li>\n    </ul>\n  </li>\n</ul>")
+  println(rt(once) == once, once.contains("  "))                // expect: true false
+}
+// siblingListsOfDifferentKindsStaySeparate
+println(rt("<ul><li>x</li></ul><ol><li>y</li></ol>"))           // expect: <ul><li>x</li></ul><ol><li>y</li></ol>
+// paragraphsInsideAnItemStayInsideIt
+{
+  val html = "<ul><li>Detail — the item<p>Mechanics.</p><p>Four things.</p></li><li>Board</li></ul>"
+  println(rt(html) == html)                                     // expect: true
+}
+// anItemsTextDoesNotRunIntoItsFirstParagraph
+{
+  val d = ProseDoc("<ul><li>lead<p>para</p></li></ul>")
+  println(shown(d.text()), d.paraStyleAt("lead\n".size).continues)   // expect: lead|para true
+}
+// anItemMadeOfParagraphsStaysOneItem
+println(rt("<ol><li><p>first</p><p>second</p></li><li><p>next</p></li></ol>"))   // expect: <ol><li><p>first</p><p>second</p></li><li><p>next</p></li></ol>
+// aParagraphsClassInsideAnItemSurvives
+println(rt("<ul><li>x<p class=\"aside\">note</p></li></ul>"))   // expect: <ul><li>x<p class="aside">note</p></li></ul>
+
+// ---- ProseInlineObjectTest (the model's) ----
+val tag = "<img src=\"x.png\" width=\"20\" height=\"10\">"
+// aPictureIsOneCharacterAndIsWrittenBackAsItWas
+{
+  val d = ProseDoc("<p>a${tag}b</p>")
+  println(shown(d.text()), d.objectAt(1) == tag, d.objectAt(0), d.toHtml() == "<p>a${tag}b</p>")   // expect: a@b true null true
+}
+// picturesSideBySideAndInsideBoldStayAsTheyWere
+println(rt("<p>$tag$tag</p>") == "<p>$tag$tag</p>", rt("<p><b>x${tag}y</b></p>") == "<p><b>x${tag}y</b></p>", rt("<p>a<img src=\"y.png\" /></p>"))   // expect: true true <p>a<img src="y.png"></p>
+// textTypedAfterAPictureIsText
+{
+  val d = ProseDoc("<p>a${tag}b</p>")
+  print(d.typingStyleAt(2).obj, "")
+  d.insert(2, "c", d.typingStyleAt(2))
+  print(d.toHtml() == "<p>a${tag}cb</p>", "")
+  d.insertObject(0, "<img src=\"z.png\">")
+  println(d.toHtml() == "<p><img src=\"z.png\">a${tag}cb</p>")   // expect: null true true
+}
+
+// ---- What JadeUI did not have ----
+// Inline elements it does not know are kept round their characters and written back as they were (the
+// user, 2026-11-08): sup, sub, mark, a span with a style or a title, a page's own element.
+println(rt("<p>x<sup>2</sup> H<sub>2</sub>O <mark class=\"hot\">see</mark></p>"))   // expect: <p>x<sup>2</sup> H<sub>2</sub>O <mark class="hot">see</mark></p>
+println(rt("<p><span style=\"color: red\">red</span> <span title='t' class=\"x\">t</span> <snips-ref to=\"a\">A</snips-ref></p>"))   // expect: <p><span style="color: red">red</span> <span title='t' class="x">t</span> <snips-ref to="a">A</snips-ref></p>
+// ...in other elements and with them in it, one element however the styles inside change.
+println(rt("<p><b>a<sup>b<i>c</i></sup></b> <small><a href=\"#q\">q</a> r</small></p>"))   // expect: <p><b>a<sup>b<i>c</i></sup></b> <small><a href="#q">q</a> r</small></p>
+// ...kept through an edit, typed into, and made bold; a span with only a class is still the page's box.
+{
+  val d = ProseDoc("<p>e = mc<sup>2</sup></p>")
+  d.insert(7, "3", d.typingStyleAt(7))
+  d.applyBold(0, 1)
+  println(d.toHtml(), d.styleAt(6).inside, ProseDoc("<p><span class=\"pill\">p</span></p>").styleAt(0).span)   // expect: <p><b>e</b> = mc<sup>23</sup></p> <sup> .pill
+}
+// What JadeUI read wrongly: a < that begins no tag is text; a DOCTYPE and comments are passed over; a
+// paragraph left open is ended by the next.
+println(rt("<!DOCTYPE html><p>a < b <!-- no --> c</p>"), shown(ProseDoc("<p>one<p>two").text()))   // expect: <p>a &lt; b c</p> one|two
+// A no-break space is content, kept at the ends too, and written as &nbsp;.
+println(rt("<p>&nbsp;a&nbsp;</p>"))                             // expect: <p>&nbsp;a&nbsp;</p>
+// Typing at the start of a paragraph after a heading types into the paragraph (JadeUI made it a heading).
+{
+  val d = ProseDoc("<h1>T</h1><p>body</p>")
+  d.insert(2, "X", InlineStyle())
+  d.insert(0, "Y", InlineStyle())
+  println(d.toHtml())                                           // expect: <h1>YT</h1><p>Xbody</p>
+}
+
+// Every change is told with what it replaced, and undone by putting that back; the undoing is told in
+// turn, and undoing that redoes. Formatting the same as typing.
+{
+  val start = "<h2 id=\"a\">Title</h2><p>one <b>two</b></p><ul><li>x</li><li>y</li></ul>"
+  val d = ProseDoc(start)
+  val edits : List<ProseEdit> = []
+  d.onEdit = { e -> edits.add(e) }
+  val states : List<string> = [d.toHtml()]
+  d.insert(4, "zz", InlineStyle(italic = true))
+  states.add(d.toHtml())
+  d.applyBold(6, 12)
+  states.add(d.toHtml())
+  d.applyHeading(8, 8, 3)
+  states.add(d.toHtml())
+  d.applyList(0, 2, true)
+  states.add(d.toHtml())
+  d.delete(3, 15)
+  states.add(d.toHtml())
+  d.setLink(0, 3, "#b")
+  states.add(d.toHtml())
+  d.setColor(1, 2, Color.blue)
+  states.add(d.toHtml())
+  d.applyAlign(0, 0, "right")
+  states.add(d.toHtml())
+  d.insertObject(1, "<img src=p.png>")
+  states.add(d.toHtml())
+  println(edits.size, states.toSet().size)                      // expect: 9 10
+  // Back, each to the state before it, and the undoings recorded; then forward by undoing those.
+  val undone : List<bool> = []
+  val redos : List<ProseEdit> = []
+  for (i in 8 downTo 0) {
+    val n = edits.size
+    d.undo(edits[i])
+    redos.add(edits[n])
+    undone.add(d.toHtml() == states[i])
+  }
+  println(undone.all { it }, d.toHtml() == start, d.text() == ProseDoc(start).text())   // expect: true true true
+  val redone : List<bool> = []
+  for (k in redos.size - 1 downTo 0) {
+    d.undo(redos[k])
+    redone.add(d.toHtml() == states[redos.size - k])
+  }
+  println(redone.all { it }, redone.size)                       // expect: true 9
+}
+// A change of a paragraph's style records the whole paragraph, though asked of a part of it.
+{
+  val d = ProseDoc("<p>one two</p><p>three</p>")
+  var told : ProseEdit? = null
+  d.onEdit = { e -> told = e }
+  d.applyHeading(5, 5, 2)
+  println(told!!.at, told!!.inserted, told!!.before.text, d.changedSince(d.revision - 1))   // expect: 0 7 one two [0, 7, 7]
+  d.setParaId(9, "t")
+  println(told!!.at, told!!.before.text, d.paraIdAt(9))         // expect: 8 three t
+}
+// What changed since a revision: one window over several changes; nothing; or not known.
+{
+  val d = ProseDoc("<p>abcdef</p>")
+  val r = d.revision
+  d.insert(1, "XX", InlineStyle())
+  d.delete(5, 7)
+  println(d.changedSince(r), d.changedSince(d.revision), d.changedSince(d.revision + 1), d.changedSince(-5))   // expect: [1, 5, 5] [] null null
+  for (i in 0 ..< 70) { d.insert(0, "q", InlineStyle()) }
+  println(d.changedSince(r), d.changedSince(d.revision - 3))    // expect: null [0, 0, 3]
+}
+// Lists: numbered as they stand; made of every paragraph touched; taken away from those asked about where
+// all are already of that kind.
+{
+  val d = ProseDoc("<p>a</p><p>b</p><p>c</p>")
+  d.applyList(0, 3, true)
+  print(d.toHtml(), d.paraStyleAt(2).bullet, "")
+  d.applyList(2, 3, true)
+  print(d.toHtml(), "")
+  d.applyList(0, 5, false)
+  println(d.toHtml())                                           // expect: <ol><li>a</li><li>b</li></ol><p>c</p> 2. <ol><li>a</li></ol><p>b</p><p>c</p> <ul><li>a</li><li>b</li><li>c</li></ul>
+}
+// Code on and off; a blank link is none; anchors found and blank ones none; a picture given a new tag.
+{
+  val d = ProseDoc("<p>ab<img src=q.png>c</p><p id=\"two\">d</p>")
+  d.applyCode(0, 2)
+  print(d.toHtml(), "")
+  d.applyCode(0, 1)
+  d.setLink(0, 1, "  ")
+  d.setObject(2, "<img src=r.png width=4>")
+  d.setObject(0, "<img src=no.png>")
+  println(d.toHtml(), d.offsetOfParaId("two"), d.offsetOfParaId("none"))   // expect: <p><code>ab</code><img src=q.png>c</p><p id="two">d</p> <p>a<code>b</code><img src=r.png width=4>c</p><p id="two">d</p> 5 null
+  d.setParaId(5, "  ")
+  println(d.paraIdAt(5), d.toHtml().contains("id="))            // expect: null false
+}
+// Two paragraphs made one again; the source of a stretch and where each character's begins; read back alone.
+{
+  val d = ProseDoc("<p>a <b>b&amp;</b></p>")
+  d.appendFrom(ProseDoc("<p><i>c</i></p>"))
+  val (src, at) = d.inlineHtml(1, 5)
+  println(d.toHtml(), src, at)                                  // expect: <p>a <b>b&amp;</b><i>c</i></p>  <b>b&amp;</b><i>c</i> [0, 4, 5, 17, 22]
+  val piece = d.readInline(" <u>x</u> ")
+  d.replaceInline(0, 1, piece)
+  println(shown(d.text()), d.toHtml())                          // expect:  x  b&c <p> <u>x</u>  <b>b&amp;</b><i>c</i></p>
+}
+// A heading change on an empty document, or a style over nothing, changes nothing.
+{
+  val d = ProseDoc("")
+  d.applyHeading(0, 0, 2)
+  d.applyBold(0, 0)
+  d.applyList(0, 0, false)
+  println(d.length, d.revision, d.toHtml())                     // expect: 0 0 <p></p>
+}
+
+// What changedSince keeps: the last 64 changes, and no more.
+{
+  val d = ProseDoc("<p>a</p>")
+  for (i in 0 ..< 70) { d.insert(0, "q", InlineStyle()) }
+  println(d.changedSince(d.revision - 64), d.changedSince(d.revision - 65))    // expect: [0, 0, 64] null
+}
+// A list taken away leaves plain paragraphs, not numbered ones without numbers; a paragraph after a
+// numbered list, or before any, is no part of one.
+{
+  val d = ProseDoc("<p>a</p><p>b</p>")
+  d.applyList(0, 3, true)
+  d.applyList(0, 3, true)
+  println(d.paraStyleAt(0) == ParaStyle(), d.paraStyleAt(2) == ParaStyle())    // expect: true true
+  val e = ProseDoc("<p>x</p><ol><li>a</li></ol><p>b</p>")
+  println(e.paraStyleAt(0) == ParaStyle(), e.paraStyleAt(4) == ParaStyle())    // expect: true true
+}
+// A picture given a new tag, undone; a picture at the very start found.
+{
+  val d = ProseDoc("<p><img src=q.png>c</p>")
+  var last : ProseEdit? = null
+  d.onEdit = { last = it }
+  println(d.objectAt(0))    // expect: <img src=q.png>
+  d.setObject(0, "<img src=r.png>")
+  d.undo(last!!)
+  println(shown(d.text()), d.toHtml())    // expect: @c <p><img src=q.png>c</p>
+}
+// An anchor found after an empty first paragraph.
+{
+  val d = ProseDoc("<p>a</p><p id=\"x\">b</p>")
+  d.delete(0, 1)
+  println(shown(d.text()), d.offsetOfParaId("x"))    // expect: |b 1
+}
+// The space before a line break dropped, and the styles after it where they were.
+{
+  val d = ProseDoc("<p>a <br><b>c</b></p>")
+  println(shown(d.text()), d.styleAt(2).bold, d.toHtml())    // expect: a/c true <p>a<br><b>c</b></p>
+}
+// After a list inside an item, the item's next paragraph goes on with it.
+{
+  val d = ProseDoc("<ul><li><p>a</p><ul><li>b</li></ul><p>c</p></li></ul>")
+  val c = d.text().indexOf("c")
+  println(shown(d.text()), d.paraStyleAt(c).continues, d.paraStyleAt(c).bullet)    // expect: a|b|c true •
+}
+// Typed after a last, empty paragraph: the one before's style.
+{
+  val d = ProseDoc("<h2>T</h2>")
+  d.insert(d.length, "\n", InlineStyle())
+  d.insert(d.length, "x", InlineStyle())
+  println(shown(d.text()), d.paraStyleAt(2).heading)    // expect: T|x 2
+}
+// Bold put on typed text writes <b>; <strong> only where it was read as one.
+{
+  val d = ProseDoc("")
+  d.insert(0, "ab", InlineStyle())
+  d.applyBold(0, 1)
+  println(d.toHtml())    // expect: <p><b>a</b>b</p>
+}

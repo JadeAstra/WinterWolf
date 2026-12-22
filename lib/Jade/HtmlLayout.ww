@@ -1,0 +1,1043 @@
+// The box engine of HtmlView: an element tree styled by a sheet and laid out at a width, as a
+// browser lays out a page, into boxes and the lines of words in them. (JadeUI: JadeHtmlView.kt, its
+// layout.)
+//
+// Each element's style is what it takes from its parent, then what a browser gives its tag, then the
+// sheet's rules and its own style="", with its font size in px and a relative line height made px,
+// so that what its children take is already worked out. Blocks are laid top to bottom, the margins
+// between them collapsing to the larger and a first or last child's passing through a parent with
+// nothing in the way; the words between blocks are laid in lines, broken where a word no longer fits.
+// A text's words are measured from one measure of the whole text (its offsets), not each alone.
+// Floats, inline blocks, flex, grid, tables and positioning come in the next step of the plan; until
+// then such an element is laid out as a block, or its words as words.
+
+internal const htmlDefaultPx = 15.0                  // text's size where the page sets none: Snips' prose
+internal val htmlDefaultInk = Color(0x22, 0x26, 0x2A)
+private const htmlLinkColor = "#0000ee"
+
+// An element's style: its properties as the cascade worked them out, and what is read from them once.
+internal class HtmlStyle(val props : Map<string, string>) {
+  op [](name : string) : string? => props[name]
+  internal var look : HtmlLook? = null
+  internal var box : HtmlInlineBox? = null
+  internal var boxRead = false
+}
+
+// What a style gives its text, read from it once: a long text has thousands of words.
+internal class HtmlLook(val font : Font, val color : Color, val tracking : int, val lineHeight : int, val shadows : List<CssShadow>,
+                        val emphasis : string?, val emphasisColor : Color?, val rise : int, val transform : string?, val whiteSpace : string)
+
+// An inline element's box, a code chip or a key: drawn round its text on each line it reaches. Its
+// side padding, border and margin are room before its first character and after its last; its
+// padding above and below widens what is drawn, not the line, as CSS has it.
+internal class HtmlInlineBox(val style : HtmlStyle, val units : CssUnits, val font : Font, val bg : Color?,
+                             val pl : int, val pr : int, val pt : int, val pb : int, val bl : int, val br : int, val bt : int, val bb : int,
+                             val ml : int, val mr : int) {
+  val before : int
+    get() => ml + bl + pl
+  val after : int
+    get() => pr + br + mr
+}
+
+// What an inline element draws round its text: the boxes it is in (outermost first), its lines, its
+// shadows, its emphasis marks and a ruby over it.
+internal value HtmlDeco(val boxes : List<HtmlInlineBox> = [], val underline : Color? = null, val strike : Color? = null, val overline : Color? = null,
+                        val shadows : List<CssShadow> = [], val emphasis : string? = null, val emphasisColor : Color? = null,
+                        val ruby : string? = null, val rubyFont : Font? = null, val rubyColor : Color? = null, val rubyRuns : int = 1)
+
+// A word, or a stretch of text kept whole, placed on a line. `node` is the text it is from and
+// `startInNode` where in it.
+internal class HtmlRun(val text : string, var x : int, val font : Font, val color : Color, val href : string? = null,
+                       val hoverColor : Color? = null, val hoverBg : Color? = null, val tracking : int = 0, val node : HtmlText? = null,
+                       val startInNode : int = 0, val spaceBefore : bool = true, val lineHeight : int = 0, var deco : HtmlDeco? = null,
+                       val hoverGroup : int = 0, val rise : int = 0, val isBreak : bool = false) {
+  var textWidth = -1                    // its characters' width, once measured
+  var lead = 0                          // the room its inline boxes take before and after its text
+  var trail = 0
+  var opens : List<HtmlInlineBox> = []  // the inline boxes whose first text it is, outermost first
+  var closes : List<HtmlInlineBox> = [] // and whose last, innermost first
+}
+
+// A line: `ascent` is from its top to the baseline its runs share.
+internal class HtmlLine(val runs : List<HtmlRun>, var y : int, val height : int, val ascent : int)
+
+// A list item's marker, drawn left of its first line.
+internal class HtmlMarker(val text : string, var x : int, var baseline : int, val font : Font, val color : Color)
+
+// A box laid out: its border box, its lines, and what draws or follows it.
+internal class HtmlBox(val style : HtmlStyle, var x : int, var y : int, val w : int, val h : int, val lines : List<HtmlLine>,
+                       val hoverStyle : HtmlStyle? = null, val fontPx : float = htmlDefaultPx, val marker : HtmlMarker? = null,
+                       val href : string? = null, val hoverGroup : int = 0, val element : HtmlElement? = null) {
+  view fun contains(px : int, py : int) : bool => px >= x and px < x + w and py >= y and py < y + h
+}
+
+// The link a block-level <a> being laid out gives the text in it.
+private class HtmlLink(val href : string?, val hoverColor : Color?, val hoverBg : Color?, val group : int)
+
+internal class HtmlLayout {
+  var root : HtmlElement
+  val sheet : StyleSheet
+  val viewportWidth : int?
+  var viewportHeight : int? = null
+  val targetId : string?
+  val ancestors : view List<CssElement>
+  val counterStart : view Map<string, int>
+  // Laid out as for a width found by measuring: lines are not broken or aligned.
+  var measuring = false
+  // What `rem` is measured by: the page's <html> font-size, else 16px.
+  val rootPx : float
+
+  private val htmlElem : CssElement
+  private val bodyElem : CssElement
+  private val htmlStyle : HtmlStyle
+  private val bodyStyle : HtmlStyle
+  private val rootParent : CssElement
+  private val rootParentStyle : HtmlStyle
+  private val styleCache : Map<HtmlElement, HtmlStyle> = {:}
+  private val hoverCache : Map<HtmlElement, HtmlStyle> = {:}
+  private val elemMemo : Map<HtmlElement, CssElement> = {:}
+  private val beforeGen : Map<HtmlElement, HtmlElement> = {:}
+  private val afterGen : Map<HtmlElement, HtmlElement> = {:}
+  private var counters = CssCounters()
+  private var link = HtmlLink(null, null, null, 0)
+  private var groupSeq = 0
+  // The bottom margin the box laid out last let through from its last child, for the flow to collapse.
+  private var lastEscaped = 0
+
+  fun init(root : HtmlElement, sheet : StyleSheet, viewportWidth : int? = null, targetId : string? = null, ancestors : view List<CssElement> = [],
+           counterStart : view Map<string, int> = {:}) {
+    this.root = root
+    this.sheet = sheet
+    this.viewportWidth = viewportWidth
+    this.targetId = targetId
+    this.ancestors = ancestors
+    this.counterStart = counterStart
+    // The page's own <html> and <body>, when the elements round the box name them: their classes are
+    // the page's, so body.dark nav holds in a box as on the page.
+    val h = ancestors.firstOrNull { it.tag == "html" }
+    htmlElem = h == null ? CssElement("html") : CssElement("html", h.id, h.classes, null, h.attributes)
+    val html = expanded(sheet.computed(htmlElem))
+    val said = html["font-size"]
+    rootPx = said == null ? 16.0 : CssValues.fontSize(said, 16, 16)
+    html["font-size"] = "${said == null ? htmlDefaultPx : CssValues.fontSize(said, htmlDefaultPx, 16)}px"
+    htmlStyle = HtmlStyle(html)
+    val b = ancestors.firstOrNull { it.tag == "body" }
+    if (root.tag == "body") {
+      bodyElem = CssElement("body", root.id, root.classes(), htmlElem, root.attributes)
+    } else if (b != null) {
+      bodyElem = CssElement("body", b.id, b.classes, htmlElem, b.attributes)
+    } else { bodyElem = CssElement("body", parent = htmlElem) }
+    bodyStyle = finish(expanded(sheet.computed(bodyElem, html)), htmlStyle)
+    // Then the others round it, outermost first: its root matches and inherits through them.
+    var elem = bodyElem
+    var st = bodyStyle
+    for (a in ancestors) {
+      if (a.tag == "html" or a.tag == "body") { continue }
+      val e = CssElement(a.tag, a.id, a.classes, elem, a.attributes, a.index, a.siblings, a.previous)
+      e.target = a.id != null and a.id == targetId
+      st = finish(expanded(sheet.computed(e, st.props, null, null, htmlUa[a.tag] ?: noDefaults)), st)
+      elem = e
+    }
+    rootParent = elem
+    rootParentStyle = st
+  }
+
+  // ---- Styles ----
+
+  // An element's style; with `hovered`, as :hover rules have it. Worked out once: it depends only on
+  // where the element is and on the sheet.
+  fun styleOf(el : HtmlElement, ce : CssElement, parent : HtmlStyle, hovered : bool = false) : HtmlStyle {
+    val cache = hovered ? hoverCache : styleCache
+    val had = cache[el]
+    if (had != null) { return had!! }
+    val made = computeStyle(el, ce, parent, hovered)
+    cache[el] = made
+    return made
+  }
+
+  private fun computeStyle(el : HtmlElement, ce : CssElement, parent : HtmlStyle, hovered : bool) : HtmlStyle {
+    var defaults : view Map<string, string> = htmlUa[el.tag] ?: noDefaults
+    val fontColor = el.tag == "font" ? el.attributes["color"] : null
+    if ((el.tag == "a" and el.attributes["href"] != null) or fontColor != null) {
+      val more = defaults.toMap()
+      if (fontColor != null) {
+        more["color"] = fontColor!!               // <font color>: a hint the sheet may override, as a browser takes it
+      } else {
+        more["color"] = htmlLinkColor
+        more["text-decoration"] = "underline"
+      }
+      defaults = more
+    }
+    ce.hovered = hovered
+    val m = sheet.computed(ce, parent.props, el.attributes["style"], null, defaults)
+    ce.hovered = false
+    return finish(expanded(m), parent)
+  }
+
+  // `font` and `list-style` spread into their parts, where a part written beside them does not win.
+  private fun expanded(m : Map<string, string>) : Map<string, string> {
+    val f = m["font"]
+    if (f != null) {
+      m.remove("font")
+      for ((k, v) in CssValues.font(f!!)) { if (m[k] == null) { m[k] = v } }
+    }
+    val ls = m["list-style"]
+    if (ls != null and m["list-style-type"] == null) {
+      val w = CssValues.words(ls!!.lower())
+      val type = w.firstOrNull { it in listTypes } ?: ("none" in w ? "none" : null)
+      if (type != null) { m["list-style-type"] = type!! }
+    }
+    return m
+  }
+
+  // The font size made px, and a line height in em, %, ex or pt made px, as CSS computes them.
+  private fun finish(m : Map<string, string>, parent : HtmlStyle) : HtmlStyle {
+    val fs = CssValues.fontSize(m["font-size"], fontPx(parent), rootPx)
+    m["font-size"] = "${fs}px"
+    val lh = m["line-height"]?.trim()
+    if (lh != null and (lh!!.endsWith("em") or lh!!.endsWith("%") or lh!!.endsWith("ex") or lh!!.endsWith("pt"))) {
+      val px = CssValues.length(lh, CssUnits(fs, rootPx, viewportWidth, viewportHeight), fs)
+      if (px != null) { m["line-height"] = "${px}px" }
+    }
+    return HtmlStyle(m)
+  }
+
+  fun fontPx(st : HtmlStyle) : float => pxOf(st["font-size"]) ?: htmlDefaultPx
+  fun units(st : HtmlStyle) : CssUnits => CssUnits(fontPx(st), rootPx, viewportWidth, viewportHeight)
+
+  fun displayOf(el : HtmlElement, st : HtmlStyle) : string {
+    val d = st["display"]
+    if (d != null) { return d!!.trim().lower().substringBefore(" ") }
+    if (el.tag in inlineTags) { return "inline" }
+    if (el.tag == "li") { return "list-item" }
+    return el.tag == "table" ? "table" : "block"
+  }
+
+  // An element's children as layout and selectors see them: a fragment among them stands for its own.
+  private fun flat(el : HtmlElement) : view List<HtmlNode> {
+    if (!el.children.any { it is HtmlElement and (it as HtmlElement).tag == Html.fragment }) { return el.children }
+    val out : List<HtmlNode> = []
+    fun add(e : HtmlElement) {
+      for (c in e.children) {
+        if (c is HtmlElement and (c as HtmlElement).tag == Html.fragment) { add(c as HtmlElement) } else { out.add(c) }
+      }
+    }
+    add(el)
+    return out
+  }
+  private fun elementsOf(nodes : view List<HtmlNode>) : List<HtmlElement> {
+    val out : List<HtmlElement> = []
+    for (n in nodes) { if (n is HtmlElement and !(n as HtmlElement).tag.startsWith("::")) { out.add(n as HtmlElement) } }
+    return out
+  }
+
+  // One CssElement for each element, so that the one before a sibling (+ and ~) is the very one made for it.
+  private fun elemOf(n : HtmlElement, parent : CssElement, siblings : view List<HtmlElement>) : CssElement {
+    val had = elemMemo[n]
+    if (had != null and had!!.parent === parent) { return had!! }
+    var at = -1
+    for (i in 0 ..< siblings.size) { if (siblings[i] === n) { at = i } }
+    val prev = at > 0 ? elemOf(siblings[at - 1], parent, siblings) : null
+    val e = CssElement(n.tag, n.id, n.classes(), parent, n.attributes, at + 1, siblings.size, prev)
+    e.target = n.id != null and n.id == targetId
+    elemMemo[n] = e
+    return e
+  }
+
+  // A side's border in px, 0 where it draws none.
+  fun borderWidth(st : HtmlStyle, side : string, u : CssUnits) : int {
+    val b = CssValues.border(st.props, side, u, Color.black)
+    return b.shown ? Math.max(1, px(b.width)) : 0
+  }
+
+  fun colorOf(v : string?) : Color? {
+    if (v == null) { return null }
+    val whole = DocTheme.color(v!!.trim())
+    if (whole != null) { return whole }
+    for (w in CssValues.words(v!!)) {
+      val c = DocTheme.color(w)
+      if (c != null) { return c }
+    }
+    return null
+  }
+  // background-color, else the colour in background.
+  fun backgroundColor(st : HtmlStyle) : Color? {
+    val bc = st["background-color"]
+    if (bc != null) { return DocTheme.color(bc!!.trim()) }
+    val bg = st["background"]
+    if (bg == null) { return null }
+    for (w in CssValues.words(bg!!)) {
+      if (w.contains("(") and !w.startsWith("rgb") and !w.startsWith("hsl")) { continue }
+      val c = DocTheme.color(w)
+      if (c != null) { return c }
+    }
+    return null
+  }
+
+  // ---- Laying out ----
+
+  // The tree laid out at `width` into `out`; how tall it is.
+  fun layout(width : int, out : List<HtmlBox>) : int {
+    counters = CssCounters(counterStart)
+    groupSeq = 0
+    link = HtmlLink(null, null, null, 0)
+    if (root.tag == "body") { return layoutBody(width, out) }
+    if (root.tag == Html.fragment) { return layoutFragment(width, out) }
+    val ce = CssElement(root.tag, root.id, root.classes(), rootParent, root.attributes)
+    ce.target = root.id != null and root.id == targetId
+    val st = styleOf(root, ce, rootParentStyle)
+    if (displayOf(root, st) == "none") { return 0 }
+    // Its own margins above and below, and those of its children that pass through it, are left to
+    // the document round it, which spaces its blocks by their margins already.
+    val r = layoutBox(root, ce, st, 0, 0, width, out, rootParentStyle, true)
+    return r.y + r.height
+  }
+
+  // A <body> root: styled as the page's, with a browser's 8px margin unless the page sets one, and
+  // its margins laid out, collapsed with its first and last children's.
+  private fun layoutBody(width : int, out : List<HtmlBox>) : int {
+    val st = styleOf(root, bodyElem, htmlStyle)
+    if (displayOf(root, st) == "none") { return 0 }
+    val top = topMargin(root, bodyElem, st, width)
+    val r = layoutBox(root, bodyElem, st, 0, top, width, out, htmlStyle, true, viewportHeight)
+    val mb = px(CssValues.sides(st.props, "margin", units(st), width).bottom)
+    return r.y + r.height + Math.max(mb, lastEscaped)
+  }
+
+  // A fragment root: its children laid out as those of the element round the box, which is no box here.
+  private fun layoutFragment(width : int, out : List<HtmlBox>) : int {
+    val lines : List<HtmlLine> = []
+    val slot = out.size
+    val (bottom, trailing) = layoutFlow(root, rootParent, rootParentStyle, 0, 0, width, out, lines)
+    if (lines.isNotEmpty()) {
+      val inherited : Map<string, string> = {:}
+      for ((k, v) in rootParentStyle.props) { if (Css.isInherited(k)) { inherited[k] = v } }
+      out.add(slot, HtmlBox(HtmlStyle(inherited), 0, 0, width, bottom, lines, fontPx = fontPx(rootParentStyle)))
+    }
+    return bottom
+  }
+
+  // `el` as a block whose border box begins at `top`, in a containing block from `cbX`, `cbW` wide
+  // (its own side margins inside that). `inFlow`: placed by a block flow, which collapses margins.
+  // `cbH`: the containing block's height where it is known, what height: 50% is half of. Gives the
+  // border box, before a position: relative moves what is drawn.
+  fun layoutBox(el : HtmlElement, ce : CssElement, st : HtmlStyle, cbX : int, top : int, cbW : int, out : List<HtmlBox>,
+                parentStyle : HtmlStyle, inFlow : bool = false, cbH : int? = null, fixedW : int? = null, fixedH : int? = null) : Rect {
+    val u = units(st)
+    counters.enter(st.props)
+    counters.open()
+    val m = CssValues.sides(st.props, "margin", u, cbW)
+    val ps = CssValues.sides(st.props, "padding", u, cbW)
+    val pt = px(ps.top)
+    val pr = px(ps.right)
+    val pb = px(ps.bottom)
+    val pl = px(ps.left)
+    val bt = borderWidth(st, "top", u)
+    val br = borderWidth(st, "right", u)
+    val bb = borderWidth(st, "bottom", u)
+    val bl = borderWidth(st, "left", u)
+    val borderBox = st["box-sizing"]?.trim() == "border-box"
+    val hFrame = pl + pr + bl + br
+    val vFrame = pt + pb + bt + bb
+    val ml = px(m.left)
+    val mr = px(m.right)
+    fun outerW(v : float) : int => px(borderBox ? v : v + hFrame)
+    fun outerH(v : float) : int => px(borderBox ? v : v + vFrame)
+    var w = 0
+    if (fixedW != null) {
+      w = fixedW!!
+    } else {
+      val said = CssValues.length(st["width"], u, cbW)
+      w = said == null ? cbW - ml - mr : outerW(said!!)
+      val most = CssValues.length(st["max-width"], u, cbW)
+      if (most != null) { w = Math.min(w, outerW(most!!)) }
+      val least = CssValues.length(st["min-width"], u, cbW)
+      if (least != null) { w = Math.max(w, outerW(least!!)) }
+    }
+    w = Math.max(w, hFrame)
+    var left = cbX + ml
+    if (fixedW == null) {
+      // margin: 0 auto centres a box narrower than what it is in; one auto margin puts it at the other side.
+      val free = cbW - ml - mr - w
+      if (free > 0 and m.left == null) { left = cbX + (m.right == null ? free / 2 : free) }
+    }
+    val contentX = left + bl + pl
+    val contentW = Math.max(1, w - hFrame)
+    val contentTop = top + bt + pt
+    var specH : int? = null
+    if (fixedH != null) {
+      specH = fixedH!! - vFrame
+    } else {
+      val said = CssValues.length(st["height"], u, cbH)
+      if (said != null) { specH = outerH(said!!) - vFrame }
+    }
+    val slot = out.size
+    val display = displayOf(el, st)
+    val lines : List<HtmlLine> = []
+    var escaped = 0
+    // A link laid out as a block (nav a { display: block }, the usual contents list) gives its href and
+    // its :hover colours to the text in it.
+    val outerLink = link
+    var boxGroup = 0
+    val href = el.tag == "a" ? el.attributes["href"] : null
+    if (href != null) {
+      val hov = styleOf(el, ce, parentStyle, true)
+      val colorChanged = hov["color"] != st["color"]
+      val bgChanged = backgroundColor(hov) != backgroundColor(st)
+      link = HtmlLink(href, colorChanged ? colorOf(hov["color"]) : outerLink.hoverColor, bgChanged ? backgroundColor(hov) : outerLink.hoverBg,
+                      colorChanged or bgChanged ? nextGroup() : outerLink.group)
+      boxGroup = link.group
+    }
+    val (flowBottom, trailing) = layoutFlow(el, ce, st, contentX, contentTop, contentW, out, lines, inFlow and marginsPass(el, st, 0), specH)
+    link = outerLink
+    var bottom = flowBottom
+    if (inFlow and marginsPass(el, st, 2)) { escaped = trailing } else { bottom = flowBottom + trailing }
+    var contentH = specH ?: bottom - contentTop
+    val least = CssValues.length(st["min-height"], u, cbH)
+    if (least != null) { contentH = Math.max(contentH, outerH(least!!) - vFrame) }
+    val most = CssValues.length(st["max-height"], u, cbH)
+    if (most != null) { contentH = Math.min(contentH, outerH(most!!) - vFrame) }
+    contentH = Math.max(0, contentH)
+    val marker = display == "list-item" ? markerOf(el, ce, st, left, lines, contentTop) : null
+    val hover = styleOf(el, ce, parentStyle, true)
+    out.add(slot, HtmlBox(st, left, top, w, contentH + vFrame, lines, hover.props == st.props ? null : hover, fontPx(st), marker, href, boxGroup, el))
+    if (st["position"]?.trim() == "relative") {
+      val dx = px(CssValues.length(st["left"], u, cbW) ?: (CssValues.length(st["right"], u, cbW) == null ? 0.0 : -CssValues.length(st["right"], u, cbW)!!))
+      val dy = px(CssValues.length(st["top"], u, cbH) ?: (CssValues.length(st["bottom"], u, cbH) == null ? 0.0 : -CssValues.length(st["bottom"], u, cbH)!!))
+      shift(out, slot, out.size, dx, dy)
+    }
+    counters.close()
+    lastEscaped = escaped
+    return Rect(left, top, w, contentH + vFrame)
+  }
+
+  private fun nextGroup() : int {
+    groupSeq += 1
+    return groupSeq
+  }
+
+  // Whether a box lets its first (side 0) or last (side 2) child's margin through that edge: a plain
+  // block with no border or padding there.
+  private fun marginsPass(el : HtmlElement, st : HtmlStyle, side : int) : bool {
+    val d = displayOf(el, st)
+    if (d != "block" and d != "list-item") { return false }
+    val o = st["overflow"]?.trim()?.lower()
+    if (o != null and o != "visible") { return false }
+    val u = units(st)
+    if (borderWidth(st, side == 0 ? "top" : "bottom", u) > 0) { return false }
+    val p = CssValues.sides(st.props, "padding", u, 0)
+    if (px(side == 0 ? p.top : p.bottom) > 0) { return false }
+    if (side == 2 and (st["height"] != null or st["min-height"] != null)) { return false }
+    return true
+  }
+
+  // The margin above a block: its own, or its first child's where that passes through it, the larger.
+  private fun topMargin(el : HtmlElement, ce : CssElement, st : HtmlStyle, cbW : int, depth : int = 0) : int {
+    val mt = px(CssValues.sides(st.props, "margin", units(st), cbW).top)
+    if (depth > 32 or !marginsPass(el, st, 0)) { return mt }
+    val kids = elementsOf(flat(el))
+    for (n in flat(el)) {
+      if (n is HtmlText) {
+        if ((n as HtmlText).text.isBlank()) { continue }
+        return mt
+      }
+      if (!(n is HtmlElement)) { continue }
+      val c = n as HtmlElement
+      if (c.tag == "br") { return mt }
+      val cce = elemOf(c, ce, kids)
+      val cst = styleOf(c, cce, st)
+      val d = displayOf(c, cst)
+      if (d == "none") { continue }
+      return d in blockLevel ? Math.max(mt, topMargin(c, cce, cst, cbW, depth + 1)) : mt
+    }
+    return mt
+  }
+
+  // Boxes `from` until `to`, and their lines, runs and markers, moved by (dx, dy).
+  fun shift(out : view List<HtmlBox>, from : int, to : int, dx : int, dy : int) {
+    if (dx == 0 and dy == 0) { return }
+    for (i in from ..< to) {
+      val b = out[i]
+      b.x += dx
+      b.y += dy
+      for (line in b.lines) {
+        line.y += dy
+        for (r in line.runs) { r.x += dx }
+      }
+      val mk = b.marker
+      if (mk != null) {
+        mk.x += dx
+        mk.baseline += dy
+      }
+    }
+  }
+
+  // A block's children top to bottom: block-level ones as boxes, the margins between them collapsing
+  // to the larger, and runs of inline content as lines in `lines`. `firstPlaced`: the first child's
+  // top margin is already above this box. Gives where the content ends, and the last child's bottom
+  // margin, not yet placed.
+  private fun layoutFlow(el : HtmlElement, ce : CssElement, st : HtmlStyle, x : int, y : int, w : int, out : List<HtmlBox>, lines : List<HtmlLine>,
+                         firstPlaced : bool = false, cbH : int? = null) : Pair<int, int> {
+    var cy = y
+    var pendingMargin = 0
+    var started = false
+    val inline : List<HtmlNode> = []
+    val children = flat(el)
+    val kids = elementsOf(children)
+    val before = pseudo(el, ce, st, "before")
+    if (before != null) { inline.add(before!!) }
+    fun flushInline() {
+      if (inline.isEmpty()) { return }
+      val had = lines.size
+      val nodes = inline.toList()
+      inline.clear()
+      val after = flowInline(nodes, ce, x, cy + pendingMargin, w, st, lines)
+      if (lines.size > had) {
+        cy = after
+        pendingMargin = 0
+        started = true
+      }
+    }
+    for (child in children) {
+      if (child is HtmlElement and (child as HtmlElement).tag != "br") {
+        val c = child as HtmlElement
+        val cce = elemOf(c, ce, kids)
+        val cst = styleOf(c, cce, st)
+        val d = displayOf(c, cst)
+        if (d == "none") { continue }
+        if (d in blockLevel) {
+          flushInline()
+          val mt = topMargin(c, cce, cst, w)
+          val mb = px(CssValues.sides(cst.props, "margin", units(cst), w).bottom)
+          val top = cy + (started ? Math.max(pendingMargin, mt) : (firstPlaced ? 0 : mt))
+          val r = layoutBox(c, cce, cst, x, top, w, out, st, true, cbH)
+          cy = r.y + r.height
+          pendingMargin = Math.max(mb, lastEscaped)
+          started = true
+          continue
+        }
+      }
+      inline.add(child)
+    }
+    val after = pseudo(el, ce, st, "after")
+    if (after != null) { inline.add(after!!) }
+    flushInline()
+    return cy to pendingMargin
+  }
+
+  // ---- Lines ----
+
+  // `nodes` as lines from (x, y), `width` wide: words wrapped and aligned. Gives where the lines end.
+  private fun flowInline(nodes : view List<HtmlNode>, parent : CssElement, x : int, y : int, width : int, style : HtmlStyle, lines : List<HtmlLine>) : int {
+    val runs : List<HtmlRun> = []
+    collectRuns(nodes, parent, style, runs, [false], null, link.href, link.hoverColor, link.hoverBg, link.group)
+    while (runs.isNotEmpty() and runs.last().isBreak) { runs.removeAt(runs.size - 1) }    // a <br> that ends a block adds no line
+    if (runs.isEmpty()) { return y }
+    val u = units(style)
+    val align = measuring ? "left" : (style["text-align"]?.trim()?.lower() ?: "left")
+    val indent = px(CssValues.length(style["text-indent"], u, width) ?: 0.0)
+    val ws = style["white-space"]?.trim()?.lower() ?: "normal"
+    val wrap = !measuring and ws != "nowrap" and ws != "pre"
+    val wordSpacing = px(CssValues.length(style["word-spacing"], u) ?: 0.0)
+    var cy = y
+    var cx = x + indent
+    val cur : List<HtmlRun> = []
+    fun endLine(forced : bool, last : bool) {
+      val placed = cur.toList()
+      cur.clear()
+      var above = 0
+      var below = 0
+      if (placed.isEmpty()) {
+        val f = lookOf(style).font
+        val fm = metrics(f)
+        val lh = lineHeightOf(style, f) > 0 ? lineHeightOf(style, f) : fm.height
+        above = (lh - fm.ascent - fm.descent) / 2 + fm.ascent
+        below = lh - above
+      }
+      for (r in placed) {
+        val fm = metrics(r.font)
+        val lh = r.lineHeight > 0 ? r.lineHeight : fm.height
+        val half = (lh - fm.ascent - fm.descent) / 2
+        var asc = half + fm.ascent + Math.max(0, r.rise)
+        val d = r.deco
+        if (d != null) {
+          var over = 0
+          if (d.ruby != null) { over = metrics(d.rubyFont ?: markFont(r.font)).height }
+          if (d.emphasis != null) { over = Math.max(over, metrics(markFont(r.font)).height) }
+          if (over > 0) { asc = Math.max(asc, fm.ascent + over) }          // room above for ruby text or emphasis marks
+        }
+        above = Math.max(above, asc)
+        below = Math.max(below, lh - half - fm.ascent - Math.min(0, r.rise))
+      }
+      if (placed.isNotEmpty()) {
+        val used = placed.last().x + runWidth(placed.last()) - x
+        val free = width - used
+        if (free > 0) {
+          if (align == "center") {
+            for (r in placed) { r.x += free / 2 }
+          } else if (align == "right" or align == "end") {
+            for (r in placed) { r.x += free }
+          } else if (align == "justify" and !last and !forced) {
+            val gaps = (1 ..< placed.size).count { placed[it].spaceBefore }
+            if (gaps > 0) {
+              var k = 0
+              for (i in 0 ..< placed.size) {
+                if (i > 0 and placed[i].spaceBefore) { k += 1 }
+                placed[i].x += free * k / gaps
+              }
+            }
+          }
+        }
+      }
+      lines.add(HtmlLine(placed, cy, above + below, above))
+      cy += above + below
+      cx = x
+    }
+    for (r in runs) {
+      if (r.isBreak) {
+        endLine(true, false)
+        continue
+      }
+      val w = runWidth(r)
+      val space = cur.isNotEmpty() and r.spaceBefore ? metrics(r.font).charWidth(' ') + wordSpacing : 0
+      if (wrap and cur.isNotEmpty() and cx + space + w > x + width) { endLine(false, false) } else { cx += space }
+      r.x = cx
+      cur.add(r)
+      cx += w
+    }
+    if (cur.isNotEmpty()) { endLine(false, true) }
+    return cy
+  }
+
+  // A run's width as drawn: its characters, and the room its inline boxes take either side.
+  fun runWidth(r : HtmlRun) : int => r.lead + textWidth(r) + r.trail
+  // Its characters' width. Tracked, each character's and the tracking after it, as it is drawn.
+  fun textWidth(r : HtmlRun) : int {
+    if (r.textWidth >= 0) { return r.textWidth }
+    val fm = metrics(r.font)
+    var w = 0
+    if (r.tracking == 0) {
+      w = fm.stringWidth(r.text)
+    } else {
+      for (c in r.text) { w += fm.charWidth(c) + r.tracking }
+    }
+    r.textWidth = w
+    return w
+  }
+  // Where its first character is: past the room its inline boxes open with.
+  fun textX(r : HtmlRun) : int => r.x + r.lead
+
+  // line-height in px for `font`, or 0 for normal (the font's own).
+  fun lineHeightOf(st : HtmlStyle, font : Font) : int {
+    val v = st["line-height"]?.trim()?.lower()
+    if (v == null or v == "normal") { return 0 }
+    val n = v!!.toFloatOrNull()
+    if (n != null) { return px(n!! * font.size.toFloat()) }
+    val len = CssValues.length(v, CssUnits(font.size, rootPx, viewportWidth, viewportHeight), font.size)
+    return len == null ? 0 : px(len!!)
+  }
+
+  // The font emphasis marks and ruby text default to: half the size of the text they are over.
+  fun markFont(f : Font) : Font => f.copy(size = Math.max(6.0, f.size.toFloat() * 0.5), bold = false, italic = false)
+
+  // ---- Runs ----
+
+  // `space[0]`: whether white space waits between the last run and the next, across elements.
+  private fun collectRuns(nodes : view List<HtmlNode>, parent : CssElement, parentStyle : HtmlStyle, runs : List<HtmlRun>, space : List<bool>,
+                          deco : HtmlDeco?, href : string?, hoverColor : Color?, hoverBg : Color?, group : int) {
+    val kids = elementsOf(nodes)
+    for (n in nodes) {
+      if (n is HtmlText) {
+        textRuns(n as HtmlText, parentStyle, runs, space, deco, href, hoverColor, hoverBg, group)
+        continue
+      }
+      if (!(n is HtmlElement)) { continue }
+      val e = n as HtmlElement
+      if (e.tag == "br") {
+        runs.add(breakRun)
+        space[0] = false
+        continue
+      }
+      if (e.tag == "rt" or e.tag == "rp") { continue }              // a ruby's annotation: its ruby reads it
+      val generated = e.tag.startsWith("::")
+      val ce = generated ? parent : elemOf(e, parent, kids)
+      val st = styleOf(e, ce, parentStyle)
+      // An inline element the sheet hides takes nothing with it.
+      if (displayOf(e, st) == "none") { continue }
+      val linkHref = e.tag == "a" ? e.attributes["href"] ?: href : href
+      // Its :hover style, so that hovered text is drawn in it: only what a rule changes is taken, so an
+      // element with no :hover of its own keeps what an ancestor's gave it.
+      var hc = hoverColor
+      var hb = hoverBg
+      val hov = styleOf(e, ce, parentStyle, true)
+      val colorChanged = hov["color"] != st["color"]
+      val bgChanged = backgroundColor(hov) != backgroundColor(st)
+      if (colorChanged) { hc = colorOf(hov["color"]) ?: hc }
+      if (bgChanged) { hb = backgroundColor(hov) ?: hb }
+      val g = colorChanged or bgChanged ? nextGroup() : group
+      val box = inlineBoxOf(st)
+      var d = decoOf(st, deco)
+      if (box != null) { d = (d ?: HtmlDeco()).copy(boxes = (d?.boxes ?: []) + box!!) }
+      val start = runs.size
+      if (!generated) {
+        counters.enter(st.props)
+        counters.open()
+      }
+      val children : List<HtmlNode> = []
+      if (generated) {
+        children.addAll(e.children)
+      } else {
+        val b = pseudo(e, ce, st, "before")
+        if (b != null) { children.add(b!!) }
+        children.addAll(e.children)
+        val a = pseudo(e, ce, st, "after")
+        if (a != null) { children.add(a!!) }
+      }
+      collectRuns(children, ce, st, runs, space, d, linkHref, hc, hb, g)
+      if (!generated) { counters.close() }
+      if (box != null) {
+        // Room for the box's own edges before its first character and after its last.
+        var first : HtmlRun? = null
+        var last : HtmlRun? = null
+        for (i in start ..< runs.size) {
+          if (!runs[i].isBreak) {
+            if (first == null) { first = runs[i] }
+            last = runs[i]
+          }
+        }
+        if (first != null) {
+          first!!.opens = first!!.opens + box!!
+          first!!.lead += box!!.before
+          last!!.closes = [box!!] + last!!.closes
+          last!!.trail += box!!.after
+        }
+      }
+      if (e.tag == "ruby" and runs.size > start) {
+        val rt = e.children.filter { it is HtmlElement and (it as HtmlElement).tag == "rt" }.map { it as HtmlElement }
+        if (rt.isNotEmpty()) {
+          val rst = styleOf(rt[0], elemOf(rt[0], ce, elementsOf(e.children)), st)
+          val base = runs[start]
+          base.deco = (base.deco ?: HtmlDeco()).copy(ruby = rt.map { it.text }.join(" ").trim(), rubyFont = lookOf(rst).font,
+                                                     rubyColor = colorOf(rst["color"]) ?: base.color, rubyRuns = runs.size - start)
+        }
+      }
+    }
+  }
+
+  // What an inline element adds to its text's decoration: the lines of text-decoration, which carry
+  // on to all inside it, as in CSS.
+  private fun decoOf(st : HtmlStyle, inherited : HtmlDeco?) : HtmlDeco? {
+    val ink = colorOf(st["color"]) ?: htmlDefaultInk
+    val lineV = (st["text-decoration-line"] ?: st["text-decoration"])?.lower() ?: ""
+    var lineColor : Color = ink
+    val said = st["text-decoration-color"]
+    if (said != null) {
+      lineColor = DocTheme.color(said!!) ?: ink
+    } else {
+      val whole = st["text-decoration"]
+      if (whole != null) {
+        for (w in CssValues.words(whole!!)) {
+          if (w.lower() in decoWords) { continue }
+          val c = DocTheme.color(w)
+          if (c != null) {
+            lineColor = c!!
+            break
+          }
+        }
+      }
+    }
+    var d = inherited
+    if (lineV.contains("underline")) { d = (d ?: HtmlDeco()).copy(underline = lineColor) }
+    if (lineV.contains("line-through")) { d = (d ?: HtmlDeco()).copy(strike = lineColor) }
+    if (lineV.contains("overline")) { d = (d ?: HtmlDeco()).copy(overline = lineColor) }
+    return d
+  }
+
+  // The box an inline element draws round its text, where it has a background, a border, padding or
+  // side margins.
+  private fun inlineBoxOf(st : HtmlStyle) : HtmlInlineBox? {
+    if (st.boxRead) { return st.box }
+    st.boxRead = true
+    val u = units(st)
+    val p = CssValues.sides(st.props, "padding", u, 0)
+    val m = CssValues.sides(st.props, "margin", u, 0)
+    val bt = borderWidth(st, "top", u)
+    val br = borderWidth(st, "right", u)
+    val bb = borderWidth(st, "bottom", u)
+    val bl = borderWidth(st, "left", u)
+    val bg = backgroundColor(st)
+    val pt = px(p.top)
+    val pr = px(p.right)
+    val pb = px(p.bottom)
+    val pl = px(p.left)
+    if (bg == null and pt + pr + pb + pl == 0 and bt + br + bb + bl == 0 and px(m.left) == 0 and px(m.right) == 0) { return null }
+    st.box = HtmlInlineBox(st, u, lookOf(st).font, bg, pl, pr, pt, pb, bl, br, bt, bb, px(m.left), px(m.right))
+    return st.box
+  }
+
+  // text-emphasis: the mark (triangle ▲, open dot ◦, or a quoted string) and its colour.
+  private fun emphasisOf(st : HtmlStyle, ink : Color) : Pair<string, Color>? {
+    val v = (st["text-emphasis-style"] ?: st["text-emphasis"] ?: st["-webkit-text-emphasis"] ?: st["-webkit-text-emphasis-style"])?.trim()
+    if (v == null or v == "none") { return null }
+    val w = CssValues.words(v!!)
+    val q = quotedMark.find(v!!)
+    val quoted = q == null ? null : q!!.groups[1]!!.value
+    val open = "open" in w
+    var shape = w.firstOrNull { it in emphasisShapes }
+    if (shape == null and quoted == null and (open or "filled" in w)) { shape = "dot" }
+    var mark = quoted
+    if (mark == null) {
+      mark = when (shape) {
+        "dot" -> open ? "◦" : "•"
+        "circle" -> open ? "○" : "●"
+        "double-circle" -> open ? "◎" : "◉"
+        "triangle" -> open ? "△" : "▲"
+        "sesame" -> open ? "﹆" : "﹅"
+        else -> null
+      }
+    }
+    if (mark == null) { return null }
+    var color = ink
+    val said = st["text-emphasis-color"]
+    if (said != null) {
+      color = DocTheme.color(said!!) ?: ink
+    } else {
+      for (t in w) {
+        if (t in emphasisShapes or t == "open" or t == "filled") { continue }
+        val c = DocTheme.color(t)
+        if (c != null) {
+          color = c!!
+          break
+        }
+      }
+    }
+    return mark!! to color
+  }
+
+  fun lookOf(st : HtmlStyle) : HtmlLook {
+    val had = st.look
+    if (had != null) { return had!! }
+    var bold = false
+    val fw = st["font-weight"]?.trim()?.lower()
+    if (fw == "bold" or fw == "bolder" or (fw?.toIntOrNull() ?: 0) >= 600) { bold = true }
+    val fs = st["font-style"]?.trim()?.lower()
+    val italic = fs == "italic" or fs == "oblique"
+    val font = Font(CssValues.fontFamily(st["font-family"]), Math.max(1, px(fontPx(st))), bold = bold, italic = italic)
+    val color = colorOf(st["color"]) ?: htmlDefaultInk
+    val u = units(st)
+    val lh = lineHeightOf(st, font)
+    // vertical-align: super or sub (or a length) lifts the text off the line's baseline, or drops it.
+    val va = st["vertical-align"]?.trim()?.lower()
+    var rise = 0
+    if (va == "super" or va == "text-top" or va == "top") {
+      rise = px(font.size.toFloat() * 0.6)
+    } else if (va == "sub" or va == "text-bottom" or va == "bottom") {
+      rise = -px(font.size.toFloat() * 0.3)
+    } else if (va != null and va != "baseline") {
+      rise = px(CssValues.length(va, u, lh > 0 ? lh : font.size) ?: 0.0)
+    }
+    val e = emphasisOf(st, color)
+    val made = HtmlLook(font, color, px(CssValues.length(st["letter-spacing"], u) ?: 0.0), lh, CssValues.shadows(st["text-shadow"], u, color),
+                        e?.first, e?.second, rise, st["text-transform"]?.trim()?.lower(), st["white-space"]?.trim()?.lower() ?: "normal")
+    st.look = made
+    return made
+  }
+
+  // A text as runs: its words, or where white-space keeps them, its lines with their spacing.
+  private fun textRuns(n : HtmlText, style : HtmlStyle, runs : List<HtmlRun>, space : List<bool>, deco : HtmlDeco?, href : string?,
+                       hc : Color?, hb : Color?, group : int) {
+    val look = lookOf(style)
+    val d = look.shadows.isEmpty() and look.emphasis == null ? deco
+            : (deco ?: HtmlDeco()).copy(shadows = look.shadows, emphasis = look.emphasis, emphasisColor = look.emphasisColor)
+    val text = n.text
+    // The text measured once, as one line: each word's width is where it ends less where it begins,
+    // as the letters stand in it. A transformed or tracked word is measured by itself.
+    var offsets : List<int>? = null
+    fun run(word : string, start : int, spaceBefore : bool) : HtmlRun {
+      val shown = shownAs(word, look.transform)
+      val r = HtmlRun(shown, 0, look.font, look.color, href, hc, hb, look.tracking, n, start, spaceBefore, look.lineHeight, d, group, look.rise)
+      if (look.tracking == 0 and shown == word) {
+        if (offsets == null) { offsets = metrics(look.font).line(text).offsets() }
+        val o = offsets!!
+        if (start + word.size < o.size) { r.textWidth = Math.max(0, o[start + word.size] - o[start]) }
+      }
+      return r
+    }
+    val ws = look.whiteSpace
+    if (ws == "pre" or ws == "pre-wrap" or ws == "break-spaces") {
+      // As written: each newline breaks, and spaces stay in the runs.
+      var off = 0
+      val parts = text.split("\n")
+      for (i in 0 ..< parts.size) {
+        if (i > 0) {
+          runs.add(breakRun)
+          space[0] = false
+        }
+        if (parts[i] != "") { runs.add(run(parts[i], off, false)) }
+        off += parts[i].size + 1
+      }
+      return
+    }
+    if (ws == "pre-line") {
+      var off = 0
+      val parts = text.split("\n")
+      for (i in 0 ..< parts.size) {
+        if (i > 0) {
+          runs.add(breakRun)
+          space[0] = false
+        }
+        words(parts[i], off, space) { word, start, sp -> runs.add(run(word, start, sp)) }
+        off += parts[i].size + 1
+      }
+      return
+    }
+    words(text, 0, space) { word, start, sp -> runs.add(run(word, start, sp)) }
+  }
+
+  // `text` split at its white space, each word given to `emit` with where it begins and whether space
+  // came before it. A no-break space is no place to break: it stays in the word it joins.
+  private fun words(text : string, base : int, space : List<bool>, emit : (string, int, bool) -> unit) {
+    var i = 0
+    var sp = space[0]
+    while (i < text.size) {
+      if (breaksLine(text[i])) {
+        sp = true
+        i += 1
+        continue
+      }
+      val start = i
+      while (i < text.size and !breaksLine(text[i])) { i += 1 }
+      emit(text[start ..< i], base + start, sp)
+      sp = false
+    }
+    space[0] = sp
+  }
+
+  // A word as text-transform shows it. capitalize: the first letter of each word, past any punctuation
+  // before it, "(east)" to "(East)".
+  private fun shownAs(word : string, transform : string?) : string {
+    if (transform == "uppercase") { return word.upper() }
+    if (transform == "lowercase") { return word.lower() }
+    if (transform == "capitalize") {
+      for (k in 0 ..< word.size) {
+        if (word[k].isLetter()) { return word[0 ..< k] + word[k].toString().upper() + word[k + 1 ..] }
+      }
+    }
+    return word
+  }
+
+  // ---- Generated content and markers ----
+
+  // `el`'s ::before or ::after as an element of its own, holding the text its content makes; null
+  // where it has none. Made once for each element and side, its text brought up to date each layout.
+  private fun pseudo(el : HtmlElement, ce : CssElement, st : HtmlStyle, which : string) : HtmlElement? {
+    if (!sheet.hasPseudo or el.tag == Html.fragment or el.tag.startsWith("::")) { return null }
+    val own = expanded(sheet.computed(ce, st.props, null, which))
+    val content = own["content"]?.trim()
+    if (content == null or content == "none" or content == "normal") { return null }
+    counters.enter(own)                // a ::before may count, as section > h2::before { counter-increment: s } does
+    val text = counters.content(content, el.attributes)
+    if (text == null) { return null }
+    val known = which == "before" ? beforeGen : afterGen
+    val had = known[el]
+    if (had != null) {
+      (had!!.children[0] as HtmlText).text = text!!
+      return had
+    }
+    val gen = HtmlElement("::$which")
+    gen.children.add(HtmlText(text!!))
+    styleCache[gen] = finish(own, st)
+    ce.hovered = true
+    hoverCache[gen] = finish(expanded(sheet.computed(ce, st.props, null, which)), st)
+    ce.hovered = false
+    known[el] = gen
+    return gen
+  }
+
+  // A list item's number, as a browser counts: from its list's start (1 unless <ol start> says), each
+  // item one on from the one before, and an item with a value= that value, those after going on from it.
+  private fun itemNumber(ce : CssElement) : int {
+    val chain : List<CssElement> = []
+    var e : CssElement? = ce
+    while (e != null) {
+      if (e!!.tag == "li") { chain.add(e!!) }
+      e = e!!.previous
+    }
+    var n = (ce.parent?.attributes?.get("start")?.trim()?.toIntOrNull() ?: 1) - 1
+    for (i in (0 ..< chain.size).reversed()) { n = chain[i].attributes["value"]?.trim()?.toIntOrNull() ?: n + 1 }
+    return n
+  }
+
+  // A list item's marker: a disc, a circle, a square, a number or a letter, left of its first line.
+  private fun markerOf(el : HtmlElement, ce : CssElement, st : HtmlStyle, left : int, lines : view List<HtmlLine>, contentTop : int) : HtmlMarker? {
+    val type = st["list-style-type"]?.trim()?.lower() ?: "disc"
+    if (type == "none") { return null }
+    val n = itemNumber(ce)
+    val text = when (type) {
+      "circle" -> "◦"
+      "square" -> "▪"
+      "disc" -> "•"
+      "decimal", "decimal-leading-zero", "lower-alpha", "lower-latin", "upper-alpha", "upper-latin", "lower-roman", "upper-roman" -> CssCounters.format(n, type) + "."
+      else -> "•"
+    }
+    val font = lookOf(st).font
+    val fm = metrics(font)
+    val baseline = lines.isEmpty() ? contentTop + fm.ascent : lines[0].y + lines[0].ascent
+    return HtmlMarker(text, left - fm.stringWidth(text) - px(fontPx(st) * 0.5), baseline, font, colorOf(st["color"]) ?: htmlDefaultInk)
+  }
+}
+
+// ---- Shared ----
+
+internal fun px(v : Number?) : int => v == null ? 0 : Math.round(v!!).toInt()
+private fun pxOf(v : string?) : float? {
+  if (v == null) { return null }
+  val t = v!!.trim()
+  return (t.endsWith("px") ? t[..< t.size - 2] : t).toFloatOrNull()
+}
+// Whether a line may break at `c`: white space, but not a no-break space.
+private fun breaksLine(c : char) : bool => c.isWhitespace() and c != '\u{A0}'
+
+private val breakRun = HtmlRun("\n", 0, Font(Font.sansSerif, 13), Color.black, isBreak = true)
+private val noDefaults : view Map<string, string> = {:}
+private val quotedMark = Regex("[\"']([^\"']+)[\"']")
+private val inlineTags = setOf("a", "span", "code", "b", "i", "em", "strong", "font", "u", "label", "small", "big", "kbd", "samp", "tt", "var",
+  "cite", "dfn", "abbr", "q", "s", "strike", "del", "ins", "mark", "sub", "sup", "ruby", "rt", "rp", "img", "time",
+  "data", "bdi", "bdo", "wbr", "output", "br")
+private val blockLevel = setOf("block", "flex", "grid", "list-item", "table", "flow-root")
+private val listTypes = setOf("disc", "circle", "square", "decimal", "decimal-leading-zero", "lower-alpha", "upper-alpha",
+  "lower-latin", "upper-latin", "lower-roman", "upper-roman")
+private val decoWords = setOf("underline", "overline", "line-through", "none", "solid", "double", "dotted", "dashed", "wavy", "blink")
+private val emphasisShapes = setOf("dot", "circle", "double-circle", "triangle", "sesame")
+
+// What a browser's own sheet gives each tag before the page's rules.
+internal val htmlUa : Map<string, view Map<string, string>> = htmlUaMade()
+private fun htmlUaMade() : Map<string, view Map<string, string>> {
+  val m : Map<string, view Map<string, string>> = {:}
+  val heads = [["2em", "0.67em"], ["1.5em", "0.83em"], ["1.17em", "1em"], ["1em", "1.33em"], ["0.83em", "1.67em"], ["0.67em", "2.33em"]]
+  for (i in 0 ..< heads.size) { m["h${i + 1}"] = {"font-size": heads[i][0], "font-weight": "bold", "margin": "${heads[i][1]} 0"} }
+  m["p"] = {"margin": "1em 0"}
+  m["body"] = {"margin": "8px"}
+  m["ul"] = {"margin": "1em 0", "padding-left": "40px", "list-style-type": "disc"}
+  m["menu"] = m["ul"]!!
+  m["ol"] = {"margin": "1em 0", "padding-left": "40px", "list-style-type": "decimal"}
+  m["dl"] = {"margin": "1em 0"}
+  m["dd"] = {"margin-left": "40px"}
+  m["blockquote"] = {"margin": "1em 40px"}
+  m["figure"] = {"margin": "1em 40px"}
+  m["pre"] = {"font-family": "monospace", "white-space": "pre", "margin": "1em 0"}
+  m["hr"] = {"border": "1px inset #808080", "margin": "0.5em 0"}
+  m["center"] = {"text-align": "center"}
+  for (t in ["strong", "b", "th"]) { m[t] = {"font-weight": "bold"} }
+  for (t in ["em", "i", "cite", "var", "dfn", "address"]) { m[t] = {"font-style": "italic"} }
+  for (t in ["code", "kbd", "samp", "tt"]) { m[t] = {"font-family": "monospace"} }
+  for (t in ["u", "ins"]) { m[t] = {"text-decoration": "underline"} }
+  for (t in ["s", "strike", "del"]) { m[t] = {"text-decoration": "line-through"} }
+  m["mark"] = {"background-color": "#ffff00", "color": "#000000"}
+  m["small"] = {"font-size": "smaller"}
+  m["sup"] = {"font-size": "smaller", "vertical-align": "super"}
+  m["sub"] = {"font-size": "smaller", "vertical-align": "sub"}
+  m["big"] = {"font-size": "larger"}
+  m["rt"] = {"font-size": "50%"}
+  return m
+}

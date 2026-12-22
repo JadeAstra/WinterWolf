@@ -1,0 +1,778 @@
+// A sheet's cells: what it draws, how big its rows and columns are, and editing in place (JadeUI:
+// sheet/JadeSheetTest.kt, JadeSheetStyledTest, CellPaddingTest, JadeSheetBorderTest, JadeSheetMergeTest,
+// CellWrapTest, ColumnAutoFitTest, CommitAndMoveTest, OpenedCellCaretTest, JadeSheetSelectFilterTest,
+// JadeSheetFindValidationTest, JadeSheetExtentTest, SheetRowGeometryTest, FxPreviewColorTest,
+// JadeSheetMirrorTest), with what is new here. What is chosen, the clipboard, moving, sizing and
+// scrolling are in jade_sheet_select.ww and jade_sheet_edit.ww.
+import Jade.*
+
+Jade.clipboard = MemoryClipboard()
+
+class Shown {
+  val edits : List<string> = []
+  val s : SheetView
+  val c : Component
+  val width : int
+  val height : int
+  fun init(rows : int = 6, columns : int = 4, width : int = 500, height : int = 300) {
+    this.width = width
+    this.height = height
+    s = SheetView(rows, columns)
+    c = Component(s)
+    s.onEdits = { all -> edits.add(all.map { "${CellRefs.nameOf(it.cell)}=${it.text}" }.join(" ")) }
+    c.record(width, height)
+  }
+  fun ops() : List<DrawOp> => c.record(width, height)
+  fun texts() : List<DrawOp.Text> => ops().filter { it is DrawOp.Text }.map { it as DrawOp.Text }
+  fun words() : List<string> => texts().map { it.text }
+  // The words in the cells, without the letters and the numbers beside them.
+  fun inCells() : List<string> => texts().filter { it.x > 46 and it.y > rowH }.map { it.text }
+  fun rects(fill : bool) : List<DrawOp.Rect> => ops().filter { it is DrawOp.Rect and it.fill == fill }.map { it as DrawOp.Rect }
+  fun lines() : List<DrawOp.Line> => ops().filter { it is DrawOp.Line }.map { it as DrawOp.Line }
+  fun filled(rgb : int) : int => rects(true).count { it.color == Color(rgb) }
+  fun key(key : Key, shift : bool = false, ctrl : bool = false) { c.dispatch(Event.KeyPress(key, shift, ctrl)) }
+  fun type(text : string) { for (ch in text) { c.dispatch(Event.KeyType(ch.toString())) } }
+  fun click(row : int, column : int, clicks : int = 1, dx : int = 20) {
+    val at = s.cellPlace(row, column)
+    c.dispatch(Event.Click(at.x + dx, at.y + at.height / 2, clicks))
+    c.dispatch(Event.Release(at.x + dx, at.y + at.height / 2))
+  }
+  fun at() : string => CellRefs.nameOf(s.current)
+}
+val rowH = Shown().s.rowHeight(0)
+val anyFont = Font(Font.sansSerif, 12)
+
+// ---- Cells ----
+{
+  val v = Shown(5, 4)
+  v.s.put(1, 2, "hi")
+  println(v.words(), v.s.text(1, 2), v.s[1, 2] == SheetCell("hi"), v.s[4, 3].isEmpty)
+  // expect: ["hi", "1", "2", "3", "4", "5", "A", "B", "C", "D"] hi true true
+  // A formula is what is edited, and what it comes to is what shows; anything else is one text.
+  val cell = SheetCell("3", source = "=1+2", bold = true)
+  v.s[0, 0] = cell
+  println(v.s[0, 0] == cell, v.s[0, 0].editable, v.s[1, 2].editable, v.s[0, 0].isPlain, SheetCell("x").isPlain)   // expect: true =1+2 hi false true
+  // Fewer rows and columns, and the cells there again when it grows.
+  v.s.select(4, 3)
+  v.s.rows = 1
+  v.s.columns = 2
+  println(v.words(), v.at(), v.s.rows, v.s.columns)              // expect: ["3", "1", "A", "B"] B1 1 2
+  v.s.rows = 5
+  v.s.columns = 4
+  println(v.s.text(1, 2), v.inCells())                           // expect: hi ["3", "hi"]
+  v.s.clear()
+  println(v.inCells(), v.s[0, 0].isEmpty)                        // expect: [] true
+  // One with only a border, or a colour, is not empty.
+  println(SheetCell(border = 2).isEmpty, SheetCell(border = 1).isEmpty, SheetCell(background = Color.white).isEmpty)   // expect: false true false
+  // None at all.
+  val none = Shown(0, 0)
+  none.type("x")
+  for (k in [Key.down, Key.tab, Key.enter, Key.f2, Key.delete, Key.home, Key.end]) { none.key(k) }
+  for (e in [EditCommand.copy, EditCommand.cut, EditCommand.paste, EditCommand.selectAll, EditCommand.fillDown]) { none.c.dispatch(Event.Shortcut(e)) }
+  none.c.dispatch(Event.Click(60, 40))
+  none.c.dispatch(Event.Click(10, 4))
+  none.c.dispatch(Event.Context(10, 4))
+  println(none.words(), none.s.selectedCells(), none.edits, none.s.isEditing)   // expect: [] [] [] false
+  println(sheetView(2, 2).content is SheetView)                          // expect: true
+}
+
+// ---- Their look ----
+{
+  val v = Shown()
+  v.s[1, 1] = SheetCell("hot", background = Color(0xFF0000), foreground = Color(0x0000FF))
+  println(v.filled(0xFF0000), v.texts().first { it.text == "hot" }.color == Color(0x0000FF))   // expect: 1 true
+  // What is chosen shows over a cell's own colour, which shows through.
+  v.s[0, 0] = SheetCell("x", background = Color(0x101040))
+  println(v.rects(true).filter { it.x == 46 and it.y == rowH }.map { "${it.color.red},${it.color.green},${it.color.blue},${it.color.alpha}" })   // expect: ["16,16,64,255", "15,164,127,128"]
+  v.s[0, 0] = SheetCell("Bold", bold = true)
+  v.s[0, 1] = SheetCell("Head", header = true)
+  v.s[0, 2] = SheetCell("Tilt", italic = true)
+  v.s.put(0, 3, "Flat")
+  fun look() : List<string> => v.texts().filter { it.text in ["Bold", "Head", "Tilt", "Flat"] }.map { "${it.text} ${it.font.name == Font.monospaced ? "mono" : "sans"} ${it.font.size} ${it.font.isBold} ${it.font.isItalic}" }
+  println(look())                                                // expect: ["Bold sans 12 true false", "Head sans 12 true false", "Tilt sans 12 false true", "Flat sans 12 false false"]
+  // Another font reaches the bold and the italic ones too, though they were drawn before.
+  v.s.theme = v.s.theme.copy(font = Font(Font.monospaced, 30))
+  println(look())                                                // expect: ["Bold mono 30 true false", "Head mono 30 true false", "Tilt mono 30 false true", "Flat mono 30 false false"]
+  // A heading's own background.
+  println(v.filled(0xF5F7F9))                                    // expect: 1
+}
+{
+  val v = Shown()
+  v.s[0, 0] = SheetCell("9")
+  v.s[1, 0] = SheetCell("9", align = SheetAlign.right)
+  v.s[2, 0] = SheetCell("9", align = SheetAlign.center)
+  val w = anyFont.width("9")
+  println(v.texts().filter { it.text == "9" }.map { it.x } == [50, 130 - 4 - w, 46 + (84 - w) / 2])   // expect: true
+  // Text the program fills in is grey; a locked cell has a tab in its corner; underlined text a line.
+  v.s[3, 0] = SheetCell("fill", readOnly = true)
+  v.s[4, 0] = SheetCell("keep", locked = true)
+  println(v.texts().first { it.text == "fill" }.color == Color(0x8A9490), v.texts().first { it.text == "keep" }.color == Color(0x8A9490), v.filled(0xB07A2A))   // expect: true false 1
+  val before = v.lines().size
+  v.s[5, 0] = SheetCell("line", underline = true)
+  println(v.lines().size - before)                               // expect: 1
+  // Thick borders, a ring within a ring; one of 1 is the grid's own.
+  val rings = v.rects(false).size
+  v.s[1, 1] = SheetCell("y", border = 3)
+  v.s[1, 2] = SheetCell("z", border = 1)
+  println(v.rects(false).size - rings, v.rects(false).filter { it.x < 46 + 84 * 2 and it.x >= 46 + 84 }.map { "${it.x},${it.w}" })   // expect: 3 ["130,84", "131,82", "132,80"]
+  // A chip behind a word of code, in the theme's colour; none behind one that is not there or cut off.
+  v.s[2, 2] = SheetCell("x run y", codeWords = ["run", "", "none"])
+  v.s[3, 2] = SheetCell("a long text that is cut short before run", codeWords = ["run"])
+  v.s.theme = v.s.theme.copy(codeBackground = Color(0x123456))
+  println(v.rects(true).filter { it.color == Color(0x123456) }.map { it.w == anyFont.width("run") + 4 })   // expect: [true]
+  // Text too long is cut short, and one on two lines shown on one.
+  println(v.words().filter { it.startsWith("a long") }.map { it.endsWith("…") and anyFont.width(it) <= 76 })   // expect: [true]
+  v.s.put(4, 2, "a\nb")
+  v.s.put(4, 3, "c\r\nd")
+  println(v.words().filter { it.endsWith("b") or it.endsWith("d") })   // expect: ["a b", "c d"]
+}
+{
+  // Over all of it, in place of cells that are no longer right.
+  val v = Shown()
+  v.s.put(0, 0, "x")
+  v.s.error = "the formula of this table names itself"
+  println(v.words(), v.filled(0x1A1A1A))                         // expect: ["the formula of this table names itself"] 1
+  v.s.error = null
+  println(v.inCells())                                           // expect: ["x"]
+}
+
+// ---- Room around the text ----
+{
+  val plain = Shown(3, 3)
+  val padded = Shown(3, 3)
+  plain.s.put(0, 0, "value")
+  padded.s.put(0, 0, "value")
+  padded.s.theme = SheetTheme(padding = 14)
+  println(padded.s.rowHeight(0) - rowH, padded.s.rowTop(1) == padded.s.rowHeight(0) * 2)   // expect: 20 true
+  // A click just inside the first row's foot is still in it; the text is drawn at its inset.
+  padded.s.select(2, 2)
+  padded.ops()
+  padded.c.dispatch(Event.Click(60, padded.s.rowHeight(0) * 2 - 3))
+  println(padded.at(), padded.texts().first { it.text == "value" }.x, plain.texts().first { it.text == "value" }.x)   // expect: A1 60 50
+  // The numbers beside the rows stay where they were.
+  println(plain.texts().first { it.text == "1" }.x == padded.texts().first { it.text == "1" }.x)   // expect: true
+  println(SheetTheme().padding)                                  // expect: 4
+}
+
+// ---- Merged cells ----
+{
+  val v = Shown(6, 5, 600)
+  v.s.merges = [CellRange(0, 0, 1, 1)]
+  v.s.put(0, 0, "MERGED")
+  v.s.put(1, 1, "hidden")
+  println(v.inCells())                                           // expect: ["MERGED"]
+  println(v.rects(true).count { it.w == 168 and it.h == rowH * 2 })   // expect: 2
+  v.s.merges = [CellRange(1, 1, 2, 2), CellRange(4, 4, 4, 4)]
+  v.click(2, 2)
+  println(v.at(), v.s.cellPlace(2, 2) == Rect(130, rowH * 2, 168, rowH * 2), v.s.cellPlace(4, 4).width)   // expect: B2 true 84
+  // Text at the right goes to the merged cell's right; the choice is outlined round all of it.
+  v.s.merges = [CellRange(0, 0, 0, 2)]
+  v.s[0, 0] = SheetCell("9", align = SheetAlign.right)
+  println(v.texts().first { it.text == "9" }.x == 46 + 252 - 4 - anyFont.width("9"))   // expect: true
+  v.s.select(0, 0)
+  println(v.rects(false).filter { it.color == Color(0x0FA47F) }.map { it.w })   // expect: [252]
+  // It shows although its first cell is out of view, moved to the left.
+  v.s.merges = [CellRange(0, 0, 0, 4)]
+  v.s[0, 0] = SheetCell("Seen from afar", align = SheetAlign.right)
+  v.c.record(200, 300)
+  println(v.s.scrollTo(200), v.s.scrollX, v.c.record(200, 300).filter { it is DrawOp.Text and it.text == "Seen from afar" }.size)   // expect: true 200 1
+}
+{
+  // The editor is over all of a merged cell.
+  val v = Shown(6, 5, 600)
+  v.s.merges = [CellRange(1, 1, 2, 3)]
+  v.s.put(1, 1, "wide")
+  v.s.startEdit(1, 1)
+  println(v.s.editingText, v.rects(true).any { it.w == 252 and it.h == rowH * 2 and it.x == 130 })   // expect: wide true
+  v.s.finishEdit()
+  v.s.startEdit(0, 0)
+  println(v.rects(true).any { it.w == 84 and it.h == rowH and it.x == 46 and it.y == rowH })   // expect: true
+}
+
+// ---- Rows as tall as they must be ----
+val long = "the quick brown fox jumps over the lazy dog"
+{
+  val v = Shown(4, 2, 300, 400)
+  v.s.put(0, 0, long)
+  v.s.put(1, 0, "short")
+  println(v.inCells().map { it.endsWith("…") }, v.s.rowHeight(0) == rowH)   // expect: [true, false] true
+  val short = v.s.sizes().pref.height
+  v.s.wrap = true
+  val drawn = v.inCells()
+  println(drawn.map { it.trim() }.join(" ") == long + " short", drawn.size > 3, drawn.all { anyFont.width(it.trim()) <= 76 })   // expect: true true true
+  println((v.s.rowHeight(0) - 8) % (rowH - 8), (v.s.rowHeight(0) - 8) / (rowH - 8) == drawn.size - 1, v.s.rowHeight(1) == rowH, v.s.rowHeight(3) == rowH)   // expect: 0 true true true
+  println(v.s.sizes().pref.height - short == v.s.rowHeight(0) - rowH, v.s.heightForWidth(300) == v.s.sizes().pref.height)   // expect: true true
+  // What is under it begins where it ends, and is pressed there.
+  println(v.s.cellAt(60, rowH + v.s.rowHeight(0) + 4), v.s.cellAt(60, rowH + v.s.rowHeight(0) - 4))   // expect: CellAt(row=1, column=0) CellAt(row=0, column=0)
+  // More room beside the text, more lines.
+  val tall = v.s.rowHeight(0)
+  v.s.theme = SheetTheme(padding = 20)
+  println(v.s.rowHeight(0) > tall + 32)                          // expect: true
+  v.s.theme = SheetTheme()
+  // A word wider than the column is broken, none of it lost.
+  v.s.put(0, 0, "supercalifragilisticexpialidocious-and-then-some-more")
+  println(v.inCells().take(v.inCells().size - 1).join(""))       // expect: supercalifragilisticexpialidocious-and-then-some-more
+  // Set again, taken away, and no more wrapped.
+  v.s.put(0, 0, "x")
+  println(v.s.rowHeight(0) == rowH)                              // expect: true
+  v.s.put(0, 0, "a\nb\nc")
+  println(v.s.rowHeight(0) == rowH * 3 - 16, v.inCells())        // expect: true ["a", "b", "c", "short"]
+  v.s.put(1, 0, long)
+  v.s.wrap = false
+  println(v.s.rowHeight(0) == rowH, v.s.rowHeight(1) == rowH)    // expect: true true
+  // One merged across two columns has the room of both, and one merged down two rows makes neither taller.
+  v.s.wrap = true
+  val narrow = v.s.rowHeight(1)
+  v.s.merges = [CellRange(1, 0, 1, 1)]
+  println(v.s.rowHeight(1) < narrow)                             // expect: true
+  v.s.merges = [CellRange(1, 0, 2, 0)]
+  println(v.s.rowHeight(1) == rowH)                              // expect: true
+}
+{
+  // Lines and the choice follow each row's height, and the letters reach down to the first.
+  val v = Shown(3, 2, 400)
+  v.s.theme = SheetTheme(padding = 10)
+  v.s.wrap = true
+  v.s.put(0, 0, "Mode")
+  v.s.put(1, 0, "a long value that wraps over several lines in a narrow column")
+  v.s.put(2, 0, "x")
+  v.s.select(1, 0)
+  val top = v.s.rowTop(1)
+  val tall = v.s.rowHeight(1)
+  println(tall > v.s.rowHeight(2) + 10, v.rects(false).filter { it.color == Color(0x0FA47F) }.map { it.y == top and it.h == tall })   // expect: true [true]
+  println(v.lines().any { it.y1 == it.y2 and it.y1 > top and it.y1 < top + tall })   // expect: false
+  println(v.c.renderFrame(400, 300).get(v.s.columnLeft(1) + 10, v.s.rowTop(0) - 2) == SheetTheme().headerBackground)   // expect: true
+}
+{
+  // On a dark page what is chosen stays dark, so that its light text shows; and what is found has dark text.
+  val v = Shown(3, 2, 400)
+  v.s.theme = SheetTheme(cellBackground = Color(0x16181B), cellText = Color(0xE6E6E6), headerBackground = Color(0x202225))
+  v.s.put(0, 0, "Mode")
+  fun light(c : Color) : Number => 0.299 * c.red + 0.587 * c.green + 0.114 * c.blue
+  println(v.s.theme.isDark, light(v.c.renderFrame(400, 300).get(60, v.s.rowTop(0) + 2)) < 110)   // expect: true true
+  v.s.findText = "mod"
+  println(light(v.texts().first { it.text == "Mode" }.color) < 60)   // expect: true
+  v.s.selectTable()
+  println(light(v.c.renderFrame(400, 300).get(60, 2)) < 110, light(v.c.renderFrame(400, 300).get(3, 3)) < 110)   // expect: true true
+}
+
+// ---- Columns that fit ----
+{
+  val v = Shown(3, 3, 900, 200)
+  v.s.put(0, 0, "x")
+  v.s.put(0, 1, "a much longer label than the default width")
+  v.s.put(0, 2, "middling text")
+  println((0 .. 2).map { v.s.columnWidth(it) })                  // expect: [84, 84, 84]
+  v.s.fitColumns = true
+  fun wide(text : string) : int => anyFont.width(text) + 8
+  println(v.s.columnWidth(0), v.s.columnWidth(1) == wide("a much longer label than the default width"), v.s.columnWidth(2) == wide("middling text"))   // expect: 42 true true
+  println(v.s.columnLeft(2) == 46 + 42 + v.s.columnWidth(1), v.s.sizes().pref.width == v.s.columnLeft(2) + v.s.columnWidth(2) + 1)   // expect: true true
+  println(v.inCells().last())                                    // expect: middling text
+  v.ops()
+  v.c.dispatch(Event.Click(v.s.columnLeft(2) + 4, rowH + 4))
+  print(v.at(), "")
+  v.c.dispatch(Event.Click(v.s.columnLeft(2) - 4, rowH + 4))
+  print(v.at(), "")
+  v.c.dispatch(Event.Click(48, rowH + 4))
+  println(v.at())                                                // expect: C1 B1 A1
+  // A longer text, a shorter one beside it that changes nothing, and the longest taken away.
+  v.s.put(1, 2, "a considerably longer value")
+  print(v.s.columnWidth(2) == wide("a considerably longer value"), "")
+  v.s.put(2, 2, "small")
+  v.s.put(2, 2, "smaller")
+  print(v.s.columnWidth(2) == wide("a considerably longer value"), "")
+  v.s.put(1, 2, "")
+  print(v.s.columnWidth(2) == wide("middling text"), "")
+  v.s.hiddenRows = setOf(0)
+  println(v.s.columnWidth(2) == Math.max(wide("smaller"), 42))   // expect: true true true true
+  v.s.hiddenRows = setOf()
+  // Never wider than four ordinary ones, which wrapped text then wraps in.
+  v.s.put(0, 0, "z".repeat(500))
+  v.s.wrap = true
+  println(v.s.columnWidth(0), v.s.rowHeight(0) > rowH * 3)       // expect: 336 true
+  v.s.theme = SheetTheme(padding = 20)
+  println(v.s.columnWidth(2) == anyFont.width("middling text") + 40)   // expect: true
+  v.s.fitColumns = false
+  println((0 .. 2).map { v.s.columnWidth(it) })                  // expect: [84, 84, 84]
+  // A column's letters have room, though nothing is in it.
+  val many = Shown(2, 800)
+  many.s.fitColumns = true
+  println(many.s.columnWidth(0), many.s.columnWidth(799) >= anyFont.width("ADS") + 16)   // expect: 42 true
+}
+{
+  // Columns that share the sheet's width.
+  val v = Shown(3, 4, 647)
+  v.s.stretchColumns = true
+  v.ops()
+  println(v.s.columnWidth(0), v.s.columnLeft(3) + 150, v.s.sizes().pref.width)   // expect: 150 646 383
+  v.s.setColumnWidth(0, 100)
+  println(v.s.columnWidth(0), v.s.columnWidth(1), v.s.sizes().pref.width)   // expect: 100 150 399
+  v.s.columns = 20
+  v.ops()
+  println(v.s.columnWidth(1))                                    // expect: 84
+}
+
+// ---- What is typed ----
+{
+  val v = Shown(5, 4)
+  v.key(Key.down)
+  v.type("42")
+  println(v.s.isEditing, v.s.editingCell, v.s.editingText, v.edits)   // expect: true CellAt(row=1, column=0) 42 []
+  v.key(Key.enter)
+  println(v.edits, v.s.text(1, 0), v.at(), v.s.isEditing)        // expect: ["A2=42"] 42 A3 false
+  // Tab goes to the right, and with Shift both go back; none leaves the sheet, and one cell is always chosen.
+  v.type("7")
+  v.key(Key.tab)
+  print(v.at(), "")
+  v.type("8")
+  v.key(Key.tab, shift = true)
+  print(v.at(), "")
+  v.type("9")
+  v.key(Key.enter, shift = true)
+  println(v.at(), v.edits)                                       // expect: B3 A3 A2 ["A2=42", "A3=7", "B3=8", "A3=9"]
+}
+data Leaving(val from : CellAt, val key : Key, val shift : bool = false)
+for (l in [Leaving(CellAt(3, 2), Key.enter), Leaving(CellAt(3, 2), Key.down), Leaving(CellAt(3, 2), Key.tab), Leaving(CellAt(3, 2), Key.right),
+           Leaving(CellAt(0, 0), Key.tab, true), Leaving(CellAt(0, 0), Key.enter, true), Leaving(CellAt(0, 0), Key.up), Leaving(CellAt(0, 0), Key.left)]) {
+  val v = Shown(4, 3)
+  v.s.select(l.from.row, l.from.column)
+  v.type("7")
+  v.key(l.key, l.shift)
+  print(v.edits.size, v.s.current == l.from, v.s.isOneCell, "")
+}
+println(".")   // expect: 1 true true 1 true true 1 true true 1 true true 1 true true 1 true true 1 true true 1 true true .
+{
+  // An arrow keeps what was typed and moves.
+  for ((key, to) in [Key.down to "C4", Key.up to "C2", Key.right to "D3", Key.left to "B3"]) {
+    val v = Shown()
+    v.s.select(2, 2)
+    v.type("42")
+    v.key(key)
+    print(v.edits, v.at() == to, v.s.isEditing, "")
+  }
+  println(".")   // expect: ["C3=42"] true false ["C3=42"] true false ["C3=42"] true false ["C3=42"] true false .
+  // In a cell opened to be changed left and right move the caret, and up and down still end the edit; and so in
+  // a formula, which moves the caret by them though it was typed.
+  val v = Shown()
+  v.s.put(2, 2, "hello")
+  v.s.select(2, 2)
+  v.key(Key.f2)
+  v.key(Key.left)
+  v.type("!")
+  println(v.s.isEditing, v.s.editingText, v.at(), v.edits)       // expect: true hell!o C3 []
+  v.key(Key.down)
+  println(v.edits, v.at(), v.s.isEditing)                        // expect: ["C3=hell!o"] C4 false
+  v.type("=1+2")
+  v.key(Key.left)
+  println(v.s.isEditing, v.at(), v.s.model.caret)                // expect: true C4 3
+  v.key(Key.down)
+  println(v.edits.last(), v.at())                                // expect: C4==1+2 C5
+}
+{
+  // Opened, the caret is after the text and nothing is chosen in it; a double click puts it where it was.
+  val v = Shown(3, 3)
+  v.s.put(1, 1, "abc")
+  v.s.select(1, 1)
+  v.key(Key.f2)
+  v.type("d")
+  print(v.s.editingText, "")
+  v.key(Key.escape)
+  v.key(Key.enter)
+  v.type("d")
+  print(v.s.editingText, "")
+  v.key(Key.escape)
+  v.type("d")
+  print(v.s.editingText, "")
+  v.key(Key.escape)
+  v.click(1, 1, 1, dx = 2)
+  v.click(1, 1, 2, dx = 2)
+  v.type("d")
+  println(v.s.editingText, v.edits)                              // expect: abcd abcd d dabc []
+  // Escape gives it up: the cell is as it was, chosen, and the arrows go on from it.
+  v.key(Key.escape)
+  println(v.s.text(1, 1), v.at(), v.s.isEditing)                 // expect: abc B2 false
+  v.key(Key.down)
+  println(v.at())                                                // expect: B3
+}
+{
+  // Opened and left as it was, nothing is written, whichever way it ends.
+  val v = Shown()
+  v.s.put(0, 0, "54")
+  for (k in [Key.enter, Key.tab, Key.down]) {
+    v.s.select(0, 0)
+    v.key(Key.f2)
+    v.key(k)
+    print(v.s.isEditing, "")
+  }
+  v.s.select(0, 0)
+  v.key(Key.f2)
+  v.click(3, 2)
+  println(v.s.isEditing, v.at(), v.edits)                        // expect: false false false false C4 []
+  // Typed over with what it held it is none; with nothing, it empties it.
+  v.s.select(0, 0)
+  v.type("54")
+  v.key(Key.enter)
+  v.s.select(0, 0)
+  v.type("5")
+  v.key(Key.backspace)
+  v.key(Key.enter)
+  println(v.edits, v.s.text(0, 0) == "")                         // expect: ["A1="] true
+}
+{
+  // The source is what is edited, never what it came to; the cell's look stays when it is changed or emptied,
+  // and what was said of the old text goes.
+  val v = Shown()
+  v.s[0, 0] = SheetCell("3", source = "=1+2", background = Color(0x112233), align = SheetAlign.right, error = "bad", codeWords = ["3"])
+  v.key(Key.enter)
+  print(v.s.editingText, "")
+  v.key(Key.escape)
+  v.click(0, 0, 2)
+  println(v.s.editingText)                                       // expect: =1+2 =1+2
+  v.key(Key.escape)
+  v.type("2")
+  v.key(Key.enter)
+  println(v.s[0, 0] == SheetCell("2", background = Color(0x112233), align = SheetAlign.right))   // expect: true
+  v.s.select(0, 0)
+  v.key(Key.delete)
+  println(v.edits, v.s[0, 0] == SheetCell("", background = Color(0x112233), align = SheetAlign.right))   // expect: ["A1=2", "A1="] true
+  // Nothing to empty, nothing told.
+  v.key(Key.backspace)
+  println(v.edits.size)                                          // expect: 2
+}
+{
+  // A cell the program fills in, and one that is locked, take no edits and say why.
+  val v = Shown()
+  val said : List<string> = []
+  v.s.onRefused = { said.add(it) }
+  var elsewhere = 0
+  v.s.onEditElsewhere = { elsewhere += 1 }
+  v.s[0, 0] = SheetCell("spilled", readOnly = true)
+  v.s[1, 0] = SheetCell("kept", locked = true)
+  v.key(Key.enter)
+  v.type("z")
+  v.key(Key.delete)
+  v.click(0, 0, 2)
+  v.s.startEdit(0, 0)
+  println(v.s.isEditing, v.edits, v.s.insertObject("p1"), said.toSet().toList(), said.size)   // expect: false [] false ["A1 is filled in by a formula"] 6
+  v.key(Key.f2)                          // its formula can be read in the program's own editor
+  println(elsewhere, said.size)                                  // expect: 1 6
+  said.clear()
+  v.click(1, 0, 2)
+  v.key(Key.f2)
+  println(v.s.isEditing, v.at(), said, elsewhere)                // expect: false A2 ["A2 is locked — unlock it to edit", "A2 is locked — unlock it to edit"] 1
+  println(v.s.refuses(CellAt(3, 3)), v.s.refuses(CellAt(1, 0)))  // expect: false true
+}
+
+// ---- The text in the editor, told as it changes ----
+{
+  val v = Shown(3, 3, 400, 200)
+  v.s.select(1, 1)
+  val told : List<string> = []
+  var given = 0
+  v.s.onEditingText = { text, caret -> told.add("$text|$caret") }
+  v.s.onEditCancel = { given += 1 }
+  v.type("ab")
+  v.key(Key.home)
+  println(told)                                                  // expect: ["a|1", "ab|2", "ab|0"]
+  v.s.model.toggleCaret()
+  v.s.model.toggleCaret()
+  println(told.size, v.at())                                     // expect: 3 B2
+  v.key(Key.enter)
+  told.clear()
+  v.type("xy")
+  v.key(Key.home)
+  v.key(Key.escape)
+  println(told, given, v.s.isEditing)                            // expect: ["x|1", "xy|2", "xy|0"] 1 false
+  // Handed over to the program's own editor: nothing written and nothing said.
+  v.type("x")
+  v.s.handOverEdit()
+  println(v.s.isEditing, given, v.edits)                         // expect: false 1 ["B2=ab"]
+  v.s.cancelEdit()
+  println(given, v.s.finishEdit())                               // expect: 1 false
+}
+{
+  // Undoing goes back to what the cell held, and never to another's text.
+  val v = Shown()
+  v.s.put(1, 0, "second")
+  v.type("first")
+  v.key(Key.enter)
+  v.key(Key.enter)
+  v.type("!")
+  v.c.dispatch(Event.Shortcut(EditCommand.undo))
+  print(v.s.editingText, "")
+  v.c.dispatch(Event.Shortcut(EditCommand.undo))
+  v.c.dispatch(Event.Shortcut(EditCommand.undo))
+  print(v.s.editingText, "")
+  v.c.dispatch(Event.Shortcut(EditCommand.redo))
+  println(v.s.editingText)                                       // expect: second second second!
+  // Ctrl+A, copy and paste in it are of its text; Ctrl+D is not the sheet's while it is open.
+  v.c.dispatch(Event.Shortcut(EditCommand.selectAll))
+  v.c.dispatch(Event.Shortcut(EditCommand.copy))
+  v.c.dispatch(Event.Shortcut(EditCommand.fillDown))
+  v.key(Key.end)
+  v.c.dispatch(Event.Shortcut(EditCommand.paste))
+  println(v.s.editingText, v.s.isOneCell)                        // expect: second!second! true
+}
+
+// ---- Another editor's text, in the cell ----
+{
+  val v = Shown(4, 4, 500, 200)
+  v.s.select(2, 2)
+  v.s.preview = SheetPreview("=A1+B2")
+  val runs = v.texts().filter { it.text in ["=", "A1", "+", "B2"] }
+  println(runs.map { it.text }, runs.map { r -> runs.indexOfFirst { it.color == r.color } }, runs.map { it.x } == runs.map { it.x }.sorted())   // expect: ["=", "A1", "+", "B2"] [0, 1, 0, 3] true
+  v.s.preview = SheetPreview("=A1+A1")
+  println(v.texts().filter { it.text == "A1" }.map { it.color }.toSet().size)   // expect: 1
+  // The cells it names are outlined, as while it is typed in the cell.
+  println(v.rects(false).filter { it.color == CellRefs.colors[0] }.map { "${it.x},${it.w}" })   // expect: ["46,84"]
+  for (t in ["hello", "=1+2"]) {
+    v.s.preview = SheetPreview(t)
+    print(v.inCells(), "")
+  }
+  println(".")                                                    // expect: ["hello"] ["=1+2"] .
+  v.s.preview = null
+  println(v.inCells())                                           // expect: []
+  // Its caret, which blinks with that editor's; what is chosen there, with no caret.
+  fun carets() : int => v.rects(true).count { it.w == 1 and it.h > 2 }
+  v.s.preview = SheetPreview("hello")
+  print(carets(), "")
+  v.s.preview = SheetPreview("hello", caret = 3)
+  print(carets(), "")
+  v.s.preview = SheetPreview("hello", caret = 3, caretVisible = false)
+  print(carets(), "")
+  v.s.preview = SheetPreview("hello", caret = 99)
+  print(carets(), "")
+  v.s.preview = SheetPreview("hello", caret = 1, anchor = 3)
+  println(carets(), v.rects(true).filter { it.color == Color(0x2D, 0x6C, 0xDF, 0x40) }.map { it.w == anyFont.width("el") })   // expect: 0 1 0 1 0 [true]
+  // Moved along so that a caret far into a long text is in the cell.
+  v.s.preview = SheetPreview("a text far longer than the cell it is in is wide", caret = 30)
+  val caret = v.rects(true).first { it.w == 1 and it.h > 2 }
+  println(caret.x >= 214 and caret.x < 298)                      // expect: true
+  // Another cell chosen, or an edit begun in place, it is gone.
+  v.s.select(0, 0)
+  println(v.s.preview)                                           // expect: null
+  v.s.preview = SheetPreview("hello", caret = 2)
+  v.type("x")
+  println(v.s.preview, v.s.isEditing)                            // expect: null true
+}
+
+// ---- Hidden rows, search, lists ----
+{
+  val v = Shown(6, 5, 600)
+  v.s.put(0, 0, "keep")
+  v.s.put(1, 0, "gone")
+  v.s.put(2, 0, "keep2")
+  val tall = v.s.sizes().pref.height
+  v.s.hiddenRows = setOf(1)
+  println(v.words(), tall - v.s.sizes().pref.height == rowH)     // expect: ["keep", "keep2", "1", "3", "4", "5", "6", "A", "B", "C", "D", "E"] true
+  v.s.hiddenRows = setOf(0, 1)
+  println(v.texts().first { it.text == "keep2" }.y < rowH * 2, v.s.cellAt(66, rowH + 4))   // expect: true CellAt(row=2, column=0)
+  // Marks for lists, none in the rows hidden.
+  v.s.listColumns = setOf(2)
+  println(v.words().count { it == "▼" })                         // expect: 4
+}
+{
+  val v = Shown(6, 5, 600)
+  v.s.put(0, 0, "Apple")
+  v.s.put(1, 0, "grape")
+  v.s.put(2, 0, "pineapple")
+  v.s[3, 0] = SheetCell("cat", source = "=A1")
+  v.s[4, 0] = SheetCell("picture\u{FFFC}", findText = "sunset", objects = ["p"])
+  fun found(text : string) : int {
+    v.s.findText = text
+    return v.filled(0xFFE98A)
+  }
+  println(found("apple"), found("cat"), found("a1"), found("SUNSET"), found("picture"), found(""), found("nowhere"))   // expect: 2 1 1 1 1 0 0
+}
+{
+  // Cells a row's and a column's rule both have a value for.
+  val v = Shown()
+  v.s.conflicts = setOf(CellAt(1, 1), CellAt(2, 2))
+  println(v.filled(0xE4E4E4))                                    // expect: 2
+  // Cells something elsewhere names, and those of the formula bar.
+  v.s.marks = [SheetMark(CellRange(1, 1, 2, 2), Color(0xAB00CD)), SheetMark(CellRange(1, 1, 99, 2), Color(0xAB00CD))]
+  println(v.rects(false).filter { it.color == Color(0xAB00CD) }.map { "${it.x},${it.w},${it.h == rowH * 2}" })   // expect: ["130,168,true"]
+  v.s.linked = true
+  println(v.rects(false).filter { it.color == Color(0x2D6CDF) }.map { it.w })   // expect: [84, 82]
+  // Round a merged cell that a mark touches.
+  v.s.merges = [CellRange(2, 2, 3, 3)]
+  v.s.marks = [SheetMark(CellRange(1, 1, 2, 2), Color(0xAB00CD))]
+  println(v.rects(false).filter { it.color == Color(0xAB00CD) }.map { "${it.w},${it.h == rowH * 3}" })   // expect: ["252,true"]
+}
+
+// ---- Its letters and numbers ----
+{
+  val v = Shown(3, 3, 400, 200)
+  v.s.headersAlways = false
+  v.s.active = false
+  print(v.words(), "")
+  v.s.active = true
+  print(v.words().size, "")
+  v.s.active = false
+  // Under the pointer too, but not beside the sheet or under it.
+  v.c.dispatch(Event.Hover(60, 40))
+  print(v.words().size, "")
+  v.c.dispatch(Event.Hover(350, 40))
+  print(v.words().size, "")
+  v.c.dispatch(Event.Hover(60, rowH * 4 + 5))
+  print(v.words().size, "")
+  v.c.dispatch(Event.Hover(60, 40))
+  v.c.dispatch(Event.Hover(-1, -1))
+  println(v.words().size)                                        // expect: [] 6 6 0 0 0
+  v.s.label = "T7"
+  println(v.words())                                             // expect: []
+  v.s.headersAlways = true
+  println(v.words())                                             // expect: ["1", "2", "3", "A", "B", "C", "T7"]
+  v.s.label = "a name far too long"
+  println(v.words().last().endsWith("…"))                        // expect: true
+}
+{
+  // Only its own cells are drawn, however much room it has; and nothing where its headers are hidden.
+  val v = Shown(3, 3, 900, 200)
+  println(v.lines().all { Math.max(it.x1, it.x2) <= 299 }, v.rects(true).all { it.color == Color.white or it.x + it.w <= 301 })   // expect: true true
+  println(v.lines().any { it.y1 == it.y2 and it.x1 == 0 })       // expect: true
+  v.s.headersAlways = false
+  v.s.active = false
+  println(v.lines().any { Math.min(it.x1, it.x2) < 46 or Math.min(it.y1, it.y2) < rowH }, v.lines().size)   // expect: false 8
+}
+{
+  // Round corners while it is only read: what is under it shows there.
+  val v = Shown(6, 4, 600)
+  v.s.headersAlways = false
+  v.s.active = false
+  fun red(x : int, y : int) : bool {
+    val all = Surface(600, 300)
+    val g = all.canvas()
+    g.color = Color.red
+    g.fillRect(0, 0, 600, 300)
+    v.c.layout(600, 300)
+    v.s.paint(g)
+    return all.toImage().get(x, y) == Color.red
+  }
+  println(red(47, rowH + 1))                                     // expect: false
+  v.s.cornerRadius = 10
+  println(red(47, rowH + 1), red(46 + 84 * 4 - 1, rowH * 7 - 1), red(80, rowH * 2 + 4), red(46 + 84 * 2, rowH + 3))   // expect: true true false false
+  v.s.active = true
+  println(red(47, rowH + 1))                                     // expect: false
+}
+{
+  // A text that a program driving the window reads.
+  val v = Shown()
+  v.s.put(0, 0, "x")
+  print(v.s.description(), "")
+  v.type("yz")
+  println(v.s.description())                                     // expect: Cell A1: x yz
+}
+
+// ---- Where each part is drawn ----
+{
+  val v = Shown()
+  // Text sits on its line inside its cell, the same in each row.
+  v.s.put(0, 0, "top")
+  v.s.put(2, 0, "low")
+  val top = v.texts().first { it.text == "top" }
+  val low = v.texts().first { it.text == "low" }
+  print(top.y.toInt() - v.s.rowTop(0) == low.y.toInt() - v.s.rowTop(2), top.y.toInt() > v.s.rowTop(0) + 4, top.y.toInt() < v.s.rowTop(1), "")
+  // The grid's lines under each row and beside each column, and the numbers' strip as tall as the rows.
+  val across = v.lines().filter { it.y1 == it.y2 and Math.min(it.x1, it.x2) >= 46 }.map { it.y1.toInt() }.toSet()
+  val down = v.lines().filter { it.x1 == it.x2 and Math.min(it.y1, it.y2) >= rowH }.map { it.x1.toInt() }.toSet()
+  print((1 .. 6).all { v.s.rowTop(it) - 1 in across or v.s.rowTop(it) in across }, (1 .. 4).all { v.s.columnLeft(it) - 1 in down or v.s.columnLeft(it) in down }, "")
+  println(v.rects(true).any { it.color == Color(0xECECEC) and it.x == 0 and it.w == 46 and it.y == rowH and it.h == rowH * 6 })   // expect: true true true true true true
+  // A locked cell's tab is in its top right corner.
+  v.s[1, 1] = SheetCell("k", locked = true)
+  val tab = v.rects(true).first { it.color == Color(0xB07A2A) }
+  println(tab.x.toInt() + tab.w.toInt() == v.s.columnLeft(2) - 1, tab.y.toInt() == v.s.rowTop(1) + 1, tab.w)   // expect: true true 5
+  // A column with a list has its mark at the right of each cell.
+  v.s.listColumns = setOf(2)
+  val marks = v.texts().filter { it.text == "▼" }
+  println(marks.size, marks.all { it.x.toInt() == v.s.columnLeft(3) - 12 })   // expect: 6 true
+  // Rows and columns held in place have a line after them; none without.
+  print(v.filled(0x6B7A74), "")
+  v.s.frozenColumns = 1
+  print(v.rects(true).filter { it.color == Color(0x6B7A74) }.map { "${it.x},${it.w}" }, "")
+  v.s.frozenColumns = 0
+  v.s.frozenRows = 1
+  println(v.rects(true).filter { it.color == Color(0x6B7A74) }.map { "${it.y == v.s.rowTop(1) - 1},${it.h}" })   // expect: 0 ["129,2"] ["true,2"]
+  // The blue rings round what is linked, one inside the other.
+  v.s.frozenRows = 0
+  v.s.linked = true
+  v.s.select(1, 1)
+  println(v.rects(false).filter { it.color == Color(0x2D6CDF) }.map { "${it.x},${it.y - v.s.rowTop(1)},${it.w},${it.h - rowH}" })   // expect: ["130,0,84,0", "131,1,82,-2"]
+  // The corner's name in its middle.
+  v.s.label = "T7"
+  val name = v.texts().first { it.text == "T7" }
+  println(name.x.toInt() == (46 - anyFont.width("T7")) / 2)        // expect: true
+}
+{
+  // A long error is cut short to the room it has.
+  val v = Shown(width = 200)
+  v.s.error = "the formula of this table names itself, and so do the others it names"
+  val said = v.words()[0]
+  println(said.endsWith("…"), anyFont.width(said) <= 200 - 16)   // expect: true true
+}
+{
+  // A preview's chosen part is as tall as the cell's room for text.
+  val v = Shown()
+  v.s.preview = SheetPreview("hello", caret = 1, anchor = 3)
+  val picked = v.rects(true).filter { it.y.toInt() == v.s.rowTop(0) + 4 }.map { it.h }
+  println(picked.contains(rowH - 8))                             // expect: true
+}
+{
+  // Text on the same line as the row's number; a fitted column's text, exactly as wide as its room, not cut short.
+  val v = Shown()
+  v.s.put(0, 0, "top")
+  val number = v.texts().first { it.text == "1" }
+  print(v.texts().first { it.text == "top" }.y == number.y, "")
+  v.s.put(1, 1, "exactly this")
+  v.s.fitColumns = true
+  print(v.words().contains("exactly this"), "")
+  // The corner's name on the letters' line, and no wider than the corner.
+  v.s.label = "a name far too long"
+  val name = v.texts().first { it.text.endsWith("…") }
+  print(name.y == v.texts().first { it.text == "A" }.y, anyFont.width(name.text) <= 42, "")
+  // A cell with a look of its own and an ordinary border has no ring of its own.
+  v.s.fitColumns = false
+  val rings = v.rects(false).size
+  v.s[2, 2] = SheetCell("z", bold = true)
+  println(v.rects(false).size - rings)                           // expect: true true true true 0
+}
+{
+  // The error's words begin below the top.
+  val v = Shown()
+  v.s.error = "wrong"
+  println(v.texts().first { it.text == "wrong" }.y > 8)          // expect: true
+}
+{
+  // A sheet of no rows draws nothing chosen.
+  val v = Shown(0, 3)
+  println(v.rects(false).count { it.color == Color(0x0FA47F) }, v.filled(0xD8ECE2) + v.filled(0xCFE0F3))   // expect: 0 0
+}
+{
+  // On a dark page the corner is tinted only for the whole table.
+  val v = Shown(3, 2, 400)
+  v.s.theme = SheetTheme(cellBackground = Color(0x16181B), cellText = Color(0xE6E6E6), headerBackground = Color(0x202225))
+  val corner = v.rects(true).last { it.x == 0 and it.y == 0 and it.w == 46 }.color
+  v.s.selectTable()
+  println(corner == Color(0x202225), v.rects(true).last { it.x == 0 and it.y == 0 and it.w == 46 }.color != Color(0x202225))   // expect: true true
+}
+{
+  // The pointer at the very left edge is over the sheet: its headers show.
+  val v = Shown(3, 3, 400, 200)
+  v.s.headersAlways = false
+  v.s.active = false
+  v.c.dispatch(Event.Hover(0, 40))
+  println(v.words().size)                                        // expect: 6
+}
+{
+  // Names in the cell's editor that link to something: Shift over one is told, where the pointer is in the sheet.
+  val v = Shown()
+  v.s.editorLinks = { t, at -> at in 1 .. 2 ? TextLink(1 .. 2, null) {} : null }
+  val told : List<string> = []
+  v.s.onEditorLinkHover = { link, x, y -> told.add("${link?.range} $x $y") }
+  v.s.select(1, 1)
+  v.type("=S2")
+  val t = v.texts().first { it.text.startsWith("=") }
+  val x = t.x.toInt() + anyFont.width("=") + 2
+  v.c.dispatch(Event.Hover(x, v.s.rowTop(1) + 8, true))
+  println(told.last() == "1..2 $x ${v.s.rowTop(1) + 8}")           // expect: true
+}

@@ -1,0 +1,555 @@
+// The formula bar and the references a formula makes (JadeUI: sheet/JadeFormulaBarTest.kt and
+// CellRefsTest.kt), with what is new here.
+import Jade.*
+
+Jade.clipboard = MemoryClipboard()
+
+// ---- References ----
+
+val refs = CellRefs.references("=A1 + B2:C3")
+println(refs.map { it.cells }, refs.map { "=A1 + B2:C3"[it.range] })
+// expect: [CellRange(top=0, left=0, bottom=0, right=0), CellRange(top=1, left=1, bottom=2, right=2)] ["A1", "B2:C3"]
+fun marks(formula : string) : List<string> => CellRefs.references(formula).map { "${formula[it.range]} ${CellRefs.colors.indexOf(it.color)}" }
+println(marks("=A1 + A1 + B2"), marks("hello world"))          // expect: ["A1 0", "A1 0", "B2 1"] []
+// The same cells have one colour however they are written; six colours, then the first again.
+println(marks("=A1+\$A\$1+a1+B3:A1+A1:B3"))                     // expect: ["A1 0", "$A$1 0", "a1 0", "B3:A1 1", "A1:B3 1"]
+println(marks("=A1+A2+A3+A4+A5+A6+A7"))                         // expect: ["A1 0", "A2 1", "A3 2", "A4 3", "A5 4", "A6 5", "A7 0"]
+// None of this sheet's cells: text, another table's cell, a function, a part of a name, row 0, a column no sheet has.
+println(marks("=\"A1 B2\"&T1.A1+Sheet2!A1+'My A1'!B2+LOG10(4)+xA1b+éA1+A0+ABCDEFG1+A1!=B1+\"C1"))   // expect: ["A1 0", "B1 1"]
+println(marks("=A1:B2(1)+A3:"), marks("=A1.5+B2_x+C3"))        // expect: ["A1 0", "A3 1"] ["C3 0"]
+println([0, 25, 26, 51, 701, 702].map { CellRefs.columnName(it) }, ["A", "z", "AA", "ZZ", "AAA", "", "A1", "É"].map { CellRefs.columnOf(it) })
+// expect: ["A", "Z", "AA", "AZ", "ZZ", "AAA"] [0, 25, 26, 701, 702, -1, -1, -1]
+println(["B3", "\$b\$3", "B0", "3", "B3 ", "B99999999999999999999999"].map { CellRefs.cellOf(it) })
+// expect: [CellAt(row=2, column=1), CellAt(row=2, column=1), null, null, null, null]
+val box = CellRefs.between(CellAt(4, 1), CellAt(2, 3))
+println(CellRefs.nameOf(box), CellRefs.nameOf(CellRange(0, 0, 0, 0)), box.rows, box.columns, box.isCell, box.start, box.cells().size)   // expect: B3:D5 A1 3 3 false CellAt(row=2, column=1) 9
+println(box.contains(CellAt(2, 1)), box.contains(CellAt(4, 3)), box.contains(CellAt(5, 3)), box.contains(CellAt(1, 1)), box.contains(CellAt(3, 0)), box.contains(CellAt(3, 4)))   // expect: true true false false false false
+println(box.overlaps(CellRange(4, 3, 9, 9)), box.overlaps(CellRange(5, 3, 9, 9)), box.overlaps(CellRange(0, 0, 2, 1)), box.overlaps(CellRange(0, 0, 2, 0)), CellRefs.nameOf(box.moved(-2, 1)))   // expect: true false true false C1:E3
+println(CellRange(1, 1, 2, 2).cells())                          // expect: [CellAt(row=1, column=1), CellAt(row=1, column=2), CellAt(row=2, column=1), CellAt(row=2, column=2)]
+
+// ---- The bar ----
+
+class Shown(font : Font = Font(Font.sansSerif, 13), val width : int = 500) {
+  val bar = FormulaBar(font)
+  val c = Component(bar)
+  fun ops() : List<DrawOp> => c.record(width, 30)
+  fun texts() : List<DrawOp.Text> => ops().filter { it is DrawOp.Text }.map { it as DrawOp.Text }
+  fun fills() : List<DrawOp.Rect> => ops().filter { it is DrawOp.Rect and it.fill }.map { it as DrawOp.Rect }
+  fun carets() : int => fills().count { it.w == 1 and it.h > 2 }
+  fun words() : List<string> => texts().map { it.text }
+  fun key(key : Key, shift : bool = false) { c.dispatch(Event.KeyPress(key, shift)) }
+  fun type(text : string) { c.dispatch(Event.KeyType(text)) }
+}
+
+{
+  val s = Shown()
+  s.bar.setTarget("Cell A1", "=SUM(A1:A3)")
+  println(s.bar.name, s.bar.model.text, s.bar.text, s.words())   // expect: Cell A1 =SUM(A1:A3) =SUM(A1:A3) ["Cell A1", "=SUM(", "A1:A3", ")"]
+  // The ... button, only while there is something for it to do.
+  var opened = 0
+  s.bar.onExpand = { opened += 1 }
+  println(s.words().last())                                      // expect: …
+  s.c.dispatch(Event.Click(487, 12))
+  s.bar.clear()
+  println(opened, s.words(), s.bar.name == "", s.bar.text == "")  // expect: 1 [""] true true
+  s.c.dispatch(Event.Click(487, 12))
+  println(opened)                                                // expect: 1
+  // A name longer than its room is cut short, not run into the field.
+  s.bar.setTarget("Cells T1.A1:B12 and a great many others", "x")
+  val drawn = s.texts()[0]
+  println(drawn.text.endsWith("…"), drawn.x + drawn.font.width(drawn.text) <= 132)   // expect: true true
+}
+{
+  // The caret of the cell the same text is edited in.
+  val s = Shown()
+  s.bar.setTarget("Cell A1", "hello")
+  print(s.carets(), "")
+  s.bar.showMirrorCaret(3)
+  print(s.carets(), s.bar.model.caret, "")
+  s.bar.setMirrorCaretVisible(false)
+  print(s.carets(), "")
+  s.bar.setMirrorCaretVisible(true)
+  print(s.carets(), "")
+  s.bar.hideMirrorCaret()
+  print(s.carets(), "")
+  s.bar.showMirrorCaret(99)
+  print(s.bar.model.caret, "")
+  s.bar.setTarget("Cell A2", "hello")
+  println(s.carets())                                            // expect: 0 1 3 0 1 0 5 0
+}
+{
+  // onInput is told of edits: not of a target shown, nor of the caret and its blinking.
+  val s = Shown()
+  val told : List<string> = []
+  s.bar.onInput = { told.add(it) }
+  s.bar.setTarget("SVG", "<svg/>")
+  s.bar.model.moveCaret(0)
+  s.bar.model.toggleCaret()
+  s.bar.model.toggleCaret()
+  print(told, "")
+  s.bar.model.setText("<svg x='1'/>")
+  s.bar.model.toggleCaret()
+  s.bar.clear()
+  println(told)                                                  // expect: [] ["<svg x='1'/>"]
+}
+{
+  val s = Shown()
+  val done : List<string> = []
+  s.bar.onCancel = { done.add("given up") }
+  s.bar.onCommit = { done.add(it) }
+  s.bar.setTarget("Cell A1", "=1")
+  s.key(Key.escape)
+  s.bar.model.setText("=2+2")
+  s.key(Key.enter)
+  s.bar.setTarget("Cell A1", "10", editable = false)
+  s.key(Key.enter)
+  println(done)                                                  // expect: ["given up", "=2+2"]
+}
+{
+  // References in their colours, but not where the text cannot be edited, nor in what is no formula.
+  val s = Shown()
+  s.bar.setTarget("Cell B1", "=A1+A1+B2")
+  println(s.bar.model.styleRuns.map { "${it.start}..${it.end} ${CellRefs.colors.indexOf(it.color!!)}" })   // expect: ["1..3 0", "4..6 0", "7..9 1"]
+  s.bar.setTarget("Cell B1", "=A1", editable = false)
+  print(s.bar.model.styleRuns.size, "")
+  s.bar.setTarget("Cell B1", "A1")
+  println(s.bar.model.styleRuns.size)                            // expect: 0 0
+}
+{
+  // What cannot be edited takes the keyboard, with all of it chosen, to be copied; nothing changes it.
+  val s = Shown()
+  s.bar.setTarget("Cell T1.A1", "42", editable = false)
+  s.bar.startEdit()
+  println(s.bar.isFocused, s.bar.model.focused, s.bar.model.selectedText())   // expect: true true 42
+  s.c.dispatch(Event.Shortcut(EditCommand.copy))
+  println(Jade.clipboard.paste()?.text)                          // expect: 42
+  Jade.clipboard.copy(StyledText("pasted"))
+  val told : List<string> = []
+  s.bar.onInput = { told.add(it) }
+  s.type("9")
+  s.key(Key.backspace)
+  s.key(Key.delete)
+  for (command in [EditCommand.paste, EditCommand.cut, EditCommand.undo, EditCommand.pasteSeparate, EditCommand.complete]) { s.c.dispatch(Event.Shortcut(command)) }
+  println(s.bar.text, told, s.bar.contextMenu().map { it.label })   // expect: 42 [] ["Copy", "Select All"]
+  s.bar.setTarget("Cell T1.A1", "hello", editable = false)
+  s.key(Key.home)
+  s.key(Key.right, true)
+  s.key(Key.right, true)
+  println(s.bar.model.selectedText())                            // expect: he
+  s.bar.setTarget("Cell T1.A1", "hello")
+  println(s.bar.contextMenu().map { it.label })                  // expect: ["Cut", "Copy", "Paste", "Select All"]
+}
+{
+  // The selection is drawn over the field, not the name; what cannot be edited is grey on grey.
+  fun shown(editable : bool) : Shown {
+    val s = Shown()
+    s.bar.setTarget("Cell T1.B3", "lime", editable = editable)
+    s.bar.startEdit()
+    return s
+  }
+  val grey = shown(false)
+  val white = shown(true)
+  val chosen = grey.fills().filter { it.color == Palette.selection }
+  println(chosen.size > 0, chosen.all { it.x >= 132 }, white.fills().any { it.color == Palette.selection })   // expect: true true true
+  fun ink(s : Shown) : Color => s.texts().first { it.text == "lime" }.color
+  println(ink(grey), ink(white) == Palette.ink)                  // expect: Color(128, 136, 144) true
+  fun ground(s : Shown) : bool => s.fills().any { it.color == Color(0xF4F5F6) and it.x >= 132 }
+  println(ground(grey), ground(white))                           // expect: true false
+  // In pixels, as a window has them: the letters show over the selection, the field is grey.
+  val picture = grey.c.renderFrame(500, 30)
+  println(picture[400, 15] == Color(0xF4F5F6), white.c.renderFrame(500, 30)[400, 15] == Color.white)   // expect: true true
+  var dark = 0
+  for (x in 138 ..< 200) { for (y in 0 ..< 30) { if (picture[x, y].blue < 0x60) { dark += 1 } } }
+  println(dark > 20)                                             // expect: true
+  // The outline of a linked bar goes round all of it, over the field.
+  grey.bar.linked = true
+  val ops = grey.ops()
+  println(ops.indexOfLast { it is DrawOp.Rect and !it.fill and it.w == 499 and it.color == Color(0x2D6CDF) } > ops.indexOfLast { it is DrawOp.Text and it.text == "lime" })   // expect: true
+}
+{
+  // Names that link to something: Shift over one underlines it, Shift and a click follows it.
+  val s = Shown()
+  var opened = 0
+  s.bar.setTarget("SVG", "=S2.draw()")
+  s.bar.links = { t, at -> at in 1..2 ? TextLink(1..2, null) { opened += 1 } : null }
+  val told : List<string> = []
+  s.bar.onLinkHover = { link, x, y -> told.add("${link?.range} $x $y") }
+  s.bar.onHover = { at, x, y -> told.add("$at $x $y") }
+  val t = s.texts().first { it.text == "=S2.draw()" }
+  fun over(i : int) : int => t.x.toInt() + t.font.width("=S2.draw()"[0 ..< i]) + t.font.width("=S2.draw()"[i .. i]) / 2
+  s.c.dispatch(Event.Hover(over(1), 15))
+  print(s.bar.hoveredLink == null, told == ["1 ${over(1)} 15"] or told == ["2 ${over(1)} 15"], "")
+  told.clear()
+  s.c.dispatch(Event.Hover(over(1), 15, true))
+  println(s.bar.hoveredLink?.range, told == ["1..2 ${over(1)} 15"])   // expect: true true 1..2 true
+  println(s.fills().count { it.h == 1 and it.color == Color(0x2D6CDF) })   // expect: 1
+  s.bar.model.moveCaret(0)
+  s.c.dispatch(Event.Click(over(1), 15, 1, true))
+  print(opened, s.bar.model.hasSelection, "")
+  s.c.dispatch(Event.Hover(over(5), 15, true))
+  s.c.dispatch(Event.Click(over(6), 15, 1, true))
+  println(opened, s.bar.model.hasSelection, s.bar.hoveredLink == null)   // expect: 1 false 1 true true
+  told.clear()
+  s.c.dispatch(Event.Hover(20, 15))
+  println(told.last(), s.bar.cursorAt(20, 15).name, s.bar.cursorAt(200, 15).name)   // expect: -1 -1 -1 default text
+}
+{
+  // The keyboard is asked for as a click would ask, and given back once Enter is done.
+  var asked : Component? = null
+  Jade.onFocusRequested { asked = it }
+  val s = Shown()
+  s.bar.setTarget("Cell T1.B3", "=1+")
+  s.bar.startEdit()
+  println(asked === s.c)                                         // expect: true
+  Jade.clearHostHooks()
+  s.bar.startEdit()
+  val told : List<string> = []
+  s.bar.onFocusChange = { told.add("$it") }
+  s.bar.onLeave = { told.add("left") }
+  s.bar.model.moveCaret(3)
+  print(s.bar.isPointing, "")
+  s.key(Key.enter)
+  println(told, s.bar.isFocused, s.bar.isPointing)               // expect: true ["left", "false"] false false
+}
+{
+  // A note, after the value and no part of it.
+  val s = Shown()
+  s.bar.setTarget("Cell T1.B1", "2", editable = false, note = "(AUTOFILL)")
+  val value = s.texts().first { it.text == "2" }
+  val note = s.texts().first { it.text == "(AUTOFILL)" }
+  println(s.bar.text, note.x > value.x)                          // expect: 2 true
+  s.bar.setTarget("Cell T1.A1", "7")
+  println(s.words())                                             // expect: ["Cell T1.A1", "7"]
+  // Before a text that runs from right to left.
+  s.bar.setTarget("Cell T1.B1", "אבג", note = "(note)")
+  val back = s.texts()
+  val before = back.first { it.text == "(note)" }
+  println(back.first { it.text == "אבג" }.x - before.x - before.font.width("(note)"))   // expect: 8
+}
+
+// ---- In two parts ----
+
+class Pipe : FormulaSplit {
+  override view fun split(source : string) : FormulaSplit.Parts {
+    val i = source.indexOf("|")
+    return i < 0 ? FormulaSplit.Parts(source, "", 0, source.size) : FormulaSplit.Parts(source[0 ..< i], source[i + 1 ..], 0, i + 1)
+  }
+  override view fun join(value : string, format : string, original : string, parts : view FormulaSplit.Parts) : string =>
+    value == parts.value and format == parts.format ? original : format == "" ? value : "$value|$format"
+  override val formatNames : view List<string>
+    get() => ["bold", "border", "color"]
+}
+fun inTwo(source : string) : Shown {
+  val s = Shown(width = 532)                                     // a field 388 wide: the value 288, the formatting from 432
+  s.bar.split = Pipe()
+  s.bar.setTarget("Cell A1", source, formatted = true)
+  s.ops()
+  return s
+}
+{
+  val s = inTwo("abc|bold")
+  println(s.bar.shownValue, s.bar.format, s.bar.text, s.bar.isSplit, s.bar.ownParts())   // expect: abc bold abc|bold true Pair(first="abc", second="bold")
+  println(s.texts().first { it.text == "bold" }.x >= 132 + 6 + 388 * 3 / 4)   // expect: true
+  s.bar.setTarget("M1", "abc|bold")
+  println(s.bar.isSplit, s.bar.shownValue, s.bar.ownParts(), s.words())   // expect: false abc|bold null ["M1", "abc|bold"]
+}
+{
+  // The keys go to the part clicked, and its caret shows and blinks.
+  val s = inTwo("abc|")
+  s.bar.startEdit()
+  val told : List<string> = []
+  s.bar.onInput = { told.add(it) }
+  s.c.dispatch(Event.Click(s.width - 12, 15))
+  println(s.bar.editingFormat, s.bar.model.focused, s.bar.formatModel.focused, s.carets())   // expect: true false true 1
+  print(s.bar.blinkCaret(), s.carets(), "")
+  val before = s.bar.caretGeneration()
+  s.type("x")
+  s.bar.showCaretSolid()
+  println(s.carets(), before != s.bar.caretGeneration())         // expect: true 0 1 true
+  println(s.bar.format, told)                                    // expect: x ["abc|x"]
+  s.c.dispatch(Event.Click(150, 15))
+  s.type("y")
+  println(s.bar.editingFormat, s.bar.shownValue.contains("y"), s.bar.format, s.bar.model.focused, s.bar.formatModel.focused, s.bar.blinkCaret())   // expect: false true x true false false
+  // The window's keyboard gone and come back: to the part that had it.
+  s.c.dispatch(Event.Click(s.width - 12, 15))
+  s.bar.model.setFocused(false)
+  s.bar.setFocused(false)
+  print(s.bar.formatModel.focused, "")
+  s.bar.model.setFocused(true)
+  s.bar.setFocused(true)
+  println(s.bar.model.focused, s.bar.formatModel.focused)        // expect: false false true
+}
+{
+  val s = inTwo("abc|bold")
+  s.bar.showMirrorCaret(6)
+  print(s.bar.formatModel.caret, s.carets(), "")
+  s.bar.showMirrorCaret(1)
+  println(s.bar.model.caret, s.carets())                         // expect: 2 1 1 1
+  // A larger editor's text, as if typed, and told of once.
+  val told : List<string> = []
+  s.bar.onInput = { told.add(it) }
+  s.bar.setText("xyz|color")
+  println(s.bar.shownValue, s.bar.format)                        // expect: xyz color
+  s.bar.setParts("uvw", "bold")
+  println(s.bar.text, told)                                      // expect: uvw|bold ["xyz|color", "uvw|bold"]
+}
+{
+  // The names of the formatting, and the keys of the list while it is up.
+  val s = inTwo("abc|")
+  var given = false
+  s.bar.onCancel = { given = true }
+  s.c.dispatch(Event.Click(s.width - 12, 15))
+  s.type("#bo")
+  println(s.bar.completions)                                     // expect: ["bold", "border"]
+  s.key(Key.down)
+  s.key(Key.tab)
+  println(s.bar.format)                                          // expect: #border=
+  s.type("#c")
+  s.key(Key.escape)
+  print(s.bar.completions, given, "")
+  s.key(Key.escape)
+  println(given)                                                 // expect: [] false true
+  // Deleting back keeps the list following; moving the caret away closes it.
+  s.type("o")
+  print(s.bar.completions, "")
+  s.key(Key.backspace)
+  print(s.bar.completions, "")
+  s.key(Key.left)
+  println(s.bar.completions)                                     // expect: ["color"] ["color"] []
+}
+{
+  // The value's names are the program's.
+  val s = Shown()
+  s.bar.completer = FormatCompletion.completer(["sum", "sumif"])
+  s.bar.setTarget("Cell A1", "=")
+  s.bar.startEdit()
+  s.ops()
+  s.key(Key.end)
+  s.type("#s")
+  print(s.bar.completions, "")
+  s.c.dispatch(Event.Click(400, 15))
+  print(s.bar.completions, "")
+  s.type("u")
+  s.c.dispatch(Event.Click(141, 15))
+  print(s.bar.completions, "")
+  s.key(Key.end)
+  s.c.dispatch(Event.Shortcut(EditCommand.complete))
+  println(s.bar.completions)                                     // expect: ["sum", "sumif"] ["sum", "sumif"] [] ["sum", "sumif"]
+}
+{
+  // A note goes in the room after the text, cut short, or not at all. The bar is the narrowest that has room
+  // for some of it, which is not the same width with every computer's fonts.
+  fun shownAt(width : int) : Shown {
+    val s = Shown(width = width)
+    s.bar.split = Pipe()
+    s.bar.setTarget("Cell A1", "abc|#b=1", formatted = true, inheritedFormat = FormulaSplit.Inherited("#bg=S4.heat() #fg=ff0 #bw=2", "T4"))
+    return s
+  }
+  var narrowest = 400
+  while (narrowest < 1200 and shownAt(narrowest).texts().count { it.text.startsWith("(+") } == 0) { narrowest += 2 }
+  val s = shownAt(narrowest)
+  fun fits() : bool {
+    val own = s.texts().first { it.text == s.bar.format }
+    return s.texts().filter { it.text.startsWith("(+") }.all { it.text.endsWith("…") and it.x >= own.x + own.font.width(own.text) and it.x + it.font.width(it.text) <= s.width - 6 }
+  }
+  print(s.texts().count { it.text.startsWith("(+") }, fits(), "")
+  s.c.dispatch(Event.Click(s.width - 12, 15))
+  s.type(" #c=00f00f")
+  println(s.texts().count { it.text.startsWith("(+") }, s.words().contains("#b=1 #c=00f00f"))   // expect: 1 true 0 true
+}
+{
+  // What is inherited is shown greyed, and is the target's own once it is edited.
+  val s = Shown(width = 900)
+  s.bar.split = Pipe()
+  val told : List<string> = []
+  s.bar.onInput = { told.add(it) }
+  s.bar.setTarget("Cell A1", "", formatted = true, inheritedValue = FormulaSplit.Inherited("45", "Table"), inheritedFormat = FormulaSplit.Inherited("bold", "Table"))
+  println(s.bar.shownValue, s.bar.format, s.bar.text == "", s.bar.ownParts(), s.words().count { it == "(Table)" })   // expect: 45 bold true Pair(first="", second="") 2
+  val grey = s.texts().first { it.text == "45" }.color
+  s.c.dispatch(Event.Click(400, 15))
+  s.type("6")
+  println(s.bar.text, told, s.texts().first { it.text == "456" }.color == Palette.ink, grey == Palette.ink, s.words().count { it == "(Table)" })   // expect: 456 ["456"] true false 1
+  s.key(Key.backspace)
+  println(s.bar.text == "", s.words().count { it == "(Table)" })  // expect: true 2
+  // A value of its own shows, its header's does not; formatting adds up, and is named after its own.
+  s.bar.setTarget("Cell A2", "46|color", formatted = true, inheritedValue = FormulaSplit.Inherited("45", "Table"), inheritedFormat = FormulaSplit.Inherited("bold", "Table"))
+  println(s.bar.shownValue, s.words().last())                    // expect: 46 (+ Table: bold)
+}
+{
+  // A program that keeps the two apart, with no way to write them as one: an edit of either is told of.
+  val s = Shown(width = 532)
+  val told : List<Pair<string, string>?> = []
+  s.bar.onInput = { told.add(s.bar.ownParts()) }
+  s.bar.setTarget("Cell A1", "7", formatted = true, format = "#b=1")
+  s.ops()
+  s.c.dispatch(Event.Click(s.width - 12, 15))
+  s.type("2")
+  println(told)                                                  // expect: [Pair(first="7", second="#b=12")]
+}
+
+// ---- Pointing at cells ----
+
+{
+  val s = Shown()
+  s.bar.setTarget("Table T1", "=AUTOFILL(S2.dfs())")
+  s.bar.startEdit()
+  s.key(Key.end)
+  print(s.bar.isPointing, "")
+  s.type("+")
+  print(s.bar.isPointing, "")
+  // Another cell pointed at takes the first one's place, until something is typed or the caret moved.
+  s.bar.insertReference("A1")
+  s.bar.insertReference("B22")
+  println(s.bar.text, s.bar.isPointing)                          // expect: false true =AUTOFILL(S2.dfs())+B22 true
+  s.key(Key.backspace)
+  s.key(Key.backspace)
+  s.key(Key.backspace)
+  s.bar.insertReference("C3")
+  println(s.bar.text)                                            // expect: =AUTOFILL(S2.dfs())+C3
+  s.key(Key.left)
+  print(s.bar.isPointing, "")
+  s.key(Key.end)
+  s.type("*")
+  s.bar.insertReference("D4")
+  println(s.bar.text)                                            // expect: false =AUTOFILL(S2.dfs())+C3*D4
+  // A press on such a cell leaves the keyboard here.
+  s.bar.pointTarget = { pressed, x, y -> x < 100 }
+  val other = label("a")
+  println(s.bar.holdsFocusOnPress(other, 50, 5), s.bar.holdsFocusOnPress(other, 150, 5))   // expect: true false
+  s.bar.setFocused(false)
+  println(s.bar.isPointing, s.bar.holdsFocusOnPress(other, 50, 5))   // expect: false false
+  // Nothing is put in a formula that cannot be edited, nor in the formatting.
+  s.bar.setTarget("Cell A1", "=1+", editable = false)
+  s.bar.startEdit()
+  s.key(Key.end)
+  println(s.bar.isPointing)                                      // expect: false
+}
+{
+  // Undoing stops at what the target was when it was shown.
+  val s = Shown()
+  s.bar.setTarget("Cell A1", "one")
+  s.bar.setTarget("Cell A2", "two")
+  s.bar.startEdit()
+  s.type("x")
+  for (i in 1 .. 3) { s.c.dispatch(Event.Shortcut(EditCommand.undo)) }
+  println(s.bar.text, s.bar.model.canUndo, s.bar.model.canRedo)   // expect: two false true
+}
+{
+  // A reference is only taken for the one put in while it is: the same letters typed there are the user's.
+  val s = Shown()
+  s.bar.setTarget("Cell A1", "=")
+  s.bar.startEdit()
+  s.key(Key.end)
+  s.bar.insertReference("A1")
+  s.key(Key.backspace)
+  s.type("2")
+  print(s.bar.isPointing, "")
+  s.key(Key.backspace)
+  s.type("1")
+  print(s.bar.isPointing, "")
+  s.bar.setTarget("Cell A1", "1+")
+  print(s.bar.isPointing, "")
+  s.bar.onLeave = {}
+  s.bar.setTarget("Cell A1", "=")
+  s.bar.insertReference("A1")
+  s.bar.setTarget("Cell B1", "=A1")
+  print(s.bar.isPointing, "")
+  s.bar.setTarget("Cell A1", "=")
+  s.bar.insertReference("A1")
+  s.key(Key.enter)
+  s.bar.startEdit()
+  s.key(Key.end)
+  println(s.bar.isPointing)                                      // expect: false true false false false
+}
+{
+  // Which part has the keys, and the list with them.
+  val s = inTwo("=1+|")
+  val told : List<string> = []
+  s.bar.onInput = { told.add(it) }
+  s.bar.startEdit()
+  s.key(Key.end)
+  print(s.bar.isPointing, "")
+  s.c.dispatch(Event.Click(s.width - 12, 15))
+  print(s.bar.isPointing, "")
+  s.type("#bo")
+  s.key(Key.escape)
+  s.key(Key.backspace)
+  print(s.bar.completions, "")
+  s.type("o")
+  s.bar.showMirrorCaret(0)
+  s.c.dispatch(Event.Click(400, 15))
+  println(s.bar.editingFormat, s.bar.completions)                // expect: true false [] false []
+  s.c.dispatch(Event.Click(s.width - 12, 15))
+  s.c.dispatch(Event.Shortcut(EditCommand.complete))
+  print(s.bar.completions.size, "")
+  Jade.clipboard.copy(StyledText(""))
+  s.c.dispatch(Event.Shortcut(EditCommand.paste))
+  print(s.bar.completions.size, "")
+  s.c.dispatch(Event.Shortcut(EditCommand.complete))
+  s.bar.setFocused(false)
+  print(s.bar.completions.size, "")
+  s.c.dispatch(Event.Shortcut(EditCommand.complete))
+  s.bar.setTarget("Cell A2", "=1+|#b", formatted = true)
+  print(s.bar.completions.size, s.bar.editingFormat, "")
+  s.c.dispatch(Event.Click(s.width - 12, 15))
+  s.bar.startEdit()
+  println(s.bar.editingFormat, s.bar.model.selectedText())       // expect: 2 0 0 0 false false =1+
+  // The formatting's steps are its target's own too; an edit to what the last target ended as is told of.
+  s.c.dispatch(Event.Click(s.width - 12, 15))
+  s.type("c")
+  s.bar.setTarget("Cell A3", "=1+|#b", formatted = true)
+  println(s.bar.formatModel.canUndo)                             // expect: false
+  s.c.dispatch(Event.Click(s.width - 12, 15))
+  told.clear()
+  s.type("c")
+  println(told, s.bar.editingFormat)                             // expect: ["=1+|#bc"] true
+  s.bar.onLeave = {}
+  s.key(Key.enter)
+  println(s.bar.editingFormat)                                   // expect: false
+  // As it was written, where neither part has been changed; and with no formatting the caret stays in the value.
+  s.bar.setText("abc|")
+  println(s.bar.text)                                            // expect: abc|
+  s.bar.setTarget("Cell A3", "abc", formatted = true)
+  s.bar.showMirrorCaret(3)
+  println(s.bar.model.caret, s.bar.formatModel.caret, s.bar.model.caretVisible, s.carets())   // expect: 3 0 true 1
+  s.bar.setTarget("Cell A3", "abc", inheritedFormat = FormulaSplit.Inherited("bold", "T"), inheritedValue = FormulaSplit.Inherited("4", "T"))
+  println(s.bar.inheritedFormat, s.bar.inheritedValue, s.bar.format == "")   // expect: null null true
+}
+{
+  // Pictures among the value's words, kept as a name is completed, but not in a text that is inherited.
+  val o = "\u{FFFC}"
+  val s = inTwo("|")
+  s.bar.completer = FormatCompletion.completer(["sum"])
+  s.bar.setTarget("Cell A1", "$o #s", formatted = true, objects = ["<img a>"], inheritedValue = FormulaSplit.Inherited("4", "T"))
+  s.c.dispatch(Event.Click(420, 15))
+  s.c.dispatch(Event.Shortcut(EditCommand.complete))
+  s.key(Key.tab)
+  println(s.bar.shownValue == "$o #sum=", s.bar.model.objectTags)   // expect: true ["<img a>"]
+  s.bar.setTarget("Cell A1", "", formatted = true, objects = ["<img a>"], inheritedValue = FormulaSplit.Inherited("4$o", "T"))
+  println(s.bar.shownValue, s.bar.model.objectTags)              // expect: 4 []
+}
+{
+  // An input method writes in the part that has the keys, and nowhere where nothing can be edited.
+  val s = inTwo("abc|bold")
+  println(s.bar.composedIn() === s.bar.model, s.bar.caretPlace()!!.x - 142 == s.bar.model.text.size - 3 + s.texts()[1].font.width("abc"))   // expect: true true
+  s.c.dispatch(Event.Context(520, 15))
+  println(s.bar.editingFormat, s.bar.composedIn() === s.bar.formatModel, s.bar.caretPlace()!!.x > 432)   // expect: true true true
+  s.c.dispatch(Event.Context(20, 15))
+  print(s.bar.editingFormat, "")
+  s.bar.onExpand = {}
+  s.bar.setTarget("Cell A1", "abc", editable = false)
+  s.bar.completer = FormatCompletion.completer(["sum"])
+  s.ops()
+  println(s.bar.composedIn() == null, s.bar.cursorAt(520, 15).name, s.bar.cursorAt(400, 15).name)   // expect: true true default text
+  s.bar.setTarget("Cell A1", "#s", editable = false)
+  s.c.dispatch(Event.Shortcut(EditCommand.complete))
+  val told : List<string> = []
+  s.bar.onInput = { told.add(it) }
+  s.bar.setText("#su")
+  println(s.bar.completions, s.bar.text, told)                   // expect: [] #su []
+  s.bar.setTarget("Cell A1", "#s")
+  s.c.dispatch(Event.Shortcut(EditCommand.complete))
+  print(s.bar.completions, "")
+  s.bar.setTarget("Cell A2", "#s")
+  println(s.bar.completions)                                     // expect: ["sum"] []
+}

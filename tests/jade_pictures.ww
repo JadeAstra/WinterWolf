@@ -1,0 +1,291 @@
+// needs windows: it opens windows
+// Pictures shown (M10, part five): one in a document, sized by its handles (ImageView), one to look at,
+// zoomed and panned (PictureCanvas), the viewer round it (PictureViewer), and animations playing. From
+// JadeUI's JadeImageViewTest, ImageBaseAndFitTest and JadePictureViewerTest.
+import Jade.*
+
+fun hx(c : Color) : string => [c.alpha, c.red, c.green, c.blue].map { it.toInt().toString(16).padStart(2, '0') }.join("")
+fun dataUri(i : Image) : string => "data:image/png;base64," + Base64.encode(i.toPng())
+val red = Image(40, 30, Color.red)
+val pad = 5
+fun images(c : Component, w : int, h : int) : List<string> => c.record(w, h).filter { it is DrawOp.Image }.map { it as DrawOp.Image }.map { "${it.x},${it.y} ${it.w}x${it.h}" }
+fun texts(c : Component, w : int, h : int) : List<string> => c.record(w, h).filter { it is DrawOp.Text }.map { (it as DrawOp.Text).text }
+
+println("-- in a document")                            // expect: -- in a document
+val v = ImageView(dataUri(red))
+println(v.width, v.height, v.loadError, images(Component(v), 60, 50))     // expect: 40 30 null ["5.0,5.0 40.0x30.0"]
+// One side given, the other follows in its shape; both given, as given.
+println([ImageView(dataUri(red), 80), ImageView(dataUri(red), height = 15), ImageView(dataUri(red), 80, 10)].map { "${it.width}x${it.height}" })   // expect: ["80x60", "20x15", "80x10"]
+// One that cannot be shown keeps its place, and says what it is.
+val missing = ImageView(null, 120, 90)
+println(missing.width, missing.height, missing.loadError, texts(Component(missing), 140, 110))         // expect: 120 90 null ["[ image ]"]
+val lost = ImageView("no-such-file.png")
+lost.alt = "A map of the coast"
+println(lost.width, lost.height, lost.loadError, texts(Component(lost), 200, 200))                     // expect: 160 120 no-such-file.png is a relative path, and there is no folder to find it in ["A map of the coast"]
+lost.alt = " "
+println(texts(Component(lost), 200, 200))              // expect: ["[ image ]"]
+println([ImageView("data:image/png;base64,AAAA"), ImageView("data:nothing"), ImageView("http://example.com/x.png"), ImageView("file:///no/such/file.png")].map { it.loadError != null })   // expect: [true, true, true, true]
+
+println("-- found by its path")                        // expect: -- found by its path
+val dir = FilePath.createTempDirectory("ww-pictures")
+val wideRed = Image(400, 200, Color.red)
+wideRed.save(FilePath(dir, "map one.png"))
+FilePath(dir, "drawing.svg").writeText("<svg xmlns='http://www.w3.org/2000/svg' width='50' height='20'><rect width='50' height='20' fill='#00ff00'/></svg>")
+println(["map one.png", "map%20one.png", "./map one.png", FilePath(dir, "map one.png").toString()].map { ImageView(it, base = dir).width })   // expect: [400, 400, 400, 400]
+val svg = Component(ImageView("drawing.svg", 100, base = dir))
+println(hx(svg.renderFrame(110, 50)[104, 44]))         // expect: ff00ff00
+val fitted = ImageView("map one.png", base = dir)
+fitted.fitToWidth = true
+println(fitted.heightForWidth(210), fitted.heightForWidth(2000), hx(Component(fitted).renderFrame(210, 110)[200, 60]))     // expect: 110 210 ffff0000
+dir.deleteRecursively()
+
+println("-- sized by its handles")                     // expect: -- sized by its handles
+val sizes : List<string> = []
+fun sizedBy(x : int, y : int, to : Point) : string {
+  sizes.clear()
+  val i = ImageView(dataUri(red), onResize = { w, h -> sizes.add("$w x $h") })
+  val c = Component(i)
+  c.renderFrame(60, 50)
+  c.dispatch(Event.Click(x, y))
+  c.dispatch(Event.Drag((x + to.x) / 2, (y + to.y) / 2))
+  c.dispatch(Event.Drag(to.x, to.y))
+  c.dispatch(Event.Release(to.x, to.y))
+  return "${i.width} x ${i.height} $sizes"
+}
+println(sizedBy(45, 35, Point(85, 60)))                // expect: 80 x 60 ["80 x 60"]
+println(sizedBy(5, 5, Point(-35, 5)))                  // expect: 80 x 60 ["80 x 60"]
+println(sizedBy(25, 5, Point(25, -25)))                // expect: 80 x 60 ["80 x 60"]
+println(sizedBy(45, 20, Point(25, 20)))                // expect: 24 x 18 ["24 x 18"]
+println(sizedBy(45, 35, Point(-900, 35)))              // expect: 24 x 18 ["24 x 18"]
+println(sizedBy(45, 35, Point(45, 35)))                // expect: 40 x 30 []
+println(sizedBy(25, 20, Point(50, 20)))                // expect: 40 x 30 []
+var opened = 0
+val op = ImageView(dataUri(red))
+op.onActivate = { opened += 1 }
+val oc = Component(op)
+oc.renderFrame(60, 50)
+oc.dispatch(Event.Click(25, 20))
+oc.dispatch(Event.Click(25, 20, 2))
+println(opened)                                        // expect: 1
+// The frame and its handles while it has the keyboard, and not after.
+val before = oc.renderFrame(60, 50)
+op.setFocused(false)
+println(hx(before[45, 35]), hx(oc.renderFrame(60, 50)[45, 5]), hx(oc.renderFrame(60, 50)[44, 34]))     // expect: ffffffff 00000000 ffff0000
+
+// A large picture drawn small is the mean of what each pixel stands for, not one pixel of them.
+println("-- drawn small")                              // expect: -- drawn small
+val stripes = Image(1600, 1200)
+stripes.editPixels { g -> for (y in 0 ..< g.height) { for (x in 0 ..< g.width) { g[x, y] = x % 2 == 0 ? Color.black : Color.white } } }
+val small = Component(ImageView(null, 100, 75, picture = stripes)).renderFrame(110, 85)
+val seen : Map<int, bool> = {:}
+for (x in 10 ..< 100) { seen[small[x, 40].red.toInt()] = true }
+println(seen.keys.toList())                            // expect: [128]
+
+println("-- a picture to look at")                     // expect: -- a picture to look at
+fun canvas(w : int, h : int) : Pair<PictureCanvas, Component> {
+  val c = PictureCanvas(Image(w, h, Color(0x336699)))
+  val comp = Component(c)
+  comp.renderFrame(400, 300)
+  return Pair(c, comp)
+}
+val (big, bigC) = canvas(2000, 1000)
+println(big.fit, big.pictureRect())                    // expect: true Rect(12, 56, 376 x 188)
+val (little, littleC) = canvas(100, 50)
+println(little.zoom, little.pictureRect())             // expect: 1.0 Rect(150, 125, 100 x 50)
+val stops : List<float> = []
+for (i in 0 ..< 12) {
+  val was = big.zoom
+  big.zoomStep(1)
+  if (big.zoom > was) { stops.add(big.zoom) }
+}
+println(stops)                                         // expect: [0.25, 0.333, 0.5, 0.667, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0]
+big.zoomStep(-1)
+println(big.zoom)                                      // expect: 8.0
+for (i in 0 ..< 20) { big.zoomStep(-1) }
+println(big.zoom)                                      // expect: 0.02
+// The wheel zooms, the place under the pointer staying there.
+val (wh, whC) = canvas(1000, 1000)
+wh.zoomTo(1.0)
+val (px, py) = wh.toPicture(100, 80)
+whC.dispatch(Event.Wheel(100, 80, -40))
+val (qx, qy) = wh.toPicture(100, 80)
+println(wh.zoom, Math.abs(px - qx) < 1.0, Math.abs(py - qy) < 1.0)        // expect: 1.5 true true
+// Larger than the view it is panned, but not past its edges.
+val (pn, pnC) = canvas(1000, 800)
+pn.zoomTo(1.0)
+val r0 = pn.pictureRect()
+pnC.dispatch(Event.Click(200, 150))
+pnC.dispatch(Event.Drag(150, 120))
+pnC.dispatch(Event.Release(150, 120))
+println(pn.pictureRect().x - r0.x, pn.pictureRect().y - r0.y)             // expect: -50 -30
+pnC.dispatch(Event.Drag(10, 10))                       // the button is up: nothing
+println(pn.pictureRect().x - r0.x)                     // expect: -50
+pnC.dispatch(Event.Click(200, 150))
+pnC.dispatch(Event.Drag(5000, 5000))
+println(pn.pictureRect().x, pn.pictureRect().y)        // expect: 0 0
+pnC.dispatch(Event.Drag(-5000, -5000))
+println(pn.pictureRect().x, pn.pictureRect().y, pnC.cursorAt(5, 5), littleC.cursorAt(5, 5))            // expect: -600 -500 move default
+val (dc, dcC) = canvas(2000, 1000)
+dcC.dispatch(Event.Click(200, 150, 2))
+println(dc.zoom, dc.fit)                               // expect: 1.0 false
+dcC.dispatch(Event.Click(200, 150, 2))
+println(dc.fit)                                        // expect: true
+val stepped : List<int> = []
+dc.onStep = { by -> stepped.add(by) }
+val zooms : List<float> = []
+for (key in ["1", "+", "-", "-", "=", "0"]) {
+  dcC.dispatch(Event.KeyType(key))
+  zooms.add(dc.zoom)
+}
+dcC.dispatch(Event.KeyPress(Key.right))
+dcC.dispatch(Event.KeyPress(Key.left))
+println(zooms, dc.fit, stepped)                        // expect: [1.0, 1.5, 1.0, 0.667, 1.0, 0.188] true [1, -1]
+// Zoomed in, its pixels are squares; clear ones show the chequerboard; and it is drawn where it says.
+val checks = Image(4, 4)
+checks[1, 1] = Color.red
+val ck = PictureCanvas(checks)
+val ckC = Component(ck)
+ckC.renderFrame(400, 300)
+ck.zoomTo(32.0)
+val drawn = ckC.renderFrame(400, 300)
+val o = ck.pictureRect()
+println(o, [Point(32, 32), Point(63, 63), Point(31, 32), Point(64, 63), Point(0, 0), Point(8, 0)].map { hx(drawn[o.x + it.x, o.y + it.y]) })   // expect: Rect(136, 86, 128 x 128) ["ffff0000", "ffff0000", "ffffffff", "ffffffff", "ffcccccc", "ffffffff"]
+
+println("-- shown again as it is edited")              // expect: -- shown again as it is edited
+fun differ(a : Image, b : Image) : int {
+  if (a == b) { return 0 }                             // told quickly, which matters under GC stress
+  var n = 0
+  for (y in 0 ..< a.height) { for (x in 0 ..< a.width) { if (a[x, y] != b[x, y]) { n += 1 } } }
+  return n
+}
+// A tool whose patch the test sets.
+class Shows(var now : PicturePatch? = null) : PictureTool {
+  override fun press(x : float, y : float, clicks : int, shift : bool) : bool => false
+  override fun patch() : PicturePatch? => now
+}
+val edited = Image(900, 700, Color(0x224488))
+val ec = PictureCanvas(edited)
+val ecC = Component(ec)
+ecC.renderFrame(400, 300)
+fun fresh(i : Image) : Image {
+  val c = Component(PictureCanvas(i))
+  return c.renderFrame(400, 300)
+}
+val results : List<int> = []
+edited.canvas().fillRect(100, 100, 300, 200)           // changed in place, the part said
+ec.showEdited(edited, Rect(100, 100, 300, 200))
+results.add(differ(ecC.renderFrame(400, 300), fresh(edited)))
+val tool = Shows(PicturePatch(Image(50, 50, Color.red), 200, 150))
+ec.tool = tool
+val patched = edited.copy()
+patched.put(Image(50, 50, Color.red), 200, 150)
+results.add(differ(ecC.renderFrame(400, 300), fresh(patched)))
+patched.put(Image(90, 70, Color.yellow), 190, 140)     // one over all of it, in its place
+tool.now = PicturePatch(Image(90, 70, Color.yellow), 190, 140)
+results.add(differ(ecC.renderFrame(400, 300), fresh(patched)))
+val other = edited.copy()                              // another picture, which differs only there
+other.put(Image(80, 80, Color.green), 400, 400)
+tool.now = null
+ec.showEdited(other, Rect(400, 400, 80, 80))
+results.add(differ(ecC.renderFrame(400, 300), fresh(other)))
+results.add(edited[410, 410] == other[410, 410] ? 1 : 0)                  // the first is left as it was
+// The same without a patch having been shown before.
+val plain = PictureCanvas(edited)
+val plainC = Component(plain)
+plainC.renderFrame(400, 300)
+plain.showEdited(other, Rect(400, 400, 80, 80))
+results.add(differ(plainC.renderFrame(400, 300), fresh(other)))
+results.add(edited[410, 410] == other[410, 410] ? 1 : 0)
+println(results)                                       // expect: [0, 0, 0, 0, 0, 0, 0]
+// Zoom and pan are kept; and a smaller picture is kept in the view.
+plain.zoomTo(1.0)
+plainC.dispatch(Event.Click(10, 10))
+plainC.dispatch(Event.Drag(-1000, -1000))
+plain.showEdited(Image(500, 350, Color.red))
+println(plain.zoom, plain.pictureRect())               // expect: 1.0 Rect(-100, -50, 500 x 350)
+
+println("-- the viewer")                               // expect: -- the viewer
+val vw = PictureViewer(PictureInfo("logo", Image(640, 480), "PNG", 52000, 3))
+vw.component.renderFrame(800, 600)
+println(vw.describe())                                 // expect: logo  ·  640 × 480 px  ·  PNG  ·  50.8 KB  ·  used in 3 places  ·  100%
+vw.canvas.zoomTo(2.0)
+println(vw.describe().endsWith("200%"), texts(vw.component, 800, 600).any { it == vw.describe() })     // expect: true true
+vw.show(PictureInfo("icon", Image(16, 16), "GIF", 300, 1))
+println(vw.describe(), vw.canvas.fit)                  // expect: icon  ·  16 × 16 px  ·  GIF  ·  300 B  ·  used once  ·  100% true
+println(PictureViewer.sizeText(1040000), PictureViewer.sizeText(1250000), PictureViewer.sizeText(1023), PictureInfo("a", Image(1, 1), "PNG", 1, 0).uses)   // expect: 1015.6 KB 1.2 MB 1023 B 0
+// A button is there when the program does what it asks.
+println(texts(vw.component, 900, 500)[0 ..< 4])        // expect: ["−", "+", "Fit", "100%"]
+val did : List<string> = []
+vw.onStep = { by -> did.add("step$by") }
+vw.onCopy = { did.add("copy") }
+vw.onSaveAs = { did.add("save") }
+vw.onEdit = { did.add("edit") }
+for (b in ["◀ Previous", "Next ▶", "Copy", "Save As…", "Edit"]) {
+  val t = vw.component.record(900, 500).first { it is DrawOp.Text and (it as DrawOp.Text).text == b } as DrawOp.Text
+  vw.component.click(t.x.toInt() + 2, t.y.toInt() - 4)
+}
+println(did)                                           // expect: ["step-1", "step1", "copy", "save", "edit"]
+println(texts(vw.component, 900, 500).any { it == "Pause" or it == "Frame +" })   // expect: false
+
+// ---- Animations ----
+println("-- playing")                                  // expect: -- playing
+fun ms(n : int) : Duration => Duration(n * 1000000)
+val opener = HiddenWindowOpener()
+Jade.windowOpener = opener
+fun film(loops : int, delays : List<int>) : Animation {
+  val colours = [Color.red, Color.green, Color.blue, Color.yellow]
+  return Animation((0 ..< delays.size).map { AnimationFrame(Image(40, 30, colours[it]), ms(delays[it])) }, loops)
+}
+// A window's time moved on by hand: `step` thousandths at a time, `n` times; what shows after each.
+// It starts half a step on from now, so that no frame is due near one of its times.
+var clock = 0
+fun begin(h : WindowHost, step : int) {
+  h.frame()
+  clock = Native.nanoTime() + step * 500000
+}
+fun play(h : WindowHost, look : () -> string, step : int, n : int) : string {
+  val out : List<string> = []
+  for (i in 0 ..< n) {
+    h.frame()
+    clock += step * 1000000
+    h.tick(clock)
+    out.add(look())
+  }
+  return out.join("")
+}
+fun inWindow(c : Component) : WindowHost {
+  Window(c, "Film", 300, 200, exitOnClose = false).show()
+  return opener.opened[^1] as WindowHost
+}
+val fi = ImageView(null, picture = film(0, [100, 200, 100]))
+val fh = inWindow(Component(fi))
+begin(fh, 100)
+println(play(fh, { "${fi.frame}" }, 100, 8))           // expect: 11201120
+// Stopped it stays; played on it goes on from there.
+fi.paused = true
+println(play(fh, { "${fi.frame}" }, 100, 3))           // expect: 000
+fi.paused = false
+begin(fh, 100)
+println(play(fh, { "${fi.frame}" }, 100, 2))           // expect: 11
+fh.window.close()
+// A count of times is kept to; and a hundredth of a second or less means a tenth, as in browsers.
+val once = ImageView(null, picture = film(2, [10, 0]))
+val oh = inWindow(Component(once))
+begin(oh, 50)
+println(play(oh, { "${once.frame}" }, 50, 12))         // expect: 011001111111
+oh.window.close()
+// The viewer's own buttons.
+val fv = PictureViewer(PictureInfo("film", film(0, [100, 100, 100]), "GIF", 2048, 1))
+val vh = inWindow(fv.component)
+vh.frame()
+println(fv.canvas.animated, fv.canvas.frameCount, fv.describe())          // expect: true 3 film  ·  40 × 30 px  ·  GIF  ·  2.0 KB  ·  used once  ·  frame 1 of 3  ·  100%
+fv.focusTarget.dispatch(Event.KeyType("."))
+println(fv.canvas.frame, fv.canvas.paused, texts(fv.component, 900, 500).any { it == "Play" })         // expect: 1 true true
+fv.focusTarget.dispatch(Event.KeyType(","))
+fv.focusTarget.dispatch(Event.KeyType(","))
+println(fv.canvas.frame, hx(fv.canvas.image[5, 5]))    // expect: 2 ff0000ff
+fv.focusTarget.dispatch(Event.KeyType(" "))
+println(fv.canvas.paused)                              // expect: false
+begin(vh, 100)
+println(play(vh, { "${fv.canvas.frame}" }, 100, 4))    // expect: 0120
+vh.window.close()

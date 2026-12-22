@@ -724,7 +724,10 @@ abstract class Canvas {
     if (layering) { layered(x, y, x + pw, y + ph, 0, false) { c -> c.draw(picture, x, y, w, h, alpha) } }
     else if (turn == 2 or interpolation != Interpolation.bilinear) {
       val from = __imageOf(picture)
-      resampled(picture, 0, 0, from.width, from.height, x, y, pw, ph, alpha)
+      if (turn == 2 or interpolation != Interpolation.nearest or
+          !drawPictureNearest(picture, 0, 0, from.width, from.height, mx(x), my(y), pw * transform.scaleX, ph * transform.scaleY, alpha)) {
+        resampled(picture, 0, 0, from.width, from.height, x, y, pw, ph, alpha)
+      }
     }
     else if (turn == 0) { drawPicture(picture, x, y, w, h, alpha) }
     else if (w == null and h == null and transform.scaleX == 1.0 and transform.scaleY == 1.0) { drawPicture(picture, mx(x), my(y), null, null, alpha) }
@@ -734,13 +737,77 @@ abstract class Canvas {
   fun drawPart(picture : Drawable, sourceX : Number, sourceY : Number, sourceW : Number, sourceH : Number, x : Number, y : Number, w : Number, h : Number,
                alpha : Number = 1.0) {
     if (layering) { layered(x, y, x + w, y + h, 0, false) { c -> c.drawPart(picture, sourceX, sourceY, sourceW, sourceH, x, y, w, h, alpha) } }
-    else if (turn == 2 or interpolation != Interpolation.bilinear) { resampled(picture, sourceX, sourceY, sourceW, sourceH, x, y, w, h, alpha) }
+    else if (turn == 2 or interpolation != Interpolation.bilinear) {
+      if (turn == 2 or interpolation != Interpolation.nearest or
+          !drawPictureNearest(picture, sourceX, sourceY, sourceW, sourceH, mx(x), my(y), w * transform.scaleX, h * transform.scaleY, alpha)) {
+        resampled(picture, sourceX, sourceY, sourceW, sourceH, x, y, w, h, alpha)
+      }
+    }
     else if (turn == 0) { drawPicturePart(picture, sourceX, sourceY, sourceW, sourceH, x, y, w, h, alpha) }
     else { drawPicturePart(picture, sourceX, sourceY, sourceW, sourceH, mx(x), my(y), w * transform.scaleX, h * transform.scaleY, alpha) }
+  }
+  // The same picture at many places, each one's top left corner at (`xs[i]`, `ys[i]`): the markers of
+  // a map, the points of a chart, the sprites of a game. One call for tens of thousands of them
+  // takes a few milliseconds on a window; those outside the canvas are left out. Each is at its
+  // own size, or scaled into `w` by `h`. With `parts` the picture is a sheet of parts all one size,
+  // `partsAcross` by `partsDown` of them, and `parts[i]` says which goes in place i, counted from 0
+  // along the first row, then the next.
+  fun drawEach(picture : Drawable, xs : view List<Number>, ys : view List<Number>, w : Number? = null, h : Number? = null,
+               parts : view List<int>? = null, partsAcross : int = 1, partsDown : int = 1, alpha : Number = 1.0) {
+    if (xs.size != ys.size) { throw IllegalArgumentException("${xs.size} places across and ${ys.size} down") }
+    if (partsAcross < 1 or partsDown < 1) { throw IllegalArgumentException("a picture has at least 1 part each way, not $partsAcross by $partsDown") }
+    if (parts != null) {
+      if (parts.size != xs.size) { throw IllegalArgumentException("${parts.size} parts for ${xs.size} places") }
+      for (part in parts) {
+        if (part < 0 or part >= partsAcross * partsDown) { throw IllegalArgumentException("part $part of a picture of $partsAcross by $partsDown") }
+      }
+    }
+    if (xs.isEmpty()) { return }
+    val pw = w ?: picture.width.toFloat() / partsAcross
+    val ph = h ?: picture.height.toFloat() / partsDown
+    if (layering or turn == 2 or interpolation != Interpolation.bilinear) {
+      val from = __imageOf(picture)
+      val across = from.width.toFloat() / partsAcross
+      val down = from.height.toFloat() / partsDown
+      for (i in 0 ..< xs.size) {
+        val part = parts == null ? 0 : parts[i]
+        drawPart(picture, part % partsAcross * across, part / partsAcross * down, across, down, xs[i], ys[i], pw, ph, alpha)
+      }
+    }
+    else if (turn == 0) { drawPictures(picture, xs, ys, pw, ph, parts, partsAcross, partsDown, alpha) }
+    else {
+      val (px, py) = mapped(xs, ys, null)
+      drawPictures(picture, px, py, pw * transform.scaleX, ph * transform.scaleY, parts, partsAcross, partsDown, alpha)
+    }
+  }
+  // What drawEach asks of each kind of canvas: unless it knows a quicker way, one after another,
+  // those that would show.
+  protected fun drawPictures(picture : Drawable, xs : view List<Number>, ys : view List<Number>, w : Number, h : Number, parts : view List<int>?,
+                             partsAcross : int, partsDown : int, alpha : Number) {
+    val from = __imageOf(picture)
+    val across = from.width.toFloat() / partsAcross
+    val down = from.height.toFloat() / partsDown
+    val left = (clipLeft - originX) / scale.toFloat() - w
+    val top = (clipTop - originY) / scale.toFloat() - h
+    val right = (clipRight - originX) / scale.toFloat()
+    val bottom = (clipBottom - originY) / scale.toFloat()
+    for (i in 0 ..< xs.size) {
+      val x = xs[i]
+      val y = ys[i]
+      if (x > left and x < right and y > top and y < bottom) {
+        val part = parts == null ? 0 : parts[i]
+        drawPicturePart(picture, part % partsAcross * across, part / partsAcross * down, across, down, x, y, w, h, alpha)
+      }
+    }
   }
   // What draw(picture, ...) asks of each kind of canvas: the picture at (`x`, `y`), at its own size or
   // scaled into `w` by `h`, see-through by `alpha`.
   protected abstract fun drawPicture(picture : Drawable, x : Number, y : Number, w : Number?, h : Number?, alpha : Number)
+  // Whether this kind of canvas drew the part of `picture` with its pixels not mixed
+  // (Interpolation.nearest), through no transform; false where it leaves that to be worked out in
+  // memory. A window's canvas has the graphics card do it.
+  protected fun drawPictureNearest(picture : Drawable, sourceX : Number, sourceY : Number, sourceW : Number, sourceH : Number, x : Number, y : Number,
+                                   w : Number, h : Number, alpha : Number) : bool => false
   // What drawPart asks of each kind of canvas: the part of `picture` from (`sourceX`, `sourceY`),
   // `sourceW` by `sourceH` of its own pixels, put into `w` by `h` units at (`x`, `y`).
   protected abstract fun drawPicturePart(picture : Drawable, sourceX : Number, sourceY : Number, sourceW : Number, sourceH : Number, x : Number, y : Number,
@@ -976,6 +1043,22 @@ class Image : Drawable {
       for (row in top ..< bottom) { __colorRun(cells.cells, row * width + left, made.cells.cells, (row - y) * made.width + left - x, right - left) }
     }
     return made
+  }
+  // `part`'s pixels put in place of this picture's, its top left corner at (`x`, `y`), just as they
+  // are: nothing is mixed, and what is see-through in it is see-through here. What falls outside is
+  // left out. Only that much of this picture has changed, so a window that shows it is sent no more.
+  fun put(part : view Image, x : int, y : int) {
+    val left = Math.max(x, 0)
+    val top = Math.max(y, 0)
+    val right = Math.min(x + part.width, width)
+    val bottom = Math.min(y + part.height, height)
+    if (right <= left or bottom <= top) { return }
+    if (left == x and top == y and right == x + part.width and bottom == y + part.height) {
+      cells[x ..< right, y ..< bottom] = part.pixels
+    } else {
+      cells[left ..< right, top ..< bottom] = part.pixels[left - x ..< right - x, top - y ..< bottom - y]
+    }
+    changed(left, top, right, bottom)
   }
   // A new image of the same size with the same pixels, changed apart from this one. Its pixels
   // copied once (2026-11-13: as a crop, a clear image was made first and then written over).
@@ -1440,7 +1523,7 @@ class ImageCanvas : Canvas {
       ? __text.canvasText(this, image.width, image.height, scale, originX, originY, clipLeft, clipTop, clipRight, clipBottom, color.argb,
                           font.engineHandle(scale), text, x, y, from, to)
       : __text.canvasText(this, image.width, image.height, scale, originX, originY, clipLeft, clipTop, clipRight, clipBottom, color.argb,
-                          font.engineHandle(scale), text, x, y, from, to, line.direction.ordinal, line.tabPixels(scale), line.objectPixels(scale))
+                          font.engineHandle(scale), text, x, y, from, to, line.direction.ordinal, line.tabPixels(scale), line.__objects(scale))
     drawn()
     return scale == 1 ? device : Math.ceil(device / scale.toFloat()).toInt()
   }

@@ -1,0 +1,525 @@
+// Lines of mathematics, each drawn as MathTypeset sets it and edited where it stands, with what it
+// comes to after it. (JadeUI: JadeMathBlock.kt.)
+//
+//   val block = MathBlock(["r = 2", "area = pi * r^2"], onEdit = { line, text -> work(line, text) })
+//   block.setResults([null, "12.57"])
+//
+// The program works the lines out and says what each comes to with setResults; the block draws
+// that, and marks in red what a line has wrong. A double click, Enter or F2 opens a line; Enter
+// keeps it and goes on to the next, Escape leaves it as it was. Past the last line is an empty
+// row, where a new line is written.
+
+private const blockPad = 8
+private const linePad = 5                 // over and under each line
+private const resultGap = 28
+private const resultArrow = "→"          // not =, which would read on from a line that is itself an equation
+private val blockFont = Font(Font.serif, 20)
+private val lineEditFont = Font(Font.monospaced, 14)
+// A document's own colours, the same in the dark theme.
+private val mathInk = Color(0x1A2420)
+private val mathMuted = Color(0x5B6B64)
+private val mathSelection = Color(0xE7F5F0)
+private val mathWrong = Color(0xC00000)
+private val mathHint = Color(0xB4C0BB)
+private val mathLabelBack = Color(0xEEF3F1)
+
+// A line, with all that is said of it, so that it stays with the line wherever that goes.
+private class MathLine(var text : string) {
+  var result : string? = null
+  var wrong = false
+  var wrongName : string? = null         // which name in it is wrong; null for all of it
+  private var kept : MathBox? = null
+  private var keptText = ""
+  private var keptFont : Font? = null
+  private var keptScale : Number = 0
+
+  // `shown`, laid out: again only when it, the font or the screen's scale is another.
+  fun box(shown : string, font : Font) : MathBox {
+    val at = kept
+    if (at != null and keptText == shown and keptFont === font and keptScale == Jade.layoutScale) { return at }
+    val made = MathTypeset.layout(shown, font)
+    kept = made
+    keptText = shown
+    keptFont = font
+    keptScale = Jade.layoutScale
+    return made
+  }
+}
+
+class MathBlock : Content, Container, FocusTarget, FocusHolder, TextEditable, TextComposer, EdgeEscape, ScrollAware, ContextMenuProvider {
+  override var owner : Component? = null
+  override var onEscape : ((bool) -> bool)? = null
+  // What the lines are drawn in.
+  var font : Font = blockFont
+    set(value) {
+      field = value
+      changed()
+    }
+  // Told of the line chosen, and its text ("" for the empty row).
+  var onSelect : (int, string) -> unit
+  // Told when a line's edit is kept.
+  var onEdit : (int, string) -> unit
+  // Told all the lines when one is put in or taken out.
+  var onLinesChanged : ((List<string>) -> unit)? = null
+  // Told the text of the line being edited as it is typed, and what it goes back to.
+  var onEditingText : ((int, string) -> unit)? = null
+  // A tag in the top right corner: the name the program knows the block by.
+  var cornerLabel = ""
+    set(value) {
+      field = value
+      owner?.invalidate()
+    }
+  // Lines something elsewhere points at, each with the colour of its dotted outline.
+  var markedLines : view List<Pair<int, Color>> = []
+    set(value) {
+      field = value
+      owner?.invalidate()
+    }
+  // The line chosen; the number of lines for the empty row, -1 for none.
+  var selected = -1
+    private set(value) {
+      if (field == value) { return }
+      field = value
+      reveal = true
+      Jade.requestLayout()
+      owner?.invalidate()
+    }
+  // The line being edited, or -1.
+  var editingLine = -1
+    private set
+
+  private var lines : List<MathLine> = []
+  private val editor : TextField
+  private val editorComp : Component
+  private var told = ""                   // the text of the editor onEditingText last had
+  private var inserted : MathLine? = null // put in by the menu and not kept yet
+  private var beforeInsert = -1
+  private var preview : string? = null    // shown in place of previewOf's own text
+  private var previewOf : MathLine? = null
+  private var reveal = false
+
+  fun init(lines : view List<string>, font : Font = blockFont, onSelect : (int, string) -> unit = { i, s -> }, onEdit : (int, string) -> unit = { i, s -> }) {
+    this.lines = lines.map { MathLine(it) }
+    this.font = font
+    this.onSelect = onSelect
+    this.onEdit = onEdit
+    this.editor = TextField(SharedTextModel(), lineEditFont)
+    this.editorComp = Component(editor)
+    if (lines.isNotEmpty()) { selected = 0 }
+    reveal = false
+    editor.onCommit = { keepEdit(true) }
+    editor.onRevert = { leaveEdit() }
+    editor.model.addListener {
+      if (editingLine >= 0 and editor.model.text != told) {
+        told = editor.model.text
+        onEditingText?.invoke(editingLine, told)
+      }
+    }
+  }
+
+  // ---- What the program says and asks ----
+
+  // The lines as they are written.
+  fun source() : List<string> => lines.map { it.text }
+
+  // Other lines in their place. What was said of a line that is still there stays with it; an open
+  // edit is given up.
+  fun setSource(source : view List<string>) {
+    closeEditor()
+    inserted = null
+    val spare : Map<string, List<MathLine>> = {:}
+    for ((i, line) in lines.withIndex()) {
+      if (i >= source.size or source[i] != line.text) { spare.getOrPut(line.text) { [] }.add(line) }
+    }
+    val before = lines
+    lines = source.withIndex().map { at ->
+      if (at.index < before.size and before[at.index].text == at.value) { before[at.index] }
+      else {
+        val same = spare[at.value]
+        same == null or same.isEmpty() ? MathLine(at.value) : same.removeAt(0)
+      }
+    }.toList()
+    selected = selected.coerceIn(lines.isEmpty() ? -1 : 0, Math.max(lines.size - 1, -1))
+    changed()
+  }
+
+  // What each line comes to (null for nothing to say), which lines are wrong, and in each of those
+  // the name that is, where only that is to be marked.
+  fun setResults(results : view List<string?>, wrong : view List<bool> = [], wrongNames : view List<string?> = []) {
+    for ((i, line) in lines.withIndex()) {
+      line.result = results.getOrNull(i)
+      line.wrong = wrong.getOrNull(i) == true
+      line.wrongName = wrongNames.getOrNull(i)
+    }
+    changed()
+  }
+
+  // What is drawn after a line, its arrow too; null for nothing.
+  fun resultText(line : int) : string? {
+    val result = lines.getOrNull(line)?.result
+    return result == null or result.isBlank() ? null : "$resultArrow $result"
+  }
+
+  // Shows `text` as line `line` without keeping it, as it is typed somewhere else; null shows the
+  // line itself again.
+  fun previewLine(line : int, text : string?) {
+    val of = text == null ? null : lines.getOrNull(line)
+    if (of === previewOf and text == preview) { return }
+    previewOf = of
+    preview = of == null ? null : text
+    changed()
+  }
+  // What is shown so on a line, or null.
+  fun previewText(line : int) : string? {
+    val of = lines.getOrNull(line)
+    return of != null and of === previewOf ? preview : null
+  }
+
+  // Chooses a line, without onSelect.
+  fun select(line : int) { selected = line.coerceIn(-1, lines.size) }
+
+  // Opens a line for editing, or the empty row.
+  fun startEdit(line : int) {
+    editingLine = line.coerceIn(0, lines.size)
+    told = lines.getOrNull(editingLine)?.text ?: ""
+    editor.model.setText(told)
+    editor.model.selectAll()
+    editor.markCommitted()
+    editor.model.setFocused(true)
+    placeEditor()
+    changed()
+  }
+
+  // The line at a height in the block, or -1: a real one, not the empty row.
+  fun lineAt(y : int) : int {
+    val row = y < 0 ? -1 : y / rowHeight()
+    return row < lines.size ? row : -1
+  }
+
+  // ---- Size and place ----
+
+  private fun changed() {
+    rowKept = 0
+    owner?.invalidateLayout()
+  }
+  private fun shown(line : MathLine) : string => line === previewOf ? preview ?: line.text : line.text
+
+  // Every line is given the height of the tallest.
+  private var rowKept = 0
+  private var rowScale : Number = 0
+  private fun rowHeight() : int {
+    if (rowKept > 0 and rowScale == Jade.layoutScale) { return rowKept }
+    var tallest = metrics(lineEditFont).height + 8
+    for (line in lines) {
+      val (up, down) = reachOf(line)
+      tallest = Math.max(tallest, Math.ceil(up + down).toInt() + 4)
+    }
+    rowKept = tallest + linePad * 2
+    rowScale = Jade.layoutScale
+    return rowKept
+  }
+  // How far a line and its result go above and below the line they stand on.
+  private fun reachOf(line : MathLine) : Pair<float, float> {
+    val box = line.box(shown(line), font)
+    val fm = metrics(font)
+    return Math.max(box.ascent, fm.ascent).toFloat() to Math.max(box.descent, fm.descent).toFloat()
+  }
+
+  override fun sizes() : Sizes {
+    val rowH = rowHeight()
+    var w = lines.isEmpty() ? 100 : 0
+    for ((i, line) in lines.withIndex()) {
+      val result = resultText(i)
+      w = Math.max(w, Math.ceil(line.box(shown(line), font).width).toInt() + 4 + (result == null ? 0 : resultGap + metrics(font).stringWidth(result)))
+    }
+    return Sizes(Size(120, rowH * 2), Size(w + blockPad * 2, rowH * (lines.size + 1)), Size(int.maxValue, int.maxValue))
+  }
+
+  override fun viewportHeight(px : int) {}
+  override fun viewportWidth(px : int) {}
+  // The line chosen is brought into view by what the block is in.
+  override fun consumeReveal() : Range? {
+    if (!reveal) { return null }
+    reveal = false
+    return selected < 0 ? null : selected * rowHeight() .. (selected + 1) * rowHeight()
+  }
+
+  // The editor is a component of the block's, over the line, while one is open.
+  override fun layoutChildren(width : int, height : int) { placeEditor() }
+  override fun shownChildren() : List<Component> => editingLine < 0 ? [] : [editorComp]
+  override fun heldChildren() : List<Component> => [editorComp]
+  override fun childAtPoint(px : int, py : int) : PositionalChild? {
+    val b = editorComp.bounds
+    if (editingLine < 0 or px < b.x or py < b.y or px >= b.x + b.width or py >= b.y + b.height) { return null }
+    return PositionalChild(editorComp, b.x, b.y)
+  }
+  private fun placeEditor() {
+    if (editingLine < 0) { return }
+    val rowH = rowHeight()
+    val h = metrics(lineEditFont).height + 6
+    val w = Math.max((owner?.bounds?.width ?: 0) - blockPad * 2, 1)
+    editorComp.layout(w, h)
+    editorComp.bounds = Rect(blockPad, editingLine * rowH + (rowH - h) / 2, w, h)
+  }
+
+  // ---- Painting ----
+
+  override fun paint(canvas : Canvas) {
+    val rowH = rowHeight()
+    val width = canvas.width
+    canvas.color = Color.white
+    canvas.fillRect(0, 0, width, canvas.height)
+    val seen = canvas.visibleBounds
+    val first = Math.max(seen.y / rowH, 0)
+    val last = Math.min((seen.y + seen.height) / rowH, lines.size)
+    for (i in first .. last) {
+      val y = i * rowH
+      if (i == editingLine) { continue }
+      if (i == selected) {
+        canvas.color = mathSelection
+        canvas.fillRect(0, y, width, rowH)
+      }
+      if (i < lines.size) { paintLine(canvas, i, y, rowH) }
+      else {
+        canvas.color = mathHint
+        canvas.font = lineEditFont
+        canvas.drawString("+", blockPad, y + (rowH + metrics(lineEditFont).ascent) / 2 - 2)
+      }
+    }
+    for ((line, color) in markedLines) {
+      if (line >= first and line <= last and line < lines.size) { dotted(canvas, line * rowH, rowH, color) }
+    }
+    if (cornerLabel != "") {
+      val fm = metrics(lineEditFont)
+      val w = fm.stringWidth(cornerLabel)
+      canvas.color = mathLabelBack
+      canvas.fillRect(width - w - 11, 2, w + 8, fm.height)
+      canvas.color = mathMuted
+      canvas.font = lineEditFont
+      canvas.drawString(cornerLabel, width - w - 7, 2 + fm.ascent)
+    }
+    if (editingLine >= 0) {
+      val b = editorComp.bounds
+      val sub = canvas.sub(b.x, b.y, b.width, b.height)
+      try { editorComp.paintInto(sub) } finally { sub.dispose() }
+    }
+  }
+
+  private fun paintLine(canvas : Canvas, i : int, y : int, rowH : int) {
+    val line = lines[i]
+    val text = shown(line)
+    val box = line.box(text, font)
+    val (up, down) = reachOf(line)
+    val baseline = y + (rowH - Math.ceil(up + down).toInt() - 4) / 2 + up
+    canvas.color = mathInk
+    box.paint(canvas, blockPad, baseline)
+    val result = resultText(i)
+    if (result != null) {
+      canvas.color = line.wrong ? mathWrong : mathMuted     // a grey one would read as an answer
+      canvas.font = font
+      canvas.drawString(result, blockPad + box.width + resultGap, baseline)
+    }
+    if (line.wrong) {
+      // Under what is wrong, wherever it is: over a bar or raised too.
+      val at = nameIn(text, line.wrongName)
+      val place = (at == null ? null : box.find(at.start, at.end + 1)) ?: MathPlace(0.0, box.width, down)
+      val under = baseline + place.bottom + 1
+      val xs = []
+      val ys = []
+      var x = blockPad + place.left
+      while (x < blockPad + place.right) {
+        xs.add(x)
+        ys.add(xs.size % 2 == 1 ? under : under - 2)
+        x += 2
+      }
+      canvas.color = mathWrong
+      canvas.drawPolyline(xs, ys)
+    }
+  }
+  // Where a name stands in a line as a word of its own: "a" is not in "area". Null if nowhere.
+  private fun nameIn(text : string, name : string?) : Range? {
+    if (name == null or name == "") { return null }
+    val word = { c : char -> c.isLetterOrDigit() or c == '_' }
+    var at = text.indexOf(name)
+    while (at >= 0) {
+      val end = at + name.size
+      val joined = (at > 0 and word(name[0]) and word(text[at - 1])) or (end < text.size and word(name[name.size - 1]) and word(text[end]))
+      if (!joined) { return at ..< end }
+      at = text.indexOf(name, at + 1)
+    }
+    return null
+  }
+
+  private fun dotted(canvas : Canvas, y : int, rowH : int, color : Color) {
+    val right = canvas.width - 1
+    val low = y + rowH - 1
+    canvas.color = color
+    for (x in 0 ..< right step 4) {
+      canvas.fillRect(x, y, 2, 1)
+      canvas.fillRect(x, low, 2, 1)
+    }
+    for (at in y ..< low step 4) {
+      canvas.fillRect(0, at, 1, 2)
+      canvas.fillRect(right, at, 1, 2)
+    }
+  }
+
+  // ---- The mouse and the keyboard ----
+
+  // Its own keys, and the editor's while a line is open: a press in the editor leaves them here.
+  override fun holdsFocusOnPress(pressed : Component, x : int, y : int) : bool => pressed === editorComp
+  override val model : SharedTextModel
+    get() => editor.model
+  override fun composedIn() : SharedTextModel? => editingLine >= 0 ? editor.model : null
+  override fun caretPlace() : Rect? {
+    val at = editor.caretPlace()
+    if (editingLine < 0 or at == null) { return null }
+    return Rect(at.x + editorComp.bounds.x, at.y + editorComp.bounds.y, at.width, at.height)
+  }
+
+  override fun onEvent(event : Event) {
+    if (event is Event.Click) {
+      // A line opens on a double click, as one click is how something elsewhere points at it; the
+      // empty row, and all below it, on the first.
+      val row = pressAt(event.y)
+      if (row >= 0 and (event.clicks >= 2 or row == lines.size)) { startEdit(row) }
+    } else if (event is Event.Context) {
+      if (!event.drag) { pressAt(event.y) }
+    } else if (event is Event.KeyPress and editingLine < 0) {
+      press(event.key)
+    } else if (editingLine >= 0 and !(event is Event.Drag or event is Event.Release or event is Event.Hover)) {
+      editorComp.dispatch(event)
+    }
+  }
+
+  // Chooses the row at a height, keeping an edit that was open; the row, or -1. An edit kept may
+  // leave the lines others than they were pressed on, so the line itself is what is chosen.
+  private fun pressAt(y : int) : int {
+    if (y < 0) { return -1 }
+    val line = lines.getOrNull(lineAt(y))
+    keepEdit(false)
+    choose(line == null ? lines.size : Math.max(placeOf(line), 0))
+    return selected
+  }
+  private fun placeOf(line : MathLine) : int => lines.indexOfFirst { it === line }
+
+  private fun choose(row : int) {
+    selected = row
+    onSelect(row, lines.getOrNull(row)?.text ?: "")
+  }
+
+  private fun press(key : Key) {
+    if (key == Key.up) {
+      if (selected > 0) { choose(selected - 1) } else { onEscape?.invoke(true) }
+    } else if (key == Key.down) {
+      if (selected < lines.size) { choose(selected + 1) } else { onEscape?.invoke(false) }
+    } else if (key == Key.left) {
+      onEscape?.invoke(true)
+    } else if (key == Key.right) {
+      onEscape?.invoke(false)
+    } else if (key == Key.escape) {
+      if (onEscape?.invoke(false) != true) { onEscape?.invoke(true) }
+    } else if (key == Key.enter or key == Key.f2) {
+      if (selected >= 0) { startEdit(selected) }
+    } else if (key == Key.delete or key == Key.backspace) {
+      deleteLine()
+    }
+  }
+
+  // Come to by an arrow from what is over it or under it: its first line, or its last.
+  override fun enterFromEdge(fromTop : bool) {
+    if (lines.isNotEmpty()) { choose(fromTop ? 0 : lines.size - 1) }
+  }
+
+  // ---- Editing ----
+
+  private fun closeEditor() {
+    if (editingLine < 0) { return }
+    editingLine = -1
+    editor.model.setFocused(false)
+    changed()
+  }
+
+  // Keeps what was typed. After Enter (`onward`) the next line is opened, the empty row after the
+  // last; nothing typed in that row ends it.
+  private fun keepEdit(onward : bool) {
+    val row = editingLine
+    if (row < 0) { return }
+    val text = editor.model.text
+    val line = lines.getOrNull(row)
+    closeEditor()
+    if (line == null or line === inserted) {
+      inserted = null
+      if (text.isBlank()) {
+        if (line != null) { takeBack(line) }
+        return
+      }
+      if (line == null) { lines.add(MathLine(text)) } else { line.text = text }
+      changed()
+      onLinesChanged?.invoke(source())
+    } else {
+      line.text = text
+      changed()
+      onEdit(row, text)
+    }
+    if (onward) {
+      choose(Math.min(row + 1, lines.size))
+      startEdit(selected)
+    }
+  }
+
+  // Leaves the line as it was.
+  private fun leaveEdit() {
+    closeEditor()
+    val line = inserted
+    inserted = null
+    if (line != null) { takeBack(line) }
+  }
+
+  // A line the menu put in that was given nothing.
+  private fun takeBack(line : MathLine) {
+    lines.removeAt(placeOf(line))
+    selected = beforeInsert.coerceIn(0, lines.size)
+    changed()
+  }
+
+  // Takes out the line chosen, but never the last there is.
+  private fun deleteLine() {
+    val line = lines.getOrNull(selected)
+    if (line == null) { return }
+    leaveEdit()
+    val at = placeOf(line)
+    if (at < 0 or lines.size == 1) { return }       // one the menu put in went as its edit was left
+    lines.removeAt(at)
+    changed()
+    onLinesChanged?.invoke(source())
+    choose(Math.min(at, lines.size - 1))
+  }
+
+  // A new line before `line` or after it, opened for typing; part of the block once it is kept with
+  // something in it.
+  private fun insertBeside(line : MathLine?, after : bool) {
+    keepEdit(false)
+    val at = line == null ? lines.size : Math.max(placeOf(line), 0) + (after ? 1 : 0)
+    if (at < lines.size) {
+      val made = MathLine("")
+      lines.add(at, made)
+      inserted = made
+      beforeInsert = selected
+    }
+    selected = at
+    startEdit(at)
+  }
+
+  override fun contextMenu() : List<MenuItem> {
+    val line = lines.getOrNull(selected)
+    return [
+      MenuItem("Insert Line Above", selected >= 0) { insertBeside(line, false) },
+      MenuItem("Insert Line Below", line != null) { insertBeside(line, true) },
+      MenuItem("Delete Line", line != null and lines.size > 1) { deleteLine() },
+    ]
+  }
+}
+
+// Lines of mathematics to edit; `onEdit` is told of each one kept.
+fun mathBlock(lines : view List<string>, onEdit : (int, string) -> unit = { i, s -> }) : Component => Component(MathBlock(lines, onEdit = onEdit))

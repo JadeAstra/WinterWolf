@@ -1,0 +1,161 @@
+// A page of HTML, styled by nothing but its CSS: no tag is drawn by a rule of its own, only by the
+// cascade, as in a browser. (JadeUI: JadeHtmlView.kt.)
+//
+//   Component(HtmlView("<h1>Title</h1><p>Some <b>bold</b> words.</p>", "h1 { color: teal }"))
+//
+// It is laid out at the width it is given (HtmlLayout) and drawn (HtmlPainter). A link followed is
+// told to onLinkClick, with its href; the pointer over a link is a hand. :hover rules hold for every
+// element the pointer is in, and a link lights up whole. A width a @media query asks about is the
+// window's, viewportWidth, not the view's own; `targetId` is the element :target holds for, and
+// `ancestors` the elements round the view in its page, outermost first, which its root matches and
+// takes its style through.
+
+class HtmlView : Content, HeightForWidth, CursorProvider {
+  override var owner : Component? = null
+  // Told the href of a link clicked: the host goes to an #anchor or opens the page.
+  var onLinkClick : (string) -> unit = { href -> }
+  // The width it asks to be, where nothing says otherwise.
+  var prefWidth = 360
+  private val engine : HtmlLayout
+  private val painter : HtmlPainter
+  private var boxes : List<HtmlBox> = []
+  private var laidWidth = -1
+  private var laidHeight = 0
+  // Heights measured at widths, without laying the boxes out there: a host measures at one width and
+  // paints at another, and each must not undo the other.
+  private val measured : Map<int, int> = {:}
+  private var lastHoverKey : List<int> = []
+
+  // The view of `html`, styled by `css` in its dark form where `dark`: each as text, or a tree already
+  // read (or built) and a sheet already read, which the views of one page share.
+  fun init(html : string | HtmlElement, css : string | StyleSheet, dark : bool = false, viewportWidth : int? = null, targetId : string? = null,
+           ancestors : view List<CssElement> = [], counterStart : view Map<string, int> = {:}) {
+    val tree = html is string ? Html.parse(html as string) : html as HtmlElement
+    val sheet = css is string ? Css.parse(css as string, dark, {:}, viewportWidth) : css as StyleSheet
+    engine = HtmlLayout(tree, sheet, viewportWidth, targetId, ancestors, counterStart)
+    painter = HtmlPainter(engine)
+  }
+
+  // The height of the window, what a body's height: 100vh is of.
+  var viewportHeight : int?
+    get() => engine.viewportHeight
+    set(value) {
+      if (value != engine.viewportHeight) {
+        engine.viewportHeight = value
+        relayout()
+      }
+    }
+
+  private fun relayout() {
+    laidWidth = -1
+    measured.clear()
+    owner?.invalidateLayout()
+  }
+
+  // ---- Size ----
+
+  private fun layout(width : int) : int {
+    if (width == laidWidth) { return laidHeight }
+    val out : List<HtmlBox> = []
+    val h = engine.layout(width, out)
+    boxes = out
+    laidWidth = width
+    laidHeight = h
+    return h
+  }
+  private fun laid() { layout(laidWidth > 0 ? laidWidth : prefWidth) }
+
+  override fun heightForWidth(width : int) : int {
+    if (width == laidWidth) { return laidHeight }
+    val had = measured[width]
+    if (had != null) { return had!! }
+    val h = engine.layout(width, [])
+    measured[width] = h
+    return h
+  }
+  override fun sizes() : Sizes => Sizes(Size(60, 20), Size(prefWidth, heightForWidth(prefWidth)), Size(int.maxValue, int.maxValue))
+
+  // Where the element whose id is `id` begins when the view is `width` wide, from its top; null where
+  // no element has it: where a link to #id lands.
+  fun topOf(id : string, width : int) : int? {
+    layout(width > 0 ? width : (laidWidth > 0 ? laidWidth : prefWidth))
+    return boxes.firstOrNull { it.element?.id == id }?.y
+  }
+
+  // ---- Drawing ----
+
+  override fun paint(canvas : Canvas) {
+    if (canvas.width <= 0) { return }
+    layout(canvas.width)
+    painter.hoveredGroups = groupsAt(painter.hoverX, painter.hoverY)
+    for (b in boxes) { painter.paintBox(canvas, b, 0, 0) }
+  }
+
+  // ---- The pointer ----
+
+  // The hover groups the pointer at (x, y) lights: a block link's box it is in, or a word of an
+  // element with a :hover colour.
+  private fun groupsAt(x : int, y : int) : Set<int> {
+    val out : Set<int> = setOf()
+    if (x < 0 or laidWidth <= 0) { return out }
+    for (b in boxes) {
+      if (b.hoverGroup != 0 and b.contains(x, y)) { out.add(b.hoverGroup) }
+      for (line in b.lines) {
+        if (y < line.y or y >= line.y + line.height) { continue }
+        for (r in line.runs) {
+          if (r.hoverGroup != 0 and x >= r.x and x < r.x + engine.runWidth(r)) { out.add(r.hoverGroup) }
+        }
+      }
+    }
+    return out
+  }
+
+  // What the pointer lights: the boxes with a :hover style it is in, and the groups.
+  private fun hoverKey() : List<int> {
+    val out : List<int> = []
+    if (laidWidth <= 0) { return out }
+    for (i in 0 ..< boxes.size) {
+      if (boxes[i].hoverStyle != null and boxes[i].contains(painter.hoverX, painter.hoverY)) { out.add(i) }
+    }
+    for (g in groupsAt(painter.hoverX, painter.hoverY).toList().sorted()) { out.add(-1000000 - g) }
+    return out
+  }
+
+  // The href of the link at (x, y): a word of it, else the innermost link box there, whose padding is
+  // as much the link as its words.
+  fun linkAt(x : int, y : int) : string? {
+    laid()
+    for (b in boxes) {
+      for (line in b.lines) {
+        if (y < line.y or y >= line.y + line.height) { continue }
+        for (r in line.runs) {
+          if (r.href != null and x >= r.x and x < r.x + engine.runWidth(r)) { return r.href }
+        }
+      }
+    }
+    return boxes.lastOrNull { it.href != null and it.contains(x, y) }?.href
+  }
+
+  override fun cursorAt(x : int, y : int) : CursorKind => linkAt(x, y) != null ? CursorKind.hand : CursorKind.default
+
+  override fun onEvent(event : Event) {
+    if (event is Event.Hover) {
+      painter.hoverX = event.x
+      painter.hoverY = event.y
+      // Drawn again when what the pointer lights changes.
+      val key = hoverKey()
+      if (key != lastHoverKey) {
+        lastHoverKey = key
+        owner?.invalidate()
+      }
+    } else if (event is Event.Click) {
+      val href = linkAt(event.x, event.y)
+      if (href != null) { onLinkClick(href!!) }
+    }
+  }
+}
+
+// An HtmlView of `html` styled by `css`, in a Component.
+fun htmlView(html : string, css : string, dark : bool = false, viewportWidth : int? = null, targetId : string? = null,
+             ancestors : view List<CssElement> = [], counterStart : view Map<string, int> = {:}) : Component =>
+  Component(HtmlView(html, css, dark, viewportWidth, targetId, ancestors, counterStart))

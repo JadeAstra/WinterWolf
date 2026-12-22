@@ -81,8 +81,10 @@ public:
     // A line of text with its start at x and its baseline at y. Returns its width.
     // `from` and `to`: only the characters from one up to the other, where they stand in it.
     int text(const text::Line& line, int x, int baseline, uint32_t rgba, uint32_t from = 0, uint32_t to = UINT32_MAX);
-    // Another surface, or a part of it, drawn into a rectangle, as see-through as `alpha` says.
-    void image(int source, float srcLeft, float srcTop, float srcRight, float srcBottom, float left, float top, float right, float bottom, float alpha);
+    // Another surface, or a part of it, drawn into a rectangle, as see-through as `alpha` says: smoothly
+    // between its pixels, or each pixel the one `nearest` to it.
+    void image(int source, float srcLeft, float srcTop, float srcRight, float srcBottom, float left, float top, float right, float bottom, float alpha,
+               bool nearest = false);
 
     // A picture, or a part of it (u0, v0 to u1, v1, from 0 to 1 across it), turned and tinted: Frostfang's
     // sprites. Its middle at (cx, cy), half its size (hx, hy) along its own two axes, the first of

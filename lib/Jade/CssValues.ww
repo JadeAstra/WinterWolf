@@ -1,0 +1,499 @@
+// CSS's values: lengths in their units, the sides of a box, borders, gradients, shadows and the
+// tracks of a grid. What cannot be read is null, and the caller then does as if it were not there,
+// as a browser does. (JadeUI: CssValues.kt.)
+
+// What a length is measured by: the font's size, the page's font size and the window's size, in px.
+class CssUnits {
+  val em : float
+  val rem : float
+  val width : float?
+  val height : float?
+  fun init(em : Number, rem : Number = 16, width : Number? = null, height : Number? = null) {
+    this.em = em.toFloat()
+    this.rem = rem.toFloat()
+    this.width = width?.toFloat()
+    this.height = height?.toFloat()
+  }
+}
+
+// The four sides of a margin or a padding, in px; null for auto.
+data CssSides(val top : float?, val right : float?, val bottom : float?, val left : float?)
+
+// A side's line: how wide in px, in what style, in which colour.
+data CssBorder(val width : float, val style : string, val color : Color) {
+  val shown : bool
+    get() => width > 0.0 and color.alpha > 0
+}
+
+// A colour of a gradient and where along it: from 0 to 1, or in px if `px`; null for wherever it
+// comes to between those beside it.
+data CssStop(val color : Color, val at : float? = null, val px : bool = false)
+// A linear-gradient(): its direction in degrees, 0 up and 90 to the right, and its colours.
+data CssGradient(val angle : float, val stops : List<CssStop>, val repeating : bool = false)
+
+// A shadow of a text or a box, in px.
+data CssShadow(val dx : float, val dy : float, val blur : float, val color : Color, val spread : float = 0.0, val inset : bool = false)
+
+// A column or row of a grid: one size, a share of what is left (1fr), as its content needs, between
+// two of these, or some as often as they fit.
+abstract class CssTrack
+class CssFixedTrack(val px : float) : CssTrack()
+class CssShareTrack(val share : float) : CssTrack()
+class CssAutoTrack : CssTrack()
+class CssBetweenTrack(val least : CssTrack, val most : CssTrack) : CssTrack()
+// auto-fit (`fit`: those left empty are closed up) or auto-fill.
+class CssRepeatTrack(val tracks : List<CssTrack>, val fit : bool) : CssTrack()
+
+// A length as it is written: a number and its unit, or something to be worked out.
+private class CssLength(val n : float, val unit : string, val sum : string? = null)
+
+object CssValues {
+  // ---- Lengths ----
+
+  // A length in px: 12px, 1.5rem, 2em, 50% (of `percentOf`), 10vw, 0, calc(100% - 2 * 8px),
+  // min(), max() and clamp(). Null for auto, none and what is no length.
+  fun length(text : string?, units : CssUnits, percentOf : Number? = null) : float? {
+    if (text == null) { return null }
+    // A page has few lengths, met again and again.
+    var read = known[text]
+    if (read == null) {
+      read = readLength(text)
+      if (known.size > 5000) { known.clear() }
+      known[text] = read!!
+    }
+    val sum = read!!.sum
+    if (sum != null) { return CssSum(sum, units, percentOf?.toFloat()).length() }
+    return measured(read!!.n, read!!.unit, units, percentOf?.toFloat())
+  }
+  private val known : Map<string, CssLength> = {:}
+  private fun readLength(text : string) : CssLength {
+    val s = text.trim().lower()
+    val end = number(s, 0)
+    if (end > 0) { return CssLength(s[..< end].toFloatOrNull() ?: 0.0, s[end ..]) }
+    for (name in ["calc(", "min(", "max(", "clamp("]) { if (s.startsWith(name)) { return CssLength(0.0, "", s) } }
+    return CssLength(0.0, "?")
+  }
+  internal fun measured(n : float, unit : string, units : CssUnits, percentOf : float?) : float? {
+    val w = units.width
+    val h = units.height
+    val each : float? = when (unit) {
+      "px" -> 1.0
+      "em" -> units.em
+      "rem" -> units.rem
+      "%" -> percentOf == null ? null : percentOf!! / 100.0
+      "" -> n == 0.0 ? 1.0 : null        // only 0 is a length without its unit
+      "ex", "ch" -> units.em * 0.5
+      "pt" -> 4.0 / 3.0
+      "pc" -> 16.0
+      "in" -> 96.0
+      "cm" -> 96.0 / 2.54
+      "mm" -> 96.0 / 25.4
+      "q" -> 96.0 / 101.6
+      "vw" -> w == null ? null : w!! / 100.0
+      "vh" -> h == null ? null : h!! / 100.0
+      "vmin" -> w == null or h == null ? null : Math.min(w!!, h!!) / 100.0
+      "vmax" -> w == null or h == null ? null : Math.max(w!!, h!!) / 100.0
+      else -> null
+    }
+    if (each == null) { return null }
+    val px = n * each!!
+    return px.isFinite() ? px : null
+  }
+  // Where the number at `at` ends, 12, -1.5, .5 or 1e-3; `at` if none is there.
+  internal fun number(s : string, at : int) : int {
+    var i = at
+    if (i < s.size and (s[i] == '-' or s[i] == '+')) { i += 1 }
+    val digits = i
+    i = digitsEnd(s, i)
+    if (i < s.size and s[i] == '.') {
+      val end = digitsEnd(s, i + 1)
+      if (end > i + 1) { i = end }
+    }
+    if (i == digits) { return at }
+    if (i < s.size and (s[i] == 'e' or s[i] == 'E')) {
+      val from = i + 1 < s.size and (s[i + 1] == '-' or s[i + 1] == '+') ? i + 2 : i + 1
+      val end = digitsEnd(s, from)
+      if (end > from) { i = end }
+    }
+    return i
+  }
+  private fun digitsEnd(s : string, from : int) : int {
+    var i = from
+    while (i < s.size and s[i] >= '0' and s[i] <= '9') { i += 1 }
+    return i
+  }
+
+  // A font's size in px: a word (small, larger) or a length, with em and % of the parent's.
+  fun fontSize(text : string?, parent : Number, root : Number = 16) : float {
+    val p = parent.toFloat()
+    if (text == null) { return p }
+    return when (text.trim().lower()) {
+      "xx-small" -> 9.0
+      "x-small" -> 10.0
+      "small" -> 13.0
+      "medium" -> 16.0
+      "large" -> 18.0
+      "x-large" -> 24.0
+      "xx-large" -> 32.0
+      "xxx-large" -> 48.0
+      "smaller" -> p / 1.2
+      "larger" -> p * 1.2
+      else -> Math.max(0.0, length(text, CssUnits(parent, root), parent) ?: p)
+    }
+  }
+
+  // The first font of a font-family there is, with sans-serif, serif and monospace as the system
+  // has them; its sans-serif one if there is none.
+  fun fontFamily(text : string?) : string {
+    if (text == null) { return Font.sansSerif }
+    for (one in list(text)) {
+      val name = unquoted(one)
+      val found = when (name.lower()) {
+        "sans-serif", "ui-sans-serif", "system-ui", "-apple-system", "blinkmacsystemfont", "cursive", "fantasy" -> Font.sansSerif
+        "serif", "ui-serif" -> Font.serif
+        "monospace", "ui-monospace" -> Font.monospaced
+        else -> Fonts.has(name) ? name : null
+      }
+      if (found != null) { return found!! }
+    }
+    return Font.sansSerif
+  }
+
+  // What a `font` says, "italic bold 12px/1.5 Georgia, serif", as the properties it stands for:
+  // font-style, font-weight, font-size, line-height and font-family. Empty for one that is no good.
+  fun font(said : string) : Map<string, string> {
+    val text = said.replace(slashes, "/")
+    val out : Map<string, string> = {"font-style": "normal", "font-weight": "normal", "line-height": "normal"}
+    var from = 0
+    for (word in words(text)) {
+      from = text.indexOf(word, from) + word.size
+      val w = word.lower()
+      if (w == "italic" or w == "oblique") {
+        out["font-style"] = w
+      } else if (w == "bold" or w == "bolder" or w == "lighter" or (w.toIntOrNull() ?: 0) >= 100) {
+        out["font-weight"] = w
+      } else if (w != "normal" and w != "small-caps" and !w.endsWith("condensed") and !w.endsWith("expanded")) {
+        // The size, and all after it the family.
+        val slash = w.indexOf('/')
+        val size = slash < 0 ? w : w[..< slash]
+        val family = text[from ..].trim()
+        if (family == "" or (length(size, CssUnits(16), 16) == null and !(size in sizes))) { return {:} }
+        out["font-size"] = size
+        if (slash >= 0) { out["line-height"] = w[slash + 1 ..] }
+        out["font-family"] = family
+        return out
+      }
+    }
+    return {:}
+  }
+  private val slashes = Regex("\\s*/\\s*")
+  private val sizes = setOf("xx-small", "x-small", "small", "medium", "large", "x-large", "xx-large", "xxx-large", "smaller", "larger")
+
+  // ---- Pieces of a value ----
+
+  // The words of a value: what is between its spaces, a string or what is in brackets being whole.
+  fun words(text : string) : List<string> {
+    val out : List<string> = []
+    var from = -1
+    var i = 0
+    while (i < text.size) {
+      val c = text[i]
+      if (c.isWhitespace()) {
+        if (from >= 0) { out.add(text[from ..< i]) }
+        from = -1
+        i += 1
+        continue
+      }
+      if (from < 0) { from = i }
+      i = c == '"' or c == '\'' ? Css.quoted(text, i) : (c == '(' or c == '[' ? Css.closing(text, i) + 1 : i + 1)
+    }
+    if (from >= 0) { out.add(text[from ..]) }
+    return out
+  }
+  // The parts of a list: what is between its commas, the same way.
+  fun list(text : string) : List<string> => Css.split(text, ',').map { it.trim() }.filter { it != "" }
+
+  // A string without its quotes, and with its \ escapes read; other text as it is.
+  internal fun unquoted(text : string) : string {
+    val last = text.size - 1
+    if (last < 1 or (text[0] != '"' and text[0] != '\'') or text[last] != text[0]) { return text }
+    if (!text.contains("\\")) { return text[1 ..< last] }
+    val inside = text[1 ..< last]
+    val out = StringBuilder()
+    var i = 0
+    while (i < inside.size) {
+      if (inside[i] == '\\') {
+        val (what, next) = Css.escaped(inside, i)
+        out.append(what)
+        i = next
+      } else {
+        out.append(inside[i])
+        i += 1
+      }
+    }
+    return out.toString()
+  }
+  // Of the one to four words of a margin, that of side `i`: top, right, bottom, left.
+  internal fun ofSide(words : view List<string>, i : int) : string {
+    if (words.isEmpty()) { return "" }
+    var at = i
+    while (at >= words.size) { at = at == 3 ? 1 : at - 2 }
+    return words[Math.max(0, at)]
+  }
+
+  // ---- Boxes ----
+
+  // The sides of a margin or padding (`name`), from it and from margin-top and the others. A % is
+  // of `percentOf`, the width of what the box is in, for every side.
+  fun sides(style : view Map<string, string>, name : string, units : CssUnits, percentOf : Number? = null) : CssSides {
+    val all = words(style[name] ?: "")
+    fun one(side : string, i : int) : float? {
+      val text = style["$name-$side"] ?: ofSide(all, i)
+      return text.trim().lower() == "auto" ? null : length(text, units, percentOf) ?: 0.0
+    }
+    return CssSides(one("top", 0), one("right", 1), one("bottom", 2), one("left", 3))
+  }
+
+  // A side's line, "top", "right", "bottom" or "left", from border and what is more particular. It
+  // has the colour of the text, `current`, unless it says another, and is none without a style.
+  fun border(style : view Map<string, string>, side : string, units : CssUnits, current : Color) : CssBorder {
+    val i = ["top", "right", "bottom", "left"].indexOf(side)
+    var width = 3.0
+    var kind = "none"
+    var color = current
+    for (name in ["border", "border-$side"]) {
+      val text = style[name]
+      if (text == null) { continue }
+      val (w, k, c) = line(text, units, current)
+      width = w ?: 3.0
+      kind = k ?: "none"
+      color = c ?: current
+    }
+    for (part in ["width", "style", "color"]) {
+      val all = style["border-$part"]
+      for (text in [all == null ? null : ofSide(words(all), i), style["border-$side-$part"]]) {
+        if (text == null) { continue }
+        val (w, k, c) = line(text!!, units, current)
+        width = w ?: width
+        kind = k ?: kind
+        color = c ?: color
+      }
+    }
+    return CssBorder(kind == "none" or kind == "hidden" ? 0.0 : width, kind, color)
+  }
+  // What a line's words say, in any order, "1px solid red": also an outline's.
+  fun line(text : string, units : CssUnits, current : Color) : Triple<float?, string?, Color?> {
+    var width : float? = null
+    var kind : string? = null
+    var color : Color? = null
+    for (word in words(text)) {
+      val w = word.lower()
+      if (w in lineStyles) {
+        kind = w
+        continue
+      }
+      val px = w == "thin" ? 1.0 : (w == "medium" ? 3.0 : (w == "thick" ? 5.0 : length(w, units)))
+      if (px != null) { width = Math.max(0.0, px!!) } else { color = colorOf(w, current) ?: color }
+    }
+    return Triple(width, kind, color)
+  }
+  private val lineStyles = setOf("none", "hidden", "dotted", "dashed", "solid", "double", "groove", "ridge", "inset", "outset")
+
+  // A colour, with currentColor as `current` and transparent as a clear one; null for none.
+  fun colorOf(text : string, current : Color) : Color? {
+    val word = text.trim().lower()
+    return word == "currentcolor" ? current : (word == "transparent" ? Color.clear : DocTheme.color(word))
+  }
+
+  // The first linear-gradient() of a background, or null.
+  fun gradient(text : string?, current : Color = Color.black) : CssGradient? {
+    if (text == null) { return null }
+    val at = text.lower().indexOf("linear-gradient(")
+    if (at < 0) { return null }
+    val open = at + 15
+    val parts = list(text[open + 1 ..< Css.closing(text, open)])
+    if (parts.isEmpty()) { return null }
+    val angle = direction(parts[0].lower())
+    val stops : List<CssStop> = []
+    for (part in parts.drop(angle == null ? 0 : 1)) {
+      val said = words(part)
+      val color = colorOf(said[0], current)
+      if (color == null) { continue }
+      if (said.size == 1) { stops.add(CssStop(color)) }
+      // Two places: that colour from the one to the other.
+      for (word in said.drop(1)) {
+        val share = length(word, CssUnits(16), 1)
+        if (share != null) { stops.add(CssStop(color, share, !word.endsWith("%"))) }
+      }
+    }
+    return stops.isEmpty() ? null : CssGradient(angle ?: 180.0, stops, text[..< at].lower().endsWith("repeating-"))
+  }
+  private fun direction(text : string) : float? {
+    if (!text.startsWith("to ")) { return degrees(text) }
+    val to = words(text[3 ..])
+    val right = "right" in to ? 1.0 : ("left" in to ? -1.0 : 0.0)
+    if ("top" in to) { return (360.0 + 45.0 * right) % 360.0 }
+    if ("bottom" in to or right == 0.0) { return 180.0 - 45.0 * right }
+    return 180.0 - 90.0 * right
+  }
+  // An angle in degrees: 45deg, 0.25turn, 1rad, 50grad; null for anything else.
+  internal fun degrees(text : string) : float? {
+    val end = number(text, 0)
+    val n = end == 0 ? 0.0 : text[..< end].toFloatOrNull() ?: 0.0
+    return when (end == 0 ? "" : text[end ..]) {
+      "deg" -> n
+      "turn" -> n * 360.0
+      "rad" -> Math.toDegrees(n)
+      "grad" -> n * 0.9
+      else -> null
+    }
+  }
+
+  // The shadows of a text-shadow or box-shadow, `current` for one that names no colour.
+  fun shadows(text : string?, units : CssUnits, current : Color) : List<CssShadow> {
+    val out : List<CssShadow> = []
+    for (one in list(text ?: "")) {
+      var inset = false
+      var color = current
+      val lengths : List<float> = []
+      for (word in words(one)) {
+        val px = length(word, units)
+        if (px != null) { lengths.add(px) } else if (word.lower() == "inset") { inset = true } else { color = colorOf(word, current) ?: color }
+      }
+      if (lengths.size >= 2) {
+        out.add(CssShadow(lengths[0], lengths[1], Math.max(0.0, lengths.getOrNull(2) ?: 0.0), color, lengths.getOrNull(3) ?: 0.0, inset))
+      }
+    }
+    return out
+  }
+
+  // ---- Grids ----
+
+  // The tracks of a grid-template-columns or -rows, a % being of `percentOf`: 1,000 at most.
+  fun tracks(text : string?, units : CssUnits, percentOf : Number? = null) : List<CssTrack> {
+    val out : List<CssTrack> = []
+    for (word in words((text ?: "").lower())) { addTracks(word, units, percentOf, out, 0) }
+    return out
+  }
+  private const mostTracks = 1000
+  private fun addTracks(word : string, units : CssUnits, percentOf : Number?, out : List<CssTrack>, depth : int) {
+    if (depth > 4 or out.size >= mostTracks) { return }
+    if (word.startsWith("repeat(")) {
+      val inside = word[7 ..< Css.closing(word, 6)]
+      val comma = inside.indexOf(',')
+      if (comma < 0) { return }
+      val body : List<CssTrack> = []
+      for (one in words(inside[comma + 1 ..])) { addTracks(one, units, percentOf, body, depth + 1) }
+      val times = inside[..< comma].trim()
+      if (times == "auto-fit" or times == "auto-fill") {
+        if (body.isNotEmpty()) { out.add(CssRepeatTrack(body, times == "auto-fit")) }
+        return
+      }
+      for (i in 0 ..< Math.min(mostTracks, times.toIntOrNull() ?: 1)) {
+        for (track in body) { if (out.size < mostTracks) { out.add(track) } }
+      }
+      return
+    }
+    if (word.startsWith("minmax(")) {
+      val both : List<CssTrack> = []
+      for (one in list(word[7 ..< Css.closing(word, 6)])) { addTracks(one, units, percentOf, both, depth + 1) }
+      if (both.size == 2) { out.add(CssBetweenTrack(both[0], both[1])) }
+      return
+    }
+    if (word.endsWith("fr") and number(word, 0) == word.size - 2) {
+      out.add(CssShareTrack(Math.max(0.0, word[..< word.size - 2].toFloat())))
+      return
+    }
+    if (word == "auto" or word == "min-content" or word == "max-content" or word.startsWith("fit-content")) {
+      out.add(CssAutoTrack())
+      return
+    }
+    val px = length(word, units, percentOf)
+    if (px != null) { out.add(CssFixedTrack(Math.max(0.0, px))) }
+  }
+}
+
+// calc() and the like, worked out: lengths added, and multiplied and divided by numbers.
+private class CssSum(val s : string, val units : CssUnits, val percentOf : float?) {
+  private var i = 0
+  private var deep = 0
+  // What was read last: a number, or a length in px.
+  private var isLength = false
+
+  // The whole of it in px; null if it is not a length.
+  fun length() : float? {
+    val n = value()
+    skip()
+    return n != null and i == s.size and isLength and n!!.isFinite() ? n : null
+  }
+  private fun skip() { while (i < s.size and s[i].isWhitespace()) { i += 1 } }
+
+  private fun sum() : float? {
+    var total = product()
+    while (total != null) {
+      // The + and - have spaces round them; without, they are a number's sign.
+      val before = i
+      skip()
+      if (i + 1 >= s.size or i == before or (s[i] != '+' and s[i] != '-') or !s[i + 1].isWhitespace()) { break }
+      val minus = s[i] == '-'
+      val was = isLength
+      i += 1
+      val next = product()
+      if (next == null or was != isLength) { return null }
+      total = minus ? total!! - next!! : total!! + next!!
+    }
+    return total
+  }
+  private fun product() : float? {
+    var total = value()
+    while (total != null) {
+      val before = i
+      skip()
+      if (i >= s.size or (s[i] != '*' and s[i] != '/')) {
+        i = before
+        break
+      }
+      val divide = s[i] == '/'
+      val was = isLength
+      i += 1
+      val next = value()
+      if (next == null or (isLength and (was or divide))) { return null }
+      isLength = isLength or was
+      total = divide ? total!! / next!! : total!! * next!!
+    }
+    return total
+  }
+  private fun value() : float? {
+    skip()
+    val end = CssValues.number(s, i)
+    if (end > i) {
+      val n = s[i ..< end].toFloatOrNull() ?: 0.0
+      i = end
+      while (i < s.size and (s[i].isLetter() or s[i] == '%')) { i += 1 }
+      isLength = i > end
+      return isLength ? CssValues.measured(n, s[end ..< i], units, percentOf) : n
+    }
+    val open = s.indexOf('(', i)
+    if (open < 0 or deep > 30) { return null }
+    val what = s[i ..< open]
+    i = open + 1
+    deep += 1
+    val all : List<float> = []
+    var kind = false
+    while (true) {
+      val one = sum()
+      skip()
+      if (one == null or i >= s.size or (all.isNotEmpty() and kind != isLength)) { return null }
+      all.add(one!!)
+      kind = isLength
+      i += 1
+      if (s[i - 1] == ')') { break }
+      if (s[i - 1] != ',') { return null }
+    }
+    deep -= 1
+    if ((what == "" or what == "calc") and all.size == 1) { return all[0] }
+    if (what == "min") { return all.minOrNull() }
+    if (what == "max") { return all.maxOrNull() }
+    return what == "clamp" and all.size == 3 ? Math.max(all[0], Math.min(all[1], all[2])) : null
+  }
+}

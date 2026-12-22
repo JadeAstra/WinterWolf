@@ -1384,16 +1384,42 @@ void registerJade(VM& vm) {
                 top + static_cast<float>(s.height), static_cast<float>(num(vm, args[3])));
         return Value::null();
     });
-    // image(surface, srcX, srcY, srcW, srcH, x, y, w, h, alpha): a part of another surface
-    // (in its own pixels) scaled into a rectangle.
-    def("image", 10, 10, [](VM& vm, int, Value* args) -> Value {
+    // image(surface, srcX, srcY, srcW, srcH, x, y, w, h, alpha, nearest): a part of another surface
+    // (in its own pixels) scaled into a rectangle, smoothly, or each pixel the one nearest it.
+    def("image", 10, 11, [](VM& vm, int count, Value* args) -> Value {
         Renderer& r = need(vm);
         surfaceNeeded(vm, r, args[0], false);
         const float sx = static_cast<float>(num(vm, args[1])), sy = static_cast<float>(num(vm, args[2]));
         const double x = num(vm, args[5]), y = num(vm, args[6]);
         r.image(surfaceOf(vm, args[0], false), sx, sy, sx + static_cast<float>(num(vm, args[3])), sy + static_cast<float>(num(vm, args[4])),
                 static_cast<float>(dx(x)), static_cast<float>(dy(y)), static_cast<float>(dx(x + num(vm, args[7]))), static_cast<float>(dy(y + num(vm, args[8]))),
-                static_cast<float>(num(vm, args[9])));
+                static_cast<float>(num(vm, args[9])), count > 10 && args[10].truthy());
+        return Value::null();
+    });
+
+    // images(surface, xs, ys, w, h, parts, partsAcross, partsDown, alpha): another surface, or a part
+    // of it (one of that many across and down, `parts` saying which), at each of the places, all the same size
+    // in pixels wherever they are, so that none is a pixel wider than the next.
+    def("images", 9, 9, [](VM& vm, int, Value* args) -> Value {
+        Renderer& r = need(vm);
+        const jade::Surface& s = surfaceNeeded(vm, r, args[0], false);
+        const int source = surfaceOf(vm, args[0], false);
+        if (!args[1].isObjType(ObjType::List) || !args[2].isObjType(ObjType::List)) throw vm.runtimeError(Thrown::IllegalArgumentException, "the places are two lists of numbers");
+        const std::vector<Value> xs = vm.listCopy(asList(args[1])), ys = vm.listCopy(asList(args[2]));
+        const std::vector<Value> parts = args[5].isObjType(ObjType::List) ? vm.listCopy(asList(args[5])) : std::vector<Value>();
+        const float w = static_cast<float>(std::lround(num(vm, args[3]) * state().scale)), h = static_cast<float>(std::lround(num(vm, args[4]) * state().scale));
+        const int64_t columns = std::max<int64_t>(1, vm.toInt(args[6], "number of parts")), rows = std::max<int64_t>(1, vm.toInt(args[7], "number of parts"));
+        const float across = static_cast<float>(s.width) / static_cast<float>(columns), down = static_cast<float>(s.height) / static_cast<float>(rows);
+        const float alpha = static_cast<float>(num(vm, args[8]));
+        const float* clip = r.clip();
+        const size_t count = std::min(xs.size(), ys.size());
+        for (size_t i = 0; i < count; i++) {
+            const float left = static_cast<float>(dx(num(vm, xs[i]))), top = static_cast<float>(dy(num(vm, ys[i])));
+            if (!(left < clip[2] && top < clip[3] && left + w > clip[0] && top + h > clip[1])) continue;
+            const int64_t part = i < parts.size() ? vm.toInt(parts[i], "part") : 0;
+            const float from = static_cast<float>(part % columns) * across, under = static_cast<float>(part / columns) * down;
+            r.image(source, from, under, from + across, under + down, left, top, left + w, top + h, alpha);
+        }
         return Value::null();
     });
 

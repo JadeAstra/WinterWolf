@@ -1,0 +1,323 @@
+// The bytes of a file or of memory: where each row is, its bytes in hexadecimal, and as the
+// characters they stand for. Only the rows that show are read and drawn, so a file of many
+// gigabytes (PagedFile) is as quick as a few bytes. (JadeUI: JadeHexView.kt.)
+
+private const bytesPerRow = 16
+private const hexPad = 6
+private const hexColumns = 50            // the columns of 16 bytes in hexadecimal, and the gap after them
+private const hexDigits = "0123456789ABCDEF"
+private val hexFont = Font(Font.monospaced, 13)
+
+// A byte typed over: what it was in the source, and what it is now.
+private value HexEdit(val was : int, val now : int)
+
+// Shows a ByteSource's bytes, sixteen to a row: the first one's place, the bytes in hexadecimal,
+// and as characters (a dot for one with none). The wheel, the bar and the arrow, page, Home and
+// End keys move through it. With `editable` a byte is edited in place: a click or the arrows
+// choose it, and each digit typed (0 to 9, a to f) writes half of it and moves on.
+//
+// What is typed is kept apart from the source, a few numbers for each byte, so that a file far
+// too big to be in memory can be edited; `changedBytes` says what to write, writeByteDiff writes
+// it, and `markSaved` then forgets it. Bytes in memory (InMemoryByteSource) are changed as they are
+// typed over, too.
+class HexView : Content, FocusTarget, WheelTarget {
+  override var owner : Component? = null
+
+  // The bytes shown. Another source starts from its top with nothing typed over it.
+  private var bytes : ByteSource
+  var source : ByteSource
+    get() => bytes
+    set(value) {
+      bytes = value
+      edits.clear()
+      cursor = 0
+      half = 0
+      kept = Bytes(0)
+      rows.top = 0
+      owner?.invalidate()
+    }
+  var font : Font = hexFont
+    set(value) {
+      field = value
+      owner?.invalidate()
+    }
+  // Whether bytes can be typed over.
+  var editable = false
+    set(value) {
+      field = value
+      owner?.invalidate()
+    }
+  // Told after each digit typed, two for a byte.
+  var onChange : () -> unit
+
+  // Why the bytes that should show could not be read, or null: a file on a drive that has gone.
+  // Their places are drawn as "??" meanwhile.
+  var readError : string? = null
+    private set
+
+  private val edits : Map<int, HexEdit> = {:}
+  private var cursor = 0
+  private var half = 0                   // which digit of its byte is next: 0 the first, 1 the second
+
+  private val rows : RowScroll
+  // The bytes last read for painting, from keptFrom: the same rows are not read again.
+  private var kept = Bytes(0)
+  private var keptFrom = 0
+  // Where each column of the text is, as last painted: a row is drawn as text, so a column is as
+  // far along as that many digits are wide, not that many times one digit's rounded width.
+  private var columns : List<int> = [0]
+  private var hexX = 0
+  private var textX = 0
+
+  fun init(source : ByteSource, editable : bool = false, onChange : () -> unit = {}) {
+    this.bytes = source
+    this.rows = RowScroll({ rowCount() }) { owner?.invalidate() }
+    this.editable = editable
+    this.onChange = onChange
+  }
+
+  private fun rowCount() : int => (source.length + bytesPerRow - 1) / bytesPerRow
+
+  // The first row that shows, from 0; a row is 16 bytes.
+  val firstVisibleRow : int
+    get() => rows.top
+  // Where the byte to be typed over next is. Set, it is kept within the bytes, and shown.
+  var cursorOffset : int
+    get() => cursor
+    set(value) {
+      cursor = value.coerceIn(0, Math.max(source.length - 1, 0))
+      half = 0
+      rows.reveal(cursor / bytesPerRow)
+      owner?.invalidate()
+    }
+
+  // ---- What it shows ----
+
+  // The bytes of the rows from `from`, read in one go; those a read could not give are missing.
+  private fun read(from : int, count : int) : Bytes {
+    if (from == keptFrom and kept.size == Math.min(count, source.length - from)) { return kept }
+    try {
+      kept = source.bytesAt(from, count)
+      readError = null
+    } catch (e : IOException) {
+      kept = Bytes(0)
+      readError = e.message ?: "the bytes could not be read"
+    }
+    keptFrom = from
+    return kept
+  }
+  // The byte as it shows: what was typed there, else the source's; -1 where there is none, or it
+  // cannot be read.
+  private fun shownByte(at : int) : int {
+    val typed = edits[at]
+    if (typed != null) { return typed.now }
+    if (at >= keptFrom and at < keptFrom + kept.size) { return kept[at - keptFrom].toInt() }
+    return sourceByte(at)
+  }
+  private fun sourceByte(at : int) : int {
+    try {
+      return source.byteAt(at)
+    } catch (e : IOException) {
+      readError = e.message
+      return -1
+    }
+  }
+
+  private fun offsetDigits() : int => Math.max(8, Math.max(source.length - 1, 0).toString(16).size)
+  private fun offsetText(at : int) : string => at.toString(16).upper().padStart(offsetDigits(), '0')
+  private fun hexOf(byte : int) : string => byte < 0 ? "??" : "${hexDigits[byte / 16]}${hexDigits[byte % 16]}"
+  private fun characterOf(byte : int) : char => byte >= 32 and byte <= 126 ? byte.char : (byte < 0 ? '?' : '.')
+  // A row's bytes in hexadecimal and as characters, a wider gap after the eighth.
+  private fun rowText(base : int) : Pair<string, string> {
+    val hex = StringBuilder()
+    val text = StringBuilder()
+    val end = Math.min(base + bytesPerRow, source.length)
+    for (at in base ..< end) {
+      if (at - base == 8) { hex.append(' ') }
+      val byte = shownByte(at)
+      hex.append(hexOf(byte)).append(' ')
+      text.append(characterOf(byte))
+    }
+    return hex.toString() to text.toString()
+  }
+
+  // The rows that show, as text: where, the bytes, the characters, with what was typed. For a
+  // program that keeps a picture in words of what was open, to show where the file has gone.
+  fun visibleLines() : List<string> {
+    val lines : List<string> = []
+    val last = Math.min(rows.top + rows.shown, rowCount())
+    read(rows.top * bytesPerRow, rows.shown * bytesPerRow)
+    for (row in rows.top ..< last) {
+      val (hex, text) = rowText(row * bytesPerRow)
+      lines.add("${offsetText(row * bytesPerRow)}  ${hex.padEnd(hexColumns - 1)} $text")
+    }
+    return lines
+  }
+
+  // The column a byte's digits start at in its row, from 0: three for each byte, one more after
+  // the eighth.
+  private fun columnOf(place : int) : int => place * 3 + (place >= 8 ? 1 : 0)
+
+  override fun sizes() : Sizes {
+    val m = metrics(font)
+    val wide = m.stringWidth("0".repeat(offsetDigits() + 2 + hexColumns + bytesPerRow)) + hexPad * 2 + RowScroll.barWidth
+    return Sizes(Size(wide, m.height * 4), Size(wide, m.height * 20), Size(int.maxValue, int.maxValue))
+  }
+
+  override fun paint(canvas : Canvas) {
+    val m = metrics(font)
+    val rowH = m.height
+    val digits = "0".repeat(hexColumns)
+    columns = [0] + m.line(digits).offsets().drop(1) + [m.stringWidth(digits)]
+    val count = rows.laidOut(canvas.width, canvas.height, rowH)
+    hexX = hexPad + m.stringWidth("0".repeat(offsetDigits() + 2))
+    textX = hexX + columns[hexColumns]
+
+    canvas.color = Palette.surface
+    canvas.fillRect(0, 0, canvas.width, canvas.height)
+    canvas.font = font
+    val muted = Palette.fg(0x778880)
+    val edited = Palette.fg(0xC02020)      // a byte typed over since the last save
+    val first = rows.top * bytesPerRow
+    read(first, count * bytesPerRow)
+    for (i in 0 ..< count) {
+      val base = first + i * bytesPerRow
+      val top = i * rowH
+      val y = top + m.ascent
+      if (editable and cursor >= base and cursor < base + bytesPerRow) {
+        // The byte to be typed over, in both places, its next digit underlined.
+        val place = cursor - base
+        val at = columnOf(place)
+        canvas.color = Palette.bg(0xD8F0EA)
+        canvas.fillRect(hexX + columns[at], top, columns[at + 2] - columns[at], rowH)
+        canvas.fillRect(textX + columns[place], top, columns[place + 1] - columns[place], rowH)
+        canvas.color = Palette.positive
+        canvas.fillRect(hexX + columns[at + half], top + rowH - 2, columns[at + half + 1] - columns[at + half], 2)
+        canvas.fillRect(textX + columns[place], top + rowH - 2, columns[place + 1] - columns[place], 2)
+      }
+      canvas.color = muted
+      canvas.drawString(offsetText(base), hexPad, y)
+      val (hex, text) = rowText(base)
+      if ((base ..< base + text.size).none { it in edits.keys }) {
+        canvas.color = Palette.ink
+        canvas.drawString(hex, hexX, y)
+        canvas.color = muted
+        canvas.drawString(text, textX, y)
+        continue
+      }
+      // What was typed is in red, so that what is changed and what is the file's own is seen at once.
+      for (place in 0 ..< text.size) {
+        val typed = base + place in edits.keys
+        val at = columnOf(place)
+        canvas.color = typed ? edited : Palette.ink
+        canvas.drawString(hex, hexX, y, at, at + 2)
+        canvas.color = typed ? edited : muted
+        canvas.drawString(text, textX, y, place, place + 1)
+      }
+    }
+    rows.paintBar(canvas)
+  }
+
+  // ---- The pointer and the keys ----
+
+  // The byte at a point, in either of its two places; -1 beside them and past the last row.
+  private fun byteAt(x : int, y : int) : int {
+    val row = rows.rowAt(y)
+    if (y < 0 or x < hexX or row >= rowCount()) { return -1 }
+    var place = 0
+    if (x >= textX) {
+      while (place < bytesPerRow - 1 and x >= textX + columns[place + 1]) { place += 1 }
+    } else {
+      while (place < bytesPerRow - 1 and x >= hexX + columns[columnOf(place + 1)]) { place += 1 }
+    }
+    return Math.min(row * bytesPerRow + place, source.length - 1)
+  }
+
+  override fun wheel(event : view Event.Wheel) : bool => rows.wheel(event)
+
+  override fun onEvent(event : Event) {
+    if (event is Event.Click) {
+      if (rows.press(event.x, event.y) or !editable) { return }
+      val at = byteAt(event.x, event.y)
+      if (at >= 0) { cursorOffset = at }
+    } else if (event is Event.Drag) {
+      rows.drag(event.y)
+    } else if (event is Event.Release) {
+      rows.release()
+    } else if (event is Event.KeyType) {
+      if (editable) {
+        for (c in event.text) { typeDigit(c) }
+      }
+    } else if (event is Event.KeyPress) {
+      if (!editable) {
+        rows.key(event.key)
+      } else if (event.key == Key.up) {
+        if (cursor >= bytesPerRow) { cursorOffset = cursor - bytesPerRow }
+      } else if (event.key == Key.down) {
+        moveDown(1)
+      } else if (event.key == Key.left) {
+        cursorOffset = cursor - 1
+      } else if (event.key == Key.right) {
+        cursorOffset = cursor + 1
+      } else if (event.key == Key.pageUp) {
+        cursorOffset = Math.max(cursor - rows.pageRows() * bytesPerRow, cursor % bytesPerRow)
+      } else if (event.key == Key.pageDown) {
+        moveDown(rows.pageRows())
+      } else if (event.key == Key.home) {
+        cursorOffset = 0
+      } else if (event.key == Key.end) {
+        cursorOffset = source.length - 1
+      }
+    }
+  }
+  // Down by rows in the same column, at most to the last row that has one there.
+  private fun moveDown(by : int) {
+    val down = Math.min(by, (source.length - 1 - cursor) / bytesPerRow)
+    if (down > 0) { cursorOffset = cursor + down * bytesPerRow }
+  }
+
+  // Writes one digit into the byte at the cursor and moves on; what is no digit is passed over.
+  private fun typeDigit(c : char) {
+    val digit = hexDigits.indexOf(c.upper())
+    val now = shownByte(cursor)
+    if (digit < 0 or now < 0) { return }
+    val made = half == 0 ? now % 16 + digit * 16 : now - now % 16 + digit
+    val was = edits[cursor]?.was ?: now
+    // Typed back to what it was, it is no change.
+    if (made == was) { edits.remove(cursor) } else { edits[cursor] = HexEdit(was, made) }
+    val memory = source
+    if (memory is InMemoryByteSource) { memory.setByte(cursor, made) }
+    if (half == 0) {
+      half = 1
+    } else {
+      half = 0
+      cursor = Math.min(cursor + 1, source.length - 1)
+    }
+    rows.reveal(cursor / bytesPerRow)
+    owner?.invalidate()
+    onChange()
+  }
+
+  // ---- Saving ----
+
+  // Whether any byte differs from what it was at the last save.
+  fun hasUnsavedEdits() : bool => edits.isNotEmpty()
+
+  // The bytes to write, each its place and value, in order of place: those typed over since the
+  // last save. For writeByteDiff, which writes those alone.
+  fun changedBytes() : List<Pair<int, int>> => edits.keys.sorted().map { it to edits[it]!!.now }
+
+  // Forgets what was typed, once it is saved: the source holds those bytes itself, and is read
+  // again.
+  fun markSaved() {
+    edits.clear()
+    source.invalidate()
+    kept = Bytes(0)
+    owner?.invalidate()
+  }
+}
+
+// A view of a source's bytes, or of `Bytes` in memory; `editable`, a copy of those is what is
+// edited (the view's source, an InMemoryByteSource, holds it). `onChange` hears of each digit.
+fun hexView(source : ByteSource | Bytes, editable : bool = false, onChange : () -> unit = {}) : Component =>
+  Component(HexView(source is ByteSource ? source : InMemoryByteSource((source as Bytes)[0 ..< source.size]), editable, onChange))

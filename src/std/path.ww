@@ -103,6 +103,11 @@ value Transform(val scaleX : float = 1.0, val shearY : float = 0.0, val shearX :
   override fun toString() : string => "Transform([$scaleX, $shearX, $translateX], [$shearY, $scaleY, $translateY])"
 }
 
+// A point where pieces of a path meet (Path.vertices): where it is, the way the outline comes `into`
+// it and the way it goes `out` of it, as angles in radians, clockwise on a canvas, 0 being to the
+// right; null where it does not.
+value PathVertex(val x : float, val y : float, val into : float?, val out : float?)
+
 // A shape of straight lines and curves, as Java's Path2D: made a piece at a time, or read from
 // the path data of an SVG picture.
 //
@@ -120,8 +125,14 @@ class Path(var fillRule : FillRule = FillRule.nonZero) : Shape {
     // capitals for places and in small letters for steps from the last point, the numbers apart
     // by spaces or commas or by nothing where they cannot run together ("M10-5.5.5"). An
     // IllegalArgumentException where the data is not right, saying at which character (from
-    // 0) and what was expected there.
-    fun parse(d : string) : Path => __PathData(d).read()
+    // 0) and what was expected there; with `partial`, the path as far as the data is right, as
+    // SVG has a picture draw one with a mistake in it.
+    fun parse(d : string, partial : bool = false) : Path {
+      val data = __PathData(d)
+      if (!partial) { return data.read() }
+      try { data.read() } catch (e : IllegalArgumentException) { }
+      return data.path
+    }
 
     // All of `shapes` (Rects, Ovals, Arcs and Paths) together, as one shape: Java's Area added
     // to with each in turn, in one go. What `union` gives, of as many shapes as there are.
@@ -152,8 +163,10 @@ class Path(var fillRule : FillRule = FillRule.nonZero) : Shape {
 
   // What it is made of: a verb for each piece (0 move, 1 line, 2 quadratic curve, 3 cubic curve,
   // 4 close), and the x and y of each piece's points one after another.
-  private val verbs : List<int> = []
-  private val coords : List<float> = []
+  internal val verbs : List<int> = []
+  internal val coords : List<float> = []
+  // The verbs, by index, that end inside an arc that goes on: an arc is several curves.
+  private var insideArcs : List<int>? = null
   // Where the contour being made began, which close() goes back to; and where it has got to.
   private var startX = 0.0
   private var startY = 0.0
@@ -263,7 +276,12 @@ class Path(var fillRule : FillRule = FillRule.nonZero) : Shape {
     var sweepAngle = Math.atan2(ux * vy - uy * vx, ux * vx + uy * vy)
     if (!sweep and sweepAngle > 0.0) { sweepAngle -= 2.0 * Math.pi }
     else if (sweep and sweepAngle < 0.0) { sweepAngle += 2.0 * Math.pi }
+    val first = verbs.size
     __ellipseArc(this, cx, cy, a, b, cos, sin, start, sweepAngle)
+    for (i in first ..< verbs.size - 1) {
+      if (insideArcs == null) { insideArcs = [] }
+      insideArcs!!.add(i)
+    }
     // The last point exactly where it was asked for.
     coords[coords.size - 2] = x2
     coords[coords.size - 1] = y2
@@ -283,6 +301,14 @@ class Path(var fillRule : FillRule = FillRule.nonZero) : Shape {
   }
 
   // Before a line or a curve: a contour to add it to.
+  // The last contour, put into verbs and coords by a stroke, began and ended here.
+  internal fun beganAt(x : float, y : float) {
+    startX = x
+    startY = y
+    lastX = x
+    lastY = y
+  }
+
   private fun piece(what : string) {
     if (verbs.isEmpty()) { throw IllegalStateException("a path starts with moveTo, not $what") }
     if (verbs[verbs.size - 1] == 4) {
@@ -292,10 +318,92 @@ class Path(var fillRule : FillRule = FillRule.nonZero) : Shape {
     }
   }
 
+  // The points its pieces begin and end at, in order, each with the way the outline comes to it and
+  // the way it goes on: where SVG puts its markers. An arc is one piece. A contour that is closed
+  // comes back to its first point, which is there twice, once at each end.
+  //   Path.parse("M0 0 H10 V10").vertices()[1].out      // pi / 2: down
+  view fun vertices() : List<PathVertex> {
+    val xs : List<float> = []
+    val ys : List<float> = []
+    val into : List<float?> = []
+    val out : List<float?> = []
+    var x = 0.0
+    var y = 0.0
+    var begin = 0                       // the vertex the contour began at
+    var p = 0
+    var arc = 0                         // the next of insideArcs
+    var within = false                  // the last curve ended inside an arc
+    // The way from (ax, ay) to the first of the points in coords from `from` on, `count` of them,
+    // that is somewhere else; from the last back to the first with `step` -1.
+    fun way(ax : float, ay : float, from : int, count : int, step : int) : float? {
+      for (k in 0 ..< count) {
+        val dx = coords[from + 2 * k * step] - ax
+        val dy = coords[from + 2 * k * step + 1] - ay
+        if (dx != 0.0 or dy != 0.0) { return Math.atan2(dy, dx) }
+      }
+      return null
+    }
+    for (i in 0 ..< verbs.size) {
+      val v = verbs[i]
+      if (v == 0) {
+        // What goes on after a close from the same point is no vertex of its own.
+        if (i == 0 or verbs[i - 1] != 4 or coords[p] != x or coords[p + 1] != y) {
+          begin = xs.size
+          xs.add(coords[p])
+          ys.add(coords[p + 1])
+          into.add(null)
+          out.add(null)
+        }
+        x = coords[p]
+        y = coords[p + 1]
+        p += 2
+        continue
+      }
+      if (v == 4) {
+        val dx = xs[begin] - x
+        val dy = ys[begin] - y
+        val turn = dx == 0.0 and dy == 0.0 ? into.last() : Math.atan2(dy, dx)
+        if (out.last() == null and (dx != 0.0 or dy != 0.0)) { out[out.size - 1] = turn }
+        x = xs[begin]
+        y = ys[begin]
+        if (into[begin] == null) { into[begin] = turn }
+        xs.add(x)
+        ys.add(y)
+        into.add(turn)
+        out.add(null)
+        continue
+      }
+      // A line, or a curve of `v` points: the ways to and from its control points.
+      val leaves = way(x, y, p, v, 1)
+      val ex = coords[p + 2 * v - 2]
+      val ey = coords[p + 2 * v - 1]
+      var arrives = v == 1 ? null : way(ex, ey, p + 2 * v - 4, v - 1, -1)
+      if (arrives == null and (ex != x or ey != y)) { arrives = Math.atan2(y - ey, x - ex) }
+      val came = arrives == null ? null : Math.atan2(-Math.sin(arrives!!), -Math.cos(arrives!!))
+      if (!within and out.last() == null) { out[out.size - 1] = leaves }
+      x = ex
+      y = ey
+      p += 2 * v
+      val inner = insideArcs
+      within = inner != null and arc < inner!!.size and inner!![arc] == i
+      if (within) {
+        arc += 1
+        continue
+      }
+      xs.add(x)
+      ys.add(y)
+      into.add(came)
+      out.add(null)
+    }
+    val made : List<PathVertex> = []
+    for (i in 0 ..< xs.size) { made.add(PathVertex(xs[i], ys[i], into[i], out[i])) }
+    return made
+  }
+
   // The path with every point moved by `t`, its fill rule the same. Curves stay curves.
   view fun transformed(t : Transform) : Path {
     val made = Path(fillRule)
-    for (v in verbs) { made.verbs.add(v) }
+    made.verbs.addAll(verbs)
     var i = 0
     while (i < coords.size) {
       val x = coords[i]
@@ -304,6 +412,7 @@ class Path(var fillRule : FillRule = FillRule.nonZero) : Shape {
       made.coords.add(t.shearY * x + t.scaleY * y + t.translateY)
       i += 2
     }
+    made.insideArcs = insideArcs?.toList()
     made.startX = t.scaleX * startX + t.shearX * startY + t.translateX
     made.startY = t.shearY * startX + t.scaleY * startY + t.translateY
     made.lastX = t.scaleX * lastX + t.shearX * lastY + t.translateX
@@ -630,7 +739,8 @@ class __Extent(var minX : float, var minY : float) {
 // said by the character they are at.
 class __PathData(val d : string) {
   private var at = 0
-  private val path = Path()
+  // What has been read so far: all of it, once read() has gone to the end.
+  internal val path = Path()
   // The last point, the start of the contour, and the control point a following S or T mirrors.
   private var x = 0.0
   private var y = 0.0
