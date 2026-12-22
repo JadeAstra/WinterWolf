@@ -1,0 +1,556 @@
+// The box engine's tables: rows of cells in columns as wide as what is in them needs, cells that span
+// several of either, borders shared by neighbours (border-collapse) or apart, captions, and the old
+// attributes border, cellpadding, cellspacing, width, align, valign and bgcolor. A cell is a box as any
+// other, with whatever is in it. (JadeUI: JadeHtmlView.kt, its tables, which filled the width given and
+// laid a cell's content as one paragraph.)
+
+// Where a table's columns and rows begin, and the last end, from its box's corner.
+internal class HtmlTableGrid(val xs : List<int>, val ys : List<int>)
+
+private class HtmlTableCell(var item : HtmlItem, val row : int, val col : int, var rows : int, val cols : int) {
+  var least = 0
+  var most = 0
+  var width = 0
+  var piece : HtmlPiece? = null
+}
+private class HtmlTableRow(val item : HtmlItem?, val group : HtmlTableGroup?) {
+  val cells : List<HtmlTableCell> = []
+}
+private class HtmlTableGroup(val item : HtmlItem) {
+  var from = 0
+  var to = 0
+}
+private class HtmlTableColumn {
+  var least = 0
+  var most = 0
+  var said = false                           // a width of its own, in px
+  var share = 0.0                            // or in %
+}
+private class HtmlTablePlan(val collapse : bool, val sx : int, val sy : int) {
+  val rows : List<HtmlTableRow> = []
+  val groups : List<HtmlTableGroup> = []
+  val cells : List<HtmlTableCell> = []
+  val columns : List<HtmlTableColumn> = []
+  // Which cell is in each place, row by row.
+  val slots : List<List<HtmlTableCell?>> = []
+}
+
+internal class HtmlTable(private val engine : HtmlLayout) {
+  private val plans : Map<HtmlElement, HtmlTablePlan> = {:}
+  // The borders each cell of a table that shares them came to have, in place of its own.
+  private val drawn : Map<HtmlElement, Map<string, string>> = {:}
+  // Where the table laid out last has its columns and rows.
+  var made : HtmlTableGrid? = null
+
+  // How many cells, flex rows and grids deep what is being measured or laid out is. A table that is
+  // measured in one, with a column of 20%, asks for no more than its content, though it is laid out
+  // as wide as that column would have it.
+  private var depth = 0
+  val isApart : bool
+    get() => depth > 0
+  fun <T> apart(work : () -> T) : T => at(depth + 1, work)
+  fun <T> whole(work : () -> T) : T => at(0, work)
+  private fun <T> at(level : int, work : () -> T) : T {
+    val was = depth
+    depth = level
+    val made = work()
+    depth = was
+    return made
+  }
+
+  // Before the page is laid out again: a % in a table is of another width then.
+  fun begin() {
+    plans.clear()
+    made = null
+  }
+
+  static {
+    // What a table's attributes, and a browser's own sheet, give it and its rows and cells.
+    fun hints(ce : CssElement, defaults : view Map<string, string>) : view Map<string, string> {
+      val isCell = ce.tag == "td" or ce.tag == "th"
+      if (!isCell and ce.tag != "table" and !(ce.tag in parts)) { return defaults }
+      val out = defaults.toMap()
+      fun size(name : string) {
+        val v = ce.attributes[name]?.trim()
+        if (v == null) { return }
+        val n = (v!!.endsWith("%") ? v!![..< v!!.size - 1] : v!!).toFloatOrNull()
+        if (n != null and n!! > 0) { out[name] = v!!.endsWith("%") ? v!! : "${n}px" }
+      }
+      size("width")
+      size("height")
+      val bg = ce.attributes["bgcolor"]
+      if (bg != null) { out["background-color"] = bg!! }
+      val align = ce.attributes["align"]?.trim()?.lower()
+      if (ce.tag == "table") {
+        out["border-collapse"] = "separate"
+        out["border-spacing"] = "${ce.attributes["cellspacing"]?.trim()?.toIntOrNull() ?: 2}px"
+        out["box-sizing"] = "border-box"
+        out["text-indent"] = "0"
+        val line = borderOf(ce)
+        if (line > 0) { out["border"] = "${line}px outset #808080" }
+        if (align == "center") {
+          out["margin-left"] = "auto"
+          out["margin-right"] = "auto"
+        }
+        return out
+      }
+      if (align != null) { out["text-align"] = align!! }
+      val valign = ce.attributes["valign"]?.trim()?.lower()
+      if (valign != null) { out["vertical-align"] = valign!! }
+      if ((ce.tag == "th" or ce.tag == "caption") and align == null) { out["text-align"] = "center" }
+      if (!isCell) { return out }
+      if (ce.attributes["nowrap"] != null) { out["white-space"] = "nowrap" }
+      var t = ce.parent
+      while (t != null and t!!.tag != "table") { t = t!!.parent }
+      out["padding"] = "${t?.attributes?.get("cellpadding")?.trim()?.toIntOrNull() ?: 1}px"
+      if (t != null and borderOf(t!!) > 0) { out["border"] = "1px inset #808080" }
+      return out
+    }
+    private val parts = setOf("tr", "thead", "tbody", "tfoot", "col", "caption")
+    private fun borderOf(table : CssElement) : int {
+      val v = table.attributes["border"]
+      if (v == null) { return 0 }
+      return Math.max(0, v!!.trim() == "" ? 1 : v!!.trim().toIntOrNull() ?: 0)
+    }
+  }
+
+  fun collapses(st : HtmlStyle) : bool => st["border-collapse"]?.trim()?.lower() == "collapse"
+
+  // A table's captions, which stand outside its border.
+  fun captions(el : HtmlElement, ce : CssElement, st : HtmlStyle) : List<HtmlItem> =>
+    engine.itemsOf(el, ce, st, 0, 0, null).filter { engine.displayOf(it.el, it.st) == "table-caption" }
+
+  // ---- Rows and cells ----
+
+  private fun planOf(el : HtmlElement, ce : CssElement, st : HtmlStyle) : HtmlTablePlan {
+    val had = plans[el]
+    if (had != null) { return had!! }
+    val collapse = collapses(st)
+    val u = engine.units(st)
+    val spacing = CssValues.words(st["border-spacing"] ?: "0")
+    val sx = collapse ? 0 : Math.max(0, px(CssValues.length(spacing.firstOrNull(), u)))
+    val sy = collapse ? 0 : Math.max(0, px(CssValues.length(spacing.getOrNull(1) ?: spacing.firstOrNull(), u)))
+    val plan = HtmlTablePlan(collapse, sx, sy)
+    val heads : List<Pair<HtmlTableRow, List<HtmlItem>>> = []
+    val bodies : List<Pair<HtmlTableRow, List<HtmlItem>>> = []
+    val feet : List<Pair<HtmlTableRow, List<HtmlItem>>> = []
+    val saidCols : List<HtmlItem> = []
+    // Rows out of `items`: a cell or anything else met where a row should be is in a row of its own making.
+    fun gather(items : List<HtmlItem>, group : HtmlTableGroup?, to : List<Pair<HtmlTableRow, List<HtmlItem>>>) {
+      var loose : List<HtmlItem>? = null
+      for (it in items) {
+        val d = engine.displayOf(it.el, it.st)
+        if (d == "table-caption") { continue }
+        if (d == "table-column") {
+          for (i in 0 ..< spanOf(it, "span")) { saidCols.add(it) }
+          continue
+        }
+        if (d == "table-column-group") {
+          saidCols.addAll(engine.itemsOf(it.el, it.ce, it.st, 0, 0, null).flatMap { c -> List<HtmlItem>(spanOf(c, "span")) { c } })
+          continue
+        }
+        if (d == "table-row") {
+          loose = null
+          to.add(HtmlTableRow(it, group) to engine.itemsOf(it.el, it.ce, it.st, 0, 0, null))
+        } else if (group == null and (d == "table-row-group" or d == "table-header-group" or d == "table-footer-group")) {
+          loose = null
+          val g = HtmlTableGroup(it)
+          gather(engine.itemsOf(it.el, it.ce, it.st, 0, 0, null), g, d == "table-header-group" ? heads : (d == "table-footer-group" ? feet : bodies))
+        } else {
+          if (loose == null) {
+            loose = []
+            to.add(HtmlTableRow(null, group) to loose!!)
+          }
+          loose!!.add(it)
+        }
+      }
+    }
+    gather(engine.itemsOf(el, ce, st, 0, 0, null), null, bodies)
+    val all = heads + bodies + feet
+    for ((row, items) in all) {
+      val r = plan.rows.size
+      plan.rows.add(row)
+      while (plan.slots.size <= r) { plan.slots.add([]) }
+      val g = row.group
+      if (g != null) {
+        if (plan.groups.isEmpty() or plan.groups.last() !== g!!) {
+          plan.groups.add(g!!)
+          g!!.from = r
+        }
+        g!!.to = r + 1
+      }
+      var col = 0
+      for (it in items) {
+        while (col < plan.slots[r].size and plan.slots[r][col] != null) { col += 1 }
+        val said = it.el.attributes["rowspan"]?.trim()?.toIntOrNull() ?: 1
+        val cell = HtmlTableCell(it, r, col, said == 0 ? mostSpan : Math.max(1, Math.min(mostSpan, said)), spanOf(it, "colspan"))
+        // No further than the rows it is among.
+        var last = r + 1
+        while (last < all.size and last < r + cell.rows and all[last].first.group === row.group) { last += 1 }
+        cell.rows = last - r
+        for (i in r ..< last) {
+          while (plan.slots.size <= i) { plan.slots.add([]) }
+          val line = plan.slots[i]
+          while (line.size < col + cell.cols) { line.add(null) }
+          for (j in col ..< col + cell.cols) { if (line[j] == null) { line[j] = cell } }
+        }
+        row.cells.add(cell)
+        plan.cells.add(cell)
+        col += cell.cols
+      }
+    }
+    var n = saidCols.size
+    for (line in plan.slots) { n = Math.max(n, line.size) }
+    for (line in plan.slots) { while (line.size < n) { line.add(null) } }
+    for (i in 0 ..< n) {
+      val c = HtmlTableColumn()
+      if (i < saidCols.size) { sayWidth(c, saidCols[i].st, 0) }
+      plan.columns.add(c)
+    }
+    if (collapse) { share(plan, st) }
+    measure(plan, st)
+    plans[el] = plan
+    return plan
+  }
+  private const mostSpan = 1000
+  private fun spanOf(it : HtmlItem, name : string) : int => Math.max(1, Math.min(mostSpan, it.el.attributes[name]?.trim()?.toIntOrNull() ?: 1))
+
+  // A column's width as `st` says it, `frame` px more than its content.
+  private fun sayWidth(c : HtmlTableColumn, st : HtmlStyle, frame : int) {
+    val w = st["width"]?.trim()
+    if (w == null) { return }
+    if (w!!.endsWith("%")) {
+      c.share = Math.max(c.share, Math.min(1.0, (w!![..< w!!.size - 1].toFloatOrNull() ?: 0.0) / 100.0))
+      return
+    }
+    val v = CssValues.length(w, engine.units(st))
+    if (v == null) { return }
+    c.said = true
+    c.most = Math.max(c.most, px(v!!) + (st["box-sizing"]?.trim() == "border-box" ? 0 : frame))
+  }
+
+  // What each cell and so each column needs.
+  private fun measure(plan : HtmlTablePlan, st : HtmlStyle) {
+    val fixed = st["table-layout"]?.trim()?.lower() == "fixed" and st["width"] != null
+    for (c in plan.cells) {
+      val it = c.item
+      val f = engine.frameOf(it.st, engine.units(it.st), 0)
+      val frame = f.left + f.right
+      if (fixed) {
+        // Its first row says how wide each column is, and nothing else does.
+        if (c.row == 0 and c.cols == 1) { sayWidth(plan.columns[c.col], it.st, frame) }
+        val over = c.row == 0 and c.cols > 1 ? CssValues.length(it.st["width"], engine.units(it.st)) : null
+        if (over != null) {
+          val whole = px(over!!) + (it.st["box-sizing"]?.trim() == "border-box" ? 0 : frame) - plan.sx * (c.cols - 1)
+          val parts = HtmlAlign.shares(Math.max(0, whole), (0 ..< c.cols).map { 1.0 })
+          for (i in 0 ..< c.cols) {
+            plan.columns[c.col + i].said = true
+            plan.columns[c.col + i].most = Math.max(plan.columns[c.col + i].most, parts[i])
+          }
+        }
+        continue
+      }
+      val (a, b) = apart { engine.contentWidths(it.el, it.ce, it.st) }
+      c.least = a + frame
+      c.most = b + frame
+      if (c.cols > 1) { continue }
+      val col = plan.columns[c.col]
+      col.least = Math.max(col.least, c.least)
+      sayWidth(col, it.st, frame)
+    }
+    for (c in plan.cells) {
+      if (c.cols == 1 and !fixed) {
+        val col = plan.columns[c.col]
+        if (!col.said) { col.most = Math.max(col.most, c.most) }
+      }
+    }
+    for (col in plan.columns) { col.most = Math.max(col.most, col.least) }
+    if (fixed) { return }
+    // A cell over several columns asks of them what they do not already have.
+    for (c in plan.cells.filter { it.cols > 1 }.sortedBy { it.cols }) {
+      val over = plan.columns[c.col ..< c.col + c.cols]
+      val said = CssValues.length(c.item.st["width"], engine.units(c.item.st))
+      val most = said == null ? c.most : Math.max(c.least, px(said!!))
+      var haveLeast = plan.sx * (c.cols - 1)
+      var haveMost = haveLeast
+      for (o in over) {
+        haveLeast += o.least
+        haveMost += o.most
+      }
+      val parts = over.map { it.most > 0 ? it.most.toFloat() : 0.01 }
+      if (c.least > haveLeast) {
+        val more = HtmlAlign.shares(c.least - haveLeast, parts)
+        for (i in 0 ..< over.size) { over[i].least += more[i] }
+      }
+      if (most > haveMost) {
+        val more = HtmlAlign.shares(most - haveMost, parts)
+        for (i in 0 ..< over.size) { over[i].most += more[i] }
+      }
+      for (o in over) { o.most = Math.max(o.most, o.least) }
+    }
+  }
+
+  // How wide the table's columns and the room between them would be.
+  fun widths(el : HtmlElement, ce : CssElement, st : HtmlStyle) : Pair<int, int> {
+    val plan = planOf(el, ce, st)
+    val gaps = plan.sx * (plan.columns.size + 1)
+    var least = 0
+    var most = 0
+    var shares = 0.0
+    var rest = 0
+    // So wide that a column of 20% has room for what is in it; in another table's cell it asks for no
+    // more than its content, as a browser has it.
+    var whole = 0
+    for (c in plan.columns) {
+      least += c.least
+      most += c.most
+      shares += c.share
+      if (c.share > 0) { whole = Math.max(whole, px(c.most / c.share)) } else { rest += c.most }
+    }
+    if (shares > 0 and shares < 1.0) { whole = Math.max(whole, px(rest / (1.0 - shares))) }
+    least = plan.columns.isEmpty() ? 0 : least + gaps
+    most = plan.columns.isEmpty() ? 0 : Math.max(most, depth == 0 ? whole : 0) + gaps
+    for (c in captions(el, ce, st)) { least = Math.max(least, engine.outerWidths(c).first) }
+    return least to Math.max(least, most)
+  }
+
+  // Each column's width, in all `room`: as wide as its content would like, what is left over shared
+  // by those that say no width. Where that is too much each has its least, and what is left goes
+  // first to those that say a %, then to those that say a width, then to the others.
+  private fun shareOut(plan : HtmlTablePlan, room : int) : List<int> {
+    val cols = plan.columns
+    var now = cols.map { it.least }
+    if (sumOf(now) >= room) { return now }
+    for (step in 0 ..< 3) {
+      val next : List<int> = []
+      var run = 0.0                          // the %s so far, rounded where each ends
+      for (i in 0 ..< cols.size) {
+        val c = cols[i]
+        val mine = c.share > 0 ? step == 0 : (c.said ? step == 1 : step == 2)
+        val was = px(run)
+        run += room * c.share
+        next.add(mine ? Math.max(c.least, c.share > 0 ? px(run) - was : c.most) : now[i])
+      }
+      if (sumOf(next) > room) {
+        val more = HtmlAlign.shares(room - sumOf(now), (0 ..< cols.size).map { (next[it] - now[it]).toFloat() })
+        return (0 ..< cols.size).map { now[it] + more[it] }
+      }
+      now = next
+    }
+    var open = cols.map { it.said or it.share > 0 ? 0.0 : it.most.toFloat() }
+    if (!open.any { it > 0 }) { open = cols.map { it.said or it.share > 0 ? 0.0 : 1.0 } }
+    if (!open.any { it > 0 }) { open = cols.map { it.share > 0 ? 0.0 : Math.max(0.01, it.most.toFloat()) } }
+    if (!open.any { it > 0 }) { open = cols.map { it.share } }
+    val more = HtmlAlign.shares(room - sumOf(now), open)
+    return (0 ..< cols.size).map { now[it] + more[it] }
+  }
+  private fun sumOf(sizes : List<int>) : int {
+    var sum = 0
+    for (s in sizes) { sum += s }
+    return sum
+  }
+
+  // ---- Laying out ----
+
+  // The table's rows laid out from (x, y), its columns in `w` px and its rows at least `leastH` tall in
+  // all; gives where they end.
+  fun layout(el : HtmlElement, ce : CssElement, st : HtmlStyle, x : int, y : int, w : int, leastH : int, out : List<HtmlBox>, flow : HtmlFlow) : int {
+    val plan = planOf(el, ce, st)
+    val n = plan.columns.size
+    if (n == 0) {
+      made = HtmlTableGrid([0], [0])
+      return y + leastH
+    }
+    val widths = shareOut(plan, w - plan.sx * (n + 1))
+    val xs : List<int> = []
+    var at = x + plan.sx
+    for (i in 0 ..< n) {
+      xs.add(at)
+      at += widths[i] + plan.sx
+    }
+    // The cells, each laid out at its columns' width, and so how tall each row is.
+    val heights : List<int> = []
+    val baselines : List<int> = []
+    var group : HtmlTableGroup? = null
+    for (row in plan.rows) {
+      if (row.group !== group) {
+        if (group != null) { engine.left() }
+        group = row.group
+        if (group != null) { engine.entered(group!!.item.st) }
+      }
+      val rst = row.item?.st ?: group?.item?.st ?: st
+      if (row.item != null) { engine.entered(rst) }
+      var h = row.item == null ? 0 : px(CssValues.length(rst["height"], engine.units(rst)))
+      var above = 0
+      for (c in row.cells) {
+        c.width = xs[c.col + c.cols - 1] + widths[c.col + c.cols - 1] - xs[c.col]
+        c.piece = engine.piece(c.item, c.width, rst, c.width)
+        if (alignOf(c, row) == "baseline") { above = Math.max(above, baseOf(c)) }
+      }
+      for (c in row.cells) {
+        val p = c.piece!!
+        val down = alignOf(c, row) == "baseline" ? above - baseOf(c) : 0
+        if (c.rows == 1) { h = Math.max(h, p.h + down) }
+      }
+      if (row.item != null) { engine.left() }
+      heights.add(h)
+      baselines.add(above)
+    }
+    if (group != null) { engine.left() }
+    // A cell over several rows makes them tall enough for it, each in proportion.
+    for (c in plan.cells) {
+      if (c.rows == 1) { continue }
+      var have = plan.sy * (c.rows - 1)
+      for (r in c.row ..< c.row + c.rows) { have += heights[r] }
+      if (c.piece!!.h <= have) { continue }
+      val more = HtmlAlign.shares(c.piece!!.h - have, (c.row ..< c.row + c.rows).map { Math.max(0.01, heights[it].toFloat()) })
+      for (i in 0 ..< c.rows) { heights[c.row + i] += more[i] }
+    }
+    var total = plan.sy * (heights.size + 1)
+    for (h in heights) { total += h }
+    if (leastH > total) {
+      val more = HtmlAlign.shares(leastH - total, heights.map { Math.max(0.01, it.toFloat()) })
+      for (r in 0 ..< heights.size) { heights[r] += more[r] }
+    }
+    val ys : List<int> = []
+    var top = y + plan.sy
+    for (h in heights) {
+      ys.add(top)
+      top += h + plan.sy
+    }
+    // Under the cells their rows, and under these their groups: each drawn where its cells are.
+    fun strip(it : HtmlItem, parent : HtmlStyle, from : int, to : int) {
+      val box = HtmlBox(it.st, xs[0], ys[from], xs[n - 1] + widths[n - 1] - xs[0], ys[to - 1] + heights[to - 1] - ys[from], [],
+                        engine.hoverOf(it, parent), engine.fontPx(it.st), element = it.el)
+      box.plain = true
+      val own = plan.cells.filter { it.row >= from and it.row < to }
+      // One shape where they fill it, each its own where they do not: a cell over two rows has the ground of its first.
+      if (plan.sx > 0 or plan.sy > 0 or own.any { it.rows > 1 } or own.sumOf { it.cols } < n * (to - from)) {
+        box.parts = []
+        for (c in own) {
+          box.parts!!.add(Rect(xs[c.col] - box.x, ys[c.row] - box.y, c.width, endOf(c, ys, heights) - ys[c.row]))
+        }
+      }
+      out.add(box)
+    }
+    for (g in plan.groups) { strip(g.item, st, g.from, g.to) }
+    for (r in 0 ..< plan.rows.size) {
+      val row = plan.rows[r]
+      if (row.item != null) { strip(row.item!!, row.group?.item?.st ?: st, r, r + 1) }
+    }
+    for (row in plan.rows) {
+      val rst = row.item?.st ?: row.group?.item?.st ?: st
+      for (c in row.cells) {
+        val to = endOf(c, ys, heights) - ys[c.row]
+        val how = alignOf(c, row)
+        val was = c.piece!!
+        // A % of a cell's height is of one that it or its table says, not of what its row came to.
+        val known = st["height"] != null or CssValues.length(c.item.st["height"], engine.units(c.item.st)) != null
+        val p = engine.stretched(was, to, c.width, rst, known ? to : null)
+        val spare = to - p.boxes[0].natural                // a cell may be taller than what is in it already
+        var down = 0
+        if (how == "baseline") {
+          down = baselines[c.row] - baseOf(c)
+        } else if (how == "bottom") {
+          down = spare
+        } else if (how != "top") { down = spare / 2 }
+        p.sink(Math.max(0, down))
+        p.moveTo(xs[c.col], ys[c.row])
+        c.piece = p
+        p.emit(out, flow)
+      }
+    }
+    val gridX = xs.map { it - x }
+    gridX.add(xs[n - 1] + widths[n - 1] - x)
+    val gridY = ys.map { it - y }
+    gridY.add(heights.isEmpty() ? 0 : ys.last() + heights.last() - y)
+    made = HtmlTableGrid(gridX, gridY)
+    return y + Math.max(leastH, top - y)
+  }
+  private fun endOf(c : HtmlTableCell, ys : List<int>, heights : List<int>) : int => ys[c.row + c.rows - 1] + heights[c.row + c.rows - 1]
+  // From a cell's top to the baseline of its first line, or where it has none to the end of its content.
+  private fun baseOf(c : HtmlTableCell) : int {
+    val p = c.piece!!
+    return p.baselineOf(false) ?: p.boxes[0].natural - engine.frameOf(c.item.st, engine.units(c.item.st), c.width).bottom
+  }
+  // Where in its cell the content is: as the cell says, or its row, or its group; else in the middle.
+  private fun alignOf(c : HtmlTableCell, row : HtmlTableRow) : string {
+    val v = c.item.st["vertical-align"] ?: row.item?.st?.props?.get("vertical-align") ?: row.group?.item?.st?.props?.get("vertical-align")
+    return v == null ? (c.item.el.tag == "td" or c.item.el.tag == "th" ? "middle" : "baseline") : v!!.trim().lower()
+  }
+
+  // ---- Shared borders ----
+
+  // Gives each cell of a table whose cells share their borders the line between it and those left of
+  // and above it, and at the table's end the ones right and below: of all that say one, the widest.
+  private fun share(plan : HtmlTablePlan, st : HtmlStyle) {
+    val made : Map<HtmlTableCell, HtmlItem> = {:}
+    val n = plan.columns.size
+    for (c in plan.cells) {
+      val row = plan.rows[c.row]
+      val end = c.row + c.rows
+      val lines : List<CssBorder?> = [null, null, null, null]
+      fun against(side : int, st0 : HtmlStyle?, name : string) {
+        if (st0 == null) { return }
+        val b = CssValues.border(st0!!.props, name, engine.units(st0!!), engine.colorOf(st0!!["color"]) ?: htmlDefaultInk)
+        if (b.shown and (lines[side] == null or stronger(b, lines[side]!!))) { lines[side] = b }
+      }
+      against(0, c.item.st, "top")
+      against(3, c.item.st, "left")
+      if (c.row > 0) {
+        for (col in c.col ..< c.col + c.cols) { against(0, plan.slots[c.row - 1][col]?.item?.st, "bottom") }
+        against(0, row.item?.st, "top")
+        against(0, plan.rows[c.row - 1].item?.st, "bottom")
+        if (plan.rows[c.row - 1].group !== row.group) { against(0, plan.rows[c.row - 1].group?.item?.st, "bottom") }
+      } else { against(0, row.item?.st, "top") }
+      if (row.group != null and row.group!!.from == c.row) { against(0, row.group!!.item.st, "top") }
+      if (c.row == 0) { against(0, st, "top") }
+      if (c.col > 0) {
+        for (r in c.row ..< end) { against(3, plan.slots[r][c.col - 1]?.item?.st, "right") }
+      } else {
+        against(3, row.item?.st, "left")
+        against(3, row.group?.item?.st, "left")
+        against(3, st, "left")
+      }
+      // Right and below it draws only what no neighbour will.
+      if (c.col + c.cols >= n or plan.slots[c.row][c.col + c.cols] == null) {
+        against(1, c.item.st, "right")
+        if (c.col + c.cols >= n) {
+          against(1, row.item?.st, "right")
+          against(1, row.group?.item?.st, "right")
+          against(1, st, "right")
+        }
+      }
+      if (end >= plan.rows.size or plan.slots[end][c.col] == null) {
+        against(2, c.item.st, "bottom")
+        against(2, plan.rows[end - 1].item?.st, "bottom")
+        if (row.group != null and row.group!!.to == end) { against(2, row.group!!.item.st, "bottom") }
+        if (end >= plan.rows.size) { against(2, st, "bottom") }
+      }
+      val own : Map<string, string> = {:}
+      for (i in 0 ..< 4) {
+        val b = lines[i]
+        own["border-${sides[i]}"] = b == null ? "0 none" : "${b!!.width}px ${b!!.style} rgba(${b!!.color.red.toInt()}, ${b!!.color.green.toInt()}, ${b!!.color.blue.toInt()}, ${b!!.color.alpha.toInt() / 255.0})"
+      }
+      drawn[c.item.el] = own
+      made[c] = HtmlItem(c.item.el, c.item.ce, HtmlStyle(bordered(c.item.st.props, own)))
+    }
+    for (c in plan.cells) { c.item = made[c]!! }
+  }
+  private val sides = ["top", "right", "bottom", "left"]
+  private val strength = ["inset", "groove", "outset", "ridge", "dotted", "dashed", "solid", "double"]
+  private fun stronger(a : CssBorder, b : CssBorder) : bool =>
+    a.width != b.width ? a.width > b.width : strength.indexOf(a.style) > strength.indexOf(b.style)
+  private fun bordered(props : Map<string, string>, own : Map<string, string>) : Map<string, string> {
+    val out : Map<string, string> = {:}
+    for ((k, v) in props) { if (k != "border" and !(k.startsWith("border-") and sides.any { k.contains("-$it") and !k.contains("radius") }) and !(k in borderParts)) { out[k] = v } }
+    for ((k, v) in own) { out[k] = v }
+    return out
+  }
+  private val borderParts = setOf("border-width", "border-style", "border-color")
+  // A cell's style with the borders its table gave it, where it did.
+  fun withBorders(el : HtmlElement, st : HtmlStyle) : HtmlStyle {
+    val own = drawn[el]
+    return own == null ? st : HtmlStyle(bordered(st.props, own!!))
+  }
+}

@@ -681,9 +681,30 @@ hand. `viewportWidth` is the width `@media` asks about, the window's; `targetId`
 holds for; `ancestors` the elements round the view in its page, which its root matches and takes its style
 through. A view can be given a tree already read and a sheet already read, `HtmlView(tree, sheet)`, as the
 views of one page share theirs, and a tree whose root is an `Html.fragment` lays its children out as if
-in what is round it. `topOf(id, width)` is where an element begins. Floats, inline blocks, flex, grid,
-tables, absolute positions and clipping are still to come: until then such an element is laid out as a
-block.
+in what is round it. `topOf(id, width)` is where an element begins, and `rectOf(element, width)` where
+its box is.
+
+Its boxes are laid out as a browser lays them out, the sums of flex, grid and tables among them:
+
+- **Floats** and `clear`, text flowing round them; **inline blocks**, on the line by their baselines.
+- **Flex**: rows and columns, wrapping (rows only), growing and shrinking between `min-` and `max-width`,
+  `gap`, `order`, auto margins, and every `justify-content`, `align-items`, `align-self` and `align-content`.
+- **Grid**: tracks in px, %, `fr`, `minmax()`, `min-content`, `max-content`, `fit-content()` and `repeat()`
+  with `auto-fit` and `auto-fill`; items placed by line, by area or in turn, `dense` too; subgrids.
+- **Tables**: as wide as their content asks or as they say, `colspan` and `rowspan`, captions, shared borders
+  (`border-collapse`), `table-layout: fixed`; `display: table-cell` with no table round it has one made.
+- **Positions**: `relative`, `absolute`, `fixed` and `sticky`, by `top`, `right`, `bottom`, `left` and `inset`.
+- `overflow` clips, at rounded corners too; `z-index`; `opacity`; `filter: blur()` and `backdrop-filter:
+  blur()`; `visibility`; `aspect-ratio`; `calc()`, `min()`, `max()` and `clamp()` in any length.
+
+A page its host scrolls says how far in `scrollTop`, so that sticky and fixed boxes keep their places in the
+window, whose height is `viewportHeight`. With `showCoordinates` a table under the pointer shows the letters
+of its columns and the numbers of its rows.
+
+Not as a browser: there are no scrollbars (what overflows a box that scrolls is cut off), a flex column does
+not wrap, `columns`, `display: contents`, `transform` and `position: sticky` by anything but `top` are passed
+over, an absolutely placed box is not dimmed by the opacity of an element it is not placed in, and sizes are
+in whole pixels, so that words in a column of a third of a page can wrap a word earlier or later.
 
 ### Windows laid out by a file
 

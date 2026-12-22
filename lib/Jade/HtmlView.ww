@@ -9,6 +9,10 @@
 // window's, viewportWidth, not the view's own; `targetId` is the element :target holds for, and
 // `ancestors` the elements round the view in its page, outermost first, which its root matches and
 // takes its style through.
+//
+// A page scrolled by its host says how far in scrollTop, so that position: sticky and fixed boxes keep
+// their places in the window. With `showCoordinates` a table the pointer is over shows the letters of
+// its columns and the numbers of its rows.
 
 class HtmlView : Content, HeightForWidth, CursorProvider {
   override var owner : Component? = null
@@ -21,6 +25,10 @@ class HtmlView : Content, HeightForWidth, CursorProvider {
   private var boxes : List<HtmlBox> = []
   private var laidWidth = -1
   private var laidHeight = 0
+  // The last measured, as it was laid out: a host that measures at the width it then paints at has the
+  // boxes made once.
+  private var spareWidth = -1
+  private var spareBoxes : List<HtmlBox> = []
   // Heights measured at widths, without laying the boxes out there: a host measures at one width and
   // paints at another, and each must not undo the other.
   private val measured : Map<int, int> = {:}
@@ -46,8 +54,21 @@ class HtmlView : Content, HeightForWidth, CursorProvider {
       }
     }
 
+  // How far its host has scrolled it: a position: sticky box with a `top` stays that far below the
+  // window's top as long as what it is in lasts, and a position: fixed one where it is in the window.
+  var scrollTop = 0
+    set(value) {
+      if (value == field) { return }
+      field = value
+      painter.shifts = shiftsOf(boxes)
+      owner?.invalidate()
+    }
+  // Whether a table the pointer is over names its columns A, B, C and its rows 1, 2, 3.
+  var showCoordinates = false
+
   private fun relayout() {
     laidWidth = -1
+    spareWidth = -1
     measured.clear()
     owner?.invalidateLayout()
   }
@@ -56,12 +77,18 @@ class HtmlView : Content, HeightForWidth, CursorProvider {
 
   private fun layout(width : int) : int {
     if (width == laidWidth) { return laidHeight }
-    val out : List<HtmlBox> = []
-    val h = engine.layout(width, out)
-    boxes = out
+    if (width == spareWidth) {
+      boxes = spareBoxes
+      laidHeight = measured[width]!!
+      spareWidth = -1
+    } else {
+      val out : List<HtmlBox> = []
+      laidHeight = engine.layout(width, out)
+      boxes = out
+    }
     laidWidth = width
-    laidHeight = h
-    return h
+    painter.shifts = shiftsOf(boxes)
+    return laidHeight
   }
   private fun laid() { layout(laidWidth > 0 ? laidWidth : prefWidth) }
 
@@ -69,8 +96,13 @@ class HtmlView : Content, HeightForWidth, CursorProvider {
     if (width == laidWidth) { return laidHeight }
     val had = measured[width]
     if (had != null) { return had!! }
-    val h = engine.layout(width, [])
+    val out : List<HtmlBox> = []
+    val h = engine.layout(width, out)
     measured[width] = h
+    if (width != prefWidth) {                // what sizes() asks is not where it will be shown
+      spareWidth = width
+      spareBoxes = out
+    }
     return h
   }
   override fun sizes() : Sizes => Sizes(Size(60, 20), Size(prefWidth, heightForWidth(prefWidth)), Size(int.maxValue, int.maxValue))
@@ -82,13 +114,72 @@ class HtmlView : Content, HeightForWidth, CursorProvider {
     return boxes.firstOrNull { it.element?.id == id }?.y
   }
 
+  // Where `element` is when the view is `width` wide, from its corner: its box, or for an inline one
+  // what its words and the boxes among them take up. Null for one that is not here or shows nothing.
+  fun rectOf(element : HtmlElement, width : int) : Rect? {
+    layout(width > 0 ? width : (laidWidth > 0 ? laidWidth : prefWidth))
+    val own = boxes.firstOrNull { it.element === element }
+    if (own != null) { return Rect(own!!.x, own!!.y, own!!.w, own!!.h) }
+    val inside : Set<HtmlNode> = setOf()
+    fun walk(n : HtmlNode) {
+      inside.add(n)
+      if (n is HtmlElement) { for (c in (n as HtmlElement).children) { walk(c) } }
+    }
+    walk(element)
+    var r : Rect? = null
+    fun add(one : Rect) { r = r == null ? one : r!!.union(one) }
+    for (b in boxes) {
+      if (b.element != null and b.element!! in inside) { add(Rect(b.x, b.y, b.w, b.h)) }
+      for (line in b.lines) {
+        for (run in line.runs) { if (run.node != null and run.node!! in inside) { add(Rect(run.x, line.y, engine.runWidth(run), line.height)) } }
+      }
+    }
+    return r
+  }
+
+  // How far each box is moved down by the scrolling, null where none is.
+  private fun shiftsOf(boxes : List<HtmlBox>) : List<int>? {
+    var out : List<int>? = null
+    for (i in 0 ..< boxes.size) {
+      val b = boxes[i]
+      if (b.fixed and scrollTop != 0) {
+        out = out ?: List<int>(boxes.size) { 0 }
+        out!![i] = scrollTop
+        continue
+      }
+      if (b.style["position"]?.trim()?.lower() != "sticky") { continue }
+      val top = CssValues.length(b.style["top"], engine.units(b.style), engine.viewportHeight)
+      if (top == null) { continue }           // without a `top` it stays put
+      // The box it is in, whose content it does not leave.
+      var j = i - 1
+      while (j >= 0 and j + boxes[j].count <= i) { j -= 1 }
+      out = out ?: List<int>(boxes.size) { 0 }
+      var room : int = int.maxValue
+      if (j >= 0) {
+        val c = boxes[j]
+        val f = engine.frameOf(c.style, engine.units(c.style), c.w)
+        room = Math.max(0, c.y + c.h - (c.plain ? 0 : f.bottom) - (b.y + b.h))
+      }
+      val by = Math.min(room, Math.max(0, scrollTop + px(top) - (b.y + out!![i])))
+      if (by != 0) { for (k in i ..< i + b.count) { out!![k] += by } }
+    }
+    return out
+  }
+  private fun shiftOf(i : int) : int => painter.shifts == null ? 0 : painter.shifts!![i]
+
   // ---- Drawing ----
 
   override fun paint(canvas : Canvas) {
     if (canvas.width <= 0) { return }
     layout(canvas.width)
     painter.hoveredGroups = groupsAt(painter.hoverX, painter.hoverY)
-    for (b in boxes) { painter.paintBox(canvas, b, 0, 0) }
+    painter.paint(canvas, boxes)
+    if (!showCoordinates) { return }
+    for (i in (0 ..< boxes.size).reversed()) {
+      if (boxes[i].grid == null or !boxes[i].contains(painter.hoverX, painter.hoverY - shiftOf(i))) { continue }
+      painter.paintCoordinates(canvas, boxes[i], boxes[i].y + shiftOf(i), scrollTop)
+      break
+    }
   }
 
   // ---- The pointer ----
@@ -98,16 +189,24 @@ class HtmlView : Content, HeightForWidth, CursorProvider {
   private fun groupsAt(x : int, y : int) : Set<int> {
     val out : Set<int> = setOf()
     if (x < 0 or laidWidth <= 0) { return out }
-    for (b in boxes) {
-      if (b.hoverGroup != 0 and b.contains(x, y)) { out.add(b.hoverGroup) }
-      for (line in b.lines) {
-        if (y < line.y or y >= line.y + line.height) { continue }
-        for (r in line.runs) {
-          if (r.hoverGroup != 0 and x >= r.x and x < r.x + engine.runWidth(r)) { out.add(r.hoverGroup) }
-        }
-      }
+    for (i in 0 ..< boxes.size) { if (boxes[i].hoverGroup != 0 and boxes[i].contains(x, y - shiftOf(i))) { out.add(boxes[i].hoverGroup) } }
+    for (i in 0 ..< boxes.size) {
+      val r = wordAt(i, x, y)
+      if (r != null and r!!.hoverGroup != 0) { out.add(r!!.hoverGroup) }
     }
     return out
+  }
+  // The word of box `i` shown at (x, y).
+  private fun wordAt(i : int, x : int, y : int) : HtmlRun? {
+    val b = boxes[i]
+    val by = y - shiftOf(i)
+    if ((b.clip != null and !b.clip!!.contains(x, by)) or (b.wordClip != null and !b.wordClip!!.contains(x, by))) { return null }
+    var found : HtmlRun? = null
+    for (line in b.lines) {
+      if (by < line.y or by >= line.y + line.height) { continue }
+      for (r in line.runs) { if (r.atom == null and !r.hidden and x >= r.x and x < r.x + engine.runWidth(r)) { found = r } }
+    }
+    return found
   }
 
   // What the pointer lights: the boxes with a :hover style it is in, and the groups.
@@ -115,25 +214,23 @@ class HtmlView : Content, HeightForWidth, CursorProvider {
     val out : List<int> = []
     if (laidWidth <= 0) { return out }
     for (i in 0 ..< boxes.size) {
-      if (boxes[i].hoverStyle != null and boxes[i].contains(painter.hoverX, painter.hoverY)) { out.add(i) }
+      if ((boxes[i].hoverStyle != null or (showCoordinates and boxes[i].grid != null)) and boxes[i].contains(painter.hoverX, painter.hoverY - shiftOf(i))) { out.add(i) }
     }
     for (g in groupsAt(painter.hoverX, painter.hoverY).toList().sorted()) { out.add(-1000000 - g) }
     return out
   }
 
-  // The href of the link at (x, y): a word of it, else the innermost link box there, whose padding is
-  // as much the link as its words.
+  // The href of the link at (x, y), of what is seen there: a word of it, else the innermost link box,
+  // whose padding is as much the link as its words. What lies over a link hides it.
   fun linkAt(x : int, y : int) : string? {
     laid()
-    for (b in boxes) {
-      for (line in b.lines) {
-        if (y < line.y or y >= line.y + line.height) { continue }
-        for (r in line.runs) {
-          if (r.href != null and x >= r.x and x < r.x + engine.runWidth(r)) { return r.href }
-        }
-      }
+    for ((i, words) in painter.at(boxes, x, y)) {
+      if (words) {
+        val r = wordAt(i, x, y)
+        if (r != null) { return r!!.href ?: boxes[i].link }
+      } else if (!engine.isHidden(boxes[i].style)) { return boxes[i].link }
     }
-    return boxes.lastOrNull { it.href != null and it.contains(x, y) }?.href
+    return null
   }
 
   override fun cursorAt(x : int, y : int) : CursorKind => linkAt(x, y) != null ? CursorKind.hand : CursorKind.default

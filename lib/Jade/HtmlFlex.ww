@@ -1,0 +1,428 @@
+// The box engine's flex containers: a row or a column of boxes that grow into the room left over and
+// shrink where there is too little, in lines where they may wrap, set along the row and across it as
+// justify-content, align-items and auto margins say. (JadeUI: JadeHtmlView.kt, its flex.)
+//
+// A column does not wrap: flex-wrap is read for a row.
+
+// What flex, grid and table layout share: the words that say where boxes go, and the gaps between them.
+internal object HtmlAlign {
+  // An alignment as "start", "end", "center", "stretch", "baseline" or a space-*: the last word of it
+  // (safe center), its names for the ends made one.
+  fun word(v : string?, otherwise : string) : string {
+    if (v == null) { return otherwise }
+    val w = CssValues.words(v!!.lower())
+    if (w.isEmpty()) { return otherwise }
+    return when (w.last()) {
+      "flex-start", "start", "self-start", "left" -> "start"
+      "flex-end", "end", "self-end", "right" -> "end"
+      "normal", "auto" -> otherwise
+      else -> w.last()
+    }
+  }
+  // An item's own alignment, else what its container says for all.
+  fun self(own : string?, all : string) : string => word(own, all)
+
+  // `n` boxes with `free` px to share: how far the first is moved, and the room between each two.
+  fun spread(how : string, free : int, n : int) : Pair<float, float> {
+    if (how == "center") { return free / 2.0 to 0.0 }
+    if (how == "end") { return free.toFloat() to 0.0 }
+    if (free <= 0 or n == 0) { return 0.0 to 0.0 }
+    if (how == "space-between" and n > 1) { return 0.0 to free / (n - 1.0) }
+    if (how == "space-around") { return free / 2.0 / n to free.toFloat() / n }
+    if (how == "space-evenly") { return free / (n + 1.0) to free / (n + 1.0) }
+    return 0.0 to 0.0
+  }
+
+  // The gaps between rows and between columns, a % of `h` and of `w`.
+  fun gaps(st : HtmlStyle, u : CssUnits, w : int?, h : int?) : Pair<int, int> {
+    val g = CssValues.words(st["gap"] ?: "")
+    val row = st["row-gap"] ?: g.firstOrNull()
+    val col = st["column-gap"] ?: g.getOrNull(1) ?: g.firstOrNull()
+    return Math.max(0, px(CssValues.length(row, u, h))) to Math.max(0, px(CssValues.length(col, u, w)))
+  }
+
+  // `total` shared by `parts`, in whole px that come to all of it.
+  fun shares(total : Number, parts : view List<float>) : List<int> {
+    var sum = 0.0
+    for (p in parts) { sum += p }
+    val out : List<int> = []
+    var run = 0.0
+    var given = 0
+    for (p in parts) {
+      run += p
+      val to = sum > 0 ? px(total * run / sum) : 0
+      out.add(to - given)
+      given = to
+    }
+    return out
+  }
+}
+
+// One item of a flex container. Along the container's main axis: its size before it grows or shrinks
+// (its basis), the least and the most it may come to, and its margins, null for auto.
+private class HtmlFlexItem(val item : HtmlItem) {
+  var grow = 0.0
+  var shrink = 1.0
+  var said : string? = null                  // flex-basis, where it is no auto
+  var basis = 0
+  var frame = 0                              // its padding and borders along the axis
+  var least = 0
+  var most : int = int.maxValue
+  var size = 0
+  var frozen = false
+  var ml : int? = 0
+  var mr : int? = 0
+  var mt : int? = 0
+  var mb : int? = 0
+  var piece : HtmlPiece? = null
+  fun held(v : int) : int => Math.max(least, Math.min(most, v))
+}
+
+internal class HtmlFlex(private val engine : HtmlLayout) {
+  static {
+    fun directionOf(st : HtmlStyle) : string {
+      val flow = CssValues.words((st["flex-flow"] ?: "").lower())
+      return st["flex-direction"]?.trim()?.lower() ?: flow.firstOrNull { it.startsWith("row") or it.startsWith("column") } ?: "row"
+    }
+  }
+  private fun wrapOf(st : HtmlStyle) : string {
+    val flow = CssValues.words((st["flex-flow"] ?: "").lower())
+    return st["flex-wrap"]?.trim()?.lower() ?: flow.firstOrNull { it.startsWith("wrap") } ?: "nowrap"
+  }
+
+  // The items laid out from (x, y) in `w` px, `specH` tall where that is known and `leastH` at least;
+  // gives where they end.
+  fun layout(el : HtmlElement, ce : CssElement, st : HtmlStyle, x : int, y : int, w : int, specH : int?, leastH : int, out : List<HtmlBox>, flow : HtmlFlow) : int {
+    val items = engine.itemsOf(el, ce, st, x, y, flow.waiting).map { itemOf(it, w) }
+    if (items.isEmpty()) { return y }
+    val end = directionOf(st).startsWith("column") ? column(items, st, x, y, w, specH, leastH) : rows(items, st, x, y, w, specH, leastH)
+    for (f in items) { f.piece!!.emit(out, flow, HtmlPlace.item) }
+    return end
+  }
+
+  private fun itemOf(it : HtmlItem, w : int) : HtmlFlexItem {
+    val f = HtmlFlexItem(it)
+    val st = it.st
+    val whole = st["flex"]?.trim()?.lower()
+    if (whole == "none") {
+      f.shrink = 0.0
+    } else if (whole == "auto") {
+      f.grow = 1.0
+    } else if (whole != null and whole != "initial") {
+      val words = CssValues.words(whole!!)
+      val numbers = words.map { w0 -> w0.toFloatOrNull() }.filter { n -> n != null }
+      f.grow = numbers.getOrNull(0) ?: 1.0
+      f.shrink = numbers.getOrNull(1) ?: 1.0
+      f.said = words.firstOrNull { w0 -> w0.toFloatOrNull() == null } ?: (numbers.size > 2 ? "0px" : "0%")
+    }
+    f.grow = Math.max(0.0, st["flex-grow"]?.trim()?.toFloatOrNull() ?: f.grow)
+    f.shrink = Math.max(0.0, st["flex-shrink"]?.trim()?.toFloatOrNull() ?: f.shrink)
+    f.said = st["flex-basis"]?.trim()?.lower() ?: f.said
+    if (f.said == "auto") { f.said = null }
+    val m = CssValues.sides(st.props, "margin", engine.units(st), w)
+    f.ml = m.left == null ? null : px(m.left)
+    f.mr = m.right == null ? null : px(m.right)
+    f.mt = m.top == null ? null : px(m.top)
+    f.mb = m.bottom == null ? null : px(m.bottom)
+    return f
+  }
+
+  // Shares `room` among items by how much each grows, or shrinks by its size, one held at its least
+  // or most taking no more and what it leaves shared again, as CSS resolves flexible lengths.
+  private fun resolve(line : List<HtmlFlexItem>, room : int, margins : (HtmlFlexItem) -> int) {
+    var hoped = 0
+    for (f in line) { hoped += f.held(f.basis) + margins(f) }
+    val growing = hoped < room
+    for (f in line) {
+      f.size = f.held(f.basis)
+      f.frozen = growing ? f.grow == 0.0 or f.basis > f.size : f.shrink == 0.0 or f.basis < f.size
+    }
+    while (true) {
+      val open = line.filter { !it.frozen }
+      if (open.isEmpty()) { return }
+      var free = room
+      for (f in line) { free -= (f.frozen ? f.size : f.basis) + margins(f) }
+      var factors = 0.0
+      for (f in open) { factors += growing ? f.grow : f.shrink }
+      var toShare : float = free.toFloat()
+      if (factors < 1.0) { toShare *= factors }              // flex-grow: 0.5 alone takes half of what is left
+      if (growing ? toShare < 0 : toShare > 0) { toShare = 0.0 }
+      val parts = HtmlAlign.shares(toShare, open.map { growing ? it.grow : it.shrink * (it.basis - it.frame) })
+      var off = 0
+      for (i in 0 ..< open.size) {
+        val f = open[i]
+        f.size = f.basis + parts[i]
+        off += f.held(f.size) - f.size
+      }
+      for (f in open) {
+        val held = f.held(f.size)
+        if (off == 0 or (off > 0 ? held > f.size : held < f.size)) {
+          f.size = held
+          f.frozen = true
+        }
+      }
+    }
+  }
+
+  // ---- A row ----
+
+  // An item's basis, least and most width as its border box's.
+  private fun measureAcross(f : HtmlFlexItem, w : int?) {
+    val it = f.item
+    val u = engine.units(it.st)
+    val fr = engine.frameOf(it.st, u, w ?: 0)
+    f.frame = fr.left + fr.right
+    val borderBox = it.st["box-sizing"]?.trim() == "border-box"
+    fun outer(v : float) : int => Math.max(f.frame, px(borderBox ? v : v + f.frame))
+    val said = CssValues.length(it.st["width"], u, w)
+    val most = CssValues.length(it.st["max-width"], u, w)
+    if (most != null) { f.most = outer(most!!) }
+    val least = CssValues.length(it.st["min-width"], u, w)
+    val (narrow, wide) = engine.contentWidths(it.el, it.ce, it.st)
+    if (least != null) {
+      f.least = outer(least!!)
+    } else if (engine.clips(it.st)) {
+      f.least = f.frame
+    } else {
+      // No narrower than its content, or than the width it says where that is less.
+      f.least = Math.min(f.most, narrow + f.frame)
+      if (said != null) { f.least = Math.min(f.least, outer(said!!)) }
+    }
+    if (engine.isTableOf(it)) { f.least = Math.max(f.least, narrow + f.frame) }      // a table is never too narrow for its content
+    f.most = Math.max(f.least, f.most)
+    val basis = f.said == "content" ? null : f.said != null ? CssValues.length(f.said, u, w) : said
+    f.basis = basis == null ? wide + f.frame : outer(basis!!)
+  }
+
+  private fun rows(items : List<HtmlFlexItem>, st : HtmlStyle, x : int, y : int, w : int, specH : int?, leastH : int) : int {
+    val (rowGap, colGap) = HtmlAlign.gaps(st, engine.units(st), w, specH)
+    val wrap = wrapOf(st)
+    val back = directionOf(st) == "row-reverse"
+    fun margins(f : HtmlFlexItem) : int => (f.ml ?: 0) + (f.mr ?: 0)
+    var lines : List<List<HtmlFlexItem>> = []
+    var used = 0
+    for (f in items) {
+      measureAcross(f, w)
+      val need = f.held(f.basis) + margins(f)
+      if (lines.isEmpty() or (wrap != "nowrap" and used + colGap + need > w)) {
+        lines.add([])
+        used = 0
+      }
+      used += (lines.last().isEmpty() ? 0 : colGap) + need
+      lines.last().add(f)
+    }
+    // Each line's items at their widths, and how tall the line is.
+    val heights : List<int> = []
+    val baselines : List<int> = []
+    val all = HtmlAlign.word(st["align-items"], "stretch")
+    for (line in lines) {
+      resolve(line, w - colGap * (line.size - 1)) { margins(it) }
+      var tall = 0
+      var above = 0                          // of the items set by their baselines
+      var below = 0
+      for (f in line) {
+        val p = engine.piece(f.item, w, st, f.size, null, specH)
+        f.piece = p
+        val outer = p.h + (f.mt ?: 0) + (f.mb ?: 0)
+        if (selfOf(f, all) == "baseline") {
+          val asc = (p.baselineOf(false) ?: p.h) + (f.mt ?: 0)
+          above = Math.max(above, asc)
+          below = Math.max(below, outer - asc)
+        } else { tall = Math.max(tall, outer) }
+      }
+      heights.add(Math.max(tall, above + below))
+      baselines.add(above)
+    }
+    val room = specH ?: leastH
+    var total = rowGap * (lines.size - 1)
+    for (h in heights) { total += h }
+    var lead = 0.0
+    var between = 0.0
+    if (wrap == "nowrap") {
+      heights[0] = specH ?: Math.max(heights[0], leastH)
+    } else if (specH != null or room > total) {
+      // Lines that leave room below them share it, or are set in it.
+      var how = HtmlAlign.word(st["align-content"], "stretch")
+      if (wrap == "wrap-reverse") { how = how == "start" ? "end" : (how == "end" ? "start" : how) }
+      if (how == "stretch") {
+        if (room > total) {
+          val more = HtmlAlign.shares(room - total, lines.map { 1.0 })
+          for (i in 0 ..< heights.size) { heights[i] += more[i] }
+        }
+      } else {
+        val (a, b) = HtmlAlign.spread(how, room - total, lines.size)
+        lead = a
+        between = b
+      }
+    }
+    val order = (0 ..< lines.size).toList()
+    val downwards = wrap == "wrap-reverse" ? order.reversed() : order
+    var cy = y + lead
+    for (i in downwards) {
+      setAcross(lines[i], st, x, px(cy), w, colGap, heights[i], baselines[i], back, all, specH, wrap == "wrap-reverse")
+      cy += heights[i] + rowGap + between
+    }
+    return specH == null ? px(cy - rowGap - between) : y + total
+  }
+  private fun selfOf(f : HtmlFlexItem, all : string) : string => f.mt == null or f.mb == null ? "start" : HtmlAlign.self(f.item.st["align-self"], all)
+
+  // A line's items put along it and across it, a line `h` tall from `cy`.
+  private fun setAcross(line : List<HtmlFlexItem>, st : HtmlStyle, x : int, cy : int, w : int, colGap : int, h : int, baseline : int, back : bool, all : string, specH : int?, up : bool) {
+    var free = w - colGap * (line.size - 1)
+    var autos = 0
+    for (f in line) {
+      free -= f.size + (f.ml ?: 0) + (f.mr ?: 0)
+      autos += (f.ml == null ? 1 : 0) + (f.mr == null ? 1 : 0)
+    }
+    var lead = 0.0
+    var between = 0.0
+    var each = 0.0
+    if (autos > 0 and free > 0) {
+      each = free.toFloat() / autos                    // auto margins take all there is, before justify-content
+    } else {
+      var how = HtmlAlign.word(st["justify-content"], "start")
+      if (back) { how = turned(st["justify-content"], how) }
+      val (a, b) = HtmlAlign.spread(how, free, line.size)
+      lead = a
+      between = b
+    }
+    var cx = x + lead
+    for (f in back ? line.reversed() : line) {
+      var p = f.piece!!
+      val mt = f.mt ?: 0
+      val mb = f.mb ?: 0
+      var self = selfOf(f, all)
+      if (up and f.mt != null and f.mb != null) { self = self == "start" or self == "stretch" and !engine.isAuto(f.item.st, "height") ? "end" : (self == "end" ? "start" : self) }
+      if (self == "stretch" and engine.isAuto(f.item.st, "height")) {
+        p = engine.stretched(p, engine.heldHeight(f.item.st, h - mt - mb, specH), w, st)
+        f.piece = p
+      }
+      val spare = h - p.h - mt - mb
+      var at = cy + mt
+      if (f.mt == null) {
+        at += f.mb == null ? Math.max(0, spare) / 2 : Math.max(0, spare)
+      } else if (self == "center") {
+        at += spare / 2
+      } else if (self == "end") {
+        at += spare
+      } else if (self == "baseline") { at = cy + baseline - (p.baselineOf(false) ?: p.h) }
+      cx += f.ml ?: each
+      p.moveTo(px(cx), at)
+      cx += f.size + (f.mr ?: each) + colGap + between
+    }
+  }
+  // justify-content in a row that runs backwards: its start is at the right, but left and right stay.
+  private fun turned(said : string?, how : string) : string {
+    val last = CssValues.words((said ?: "").lower()).lastOrNull()
+    if (last == "left" or last == "right" or last == "start" or last == "end") { return how }
+    return how == "end" ? "start" : (how == "start" ? "end" : how)
+  }
+
+  // ---- A column ----
+
+  private fun column(items : List<HtmlFlexItem>, st : HtmlStyle, x : int, y : int, w : int, specH : int?, leastH : int) : int {
+    val (gap, colGap) = HtmlAlign.gaps(st, engine.units(st), w, specH)
+    val back = directionOf(st) == "column-reverse"
+    val all = HtmlAlign.word(st["align-items"], "stretch")
+    fun margins(f : HtmlFlexItem) : int => (f.mt ?: 0) + (f.mb ?: 0)
+    var natural = gap * (items.size - 1)
+    for (f in items) {
+      val it = f.item
+      val self = f.ml == null or f.mr == null ? "start" : HtmlAlign.self(it.st["align-self"], all)
+      val room = w - (f.ml ?: 0) - (f.mr ?: 0)
+      val p = engine.piece(it, w, st, engine.itemWidth(it, room, w, self == "stretch"), null, specH)
+      f.piece = p
+      val spare = room - p.w
+      var at = x + (f.ml ?: 0)
+      if (f.ml == null) {
+        at += f.mr == null ? Math.max(0, spare) / 2 : Math.max(0, spare)
+      } else if (self == "center") {
+        at += spare / 2
+      } else if (self == "end") { at += spare }
+      p.moveTo(at, p.y)
+      // Its basis, least and most height as its border box's.
+      val u = engine.units(it.st)
+      val fr = engine.frameOf(it.st, u, w)
+      f.frame = fr.top + fr.bottom
+      val basis = f.said == null ? null : CssValues.length(f.said, u, specH)
+      f.basis = f.said == "content" or (f.said != null and basis == null) ? p.boxes[0].natural
+                : basis == null ? p.h : Math.max(f.frame, px(it.st["box-sizing"]?.trim() == "border-box" ? basis!! : basis!! + f.frame))
+      f.most = engine.heldHeight(it.st, int.maxValue / 2, specH)
+      f.least = CssValues.length(it.st["min-height"], u, specH) != null ? engine.heldHeight(it.st, 0, specH)
+                : engine.clips(it.st) ? f.frame : Math.min(f.most, Math.min(p.h, p.boxes[0].natural))
+      natural += f.held(f.basis) + margins(f)
+    }
+    val room = specH ?: Math.max(natural, leastH)
+    resolve(items, room - gap * (items.size - 1)) { margins(it) }
+    for (f in items) { f.piece = engine.stretched(f.piece!!, f.size, w, st, null, specH != null) }
+    var free = room - gap * (items.size - 1)
+    var autos = 0
+    for (f in items) {
+      free -= f.piece!!.h + margins(f)
+      autos += (f.mt == null ? 1 : 0) + (f.mb == null ? 1 : 0)
+    }
+    var lead = 0.0
+    var between = 0.0
+    var each = 0.0
+    if (autos > 0 and free > 0) {
+      each = free.toFloat() / autos
+    } else {
+      var how = HtmlAlign.word(st["justify-content"], "start")
+      if (back) { how = turned(st["justify-content"], how) }
+      val (a, b) = HtmlAlign.spread(how, free, items.size)
+      lead = a
+      between = b
+    }
+    var cy = y + lead
+    var end = y
+    for (f in back ? items.reversed() : items) {
+      val p = f.piece!!
+      cy += f.mt ?: each
+      p.moveTo(p.x, px(cy))
+      cy += p.h + (f.mb ?: each)
+      end = Math.max(end, px(cy))
+      cy += gap + between
+    }
+    return y + (specH == null ? Math.max(end - y, room) : natural)      // where its content ends, were its height not said
+  }
+
+  // ---- Widths ----
+
+  fun widths(el : HtmlElement, ce : CssElement, st : HtmlStyle) : Pair<int, int> {
+    val items = engine.itemsOf(el, ce, st, 0, 0, null)
+    val (rowGap, colGap) = HtmlAlign.gaps(st, engine.units(st), null, null)
+    val isColumn = directionOf(st).startsWith("column")
+    val wrap = !isColumn and wrapOf(st) != "nowrap"
+    var least = 0
+    var most = 0
+    for (it in items) {
+      var (a, b) = engine.table.apart { engine.outerWidths(it) }
+      if (!isColumn) {
+        // One that does not grow is no wider than its basis, and one that does not shrink no narrower.
+        val f = itemOf(it, 0)
+        if (f.said != null and CssValues.length(f.said, engine.units(it.st)) != null) {
+          engine.table.apart { measureAcross(f, null) }
+          val outer = f.held(f.basis) + (f.ml ?: 0) + (f.mr ?: 0)
+          if (f.grow == 0.0) {
+            if (!wrap) { a = Math.min(a, outer) }
+            b = Math.min(b, outer)
+          }
+          if (f.shrink == 0.0) {
+            a = Math.max(a, outer)
+            b = Math.max(b, outer)
+          }
+        }
+        most += b
+        if (wrap) { least = Math.max(least, a) } else { least += a }
+      } else {
+        least = Math.max(least, a)
+        most = Math.max(most, b)
+      }
+    }
+    if (!isColumn and items.isNotEmpty()) {
+      most += colGap * (items.size - 1)
+      if (!wrap) { least += colGap * (items.size - 1) }
+    }
+    return least to most
+  }
+}

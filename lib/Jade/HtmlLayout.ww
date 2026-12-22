@@ -8,8 +8,12 @@
 // between them collapsing to the larger and a first or last child's passing through a parent with
 // nothing in the way; the words between blocks are laid in lines, broken where a word no longer fits.
 // A text's words are measured from one measure of the whole text (its offsets), not each alone.
-// Floats, inline blocks, flex, grid, tables and positioning come in the next step of the plan; until
-// then such an element is laid out as a block, or its words as words.
+//
+// Lines flow beside floats. A flex row's or a grid's items (HtmlFlex, HtmlGrid), a table's cells
+// (HtmlTable), a float and an inline block are each laid out apart, as an HtmlPiece, and then moved to
+// where they go: laid out again where the height they come to changes what is in them. An absolutely
+// positioned box waits for the box it is placed in to be laid out. How wide a box would be by its
+// content (widths) is worked out from its words and boxes without laying them out.
 
 internal const htmlDefaultPx = 15.0                  // text's size where the page sets none: Snips' prose
 internal val htmlDefaultInk = Color(0x22, 0x26, 0x2A)
@@ -21,11 +25,25 @@ internal class HtmlStyle(val props : Map<string, string>) {
   internal var look : HtmlLook? = null
   internal var box : HtmlInlineBox? = null
   internal var boxRead = false
+  internal var stack : HtmlStack? = null
+  // Of a box, whose vertical-align says where it goes, and does not lift the words in it.
+  internal var isBlock = false
 }
+
+// What a style says of when its box is drawn and how: whether it is positioned, its z-index, whether all in it is
+// drawn together with it (`whole`), and how much it is seen through and blurred.
+internal value HtmlStack(val positioned : bool, val z : int?, val whole : bool, val opacity : float, val blur : float, val backdrop : float) {
+  val aside : bool
+    get() => opacity < 1.0 or blur > 0
+}
+
+// How a box came to be among those of what it is in: a block below the last, a float, one drawn by
+// itself on a line, or an item of a flex row or a grid, which a z-index raises too.
+internal enum HtmlPlace { block, float, atom, item }
 
 // What a style gives its text, read from it once: a long text has thousands of words.
 internal class HtmlLook(val font : Font, val color : Color, val tracking : int, val lineHeight : int, val shadows : List<CssShadow>,
-                        val emphasis : string?, val emphasisColor : Color?, val rise : int, val transform : string?, val whiteSpace : string)
+                        val emphasis : string?, val emphasisColor : Color?, val rise : int, val transform : string?, val whiteSpace : string, val hidden : bool)
 
 // An inline element's box, a code chip or a key: drawn round its text on each line it reaches. Its
 // side padding, border and margin are room before its first character and after its last; its
@@ -50,12 +68,32 @@ internal value HtmlDeco(val boxes : List<HtmlInlineBox> = [], val underline : Co
 internal class HtmlRun(val text : string, var x : int, val font : Font, val color : Color, val href : string? = null,
                        val hoverColor : Color? = null, val hoverBg : Color? = null, val tracking : int = 0, val node : HtmlText? = null,
                        val startInNode : int = 0, val spaceBefore : bool = true, val lineHeight : int = 0, var deco : HtmlDeco? = null,
-                       val hoverGroup : int = 0, val rise : int = 0, val isBreak : bool = false) {
+                       val hoverGroup : int = 0, val rise : int = 0, val isBreak : bool = false, val hidden : bool = false, val atom : HtmlAtom? = null) {
+  fun copy() : HtmlRun {
+    val r = HtmlRun(text, x, font, color, href, hoverColor, hoverBg, tracking, node, startInNode, spaceBefore, lineHeight, deco, hoverGroup, rise, isBreak, hidden, atom)
+    r.textWidth = textWidth
+    r.lead = lead
+    r.trail = trail
+    r.opens = opens
+    r.closes = closes
+    return r
+  }
   var textWidth = -1                    // its characters' width, once measured
   var lead = 0                          // the room its inline boxes take before and after its text
   var trail = 0
   var opens : List<HtmlInlineBox> = []  // the inline boxes whose first text it is, outermost first
   var closes : List<HtmlInlineBox> = [] // and whose last, innermost first
+}
+
+// A box met among words, laid out by itself. Its `kind`: "line", one thing on the line, an
+// inline-block; "left" or "right", a float; "out", absolutely positioned; "block", a block in an
+// inline element (a link round a card), which has lines above and below it but none beside.
+internal class HtmlAtom(val item : HtmlItem, val parent : HtmlStyle, val kind : string, val link : HtmlLink) {
+  var piece : HtmlPiece? = null
+  var width = 0                          // its margin box
+  var height = 0
+  var baseline = 0                       // from its top to where it sits on the line
+  var align = "baseline"
 }
 
 // A line: `ascent` is from its top to the baseline its runs share.
@@ -65,14 +103,163 @@ internal class HtmlLine(val runs : List<HtmlRun>, var y : int, val height : int,
 internal class HtmlMarker(val text : string, var x : int, var baseline : int, val font : Font, val color : Color)
 
 // A box laid out: its border box, its lines, and what draws or follows it.
-internal class HtmlBox(val style : HtmlStyle, var x : int, var y : int, val w : int, val h : int, val lines : List<HtmlLine>,
+internal class HtmlBox(val style : HtmlStyle, var x : int, var y : int, val w : int, var h : int, val lines : List<HtmlLine>,
                        val hoverStyle : HtmlStyle? = null, val fontPx : float = htmlDefaultPx, val marker : HtmlMarker? = null,
                        val href : string? = null, val hoverGroup : int = 0, val element : HtmlElement? = null) {
-  view fun contains(px : int, py : int) : bool => px >= x and px < x + w and py >= y and py < y + h
+  // What the boxes it is in leave to be seen of it (their overflow), and of its own words: all where null.
+  var clip : Rect? = null
+  var wordClip : Rect? = null
+  // Those of them whose corners are rounded.
+  var rounds : List<HtmlRound>? = null
+  // It stays in the window as the page is scrolled (position: fixed).
+  var fixed = false
+  // How many boxes it is with those in it, which follow it.
+  var count = 1
+  var place = HtmlPlace.block
+  // The link it is in, or is.
+  var link : string? = null
+  // Drawn without borders: a table's row, and a table whose cells share theirs.
+  var plain = false
+  // Where its background is drawn, from its corner: a table's row has one only where its cells are.
+  var parts : List<Rect>? = null
+  // Its height if its content alone said it.
+  var natural = 0
+  // How many of those boxes are in its flow: the others are placed in it (position: absolute).
+  var flowing = 1
+  // Of a table: where its columns and rows are.
+  var grid : HtmlTableGrid? = null
+  fun copy() : HtmlBox {
+    val m = marker == null ? null : HtmlMarker(marker!!.text, marker!!.x, marker!!.baseline, marker!!.font, marker!!.color)
+    val b = HtmlBox(style, x, y, w, h, lines.map { line -> HtmlLine(line.runs.map { r -> r.copy() }, line.y, line.height, line.ascent) },
+                    hoverStyle, fontPx, m, href, hoverGroup, element)
+    b.clip = clip
+    b.wordClip = wordClip
+    b.rounds = rounds
+    b.fixed = fixed
+    b.count = count
+    b.place = place
+    b.link = link
+    b.plain = plain
+    b.parts = parts
+    b.natural = natural
+    b.flowing = flowing
+    b.grid = grid
+    return b
+  }
+  view fun contains(px : int, py : int) : bool => px >= x and px < x + w and py >= y and py < y + h and (clip == null or clip!!.contains(px, py))
+}
+
+// A box whose rounded corners what is in it must not be drawn past.
+internal value HtmlRound(val x : int, val y : int, val w : int, val h : int, val radius : int)
+
+// An element to be laid out as a box by what it is in: a flex row's, a grid's, a line's.
+internal class HtmlItem(val el : HtmlElement, val ce : CssElement, val st : HtmlStyle)
+
+// Where a float is, its margin box: what lines flow round.
+internal class HtmlFloat(val x : int, val y : int, val w : int, val h : int, val left : bool)
+
+// An absolutely positioned box, waiting for the box it is placed in: where it would have been, and
+// the style of what it is in; of a flex container or a grid, which would centre it, the `area` too.
+internal class HtmlWaiting(val item : HtmlItem, var x : int, var y : int, val container : HtmlStyle) {
+  var area : Rect? = null
+  // Where the `grid` it is placed in has the lines that it says it is between.
+  var grid : HtmlStyle? = null
+  var across : Pair<int?, int?> = null to null
+  var down : Pair<int?, int?> = null to null
+  fun copy() : HtmlWaiting {
+    val w = HtmlWaiting(item, x, y, container)
+    w.area = area
+    w.grid = grid
+    w.across = across
+    w.down = down
+    return w
+  }
+  fun move(dx : int, dy : int) {
+    x += dx
+    y += dy
+    fun by(at : int?, d : int) : int? => at == null ? null : at!! + d
+    across = by(across.first, dx) to by(across.second, dx)
+    down = by(down.first, dy) to by(down.second, dy)
+    if (area != null) { area = Rect(area!!.x + dx, area!!.y + dy, area!!.width, area!!.height) }
+  }
+}
+
+// What a box's descendants are given: where their absolutely positioned ones wait, the floats their
+// lines flow round (of the same formatting context), and for a subgrid its parent's tracks.
+internal class HtmlFlow(val waiting : List<HtmlWaiting>, val floats : List<HtmlFloat>, val subCols : List<int>? = null, val subColGap : int = 0,
+                        val subRows : HtmlSubRows? = null)
+
+// The rows a row subgrid takes from its parent: the `count` it spans and their gap. Laid out once it
+// says in `measured` what each needs; its parent makes its rows to hold every item's, then lays it out
+// again with `forced`, the heights they came to, and so rows line up across subgrids.
+internal class HtmlSubRows(val count : int, val gap : int, val forced : List<int>? = null) {
+  val measured : List<int> = List<int>(count) { 0 }
+}
+
+// A box and all in it laid out apart from the rest, to be moved to where it goes.
+internal class HtmlPiece(val item : HtmlItem, val boxes : List<HtmlBox>, val waiting : List<HtmlWaiting>, val before : CssCounters) {
+  var x = 0
+  var y = 0
+  var w = 0
+  var h = 0
+  fun moveTo(nx : int, ny : int) {
+    val dx = nx - x
+    val dy = ny - y
+    if (dx == 0 and dy == 0) { return }
+    moveBoxes(boxes, 0, boxes.size, dx, dy)
+    for (p in waiting) { p.move(dx, dy) }
+    x = nx
+    y = ny
+  }
+  fun copy() : HtmlPiece {
+    val p = HtmlPiece(item, boxes.map { it.copy() }, waiting.map { it.copy() }, before)
+    p.x = x
+    p.y = y
+    p.w = w
+    p.h = h
+    return p
+  }
+  // Its border box as tall as `to`, all in it as it is.
+  fun stretch(to : int) {
+    h = to
+    if (boxes.isNotEmpty()) { boxes[0].h = to }
+  }
+  // What is in it moved down in it, all but what is placed in it.
+  fun sink(by : int) {
+    if (by == 0 or boxes.isEmpty()) { return }
+    val b = boxes[0]
+    moveBoxes(boxes, 1, b.flowing, 0, by)
+    for (line in b.lines) { line.y += by }
+    for (p in waiting) { p.move(0, by) }
+  }
+  fun emit(out : List<HtmlBox>, flow : HtmlFlow, place : HtmlPlace = HtmlPlace.block) {
+    if (boxes.isNotEmpty()) { boxes[0].place = place }
+    out.addAll(boxes)
+    flow.waiting.addAll(waiting)
+  }
+  // From its top to the baseline of its first line, or of its last; null where it has none.
+  fun baselineOf(last : bool) : int? {
+    var best : HtmlLine? = null
+    for (b in boxes) {
+      for (line in b.lines) {
+        if (line.runs.isEmpty()) { continue }
+        if (best == null or (last ? line.y > best!!.y : line.y < best!!.y)) { best = line }
+      }
+    }
+    return best == null ? null : best!!.y + best!!.ascent - y
+  }
+}
+
+// The sizes a box was laid out apart by, and what came of it: a row in a row in a row is measured
+// and then stretched, and what is in it would be laid out twice for each row it is in, twelve deep
+// some thousands of times. Asked for a second time `piece` is kept, and what is given is a copy.
+internal class HtmlKept(val cbW : int, val fixedW : int?, val fixedH : int?, val cbH : int?, val apart : bool, val before : CssCounters) {
+  var piece : HtmlPiece? = null
+  var after : CssCounters? = null
 }
 
 // The link a block-level <a> being laid out gives the text in it.
-private class HtmlLink(val href : string?, val hoverColor : Color?, val hoverBg : Color?, val group : int)
+internal class HtmlLink(val href : string?, val hoverColor : Color?, val hoverBg : Color?, val group : int)
 
 internal class HtmlLayout {
   var root : HtmlElement
@@ -82,8 +269,6 @@ internal class HtmlLayout {
   val targetId : string?
   val ancestors : view List<CssElement>
   val counterStart : view Map<string, int>
-  // Laid out as for a width found by measuring: lines are not broken or aligned.
-  var measuring = false
   // What `rem` is measured by: the page's <html> font-size, else 16px.
   val rootPx : float
 
@@ -96,8 +281,20 @@ internal class HtmlLayout {
   private val styleCache : Map<HtmlElement, HtmlStyle> = {:}
   private val hoverCache : Map<HtmlElement, HtmlStyle> = {:}
   private val elemMemo : Map<HtmlElement, CssElement> = {:}
-  private val beforeGen : Map<HtmlElement, HtmlElement> = {:}
-  private val afterGen : Map<HtmlElement, HtmlElement> = {:}
+  private val beforeGen : Map<HtmlElement, HtmlElement?> = {:}
+  private val afterGen : Map<HtmlElement, HtmlElement?> = {:}
+  private val hosts : Map<HtmlElement, HtmlElement> = {:}
+  private val anons : Map<HtmlText, HtmlItem> = {:}
+  private val madeTables : Map<HtmlElement, HtmlElement> = {:}
+  // How wide each box would be by its content, once worked out in this layout: the narrowest and widest.
+  private val widthsOf : Map<HtmlElement, Pair<int, int>> = {:}
+  // The same as a table's cell measures what is in it, where a column of 20% asks for no more than its content.
+  private val widthsInCells : Map<HtmlElement, Pair<int, int>> = {:}
+  // What was laid out apart in this layout, by the sizes it was given.
+  private val kept : Map<HtmlElement, List<HtmlKept>> = {:}
+  private val flex : HtmlFlex
+  private val grid : HtmlGrid
+  val table : HtmlTable
   private var counters = CssCounters()
   private var link = HtmlLink(null, null, null, 0)
   private var groupSeq = 0
@@ -108,6 +305,9 @@ internal class HtmlLayout {
            counterStart : view Map<string, int> = {:}) {
     this.root = root
     this.sheet = sheet
+    flex = HtmlFlex(this)
+    grid = HtmlGrid(this)
+    table = HtmlTable(this)
     this.viewportWidth = viewportWidth
     this.targetId = targetId
     this.ancestors = ancestors
@@ -156,7 +356,8 @@ internal class HtmlLayout {
   }
 
   private fun computeStyle(el : HtmlElement, ce : CssElement, parent : HtmlStyle, hovered : bool) : HtmlStyle {
-    var defaults : view Map<string, string> = htmlUa[el.tag] ?: noDefaults
+    var defaults : view Map<string, string> = HtmlTable.hints(ce, htmlUa[el.tag] ?: noDefaults)
+    if ("hidden" in el.attributes.keys) { defaults = defaults.toMap() + ("display" to "none") }
     val fontColor = el.tag == "font" ? el.attributes["color"] : null
     if ((el.tag == "a" and el.attributes["href"] != null) or fontColor != null) {
       val more = defaults.toMap()
@@ -208,13 +409,12 @@ internal class HtmlLayout {
   fun displayOf(el : HtmlElement, st : HtmlStyle) : string {
     val d = st["display"]
     if (d != null) { return d!!.trim().lower().substringBefore(" ") }
-    if (el.tag in inlineTags) { return "inline" }
-    if (el.tag == "li") { return "list-item" }
-    return el.tag == "table" ? "table" : "block"
+    if (el.tag in inlineTags or el.tag.startsWith("::")) { return "inline" }
+    return tagDisplays[el.tag] ?: "block"
   }
 
   // An element's children as layout and selectors see them: a fragment among them stands for its own.
-  private fun flat(el : HtmlElement) : view List<HtmlNode> {
+  fun flat(el : HtmlElement) : view List<HtmlNode> {
     if (!el.children.any { it is HtmlElement and (it as HtmlElement).tag == Html.fragment }) { return el.children }
     val out : List<HtmlNode> = []
     fun add(e : HtmlElement) {
@@ -225,14 +425,14 @@ internal class HtmlLayout {
     add(el)
     return out
   }
-  private fun elementsOf(nodes : view List<HtmlNode>) : List<HtmlElement> {
+  fun elementsOf(nodes : view List<HtmlNode>) : List<HtmlElement> {
     val out : List<HtmlElement> = []
     for (n in nodes) { if (n is HtmlElement and !(n as HtmlElement).tag.startsWith("::")) { out.add(n as HtmlElement) } }
     return out
   }
 
   // One CssElement for each element, so that the one before a sibling (+ and ~) is the very one made for it.
-  private fun elemOf(n : HtmlElement, parent : CssElement, siblings : view List<HtmlElement>) : CssElement {
+  fun elemOf(n : HtmlElement, parent : CssElement, siblings : view List<HtmlElement>) : CssElement {
     val had = elemMemo[n]
     if (had != null and had!!.parent === parent) { return had!! }
     var at = -1
@@ -281,78 +481,102 @@ internal class HtmlLayout {
     counters = CssCounters(counterStart)
     groupSeq = 0
     link = HtmlLink(null, null, null, 0)
-    if (root.tag == "body") { return layoutBody(width, out) }
-    if (root.tag == Html.fragment) { return layoutFragment(width, out) }
-    val ce = CssElement(root.tag, root.id, root.classes(), rootParent, root.attributes)
-    ce.target = root.id != null and root.id == targetId
-    val st = styleOf(root, ce, rootParentStyle)
-    if (displayOf(root, st) == "none") { return 0 }
-    // Its own margins above and below, and those of its children that pass through it, are left to
-    // the document round it, which spaces its blocks by their margins already.
-    val r = layoutBox(root, ce, st, 0, 0, width, out, rootParentStyle, true)
-    return r.y + r.height
+    kept.clear()
+    table.begin()
+    widthsOf.clear()
+    widthsInCells.clear()
+    val flow = HtmlFlow([], [])
+    var bottom = 0
+    if (root.tag == "body") {
+      bottom = layoutBody(width, out, flow)
+    } else if (root.tag == Html.fragment) {
+      bottom = layoutFragment(width, out, flow)
+    } else {
+      val ce = CssElement(root.tag, root.id, root.classes(), rootParent, root.attributes)
+      ce.target = root.id != null and root.id == targetId
+      val st = styleOf(root, ce, rootParentStyle)
+      if (displayOf(root, st) == "none") { return 0 }
+      // Its own margins above and below, and those of its children that pass through it, are left to
+      // the document round it, which spaces its blocks by their margins already.
+      val r = layoutBox(root, ce, st, 0, 0, width, out, rootParentStyle, flow, true)
+      bottom = r.y + r.height
+    }
+    for (f in flow.floats) { bottom = Math.max(bottom, f.y + f.h) }          // the page holds its floats
+    // What is placed in no box of the page is placed in the window, where it is a page of its own.
+    val window = viewportHeight ?: bottom
+    var fixed = placeWaiting(flow.waiting, Rect(0, 0, width, root.tag == "body" ? window : bottom), out)
+    // A fixed box is placed in the window: here at the top of the page, as before it is scrolled.
+    val from = out.size
+    while (fixed.isNotEmpty()) { fixed = placeWaiting(fixed, Rect(0, 0, width, window), out, null, true) }
+    for (i in from ..< out.size) { out[i].fixed = true }
+    if (out.isNotEmpty()) { out[0].count = out.size }          // those too are drawn in the page's order
+    return bottom
   }
 
   // A <body> root: styled as the page's, with a browser's 8px margin unless the page sets one, and
   // its margins laid out, collapsed with its first and last children's.
-  private fun layoutBody(width : int, out : List<HtmlBox>) : int {
+  private fun layoutBody(width : int, out : List<HtmlBox>, flow : HtmlFlow) : int {
     val st = styleOf(root, bodyElem, htmlStyle)
     if (displayOf(root, st) == "none") { return 0 }
     val top = topMargin(root, bodyElem, st, width)
-    val r = layoutBox(root, bodyElem, st, 0, top, width, out, htmlStyle, true, viewportHeight)
+    val r = layoutBox(root, bodyElem, st, 0, top, width, out, htmlStyle, flow, true, viewportHeight)
     val mb = px(CssValues.sides(st.props, "margin", units(st), width).bottom)
-    return r.y + r.height + Math.max(mb, lastEscaped)
+    return r.y + r.height + collapsed(mb, lastEscaped)
   }
 
   // A fragment root: its children laid out as those of the element round the box, which is no box here.
-  private fun layoutFragment(width : int, out : List<HtmlBox>) : int {
+  private fun layoutFragment(width : int, out : List<HtmlBox>, flow : HtmlFlow) : int {
     val lines : List<HtmlLine> = []
     val slot = out.size
-    val (bottom, trailing) = layoutFlow(root, rootParent, rootParentStyle, 0, 0, width, out, lines)
-    if (lines.isNotEmpty()) {
-      val inherited : Map<string, string> = {:}
-      for ((k, v) in rootParentStyle.props) { if (Css.isInherited(k)) { inherited[k] = v } }
-      out.add(slot, HtmlBox(HtmlStyle(inherited), 0, 0, width, bottom, lines, fontPx = fontPx(rootParentStyle)))
-    }
+    val (bottom, trailing) = layoutFlow(root, rootParent, rootParentStyle, 0, 0, width, out, lines, flow)
+    out.add(slot, HtmlBox(inheritedStyle(rootParentStyle), 0, 0, width, bottom, lines, fontPx = fontPx(rootParentStyle)))
     return bottom
+  }
+  private fun inheritedStyle(st : HtmlStyle) : HtmlStyle {
+    val inherited : Map<string, string> = {:}
+    for ((k, v) in st.props) { if (Css.isInherited(k)) { inherited[k] = v } }
+    return HtmlStyle(inherited)
   }
 
   // `el` as a block whose border box begins at `top`, in a containing block from `cbX`, `cbW` wide
   // (its own side margins inside that). `inFlow`: placed by a block flow, which collapses margins.
-  // `cbH`: the containing block's height where it is known, what height: 50% is half of. Gives the
-  // border box, before a position: relative moves what is drawn.
+  // `cbH`: the containing block's height where it is known, what height: 50% is half of. `fixedW` and
+  // `fixedH` are a size it is given, its border box's, by a flex row or a grid. Gives the border box,
+  // before a position: relative moves what is drawn; a table's with its captions.
   fun layoutBox(el : HtmlElement, ce : CssElement, st : HtmlStyle, cbX : int, top : int, cbW : int, out : List<HtmlBox>,
-                parentStyle : HtmlStyle, inFlow : bool = false, cbH : int? = null, fixedW : int? = null, fixedH : int? = null) : Rect {
+                parentStyle : HtmlStyle, flow : HtmlFlow, inFlow : bool = false, cbH : int? = null, fixedW : int? = null, fixedH : int? = null) : Rect {
     val u = units(st)
-    counters.enter(st.props)
+    if (el.tag.startsWith("::")) { fill(el) } else { counters.enter(st.props) }
     counters.open()
+    st.isBlock = true
     val m = CssValues.sides(st.props, "margin", u, cbW)
-    val ps = CssValues.sides(st.props, "padding", u, cbW)
-    val pt = px(ps.top)
-    val pr = px(ps.right)
-    val pb = px(ps.bottom)
-    val pl = px(ps.left)
-    val bt = borderWidth(st, "top", u)
-    val br = borderWidth(st, "right", u)
-    val bb = borderWidth(st, "bottom", u)
-    val bl = borderWidth(st, "left", u)
     val borderBox = st["box-sizing"]?.trim() == "border-box"
-    val hFrame = pl + pr + bl + br
-    val vFrame = pt + pb + bt + bb
     val ml = px(m.left)
     val mr = px(m.right)
+    val display = displayOf(el, st)
+    val isTable = display == "table" or display == "inline-table"
+    val f = isTable ? tableFrame(st, u, cbW) : frameOf(st, u, cbW)
+    val hFrame = f.left + f.right
+    val vFrame = f.top + f.bottom
     fun outerW(v : float) : int => px(borderBox ? v : v + hFrame)
     fun outerH(v : float) : int => px(borderBox ? v : v + vFrame)
     var w = 0
     if (fixedW != null) {
-      w = fixedW!!
+      w = isTable ? Math.max(fixedW!!, contentWidths(el, ce, st).first + hFrame) : fixedW!!
     } else {
       val said = CssValues.length(st["width"], u, cbW)
-      w = said == null ? cbW - ml - mr : outerW(said!!)
+      if (isTable) {
+        // A table is as wide as its content wants, up to the room there is, and never too narrow for it.
+        val most = table.whole { widths(el, ce, st).second }
+        w = said == null ? Math.min(most, cbW - ml - mr) : px(said!!)
+      } else if (said == null and (st["width"] ?: "").trim().lower() in byContent) {
+        w = fitted(HtmlItem(el, ce, st), cbW - ml - mr, cbW)!!
+      } else { w = said == null ? cbW - ml - mr : outerW(said!!) }
       val most = CssValues.length(st["max-width"], u, cbW)
       if (most != null) { w = Math.min(w, outerW(most!!)) }
       val least = CssValues.length(st["min-width"], u, cbW)
       if (least != null) { w = Math.max(w, outerW(least!!)) }
+      if (isTable) { w = Math.max(w, contentWidths(el, ce, st).first + hFrame) }
     }
     w = Math.max(w, hFrame)
     var left = cbX + ml
@@ -361,18 +585,42 @@ internal class HtmlLayout {
       val free = cbW - ml - mr - w
       if (free > 0 and m.left == null) { left = cbX + (m.right == null ? free / 2 : free) }
     }
-    val contentX = left + bl + pl
-    val contentW = Math.max(1, w - hFrame)
-    val contentTop = top + bt + pt
+    val contentX = left + f.left
+    val contentW = Math.max(0, w - hFrame)
+    val contentTop = top + f.top
     var specH : int? = null
     if (fixedH != null) {
-      specH = fixedH!! - vFrame
+      specH = Math.max(0, fixedH!! - vFrame)
     } else {
       val said = CssValues.length(st["height"], u, cbH)
-      if (said != null) { specH = outerH(said!!) - vFrame }
+      if (said != null) { specH = Math.max(0, outerH(said!!) - vFrame) }
+    }
+    val saidLeast = CssValues.length(st["min-height"], u, cbH)
+    var leastH = saidLeast == null ? 0 : Math.max(0, outerH(saidLeast!!) - vFrame)
+    val ratio = ratioOf(st)
+    if (ratio != null and specH == null and isAuto(st, "height")) {
+      leastH = Math.max(leastH, borderBox ? px(w / ratio!!) - vFrame : px(contentW / ratio!!))
+    }
+    // A cell's height is the least it has; made as tall as its row, a % of that is one only where it, or its table (`cbH`), says a height.
+    if (display == "table-cell" and (fixedH == null or (cbH == null and CssValues.length(st["height"], u) == null))) {
+      leastH = Math.max(leastH, specH ?: 0)
+      specH = null
+    }
+    if (specH != null and fixedH == null) {                  // so that a % of it, or its rows, are of what it comes to
+      val saidMost = CssValues.length(st["max-height"], u, cbH)
+      if (saidMost != null) { specH = Math.min(specH!!, Math.max(0, outerH(saidMost!!) - vFrame)) }
+      specH = Math.max(specH!!, leastH)
     }
     val slot = out.size
-    val display = displayOf(el, st)
+    // The boxes it places: its absolutely positioned descendants wait for it where it is positioned.
+    val holds = isHolder(st)
+    val waiting : List<HtmlWaiting> = holds ? [] : flow.waiting
+    // A formatting context of its own keeps its floats in it and is tall enough for them; any other
+    // block shares its parent's, so that its lines flow round a float beside it.
+    val own = !inFlow or isOwnContext(display, st)
+    val isGrid = display == "grid" or display == "inline-grid"
+    val floats : List<HtmlFloat> = own ? [] : flow.floats
+    val inner = HtmlFlow(waiting, floats, isGrid ? flow.subCols : null, flow.subColGap, isGrid ? flow.subRows : null)
     val lines : List<HtmlLine> = []
     var escaped = 0
     // A link laid out as a block (nav a { display: block }, the usual contents list) gives its href and
@@ -388,27 +636,82 @@ internal class HtmlLayout {
                       colorChanged or bgChanged ? nextGroup() : outerLink.group)
       boxGroup = link.group
     }
-    val (flowBottom, trailing) = layoutFlow(el, ce, st, contentX, contentTop, contentW, out, lines, inFlow and marginsPass(el, st, 0), specH)
-    link = outerLink
-    var bottom = flowBottom
-    if (inFlow and marginsPass(el, st, 2)) { escaped = trailing } else { bottom = flowBottom + trailing }
-    var contentH = specH ?: bottom - contentTop
-    val least = CssValues.length(st["min-height"], u, cbH)
-    if (least != null) { contentH = Math.max(contentH, outerH(least!!) - vFrame) }
-    val most = CssValues.length(st["max-height"], u, cbH)
-    if (most != null) { contentH = Math.min(contentH, outerH(most!!) - vFrame) }
-    contentH = Math.max(0, contentH)
-    val marker = display == "list-item" ? markerOf(el, ce, st, left, lines, contentTop) : null
-    val hover = styleOf(el, ce, parentStyle, true)
-    out.add(slot, HtmlBox(st, left, top, w, contentH + vFrame, lines, hover.props == st.props ? null : hover, fontPx(st), marker, href, boxGroup, el))
-    if (st["position"]?.trim() == "relative") {
-      val dx = px(CssValues.length(st["left"], u, cbW) ?: (CssValues.length(st["right"], u, cbW) == null ? 0.0 : -CssValues.length(st["right"], u, cbW)!!))
-      val dy = px(CssValues.length(st["top"], u, cbH) ?: (CssValues.length(st["bottom"], u, cbH) == null ? 0.0 : -CssValues.length(st["bottom"], u, cbH)!!))
-      shift(out, slot, out.size, dx, dy)
+    val linked = link.href
+    var bottom = contentTop
+    if (display == "flex" or display == "inline-flex") {
+      bottom = table.apart { flex.layout(el, ce, st, contentX, contentTop, contentW, specH, leastH, out, inner) }
+    } else if (isGrid) {
+      bottom = table.apart { grid.layout(el, ce, st, contentX, contentTop, contentW, specH, leastH, out, inner) }
+    } else if (isTable) {
+      bottom = table.apart { table.layout(el, ce, st, contentX, contentTop, contentW, Math.max(specH ?: 0, leastH), out, inner) }
+    } else {
+      val (flowBottom, trailing) = layoutFlow(el, ce, st, contentX, contentTop, contentW, out, lines, inner, inFlow and marginsPass(el, st, 0), specH)
+      bottom = flowBottom
+      if (inFlow and marginsPass(el, st, 2, cbH)) {
+        if (flowBottom - contentTop >= leastH) { escaped = trailing }        // a min-height it does not fill keeps it
+      } else { bottom = flowBottom + trailing }
     }
+    link = outerLink
+    if (own) { for (fl in floats) { bottom = Math.max(bottom, fl.y + fl.h) } }
+    val natural = bottom - contentTop
+    var contentH = isTable ? natural : specH ?: natural
+    val most = CssValues.length(st["max-height"], u, cbH)
+    if (most != null and fixedH == null) { contentH = Math.min(contentH, outerH(most!!) - vFrame) }
+    contentH = Math.max(leastH, Math.max(0, contentH))
+    if (isGrid or display == "flex" or display == "inline-flex") {
+      for (p in waiting) { if (p.container === st) { p.area = Rect(contentX, contentTop, contentW, contentH) } }
+    }
+    val marker = display == "list-item" ? markerOf(el, ce, st, left, lines, contentTop) : null
+    val box = HtmlBox(st, left, top, w, contentH + vFrame, lines, hoverOf(HtmlItem(el, ce, st), parentStyle), fontPx(st), marker, href, boxGroup, el)
+    box.link = linked
+    box.natural = natural + vFrame
+    if (isTable) {
+      box.plain = table.collapses(st)
+      box.grid = HtmlTableGrid(table.made!!.xs.map { it + f.left }, table.made!!.ys.map { it + f.top })
+    }
+    out.add(slot, box)
+    box.flowing = out.size - slot
+    val padding = Rect(left + f.borderLeft, top + f.borderTop, w - f.borderLeft - f.borderRight, box.h - f.borderTop - f.borderBottom)
+    if (holds) { flow.waiting.addAll(placeWaiting(waiting, padding, out, st)) }
+    if (clips(st)) {
+      box.wordClip = padding
+      val radius = radiusOf(st, u, w, box.h) - Math.max(f.borderLeft, f.borderTop)
+      for (i in slot + 1 ..< out.size) {
+        val b = out[i]
+        b.clip = b.clip == null ? padding : b.clip!!.intersection(padding)
+        if (b.wordClip != null) { b.wordClip = b.wordClip!!.intersection(padding) }
+        if (radius > 0) { b.rounds = (b.rounds ?: []) + HtmlRound(padding.x, padding.y, padding.width, padding.height, radius) }
+      }
+    }
+    // A table's captions stand above it or below it, as wide as it is, outside its border.
+    var above = 0
+    var below = 0
+    if (isTable) {
+      for (c in table.captions(el, ce, st)) {
+        val under = c.st["caption-side"]?.trim()?.lower() == "bottom"
+        val p = piece(c, w, st)
+        val cm = CssValues.sides(c.st.props, "margin", units(c.st), w)
+        val room = p.h + px(cm.top) + px(cm.bottom)
+        if (under) {
+          p.moveTo(p.x + left, top + above + box.h + below + px(cm.top))
+          below += room
+        } else {
+          moveBoxes(out, slot, out.size, 0, room)
+          p.moveTo(p.x + left, top + above + px(cm.top))
+          above += room
+        }
+        p.emit(out, inner)
+      }
+    }
+    if (st["position"]?.trim() == "relative") {
+      val dx = px(CssValues.length(st["left"], u, cbW) ?: -(CssValues.length(st["right"], u, cbW) ?: 0.0))
+      val dy = px(CssValues.length(st["top"], u, cbH) ?: -(CssValues.length(st["bottom"], u, cbH) ?: 0.0))
+      moveBoxes(out, slot, out.size, dx, dy)
+    }
+    box.count = out.size - slot
     counters.close()
     lastEscaped = escaped
-    return Rect(left, top, w, contentH + vFrame)
+    return Rect(left, top, w, contentH + vFrame + above + below)
   }
 
   private fun nextGroup() : int {
@@ -416,27 +719,98 @@ internal class HtmlLayout {
     return groupSeq
   }
 
+  // Its style with the pointer over it, null where that changes nothing.
+  fun hoverOf(it : HtmlItem, parentStyle : HtmlStyle) : HtmlStyle? {
+    val hover = table.withBorders(it.el, styleOf(it.el, it.ce, parentStyle, true))
+    return hover.props == it.st.props ? null : hover
+  }
+  // Into an element that is laid out as no box of its own flow, a table's row, and out of it again: it counts.
+  fun entered(st : HtmlStyle) {
+    counters.enter(st.props)
+    counters.open()
+  }
+  fun left() { counters.close() }
+
+  // ---- What a box is ----
+
+  // A table whose cells share their borders has none of its own, and no padding.
+  private fun tableFrame(st : HtmlStyle, u : CssUnits, percentOf : int) : HtmlFrame =>
+    table.collapses(st) ? HtmlFrame(0, 0, 0, 0, 0, 0, 0, 0) : frameOf(st, u, percentOf)
+  // A border box `h` tall held by its min-height and max-height, a % of `cbH`.
+  fun heldHeight(st : HtmlStyle, h : int, cbH : int?) : int {
+    val u = units(st)
+    val f = frameOf(st, u, 0)
+    val extra = st["box-sizing"]?.trim() == "border-box" ? 0 : f.top + f.bottom
+    val most = CssValues.length(st["max-height"], u, cbH)
+    val least = CssValues.length(st["min-height"], u, cbH)
+    var to = most == null ? h : Math.min(h, px(most!!) + extra)
+    if (least != null) { to = Math.max(to, px(least!!) + extra) }
+    return Math.max(to, f.top + f.bottom)
+  }
+
+  // Its padding and borders, a % of `percentOf`.
+  fun frameOf(st : HtmlStyle, u : CssUnits, percentOf : int) : HtmlFrame {
+    val p = CssValues.sides(st.props, "padding", u, percentOf)
+    return HtmlFrame(px(p.top), px(p.right), px(p.bottom), px(p.left), borderWidth(st, "top", u), borderWidth(st, "right", u), borderWidth(st, "bottom", u), borderWidth(st, "left", u))
+  }
+  // Whether what is in it and past its edge is hidden (scrolled, in a browser: here only hidden).
+  fun clips(st : HtmlStyle) : bool {
+    for (name in ["overflow", "overflow-x", "overflow-y"]) {
+      val v = st[name]
+      if (v != null and v!!.trim().lower().substringBefore(" ") in clippings) { return true }
+    }
+    return false
+  }
+  fun isHidden(st : HtmlStyle) : bool => st["visibility"] != null and st["visibility"]!!.trim().lower() in unseen
+  // border-radius in px: its first corner, a % of the shorter side, no more than half that side.
+  fun radiusOf(st : HtmlStyle, u : CssUnits, w : int, h : int) : int {
+    val said = st["border-radius"]
+    if (said == null) { return 0 }
+    val first = CssValues.words(said!!.substringBefore("/")).firstOrNull()
+    if (first == null) { return 0 }
+    val len = CssValues.length(first, u, Math.min(w, h))
+    return len == null ? 0 : px(len!!).coerceIn(0, Math.max(0, Math.min(w, h) / 2))
+  }
+  fun isPositioned(st : HtmlStyle) : bool => st["position"]?.trim()?.lower() in positions
+  // Whether what is absolutely positioned in it is placed in it.
+  fun isHolder(st : HtmlStyle) : bool {
+    if (isPositioned(st)) { return true }
+    fun says(name : string) : bool => st[name] != null and st[name]!!.trim().lower() != "none"
+    return says("filter") or says("backdrop-filter") or says("-webkit-backdrop-filter")
+  }
+  // Out of the flow altogether: absolute and fixed.
+  fun isOut(st : HtmlStyle) : bool {
+    val p = st["position"]?.trim()?.lower()
+    return p == "absolute" or p == "fixed"
+  }
+  // "left" or "right" for a float, else null.
+  fun floatOf(st : HtmlStyle) : string? {
+    val f = st["float"]?.trim()?.lower()
+    return (f == "left" or f == "right") and !isOut(st) ? f : null
+  }
+  private fun isOwnContext(display : string, st : HtmlStyle) : bool => (display != "block" and display != "list-item") or clips(st)
+
   // Whether a box lets its first (side 0) or last (side 2) child's margin through that edge: a plain
-  // block with no border or padding there.
-  private fun marginsPass(el : HtmlElement, st : HtmlStyle, side : int) : bool {
-    val d = displayOf(el, st)
-    if (d != "block" and d != "list-item") { return false }
-    val o = st["overflow"]?.trim()?.lower()
-    if (o != null and o != "visible") { return false }
+  // block with no border or padding there, that is no formatting context of its own.
+  // A height that is a % of one not known (`cbH`) is none.
+  private fun marginsPass(el : HtmlElement, st : HtmlStyle, side : int, cbH : int? = null) : bool {
+    if (isOwnContext(displayOf(el, st), st)) { return false }
     val u = units(st)
     if (borderWidth(st, side == 0 ? "top" : "bottom", u) > 0) { return false }
     val p = CssValues.sides(st.props, "padding", u, 0)
     if (px(side == 0 ? p.top : p.bottom) > 0) { return false }
-    if (side == 2 and (st["height"] != null or st["min-height"] != null)) { return false }
+    if (side == 2 and CssValues.length(st["height"], u, cbH) != null) { return false }
     return true
   }
 
   // The margin above a block: its own, or its first child's where that passes through it, the larger.
   private fun topMargin(el : HtmlElement, ce : CssElement, st : HtmlStyle, cbW : int, depth : int = 0) : int {
-    val mt = px(CssValues.sides(st.props, "margin", units(st), cbW).top)
+    var mt = px(CssValues.sides(st.props, "margin", units(st), cbW).top)
     if (depth > 32 or !marginsPass(el, st, 0)) { return mt }
-    val kids = elementsOf(flat(el))
-    for (n in flat(el)) {
+    val all = kidsOf(el, ce, st)
+    val kids = elementsOf(all)
+    var floats = false
+    for (n in all) {
       if (n is HtmlText) {
         if ((n as HtmlText).text.isBlank()) { continue }
         return mt
@@ -444,117 +818,872 @@ internal class HtmlLayout {
       if (!(n is HtmlElement)) { continue }
       val c = n as HtmlElement
       if (c.tag == "br") { return mt }
-      val cce = elemOf(c, ce, kids)
+      val cce = elemIn(c, ce, kids)
       val cst = styleOf(c, cce, st)
       val d = displayOf(c, cst)
-      if (d == "none") { continue }
-      return d in blockLevel ? Math.max(mt, topMargin(c, cce, cst, cbW, depth + 1)) : mt
+      if (floatOf(cst) != null) { floats = true }
+      if (d == "none" or isOut(cst) or floatOf(cst) != null or isBare(c, cce, cst, depth + 1)) { continue }
+      if (floats and cst["clear"] != null) { return mt }     // moved past a float, its margin is its own
+      if (!(d in blockLevel)) { return mt }
+      mt = collapsed(mt, topMargin(c, cce, cst, cbW, depth + 1))
+      if (!isEmpty(c, cce, cst, depth + 1)) { return mt }
+      mt = collapsed(mt, bottomMargin(c, cce, cst, cbW, depth + 1))      // nothing in it: the next one's margin passes too
     }
     return mt
   }
-
-  // Boxes `from` until `to`, and their lines, runs and markers, moved by (dx, dy).
-  fun shift(out : view List<HtmlBox>, from : int, to : int, dx : int, dy : int) {
-    if (dx == 0 and dy == 0) { return }
-    for (i in from ..< to) {
-      val b = out[i]
-      b.x += dx
-      b.y += dy
-      for (line in b.lines) {
-        line.y += dy
-        for (r in line.runs) { r.x += dx }
-      }
-      val mk = b.marker
-      if (mk != null) {
-        mk.x += dx
-        mk.baseline += dy
-      }
+  // `el`'s children with its ::before and ::after, not yet counted.
+  private fun kidsOf(el : HtmlElement, ce : CssElement, st : HtmlStyle) : view List<HtmlNode> {
+    val before = madeBy(el, ce, st, "before")
+    val after = madeBy(el, ce, st, "after")
+    if (before == null and after == null) { return flat(el) }
+    val out : List<HtmlNode> = []
+    if (before != null) { out.add(before!!) }
+    out.addAll(flat(el))
+    if (after != null) { out.add(after!!) }
+    return out
+  }
+  // Whether an inline element puts nothing on a line: no words, and no box of its own.
+  private fun isBare(el : HtmlElement, ce : CssElement, st : HtmlStyle, depth : int) : bool {
+    if (depth > 32 or el.tag == "br" or el.tag in replaced or displayOf(el, st) != "inline" or inlineBoxOf(st) != null) { return false }
+    if (el.tag.startsWith("::")) { return saysNothing(st) }
+    return hasNothing(el, ce, st, depth)
+  }
+  private fun saysNothing(st : HtmlStyle) : bool => st["content"]?.trim() == "\"\"" or st["content"]?.trim() == "''"
+  // Whether all that is in an element is blank, out of the flow, or as empty itself.
+  private fun hasNothing(el : HtmlElement, ce : CssElement, st : HtmlStyle, depth : int) : bool {
+    val all = kidsOf(el, ce, st)
+    val kids = elementsOf(all)
+    var floats = false
+    return all.all { n ->
+      if (n is HtmlText) {
+        (n as HtmlText).text.isBlank()
+      } else if (n is HtmlElement and (n as HtmlElement).tag == "br") {
+        false
+      } else if (n is HtmlElement) {
+        val c = n as HtmlElement
+        val cce = elemIn(c, ce, kids)
+        val cst = styleOf(c, cce, st)
+        val d = displayOf(c, cst)
+        val isFloat = floatOf(cst) != null
+        if (isFloat) { floats = true }
+        d == "none" or isOut(cst) or isFloat or isBare(c, cce, cst, depth + 1) or
+          (d in blockLevel and !(floats and cst["clear"] != null) and isEmpty(c, cce, cst, depth + 1))
+      } else { true }
     }
   }
+  // The margin under a block with nothing in it, with those of the blocks in that.
+  private fun bottomMargin(el : HtmlElement, ce : CssElement, st : HtmlStyle, cbW : int, depth : int) : int {
+    var mb = px(CssValues.sides(st.props, "margin", units(st), cbW).bottom)
+    val kids = elementsOf(flat(el))
+    for (n in kidsOf(el, ce, st)) {
+      if (!(n is HtmlElement) or (n as HtmlElement).tag == "br") { continue }
+      val c = n as HtmlElement
+      val cce = elemIn(c, ce, kids)
+      val cst = styleOf(c, cce, st)
+      if (depth <= 32 and displayOf(c, cst) in blockLevel and !isOut(cst) and floatOf(cst) == null) { mb = collapsed(mb, bottomMargin(c, cce, cst, cbW, depth + 1)) }
+    }
+    return mb
+  }
+  // Whether a block has nothing in it and says no height, so that the margins either side of it are one.
+  private fun isEmpty(el : HtmlElement, ce : CssElement, st : HtmlStyle, depth : int) : bool {
+    if (depth > 32 or !marginsPass(el, st, 0) or !marginsPass(el, st, 2)) { return false }
+    if (px(CssValues.length(st["min-height"], units(st))) > 0 or st["aspect-ratio"] != null or displayOf(el, st) == "list-item") { return false }
+    if (el.tag.startsWith("::")) { return saysNothing(st) }
+    return hasNothing(el, ce, st, depth)
+  }
+
+  // `el`'s children as a block lays them out: rows or cells of no table, as in one that is display:
+  // block, stand together in a table made for them.
+  private fun childrenOf(el : HtmlElement, ce : CssElement, st : HtmlStyle) : view List<HtmlNode> {
+    val all = flat(el)
+    val kids = elementsOf(all)
+    fun inner(n : HtmlNode) : bool {
+      if (!(n is HtmlElement) or (n as HtmlElement).tag == "br" or (n as HtmlElement).tag.startsWith("::")) { return false }
+      return displayOf(n as HtmlElement, styleOf(n as HtmlElement, elemOf(n as HtmlElement, ce, kids), st)) in tableParts
+    }
+    if (el.tag == madeTable or !kids.any { inner(it) }) { return all }
+    val out : List<HtmlNode> = []
+    var made : HtmlElement? = null
+    for (n in all) {
+      if (inner(n)) {
+        if (made == null) {
+          made = madeTables.getOrPut(n as HtmlElement) { HtmlElement(madeTable) }
+          made!!.children.clear()
+          val props = inheritedStyle(st).props
+          props["display"] = "table"
+          styleCache[made!!] = HtmlStyle(props)
+          hoverCache[made!!] = styleCache[made!!]!!
+          out.add(made!!)
+        }
+        made!!.children.add(n)
+      } else if (!(n is HtmlText) or !(n as HtmlText).text.isBlank()) {
+        made = null
+        out.add(n)
+      } else if (made == null) { out.add(n) }
+    }
+    return out
+  }
+  // The element round `c` among its siblings: `ce`, what is in it matched by, is the parent's own where `c` was made.
+  private fun elemIn(c : HtmlElement, ce : CssElement, kids : view List<HtmlElement>) : CssElement =>
+    c.tag.startsWith("::") or c.tag == madeTable ? ce : elemOf(c, ce, kids)
+
+  // An element put in place of a text met where only boxes are: a flex row's, or a grid's.
+  private fun anonymous(n : HtmlText, ce : CssElement, st : HtmlStyle) : HtmlItem {
+    val had = anons[n]
+    if (had != null) { return had!! }
+    val el = HtmlElement("#text")
+    el.children.add(n)
+    val own = inheritedStyle(st)
+    styleCache[el] = own
+    hoverCache[el] = own
+    val made = HtmlItem(el, CssElement("#text", parent = ce), own)
+    anons[n] = made
+    return made
+  }
+
+  // A flex row's or a grid's children, each a box, in their `order`; those out of the flow wait at (x, y).
+  fun itemsOf(el : HtmlElement, ce : CssElement, st : HtmlStyle, x : int, y : int, waiting : List<HtmlWaiting>?) : List<HtmlItem> {
+    val out : List<HtmlItem> = []
+    val kids = elementsOf(flat(el))
+    fun add(item : HtmlItem) {
+      if (displayOf(item.el, item.st) == "none") { return }
+      if (isOut(item.st)) {
+        if (waiting != null) { wait(item, x, y, st, waiting!!) }
+        return
+      }
+      out.add(item)
+    }
+    val before = madeBy(el, ce, st, "before")
+    if (before != null) { add(HtmlItem(before!!, ce, styleOf(before!!, ce, st))) }
+    for (n in flat(el)) {
+      if (n is HtmlText) {
+        if (!(n as HtmlText).text.isBlank()) { out.add(anonymous(n as HtmlText, ce, st)) }
+      } else if (n is HtmlElement and (n as HtmlElement).tag != "br") {
+        val c = n as HtmlElement
+        val cce = elemOf(c, ce, kids)
+        add(HtmlItem(c, cce, styleOf(c, cce, st)))
+      }
+    }
+    val after = madeBy(el, ce, st, "after")
+    if (after != null) { add(HtmlItem(after!!, ce, styleOf(after!!, ce, st))) }
+    if (out.any { it.st["order"] != null }) { return out.sortedBy { it.st["order"]?.trim()?.toIntOrNull() ?: 0 } }
+    return out
+  }
+
+  // An item laid out apart, its margin box's left at 0 and its border box's top at 0: `cbW` is the
+  // room it is given with its margins, `fixedW` and `fixedH` a border box it is made to be.
+  fun piece(item : HtmlItem, cbW : int, parentStyle : HtmlStyle, fixedW : int? = null, fixedH : int? = null, cbH : int? = null,
+            sub : HtmlFlow? = null) : HtmlPiece {
+    if (sub != null) { return pieceNow(item, cbW, parentStyle, fixedW, fixedH, cbH, sub) }
+    val all = kept.getOrPut(item.el) { [] }
+    val apart = table.isApart
+    var k = all.firstOrNull { it.cbW == cbW and it.fixedW == fixedW and it.fixedH == fixedH and it.cbH == cbH and it.apart == apart and it.before.same(counters) }
+    if (k == null) {
+      k = HtmlKept(cbW, fixedW, fixedH, cbH, apart, counters.copy())
+      all.add(k!!)
+      return pieceNow(item, cbW, parentStyle, fixedW, fixedH, cbH, null)
+    }
+    if (k!!.piece == null) {
+      k!!.piece = pieceNow(item, cbW, parentStyle, fixedW, fixedH, cbH, null)
+      k!!.after = counters.copy()
+    } else { counters = k!!.after!!.copy() }
+    return k!!.piece!!.copy()
+  }
+  private fun pieceNow(item : HtmlItem, cbW : int, parentStyle : HtmlStyle, fixedW : int?, fixedH : int?, cbH : int?, sub : HtmlFlow?) : HtmlPiece {
+    val p = HtmlPiece(item, [], [], counters.copy())
+    val flow = HtmlFlow(p.waiting, [], sub?.subCols, sub?.subColGap ?: 0, sub?.subRows)
+    val r = layoutBox(item.el, item.ce, item.st, 0, 0, cbW, p.boxes, parentStyle, flow, false, cbH, fixedW, fixedH)
+    p.x = r.x
+    p.y = r.y
+    p.w = r.width
+    p.h = r.height
+    return p
+  }
+  // The same again at another height, or on other rows, where it was: counted once.
+  fun again(old : HtmlPiece, cbW : int, parentStyle : HtmlStyle, fixedW : int?, fixedH : int?, cbH : int? = null, sub : HtmlFlow? = null) : HtmlPiece {
+    val after = counters
+    counters = old.before.copy()
+    val p = piece(old.item, cbW, parentStyle, fixedW, fixedH, cbH, sub)
+    counters = after
+    p.moveTo(old.x, old.y)
+    return p
+  }
+  // A piece as tall as `h`: laid out again only where that changes what is in it, as it does even at
+  // the height it had where something in it is a % of that, not known until now. (`sure`: it is known.)
+  fun stretched(old : HtmlPiece, h : int, cbW : int, parentStyle : HtmlStyle, cbH : int? = null, sure : bool = true) : HtmlPiece {
+    val ofIt = hasShares(old.item)
+    if (h == old.h and !(ofIt and sure)) { return old }
+    if (!ofIt and !heeds(old.item)) {
+      old.stretch(h)
+      return old
+    }
+    return again(old, cbW, parentStyle, old.w, h, cbH)
+  }
+  // Whether what is in a box is laid out by how tall it is.
+  private fun heeds(item : HtmlItem) : bool {
+    val d = displayOf(item.el, item.st)
+    if (d == "flex" or d == "inline-flex" or d == "grid" or d == "inline-grid") { return true }
+    return d == "table" or d == "inline-table" or isPositioned(item.st)
+  }
+  // Whether something in a box is a % of its height: a child, or what is in one with no height of its own to say.
+  private fun hasShares(item : HtmlItem) : bool {
+    val kids = elementsOf(flat(item.el))
+    return kids.any {
+      val s = styleOf(it, elemOf(it, item.ce, kids), item.st)
+      (s["height"] ?: "").contains("%") or (s["min-height"] ?: "").contains("%") or (s["max-height"] ?: "").contains("%")
+    }
+  }
+
+  // ---- Positioned boxes ----
+
+  // An absolutely positioned box waits for the box it is placed in; a fixed one is passed on by each
+  // of these, and waits for the window.
+  private fun wait(item : HtmlItem, x : int, y : int, container : HtmlStyle, waiting : List<HtmlWaiting>) {
+    waiting.add(HtmlWaiting(item, x, y, container))
+  }
+
+  // `holder`: the style of the box whose padding box `cb` is; what a grid holds itself, it holds between its lines.
+  // Gives the fixed ones, those in the boxes it places too, unless `cb` is the window.
+  private fun placeWaiting(waiting : List<HtmlWaiting>, cb : Rect, out : List<HtmlBox>, holder : HtmlStyle? = null, inWindow : bool = false) : List<HtmlWaiting> {
+    val rest : List<HtmlWaiting> = []
+    var i = 0
+    while (i < waiting.size) {
+      val p = waiting[i]
+      i += 1
+      if (!inWindow and p.item.st["position"]!!.trim().lower() == "fixed") {
+        rest.add(p)
+        continue
+      }
+      var to = cb
+      if (holder != null and p.grid === holder) {
+        to = between(cb, p.across.first, p.down.first, p.across.second, p.down.second)
+        if (p.container === holder) {
+          p.area = to
+          p.x = to.x
+          p.y = to.y
+        }
+      }
+      placeOne(p, to, out, rest)
+    }
+    waiting.clear()
+    return rest
+  }
+
+  private fun between(r : Rect, left : int?, top : int?, right : int?, bottom : int?) : Rect {
+    val x = left ?: r.x
+    val y = top ?: r.y
+    return Rect(x, y, Math.max(0, (right ?: r.x + r.width) - x), Math.max(0, (bottom ?: r.y + r.height) - y))
+  }
+
+  // An absolutely positioned box in `cb`, the padding box of what it is placed in: by top, right,
+  // bottom and left; as wide and tall as it says, or as is between two opposite sides, else as its
+  // content. With no side said it stays where it would have been, which in a flex container is where
+  // that would put it. Between two sides said and a size, an auto margin takes what is left.
+  private fun placeOne(p : HtmlWaiting, cb : Rect, out : List<HtmlBox>, rest : List<HtmlWaiting>) {
+    val st = p.item.st
+    val u = units(st)
+    val l = CssValues.length(st["left"], u, cb.width)
+    val r = CssValues.length(st["right"], u, cb.width)
+    val t = CssValues.length(st["top"], u, cb.height)
+    val b = CssValues.length(st["bottom"], u, cb.height)
+    val m = CssValues.sides(st.props, "margin", u, cb.width)
+    val f = frameOf(st, u, cb.width)
+    val borderBox = st["box-sizing"]?.trim() == "border-box"
+    val hFrame = f.left + f.right
+    val vFrame = f.top + f.bottom
+    val ml = px(m.left)
+    val mr = px(m.right)
+    val mt = px(m.top)
+    val mb = px(m.bottom)
+    // Between two sides that are said it fills the room, or is set in it by a justify-self or align-self of its own.
+    fun setBy(name : string, both : bool) : string? {
+      val v = st[name]?.trim()?.lower()
+      return !both or v == null or v == "auto" or v == "normal" or v == "stretch" ? null : HtmlAlign.self(v, "start")
+    }
+    val setAcross = setBy("justify-self", l != null and r != null)
+    val setDown = setBy("align-self", t != null and b != null)
+    val saidW = CssValues.length(st["width"], u, cb.width)
+    var w = 0
+    if (saidW != null) {
+      w = px(borderBox ? saidW!! : saidW!! + hFrame)
+    } else if (l != null and r != null and setAcross == null) {
+      w = cb.width - px(l) - px(r) - ml - mr
+    } else {
+      val (least, most) = widthsWithin(p.item, cb.width)
+      // Where neither side is said, the room is what is right of where it would have been.
+      w = Math.min(most, Math.max(least, cb.width - (l == null and r == null and p.area == null ? p.x - cb.x : px(l) + px(r)) - ml - mr))
+    }
+    val mostW = CssValues.length(st["max-width"], u, cb.width)
+    if (mostW != null) { w = Math.min(w, px(borderBox ? mostW!! : mostW!! + hFrame)) }
+    val leastW = CssValues.length(st["min-width"], u, cb.width)
+    if (leastW != null) { w = Math.max(w, px(borderBox ? leastW!! : leastW!! + hFrame)) }
+    w = Math.max(w, hFrame)
+    val saidH = CssValues.length(st["height"], u, cb.height)
+    var h : int? = saidH == null ? null : Math.max(vFrame, px(borderBox ? saidH!! : saidH!! + vFrame))
+    if (h == null and t != null and b != null and setDown == null) { h = Math.max(vFrame, cb.height - px(t) - px(b) - mt - mb) }
+    if (h != null) { h = heldHeight(st, h!!, cb.height) }
+    val box = piece(p.item, cb.width, p.container, w, h, cb.height)
+    val area = p.area
+    var across = "start"
+    var down = "start"
+    if (area != null) {
+      val c = p.container
+      val items = HtmlAlign.self(st["align-self"], HtmlAlign.word(c["align-items"], "start"))
+      val d = c["display"]!!.trim().lower()
+      if (d == "flex" or d == "inline-flex") {
+        val dir = HtmlFlex.directionOf(c)
+        var justify = HtmlAlign.word(c["justify-content"], "start")
+        if (justify == "space-around" or justify == "space-evenly") { justify = "center" }
+        if (dir.endsWith("reverse")) { justify = justify == "end" ? "start" : (justify == "start" or justify == "space-between" ? "end" : justify) }
+        across = dir.startsWith("column") ? items : justify
+        down = dir.startsWith("column") ? justify : items
+      } else {
+        across = HtmlAlign.self(st["justify-self"], HtmlAlign.word(c["justify-items"], "start"))
+        down = items
+      }
+    }
+    var x = p.x + ml
+    if (l != null and r != null and (m.left == null or m.right == null)) {
+      val free = Math.max(0, cb.width - px(l) - px(r) - ml - mr - box.w)
+      x = cb.x + px(l) + ml + (m.left == null ? (m.right == null ? free / 2 : free) : 0)
+    } else if (l != null) {
+      x = cb.x + px(l) + ml + shareOf(setAcross, cb.width - px(l) - px(r) - ml - mr - box.w)
+      if (setAcross != null) { x = Math.max(cb.x + ml, Math.min(x, cb.x + cb.width - mr - box.w)) }      // too large for its room, it stays in the box
+    } else if (r != null) {
+      x = cb.x + cb.width - px(r) - mr - box.w
+    } else if (across == "center") {
+      x = area!!.x + ml + (area!!.width - box.w - ml - mr) / 2
+    } else if (across == "end") { x = area!!.x + area!!.width - box.w - mr }
+    var y = p.y + mt
+    if (t != null and b != null and (m.top == null or m.bottom == null)) {
+      val free = Math.max(0, cb.height - px(t) - px(b) - mt - mb - box.h)
+      y = cb.y + px(t) + mt + (m.top == null ? (m.bottom == null ? free / 2 : free) : 0)
+    } else if (t != null) {
+      y = cb.y + px(t) + mt + shareOf(setDown, cb.height - px(t) - px(b) - mt - mb - box.h)
+      if (setDown != null) { y = Math.max(cb.y + mt, Math.min(y, cb.y + cb.height - mb - box.h)) }
+    } else if (b != null) {
+      y = cb.y + cb.height - px(b) - mb - box.h
+    } else if (down == "center") {
+      y = area!!.y + mt + (area!!.height - box.h - mt - mb) / 2
+    } else if (down == "end") { y = area!!.y + area!!.height - box.h - mb }
+    box.moveTo(x, y)
+    out.addAll(box.boxes)
+    rest.addAll(box.waiting)
+  }
+
+  // How much of `free` px is before what is set `how` in them.
+  private fun shareOf(how : string?, free : int) : int => how == "center" ? free / 2 : (how == "end" ? free : 0)
+
+  // ---- Widths by content ----
+
+  // How wide `el`'s border box would be by its content: the least that holds its longest word, and the
+  // most it would fill, its lines unbroken. A width it says is both; a % of what it is in counts as none.
+  fun widths(el : HtmlElement, ce : CssElement, st : HtmlStyle) : Pair<int, int> {
+    val known = table.isApart ? widthsInCells : widthsOf
+    val had = known[el]
+    if (had != null) { return had!! }
+    val u = units(st)
+    val borderBox = st["box-sizing"]?.trim() == "border-box"
+    val d = displayOf(el, st)
+    val isTable = d == "table" or d == "inline-table"
+    val f = isTable ? tableFrame(st, u, 0) : frameOf(st, u, 0)
+    val frame = f.left + f.right
+    fun outer(v : float) : int => px(borderBox or isTable ? v : v + frame)
+    var said = CssValues.length(st["width"], u)
+    val ratio = ratioOf(st)
+    if (said == null and ratio != null and isAuto(st, "width") and !isTable) {      // as wide as its height has it
+      val h = CssValues.length(st["height"], u)
+      if (h != null) { said = h!! * ratio!! }
+    }
+    var least = 0
+    var most = 0
+    var narrow = 0
+    if (said != null and !isTable) {
+      least = Math.max(frame, outer(said!!))
+      most = least
+    } else {
+      val (a, b) = contentWidths(el, ce, st)
+      narrow = a + frame
+      least = narrow
+      most = b + frame
+      if (said != null) {
+        least = Math.max(least, outer(said!!))
+        most = least
+      }
+    }
+    val by = (st["width"] ?: "").trim().lower()
+    if (by == "min-content") { most = least } else if (by == "max-content") { least = most }
+    val atMost = CssValues.length(st["max-width"], u)
+    if (atMost != null) {
+      least = Math.max(isTable ? narrow : 0, Math.min(least, outer(atMost!!)))      // a table is never too narrow for its content
+      most = Math.max(least, Math.min(most, outer(atMost!!)))
+    }
+    val atLeast = CssValues.length(st["min-width"], u)
+    if (atLeast != null) {
+      least = Math.max(least, outer(atLeast!!))
+      most = Math.max(most, outer(atLeast!!))
+    }
+    val made = least to Math.max(least, most)
+    known[el] = made
+    return made
+  }
+  // The same of its content alone.
+  fun contentWidths(el : HtmlElement, ce : CssElement, st : HtmlStyle) : Pair<int, int> {
+    val was = counters
+    counters = was.copy()                                   // laid out after, it counts then, and once
+    if (el.tag.startsWith("::")) { fill(el) }
+    st.isBlock = true
+    val d = displayOf(el, st)
+    val made = d == "flex" or d == "inline-flex" ? flex.widths(el, ce, st)
+               : d == "grid" or d == "inline-grid" ? grid.widths(el, ce, st)
+               : d == "table" or d == "inline-table" ? table.widths(el, ce, st)
+               : flowWidths(el, ce, st)
+    counters = was
+    return made
+  }
+  // A box's widths where it is known to be in a box `of` wide, which a padding in % is of.
+  private fun widthsWithin(item : HtmlItem, of : int) : Pair<int, int> {
+    val (least, most) = widths(item.el, item.ce, item.st)
+    if (isTableOf(item)) { return least to most }
+    val u = units(item.st)
+    val bare = frameOf(item.st, u, 0)
+    val f = frameOf(item.st, u, of)
+    val more = f.left + f.right - bare.left - bare.right
+    return least + more to most + more
+  }
+  // A box's widths with the margins either side of it.
+  fun outerWidths(item : HtmlItem) : Pair<int, int> {
+    val (least, most) = widths(item.el, item.ce, item.st)
+    val m = CssValues.sides(item.st.props, "margin", units(item.st))
+    val sides = px(m.left) + px(m.right)
+    return least + sides to most + sides
+  }
+
+  private fun flowWidths(el : HtmlElement, ce : CssElement, st : HtmlStyle) : Pair<int, int> {
+    var least = 0
+    var most = 0
+    var besideLeft = 0                                      // the floats what comes next would stand beside
+    var besideRight = 0
+    val inline : List<HtmlNode> = []
+    fun flushInline() {
+      if (inline.isEmpty()) { return }
+      val runs : List<HtmlRun> = []
+      collectRuns(inline.toList(), ce, st, runs, [false], null, null, null, null, 0)
+      inline.clear()
+      val u = units(st)
+      val ws = st["white-space"]?.trim()?.lower() ?: "normal"
+      val wrap = ws != "nowrap" and ws != "pre"
+      val wordSpacing = px(CssValues.length(st["word-spacing"], u) ?: 0.0)
+      var line = px(CssValues.length(st["text-indent"], u) ?: 0.0)
+      var begun = false
+      var toLeft = 0                                        // the floats side by side at this line
+      var toRight = 0
+      var deepest = 0                                       // as wide as those before one that clears them
+      for (r in runs) {
+        if (r.isBreak) {
+          if (!wrap) { least = Math.max(least, line) }
+          most = Math.max(most, line + Math.max(toLeft + toRight, deepest))
+          line = 0
+          begun = false
+          continue
+        }
+        val a = r.atom
+        var word = 0
+        var full = 0
+        if (a != null) {
+          if (a!!.kind == "out") { continue }
+          val (l0, m0) = outerWidths(a!!.item)
+          if (a!!.kind == "block") {
+            if (!wrap) { least = Math.max(least, line) }
+            least = Math.max(least, l0)
+            most = Math.max(most, Math.max(line + Math.max(toLeft + toRight, deepest), m0))
+            line = 0
+            begun = false
+            continue
+          }
+          if (a!!.kind != "line") {
+            least = Math.max(least, l0)
+            // One that clears the floats before it stands under them, not beside.
+            val clear = a!!.item.st["clear"]?.trim()?.lower()
+            deepest = Math.max(deepest, toLeft + toRight)
+            if (clear == "left" or clear == "both") {
+              toLeft = 0
+              besideLeft = 0
+            }
+            if (clear == "right" or clear == "both") {
+              toRight = 0
+              besideRight = 0
+            }
+            if (a!!.kind == "left") {
+              toLeft += m0
+              besideLeft += m0
+            } else {
+              toRight += m0
+              besideRight += m0
+            }
+            continue
+          }
+          word = l0 + r.lead + r.trail
+          full = m0 + r.lead + r.trail
+        } else {
+          word = runWidth(r)
+          full = word
+        }
+        line += full + (begun and r.spaceBefore ? metrics(r.font).charWidth(' ') + wordSpacing : 0)
+        begun = true
+        if (wrap) { least = Math.max(least, word) }
+      }
+      if (!wrap) { least = Math.max(least, line) }
+      most = Math.max(most, line + Math.max(toLeft + toRight, deepest))
+      if (begun) {
+        besideLeft = 0
+        besideRight = 0
+      }
+    }
+    val kids = elementsOf(flat(el))
+    fun one(n : HtmlNode) {
+      if (n is HtmlElement and (n as HtmlElement).tag != "br") {
+        val c = n as HtmlElement
+        val cce = elemIn(c, ce, kids)
+        val cst = styleOf(c, cce, st)
+        if (displayOf(c, cst) in blockLevel and !isOut(cst) and floatOf(cst) == null) {
+          flushInline()
+          val (a, b) = outerWidths(HtmlItem(c, cce, cst))
+          least = Math.max(least, a)
+          most = Math.max(most, b)
+          val clear = cst["clear"]?.trim()?.lower()
+          if (clear == "left" or clear == "both") { besideLeft = 0 }
+          if (clear == "right" or clear == "both") { besideRight = 0 }
+          if (isOwnContext(displayOf(c, cst), cst)) {      // its margins are no wider than they are
+            val m = CssValues.sides(cst.props, "margin", units(cst))
+            most = Math.max(most, b - px(m.left) - px(m.right) + Math.max(besideLeft, px(m.left)) + Math.max(besideRight, px(m.right)))
+          }
+          besideLeft = 0
+          besideRight = 0
+          return
+        }
+      }
+      inline.add(n)
+    }
+    val before = madeBy(el, ce, st, "before")
+    if (before != null) { one(before!!) }
+    for (n in childrenOf(el, ce, st)) { one(n) }
+    val after = madeBy(el, ce, st, "after")
+    if (after != null) { one(after!!) }
+    flushInline()
+    return least to most
+  }
+
+  // ---- Block flow ----
 
   // A block's children top to bottom: block-level ones as boxes, the margins between them collapsing
   // to the larger, and runs of inline content as lines in `lines`. `firstPlaced`: the first child's
   // top margin is already above this box. Gives where the content ends, and the last child's bottom
   // margin, not yet placed.
   private fun layoutFlow(el : HtmlElement, ce : CssElement, st : HtmlStyle, x : int, y : int, w : int, out : List<HtmlBox>, lines : List<HtmlLine>,
-                         firstPlaced : bool = false, cbH : int? = null) : Pair<int, int> {
+                         flow : HtmlFlow, firstPlaced : bool = false, cbH : int? = null) : Pair<int, int> {
     var cy = y
     var pendingMargin = 0
     var started = false
     val inline : List<HtmlNode> = []
-    val children = flat(el)
-    val kids = elementsOf(children)
-    val before = pseudo(el, ce, st, "before")
-    if (before != null) { inline.add(before!!) }
+    val children = childrenOf(el, ce, st)
+    val kids = elementsOf(flat(el))
     fun flushInline() {
       if (inline.isEmpty()) { return }
       val had = lines.size
       val nodes = inline.toList()
       inline.clear()
-      val after = flowInline(nodes, ce, x, cy + pendingMargin, w, st, lines)
+      val after = flowInline(nodes, ce, x, cy + pendingMargin, w, st, lines, out, flow, cbH)
       if (lines.size > had) {
         cy = after
         pendingMargin = 0
         started = true
       }
     }
-    for (child in children) {
+    fun one(child : HtmlNode) {
       if (child is HtmlElement and (child as HtmlElement).tag != "br") {
         val c = child as HtmlElement
-        val cce = elemOf(c, ce, kids)
+        val cce = elemIn(c, ce, kids)
         val cst = styleOf(c, cce, st)
         val d = displayOf(c, cst)
-        if (d == "none") { continue }
-        if (d in blockLevel) {
+        if (d == "none") { return }
+        // A float and a box out of the flow break no line: they are met among the words.
+        if (d in blockLevel and !isOut(cst) and floatOf(cst) == null) {
+          val item = HtmlItem(c, cce, cst)
           flushInline()
           val mt = topMargin(c, cce, cst, w)
           val mb = px(CssValues.sides(cst.props, "margin", units(cst), w).bottom)
-          val top = cy + (started ? Math.max(pendingMargin, mt) : (firstPlaced ? 0 : mt))
-          val r = layoutBox(c, cce, cst, x, top, w, out, st, true, cbH)
-          cy = r.y + r.height
-          pendingMargin = Math.max(mb, lastEscaped)
-          started = true
-          continue
+          val clear = cst["clear"]?.trim()?.lower()
+          val passed = !started and firstPlaced and (clear == null or flow.floats.isEmpty())
+          var top = cy + (passed ? 0 : collapsed(pendingMargin, mt))
+          if (clear != null) { top = Math.max(top, clearance(flow.floats, clear!!, top)) }
+          val r = flow.floats.isNotEmpty() and isOwnContext(d, cst) ? besideFloats(item, st, x, top, w, out, flow, cbH)
+                  : layoutBox(c, cce, cst, x, top, w, out, st, flow, true, cbH)
+          if (r.height == 0 and marginsPass(c, cst, 0) and marginsPass(c, cst, 2, cbH)) {
+            // An empty block: the margins either side of it are one, and are above this box already where its first child's are.
+            if (top > cy + (passed ? 0 : collapsed(pendingMargin, mt))) {      // but not where it was moved past a float
+              cy = top - mt
+              pendingMargin = collapsed(mt, collapsed(mb, lastEscaped))
+              started = true
+            } else {
+              pendingMargin = passed ? 0 : collapsed(collapsed(pendingMargin, mt), collapsed(mb, lastEscaped))
+              started = !passed
+            }
+          } else {
+            cy = r.y + r.height
+            pendingMargin = collapsed(mb, lastEscaped)
+            started = true
+          }
+          return
         }
       }
       inline.add(child)
     }
-    val after = pseudo(el, ce, st, "after")
-    if (after != null) { inline.add(after!!) }
+    val before = madeBy(el, ce, st, "before")
+    if (before != null) { one(before!!) }
+    for (child in children) { one(child) }
+    val after = madeBy(el, ce, st, "after")
+    if (after != null) { one(after!!) }
     flushInline()
     return cy to pendingMargin
+  }
+  // A block that is a formatting context of its own, among floats: its border box stands beside them,
+  // or below them where it does not fit.
+  private fun besideFloats(item : HtmlItem, parentStyle : HtmlStyle, x : int, y : int, w : int, out : List<HtmlBox>, flow : HtmlFlow, cbH : int?) : Rect {
+    val u = units(item.st)
+    val m = CssValues.sides(item.st.props, "margin", u, w)
+    val ml = px(m.left)
+    val mr = px(m.right)
+    val d = displayOf(item.el, item.st)
+    val said = CssValues.length(item.st["width"], u, w)
+    val f = frameOf(item.st, u, w)
+    var whole : int? = said == null ? null : heldWidth(item.st, px(said) + (item.st["box-sizing"]?.trim() == "border-box" ? 0 : f.left + f.right), w)
+    if (whole != null and d == "table") { whole = Math.max(whole!!, contentWidths(item.el, item.ce, item.st).first + tableFrame(item.st, u, w).run { left + right }) }
+    val need = whole ?: (d == "table" ? widths(item.el, item.ce, item.st).first : heldWidth(item.st, 0, w))
+    var top = y
+    var l = x
+    var own = 0
+    var tall = 1                                            // the rows it must have its room in
+    var p : HtmlPiece? = null
+    while (true) {
+      val (l0, r0) = roomAt(flow.floats, x, w, top, top + tall)
+      l = Math.max(x + ml, l0)
+      // Of a width it says a margin after it gives way; and where there is no room at all what needs
+      // none stands past a float too wide for this box, but not in its own margin.
+      val end = Math.min(x + w - (whole == null ? mr : 0), r0)
+      val r = Math.max(l, end)
+      val next = nextFloatBottom(flow.floats, top)
+      if ((r - l < need or end < Math.max(x + ml, Math.min(l0, x + w))) and next != null) {
+        top = next!!
+        tall = 1
+        continue
+      }
+      own = whole ?: (d == "table" ? fitted(item, r - l, w)!! : heldWidth(item.st, r - l, w))
+      if (p == null) {
+        p = piece(item, w, parentStyle, own, null, cbH)
+      } else if (own != p!!.w) { p = again(p!!, w, parentStyle, own, null, cbH) }
+      val free = Math.max(0, r - l - own)
+      if (m.left == null) { l += m.right == null ? free / 2 : free }
+      // As tall as it came to, a float further down may leave it less.
+      if (p!!.h <= tall or roomAt(flow.floats, x, w, top, top + p!!.h) == (l0 to r0)) { break }
+      tall = p!!.h
+    }
+    p!!.moveTo(l, top)
+    p!!.emit(out, flow)
+    lastEscaped = 0
+    return Rect(l, top, p!!.w, p!!.h)
+  }
+
+  // ---- Floats ----
+
+  // How wide a float is with its margins in a box `w` wide.
+  private fun floatNeed(item : HtmlItem, w : int) : int {
+    if (CssValues.length(item.st["width"], units(item.st), w) != null) { return outerNeed(item, w) }
+    val m = CssValues.sides(item.st.props, "margin", units(item.st), w)
+    val sides = px(m.left) + px(m.right)
+    return fitted(item, w - sides, w)!! + sides
+  }
+  // The width a box says, with its margins.
+  private fun outerNeed(item : HtmlItem, w : int) : int {
+    val u = units(item.st)
+    val f = frameOf(item.st, u, w)
+    val m = CssValues.sides(item.st.props, "margin", u, w)
+    val own = px(CssValues.length(item.st["width"], u, w)) + (item.st["box-sizing"]?.trim() == "border-box" ? 0 : f.left + f.right)
+    return heldWidth(item.st, own, w) + px(m.left) + px(m.right)
+  }
+
+  // Between x and x + w, what the floats that reach into rows y0 to y1 leave: its left and its right.
+  private fun roomAt(floats : view List<HtmlFloat>, x : int, w : int, y0 : int, y1 : int) : Pair<int, int> {
+    var l = x
+    var r = x + w
+    for (f in floats) {
+      if (f.y >= y1 or f.y + f.h <= y0) { continue }
+      if (f.left) { l = Math.max(l, f.x + f.w) } else { r = Math.min(r, f.x) }
+    }
+    return l to Math.max(l, r)
+  }
+  // Where the first float that reaches below `y` ends, and there may be more room; null where none does.
+  private fun nextFloatBottom(floats : view List<HtmlFloat>, y : int) : int? {
+    var best : int? = null
+    for (f in floats) {
+      val b = f.y + f.h
+      if (b > y and (best == null or b < best!!)) { best = b }
+    }
+    return best
+  }
+  // `y`, or where the floats of the side `clear` says end, if that is lower.
+  private fun clearance(floats : view List<HtmlFloat>, clear : string, y : int) : int {
+    var to = y
+    for (f in floats) { if (clear == "both" or clear == (f.left ? "left" : "right")) { to = Math.max(to, f.y + f.h) } }
+    return to
+  }
+
+  // A float in a box whose content is from `x`, `w` wide: at its side, no higher than `y` or a float
+  // before it, beside those already there, or lower where it does not fit. As wide as it says, else as
+  // its content up to the room there is.
+  private fun placeFloat(item : HtmlItem, parent : HtmlStyle, left : bool, x : int, y : int, w : int, out : List<HtmlBox>, flow : HtmlFlow, cbH : int?) {
+    val m = CssValues.sides(item.st.props, "margin", units(item.st), w)
+    val p = piece(item, w, parent, fitted(item, w - px(m.left) - px(m.right), w), null, cbH)
+    val outerW = p.w + px(m.left) + px(m.right)
+    val outerH = p.h + px(m.top) + px(m.bottom)
+    var top = y
+    for (f in flow.floats) { top = Math.max(top, f.y) }
+    val clear = item.st["clear"]?.trim()?.lower()
+    if (clear != null) { top = clearance(flow.floats, clear!!, top) }
+    var at = x
+    while (true) {
+      val (l, r) = roomAt(flow.floats, x, w, top, top + Math.max(1, outerH))
+      if (r - l >= outerW or (l == x and r == x + w)) {
+        at = left ? l : r - outerW
+        break
+      }
+      val next = nextFloatBottom(flow.floats, top)
+      if (next == null) { break }
+      top = next!!
+    }
+    p.moveTo(at + px(m.left), top + px(m.top))
+    p.emit(out, flow, HtmlPlace.float)
+    flow.floats.add(HtmlFloat(at, top, outerW, outerH, left))
+  }
+
+  // The width a box shrunk to its content comes to in `room`; null where it says its own (a % of `of`).
+  fun fitted(item : HtmlItem, room : int, of : int) : int? {
+    if (CssValues.length(item.st["width"], units(item.st), of) != null) { return null }
+    val isTable = isTableOf(item)
+    val (least, most) = isTable ? table.whole { widthsWithin(item, of) } : widthsWithin(item, of)
+    return heldWidth(item.st, Math.min(most, Math.max(least, room)), of, isTable)
+  }
+  fun isTableOf(item : HtmlItem) : bool => displayOf(item.el, item.st) in ["table", "inline-table"]
+  // The same for an item of a flex column or a grid, which fills the room where it is stretched; null
+  // where laying it out does that by itself.
+  fun itemWidth(item : HtmlItem, room : int, of : int, stretch : bool) : int? {
+    if (!stretch) { return fitted(item, room, of) }
+    if (!isTableOf(item) or CssValues.length(item.st["width"], units(item.st), of) != null) { return null }
+    return heldWidth(item.st, room, of, true)
+  }
+  // A border box `w` wide held by its min-width and max-width, a % of `of`.
+  fun heldWidth(st : HtmlStyle, w : int, of : int, isTable : bool = false) : int {
+    val u = units(st)
+    val f = frameOf(st, u, of)
+    val extra = isTable or st["box-sizing"]?.trim() == "border-box" ? 0 : f.left + f.right
+    val most = CssValues.length(st["max-width"], u, of)
+    val least = CssValues.length(st["min-width"], u, of)
+    var to = most == null ? w : Math.min(w, px(most!!) + extra)
+    if (least != null) { to = Math.max(to, px(least!!) + extra) }
+    return Math.max(to, f.left + f.right)
+  }
+  // How many times as wide as it is tall a box says it is (aspect-ratio: 16 / 9), null where it does not.
+  private fun ratioOf(st : HtmlStyle) : float? {
+    val said = st["aspect-ratio"]
+    if (said == null) { return null }
+    val n = CssValues.words(said!!.lower().replace("/", " ")).map { it.toFloatOrNull() }.filterNotNull()
+    if (n.isEmpty() or n[0] <= 0 or (n.size > 1 and n[1] <= 0)) { return null }
+    return n.size > 1 ? n[0] / n[1] : n[0]
+  }
+  // Whether a size is left to what the box is in: said as no length, and no % of one unknown either.
+  fun isAuto(st : HtmlStyle, name : string) : bool => st[name] == null or st[name]!!.trim().lower() == "auto"
+
+  // A box on a line, laid out at the size it says or its content's up to `room`.
+  private fun sizeAtom(a : HtmlAtom, room : int, cbH : int?) {
+    val st = a.item.st
+    val m = CssValues.sides(st.props, "margin", units(st), room)
+    val sides = px(m.left) + px(m.right)
+    val p = piece(a.item, Math.max(room, sides), a.parent, fitted(a.item, room - sides, room), null, cbH)
+    p.moveTo(px(m.left), px(m.top))
+    a.piece = p
+    a.width = p.w + sides
+    a.height = p.h + px(m.top) + px(m.bottom)
+    // It sits on the line by its last line of words, as CSS has it; one with none or that hides what
+    // is past it, by its bottom margin's edge.
+    val own = clips(st) ? null : p.baselineOf(true)
+    a.baseline = own == null ? a.height : own!! + px(m.top)
+    val va = st["vertical-align"]?.trim()?.lower() ?: "baseline"
+    if (va == "top" or va == "bottom") {
+      a.align = va
+    } else if (va == "middle") {
+      a.baseline = a.height / 2 + px(fontPx(a.parent) * 0.25)              // its middle half an x-height above the line's baseline
+    } else if (va != "baseline") {
+      a.baseline += px(CssValues.length(va, units(st), fontPx(st)) ?: 0.0)
+    }
   }
 
   // ---- Lines ----
 
   // `nodes` as lines from (x, y), `width` wide: words wrapped and aligned. Gives where the lines end.
-  private fun flowInline(nodes : view List<HtmlNode>, parent : CssElement, x : int, y : int, width : int, style : HtmlStyle, lines : List<HtmlLine>) : int {
+  // They flow beside the floats of their formatting context, each as wide as the room there, and down
+  // past one where a word does not fit beside it; a float met among them is placed.
+  private fun flowInline(nodes : view List<HtmlNode>, parent : CssElement, x : int, y : int, width : int, style : HtmlStyle, lines : List<HtmlLine>,
+                         out : List<HtmlBox>, flow : HtmlFlow, cbH : int?) : int {
     val runs : List<HtmlRun> = []
     collectRuns(nodes, parent, style, runs, [false], null, link.href, link.hoverColor, link.hoverBg, link.group)
     while (runs.isNotEmpty() and runs.last().isBreak) { runs.removeAt(runs.size - 1) }    // a <br> that ends a block adds no line
     if (runs.isEmpty()) { return y }
     val u = units(style)
-    val align = measuring ? "left" : (style["text-align"]?.trim()?.lower() ?: "left")
+    val align = style["text-align"]?.trim()?.lower() ?: "left"
     val indent = px(CssValues.length(style["text-indent"], u, width) ?: 0.0)
     val ws = style["white-space"]?.trim()?.lower() ?: "normal"
-    val wrap = !measuring and ws != "nowrap" and ws != "pre"
+    val wrap = ws != "nowrap" and ws != "pre"
     val wordSpacing = px(CssValues.length(style["word-spacing"], u) ?: 0.0)
+    val baseFont = lookOf(style).font
+    val said = lineHeightOf(style, baseFont)
+    val rowH = said > 0 ? said : metrics(baseFont).height
     var cy = y
-    var cx = x + indent
+    var lineX = x
+    var lineW = width
+    fun beside() {
+      if (flow.floats.isEmpty()) { return }
+      val (l, r) = roomAt(flow.floats, x, width, cy, cy + rowH)
+      lineX = l
+      lineW = r - l
+    }
+    beside()
+    var cx = lineX + indent
     val cur : List<HtmlRun> = []
+    val hanging : List<HtmlAtom> = []                       // floats met on a line with words: placed under it
+    val lower : List<HtmlAtom> = []                         // blocks out of the flow met on it: they would be under it
+    fun placeFloats() {
+      for (a in lower) { wait(a.item, x, cy, a.parent, flow.waiting) }
+      lower.clear()
+
+      for (a in hanging) { withLink(a.link) { placeFloat(a.item, a.parent, a.kind == "left", x, cy, width, out, flow, cbH) } }
+      hanging.clear()
+    }
     fun endLine(forced : bool, last : bool) {
       val placed = cur.toList()
       cur.clear()
-      var above = 0
-      var below = 0
-      if (placed.isEmpty()) {
-        val f = lookOf(style).font
-        val fm = metrics(f)
-        val lh = lineHeightOf(style, f) > 0 ? lineHeightOf(style, f) : fm.height
-        above = (lh - fm.ascent - fm.descent) / 2 + fm.ascent
-        below = lh - above
-      }
+      // No line is less tall than one of the block's own text would be.
+      val own = metrics(baseFont)
+      var above = (rowH - own.ascent - own.descent) / 2 + own.ascent
+      var below = rowH - above
       for (r in placed) {
+        val a = r.atom
+        if (a != null) {
+          if (a.align == "baseline") {
+            above = Math.max(above, a.baseline)
+            below = Math.max(below, a.height - a.baseline)
+          }
+          continue
+        }
         val fm = metrics(r.font)
         val lh = r.lineHeight > 0 ? r.lineHeight : fm.height
         val half = (lh - fm.ascent - fm.descent) / 2
@@ -569,9 +1698,14 @@ internal class HtmlLayout {
         above = Math.max(above, asc)
         below = Math.max(below, lh - half - fm.ascent - Math.min(0, r.rise))
       }
+      for (r in placed) {                                   // one at the line's top or bottom makes it no less tall than it
+        val a = r.atom
+        if (a != null and a.align == "top") { below = Math.max(below, a.height - above) }
+        if (a != null and a.align == "bottom") { above = Math.max(above, a.height - below) }
+      }
       if (placed.isNotEmpty()) {
-        val used = placed.last().x + runWidth(placed.last()) - x
-        val free = width - used
+        val used = placed.last().x + runWidth(placed.last()) - lineX
+        val free = lineW - used
         if (free > 0) {
           if (align == "center") {
             for (r in placed) { r.x += free / 2 }
@@ -590,29 +1724,95 @@ internal class HtmlLayout {
         }
       }
       lines.add(HtmlLine(placed, cy, above + below, above))
+      for (r in placed) {
+        val a = r.atom
+        if (a == null) { continue }
+        val p = a!!.piece!!
+        val at = a!!.align == "top" ? cy : a!!.align == "bottom" ? cy + above + below - a!!.height : cy + above - a!!.baseline
+        p.moveTo(p.x + textX(r), p.y + at)
+        p.emit(out, flow, HtmlPlace.atom)
+      }
       cy += above + below
-      cx = x
+      placeFloats()
+      beside()
+      cx = lineX
     }
     for (r in runs) {
       if (r.isBreak) {
         endLine(true, false)
         continue
       }
+      val a = r.atom
+      if (a != null and a!!.kind != "line") {
+        if (a!!.kind == "out") {
+          // It would have been here, or were it a block, below this line.
+          if (displayOf(a!!.item.el, a!!.item.st) != "inline" and !(displayOf(a!!.item.el, a!!.item.st) in atomic)) {
+            if (cur.isEmpty()) { wait(a!!.item, x, cy, a!!.parent, flow.waiting) } else { lower.add(a!!) }
+          } else { wait(a!!.item, cur.isEmpty() ? lineX : cx, cy, a!!.parent, flow.waiting) }
+        } else if (a!!.kind == "block") {
+          if (cur.isNotEmpty()) { endLine(true, false) }
+          val m = CssValues.sides(a!!.item.st.props, "margin", units(a!!.item.st), width)
+          val p = withLink(a!!.link) { piece(a!!.item, width, a!!.parent, null, null, cbH) }
+          p.moveTo(p.x + x, cy + px(m.top))
+          p.emit(out, flow)
+          // A line of no words, so that what is after it begins below.
+          lines.add(HtmlLine([], cy, p.h + px(m.top) + px(m.bottom), 0))
+          cy += p.h + px(m.top) + px(m.bottom)
+          beside()
+          cx = lineX
+        } else {
+          // At the height of the line it is met on, where it fits beside the words there already, which
+          // one at the left moves along; else under them.
+          val fits = cur.isEmpty() or (hanging.isEmpty() and cx + floatNeed(a!!.item, width) <= lineX + lineW)
+          hanging.add(a!!)
+          if (fits) {
+            val was = lineX
+            placeFloats()
+            beside()
+            if (cur.isEmpty()) {
+              cx = lineX + (lines.isEmpty() ? indent : 0)
+            } else {
+              for (r0 in cur) { r0.x += lineX - was }
+              cx += lineX - was
+            }
+          }
+        }
+        continue
+      }
+      if (a != null) { withLink(a!!.link) { sizeAtom(a!!, width, cbH) } }
       val w = runWidth(r)
       val space = cur.isNotEmpty() and r.spaceBefore ? metrics(r.font).charWidth(' ') + wordSpacing : 0
-      if (wrap and cur.isNotEmpty() and cx + space + w > x + width) { endLine(false, false) } else { cx += space }
+      if (wrap and cur.isNotEmpty() and cx + space + w > lineX + lineW) { endLine(false, false) } else { cx += space }
+      // Beside floats with too little room for what comes next: down past them, to where there is more.
+      while (wrap and cur.isEmpty() and cx + w > lineX + lineW and lineW < width) {
+        val next = nextFloatBottom(flow.floats, cy)
+        if (next == null) { break }
+        cy = next!!
+        beside()
+        cx = lineX
+      }
       r.x = cx
       cur.add(r)
       cx += w
     }
     if (cur.isNotEmpty()) { endLine(false, true) }
+    placeFloats()
     return cy
+  }
+  // Does `what` with the link a box among words is in as the one round it.
+  private fun <T> withLink(l : HtmlLink, what : () -> T) : T {
+    val was = link
+    link = l
+    val made = what()
+    link = was
+    return made
   }
 
   // A run's width as drawn: its characters, and the room its inline boxes take either side.
   fun runWidth(r : HtmlRun) : int => r.lead + textWidth(r) + r.trail
   // Its characters' width. Tracked, each character's and the tracking after it, as it is drawn.
   fun textWidth(r : HtmlRun) : int {
+    if (r.atom != null) { return r.atom!!.width }
     if (r.textWidth >= 0) { return r.textWidth }
     val fm = metrics(r.font)
     var w = 0
@@ -663,7 +1863,16 @@ internal class HtmlLayout {
       val ce = generated ? parent : elemOf(e, parent, kids)
       val st = styleOf(e, ce, parentStyle)
       // An inline element the sheet hides takes nothing with it.
-      if (displayOf(e, st) == "none") { continue }
+      val shown = displayOf(e, st)
+      if (shown == "none") { continue }
+      val kind = isOut(st) ? "out" : floatOf(st) ?: (shown in atomic ? "line" : (shown in blockLevel ? "block" : ""))
+      if (kind != "") {
+        val f = lookOf(parentStyle).font
+        runs.add(HtmlRun("", 0, f, htmlDefaultInk, spaceBefore = kind == "line" and space[0], deco = kind == "line" ? deco : null,
+                         atom = HtmlAtom(HtmlItem(e, ce, st), parentStyle, kind, HtmlLink(href, hoverColor, hoverBg, group))))
+        if (kind == "line" or kind == "block") { space[0] = false }
+        continue
+      }
       val linkHref = e.tag == "a" ? e.attributes["href"] ?: href : href
       // Its :hover style, so that hovered text is drawn in it: only what a rule changes is taken, so an
       // element with no :hover of its own keeps what an ancestor's gave it.
@@ -685,12 +1894,13 @@ internal class HtmlLayout {
       }
       val children : List<HtmlNode> = []
       if (generated) {
+        fill(e)
         children.addAll(e.children)
       } else {
-        val b = pseudo(e, ce, st, "before")
+        val b = madeBy(e, ce, st, "before")
         if (b != null) { children.add(b!!) }
         children.addAll(e.children)
-        val a = pseudo(e, ce, st, "after")
+        val a = madeBy(e, ce, st, "after")
         if (a != null) { children.add(a!!) }
       }
       collectRuns(children, ce, st, runs, space, d, linkHref, hc, hb, g)
@@ -700,10 +1910,18 @@ internal class HtmlLayout {
         var first : HtmlRun? = null
         var last : HtmlRun? = null
         for (i in start ..< runs.size) {
-          if (!runs[i].isBreak) {
+          if (!runs[i].isBreak and (runs[i].atom == null or runs[i].atom!!.kind == "line")) {
             if (first == null) { first = runs[i] }
             last = runs[i]
           }
+        }
+        if (first == null) {                                  // nothing in it: its edges stand on the line by themselves
+          val look = lookOf(st)
+          first = HtmlRun("", 0, look.font, look.color, linkHref, hc, hb, 0, null, 0, space[0], look.lineHeight, d, g, look.rise, hidden = look.hidden)
+          first!!.textWidth = 0
+          last = first
+          runs.add(first!!)
+          space[0] = false
         }
         if (first != null) {
           first!!.opens = first!!.opens + box!!
@@ -829,7 +2047,9 @@ internal class HtmlLayout {
     // vertical-align: super or sub (or a length) lifts the text off the line's baseline, or drops it.
     val va = st["vertical-align"]?.trim()?.lower()
     var rise = 0
-    if (va == "super" or va == "text-top" or va == "top") {
+    if (st.isBlock) {
+      rise = 0
+    } else if (va == "super" or va == "text-top" or va == "top") {
       rise = px(font.size.toFloat() * 0.6)
     } else if (va == "sub" or va == "text-bottom" or va == "bottom") {
       rise = -px(font.size.toFloat() * 0.3)
@@ -838,7 +2058,7 @@ internal class HtmlLayout {
     }
     val e = emphasisOf(st, color)
     val made = HtmlLook(font, color, px(CssValues.length(st["letter-spacing"], u) ?: 0.0), lh, CssValues.shadows(st["text-shadow"], u, color),
-                        e?.first, e?.second, rise, st["text-transform"]?.trim()?.lower(), st["white-space"]?.trim()?.lower() ?: "normal")
+                        e?.first, e?.second, rise, st["text-transform"]?.trim()?.lower(), st["white-space"]?.trim()?.lower() ?: "normal", st["visibility"]?.trim()?.lower() in unseen)
     st.look = made
     return made
   }
@@ -855,7 +2075,7 @@ internal class HtmlLayout {
     var offsets : List<int>? = null
     fun run(word : string, start : int, spaceBefore : bool) : HtmlRun {
       val shown = shownAs(word, look.transform)
-      val r = HtmlRun(shown, 0, look.font, look.color, href, hc, hb, look.tracking, n, start, spaceBefore, look.lineHeight, d, group, look.rise)
+      val r = HtmlRun(shown, 0, look.font, look.color, href, hc, hb, look.tracking, n, start, spaceBefore, look.lineHeight, d, group, look.rise, hidden = look.hidden)
       if (look.tracking == 0 and shown == word) {
         if (offsets == null) { offsets = metrics(look.font).line(text).offsets() }
         val o = offsets!!
@@ -930,28 +2150,34 @@ internal class HtmlLayout {
 
   // `el`'s ::before or ::after as an element of its own, holding the text its content makes; null
   // where it has none. Made once for each element and side, its text brought up to date each layout.
-  private fun pseudo(el : HtmlElement, ce : CssElement, st : HtmlStyle, which : string) : HtmlElement? {
-    if (!sheet.hasPseudo or el.tag == Html.fragment or el.tag.startsWith("::")) { return null }
+  private fun madeBy(el : HtmlElement, ce : CssElement, st : HtmlStyle, which : string) : HtmlElement? {
+    if (!sheet.hasPseudo or el.tag == Html.fragment or el.tag.startsWith("::") or el.tag == madeTable) { return null }
+    val known = which == "before" ? beforeGen : afterGen
+    if (el in known.keys) { return known[el] }
     val own = expanded(sheet.computed(ce, st.props, null, which))
     val content = own["content"]?.trim()
-    if (content == null or content == "none" or content == "normal") { return null }
-    counters.enter(own)                // a ::before may count, as section > h2::before { counter-increment: s } does
-    val text = counters.content(content, el.attributes)
-    if (text == null) { return null }
-    val known = which == "before" ? beforeGen : afterGen
-    val had = known[el]
-    if (had != null) {
-      (had!!.children[0] as HtmlText).text = text!!
-      return had
+    if (content == null or content == "none" or content == "normal") {
+      known[el] = null
+      return null
     }
     val gen = HtmlElement("::$which")
-    gen.children.add(HtmlText(text!!))
+    hosts[gen] = el
+    gen.children.add(HtmlText(""))
     styleCache[gen] = finish(own, st)
     ce.hovered = true
     hoverCache[gen] = finish(expanded(sheet.computed(ce, st.props, null, which)), st)
     ce.hovered = false
     known[el] = gen
     return gen
+  }
+
+  // Gives a ::before or ::after its text, where it stands in the page: it may count, as section > h2::before
+  // { counter-increment: s } does, and what is before it has counted. content: "" makes a box too: a line,
+  // a dot, what holds floats.
+  private fun fill(gen : HtmlElement) {
+    val own = styleCache[gen]!!
+    counters.enter(own.props)
+    (gen.children[0] as HtmlText).text = counters.content(own["content"], hosts[gen]!!.attributes) ?: ""
   }
 
   // A list item's number, as a browser counts: from its list's start (1 unless <ol start> says), each
@@ -989,6 +2215,39 @@ internal class HtmlLayout {
 
 // ---- Shared ----
 
+// Boxes `from` until `to`, and their lines, runs, markers and clips, moved by (dx, dy).
+internal fun moveBoxes(boxes : view List<HtmlBox>, from : int, to : int, dx : int, dy : int) {
+  if (dx == 0 and dy == 0) { return }
+  for (i in from ..< to) {
+    val b = boxes[i]
+    b.x += dx
+    b.y += dy
+    b.clip = movedBy(b.clip, dx, dy)
+    b.wordClip = movedBy(b.wordClip, dx, dy)
+    if (b.rounds != null) { b.rounds = b.rounds!!.map { it.copy(x = it.x + dx, y = it.y + dy) } }
+    for (line in b.lines) {
+      line.y += dy
+      for (r in line.runs) { r.x += dx }
+    }
+    val mk = b.marker
+    if (mk != null) {
+      mk.x += dx
+      mk.baseline += dy
+    }
+  }
+}
+private fun movedBy(r : Rect?, dx : int, dy : int) : Rect? => r == null ? null : Rect(r!!.x + dx, r!!.y + dy, r!!.width, r!!.height)
+// Two margins that meet: the larger, or of one below 0 what it takes from the other.
+internal fun collapsed(a : int, b : int) : int => a >= 0 and b >= 0 ? Math.max(a, b) : (a < 0 and b < 0 ? Math.min(a, b) : a + b)
+
+// A box's padding with its border on each side, and its border alone.
+internal class HtmlFrame(pt : int, pr : int, pb : int, pl : int, val borderTop : int, val borderRight : int, val borderBottom : int, val borderLeft : int) {
+  val top : int = pt + borderTop
+  val right : int = pr + borderRight
+  val bottom : int = pb + borderBottom
+  val left : int = pl + borderLeft
+}
+
 internal fun px(v : Number?) : int => v == null ? 0 : Math.round(v!!).toInt()
 private fun pxOf(v : string?) : float? {
   if (v == null) { return null }
@@ -1004,7 +2263,21 @@ private val quotedMark = Regex("[\"']([^\"']+)[\"']")
 private val inlineTags = setOf("a", "span", "code", "b", "i", "em", "strong", "font", "u", "label", "small", "big", "kbd", "samp", "tt", "var",
   "cite", "dfn", "abbr", "q", "s", "strike", "del", "ins", "mark", "sub", "sup", "ruby", "rt", "rp", "img", "time",
   "data", "bdi", "bdo", "wbr", "output", "br")
-private val blockLevel = setOf("block", "flex", "grid", "list-item", "table", "flow-root")
+// What each tag is laid out as where nothing says; any other as a block.
+private val tagDisplays : Map<string, string> = {"li": "list-item", "table": "table", "tr": "table-row", "td": "table-cell", "th": "table-cell",
+  "thead": "table-header-group", "tbody": "table-row-group", "tfoot": "table-footer-group", "caption": "table-caption", "col": "table-column",
+  "colgroup": "table-column-group", "head": "none", "script": "none", "style": "none", "button": "inline-block", "template": "none", "title": "none", "meta": "none", "link": "none"}
+private val blockLevel = setOf("block", "flex", "grid", "list-item", "table", "flow-root", "table-caption")
+private val tableParts = setOf("table-row", "table-cell", "table-row-group", "table-header-group", "table-footer-group", "table-column", "table-column-group")
+private val byContent = setOf("min-content", "max-content", "fit-content", "-webkit-fit-content", "-moz-fit-content")
+private const madeTable = "#table"
+// Inline elements that show something though nothing is in them.
+private val replaced = setOf("img", "input", "textarea", "select", "canvas", "video", "audio", "iframe", "object", "embed", "svg")
+// Boxes laid out as one thing on a line.
+private val atomic = setOf("inline-block", "inline-flex", "inline-grid", "inline-table", "inline-flow-root")
+private val positions = setOf("relative", "absolute", "fixed", "sticky")
+private val clippings = setOf("hidden", "clip", "auto", "scroll")
+internal val unseen = setOf("hidden", "collapse")
 private val listTypes = setOf("disc", "circle", "square", "decimal", "decimal-leading-zero", "lower-alpha", "upper-alpha",
   "lower-latin", "upper-latin", "lower-roman", "upper-roman")
 private val decoWords = setOf("underline", "overline", "line-through", "none", "solid", "double", "dotted", "dashed", "wavy", "blink")
@@ -1033,6 +2306,8 @@ private fun htmlUaMade() : Map<string, view Map<string, string>> {
   for (t in ["code", "kbd", "samp", "tt"]) { m[t] = {"font-family": "monospace"} }
   for (t in ["u", "ins"]) { m[t] = {"text-decoration": "underline"} }
   for (t in ["s", "strike", "del"]) { m[t] = {"text-decoration": "line-through"} }
+  m["button"] = {"text-align": "center", "padding": "1px 6px", "border": "1px solid #767676", "border-radius": "3px", "box-sizing": "border-box",
+                 "background-color": "#efefef", "color": "#000000", "font-size": "13.333px", "font-weight": "normal", "line-height": "normal", "text-indent": "0"}
   m["mark"] = {"background-color": "#ffff00", "color": "#000000"}
   m["small"] = {"font-size": "smaller"}
   m["sup"] = {"font-size": "smaller", "vertical-align": "super"}

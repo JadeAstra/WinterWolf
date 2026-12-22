@@ -1,6 +1,11 @@
 // The box engine's drawing: each box's shadow, background, gradient, borders and outline, then its
 // list marker and its words, with the boxes of inline elements round them, their lines, shadows,
 // emphasis marks and rubies. (JadeUI: JadeHtmlView.kt, its painting.)
+//
+// Boxes are drawn in CSS's order: of a box, first its ground, then what in it is below the rest
+// (z-index: -1), then the grounds of the blocks in it, its floats, the words, then what is positioned,
+// and last what a z-index raises, the highest last. An element that is seen through (opacity) or
+// blurred (filter) is drawn aside with all in it, and put down as one.
 
 internal class HtmlPainter {
   private val layout : HtmlLayout
@@ -10,10 +15,269 @@ internal class HtmlPainter {
   var hoveredGroups : Set<int> = setOf()
   private val shadows : Map<string, Image> = {:}
 
+  // How far each box is moved down by the page's scrolling (sticky, fixed): null where none is.
+  var shifts : List<int>? = null
+
   fun init(layout : HtmlLayout) { this.layout = layout }
 
-  // One box, moved by (dx, dy).
-  fun paintBox(c : Canvas, b : HtmlBox, dx : int, dy : int) {
+  // ---- The order boxes are drawn in ----
+
+  fun paint(c : Canvas, boxes : view List<HtmlBox>) {
+    if (boxes.isNotEmpty()) { paintWhole(c, boxes, 0, 0, 0) }
+  }
+
+  // The boxes at (x, y), the one seen last, first; with each whether it is met by its words, which
+  // are drawn after the grounds of others. A box that is moved by the page's scrolling is met there.
+  fun at(boxes : view List<HtmlBox>, x : int, y : int) : List<Pair<int, bool>> {
+    val out : List<Pair<int, bool>> = []
+    met = { i, words ->
+      if (boxes[i].contains(x, y - shiftOf(i)) or words) { out.add(i to words) }
+    }
+    val none = Image(1, 1).canvas()
+    paint(none, boxes)
+    met = null
+    return out.reversed()
+  }
+  // Told in place of drawing, each box as its ground and then as its words would be drawn.
+  private var met : ((int, bool) -> unit)? = null
+  // While what is behind a glass box is drawn, that box; and whether it has been reached, where that ends.
+  private var behind = -1
+  private var reached = false
+
+  private fun shiftOf(i : int) : int => shifts == null ? 0 : shifts!![i]
+
+  private fun stackOf(b : HtmlBox) : HtmlStack {
+    val st = b.style
+    if (st.stack != null) { return st.stack!! }
+    val p = st["position"]?.trim()?.lower()
+    val positioned = layout.isPositioned(st)
+    val z = st["z-index"]?.trim()?.toIntOrNull()
+    val said = st["opacity"]?.trim()
+    var alpha = 1.0
+    if (said != null) {
+      alpha = said!!.endsWith("%") ? (said!![..< said!!.size - 1].toFloatOrNull() ?: 100.0) / 100.0 : said!!.toFloatOrNull() ?: 1.0
+      alpha = Math.max(0.0, Math.min(1.0, alpha))
+    }
+    val blur = blurOf(st["filter"])
+    val backdrop = blurOf(st["backdrop-filter"] ?: st["-webkit-backdrop-filter"])
+    val whole = z != null or p == "fixed" or p == "sticky" or alpha < 1.0 or blur > 0 or backdrop > 0
+    st.stack = HtmlStack(positioned, z, whole, alpha, blur, backdrop)
+    return st.stack!!
+  }
+  // Whether it is drawn after the blocks and words of what it is in; and whether all in it is then drawn with it.
+  private fun isRaised(b : HtmlBox, s : HtmlStack) : bool => s.positioned or s.opacity < 1.0 or s.blur > 0 or s.backdrop > 0 or (s.z != null and b.place == HtmlPlace.item)
+
+  // The radius of a blur() in a filter, 0 for none.
+  private fun blurOf(v : string?) : float {
+    if (v == null) { return 0.0 }
+    val at = v!!.lower().indexOf("blur(")
+    if (at < 0) { return 0.0 }
+    val said = CssValues.length(v!![at + 5 ..< Css.closing(v!!, at + 4)], CssUnits(htmlDefaultPx, layout.rootPx, layout.viewportWidth, layout.viewportHeight))
+    return Math.max(0.0, said ?: 0.0)
+  }
+
+  // Box `at` and all in it, moved by (dx, dy), what is raised in it among itself.
+  private fun paintWhole(c : Canvas, boxes : view List<HtmlBox>, at : int, dx : int, dy : int) {
+    val s = stackOf(boxes[at])
+    if (s.aside and met == null) { paintGroup(c, boxes, at, s, dx, dy) } else if (s.opacity > 0) { paintLayers(c, boxes, at, dx, dy) }
+  }
+  private fun paintLayers(c : Canvas, boxes : view List<HtmlBox>, at : int, dx : int, dy : int) {
+    paintGround(c, boxes, at, dx, dy)
+    // What is raised in it, but for what is in one that is drawn whole.
+    var raised : List<Pair<int, int>>? = null
+    val to = at + boxes[at].count
+    var i = at + 1
+    while (i < to) {
+      val b = boxes[i]
+      val s = stackOf(b)
+      if (isRaised(b, s)) {
+        raised = raised ?: []
+        val z = s.positioned or b.place == HtmlPlace.item ? s.z ?: 0 : 0
+        raised!!.add(z to i)
+        i += s.whole ? b.count : 1
+      } else { i += 1 }
+    }
+    if (raised == null) {
+      paintRest(c, boxes, at, dx, dy)
+      return
+    }
+    val order = raised!!.sortedBy { it.first }
+    fun one(k : int) {
+      if (stackOf(boxes[k]).whole) { paintWhole(c, boxes, k, dx, dy) } else { paintAlone(c, boxes, k, dx, dy) }
+    }
+    for ((z, k) in order) { if (z < 0) { one(k) } }
+    paintRest(c, boxes, at, dx, dy)
+    for ((z, k) in order) { if (z >= 0) { one(k) } }
+  }
+  // A box and what is in it but not raised.
+  private fun paintAlone(c : Canvas, boxes : view List<HtmlBox>, at : int, dx : int, dy : int) {
+    paintGround(c, boxes, at, dx, dy)
+    paintRest(c, boxes, at, dx, dy)
+  }
+  // What is in box `at` and not raised, that box's own ground drawn already: the grounds of its
+  // blocks, its floats, then its words and what stands among them.
+  private fun paintRest(c : Canvas, boxes : view List<HtmlBox>, at : int, dx : int, dy : int) {
+    val to = at + boxes[at].count
+    var floats = false
+    // Tells `each` its blocks, floats and those drawn by themselves, one after the other, but not what is in the last two.
+    fun walk(each : (int, HtmlPlace) -> unit) {
+      var i = at + 1
+      while (i < to) {
+        val b = boxes[i]
+        if (isRaised(b, stackOf(b))) {
+          i += b.count
+          continue
+        }
+        each(i, b.place)
+        i += b.place == HtmlPlace.block ? 1 : b.count
+      }
+    }
+    walk { i, place ->
+      if (place == HtmlPlace.block) { paintGround(c, boxes, i, dx, dy) } else if (place == HtmlPlace.float) { floats = true }
+    }
+    if (floats) { walk { i, place -> if (place == HtmlPlace.float) { paintAlone(c, boxes, i, dx, dy) } } }
+    paintWords(c, boxes, at, dx, dy)
+    walk { i, place ->
+      if (place == HtmlPlace.block) { paintWords(c, boxes, i, dx, dy) } else if (place != HtmlPlace.float) { paintAlone(c, boxes, i, dx, dy) }
+    }
+  }
+
+  // While an element is drawn aside: what is cut off of it from outside, and by how many rounded boxes.
+  private var cut : Rect? = null
+  private var cutRounds = 0
+  // What is left to be seen of a box, but for that.
+  private fun clipOf(b : HtmlBox) : Rect? => b.clip != null and b.clip == cut ? null : b.clip
+
+  // Box `from` and all in it, drawn aside first: it is seen through, or blurred.
+  private fun paintGroup(c : Canvas, boxes : view List<HtmlBox>, from : int, s : HtmlStack, dx : int, dy : int) {
+    val b = boxes[from]
+    val to = from + b.count
+    val alpha = s.opacity
+    val blur = s.blur
+    if (alpha <= 0.0 or reached) { return }
+    var area = extentOf(boxes, from)
+    for (i in from + 1 ..< to) { area = area.union(extentOf(boxes, i)) }
+    // What the boxes round it cut off is cut when it is put down: blurred, it reaches in from there.
+    val clip = clipOf(b)
+    val pad = blur > 0 ? Math.ceil(blur * 3).toInt() + 1 : 0
+    // No more of it than what can be seen of the canvas.
+    val seen = Rect(-dx - pad, -dy - pad, c.width + 2 * pad, c.height + 2 * pad)
+    area = area.intersection(seen)
+    if (clip != null) { area = area.intersection(Rect(clip!!.x - pad, clip!!.y - pad, clip!!.width + 2 * pad, clip!!.height + 2 * pad)) }
+    if (area.isEmpty) { return }
+    val was = cut
+    val wasRounds = cutRounds
+    cut = b.clip ?: cut
+    cutRounds = b.rounds?.size ?: 0
+    val img = aside(c, area.width + 2 * pad, area.height + 2 * pad) { ic -> paintLayers(ic, boxes, from, pad - area.x, pad - area.y) }
+    cut = was
+    cutRounds = wasRounds
+    val made = blur > 0 ? img.blurred(blur * c.scale) : img
+    val on = roundedOff(clip == null ? c : c.clipped(clip!!.x + dx, clip!!.y + dy, clip!!.width, clip!!.height), b, dx, dy)
+    if (c.scale == 1) {
+      on.draw(made, area.x + dx - pad, area.y + dy - pad, null, null, alpha)
+    } else { on.draw(made, area.x + dx - pad, area.y + dy - pad, area.width + 2 * pad, area.height + 2 * pad, alpha) }
+  }
+  // The ground of box `i`, moved by the page's scrolling too; behind it, where it says
+  // backdrop-filter: blur(), what is drawn there already, blurred. (What another such box has behind
+  // it is not blurred again in that.)
+  private fun paintGround(c : Canvas, boxes : view List<HtmlBox>, i : int, dx : int, dy : int) {
+    if (met != null) {
+      met!!(i, false)
+      return
+    }
+    if (i == behind) { reached = true }
+    if (reached) { return }
+    val b = boxes[i]
+    val sy = dy + shiftOf(i)
+    val blur = behind < 0 ? stackOf(b).backdrop : 0.0
+    if (blur > 0 and b.w > 0 and b.h > 0) {
+      val pad = Math.ceil(blur * 3).toInt() + 1
+      behind = i
+      val img = aside(c, b.w + 2 * pad, b.h + 2 * pad) { ic -> paintWhole(ic, boxes, 0, pad - b.x, pad - b.y - shiftOf(i)) }
+      behind = -1
+      reached = false
+      val made = img.blurred(blur * c.scale)
+      val u = CssUnits(b.fontPx, layout.rootPx, layout.viewportWidth, layout.viewportHeight)
+      var on = c.clipped(b.x + dx, b.y + sy, b.w, b.h)
+      val radius = radiusOf(b.style, u, b.w, b.h)
+      if (radius > 0) { on = on.clipped(rounded(b.x + dx, b.y + sy, b.w, b.h, radius)) }
+      if (c.scale == 1) {
+        on.draw(made, b.x + dx - pad, b.y + sy - pad)
+      } else { on.draw(made, b.x + dx - pad, b.y + sy - pad, b.w + 2 * pad, b.h + 2 * pad) }
+    }
+    paintBox(c, b, dx, sy)
+  }
+  private fun paintWords(c : Canvas, boxes : view List<HtmlBox>, i : int, dx : int, dy : int) {
+    if (met != null) {
+      if (boxes[i].lines.isNotEmpty()) { met!!(i, true) }
+    } else if (!reached) { paintLines(c, boxes[i], dx, dy + shiftOf(i)) }
+  }
+
+  // A picture `w` by `h` units, as fine as `c`, with `draw` done on it.
+  private fun aside(c : Canvas, w : int, h : int, draw : (Canvas) -> unit) : Image {
+    if (c.scale == 1) {
+      val img = Image(Math.max(1, w), Math.max(1, h))
+      draw(img.canvas())
+      return img
+    }
+    val img = Image(Math.max(1, px(w * c.scale)), Math.max(1, px(h * c.scale)))
+    val ic = img.canvas()
+    ic.transform = Transform.scaling(img.width.toFloat() / Math.max(1, w), img.height.toFloat() / Math.max(1, h))
+    draw(ic)
+    return img
+  }
+  private fun rounded(x : int, y : int, w : int, h : int, r : int) : Path {
+    val k = r * 0.5523                       // how far a curve's handles reach for a quarter of a circle
+    val p = Path()
+    p.moveTo(x + r, y)
+    p.lineTo(x + w - r, y)
+    p.curveTo(x + w - r + k, y, x + w, y + r - k, x + w, y + r)
+    p.lineTo(x + w, y + h - r)
+    p.curveTo(x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h)
+    p.lineTo(x + r, y + h)
+    p.curveTo(x + r - k, y + h, x, y + h - r + k, x, y + h - r)
+    p.lineTo(x, y + r)
+    p.curveTo(x, y + r - k, x + r - k, y, x + r, y)
+    p.close()
+    return p
+  }
+
+  // Where a box, its words, and its shadow and outline reach.
+  private fun extentOf(boxes : view List<HtmlBox>, i : int) : Rect {
+    val b = boxes[i]
+    var r = Rect(b.x, b.y, b.w, b.h)
+    val u = CssUnits(b.fontPx, layout.rootPx, layout.viewportWidth, layout.viewportHeight)
+    for (s in CssValues.shadows(b.style["box-shadow"], u, Color.black)) {
+      if (s.inset) { continue }
+      val by = px(s.spread) + reachOf(s.blur)
+      r = r.union(Rect(b.x + px(s.dx) - by, b.y + px(s.dy) - by, b.w + 2 * by, b.h + 2 * by))
+    }
+    if (b.style["outline"] != null or b.style["outline-style"] != null) {
+      val by = px(CssValues.length(b.style["outline-offset"], u) ?: 0.0) + 8
+      if (by > 0) { r = r.union(Rect(b.x - by, b.y - by, b.w + 2 * by, b.h + 2 * by)) }
+    }
+    for (line in b.lines) {
+      for (run in line.runs) {
+        if (run.atom != null) { continue }
+        val fm = metrics(run.font)
+        val more = run.deco == null or run.deco!!.shadows.isEmpty() ? 4 : 4 + run.deco!!.shadows.map { reachOf(it.blur) + Math.abs(px(it.dx)) + Math.abs(px(it.dy)) }.max()
+        r = r.union(Rect(run.x - more, line.y - more, layout.runWidth(run) + 2 * more, Math.max(line.height, line.ascent + fm.descent) + 2 * more))
+      }
+    }
+    val mk = b.marker
+    if (mk != null) {
+      val fm = metrics(mk.font)
+      r = r.union(Rect(mk.x, mk.baseline - fm.ascent, fm.stringWidth(mk.text), fm.height))
+    }
+    val shift = shiftOf(i)
+    return shift == 0 ? r : Rect(r.x, r.y + shift, r.width, r.height)
+  }
+
+  // ---- A box ----
+
+  // One box without what is in it, moved by (dx, dy), as much of it as the boxes it is in leave to be seen.
+  fun paintBox(canvas : Canvas, b : HtmlBox, dx : int, dy : int) {
     // :hover holds for every element the pointer is in, not only the innermost.
     val hs = b.hoverStyle
     val st = hs != null and b.contains(hoverX, hoverY) ? hs!! : b.style
@@ -21,29 +285,62 @@ internal class HtmlPainter {
     val x = b.x + dx
     val y = b.y + dy
     val ink = layout.colorOf(st["color"]) ?: htmlDefaultInk
-    if (b.w > 0 and b.h > 0) {
+    val clip = clipOf(b)
+    if (clip != null and clip!!.isEmpty) { return }
+    val outer = clip == null ? canvas : canvas.clipped(clip!!.x + dx, clip!!.y + dy, clip!!.width, clip!!.height)
+    val hidden = layout.isHidden(st)
+    if (b.w > 0 and b.h > 0 and !hidden) {
+      val c = roundedOff(outer, b, dx, dy)
       val radius = radiusOf(st, u, b.w, b.h)
       val all = CssValues.shadows(st["box-shadow"], u, Color(0, 0, 0, 90))
       for (i in (0 ..< all.size).reversed()) { if (!all[i].inset) { paintShadow(c, x, y, b.w, b.h, radius, all[i]) } }
       val bg = layout.backgroundColor(st)
       if (bg != null) {
         c.color = bg!!
-        fillShape(c, x, y, b.w, b.h, radius)
+        if (b.parts == null) { fillShape(c, x, y, b.w, b.h, radius) } else { for (p in b.parts!!) { c.fillRect(x + p.x, y + p.y, p.width, p.height) } }
       }
       val g = CssValues.gradient(st["background-image"] ?: st["background"], ink)
       if (g != null) { paintGradient(c, x, y, b.w, b.h, g!!, radius) }
-      paintBorders(c, x, y, b.w, b.h, st, u, radius, ink)
+      if (!b.plain) { paintBorders(c, x, y, b.w, b.h, st, u, radius, ink) }
       paintOutline(c, x, y, b.w, b.h, st, u, ink)
     }
+  }
+  // Its marker and its words.
+  private fun paintLines(canvas : Canvas, b : HtmlBox, dx : int, dy : int) {
+    if (b.lines.isEmpty() and b.marker == null) { return }
+    val words = b.wordClip
+    if (words != null and words!!.isEmpty) { return }
+    val clip = clipOf(b)
+    if (clip != null and clip!!.isEmpty) { return }
+    val outer = clip == null ? canvas : canvas.clipped(clip!!.x + dx, clip!!.y + dy, clip!!.width, clip!!.height)
+    val hidden = layout.isHidden(b.hoverStyle != null and b.contains(hoverX, hoverY) ? b.hoverStyle!! : b.style)
     val mk = b.marker
-    if (mk != null) {
+    if (mk != null and !hidden) {
+      val c = outer
       c.font = mk.font
       c.color = mk.color
       c.drawString(mk.text, mk.x + dx, mk.baseline + dy)
     }
+    if (b.lines.isEmpty()) { return }
+    val c = words == null ? outer : outer.clipped(words!!.x + dx, words!!.y + dy, words!!.width, words!!.height)
     for (line in b.lines) {
-      for (i in 0 ..< line.runs.size) { paintRun(c, line, i, dx, dy) }
+      for (i in 0 ..< line.runs.size) { if (line.runs[i].atom == null and !line.runs[i].hidden) { paintRun(c, line, i, dx, dy) } }
     }
+  }
+  // The canvas inside the rounded corners of the boxes that hide what is past their edge, for a box
+  // that reaches into one of them.
+  private fun roundedOff(c : Canvas, b : HtmlBox, dx : int, dy : int) : Canvas {
+    if (b.rounds == null) { return c }
+    var on = c
+    for (r in b.rounds!!.drop(cutRounds)) {
+      val q = r.radius
+      val left = b.x < r.x + q
+      val right = b.x + b.w > r.x + r.w - q
+      val top = b.y < r.y + q
+      val bottom = b.y + b.h > r.y + r.h - q
+      if ((left or right) and (top or bottom)) { on = on.clipped(rounded(r.x + dx, r.y + dy, r.w, r.h, q)) }
+    }
+    return on
   }
 
   private fun paintRun(c : Canvas, line : HtmlLine, i : int, dx : int, dy : int) {
@@ -82,13 +379,13 @@ internal class HtmlPainter {
           drawText(c, run, x + px(s.dx), baseline + px(s.dy))
         } else {
           // A soft text shadow: the words drawn aside in its colour, blurred, and put under them.
-          val pad = blur * 2
+          val pad = reachOf(s.blur)
           val img = Image(w + 2 * pad, fm.ascent + fm.descent + 2 * pad)
           val ic = img.canvas()
           ic.font = run.font
           ic.color = s.color
           drawText(ic, run, pad, pad + fm.ascent)
-          c.draw(img.blurred(blur), x + px(s.dx) - pad, baseline + px(s.dy) - fm.ascent - pad)
+          c.draw(img.blurred(s.blur / 2.0), x + px(s.dx) - pad, baseline + px(s.dy) - fm.ascent - pad)
         }
       }
     }
@@ -190,19 +487,15 @@ internal class HtmlPainter {
     }
   }
 
-  // border-radius in px: its first corner, a % of the shorter side, no more than half that side.
-  private fun radiusOf(st : HtmlStyle, u : CssUnits, w : int, h : int) : int {
-    val said = st["border-radius"]
-    if (said == null) { return 0 }
-    val first = CssValues.words(said!!.substringBefore("/")).firstOrNull()
-    if (first == null) { return 0 }
-    val len = CssValues.length(first, u, Math.min(w, h))
-    return len == null ? 0 : px(len!!).coerceIn(0, Math.min(w, h) / 2)
-  }
+  private fun radiusOf(st : HtmlStyle, u : CssUnits, w : int, h : int) : int => layout.radiusOf(st, u, w, h)
 
   private fun fillShape(c : Canvas, x : int, y : int, w : int, h : int, radius : int) {
     if (radius > 0) { c.fillRoundRect(x, y, w, h, radius * 2, radius * 2) } else { c.fillRect(x, y, w, h) }
   }
+
+  // How far past its shape a shadow's blur reaches: CSS's is a Gaussian one, whose standard deviation is
+  // half of what is said.
+  private fun reachOf(blur : float) : int => blur <= 0 ? 0 : Math.ceil(blur * 1.5).toInt() + 1
 
   // A shadow: the box's shape moved and grown by its spread, its blur a real Gaussian one, as CSS
   // draws it. A blurred one is made once for each size and colour.
@@ -219,18 +512,18 @@ internal class HtmlPainter {
       return
     }
     if (bw <= 0 or bh <= 0) { return }
-    val key = "$bw,$bh,$radius,${s.color},$blur"
+    val pad = reachOf(s.blur)
+    val key = "$bw,$bh,$radius,${s.color},${s.blur}"
     var img = shadows[key]
     if (img == null) {
-      val pad = blur * 2
       val shape = Image(bw + 2 * pad, bh + 2 * pad)
       val sc = shape.canvas()
       sc.color = s.color
       fillShape(sc, pad, pad, bw, bh, radius)
-      img = shape.blurred(blur)
+      img = shape.blurred(s.blur / 2.0)
       shadows[key] = img!!
     }
-    c.draw(img!!, bx - blur * 2, by - blur * 2)
+    c.draw(img!!, bx - pad, by - pad)
   }
 
   // A linear-gradient across the box, its corners rounded to the box's.
@@ -351,4 +644,39 @@ internal class HtmlPainter {
     val b = CssBorder(ow.toFloat(), style!!, color)
     for (side in 0 ..< 4) { edge(c, ox, oy, ow2, oh, side, b) }
   }
+
+  // ---- A table's columns and rows, named ----
+
+  // Over a table the letters of its columns and the numbers of its rows, as a sheet has them, its id
+  // in the corner. The letters stay in sight, below `top`, while the table is scrolled under them.
+  fun paintCoordinates(c : Canvas, b : HtmlBox, y : int, top : int) {
+    val g = b.grid!!
+    val at = Math.min(y + b.h - strip, Math.max(y, top))
+    val font = Font(Font.sansSerif, 11, bold = true)
+    val fm = metrics(font)
+    c.color = stripColor
+    c.fillRect(b.x, at, strip, b.h - (at - y))
+    c.fillRect(b.x + strip, at, b.w - strip, strip)
+    c.color = cornerColor
+    c.fillRect(b.x, at, strip, strip)
+    c.font = font
+    c.color = stripInk
+    val id = b.element?.id
+    if (id != null) { c.drawString(id!![..< Math.min(2, id!!.size)], b.x + 3, at + fm.ascent + 1) }
+    for (i in 0 ..< g.xs.size - 1) {
+      val x = Math.max(b.x + g.xs[i], b.x + strip)
+      val w = b.x + g.xs[i + 1] - x
+      val name = CellRefs.columnName(i)
+      if (w > 2) { c.drawString(name, x + (w - fm.stringWidth(name)) / 2, at + fm.ascent + 1) }
+    }
+    for (i in 0 ..< g.ys.size - 1) {
+      val ry = Math.max(y + g.ys[i], at + strip)
+      val h = y + g.ys[i + 1] - ry
+      if (h > 2) { c.drawString("${i + 1}", b.x + (strip - fm.stringWidth("${i + 1}")) / 2, ry + (h - fm.height) / 2 + fm.ascent) }
+    }
+  }
+  private const strip = 18
+  private val stripColor = Color(0xE8, 0xEB, 0xEE)
+  private val cornerColor = Color(0xDA, 0xDE, 0xE2)
+  private val stripInk = Color(0x33, 0x37, 0x3B)
 }

@@ -1,0 +1,713 @@
+// The box engine's grids: tracks of a size, of a share of what is left (fr) and as their content
+// needs; items placed by line, by the name of an area or into the first cells free for them, and
+// spanning several; and subgrids, whose items stand on their parent's tracks, so that the titles and
+// the feet of cards side by side line up. (JadeUI: JadeHtmlView.kt, its grid.)
+//
+// Lines named in [brackets] are passed over: an item placed by such a name is placed as any other.
+
+// An item in its area: `row` and `col` its first, `rows` and `cols` how many it spans.
+private class HtmlGridCell(val item : HtmlItem, var row : int, var col : int, val rows : int, val cols : int) {
+  var piece : HtmlPiece? = null
+  var mt = 0
+  var mb = 0
+  var sub : HtmlSubRows? = null              // where it is a row subgrid: what its rows need
+}
+
+private class HtmlGridPlan(val cells : List<HtmlGridCell>, val cols : List<CssTrack>, val rows : List<CssTrack>, val rowGap : int, val colGap : int,
+                           val saidRows : int, val saidCols : int, val areas : Map<string, List<int>>)
+
+// The lines something says it is between, counted from 0, and how many tracks it says it spans.
+private class HtmlGridLines(val first : int?, val last : int?, val span : int?)
+
+// What an item needs of the tracks from `at`, `span` of them: the least it can do with and what it
+// would like. One that says how large it is (`firm`) needs it of tracks with a share too, where it is in several.
+private class HtmlNeed(val at : int, val span : int, least : Number, most : Number, val firm : bool = true, frame : Number = 0) {
+  val least : float = least.toFloat()
+  val most : float = most.toFloat()
+  val frame : float = frame.toFloat()                // its margins, border and padding, needed whatever is in it
+}
+
+// Which cells are taken, in lines `minor` long: rows where the grid fills row by row, else columns.
+private class HtmlGridSlots(var minor : int) {
+  private val taken : List<List<bool>> = []
+  fun free(a : int, b : int, an : int, bn : int) : bool {
+    for (i in a ..< Math.min(a + an, taken.size)) {
+      for (j in b ..< Math.min(b + bn, taken[i].size)) { if (taken[i][j]) { return false } }
+    }
+    return true
+  }
+  fun take(a : int, b : int, an : int, bn : int) {
+    while (taken.size < a + an) { taken.add([]) }
+    for (i in a ..< a + an) {
+      while (taken[i].size < b + bn) { taken[i].add(false) }
+      for (j in b ..< b + bn) { taken[i][j] = true }
+    }
+    minor = Math.max(minor, b + bn)
+  }
+  val major : int
+    get() => taken.size
+}
+
+internal class HtmlGrid(private val engine : HtmlLayout) {
+  // No grid has a line further on than this, whatever a page says.
+  private const mostLines = 1000
+
+  private fun isSub(st : HtmlStyle, axis : string) : bool => st["grid-template-$axis"]?.trim()?.lower()?.startsWith("subgrid") == true
+
+  // The grid's items laid out from (x, y) in `w` px, `specH` tall where that is known and `leastH` at
+  // least; gives where its rows end.
+  fun layout(el : HtmlElement, ce : CssElement, st : HtmlStyle, x : int, y : int, w : int, specH : int?, leastH : int, out : List<HtmlBox>, flow : HtmlFlow) : int {
+    val items = engine.itemsOf(el, ce, st, x, y, flow.waiting)
+    val subRows = isSub(st, "rows") ? flow.subRows : null
+    val subCols = isSub(st, "columns") ? flow.subCols : null
+    val plan = planOf(items, st, w, specH, subCols == null ? null : subCols!!.size - 1, subRows?.count)
+    val u = engine.units(st)
+    val n = plan.cols.size
+    // The columns: where each begins, and how wide it is.
+    val colX : List<int> = []
+    var widths : List<int> = []
+    if (subCols != null) {
+      // The parent's: the first from this box's content, the last to its end, and where this one's gap
+      // is another than the parent's, the difference shared by the columns either side of it.
+      val diff = flow.subColGap - ownGap(plan.colGap, st, "column", flow.subColGap)
+      for (i in 0 ..< n) {
+        val from = i == 0 ? x : subCols!![i] - (diff - diff / 2)
+        val to = i == n - 1 ? x + w : subCols!![i + 1] - flow.subColGap + diff / 2
+        colX.add(from)
+        widths.add(Math.max(0, to - from))
+      }
+    } else {
+      val needs = plan.cells.flatMap { needsOf(it, st, plan.colGap, n) }
+      val how = HtmlAlign.word(st["justify-content"], "stretch")
+      widths = sized(plan.cols, plan.colGap, w, needs, how == "stretch")
+      place(colX, widths, plan.colGap, x, w, how)
+    }
+    fun areaX(c : HtmlGridCell) : int => colX[c.col]
+    fun areaW(c : HtmlGridCell) : int => colX[c.col + c.cols - 1] + widths[c.col + c.cols - 1] - colX[c.col]
+    val rowGap = subRows != null ? ownGap(plan.rowGap, st, "row", subRows!!.gap) : plan.rowGap
+    fun subFlow(c : HtmlGridCell, forced : List<int>?) : HtmlFlow? {
+      val byCol = isSub(c.item.st, "columns")
+      val byRow = isSub(c.item.st, "rows")
+      if (!isGrid(c.item) or !(byCol or byRow)) { return null }
+      var lines : List<int>? = null
+      if (byCol) {
+        lines = (0 ..< c.cols).map { colX[c.col + it] - colX[c.col] }
+        lines!!.add(areaW(c))
+      }
+      if (byRow) { c.sub = HtmlSubRows(c.rows, rowGap, forced) }
+      return HtmlFlow([], [], lines, plan.colGap, byRow ? c.sub : null)
+    }
+    val justify = HtmlAlign.word(st["justify-items"], "stretch")
+    val align = HtmlAlign.word(st["align-items"], "stretch")
+
+    // Each item at its area's width, so that the rows can be made to hold it.
+    val rowNeeds : List<HtmlNeed> = []
+    for (c in plan.cells) {
+      val it = c.item
+      val iu = engine.units(it.st)
+      val aw = areaW(c)
+      val m = CssValues.sides(it.st.props, "margin", iu, aw)
+      val ml = px(m.left)
+      val mr = px(m.right)
+      c.mt = px(m.top)
+      c.mb = px(m.bottom)
+      val autos = m.left == null or m.right == null
+      val sub = subFlow(c, null)
+      val self = sub != null ? "stretch" : autos ? "start" : HtmlAlign.self(it.st["justify-self"], justify)
+      val p = engine.piece(it, aw, st, engine.itemWidth(it, aw - ml - mr, aw, self == "stretch"), null, null, sub)
+      c.piece = p
+      val spare = aw - ml - mr - p.w
+      var at = areaX(c) + ml
+      if (m.left == null) {
+        at += m.right == null ? Math.max(0, spare) / 2 : Math.max(0, spare)
+      } else if (self == "center") {
+        at += spare / 2
+      } else if (self == "end") { at += spare }
+      p.moveTo(at, p.y)
+      val rows = c.sub
+      if (rows != null) {
+        // A row subgrid's rows are these: each takes what the subgrid's own needs, its frame on the first and last.
+        val f = engine.frameOf(it.st, iu, aw)
+        for (i in 0 ..< c.rows) {
+          val need = rows!!.measured[i] + (i == 0 ? f.top + c.mt : 0) + (i == c.rows - 1 ? f.bottom + c.mb : 0)
+          rowNeeds.add(HtmlNeed(c.row + i, 1, need, need))
+        }
+      } else {
+        val need = p.h + c.mt + c.mb
+        val said = CssValues.length(it.st["height"], iu) != null
+        val own = CssValues.length(it.st["min-height"], iu) != null
+        // Its own least in place of its content's, as with the columns.
+        val least = !said and (own or engine.clips(it.st)) ? Math.min(need, engine.heldHeight(it.st, 0, null) + c.mt + c.mb) : need
+        rowNeeds.add(HtmlNeed(c.row, c.rows, least, need, said or own, engine.heldHeight(it.st, 0, null) + c.mt + c.mb))
+      }
+    }
+
+    // The rows.
+    var rowTracks = plan.rows
+    val alignRows = HtmlAlign.word(st["align-content"], "stretch")
+    var heights = sized(rowTracks, rowGap, specH, rowNeeds, alignRows == "stretch")
+    if (subRows != null) {
+      // What each needs is told to the parent, less what this grid's gap leaves it of the parent's.
+      val s = subRows!!
+      val diff = s.gap - rowGap
+      for (i in 0 ..< heights.size) {
+        val before = i > 0 ? diff - diff / 2 : 0
+        val after = i < heights.size - 1 ? diff / 2 : 0
+        s.measured[i] = Math.max(0, heights[i] - before - after)
+        if (s.forced != null) { heights[i] = s.forced!![i] + before + after }
+      }
+    } else if (specH == null and totalOf(heights, rowGap) < leastH) {
+      heights = sized(rowTracks, rowGap, leastH, rowNeeds, alignRows == "stretch")
+    }
+    val tall = specH ?: Math.max(leastH, totalOf(heights, rowGap))
+    val shares = specH == null and subRows == null and (st["grid-template-rows"] ?: st["grid-template"] ?: st["grid"] ?: "").contains("%")
+    if (shares) {
+      // Rows of a % are of how tall it came to with them as their content: it stays so tall, whatever they come to.
+      val again = planOf(items, st, w, tall, subCols == null ? null : subCols!!.size - 1, null).rows
+      if (again.size == rowTracks.size) { heights = sized(again, rowGap, tall, rowNeeds, false) }
+    }
+    val rowY : List<int> = []
+    place(rowY, heights, rowGap, y, subRows != null ? 0 : tall, subRows != null ? "start" : alignRows)
+
+    for (c in plan.cells) {
+      val it = c.item
+      val last = c.row + c.rows - 1
+      val areaH = rowY[last] + heights[last] - rowY[c.row]
+      var p = c.piece!!
+      val rows = c.sub
+      if (rows != null) {
+        // Again, with its rows as tall as they came to here, where they differ from what it needed.
+        val f = engine.frameOf(it.st, engine.units(it.st), areaW(c))
+        val forced = (0 ..< c.rows).map { i -> Math.max(0, heights[c.row + i] - (i == 0 ? f.top + c.mt : 0) - (i == c.rows - 1 ? f.bottom + c.mb : 0)) }
+        if (forced != rows!!.measured) { p = engine.again(p, areaW(c), st, p.w, null, null, subFlow(c, forced)) }
+      }
+      val said = (it.st["height"] ?: "") + (it.st["min-height"] ?: "") + (it.st["max-height"] ?: "")
+      if (said.contains("%")) { p = engine.again(p, areaW(c), st, p.w, null, areaH) }
+      val m = CssValues.sides(it.st.props, "margin", engine.units(it.st), areaW(c))
+      val self = m.top == null or m.bottom == null ? "start" : HtmlAlign.self(it.st["align-self"], align)
+      if (self == "stretch" and engine.isAuto(it.st, "height")) {
+        // Stretched to its area; a row subgrid's rows are already its own.
+        val to = engine.heldHeight(it.st, areaH - c.mt - c.mb, areaH)
+        if (rows != null) { p.stretch(Math.max(p.h, to)) } else { p = engine.stretched(p, to, areaW(c), st) }
+      }
+      val spare = areaH - p.h - c.mt - c.mb
+      var at = rowY[c.row] + c.mt
+      if (m.top == null) {
+        at += m.bottom == null ? Math.max(0, spare) / 2 : Math.max(0, spare)
+      } else if (self == "center") {
+        at += spare / 2
+      } else if (self == "end") { at += spare }
+      p.moveTo(p.x, at)
+      p.emit(out, flow, HtmlPlace.item)
+    }
+    if (engine.isHolder(st)) {
+      for (p in flow.waiting) {
+        p.grid = st
+        p.across = edgesOf(p.item.st, "column", plan.saidCols, plan.areas, colX, widths)
+        p.down = edgesOf(p.item.st, "row", plan.saidRows, plan.areas, rowY, heights)
+      }
+    }
+    if (specH != null and subRows == null) { heights = sized(rowTracks, rowGap, null, rowNeeds, false) }      // as they would be were its height not said
+    return shares ? y + tall : heights.isEmpty() ? y : y + totalOf(heights, rowGap)
+  }
+
+  private fun isGrid(it : HtmlItem) : bool {
+    val d = engine.displayOf(it.el, it.st)
+    return d == "grid" or d == "inline-grid"
+  }
+  // A subgrid's gap along an axis: its parent's, unless it says its own.
+  private fun ownGap(own : int, st : HtmlStyle, axis : string, parents : int) : int =>
+    st["gap"] != null or st["$axis-gap"] != null ? own : parents
+  private fun totalOf(sizes : view List<int>, gap : int) : int {
+    var sum = gap * Math.max(0, sizes.size - 1)
+    for (s in sizes) { sum += s }
+    return sum
+  }
+  // Where each track begins, from `from`, in `room` px, as justify-content or align-content sets them.
+  private fun place(starts : List<int>, sizes : view List<int>, gap : int, from : int, room : int, how : string) {
+    val (lead, between) = HtmlAlign.spread(how, room - totalOf(sizes, gap), sizes.size)
+    var at = from + lead
+    for (s in sizes) {
+      starts.add(px(at))
+      at += s + gap + between
+    }
+  }
+
+  // ---- Where items go ----
+
+  // The items placed, and the tracks: those the grid says and those its items need beside them. `subCols`
+  // and `subRows` are how many a subgrid has of its parent's.
+  private fun planOf(items : List<HtmlItem>, st : HtmlStyle, w : int?, h : int?, subCols : int?, subRows : int?) : HtmlGridPlan {
+    val u = engine.units(st)
+    val (rowGap, colGap) = HtmlAlign.gaps(st, u, w, h)
+    // grid-template: rows / columns, its areas among the rows.
+    val both = st["grid-template"] ?: st["grid"]
+    val slash = both == null ? -1 : both!!.indexOf("/")
+    val first = slash < 0 ? both : both!![..< slash]
+    val second = slash < 0 ? null : both!![slash + 1 ..]
+    // grid: auto-flow 20px / 1fr 1fr, or 20px / auto-flow 1fr: the side that says it has no tracks but such as its items need.
+    fun flows(side : string?) : bool => side != null and "auto-flow" in CssValues.words(side!!.lower())
+    fun rest(side : string?) : string => CssValues.words((side ?: "").lower()).filter { it != "auto-flow" and it != "dense" }.join(" ")
+    val rowText = st["grid-template-rows"] ?: (flows(first) ? null : first)
+    val colText = st["grid-template-columns"] ?: (flows(second) ? null : second)
+    val areas = areasOf(st["grid-template-areas"] ?: rowText)
+    var cols : List<CssTrack> = []
+    var fitFrom = 0                          // the columns of an auto-fit, closed up where nothing is in them
+    var fitTo = 0
+    if (subCols != null) {
+      for (i in 0 ..< subCols!!) { cols.add(CssAutoTrack()) }
+    } else {
+      for (t in CssValues.tracks(colText, u, w)) {
+        if (!(t is CssRepeatTrack)) {
+          cols.add(t)
+          continue
+        }
+        val r = t as CssRepeatTrack
+        // Measured with no width known, the most it says it may be is what they fill.
+        val times = timesOf(r, CssValues.tracks(colText, u, w), colGap, w ?: saidMost(st, u))
+        if (r.fit) {
+          fitFrom = cols.size
+          fitTo = cols.size + times * r.tracks.size
+        }
+        for (i in 0 ..< times) { cols.addAll(r.tracks) }
+      }
+    }
+    var rows : List<CssTrack> = []
+    if (subRows != null) {
+      for (i in 0 ..< subRows!!) { rows.add(CssAutoTrack()) }
+    } else {
+      for (t in CssValues.tracks(rowText, u, h)) {
+        if (t is CssRepeatTrack) {
+          for (i in 0 ..< timesOf(t as CssRepeatTrack, CssValues.tracks(rowText, u, h), rowGap, h)) { rows.addAll((t as CssRepeatTrack).tracks) }
+        } else { rows.add(t) }
+      }
+    }
+    var saidCols = cols.size
+    var saidRows = rows.size
+    for ((name, area) in areas) {
+      saidCols = Math.max(saidCols, area[3])
+      saidRows = Math.max(saidRows, area[1])
+    }
+    val auto = CssValues.words((st["grid-auto-flow"] ?: (flows(second) ? "column $second" : flows(first) ? first!! : "")).lower())
+    val cells = placed(items, areas, saidRows, saidCols, "column" in auto, "dense" in auto, subCols, subRows)
+    // The tracks past those it says are grid-auto-columns' and grid-auto-rows'.
+    var colCount = Math.max(1, saidCols)
+    var rowCount = saidRows
+    for (c in cells) {
+      colCount = Math.max(colCount, c.col + c.cols)
+      rowCount = Math.max(rowCount, c.row + c.rows)
+    }
+    if (colText == null or CssValues.words(colText!!.lower()) == ["none"]) {
+      if (cols.isEmpty() and colCount == 1 and st["grid-auto-columns"] == null) { cols.add(CssAutoTrack()) }
+    }
+    addTracks(cols, colCount, CssValues.tracks(st["grid-auto-columns"] ?: (flows(second) ? rest(second) : null), u, w))
+    addTracks(rows, rowCount, CssValues.tracks(st["grid-auto-rows"] ?: (flows(first) ? rest(first) : null), u, h))
+    if (fitTo > fitFrom) {
+      val used = List<bool>(cols.size) { false }
+      for (c in cells) { for (i in c.col ..< c.col + c.cols) { used[i] = true } }
+      val to : List<int> = []                // where each column is once the empty ones are gone
+      val kept : List<CssTrack> = []
+      for (i in 0 ..< cols.size) {
+        to.add(kept.size)
+        if (used[i] or i < fitFrom or i >= fitTo) { kept.add(cols[i]) }
+      }
+      for (c in cells) { c.col = to[c.col] }
+      if (kept.isEmpty()) { kept.add(CssAutoTrack()) }           // all of them empty: one with nothing in it
+      cols = kept
+    }
+    return HtmlGridPlan(cells, cols, rows, rowGap, colGap, saidRows, saidCols, areas)
+  }
+  private fun addTracks(to : List<CssTrack>, count : int, auto : List<CssTrack>) {
+    val from = auto.filter { !(it is CssRepeatTrack) }
+    var i = 0
+    while (to.size < count) {
+      to.add(from.isEmpty() ? CssAutoTrack() : from[i % from.size])
+      i += 1
+    }
+  }
+  private fun saidMost(st : HtmlStyle, u : CssUnits) : int? {
+    val v = CssValues.length(st["max-width"], u)
+    if (v == null) { return null }
+    val f = engine.frameOf(st, u, 0)
+    return st["box-sizing"]?.trim() == "border-box" ? Math.max(0, px(v!!) - f.left - f.right) : px(v!!)
+  }
+  // How often a repeat(auto-fit | auto-fill, …) goes into `room`, its tracks at their least.
+  private fun timesOf(r : CssRepeatTrack, all : view List<CssTrack>, gap : int, room : int?) : int {
+    if (room == null) { return 1 }
+    var others = 0.0
+    for (t in all) { if (!(t is CssRepeatTrack)) { others += leastPx(t) + gap } }
+    var each = 0.0
+    for (t in r.tracks) { each += leastPx(t) + gap }
+    each = Math.max(1.0, each)
+    return Math.max(1, Math.min(mostLines / Math.max(1, r.tracks.size), Math.floor((room!! - others + gap) / each).toInt()))
+  }
+  private fun leastPx(t : CssTrack) : float {
+    if (t is CssFixedTrack) { return (t as CssFixedTrack).px }
+    if (!(t is CssBetweenTrack)) { return 0.0 }
+    val b = t as CssBetweenTrack
+    return b.most is CssFixedTrack ? Math.max((b.most as CssFixedTrack).px, leastPx(b.least)) : leastPx(b.least)
+  }
+
+  // grid-template-areas: each name's first row and the row after its last, its first column and the one after.
+  private fun areasOf(text : string?) : Map<string, List<int>> {
+    val out : Map<string, List<int>> = {:}
+    if (text == null or !(text!!.contains("\"") or text!!.contains("'"))) { return out }
+    var row = 0
+    for (word in CssValues.words(text!!)) {
+      if (!(word.startsWith("\"") or word.startsWith("'"))) { continue }
+      val names = CssValues.words(CssValues.unquoted(word))
+      for (col in 0 ..< names.size) {
+        if (names[col].replace(".", "") == "") { continue }
+        val a = out.getOrPut(names[col]) { [row, row + 1, col, col + 1] }
+        a[1] = Math.max(a[1], row + 1)
+        a[2] = Math.min(a[2], col)
+        a[3] = Math.max(a[3], col + 1)
+      }
+      row += 1
+    }
+    return out
+  }
+
+  // Where an item says it goes along an axis: its first track, null for wherever there is room, and
+  // how many it spans. -1 is the last line of the `count` tracks the grid says.
+  private fun linesOf(st : HtmlStyle, axis : string, count : int, areas : Map<string, List<int>>) : HtmlGridLines {
+    val isRow = axis == "row"
+    var from = st["grid-$axis-start"]?.trim()
+    var to = st["grid-$axis-end"]?.trim()
+    val whole = st["grid-$axis"]
+    if (whole != null) {
+      val parts = whole!!.split("/")
+      from = from ?: parts[0].trim()
+      to = to ?: (parts.size > 1 ? parts[1].trim() : (parts[0].trim() in areas.keys ? parts[0].trim() : null))
+    }
+    val area = st["grid-area"]
+    if (area != null) {
+      val parts = area!!.split("/").map { it.trim() }
+      val name = parts.size == 1 and parts[0] in areas.keys ? parts[0] : null
+      from = from ?: name ?: parts.getOrNull(isRow ? 0 : 1)
+      to = to ?: name ?: parts.getOrNull(isRow ? 2 : 3)
+    }
+    fun span(t : string?) : int? {
+      if (t == null or !t!!.lower().startsWith("span")) { return null }
+      return Math.max(1, Math.min(mostLines, CssValues.words(t!!).map { it.toIntOrNull() }.firstOrNull { it != null } ?: 1))
+    }
+    // The line `t` says, counted from 0.
+    fun line(t : string?, end : bool) : int? {
+      if (t == null) { return null }
+      val a = areas[t!!]
+      if (a != null) { return a!![(isRow ? 0 : 2) + (end ? 1 : 0)] }
+      val n = t!!.toIntOrNull()
+      if (n == null or n == 0) { return null }
+      return Math.max(0, Math.min(mostLines, n!! > 0 ? n!! - 1 : count + 1 + n!!))
+    }
+    val a = line(from, false)
+    val b = line(to, true)
+    val long = span(from) ?: span(to)
+    if (a != null and b != null) { return a == b ? HtmlGridLines(a, null, null) : HtmlGridLines(Math.min(a!!, b!!), Math.max(a!!, b!!), null) }
+    return HtmlGridLines(a, b, long)
+  }
+  private fun lineOf(st : HtmlStyle, axis : string, count : int, areas : Map<string, List<int>>) : Pair<int?, int> {
+    val at = linesOf(st, axis, count, areas)
+    val long = at.span ?: 1
+    if (at.first != null) { return at.first to (at.last == null ? long : at.last!! - at.first!!) }
+    if (at.last != null) { return Math.max(0, at.last!! - long) to long }
+    return null to long
+  }
+  // Where an absolutely positioned box is placed when this grid is what it is placed in: between the
+  // lines it says of the tracks at `starts`, null where it says none, or one that is not there.
+  private fun edgesOf(st : HtmlStyle, axis : string, count : int, areas : Map<string, List<int>>, starts : List<int>, sizes : view List<int>) : Pair<int?, int?> {
+    val at = linesOf(st, axis, count, areas)
+    val a = at.first ?: (at.last == null or at.span == null ? null : at.last!! - at.span!!)
+    val b = at.last ?: (at.first == null or at.span == null ? null : at.first!! + at.span!!)
+    val n = starts.size
+    val from = a == null or a!! < 0 or a!! > n or n == 0 ? null : (a!! < n ? starts[a!!] : starts[n - 1] + sizes[n - 1])
+    val to = b == null or b!! < 1 or b!! > n ? null : starts[b!! - 1] + sizes[b!! - 1]
+    return from to to
+  }
+
+  // The items in cells: first those that say both their row and column, then those that say the line
+  // the grid fills along, then the rest in turn, each after the one before it or, dense, in the first
+  // room there is.
+  private fun placed(items : List<HtmlItem>, areas : Map<string, List<int>>, saidRows : int, saidCols : int, byColumn : bool, dense : bool,
+                     subCols : int?, subRows : int?) : List<HtmlGridCell> {
+    val at : List<HtmlGridCell?> = List<HtmlGridCell?>(items.size) { null }
+    val rowLines = items.map { lineOf(it.st, "row", saidRows, areas) }
+    val colLines = items.map { lineOf(it.st, "column", saidCols, areas) }
+    val majors = byColumn ? colLines : rowLines
+    val minors = byColumn ? rowLines : colLines
+    val held = byColumn ? subRows : subCols              // a subgrid has no tracks but its parent's
+    val slots = HtmlGridSlots(Math.max(1, byColumn ? saidRows : saidCols))
+    for (i in 0 ..< items.size) {
+      val b = minors[i].first ?: 0
+      if (held == null) { slots.minor = Math.max(slots.minor, b + minors[i].second) }
+    }
+    fun put(i : int, a : int, b : int) {
+      val an = majors[i].second
+      val bn = Math.min(minors[i].second, slots.minor)
+      slots.take(a, b, an, bn)
+      at[i] = byColumn ? HtmlGridCell(items[i], b, a, bn, an) : HtmlGridCell(items[i], a, b, an, bn)
+    }
+    fun spanOf(i : int) : int => Math.min(minors[i].second, slots.minor)
+    fun minorOf(i : int) : int? => minors[i].first == null ? null : Math.min(minors[i].first!!, slots.minor - spanOf(i))
+    for (i in 0 ..< items.size) {
+      val a = majors[i].first
+      val b = minorOf(i)
+      if (a != null and b != null) { put(i, a!!, b!!) }
+    }
+    for (i in 0 ..< items.size) {
+      val a = majors[i].first
+      if (a == null or at[i] != null) { continue }
+      var b = 0
+      while (!slots.free(a!!, b, majors[i].second, spanOf(i)) and (held == null or b + spanOf(i) < held!!)) { b += 1 }
+      put(i, a!!, b)
+    }
+    var ca = 0
+    var cb = 0
+    for (i in 0 ..< items.size) {
+      if (at[i] != null) { continue }
+      if (dense) {
+        ca = 0
+        cb = 0
+      }
+      val an = majors[i].second
+      val bn = spanOf(i)
+      val b = minorOf(i)
+      if (b != null) {
+        if (b!! < cb) { ca += 1 }
+        cb = b!!
+        while (!slots.free(ca, cb, an, bn)) { ca += 1 }
+      } else {
+        while (cb + bn > slots.minor or !slots.free(ca, cb, an, bn)) {
+          cb += 1
+          if (cb + bn > slots.minor) {
+            cb = 0
+            ca += 1
+          }
+        }
+      }
+      put(i, ca, cb)
+    }
+    return at.map { it!! }
+  }
+
+  // ---- How large the tracks are ----
+
+  // What an item needs of the columns it is in; of a subgrid on them, what each of its own items does.
+  private fun needsOf(c : HtmlGridCell, parent : HtmlStyle, gap : int, n : int) : List<HtmlNeed> {
+    val it = c.item
+    val u = engine.units(it.st)
+    if (!isGrid(it) or !isSub(it.st, "columns")) {
+      var (least, most) = engine.table.apart { engine.outerWidths(it) }
+      val said = CssValues.length(it.st["width"], u) != null
+      val own = CssValues.length(it.st["min-width"], u) != null
+      val m = CssValues.sides(it.st.props, "margin", u)
+      val f = engine.frameOf(it.st, u, 0)
+      // Its own least in place of its content's.
+      if (!said and (own or engine.clips(it.st))) { least = engine.heldWidth(it.st, 0, 0) + px(m.left) + px(m.right) }
+      return [HtmlNeed(c.col, c.cols, least, most, said or own, f.left + f.right + px(m.left) + px(m.right))]
+    }
+    val f = engine.frameOf(it.st, u, 0)
+    val m = CssValues.sides(it.st.props, "margin", u)
+    val plan = planOf(engine.itemsOf(it.el, it.ce, it.st, 0, 0, null), it.st, null, null, c.cols, null)
+    val diff = gap - ownGap(plan.colGap, it.st, "column", gap)
+    val out : List<HtmlNeed> = []
+    for (own in plan.cells) {
+      for (need in needsOf(own, it.st, gap, c.cols)) {
+        val first = need.at == 0
+        val last = need.at + need.span == c.cols
+        val more = (first ? f.left + px(m.left) : diff / 2 - diff) + (last ? f.right + px(m.right) : -(diff / 2))
+        out.add(HtmlNeed(c.col + need.at, need.span, Math.max(0.0, need.least + more), Math.max(0.0, need.most + more), need.firm))
+      }
+    }
+    return out
+  }
+
+  // The tracks' sizes in `avail` px, or where that is null as large as their content would like: each
+  // begins at the least it may be, grows up to the most, then those with a share take what is left,
+  // each at least what its content needs; or with none, and `stretch`, the auto ones do.
+  private fun sized(tracks : List<CssTrack>, gap : int, avail : int?, needs : List<HtmlNeed>, stretch : bool) : List<int> {
+    val n = tracks.size
+    val base = List<float>(n) { 0.0 }
+    val limit = List<float>(n) { 0.0 }
+    val share = List<float>(n) { 0.0 }
+    val byContent = List<bool>(n) { false }              // its least is its content's
+    val toContent = List<bool>(n) { false }              // its most is
+    val byWhole = List<bool>(n) { false }                // its least is what its content would like (max-content)
+    val toLeast = List<bool>(n) { false }                // its most is the least its content can do with (min-content)
+    val held = List<float?>(n) { null }                  // fit-content(200px): no more than so much
+    val open = List<bool>(n) { false }                   // it takes what is left over (auto)
+    for (i in 0 ..< n) {
+      val t = tracks[i]
+      val least = t is CssBetweenTrack ? (t as CssBetweenTrack).least : t
+      val most = t is CssBetweenTrack ? (t as CssBetweenTrack).most : t
+      if (least is CssFixedTrack) { base[i] = (least as CssFixedTrack).px } else {
+        byContent[i] = true
+        byWhole[i] = least is CssAutoTrack and (least as CssAutoTrack).by == "max-content"
+      }
+      if (most is CssFixedTrack) {
+        limit[i] = (most as CssFixedTrack).px
+      } else if (most is CssShareTrack) {
+        share[i] = (most as CssShareTrack).share
+      } else {
+        toContent[i] = true
+        limit[i] = -1.0                        // not known until something is in it
+        val by = most is CssAutoTrack ? most as CssAutoTrack : null
+        toLeast[i] = by?.by == "min-content"
+        held[i] = by?.by == "fit-content" ? by!!.most : null
+        open[i] = by == null or by!!.by == "auto"
+      }
+    }
+    fun shared(need : HtmlNeed) : float {
+      var sum = 0.0
+      for (i in need.at ..< need.at + need.span) { sum += share[i] }
+      return sum
+    }
+    // Items in one track first, then those that span more, so that these ask only for what is still
+    // missing, and last those over a track with a share. Those that span as many ask together: each
+    // track grows by the most that one of them would have it grow.
+    fun rank(need : HtmlNeed) : int => shared(need) > 0 ? (need.span > 1 ? 10000 : 9999) : need.span
+    val order = needs.sortedBy { rank(it) }
+    var at = 0
+    while (at < order.size) {
+      var to = at
+      while (to < order.size and rank(order[to]) == rank(order[at])) { to += 1 }
+      val group = order[at ..< to]
+      at = to
+      val grown = base.toList()
+      for (need in group) {
+        val more = needed(need, base, limit, share, byContent, toContent, gap, shared(need))
+        for (i in 0 ..< need.span) { grown[need.at + i] = Math.max(grown[need.at + i], base[need.at + i] + more[i]) }
+        val whole = (need.at ..< need.at + need.span).filter { byWhole[it] }
+        if (whole.isNotEmpty()) {
+          var have = gap * (need.span - 1.0)
+          for (i in need.at ..< need.at + need.span) { have += grown[i] }
+          for (i in whole) { grown[i] += Math.max(0.0, need.most - have) / whole.size }
+        }
+      }
+      for (i in 0 ..< n) { base[i] = grown[i] }
+      if (rank(group[0]) >= 9999) { continue }
+      val most = limit.toList()
+      for (need in group) {
+        val span = need.at ..< need.at + need.span
+        var have = gap * (need.span - 1.0)
+        for (i in span) { have += Math.max(limit[i], base[i]) }
+        for (i in span) { if (toLeast[i]) { most[i] = Math.max(most[i], base[i]) } }
+        var growing = span.filter { toContent[it] and !toLeast[it] }
+        if (need.most > have and growing.any { limit[it] < 0 }) { growing = growing.filter { limit[it] < 0 } }
+        for (i in growing) { most[i] = Math.max(most[i], Math.max(limit[i], base[i]) + Math.max(0.0, need.most - have) / growing.size) }
+      }
+      for (i in 0 ..< n) { limit[i] = most[i] < 0 ? most[i] : Math.max(most[i], base[i]) }
+    }
+    for (i in 0 ..< n) { limit[i] = Math.max(held[i] == null ? limit[i] : Math.min(limit[i], held[i]!!), base[i]) }
+    var shares = 0.0
+    for (s in share) { shares += s }
+    if (avail == null) {
+      for (i in 0 ..< n) { if (share[i] == 0.0) { base[i] = limit[i] } }
+      if (shares > 0) {
+        // A share so large that every track with one holds what is in it.
+        var one = 0.0
+        for (i in 0 ..< n) { if (share[i] > 0) { one = Math.max(one, base[i] / Math.max(1.0, share[i])) } }
+        for (need in needs) {
+          val sum = shared(need)
+          if (sum == 0.0) { continue }
+          var left = need.most - gap * (need.span - 1)
+          for (i in need.at ..< need.at + need.span) { if (share[i] == 0.0) { left -= base[i] } }
+          one = Math.max(one, left / Math.max(1.0, sum))
+        }
+        for (i in 0 ..< n) { if (share[i] > 0) { base[i] = Math.max(base[i], one * share[i]) } }
+      }
+      return whole(base)
+    }
+    val room : float = avail!! - gap * (n - 1.0)
+    var left = room
+    for (b in base) { left -= b }
+    // Up to their most, all alike, as long as there is room.
+    while (left > 0.01) {
+      val growing = (0 ..< n).filter { share[it] == 0.0 and limit[it] - base[it] > 0.01 }
+      if (growing.isEmpty()) { break }
+      val each = left / growing.size
+      for (i in growing) {
+        val more = Math.min(each, limit[i] - base[i])
+        base[i] += more
+        left -= more
+      }
+    }
+    if (shares > 0) {
+      var flexing = (0 ..< n).filter { share[it] > 0 }
+      while (flexing.isNotEmpty()) {
+        var free = room
+        var sum = 0.0
+        for (i in 0 ..< n) { if (i in flexing) { sum += share[i] } else { free -= base[i] } }
+        val one = free / Math.max(1.0, sum)
+        val full = flexing.filter { share[it] * one < base[it] }     // one that would be less than it needs keeps what it needs
+        if (full.isEmpty()) {
+          for (i in flexing) { base[i] = share[i] * one }
+          break
+        }
+        flexing = flexing.filter { !(it in full) }
+      }
+    } else if (stretch and left > 0) {
+      val taking = (0 ..< n).filter { open[it] }
+      for (i in taking) { base[i] += left / taking.size }
+    }
+    return whole(base)
+  }
+  // How much each track `need` is in would have to grow for it to have its least.
+  private fun needed(need : HtmlNeed, base : view List<float>, limit : view List<float>, share : view List<float>, byContent : view List<bool>,
+                     toContent : view List<bool>, gap : int, shares : float) : List<float> {
+    val out = List<float>(need.span) { 0.0 }
+    val span = 0 ..< need.span
+    var have = gap * (need.span - 1.0)
+    for (i in span) { have += base[need.at + i] }
+    val least = need.firm or need.span == 1 or shares == 0.0 ? need.least : need.frame
+    var extra : float = least - have
+    val growing = span.filter { byContent[need.at + it] }
+    val sharing = growing.filter { share[need.at + it] > 0 }
+    if (sharing.isNotEmpty()) {
+      // Those with a share each come to their part of what the others leave of it.
+      var parts = 0.0
+      for (i in sharing) {
+        extra += base[need.at + i]
+        parts += share[need.at + i]
+      }
+      for (i in sharing) { out[i] = Math.max(0.0, extra * share[need.at + i] / parts - base[need.at + i]) }
+      return out
+    }
+    if (extra <= 0) { return out }
+    // First those that have not come to what their own content would like, or to the most they may be.
+    fun room(i : int) : float => limit[need.at + i] < 0 ? float.maxValue : limit[need.at + i] - base[need.at + i] - out[i]
+    var open = growing.filter { room(it) > 0.01 }
+    while (extra > 0.01 and open.isNotEmpty()) {
+      val each = extra / open.size
+      for (i in open) {
+        val more = Math.min(each, room(i))
+        out[i] += more
+        extra -= more
+      }
+      open = open.filter { room(it) > 0.01 }
+    }
+    if (extra > 0.01) {
+      val past = growing.any { toContent[need.at + it] } ? growing.filter { toContent[need.at + it] } : growing
+      for (i in past) { out[i] += extra / past.size }
+    }
+    return out
+  }
+  // In whole px, each ending where the sum so far does.
+  private fun whole(sizes : List<float>) : List<int> {
+    val out : List<int> = []
+    var run = 0.0
+    var given = 0
+    for (s in sizes) {
+      run += s
+      out.add(px(run) - given)
+      given = px(run)
+    }
+    return out
+  }
+
+  fun widths(el : HtmlElement, ce : CssElement, st : HtmlStyle) : Pair<int, int> {
+    val plan = planOf(engine.itemsOf(el, ce, st, 0, 0, null), st, null, null, null, null)
+    val needs = plan.cells.flatMap { needsOf(it, st, plan.colGap, plan.cols.size) }
+    return totalOf(sized(plan.cols, plan.colGap, 0, needs, false), plan.colGap) to totalOf(sized(plan.cols, plan.colGap, null, needs, false), plan.colGap)
+  }
+}

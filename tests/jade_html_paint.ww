@@ -1,0 +1,309 @@
+// jade_html_paint.ww: how Jade's HtmlView paints a page's boxes: the order of what lies over what, opacity,
+// blur, clipping, a table's borders and the letters over it. (Where the boxes are: jade_html_boxes.ww.)
+import Jade.*
+
+fun rectsOf(root : HtmlElement, v : HtmlView, width : int = 400) : string {
+  val out : List<string> = []
+  fun walk(e : HtmlElement) {
+    if (!(e.tag == "col" or e.tag == "colgroup" or e.tag == "body")) {
+      val r = v.rectOf(e, width)
+      out.add(r == null ? "-" : "${r!!.x},${r!!.y},${r!!.width},${r!!.height}")
+    }
+    for (k in e.children) { if (k is HtmlElement) { walk(k as HtmlElement) } }
+  }
+  walk(root)
+  return out.join(" ")
+}
+fun placed(html : string, css : string = "") : string {
+  val root = Html.parse("<body>$html</body>")
+  val v = HtmlView(root, boxesCss + css, viewportWidth = 400)
+  v.viewportHeight = 300
+  return rectsOf(root, v)
+}
+fun box(html : string, css : string, w : int = 400) : Pair<HtmlView, List<DrawOp>> {
+  val v = HtmlView(html, css)
+  return v to Component(v).record(w, 600)
+}
+val quick = Program.environment["WW_TEST_QUICK"] == "1"
+val boxesCss = "body{margin:0} i{display:inline-block;width:30px;height:20px;vertical-align:top} b{display:block;height:10px} "
+fun textsOf(all : view List<DrawOp>) : List<DrawOp.Text> => all.filter { it is DrawOp.Text }.map { it as DrawOp.Text }.filter { it.text.trim() != "" }
+fun rectsIn(all : view List<DrawOp>) : List<DrawOp.Rect> => all.filter { it is DrawOp.Rect }.map { it as DrawOp.Rect }
+fun red(c : Color) : bool => c == Color(255, 0, 0)
+fun image(html : string, css : string, w : int = 400, h : int = 300) : Image => Component(HtmlView(html, css)).renderToImage(w, h)
+
+// ---- Painting ----
+// What is seen at each point of a page 100 by 60: its colour's letter, its share where it is seen
+// through, a dot where nothing is.
+fun seen(html : string, css : string, points : List<Pair<int, int>>, change : ((HtmlView, Component) -> unit)? = null) : string {
+  val v = HtmlView("<body>$html</body>", "body { margin: 0 } " + css, viewportWidth = 100)
+  v.viewportHeight = 60
+  val c = Component(v)
+  if (change != null) {
+    c.record(100, 60)
+    change!!(v, c)
+  }
+  val img = c.renderToImage(100, 60)
+  return points.map { (x, y) ->
+    val p = img[x, y]
+    val a = p.alpha.toInt()
+    val of = p.red > 200 and p.green < 60 and p.blue < 60 ? "R" : (p.green > 200 and p.red < 60 and p.blue < 60 ? "G" : (p.blue > 200 and p.red < 60 and p.green < 60 ? "B" : "?"))
+    return@map a == 0 ? "." : (a == 255 ? of : "$of$a")
+  }.join(" ")
+}
+val abs = ".a, .b, .c { position: absolute; width: 40px; height: 40px } .a { left: 0; top: 0; background: #f00 } .b { left: 20px; top: 10px; background: #0f0 } .c { left: 40px; top: 0; background: #00f } "
+// A box over another: in the page's order, or by z-index, below 0 behind the words and boxes beside it
+// but before the ground of the one it is drawn in, the page or one with a z-index; and only a positioned one has a z-index.
+{
+  val three = "<div class=a></div><div class=b></div><div class=c></div>"
+  val points = [10 to 20, 30 to 20, 50 to 20]
+  println(seen(three, abs, points), "|", seen(three, abs + ".b { z-index: 1 }", points), "|", seen(three, abs + ".a { z-index: 2 } .b { z-index: 1 }", points), "|", seen(three, abs + ".b { z-index: -1 }", points))   // expect: R G B | R G G | R R G | R R B
+  println(seen("<div class=o><div class=b></div><div class=p></div></div>", abs + ".o { position: relative; z-index: 0; background: #f00; height: 60px } .b { z-index: -1 } .p { background: #00f; height: 20px; width: 50px }", [5 to 40, 30 to 15, 30 to 40]),
+          seen("<div class=o><div class=b></div><div class=p></div></div>", abs + ".o { position: relative; background: #f00; height: 60px } .b { z-index: -1 } .p { background: #00f; height: 20px; width: 50px }", [5 to 40, 30 to 15, 30 to 40]))   // expect: R B G R B R
+  println(seen("<div class=p></div><div class=q></div>", ".p { background: #f00; height: 20px; z-index: 3 } .q { background: #00f; height: 20px; margin-top: -10px }", [5 to 5, 5 to 15]))   // expect: R B
+  // One raised within what is itself raised stays within it.
+  println(seen("<div class=a><div class=c style=\"left:10px;z-index:9\"></div></div><div class=b></div>", abs + ".a { z-index: 0 } .b { z-index: 1 }", [15 to 5, 30 to 20]))   // expect: B G
+}
+// Seen through: an element and all in it as one, by half or by a percentage; at 0 nothing of it.
+{
+  val css = ".o { background: #f00; height: 40px } .i { background: #00f; height: 20px; width: 50px } "
+  val html = "<div class=o><div class=i></div></div>"
+  val points = [10 to 10, 80 to 10, 10 to 30, 10 to 50]
+  println(seen(html, css + ".o { opacity: 0.5 }", points), "|", seen(html, css + ".o { opacity: 20% }", points), "|", seen(html, css + ".o { opacity: 0 }", points), "|", seen(html, css + ".o { opacity: 7 }", points))   // expect: B128 R128 R128 . | B51 R51 R51 . | . . . . | B R R .
+  // Another in it, and one that hangs out of it.
+  println(seen("<div class=o><div class=i style=\"opacity:.5;margin-left:60px\"></div></div>", css + ".o { width: 70px; opacity: .5 }", [10 to 10, 65 to 10, 80 to 10]))   // expect: R128 ?128 B64
+}
+// Clipped to a box, to its rounded corners, and one way only; what is placed out of the box that clips is not.
+{
+  val css = ".o { overflow: hidden; width: 40px; height: 30px } .i { background: #f00; width: 80px; height: 50px } "
+  println(seen("<div class=o><div class=i></div></div>", css, [0 to 0, 39 to 29, 40 to 10, 10 to 30]))   // expect: R R . .
+  println(seen("<div class=o><div class=i></div></div>", css + ".o { border-radius: 12px }", [0 to 0, 38 to 1, 1 to 28, 38 to 28, 20 to 0, 0 to 15, 5 to 5]))   // expect: . . . . R R R
+  println(seen("<div class=o><div class=i></div></div>", css + ".o { padding: 5px; border: 5px solid #00f }", [2 to 2, 7 to 7, 48 to 20, 54 to 20, 57 to 20, 62 to 20]))   // expect: B . R R B .
+  println(seen("<div class=o><div class=c></div></div>", css + abs, [50 to 10]), seen("<div class=o style=\"position:relative\"><div class=c></div></div>", css + abs, [50 to 10]))   // expect: B .
+  // A box in a box, both clipping; and a page's words.
+  println(seen("<div class=o><div class=o style=\"margin-left:30px;height:20px\"><div class=i></div></div></div>", css, [29 to 5, 35 to 5, 45 to 5, 35 to 25]))   // expect: . R . .
+  val img = image("<body><div class=o>MMMMMMMMMMMM</div></body>", "body { margin: 0 } .o { overflow: hidden; width: 40px; height: 12px; white-space: nowrap; color: #f00 }", 100, 60)
+  println((0 ..< 60).any { y -> (0 ..< 40).any { x -> img[x, y].alpha > 0 } }, (0 ..< 60).any { y -> (0 ..< 100).any { x -> (x >= 40 or y >= 12) and img[x, y].alpha > 0 } })   // expect: true false
+}
+// Blurred: red all through in the middle, fading past its edge, nothing far from it; and beside a clip, cut.
+{
+  val css = ".b { position: absolute; left: 30px; top: 10px; width: 40px; height: 40px; background: #f00; filter: blur(3px) }"
+  val img = image("<body><div class=b></div></body>", css, 100, 60)
+  println(img[50, 30].alpha == 255, img[30, 30].alpha > 90 and img[30, 30].alpha < 165, img[26, 30].alpha > 0 and img[26, 30].alpha < img[30, 30].alpha, img[15, 30].alpha == 0)   // expect: true true true true
+  println(img[27, 30].alpha == img[72, 30].alpha, img[50, 7].alpha == img[50, 52].alpha)   // expect: true true
+  val none = image("<body><div class=b></div></body>", css + " .b { filter: blur(0) }", 100, 60)
+  println(none[30, 30] == Color(255, 0, 0), none[29, 30].alpha)   // expect: true 0
+  val held = image("<body><div style=\"overflow:hidden;position:relative;height:60px;width:50px\"><div class=b></div></div></body>", "body { margin: 0 } " + css, 100, 60)
+  println(held[45, 30].alpha > 200, held[50, 30].alpha)         // expect: true 0
+}
+// What is behind a glass box is blurred where the box is, and nowhere else.
+{
+  val img = image("<body><div class=l></div><div class=g></div></body>", "body { margin: 0 } .l { width: 50px; height: 60px; background: #f00 } .g { position: absolute; left: 30px; top: 20px; width: 40px; height: 20px; backdrop-filter: blur(4px) }", 100, 60)
+  println(img[52, 30].alpha > 40 and img[52, 30].alpha < 128, img[52, 10].alpha, img[52, 50].alpha, img[10, 30] == Color(255, 0, 0))   // expect: true 0 0 true
+}
+// A table's rows and groups have a ground behind their cells, not between them; with shared borders, all through.
+{
+  val html = "<table><tbody><tr><td><b></b></td><td><b></b></td></tr></tbody></table>"
+  val css = "table { border-spacing: 6px } td { padding: 0 } b { display: block; width: 20px; height: 20px } tr { background: #f00 } "
+  println(seen(html, css, [3 to 10, 10 to 10, 28 to 10, 40 to 10, 10 to 3]), "|", seen(html, css + "table { border-collapse: collapse }", [3 to 10, 19 to 10, 21 to 10, 10 to 19]))   // expect: . R . R . | R R R R
+  println(seen(html, css + "tr { background: none } tbody { background: #00f } td { border: 3px solid #0f0 }", [7 to 10, 15 to 15, 33 to 10]))   // expect: G B .
+}
+// A cell over two rows has the ground of the first of them, whatever the second's.
+{
+  val html = "<table><tbody><tr class=x><td rowspan=2><b></b></td><td><b></b></td></tr><tr class=y><td><b></b></td></tr></tbody></table>"
+  val css = "table { border-spacing: 0 } td { padding: 0 } b { display: block; width: 20px; height: 20px } .x { background: #f00 } "
+  println(seen(html, css, [10 to 5, 10 to 35, 30 to 10, 30 to 30]), "|", seen(html, css + ".y { background: #00f }", [10 to 5, 10 to 35, 30 to 10, 30 to 30]))   // expect: R R R . | R R R B
+}
+// A caption is centred over its table, and a button as wide as its words.
+{
+  val t = textsOf(box("<body><table><caption>c</caption><tr><td><div style=\"width:200px\"></div></td></tr></table><button>Go</button> on</body>", "body { margin: 0 } button { padding: 0 20px; border: 0 }").second)
+  val by = ["c", "Go", "on"].map { word -> t.first { it.text == word } }
+  println(by[0].x > 90 and by[0].x < 110, by[1].x, by[2].x > 40 and by[2].x < 80, by[2].y >= by[1].y)   // expect: true 20 true true
+}
+// Kept in the window as the page is scrolled by its host: position: fixed always, sticky from its top on.
+{
+  val css = ".f { position: fixed; right: 0; top: 5px; width: 20px; height: 10px; background: #00f } .s { position: sticky; top: 10px; width: 20px; height: 10px; background: #f00 } .t { height: 400px } .o { height: 60px }"
+  val html = "<div class=f></div><div class=o></div><div class=s></div><div class=t></div>"
+  fun tops(at : int) : List<int> {
+    val v = HtmlView("<body>$html</body>", "body { margin: 0 } " + css)
+    v.viewportHeight = 60
+    val c = Component(v)
+    c.record(100, 500)
+    v.scrollTop = at
+    val all = rectsIn(c.record(100, 500))
+    return [all.first { it.color == Color(0, 0, 255) }.y.toInt(), all.first { red(it.color) }.y.toInt()]
+  }
+  println(tops(0), tops(30), tops(100), tops(5000))             // expect: [5, 60] [35, 60] [105, 110] [5005, 460]
+}
+// The pointer over a box that has been scrolled along finds it where it is seen.
+{
+  val v = HtmlView("<body><div class=f><a href=\"#x\">Link</a></div><div class=t></div></body>", "body { margin: 0 } .f { position: fixed; top: 5px } .t { height: 400px }")
+  val c = Component(v)
+  c.record(100, 500)
+  v.scrollTop = 100
+  val l = textsOf(c.record(100, 500))[0]
+  println(l.y > 105, v.linkAt(l.x.toInt() + 2, l.y.toInt() - 3), v.linkAt(l.x.toInt() + 2, l.y.toInt() - 103))   // expect: true #x null
+}
+// A row lit by the pointer, and one it is in but does not see: clipped away.
+{
+  val css = "table { border-spacing: 0 } td { padding: 0 } b { display: block; width: 20px; height: 20px } tr:hover { background: #f00 }"
+  val html = "<table><tbody><tr><td><b></b></td></tr><tr><td><b></b></td></tr></tbody></table>"
+  println(seen(html, css, [10 to 10, 10 to 30]), "|", seen(html, css, [10 to 10, 10 to 30]) { v, c -> c.dispatch(Event.Hover(10, 30)) }, "|",
+          seen("<div style=\"height:20px;overflow:hidden\">$html</div>", css, [10 to 10, 10 to 30]) { v, c -> c.dispatch(Event.Hover(10, 30)) })   // expect: . . | . R | . .
+}
+// visibility: hidden shows nothing and keeps its room; a child of it may be seen.
+println(seen("<div class=h><div class=i></div></div><div class=n></div>", ".h { visibility: hidden; background: #f00; height: 30px } .i { visibility: visible; background: #00f; height: 10px } .n { background: #0f0; height: 10px }", [5 to 5, 5 to 20, 5 to 35]))   // expect: B . G
+// Rows in rows in rows, twelve deep, each stretched: what is laid out twice is kept, or it would be done thousands of times.
+{
+  var s = "<b></b>"
+  for (i in 0 ..< (quick ? 4 : 14)) { s = "<div style=\"display:flex\"><p style=\"margin:0;width:1px;height:${(i + 3) * 10}px\"></p>$s</div>" }
+  val from = Native.nanoTime()
+  println(placed(s).split(" ").last() == (quick ? "4,0,0,10" : "14,0,0,10"), (Native.nanoTime() - from) / 1000000 < 2000 or quick)   // expect: true true
+}
+// A round box half cut off is blurred as it is and then cut: a quarter of the way in, at the cut, it is
+// still as thin as it is there; and an element drawn aside in one that is cut too.
+{
+  val css = "body { margin: 0 } .o { overflow: hidden; width: 80px; height: 60px; position: relative } .g { position: absolute; left: 10px; top: -30px; width: 60px; height: 60px; border-radius: 30px; background: #f00; filter: blur(3px) } "
+  val img = image("<body><div class=o><div class=g></div></div></body>", css, 100, 60)
+  val whole = image("<body><div class=o><div class=g></div></div></body>", css + ".o { overflow: visible }", 100, 60)
+  println((0 ..< 60).all { y -> (0 ..< 80).all { x -> img[x, y] == whole[x, y] } }, img[40, 0].alpha)   // expect: true 255
+  println(seen("<div class=o><div class=a style=\"opacity:.5;left:60px\"><div class=i></div></div></div>", ".o { overflow: hidden; width: 80px; height: 30px; position: relative; border-radius: 10px } .i { width: 40px; height: 40px; background: #00f } " + abs, [70 to 10, 79 to 0, 79 to 29, 85 to 10, 70 to 35]))   // expect: B128 . . . .
+}
+// The order of a page: the grounds of blocks, floats, words, then what is positioned, wherever it stands.
+{
+  val css = ".f { float: left; width: 40px; height: 40px; background: #f00 } .p { height: 30px; background: #00f } .r { position: relative; width: 60px; height: 20px; background: #0f0 } .up { margin-top: -10px } "
+  println(seen("<div class=f></div><div class=p></div>", css, [10 to 10, 60 to 10, 10 to 35]))   // expect: R B R
+  println(seen("<div class=r></div><div class=\"p up\"></div>", css, [10 to 15, 70 to 15]))   // expect: G B
+  println(seen("<div class=r></div><div class=\"p up\" style=\"opacity:.999\"></div>", css, [10 to 15]))   // expect: B
+  // An inline block and a flex item stand among the words: over a float; and an item may have a z-index.
+  println(seen("<div class=f></div><div style=\"margin-left:20px;overflow:visible\"><div style=\"display:inline-block;width:30px;height:10px;margin-left:-20px;background:#0f0\"></div></div>", css, [30 to 10, 10 to 20]))   // expect: G R
+  val row = ".o { display: flex } .o div { width: 40px; height: 20px } .x { background: #f00 } .y { background: #00f; margin-left: -20px } "
+  println(seen("<div class=o><div class=x></div><div class=y></div></div>", row, [30 to 5]), seen("<div class=o><div class=x></div><div class=y></div></div>", row + ".x { z-index: 1 }", [30 to 5]))   // expect: B R
+}
+// What lies over a link hides it, a box with nothing drawn in it too; a link raised over a box is met.
+{
+  val page = "<div class=l><a href=\"#x\">Linked</a></div><div class=o></div>"
+  fun met(css : string) : string? {
+    val v = HtmlView("<body>$page</body>", "body { margin: 0 } a { display: block; height: 20px } " + css)
+    Component(v).record(100, 60)
+    return v.linkAt(5, 10)
+  }
+  println(met(""), met(".o { position: absolute; top: 0; width: 50px; height: 20px }"), met(".o { height: 20px; margin-top: -20px }"),
+          met(".o { position: absolute; top: 0; width: 50px; height: 20px } .l { position: relative; z-index: 1 }"), met(".o { position: absolute; top: 0; width: 50px; height: 20px; visibility: hidden }"))   // expect: #x null #x #x #x
+}
+// Glass over glass, each over what is behind it: many of them take no longer each than one.
+{
+  val from = Native.nanoTime()
+  val img = image("<body>${"<div class=g>x</div>".repeat(20)}</body>", "body { margin: 0; background: #f00 } .g { height: 10px; margin-top: -2px; backdrop-filter: blur(2px); background: rgba(0,0,255,0.2) }", 100, 200)
+  println(img[50, 100].red > 150 and img[50, 100].blue > 40, (Native.nanoTime() - from) / 1000000 < 5000 or quick)   // expect: true true
+}
+// Seen through by half, each point of an element is half what it is whole, wherever it reaches: its shadow, its
+// outline, its marker, its words and what is behind them; drawn as fine as the screen too.
+{
+  val css = "body { margin: 0 } .o { position: absolute; left: 30px; top: 16px; width: 40px } li { list-style: disc; background: #0a0; height: 12px; font-size: 12px; line-height: 12px; white-space: nowrap }"
+  fun held(more : string) : string {
+    val html = "<body><ul class=o style=\"margin:0;padding:0;$more\"><li>iiiiiiiiiiiiiiiiiiiii</li></ul></body>"
+    val whole = image(html, css, 100, 60)
+    val half = image(html, css + " .o { opacity: .5 }", 100, 60)
+    var far = 0
+    var drawn = 0
+    for (y in 0 ..< 60) {
+      for (x in 0 ..< 100) {
+        if (whole[x, y].alpha > 0) { drawn += 1 }
+        far = Math.max(far, Math.abs(whole[x, y].alpha.toInt() - 2 * half[x, y].alpha.toInt()))
+      }
+    }
+    return "${far <= 2} ${drawn > 480}"
+  }
+  println(held(""), held("box-shadow: 8px 9px 6px 3px #000"), held("box-shadow: -8px -5px 0 2px #000"), held("outline: 6px solid #00f"), held("outline: 3px solid #00f; outline-offset: 7px"), held("text-shadow: 6px 14px 4px #000"))   // expect: true true true true true true true true true true true true
+}
+// Rounded corners are the same on all four, a shadow the box's shape grown by its spread, and moved.
+{
+  val img = image("<body><div class=b></div></body>", "body { margin: 0 } .b { overflow: hidden; margin: 5px; width: 50px; height: 40px; border-radius: 16px } .b::before { content: ''; display: block; height: 40px; background: #f00 }", 60, 50)
+  println((0 ..< 50).all { y -> (0 ..< 60).all { x -> Math.abs(img[x, y].alpha.toInt() - img[59 - x, y].alpha.toInt()) <= 3 and Math.abs(img[x, y].alpha.toInt() - img[x, 49 - y].alpha.toInt()) <= 3 } }, img[6, 6].alpha, img[30, 25].alpha)   // expect: true 0 255
+  val css = ".b { position: absolute; left: 20px; top: 20px; width: 20px; height: 10px; box-shadow: 10px 5px 0 4px #00f }"
+  println(seen("<div class=b></div>", css, [25 to 21, 26 to 21, 53 to 38, 54 to 38, 53 to 39]))   // expect: . B B . .
+}
+// A gradient's stops in px and in %, and its colours between.
+println(seen("<div class=g></div>", ".g { height: 20px; background: linear-gradient(to right, #f00 20px, #00f 20px, #00f 60%, #0f0 60%) }", [18 to 5, 22 to 5, 58 to 5, 62 to 5]))   // expect: R B B G
+// Where borders meet the wider wins, and of two as wide the cell's over the row's; the last cell has its row's end.
+{
+  val html = "<table><tbody><tr class=x><td class=p></td><td></td></tr><tr class=y><td></td><td class=q></td></tr></tbody></table>"
+  val css = "table { border-collapse: collapse } td { width: 20px; height: 16px; padding: 0; border: 2px solid #f00 } "
+  println(seen(html, css, [0 to 8, 23 to 8, 44 to 8, 10 to 18]))   // expect: R R R R
+  println(seen(html, css + ".p { border-right: 6px solid #00f }", [23 to 8, 27 to 8]), seen(html, css + ".y { border-top: 6px solid #0f0 }", [10 to 19, 30 to 19]), seen(html, css + ".y { border-top: 2px solid #0f0 }", [10 to 18]))   // expect: B B G G R
+}
+// Captions one after the other, above a table and under it, with their margins.
+println(placed("<table><caption style=\"margin:3px\"><b></b></caption><caption><b></b></caption><caption class=u style=\"margin:4px\"><b></b></caption><caption class=u><b></b></caption><tbody><tr><td><b class=w></b></td></tr></tbody></table><b></b>", ".u { caption-side: bottom } .w { width: 60px }").split(" ").filter { !it.endsWith(",16") and !it.endsWith(",12") })   // expect: ["3,13,60,10", "3,13,60,10", "0,16,66,10", "0,16,66,10", "4,46,58,10", "4,46,58,10", "0,60,66,10", "0,60,66,10", "3,29,60,10", "0,70,400,10"]
+// A row group counts as it is met, and once, in a flex item too, which is laid out more than once.
+{
+  val html = "<table><tbody><tr><td class=n></td></tr></tbody><tbody><tr><td class=n></td></tr><tr class=t><td class=n></td></tr></tbody></table>"
+  val css = "body { counter-reset: g } tbody { counter-increment: g } tr.t { counter-increment: g 5 } .n::before { content: counter(g) }"
+  println(textsOf(box("<body>$html</body>", css).second).map { it.text }, textsOf(box("<body><div style=\"display:flex;height:200px\"><div style=\"display:flex\">$html</div><p class=n></p></div></body>", css).second).map { it.text })   // expect: ["1", "2", "7"] ["1", "2", "7", "7"]
+}
+// The elements round a box in its page: rules through the page's html and body hold in it.
+{
+  val html = CssElement("html", null, ["dark"])
+  val body = CssElement("body", null, ["wide"], html)
+  val css = "p { color: #f00 } html.dark p { color: #0f0 } body.wide p { font-weight: bold } html.dark { font-size: 20px } p { width: 2rem; height: 5px; background: #00f; margin: 0 }"
+  fun shown(around : List<CssElement>) : string {
+    val all = Component(HtmlView("<p>x</p>", css, ancestors = around)).record(200, 60)
+    val t = textsOf(all)[0]
+    return "${t.color == Color(0, 255, 0)} ${t.font.isBold} ${rectsIn(all)[0].w}"
+  }
+  println(shown([]), "|", shown([html]), "|", shown([html, body]))   // expect: false false 32 | true false 40 | true true 40
+}
+// A link's box to its very edges; the pointer moving off the words of one hovered puts it back.
+{
+  val v = HtmlView("<body><a href=\"#x\">Link</a></body>", "body { margin: 0 } a { display: block; margin: 10px; width: 50px; height: 20px; color: #000 } a:hover { color: #f00 }")
+  val c = Component(v)
+  c.record(100, 60)
+  println([9 to 15, 10 to 15, 59 to 15, 60 to 15, 20 to 9, 20 to 10, 20 to 29, 20 to 30].map { (x, y) -> v.linkAt(x, y) != null })   // expect: [false, true, true, false, false, true, true, false]
+  val out : List<bool> = []
+  for ((x, y) in [55 to 28, 80 to 50, 10 to 10]) {
+    c.dispatch(Event.Hover(x, y))
+    out.add(red(textsOf(c.record(100, 60))[0].color))
+  }
+  println(out)                                                  // expect: [true, false, true]
+}
+// The letters of a table's columns stay in sight while it is scrolled under them, but not past its end.
+{
+  val v = HtmlView("<body><table id=\"Tab\"><tr><td></td><td></td></tr><tr><td></td><td></td></tr></table></body>", "body { margin: 0 } table { border-spacing: 0 } td { width: 60px; height: 50px; padding: 0 }")
+  v.showCoordinates = true
+  val c = Component(v)
+  c.record(150, 150)
+  c.dispatch(Event.Hover(30, 90))
+  fun shown() : string => textsOf(c.record(150, 150)).map { "${it.text}@${it.x.toInt() / 10},${it.y.toInt() / 10}" }.join(" ")
+  print(shown(), "| ")
+  v.scrollTop = 40
+  print(shown(), "| ")
+  v.scrollTop = 95
+  println(shown())                                              // expect: Ta@0,1 A@3,1 B@8,1 1@0,3 2@0,7 | Ta@0,5 A@3,5 B@8,5 2@0,8 | Ta@0,9 A@3,9 B@8,9
+}
+// What ::before and ::after make: a box though content is "", on the line of what they are beside, counted where they stand.
+{
+  println(seen("<div class=b></div>", ".b { position: relative; height: 30px } .b::before { content: ''; position: absolute; left: 10px; top: 5px; width: 20px; height: 10px; background: #f00 } .b::after { content: \"\"; display: block; height: 4px; background: #00f }", [15 to 10, 35 to 10, 50 to 2, 50 to 6]))   // expect: R . B .
+  val t = textsOf(box("<div><h2>One <b>two</b></h2><p><s>x</s><s>y</s></p><p><s>z</s></p></div>", "h2::after { content: \" >\" } h2::before { content: \"< \" } s { counter-increment: n } p::before { content: counter(n) } p::after { content: counter(n) }").second)
+  println(t.map { it.text }, t[..< 4].map { it.y }.toSet().size, (0 ..< 3).all { t[it].x < t[it + 1].x })   // expect: ["<", "One", "two", ">", "0", "x", "y", "2", "0", "z", "1"] 1 true
+  // The same in a flex row, a box each, laid out twice.
+  println(textsOf(box("<div class=f><s>x</s><div class=t></div></div>", ".f { display: flex; counter-reset: n 4 } .t { height: 50px } s { counter-increment: n } .f::before { content: counter(n) } .f::after { content: counter(n) }").second).map { it.text })   // expect: ["4", "x", "5"]
+  // An inline box with nothing in it but a padding still stands on its line.
+  println(seen("<div><span style=\"padding:0 20px;background:#f00\"></span></div><div class=n></div>", ".n { background: #00f; height: 10px }", [10 to 8, 30 to 8, 45 to 8]))   // expect: R R .
+}
+// A page is as tall as its floats; and a table away from the page's corner has its captions, and its letters, with it.
+{
+  println(HtmlView("<body><div class=f></div></body>", "body { margin: 0 } .f { float: left; width: 20px; height: 70px }").heightForWidth(100))   // expect: 70
+  println(placed("<div style=\"padding:20px 30px\"><table><caption style=\"caption-side:bottom;margin:4px\"><b></b></caption><tbody><tr><td><b class=w></b></td></tr></tbody></table></div>", ".w { width: 60px }"))   // expect: 0,0,400,74 30,20,66,16 34,40,58,10 34,40,58,10 32,22,62,12 32,22,62,12 32,22,62,12 33,23,60,10
+  val v = HtmlView("<body><table><tr><td></td></tr><tr><td></td></tr></table></body>", "body { margin: 0; padding: 40px 50px } table { border-spacing: 0; border: 5px solid } td { width: 60px; height: 40px; padding: 0 }")
+  v.showCoordinates = true
+  val c = Component(v)
+  c.record(200, 200)
+  c.dispatch(Event.Hover(80, 80))
+  println(textsOf(c.record(200, 200)).map { "${it.text} ${it.x > 70 and it.x < 120} ${it.y.toInt() / 20}" })   // expect: ["A true 2", "1 false 3", "2 false 5"]
+}
+// A table's own border against its cells' where they are shared: the wider, on every side of it.
+{
+  val html = "<table><tbody><tr><td></td><td></td></tr><tr><td></td><td></td></tr></tbody></table>"
+  val css = "table { border-collapse: collapse; border: 6px solid #00f } td { width: 20px; height: 14px; padding: 0; border: 2px solid #f00 } "
+  val r = placed(html, css).split(" ")[0].split(",").map { it.toInt() }
+  println(seen(html, css, [r[2] / 2 - 8 to 1, 1 to 10, r[2] - 2 to 10, 12 to r[3] - 2, r[2] / 2 to 12]), seen(html, css + "td { border-width: 8px }", [15 to 1, 1 to 12]))   // expect: B B B B R R R
+}

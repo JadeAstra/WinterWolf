@@ -1,0 +1,248 @@
+// The HTML view's boxes (HtmlView), its second step: floats, inline blocks, flex, grid, tables,
+// positioned boxes, clipping, opacity, z-index and blur. First data/html_boxes.json: pages whose
+// boxes a browser was asked for, each expected where the browser has it, to the pixel it rounds to.
+// Then JadeUI's BoxFlowTest, and what waited for this step of HtmlBoxLayoutTest, JadeHtmlViewTest and
+// PageEngineTest, carried over with their names. (How it is painted: jade_html_paint.ww.)
+import Jade.*
+
+// Quick (WW_TEST_QUICK=1, under GC stress, where the whole of it takes many minutes): shorter.
+val quick = Program.environment["WW_TEST_QUICK"] == "1"
+
+// ---- Against a browser ----
+// Each case: its name, its sheet, its body and where each element of it is ("-" for one not shown).
+fun rectsOf(root : HtmlElement, v : HtmlView, width : int = 400) : string {
+  val out : List<string> = []
+  fun walk(e : HtmlElement) {
+    if (!(e.tag == "col" or e.tag == "colgroup" or e.tag == "body")) {
+      val r = v.rectOf(e, width)
+      out.add(r == null ? "-" : "${r!!.x},${r!!.y},${r!!.width},${r!!.height}")
+    }
+    for (k in e.children) { if (k is HtmlElement) { walk(k as HtmlElement) } }
+  }
+  walk(root)
+  return out.join(" ")
+}
+val boxesCss = "body{margin:0} i{display:inline-block;width:30px;height:20px;vertical-align:top} b{display:block;height:10px} "
+fun placed(html : string, css : string = "") : string {
+  val root = Html.parse("<body>$html</body>")
+  val v = HtmlView(root, boxesCss + css, viewportWidth = 400)
+  v.viewportHeight = 300
+  return rectsOf(root, v)
+}
+{
+  val cases = Json.read<List<List<string>>>(FilePath("data/html_boxes.json").readText())
+  var wrong = 0
+  // What stands on a line's baseline is where the font has that: with another font than the one the pages were
+  // measured with (a line of it 20 px tall), within 2 px.
+  val slack = placed("<p style=\"margin:0\">x</p>") == "0,0,400,20" ? 0 : 2
+  fun near(a : string, b : string) : bool {
+    val all = [a, b].map { side -> side.split(" ").flatMap { r -> r.split(",") } }
+    return all[0].size == all[1].size and
+      (0 ..< all[0].size).all { i -> all[0][i] == all[1][i] or Math.abs((all[0][i].toIntOrNull() ?: 9999) - (all[1][i].toIntOrNull() ?: -9999)) <= slack }
+  }
+  for (i in 0 ..< cases.size) {
+    if (quick and i % 25 != 3) { continue }                    // under GC stress, one page in 25
+    val c = cases[i]
+    val got = placed(c[2], c[1])
+    if (got == c[3] or (slack > 0 and near(got, c[3]))) { continue }
+    wrong += 1
+    if (wrong < 5) { println(c[0], c[2], "\n  expected ${c[3]}\n  got      $got") }
+  }
+  println(cases.size > 500, wrong)                              // expect: true 0
+}
+
+// ---- Where this engine has them otherwise than a browser ----
+// A table's box leaves out its caption; borders shared between cells are whole the cell's to the right and below;
+// what is wider than a box that clips it is as wide as its content (no scrollbar takes room).
+{
+  println(placed("<table><caption><b></b></caption><tbody><tr><td><div class=w></div></td></tr></tbody></table>", ".w{height:10px;width:80px} td{padding:1px}"))   // expect: 0,10,86,16 0,0,86,10 0,0,86,10 2,12,82,12 2,12,82,12 2,12,82,12 3,13,80,10
+  println(placed("<table><tbody><tr><td><b class=w></b></td><td><b class=w></b></td></tr></tbody></table>", "table{border-collapse:collapse} td{border:2px solid;padding:0} .w{width:20px}"))   // expect: 0,0,46,14 0,0,46,14 0,0,46,14 0,0,22,14 2,2,20,10 22,0,24,14 24,2,20,10
+}
+
+// ---- BoxFlowTest ----
+fun box(html : string, css : string, w : int = 400) : Pair<HtmlView, List<DrawOp>> {
+  val v = HtmlView(html, css)
+  return v to Component(v).record(w, 600)
+}
+fun textsOf(all : view List<DrawOp>) : List<DrawOp.Text> => all.filter { it is DrawOp.Text }.map { it as DrawOp.Text }.filter { it.text.trim() != "" }
+fun rectsIn(all : view List<DrawOp>) : List<DrawOp.Rect> => all.filter { it is DrawOp.Rect }.map { it as DrawOp.Rect }
+fun images(all : view List<DrawOp>) : int => all.count { it is DrawOp.Image }
+// The element reached from the root through these children, as JadeUI's rectOf(path).
+fun at(html : string, css : string, paths : List<List<int>>, w : int = 400) : string {
+  val root = Html.parse(html)
+  val v = HtmlView(root, css)
+  return paths.map { path ->
+    var e = root
+    for (i in path) { e = e.children.filter { it is HtmlElement }[i] as HtmlElement }
+    val r = v.rectOf(e, w)
+    return@map r == null ? "-" : "${r!!.x},${r!!.y},${r!!.width},${r!!.height}"
+  }.join(" ")
+}
+fun red(c : Color) : bool => c == Color(255, 0, 0)
+val words = (1 .. 30).map { "word$it" }.join(" ")
+// linesFlowBesideALeftFloatAndBackUnderIt
+{
+  val html = "<div><div class=\"f\">F</div><p>$words</p></div>"
+  val css = ".f { float: left; width: 100px; height: 60px } p { margin: 0 }"
+  val t = textsOf(box(html, css).second).filter { it.text.startsWith("word") }
+  val beside = t.filter { it.y < 60 }
+  val under = t.filter { it.y > 78 }
+  println(at(html, css, [[0]]), beside.isNotEmpty() and beside.all { it.x >= 100 }, under.isNotEmpty() and under.minOf { it.x } < 100)   // expect: 0,0,100,60 true true
+}
+// aRightFloatInTheTextAndClearAndAContainerThatHoldsItsFloats
+{
+  val html = "<div><div class=\"c\"><p><span class=\"r\">R</span>word1 word2</p><p class=\"after\">after</p></div><div class=\"c\"><p><span class=\"r\">R</span>held</p></div><p>next</p></div>"
+  val css = ".c { overflow: hidden } .r { float: right; width: 80px; height: 50px } p { margin: 0 } .after { clear: right }"
+  val t = textsOf(box(html, css).second)
+  val beside = t.filter { it.text.startsWith("word") and it.y < 50 }
+  println(at(html, css, [[0, 0, 0], [0, 1]]).startsWith("320,0,80,50 0,50,"), beside.size, beside.all { it.x < 320 }, t.first { it.text == "after" }.y >= 50)   // expect: true 2 true true
+  val h = at(html, css, [[0], [1, 0, 0], [2]]).split(" ").map { one -> one.split(",").map { it.toInt() } }
+  println(h[1][1] == h[0][3], h[2][1] == h[1][1] + 50)          // expect: true true
+}
+// anInlineBlockIsOneBoxOnTheLine
+{
+  val css = ".b { display: inline-block; width: 80px; height: 40px; padding: 5px } p { margin: 0 }"
+  val html = "<p>a <span class=\"b\">box</span> c <span class=\"b\">two</span></p>"
+  val r = at(html, css, [[0], [1]]).split(" ").map { one -> one.split(",").map { it.toInt() } }
+  println(r[0][2], r[0][3], r[0][1] == r[1][1], r[1][0] > r[0][0] + 90)   // expect: 90 50 true true
+  val t = textsOf(box(html, css).second)
+  println(t.first { it.text == "a" }.y == t.first { it.text == "box" }.y)   // expect: true
+  val n = at("<p>${"<span class=\"b\">x</span> ".repeat(5)}</p>", ".b { display: inline-block; width: 150px } p { margin: 0 }", [[0], [2]]).split(" ").map { it.split(",")[1].toInt() }
+  println(n[1] > n[0])                                          // expect: true
+}
+// aPercentageHeightIsOfADefiniteParent
+{
+  val r = at("<div><div class=\"o\"><div class=\"i\">x</div></div><div><div class=\"i\">auto</div></div></div>", ".o { height: 200px } .i { height: 50%; min-height: 10% }", [[0, 0], [1, 0]])
+  println(r.split(" ").map { it.split(",")[3].toInt() }.map { it == 100 ? "half" : (it < 50 ? "auto" : "$it") })   // expect: ["half", "auto"]
+}
+// aColumnSubgridLaysItsItemsOnItsParentsTracks
+{
+  println(at("<div class=\"g\"><div class=\"s\"><div>a</div><div>b</div></div><div>c</div><div>d</div></div>",
+             "div { line-height: 20px } .g { display: grid; grid-template-columns: 100px 200px; column-gap: 10px } .s { grid-column: 1 / 3; display: grid; grid-template-columns: subgrid }",
+             [[0, 0], [0, 1], [2]]))                            // expect: 0,0,100,20 110,0,200,20 110,20,200,20
+}
+// aRowSubgridsRowsAreItsParentsSoCardsLineUp
+{
+  val html = "<div class=\"g\"><div class=\"card\"><div class=\"t1\"></div><div class=\"b1\"></div><div class=\"f\"></div></div><div class=\"card\"><div class=\"t2\"></div><div class=\"b2\"></div><div class=\"f\"></div></div></div>"
+  val css = ".g { display: grid; grid-template-columns: 100px 100px; column-gap: 10px; row-gap: 8px } .card { grid-row: span 3; display: grid; grid-template-rows: subgrid; padding: 5px } .t1 { height: 10px } .b1 { height: 40px } .t2 { height: 30px } .b2 { height: 10px } .f { height: 10px }"
+  println(at(html, css, [[0], [0, 0], [0, 1], [0, 2]]))         // expect: 0,0,100,106 5,5,90,10 5,43,90,40 5,91,90,10
+  println(at(html, css, [[1], [1, 0], [1, 1], [1, 2]]))         // expect: 110,0,100,106 115,5,90,30 115,43,90,10 115,91,90,10
+}
+// aRowSubgridLaidOutAgainCountsAndDrawsOnce. (JadeUI counts on from card to card with no counter-reset round
+// them; as CSS has it a counter ends with what it was begun in.)
+{
+  val t = textsOf(box("<div><div class=\"g\"><div class=\"card\"><div class=\"t\">x</div><div class=\"b\">y</div><span class=\"abs\">ABS</span></div><div class=\"card\"><div class=\"t2\">x</div><div class=\"b\">y</div><span class=\"abs\">ABS2</span></div></div><p class=\"after\">z</p></div>",
+    ".g { display: grid; grid-template-columns: 100px 100px; row-gap: 8px; position: relative } .card { grid-row: span 2; display: grid; grid-template-rows: subgrid }" +
+    " .t, .b { height: 10px } .t2 { height: 30px } .abs { position: absolute; top: 0; left: 0 } .card > div { counter-increment: n } .card > div::before { content: counter(n) \".\" }" +
+    " .g { counter-reset: n } .after::before { counter-increment: n; content: counter(n) }").second).sortedBy { it.y }.map { it.text }
+  println(t.filter { it[0].isDigit() }, t.count { it == "ABS" }, t.count { it == "ABS2" })   // expect: ["1.", "3.", "2.", "4.", "5"] 1 1
+}
+// aRowSubgridHasEveryRowItSpans
+{
+  println(at("<div class=\"g\"><div class=\"card\"><div class=\"a\"></div><div class=\"a\"></div></div><div class=\"card\"><div class=\"a\"></div><div class=\"a\"></div><div class=\"tall\"></div></div></div>",
+             ".g { display: grid; grid-template-columns: 100px 100px; row-gap: 8px } .card { grid-row: span 3; display: grid; grid-template-rows: subgrid; align-self: start } .a { height: 10px } .tall { height: 50px }", [[0]]))   // expect: 0,0,100,86
+}
+// aRowSubgridsOwnGapWins
+{
+  fun bodyY(own : string) : string => at("<div class=\"g\"><div class=\"s\"><div class=\"a\"></div><div class=\"a\"></div></div></div>",
+    ".g { display: grid; row-gap: 8px } .s { grid-row: span 2; display: grid; grid-template-rows: subgrid$own } .a { height: 10px }", [[0, 1]]).split(",")[1]
+  println(bodyY(""), bodyY("; row-gap: 2px"))                   // expect: 18 12
+}
+// blurIsARealBlur: a shadow's an image blurred, as is an element under filter: blur, what is behind one with
+// backdrop-filter, and a text shadow.
+{
+  val shadow = box("<div class=\"b\">x</div>", ".b { box-shadow: 0 0 10px #000; background: #eee }").second
+  println(images(shadow), rectsIn(shadow).size)                 // expect: 1 1
+  val filtered = box("<div><p class=\"b\">hidden words</p><p>plain</p></div>", ".b { filter: blur(3px) }").second
+  println(images(filtered), textsOf(filtered).map { it.text })  // expect: 1 ["plain"]
+  println(images(box("<div class=\"bg\"><div class=\"glass\">g</div></div>", ".bg { background: #f00; padding: 10px } .glass { backdrop-filter: blur(4px); background: rgba(255,255,255,0.5) }").second))   // expect: 1
+  println(images(box("<p class=\"t\">shadowed</p>", ".t { text-shadow: 1px 1px 3px #000 }").second))   // expect: 1
+}
+// singleQuotedAndUnquotedAttributesAreRead
+{
+  println(at("<div class='f' data-x=1><span id=one class='a  b'>x</span></div>", ".f { float: left; width: 50px } .a.b { display: block; width: 20px }", [[], [0]]).split(" ").map { it.split(",")[2] })   // expect: ["50", "20"]
+}
+
+// ---- HtmlBoxLayoutTest ----
+fun image(html : string, css : string, w : int = 400, h : int = 300) : Image => Component(HtmlView(html, css)).renderToImage(w, h)
+// anAutoFitGridLaysCardsSideBySide
+{
+  val t = textsOf(box("<div class=\"g\"><div class=\"c\">A</div><div class=\"c\">B</div><div class=\"c\">C</div></div>", ".g { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 20px }", 600).second)
+  println(t[0].y == t[1].y, t[1].x - t[0].x, t[2].y > t[0].y and t[2].x == t[0].x)   // expect: true 310 true
+}
+// gridItemsStretchToTheirRow
+{
+  val img = image("<div class=\"g\"><div class=\"c\">short</div><div class=\"c\">tall<br>tall<br>tall</div></div>", ".g { display: grid; grid-template-columns: 1fr 1fr } .c { background: #ff0000 }", 400, 200)
+  println(red(img[100, 45]))                                    // expect: true
+}
+// flexRowsGrowAndCentre
+{
+  val t = textsOf(box("<div class=\"f\"><span>left</span><span>right</span></div>", ".f { display: flex; justify-content: space-between }", 600).second)
+  println(t[0].y == t[1].y, t[1].x > 500)                       // expect: true true
+  val m = textsOf(box("<div class=\"f\">mid</div>", ".f { display: flex; justify-content: center; align-items: center; height: 100px }", 600).second)[0]
+  println(m.x >= 270 and m.x <= 310 and m.y >= 45 and m.y <= 65)   // expect: true
+}
+// anAbsoluteBoxIsSizedAndCentred
+{
+  println(at("<div class=\"box\"><div class=\"over\"></div></div>", ".box { position: relative; height: 100px; display: flex; align-items: center; justify-content: center } .over { position: absolute; width: 50%; height: 40% }", [[0]]))   // expect: 100,30,200,40
+}
+// overflowHiddenClips
+{
+  val img = image("<div class=\"clip\"><div class=\"big\"></div></div>", ".clip { height: 50px; overflow: hidden } .big { height: 200px; background: #ff0000 }", 200, 150)
+  println(red(img[100, 25]), red(img[100, 49]), red(img[100, 50]), red(img[100, 100]))   // expect: true true false false
+}
+
+// ---- JadeHtmlViewTest ----
+// tableCellsLayOutSideBySideInAGrid
+{
+  val t = textsOf(box("<table border=\"1\"><tr><td>A1</td><td>B1</td></tr><tr><td>A2</td><td>B2</td></tr></table>", "").second)
+  println(t.map { it.text }, t[1].x > t[0].x and t[1].y == t[0].y, t[2].y > t[0].y and t[2].x == t[0].x)   // expect: ["A1", "B1", "A2", "B2"] true true
+}
+// hoverRevealsCoordinateStripsThenHidesThem, where showCoordinates says so. (JadeUI: always.)
+{
+  val v = HtmlView("<table id=\"T1\"><tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr></table>", "td { padding: 12px 20px }")
+  val c = Component(v)
+  fun shown() : string => textsOf(c.record(300, 200)).map { it.text }.join("")
+  print(shown(), "")
+  c.dispatch(Event.Hover(25, 15))
+  print(shown(), "")
+  v.showCoordinates = true
+  print(shown(), "")
+  c.dispatch(Event.Hover(290, 190))
+  println(shown())                                              // expect: abcd abcd abcdT1AB12 abcd
+}
+// tableGeometryExposesColumnAndRowBoundaries: each cell where its row and its column are.
+{
+  println(at("<table><tr><td></td><td></td></tr><tr><td></td><td></td></tr></table>", "td { width: 20px; height: 10px; padding: 0 }", [[0, 0], [0, 1], [1, 0], [1, 1]]))   // expect: 2,2,20,10 24,2,20,10 2,14,20,10 24,14,20,10
+}
+
+// ---- PageEngineTest ----
+// aFlexItemStopsAtItsMaxWidth
+println(at("<body><div class=\"row\"><div id=\"a\"></div><div id=\"b\"></div></div></body>", "body { margin: 0 } .row { display: flex } .row div { height: 10px } #a { flex: 1; max-width: 100px } #b { flex: 1 }", [[0, 0], [0, 1]]))   // expect: 0,0,100,10 100,0,300,10
+// anInlineElementAsABlockHasItsOwnLine
+println(at("<body><b></b><b></b></body>", "body { margin: 0 } b { display: block; width: 50px; height: 20px }", [[1]]), at("<body><b></b><b></b></body>", "body { margin: 0 } b { display: inline-block; width: 50px; height: 20px }", [[1]]).startsWith("50,"))   // expect: 0,20,50,20 true
+// aBodyRootHasTheBrowsersMarginCollapsedWithItsFirstChilds
+println(at("<body><div></div></body>", "div { height: 10px }", [[0]]), at("<body><div></div></body>", "div { height: 10px; margin-top: 30px }", [[0]]))   // expect: 8,8,384,10 8,30,384,10
+// vhIsTheViewportsHeight
+{
+  val root = Html.parse("<body><div></div></body>")
+  val v = HtmlView(root, "body { margin: 0 } div { height: 50vh }")
+  v.viewportHeight = 600
+  print(rectsOf(root, v), "")
+  v.viewportHeight = 400
+  println(rectsOf(root, v))                                     // expect: 0,0,400,300 0,0,400,200
+}
+// aStickyBoxStaysInViewWithinItsContainer, seen where it is painted: 10 below the window's top until its row ends.
+{
+  val v = HtmlView("<body><div class=\"row\"><div id=\"side\">s</div><div id=\"main\"></div></div><div id=\"after\"></div></body>",
+    "body { margin: 0 } .row { display: flex; align-items: flex-start } #side { position: sticky; top: 10px; width: 100px; height: 100px; background: #ff0000 } #main { width: 100px; height: 1000px } #after { height: 500px }")
+  val c = Component(v)
+  val out : List<string> = []
+  for (y in [0, 300, 2000]) {
+    v.scrollTop = y
+    val all = c.record(400, 1500)
+    val r = rectsIn(all).first { red(it.color) }
+    out.add("${r.y} ${textsOf(all)[0].y > r.y and textsOf(all)[0].y < r.y + 25}")
+  }
+  println(out)                                                  // expect: ["10 true", "310 true", "900 true"]
+}
