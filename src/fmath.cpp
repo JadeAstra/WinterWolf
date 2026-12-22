@@ -25,6 +25,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 
@@ -113,13 +114,8 @@ inline void split(double a, double& hi, double& lo) {
     lo = a - hi;
 }
 
-inline DD twoProd(double a, double b) {
-    const double p = a * b;
-    double ah, al, bh, bl;
-    split(a, ah, al);
-    split(b, bh, bl);
-    return {p, ((ah * bh - p) + ah * bl + al * bh) + al * bl};
-}
+// (v.hi + v.lo) x 2^m rounded once, a subnormal result too (below).
+double roundScaled(DD v, int m);
 
 inline DD neg(DD a) { return {-a.hi, -a.lo}; }
 
@@ -136,11 +132,14 @@ inline DD addD(DD a, double b) {
     return quickTwoSum(s.hi, s.lo);
 }
 
-inline DD mul(DD a, DD b) {
-    DD p = twoProd(a.hi, b.hi);
-    p.lo += a.hi * b.lo + a.lo * b.hi;
-    return quickTwoSum(p.hi, p.lo);
-}
+// exp's, ln's and pow's cores, and the exact product under them (above): ARM64 has a fused multiply and add always.
+#if defined(__aarch64__) && defined(__clang__)
+#define WW_FUSED 1
+#else
+#define WW_FUSED 0
+#endif
+#include "fmath_powers.inc"
+#undef WW_FUSED
 
 inline DD mulD(DD a, double b) {
     DD p = twoProd(a.hi, b);
@@ -166,29 +165,6 @@ DD sqrtDD(DD a) {
 
 // ---- e^x ----
 
-// e^(zh + zl) as 2^m times a value from about 0.99 to 2.02, for |zh| <= 746: z = n ln2/64 + r,
-// |r| <= ln2/128, so e^z = 2^(n/64) e^r, 2^(n/64) = 2^m 2^(j/64) from the table, and e^r by
-// its series to r^6 (what is left is under 2^-64 of it).
-DD expCore(double zh, double zl, int& m) {
-    const double dn = nearestInt(zh * kSixtyFourOverLn2);
-    const int n = static_cast<int>(dn);
-    const int j = n & 63;
-    m = (n - j) / 64;
-    // z - n ln2/64, the first two parts of ln2/64 times n exact, and z - n part1 exact (the two
-    // are within a factor of 2 of each other).
-    const double a = zh - dn * kLn2Over64Part1;
-    DD r = twoSum(a, -dn * kLn2Over64Part2);
-    r.lo += zl - dn * kLn2Over64Part3;
-    r = quickTwoSum(r.hi, r.lo);
-    const double x = r.hi;
-    const double x2 = x * x;
-    const double q = x2 * ((kInvFactorial[2] + x * kInvFactorial[3]) +
-                           x2 * ((kInvFactorial[4] + x * kInvFactorial[5]) + x2 * kInvFactorial[6]));
-    const DD p = quickTwoSum(x, r.lo + q);  // e^r - 1
-    const DD t = kExp2Table[j];
-    return add(t, mul(t, p));
-}
-
 // e^x - 1 as two doubles, for -38 <= x <= 88.
 DD expm1DD(double x) {
     if (absOf(x) < 0x1p-8) {
@@ -213,48 +189,7 @@ DD expDD(double x) {
     return {scale2(v.hi, m), scale2(v.lo, m)};
 }
 
-// (v.hi + v.lo) x 2^m rounded once, a subnormal result too (below).
-double roundScaled(DD v, int m);
-
 // ---- ln x ----
-
-// ln(1 + r) for |r| <= 2^-8 + a little, r as two doubles: its series to r^10 (what is left is
-// under 2^-80 of it), r and r^2 / 2 kept exact.
-DD log1pSmall(double rh, double rl) {
-    const DD r2 = twoProd(rh, rh);
-    // (Estrin's way: pairs worked out side by side, the chain of steps short.)
-    const double a2 = r2.hi, a4 = a2 * a2;
-    const double tail = rh * a2 *
-                        (((1.0 / 3 - rh * 0.25) + a2 * (0.2 - rh * (1.0 / 6))) +
-                         a4 * ((1.0 / 7 - rh * 0.125) + a2 * (1.0 / 9 - rh * 0.1)));
-    DD s = twoSum(rh, -0.5 * r2.hi);
-    s.lo += ((rl - 0.5 * r2.lo) - rh * rl) + tail;
-    return quickTwoSum(s.hi, s.lo);
-}
-
-// ln x as two doubles, for x > 0 finite: x = 2^k m with 1 <= m < 2, F = 1 + j/128 the nearest
-// to m, so ln x = k ln2 + ln F + ln(1 + (m - F) / F).
-DD logCore(double x) {
-    int k = 0;
-    if (x < 0x1p-1022) {
-        x *= 0x1p54;
-        k = -54;
-    }
-    const uint64_t b = bitsOf(x);
-    k += static_cast<int>((b >> 52) & 0x7FF) - 1023;
-    const double m = fromBits((b & 0x000FFFFFFFFFFFFFull) | 0x3FF0000000000000ull);
-    const int j = static_cast<int>((m - 1.0) * 128.0 + 0.5);
-    const double d = m - (1.0 + j / 128.0);  // exact
-    // (m - F) / F as two doubles: d times 1/F from the table.
-    const DD inverse = kLogInverseTable[j];
-    DD q = twoProd(d, inverse.hi);
-    q.lo += d * inverse.lo;
-    q = quickTwoSum(q.hi, q.lo);
-    const DD lp = log1pSmall(q.hi, q.lo);
-    DD klog = twoProd(static_cast<double>(k), kLn2.hi);
-    klog.lo += static_cast<double>(k) * kLn2.lo;
-    return add(add(quickTwoSum(klog.hi, klog.lo), kLogTable[j]), lp);
-}
 
 // ln(1 + u) for u > -1 as two doubles.
 DD log1pDD(DD u) {
@@ -519,6 +454,49 @@ bool isOddInteger(double y) {
 
 }  // namespace
 
+// The same cores with a fused multiply and add, for an x86-64 that has one (FMA3: 2013 on), asked once as the program starts. They
+// alone are compiled for it, by an attribute, so that no inline function of a header shared with other files is.
+// WW_FMA_MATH=0, or WW_CPU=baseline: never.
+#if defined(__x86_64__) && defined(__clang__)
+namespace {
+#pragma clang attribute push(__attribute__((target("fma"))), apply_to = function)
+#define WW_FUSED 1
+#define twoProd twoProdFused
+#define mul mulFused
+#define expCore expCoreFused
+#define log1pSmall log1pSmallFused
+#define logCore logCoreFused
+#define power powerFused
+#define expOf expOfFused
+#include "fmath_powers.inc"
+#undef twoProd
+#undef mul
+#undef expCore
+#undef log1pSmall
+#undef logCore
+#undef power
+#undef expOf
+#undef WW_FUSED
+#pragma clang attribute pop
+
+bool hasFused() {
+    const char* const cpu = std::getenv("WW_CPU");
+    const char* const asked = std::getenv("WW_FMA_MATH");
+    if ((cpu != nullptr && std::strcmp(cpu, "baseline") == 0) || (asked != nullptr && std::strcmp(asked, "0") == 0)) return false;
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    __asm__ __volatile__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
+    constexpr unsigned kNeeded = 1u << 12 | 1u << 27 | 1u << 28;  // FMA, the system's word on what it saves (OSXSAVE), AVX
+    if ((c & kNeeded) != kNeeded) return false;
+    __asm__ __volatile__("xgetbv" : "=a"(a), "=d"(d) : "c"(0));
+    return (a & 6) == 6;  // both halves of the wide registers saved
+}
+const bool useFused = hasFused();  // (false until set: a call before that gets the same bits the other way)
+}  // namespace
+#define WW_FUSED_OR_NOT(name) (useFused ? name##Fused : name)
+#else
+#define WW_FUSED_OR_NOT(name) name
+#endif
+
 // ---- The functions ----
 
 double exp(double x) {
@@ -526,9 +504,7 @@ double exp(double x) {
     if (x > 709.8) return kInf;
     if (x < -745.2) return 0.0;
     if (absOf(x) < 0x1p-54) return 1.0 + x;
-    int m;
-    const DD v = expCore(x, 0.0, m);
-    return roundScaled(v, m);  // once, where the answer is subnormal too
+    return WW_FUSED_OR_NOT(expOf)(x);
 }
 
 double expm1(double x) {
@@ -549,7 +525,7 @@ double log(double x) {
     if (x < 0) return kNaN;
     if (x == 0) return -kInf;
     if (x == kInf) return x;
-    return logCore(x).hi;
+    return WW_FUSED_OR_NOT(logCore)(x).hi;
 }
 
 double log2(double x) {
@@ -847,17 +823,7 @@ double pow(double x, double y) {
         double exact;
         if (exactPower(ax, static_cast<int>(y), exact)) return sign * exact;
     }
-    // |x|^y = e^(y ln|x|), y ln|x| as two doubles.
-    const DD l = logCore(ax);
-    const double zh = y * l.hi;
-    if (zh > 710.0) return sign * kInf;
-    if (zh < -746.0) return sign * 0.0;
-    DD z = twoProd(y, l.hi);
-    z.lo += y * l.lo;
-    z = quickTwoSum(z.hi, z.lo);
-    int m;
-    const DD v = expCore(z.hi, z.lo, m);
-    return sign * scale2(v.hi, m);
+    return WW_FUSED_OR_NOT(power)(ax, y, sign);
 }
 
 double ldexp(double x, int64_t e) {

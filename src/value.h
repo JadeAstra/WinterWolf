@@ -1072,6 +1072,10 @@ struct ObjNative final : Obj {
     bool leaf = false;
     // So too where no argument is an object but a string (0.9.50277: compareValues, which calls an object's compareTo, WinterWolf code).
     bool leafPlain = false;
+    // Where it is no more than a C++ function of one float, or of two, given and giving floats (Math.ln, Math.pow, 0.9.50384): that one,
+    // which native code calls with its registers. (Math.pow of two ints is an int: not then.)
+    double (*ofFloat)(double) = nullptr;
+    double (*ofFloats)(double, double) = nullptr;
     // What it is in a sandbox, from the table; null where the table has no line for it.
     const SandboxEntry* const sandbox;
     // Refused where it is called in a sandbox (VM::callValue): classed so, or not classed.

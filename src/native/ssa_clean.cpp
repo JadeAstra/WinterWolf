@@ -479,7 +479,7 @@ bool registersAlone(const std::string& stem) {
     static const std::set<std::string> pure = {
         "movi",  "movf",  "setik", "setfk", "cvtif", "andi",  "ori",   "xori",  "andik", "orik",  "xorik", "shlik", "shrik", "ushrik",
         "shli",  "shri",  "ushri", "ushr32", "waddi", "wsubi", "wmuli", "waddik", "wsubik", "wmulik", "addwi", "addwik", "mini", "maxi",
-        "addf",  "subf",  "mulf",  "divf",  "addfk", "subfk", "mulfk", "divfk", "addfkr", "subfkr", "mulfkr", "divfkr", "modf", "modfk", "modfkr", "negf", "absf",
+        "addf",  "subf",  "mulf",  "divf",  "addfk", "subfk", "mulfk", "divfk", "addfkr", "subfkr", "mulfkr", "divfkr", "modf", "modfk", "modfkr", "mathf", "mathff", "negf", "absf",
         "minf",  "maxf",  "sqrtf", "tof32", "ltii",  "leii",  "gtii",  "geii",  "eqii",  "ltik",  "leik",  "gtik",  "geik",  "eqik",  "ltff",
         "leff",  "gtff",  "geff",  "eqff",  "ltfk",  "lefk",  "gtfk",  "gefk",  "eqfk"};
     return pure.count(stem) != 0;

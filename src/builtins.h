@@ -4,6 +4,7 @@
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>  // _mul128
 #endif
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -31,6 +32,13 @@ bool isKotlinWhitespace(uint32_t c);
 bool parseInt(std::string_view s, int64_t& out);
 bool parseFloat(std::string_view s, double& out);
 int64_t floatToInt(VM& vm, double d);
+// The nearest whole number, a half going up (Number.roundToInt): the floor, and one more where what is left is a half or more, which is
+// exact. (Not the floor of d + 0.5, as until 0.9.50384: that sum is itself rounded, so that 0.49999999999999994 gave 1 and each odd
+// float from 2^52 on the next one, 4503599627370497.0 4503599627370498.)
+inline double roundHalfUp(double d) {
+    const double low = std::floor(d);
+    return d - low >= 0.5 ? low + 1.0 : low;
+}
 
 // An int sum, difference or product that leaves the 64 bits an int has (D27): true where it
 // does, its result wrapped around in `r` either way.

@@ -41,7 +41,7 @@ const std::set<std::string, std::less<>>& noSlots() {
         "shlik",  "shrik",  "ushrik", "ushr32", "jgeii",  "jneii",  "jnltii", "jnleii", "jngtii", "jngeii", "jneqii", "jeqii",  "jnltik",
         "jnleik", "jngtik", "jngeik", "jneqik", "jeqik",  "ltii",   "leii",   "gtii",   "geii",   "eqii",   "ltik",   "leik",   "gtik",
         "geik",   "eqik",   "addf",   "subf",   "mulf",   "divf",   "addfk",  "subfk",  "mulfk",  "divfk",  "addfkr", "subfkr", "mulfkr",
-        "divfkr", "modf", "modfk", "modfkr", "negf",   "absf",   "minf",   "maxf",   "floori", "ceili",  "ltff",   "leff",   "gtff",   "geff",   "eqff",   "ltfk",
+        "divfkr", "modf", "modfk", "modfkr", "mathf", "mathff", "negf",   "absf",   "minf",   "maxf",   "floori", "ceili",  "ltff",   "leff",   "gtff",   "geff",   "eqff",   "ltfk",
         "lefk",   "gtfk",   "gefk",   "eqfk",   "jnltff", "jnleff", "jngtff", "jngeff", "jneqff", "jnltfk", "jnlefk", "jngtfk", "jngefk",
         "jneqfk", "jgtfk",  "jlefk"};
     return stems;

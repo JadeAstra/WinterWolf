@@ -8273,6 +8273,7 @@ std::unique_ptr<NativeSeen> VM::seenForRegions(const FunctionProto& f, const Val
     if (seen != nullptr) {
         seen->globalTypes.resize(globalTypes_.size());
         for (size_t k = 0; k < globalTypes_.size(); k++) seen->globalTypes[k] = globalTypes_[k].type;
+        seen->loopsCounted = f.nativeLoopsCounted;
     }
     return seen;
 }
@@ -8343,6 +8344,13 @@ bool VM::remakeCounted(FunctionProto& f, const FunctionProto::NativeRegion& regi
             if (r.counts == counted && r.first) head = r.head;
     if (head == UINT32_MAX) return false;
     counted->asked = true;
+    // (What it counted kept for the function's whole region, 0.9.50384: once.)
+    if (std::none_of(f.nativeLoopsCounted.begin(), f.nativeLoopsCounted.end(), [&](const auto& l) { return l.head == head; })) {
+        std::vector<std::pair<uint32_t, uint64_t>> ran;
+        ran.reserve(counted->at.size());
+        for (size_t i = 0; i < counted->at.size(); i++) ran.emplace_back(counted->at[i], counted->runs[i]);
+        f.nativeLoopsCounted.push_back({head, counted->entries, counted->runs[counted->at.size()], std::move(ran)});
+    }
     auto b = std::make_shared<Build>();
     b->asker = this;
     b->f = &f;

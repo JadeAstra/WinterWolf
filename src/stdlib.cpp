@@ -725,7 +725,7 @@ void registerNumberMethods(VM& vm) {
     auto round = [](VM& vm, Value self, int, Value*) -> Value {
         if (self.isInt()) return self;
         if (std::isnan(self.as.d)) throw vm.runtimeError(Thrown::ArithmeticException, "cannot round NaN to a whole number");
-        return Value::integer(floatToInt(vm, std::floor(self.as.d + 0.5)));
+        return Value::integer(floatToInt(vm, roundHalfUp(self.as.d)));
     };
     vm.defineMethod(T, "roundToInt", 0, 0, round);
 

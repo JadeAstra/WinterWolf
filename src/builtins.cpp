@@ -852,7 +852,8 @@ void registerMath(VM& vm) {
 #define WW_MATH_UNARY(NAME, FN)                                           \
     def(NAME, 1, 1, [](VM& vm, int, Value* args) -> Value {                 \
         return Value::number(FN(vm.toNumber(args[0], "Math." NAME "() argument"))); \
-    })
+    });                                                                     \
+    asNative(*math->statics.find(vm.intern(NAME)))->ofFloat = [](double x) -> double { return FN(x); }
     WW_MATH_UNARY("sqrt", std::sqrt);
     WW_MATH_UNARY("sin", fmath::sin);
     WW_MATH_UNARY("cos", fmath::cos);
@@ -934,6 +935,7 @@ void registerMath(VM& vm) {
             return Value::integer(integerPower(vm, args[0].as.i, args[1].as.i));
         return Value::number(fmath::pow(vm.toNumber(args[0], "Math.pow() base"), vm.toNumber(args[1], "Math.pow() exponent")));
     });
+    asNative(*math->statics.find(vm.intern("pow")))->ofFloats = fmath::pow;
 
     // In a sandbox, its own randomness, from a fixed seed (M6.6.2). The engine is mt19937_64,
     // the same on every system; how its numbers become floats and ints is WinterWolf's own, not
@@ -975,6 +977,7 @@ void registerMath(VM& vm) {
     def("atan2", 2, 2, [](VM& vm, int, Value* args) -> Value {
         return Value::number(fmath::atan2(vm.toNumber(args[0], "Math.atan2() argument"), vm.toNumber(args[1], "Math.atan2() argument")));
     });
+    asNative(*math->statics.find(vm.intern("atan2")))->ofFloats = fmath::atan2;
     // x × 2^e, rounded once (A2 of plans/snippy-ww-checklist.html).
     def("ldexp", 2, 2, [](VM& vm, int, Value* args) -> Value {
         return Value::number(fmath::ldexp(vm.toNumber(args[0], "Math.ldexp() number"), vm.toInt(args[1], "Math.ldexp() exponent")));
@@ -1872,7 +1875,7 @@ Value VM::numeric(uint8_t which, const Value* args) {
         case NumericOp::RoundToInt:
             if (a.isInt()) return a;
             if (std::isnan(toNumber(a, "the number"))) throw runtimeError(Thrown::ArithmeticException, "cannot round NaN to a whole number");
-            return Value::integer(floatToInt(*this, std::floor(a.as.d + 0.5)));
+            return Value::integer(floatToInt(*this, roundHalfUp(a.as.d)));
         case NumericOp::IsNaN: return Value::boolean(a.isFloat() && std::isnan(a.as.d));
         case NumericOp::IsInfinite: return Value::boolean(a.isFloat() && std::isinf(a.as.d));
         case NumericOp::IsFinite: return Value::boolean(a.isInt() || std::isfinite(toNumber(a, "the number")));

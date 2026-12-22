@@ -1,0 +1,190 @@
+// What keeps a function's work wholly in native code (0.9.50384, JadeGate's star generator): each piece as the VM works it
+// out, at its edges too, and with what the function had not seen when its native code was made.
+
+// Math's functions of floats, called with what a register holds: a float, an int, a byte, a constant, a number of either kind.
+fun byFloat(x : float) : float => Math.ln(x) + Math.exp(-x) * Math.sin(x) - Math.log2(x)
+fun byInt(n : int) : float => Math.sqrt(n) + Math.ln(n) + Math.cbrt(n)
+fun byByte(b : byte) : float => Math.exp(b)
+fun byNumber(n : Number) : float => Math.cos(n)
+fun raised(x : float, y : float) : float => 1.0 * Math.pow(x, y)
+fun raisedInt(x : float, n : int) : float => 1.0 * Math.pow(x, n)
+fun raisedInts(x : int, n : int) : Number => Math.pow(x, n)
+fun eitherWay(x : Number, y : Number) : Number => Math.pow(x, y)
+fun twoTo(y : float) : float => 1.0 * Math.pow(2, y)
+fun turned(y : float, x : float) : float => Math.atan2(y, x)
+var total = 0.0
+for (i in 1 .. 300) {
+  total += byFloat(i * 0.25) + byInt(i) + byByte((i % 200).toByte()) * 1e-80 + byNumber(i) + byNumber(i * 0.5)
+  total += raised(1.0 + i * 0.01, 2.5) + raisedInt(1.0 + i * 0.001, i % 20) + twoTo(-i * 0.5) + turned(i - 150.0, 3.0)
+  raisedInts(i % 7, 3)
+  eitherWay(i % 7, 2)
+}
+println(total)  // expect: 4217676.944185471
+println(byFloat(0.0), byFloat(-1.0), byInt(0), byByte(0.toByte()), byNumber(0))  // expect: nan nan -inf 1.0 1.0
+println(raised(-8.0, 3.0), raised(-8.0, 0.5), raised(0.0, -1.0), raised(1e200, 2.0), raised(5e-324, 0.5), raisedInt(2.0, -1074))
+// expect: -512.0 nan inf inf 2.2227587494850775e-162 5e-324
+println(raisedInts(3, 4), eitherWay(3, 4), eitherWay(3.0, 4), eitherWay(2, -1), twoTo(0.5))  // expect: 81 81 81.0 0.5 1.4142135623730951
+
+// A value of more parts than a call from native code has arguments, among them int32s, made where the function ends.
+value Wide(val id : int, val x : float, val y : float32, val cluster : int32, val a : byte, val b : byte, val c : byte, val d : byte, val e : byte, val f : byte, val low : int32)
+fun wide(id : int, n : int) : Wide => Wide(id, id * 0.5, 0.1, n, 1, 2, 3, 4, 5, 6, -7)
+var ids = 0
+for (i in 0 ..< 300) { val w = wide(i, -i); ids += w.id + w.cluster * 2 + w.low + w.f }
+println(ids)  // expect: -45150
+println(wide(1, 2147483647), wide(2, -2147483648).cluster)
+// expect: Wide(id=1, x=0.5, y=0.10000000149011612, cluster=2147483647, a=1, b=2, c=3, d=4, e=5, f=6, low=-7) -2147483648
+try { wide(3, 2147483648) } catch (e : Exception) { println(e.message) }  // expect: 2147483648 does not fit in an int32, which holds -2147483648 to 2147483647; toInt32Wrapped() keeps the low 32 bits (field 'cluster' of Wide)
+println(wide(4, 5).cluster)  // expect: 5
+
+// Loops with a loop inside, gone round few times each call, a return out of them, and what a map holds or not.
+class Bins(val bins : Map<int, List<int>>) {
+  fun key(x : int, y : int) : int => (x << 32) ^ (y & 0xffffffff)
+  fun within(x0 : int, y0 : int, x1 : int, y1 : int) : List<int> {
+    val found : List<int> = []
+    for (y in y0 .. y1) {
+      for (x in x0 .. x1) {
+        val bin = bins[key(x, y)]
+        if (bin != null) {
+          for (k in bin!!) { if (k < 0) { return [k] }; if (k !in found) { found.add(k) } }
+        }
+      }
+    }
+    return found.isEmpty() ? [] : found.distinct()
+  }
+}
+val bins = Bins({:})
+for (i in 0 ..< 9) { bins.bins[bins.key(i, i - 4)] = [i, i + 1] }
+fun count(b : Bins, i : int) : int {
+  val here = b.within(i, i - 5, i + 1, i - 4)
+  if (!here.isEmpty()) { return here.size }
+  return -1
+}
+var counted = 0
+for (r in 0 ..< 400) { counted += count(bins, r % 40) }
+println(counted)  // expect: -130
+bins.bins[bins.key(3, -1)]!!.add(-5)
+println(bins.within(3, -1, 4, 0), bins.within(5, 1, 6, 2), count(bins, 90))  // expect: [-5] [5, 6, 7] -1
+
+// The same place with another class than any before: a method put in place, and what a call gave asked whether it is empty.
+class Dice(var state : int) {
+  fun next() : int { state = state * 5 % 1009; return state }
+  fun share() : float => next() / 1009.0
+}
+class Loaded : Dice(1) { override fun next() : int => 1009 }
+fun rolls(d : Dice, n : int) : float { var s = 0.0; for (i in 0 ..< n) { s += d.share() }; return s }
+val dice = Dice(7)
+var sum = 0.0
+for (i in 0 ..< 300) { sum += rolls(dice, 3) }
+println("%.6f".format(sum))  // expect: 447.883053
+println(rolls(Loaded(), 4), rolls(dice, 0))  // expect: 4.0 0.0
+class Box(val inside : int) { fun isEmpty() : bool => inside == 0 }
+fun given(which : int) : any => which == 0 ? [] : which == 1 ? "text" : which == 2 ? Box(0) : {1: 2}
+fun nothingIn(which : int) : bool {
+  val v = given(which)
+  if (v is Box) { return (v as Box).isEmpty() }
+  return v is string ? (v as string).isEmpty() : v is List<any?> ? (v as List<any?>).isEmpty() : false
+}
+var empties = 0
+for (i in 0 ..< 400) { if (nothingIn(i % 2)) { empties += 1 } }
+println(empties, nothingIn(2), nothingIn(3))  // expect: 200 true false
+
+// The last and the first of a list, by the list's own and by a class's of the same name.
+class Shares(val shares : List<float>, val names : List<string?>, val rows : List<List<int>>, val bytes : Bytes) {
+  fun ends() : float => shares.last() + shares.first()
+  fun name() : string? => names.last()
+  fun corner() : int => rows.last().first()
+  fun last() : int => 77
+  fun own() : int => last()
+}
+val shares = Shares([0.25, 0.5, 1.0], ["a", null], [[1], [2, 3]], Bytes(3))
+var ended = 0.0
+for (i in 0 ..< 300) { ended += shares.ends() + shares.corner() + shares.own(); shares.name() }
+println(ended, shares.name())  // expect: 24075.0 null
+val none = Shares([], ["z"], [[]], Bytes(0))
+for (f in [{ none.ends() as any? }, { none.corner() as any? }]) {
+  try { f() } catch (e : Exception) { println(e.message) }
+}
+// expect: last() of an empty list
+// expect: first() of an empty list
+println(none.name())  // expect: z
+
+// An item read into its list's own slot; an int or a byte to an int's parameter; one slot, two variables of two kinds.
+fun deep(rows : List<List<List<int>>>, i : int) : int { val row = rows[i][i]; return row[row.size - 1] }
+fun plus(a : int, b : int) : int => a * 2 + b
+fun widened(data : Bytes, n : List<int>, i : int) : int => plus(data[i], n[i]) + plus(n[i], data[i])
+fun twoKinds(n : int, half : bool) : float {
+  var s = 0.0
+  if (half) { val a = n * 0.5; s += a } else { val b = n * 3; s += b }
+  for (i in 0 ..< 2) { val c = s + i; s = c }
+  return s
+}
+val cube = [[[1, 2], [3]], [[4], [5, 6, 7]]]
+val data = Bytes(4)
+for (i in 0 ..< 4) { data[i] = (250 + i).toByte() }
+var mixed = 0.0
+for (i in 0 ..< 400) { mixed += deep(cube, i % 2) + widened(data, [1, 2, 3, 4], i % 4) + twoKinds(i, i % 3 == 0) }
+println(mixed)  // expect: 479567.5
+
+// Bounds that are variables, met, passed, the wrong way round, no number; and a float rounded to an int.
+fun held(v : float, low : float, high : float) : float => v.coerceIn(low, high)
+fun heldInt(v : int, low : int, high : int) : int => v.coerceIn(low, high)
+fun round(v : float) : int => v.roundToInt()
+var bounded = 0.0
+for (i in 0 ..< 400) { bounded += held(i * 0.1, i * 0.03, 15.0) + heldInt(i, 10, 300 - i % 9) + round(i * 0.3) }
+println("%.4f".format(bounded))  // expect: 103326.5000
+val nan = Math.sqrt(-1.0)
+println(held(nan, 0.0, 1.0), held(2.0, 2.0, 2.0), held(-0.0, 0.0, 1.0), heldInt(-9, -9, -9))  // expect: nan 2.0 -0.0 -9
+for (f in [{ held(1.0, 3.0, 2.0) as any? }, { heldInt(1, 3, 2) as any? }, { held(1.0, nan, 2.0) as any? }]) {
+  try { println(f()) } catch (e : Exception) { println(e.message) }
+}
+// expect: coerceIn: the maximum 2.0 is less than the minimum 3.0
+// expect: coerceIn: the maximum 2 is less than the minimum 3
+// expect: 1.0
+println(round(0.5), round(-0.5), round(1.5), round(2.5), round(-2.5), round(-9223372036854775808.0))
+// expect: 1 0 2 3 -2 -9223372036854775808
+// (Near a half, and from 2^52 on, where adding 0.5 rounds: each its own nearest.)
+println(round(0.49999999999999994), round(-0.49999999999999994), round(-0.5000000000000001), round(4503599627370495.5), round(4503599627370497.0))
+// expect: 0 0 -1 4503599627370496 4503599627370497
+println(round(-4503599627370495.5), round(-4503599627370497.0), round(9007199254740991.0), round(9223372036854774784.0), 4503599627370497.0.roundToInt())
+// expect: -4503599627370495 -4503599627370497 9007199254740991 9223372036854774784 4503599627370497
+for (v in [nan, 1e300, -1.0 / 0.0, 9223372036854775807.0]) { try { println(round(v)) } catch (e : Exception) { println(e.message) } }
+// expect: cannot round NaN to a whole number
+// expect: number 1e+300 does not fit in an int
+// expect: number -inf does not fit in an int
+// expect: number 9223372036854775808.0 does not fit in an int
+val edges = [0.49999999999999994, -0.49999999999999994, -0.5000000000000001, 4503599627370495.5, -4503599627370495.5, 4503599627370497.0, 9007199254740991.0, 2.5, -2.5, 1.4999999999999998]
+fun allRounded(n : int) : List<int> {
+  val out = List(edges.size) { 0 }
+  for (r in 0 ..< n) { for (i in 0 ..< edges.size) { out[i] = edges[i].roundToInt() } }
+  return out
+}
+println(allRounded(1), allRounded(2000) == allRounded(1))
+// expect: [0, 0, -1, 4503599627370496, -4503599627370495, 4503599627370497, 9007199254740991, 3, -2, 1] true
+
+// An int worked out before two calls and given to a third, whose slot an early guess had taken as a float (tools/fuzz/fuzz.ww
+// --methods, seed 97155: "cannot assign a value of type float to field 'p'", under WW_SSA=only).
+class Two(var p : int, val q : int)
+class Three(val x : float, var y : float, var w : int) { fun sum(k : int) : int => w &+ k }
+fun nested(none : float, x : float, n : int) : int {
+  var s = 0
+  var k = 0
+  while (k < 1500) {
+    val two = Two(Two(n / ((-(none.toInt())) | 1), Three(x, 1e300, Three(1.5, 2.5, Math.max(n, k)).sum(3)).sum(3)).p, 0)
+    s += two.p + two.q
+    k += 1
+  }
+  return s
+}
+println(nested(-0.0, 1.0, 0), nested(6.5, 1.0, 100))  // expect: 0 -30000
+
+// A slot used as an int and as a float both (its hints say neither), beside a float: whichever it is, no guess of one call's.
+fun either(n : int, spread : Number) : float {
+  var whole = 0
+  for (k in 0 ..< 3) { whole += k * n }
+  val half : Number = n % 3 == 0 ? whole : whole * 0.5
+  val far : Number = half
+  return far + Math.sin(n + 0.5) * spread + (far * 0.25)
+}
+var eithers = 0.0
+for (n in 0 ..< 6000) { eithers += either(n, n % 2 == 0 ? 2 : 2.5) }
+println(eithers)  // expect: 44988750.16455441

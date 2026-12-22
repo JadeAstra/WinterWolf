@@ -327,11 +327,14 @@ F_W(FBIN_A, addf, +)
 F_W(FBIN_A, subf, -)
 F_W(FBIN_A, mulf, *)
 F_W(FBIN_A, divf, /)
+// fa = one of Math's functions of fb, or of fb and fc (mathf, mathff, 0.9.50384: ww_ki the C++ function, ObjNative::ofFloat).
 // fa = fb % fc, fb % K, K % fb (modf, modfk, modfkr, 0.9.50381): fmod, as the VM's.
-#define FMOD_C(c, a, b) STENCIL(modf_##a##_##b##_##c) { f##a = std::fmod(f##b, f##c); NEXT; }
+#define FMOD_C(c, a, b) STENCIL(modf_##a##_##b##_##c) { f##a = std::fmod(f##b, f##c); NEXT; } \
+    STENCIL(mathff_##a##_##b##_##c) { f##a = reinterpret_cast<double (*)(double, double)>(ww_ki)(f##b, f##c); NEXT; }
 #define FMOD_B(b, a) F_C(FMOD_C, a, b)                                                \
     STENCIL(modfk_##a##_##b) { f##a = std::fmod(f##b, ww_kf); NEXT; }                 \
-    STENCIL(modfkr_##a##_##b) { f##a = std::fmod(ww_kf, f##b); NEXT; }
+    STENCIL(modfkr_##a##_##b) { f##a = std::fmod(ww_kf, f##b); NEXT; }                \
+    STENCIL(mathf_##a##_##b) { f##a = reinterpret_cast<double (*)(double)>(ww_ki)(f##b); NEXT; }
 #define FMOD_A(a, ...) F_B(FMOD_B, a)
 F_W(FMOD_A, x)
 

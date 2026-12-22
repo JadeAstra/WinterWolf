@@ -1334,6 +1334,7 @@ void threadCode(FunctionProto& f, size_t opBytes) {
     f.nativeCallsMade = 0;
     f.nativeCallsLeft = 0;
     f.nativeWholeWaits = 0;
+    f.nativeLoopsCounted.clear();
     f.nativePlaceCount = 0;
     f.nativeWholeWaiting = false;
     f.nativeCallDropped = 0;

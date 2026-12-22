@@ -954,6 +954,15 @@ struct FunctionProto {
     // Its whole region not made yet, as a short loop it would keep in had not been counted (0.9.50277, regions.cpp sets it as it
     // makes none; publishFunction counts more calls first): how many times so, at most four.
     uint8_t nativeWholeWaits = 0;
+    // What the region made first of each of its loops had counted when it was made again (0.9.50384, VM::remakeCounted, under
+    // nativeStates): the loop's start in `run`, how often it was gone into and its times round, so that its whole region, made later, may
+    // still tell a short loop (NativeSeen::loopsCounted).
+    struct LoopCounted {
+        uint32_t head;
+        uint64_t entered, rounds;
+        std::vector<std::pair<uint32_t, uint64_t>> ran;  // how often each of its instructions ran, by where it starts
+    };
+    std::vector<LoopCounted> nativeLoopsCounted;
     // The places its ENTER_PLACES gives its frame, where a call from native code may enter its whole region (0.9.50277): the caller
     // gives them (CallInfo::placeCount). 0 for none.
     uint8_t nativePlaceCount = 0;
@@ -1284,6 +1293,7 @@ struct NativeSeen {
     // For each string constant of the function, whether that bare name is no member of the
     // object in the frame's slot 0 (VM::noMemberForRegion), where it holds an object or a value.
     std::vector<std::pair<const ObjString*, bool>> noMember;
+    std::vector<FunctionProto::LoopCounted> loopsCounted;  // the function's nativeLoopsCounted as the build was asked for (0.9.50384)
     // Made again from what the region made first counted (registers-plan.html part B): how often
     // each instruction ran, by where it starts in `run`, over its times round; empty the first time.
     std::unordered_map<uint32_t, uint64_t> runs;
