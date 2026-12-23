@@ -1115,8 +1115,21 @@ suspend fun run(wire : Wire, who : string, asked : view Map<string, any?>) throw
     for (k in ["TMP", "TEMP", "TMPDIR"]) { environment[k] = temporary.absolute.text }
     val report = FilePath(folder, "report.txt")
     // Ended with the server, however it ends (a tree started with limits is).
-    // Under QEMU only the tests that need no window, server or process of their own (--windowless).
-    val given = emulated and "--windowless" !in arguments ? arguments + ["--windowless"] : arguments
+    // Under QEMU: the ARM64 libraries for every program of the run, the programs the tests build and
+    // start among them, not only the ww (the Porting session, 2026-12-22: each built program failed,
+    // "Could not open '/lib/ld-linux-aarch64.so.1'"); and only the tests that need no window, server
+    // or process of their own (--windowless), where the runner sent knows that option (an older one
+    // refuses it).
+    if (emulated) { environment["QEMU_LD_PREFIX"] = "/usr/aarch64-linux-gnu" }
+    var knowsWindowless = false
+    try { knowsWindowless = FilePath(folder, "tests/runner/run.ww").readText().contains("\"--windowless\"") } catch (e : IOException) { }
+    // A run that names its checks (--only) runs those, as asked (the Emitter, 2026-12-22: a check
+    // named that --windowless left out, and nothing run).
+    var given = emulated and knowsWindowless and "--windowless" !in arguments and "--only" !in arguments ? arguments + ["--windowless"] : arguments
+    // QEMU runs a program some ten times slower: each check 1,500 s where the run gives no time
+    // limit of its own, not 120 (a test that builds a program took over 120 s there, 2026-12-22;
+    // tools/linux/arm64_beside.sh gave each 3,000 s).
+    if (emulated and "--time-limit" !in given) { given = given + ["--time-limit", "1500"] }
     val process = Process([runner.text] + runnerArguments(given, live, events, report, ww!!), directory = folder, environment = environment,
                           limits = ProcessLimits(processes = 2000))
     record.set("phase", null)
@@ -1610,7 +1623,17 @@ suspend fun updateSource(wire : Wire, who : string, asked : view Map<string, any
       fresh.deleteIfExists()
       throw IOException("an update whose bytes are not its hash: $name")
     }
-    if (target!! == me) { fresh.setPermissions(0o755) }
+    if (target!! == me) {
+      // A ww for another system refused, not tried and put back after two minutes: a runner older
+      // than 0.9.50390 took any Linux program for this one's, and sent an ARM64 build to the server
+      // that runs those under QEMU (2026-12-22).
+      val system = programSystem(fresh)
+      if (system != thisSystem) {
+        fresh.deleteIfExists()
+        throw IOException("an update whose ww is a program for $system, where this server runs on $thisSystem: its code is kept as it is")
+      }
+      fresh.setPermissions(0o755)
+    }
     swaps.add(Swap(target!!, fresh, FilePath(target!!.parent!!, name + ".old")))
     total += size
   }

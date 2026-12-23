@@ -755,6 +755,12 @@ fun options(s : Setting, w : List<Way>?) : Options {
   o.events = events
   o.moveFile = moveFile
   o.pauseFile = pauseFile
+  // A run the hub started here: WSL's servers held while the budgets are timed.
+  if (onWindows and (Program.environment["WW_TEST_HUB"] ?: "") == "child" and target == null) {
+    o.aroundTimed = { on ->
+      try { askHub({"holdLocal": on}) { m -> true } } catch (e : IOException) { }
+    }
+  }
   o.moveTo = { name ->
     try {
       val server = pairedServers(clientState)[name]
@@ -788,11 +794,47 @@ fun windowlessTest(item : Item) : bool {
   val folder = path.parent?.name ?: ""
   if (!path.name.endsWith(".ww") or !(folder == "tests" or folder == "check")) { return false }
   if (path.name.contains("gc_stress") or path.name.startsWith("tls") or path.name.contains("budget")) { return false }
-  try { return !windowMarks.containsMatchIn(path.readText()) } catch (e : IOException) { return false }
+  return !marksIn(path, 0)
+}
+// Whether the file, or one it imports from beside it, starts a window, a program or a server (the
+// Snips session, 2026-12-22: lykos_traces.ww starts its programs in lykos_programs/check.ww). An
+// import is `import a.b.*` (a/b.ww) or `import "a".*` (a.ww), from the file's own folder; one of
+// the libraries (Jade, Crypto) has no such file and is passed over.
+val importLine = Regex("^\\s*import\\s+(\"([^\"]+)\"|([A-Za-z_][A-Za-z0-9_.]*))")
+fun marksIn(file : FilePath, depth : int) : bool {
+  var text = ""
+  try { text = file.readText() } catch (e : IOException) { return true }
+  if (windowMarks.containsMatchIn(text)) { return true }
+  if (depth >= 4) { return false }
+  for (line in text.lines()) {
+    val m = importLine.find(line) ?: continue
+    val quoted = m!!.groupValues[2]
+    var name = quoted != "" ? quoted : m!!.groupValues[3]
+    if (quoted == "") {
+      // a.b.c.* or a.b.c.{x}: the module a/b/c.
+      if (name.endsWith(".")) { name = name[..<name.size - 1] }
+      name = name.replace(".", "/")
+    }
+    val imported = FilePath(file.parent!!, name + ".ww")
+    if (imported.exists() and marksIn(imported, depth + 1)) { return true }
+  }
+  return false
 }
 if (windowless and remoteName == null) {
   val picked = Suite(options(Setting.plain, ways)).items.filter { windowlessTest(it) }.map { it.name }
+  if (only != null) {
+    // Those named that it leaves out, said by name rather than left out quietly.
+    val left = only!!.filter { it !in picked }
+    if (left.isNotEmpty()) {
+      Program.errors.println("--windowless leaves out ${left.join(", ")}: each opens a window, starts a program or a server of its own, or times itself")
+    }
+  }
   only = only == null ? picked : picked.filter { it in only!! }
+  // All those named left out: nothing to check, which is no pass.
+  if (only!!.isEmpty()) {
+    Program.errors.println("nothing was checked: --windowless left out every check named")
+    exit(1)
+  }
 }
 
 // Checks named that are not checks: refused, not a run of nothing (2026-11-28: on a server one

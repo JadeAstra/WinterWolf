@@ -201,6 +201,11 @@ class Options {
   // the time limits not counting the time paused; a check that fails with a pause in its run is run
   // again once resumed, its times not to be trusted.
   var pauseFile : FilePath? = null
+  // Told true before the timed checks (the start-up budgets) and false after: a run under the test
+  // hub has it freeze the servers on this computer meanwhile (WSL's: wsl and arm), whose load
+  // otherwise counts in the times (the Snips session, 2026-12-22: both budgets missed while an ARM64
+  // run went on in WSL).
+  var aroundTimed : (bool) -> unit = { on -> }
   // Where each check's last time on this computer is kept (--times; a test of the runner gives its own).
   var timesFile = FilePath(stateFolder("test-times"), "times.json")
 
@@ -314,6 +319,11 @@ class Suite(val options : Options) {
     val file = options.pauseFile
     if (file == null or watchingPause) { return }
     watchingPause = true
+    // Looked at once before any check begins: a run asked while paused begins none (the Snips
+    // session, 2026-12-22: on a busy computer a check began before the watcher's first look).
+    var at = false
+    try { at = file!!.exists() } catch (e : IOException) { }
+    if (at) { setPaused(true) }
     thread(daemon = true) {
       while (true) {
         var on = false
@@ -588,11 +598,18 @@ class Suite(val options : Options) {
         }
       }
     }
-    for (item in timed) {
-      if (item.name in moved or halted) { continue }
-      waitWhilePaused()
-      runAndClear(item, FilePath(dir, safeName(item.name)), onChange)
-      if (item.status == Status.failed) { tell("FAIL $setting ${item.name} [${item.failed.join(", ")}]: ${firstFailure(item)}") }
+    val timing = timed.filter { it.name !in moved and !halted }
+    if (timing.isNotEmpty()) {
+      try { options.aroundTimed(true) } catch (e : Exception) { }
+      try {
+        for (item in timing) {
+          waitWhilePaused()
+          runAndClear(item, FilePath(dir, safeName(item.name)), onChange)
+          if (item.status == Status.failed) { tell("FAIL $setting ${item.name} [${item.failed.join(", ")}]: ${firstFailure(item)}") }
+        }
+      } finally {
+        try { options.aroundTimed(false) } catch (e : Exception) { }
+      }
     }
     keepTimes(chosen)
     val failedNow = chosen.count { it.status == Status.failed }
@@ -1573,11 +1590,16 @@ fun reportOf(items : view List<Item>, halted : bool = false) : Pair<string, bool
   val notRun = items.count { it.status == Status.waiting }
   // Said before the counts, which stay the last line (what a server's report is read for).
   if (halted) { lines.add("stopped at the first failure (--keep-going runs every check)") }
+  // Checks chosen, none of them run to an end: nothing was checked, which is no pass (the Emitter,
+  // 2026-12-22: a run whose one check --windowless left out ended "0 passed, 0 failed, 8 not run",
+  // exit code 0).
+  val nothing = items.isNotEmpty() and passed == 0 and failures == 0
+  if (nothing) { lines.add("nothing was checked: no check ran to its end") }
   lines.add("$passed passed, $failures failed" + (skipped.isEmpty() ? "" : ", ${skipped.size} passed over") + (notRun == 0 ? "" : ", $notRun not run"))
   // A run stopped at a failure has not passed, nor one whose check passed only when run again alone
   // (the user, 2026-12-16: a time-out that passes alone is still said, and the run exits 1).
   val alone = items.any { it.note.startsWith("passed only when run alone") }
-  return Pair(lines.join("\n"), failures == 0 and !halted and !alone)
+  return Pair(lines.join("\n"), failures == 0 and !halted and !alone and !nothing)
 }
 
 // The settings a run under --stress goes through: none, then each stress setting.

@@ -341,13 +341,21 @@ data RunFile(val path : string, val file : FilePath, val size : int = -1, val wr
 // below `dir`, with its size and time as the listing gives them (on Windows in the same call). The
 // folders whose paths are in `leftOut` are left out ("tests/remote/test262/").
 fun addListed(found : List<RunFile>, dir : FilePath, prefix : string, leftOut : view List<string> = []) {
+  // 40 folders deep at most: a link back up the tree is not followed for ever.
+  if (prefix.count { it == '/' } > 40) { return }
   var listed : List<DirEntry> = []
   try { listed = dir.entries() } catch (e : IOException) { return }
   for (e in listed) {
-    if (e.isDirectory) {
+    // A link or junction to a folder (a worktree's tests/remote, the data kept once in the main
+    // checkout) followed as the folder; one to a file sent as the file (the Porting session,
+    // 2026-12-22: a junction was neither, and left out).
+    val folder = e.isDirectory or (e.isSymbolicLink and e.path.isDirectory())
+    if (folder) {
       if ("$prefix${e.name}/" !in leftOut) { addListed(found, e.path, prefix + e.name + "/", leftOut) }
-    } else if (e.isFile and !e.name.endsWith(".tmp")) {
-      found.add(RunFile(prefix + e.name, e.path, e.size, e.lastModified?.epochNanoseconds ?: 0))
+    } else if ((e.isFile or (e.isSymbolicLink and e.path.exists())) and !e.name.endsWith(".tmp")) {
+      val size = e.isFile ? e.size : e.path.size()
+      val at = e.isFile ? (e.lastModified?.epochNanoseconds ?: 0) : (e.path.lastModified()?.epochNanoseconds ?: 0)
+      found.add(RunFile(prefix + e.name, e.path, size, at))
     }
   }
 }

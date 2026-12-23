@@ -12,9 +12,10 @@ val checks = FilePath(dir, "t")
 checks.mkdir()
 // Their lines of what they print in two pieces, so that this file is not read as having them.
 val expects = "// exp" + "ect: "
-// Two seconds of its own, under a time limit of four: paused six seconds in its run, it would be
-// past its limit were the pause counted.
-FilePath(checks, "slow.ww").writeText("Thread.sleep(2.seconds)\nprintln(\"slow\")   ${expects}slow\n")
+// Six seconds of its own, under a time limit of twelve (room for ww to start on a busy computer; the
+// Snips session, 2026-12-22: two of four failed there): paused ten seconds in its run, it would be
+// past its limit were the pause counted, and be run again (AGAIN) or fail.
+FilePath(checks, "slow.ww").writeText("Thread.sleep(6.seconds)\nprintln(\"slow\")   ${expects}slow\n")
 FilePath(checks, "after.ww").writeText("println(\"after\")   ${expects}after\n")
 val pause = FilePath(dir, "paused")
 val live = FilePath(dir, "live.txt")
@@ -33,7 +34,7 @@ fun begun() : List<string> {
 // Paused before it starts: nothing begins.
 pause.writeText("paused")
 val p = Process([ww, runner, "--console", "--tests", checks.text, "--ways", "script", "--no-hold", "--only", "slow.ww,after.ww",
-                 "--parallel", "1", "--time-limit", "4", "--pause-file", pause.text, "--live", live.text, "--events", events.text,
+                 "--parallel", "1", "--time-limit", "12", "--pause-file", pause.text, "--live", live.text, "--events", events.text,
                  "--times", FilePath(dir, "times.json").text], directory = dir, output = FilePath(dir, "out.txt"), error = Stream.toOutput)
 Thread.sleep(3.seconds)
 println("begun while paused: ${begun()}")   // expect: begun while paused: []
@@ -41,13 +42,13 @@ println("begun while paused: ${begun()}")   // expect: begun while paused: []
 pause.delete()
 var until = clock() + 30.0
 while (clock() < until and "slow.ww" !in begun()) { Thread.sleep(50.milliseconds) }
-// Paused within slow.ww's two seconds, for six.
-Thread.sleep(500.milliseconds)
+// Paused within slow.ww's six seconds, for ten.
+Thread.sleep(1.seconds)
 pause.writeText("paused")
-Thread.sleep(6.seconds)
+Thread.sleep(10.seconds)
 pause.delete()
-val code = p.waitFor(60.seconds)
+val code = p.waitFor(90.seconds)
 println(code, FilePath(dir, "out.txt").readText().trim().lines().last())   // expect: 0 2 passed, 0 failed
 val said = live.readLines().map { it.split(":")[0] }
-println("PAUSED" in said, "RESUMED" in said)   // expect: true true
+println("PAUSED" in said, "RESUMED" in said, "AGAIN plain slow.ww" in said.map { it.substringBefore(":") })   // expect: true true false
 try { dir.deleteRecursively() } catch (e : IOException) { }
