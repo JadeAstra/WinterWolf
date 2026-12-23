@@ -2241,6 +2241,15 @@ private:
         return index;
     }
 
+    // The name of a worker's script, one of its own: a string of the program's may look the same.
+    int workerConstant(const std::string& spec) {
+        const int index = static_cast<int>(fs_->proto->constants.size());
+        if (index > 0xFFFF) throw CompileError(file_, line_, 1, "too many constants in one function");
+        fs_->proto->constants.push_back(Value::object(session_.vm_.intern(spec)));
+        if (spec[0] == '\x01') fs_->proto->workerNames.push_back(static_cast<uint16_t>(index));
+        return index;
+    }
+
     int intConstant(int64_t i) { return addConstant(Value::integer(i), 0, static_cast<uint64_t>(i)); }
 
     int floatConstant(double d) {
@@ -7805,7 +7814,7 @@ private:
                     case LiteralExpr::Type::String:
                         if (&e == workerLiteral_) {
                             // The path in Worker("..."): the call is given where the script is.
-                            emit(Op::Const, stringConstant(workerSpec_));
+                            emit(Op::Const, workerConstant(workerSpec_));
                             workerLiteral_ = nullptr;
                         } else {
                             emit(Op::Const, stringConstant(e.stringValue));

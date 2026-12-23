@@ -766,7 +766,7 @@ void registerWorkers(VM& vm) {
     def("start", 3, 3, [](VM& vm, int, Value* args) -> Value {
         const std::string spec = args[0].isString() ? asString(args[0])->utf8() : std::string();
         const bool library = spec.size() > 1 && spec[0] == '\x02';
-        const size_t second = library ? 0 : spec.size() > 1 && spec[0] == '\x01' ? spec.find('\x01', 1) : std::string::npos;
+        const size_t second = library ? 0 : workerModule(spec) >= 0 ? spec.find('\x01', 1) : std::string::npos;
         if (second == std::string::npos)
             throw vm.runtimeError(Thrown::IllegalArgumentException, "a worker's script is named by a string written in the call itself, as in Worker(\"physics.ww\"), "
                                   "so that the script is built into the program");
@@ -784,7 +784,7 @@ void registerWorkers(VM& vm) {
         if (!link->daemon) vm.jobStarted();  // the program waits for a worker that is not a daemon
 
         auto image = std::make_shared<const std::string>(vm.programImage());
-        const int entry = library ? -1 : std::stoi(spec.substr(1, second - 1));
+        const int entry = library ? -1 : workerModule(spec);
         std::thread(workerMain, link, image, entry, library ? spec.substr(1) : std::string(), vm.scriptArgs, vm.onThreadError, vm.currentHostShared()).detach();
         return Value::integer(link->id);
     });

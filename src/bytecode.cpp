@@ -1656,7 +1656,7 @@ void FunctionProto::noteLibrary() {
 namespace {
 
 const char kMagic[4] = {'A', 'S', 'T', 'R'};
-const uint8_t kFormatVersion = 39;  // 39: a stepped function's upvalues by name (FunctionProto::stepUpvalues, 2026-12-21); 38: a stepped function's locals and its unit's globals (FunctionProto::stepped, 2026-12-18); 37: the data files `ww build` packs (Program::resources, 2026-12-10); 36: a function's result type (FunctionProto::resultType, 2026-12-04); 35: a program's sources for Compiler.compile (2026-11-21); 34: private names (2026-11-20); 33: JumpIfNotClass (2026-11-13)
+const uint8_t kFormatVersion = 40;  // 40: which constants name a worker's script (FunctionProto::workerNames, 2026-12-23); 39: a stepped function's upvalues by name (FunctionProto::stepUpvalues, 2026-12-21); 38: a stepped function's locals and its unit's globals (FunctionProto::stepped, 2026-12-18); 37: the data files `ww build` packs (Program::resources, 2026-12-10); 36: a function's result type (FunctionProto::resultType, 2026-12-04); 35: a program's sources for Compiler.compile (2026-11-21); 34: private names (2026-11-20); 33: JumpIfNotClass (2026-11-13)
 const int kMaxProtoNesting = 200;
 
 enum ConstantTag : uint8_t { TagInt = 0, TagFloat = 1, TagString = 2, TagChar = 3, TagByte = 4, TagPrivateName = 5 };
@@ -1831,6 +1831,9 @@ struct Writer {
                 str(asString(c)->utf8());
             }
         }
+
+        u32(static_cast<uint32_t>(f.workerNames.size()));
+        for (const uint16_t index : f.workerNames) u16(index);
 
         // Each nested function: 0 and the function, or 1 for a class's description, kept apart:
         // its typeArgs, then its length and the function, written with what it needs of its own
@@ -2111,6 +2114,13 @@ struct Reader {
             }
         }
 
+        const uint32_t workerCount = count(2);
+        for (uint32_t i = 0; i < workerCount; i++) {
+            const uint16_t index = u16();
+            if (index >= f->constants.size() || !f->constants[index].isString() || workerModule(asString(f->constants[index])->utf8()) < 0) corrupt();
+            f->workerNames.push_back(index);
+        }
+
         uint32_t protoCount = count(1);
         for (uint32_t i = 0; i < protoCount; i++) {
             const uint8_t kind = u8();
@@ -2243,14 +2253,12 @@ void renumber(FunctionProto& f, const Renumbering& r, VM& vm) {
                 if (global != kNoGlobal) global = static_cast<uint16_t>(r.global(global));
     }
     if (f.ownClass != 0) f.ownClass = static_cast<uint16_t>(r.number(f.ownClass));
-    // The script a worker runs is named by a string the compiler made: "\x01<module>\x01<path>".
-    for (Value& c : f.constants) {
-        if (!c.isObjType(ObjType::String)) continue;
+    // The script a worker runs is named by a string the compiler made, which holds its module's number.
+    for (const uint16_t index : f.workerNames) {
+        Value& c = f.constants[index];
         const std::string& text = asString(c)->utf8();
-        if (text.size() < 3 || text[0] != '\x01') continue;
         const size_t end = text.find('\x01', 1);
-        if (end == std::string::npos) continue;
-        const int module = r.module(std::stoi(text.substr(1, end - 1)));
+        const int module = r.module(workerModule(text));
         c = Value::object(vm.intern('\x01' + std::to_string(module) + text.substr(end)));
     }
     for (FunctionProto* nested : f.protos) renumber(*nested, r, vm);
@@ -3017,6 +3025,17 @@ int foreignCallbackSlotsAsked(const Program& program) {
     return asked;
 }
 
+int workerModule(const std::string& name) {
+    const size_t end = name.empty() || name[0] != '\x01' ? std::string::npos : name.find('\x01', 1);
+    if (end == std::string::npos || end < 2 || end > 7) return -1;
+    int module = 0;
+    for (size_t i = 1; i < end; i++) {
+        if (name[i] < '0' || name[i] > '9') return -1;
+        module = module * 10 + (name[i] - '0');
+    }
+    return module;
+}
+
 bool usesText(const Program& program, const std::string& text) {
     std::vector<const FunctionProto*> work(program.modules.begin(), program.modules.end());
     while (!work.empty()) {
@@ -3101,6 +3120,7 @@ LeftOut leaveOutUnreachable(Program& program, const std::vector<std::string>& gl
         f.code = {static_cast<uint8_t>(Op::Null), static_cast<uint8_t>(Op::Return)};
         f.lines.assign(2, line);
         f.constants.clear();
+        f.workerNames.clear();
         f.protos.clear();
         f.rights.clear();
         f.caches.reset();

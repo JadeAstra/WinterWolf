@@ -12482,6 +12482,7 @@ struct Checker::Impl {
             else if (!advice.empty())
                 report(m, advice);
             else if (!builtinProperty(plain, m.name, property)) report(m, describe(plain) + " has no method '" + m.name + "'");
+            else if (property.known() && property.kind != Type::Function && !classValue(property)) report(c, "'" + m.name + "' is " + describe(property) + ", which cannot be called");
         }
         return unknownType();
     }
@@ -12939,6 +12940,12 @@ struct Checker::Impl {
         return callValue(callee, c, "");
     }
 
+    // Whether it is a class held as a value (`val c = Box#`), which is called to make one of it. No
+    // other object can be called.
+    static bool classValue(const Type& t) {
+        return t.kind == Type::Class && (t.cls == nullptr || (t.cls->name == "Class" && t.cls->unit != nullptr && t.cls->unit->prelude));
+    }
+
     // Calling a value whose type is a function.
     bool callingKnown = false;  // the call being checked is accounted for in effects already
     const Expr* valueCallArg = nullptr;  // an argument of a call of a function value, being checked
@@ -12946,7 +12953,7 @@ struct Checker::Impl {
     Type callValue(const Type& t, const CallExpr& c, const std::string& name) {
         if (!std::exchange(callingKnown, false)) effects[effectKeyHere()].any = true;  // what it runs is not known
         noteValueCallThrows(t, c);
-        if (t.unknown() || t.kind == Type::Class || t.kind == Type::TypeParam) {
+        if (t.unknown() || classValue(t) || t.kind == Type::TypeParam) {
             for (const ExprPtr& a : c.args) expr(*a);
             return unknownType();
         }

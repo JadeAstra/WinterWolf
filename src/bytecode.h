@@ -1050,6 +1050,7 @@ struct FunctionProto {
     std::vector<std::unique_ptr<std::vector<NativeRegion>>> regionLists;
     std::vector<DeclarationSpan> spans;    // a module's: the code of each top-level declaration
     std::vector<Value> constants;          // ints, floats and interned strings
+    std::vector<uint16_t> workerNames;     // which of them name a worker's script: "\x01<module>\x01<path>"
     std::vector<FunctionProto*> protos;    // nested functions
     std::vector<UpvalueDesc> upvalues;
 
@@ -1475,6 +1476,9 @@ int foreignCallbackSlotsAsked(const Program& program);
 // Whether any function of the program has this text among its constants: a member's name, or a
 // string's.
 bool usesText(const Program& program, const std::string& text);
+
+// The number of the module in a worker script's name, "\x01<module>\x01<path>"; -1 for a string that is none.
+int workerModule(const std::string& name);
 
 // The name of the member the instruction at `at` uses (GetProp, Invoke and the like), with
 // the signature of a form after it; null for an instruction that uses none.
