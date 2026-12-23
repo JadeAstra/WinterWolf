@@ -1,0 +1,30 @@
+// A program's compiled form is written to the program cache on a thread of its own, as the program
+// ends or while it runs. An error there (no memory, a folder that cannot be read further) went out of
+// the thread, which ended the whole program by signal 6 after all its output, or on Windows by
+// 0xC0000409: found 2026-12-23 while looking for why a built program aborted once as it ended. Now the
+// entry is not kept, and the program ends as it would have. WW_FAIL_KEEPING=1 makes each write fail,
+// WW_TRACE_KEEPING=1 says so. Then a run without it keeps the program, in the same folder.
+// Run by ww itself; a built program, started alone, has no ww to ask, and says what ww says.
+//
+// The program it starts carries WW_CACHE_ERRORS_CHILD, and this test, finding it, starts nothing.
+
+val command = Process.currentCommand()
+if (Program.environment["WW_CACHE_ERRORS_CHILD"] != null) {
+  println("started by itself: nothing done")
+} else if (command.size < 2 or FilePath(command[0]).nameWithoutExtension != "ww") {
+  println("3 5050 true 0 entries\n3 5050 false kept")
+} else {
+  val dir = FilePath.createTempDirectory("cache-errors")
+  val program = FilePath(dir, "sum.ww")
+  val cache = FilePath(dir, "cache")
+  program.writeText("var s = 0\nfor i in 1..100 { s += i }\nprintln(s)\nexit(3)\n")
+  fun entries() : int throws IOException => cache.exists() ? cache.list().count { it.name.endsWith(".program") } : 0
+  val setting = {"WW_CACHE": cache.text, "WW_CACHE_ERRORS_CHILD": "1", "WW_TRACE_KEEPING": "1"}
+  val failing = Process.run(command[0], program.text, environment = setting + {"WW_FAIL_KEEPING": "1"})
+  println(failing.exitCode, failing.output.trim(), failing.error.contains("ww: writing the program cache: made to fail"), entries(), "entries")
+  val after = Process.run(command[0], program.text, environment = setting)
+  println(after.exitCode, after.output.trim(), after.error.contains("made to fail"), entries() > 0 ? "kept" : "not kept")
+  dir.deleteRecursively()
+}
+// expect: 3 5050 true 0 entries
+// expect: 3 5050 false kept

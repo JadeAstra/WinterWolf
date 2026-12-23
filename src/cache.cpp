@@ -4,12 +4,14 @@
 #include <algorithm>
 #include <atomic>
 #include <charconv>
+#include <cstdio>
 #include <cstring>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <stdexcept>
 #include <system_error>
 #include <thread>
 
@@ -175,14 +177,19 @@ void trim(const fs::path& dir) {
     std::vector<Entry> entries;
     uintmax_t total = 0;
     const auto now = fs::file_time_type::clock::now();
-    for (const fs::directory_entry& e : fs::directory_iterator(dir, ec)) {
-        if (!e.is_regular_file(ec)) continue;
-        const auto used = e.last_write_time(ec);
+    // (increment(ec), not a range for: its ++ throws where the folder cannot be read further.)
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const fs::directory_entry& e = *it;
+        std::error_code of;  // an entry gone since it was listed is passed over, the listing going on
+        if (!e.is_regular_file(of) || of) continue;
+        const auto used = e.last_write_time(of);
+        if (of) continue;
         if (e.path().extension() == ".tmp") {
-            if (now - used > std::chrono::hours(1)) fs::remove(e.path(), ec);
+            if (now - used > std::chrono::hours(1)) fs::remove(e.path(), of);
             continue;
         }
-        const uintmax_t size = e.file_size(ec);
+        const uintmax_t size = e.file_size(of);
+        if (of) continue;
         entries.push_back({e.path(), size, used});
         total += size;
     }
@@ -244,9 +251,25 @@ void startKeeping() {
     const bool trimming = writing().wrote;
     writing().wrote = false;
     writing().writer = std::thread([todo = std::move(writing().jobs), trimming] {
-        for (const auto& job : todo) job();
-        const fs::path dir = cacheDirectory();
-        if (trimming && !dir.empty()) trim(dir);
+        // An error here (no memory, a folder that cannot be read) is that entry not kept, never the program's end: gone out
+        // of the thread it was std::terminate, signal 6, after all the program's output. WW_TRACE_KEEPING=1 says it.
+        // (WW_FAIL_KEEPING=1, for tests/cache_writer_errors.ww: each fails.)
+        const auto kept = [](const char* what, const auto& work) {
+            try {
+                static const bool fails = std::getenv("WW_FAIL_KEEPING") != nullptr;
+                if (fails) throw std::runtime_error("made to fail (WW_FAIL_KEEPING)");
+                work();
+            } catch (const std::exception& e) {
+                static const bool trace = std::getenv("WW_TRACE_KEEPING") != nullptr;
+                if (trace) std::fprintf(stderr, "ww: %s the program cache: %s\n", what, e.what());
+            }
+        };
+        for (const auto& job : todo) kept("writing", job);
+        if (trimming)
+            kept("trimming", [] {
+                const fs::path dir = cacheDirectory();
+                if (!dir.empty()) trim(dir);
+            });
     });
     writing().jobs.clear();
 }
