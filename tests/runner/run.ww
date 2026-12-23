@@ -788,23 +788,39 @@ suspend fun onConsole(s : Setting, w : List<Way>?) : bool {
 }
 
 // The windowless tests, as the checks to run (with --only, those of them named).
-val windowMarks = Regex("import Jade|import Frostfang|import Web|Process\\.|Window|TcpServer|TcpSocket|UdpSocket|clock\\(\\)|Dns\\.")
+val windowMarks = Regex("import Jade|import Frostfang|import Web|Process\\.|\\bWindow\\b|TcpServer|TcpSocket|UdpSocket|clock\\(\\)|Dns\\.")
 fun windowlessTest(item : Item) : bool {
   val path = item.path ?: return false
   val folder = path.parent?.name ?: ""
   if (!path.name.endsWith(".ww") or !(folder == "tests" or folder == "check")) { return false }
   if (path.name.contains("gc_stress") or path.name.startsWith("tls") or path.name.contains("budget")) { return false }
+  // One that says it needs windows does (jade_launcher_2.ww to _4 ran on the arm machine, and
+  // failed there, 2026-12-23).
+  try {
+    if (path.readText().lines().any { it.startsWith("// needs windows: ") }) { return false }
+  } catch (e : IOException) { return false }
   return !marksIn(path, 0)
 }
 // Whether the file, or one it imports from beside it, starts a window, a program or a server (the
 // Snips session, 2026-12-22: lykos_traces.ww starts its programs in lykos_programs/check.ww). An
-// import is `import a.b.*` (a/b.ww) or `import "a".*` (a.ww), from the file's own folder; one of
-// the libraries (Jade, Crypto) has no such file and is passed over.
+// import is `import a.b.*` (a/b.ww) or `import "a".*` (a.ww, or every file of the folder a), from
+// the file's own folder; one of the libraries (Jade, Crypto) has neither and is passed over.
+// A line without its comment: from the // that starts it, or one with a space before it (not a
+// web address's).
+fun codeOf(line : string) : string {
+  if (line.trimStart().startsWith("//")) { return "" }
+  val at = line.indexOf(" //")
+  return at < 0 ? line : line[..<at]
+}
 val importLine = Regex("^\\s*import\\s+(\"([^\"]+)\"|([A-Za-z_][A-Za-z0-9_.]*))")
 fun marksIn(file : FilePath, depth : int) : bool {
   var text = ""
   try { text = file.readText() } catch (e : IOException) { return true }
-  if (windowMarks.containsMatchIn(text)) { return true }
+  // Its code, not what its comments say (17 tests were left out for the word Windows in one), and
+  // not a class Window of its own.
+  var code = text.lines().map { codeOf(it) }.join("\n")
+  if (code.contains("class Window(") or code.contains("class Window ")) { code = code.replace("Window", "") }
+  if (windowMarks.containsMatchIn(code)) { return true }
   if (depth >= 4) { return false }
   for (line in text.lines()) {
     val m = importLine.find(line) ?: continue
@@ -815,8 +831,10 @@ fun marksIn(file : FilePath, depth : int) : bool {
       if (name.endsWith(".")) { name = name[..<name.size - 1] }
       name = name.replace(".", "/")
     }
-    val imported = FilePath(file.parent!!, name + ".ww")
+    val imported = FilePath(file.parent!!, name.endsWith(".ww") ? name : name + ".ww")
     if (imported.exists() and marksIn(imported, depth + 1)) { return true }
+    val folder = FilePath(file.parent!!, name)
+    if (folder.isDirectory() and folder.list().any { it.name.endsWith(".ww") and marksIn(it, depth + 1) }) { return true }
   }
   return false
 }

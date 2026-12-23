@@ -1,0 +1,47 @@
+// --windowless picks the tests a machine without windows can run: it leaves out one that opens a
+// window, starts a program or a server, in its own text or in a file it imports, a folder's files
+// too (`import "launcher".*`), and one that says it needs windows (2026-12-23: jade_launcher_2.ww
+// to _4, which import such a folder, ran on the arm machine and failed there).
+// from source only: it starts the runner next to this file
+
+val ww = Process.currentCommand()[0]
+val here = FilePath(Process.currentCommand()[1]).absolute.parent!!
+val runner = FilePath(here, "runner/run.ww").text
+val dir = FilePath.createTempDirectory("ww-runner-windowless")
+val checks = FilePath(dir, "tests")
+FilePath(checks, "helpers").mkdir()
+FilePath(checks, "plain").mkdir()
+// In pieces, so that this file is not read as having them.
+val said = "println(\"ok\")   // exp" + "ect: ok\n"
+val starts = "fun go() { Pro" + "cess.run([\"x\"]) }\n"
+FilePath(checks, "helpers/one.ww").writeText("fun one() : int => 1\n")
+FilePath(checks, "helpers/two.ww").writeText(starts)
+FilePath(checks, "plain/three.ww").writeText("fun three() : int => 3\n")
+FilePath(checks, "starter.ww").writeText(starts)
+FilePath(checks, "a_alone.ww").writeText(said)
+FilePath(checks, "b_plain_folder.ww").writeText("import \"plain\".*\n" + said)
+FilePath(checks, "c_folder.ww").writeText("import \"helpers\".*\n" + said)
+FilePath(checks, "d_file.ww").writeText("import \"starter\".*\n" + said)
+FilePath(checks, "e_in_folder.ww").writeText("import helpers.two.*\n" + said)
+FilePath(checks, "f_says_so.ww").writeText("// needs " + "windows: it says so\n" + said)
+FilePath(checks, "g_itself.ww").writeText(starts + said)
+// A comment that only speaks of one is no reason, nor is a longer name, nor a class of its own.
+FilePath(checks, "h_comment.ww").writeText("// On Win" + "dows a Win" + "dow, by Pro" + "cess.run.\nval a = 1   // as Pro" + "cess.run does\n" + said)
+FilePath(checks, "i_name.ww").writeText("class Win" + "dowShape(val w : int)\nval s = Win" + "dowShape(1)\n" + said)
+FilePath(checks, "j_own.ww").writeText("class Win" + "dow(val w : int)\nval s = Win" + "dow(1)\n" + said)
+FilePath(checks, "k_opens.ww").writeText("fun open() { val u = \"http://a.b/c\"; Tcp" + "Server(0) }\n" + said)
+
+val names = ["a_alone", "b_plain_folder", "c_folder", "d_file", "e_in_folder", "f_says_so", "g_itself", "h_comment", "i_name", "j_own", "k_opens"].map { it + ".ww" }
+fun run(only : List<string>) : ProcessResult => Process.run([ww, runner, "--console", "--windowless", "--tests", checks.text, "--ways", "script", "--no-hold",
+                                                             "--times", FilePath(dir, "times.json").text, "--only", only.join(",")], directory = dir)
+
+val picked = run(names)
+println(picked.exitCode, picked.output.trim().lines().last())   // expect: 0 5 passed, 0 failed
+println(picked.error.trim().substringBefore(":"))
+// expect: --windowless leaves out c_folder.ww, d_file.ww, e_in_folder.ww, f_says_so.ww, g_itself.ww, k_opens.ww
+
+// All of those named left out: nothing was checked, which is no pass.
+val none = run(["f_says_so.ww"])
+println(none.exitCode, none.error.trim().lines().last())
+// expect: 1 nothing was checked: --windowless left out every check named
+dir.deleteRecursively()
