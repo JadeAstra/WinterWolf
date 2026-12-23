@@ -3795,6 +3795,10 @@ struct Region {
         c.lowering = lowering;
         meetsHere = -1;
         try {
+            // WW_RETURNS_AT_VM=1, for tests: what comes straight after a call native code makes is the VM's, whatever it is, so that every
+            // kind of instruction there is tried as a call's return (tests/native_call_returns.ww, tools/fuzz/fuzz.ww's sixth way).
+            static const bool returnsAtVm = std::getenv("WW_RETURNS_AT_VM") != nullptr;
+            if (returnsAtVm && i > 0 && (calls.count(i - 1) != 0 || likelyCalls.count(i - 1) != 0) && calls.count(i) == 0 && likelyCalls.count(i) == 0) island();
             step(c);
         } catch (const Island&) {
             static const bool trace = std::getenv("WW_TRACE_ISLANDS") != nullptr;
@@ -8911,7 +8915,17 @@ struct Region {
                     // before it, leaving there, wrote the int's slot from the float's register: tools/fuzz/fuzz.ww --methods, seed 97155.
                     // WW_STALE_WAYS_IN=1: left out, as before.)
                     static const bool staleWaysIn = std::getenv("WW_STALE_WAYS_IN") != nullptr;
-                    if (in[static_cast<size_t>(e)].known && results[static_cast<size_t>(e)].island && (staleWaysIn || entries.count(e) == 0)) continue;
+                    // (But one right after a call native code makes itself is a way in, that call's return: what is known there from a
+                    // jump alone was taken as so after the call too. `val own = objects?.size()`, its result's slot the receiver's: known a
+                    // copy of `objects` where that was null, and written so over the result as the region left to the VM's SET_PLACE.
+                    // tests/native_call_returns.ww. WW_CALL_RETURNS_KNOWN=1: left out, as before.)
+                    static const bool returnsKnown = std::getenv("WW_CALL_RETURNS_KNOWN") != nullptr;
+                    const bool returned = !returnsKnown && e == static_cast<int>(i) + 1 && (calls.count(static_cast<int>(i)) != 0 || likelyCalls.count(static_cast<int>(i)) != 0);
+                    // (WW_TRACE_CALL_RETURNS: each such place, and the instruction there.)
+                    static const bool traceReturns = std::getenv("WW_TRACE_CALL_RETURNS") != nullptr;
+                    if (traceReturns && returned && in[static_cast<size_t>(e)].known && results[static_cast<size_t>(e)].island && entries.count(e) == 0)
+                        std::fprintf(stderr, "a call's return at the VM's %s after %s, %s %u\n", opName(ins[static_cast<size_t>(e)].op), opName(ins[i].op), f.name.c_str(), ins[static_cast<size_t>(e)].at);
+                    if (in[static_cast<size_t>(e)].known && results[static_cast<size_t>(e)].island && !returned && (staleWaysIn || entries.count(e) == 0)) continue;
                     more.insert(e);
                     State back = afterIsland(in[i], static_cast<int>(i), topAt(e));
                     // After a call the SSA tier makes itself, or likely will (part 6): its result (slot S)

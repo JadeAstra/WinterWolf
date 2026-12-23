@@ -28,7 +28,7 @@ val intLiterals = ["0", "1", "2", "3", "7", "-1", "-5", "100", "255", "1000", "1
                    "9223372036854775807", "(-9223372036854775807 - 1)", "65536", "-65537"]
 val floatLiterals = ["0.0", "1.0", "-1.5", "0.1", "1e10", "-0.0", "3.25", "1e300", "-2.5e-8", "0.5"]
 
-class Maker(val dice : Dice, val calls : bool = false, val methods : bool = false, val objects : bool = false, val values : bool = false) {
+class Maker(val dice : Dice, val calls : bool = false, val methods : bool = false, val objects : bool = false, val values : bool = false, val answers : bool = false) {
   var depth = 0
   // With objects (emitter plan part 8): the ones made so far in the blocks around, by name (o: an O1, v: an
   // O2, w: an O3, each with a number of its own).
@@ -192,6 +192,7 @@ class Maker(val dice : Dice, val calls : bool = false, val methods : bool = fals
   fun statement(indent : string, room : int) : string {
     val choice = dice.below(room > 0 ? 14 : 12)
     val iv = dice.pick(["i0", "i1", "i2", "i3"])
+    if (answers and dice.chance(35)) { return "$indent$iv = q${dice.below(3)}(asks[(${intLeaf()}) & 7], ${dice.pick(["k", "k & 127", "a"])})\n" }
     val fv = dice.pick(["f0", "f1", "f2"])
     return choice < 3 ? "$indent$iv = ${intExpr()}\n"
       : choice < 5 ? "$indent$iv ${dice.pick(["+=", "-="])} ${intExpr()}\n"
@@ -284,6 +285,37 @@ class Maker(val dice : Dice, val calls : bool = false, val methods : bool = fals
     return out
   }
 
+  // With answers (the fault of 0.9.50394, a call's receiver left where its answer goes): an interface whose methods answer with a value, an
+  // object or a number, or null, and functions called often that ask it by ?., of an object that may be null, keep what each answered and
+  // go on past places the VM does (a pair taken apart, a return on the way).
+  var askers = 0
+  fun answerers() : string {
+    var out = "value Sz(val w : int, val h : int)\nclass Bx(var w : int)\ninterface Ask {\n  fun size(k : int) : Sz?\n  fun held(k : int) : Bx?\n  fun count(k : int) : int?\n}\n"
+    for (c in 0..<(1 + dice.below(3))) {
+      val gone = { -> dice.chance(50) ? "" : "k % ${dice.pick([2, 7, 100])} == 1 ? null : " }
+      out += "class A$c : Ask {\n  val w = ${7 + c}\n  val kept = Bx(${50 + c})\n  override fun size(k : int) : Sz? => ${gone()}Sz(${dice.pick(["20", "k", "w &+ k"])}, k)\n"
+      out += "  override fun held(k : int) : Bx? => ${gone()}${dice.pick(["kept", "Bx(k)"])}\n  override fun count(k : int) : int? => ${gone()}${dice.pick(["k", "w", "k &* 3"])}\n}\n"
+      askers += 1
+    }
+    out += "val asks : List<Ask?> = [${(0..<8).map { dice.chance(12) ? "null" : "A${dice.below(askers)}()" }.join(", ")}]\n"
+    out += "val said = {\"a\": Pair<int?, int?>(null, null), \"b\": Pair<int?, int?>(${dice.pick(["null", "5"])}, 6)}\n"
+    for (q in 0..<3) {
+      out += "fun q$q(s : Ask?, k : int) : int {\n  var out = k\n  var again : Sz? = null\n  var other : Bx? = null\n"
+      if (dice.chance(60)) { out += "  val (w, h) = said[\"${dice.pick(["a", "a", "b"])}\"]!!\n" } else { out += "  val w : int? = k == 40 ? 3 : null\n  val h : int? = null\n" }
+      for (n in 0..<(1 + dice.below(4))) {
+        val choice = dice.below(9)
+        out += choice < 3 ? "  val a$n = s?.size(k)\n  val b$n = a$n != null ? a$n!!.w : ${dice.pick([24, 0])}\n  out = out &* 3 &+ b$n\n"
+          : choice == 3 ? "  val a$n = s?.held(k)\n  val b$n = a$n != null ? a$n!!.w : 25\n  out = out &* 3 &+ b$n\n"
+          : choice == 4 ? "  val a$n = s?.count(k)\n  out = out &* 3 &+ (a$n ?: 26)\n"
+          : choice == 5 ? "  again = s?.size(out & 63)\n  if (w != null) { return w!! }\n  out = out &+ (again?.h ?: 9)\n"
+          : choice == 6 ? "  other = s?.held(out & 63)\n  out = out &+ (other?.w ?: 11)\n"
+          : choice == 7 ? "  if (h != null and out > 90) { return h!! &+ out }\n"
+          : "  out = out ^ (s != null ? s!!.size(k)?.w ?: 4 : 6)\n"
+      }
+      out += "  if (w != null) { return w!! }\n  return out${dice.pick(["", " &+ (again != null ? again!!.w : 2)", " &+ (other == null ? 1 : 0)"])}\n}\n"
+    }
+    return out
+  }
   // The helpers (with calls): eight steps or more each, wrapping whole number work and float work, now
   // and then a division by b less a constant (a division by zero, where b is that).
   fun helpers() : string {
@@ -334,6 +366,7 @@ class Maker(val dice : Dice, val calls : bool = false, val methods : bool = fals
     out += "fun run(name : string, block : () -> string) {\n  try { println(name, block()) } catch (e : Exception) { println(name, e#.name) }\n}\n"
     if (calls) { out += helpers() }
     if (methods) { out += classes() }
+    if (answers) { out += answerers() }
     if (values) {
       out += "value P3(val x : float32, val y : float32, val z : float32) {\n  op +(o : P3) : P3 => P3(x + o.x, y + o.y, z + o.z)\n  op -(o : P3) : P3 => P3(x - o.x, y - o.y, z - o.z)\n"
       out += "  op *(k : float) : P3 => P3(x * k, y * k, z * k)\n  fun dot(o : P3) : float => x * o.x + y * o.y + z * o.z\n}\n"
@@ -359,7 +392,7 @@ class Maker(val dice : Dice, val calls : bool = false, val methods : bool = fals
   }
 }
 
-// ---- Each program run four ways ----
+// ---- Each program run six ways ----
 
 class Way(val name : string, val first : List<string>, val environment : view Map<string, string?>)
 val ways = [
@@ -367,22 +400,25 @@ val ways = [
   Way("the first tier", [], {"WW_SSA": "0", "WW_NATIVE_BACKGROUND": "wait"}),
   Way("the SSA tier", [], {"WW_SSA": "only", "WW_NATIVE_BACKGROUND": "wait"}),
   Way("both compared", [], {"WW_SSA": "compare", "WW_NATIVE_BACKGROUND": "wait"}),
-  Way("the SSA tier leaving", [], {"WW_SSA": "only", "WW_NATIVE_BACKGROUND": "wait", "WW_NATIVE_LEAVE": "5"})]
+  Way("the SSA tier leaving", [], {"WW_SSA": "only", "WW_NATIVE_BACKGROUND": "wait", "WW_NATIVE_LEAVE": "5"}),
+  // (What comes straight after each call native code makes is the VM's, 0.9.50394: every kind of instruction there a call's return.)
+  Way("the VM after each call", [], {"WW_SSA": "only", "WW_NATIVE_BACKGROUND": "wait", "WW_RETURNS_AT_VM": "1"})]
 
 // What a fuzzing run found: how many programs it tried, and each one that differed (its seed, and
 // which ways), kept in `keep` where given.
 class Fuzzed(val tried : int, val differed : view List<string>)
 // Programs from `firstSeed` on, `count` of them (or for `minutes`, where more than 0), each run by
-// `ww` the four ways in a folder of its own. `show`: each program and what each way gave, printed.
+// `ww` the six ways in a folder of its own. `show`: each program and what each way gave, printed.
 fun fuzz(ww : string, firstSeed : int, count : int, minutes : int = 0, keep : FilePath? = null, show : bool = false,
-         environment : view Map<string, string?> = {:}, calls : bool = false, methods : bool = false, objects : bool = false, values : bool = false) : Fuzzed {
+         environment : view Map<string, string?> = {:}, calls : bool = false, methods : bool = false, objects : bool = false, values : bool = false,
+         answers : bool = false) : Fuzzed {
   val place = FilePath.createTempDirectory("fuzz")
   val started = Instant.now()
   var tried = 0
   val differed : List<string> = []
   var seed = firstSeed
   while ((minutes > 0 and Instant.now() - started < (minutes * 60).seconds) or (minutes == 0 and tried < count)) {
-    val text = Maker(Dice(seed), calls, methods, objects, values).program()
+    val text = Maker(Dice(seed), calls, methods, objects, values, answers).program()
     val file = FilePath(place, "case.ww")
     file.writeText(text)
     var outputs : List<string> = []

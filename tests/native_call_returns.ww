@@ -1,0 +1,65 @@
+// A call native code makes itself, right after it an instruction the VM does, and a jump to that instruction too: what the jump knows
+// is not known after the call. `val own = objects?.size()` has its receiver put where `own` goes, a copy of `objects` where that is null;
+// as the region left to the VM's storing of the answer, it wrote that copy over it, and `own` was the object asked, with no word said
+// (found 2026-12-22 by Jade's layout; WW_CALL_RETURNS_KNOWN=1 has it back). tools/fuzz/fuzz.ww --answers makes many more.
+value Wide(val width : int, val height : int)
+class Boxed(val width : int)
+interface Asked {
+  fun size() : Wide?
+  fun boxed(k : int) : Boxed?
+}
+class Count : Asked {
+  val width = 7
+  override fun size() : Wide? => Wide(20, 10)
+  override fun boxed(k : int) : Boxed? => k % 5 == 0 ? null : Boxed(k)
+}
+class Without : Asked {  // (with no `width` of its own: the fault's other face, "undefined property")
+  override fun size() : Wide? => Wide(30, 10)
+  override fun boxed(k : int) : Boxed? => null
+}
+class Holder {
+  val said = {"a": Pair<int?, int?>(null, null), "b": Pair<int?, int?>(null, 4)}
+  fun whole(objects : Asked?) : int {
+    val (w, h) = said["a"]!!
+    val own = objects?.size()
+    val nw = own != null ? own!!.width : 24
+    if (w != null) { return w!! }
+    return nw
+  }
+  fun twice(objects : Asked?, k : int) : int {
+    val (w, h) = said["b"]!!
+    val own = objects?.size()
+    val other = objects?.boxed(k)
+    val sum = (own?.width ?: 1) + (other?.width ?: 100)
+    if (w != null) { return w!! }
+    return sum + (h ?: 0)
+  }
+  fun of(objects : Asked?) : int => whole(objects)
+}
+fun told(name : string, rounds : int, of : (int) -> int) {
+  val seen : Map<int, int> = {:}
+  for (i in 0 ..< rounds) {
+    val n = of(i)
+    seen[n] = (seen[n] ?: 0) + 1
+  }
+  println(name, seen)
+}
+val holder = Holder()
+val count = Count()
+val without = Without()
+told("one class", 6000) { holder.of(count) }                                  // expect: one class {20: 6000}
+var seen : Map<int, int> = {:}
+for (i in 0 ..< 12000) {
+  val n = holder.of(count)
+  seen[n] = (seen[n] ?: 0) + 1
+}
+println(seen)                                                                 // expect: {20: 12000}
+seen = {:}
+for (i in 0 ..< 12000) {
+  val n = holder.twice(count, i % 5)
+  seen[n] = (seen[n] ?: 0) + 1
+}
+println(seen)                                                                 // expect: {124: 2400, 25: 2400, 26: 2400, 27: 2400, 28: 2400}
+val either : List<Asked?> = [count, without, null]
+told("two and null", 6000) { holder.of(either[it % 3]) }                      // expect: two and null {20: 2000, 30: 2000, 24: 2000}
+told("two answers", 6000) { holder.twice(count, it % 5) }                     // expect: two answers {124: 1200, 25: 1200, 26: 1200, 27: 1200, 28: 1200}

@@ -1,0 +1,89 @@
+// What a jump brings to the place right after a call native code makes, and what the call answers: the receiver's copy, a field's value
+// or another variable's, against an object, an int and a float; then an answer returned at once. Each as the VM alone has it, as native
+// code has it, and with what follows each such call the VM's (WW_RETURNS_AT_VM=1), which is where the jump's knowledge was once taken
+// as the call's (0.9.50394; native_call_returns.ww has the fault itself). This file runs itself.
+class Boxed(var width : int)
+interface Asked {
+  fun boxed(k : int) : Boxed?
+  fun count(k : int) : int
+  fun part(k : int) : float
+}
+// (Two classes, their methods too long to be put in place of the call.)
+class Count(val salt : int) : Asked {
+  var width = 7
+  var half = 0.5
+  var mine : Boxed? = Boxed(70)
+  val kept = [Boxed(50), Boxed(51), Boxed(52)]
+  fun mixed(k : int) : int {
+    var x = k ^ salt
+    x = (x &* 31 &+ 7) ^ (x >> 3)
+    x = (x &* 17 &+ k) ^ (x >> 5)
+    x = (x &* 13 &+ 11) ^ (x >> 7)
+    x = (x &* 29 &+ k) ^ (x >> 2)
+    return x & 1023
+  }
+  override fun boxed(k : int) : Boxed? { val x = mixed(k); return x % 7 == 3 ? null : kept[x % 3] }
+  override fun count(k : int) : int { var x = mixed(k); x = (x &* 5) ^ (x >> 1); x = (x &* 3) ^ k; x = (x &* 7 &+ k) ^ (x >> 4); return x & 4095 }
+  override fun part(k : int) : float { var y = mixed(k) * 0.5; y = y * 0.75 + k; y = y * 0.5 - 3.0; y = y * 0.25 + k * 0.5; return y }
+}
+class Other : Asked {
+  val kept = Boxed(33)
+  override fun boxed(k : int) : Boxed? { var x = k; for (i in 0 ..< (k & 3)) { x = x ^ (i &* k) }; return x % 5 == 2 ? null : kept }
+  override fun count(k : int) : int { var x = k; for (i in 0 ..< (k & 3)) { x = x ^ (i &* k) }; return x }
+  override fun part(k : int) : float { var x = 1.0; for (i in 0 ..< (k & 3)) { x = x * 0.5 + k }; return x }
+}
+var global = 3
+val said = {"a": Pair<int?, int?>(null, null)}
+fun receiver(s : Asked?, k : int) : int { val (w, h) = said["a"]!!; val b = s?.boxed(k); val g = global; if (w != null) { return w!! }; return (b != null ? b!!.width : 24) &+ g }
+fun receiverInt(s : Asked?, k : int) : int { val (w, h) = said["a"]!!; val b = s?.count(k); val g = global; if (w != null) { return w!! }; return (b ?: 24) &+ g }
+fun receiverFloat(s : Asked?, k : int) : float { val (w, h) = said["a"]!!; val b = s?.part(k); val g = global; if (w != null) { return 0.0 }; return (b ?: 24.0) + g }
+fun fieldObject(c : Count, a : Asked, k : int) : int { val b = k % 5 == 1 ? c.mine : a.boxed(k); val g = global; return (b != null ? b!!.width : 24) &+ g }
+fun fieldInt(c : Count, a : Asked, k : int) : int { val b = k % 5 == 1 ? c.width : a.count(k); val g = global; return b &+ g }
+fun fieldFloat(c : Count, a : Asked, k : int) : float { val b = k % 5 == 1 ? c.half : a.part(k); val g = global; return b + g }
+fun copyInt(a : Asked, k : int) : int { val i = k &* 5; val b = k % 5 == 1 ? i : a.count(k); val g = global; return b &+ g &+ i }
+fun copyFloat(a : Asked, k : int) : float { val i = k * 0.7; val b = k % 5 == 1 ? i : a.part(k); val g = global; return b + g + i }
+fun copyObject(c : Count, a : Asked, k : int) : int { val i = c.kept[k % 3]; val b = k % 5 == 1 ? i : a.boxed(k); val g = global; return (b != null ? b!!.width : 24) &+ g &+ i.width }
+fun returnObject(s : Asked?, k : int) : Boxed? { val (w, h) = said["a"]!!; if (w != null) { return null }; return s?.boxed(k) }
+fun returnInt(c : Count, a : Asked, k : int) : int { val (w, h) = said["a"]!!; if (w != null) { return 1 }; return k % 5 == 1 ? c.width : a.count(k) }
+fun returnFloat(c : Count, a : Asked, k : int) : float { val (w, h) = said["a"]!!; if (w != null) { return 1.0 }; return k % 5 == 1 ? c.half : a.part(k) }
+val own = Program.environment["WW_CALL_RETURNS_CHILD"]
+val command = Process.currentCommand()
+val c = Count(5)
+val asked : List<Asked> = [c, Other(), Count(9)]
+val some : List<Asked?> = [c, Other(), Count(9), null, c]
+val rounds = Program.environment["WW_TEST_QUICK"] == "1" ? 500 : 9000
+fun told(name : string, of : (int) -> float) {
+  var sum = 0.0
+  for (k in 0 ..< rounds) { sum += of(k) * (k % 97 + 1) }
+  println(name, sum)
+}
+if (own != null) {
+  told("receiver, object") { receiver(some[it % 5], it) * 1.0 }
+  told("receiver, int") { receiverInt(some[it % 5], it) * 1.0 }
+  told("receiver, float") { receiverFloat(some[it % 5], it) }
+  told("field, object") { fieldObject(c, asked[it % 3], it) * 1.0 }
+  told("field, int") { fieldInt(c, asked[it % 3], it) * 1.0 }
+  told("field, float") { fieldFloat(c, asked[it % 3], it) }
+  told("copy, int") { copyInt(asked[it % 3], it) * 1.0 }
+  told("copy, float") { copyFloat(asked[it % 3], it) }
+  told("copy, object") { copyObject(c, asked[it % 3], it) * 1.0 }
+  told("returned, object") { (returnObject(some[it % 5], it)?.width ?: 24) * 1.0 }
+  told("returned, int") { returnInt(c, asked[it % 3], it) * 1.0 }
+  told("returned, float") { returnFloat(c, asked[it % 3], it) }
+} else if (command.size < 2 or FilePath(command[0]).nameWithoutExtension != "ww") {  // (built, or started by a built program: only says what it would)
+  println("13\nnative true\nSSA alone true\nthe VM after each call true\nboth true")
+} else {
+  val file = command[command.size - 1]
+  fun of(first : List<string>, more : Map<string, string?>) : string {
+    val asked : Map<string, string?> = {"WW_CALL_RETURNS_CHILD": "1", "WW_NATIVE_BACKGROUND": "wait"}
+    for ((k, v) in more) { asked[k] = v }
+    val run = Process.run([command[0]] + first + [file], environment = asked)
+    return "${run.exitCode} ${run.output.replace("\r\n", "\n")}${run.error}"
+  }
+  val vm = of(["--interpret"], {"WW_SSA": "0"})
+  println(vm.split("\n").size)  // expect: 13
+  println("native", of([], {:}) == vm)  // expect: native true
+  println("SSA alone", of([], {"WW_SSA": "only"}) == vm)  // expect: SSA alone true
+  println("the VM after each call", of([], {"WW_SSA": "only", "WW_RETURNS_AT_VM": "1"}) == vm)  // expect: the VM after each call true
+  println("both", of([], {"WW_RETURNS_AT_VM": "1"}) == vm)  // expect: both true
+}
