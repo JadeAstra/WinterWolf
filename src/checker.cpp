@@ -2656,8 +2656,34 @@ struct Checker::Impl {
         }
     }
 
+    // `o.name` where `name` is a private member of the class `o` is of: the class whose private
+    // name it is kept under (as Compiler::notePrivates keeps it), for the compiler to ask by. By
+    // the name's text alone an object of a subclass with a member of its own of that name gave
+    // the subclass's (0.9.50406).
+    std::unordered_map<const Node*, std::string> privateUses;
+    void notePrivateUse(const Member& m, const std::string& name, const Node& at) {
+        if (silent != 0) return;
+        ClassInfo* owner = nullptr;
+        uint8_t word = kAccessWordNone;
+        bool overrides = false;
+        if (m.field != nullptr && m.field->decl != nullptr) {
+            owner = m.field->owner;
+            word = m.field->decl->access;
+            overrides = m.field->decl->isOverride;
+        } else if (m.methods.size() == 1 && m.methods[0]->decl != nullptr && !m.methods[0]->decl->isStatic) {
+            owner = m.methods[0]->owner;
+            word = m.methods[0]->decl->access;
+            overrides = m.methods[0]->decl->isOverride;
+            if (!overrides && !ownPrivate(m.methods[0])) return;
+        }
+        if (owner == nullptr || owner->isEnum || owner->isInterface || owner->isValue) return;
+        std::string key = overrides ? overriddenPrivate(owner, name) : word == kAccessWordPrivate ? classKey(owner) : std::string();
+        if (!key.empty()) privateUses[&at] = std::move(key);
+    }
+
     // The same for what lookupMember found.
     void checkMemberAccess(const Member& m, const std::string& name, bool write, const Node& at) {
+        notePrivateUse(m, name, at);
         if (m.field != nullptr && m.field->decl != nullptr) {
             if (narrowsOpen(m.field->owner, name, m.field->decl->isOverride, m.field->decl->access)) return;
             ClassInfo* owner = m.field->owner;
@@ -15212,6 +15238,11 @@ void Checker::run() {
     // WW_VIEW_PARAMS: the parameters of every function, used here or not (D195, question 6).
     if (impl_->viewParams)
         for (size_t i = 0; i < impl_->funcStore.size(); i++) impl_->resolveFunc(impl_->funcStore[i].get());
+}
+
+const std::string* Checker::privateUse(const Node& at) const {
+    auto found = impl_->privateUses.find(&at);
+    return found == impl_->privateUses.end() ? nullptr : &found->second;
 }
 
 std::string Checker::overriddenPrivate(const ClassStmt& cls, const std::string& name) {

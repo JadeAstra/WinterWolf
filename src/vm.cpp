@@ -3558,7 +3558,7 @@ Value VM::getProperty(Value obj, ObjString* name) {
                 if (instance->cls->setters.find(name) != nullptr)
                     throw runtimeError(Thrown::IllegalStateException, "property '" + name->utf8() + "' of " + instance->cls->name->utf8() +
                                        " cannot be read: it has no getter");
-                if (ObjString* own = usablePrivate(instance->cls, name, obj, false)) return getProperty(obj, own);  // o-private-extension-order
+                if (ObjString* own = usablePrivate(instance->cls, name, obj, false)) return memberGet(obj, own);  // o-private-extension-order
                 if (const Value* extension = findExtension(obj, name))
                     return Value::object(alloc<ObjBoundMethod>(obj, asClosure(*extension)));
                 if (const Value* getter = instance->cls->extendGetter(name)) return callWithReceiver(obj, asClosure(*getter));  // D33
@@ -3578,7 +3578,7 @@ Value VM::getProperty(Value obj, ObjString* name) {
                 }
                 if (Value inner; nestedThrough(instance, name, inner)) return inner;  // `Store.Inner` (o-m8-nested)
                 if (ObjString* other = missedName(instance->cls, name, obj, false)) {  // o-private-shadow
-                    return getProperty(obj, other);
+                    return memberGet(obj, other);  // its getter asked first, as GetProp does
                 }
                 throw runtimeError(Thrown::UnsupportedOperationException, "undefined property '" + name->utf8() + "' on " + instance->cls->name->utf8());
             }
@@ -3588,7 +3588,7 @@ Value VM::getProperty(Value obj, ObjString* name) {
                 if (const Value* method = box->cls->methods.find(name))
                     return Value::object(alloc<ObjBoundMethod>(obj, asClosure(*method)));
                 if (const Value* getter = box->cls->getters.find(name)) return callWithReceiver(obj, asClosure(*getter));
-                if (ObjString* own = usablePrivate(box->cls, name, obj, false)) return getProperty(obj, own);  // o-private-extension-order
+                if (ObjString* own = usablePrivate(box->cls, name, obj, false)) return memberGet(obj, own);  // o-private-extension-order
                 if (const Value* extension = findExtension(obj, name))
                     return Value::object(alloc<ObjBoundMethod>(obj, asClosure(*extension)));
                 if (const Value* getter = box->cls->extendGetter(name)) return callWithReceiver(obj, asClosure(*getter));  // D33
@@ -5394,7 +5394,7 @@ void VM::setProperty(Value obj, ObjString* name, Value value) {
         }
         if (instance->cls->declaredIndex.find(name) == nullptr && instance->cls->setters.find(name) == nullptr)
             if (ObjString* other = missedName(instance->cls, name, obj, true)) {  // o-private-shadow
-                setProperty(obj, other, value);
+                memberSet(obj, other, value);  // its setter first, as SetProp does
                 return;
             }
         checkFieldAssignment(instance, name, value);  // every field is declared (R24)

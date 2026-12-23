@@ -274,6 +274,8 @@ public:
     // The private member a member of `cls` written override takes the place of: the file key, a tab
     // and the name of the class that declared it (o-private-shadow); empty for any other.
     std::string overriddenPrivate(const ClassStmt& cls, const std::string& name);
+    // `o.name`, where `name` is a private member of o's class: that class, named so; else null.
+    const std::string* privateUse(const Node& at) const;
 
     // For a fun in an extend (D186): the interface's method it is, by whose form it is known
     // when the program runs. Null where it is none of them.

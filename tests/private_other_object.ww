@@ -1,0 +1,98 @@
+// A private member of a class reached by its code through another object of the class
+// (0.9.50406): it is the class's own, whatever the object's own class has of that name, and a
+// property's get() and set() run as they do on `this`.
+
+// A property with get() and set(), and one with get() alone (which ended ww).
+class Cell {
+  private var held = 4
+  private var twice : int
+    get() => held * 2
+    set(value) { held = value }
+  private val next : int
+    get() => held + 1
+  fun peek(o : Cell) : int => o.twice
+  fun after(o : Cell) : int => o.next
+  fun put(o : Cell, v : int) { o.twice = v }
+  fun add(o : Cell, v : int) { o.twice += v }
+  fun bump(o : Cell) { o.twice++ }
+  fun maybe(o : Cell?) : int => o?.twice ?: -1
+}
+val c = Cell()
+val d = Cell()
+println(c.peek(d), c.after(d), c.maybe(d), c.maybe(null))   // expect: 8 5 8 -1
+c.put(d, 10)
+println(c.peek(d), c.peek(c))   // expect: 20 8
+c.add(d, 1)
+println(c.peek(d))   // expect: 42
+c.bump(d)
+println(c.peek(d))   // expect: 86
+
+// A field, and a subclass's own of that name and another type: read, written, changed.
+class Holder {
+  private var held = 4
+  fun peek(o : Holder) : int => o.held
+  fun put(o : Holder, v : int) { o.held = v }
+  fun add(o : Holder) { o.held += 1; o.held++ }
+  fun own() : int => held
+}
+class Other : Holder { var held = "text" }
+val o = Other()
+println(Holder().peek(o))   // expect: 4
+Holder().put(o, 7)
+println(o.held, o.own())   // expect: text 7
+Holder().add(o)
+println(o.held, o.own())   // expect: text 9
+
+// A method, called in every way, and as a value.
+class Stepper {
+  private fun step(by : int) : int => by
+  fun pull(o : Stepper) : int => o.step(3)
+  fun each(l : List<Stepper>) : int => l.sumOf { it.step(4) }
+  fun maybe(o : Stepper?) : int => o?.step(5) ?: 0
+  fun kept(o : Stepper) : int { val f = o.step; return f(6) }
+  fun named(o : Stepper) : int => o.step(by = 7)
+}
+class Wrong : Stepper { fun step(by : int) : string => "wrong" }
+val w = Wrong()
+println(Stepper().pull(w), Stepper().each([w, Stepper()]), Stepper().maybe(w), Stepper().kept(w), Stepper().named(w))
+// expect: 3 8 5 6 7
+println(w.step(1))   // expect: wrong
+
+// Written override, the subclass's takes the private one's place, through another object too.
+class Base {
+  private fun name() : string => "base"
+  fun ask(o : Base) : string => o.name()
+}
+class Named : Base { override fun name() : string => "named" }
+println(Base().ask(Named()), Base().ask(Base()))   // expect: named base
+
+// Where the object's type is the subclass's, its own member is meant; and a nested class's code.
+class Outer {
+  private fun mark() : string => "outer's"
+  fun of(o : Marked) : string => "${o.mark()} ${(o as Outer).mark()}"
+  class Inner { fun of(o : Outer) : string => o.mark() }
+}
+class Marked : Outer { fun mark() : string => "marked's" }
+println(Outer().of(Marked()), "|", Outer.Inner().of(Marked()))   // expect: marked's outer's | outer's
+
+// A type of its own given: a list's items in a loop, long enough for native code.
+class Sum<T>(private var item : T) {
+  private var held = 0
+  private fun step(by : int) : int { held = (held * 31 + by) & 0xFFFFF; return held + by }
+  fun pull(other : Sum<T>, rounds : int) : int {
+    var sum = 0
+    for (i in 0..<rounds) { sum = (sum + other.step(i)) & 0xFFFFFF }
+    return sum
+  }
+  fun same(other : Sum<T>) : bool => item == other.item
+}
+class Minus : Sum<int> {
+  val item = "own"
+  fun init() { super.init(5) }
+  fun step(by : int) : int => -by
+}
+val plain = Sum<int>(5)
+val minus = Minus()
+val fromMinus = (0..<4).map { plain.pull(minus, 5000) }
+val fromPlain = (0..<4).map { minus.pull(plain, 5000) }
+println(fromMinus == fromPlain, plain.same(minus), minus.item)   // expect: true true own

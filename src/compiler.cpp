@@ -2337,10 +2337,14 @@ private:
             if (auto it = metaNames_->privates.find(name); it != metaNames_->privates.end()) return privateConstant(it->second, name);
         return stringConstant(name);
     }
-    // The same for a member reached on `object`: the private name where it is the class's own
-    // object (`this` of a method or of an inline member's body).
-    int memberName(const Expr& object, const std::string& name) {
-        return object.kind == ExprKind::This && classSide() == ClassSide::Instance ? ownName(name) : stringConstant(name);
+    // The same for a member reached on an object, `at`: the private name where it is the class's
+    // own object (`this` of a method or of an inline member's body), and on another object where
+    // the checker found it to be a private member of that object's class.
+    int memberName(const MemberExpr& at, const std::string& name) {
+        if (at.object->kind == ExprKind::This && classSide() == ClassSide::Instance) return ownName(name);
+        if (name == at.name && session_.checker != nullptr)
+            if (const std::string* owner = session_.checker->privateUse(at); owner != nullptr) return privateConstant(*owner, name);
+        return stringConstant(name);
     }
 
     // ---- Scopes and variables ----
@@ -7502,7 +7506,7 @@ private:
                 } else {
                     compileExpr(*member.object);
                     line_ = e.line;
-                    emit(Op::PlaceField, memberName(*member.object, member.name));
+                    emit(Op::PlaceField, memberName(member, member.name));
                 }
                 return;
             }
@@ -8059,7 +8063,7 @@ private:
                     argc = static_cast<int>(order->size());
                     emitCallPrelude(e, argc + 1);
                     line_ = member.line;
-                    emit(ownMember(*member.object, member.name) ? Op::InvokeOwn : Op::Invoke, memberName(*member.object, calledName(e, member.name)));
+                    emit(ownMember(*member.object, member.name) ? Op::InvokeOwn : Op::Invoke, memberName(member, calledName(e, member.name)));
                     emitByte(argc);
                     emitExternalResult(e);
                     if (toEnd >= 0) patchJump(toEnd);
@@ -8083,9 +8087,9 @@ private:
                     emitCallPrelude(e, argc + 1);
                     line_ = member.line;
                     if (ownMember(*member.object, member.name))
-                        emit(trailing ? Op::InvokeOwnTrailing : Op::InvokeOwn, memberName(*member.object, calledName(e, member.name)));
+                        emit(trailing ? Op::InvokeOwnTrailing : Op::InvokeOwn, memberName(member, calledName(e, member.name)));
                     else
-                        emit(trailing ? Op::InvokeTrailing : Op::Invoke, memberName(*member.object, calledName(e, member.name)));
+                        emit(trailing ? Op::InvokeTrailing : Op::Invoke, memberName(member, calledName(e, member.name)));
                     emitByte(argc);
                     emitExternalResult(e);
                     if (toEnd >= 0) patchJump(toEnd);
@@ -8138,7 +8142,7 @@ private:
                 } else {
                     const bool own = ownMember(*e.object, e.name);
                     const bool inPlace = session_.checker != nullptr && !copyReadsHere() && session_.checker->readsFieldInPlace(e);
-                    emit(inPlace ? (own ? Op::GetOwnRef : Op::GetPropRef) : (own ? Op::GetOwn : Op::GetProp), memberName(*e.object, e.name));
+                    emit(inPlace ? (own ? Op::GetOwnRef : Op::GetPropRef) : (own ? Op::GetOwn : Op::GetProp), memberName(e, e.name));
                 }
                 if (toEnd >= 0) patchJump(toEnd);
                 break;
@@ -8823,13 +8827,13 @@ private:
             compileExpr(*member.object);
             line_ = member.line;
             toEnd = emitJump(Op::JumpIfNull);
-            emit(Op::GetProp, memberName(*member.object, calledName(e, member.name)));
+            emit(Op::GetProp, memberName(member, calledName(e, member.name)));
         } else if (e.callee->kind == ExprKind::Member && calledName(e, static_cast<const MemberExpr&>(*e.callee).name) !=
                                                              static_cast<const MemberExpr&>(*e.callee).name) {
             const auto& member = static_cast<const MemberExpr&>(*e.callee);
             compileExpr(*member.object);
             line_ = member.line;
-            emit(Op::GetProp, memberName(*member.object, calledName(e, member.name)));
+            emit(Op::GetProp, memberName(member, calledName(e, member.name)));
         } else {
             compileCallee(e);
         }
@@ -9026,12 +9030,12 @@ private:
                 int toEnd = target.safe ? emitJump(Op::JumpIfNull) : -1;
                 emit(Op::Dup);
                 line_ = e.line;
-                emit(ownMember(*target.object, target.name) ? Op::GetOwn : Op::GetProp, memberName(*target.object, target.name));
+                emit(ownMember(*target.object, target.name) ? Op::GetOwn : Op::GetProp, memberName(target, target.name));
                 const int skip = beginNullSafe(e.nullSafe);
                 emit(Op::Const, intConstant(1));
                 emit(change);
                 emitWhere(entering, whereTargetName(*e.target), e);
-                emit(ownMember(*target.object, target.name) ? Op::SetOwn : Op::SetProp, memberName(*target.object, target.name));
+                emit(ownMember(*target.object, target.name) ? Op::SetOwn : Op::SetProp, memberName(target, target.name));
                 endNullSafe(skip, 1);
                 if (toEnd >= 0) patchJump(toEnd);
                 break;
@@ -9332,15 +9336,15 @@ private:
                     // `comp.bounds = Rect(...)`: the field, inside the object, is where the result
                     // goes (M6.6 part 5).
                     emit(Op::Dup);
-                    emit(Op::FieldDestination, memberName(*target.object, target.name));
+                    emit(Op::FieldDestination, memberName(target, target.name));
                     compileWhereItGoes(e);
-                    emit(own ? Op::SetOwn : Op::SetProp, memberName(*target.object, target.name));
+                    emit(own ? Op::SetOwn : Op::SetProp, memberName(target, target.name));
                     if (toEnd >= 0) patchJump(toEnd);
                     break;
                 }
                 if (compound) {
                     emit(Op::Dup);
-                    emit(own ? Op::GetOwn : Op::GetProp, memberName(*target.object, target.name));
+                    emit(own ? Op::GetOwn : Op::GetProp, memberName(target, target.name));
                 }
                 const int skip = beginNullSafe(compound && e.nullSafe);
                 if (compound) compileExpr(*e.value);
@@ -9348,7 +9352,7 @@ private:
                 line_ = e.line;
                 if (compound && !dotEq) emit(typedOp(binaryOp(e.op), e));
                 emitWhere(entering, whereTargetName(*e.target), e);
-                emit(own ? Op::SetOwn : Op::SetProp, memberName(*target.object, target.name));
+                emit(own ? Op::SetOwn : Op::SetProp, memberName(target, target.name));
                 endNullSafe(skip, 1);
                 if (toEnd >= 0) patchJump(toEnd);
                 break;
