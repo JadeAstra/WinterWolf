@@ -9855,7 +9855,7 @@ struct UsingCarried {
 };
 }  // namespace
 
-void CompilerSession::compileAgain(const Program& from) {
+void CompilerSession::compileAgain(const Program& from, const std::function<void()>& translatorsLoaded) {
     auto made = std::make_shared<CarriedSources>();
     CarriedSources& sources = *made;
     for (const Program::Source& source : from.compiledFrom) {
@@ -9887,6 +9887,7 @@ void CompilerSession::compileAgain(const Program& from) {
             loadTemplateTranslator();
             break;
         }
+    if (translatorsLoaded) translatorsLoaded();
     UsingCarried using_(carried_);
     compileFile(from.compiledMain);
 }

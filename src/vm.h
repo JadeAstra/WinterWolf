@@ -1092,6 +1092,9 @@ public:
     // Compiler.compile makes one again from the sources it carries, which ownedSession keeps).
     void* liveSession = nullptr;
     std::shared_ptr<void> ownedSession;
+    // Why that could not be done, once it could not: not tried again at each Compiler.compile (each took the time of a compile of
+    // the whole program, and kept its memory).
+    std::string compileAgainFailed;
     // The program it runs (load's).
     Program* currentProgram() const { return program_; }
     int mainModule_ = -1;  // the program's own file's module (Program.name)

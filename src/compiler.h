@@ -3,6 +3,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <functional>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -55,6 +56,11 @@ bool isTemplatePath(const std::string& path);
 std::string translateTemplate(const std::string& path, const std::string& name, const std::string& source);
 std::vector<std::string> templateTranslatorFiles();
 void loadTemplateTranslator();
+
+// Why the translator of a language could not be loaded (its files gone from ww's libraries and not to be written again), once one
+// could not; else empty. Nothing of that language can be compiled in this process then.
+std::string translatorFailure();
+void translatorFailed(const std::string& why);
 
 struct GlobalName {
     enum Visibility : uint8_t { Public, Internal, Private };
@@ -194,7 +200,8 @@ public:
     // A session made again for such a program (Compiler.compile's first call): its sources are
     // read from what the program carries, not from the disk, and no unit is put back or kept,
     // so that it is compiled exactly as it was. Throws CompileError.
-    void compileAgain(const Program& from);
+    // (`translatorsLoaded`: called once the translators its files need have been loaded or could not be, translatorFailure().)
+    void compileAgain(const Program& from, const std::function<void()>& translatorsLoaded = {});
 
     // For `ww test` (D153): a compiled file's statements, and the global a name at its top
     // level is kept in; null and -1 where there is none.

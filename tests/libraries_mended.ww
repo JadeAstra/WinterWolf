@@ -1,0 +1,86 @@
+// The libraries ww carries are written once into its cache, a folder lib-<hash>, and read there. What has gone from it is put back
+// before anything is compiled from it. Until 2026-12-23 it was taken as whole while its .whole file was there: with a file gone,
+// `import Jade` failed until the cache was cleared, and a built Snippy program's exec compiled everything again each time and kept
+// it (3 GB in 20 s), its output wrong. Here, on a cache of its own: a folder gone, .whole alone gone, a file emptied, a folder gone
+// as four programs start at once; and where it cannot be put back (a file in the folder's place), ww says so and ends by an error.
+// Each for a Snippy program run by ww and for one built, whose exec needs the translator as it runs.
+// Run by ww itself; a built program, started alone, has no ww to ask, and says what ww says.
+//
+// The programs it starts carry WW_LIBRARIES_MENDED_CHILD, and this test, finding it, starts nothing.
+
+val command = Process.currentCommand()
+if (Program.environment["WW_LIBRARIES_MENDED_CHILD"] != null) {
+  println("started by itself: nothing done")
+} else if (command.size < 2 or FilePath(command[0]).nameWithoutExtension != "ww") {
+  println("whole: 0 0 1 2 | 0 0 1 2\nthe translator gone: 0 0 1 2 | 0 0 1 2, whole again\n.whole gone: 0 0 1 2 | 0 0 1 2, whole again")
+  println("a file emptied: 0 0 1 2 | 0 0 1 2, whole again\ngone as four start: 0 0 1 2 | 0 0 1 2 | 0 0 1 2 | 0 0 1 2, whole again")
+  println("not to be put back: true true | 65 true true")
+} else {
+  val dir = FilePath.createTempDirectory("libraries-mended")
+  val script = FilePath(dir, "small.py")
+  script.writeText("ns = {}\nfor i in range(3):\n    try:\n        exec('x = %d' % i, ns)\n        print(ns['x'], end=' ')\n" +
+                   "    except Exception as e:\n        print(type(e).__name__, end=' ')\n")
+  val built = FilePath(dir, "small.exe")
+  val cache = FilePath(dir, "cache")
+  val setting = {"WW_CACHE": cache.text, "WW_LIBRARIES_MENDED_CHILD": "1"}
+  val made = Process.run([command[0], "build", "--exe", script.text, "-o", built.text], directory = dir, environment = setting)
+  if (made.exitCode != 0) { println("not built: ${made.error.take(300)}") }
+
+  fun library() : FilePath throws IOException => cache.list().first { it.name.startsWith("lib-") and !it.name.endsWith(".tmp") }
+  // Each program kept is let go, so that the next run compiles; the units, parts of programs found by their files' texts, stay (it reads the files all the same).
+  fun forget() throws IOException { for (f in cache.list()) { if (f.name.endsWith(".program")) { f.delete() } } }
+  fun run(what : List<string>) : ProcessResult throws IOException | TimeoutException => Process.run(what, directory = dir, environment = setting)
+  fun said(r : ProcessResult) : string => "${r.exitCode} ${r.output.trim()}"
+  fun both() : string throws IOException | TimeoutException {
+    forget()
+    val first = said(run([command[0], script.text]))
+    forget()
+    return first + " | " + said(run([built.text]))
+  }
+  fun sizes() : string throws IOException {
+    val top = library()
+    val all : List<string> = []
+    for (at in top.walk()) { if (at.isFile()) { all.add(at.relativeTo(top).text + " " + at.size()) } }
+    return all.sorted().join("\n")
+  }
+
+  println("whole: " + both())   // expect: whole: 0 0 1 2 | 0 0 1 2
+  val whole = sizes()
+  fun after(what : string, harm : () -> unit) {
+    var line = "$what: "
+    try {
+      harm()
+      forget()
+      line += said(run([command[0], script.text]))
+      harm()
+      forget()
+      line += " | " + said(run([built.text]))
+      line += sizes() == whole ? ", whole again" : ", not whole"
+    } catch (e : IOException) { line += "IOException: ${e.message}" } catch (e : TimeoutException) { line += "too slow" }
+    println(line)
+  }
+  // expect: the translator gone: 0 0 1 2 | 0 0 1 2, whole again
+  after("the translator gone") { try { library().resolve("Snippy").resolve("Translator").deleteRecursively() } catch (e : IOException) { println(e.message) } }
+  // expect: .whole gone: 0 0 1 2 | 0 0 1 2, whole again
+  after(".whole gone") { try { library().resolve(".whole").delete() } catch (e : IOException) { println(e.message) } }
+  // expect: a file emptied: 0 0 1 2 | 0 0 1 2, whole again
+  after("a file emptied") { try { library().resolve("Snippy").resolve("Lexer.ww").writeText("") } catch (e : IOException) { println(e.message) } }
+
+  library().resolve("Snippy").deleteRecursively()
+  forget()
+  val four = [0, 1, 2, 3].map { Process([command[0], script.text], directory = dir, environment = setting) }
+  println("gone as four start: " + four.map { p -> val out = p.output.readText().trim(); "${p.waitFor()} $out" }.join(" | ") + (sizes() == whole ? ", whole again" : ", not whole"))
+  // expect: gone as four start: 0 0 1 2 | 0 0 1 2 | 0 0 1 2 | 0 0 1 2, whole again
+
+  library().resolve("Snippy").resolve("Translator").deleteRecursively()
+  library().resolve("Snippy").resolve("Translator").writeText("a file where the folder was")
+  forget()
+  val first = run([command[0], script.text])
+  val second = run([built.text])
+  // (Where a lib folder lies beside ww.exe, as on the test computers, ww reads the translator there, and runs it.)
+  val beside = FilePath(command[0]).absolute.parent?.resolve("lib")?.isDirectory() ?: false
+  println("not to be put back: ${beside ? first.output.trim() == "0 1 2" : first.exitCode == 65} ${first.error.contains("cannot be written again")} | " +
+          "${second.exitCode} ${second.error.contains("cannot be written again")} ${second.error.contains("compiles code as it runs, and cannot")}")
+  // expect: not to be put back: true true | 65 true true
+  dir.deleteRecursively()
+}

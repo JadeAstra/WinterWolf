@@ -795,6 +795,105 @@ int libCommand(const std::vector<std::string>& args) {
     return 0;
 }
 
+// The folder of ww's libraries `dir` made whole where it is not: each file ww carries that is gone from it, or of another size,
+// written again beside its place and moved into it, so that a ww reading there never sees half of one, and several finding the same
+// file gone at once each put the same in place. The files that are right are left alone. False where one cannot be written, said
+// once on standard error. (Found 2026-12-23: with .whole there, the folder was taken as whole whatever else had gone from it, by
+// something that cleans old files one at a time or the folder being deleted as a program started. `import Jade` then failed until
+// the cache was cleared, and a Snippy program's exec compiled everything again each time and kept it, 3 GB in 20 s.)
+bool mendLibraries(const std::filesystem::path& dir) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    // What is there, by its path in the folder: from the listing, which on Windows gives the sizes too.
+    std::unordered_map<std::string, uintmax_t> there;
+    const auto look = [&] {
+        there.clear();
+        for (fs::recursive_directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+            std::error_code of;
+            if (!it->is_regular_file(of) || of) continue;
+            const auto name = it->path().lexically_relative(dir).generic_u8string();
+            const uintmax_t size = it->file_size(of);
+            if (!of) there[std::string(name.begin(), name.end())] = size;
+        }
+        size_t hashes = 0;
+        for (const LibraryPack& pack : libraryPacks()) {
+            hashes += std::string(pack.hash).size();
+            for (size_t i = 0; i < pack.count; i++) {
+                const auto at = there.find(pack.names[i]);
+                if (at == there.end() || at->second != pack.ends[i] - (i == 0 ? 0 : pack.ends[i - 1])) return false;
+            }
+        }
+        const auto mark = there.find(".whole");
+        return mark != there.end() && mark->second == hashes;
+    };
+    if (look()) return true;
+#ifdef _WIN32
+    const unsigned long pid = GetCurrentProcessId();
+    // One process at a time here, the folder looked at again once it is this one's turn: a file put right is never put in place a
+    // second time. Windows refuses a file to a reader for the moment another is moved onto it, and a program just past this, its
+    // library read without that file, did not compile (about 1 start in 2,000 of twelve at once). Elsewhere a move onto a file is one step.
+    struct Turn {
+        HANDLE mutex;
+        bool mine = false;
+        explicit Turn(const std::wstring& name) : mutex(CreateMutexW(nullptr, FALSE, name.c_str())) {
+            if (mutex == nullptr) return;
+            const DWORD got = WaitForSingleObject(mutex, 60000);
+            mine = got == WAIT_OBJECT_0 || got == WAIT_ABANDONED;
+        }
+        ~Turn() {
+            if (mine) ReleaseMutex(mutex);
+            if (mutex != nullptr) CloseHandle(mutex);
+        }
+    };
+    const Turn turn(L"Local\\WinterWolf-libraries-" + std::to_wstring(std::hash<std::wstring>{}(dir.wstring())));
+    if (look()) return true;
+#else
+    const unsigned long pid = static_cast<unsigned long>(getpid());
+#endif
+    const auto put = [&](const std::string& name, const char* data, size_t size) {
+        const fs::path file = dir / fs::u8path(name);
+        fs::path temporary = file;
+        temporary += "." + std::to_string(pid) + ".tmp";
+        std::error_code of;
+        fs::create_directories(file.parent_path(), of);
+        bool written = false;
+        {
+            std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+            out.write(data, static_cast<std::streamsize>(size));
+            out.close();
+            written = !out.fail();
+        }
+        // (Tried for a while, as the whole folder is: on Windows something reading the old one may hold it a moment.)
+        for (int attempt = 0; written && attempt < 20; attempt++) {
+            fs::rename(temporary, file, of);
+            if (!of) return true;
+            std::error_code asked;
+            if (fs::file_size(file, asked) == size && !asked) break;  // another ww's, the same
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        fs::remove(temporary, of);
+        std::error_code asked;
+        return fs::file_size(file, asked) == size && !asked;
+    };
+    std::string hash;
+    for (const LibraryPack& pack : libraryPacks()) {
+        hash += pack.hash;
+        size_t from = 0;
+        for (size_t i = 0; i < pack.count; i++) {
+            const size_t size = pack.ends[i] - from;
+            const auto at = there.find(pack.names[i]);
+            if ((at == there.end() || at->second != size) && !put(pack.names[i], reinterpret_cast<const char*>(pack.source + from), size)) {
+                std::cerr << "ww: a file of its libraries is gone and cannot be written again: " << (dir / fs::u8path(pack.names[i])).string() << "\n";
+                return false;
+            }
+            from = pack.ends[i];
+        }
+    }
+    // Last, as it says that the others are there.
+    const auto mark = there.find(".whole");
+    return (mark != there.end() && mark->second == hash.size()) || put(".whole", hash.data(), hash.size());
+}
+
 // The libraries ww.exe carries, written out once into a folder of this machine's cache named by
 // their hash (lib-<hash>), so that everything that reads a library's files (an import, a
 // folder's files, a kept program's look at what it was made from) reads them there as it would
@@ -813,6 +912,8 @@ std::string builtInLibraries() {
         const std::string name = "lib-" + (hash.size() > 64 ? hash.substr(0, 8) + hash.substr(64, 8) : hash.substr(0, 16));
         const fs::path dir = root / name;
         if (fs::exists(dir / ".whole", ec)) return dir.string();
+        // There without it (it alone gone, or the folder half deleted): the rest put back where it is, as it could not be moved over.
+        if (fs::exists(dir, ec) && mendLibraries(dir)) return dir.string();
 #ifdef _WIN32
         const unsigned long pid = GetCurrentProcessId();
 #else
@@ -841,10 +942,39 @@ std::string builtInLibraries() {
             if (entry.rfind("lib-", 0) != 0 || entry == name || !e.is_directory(ec)) continue;
             const bool half = entry.size() > 4 && entry.compare(entry.size() - 4, 4, ".tmp") == 0;
             const auto made = fs::last_write_time(half ? e.path() : e.path() / ".whole", ec);
-            if (ec || now - made > (half ? std::chrono::hours(1) : std::chrono::hours(24 * 30))) fs::remove_all(e.path(), ec);
+            if (!ec && now - made <= (half ? std::chrono::hours(1) : std::chrono::hours(24 * 30))) continue;
+            // Moved away whole before its files go, one after another: a ww of that hash may be using it (on Windows a file it
+            // reads keeps the folder where it is, and it is left), and would take what is left of it as whole.
+            fs::path going = e.path();
+            if (!half) {
+                going += "." + std::to_string(pid) + ".tmp";
+                fs::rename(e.path(), going, ec);
+                if (ec) continue;
+            }
+            fs::remove_all(going, ec);
         }
         return dir.string();
     }();
+    return folder;
+}
+
+// The same folder, looked at once in this process, before anything is compiled from it, and what has gone from it put back; `again`:
+// looked at now all the same (a translator about to be read from it, maybe long after). Not where a kept program starts, which reads
+// nothing there.
+std::string wholeLibraries(bool again) {
+    static std::mutex one;
+    static bool looked = false;
+    const std::string folder = builtInLibraries();
+    if (folder.empty()) return folder;
+    std::lock_guard<std::mutex> hold(one);
+    if (looked && !again) return folder;
+    looked = true;
+    if (!mendLibraries(folder)) return folder;
+    // In use: not let go of by another ww as a month old (above).
+    std::error_code ec;
+    const std::filesystem::path mark = std::filesystem::path(folder) / ".whole";
+    const auto now = std::filesystem::file_time_type::clock::now();
+    if (const auto made = std::filesystem::last_write_time(mark, ec); !ec && now - made > std::chrono::hours(24)) std::filesystem::last_write_time(mark, now, ec);
     return folder;
 }
 
@@ -852,20 +982,22 @@ std::string builtInLibraries() {
 // beside the executable first, where there is one, whose libraries take the place of those ww
 // carries (a newer Jade without building ww again; `ww --version` says so); then those ww carries
 // (builtInLibraries). Nowhere else, so that a folder someone else can write to is never searched.
-std::vector<std::string> libraryPaths() {
+static std::vector<std::string> libraryPathsWith(const std::string& inside) {
     std::filesystem::path exe = executablePath();
     std::vector<std::string> paths;
     std::error_code ec;
     if (!exe.empty() && std::filesystem::is_directory(exe.parent_path() / "lib", ec)) paths.push_back((exe.parent_path() / "lib").string());
-    if (const std::string inside = builtInLibraries(); !inside.empty()) paths.push_back(inside);
+    if (!inside.empty()) paths.push_back(inside);
     return paths;
 }
+// (To compile from: the folder whole.)
+std::vector<std::string> libraryPaths() { return libraryPathsWith(wholeLibraries(false)); }
 
 // Where imports look for libraries, as one line, for the cache: a kept program holds while it is
 // the same (a lib folder put beside ww.exe, or taken away, makes it again).
 static std::string librariesKey() {
     std::string key;
-    for (const std::string& p : libraryPaths()) key += (key.empty() ? "" : "|") + p;
+    for (const std::string& p : libraryPathsWith(builtInLibraries())) key += (key.empty() ? "" : "|") + p;
     return key;
 }
 
@@ -2188,6 +2320,7 @@ int wwCommandMain(const std::vector<std::string>& args) { return dispatch(args);
 // For scripts compiled as a program runs (script.cpp): where their imports of the libraries
 // ww carries are looked for, as for the program's own.
 std::vector<std::string> commandLibraryPaths() { return libraryPaths(); }
+std::vector<std::string> commandLibraryPathsNow() { return libraryPathsWith(wholeLibraries(true)); }
 
 // For Snippy's translator (snippy.cpp): its program loaded as `ww` loads any, kept and all.
 int commandLoadProgram(const std::string& path, VM& vm, CompilerSession*& session, Program*& program,

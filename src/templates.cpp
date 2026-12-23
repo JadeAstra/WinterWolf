@@ -19,6 +19,7 @@
 namespace ww {
 
 std::vector<std::string> commandLibraryPaths();  // command.cpp
+std::vector<std::string> commandLibraryPathsNow();
 int commandLoadProgram(const std::string& path, VM& vm, CompilerSession*& session, Program*& program,
                        std::unique_ptr<CompilerSession>& sessionOwner, std::unique_ptr<Program>& programOwner);
 
@@ -47,10 +48,10 @@ std::mutex& translating() {
     return m;
 }
 
-std::string translatorPath() {
+std::string translatorPath(bool now = false) {
     namespace fs = std::filesystem;
     std::error_code ec;
-    for (const std::string& library : commandLibraryPaths()) {
+    for (const std::string& library : now ? commandLibraryPathsNow() : commandLibraryPaths()) {
         const fs::path at = fs::path(library) / "Web" / "Templates" / "Translator.ww";
         if (fs::is_regular_file(at, ec)) return at.string();
     }
@@ -60,7 +61,7 @@ std::string translatorPath() {
 TemplateTranslator& translator() {
     static TemplateTranslator t = [] {
         TemplateTranslator made;
-        const std::string path = translatorPath();
+        const std::string path = translatorPath(true);
         if (path.empty()) {
             made.failure = "the templates' translator (Web/Templates/Translator.ww) is not among the libraries";
             return made;
@@ -105,7 +106,7 @@ std::vector<std::string> templateTranslatorFiles() {
 
 void loadTemplateTranslator() {
     std::lock_guard<std::mutex> one(translating());
-    (void)translator();
+    if (const std::string& why = translator().failure; !why.empty()) translatorFailed(why);
 }
 
 std::string translateTemplate(const std::string& path, const std::string& name, const std::string& source) {

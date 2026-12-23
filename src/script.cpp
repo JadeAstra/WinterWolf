@@ -1490,18 +1490,29 @@ static CompilerSession* compileProgramAgain(VM& vm) {
         throw vm.runtimeError(Thrown::IllegalStateException,
                               "Compiler.compile: this program does not carry the sources it was compiled from (bytecode "
                               "made by `ww build` carries them where the program names Compiler)");
-    auto session = std::make_shared<CompilerSession>(vm);
+    if (!vm.compileAgainFailed.empty()) throw vm.runtimeError(Thrown::IllegalStateException, vm.compileAgainFailed);
+    // A part of ww itself missing is no error of the program's to catch and go on from, its output wrong: it ends the program.
+    const auto wwIncomplete = [] {
+        const std::string why = translatorFailure();
+        if (why.empty()) return;
+        std::cout.flush();
+        reportFatal("ww: this program compiles code as it runs, and cannot: " + why + "\n");
+        throw WwExit{kExitCompileError};
+    };
+    std::shared_ptr<CompilerSession> session;
     try {
-        session->compileAgain(*running);
+        session = std::make_shared<CompilerSession>(vm);
+        session->compileAgain(*running, wwIncomplete);
     } catch (const CompileError& e) {
-        throw vm.runtimeError(Thrown::IllegalStateException,
-                              "Compiler.compile: the program could not be compiled again from the sources it carries: " + e.format());
+        vm.compileAgainFailed = "Compiler.compile: the program could not be compiled again from the sources it carries: " + e.format();
+        throw vm.runtimeError(Thrown::IllegalStateException, vm.compileAgainFailed);
     }
     const Program& again = session->program;
-    if (again.globalNames != running->globalNames || again.modules.size() != running->modules.size())
-        throw vm.runtimeError(Thrown::IllegalStateException,
-                              "Compiler.compile: the program compiled again from the sources it carries is not the one running "
-                              "(was it built by another version of ww?)");
+    if (again.globalNames != running->globalNames || again.modules.size() != running->modules.size()) {
+        vm.compileAgainFailed = "Compiler.compile: the program compiled again from the sources it carries is not the one running "
+                                "(was it built by another version of ww?)";
+        throw vm.runtimeError(Thrown::IllegalStateException, vm.compileAgainFailed);
+    }
     vm.ownedSession = session;
     vm.liveSession = session.get();
     return session.get();

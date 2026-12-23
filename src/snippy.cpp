@@ -16,6 +16,7 @@
 namespace ww {
 
 std::vector<std::string> commandLibraryPaths();  // command.cpp
+std::vector<std::string> commandLibraryPathsNow();  // the same, what has gone from ww's own put back now
 int commandLoadProgram(const std::string& path, VM& vm, CompilerSession*& session, Program*& program,
                        std::unique_ptr<CompilerSession>& sessionOwner, std::unique_ptr<Program>& programOwner);
 
@@ -48,7 +49,7 @@ Translator& translator() {
         namespace fs = std::filesystem;
         std::string path;
         std::error_code ec;
-        for (const std::string& library : commandLibraryPaths())
+        for (const std::string& library : commandLibraryPathsNow())
             if (fs::is_regular_file(fs::path(library) / "Snippy" / "Translator" / "Translator.ww", ec)) {
                 path = (fs::path(library) / "Snippy" / "Translator" / "Translator.ww").string();
                 break;
@@ -78,6 +79,25 @@ Translator& translator() {
 
 }  // namespace
 
+namespace {
+struct Failed {
+    std::mutex lock;
+    std::string why;
+};
+Failed& failed() {  // made on first use: nothing of the compiler's runs as a program starts
+    static Failed f;
+    return f;
+}
+}  // namespace
+std::string translatorFailure() {
+    std::lock_guard<std::mutex> hold(failed().lock);
+    return failed().why;
+}
+void translatorFailed(const std::string& why) {
+    std::lock_guard<std::mutex> hold(failed().lock);
+    if (failed().why.empty()) failed().why = why;
+}
+
 std::vector<std::string> snippyTranslatorFiles() {
     namespace fs = std::filesystem;
     std::vector<std::string> files;
@@ -98,7 +118,7 @@ std::vector<std::string> snippyTranslatorFiles() {
 
 void loadSnippyTranslator() {
     std::lock_guard<std::mutex> one(translating);
-    (void)translator();
+    if (const std::string& why = translator().failure; !why.empty()) translatorFailed(why);
 }
 
 bool isSnippyPath(const std::string& path) {
