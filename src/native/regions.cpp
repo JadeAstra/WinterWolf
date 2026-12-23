@@ -1187,7 +1187,7 @@ struct Region {
             cls->isInterface || cls->enumSealed || cls->nextEntry != nullptr || cls->anyRequired ||
             // (Nor one whose initializer has a plan, which the VM and objectMade make without a frame, faster than its call: Sizes and
             // Node in layout_classes, where objectMade made none, 0.040 s to 0.047.)
-            cls->initPlanned)
+            cls->initPlanSeen())
             return;
         constructPlanned = cls;
         planFor(s, registerCall(x, 18, 14, false), x, i, cls->init, nullptr);
@@ -1291,6 +1291,10 @@ struct Region {
                         continue;
                     }
                     const FunctionProto& p = *asClosure(*found)->proto;
+                    if (!p.translated()) {
+                        why += " " + cls->name->utf8() + ":nevercalled";
+                        continue;
+                    }
                     why += " " + cls->name->utf8() + ":" + (p.nativeCallable ? "" : "notcallable,") + (p.arity == ops.argc ? "" : "arity,") +
                            (p.nativeContextSlot > 0 ? "" : "nocontext,") + (p.nativeCallDropped == 0 ? "" : "dropped,") +
                            (std::atomic_ref<void*>(const_cast<FunctionProto&>(p).nativeCallCode).load(std::memory_order_acquire) != nullptr ? "code" : "nocode");
@@ -1438,7 +1442,7 @@ struct Region {
             const Value* found = cls->callId != 0 ? cls->methods.find(method) : nullptr;
             if (found == nullptr || !found->isObjType(ObjType::Closure)) continue;
             FunctionProto& p = *const_cast<FunctionProto*>(asClosure(*found)->proto);
-            if (p.nativeCallable && p.arity == argc && p.nativeContextSlot > 0 && p.nativeCallDropped == 0 && p.nativePlaceCount == 0 &&
+            if (p.translated() && p.nativeCallable && p.arity == argc && p.nativeContextSlot > 0 && p.nativeCallDropped == 0 && p.nativePlaceCount == 0 &&
                 (!withCode || std::atomic_ref<void*>(p.nativeCallCode).load(std::memory_order_acquire) != nullptr))
                 n++;
         }
@@ -1545,7 +1549,7 @@ struct Region {
             if (found == nullptr || !found->isObjType(ObjType::Closure)) continue;
             ObjClosure* const closure = asClosure(*found);
             FunctionProto& p = *const_cast<FunctionProto*>(closure->proto);
-            if (!p.nativeCallable || p.arity != argc || p.nativeContextSlot <= 0 || p.nativeCallDropped != 0 || p.nativePlaceCount != 0) continue;  // (one with places: not in a table, 0.9.50277)
+            if (!p.translated() || !p.nativeCallable || p.arity != argc || p.nativeContextSlot <= 0 || p.nativeCallDropped != 0 || p.nativePlaceCount != 0) continue;  // (one with places: not in a table, 0.9.50277)
             native::CallTableEntry e;
             bool fits = true;
             for (const auto& [slot, type] : p.nativeParamChecks) {
@@ -1670,13 +1674,27 @@ struct Region {
         // region's work, and come back in after; no call made here.
         // (Fewer arguments than its parameters where each left out has a default of a constant, nativeDefaults: those put
         // in their places, 2026-12-04, toww's `ctx.opWidth()`.)
-        const int n = argc < p.arity && defaultsCover(p, argc) ? p.arity : argc;
         // (Or one never called yet, 0.9.50277: its run code the one instruction Translate until then (untranslated), as likely as one with
         // none. GridPane.tracks's `GridPane.distributeDeficit(...)` for a cell spanning several columns, in a grid with none: an island in
         // its second loop, which kept the loop out of the function's region and so every call of tracks a way out of its callers.
         // WW_UNCALLED_AS_BEFORE=1: the VM's.)
         static const bool uncalledAsBefore = std::getenv("WW_UNCALLED_AS_BEFORE") != nullptr;
-        const bool notRun = p.run.empty() || (!uncalledAsBefore && p.untranslated != nullptr);
+        // (Asked first, and nothing else read of it that its first call makes, which may be under way on the program's thread, 0.9.50411:
+        // its code read half made, JadeGate's shape() had no region in one run of three, `an instruction the run code does not have`.)
+        static const bool traceNotRun = std::getenv("WW_TRACE_CALLS") != nullptr;
+        if (!p.translated()) {
+            if (!uncalledAsBefore && argc == p.arity) {
+                likelyCalls.insert(i);
+                topsAfterCalls[i + 1] = ops.t;
+                if (constructPlanned != nullptr) callValues[i] = constructPlanned;
+            }
+            if (traceNotRun)
+                std::fprintf(stderr, "likely call at %s %u of %s: %s, never called yet (argc %d arity %d)\n", f.name.c_str(), x.at, p.name.c_str(),
+                             likelyCalls.count(i) != 0 ? "weighed" : "not", argc, p.arity);
+            return;
+        }
+        const int n = argc < p.arity && defaultsCover(p, argc) ? p.arity : argc;
+        const bool notRun = p.run.empty();
         if (counting || (notRun && argc == p.arity)) {
             if (n == p.arity && (notRun || p.nativeCallable)) {
                 likelyCalls.insert(i);
@@ -1867,7 +1885,7 @@ struct Region {
         ObjClosure* const closure = asClosure(*found);
         FunctionProto& p = *const_cast<FunctionProto*>(closure->proto);
         static const bool traceCalls = std::getenv("WW_TRACE_CALLS") != nullptr;
-        if (p.nativeCallDropped != 0 || p.arity != 0) return;
+        if (!p.translated() || p.nativeCallDropped != 0 || p.arity != 0) return;
         if (counting || p.run.empty()) {
             if (p.run.empty() || p.nativeCallable) {
                 likelyCalls.insert(i);
@@ -1931,7 +1949,7 @@ struct Region {
         if (found == nullptr || !found->isObjType(ObjType::Closure)) return;
         ObjClosure* const closure = asClosure(*found);
         FunctionProto& p = *const_cast<FunctionProto*>(closure->proto);
-        if (p.nativeCallDropped != 0 || p.arity != 1) {
+        if (!p.translated() || p.nativeCallDropped != 0 || p.arity != 1) {
             if (traceCalls) std::fprintf(stderr, "no setter call: dropped %d arity %d\n", p.nativeCallDropped, p.arity);
             return;
         }
@@ -2127,10 +2145,10 @@ struct Region {
         static const bool traced = std::getenv("WW_TRACE_OBJECTS") != nullptr;
         if (traced)
             std::fprintf(stderr, "making %s at %s %u:%s%s%s%s%s%s%s argc %d\n", cls->name->utf8().c_str(), f.name.c_str(), ins[static_cast<size_t>(i)].at, cls->isValue ? " a value" : "",
-                         cls->initPlanned ? " planned" : " not planned", cls->anyRequired ? " required" : "", cls->fieldInits.size() > 1 ? " inherited fields" : "",
-                         cls->fieldInits.size() == 1 && !cls->fieldsPlanned ? " fields not planned" : "", cls->fieldsLaid.load() ? "" : " not laid", cls->enumSealed ? " enum" : "", argc);
-        if (cls->isValue || !cls->initPlanned || cls->init == nullptr || cls->staticInit != nullptr || cls->isAbstract || cls->isInterface || cls->enumSealed ||
-            cls->nextEntry != nullptr || cls->init->proto->arity != argc || !(cls->fieldInits.empty() || cls->fieldsPlanned))
+                         cls->initPlanSeen() ? " planned" : " not planned", cls->anyRequired ? " required" : "", cls->fieldInits.size() > 1 ? " inherited fields" : "",
+                         cls->fieldInits.size() == 1 && !cls->fieldsPlanSeen() ? " fields not planned" : "", cls->fieldsLaid.load() ? "" : " not laid", cls->enumSealed ? " enum" : "", argc);
+        if (cls->isValue || !cls->initPlanSeen() || cls->init == nullptr || cls->staticInit != nullptr || cls->isAbstract || cls->isInterface || cls->enumSealed ||
+            cls->nextEntry != nullptr || cls->init->proto->arity != argc || !(cls->fieldInits.empty() || cls->fieldsPlanSeen()))
             return nullptr;
         for (int back = i - 1; back >= 0 && back >= i - 64; back--) {
             const Op o = ins[static_cast<size_t>(back)].op;
@@ -16372,7 +16390,7 @@ bool fillCallTable(const void* info, uint16_t callId) {
     if (found == nullptr || !found->isObjType(ObjType::Closure)) return no("no such method");
     ObjClosure* const closure = asClosure(*found);
     FunctionProto& p = *const_cast<FunctionProto*>(closure->proto);
-    if (!p.nativeCallable || p.arity != c.argc || p.nativeContextSlot <= 0 || p.nativeCallDropped != 0) return no("not callable from native code");
+    if (!p.translated() || !p.nativeCallable || p.arity != c.argc || p.nativeContextSlot <= 0 || p.nativeCallDropped != 0) return no("not callable from native code");
     if (p.nativePlaceCount != 0) return no("it has places (0.9.50277: a table call gives none)");
     CallTableEntry e;
     const Value* const constants = static_cast<const Value*>(c.constants);

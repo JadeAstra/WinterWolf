@@ -814,6 +814,9 @@ struct FunctionProto {
     // Until the function is first called, the program it is translated in then (translateNow);
     // its run code is the one instruction Translate. Null once translated.
     const Program* untranslated = nullptr;
+    // Whether it is translated: asked by native code's builder, on its own thread, before it reads anything of a callee that is made then
+    // (its run code, and the native* fields found from it), which the VM may be making meanwhile, at the function's first call (0.9.50411).
+    bool translated() const { return std::atomic_ref<const Program*>(const_cast<const Program*&>(untranslated)).load(std::memory_order_acquire) == nullptr; }
     std::vector<int> runLines;
     // Under the debugger (`ww debug`, src/debug.cpp; Frostfang part E1), and only then: its
     // locals by name, each with its slot and the stack code it is declared over (`start` to `end`

@@ -1420,6 +1420,10 @@ struct ObjClass final : Obj {
     std::vector<PlannedField> initPlan;
     bool fieldsPlanned = false;
     std::vector<PlannedField> fieldsPlan;
+    // Whether each is there, asked by native code's builder on its own thread before it reads the plan, which VM::planHeaderLater may be
+    // giving meanwhile: with a plain read, ARM64 could show the flag before the plan (0.9.50411).
+    bool initPlanSeen() const { return std::atomic_ref<bool>(const_cast<bool&>(initPlanned)).load(std::memory_order_acquire); }
+    bool fieldsPlanSeen() const { return std::atomic_ref<bool>(const_cast<bool&>(fieldsPlanned)).load(std::memory_order_acquire); }
     // The class's number in a method call's cache (objects plan part 3, the R_INVOKE cache): given
     // when the class is finished (FinishClass), its methods set for good, from 1, never two
     // classes of the process alike, and never given again; 0 (none yet, or past 32767) and its

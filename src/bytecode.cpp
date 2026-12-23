@@ -1317,7 +1317,7 @@ void translateNow(FunctionProto& f) {
     }
     f.addressed.done.store(false, std::memory_order_relaxed);
     translate(f, depths, depths.empty() ? nullptr : &steps);
-    f.untranslated = nullptr;
+    std::atomic_ref<const Program*>(f.untranslated).store(nullptr, std::memory_order_release);  // (FunctionProto::translated: all of it made before)
 }
 
 void Program::translateAll() {

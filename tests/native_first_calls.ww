@@ -1,0 +1,42 @@
+// A loop's native code is made on a thread of its own as the program goes on, and looks at the functions the loop calls; a function's
+// run code is made at its first call. Until 0.9.50411 the one could read the other half made: the loop then had no native code
+// ("an instruction the run code does not have"), one in some three hundred of these, or could have been given a wrong call. 600
+// loops here, each calling a function for the first time as its native code is asked for: the answer right, and none refused so.
+//
+// The program it starts, three times, is run with WW_TRACE_BUILDS, which says why a loop was refused.
+
+val command = Process.currentCommand()
+val pairs = 600
+if (command.size < 2 or FilePath(command[0]).nameWithoutExtension != "ww") {
+  println("the answer as it should be, and no loop refused for code half made")
+} else {
+  val dir = FilePath.createTempDirectory("native-first-calls")
+  val program = FilePath(dir, "first.ww")
+  val text = StringBuilder()
+  text.append("class Kept(val by : float, val n : int)\n")
+  for (k in 0..<pairs) {
+    text.append("fun late$k(a : int, b : int, x : float, y : float, kept : Kept) : float {\n  var s = 0.0\n  for (i in 0..<3) {\n")
+    text.append("    if (i % 2 == 0) { s += x * i + a } else { s -= y * i - b }\n    s = s * 0.5 + kept.by\n  }\n")
+    text.append("  val p = Math.floor(x + ${k % 300}.5).toInt()\n  val q = Math.floor(y * 3.0).toInt()\n")
+    for (j in 0..<16) { text.append("  if (p > q + $j) { s += p - q * $j } else if (p == q) { s += Math.min(x, y) + $j } else { s -= (q - p) * 0.5 }\n") }
+    text.append("  return s + kept.n\n}\n")
+    text.append("fun loop$k(on : bool, kept : Kept) : float {\n  var t = 0.0\n  for (i in 0..<6) {\n    t += i * 0.5\n")
+    text.append("    if (on) { t += late$k(i, ${k % 300}, 1.5, 2.5, kept) }\n    t = t * 0.75\n  }\n  return t\n}\n")
+  }
+  text.append("val kept = Kept(0.25, 7)\nvar sum = 0.0\n")
+  for (k in 0..<pairs) { text.append("sum += loop$k(false, kept)\nsum += loop$k(true, kept)\n") }
+  text.append("println(sum)\n")
+  program.writeText(text.toString())
+  var wrong = 0
+  for (i in 1..3) {
+    val r = Process.run([command[0], program.text], directory = dir, environment = {"WW_TRACE_BUILDS": "1"})
+    val refused = r.error.split("\n").filter { it.contains("the run code does not have") }
+    if (r.exitCode != 0 or r.output.trim() != "2479117.5845947266" or !refused.isEmpty()) {
+      wrong += 1
+      println("exit ${r.exitCode}, ${r.output.trim()}, ${refused.size} refused: ${refused.take(3)}")
+    }
+  }
+  // expect: the answer as it should be, and no loop refused for code half made
+  if (wrong == 0) { println("the answer as it should be, and no loop refused for code half made") }
+  dir.deleteRecursively()
+}
