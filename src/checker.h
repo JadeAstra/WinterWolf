@@ -115,6 +115,9 @@ public:
     // The shell's last input, taken back because it did not compile: the names it declared
     // are as they were before it.
     void forgetShellUnit();
+    // The files handed to it and not checked yet, taken back: their keys (a script's that cannot be
+    // compiled, for an import of it that is not there).
+    std::vector<std::string> forgetUnchecked();
 
     // A file whose compiled code is put back from the cache (D145), with nothing it was compiled
     // from changed: its declarations are read, but its bodies are not checked again. What was

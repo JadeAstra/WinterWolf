@@ -1,5 +1,5 @@
 import Lykos.*
-import Lykos.Runtime.{jsNumberToString, jsNum, jsArrayIndex, jsResolveSpecifier, jsCanonicalPath}
+import Lykos.Runtime.{jsNumberToString, jsNum, jsArrayIndex, jsResolveSpecifier, jsCanonicalPath, jsLexicalPath}
 import Lykos.Translator.Typed.*
 // Lykos made into WinterWolf: a program's syntax tree (Ast.ww) written as WinterWolf source
 // that runs it on Lykos's runtime (Runtime/). Each of the script's functions is a lambda,
@@ -13,42 +13,73 @@ import Lykos.Translator.Typed.*
 
 class JsNotYet(val what : string, val node : JsNode) : RuntimeException("$what is not yet in Lykos")
 
-fun jsTranslate(source : string, path : string, main : bool = true) : string throws JsSyntaxError {
+fun jsTranslate(source : string, path : string, main : bool = true, given : string = "") : string throws JsSyntaxError {
   val file = FilePath(path).name
-  val ext = file.contains(".") ? file[file.lastIndexOf(".")..] : ""
-  var tree : JsProgram? = null
-  if (ext == ".mjs" or !main) {
-    // A file an import reached is a module, whatever its name.
-    tree = jsParse(source, file, true)
-  } else if (ext == ".cjs") {
-    tree = jsParse(source, file)
-  } else {
-    // .js and .lykos: a script, unless what it uses only a module may (Node 26's detection, which
-    // LYKOS_DETECT_MODULE=0 turns off, as Node's --no-experimental-detect-module does).
-    try {
-      tree = jsParse(source, file)
-    } catch (e : JsSyntaxError) {
-      if (Program.environment["LYKOS_DETECT_MODULE"] == "0") { throw e }
-      if (jsModuleOnly(e.description)) {
-        tree = jsParse(source, file, true)
-      } else {
-        // A top-level await reads as something else in a script: a module where it reads as one
-        // that awaits at its top level, else the script's error.
-        var asModule : JsProgram? = null
-        try {
-          asModule = jsParse(source, file, true)
-        } catch (e2 : JsSyntaxError) {
-          throw e
-        }
-        if (!asModule!!.body.any { jsTopAwait(it) }) { throw e }
-        tree = asModule
-      }
-    }
-  }
-  val t = JsTranslator(tree!!, source, file)
+  // (A file an import reached is a module, whatever its name.)
+  val t = JsTranslator(jsParseAs(source, file, !main), source, file)
   t.path = path.replace("\\", "/")
   t.main = main
+  t.given = JsGiven(given)
   return t.run()
+}
+
+// A program's file or a script's source read as what it is: a module where `module` says so or its
+// name ends in .mjs, a script where it ends in .cjs, else a script, unless what it uses only a
+// module may (Node 26's detection, which LYKOS_DETECT_MODULE=0 turns off, as Node's
+// --no-experimental-detect-module does).
+fun jsParseAs(source : string, file : string, module : bool = false) : JsProgram throws JsSyntaxError {
+  val ext = file.contains(".") ? file[file.lastIndexOf(".")..] : ""
+  if (ext == ".mjs" or module) { return jsParse(source, file, true) }
+  if (ext == ".cjs") { return jsParse(source, file) }
+  try {
+    return jsParse(source, file)
+  } catch (e : JsSyntaxError) {
+    if (Program.environment["LYKOS_DETECT_MODULE"] == "0") { throw e }
+    if (jsModuleOnly(e.description)) { return jsParse(source, file, true) }
+    // A top-level await reads as something else in a script: a module where it reads as one
+    // that awaits at its top level, else the script's error.
+    var asModule : JsProgram? = null
+    try {
+      asModule = jsParse(source, file, true)
+    } catch (e2 : JsSyntaxError) {
+      throw e
+    }
+    if (!asModule!!.body.any { jsTopAwait(it) }) { throw e }
+    return asModule!!
+  }
+}
+
+// What a script's host allows its imports (`text`, src/compiler.cpp's lykosGiven): whether they are
+// limited, as a safe script's are, and the files it gave (Script.compile's `sources`), found in the
+// script's folder before the disk's; a bare name, "geo", finds the one it gave as geo, geo.mjs,
+// geo.js, geo.cjs or geo.lykos.
+class JsGiven(text : string) {
+  val lines = text.split("\n")
+  val limited = lines[0] == "limited"
+  val folder = lines.size > 1 ? jsLexicalPath(lines[1]) : ""
+  val names : Set<string> = Set(lines.size > 2 ? lines[2..] : [])
+
+  // The path of the file given that `specifier` names from the file at `from`, or null.
+  fun find(from : string, specifier : string) : string? {
+    if (names.isEmpty() or specifier.startsWith("/") or specifier.contains(":")) { return null }
+    if (specifier.startsWith("./") or specifier.startsWith("../")) {
+      val at = jsLexicalPath((FilePath(from).parent?.toString() ?: ".") + "/" + specifier)
+      return holds(at) ? at : null
+    }
+    for ending in ["", ".mjs", ".js", ".cjs", ".lykos"] {
+      val at = folder + "/" + specifier + ending
+      if (holds(at)) { return at }
+    }
+    return null
+  }
+
+  // Whether the file at `path` is one the host gave that Lykos may import: its own, or WinterWolf's.
+  fun holds(path : string) : bool {
+    val slash = path.lastIndexOf("/")
+    if (slash < 0 or path[0 ..< slash] != folder) { return false }
+    val name = path[(slash + 1)..]
+    return name in names and [".mjs", ".js", ".cjs", ".lykos", ".ww"].any { name.endsWith(it) }
+  }
 }
 
 // A script's syntax error that says what it read is a module's.
@@ -96,11 +127,17 @@ fun jsModuleTranslates(path : string) : bool {
 // (Runtime/ScriptEdge.ww). `exposed`: the WinterWolf names it sees as globals, ";"-separated, its
 // api "v:api" and its contract's classes "c:Name"; "h:on" its host's hook, called before each
 // statement, "h:step" too where the host steps through it (onStep), whose variables are then kept
-// for it by name (Runtime/ScriptEdge.ww, jsStepShown).
-fun jsTranslateScript(source : string, name : string, exposed : string) : string throws JsSyntaxError {
-  val tree = jsParse(source, name)
+// for it by name (Runtime/ScriptEdge.ww, jsStepShown); "m:name" a module of its host's. A source
+// that is a module (jsParseAs) runs as one, its top level its own: what it exports is what the
+// program calls by name, and it gives no value. `path` is its name in its folder, where its imports
+// are looked for, the files of `given` first (JsGiven).
+fun jsTranslateScript(source : string, name : string, exposed : string, path : string = "", given : string = "") : string throws JsSyntaxError {
+  val tree = jsParseAs(source, name)
   val t = JsTranslator(tree, source, name)
-  t.codeKind = 7
+  t.codeKind = tree.sourceType == "module" ? 0 : 7
+  t.path = path.replace("\\", "/")
+  t.main = false
+  t.given = JsGiven(given)
   t.scriptMode = true
   t.scriptExposed = exposed
   t.hooked = exposed.split(";").contains("h:on")
@@ -632,6 +669,7 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
   // The file's whole path (forward slashes), and whether it is the program's own.
   var path = ""
   var main = true
+  var given = JsGiven("")
   // The files other than Lykos's runtime its translation imports (a module's requests, import()'s
   // literal specifiers): each canonical path and its alias.
   val wwImports : Map<string, string> = {:}
@@ -772,7 +810,7 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
   // The code giving the record of the module `spec` names, asked for from this file (`self` its
   // canonical path): another file's, through a ww import of it; a missing one's error.
   fun recordCode(spec : string, self : string, type : string?) : string {
-    val found = jsResolveSpecifier(path, spec)
+    val found = fileNamed(spec)
     // A WinterWolf library (ww:Crypto, ww:Jade/Widgets): the names this file imports from it.
     val wwFile = found !== null and found!!.endsWith(".ww")
     if (type === null and (wwFile or (spec.startsWith("ww:") and jsWwLibraryName(spec[3..])))) {
@@ -789,6 +827,8 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
     if (found === null) { return "jsModuleMissing(" + jsWwString(spec) + ", " + jsWwString(path) + ")" }
     // A JSON module: its text, read now, parsed as the modules are linked.
     if (type == "json") {
+      // (Read here, on the program's behalf: not for a safe script, which reaches no files.)
+      if (given.limited) { return "jsModuleRefused(" + jsWwString(spec) + ")" }
       var text = ""
       try {
         text = FilePath(found!!).readText()
@@ -802,6 +842,12 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
     if (found!! == self) { return jsModuleVar(self) }
     return importAlias(found!!) + "." + jsModuleVar(found!!)
   }
+
+  // The file `spec` names, asked for from this one: one the host gave, else the disk's.
+  fun fileNamed(spec : string) : string? => given.find(path, spec) ?: jsResolveSpecifier(path, spec)
+
+  // This file's own path, as its imports find it.
+  fun ownPath() : string => given.holds(jsLexicalPath(path)) ? jsLexicalPath(path) : jsCanonicalPath(path) ?: path
 
   // The type attribute of an import's with { }, or null.
   fun typeOf(attributes : view List<JsImportAttribute>) : string? {
@@ -887,7 +933,7 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
     fn.label = "jsMain"
     fn.thisCode = "jsUndefined"
     scope = JsTScope(null, fn)
-    val self = jsCanonicalPath(path) ?: path
+    val self = ownPath()
     val record = jsModuleVar(self)
     noteLibraryImports()
     // Its requests, in the order its file names them.
@@ -909,10 +955,21 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
     val inst = capture {
       if (jsNamesCode(tree) or jsLoadsModules(tree)) {
         emit("jsEvalInstall()")
-        emit("jsDiscard(Compiler)")
+        if (!scriptMode) { emit("jsDiscard(Compiler)") }
       }
       if (jsNamesWeb(tree)) { emit("jsWebInstall()") }
       if (jsNamesFetch(tree)) { emit("jsFetchInstall()") }
+      val own : List<JsIdentifier> = []
+      for s in tree.body {
+        jsVarNames(s, own)
+        if (s is JsImportDeclaration) {
+          for sp in (s as JsImportDeclaration).specifiers {
+            own.add(sp is JsImportSpecifier ? (sp as JsImportSpecifier).local : sp is JsImportDefaultSpecifier ? (sp as JsImportDefaultSpecifier).local : (sp as JsImportNamespaceSpecifier).local)
+          }
+        }
+        if (s is JsExportNamedDeclaration and (s as JsExportNamedDeclaration).declaration !== null) { jsDeclaredNames((s as JsExportNamedDeclaration).declaration!!, own) }
+      }
+      ownApi(own.map { it.name } + jsLexicalNames(tree.body))
       emit("val jsImps = jsModRecord.cells")
       var k = 0
       for s in tree.body {
@@ -1085,7 +1142,48 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
     sb.append(evalCode)
     sb.append("jsEvaluate\n})\n")
     if (main) { sb.append("jsRunMainModule(" + record + ")\n") }
+    if (scriptMode) {
+      // A script's: what it exports, each a function __js_name the program calls by name, then its
+      // run, with what it is given set up before the modules are linked.
+      val called : List<string> = []
+      for (i, n) in locals.withIndex() { if (i % 2 == 0) { called.add(jsWwString(n)) } }
+      for (i, n) in indirect.withIndex() { if (i % 3 == 0) { called.add(n) } }
+      for quoted in called.distinct() {
+        val name = quoted[1 ..< (quoted.size - 1)]
+        if (!jsPlainWwName(name)) { continue }
+        sb.append("fun __js_" + name + "(vararg args : any?) : any? => jsScriptModuleCall(" + record + ", " + quoted + ", args)\n")
+      }
+      sb.append("jsScriptModuleRun({ -> " + scriptSetUp(false).join("; ") + " }, " + record + ")\n")
+    }
     return sb.toString()
+  }
+
+  // A script's own api, read as it starts from the global it was made: the next script of a ScriptVM
+  // makes the global its own. (Not where the script declares the name itself.)
+  fun ownApi(declared : view List<string>) {
+    if (!scriptMode or !scriptExposed.split(";").contains("v:api") or declared.contains("api")) { return }
+    val b = JsTBinding("api", "var", "jsGivenApi", fn)
+    scope.names["api"] = b
+    emit("var jsGivenApi : any? = jsGlobalGet(\"api\")")
+  }
+
+  // What a script is given, set up before it runs, a statement each.
+  fun scriptSetUp(evals : bool) : List<string> {
+    val setUp : List<string> = ["jsStartRealm()"]
+    // (Its eval through the compiler of the script's VM, which a safe script's refuses as eval
+    // is called: Compiler is not named, as a program's own file names it to be kept.)
+    if (evals) { setUp.add("jsEvalInstall()") }
+    var hosts = false
+    for item in scriptExposed.split(";") {
+      if (item.size < 3 or item[1] != ':') { continue }
+      val name = item[2..]
+      if (item[0] == 'v') { setUp.add("jsHostGlobal(" + jsWwString(name) + ", " + name + ")") }
+      if (item[0] == 'c') { setUp.add("jsHostGlobal(" + jsWwString(name) + ", jsWwClass(" + name + "#))") }
+      if (item[0] == 'm') { hosts = true }
+    }
+    if (hosts) { setUp.add("jsHostModulesGiven(__hostModulesOf)") }
+    if (jsLoadsModules(tree)) { setUp.add("jsMainPath = " + jsWwString(ownPath())) }
+    return setUp
   }
 
   // Code made at run time: a function of the env its free names are looked for in (a direct
@@ -1143,6 +1241,7 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
         for f in funcs { declareGlobal(f.id!!, true) }
         for v in vars { declareGlobal(v, false) }
         if (!strict) { annexBGlobal(codeKind == 1) }
+        ownApi(scope.names.keys.toList() + jsLexicalNames(tree.body))
       }
       declareLexicals(tree.body, false)
       if (stepped) { stepTop(funcs, vars) }
@@ -1155,6 +1254,7 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
     if (jsNamesFetch(tree)) { sb.append("import Lykos.Fetch.*\njsFetchInstall()\n") }
     val evals = scriptMode and (jsNamesCode(tree) or jsLoadsModules(tree))
     if (evals) { sb.append("import Lykos.Eval.*\n") }
+    if (scriptMode) { sb.append(importsText()) }
     if (stepped) {
       sb.append("private val __jsStepTop : List<any?> = []\n")
       if (stepNames.isNotEmpty()) { sb.append("private val __jsStepNames : Map<string, string> = {" + stepNames.join(", ") + "}\n") }
@@ -1183,17 +1283,7 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
       if (named === null or !jsPlainWwName(named!!)) { continue }
       sb.append("fun __js_" + named!! + "(vararg args : any?) : any? => jsScriptCall(" + jsWwString(named!!) + ", args" + (construct ? ", true" : "") + ")\n")
     }
-    val setUp : List<string> = ["jsStartRealm()"]
-    // (Its eval through the compiler of the script's VM, which a safe script's refuses as eval
-    // is called: Compiler is not named, as a program's own file names it to be kept.)
-    if (evals) { setUp.add("jsEvalInstall()") }
-    for item in scriptExposed.split(";") {
-      if (item.size < 3 or item[1] != ':') { continue }
-      val name = item[2..]
-      if (item[0] == 'v') { setUp.add("jsHostGlobal(" + jsWwString(name) + ", " + name + ")") }
-      if (item[0] == 'c') { setUp.add("jsHostGlobal(" + jsWwString(name) + ", jsWwClass(" + name + "#))") }
-    }
-    sb.append("jsScriptRun({ -> " + setUp.join("; ") + " }, jsCodeRun)\n")
+    sb.append("jsScriptRun({ -> " + scriptSetUp(evals).join("; ") + " }, jsCodeRun)\n")
     return sb.toString()
   }
 
@@ -3056,14 +3146,20 @@ internal class JsTranslator(val tree : JsProgram, val source : string, val file 
       // A module file a literal names comes into the program with this one, its record there to
       // find, so that a program built (ww build) has it wherever it runs; one that does not
       // translate is left to the loader, as the rest are, for import() to reject with its error.
-      if (codeKind == 0 and ie.options === null and ie.source is JsLiteral and (ie.source as JsLiteral).value is string) {
-        val found = jsResolveSpecifier(path, (ie.source as JsLiteral).value as string)
-        if (found !== null and !found!!.endsWith(".json") and found!! != (jsCanonicalPath(path) ?: path) and jsModuleTranslates(found!!)) {
+      // One its host gave a script (its own record, whatever else the ScriptVM runs) is compiled with it.
+      var record = ""
+      if ((codeKind == 0 or scriptMode) and ie.options === null and ie.source is JsLiteral and (ie.source as JsLiteral).value is string) {
+        val spec = (ie.source as JsLiteral).value as string
+        val had = given.find(path, spec)
+        val found = had ?: jsResolveSpecifier(path, spec)
+        if (had !== null and had!! != ownPath() and !had!!.endsWith(".ww")) {
+          record = ", { -> " + importAlias(had!!) + "." + jsModuleVar(had!!) + " }"
+        } else if (found !== null and !found!!.endsWith(".json") and !given.limited and found!! != ownPath() and jsModuleTranslates(found!!)) {
           importAlias(found!!)
         }
       }
       val opts = ie.options === null ? "jsUndefined" : expr(ie.options!!).code
-      return JsEx("jsImportDynamic(" + jsWwString(codeKind == 0 ? (jsCanonicalPath(path) ?: path) : "") + ", " + expr(ie.source).code + ", " + opts + ")")
+      return JsEx("jsImportDynamic(" + jsWwString(codeKind == 0 or scriptMode ? ownPath() : "") + ", " + expr(ie.source).code + ", " + opts + record + ")")
     }
     if (e is JsAwaitExpression) {
       if (fn.asyncCode === null) { notYet("await here", e) }

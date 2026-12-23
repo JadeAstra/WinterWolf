@@ -37,10 +37,12 @@ void loadSnippyTranslator();
 // source as they are read (lykos.cpp), as Snippy's are; the lines of what they are made into
 // carry line marks (lexer.cpp), so that errors and traces name the script's own lines.
 bool isLykosPath(const std::string& path);
-std::string translateLykos(const std::string& path, const std::string& name, const std::string& source, bool main);
+std::string translateLykos(const std::string& path, const std::string& name, const std::string& source, bool main,
+                           const std::string& given = "");
 // A Lykos script's (Script.compile, a ScriptVM, Compiler.compile; the Lykos plan, J4): `exposed`
 // what it sees of WinterWolf's, as Snippy's (translateSnippy).
-std::string translateLykosScript(const std::string& name, const std::string& source, const std::string& exposed);
+std::string translateLykosScript(const std::string& path, const std::string& name, const std::string& source, const std::string& exposed,
+                                 const std::string& given = "");
 // The language of a script's or compiled code's source (Script.compile's `language`, std's
 // __languageOf): WinterWolf's, Snippy's or Lykos's.
 constexpr int kLanguageWinterWolf = 0, kLanguageSnippy = 1, kLanguageLykos = 2;
@@ -354,6 +356,8 @@ private:
     std::string importClash(const std::string& path, const std::string& fromDirectory, const std::string& file) const;
     void gather(const std::string& key, const std::string& name, const std::string& directory,
                 const std::vector<StmtPtr>& statements, Namespace* ns, bool prelude);
+    void gatherScript(const std::string& key, const std::string& name, const std::string& directory,
+                      const std::vector<StmtPtr>& statements, Namespace* ns);
     FunctionProto* compileStatements(const std::vector<StmtPtr>& statements, const std::string& name,
                                      const std::string& directory, const std::string& fileKey, bool shell, Namespace* ns,
                                      bool predeclared = false);

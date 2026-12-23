@@ -61,8 +61,71 @@ fun jsModuleLocals(m : JsModuleRecord, names : view List<string>, getters : view
   for (i, n) in names.withIndex() { m.getters[n] = getters[i] }
 }
 
-// A request no file answers: an error as the modules are linked, Node's words.
+// The modules a script's host gives it (Script.compile's `modules`), by name, and the record of each
+// asked for: the last script's that was given any, as its globals are the realm's.
+var jsHostModules : view Map<string, any?> = {:}
+val jsHostRecords : Map<string, JsModuleRecord> = {:}
+
+fun jsHostModulesGiven(modules : view Map<string, any?>) {
+  jsHostModules = modules
+  jsHostRecords.clear()
+}
+
+// A host's module: a map's entries its exports by name, an object's fields and methods an object's;
+// its default export the whole of it.
+fun jsHostModule(name : string) : JsModuleRecord {
+  if (name in jsHostRecords.keys) { return jsHostRecords[name]!! }
+  val value = jsHostModules[name]
+  val names : List<string> = []
+  val values : Map<string, any?> = {:}
+  var whole : any? = null
+  if (value is Map) {
+    val o = jsNewObject()
+    for (k, v) in value as Map<any?, any?> {
+      if (!(k is string)) { continue }
+      val made = jsWwValue(k as string, v)
+      names.add(k as string)
+      values[k as string] = made
+      o.defineOwn(k as string, jsDataDesc(made, jsPlain))
+    }
+    whole = o
+  } else {
+    whole = jsWwValue(name, value)
+    if (whole is JsHostObject) {
+      val cls = (whole as JsHostObject).target#
+      for f in cls.fields { names.add(f.name) }
+      for m in cls.methods { if (!(m.name in names)) { names.add(m.name) } }
+    }
+  }
+  if (!("default" in names)) {
+    names.add("default")
+    values["default"] = whole
+  }
+  val exports : List<string> = []
+  for n in names {
+    exports.add(n)
+    exports.add(n)
+  }
+  val m = JsModuleRecord(name, [], [], [], exports, [], [], false, { mod : JsModuleRecord ->
+    for n in names {
+      mod.getters[n] = n in values.keys ? { -> values[n] } : { -> (whole as JsObject).getProp(n, whole) }
+    }
+    val ev : () -> any? = { -> null }
+    ev
+  })
+  jsHostRecords[name] = m
+  return m
+}
+
+// A JSON file a safe script asks for, which reaches no files.
+fun jsModuleRefused(specifier : string) : JsModuleRecord {
+  jsThrowModuleError("A safe script imports no JSON file, '" + specifier + "'", "ERR_ACCESS_DENIED")
+}
+
+// A request no file answers: a module of the host's by that name, else an error as the modules are
+// linked, Node's words.
 fun jsModuleMissing(specifier : string, from : string) : JsModuleRecord {
+  if (specifier in jsHostModules.keys) { return jsHostModule(specifier) }
   if (!specifier.startsWith(".") and !specifier.startsWith("/") and !specifier.startsWith("file:")) {
     jsThrowModuleError("Cannot find package '" + specifier + "' imported from " + from, "ERR_MODULE_NOT_FOUND")
   }
@@ -76,9 +139,9 @@ fun jsThrowModuleError(message : string, code : string) : nothing {
 }
 
 fun jsModuleShownPath(specifier : string, from : string) : string {
-  val dir = FilePath(from).parent
-  if (dir === null or specifier.startsWith("file:")) { return specifier }
-  return PathSyntax.system.normalize(dir!!.resolve(specifier).toString()).replace("\\", "/")
+  if (specifier.startsWith("file:")) { return specifier }
+  // (From its text alone: a safe script may ask the system for no path.)
+  return jsLexicalPath(specifier.startsWith("/") ? specifier : jsFolderOf(from) + "/" + specifier)
 }
 
 // ---- JSON modules (import attributes, ES2025) ----
@@ -117,6 +180,14 @@ fun jsModuleNeedsType(path : string) : JsModuleRecord {
 // relative to it (./, ../), an absolute one, or a file: URL; null for a package's name or where
 // no file is. As Node takes them, the whole name: no extension guessed, no folder's index.
 fun jsResolveSpecifier(from : string, specifier : string) : string? {
+  try {
+    return jsResolveOnDisk(from, specifier)
+  } catch (e : SecurityException) {
+    return null  // (a safe script's, which reaches no files)
+  }
+}
+
+internal fun jsResolveOnDisk(from : string, specifier : string) : string? {
   var p : FilePath? = null
   if (specifier.startsWith("file://")) {
     var rest = jsUrlDecodePath(specifier[7..])
@@ -142,6 +213,12 @@ fun jsResolveSpecifier(from : string, specifier : string) : string? {
   } catch (e : IOException) {
     return null
   }
+}
+
+// The folder of the file at `path`, from its text alone.
+fun jsFolderOf(path : string) : string {
+  val slash = path.replace("\\", "/").lastIndexOf("/")
+  return slash < 0 ? "." : path[0 ..< slash]
 }
 
 // A path with forward slashes and without its . and .. parts, worked out from its text alone.
@@ -591,8 +668,9 @@ fun jsRunMainModule(m : JsModuleRecord) {
   }
 }
 
-// import(specifier, options) from the file at `from`: a promise of the module's namespace.
-fun jsImportDynamic(from : string, specifier : any?, options : any?) : any? {
+// import(specifier, options) from the file at `from`: a promise of the module's namespace. `known`
+// gives the record of the file it names, where the program has it at hand.
+fun jsImportDynamic(from : string, specifier : any?, options : any?, known : (() -> JsModuleRecord)? = null) : any? {
   val cap = JsCapability(JsPromise(jsRealm.promiseProto), null, null)
   try {
     val spec = jsToString(specifier)
@@ -611,7 +689,7 @@ fun jsImportDynamic(from : string, specifier : any?, options : any?) : any? {
     }
     // The module loaded, linked and evaluated in a job of its own, as a host finishes loading one
     // (never inside another module's evaluation).
-    jsEnqueueJob({ -> jsContinueImport(cap, from, spec, type) })
+    jsEnqueueJob({ -> jsContinueImport(cap, from, spec, type, known) })
   } catch (t : Throwable) {
     jsSettleCapability(cap, true, jsCaught(t))
   }
@@ -619,13 +697,16 @@ fun jsImportDynamic(from : string, specifier : any?, options : any?) : any? {
 }
 
 // ContinueDynamicImport.
-fun jsContinueImport(cap : JsCapability, from : string, spec : string, type : string?) {
+fun jsContinueImport(cap : JsCapability, from : string, spec : string, type : string?, known : (() -> JsModuleRecord)? = null) {
   try {
     val base = from.startsWith("eval at ") or from.isEmpty() ? jsMainPath : from
-    val path = jsResolveSpecifier(base, spec)
-    if (path === null) { jsModuleMissing(spec, base) }
+    val path = known === null ? jsResolveSpecifier(base, spec) : null
     var m : JsModuleRecord? = null
-    if (type == "json") {
+    if (known !== null) {
+      m = known!!()
+    } else if (path === null) {
+      m = jsModuleMissing(spec, base)
+    } else if (type == "json") {
       var text = ""
       if (!(path!! in jsJsonModules.keys)) {
         try {
@@ -663,8 +744,7 @@ fun jsImportMeta(m : JsModuleRecord) : JsObject {
   if (m.meta !== null) { return m.meta!! }
   val o = JsObject(null)
   val native = m.path.replace("/", jsIsWindows() ? "\\" : "/")
-  val dir = FilePath(m.path).parent
-  o.addOwn("dirname", dir === null ? native : dir!!.toString(), jsPlain)
+  o.addOwn("dirname", jsFolderOf(native), jsPlain)
   o.addOwn("filename", native, jsPlain)
   o.addOwn("main", m.path == jsMainPath, jsPlain)
   o.addOwn("resolve", jsBuiltin("resolve", 1, { t, a, n ->

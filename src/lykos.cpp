@@ -115,6 +115,8 @@ std::string callTranslator(LykosTranslator& t, bool script, const std::string& n
     TempRoot keepSource(vm, args[0]);
     TempRoot keepSecond(vm, args[1]);
     TempRoot keepThird(vm, args[2]);
+    TempRoot keepFourth(vm, args[3]);
+    TempRoot keepFifth(vm, args[4]);
     std::string made;
     try {
         made = asString(vm.call(script ? t.translateScript : t.translate, count, args))->utf8();
@@ -137,27 +139,32 @@ std::string callTranslator(LykosTranslator& t, bool script, const std::string& n
 }
 }  // namespace
 
-// What `source`, the Lykos file at `path`, is made into; `main` for the program's own file. A
-// SyntaxError is a CompileError at its place.
-std::string translateLykos(const std::string& path, const std::string& name, const std::string& source, bool main) {
+// What `source`, the Lykos file at `path`, is made into; `main` for the program's own file; `given`
+// what a script's host allows its imports ("limited" for a safe one's, the folder of the files the
+// host gave, then each's name, a line each).
+// A SyntaxError is a CompileError at its place.
+std::string translateLykos(const std::string& path, const std::string& name, const std::string& source, bool main,
+                           const std::string& given) {
     std::lock_guard<std::mutex> one(translating());
     LykosTranslator& t = translator();
     if (!t.failure.empty()) throw CompileError(name, 1, 1, t.failure);
     VM& vm = *t.vm;
-    Value args[3] = {vm.str(source), vm.str(path), Value::boolean(main)};
-    return callTranslator(t, false, name, args, 3);
+    Value args[5] = {vm.str(source), vm.str(path), Value::boolean(main), vm.str(given), Value::null()};
+    return callTranslator(t, false, name, args, 4);
 }
 
 // What `source`, a Lykos script named `name` (Script.compile, a ScriptVM, Compiler.compile), is
-// made into; `exposed` what it sees of WinterWolf's ("v:api;c:Class", Translate.ww).
-std::string translateLykosScript(const std::string& name, const std::string& source, const std::string& exposed) {
+// made into; `path` its name in its folder, `exposed` what it sees of WinterWolf's
+// ("v:api;c:Class", Translate.ww), `given` as translateLykos's.
+std::string translateLykosScript(const std::string& path, const std::string& name, const std::string& source, const std::string& exposed,
+                                 const std::string& given) {
     std::lock_guard<std::mutex> one(translating());
     LykosTranslator& t = translator();
     if (!t.failure.empty()) throw CompileError(name, 1, 1, t.failure);
     VM& vm = *t.vm;
     if (t.translateScript.isNull()) throw CompileError(name, 1, 1, "Lykos's translator takes no scripts");
-    Value args[3] = {vm.str(source), vm.str(name), vm.str(exposed)};
-    return callTranslator(t, true, name, args, 3);
+    Value args[5] = {vm.str(source), vm.str(name), vm.str(exposed), vm.str(path), vm.str(given)};
+    return callTranslator(t, true, name, args, 5);
 }
 
 }  // namespace ww

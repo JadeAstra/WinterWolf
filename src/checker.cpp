@@ -14434,6 +14434,18 @@ void Checker::addUnit(const std::vector<StmtPtr>& statements, const std::string&
 
 void Checker::forgetShellUnit() { impl_->forgetShellUnit(); }
 
+std::vector<std::string> Checker::forgetUnchecked() {
+    std::vector<std::string> keys;
+    while (impl_->units.size() > impl_->checkedUnits) {
+        Unit* last = impl_->units.back().get();
+        keys.push_back(last->fileKey);
+        if (auto found = impl_->unitsByKey.find(last->fileKey); found != impl_->unitsByKey.end() && found->second == last)
+            impl_->unitsByKey.erase(found);
+        impl_->units.pop_back();
+    }
+    return keys;
+}
+
 void Checker::skipBodiesOf(const std::string& fileKey, std::string inPlaceFacts) {
     Unit* u = impl_->unitByKey(fileKey);
     if (u == nullptr) return;

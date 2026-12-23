@@ -37,7 +37,27 @@ tests/scripts_mods.ww have one of Lykos's.
 
 The scripts of one `ScriptVM`, and those compiled into the program, share their top level as a
 page's scripts do: a second one declaring the same `let`, `const` or class is a SyntaxError, so a
-script to be run again and again wants a `Script` of its own.
+script to be run again and again wants a `Script` of its own, or to be a module.
+
+A script may be a module: one whose name ends in `.mjs`, or that uses `import`, `export` or an
+`await` at its top level. Its top level is its own, what it exports is what the program calls by
+name, and it gives no value. It imports the files the program gives it (`sources`, by `./name` or
+by a bare name), the program's own objects and functions (`modules`), WinterWolf's libraries
+(`ww:Crypto`) and the files of its folder; `import()` finds the same, but in a safe script only
+those of `sources` and `modules` and what an `import` brought in.
+
+```ww
+val book = Script.compile("import { area } from './geo.mjs';\nimport { rate } from 'prices';\nexport const cost = r => area(r) * rate;\n",
+                          name = "book.mjs", sources = {"geo.mjs": "export const area = r => r * r;"}, modules = {"prices": {"rate": 3}})
+println(book.start().call("cost", [4]))     // prints: 48
+```
+
+The files of `sources` are the one compile's: they are run anew for each, and the next script of a
+`ScriptVM` may give others by the same names. A map given in `modules` exports its entries, an object
+its fields and methods, and either is its own `default`. A call that gives a promise gives what the
+promise settles to once the jobs waiting have run (null where it has not settled), or throws what it
+rejects with. An error that no code of a script's catches (a rejection no one handles, a timer's) is
+printed as `Uncaught ...`, and the script and its `ScriptVM` go on, as a page does.
 
 A script can be stepped through (`onStep`, in `Script.compile`, a `ScriptVM`'s compile or
 `Compiler.compile`): before each of its own statements the program is given where it stands, the
@@ -187,7 +207,7 @@ ww tools/lykos/wpt.ww --show dom/abort/event.any.js
 - A script run through `Script` or a `ScriptVM` has no compiler kept for its `eval`, which says so
   (an EvalError where it is safe, a TypeError where it is trusted). A ScriptVM made with
   `compiles = true`, code compiled into the program (`Compiler.compile`) and programs `ww` runs
-  have one. A Lykos script takes no modules of the host's yet.
+  have one. A safe script imports no JSON file.
 - At the target of an event, capture listeners run before the others, as the DOM Standard and
   browsers have it; Node runs them in the order they were added. `Event.prototype` has the phase
   constants (`AT_TARGET` and the rest) as browsers' does; Node's has them only on `Event`.

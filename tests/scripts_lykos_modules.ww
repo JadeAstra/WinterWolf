@@ -1,0 +1,170 @@
+// Lykos scripts that are modules (Script.compile, ScriptVM.compile, Compiler.compile): one whose
+// name ends in .mjs, or that uses import, export or an await at its top level. What it exports is
+// what the program calls by name. It imports the files its host gives (`sources`, by ./name or by a
+// bare name) and its host's modules (`modules`), and import()s them; each compile runs them anew.
+import "scripts_lykos_modules/named.ww".*
+val shared = ScriptVM()
+class Named(val given : string) : NamedApi {
+  override fun name() : string => given
+}
+fun make(where : string, source : string, name : string, sources : Map<string, string>? = null, modules : Map<string, any?>? = null) : Script throws ScriptError {
+  if (where == "Script") { return Script.compile(source, name = name, sources = sources, modules = modules) }
+  if (where == "ScriptVM") { return shared.compile(source, name = name, sources = sources, modules = modules) }
+  return Compiler.compile(source, name = name, sources = sources, modules = modules)
+}
+fun said(e : Exception) : string => (e.message ?: "").replace("\n", " | ")
+
+val main = "import { area, Shape } from './geo.mjs';\nimport * as M1 from 'M1';\nimport whole, { rate } from 'M1';\n" +
+           "import { half } from 'geo';\nlet hits = 0;\n" +
+           "export function twice(x) { return area(x) * rate; }\nexport const count = () => ++hits;\n" +
+           "export class Box extends Shape { constructor(v) { super(); this.v = v; } }\n" +
+           "export async function later(x) { await null; return half(x); }\nexport async function fails() { throw new RangeError('no'); }\n" +
+           "export const host = () => [M1.rate, whole.rate, M1.add(2, 3), Object.keys(M1).join()];\n" +
+           "function hidden() { return 1; }\nexport { hidden as shown };\nexport { half as halved } from './geo.mjs';\nexport default 7;\n"
+val geo = "import { rate } from 'M1';\nexport const area = r => r * r;\nexport const half = x => x / 2 + (rate - rate);\nexport class Shape { kind() { return 'shape'; } }\n"
+for (where in ["Script", "ScriptVM", "Compiler"]) {
+  val script = make(where, main, "book.mjs", {"geo.mjs": geo}, {"M1": {"rate": 3, "add": { a : int, b : int -> a + b }}})
+  val run = script.start()
+  println(where, script.names, run.value)
+  println(run.call("twice", [4]), run.call("count"), run.call("count"), run.call("Box", [5]), run.call("later", [9]), run.call("host"), run.call("shown"), run.call("halved", [3]))
+  try { run.call("fails") } catch (e : ScriptException) { println(said(e)) }
+  try { run.call("hidden") } catch (e : ScriptException) { println(said(e)) }
+  try { run.call("default") } catch (e : ScriptException) { println(said(e).split(" | ")[0]) }
+}
+// expect: Script ["Box", "count", "default", "fails", "halved", "host", "later", "shown", "twice"] null
+// expect: 48 1 2 {"v": 5} 4.5 [3, 3, 5, "add,default,rate"] 1 1.5
+// expect: book.mjs: RangeError: no |     at fails (book.mjs:10)
+// expect: book.mjs: the script has no function named 'hidden'
+// expect: book.mjs: TypeError: 7 is not a function
+// expect: ScriptVM ["Box", "count", "default", "fails", "halved", "host", "later", "shown", "twice"] null
+// expect: 48 1 2 {"v": 5} 4.5 [3, 3, 5, "add,default,rate"] 1 1.5
+// expect: book.mjs: RangeError: no |     at fails (book.mjs:10)
+// expect: book.mjs: the script has no function named 'hidden'
+// expect: book.mjs: TypeError: 7 is not a function
+// expect: Compiler ["Box", "count", "default", "fails", "halved", "host", "later", "shown", "twice"] null
+// expect: 48 1 2 {"v": 5} 4.5 [3, 3, 5, "add,default,rate"] 1 1.5
+// expect: book.mjs: RangeError: no |     at fails (book.mjs:10)
+// expect: book.mjs: the code has no function named 'hidden'
+// expect: book.mjs: TypeError: 7 is not a function
+
+// The files given belong to one compile: the next script of a ScriptVM may give another text by the
+// same name, and one that gives the same has it run anew, in each language.
+val vm = ScriptVM(output = { println("out: $it") })
+fun tryIt(body : () -> any?) {
+  try { println(body()) } catch (e : ScriptError) { println("ScriptError", said(e)) } catch (e : ScriptException) { println("ScriptException", said(e).split(" |   at ")[0]) }
+}
+for (k in [1, 2, 2]) {
+  tryIt {
+    [vm.compile("import { k, up } from './J2.mjs';\nup();\nexport const f = () => [k, up()];", name = "J1.mjs", sources = {"J2.mjs": "export const k = $k;\nlet n = 0;\nexport const up = () => ++n;\n"}).start().call("f"),
+     vm.compile("import S2\nS2.up()\n[S2.k, S2.up()]\n", name = "S1.py", sources = {"S2.py": "k = $k\nn = []\ndef up():\n    n.append(1)\n    return len(n)\n"}).start().value,
+     vm.compile("import \"geo.ww\".*\nup()\n[k, up()]\n", name = "S1.ww", sources = {"geo.ww": "val k = $k\nvar n = 0\nfun up() : int { n += 1; return n }\n"}).start().value]
+  }
+}
+// expect: [[1, 2], [1, 2], [1, 2]]
+// expect: [[2, 2], [2, 2], [2, 2]]
+// expect: [[2, 2], [2, 2], [2, 2]]
+
+// import(), in a module and in a script: a file given, a host's module, one not there.
+val given = {"J2.mjs": "export const k = 4;"}
+tryIt { vm.compile("export const f = async () => (await import('J2')).k + (await import('./J2.mjs')).k + (await import('M')).z;", name = "J1.mjs", sources = given, modules = {"M": {"z": 1}}).start().call("f") }   // expect: 9
+tryIt { vm.compile("async function go() { return (await import('./J2.mjs')).k; }", name = "J1.js", sources = given).start().call("go") }   // expect: 4
+tryIt { vm.compile("export const go = async id => (await import(id)).k;", name = "J1.mjs", modules = {"M": {"k": 9}}).start().call("go", ["M"]) }   // expect: 9
+val none = vm.compile("let got = 'nothing';\nexport const go = () => { import('J9').then(m => {}, e => { got = e.code + ' ' + e.message.split(' imported')[0]; }); };\nexport const read = () => got;", name = "J1.mjs").start()
+none.call("go")
+println(none.call("read"))   // expect: ERR_MODULE_NOT_FOUND Cannot find package 'J9'
+
+// Of two scripts of one ScriptVM with a file of one name each, import() finds each its own.
+val first = vm.compile("export const f = async () => (await import('J2')).k;", name = "J1.mjs", sources = given).start()
+vm.compile("import { k } from 'J2';\nexport const f = () => k;", name = "J1.mjs", sources = {"J2.mjs": "export const k = 5;"}).start()
+tryIt { first.call("f") }   // expect: 4
+
+// Files that import each other, and one of the script's own name; a WinterWolf file and library.
+tryIt { vm.compile("import { a } from 'J2';\nexport const f = () => a() + 1;", name = "book.mjs", sources = {"J2.mjs": "import { b } from './J3.mjs';\nexport const a = () => b();\nexport const c = 5;", "J3.mjs": "import { c } from './J2.mjs';\nexport const b = () => c * 2;"}).start().call("f") }   // expect: 11
+tryIt { vm.compile("import { g } from './J2.mjs';\nexport const f = () => 1;\nexport const h = () => g();", name = "J1.mjs", sources = {"J2.mjs": "import { f } from './J1.mjs';\nexport const g = () => f() + 1;", "J1.mjs": "export const f = () => 10;"}).start().call("h") }   // expect: 11
+tryIt { vm.compile("import { Sha256 } from 'ww:Crypto';\nimport { twice } from './geo.ww';\nexport const f = () => typeof Sha256 + twice(4);", name = "J1.js", sources = {"geo.ww": "fun twice(x : int) : int => x * 2\n"}).start().call("f") }   // expect: function8
+
+// What goes wrong as it starts; and a script that does not compile leaves nothing of it to the next.
+tryIt { vm.compile("import { x } from 'J2';", name = "J1.mjs", sources = given).start().value }   // expect: ScriptException J1.mjs: SyntaxError: The requested module 'J2' does not provide an export named 'x'
+tryIt { vm.compile("import { x } from 'J2';", name = "J1.mjs", sources = {"J2.mjs": "\nexport const k = ;"}).start().value }   // expect: ScriptError J2.mjs:2:18: error: SyntaxError: Unexpected token ';'
+tryIt { vm.compile("export const f = () => 3;", name = "J1.mjs").start().call("f") }   // expect: 3
+tryIt { vm.compile("export const g = () => 1;\nthrow new Error('top');", name = "J1.js").start().value }   // expect: ScriptException J1.js: Error: top |     at J1.js:2
+
+// An await at its top level: run on once what it waits for has come; until then what comes after is
+// not there yet. What no code catches is said, and the VM goes on.
+tryIt { vm.compile("const v = await Promise.resolve(3);\nexport const f = () => v;", name = "J1.js").start().call("f") }   // expect: 3
+val waiting = vm.compile("export const g = () => 1;\nconst v = await new Promise(() => {});\nexport const f = () => v;", name = "J1.js").start()
+tryIt { waiting.call("g") }   // expect: 1
+tryIt { waiting.call("f") }   // expect: ScriptException J1.js: ReferenceError: Cannot access 'f' before initialization
+val rejecting = vm.compile("export const g = () => 1;\nPromise.reject(new Error('later'));\n", name = "J1.js").start()
+tryIt { [rejecting.call("g"), rejecting.call("g"), vm.isRunning] }
+// expect: out: Uncaught Error: later
+// expect: out:     at J1.js:2
+// expect: [1, 1, true]
+
+// Stepped (onStep), its variables with it.
+val steps : List<string> = []
+val stepped = vm.compile("import { k } from 'J2';\nlet a = 1;\nexport function f(x) {\n  let y = x + a;\n  return y;\n}\na = f(2) + k;\n", name = "J1.js", sources = given,
+                         onStep = { s -> steps.add("${s.line} ${s.depth} ${s.variables().join(", ")}"); true }).start()
+println(stepped.call("f", [5]), steps.join("; "))
+// expect: 12 1 0 ; 2 0 ; 3 0 a = 1; 7 0 a = 1; 4 1 x = 2, a = 1; 5 1 x = 2, y = 3, a = 1; 4 1 x = 5, a = 7; 5 1 x = 5, y = 12, a = 7
+
+// Files of the disk, in the script's folder: a safe script's too, but no JSON and nothing outside it.
+val dir = FilePath.createTempDirectory("lykmod")
+FilePath(dir, "greet.mjs").writeText("import { M } from './sub.mjs';\nexport const greet = n => 'hi ' + n + M;\n")
+FilePath(dir, "sub.mjs").writeText("import { z } from 'H';\nexport const M = '!' + z;\n")
+FilePath(dir, "js.mjs").writeText("import x from './d.json' with { type: 'json' };\nexport const M = x;\n")
+FilePath(dir, "d.json").writeText("[1]")
+tryIt { vm.compile("import { greet } from './greet.mjs';\nexport const f = () => greet('you');", name = "J1.mjs", folder = dir, modules = {"H": {"z": 1}}).start().call("f") }   // expect: hi you!1
+val json = "import { M } from './js.mjs';\nexport const f = () => M;"
+tryIt { vm.compile(json, name = "J1.mjs", folder = dir).start().call("f") }   // expect: ScriptException J1.mjs: Error: A safe script imports no JSON file, './d.json'
+tryIt { Script.compile(json, name = "J1.mjs", folder = dir, trusted = true).start().call("f") }   // expect: [1]
+
+// What a safe script's host does not give it, it cannot import: a file outside its folder (named as
+// it may be), a module by a bare name, whether import or import() asks. (Compiler.compile's code is
+// the program's own, always trusted.)
+val outside = FilePath.createTempDirectory("lykout")
+FilePath(outside, "secret.mjs").writeText("export const k = 'secret';")
+FilePath(outside, "secret.ww").writeText("val k = 1\n")
+FilePath(outside, "secret.json").writeText("[1]")
+val at = outside.toString().replace("\\", "/")
+fun safe(where : string, source : string) : any? {
+  if (where == "Script") { return Script.compile(source, name = "J1.mjs", folder = dir, sources = given, modules = {"M": {"z": 1}}).start().call("f") }
+  return shared.compile(source, name = "J1.mjs", folder = dir, sources = given, modules = {"M": {"z": 1}}).start().call("f")
+}
+for (where in ["Script", "ScriptVM"]) {
+  var refused = 0
+  val asked = ["$at/secret.mjs", "file:///$at/secret.mjs", "../${outside.name}/secret.mjs", "../${outside.name}/secret.ww", "$at/secret.ww", "S9", "N", "fs", "node:fs", "./sub/J2.mjs"]
+  for (name in asked) {
+    for (source in ["import { k } from '$name';\nexport const f = () => k;", "export const f = async () => (await import('$name')).k;",
+                    "export const f = async () => { const n = '$name'; return (await import(n)).k; };"]) {
+      try { println("reached", where, name, safe(where, source)) } catch (e : ScriptError) { refused += 1 } catch (e : ScriptException) { refused += 1 }
+    }
+  }
+  try { println("reached", where, safe(where, "import k from '../${outside.name}/secret.json' with { type: 'json' };\nexport const f = () => k;")) } catch (e : ScriptException) { refused += 1 }
+  try { println("reached", where, safe(where, "export const f = async () => (await import('$at/secret.json', { with: { type: 'json' } })).default;")) } catch (e : ScriptException) { refused += 1 }
+  println(where, refused, "of", asked.size * 3 + 2, safe(where, "import { k } from 'J2';\nimport { z } from 'M';\nexport const f = () => k + z;"))
+}
+// expect: Script 32 of 32 5
+// expect: ScriptVM 32 of 32 5
+outside.deleteRecursively()
+
+// Two scripts of one ScriptVM keep each its own api, a script or a module, but one that names
+// something else so. (Two scripts' functions of one name are one, as a page's are.)
+for (source in ["function NAME() { return api.name() + typeof api; }", "export const NAME = () => api.name() + typeof api;"]) {
+  val one = vm.compile(source.replace("NAME", "one"), name = "one.js", api = NamedApi#).start(api = Named("one"))
+  val two = vm.compile(source.replace("NAME", "two"), name = "two.js", api = NamedApi#).start(api = Named("two"))
+  println(one.call("one"), two.call("two"), one.call("one"))
+}
+// expect: oneobject twoobject oneobject
+// expect: oneobject twoobject oneobject
+for (source in ["function f() { return api; }\nvar api = 5;", "const api = 5;\nexport const f = () => api;", "export let api = 5;\nexport const f = () => api;",
+                "import { k as api } from 'J2';\nexport const f = () => api + 1;", "export function f() { return api(); }\nfunction api() { return 5; }"]) {
+  tryIt { vm.compile(source, name = "own.js", api = NamedApi#, sources = given).start(api = Named("one")).call("f") }   // expect: 5
+}
+// expect: 5
+// expect: 5
+// expect: 5
+// expect: 5
+vm.stop()
+shared.stop()
+dir.deleteRecursively()

@@ -589,12 +589,26 @@ bool carriedFolder(const std::string& path) {
 }  // namespace
 
 // The files a script's host gave it (CompilerSession::providedSources, the Snippy plan's part 5.4,
-// step 4): set while it compiles, on the thread compiling it; found by name in its folder.
+// step 4): set while it compiles, on the thread compiling it; found by name in its folder. To the
+// compiler each is a file of a folder made up for this compile, in the script's own: a ScriptVM's
+// next script may give another text by the same name, and one given the same has it run anew
+// (2026-12-23: it was given the first script's).
 namespace {
 thread_local const std::unordered_map<std::string, std::string>* provided = nullptr;
+thread_local int providedNumber = 0;  // which of the session's compiles they were given
 std::string& providedFolder() {  // (made on first use: section_compiler.h)
     thread_local std::string folder;
     return folder;
+}
+const char kProvidedStart[] = "<sources ";  // (no file's name on Windows, no one's elsewhere)
+bool madeUpFolder(const fs::path& folder) {
+    return folder.filename().string().rfind(kProvidedStart, 0) == 0;
+}
+// The path a file the host gave is shown by, or the folder it stands in: that of the script.
+fs::path outOfMadeUp(const fs::path& path) {
+    if (madeUpFolder(path)) return path.parent_path();
+    if (madeUpFolder(path.parent_path())) return path.parent_path().parent_path() / path.filename();
+    return path;
 }
 // A folder as one form of it: normal, with no separator at its end ("/a/b/." and "/a/b" alike).
 fs::path folderForm(fs::path p) {
@@ -604,7 +618,7 @@ fs::path folderForm(fs::path p) {
 }
 const std::string* providedFile(const fs::path& path) {
     if (provided == nullptr || provided->empty()) return nullptr;
-    if (folderForm(path.parent_path()) != folderForm(fs::path(providedFolder()))) return nullptr;
+    if (folderForm(outOfMadeUp(path).parent_path()) != folderForm(fs::path(providedFolder()))) return nullptr;
     auto found = provided->find(path.filename().string());
     return found == provided->end() ? nullptr : &found->second;
 }
@@ -616,14 +630,17 @@ const std::string* providedFile(const fs::path& path) {
 struct ProvidedHere {
     const std::unordered_map<std::string, std::string>* given;
     std::string folder;
-    ProvidedHere() : given(provided), folder(providedFolder()) {}
+    int number;
+    ProvidedHere() : given(provided), folder(providedFolder()), number(providedNumber) {}
     void takeOn() const {
         provided = given;
+        providedNumber = number;
         providedFolder() = folder;
     }
 };
 
 std::string providedNames();  // for Snippy's translator: the names of the files the host gave
+std::string lykosGiven(bool limited);  // for Lykos's: their folder and names
 
 bool readFile(const std::string& path, std::string& out) {
     if (const std::string* given = providedFile(fs::path(path))) {
@@ -646,7 +663,7 @@ public:
         : session_(session), file_(std::move(file)), directory_(std::move(directory)), ns_(ns), fileKey_(std::move(fileKey)), homeFile_(fileKey_) {
         // Under the debugger its functions say the whole path of their file, as an editor's
         // breakpoints do: a name alone may be another folder's file's too.
-        if (debugging && !fileKey_.empty() && fileKey_[0] != '<') file_ = fileKey_;
+        if (debugging && !fileKey_.empty() && fileKey_[0] != '<') file_ = outOfMadeUp(fs::path(fileKey_)).string();
         session_.fileNames_[fileKey_] = file_;
     }
 
@@ -9544,7 +9561,9 @@ static const Listing* listingFor(const fs::path& path) {
 static fs::path canonicalPath(const fs::path& path, std::error_code& ec) {
     if (providedFile(path) != nullptr) {
         ec.clear();
-        return path.lexically_normal();  // a file the host gave: its name in the script's folder
+        // A file the host gave: its name in the folder made up for this compile's.
+        const fs::path at = outOfMadeUp(path.lexically_normal());
+        return at.parent_path() / (kProvidedStart + std::to_string(providedNumber) + ">") / at.filename();
     }
     if (carried != nullptr && path.is_absolute() && (carriedFile(path.string()) != nullptr || carriedFolder(path.string()))) {
         ec.clear();
@@ -10688,7 +10707,8 @@ std::vector<StmtPtr>* CompilerSession::parseFile(const std::string& key, const s
         // may not be there where the program runs (2026-12-11: a module with eval, built, then run
         // without its sources: "not the one running", its imports translated as missing).
     } else if (isLykosPath(path)) {
-        source = translateLykos(path, name, source, key == mainKey_);
+        const std::string shown = outOfMadeUp(fs::path(path)).string();
+        source = translateLykos(shown, name, source, key == mainKey_, lykosGiven(importsLimited));
         rawSources_.back().text = source;
         if (!lykosTranslatorRead_) {
             lykosTranslatorRead_ = true;
@@ -10700,7 +10720,7 @@ std::vector<StmtPtr>* CompilerSession::parseFile(const std::string& key, const s
             }
         }
     } else if (isSnippyPath(path)) {
-        source = translateSnippy(path, name, source, key == mainKey_, false, providedNames());
+        source = translateSnippy(outOfMadeUp(fs::path(path)).string(), name, source, key == mainKey_, false, providedNames());
         // What it was made into depends on the translator too: its files count as read, so that a
         // program kept in the cache is made again when the translator has changed.
         if (!snippyTranslatorRead_) {
@@ -10744,8 +10764,10 @@ bool CompilerSession::importAllowed(const std::string& found) const {
     return false;
 }
 
-bool CompilerSession::findImport(const std::string& path, const std::string& fromDirectory, const std::string& file,
+bool CompilerSession::findImport(const std::string& path, const std::string& directory, const std::string& file,
                                  std::string& found, bool& folder) const {
+    // (A file the host gave imports as one of the script's folder.)
+    const std::string fromDirectory = outOfMadeUp(fs::path(directory)).string();
     std::vector<fs::path> places;
     places.push_back(fs::path(fromDirectory));
     for (const std::string& library : libraryPaths) places.push_back(fs::path(library));
@@ -10827,7 +10849,8 @@ static void namedIn(const fs::path& place, const std::vector<fs::path::string_ty
 // as findImport has it), and a library found again in a later library folder is the same library
 // (a lib folder beside ww.exe is how ww's own is replaced). Paths in quotes that are not plain
 // names (../shared/util) are not looked at.
-std::string CompilerSession::importClash(const std::string& path, const std::string& fromDirectory, const std::string& file) const {
+std::string CompilerSession::importClash(const std::string& path, const std::string& directory, const std::string& file) const {
+    const std::string fromDirectory = outOfMadeUp(fs::path(directory)).string();
     std::vector<fs::path::string_type> parts;
     for (const fs::path& part : fs::path(path)) {
         const std::string text = part.string();
@@ -10956,6 +10979,19 @@ void CompilerSession::gather(const std::string& key, const std::string& name, co
                 gather(fileKey, canonical.filename().string(), parent, *parsed, imported, false);
         }
         checker->addImport(key, s.alias, s.all, imported, &s, s.path, s.picked);
+    }
+}
+
+// A script's unit gathered. Where something it imports cannot be, what had been handed to the
+// checker is taken back: a ScriptVM's compiler goes on to its next script, whose errors were the
+// failed one's (2026-12-23).
+void CompilerSession::gatherScript(const std::string& key, const std::string& name, const std::string& directory,
+                                   const std::vector<StmtPtr>& statements, Namespace* ns) {
+    try {
+        gather(key, name, directory, statements, ns, false);
+    } catch (...) {
+        for (const std::string& taken : checker->forgetUnchecked()) gathered_.erase(taken);
+        throw;
     }
 }
 
@@ -11366,16 +11402,19 @@ const CompilerSession::ScriptContract& CompilerSession::useContract(const std::s
 struct UsingProvided {
     const std::unordered_map<std::string, std::string>* before;
     std::string folderBefore;
+    int numberBefore;
     const std::vector<std::string>& libraries;
-    UsingProvided(const std::unordered_map<std::string, std::string>& sources, const std::string& folder,
+    UsingProvided(const std::unordered_map<std::string, std::string>& sources, const std::string& folder, int number,
                   const std::vector<std::string>& libraries)
-        : before(provided), folderBefore(providedFolder()), libraries(libraries) {
+        : before(provided), folderBefore(providedFolder()), numberBefore(providedNumber), libraries(libraries) {
         provided = &sources;
+        providedNumber = number;
         providedFolder() = folder;
         forgetPathsBut(libraries);
     }
     ~UsingProvided() {
         provided = before;
+        providedNumber = numberBefore;
         providedFolder() = folderBefore;
         forgetPathsBut(libraries);
     }
@@ -11448,6 +11487,16 @@ std::string providedNames() {
     return out;
 }
 
+// For Lykos's translator: whether what the code may import is limited (a safe script's), the folder
+// of the files the host gave and their names, a line each; "" where it is not and there are none.
+std::string lykosGiven(bool limited) {
+    if (!limited && (provided == nullptr || provided->empty())) return "";
+    std::string out = std::string(limited ? "limited" : "") + "\n" + (provided == nullptr ? "" : providedFolder());
+    if (provided == nullptr) return out;
+    for (const auto& [file, text] : *provided) out += "\n" + file;
+    return out;
+}
+
 // `import name` of a host's module (CompilerSession::hostModules), in a script's own unit: the
 // object itself under that name (or its alias), `any`, read where the code starts.
 void rewriteHostImports(std::vector<StmtPtr>& statements, const std::unordered_set<std::string>& hostModules, const std::string& unitName) {
@@ -11478,7 +11527,7 @@ int CompilerSession::compileScript(const std::string& source, const std::string&
                                    int language) {
     const bool snippy = language == kLanguageSnippy, lykos = language == kLanguageLykos;
     forgetPaths();
-    UsingProvided providing(providedSources, baseDirectory, libraryPaths);
+    UsingProvided providing(providedSources, baseDirectory, scriptsCompiled_ + 1, libraryPaths);
     // What the script imports (a library, a folder of its own) is put back from the units ww keeps
     // compiled where nothing it was made from has changed, and kept so where compiled here: a
     // library is compiled once, for every script and every program that imports it (D145).
@@ -11500,7 +11549,7 @@ int CompilerSession::compileScript(const std::string& source, const std::string&
         sources_.push_back(std::make_unique<std::vector<StmtPtr>>(parseSource(text, unitName)));
         std::vector<StmtPtr>& statements = *sources_.back();
         if (unitKey == key && language == kLanguageWinterWolf) rewriteHostImports(statements, hostModules, unitName);
-        gather(unitKey, unitName, baseDirectory, statements, ns.get(), false);
+        gatherScript(unitKey, unitName, baseDirectory, statements, ns.get());
         if (unitKey == key) planReuse();
         check();
         if (unitKey == key) settleReuse();
@@ -11537,13 +11586,12 @@ int CompilerSession::compileScript(const std::string& source, const std::string&
             for (const std::string& n : contractNames)
                 if (n.rfind("__", 0) != 0) exposed += (exposed.empty() ? "" : ";") + std::string(n == "api" ? "v:" : "c:") + n;
         }
-        if (lykos && !hostModules.empty()) throw CompileError(name, 1, 1, "a Lykos script takes no modules of the host's yet");
         if (snippy || lykos) {
             const std::string hooks = translatorHooks(hostModules, statementHook, stepHook);
             if (!hooks.empty()) exposed += (exposed.empty() ? "" : ";") + hooks;
         }
         const std::string text = snippy ? translateSnippy(name, name, source, false, true, exposed)
-                                 : lykos ? translateLykosScript(name, source, exposed) : source;
+                                 : lykos ? translateLykosScript((fs::path(baseDirectory) / name).string(), name, source, exposed, lykosGiven(importsLimited)) : source;
         lastValue_ = true;
         hookingUnit_ = (statementHook || stepHook) && language == kLanguageWinterWolf;
         hookingKey_ = key;
@@ -11612,7 +11660,7 @@ int CompilerSession::compileHere(const std::string& source, const std::string& n
     const bool snippy = language == kLanguageSnippy, lykos = language == kLanguageLykos;
     UsingCarried using_(carried_);
     forgetPathsBut(libraryPaths);
-    UsingProvided providing(providedSources, baseDirectory, libraryPaths);
+    UsingProvided providing(providedSources, baseDirectory, scriptsCompiled_ + 1, libraryPaths);
     // Names of its own, however many compiles of the name the program makes.
     const std::string suffix = "#" + std::to_string(++scriptsCompiled_);
     const std::string key = "<here>" + name + suffix;
@@ -11644,7 +11692,7 @@ int CompilerSession::compileHere(const std::string& source, const std::string& n
             for (size_t i = 0; i < imported.size(); i++) statements.insert(statements.begin() + static_cast<long>(i), std::move(imported[i]));
         }
         if (unitKey == key && language == kLanguageWinterWolf) rewriteHostImports(statements, hostModules, unitName);
-        gather(unitKey, unitName, baseDirectory, statements, ns.get(), false);
+        gatherScript(unitKey, unitName, baseDirectory, statements, ns.get());
         check();
         program.modules[static_cast<size_t>(index)] = compileStatements(statements, unitName, baseDirectory, unitKey, false, ns.get());
         checkConstAssignments();
@@ -11669,7 +11717,6 @@ int CompilerSession::compileHere(const std::string& source, const std::string& n
                 for (const StmtPtr& st : *declared)
                     if (st->kind == StmtKind::Class) exposed += (exposed.empty() ? "" : ";") + std::string("c:") + static_cast<const ClassStmt&>(*st).name;
         }
-        if (lykos && !hostModules.empty()) throw CompileError(name, 1, 1, "Lykos code takes no modules of the host's yet");
         if (snippy || lykos) {
             const std::string hooks = translatorHooks(hostModules, statementHook, stepHook);
             if (!hooks.empty()) exposed += (exposed.empty() ? "" : ";") + hooks;
@@ -11681,7 +11728,7 @@ int CompilerSession::compileHere(const std::string& source, const std::string& n
         // source marked as Snippy's for tracebacks ("<string>" + "\x01.py": Runtime/Exc.ww).
         const std::string unitName = snippy && !snippyCodeMode.empty() ? name + "\x01.py" : name;
         const std::string text = snippy ? translateSnippy(name, name, source, false, true, exposed)
-                                 : lykos ? translateLykosScript(name, source, exposed) : source;
+                                 : lykos ? translateLykosScript((fs::path(baseDirectory) / name).string(), name, source, exposed, lykosGiven(importsLimited)) : source;
         lastValue_ = true;
         hookingUnit_ = (statementHook || stepHook) && language == kLanguageWinterWolf;
         hookingKey_ = key;
@@ -11793,7 +11840,10 @@ int CompilerSession::loadModule(const std::string& path, const std::string& disp
         if (reused == 1) return index;
         checkSkipped({key});
         program.modules[static_cast<size_t>(index)] = compileStatements(*statements, name, directory, key, false, ns, reused == 2);
-        if (keepingUnits_) toKeep_.push_back(ToKeep{"file:" + key, {key}, {index}});
+        // (Of a script's given files those of a session's first compile alone: a ScriptVM's go on
+        // for as long as the program compiles more.)
+        if (keepingUnits_ && (providedNumber <= 1 || !madeUpFolder(fs::path(key).parent_path())))
+            toKeep_.push_back(ToKeep{"file:" + key, {key}, {index}});
         compileTimes.unitsCompiled++;
     } catch (...) {
         modules_.erase(key);

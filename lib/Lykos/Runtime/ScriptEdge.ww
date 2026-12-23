@@ -14,6 +14,7 @@
 // reports a script's error, the window's error event, and the page goes on.
 fun jsScriptRun(setUp : () -> unit, run : (any?, any?) -> any?) : any? {
   jsStartRealm()
+  jsUncaughtEnds = false
   try {
     setUp()
     val value = run(null, jsRealm.global)
@@ -26,6 +27,68 @@ fun jsScriptRun(setUp : () -> unit, run : (any?, any?) -> any?) : any? {
     jsScriptJobs()
     return null
   }
+}
+
+// A script that is a module: linked and run, with what it is given set up first. What it throws at
+// its top level fails its start, as a script's does; one that awaits there goes on after its start,
+// and what goes wrong then is said as any error no code caught. It gives no value.
+fun jsScriptModuleRun(setUp : () -> unit, m : JsModuleRecord) : any? {
+  jsStartRealm()
+  jsUncaughtEnds = false
+  try {
+    setUp()
+    jsModuleLink(m)
+    val p = jsModuleEvaluate(m) as JsPromise
+    // (Its failure is this start's, not one that no one handles.)
+    jsPerformThen(p, null, { e : any? -> jsUndefined }, null)
+    jsScriptJobs()
+    if (p.state == 2) { throw JsThrown(p.result) }
+    if (p.state == 0) {
+      jsPerformThen(p, null, { e : any? ->
+        jsReportUncaught(e)
+        jsUndefined
+      }, null)
+    }
+    return null
+  } catch (t : Throwable) {
+    val hook = jsUncaughtHook
+    if (hook === null) { throw jsScriptFailure(t) }
+    hook!!(jsCaught(t))
+    jsScriptJobs()
+    return null
+  }
+}
+
+// What a module script exports as `name`, called with `args` (a class made an object of), as
+// jsScriptCall calls a script's function.
+fun jsScriptModuleCall(m : JsModuleRecord, name : string, args : view List<any?>) : any? {
+  try {
+    val found = jsResolveExport(m, name, [])
+    val f = found === null or found === jsAmbiguous ? jsUndefined : jsBindingGetter(found!!)()
+    if (f === jsUninit) { jsThrowReference("Cannot access '" + name + "' before initialization") }
+    val given : List<any?> = []
+    for a in args { given.add(jsFromWinterWolf(a)) }
+    val construct = f is JsFunc and ((f as JsFunc).kind == jsKindClass or (f as JsFunc).kind == jsKindDerived)
+    return jsScriptAnswer(construct ? jsNew(f, given, name) : jsCall(f, jsUndefined, given))
+  } catch (t : Throwable) {
+    throw jsScriptFailure(t)
+  }
+}
+
+// What a call gives its host, once the jobs it queued have run: a promise settled by then is what
+// it settled to (its rejection thrown), any other value itself.
+fun jsScriptAnswer(value : any?) : any? {
+  if (value is JsPromise) {
+    val p = value as JsPromise
+    // (Its rejection is this call's, not one that no one handles.)
+    jsPerformThen(p, null, { e : any? -> jsUndefined }, null)
+    jsScriptJobs()
+    if (p.state == 2) { throw JsThrown(p.result) }
+    if (p.state == 1) { return jsToWinterWolf(p.result) }
+    return null
+  }
+  jsScriptJobs()
+  return jsToWinterWolf(value)
 }
 
 // The jobs the script's code queued (its promises' reactions), run before the host goes on, as a
@@ -42,9 +105,7 @@ fun jsScriptCall(name : string, args : view List<any?>, construct : bool = false
     val f = jsGlobalGet(name)
     val given : List<any?> = []
     for a in args { given.add(jsFromWinterWolf(a)) }
-    val value = construct ? jsNew(f, given, name) : jsCall(f, jsUndefined, given)
-    jsScriptJobs()
-    return jsToWinterWolf(value)
+    return jsScriptAnswer(construct ? jsNew(f, given, name) : jsCall(f, jsUndefined, given))
   } catch (t : Throwable) {
     throw jsScriptFailure(t)
   }
