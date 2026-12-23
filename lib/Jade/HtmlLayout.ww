@@ -119,9 +119,15 @@ internal class HtmlVoice(val font : Font, val color : Color, val node : HtmlText
                          val hoverBg : Color? = null, val hoverGroup : int = 0, val tracking : int = 0, val lineHeight : int = 0, val rise : int = 0,
                          val deco : HtmlDeco? = null, val hidden : bool = false, val isBreak : bool = false)
 
+// Whether white space waits between the last run and the next, across elements: the text it is in,
+// whose font it is as wide as, or null for none. Of several in a row the first is kept, as CSS has it.
+internal class HtmlSpace(var by : HtmlVoice? = null)
+
 // A word, or a stretch of text kept whole, placed on a line. `node` is the text it is from and
-// `startInNode` where in it.
-internal class HtmlRun(val text : string, var x : int, val by : HtmlVoice, val startInNode : int = 0, val spaceBefore : bool = true, val atom : HtmlAtom? = null) {
+// `startInNode` where in it; `spaceBy`, whose the space before it is, where there is one.
+internal class HtmlRun(val text : string, var x : int, val by : HtmlVoice, val startInNode : int = 0, val spaceBy : HtmlVoice? = null, val atom : HtmlAtom? = null) {
+  val spaceBefore : bool
+    get() => spaceBy != null
   val font : Font
     get() => by.font
   val color : Color
@@ -152,7 +158,7 @@ internal class HtmlRun(val text : string, var x : int, val by : HtmlVoice, val s
     get() => own ?: by.deco
     set(value) { own = value }
   fun copy() : HtmlRun {
-    val r = HtmlRun(text, x, by, startInNode, spaceBefore, atom)
+    val r = HtmlRun(text, x, by, startInNode, spaceBy, atom)
     r.own = own
     r.textWidth = textWidth
     r.lead = lead
@@ -1880,7 +1886,7 @@ internal class HtmlLayout {
       val runs : List<HtmlRun> = []
       val asked = counted
       val nodes = inline.toList()
-      collectRuns(nodes, ce, st, runs, [false], null, null, null, null, 0)
+      collectRuns(nodes, ce, st, runs, HtmlSpace(), null, null, null, null, 0)
       // Kept for when they are laid in lines, in this same layout; but what counts, and what ::before and ::after say, is to be made there.
       if (counted == asked and !el.tag.startsWith("::")) { collected[nodes[0]] = HtmlCollected(nodes, st, runs) }
       inline.clear()
@@ -1943,7 +1949,7 @@ internal class HtmlLayout {
           word = runWidth(r)
           full = word
         }
-        line += full + (begun and r.spaceBefore ? metrics(r.font).charWidth(' ') + wordSpacing : 0)
+        line += full + (begun and r.spaceBefore ? spaceWidth(r) + wordSpacing : 0)
         begun = true
         if (wrap) { least = Math.max(least, word) }
       }
@@ -2322,7 +2328,7 @@ internal class HtmlLayout {
     val had = link.href == null and link.hoverColor == null and link.hoverBg == null and link.group == 0 ? collected.remove(nodes[0]) : null
     if (had != null and had!!.style === style and had!!.nodes.size == nodes.size and had!!.nodes.last() === nodes.last()) {
       runs = had!!.runs
-    } else { collectRuns(nodes, parent, style, runs, [false], null, link.href, link.hoverColor, link.hoverBg, link.group) }
+    } else { collectRuns(nodes, parent, style, runs, HtmlSpace(), null, link.href, link.hoverColor, link.hoverBg, link.group) }
     while (runs.isNotEmpty() and runs.last().isBreak) { runs.removeAt(runs.size - 1) }    // a <br> that ends a block adds no line
     if (runs.isEmpty()) { return y }
     val u = units(style)
@@ -2468,7 +2474,7 @@ internal class HtmlLayout {
       }
       if (a != null) { withLink(a!!.link) { sizeAtom(a!!, width, cbH) } }
       val w = runWidth(r)
-      val space = cur.isNotEmpty() and r.spaceBefore ? metrics(r.font).charWidth(' ') + wordSpacing : 0
+      val space = cur.isNotEmpty() and r.spaceBefore ? spaceWidth(r) + wordSpacing : 0
       if (wrap and cur.isNotEmpty() and cx + space + w > lineX + lineW) { endLine(false, false) } else { cx += space }
       // Beside floats with too little room for what comes next: down past them, to where there is more.
       while (wrap and cur.isEmpty() and cx + w > lineX + lineW and lineW < width) {
@@ -2511,6 +2517,8 @@ internal class HtmlLayout {
     r.textWidth = w
     return w
   }
+  // The space before it: a character of the text it is in, tracked as that is.
+  private fun spaceWidth(r : HtmlRun) : int => metrics(r.spaceBy!!.font).charWidth(' ') + r.spaceBy!!.tracking
   // Where its first character is: past the room its inline boxes open with.
   fun textX(r : HtmlRun) : int => r.x + r.lead
 
@@ -2529,8 +2537,7 @@ internal class HtmlLayout {
 
   // ---- Runs ----
 
-  // `space[0]`: whether white space waits between the last run and the next, across elements.
-  private fun collectRuns(nodes : view List<HtmlNode>, parent : CssElement, parentStyle : HtmlStyle, runs : List<HtmlRun>, space : List<bool>,
+  private fun collectRuns(nodes : view List<HtmlNode>, parent : CssElement, parentStyle : HtmlStyle, runs : List<HtmlRun>, space : HtmlSpace,
                           deco : HtmlDeco?, href : string?, hoverColor : Color?, hoverBg : Color?, group : int) {
     val kids = elementsOf(nodes)
     for (n in nodes) {
@@ -2542,7 +2549,7 @@ internal class HtmlLayout {
       val e = n as HtmlElement
       if (e.tag == "br") {
         runs.add(breakRun)
-        space[0] = false
+        space.by = null
         continue
       }
       if (e.tag == "rt" or e.tag == "rp") { continue }              // a ruby's annotation: its ruby reads it
@@ -2558,9 +2565,9 @@ internal class HtmlLayout {
         val f = lookOf(parentStyle).font
         // A picture on the line is a word of the text it stands in, where that has a character for it.
         val word = drawn and kind == "line" and !e.children.isEmpty() and e.children[0] is HtmlText ? e.children[0] as HtmlText : null
-        runs.add(HtmlRun(word?.text ?: "", 0, HtmlVoice(f, htmlDefaultInk, word, deco = kind == "line" ? deco : null), spaceBefore = kind == "line" and space[0],
+        runs.add(HtmlRun(word?.text ?: "", 0, HtmlVoice(f, htmlDefaultInk, word, deco = kind == "line" ? deco : null), spaceBy = kind == "line" ? space.by : null,
                          atom = HtmlAtom(HtmlItem(e, ce, st), parentStyle, kind, HtmlLink(href, hoverColor, hoverBg, group))))
-        if (kind == "line" or kind == "block") { space[0] = false }
+        if (kind == "line" or kind == "block") { space.by = null }
         continue
       }
       val linkHref = e.tag == "a" ? e.attributes["href"] ?: href : href
@@ -2607,11 +2614,11 @@ internal class HtmlLayout {
         }
         if (first == null) {                                  // nothing in it: its edges stand on the line by themselves
           val look = lookOf(st)
-          first = HtmlRun("", 0, HtmlVoice(look.font, look.color, null, linkHref, hc, hb, g, 0, look.lineHeight, look.rise, d, look.hidden), 0, space[0])
+          first = HtmlRun("", 0, HtmlVoice(look.font, look.color, null, linkHref, hc, hb, g, 0, look.lineHeight, look.rise, d, look.hidden), 0, space.by)
           first!!.textWidth = 0
           last = first
           runs.add(first!!)
-          space[0] = false
+          space.by = null
         }
         if (first != null) {
           first!!.opens = first!!.opens + box!!
@@ -2759,7 +2766,7 @@ internal class HtmlLayout {
   }
 
   // A text as runs: its words, or where white-space keeps them, its lines with their spacing.
-  private fun textRuns(n : HtmlText, style : HtmlStyle, runs : List<HtmlRun>, space : List<bool>, deco : HtmlDeco?, href : string?,
+  private fun textRuns(n : HtmlText, style : HtmlStyle, runs : List<HtmlRun>, space : HtmlSpace, deco : HtmlDeco?, href : string?,
                        hc : Color?, hb : Color?, group : int) {
     val look = lookOf(style)
     val d = look.shadows.isEmpty() and look.emphasis == null ? deco
@@ -2769,9 +2776,9 @@ internal class HtmlLayout {
     // as the letters stand in it. A transformed or tracked word is measured by itself.
     var offsets : List<int>? = null
     val voice = HtmlVoice(look.font, look.color, n, href, hc, hb, group, look.tracking, look.lineHeight, look.rise, d, look.hidden)
-    fun run(word : string, start : int, spaceBefore : bool) : HtmlRun {
+    fun run(word : string, start : int, spaceBy : HtmlVoice?) : HtmlRun {
       val shown = shownAs(word, look.transform)
-      val r = HtmlRun(shown, 0, voice, start, spaceBefore)
+      val r = HtmlRun(shown, 0, voice, start, spaceBy)
       if (look.tracking == 0 and shown == word) {
         if (offsets == null) { offsets = metrics(look.font).line(text).offsets() }
         val o = offsets!!
@@ -2787,9 +2794,9 @@ internal class HtmlLayout {
       for (i in 0 ..< parts.size) {
         if (i > 0) {
           runs.add(breakRun)
-          space[0] = false
+          space.by = null
         }
-        if (parts[i] != "" or (isEdited(n) and (i < parts.size - 1 or isTyped(n)))) { runs.add(run(parts[i], off, false)) }
+        if (parts[i] != "" or (isEdited(n) and (i < parts.size - 1 or isTyped(n)))) { runs.add(run(parts[i], off, null)) }
         off += parts[i].size + 1
       }
       return
@@ -2800,23 +2807,23 @@ internal class HtmlLayout {
       for (i in 0 ..< parts.size) {
         if (i > 0) {
           runs.add(breakRun)
-          space[0] = false
+          space.by = null
         }
-        words(parts[i], off, space) { word, start, sp -> runs.add(run(word, start, sp)) }
+        words(parts[i], off, space, voice) { word, start, sp -> runs.add(run(word, start, sp)) }
         off += parts[i].size + 1
       }
       return
     }
     val m = measured(n, look)
     for (i in 0 ..< m.words.size) {
-      val r = HtmlRun(m.words[i], 0, voice, m.starts[i], i > 0 or space[0] or m.starts[i] > 0)
+      val r = HtmlRun(m.words[i], 0, voice, m.starts[i], i > 0 ? voice : space.by ?: (m.starts[i] > 0 ? voice : null))
       r.textWidth = m.wide[i]
       runs.add(r)
     }
     if (m.words.isEmpty()) {
-      if (text != "") { space[0] = true }
-      if (isTyped(n)) { runs.add(run("", 0, false)) }
-    } else { space[0] = breaksLine(text[text.size - 1]) }
+      if (text != "") { space.by = space.by ?: voice }
+      if (isTyped(n)) { runs.add(run("", 0, null)) }
+    } else { space.by = breaksLine(text[text.size - 1]) ? voice : null }
   }
 
   // Its words, found and measured once for all the times the page is laid out.
@@ -2850,23 +2857,23 @@ internal class HtmlLayout {
     return m
   }
 
-  // `text` split at its white space, each word given to `emit` with where it begins and whether space
-  // came before it. A no-break space is no place to break: it stays in the word it joins.
-  private fun words(text : string, base : int, space : List<bool>, emit : (string, int, bool) -> unit) {
+  // `text` split at its white space, each word given to `emit` with where it begins and whose the space
+  // before it is. A no-break space is no place to break: it stays in the word it joins.
+  private fun words(text : string, base : int, space : HtmlSpace, voice : HtmlVoice, emit : (string, int, HtmlVoice?) -> unit) {
     var i = 0
-    var sp = space[0]
+    var sp = space.by
     while (i < text.size) {
       if (breaksLine(text[i])) {
-        sp = true
+        sp = sp ?: voice
         i += 1
         continue
       }
       val start = i
       while (i < text.size and !breaksLine(text[i])) { i += 1 }
       emit(text[start ..< i], base + start, sp)
-      sp = false
+      sp = null
     }
-    space[0] = sp
+    space.by = sp
   }
 
   // A word as text-transform shows it. capitalize: the first letter of each word, past any punctuation

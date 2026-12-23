@@ -166,7 +166,8 @@ window.handle.snapshot()                         // the window's picture, as an 
 
 **Driving a program.** A `Driver` (`lib\Jade\Drive.ww`) does that for a whole program, as a
 user would: its windows are hidden, and it finds a component by the text it shows, its id, or
-its kind and place, clicks it, types, presses keys, lists what a window holds, and saves the
+its kind and place, clicks it (in the middle of what shows of it: one
+scrolled out of view cannot be clicked), types, presses keys, lists what a window holds, and saves the
 window's picture. `ww drive` runs any program under one, its steps in a file or after `-e`:
 
 ```
@@ -412,7 +413,7 @@ Window(root, "Settings", 420, 220).show()
 | `grid { }` | rows and cells, described above |
 
 `Dialogs` has the dialogs that ask for text, a choice, an image or a form (the file dialogs are in `Chrome.ww`); `screen(content, menuBar)` puts
-menus above a window's content. `examples/launcher.ww` shows nearly all of it in one window, and
+menus above a window's content. `examples/launcher.ww` shows a view of every kind in one window, and
 `examples/dialog_showcase.ww` every dialog.
 
 ### Code
@@ -669,7 +670,8 @@ Window(Component(view), "A page", 480, 360).show()
 ```
 
 `HtmlView` lays its page out at the width it is given: blocks top to bottom, the margins between them
-collapsing as CSS has them, and the words in lines, broken where a word no longer fits, with `text-align`,
+collapsing as CSS has them, and the words in lines, broken where a word no longer fits, a space between
+two words as wide as the text it is written in has it, with `text-align`,
 `text-indent`, `line-height`, `white-space`, `letter-spacing` and `word-spacing`. Inline elements keep
 their backgrounds, borders and padding round their words; lines under, through and over text, shadows,
 emphasis marks and ruby are drawn; list items have their markers, numbered from `<ol start>` and an
@@ -677,7 +679,7 @@ item's `value`, and `::before` and `::after` their content, with counters that b
 list. A box draws its shadow, background, gradient, borders (rounded, dashed, dotted, double and carved)
 and outline. `:hover` holds for every element the pointer is in, and a link lights up whole; a click on a
 link (or on a block link's padding) calls `onLinkClick` with its `href`, and the pointer over one is a
-hand. `viewportWidth` is the width `@media` asks about, the window's; `targetId` the element `:target`
+hand. `onElementClick` is told the element of every click first, and stops the link by giving `true`. `viewportWidth` is the width `@media` asks about, the window's; `targetId` the element `:target`
 holds for; `ancestors` the elements round the view in its page, which its root matches and takes its style
 through. A view can be given a tree already read and a sheet already read, `HtmlView(tree, sheet)`, as the
 views of one page share theirs, and a tree whose root is an `Html.fragment` lays its children out as if

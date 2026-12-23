@@ -1,0 +1,446 @@
+// needs windows: it paints on the graphics card
+// What several of Jade's views have to do with one another and with the window they are in, which waited until all of
+// them were there: where the caret is told of and the anchor it is in, the pointer over a link and over a sheet,
+// what asks for a layout and what stops asking for frames, a rule under words, what is picked in the formula bar shown
+// in its cell, the elements round a view, and a box shown as it was measured. (JadeUI: CaretParagraphTest, CursorTest,
+// ContentResizeLayoutTest, IdleRepaintTest, UnderlineRunTest, FxMirrorSelectionTest, PageAncestorsTest,
+// MeasureReuseTest, PlacedTextSliceTest and what was left of ElementGeometryTest, with their names. Its GlViewTest, HostProvidersTest and SwingBridgeTest are of
+// parts Jade has none of.) Then the spaces between words of two fonts.
+import Jade.*
+
+val failed = []
+var checks = 0
+fun same(what : string, got : any?, want : any?) {
+  checks += 1
+  if (!(got == want)) { failed.add("$what: got $got, wanted $want") }
+}
+fun yes(what : string, condition : bool) {
+  checks += 1
+  if (!condition) { failed.add(what) }
+}
+fun texts(ops : List<DrawOp>) : List<DrawOp.Text> => ops.filter { it is DrawOp.Text }.map { it as DrawOp.Text }
+fun rects(ops : List<DrawOp>) : List<DrawOp.Rect> => ops.filter { it is DrawOp.Rect }.map { it as DrawOp.Rect }
+fun prose(html : string, w : int = 600, h : int = 400) : ProseView {
+  val v = ProseView(html)
+  val c = Component(v)
+  c.record(w, h)
+  return v
+}
+
+// ---- CaretParagraphTest ----
+
+// movingTheCaretFires, movingItNowhereDoesNotFire, selectingFiresToo
+fun theCaretIsToldOf() {
+  val v = prose("<h2 id=\"a\">Title</h2><p>alpha bravo</p>")
+  var moves = 0
+  v.onCaretMove = { moves += 1 }
+  v.caretTo(3)
+  same("told once of a move", moves, 1)
+  v.caretTo(3)
+  same("not told of a move to where it is", moves, 1)
+  v.select(6, 11)
+  yes("told as a selection moves it", moves > 1)
+}
+theCaretIsToldOf()
+
+// theParagraphStyleAtTheCaretIsReported, theEndOfAParagraphStillBelongsToIt,
+// theNextParagraphIsReportedOnceTheCaretIsInIt
+fun theParagraphAtTheCaretIsReported() {
+  val v = prose("<h2 id=\"intro\">Title</h2><p>Body</p>")
+  for (at in [2, 5, 7]) {                            // in the heading, at its end, in the paragraph after it
+    v.caretTo(at)
+    same("the heading at $at", v.caretParaStyle().heading, at < 6 ? 2 : 0)
+    same("the anchor at $at", v.caretParaStyle().id, at < 6 ? "intro" : null)
+  }
+}
+theParagraphAtTheCaretIsReported()
+
+// theCaretsParagraphIdCanBeSet, settingItFiresOnChangeSoTheHostCanGoDirty,
+// aBlankIdClearsItRatherThanStoringAnEmptyAttribute, itOnlyTouchesTheParagraphTheCaretIsIn
+fun theAnchorAtTheCaretCanBeSet() {
+  val v = prose("<h2>One</h2><h2>Two</h2>")
+  var changed = 0
+  v.onChange = { changed += 1 }
+  v.caretTo(5)
+  v.setCaretParaId("intro")
+  same("set", v.caretParaStyle().id, "intro")
+  yes("and written", v.toHtml().contains("id=\"intro\""))
+  same("told of once", changed, 1)
+  v.caretTo(1)
+  same("the paragraph before is left alone", v.caretParaStyle().id, null)
+  v.caretTo(5)
+  v.setCaretParaId("  ")
+  same("a blank one takes it away", v.caretParaStyle().id, null)
+  yes("and writes none", !v.toHtml().contains("id="))
+}
+theAnchorAtTheCaretCanBeSet()
+println("CaretParagraphTest:", checks, "checks,", failed)      // expect: CaretParagraphTest: 15 checks, []
+
+// ---- CursorTest ----
+
+// handOverALinkOnlyWhileCtrlIsHeld: read where the words are drawn, as a mouse would be over them
+fun handOverALinkOnlyWhileCtrlIsHeld() {
+  val v = ProseView("<p>go <a href=\"#x\">here</a> now</p>")
+  val ops = texts(Component(v).record(400, 200))
+  val link = ops.first { it.text == "here" }
+  val plain = ops.first { it.text == "go" }
+  fun over(t : DrawOp.Text) : CursorKind => v.cursorAt(t.x.toInt() + 2, t.y.toInt() - 4)
+  try {
+    Jade.shortcutDown = false
+    same("a link is text to edit", over(link), CursorKind.text)
+    Jade.shortcutDown = true
+    same("and with Ctrl held, one to follow", over(link), CursorKind.hand)
+    same("plain text is text either way", over(plain), CursorKind.text)
+  } finally { Jade.shortcutDown = false }
+}
+handOverALinkOnlyWhileCtrlIsHeld()
+
+// arrowOverTheWholeGridNotAnIBeam
+fun arrowOverTheWholeGridNotAnIBeam() {
+  val sheet = SheetView(5, 4)
+  Component(sheet).record(500, 200)
+  same("the arrow over the corner", sheet.cursorAt(4, 4), CursorKind.default)
+  same("and over a cell", sheet.cursorAt(200, 120), CursorKind.default)
+}
+arrowOverTheWholeGridNotAnIBeam()
+
+// hoverEventIsIgnoredByPlainWidgets
+fun hoverEventIsIgnoredByPlainWidgets() {
+  val c = textField("hello")
+  c.record(200, 40)
+  val model = (c.content as TextField).model
+  model.moveCaret(2)
+  c.dispatch(Event.Hover(10, 10))
+  same("the field's caret stays", model.caret, 2)
+  same("and the pointer over it is for text", c.cursorAt(10, 10), CursorKind.text)
+}
+hoverEventIsIgnoredByPlainWidgets()
+println("CursorTest:", checks, "checks,", failed)      // expect: CursorTest: 22 checks, []
+
+// ---- ContentResizeLayoutTest ----
+
+fun layoutsAskedFor(body : () -> unit) : int {
+  var requests = 0
+  val hook = { requests += 1 }
+  Jade.onLayoutNeeded(hook)
+  try { body() } finally { Jade.removeLayoutHook(hook) }
+  return requests
+}
+
+// addingLinesToATextAreaRequestsALayout, growingAGridsRowCountRequestsALayout, re_settingTheSameRowCountDoesNotRelayout
+fun whatGrowsAsksForALayout() {
+  val area = TextArea(SharedTextModel("one"))
+  val shownArea = Component(area)
+  shownArea.record(200, 100)
+  yes("a text area given lines", layoutsAskedFor { area.model.setText("one\ntwo\nthree") } > 0)
+  val sheet = SheetView(3, 2)
+  val shownSheet = Component(sheet)
+  shownSheet.record(200, 100)
+  yes("a sheet given rows", layoutsAskedFor { sheet.rows = 12 } > 0)
+  same("but not one given as many as it has", layoutsAskedFor { sheet.rows = 12 }, 0)
+}
+whatGrowsAsksForALayout()
+
+// ---- IdleRepaintTest ----
+
+// How many repaints six frames ask for once the first is drawn.
+fun askedWhileIdle(c : Component, w : int, h : int) : int {
+  val target = Surface(w, h)
+  c.layout(w, h)
+  c.renderInto(target, w, h, 1.0, 1.0, true)
+  var asked = 0
+  val hook = { asked += 1 }
+  Jade.onRepaintNeeded(hook)
+  try {
+    for (i in 1 .. 6) { c.renderInto(target, w, h, 1.0, 1.0, false) }
+  } finally { Jade.removeRepaintHook(hook) }
+  return asked
+}
+
+// aFocusedFieldWithTheCaretAtTheEndSettles, anUnfocusedHighlightedFieldDoesNotSpin; and the views that came after
+// (repaintingATextAreaDoesNotReWrapIt reads a count Jade keeps to itself: jade_textarea.ww has what it is for)
+fun whatIsShownSettles() {
+  fun long(focused : bool) : TextField {
+    val model = SharedTextModel("a considerably longer piece of text than the field is able to show")
+    model.setFocused(focused)
+    model.moveCaret(model.length)
+    return TextField(model)
+  }
+  same("a field, its caret at the end", askedWhileIdle(Component(long(true)), 120, 28), 0)
+  val marked = long(false)
+  marked.persistentHighlight = true
+  same("one without the keyboard that shows its caret", askedWhileIdle(Component(marked), 120, 28), 0)
+  val v = ProseView("<p>" + "word ".repeat(200) + "</p>")
+  v.model.setFocused(true)
+  v.caretTo(900)
+  same("prose, its caret past the end of the view", askedWhileIdle(Component(Scroll(Component(v))), 200, 100), 0)
+  val sheet = SheetView(50, 20)
+  sheet.select(40, 12)
+  same("a sheet, its cell far from the first", askedWhileIdle(Component(Scroll(Component(sheet))), 300, 120), 0)
+}
+whatIsShownSettles()
+println("ContentResizeLayoutTest, IdleRepaintTest:", checks, "checks,", failed)      // expect: ContentResizeLayoutTest, IdleRepaintTest: 29 checks, []
+
+// ---- UnderlineRunTest ----
+
+// The rules drawn under words, left to right.
+fun rules(html : string, w : int = 600) : List<DrawOp.Rect> =>
+  rects(Component(ProseView(html)).record(w, 300)).filter { it.fill and it.h >= 1 and it.h <= 3 and it.w > 0 }.sortedBy { it.y * 10000 + it.x }
+
+// oneUnderlinedPhraseIsOneRule, aRuleReachesPastItsOwnWord, aLinkUnderlineRunsTheSameWay
+fun underlinedWordsHaveNoGapsBetweenThem() {
+  for (html in ["<p><u>one two three</u></p>", "<p><a href=\"#x\">click here now</a></p>"]) {
+    val r = rules(html)
+    yes("a rule at least: $html", !r.isEmpty())
+    for (i in 0 ..< r.size - 1) { yes("no gap after $i: $html", r[i].x + r[i].w >= r[i + 1].x) }
+    val words = texts(Component(ProseView(html)).record(600, 300))
+    yes("as far as the last word: $html", r.last().x + r.last().w > words.last().x + 5)
+  }
+}
+underlinedWordsHaveNoGapsBetweenThem()
+
+// itDoesNotBridgeToPlainText, itDoesNotBridgeTwoSeparateUnderlinedRuns, itDoesNotBridgeAcrossAWrap,
+// anUnderlinedWordOnItsOwnIsUnchanged
+fun aRuleStopsWhereTheUnderlineDoes() {
+  val one = rules("<p>one <u>two</u> three</p>")
+  val after = texts(Component(ProseView("<p>one <u>two</u> three</p>")).record(600, 300)).first { it.text == "three" }
+  same("only the word underlined", one.size, 1)
+  yes("and not the space after it", one[0].x + one[0].w < after.x)
+  val two = rules("<p><u>one</u> plain <u>two</u></p>")
+  same("two apart stay two", two.size, 2)
+  yes("with the plain word between them bare", two[0].x + two[0].w < two[1].x)
+  val wrapped = rules("<p><u>" + "word ".repeat(60) + "</u></p>", 200)
+  yes("over several lines", wrapped.map { it.y }.distinct().size > 3)
+  yes("none is wider than the column", wrapped.all { it.x + it.w <= 200 })
+  same("one word, one rule", rules("<p><u>solo</u></p>").size, 1)
+}
+aRuleStopsWhereTheUnderlineDoes()
+println("UnderlineRunTest:", failed)      // expect: UnderlineRunTest: []
+
+// ---- FxMirrorSelectionTest ----
+
+// The cell A1 showing the formula bar's text: what is picked in it, and the carets.
+class Mirror {
+  val sheet = SheetView(3, 3)
+  val c = Component(sheet)
+  fun init() {
+    c.record(400, 200)
+    sheet.select(0, 0)
+  }
+  fun shown(caret : int?, anchor : int?) : List<DrawOp.Rect> {
+    sheet.preview = SheetPreview("=A1+B2", caret, anchor)
+    return rects(c.record(400, 200)).filter { it.fill }
+  }
+  // What is drawn with this caret and anchor and not with neither.
+  fun more(caret : int?, anchor : int?) : List<DrawOp.Rect> {
+    val without = shown(null, null)
+    return shown(caret, anchor).filter { !(it in without) }
+  }
+}
+
+// aSelectedRangeIsWashedInTheCell, aWiderSelectionWashesWider, theWashIsTheSameEitherWayRound,
+// noSelectionMeansNoWash, anAnchorEqualToTheCaretIsNotASelection, theMirrorCaretStandsDownWhileARangeIsShown,
+// anOutOfRangeSelectionIsClampedRatherThanThrowing
+fun whatIsPickedInTheBarIsPickedInTheCell() {
+  val m = Mirror()
+  val few = m.more(3, 1)
+  same("one wash over what is picked", few.size, 1)
+  yes("wide as it is", few[0].w > 1)
+  yes("more picked, wider", m.more(6, 1)[0].w > few[0].w)
+  same("the same drawn from the right", m.more(1, 3), few)
+  val caret = m.more(3, null)
+  same("a caret alone washes nothing", caret.map { it.w }, [1])
+  same("nor does an anchor where it is", m.more(3, 3), caret)
+  yes("no caret in what is picked", !few.any { it.w == 1 })
+  same("past the ends: all of it", m.more(999, -4), m.more(6, 0))
+}
+whatIsPickedInTheBarIsPickedInTheCell()
+println("FxMirrorSelectionTest:", failed)      // expect: FxMirrorSelectionTest: []
+
+// ---- PageAncestorsTest ----
+
+val page = CssElement("html", classes = ["theme"])
+val body = CssElement("body", classes = ["dark"], parent = page)
+val section = CssElement("section", id = "one", parent = body)
+val gm = CssElement("div", classes = ["gm"], parent = section, attributes = {"data-kind": "gm"})
+
+// proseMatchesAndInheritsThroughItsAncestors
+fun proseMatchesAndInheritsThroughItsAncestors() {
+  val css = ".gm { color: #ff0000 } section > h2 { color: #00ff00 } body.dark p.note { color: #0000ff } [data-kind=\"gm\"] h3 { color: #123456 }"
+  fun colors(html : string, round : List<CssElement>) : Map<string, Color> {
+    val seen : Map<string, Color> = {:}
+    for (t in texts(Component(ProseView(html, css, ancestors = round)).record(400, 300))) { seen[t.text.trim()] = t.color }
+    return seen
+  }
+  val inGm = colors("<p>para</p><h3>head</h3>", [page, body, section, gm])
+  same("a paragraph has the colour of the box it is in", inGm["para"], Color(0xff, 0, 0))
+  same("a rule by an attribute of an element round it", inGm["head"], Color(0x12, 0x34, 0x56))
+  val inSection = colors("<h2>sec</h2><p class='note'>note</p>", [page, body, section])
+  same("section > h2", inSection["sec"], Color(0, 0xff, 0))
+  same("by the body's class", inSection["note"], Color(0, 0, 0xff))
+  yes("and with nothing round it, none of them", colors("<h2>sec</h2>", [])["sec"] != Color(0, 0xff, 0))
+}
+proseMatchesAndInheritsThroughItsAncestors()
+
+// aBoxSeesTheBodysClasses
+fun aBoxSeesTheBodysClasses() {
+  val css = "body.dark nav a { display: none } nav a { display: block }"
+  fun shows(round : List<CssElement>) : bool => texts(htmlView("<nav><a href='#x'>x</a></nav>", css, ancestors = round).record(300, 100)).any { it.text == "x" }
+  yes("body.dark hides the link", !shows([page, body]))
+  yes("without it, it shows", shows([]))
+}
+aBoxSeesTheBodysClasses()
+println("PageAncestorsTest:", failed)      // expect: PageAncestorsTest: []
+
+// ---- MeasureReuseTest ----
+
+// aBoxShownAtTheWidthItWasMeasuredAtIsNotLaidOutAgain: counted by how often the pictures in it are asked their size
+fun aBoxShownAtTheWidthItWasMeasuredAtIsNotLaidOutAgain() {
+  val seen = object : InlineObjects {
+    var asked = 0
+    override fun size(tag : string) : Size? {
+      asked += 1
+      return Size(20, 10)
+    }
+    override fun paint(canvas : Canvas, tag : string, x : int, y : int, w : int, h : int) {}
+  }
+  val html = (1 .. 40).map { "<p>line $it <img src='a'> of a box, with words enough to wrap across it once or twice</p>" }.join("")
+  fun made() : ProseView {
+    val v = ProseView(html)
+    v.inlineObjects = seen
+    return v
+  }
+  val v = made()
+  val c = Component(v)
+  val h = v.heightForWidth(300)
+  seen.asked = 0
+  val shown = texts(c.record(300, 4000)).map { [it.text, it.x, it.y] }
+  same("measured and then shown there: each asked once, to be painted", seen.asked, 40)
+  same("as high as was said", v.heightForWidth(300), h)
+  seen.asked = 0
+  val afresh = texts(Component(made()).record(300, 4000)).map { [it.text, it.x, it.y] }
+  yes("one not measured before asks them more", seen.asked > 40)
+  yes("and shows the same", shown == afresh and shown.size > 400)
+}
+aBoxShownAtTheWidthItWasMeasuredAtIsNotLaidOutAgain()
+
+// aBoxChangedSinceItWasMeasuredIsLaidOutAgain
+fun aBoxChangedSinceItWasMeasuredIsLaidOutAgain() {
+  val v = HtmlView("<p>alpha</p>", "p { font-size: 13px }")
+  v.editable = true
+  val c = Component(v)
+  c.record(400, 100)
+  v.model.setFocused(true)
+  v.model.select(5, 5)
+  v.heightForWidth(250)
+  c.dispatch(Event.KeyType("Z"))
+  yes("the letter typed is shown", texts(c.record(250, 100)).any { it.text.contains("alphaZ") })
+}
+aBoxChangedSinceItWasMeasuredIsLaidOutAgain()
+
+// aLengthReadOnceIsStillMeasuredAgainstItsFont
+fun aLengthReadOnceIsStillMeasuredAgainstItsFont() {
+  same("2em of 10", CssValues.length("2em", CssUnits(em = 10)), 20.0)
+  same("2em of 16", CssValues.length("2em", CssUnits(em = 16)), 32.0)
+  same("a quarter of 200", CssValues.length("25%", CssUnits(em = 10), 200), 50.0)
+  same("a quarter of 100", CssValues.length("25%", CssUnits(em = 10), 100), 25.0)
+}
+aLengthReadOnceIsStillMeasuredAgainstItsFont()
+
+// ---- PlacedTextSliceTest ----
+
+// aLinesWordsAreOneSliceEachWhereItWasDrawn: in lines stretched to both edges, the caret before each word is where
+// that word is drawn
+fun theCaretIsWhereEachStretchedWordIsDrawn() {
+  val words = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa", "lambda", "mu"]
+  val v = ProseView("<p>${words.join(" ")}</p>", "p { text-align: justify; margin: 0 }")
+  val drawn = texts(Component(v).record(200, 400))
+  yes("on several lines", drawn.map { it.y }.distinct().size > 1)
+  var at = 0
+  for (w in words) {
+    val t = drawn.first { it.text.trim() == w }
+    val caret = v.caretAt(at)!!
+    same("the caret before $w", caret.x, t.x)
+    yes("and on its line, $w", caret.y <= t.y and t.y <= caret.y + caret.height)
+    at += w.size + 1
+  }
+}
+theCaretIsWhereEachStretchedWordIsDrawn()
+println("MeasureReuseTest, PlacedTextSliceTest:", failed)      // expect: MeasureReuseTest, PlacedTextSliceTest: []
+
+// ---- ElementGeometryTest ----
+
+// aClickNamesItsElementAndCanStopItsLink
+fun aClickNamesItsElementAndCanStopItsLink() {
+  val v = HtmlView("<ul><li>one</li><li><a href='#b'>two</a></li></ul><p>plain <b>bold</b></p>", "li a { display: block } p { margin: 0 }")
+  val c = Component(v)
+  c.record(300, 200)
+  val followed : List<string> = []
+  val clicked : List<string> = []
+  var stops = false
+  v.onLinkClick = { followed.add(it) }
+  v.onElementClick = { e ->
+    clicked.add(e.tag)
+    stops
+  }
+  fun click(text : string) {
+    val t = texts(c.record(300, 200)).first { it.text == text }
+    c.dispatch(Event.Click(t.x.toInt() + 2, t.y.toInt() - 3))
+  }
+  click("two")
+  same("told of the link", clicked, ["a"])
+  same("which is followed", followed, ["#b"])
+  stops = true
+  click("two")
+  same("and, stopped, is not", followed, ["#b"])
+  click("one")
+  click("bold")
+  same("told of any other", clicked, ["a", "a", "li", "b"])
+  c.dispatch(Event.Click(290, 190))
+  same("and of the page itself or none, where there is nothing", followed, ["#b"])
+  // An editable page's caret goes where it is clicked, told of or not.
+  v.editable = true
+  click("bold")
+  yes("the caret goes in", v.model.caret > 0)
+  v.onElementClick = null
+  click("two")
+  same("with no one told, the link is followed", followed, ["#b", "#b"])
+}
+aClickNamesItsElementAndCanStopItsLink()
+println("ElementGeometryTest:", failed)      // expect: ElementGeometryTest: []
+
+// ---- What JadeUI did not test ----
+
+// A space is as wide as the text it is written in makes it: the one before a word of another font, or another size,
+// is not that word's. JadeUI has the wider.
+fun aSpaceIsOfTheTextItIsWrittenIn() {
+  // How far the word B starts from the end of the A before it, in a paragraph of small letters.
+  fun gap(html : string, css : string = "") : int {
+    fun x(what : string) : int => texts(htmlView("<p>$what</p>", "p { margin: 0; font-size: 12px } big { font-size: 60px } $css").record(900, 200)).last { it.text.trim().endsWith("B") }.x.toInt()
+    return x(html) - x(html.replace(" ", ""))
+  }
+  val small = gap("<i>A</i> <i>B</i>", "i { font-style: normal }")
+  val large = gap("<big>A</big><big> </big><big>B</big>")
+  yes("large letters have wider spaces", large > small * 3)
+  same("before a large word, a small one", gap("A <big>B</big>"), small)
+  same("after a large word, a small one", gap("<big>A</big> B"), small)
+  same("written in the large text, a large one", gap("A<big> B</big>"), large)
+  same("and at its end", gap("<big>A </big>B"), large)
+  same("of two in a row the first", gap("A <big> B</big>"), small)
+  same("and of two the other way round", gap("<big>A </big> B"), large)
+  same("through an element of a space alone", gap("A<big> </big>B"), large)
+  same("nor is a later one its measure", gap("A <big> </big>B"), small)
+  // Where lines are kept, its words are found another way.
+  val kept = "p { white-space: pre-line }"
+  same("lines kept: before a large word, a small one", gap("A <big>B</big>", kept), small)
+  same("lines kept: of two in a row the first", gap("A <big> B</big>", kept), small)
+  same("lines kept: used once", gap("A <big>x</big>B", kept), small)
+  // A block on the line takes the space before it, and leaves none after it.
+  same("before a block on the line, and not after", gap("A <u>x</u>B", "u { display: inline-block }"), small)
+  same("before what has a border of its own", gap("A <u></u>B", "u { padding: 0 5px; border: 1px solid red }"), small)
+  // What shrinks to its words has room for the spaces between them: B is beside it, not under it.
+  same("in what shrinks to fit", gap("<u><big>A </big>x</u>B", "u { display: inline-block }"), large)
+  same("spaced letters space it too", gap("<i>A</i> <i>B</i>", "i { font-style: normal } p { letter-spacing: 7px }"), small + 7)
+}
+aSpaceIsOfTheTextItIsWrittenIn()
+println("the spaces between words:", failed)      // expect: the spaces between words: []

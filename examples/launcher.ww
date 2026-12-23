@@ -2,13 +2,13 @@
 //
 //   ww examples/launcher.ww
 //   ww examples/launcher.ww 5                  (closes itself after 5 seconds)
-//   ww examples/launcher.ww --snapshot=<dir>   (a picture of each working tab, then closes)
+//   ww examples/launcher.ww --snapshot=<dir>   (a picture of each tab, then closes)
 //
 // Shows: the grid, a text field with coloured text, two fields sharing one model (the fx bar of
 // Snips and the small editor in its cell, with the same text, caret and selection), a button
 // changing a label, menus with accelerators and a tick, the file dialogs, every dialog and the
-// program acting while one is open (the Dialogs and While Open menus), charts, and the widgets'
-// tabs. The tabs of later milestones say which milestone brings them, each replaced when it comes.
+// program acting while one is open (the Dialogs and While Open menus), charts, and a tab for each
+// kind of view: code, SVG, HTML, bytes, a long file, maths, Markdown, a sheet, a document of blocks.
 import Jade.*
 import "dialog_showcase".*
 
@@ -73,8 +73,41 @@ val fileTree = Tree([
   TreeNode("readme.md"),
 ], onSelect = { statusText.text = "tree: ${it.label}" })
 
-// A tab of a later milestone, until it comes.
-fun later(milestone : string) : Component => label("Comes with $milestone")
+// Lines of maths (a double click on one edits it), with the answers and the mistake a program would
+// work out itself.
+val maths = MathBlock(["2 + 2", "x^2 + 2x + 1", "sqrt(2)", "pi r^2"]) { i, line -> statusText.text = "math[$i] = $line" }
+maths.setResults(["4", null, "1.4142", null], [false, false, false, true])
+
+// A sheet: a press on a cell chooses it, typing edits it, Enter and Tab go on to the next.
+val sheet = SheetView(24, 8) { edits ->
+  for (e in edits) { statusText.text = "cell ${CellRefs.columnName(e.cell.column)}${e.cell.row + 1} = ${e.text}" }
+}
+for ((r, texts) in [["Item", "Qty", "Price"], ["Apple", "3", "0.50"], ["Pear", "5", "0.80"]].withIndex()) {
+  for ((c, text) in texts.withIndex()) { sheet.put(r, c, text) }
+}
+
+// A file of 8,000 lines for the view of long files, which finds its lines on another core. It is
+// deleted when the program ends.
+val longFile = FilePath.createTempFile("jade-demo", ".txt")
+longFile.writeText((1 .. 8000).map { "Line $it — LargeTextView draws only the lines on screen, finding where the others start meanwhile." }.join("\n") + "\n")
+val longView = largeTextView(longFile)
+Program.onExit {
+  (longView.content as LargeTextView).close()
+  longFile.delete()
+}
+
+// The toolbar's icons, side by side.
+class IconStrip(val icons : List<Image>) : Content {
+  override var owner : Component? = null
+  override fun sizes() : Sizes {
+    val wide = icons.size * 40 + 16
+    return Sizes(Size(wide, 60), Size(wide, 60), Size(int.maxValue, 60))
+  }
+  override fun paint(canvas : Canvas) {
+    for ((i, icon) in icons.withIndex()) { canvas.draw(icon, 8 + i * 40, 16) }
+  }
+}
+val iconColor = Color(0x1a, 0x24, 0x20)
 
 val fruits = ["Apple", "Apricot", "Avocado", "Banana", "Blackberry", "Blueberry", "Cherry",
               "Clementine", "Coconut", "Cranberry", "Date", "Dragonfruit", "Elderberry", "Fig",
@@ -130,7 +163,16 @@ val widgetTabs = tabs(
     }
   },
   "Editor" to scroll(Component(editor)),
-  "Code" to later("M9"),
+  "Code" to scroll(codeView("""
+    // a code editor: TextArea with its languages' colours
+    fun greet(name : string) : string {
+      val n = name.trim() == "" ? "world" : name   // default
+      return "Hello, ${'$'}n!"   /* try editing me */
+    }
+
+    val nums = [1, 2, 3, 42]
+    for (x in nums) { println(greet("${'$'}x")) }
+    """.trimIndent(), lang = "ww")),
   "Items" to scroll(listBox(fruits) { statusText.text = "picked item $it" }),
   "Tree" to grid {
     insets = Insets(8, 8, 8, 8)
@@ -151,29 +193,89 @@ val widgetTabs = tabs(
     scroll(listBox((1 .. 30).map { "Item $it" }) { statusText.text = "split-left $it" }),
     scroll(table(["Key", "Value"], (1 .. 20).map { ["k$it", "v$it"] }) { statusText.text = "split-right row $it" }),
     ratio = 0.35),
-  "SVG" to later("M10"),
-  "HTML" to later("M10"),
-  "Hex" to later("M9"),
-  "Text" to later("M9"),
+  "SVG" to svgView("""
+    <svg viewBox="0 0 220 130" xmlns="http://www.w3.org/2000/svg">
+      <style>
+        .box { fill: var(--accent, #2d6cdf); stroke: #23303a; stroke-width: 2 }
+        text { font-family: sans-serif; font-size: 13px; fill: #ffffff }
+      </style>
+      <rect class="box" x="20" y="25" width="180" height="80" rx="12"/>
+      <circle cx="45" cy="50" r="9" fill="#ffd400"/>
+      <line x1="45" y1="70" x2="45" y2="95" stroke="#ffd400" stroke-width="3"/>
+      <text x="110" y="72" text-anchor="middle">SVG, drawn by Jade</text>
+    </svg>
+    """.trimIndent()),
+  "HTML" to scroll(htmlView("""
+    <article>
+      <h1>Rich text</h1>
+      <p class="lead">Styled by the <b>CSS cascade</b> alone, with no code for any
+      tag. This paragraph wraps to the width of its column, and
+      <em>emphasis</em> and <code>inline code</code> come from rules.</p>
+      <div class="note"><p>A callout box: its background, border, padding and
+      rounded corners all come from <code>.note</code> and what is in it.</p></div>
+      <p>Make the window narrower to see the text wrap again.</p>
+    </article>
+    """.trimIndent(), """
+    article { color: #1a2420; font-family: sans-serif; font-size: 14px; padding: 14px }
+    h1 { color: #0b7d61; font-size: 22px; font-weight: bold; padding: 0 0 6px 0 }
+    p { padding: 0 0 10px 0 }
+    .lead { color: #33413a; font-size: 15px }
+    code { color: #0b5; font-family: monospace }
+    .note { background: #e7f5f0; border: 1px solid #0fa47f; border-radius: 8px; padding: 10px }
+    .note p { color: #0b5; padding: 0 }
+    """.trimIndent())),
+  "Hex" to hexView(("Bytes held in memory, to edit. Click one, then type hex digits (0-9 a-f) over it; " +
+                    "the arrows move, and the view scrolls to follow. Only the rows on screen are drawn.\n\n").repeat(10).toBytes(),
+                   editable = true) { statusText.text = "hex edited" },
+  "Text" to longView,
   "Chart" to split(barChart([8.0, 5.0, 12.0, 7.0, 3.0], labels = ["Jan", "Feb", "Mar", "Apr", "May"], title = "Bar"),
                    split(lineChart(ChartSeries([2.0, 4.0, 3.0, 6.0, 8.0, 7.0, 9.0], "a"), ChartSeries([1.0, 3.0, 5.0, 4.0, 6.0, 8.0, 10.0], "b"), title = "Line"),
                          pieChart([30.0, 20.0, 15.0, 35.0], labels = ["A", "B", "C", "D"], title = "Pie"), vertical = true),
                    ratio = 0.5),
-  "Math" to later("M10"),
-  "Formula" to later("M10"),
-  // JadeUI's first block is a picture from SVG (M10); its chart block is here with the demo's bars.
+  "Math" to scroll(grid {
+    insets = Insets(14, 14, 14, 14)
+    vgap = 12
+    for (line in ["a/b + sqrt(c)", "x^2 + 2x + 1 = 0", "E = m c^2", "v_1 = pi r^2", "(a + b)/(c + d) <= sigma", "[[1,2],[3,4]]"]) {
+      row { cell(mathView(line), anchor = Anchor.west) }
+    }
+  }),
+  "Formula" to scroll(Component(maths)),
   "Blocks" to split(
-    block("Blocks show what a program makes of their source. Edit this one: its view is the text, wrapped.",
-          "Text block — Edit the words") { wrappedLabel(it) },
+    block("<svg viewBox=\"0 0 140 90\"><rect x=\"8\" y=\"8\" width=\"124\" height=\"74\" rx=\"10\" fill=\"#0fa47f\"/>" +
+          "<text x=\"70\" y=\"52\" text-anchor=\"middle\" fill=\"#ffffff\" font-size=\"14\">edit me</text></svg>",
+          "SVG block — Edit the markup") { svgView(it) },
     block("bar 8,5,12,7,3", "Chart block — try: line 3,1,4,1,5") { chartFromSpec(it) },
     vertical = true),
-  "Markdown" to later("M10"),
-  "Sheet" to later("M10"),
-  // JadeUI's document holds Markdown, code and maths (M9, M10); its chart block is here.
+  "Markdown" to scroll(markdownView("""
+    # Markdown
+
+    Turned into **HTML**, then drawn by the same `HtmlView` and CSS as the
+    *HTML* tab: it has no drawing of its own.
+
+    ## What it reads
+
+    - **bold**, *italic*, `inline code`, and [links](https://example.com)
+    - lists, with numbers and without
+    - fenced code, and quotes
+
+    > A quote: the reader is small, and stands alone.
+
+    ```
+    fun main() {
+        println("code block")
+    }
+    ```
+
+    1. first
+    2. second
+    3. third
+    """.trimIndent())),
+  "Sheet" to scroll(Component(sheet)),
   "Doc" to scroll(doc([
-    wrappedLabel("A block document stacks blocks of any kind, each working as it would on its own. " +
-                 "Below: a text field, and a chart block."),
-    textField("a field inside the document"),
+    markdownView("# A block document\n\n`Doc` stacks blocks of any kind, each working as it would on its own. " +
+                 "Below: a **code** block, a **maths** block and a **chart**."),
+    codeView("fun fib(n : int) : int =>\n  n < 2 ? n : fib(n - 1) + fib(n - 2)", lang = "ww"),
+    Component(MathBlock(["a^2 + b^2 = c^2", "(-b + sqrt(b^2 - 4 a c))/(2 a)"]).also { it.setResults([null, "roots"], [false, false]) }),
     block("bar 5,9,3,7,4", "Chart block") { chartFromSpec(it) },
   ])),
   "Dialogs" to grid {
@@ -181,7 +283,14 @@ val widgetTabs = tabs(
     row { cell(scroll(showcase.layersComponent), fill = Fill.both, weightX = 1.0, weightY = 1.0) }
     row { cell(showcase.pastedComponent, fill = Fill.both, weightX = 1.0, weightY = 1.0) }
   },
-  "Icons" to later("M10"))
+  "Icons" to Component(IconStrip([
+    ToolbarIcons.newDoc(iconColor, 28), ToolbarIcons.open(iconColor, 28),
+    ToolbarIcons.save(iconColor, 28), ToolbarIcons.saveClean(iconColor, 28),
+    ToolbarIcons.table(iconColor, 28), ToolbarIcons.image(iconColor, 28),
+    ToolbarIcons.math(iconColor, 28), ToolbarIcons.script(iconColor, 28),
+    ToolbarIcons.chart(iconColor, 28), ToolbarIcons.hex(iconColor, 28),
+    ToolbarIcons.toc(iconColor, 28),
+  ])))
 
 val ui = grid {
   insets = Insets(14, 14, 14, 14)
@@ -269,17 +378,16 @@ if (seconds != null) {
   }
 }
 
-// --snapshot=<dir>: a picture of each working tab, saved as <dir>/launcher-<tab>.png, then closes.
+// --snapshot=<dir>: a picture of each tab, saved as <dir>/launcher-<tab>.png, then closes.
 val snapshotArg = arguments.firstOrNull { it.startsWith("--snapshot=") }
 if (snapshotArg != null) {
   val dir = snapshotArg["--snapshot=".size ..< snapshotArg.size]
   val host = window.handle as WindowHost
   val t = widgetTabs.content as Tabs
-  val names = ["Controls", "Editor", "Items", "Tree", "Table", "Split", "Chart", "Blocks", "Doc", "Dialogs"]
-  val all = ["Controls", "Editor", "Code", "Items", "Tree", "Table", "Split", "SVG", "HTML", "Hex", "Text", "Chart",
-             "Math", "Formula", "Blocks", "Markdown", "Sheet", "Doc", "Dialogs", "Icons"]
-  for (name in names) {
-    t.active = all.indexOf(name)
+  val names = ["Controls", "Editor", "Code", "Items", "Tree", "Table", "Split", "SVG", "HTML", "Hex", "Text", "Chart",
+               "Math", "Formula", "Blocks", "Markdown", "Sheet", "Doc", "Dialogs", "Icons"]
+  for ((i, name) in names.withIndex()) {
+    t.active = i
     host.frame()
     val file = FilePath(dir, "launcher-${name.lower()}.png")
     host.snapshot().save(file)

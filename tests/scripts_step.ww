@@ -3,7 +3,8 @@
 // its depth) and its variables there; false stops the run, unwound by no except, catch or finally
 // of the code's, a ScriptStoppedException in the program; RunningScript.variables() what the top
 // level left. Snips' stepping tests (its SnippyStepTest, each step a run again to the statement
-// wanted) ported first.
+// wanted) ported first. What a stop leaves behind it, and functions within functions, are in
+// scripts_step_stops.ww (apart so that each is done well within the time limit on a busy computer).
 val shared = ScriptVM()
 fun make(where : string, source : string, name : string, onStep : suspend (ScriptStep) -> bool, modules : Map<string, any?>? = null,
          sources : Map<string, string>? = null) : Script throws ScriptError {
@@ -191,113 +192,4 @@ for where in ["Script", "ScriptVM", "Compiler"] {
 // expect: ScriptVM went on [P = <class '__main__.P'>, p = P!, q = 2] 4
 // expect: Compiler paused 6 [P = <class '__main__.P'>, p = P!] 4
 // expect: Compiler went on [P = <class '__main__.P'>, p = P!, q = 2] 4
-
-// A step's variables are read while the hook has it; onStatement and onStep are not given both;
-// code compiled with no onStep keeps no variables.
-var kept : ScriptStep? = null
-Compiler.compile("a = 1\n", name = "kept.py", onStep = { s -> kept = s; true }).start()
-try { kept!!.variables() } catch (e : IllegalStateException) { println(kept, e.message) }
-// expect: kept.py:1 (step 1, depth 0) a step's variables are read while the hook has it, not after
-try { Compiler.compile("a = 1\n", name = "both.py", onStatement = { f, l -> true }, onStep = { s -> true }) } catch (e : IllegalArgumentException) { println(e.message) }
-// expect: give onStatement or onStep, not both
-try { Compiler.compile("a = 1\n", name = "none.py").start().variables() } catch (e : IllegalStateException) { println(e.message) }
-// expect: none.py was compiled with no onStep: its variables are not kept
-// What a function uses of the ones around it is shown after its own; a generator called two deep
-// stands two deep, its caller being under it; and a name is shown as written, whatever it looks like.
-fun steps(where : string, source : string, name : string, modules : Map<string, any?>? = null) : string {
-  val seen : List<string> = []
-  val running = make(where, source, where + name, { s -> seen.add("${s.line}:${s.depth} ${s.variables()}"); true }, modules).start()
-  return seen.join(" | ") + " | end ${running.variables()}"
-}
-for where in ["Script", "ScriptVM", "Compiler"] {
-  println(where, steps(where, "def f(a):\n    b = 2\n    def h():\n        c = a + b\n        return c\n    return h()\nr = f(1)\n", "_n.py"))
-  println(where, steps(where, "def g(n):\n    k = 1\n    yield n + k\ndef f():\n    z = 0\n    for v in g(3):\n        z = v\n    return z\ngrid_x100_y = f()\n", "_g.py").replace(Regex("<function [^>]*>"), "<function>"))
-  println(where, steps(where, "fun f(a : int) : int {\n  val h = { x : int ->\n    val y = x + a\n    y\n  }\n  return h(2)\n}\nval r = f(1)", "_l.ww"))
-  // The blocks of the standard library's inline functions are the script's own statements; the
-  // functions themselves are not, and hold nothing of the script's up.
-  println(where, steps(where, "var n = 0\nval l = Lock()\nrepeat(2) { i ->\n  n += i\n  l.useKey {\n    n += 1\n  }\n}\nn.let { it + 1 }", "_i.ww"))
-}
-// expect: Script 1:0 [] | 7:0 [] | 2:1 [a = 1] | 3:1 [a = 1, b = 2] | 6:1 [a = 1, b = 2] | 4:2 [a = 1, b = 2] | 5:2 [c = 3, a = 1, b = 2] | end [r = 3]
-// expect: Script 1:0 [] | 4:0 [] | 9:0 [] | 5:1 [] | 6:1 [z = 0] | 2:2 [n = 3] | 3:2 [k = 1, n = 3] | 7:1 [z = 0, v = 4] | 8:1 [z = 4, v = 4] | end [grid_x100_y = 4]
-// expect: Script 8:0 [] | 2:1 [a = 1] | 6:1 [a = 1, h = <fun <lambda>>] | 3:2 [x = 2, a = 1] | 4:2 [x = 2, y = 3, a = 1] | end [r = 3]
-// expect: Script 1:0 [] | 2:0 [n = 0] | 3:0 [n = 0, l = <Lock instance>] | 4:0 [i = 0, n = 0, l = <Lock instance>] | 5:0 [i = 0, n = 0, l = <Lock instance>] | 6:0 [i = 0, n = 0, l = <Lock instance>] | 4:0 [i = 1, n = 1, l = <Lock instance>] | 5:0 [i = 1, n = 2, l = <Lock instance>] | 6:0 [i = 1, n = 2, l = <Lock instance>] | 9:0 [n = 3, l = <Lock instance>] | 9:0 [it = 3, n = 3, l = <Lock instance>] | end [n = 3, l = <Lock instance>]
-// expect: ScriptVM 1:0 [] | 7:0 [] | 2:1 [a = 1] | 3:1 [a = 1, b = 2] | 6:1 [a = 1, b = 2] | 4:2 [a = 1, b = 2] | 5:2 [c = 3, a = 1, b = 2] | end [r = 3]
-// expect: ScriptVM 1:0 [] | 4:0 [] | 9:0 [] | 5:1 [] | 6:1 [z = 0] | 2:2 [n = 3] | 3:2 [k = 1, n = 3] | 7:1 [z = 0, v = 4] | 8:1 [z = 4, v = 4] | end [grid_x100_y = 4]
-// expect: ScriptVM 8:0 [] | 2:1 [a = 1] | 6:1 [a = 1, h = <fun <lambda>>] | 3:2 [x = 2, a = 1] | 4:2 [x = 2, y = 3, a = 1] | end [r = 3]
-// expect: ScriptVM 1:0 [] | 2:0 [n = 0] | 3:0 [n = 0, l = <Lock instance>] | 4:0 [i = 0, n = 0, l = <Lock instance>] | 5:0 [i = 0, n = 0, l = <Lock instance>] | 6:0 [i = 0, n = 0, l = <Lock instance>] | 4:0 [i = 1, n = 1, l = <Lock instance>] | 5:0 [i = 1, n = 2, l = <Lock instance>] | 6:0 [i = 1, n = 2, l = <Lock instance>] | 9:0 [n = 3, l = <Lock instance>] | 9:0 [it = 3, n = 3, l = <Lock instance>] | end [n = 3, l = <Lock instance>]
-// expect: Compiler 1:0 [] | 7:0 [] | 2:1 [a = 1] | 3:1 [a = 1, b = 2] | 6:1 [a = 1, b = 2] | 4:2 [a = 1, b = 2] | 5:2 [c = 3, a = 1, b = 2] | end [r = 3]
-// expect: Compiler 1:0 [] | 4:0 [] | 9:0 [] | 5:1 [] | 6:1 [z = 0] | 2:2 [n = 3] | 3:2 [k = 1, n = 3] | 7:1 [z = 0, v = 4] | 8:1 [z = 4, v = 4] | end [grid_x100_y = 4]
-// expect: Compiler 8:0 [] | 2:1 [a = 1] | 6:1 [a = 1, h = <fun <lambda>>] | 3:2 [x = 2, a = 1] | 4:2 [x = 2, y = 3, a = 1] | end [r = 3]
-// expect: Compiler 1:0 [] | 2:0 [n = 0] | 3:0 [n = 0, l = <Lock instance>] | 4:0 [i = 0, n = 0, l = <Lock instance>] | 5:0 [i = 0, n = 0, l = <Lock instance>] | 6:0 [i = 0, n = 0, l = <Lock instance>] | 4:0 [i = 1, n = 1, l = <Lock instance>] | 5:0 [i = 1, n = 2, l = <Lock instance>] | 6:0 [i = 1, n = 2, l = <Lock instance>] | 9:0 [n = 3, l = <Lock instance>] | 9:0 [it = 3, n = 3, l = <Lock instance>] | end [n = 3, l = <Lock instance>]
-
-// Stopped, a script is over, but what it called to keep things in order still does: a lock it
-// holds (one of the program's, where it is compiled into it) is given back, a file Python's `with`
-// holds is closed, asyncio is not left running (nor by a function the program calls), and a finally of the program's own, in what the script called, runs. Only the script's
-// own finally blocks do not.
-suspend fun free(lock : Lock) : bool {
-  val got = Countdown(1)
-  thread(daemon = true) { lock.useKey { got.countDown() } }
-  return got.await(5.seconds)
-}
-val lock = Lock()
-val order : List<string> = []
-val door : Map<string, any?> = {"lock": lock, "add": { v : any? -> order.add("$v") },
-                                "call": { f : any? -> try { (f as () -> unit)() } finally { order.add("the program's finally") } }}
-val locked = "import door\nval d = door as Map<string, any?>\nval add = d[\"add\"] as (any?) -> unit\n(d[\"lock\"] as Lock).useKey {\n  try {\n    add(\"held\")\n    add(\"never\")\n  } finally {\n    add(\"nor this\")\n  }\n}"
-val calling = "import door\nval d = door as Map<string, any?>\nval add = d[\"add\"] as (any?) -> unit\n(d[\"call\"] as (any?) -> unit)({\n  try {\n    add(\"called\")\n    add(\"never\")\n  } finally {\n    add(\"nor this\")\n  }\n})"
-val opened = "with open(NAME, 'w') as f:\n    f.write('kept')\n    x = 1\n"
-val waiting = "import asyncio\nasync def a():\n    try:\n        await asyncio.sleep(0)\n        b = 2\n    finally:\n        await asyncio.sleep(0)\nasyncio.run(a())\n"
-for where in ["Script", "ScriptVM", "Compiler"] {
-  try { make(where, waiting, where + "_a.py", { s -> s.line != 5 }).start() } catch (e : ScriptStoppedException) { println(e.message) }
-  // The next one there runs as if it had never been.
-  println(where, stepTo(where, "import asyncio\nasync def a():\n    await asyncio.sleep(0)\n    return 7\nq = asyncio.run(a())\n", where + "_b.py", { s -> false }).replace(Regex("<[^>]*>"), "<>"))
-}
-for (source, name, line) in [Triple(locked, "k.ww", 7), Triple(calling, "c.ww", 7)] {
-  try { make("Compiler", source, name, { s -> s.line != line }, modules = {"door": door}).start() } catch (e : ScriptStoppedException) { println(e.message, order) }
-  order.clear()
-}
-println("the lock is free:", free(lock))
-// expect: Script_a.py: stopped at Script_a.py:5
-// expect: Script end [asyncio = <>, q = 7]
-// expect: ScriptVM_a.py: stopped at ScriptVM_a.py:5
-// expect: ScriptVM end [asyncio = <>, q = 7]
-// expect: Compiler_a.py: stopped at Compiler_a.py:5
-// expect: Compiler end [asyncio = <>, q = 7]
-// expect: k.ww: stopped at k.ww:7 ["held"]
-// expect: c.ww: stopped at c.ww:7 ["called", "the program's finally"]
-// expect: the lock is free: true
-val folder = FilePath.createTempDirectory("ww_step")
-for where in ["Script", "ScriptVM", "Compiler"] {
-  val file = folder.resolve(where + ".txt")
-  val source = opened.replace("NAME", "'" + file.text.replace("\\", "/") + "'")
-  val on : suspend (ScriptStep) -> bool = { s -> s.line != 3 }
-  if (where != "ScriptVM") {   // (whose scripts are safe, and open no file)
-    try {
-      (where == "Script" ? Script.compile(source, name = "o.py", trusted = true, onStep = on) : make(where, source, "o.py", on)).start()
-    } catch (e : ScriptStoppedException) { println(where, e.message, file.readText()) }
-  }
-  // A function called later, stopped in asyncio.
-  var stopping = false
-  val running = make(where, waiting.replace("asyncio.run(a())", "def go():\n    asyncio.run(a())"), where + "_l.py", { s -> !stopping or s.line != 5 }).start()
-  stopping = true
-  try { running.call("go", []) } catch (e : ScriptStoppedException) { println(e.message) }
-}
-folder.deleteRecursively()
-// expect: Script o.py: stopped at o.py:3 kept
-// expect: Script_l.py: stopped at Script_l.py:5
-// expect: ScriptVM_l.py: stopped at ScriptVM_l.py:5
-// expect: Compiler o.py: stopped at o.py:3 kept
-// expect: Compiler_l.py: stopped at Compiler_l.py:5
-
-// A `return` in an inline function of the script's own, whose body is copied in where it is called.
-println(steps("Compiler", "inline fun next(x : int) : int { return x + 1 }\nval r =\n  next(1)", "_r.ww"))
-// expect: 2:0 [] | 1:0 [] | end [r = 2]
-
-// A job one script left, stopped while another waits in the loop, ends alone, even where what the
-// program did with the stop on its way (an error of its own in place of it) hid it.
-val hiding : Map<string, any?> = {"hide": { f : any? -> try { try { (f as () -> unit)() } finally { throw RuntimeException("instead") } } catch (e : RuntimeException) { println("hidden", e.message) } }}
-Compiler.compile("import door\nval hide = (door as Map<string, any?>)[\"hide\"] as (any?) -> unit\ntask {\n  delay(1.milliseconds)\n  hide({\n    val x = 1\n  })\n}", name = "left.ww", modules = {"door": hiding}, onStep = { s -> s.line != 6 }).start()
-println(Compiler.compile("val t = thread { Thread.sleep(60.milliseconds); 7 }\nt.get()", name = "other.ww").start().value)
-// expect: hidden instead
-// expect: 7
 shared.stop()

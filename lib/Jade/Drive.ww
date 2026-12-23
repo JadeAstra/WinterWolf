@@ -45,8 +45,9 @@ interface Described {
   fun description() : string
 }
 
-// A component a step found, and the point in the window where a click on it goes.
-class Found(val component : Component, val x : int, val y : int, val what : string)
+// A component a step found, and the point in the window where a click on it goes: the middle of what
+// shows of it. `inView` is false where none of it does, scrolled away or past the window's edge.
+class Found(val component : Component, val x : int, val y : int, val what : string, val inView : bool = true)
 
 class Driver {
   val opener : HiddenWindowOpener
@@ -254,7 +255,7 @@ class Driver {
     val at = n ?: 0
     if (at >= matches.size) { throw DriveException("${matches.size} components show ${quote(text)}, not ${at + 1}") }
     val f = matches[at]
-    if (n == null and matches.size > 1) { return Found(f.component, f.x, f.y, "${f.what} (the first of ${matches.size})") }
+    if (n == null and matches.size > 1) { return Found(f.component, f.x, f.y, "${f.what} (the first of ${matches.size})", f.inView) }
     return f
   }
 
@@ -280,15 +281,31 @@ class Driver {
   }
 
   private fun middleOf(c : Component, what : string) : Found {
+    // Only as much of it as each one it is in has room for: a Scroll shows part of what it holds.
     val p = c.windowPosition()
-    return Found(c, p.x + c.bounds.width / 2, p.y + c.bounds.height / 2, what)
+    var left = p.x
+    var top = p.y
+    var right = left + c.bounds.width
+    var bottom = top + c.bounds.height
+    var o = c.parent
+    while (o != null) {
+      val at = o!!.windowPosition()
+      left = Math.max(left, at.x)
+      top = Math.max(top, at.y)
+      right = Math.min(right, at.x + o!!.bounds.width)
+      bottom = Math.min(bottom, at.y + o!!.bounds.height)
+      o = o!!.parent
+    }
+    if (left >= right or top >= bottom) { return Found(c, p.x + c.bounds.width / 2, p.y + c.bounds.height / 2, what, false) }
+    return Found(c, (left + right) / 2, (top + bottom) / 2, what)
   }
 
   // ---- Doing things ----
 
-  // A click in the middle of what the target names (at its point, for at x y).
+  // A click in the middle of what shows of the component the target names (at its point, for at x y).
   fun click(target : string, clicks : int = 1, button : PointerButton = PointerButton.left) : Found {
     val f = find(target)
+    if (!f.inView) { throw DriveException("${f.what} is out of view: a click would go to something else") }
     clickAt(f.x, f.y, clicks, button)
     return f
   }
