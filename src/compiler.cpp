@@ -9898,7 +9898,7 @@ int CompilerSession::compileFile(const std::string& path) {
         const std::string directory = canonical.parent_path().string();
         mainKey_ = key;
         if (std::vector<StmtPtr>* statements = parseFile(key, key, name)) {
-            gather(key, name, directory, *statements, namespaceOf(directory), false);
+            gather(key, name, directory, *statements, namespaceOfFile(key), false);
             planReuse();
             check();
             settleReuse();
@@ -9926,7 +9926,7 @@ int CompilerSession::globalOf(const std::string& path, const std::string& name) 
     const std::string key = fileKeyOf(fs::path(path));
     auto& mine = privates_[key];
     if (auto it = mine.find(name); it != mine.end()) return it->second.slot;
-    Namespace* ns = namespaceOf(fs::path(key).parent_path().string());
+    Namespace* ns = namespaceOfFile(key);
     if (auto it = ns->names.find(name); it != ns->names.end() && it->second.declared) return it->second.slot;
     if (auto it = builtins_->names.find(name); it != builtins_->names.end() && it->second.declared) return it->second.slot;
     return -1;
@@ -10154,6 +10154,10 @@ int CompilerSession::putBack(const std::string& data, const std::vector<std::str
     for (const auto& [old, key] : image.numbers) {
         if (key.rfind("lib:", 0) == 0) {
             numbers[old] = libraryNumber(key.substr(4), names[0], 1);
+        } else if (key.rfind("class:", 0) == 0) {
+            auto found = classNumbers_.find(key.substr(6));
+            if (found == classNumbers_.end()) return 2;
+            numbers[old] = found->second;
         } else {
             if (classCount_ >= 0xFFFF) return 2;
             numbers[old] = ++classCount_;
@@ -10291,7 +10295,7 @@ void CompilerSession::checkSkipped(const std::vector<std::string>& files) {
 // Keeps the units compiled this time, once the whole program has been: their code's numbers
 // listed now, their code written by the cache's own thread as the program runs.
 // What each global's slot and each library's number stand for, for the images of units.
-void CompilerSession::numberNames(std::unordered_map<int, std::string>& slotKeys, std::unordered_map<int, std::string>& libraries) const {
+void CompilerSession::numberNames(std::unordered_map<int, std::string>& slotKeys, std::unordered_map<int, std::string>& numberKeys) const {
     for (const auto& [nsKey, ns] : namespaces_)
         for (const auto& [name, entry] : ns->names) {
             const std::string key = std::string("n") + kKeyPart + nsKey + kKeyPart + name;
@@ -10304,14 +10308,33 @@ void CompilerSession::numberNames(std::unordered_map<int, std::string>& slotKeys
             if (entry.slot >= 0) slotKeys[entry.slot] = key;
             for (const auto& [signature, slot] : entry.forms) slotKeys[slot] = key + kKeyPart + signature;
         }
-    for (const auto& [library, number] : libraryIds_) libraries[number] = library;
+    for (const auto& [library, number] : libraryIds_) numberKeys[number] = "lib:" + library;
+    for (const auto& [cls, number] : classNumbers_) numberKeys[number] = "class:" + cls;
+}
+
+// Gives each class of a file its number, and notes it by the class's name. A unit's own classes
+// were each given a new one as it was put back, and one whose code has another file's class's
+// rights, from a method of it copied into it, a new one for that class too: the copied code was
+// then refused the class's private members (2026-12-23: "'at' is private in class TestBook", in
+// a test run a second time).
+void CompilerSession::numberClasses(const std::string& fileKey, const std::vector<StmtPtr>& statements) {
+    std::function<void(const ClassStmt&, const std::string&)> number = [&](const ClassStmt& s, const std::string& bound) {
+        if (s.privateId == 0) {
+            if (classCount_ >= 0xFFFF) throw CompileError(fileKey, s.line, s.col, "a program cannot have more than 65535 classes and libraries");
+            s.privateId = ++classCount_;
+        }
+        classNumbers_[fileKey + kKeyPart + bound] = s.privateId;
+        for (const auto& inner : s.nested) number(*inner, bound + "." + inner->name);
+    };
+    for (const StmtPtr& stmt : statements)
+        if (stmt->kind == StmtKind::Class) number(static_cast<const ClassStmt&>(*stmt), static_cast<const ClassStmt&>(*stmt).name);
 }
 
 // A unit's image: what its code's numbers stand for, and what the checker learned of its
 // functions (`head`), and its modules (`protos`, written after the head). False if something
 // in it cannot be named again, and it is to be compiled each time.
 bool CompilerSession::unitImage(const ToKeep& unit, const std::unordered_map<int, std::string>& slotKeys,
-                                const std::unordered_map<int, std::string>& libraries, std::string& head,
+                                const std::unordered_map<int, std::string>& numberKeys, std::string& head,
                                 std::vector<const FunctionProto*>& protos) {
     std::set<int> globals, modules, numbers;
     const Renumbering listed{[&](int v) { globals.insert(v); return v; }, [&](int v) { modules.insert(v); return v; },
@@ -10344,9 +10367,9 @@ bool CompilerSession::unitImage(const ToKeep& unit, const std::unordered_map<int
     }
     putU32(head, static_cast<uint32_t>(numbers.size()));
     for (int number : numbers) {
-        auto library = libraries.find(number);
+        auto key = numberKeys.find(number);
         putU32(head, static_cast<uint32_t>(number));
-        putText(head, library == libraries.end() ? std::string("own") : "lib:" + library->second);
+        putText(head, key == numberKeys.end() ? std::string("own") : key->second);
     }
     putU32(head, static_cast<uint32_t>(unit.files.size()));
     for (const std::string& file : unit.files) {
@@ -10360,12 +10383,12 @@ bool CompilerSession::unitImage(const ToKeep& unit, const std::unordered_map<int
 // listed now, their code written by the cache's own thread as the program runs.
 void CompilerSession::keepUnits() {
     if (toKeep_.empty()) return;
-    std::unordered_map<int, std::string> slotKeys, libraries;
-    numberNames(slotKeys, libraries);
+    std::unordered_map<int, std::string> slotKeys, numberKeys;
+    numberNames(slotKeys, numberKeys);
     for (const ToKeep& unit : toKeep_) {
         std::string head;
         std::vector<const FunctionProto*> protos;
-        bool whole = unitImage(unit, slotKeys, libraries, head, protos);
+        bool whole = unitImage(unit, slotKeys, numberKeys, head, protos);
         KeptUnit kept;
         std::vector<std::string> own(unit.files.begin(), unit.files.end());
         std::sort(own.begin(), own.end());
@@ -10397,12 +10420,12 @@ void CompilerSession::keepUnits() {
 // very file's prelude, so only a hash of the prelude's text is checked against it.
 
 std::string CompilerSession::preludeImage() {
-    std::unordered_map<int, std::string> slotKeys, libraries;
-    numberNames(slotKeys, libraries);
+    std::unordered_map<int, std::string> slotKeys, numberKeys;
+    numberNames(slotKeys, numberKeys);
     std::string head;
     std::vector<const FunctionProto*> protos;
     checker->factsSayReads(true);
-    const bool made = unitImage(ToKeep{"<prelude>", {"<prelude>"}, {0}}, slotKeys, libraries, head, protos);
+    const bool made = unitImage(ToKeep{"<prelude>", {"<prelude>"}, {0}}, slotKeys, numberKeys, head, protos);
     checker->factsSayReads(false);
     if (!made) return {};
     std::string image;
@@ -10572,6 +10595,17 @@ Namespace* CompilerSession::namespaceOf(const std::string& directory) {
     return result;
 }
 
+// The namespace of the file at `key`: its folder's, but for a Snippy or Lykos file, which is a module
+// and has its own: two of them in one folder may each have a function f, which was an error
+// (2026-12-23: "'f(vararg *)' is declared twice").
+Namespace* CompilerSession::namespaceOfFile(const std::string& key) {
+    const std::string directory = fs::path(key).parent_path().string();
+    if (!isSnippyPath(key) && !isLykosPath(key)) return namespaceOf(directory);
+    Namespace* own = namespaceOf(key);
+    own->directory = directory;
+    return own;
+}
+
 int CompilerSession::newSlot(const std::string& name) {
     int slot = static_cast<int>(program.globalNames.size());
     if (slot > 0xFFFF) throw CompileError("<program>", 1, 1, "too many global variables");
@@ -10584,6 +10618,7 @@ int CompilerSession::newSlot(const std::string& name) {
 // an import. Declaring a name twice in one folder is an error (the shell may declare again).
 void CompilerSession::predeclare(Namespace& ns, const std::string& fileKey, const std::string& file,
                                  const std::vector<StmtPtr>& statements, bool shell) {
+    if (!shell) numberClasses(fileKey, statements);
     auto declare = [&](const std::string& name, bool isVal, const Stmt& at, const FunctionDecl* fn = nullptr) {
         if (name == "_") return;
         const bool isPrivate = at.visibility == GlobalName::Private;
@@ -10973,7 +11008,7 @@ void CompilerSession::gather(const std::string& key, const std::string& name, co
             const std::string fileKey = fileKeyOf(fs::path(found));
             const fs::path canonical(fileKey);
             const std::string parent = canonical.parent_path().string();
-            imported = namespaceOf(parent);
+            imported = namespaceOfFile(fileKey);
             fileUses_[key].insert(fileKey);
             if (std::vector<StmtPtr>* parsed = parseFile(fileKey, fileKey, canonical.filename().string()))
                 gather(fileKey, canonical.filename().string(), parent, *parsed, imported, false);
@@ -11835,7 +11870,7 @@ int CompilerSession::loadModule(const std::string& path, const std::string& disp
     try {
         const std::string directory = canonical.parent_path().string();
         const std::string name = canonical.filename().string();
-        Namespace* ns = namespaceOf(directory);
+        Namespace* ns = namespaceOfFile(key);
         const int reused = reuseUnit("file:" + key, {key}, {index}, {statements}, {name}, directory, ns);
         if (reused == 1) return index;
         checkSkipped({key});
@@ -12010,7 +12045,7 @@ Namespace* CompilerSession::importModule(const std::string& path, const std::str
     } else {
         modules.push_back(loadModule(found, path, file, &at));
     }
-    return namespaceOf(fs::path(key).parent_path().string());
+    return namespaceOfFile(key);
 }
 
 // A function may assign to a global that is only declared const further down, so

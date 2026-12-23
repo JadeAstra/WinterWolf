@@ -1,0 +1,41 @@
+// What a script of a ScriptVM calls in the program may compile and start another script there,
+// and call it, while the first one waits for its answer. (It waited for ever.)
+val vm = ScriptVM()
+val seen : List<string> = []
+var deep = 0
+
+fun other(name : string, source : string, modules : Map<string, any?>? = null) : RunningScript {
+  try { return vm.compile(source, name = name, modules = modules).start() } catch (e : ScriptError) { throw IllegalStateException("not compiled") }
+}
+
+// Asked in a call, for a Snippy script, a Lykos one and a WinterWolf one.
+val host : Map<string, any?> = {:}
+host["ask"] = { x : int ->
+  val py = other("inner.py", "def twice(x):\n    return x * 2")
+  val js = other("inner.mjs", "export const more = x => x + 1;")
+  val ww = other("inner.ww", "fun less(x : int) : int => x - 1")
+  "${py.call("twice", [x])} ${js.call("more", [x])} ${ww.call("less", [x])}"
+}
+host["again"] = { n : int ->
+  // One inside another, three deep, each asking for the next as its top level runs.
+  deep += 1
+  n == 0 ? 0 : other("deep$n.py", "import H\nvalue = H.again(${n - 1}) + 1\nafter = H.name()\ndef get():\n    return value", {"H": host}).call("get")
+}
+host["wrong"] = {
+  // One that does not compile, and one whose top level fails: said to the one that asked.
+  for (source in ["def f(:", "raise ValueError('no')"]) {
+    try { other("bad.py", source) } catch (e : IllegalStateException) { seen.add(e.message ?: "") } catch (e : ScriptException) { seen.add("not started") }
+  }
+  seen.join(", ")
+}
+host["name"] = { "host" }
+
+val first = other("first.py", "import H\nearly = H.ask(5)\ndef ask(x):\n    return H.ask(x) + ' ' + H.name()\ndef again(n):\n    return H.again(n)\ndef wrong():\n    return H.wrong()\ndef get():\n    return early", {"H": host})
+println(first.call("get"))              // expect: 10 6 4
+println(first.call("ask", [7]))         // expect: 14 8 6 host
+println(first.call("again", [3]), deep) // expect: 3 4
+println(first.call("wrong"))            // expect: not compiled, not started
+// The first goes on as before, and so does the VM.
+println(first.call("ask", [1]), vm.isRunning)   // expect: 2 2 0 host true
+vm.stop()
+println(vm.isRunning)                   // expect: false

@@ -1642,6 +1642,15 @@ fun cacheScenarios() : List<Scenario> => [
     Step([Pair("lib.ww", "fun run(action : () -> unit) { action() }"), Pair("main.ww", "import lib.*\nsuspend fun waits() { run { delay(1.milliseconds) } }\nprint(1)")], out = "1"),
     Step([Pair("lib.ww", "val held : List<() -> unit> = []\nfun run(action : () -> unit) { held.add(action) }")],
          error = "main.ww:2:34: error: 'delay' may wait (it is a suspend function), and 'run' does not run this lambda there and then: it keeps it or hands it on, and nothing waits for it. Start a task in it: task { delay() }")]),
+  // A small method put in place in another file keeps its class's rights there, whichever of the
+  // two files is put back: a class was given a new number in each (2026-12-23).
+  Scenario("a small method copied from a class with a private static", [
+    Step([Pair("books/book.ww", "class Book {\n  fun value(place : string) : string => Book.at(place)\n  static { private fun at(place : string) : string => place + \"!\" }\n}\n" + largeBody(1)),
+          Pair("readers/reader.ww", "import \"../books/book.ww\".*\nclass Reader {\n  fun read() : string {\n    val b = Book()\n    return b.value(\"B3\")\n  }\n}"),
+          Pair("main.ww", "import \"readers/reader.ww\".*\nprint(Reader().read())")], out = "B3!"),
+    Step([Pair("main.ww", "import \"readers/reader.ww\".*\nprint(1, Reader().read())")], out = "1 B3!", units = "units put back 2, compiled 1"),
+    Step([Pair("readers/reader.ww", "import \"../books/book.ww\".*\nclass Other {}\nclass Reader {\n  fun read() : string {\n    val b = Book()\n    return b.value(\"C3\")\n  }\n}")], out = "1 C3!"),
+    Step([Pair("books/book.ww", "class Book {\n  fun value(place : string) : string => Book.at(place)\n  static { private fun at(place : string) : string => place + \"!\" }\n}\n" + largeBody(2))], out = "1 C3!", units = "units put back 2, compiled 1")]),
   Scenario("a folder gains a file", [
     Step([Pair("parts/a.ww", "fun a() : int => 1"), Pair("main.ww", "import parts.*\nprint(a())")], out = "1"),
     Step([Pair("parts/b.ww", "fun b() : int => 2"), Pair("main.ww", "import parts.*\nprint(a() + b())")], out = "3"),
@@ -1673,6 +1682,12 @@ fun cacheScenarios() : List<Scenario> => [
   Scenario("a constant changes in an imported file", [
     Step([Pair("lib.ww", "const limit = 10"), Pair("main.ww", "import lib.*\nfun twice() : int => limit * 2\nprint(twice())")], out = "20"),
     Step([Pair("lib.ww", "const limit = 11")], out = "22")]),
+  // Files tested one after another, though a ScriptVM the first one stopped is ending still, which
+  // was taken for a thread left running (2026-12-23).
+  Scenario("ww test after a file that stopped a ScriptVM", [
+    Step([Pair("first.ww", "val vm = ScriptVM()\n@Test fun a() { assertEquals(4, vm.compile(\"fun f() : int => 4\").start().call(\"f\")) }\n@AfterAll fun over() { vm.stop() }"),
+          Pair("main.ww", "@Test fun b() { assertEquals(1, 1) }")],
+         command = ["test", "first.ww"], sameAgain = true)]),
   // `ww dis` of a program kept: its functions' bodies, read only when asked for, listed as a
   // first compile lists them (2026-11-12: it listed none).
   Scenario("ww dis of a program kept", [

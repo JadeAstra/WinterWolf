@@ -1859,6 +1859,13 @@ int testFilesCommand(const std::vector<std::string>& given) {
         passed += run.passed;
         failed += run.failed;
         finishKeeping();
+        // One told to stop by the last test (a ScriptVM's, a worker's) may be ending still: it was
+        // taken for one left running, and the files after this one were not tested (2026-12-23).
+        const auto patience = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (vm.threadsAlive() && std::chrono::steady_clock::now() < patience) {
+            LockReleased released(vm);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
         if (vm.threadsAlive()) {
             // A thread a test left running cannot have its VM taken apart under it: the run ends
             // here, as a program's does (runProgram).

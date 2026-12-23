@@ -395,9 +395,14 @@ private:
     int putBack(const std::string& image, const std::vector<std::string>& files, const std::vector<int>& modules,
                 const std::vector<const std::vector<StmtPtr>*>& statements, const std::vector<std::string>& names,
                 const std::string& directory, Namespace* ns);
-    void numberNames(std::unordered_map<int, std::string>& slotKeys, std::unordered_map<int, std::string>& libraries) const;
+    void numberNames(std::unordered_map<int, std::string>& slotKeys, std::unordered_map<int, std::string>& numberKeys) const;
+    // The number of each class declared at the top level of a file, or inside one that is, by its
+    // file and name: a unit put back finds there the classes of other files whose rights its code
+    // has, copied from their methods (numberClasses).
+    std::unordered_map<std::string, int> classNumbers_;
+    void numberClasses(const std::string& fileKey, const std::vector<StmtPtr>& statements);
     bool unitImage(const ToKeep& unit, const std::unordered_map<int, std::string>& slotKeys,
-                   const std::unordered_map<int, std::string>& libraries, std::string& head,
+                   const std::unordered_map<int, std::string>& numberKeys, std::string& head,
                    std::vector<const FunctionProto*>& protos);
     static std::string preludeSource();
     bool usePrelude(const std::string& prelude, const std::string& image);
@@ -438,6 +443,7 @@ private:
     // A file that has been read and parsed but not compiled yet.
     struct Pending;
     Namespace* namespaceOf(const std::string& directory);
+    Namespace* namespaceOfFile(const std::string& key);
     int newSlot(const std::string& name);
     void predeclare(Namespace& ns, const std::string& fileKey, const std::string& file,
                     const std::vector<StmtPtr>& statements, bool shell);

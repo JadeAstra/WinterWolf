@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <iostream>
 #include <ostream>
 #include <streambuf>
@@ -113,6 +114,9 @@ struct ScriptHost {
     std::string failure;  // why it ended, where it failed
     std::deque<std::shared_ptr<Request>> asked[2];  // what each side has to do for the other
     CompilerSession* session = nullptr;             // a ScriptVM's compiler, on its own thread
+    // Compiles and starts the program has asked of a ScriptVM, `nested` where a script of it is
+    // waiting for the program meanwhile.
+    std::deque<std::function<void(VM&, bool nested)>> jobs;
     bool safe = true;                               // a ScriptVM's: its scripts reach nothing outside
     bool compiles = false;  // a safe ScriptVM's scripts compile code as they run (eval, exec), safe still
     // Where its scripts' print goes, where the program gave a function for it: that function's
@@ -667,6 +671,33 @@ void serveAsked(VM& vm, const std::shared_ptr<ScriptHost>& host, Side me) {
     }
 }
 
+// Does what the program has asked of a ScriptVM besides calls: what it compiles and starts.
+void doJobs(VM& vm, const std::shared_ptr<ScriptHost>& host, bool nested) {
+    for (;;) {
+        std::function<void(VM&, bool)> next;
+        {
+            std::lock_guard<std::mutex> hold(host->mutex);
+            if (host->jobs.empty()) return;
+            next = std::move(host->jobs.front());
+            host->jobs.pop_front();
+        }
+        next(vm, nested);
+    }
+}
+
+// Asks a ScriptVM's thread to do `job`: on its event loop, or as a call of its script's waits for
+// the program, whose answer may need this first (2026-12-23: a script compiled in the api a script
+// of the same ScriptVM had called waited for that script for ever). False where it is not there.
+bool giveJob(const std::shared_ptr<ScriptHost>& host, std::function<void(VM&, bool)> job) {
+    std::lock_guard<std::mutex> hold(host->mutex);
+    VM* there = host->ended ? nullptr : host->sides[kScript];
+    if (there == nullptr) return false;
+    host->jobs.push_back(std::move(job));
+    there->postNative([host](VM& vm) { doJobs(vm, host, false); });
+    host->changed.notify_all();
+    return true;
+}
+
 // Asks the other side of `me` to do `request`: queued, and its event loop told, should its thread
 // be doing nothing. False where that side, or the script, is not there to ask.
 bool ask(Side me, const std::shared_ptr<Request>& request) {
@@ -686,18 +717,20 @@ bool ask(Side me, const std::shared_ptr<Request>& request) {
 template <class Finished>
 void waitServing(VM& vm, const std::shared_ptr<ScriptHost>& host, Side me, Finished finished) {
     for (;;) {
-        bool serveNow = false;
+        bool serveNow = false, jobsNow = false;
         {
             ClockPaused paused(*host, me == kScript);  // the program's time is not the script's
             LockReleased released(vm);
             std::unique_lock<std::mutex> hold(host->mutex);
-            host->changed.wait(hold, [&] { return finished() || host->ended || !host->asked[me].empty(); });
+            host->changed.wait(hold, [&] { return finished() || host->ended || !host->asked[me].empty() || (me == kScript && !host->jobs.empty()); });
             // What the other side asked before its answer came is served first, so that a line a
             // script printed in a call is the program's before the call returns.
             serveNow = !host->asked[me].empty();
-            if (!serveNow && (finished() || host->ended)) return;
+            jobsNow = me == kScript && !host->jobs.empty();
+            if (!serveNow && !jobsNow && (finished() || host->ended)) return;
         }
         if (serveNow) serveAsked(vm, host, me);
+        if (jobsNow) doJobs(vm, host, true);
     }
 }
 
@@ -1048,11 +1081,14 @@ int64_t keepOutput(VM& vm, Value function, const ScriptHost* host) {
 // ---- Starting a script, on its host's thread ----
 
 // Runs a script's top levels in its host's VM (the library's first, where none has run yet).
-// What its top level threw, as text, or nothing.
-std::string runTopLevel(VM& vm, const std::shared_ptr<ScriptRun>& run) {
+// What its top level threw, as text, or nothing. `nested`: as another script of its ScriptVM waits.
+std::string runTopLevel(VM& vm, const std::shared_ptr<ScriptRun>& run, bool nested = false) {
+    std::weak_ptr<ScriptRun> before;
     {
         std::lock_guard<std::mutex> hold(runsMutex);
-        starting()[&vm] = run;
+        std::weak_ptr<ScriptRun>& now = starting()[&vm];
+        before = now;
+        now = run;
     }
     std::string failure;
     bool limited = false, halted = false;
@@ -1062,7 +1098,7 @@ std::string runTopLevel(VM& vm, const std::shared_ptr<ScriptRun>& run) {
         try {
             Value given = Value::null();
             for (int module : run->compiled->modules) {
-                const Value made = vm.runModule(module);
+                const Value made = nested ? vm.runModuleNested(module) : vm.runModule(module);
                 if (module == run->compiled->entry) given = made;
             }
             TempRoot keepGiven(vm, given);
@@ -1088,6 +1124,11 @@ std::string runTopLevel(VM& vm, const std::shared_ptr<ScriptRun>& run) {
         }
         watch.take();
     }
+    if (nested) {
+        // The one waiting may be starting still, its `api` not read yet.
+        std::lock_guard<std::mutex> hold(runsMutex);
+        starting()[&vm] = before;
+    }
     ScriptHost& host = *run->host;
     {
         std::lock_guard<std::mutex> hold(host.mutex);
@@ -1111,6 +1152,7 @@ void hostEnded(ScriptHost& host, const std::string& failure) {
         host.ended = true;
         host.failure = failure;
         host.asked[kScript].clear();
+        host.jobs.clear();
     }
     host.changed.notify_all();
 }
@@ -1521,13 +1563,8 @@ void registerScriptsHere(VM& vm) {
             std::shared_ptr<ScriptHost> host = keeper->host;
             auto job = std::make_shared<SharedCompile>();
             job->args = std::move(a);
-            VM* there = nullptr;
-            {
-                std::lock_guard<std::mutex> hold(host->mutex);
-                if (!host->ended) there = host->sides[kScript];
-                if (there != nullptr) there->postNative([host, job](VM& own) { compileShared(own, host, job); });
-            }
-            if (there == nullptr) throw vm.runtimeError(Thrown::IllegalStateException, "the ScriptVM has been stopped");
+            if (!giveJob(host, [host, job](VM& own, bool) { compileShared(own, host, job); }))
+                throw vm.runtimeError(Thrown::IllegalStateException, "the ScriptVM has been stopped");
             // Waiting, what its scripts ask of the program is served: a task of one that calls the
             // program as the compile waits its turn would wait for the program as the program waited
             // for it.
@@ -1592,13 +1629,8 @@ void registerScriptsHere(VM& vm) {
             if (!args[1].isNull()) run->api = write(vm, run, kProgram, args[1]);
             if (!args[4].isNull()) run->modules = write(vm, run, kProgram, args[4]);
             if (!args[5].isNull()) run->hook = write(vm, run, kProgram, args[5]);
-            VM* there = nullptr;
-            {
-                std::lock_guard<std::mutex> hold(host->mutex);
-                if (!host->ended) there = host->sides[kScript];
-                if (there != nullptr) there->postNative([run](VM& own) { runTopLevel(own, run); });
-            }
-            if (there == nullptr) throw vm.runtimeError(Thrown::IllegalStateException, "the ScriptVM has been stopped");
+            if (!giveJob(host, [run](VM& own, bool nested) { runTopLevel(own, run, nested); }))
+                throw vm.runtimeError(Thrown::IllegalStateException, "the ScriptVM has been stopped");
         } else {
             host = std::make_shared<ScriptHost>();
             host->limits = limitsOf(vm, args[3]);
