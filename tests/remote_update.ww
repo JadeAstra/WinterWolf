@@ -73,16 +73,46 @@ source.writeText(source.readText() + "\n// Changed.\n")
 println(runOnce())   // expect: ["1 passed, 0 failed", "UPDATED", "START", "END"]
 println(parallelNow([]))   // expect: parallel=3
 
-// Ended, as asked by the client paired with it.
-quitServer(pairedServers(state)["built"]!!, Keys(FilePath(state, "key"), "ww test runner"))
-// It ends soon after it answers, how soon the computer's: looked for again until it is gone, 20 seconds at most.
-var gone = false
-val asked = clock()
-while (!gone and clock() - asked < 20.0) {
+// Ended, as asked by the client paired with it: whether it was, 20 seconds waited at most (it ends
+// soon after it answers, how soon the computer's).
+suspend fun ended() : bool {
+  quitServer(pairedServers(state)["built"]!!, Keys(FilePath(state, "key"), "ww test runner"))
+  val asked = clock()
+  while (clock() - asked < 20.0) {
+    try {
+      connectTo(pairedServers(state)["built"]!!, Keys(FilePath(state, "key"), "ww test runner")).close()
+      Thread.sleep(200.milliseconds)
+    } catch (e : IOException) { return true }
+  }
+  return false
+}
+println(ended())   // expect: true
+// Its next one was started by Windows, not by it, at both updates: a chain of servers each started
+// by the last ran nothing after some 97 (intel, 2026-12-23).
+val log = FilePath(dir, "server/server.log")
+println(log.readText().contains("did not start it apart"))   // expect: false
+
+// One started that deep, as an older server's update may: it starts itself again apart, and runs.
+val deeper = FilePath(dir, "deeper.ww")
+deeper.writeText("""val depth = Program.arguments[0].toInt()
+var deep = depth > 300
+try {
+  Process(["cmd", "/c", "exit 0"], output = Stream.discard, error = Stream.discard, limits = ProcessLimits(processes = 64)).waitFor(30.seconds)
+} catch (e : IOException) { deep = true }
+Process(deep ? Program.arguments.drop(1).toList() : Process.currentCommand() + [(depth + 1).toString()] + Program.arguments.drop(1),
+        output = Stream.discard, error = Stream.discard)
+""")
+Process.run([ww, deeper.text, "0", exe.text, "--console", "--local", "--state", FilePath(dir, "server").text, "--port", "$port", "--pair-port", "$pairPort",
+             "--lifetime", "300"], directory = dir)
+val from = clock()
+var up = false
+while (!up and clock() - from < 60.0) {
   try {
     connectTo(pairedServers(state)["built"]!!, Keys(FilePath(state, "key"), "ww test runner")).close()
-    Thread.sleep(200.milliseconds)
-  } catch (e : IOException) { gone = true }
+    up = true
+  } catch (e : IOException) { Thread.sleep(200.milliseconds) }
 }
-println(gone ? "ended" : "still there")   // expect: ended
+println(up, log.readText().contains("started again apart"))   // expect: true true
+println(runOnce())   // expect: ["1 passed, 0 failed", "START", "END"]
+println(ended())   // expect: true
 dir.deleteRecursively()

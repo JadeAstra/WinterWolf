@@ -251,6 +251,51 @@ fun say(text : string) {
   }
 }
 
+// ---- Starting this server again ----
+
+// On Windows a program ww starts is held in a job inside its parent's, and Windows takes some 97
+// of them in one another: a server whose every update started the next was, after 100, one that
+// ran nothing ("cannot start ... within limits", intel, 2026-12-23), and only signing in again
+// there helped (the user: "make it so we don't have to ever restart any computer for more tests").
+// So the next one is started by Windows itself (its management service), in no job of this one's.
+
+// Starts `command` so, with this program's environment and `more`: its process, or null where it
+// could not be. Without a console, as an updated server had none (8: DETACHED_PROCESS).
+fun startApart(command : List<string>, more : Map<string, string>) : int? {
+  if (!onWindows) { return null }
+  val script = "\$e = [string[]](Get-ChildItem env: | Where-Object { \$_.Name -notlike 'WW_START_*' } | ForEach-Object { \$_.Name + '=' + \$_.Value }); " +
+               "\$s = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{EnvironmentVariables=\$e; CreateFlags=[uint32]8}; " +
+               "\$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine=\$env:WW_START_LINE; " +
+               "CurrentDirectory=\$env:WW_START_IN; ProcessStartupInformation=[CimInstance]\$s}; Write-Output ('made ' + \$r.ReturnValue + ' ' + \$r.ProcessId)"
+  val environment : Map<string, string> = {"WW_START_LINE": command.map { "\"$it\"" }.join(" "), "WW_START_IN": FilePath(".").absolute.text, "WW_TEST_SERVER_APART": "1"}
+  for ((k, v) in more) { environment[k] = v }
+  try {
+    val done = Process.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], environment = environment, timeout = 60.seconds)
+    val said = done.output.trim().split(" ")
+    if (said.size == 3 and said[0] == "made" and said[1] == "0") { return said[2].toInt() }
+    say("Windows did not start it apart (${done.output.trim()} ${done.error.trim()})")
+  } catch (e : Exception) {
+    say("Windows did not start it apart: ${e.message}")
+  }
+  return null
+}
+
+// Whether a program can be started within limits here, as each of a run's checks is.
+fun startsWithinLimits() : bool {
+  try {
+    Process(["cmd", "/c", "exit 0"], output = Stream.discard, error = Stream.discard, limits = ProcessLimits(processes = 64)).waitFor(30.seconds)
+    return true
+  } catch (e : IOException) {
+    return !(e.message ?: "").contains("within limits")
+  }
+}
+// One too deep to run anything (started by an older server's update) starts itself again apart,
+// once: the one that started it, waiting for its port, finds the new one there.
+if (onWindows and (Program.environment["WW_TEST_SERVER_APART"] ?: "") == "" and !startsWithinLimits()) {
+  say("too many programs deep to start anything within limits: started again apart")
+  if (startApart(Process.currentCommand().map { FilePath(it).absolute.text } + Program.arguments, {:}) != null) { exit(0) }
+}
+
 // Why it ended, in its log (the user, 2026-12-09: "intel's test client was closed, do we know
 // why?"; its log had simply stopped). An error nobody caught written there with where it was
 // made; its ending written as it ends, however that comes (exit, the end of its code, shutdown,
@@ -1703,7 +1748,14 @@ suspend fun restartAs(swaps : List<Swap>, fingerprint : string?) {
     }
     // What the new one was built of, written before it starts: it answers with it at once.
     if (fingerprint != null) { fingerprintFile.writeText(fingerprint!! + "\n") }
-    val started = Process(command, output = Stream.discard, error = Stream.discard, environment = {"WW_TEST_SERVER_REPLACES": "${Program.processId}"})
+    val replaces = {"WW_TEST_SERVER_REPLACES": "${Program.processId}"}
+    var apart : int? = null
+    var here : Process? = null
+    fun startNext() throws IOException {
+      apart = startApart(command, replaces)
+      if (apart == null) { here = Process(command, output = Stream.discard, error = Stream.discard, environment = replaces + {"WW_TEST_SERVER_APART": ""}) }
+    }
+    startNext()
     // 120 s: one run from its source compiles itself first, which under load took some 30 s (the
     // Fedora VM, 2026-11-28: it listened as the 30 s it had ran out, a client heard it, and it was
     // put back under the client). Looked for once more as the time runs out.
@@ -1728,13 +1780,16 @@ suspend fun restartAs(swaps : List<Swap>, fingerprint : string?) {
       exit(0)
     }
     say("the new server did not listen within 120 s: this one put back")
-    started.kill()
+    here?.kill()
+    if (apart != null) {
+      try { Process.run(["taskkill", "/f", "/pid", "$apart"]) } catch (e : Exception) { say("not ended: process $apart (${e.message})") }
+    }
     for (s in swaps) {
       s.target.deleteIfExists()
       s.old.moveTo(s.target)
     }
     if (fingerprint != null) { fingerprintFile.writeText(before + "\n") }
-    Process(command, output = Stream.discard, error = Stream.discard, environment = {"WW_TEST_SERVER_REPLACES": "${Program.processId}"})
+    startNext()
     exit(0)
   } catch (e : IOException) {
     say("the update could not be put in place: ${e.message}")
