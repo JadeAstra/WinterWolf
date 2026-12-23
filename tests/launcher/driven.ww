@@ -1,0 +1,41 @@
+// What tests/jade_launcher*.ww share: examples/launcher.ww opened hidden under `ww drive`, with some of its tabs, and worked
+// as a user would. In four parts, each with five of the twenty tabs: opened whole it took nine minutes under GC stress on a
+// server in full use, and more than 3 GB with the address sanitizer (0.10).
+
+// The tabs of each part, and the kind of view in each.
+val launcherParts = [
+  {"Controls": "Slider", "Editor": "TextArea", "Code": "CodeView", "Items": "ListBox", "Tree": "Tree"},
+  {"Table": "Table", "Split": "Split", "SVG": "SvgView", "HTML": "HtmlView", "Sheet": "SheetView"},
+  {"Hex": "HexView", "Text": "LargeTextView", "Chart": "ChartView", "Math": "MathView", "Formula": "MathBlock"},
+  {"Blocks": "Block", "Markdown": "HtmlView", "Doc": "MathBlock", "Dialogs": "PictureBox", "Icons": "IconStrip"},
+]
+
+// Opens the Launcher with the tabs of a part, clicks each and looks for its view, then does `steps`. Says how it ended, the
+// tabs with no view of their kind, whether a tab said it comes later, and what it left in its temporary folder.
+//
+// Safe whatever goes wrong: the program it starts opens hidden windows only, ends within 100 seconds (540 under GC stress),
+// and is held to limits.
+fun driveLauncher(part : int, steps : string = "") {
+  val views = launcherParts[part - 1]
+  val stressed = Program.environment["WW_GC_STRESS"] != null
+  val command = Process.currentCommand()
+  val here = FilePath(command[command.size - 1]).parent ?: FilePath(".")
+  val launcher = here.resolve("../examples/launcher.ww").toString()
+  val own = FilePath.createTempDirectory("jade-launcher")
+  val environment = {"TEMP": own.toString(), "TMP": own.toString(), "TMPDIR": own.toString()}
+  val all = views.keys.map { "click \"$it\"\nshow" }.join("\n") + "\n" + steps
+  val ran = Process.run([command[0], "drive", launcher, "-e", all, "--tabs=" + views.keys.join(",")],
+                        limits = ProcessLimits(memory = 2 * 1024 * 1024 * 1024, processes = 4),
+                        timeout = stressed ? 540.seconds : 100.seconds, environment = environment)
+  val lines = ran.output.trim().split("\n").map { it.trim() }
+  println(ran.exitCode, ran.exitCode == 0 ? lines[lines.size - 1] : lines.takeLast(12).join(" | ") + " | " + ran.error)
+  // What `show` listed after each tab was clicked.
+  val shown : Map<string, List<string>> = {:}
+  var tab = ""
+  for (line in lines) {
+    if (line.startsWith("> click \"")) { tab = line["> click \"".size ..< line.size - 1] } else { shown.getOrPut(tab) { [] }.add(line) }
+  }
+  println(views.filter { (name, kind) -> !shown.getOrPut(name) { [] }.any { it.startsWith("$kind[") } }.keys.toList())
+  println(lines.any { it.contains("Comes with") }, own.list().map { it.name }.filter { it.startsWith("jade-demo") })
+  own.deleteRecursively()
+}

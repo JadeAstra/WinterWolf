@@ -1988,12 +1988,16 @@ private:
             emitByte(static_cast<int>(e.args.size()));
             return true;
         }
-        if (e.callee->kind == ExprKind::Name && session_.checker->callsOnObject(e) && !e.args.empty()) {
+        if (session_.checker->callsOnObject(e) && !e.args.empty()) {
+            // Wherever the function is held: a variable, a field (`button.paint(canvas)`, `button?.paint(canvas)`), a list.
             compileExpr(*e.callee);
+            const bool safe = e.callee->kind == ExprKind::Member && static_cast<const MemberExpr&>(*e.callee).safe;
+            const int toEnd = safe ? emitJump(Op::JumpIfNull) : -1;
             for (const ExprPtr& a : e.args) compileExpr(*a);
             line_ = e.line;
             emit(Op::CallOn);
             emitByte(static_cast<int>(e.args.size()) - 1);
+            if (safe) patchJump(toEnd);
             return true;
         }
         if (e.callee->kind == ExprKind::Member && session_.checker->memberLocalCall(e)) {

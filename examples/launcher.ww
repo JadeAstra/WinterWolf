@@ -3,6 +3,7 @@
 //   ww examples/launcher.ww
 //   ww examples/launcher.ww 5                  (closes itself after 5 seconds)
 //   ww examples/launcher.ww --snapshot=<dir>   (a picture of each tab, then closes)
+//   ww examples/launcher.ww --tabs=SVG,HTML    (only those tabs)
 //
 // Shows: the grid, a text field with coloured text, two fields sharing one model (the fx bar of
 // Snips and the small editor in its cell, with the same text, caret and selection), a button
@@ -88,12 +89,19 @@ for ((r, texts) in [["Item", "Qty", "Price"], ["Apple", "3", "0.50"], ["Pear", "
 
 // A file of 8,000 lines for the view of long files, which finds its lines on another core. It is
 // deleted when the program ends.
-val longFile = FilePath.createTempFile("jade-demo", ".txt")
-longFile.writeText((1 .. 8000).map { "Line $it — LargeTextView draws only the lines on screen, finding where the others start meanwhile." }.join("\n") + "\n")
-val longView = largeTextView(longFile)
-Program.onExit {
-  (longView.content as LargeTextView).close()
-  longFile.delete()
+fun longText() : Component {
+  val file = FilePath.createTempFile("jade-demo", ".txt")
+  val text = StringBuilder()
+  for (i in 1 .. 8000) {
+    text.append("Line $i — LargeTextView draws only the lines on screen, finding where the others start meanwhile.\n")
+  }
+  file.writeText(text.toString())
+  val view = largeTextView(file)
+  Program.onExit {
+    (view.content as LargeTextView).close()
+    file.delete()
+  }
+  return view
 }
 
 // The toolbar's icons, side by side.
@@ -127,8 +135,9 @@ val people = [["Ann", "Engineer", "30"], ["Bob", "Designer", "25"],
               ["Quin", "Engineer", "28"], ["Rae", "Writer", "45"],
               ["Sam", "Support", "30"], ["Tia", "Designer", "32"]]
 
-val widgetTabs = tabs(
-  "Controls" to grid {
+// Each tab, and what makes its view: only those opened are made.
+val pages : List<Pair<string, () -> Component>> = [
+  "Controls" to { grid {
     insets = Insets(12, 12, 12, 12)
     hgap = 10
     vgap = 10
@@ -161,9 +170,9 @@ val widgetTabs = tabs(
       cell(radioButton("One", 0, radioGroup), anchor = Anchor.west)
       cell(radioButton("Two", 1, radioGroup), anchor = Anchor.west)
     }
-  },
-  "Editor" to scroll(Component(editor)),
-  "Code" to scroll(codeView("""
+  } },
+  "Editor" to { scroll(Component(editor)) },
+  "Code" to { scroll(codeView("""
     // a code editor: TextArea with its languages' colours
     fun greet(name : string) : string {
       val n = name.trim() == "" ? "world" : name   // default
@@ -172,9 +181,9 @@ val widgetTabs = tabs(
 
     val nums = [1, 2, 3, 42]
     for (x in nums) { println(greet("${'$'}x")) }
-    """.trimIndent(), lang = "ww")),
-  "Items" to scroll(listBox(fruits) { statusText.text = "picked item $it" }),
-  "Tree" to grid {
+    """.trimIndent(), lang = "ww")) },
+  "Items" to { scroll(listBox(fruits) { statusText.text = "picked item $it" }) },
+  "Tree" to { grid {
     insets = Insets(8, 8, 8, 8)
     hgap = 6
     vgap = 6
@@ -186,14 +195,14 @@ val widgetTabs = tabs(
     row {
       cell(scroll(Component(fileTree)), colSpan = 3, fill = Fill.both, weightX = 1.0, weightY = 1.0)
     }
-  },
-  "Table" to scroll(table(["Name", "Role", "Age"], people, editable = true,
-                          onEdit = { r, c, v -> statusText.text = "edited [$r,$c] = $v" }) { statusText.text = "row $it" }),
-  "Split" to split(
+  } },
+  "Table" to { scroll(table(["Name", "Role", "Age"], people, editable = true,
+                          onEdit = { r, c, v -> statusText.text = "edited [$r,$c] = $v" }) { statusText.text = "row $it" }) },
+  "Split" to { split(
     scroll(listBox((1 .. 30).map { "Item $it" }) { statusText.text = "split-left $it" }),
     scroll(table(["Key", "Value"], (1 .. 20).map { ["k$it", "v$it"] }) { statusText.text = "split-right row $it" }),
-    ratio = 0.35),
-  "SVG" to svgView("""
+    ratio = 0.35) },
+  "SVG" to { svgView("""
     <svg viewBox="0 0 220 130" xmlns="http://www.w3.org/2000/svg">
       <style>
         .box { fill: var(--accent, #2d6cdf); stroke: #23303a; stroke-width: 2 }
@@ -204,8 +213,8 @@ val widgetTabs = tabs(
       <line x1="45" y1="70" x2="45" y2="95" stroke="#ffd400" stroke-width="3"/>
       <text x="110" y="72" text-anchor="middle">SVG, drawn by Jade</text>
     </svg>
-    """.trimIndent()),
-  "HTML" to scroll(htmlView("""
+    """.trimIndent()) },
+  "HTML" to { scroll(htmlView("""
     <article>
       <h1>Rich text</h1>
       <p class="lead">Styled by the <b>CSS cascade</b> alone, with no code for any
@@ -223,30 +232,32 @@ val widgetTabs = tabs(
     code { color: #0b5; font-family: monospace }
     .note { background: #e7f5f0; border: 1px solid #0fa47f; border-radius: 8px; padding: 10px }
     .note p { color: #0b5; padding: 0 }
-    """.trimIndent())),
-  "Hex" to hexView(("Bytes held in memory, to edit. Click one, then type hex digits (0-9 a-f) over it; " +
+    """.trimIndent())) },
+  "Hex" to { hexView(("Bytes held in memory, to edit. Click one, then type hex digits (0-9 a-f) over it; " +
                     "the arrows move, and the view scrolls to follow. Only the rows on screen are drawn.\n\n").repeat(10).toBytes(),
-                   editable = true) { statusText.text = "hex edited" },
-  "Text" to longView,
-  "Chart" to split(barChart([8.0, 5.0, 12.0, 7.0, 3.0], labels = ["Jan", "Feb", "Mar", "Apr", "May"], title = "Bar"),
+                   editable = true) { statusText.text = "hex edited" } },
+  "Text" to {
+    try { longText() } catch (e : IOException) { label("The long file could not be written: ${e.message}") }
+  },
+  "Chart" to { split(barChart([8.0, 5.0, 12.0, 7.0, 3.0], labels = ["Jan", "Feb", "Mar", "Apr", "May"], title = "Bar"),
                    split(lineChart(ChartSeries([2.0, 4.0, 3.0, 6.0, 8.0, 7.0, 9.0], "a"), ChartSeries([1.0, 3.0, 5.0, 4.0, 6.0, 8.0, 10.0], "b"), title = "Line"),
                          pieChart([30.0, 20.0, 15.0, 35.0], labels = ["A", "B", "C", "D"], title = "Pie"), vertical = true),
-                   ratio = 0.5),
-  "Math" to scroll(grid {
+                   ratio = 0.5) },
+  "Math" to { scroll(grid {
     insets = Insets(14, 14, 14, 14)
     vgap = 12
     for (line in ["a/b + sqrt(c)", "x^2 + 2x + 1 = 0", "E = m c^2", "v_1 = pi r^2", "(a + b)/(c + d) <= sigma", "[[1,2],[3,4]]"]) {
       row { cell(mathView(line), anchor = Anchor.west) }
     }
-  }),
-  "Formula" to scroll(Component(maths)),
-  "Blocks" to split(
+  }) },
+  "Formula" to { scroll(Component(maths)) },
+  "Blocks" to { split(
     block("<svg viewBox=\"0 0 140 90\"><rect x=\"8\" y=\"8\" width=\"124\" height=\"74\" rx=\"10\" fill=\"#0fa47f\"/>" +
           "<text x=\"70\" y=\"52\" text-anchor=\"middle\" fill=\"#ffffff\" font-size=\"14\">edit me</text></svg>",
           "SVG block — Edit the markup") { svgView(it) },
     block("bar 8,5,12,7,3", "Chart block — try: line 3,1,4,1,5") { chartFromSpec(it) },
-    vertical = true),
-  "Markdown" to scroll(markdownView("""
+    vertical = true) },
+  "Markdown" to { scroll(markdownView("""
     # Markdown
 
     Turned into **HTML**, then drawn by the same `HtmlView` and CSS as the
@@ -269,28 +280,33 @@ val widgetTabs = tabs(
     1. first
     2. second
     3. third
-    """.trimIndent())),
-  "Sheet" to scroll(Component(sheet)),
-  "Doc" to scroll(doc([
+    """.trimIndent())) },
+  "Sheet" to { scroll(Component(sheet)) },
+  "Doc" to { scroll(doc([
     markdownView("# A block document\n\n`Doc` stacks blocks of any kind, each working as it would on its own. " +
                  "Below: a **code** block, a **maths** block and a **chart**."),
     codeView("fun fib(n : int) : int =>\n  n < 2 ? n : fib(n - 1) + fib(n - 2)", lang = "ww"),
     Component(MathBlock(["a^2 + b^2 = c^2", "(-b + sqrt(b^2 - 4 a c))/(2 a)"]).also { it.setResults([null, "roots"], [false, false]) }),
     block("bar 5,9,3,7,4", "Chart block") { chartFromSpec(it) },
-  ])),
-  "Dialogs" to grid {
+  ])) },
+  "Dialogs" to { grid {
     row { cell(label("Layers (the rename dialog's subject) - see the While Open menu:"), anchor = Anchor.west) }
     row { cell(scroll(showcase.layersComponent), fill = Fill.both, weightX = 1.0, weightY = 1.0) }
     row { cell(showcase.pastedComponent, fill = Fill.both, weightX = 1.0, weightY = 1.0) }
-  },
-  "Icons" to Component(IconStrip([
+  } },
+  "Icons" to { Component(IconStrip([
     ToolbarIcons.newDoc(iconColor, 28), ToolbarIcons.open(iconColor, 28),
     ToolbarIcons.save(iconColor, 28), ToolbarIcons.saveClean(iconColor, 28),
     ToolbarIcons.table(iconColor, 28), ToolbarIcons.image(iconColor, 28),
     ToolbarIcons.math(iconColor, 28), ToolbarIcons.script(iconColor, 28),
     ToolbarIcons.chart(iconColor, 28), ToolbarIcons.hex(iconColor, 28),
     ToolbarIcons.toc(iconColor, 28),
-  ])))
+  ])) },
+]
+val arguments = Program.arguments
+val tabsArg = arguments.firstOrNull { it.startsWith("--tabs=") }?.removePrefix("--tabs=")?.split(",")
+val opened = pages.filter { tabsArg == null or it.first in tabsArg!! }
+val widgetTabs = Component(Tabs(opened.map { it.first to it.second() }))
 
 val ui = grid {
   insets = Insets(14, 14, 14, 14)
@@ -370,7 +386,6 @@ val window = Window(ui, title = "Jade launcher", initialWidth = 1120, initialHei
 window.show()
 
 // A number on the command line closes the window after that many seconds.
-val arguments = Program.arguments
 val seconds = arguments.firstOrNull { it.toFloatOrNull() != null }
 if (seconds != null) {
   EventLoop.after(seconds.toFloat().seconds) {
@@ -384,9 +399,7 @@ if (snapshotArg != null) {
   val dir = snapshotArg["--snapshot=".size ..< snapshotArg.size]
   val host = window.handle as WindowHost
   val t = widgetTabs.content as Tabs
-  val names = ["Controls", "Editor", "Code", "Items", "Tree", "Table", "Split", "SVG", "HTML", "Hex", "Text", "Chart",
-               "Math", "Formula", "Blocks", "Markdown", "Sheet", "Doc", "Dialogs", "Icons"]
-  for ((i, name) in names.withIndex()) {
+  for ((i, name) in opened.map { it.first }.withIndex()) {
     t.active = i
     host.frame()
     val file = FilePath(dir, "launcher-${name.lower()}.png")

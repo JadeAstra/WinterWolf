@@ -1819,6 +1819,8 @@ int testFilesCommand(const std::vector<std::string>& given) {
         return failed == 0 && broken == 0 ? 0 : 1;
     };
     const std::vector<std::string> files = testFiles(given);
+    // ww itself, for a test that starts another program (@RealHost).
+    setSelfCommand({executablePath().string()});
     for (const std::string& path : files) {
         std::string data;
         if (!readFile(path, data)) {

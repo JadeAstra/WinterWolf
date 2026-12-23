@@ -3636,6 +3636,12 @@ struct Checker::Impl {
         } else if (f->decl != nullptr && f->decl->init != nullptr) {
             silent++;
             push();
+            // The header's parameters that are not fields are in reach of an object's fields' values, as in checkClass: without
+            // them `val words = text.split(" ")` had no known type, and nothing done with it was checked.
+            if (f->owner != nullptr && f->owner->decl != nullptr)
+                if (auto own = f->owner->fields.find(f->decl->name); own != f->owner->fields.end() && own->second == f)
+                    for (const HeaderParam& h : f->owner->decl->header)
+                        if (!h.isField) declareLocal(h.name, resolve(h.type, *f->unit), true);
             t = expr(*f->decl->init);
             pop();
             silent--;
@@ -9460,8 +9466,9 @@ struct Checker::Impl {
 
     // The type parameters a call's arguments left unknown, worked out from the type its result
     // is to be, where that is known: `val s : Set<string> = setOf()` makes T string, which is
-    // then passed as the program runs.
-    void fillFromExpected(FuncInfo* f, Env& env, const std::vector<std::string>& vars, const Node& at) {
+    // then passed as the program runs. `made`: an initializer gives its class's object (a lambda's type is looked
+    // for so, `val q : Later<Pane.() -> unit> = Later({ hgap = 4 })`).
+    void fillFromExpected(FuncInfo* f, Env& env, const std::vector<std::string>& vars, const Node& at, bool made = false) {
         auto found = callExpected.find(&at);
         if (found == callExpected.end() || namesTypeParam(found->second)) return;
         std::vector<std::string> open;
@@ -9471,7 +9478,7 @@ struct Checker::Impl {
         Env more;
         for (const auto& [name, type] : env)
             if (std::find(open.begin(), open.end(), name) == open.end()) more.emplace(name, type);
-        unify(resultOf(f), found->second, more, open);
+        unify(made && f->owner != nullptr && f->name == "init" ? selfType(f->owner) : resultOf(f), found->second, more, open);
         for (const std::string& v : open) {
             auto bound = more.find(v);
             if (bound != more.end() && bound->second.known()) env[v] = bound->second;
@@ -9541,6 +9548,16 @@ struct Checker::Impl {
                 if ((pass == 0) == isLambda) continue;
                 Type want = wanted(i);
                 Type expected = subst(want, env);
+                // A lambda given for a type parameter nothing has settled yet (`"x" to { grid { hgap = 4 } }`,
+                // `Pair("x", { ... })`): its type is the one the call's own result is to have, where that says a
+                // function; and where nothing does, it runs on no object, as one kept in a variable does.
+                if (isLambda && want.kind == Type::TypeParam && expected.kind != Type::Function) {
+                    Env filled = env;
+                    fillFromExpected(f, filled, vars, at, true);
+                    const Type found = subst(want, filled);
+                    if (found.kind == Type::Function) expected = found;
+                    else keptLambda(*args.exprs[i]);
+                }
                 // A lambda whose result is still partly to be worked out gives it from its body
                 // (G67): taking `List<R>` as its result would leave R unknown.
                 if (isLambda && want.kind == Type::Function && want.result && leavesOpen(*want.result, vars, env))

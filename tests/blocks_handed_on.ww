@@ -1,0 +1,58 @@
+// A block run on an object (Box.() -> unit), written where a function goes for a type parameter (`"x" to { box { size = 3 } }`),
+// and called wherever it is held: a field, a list, what a function gives. (Each passed the checker and stopped as it ran, before
+// 0.10: "undefined variable 'size'".)
+class Box { var size = 0; var name = "" }
+fun box(build : Box.() -> unit) : Box { val b = Box(); b.build(); return b }
+class Held<T>(val of : T)
+fun <T> held(of : T) : Held<T> => Held(of)
+
+// The lambda's type is not said, or is what the call is to give.
+val made = "x" to { box { size = 1 } }
+println(made.second().size)                                                   // expect: 1
+val typed : Pair<string, () -> Box> = Pair("x", { box { size = 2; name = "two" } })
+println(typed.second().size, typed.second().name)                             // expect: 2 two
+val pages : List<Pair<string, () -> Box>> = ["a" to { box { size = 3 } }, "b" to { box {
+  size = 4
+} }]
+println(pages.map { it.second().size })                                       // expect: [3, 4]
+println(Held({ box { size = 5 } }).of().size, held({ box { size = 6 } }).of().size)     // expect: 5 6
+val within : Map<string, Held<() -> Box>> = {"k": held({ box { size = 7 } })}
+println(within["k"]!!.of().size)                                              // expect: 7
+val block : Held<Box.() -> unit> = Held({ size = 8 })
+val more : Held<(int) -> int> = Held({ n -> n + 1 })
+val b = Box()
+block.of(b)
+println(b.size, more.of(8))                                                   // expect: 8 9
+
+// In a method, an extension function and a block, a bare name is still the object's.
+class Counter {
+  var n = 1
+  fun later() : Pair<string, () -> int> => "x" to { n += 1; n }
+}
+val counter = Counter()
+println(counter.later().second(), counter.later().second())                   // expect: 2 3
+fun Box.later() : Pair<string, () -> int> => "x" to { size + 1 }
+println(b.later().second())                                                   // expect: 9
+b.apply { val k = "x" to { size = 40; size }; println(k.second(), size) }     // expect: 40 40
+
+// Called where it is held, the object given first.
+class Button(val paint : Box.() -> unit, val more : (Box.(int) -> int)? = null) {
+  fun twice(b : Box) { this.paint(b); paint(b) }
+}
+b.size = 0
+val button = Button({ size += 2 }) { n -> size + n }
+button.paint(b)
+button.twice(b)
+println(b.size, button.more!!(b, 5))                                          // expect: 6 11
+val list = [button.paint]
+list[0](b)
+fun pick() : Box.() -> unit => button.paint
+pick()(b)
+println(b.size)                                                               // expect: 10
+val none : Button? = null
+val some : Button? = button
+var asked = 0
+fun ask() : Box { asked += 1; return b }
+none?.paint(ask())
+some?.paint(ask())
+println(b.size, asked)                                                        // expect: 12 1
