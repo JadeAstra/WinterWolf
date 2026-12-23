@@ -1,0 +1,64 @@
+// What a script posts runs in its turn, before what the program asks after it; and a script that
+// waits for the program as it is stopped ends. (2026-12-23: the event loop took every call before
+// any task, and the stop waited for a script that waited for the program, for ever. Each part here
+// failed before, every time.)
+
+val source = """
+import host
+fun ask(name : string) : any? => ((host as Map<string, any?>)[name] as () -> any?)()
+fun spin(ms : int) {
+  val end = Instant.now().epochMilliseconds + ms
+  while (Instant.now().epochMilliseconds < end) { }
+}
+fun later() {
+  EventLoop.post { ask("tell") }
+  ask("begun")
+  spin(300)
+}
+fun askLater() { EventLoop.post { spin(300); ask("quiet") } }
+fun one() : int => 1
+"""
+var begun = false
+val host = {"host": {"tell": { println("posted first") }, "begun": { begun = true }, "quiet": { 1 }}}
+
+// Called while `later` is at work, `one` waits its turn behind the task `later` posted.
+val vm = ScriptVM()
+val script = vm.compile(source, name = "order.ww", modules = host).start()
+val first = Thread { script.call("later") }
+first.start()
+while (!begun) { Thread.sleep(1.milliseconds) }
+println("asked after it:", script.call("one"))
+first.join()
+vm.stop()
+// expect: posted first
+// expect: asked after it: 1
+
+// The task has asked the program for something, and nobody serves it: the stop ends it.
+fun stopWaiting(what : string, started : RunningScript, stop : () -> unit) {
+  started.call("askLater")
+  val end = Instant.now().epochMilliseconds + 500
+  while (Instant.now().epochMilliseconds < end) { }
+  stop()
+  println("$what stopped:", !started.isRunning)
+}
+val shared = ScriptVM()
+stopWaiting("in a ScriptVM", shared.compile(source, name = "order.ww", modules = host).start(), { shared.stop() })   // expect: in a ScriptVM stopped: true
+val alone = Script.compile(source, name = "order.ww", modules = host).start()
+stopWaiting("on its own", alone, { alone.stop() })             // expect: on its own stopped: true
+
+// Stopped by the very call of the program it waits for: the call it was in ends, and says why.
+val source2 = "import host\nfun ask(name : string) : any? => ((host as Map<string, any?>)[name] as () -> any?)()\n"
+val made : List<RunningScript> = []
+made.add(Script.compile(source2, name = "inside.ww", modules = {"host": {"stop": { made[0].stop(); 1 }}}).start())
+try { made[0].call("ask", ["stop"]) } catch (e : ScriptException) { println(e.message) }
+// expect: inside.ww: the script was stopped
+
+// Two scripts of one ScriptVM, one waiting inside the other's wait, and the VM stopped under both.
+val two = ScriptVM()
+val outer = two.compile(source2, name = "outer.ww", modules = {"host": {"inner": { made[1].call("ask", ["stop"]) }}}).start()
+made.add(two.compile(source2, name = "inner.ww", modules = {"host": {"stop": { two.stop(); 1 }}}).start())
+try { outer.call("ask", ["inner"]) } catch (e : ScriptException) { println(e.message) }
+// expect: outer.ww: the script was stopped
+println(two.isRunning, outer.isRunning, made[1].isRunning)     // expect: false false false
+println("done")
+// expect: done

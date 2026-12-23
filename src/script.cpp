@@ -258,10 +258,12 @@ std::shared_ptr<ScriptHost>& hostOf(VM& vm, Value v) { return keeperOf(vm, v)->h
 void releaseCompiled(int64_t id) { delete reinterpret_cast<std::shared_ptr<const CompiledScript>*>(id); }
 void releaseHandle(int64_t id) { delete reinterpret_cast<Handle*>(id); }
 
-// Stops a host's VM, whatever it is doing.
+// Stops a host's VM, whatever it is doing: waiting for the program, too (waitServing).
 void stopHost(ScriptHost& host) {
     std::lock_guard<std::mutex> hold(host.mutex);
-    if (host.sides[kScript] != nullptr) host.sides[kScript]->requestStop();
+    if (host.sides[kScript] == nullptr) return;
+    host.sides[kScript]->requestStop();
+    host.changed.notify_all();
 }
 
 HostKeeper::~HostKeeper() { stopHost(*host); }
@@ -657,8 +659,10 @@ void serve(VM& vm, Side me, const std::shared_ptr<Request>& request) {
     if (stopped) throw WorkerStop{};
 }
 
-// Serves, in turn, what the other side has asked of `me` in this host, for any of its scripts.
-void serveAsked(VM& vm, const std::shared_ptr<ScriptHost>& host, Side me) {
+// Serves, in turn, what the other side has asked of `me` in this host, for any of its scripts: all
+// of it as `me` waits, and one from the event loop, which is told of each (what a call posted goes
+// before the calls asked after it).
+void serveAsked(VM& vm, const std::shared_ptr<ScriptHost>& host, Side me, bool all) {
     for (;;) {
         std::shared_ptr<Request> next;
         {
@@ -668,10 +672,12 @@ void serveAsked(VM& vm, const std::shared_ptr<ScriptHost>& host, Side me) {
             host->asked[me].pop_front();
         }
         serve(vm, me, next);
+        if (!all) return;
     }
 }
 
-// Does what the program has asked of a ScriptVM besides calls: what it compiles and starts.
+// Does what the program has asked of a ScriptVM besides calls: what it compiles and starts; all of
+// it as a script waits (`nested`), one from the event loop, as serveAsked.
 void doJobs(VM& vm, const std::shared_ptr<ScriptHost>& host, bool nested) {
     for (;;) {
         std::function<void(VM&, bool)> next;
@@ -682,6 +688,7 @@ void doJobs(VM& vm, const std::shared_ptr<ScriptHost>& host, bool nested) {
             host->jobs.pop_front();
         }
         next(vm, nested);
+        if (!nested) return;
     }
 }
 
@@ -707,29 +714,33 @@ bool ask(Side me, const std::shared_ptr<Request>& request) {
     VM* there = host->sides[other];
     if (there == nullptr || host->ended || request->run->ended) return false;
     host->asked[other].push_back(request);
-    there->postNative([host, other](VM& vm) { serveAsked(vm, host, other); });
+    there->postNative([host, other](VM& vm) { serveAsked(vm, host, other, false); });
     host->changed.notify_all();
     return true;
 }
 
 // Waits, with the VM's lock given up, until `finished` (read under the host's mutex), the host
-// ends, or the other side asks something, which is then served here.
+// ends, or the other side asks something, which is then served here. A script told to stop
+// waits no more: the program may be waiting for it to end (2026-12-23: each waited for the other
+// for ever, where a script's own task had called the program as it was stopped).
 template <class Finished>
 void waitServing(VM& vm, const std::shared_ptr<ScriptHost>& host, Side me, Finished finished) {
     for (;;) {
         bool serveNow = false, jobsNow = false;
+        const auto stopped = [&] { return me == kScript && vm.stopRequested(); };
         {
             ClockPaused paused(*host, me == kScript);  // the program's time is not the script's
             LockReleased released(vm);
             std::unique_lock<std::mutex> hold(host->mutex);
-            host->changed.wait(hold, [&] { return finished() || host->ended || !host->asked[me].empty() || (me == kScript && !host->jobs.empty()); });
+            host->changed.wait(hold, [&] { return finished() || host->ended || stopped() || !host->asked[me].empty() || (me == kScript && !host->jobs.empty()); });
+            if (stopped()) throw WorkerStop{};
             // What the other side asked before its answer came is served first, so that a line a
             // script printed in a call is the program's before the call returns.
             serveNow = !host->asked[me].empty();
             jobsNow = me == kScript && !host->jobs.empty();
             if (!serveNow && !jobsNow && (finished() || host->ended)) return;
         }
-        if (serveNow) serveAsked(vm, host, me);
+        if (serveNow) serveAsked(vm, host, me, true);
         if (jobsNow) doJobs(vm, host, true);
     }
 }
@@ -773,7 +784,15 @@ Value request(VM& vm, Side me, const std::shared_ptr<Request>& asked) {
         }
         return answerPair(vm, false, vm.str(failure));
     }
-    waitServing(vm, host, me, [&] { return asked->done; });
+    try {
+        waitServing(vm, host, me, [&] { return asked->done; });
+    } catch (const WorkerStop&) {
+        // A script stopped as it waits asks nothing any more: what is not begun is not done after its end.
+        std::lock_guard<std::mutex> hold(host->mutex);
+        auto& waiting = host->asked[me == kProgram ? kScript : kProgram];
+        waiting.erase(std::remove(waiting.begin(), waiting.end(), asked), waiting.end());
+        throw;
+    }
     std::string failure;
     bool limited = false, halted = false;
     {

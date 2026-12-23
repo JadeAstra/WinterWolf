@@ -1488,6 +1488,7 @@ public:
     // Asks this VM, from another thread, to stop what it is doing: every one of its threads
     // gets a WorkerStop at its next safe point.
     void requestStop();
+    bool stopRequested() const { return stopRequested_.load(); }
     // For long work inside a built-in function (a regex match): throws what a safe point would
     // for a stop asked for or a time limit passed, and nothing else.
     void throwIfStopped() {
@@ -1616,6 +1617,8 @@ private:
     bool runSandboxTimer();
     std::deque<Value> loopTasks_;
     std::deque<std::shared_ptr<Host>> loopTaskHosts_;  // each task's, as it was posted
+    std::deque<uint64_t> loopTaskNumbers_;             // each task's place among all posted (postedToLoop_)
+    std::atomic<uint64_t> postedToLoop_{0};            // tasks and native ones alike: the loop runs them in this order
     std::deque<Value> microtasks_;
     std::deque<std::shared_ptr<Host>> microtaskHosts_;  // each microtask's, as it was queued
     std::vector<Timer> timers_;
@@ -1630,7 +1633,7 @@ private:
     std::mutex loopMutex_;
     std::condition_variable loopCv_;
     bool loopWake_ = false;
-    std::deque<std::function<void(VM&)>> nativeTasks_;
+    std::deque<std::pair<uint64_t, std::function<void(VM&)>>> nativeTasks_;  // each with its place, as loopTaskNumbers_
     void wakeLoop();
     std::vector<ObjFiber*> waitingFibers_;  // tasks set aside until work in progress is done
     bool isWorker_ = false;

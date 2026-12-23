@@ -754,6 +754,7 @@ void VM::wakeLoop() {
 void VM::post(Value task) {
     loopTasks_.push_back(task);
     loopTaskHosts_.push_back(currentHostShared());
+    loopTaskNumbers_.push_back(postedToLoop_++);
     wakeLoop();
 }
 
@@ -840,7 +841,7 @@ bool VM::runJob(Value task, bool ofLoop) {
 void VM::postNative(std::function<void(VM&)> work) {
     {
         std::lock_guard<std::mutex> hold(loopMutex_);
-        nativeTasks_.push_back(std::move(work));
+        nativeTasks_.emplace_back(postedToLoop_++, std::move(work));
         loopWake_ = true;
     }
     loopCv_.notify_all();
@@ -877,6 +878,7 @@ void VM::ringBell(int64_t id) {
     if (found == bells_.end()) return;
     loopTasks_.push_back(found->second.job);
     loopTaskHosts_.push_back(found->second.host);
+    loopTaskNumbers_.push_back(postedToLoop_++);
     wakeLoop();
 }
 
@@ -925,12 +927,15 @@ void VM::runEventLoop(bool wait, int64_t budgetMs, Value until) {
         if (!until.isNull() && call(until, 0, nullptr).truthy()) return;
         if (!wait && budgetMs >= 0 && ranOne && Clock::now() >= deadline) return;
         ranOne = true;
-        // What a worker thread has handed over: the end of a read, say, with a task to take up.
+        // What another thread has handed over: the end of a read, say, with a task to take up, or a
+        // program's call of a script. In turn with the loop's own tasks, whichever was posted first
+        // (2026-12-23: these all came first, so a script's task was overtaken by calls made after it,
+        // and waited as long as they kept coming).
         std::function<void(VM&)> native;
         {
             std::lock_guard<std::mutex> hold(loopMutex_);
-            if (!nativeTasks_.empty()) {
-                native = std::move(nativeTasks_.front());
+            if (!nativeTasks_.empty() && (loopTasks_.empty() || nativeTasks_.front().first < loopTaskNumbers_.front())) {
+                native = std::move(nativeTasks_.front().second);
                 nativeTasks_.pop_front();
             }
         }
@@ -950,6 +955,7 @@ void VM::runEventLoop(bool wait, int64_t budgetMs, Value until) {
             loopTasks_.pop_front();
             std::shared_ptr<Host> host = std::move(loopTaskHosts_.front());
             loopTaskHosts_.pop_front();
+            loopTaskNumbers_.pop_front();
             HostScope in(*this, std::move(host));
             runJob(task.get(), true);
             continue;
