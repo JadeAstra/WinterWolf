@@ -115,7 +115,7 @@ struct Ctx {  // native.h's RegionContext, its words typed as the steps read the
     const uint8_t* globals;
     uint64_t held[32];
     uint64_t heldAt[16];
-    uint64_t homes[64];
+    uint64_t homes[64][2];
     const uint8_t* const* upvalues;
     void* vm;
     uint8_t* places;
@@ -123,9 +123,9 @@ struct Ctx {  // native.h's RegionContext, its words typed as the steps read the
     const void* stackEnd;
     NativeLeft* left;
     uint64_t* leftCount;
+    const Shared* shared;
     StepRegisters regs;
     uint64_t kept[32];
-    const Shared* shared;
     uint64_t tries;
     uint64_t tryAt[4];
     const void* dest;
@@ -155,7 +155,7 @@ INLINE Ctx* contextOf(Frame base) { return reinterpret_cast<Ctx*>(reinterpret_ca
 #define ctx (contextOf(base))
 
 // Float register n's place among the registers laid out: its own (part 4: each a whole XMM register).
-INLINE double& floatAt(StepRegisters* r, int n) { return r->f[n]; }
+INLINE double& floatAt(StepRegisters* r, int n) { return r->f[n][0]; }
 #define iRIA (base.r->i[base.g->reg[0]])
 #define iRIB (base.r->i[base.g->reg[1]])
 #define iRIC (base.r->i[base.g->reg[2]])
@@ -1782,6 +1782,24 @@ STENCIL(mkvalat) {
     putValue(&(*slotAt(base)), kKindObj, reinterpret_cast<uint64_t>(box));
     NEXT;
 }
+// The same for a variable (0.9.50408): made in its place of the frame, ww_ret, as SET_PLACE leaves it there, slot ww_slot a Ref to it, its
+// fields written next as a box's (the place laid out as a box is); in a box where the frame was given no places.
+STENCIL(plcat) {
+    const int64_t cls = ww_ki;
+    if (ctx->places == nullptr) {
+        void* const box = ctx->shared->makeBox(ctx->vm, reinterpret_cast<const void*>(cls | 1));
+        if (box == nullptr) std::abort();
+        putValue(&(*slotAt(base)), kKindObj, reinterpret_cast<uint64_t>(box));
+        NEXT;
+    }
+    uint8_t* const place = ctx->places - ww_ret * kPlaceStride;
+    std::memcpy(place + kPlaceClass, &cls, 8);
+    std::memset(place + kPlaceType, 0, 8);
+    std::memset(place + kPlaceData, 0, kPlaceBytes);
+    putValue(&(*slotAt(base)), kKindRef, reinterpret_cast<uint64_t>(place));
+    NEXT;
+}
+static_assert(kPlaceData == kValueData);
 // The same, made in the code where it can be (emitter plan part 11, steps_x64.cpp's mkobjq): here the VM's maker.
 STENCIL(mkobjq) {
     void* const made = ctx->shared->makeObject(ctx->vm, reinterpret_cast<const void*>(ww_ki | 1));
@@ -3753,7 +3771,14 @@ F_W(HIDXOF_A, x)
 I_A(HIDXOW_A, x)
 #define HCHKAT(a, ...)                                                          \
     STENCIL(hchkat_##a) {                                                       \
-        if (static_cast<uint64_t>(i##a) + static_cast<uint64_t>(ww_ki) >= heldList(base)[ww_slot2]) EXIT; \
+        const uint64_t* const h = heldList(base);                               \
+        const uint64_t at = static_cast<uint64_t>(i##a) + static_cast<uint64_t>(ww_ki); \
+        if (ww_slot2 <= 2) {                                                    \
+            if (at >= h[ww_slot2]) EXIT;                                        \
+        } else {  /* a List<float32> (0.9.50408): 3 read, 4 changed */           \
+            if ((h[3] & (ww_slot2 == 4 ? 0xFF : 0x7F)) != (kHeldNarrow + kNarrowFloat32) + (ww_slot2 == 4 ? 0x80u : 0u)) EXIT; \
+            if (at >= h[3] >> 8) EXIT;                                          \
+        }                                                                       \
         NEXT;                                                                   \
     }
 I_A(HCHKAT, x)
@@ -6309,29 +6334,32 @@ F_W(CTXF, x)
 // again where it is wanted.
 #define HOMEI(a, ...)                                                           \
     STENCIL(homesi_##a) {                                                       \
-        ctx->homes[ww_slot] = static_cast<uint64_t>(i##a);                    \
+        ctx->homes[ww_slot][0] = static_cast<uint64_t>(i##a);                 \
         NEXT;                                                                   \
     }                                                                           \
     STENCIL(homeli_##a) {                                                       \
-        i##a = static_cast<int64_t>(ctx->homes[ww_slot]);                     \
+        i##a = static_cast<int64_t>(ctx->homes[ww_slot][0]);                  \
         NEXT;                                                                   \
     }
 I_A(HOMEI, x)
 #define HOMEF(a, ...)                                                           \
     STENCIL(homesf_##a) {                                                       \
-        { const double d_ = f##a; std::memcpy(&ctx->homes[ww_slot], &d_, 8); }                          \
+        std::memcpy(ctx->homes[ww_slot], &f##a, 16);                             \
         NEXT;                                                                   \
     }                                                                           \
     STENCIL(homelf_##a) {                                                       \
-        { double d_; std::memcpy(&d_, &ctx->homes[ww_slot], 8); f##a = d_; }                          \
+        std::memcpy(&f##a, ctx->homes[ww_slot], 16);                             \
         NEXT;                                                                   \
     }
 F_W(HOMEF, x)
 // Cell ww_slot = cell ww_slot2: the SSA tier's move from one cell to another (ssa_code.cpp).
 STENCIL(homecopy) {
-    ctx->homes[ww_slot] = ctx->homes[ww_slot2];
+    const uint64_t a = ctx->homes[ww_slot2][0], b = ctx->homes[ww_slot2][1];
+    ctx->homes[ww_slot][0] = a, ctx->homes[ww_slot][1] = b;
     NEXT;
 }
+
+#include "wide_steps.inc"
 
 // ---- The families, found by name ----
 

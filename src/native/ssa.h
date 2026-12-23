@@ -12,11 +12,100 @@
 // nothing here depends on how the first tier works things out.
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <initializer_list>
 #include <memory>
+#include <new>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
+
+namespace ww::native {
+
+// A short list, the first four kept in it (0.9.50408): a step's registers, seldom more than three. Steps are copied by the
+// hundred thousand as a region is made, and as vectors each was three allocations a copy.
+template <class T>
+class Few {
+    static constexpr uint32_t kIn = 4;
+    uint32_t n_ = 0, room_ = kIn;
+    union {
+        T in_[kIn];
+        T* out_;
+    };
+    static_assert(std::is_trivially_copyable_v<T> && std::is_trivially_destructible_v<T>);
+    void grow(size_t to) {
+        const size_t room = std::max(to, static_cast<size_t>(room_) * 2);
+        T* const got = static_cast<T*>(::operator new(room * sizeof(T)));
+        std::memcpy(static_cast<void*>(got), data(), n_ * sizeof(T));
+        if (room_ != kIn) ::operator delete(out_);
+        out_ = got;
+        room_ = static_cast<uint32_t>(room);
+    }
+    void take(const T* from, size_t n) {
+        n_ = 0;
+        if (n > room_) grow(n);
+        if (n != 0) std::memcpy(static_cast<void*>(data()), from, n * sizeof(T));
+        n_ = static_cast<uint32_t>(n);
+    }
+
+public:
+    using value_type = T;
+    using iterator = T*;
+    using const_iterator = const T*;
+    Few() {}
+    Few(std::initializer_list<T> all) { take(all.begin(), all.size()); }
+    Few(const std::vector<T>& all) { take(all.data(), all.size()); }
+    Few(const Few& o) { take(o.data(), o.n_); }
+    Few(Few&& o) noexcept : n_(o.n_), room_(o.room_) {
+        std::memcpy(static_cast<void*>(in_), o.in_, sizeof in_);
+        o.n_ = 0, o.room_ = kIn;
+    }
+    Few& operator=(const Few& o) {
+        if (this != &o) take(o.data(), o.n_);
+        return *this;
+    }
+    Few& operator=(Few&& o) noexcept {
+        if (this == &o) return *this;
+        if (room_ != kIn) ::operator delete(out_);
+        n_ = o.n_, room_ = o.room_;
+        std::memcpy(static_cast<void*>(in_), o.in_, sizeof in_);
+        o.n_ = 0, o.room_ = kIn;
+        return *this;
+    }
+    ~Few() {
+        if (room_ != kIn) ::operator delete(out_);
+    }
+    T* data() { return room_ == kIn ? in_ : out_; }
+    const T* data() const { return room_ == kIn ? in_ : out_; }
+    T* begin() { return data(); }
+    T* end() { return data() + n_; }
+    const T* begin() const { return data(); }
+    const T* end() const { return data() + n_; }
+    size_t size() const { return n_; }
+    bool empty() const { return n_ == 0; }
+    T& operator[](size_t k) { return data()[k]; }
+    const T& operator[](size_t k) const { return data()[k]; }
+    T& front() { return data()[0]; }
+    const T& front() const { return data()[0]; }
+    T& back() { return data()[n_ - 1]; }
+    const T& back() const { return data()[n_ - 1]; }
+    void clear() { n_ = 0; }
+    void push_back(T v) {
+        if (n_ == room_) grow(n_ + 1);
+        data()[n_++] = v;
+    }
+    T* erase(T* from, T* to) {
+        std::memmove(static_cast<void*>(from), to, static_cast<size_t>(end() - to) * sizeof(T));
+        n_ -= static_cast<uint32_t>(to - from);
+        return from;
+    }
+    bool operator==(const Few& o) const { return n_ == o.n_ && std::equal(begin(), end(), o.begin()); }
+};
+}  // namespace ww::native
 
 namespace ww::native::ssa {
 
@@ -36,7 +125,7 @@ struct Reg {
 // instruction's ways out (`jumpExit`); `exit` is the way out it takes where it cannot do its part.
 struct Step {
     std::string stem;
-    std::vector<Reg> named, uses, defs;
+    Few<Reg> named, uses, defs;
     int64_t ki = 0;
     double kf = 0;
     int64_t slot = 0, slot2 = 0, ret = 0;
@@ -45,6 +134,7 @@ struct Step {
     int exit = -1;
     bool pastTest = false;
     bool proven = false;  // a held list's index proven within it (emitter plan part 10)
+    int making = 0;       // which value made here, where keepInRegisters numbered it (0 none)
 };
 
 // A way out: where the VM goes on (the instruction and the stack's top there), whether it is a
@@ -65,6 +155,8 @@ struct Exit {
     const void* leaves = nullptr;
     // A miss where a method call met a class its region had not (part 7.3; native::kOutClassMiss).
     bool classMiss = false;
+    // Of a body put in place, coming back into its caller having written a field the caller holds: looked at again there, as at a way in.
+    bool relook = false;
 };
 
 // An instruction of the region: its steps, its ways out (by index), whether its last step goes on
@@ -105,6 +197,9 @@ struct Entry {
     uint32_t at = 0;
     int top = 0;
     std::vector<Load> loads;
+    // Then, where the VM comes in here, more registers loaded, each step leaving at once as a check does (0.9.50408: a Float4 variable
+    // changed in the loop, `sum = sum + x`, kept in a register: keepInRegisters).
+    std::vector<Step> steps;
     bool way = true;  // one the VM goes in by (not only a way back in that a way out of the region takes)
     const void* leaves = nullptr;  // in a body put in place: as Exit::leaves, where a check leaves at once
 };

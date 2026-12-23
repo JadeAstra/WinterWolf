@@ -3798,7 +3798,7 @@ const ValueLayout& VM::layoutOf(ObjClass* cls) {
     std::lock_guard<std::mutex> hold(root.internMutex_);
     if (const ValueLayout* known = cls->layout.load(std::memory_order_acquire)) return *known;
     // At most 8 bytes, holding no object: kept in the value itself, with no box (M6.6 part 5).
-    if (made->size <= 8 && made->objects.empty() && made->values.empty()) {
+    if (made->size <= 8 && made->objects.empty() && made->values.empty() && cls->several == 0) {  // (a Mask4 and a Mask2 in a box: native code keeps them in registers)
         static std::atomic<uint32_t> nextSmall{1};
         const uint32_t id = nextSmall.fetch_add(1, std::memory_order_relaxed);
         if (id < kMaxSmallClasses) {
@@ -8002,11 +8002,12 @@ void retireDropped(const std::vector<FunctionProto::NativeRegion>* old, const st
 // those dropped: one made again has the same ways in, found first otherwise), its head its own
 // instruction, each way in the VM's way into its region.
 void publishLoop(VM* by, const VM* asker, FunctionProto& f, size_t which, const std::vector<FunctionProto::NativeRegion>& made) {
-    auto list = std::make_unique<std::vector<FunctionProto::NativeRegion>>();
+    auto list = std::make_unique<FunctionProto::RegionList>();
     if (const auto* now = f.regionsNow.load(std::memory_order_acquire))
         for (const FunctionProto::NativeRegion& r : *now)
             if (*r.misses < kNativeMissLimit) list->push_back(r);
     list->insert(list->end(), made.begin(), made.end());
+    list->index();
     publishCallCode(f, *list);
     retireDropped(f.regionsNow.load(std::memory_order_relaxed), *list, [&] { f.regionsNow.store(list.get(), std::memory_order_release); });
     f.regionLists.push_back(std::move(list));
@@ -8037,7 +8038,7 @@ void publishFunction(VM* by, const VM* asker, FunctionProto& f, const std::vecto
     static const bool wakeAfter = native::onUnlessZero("WW_WAIT_CALLEES");
     if (!wakeAfter || made.empty()) wakeBodyWaiters(by, asker, f);
     if (made.empty()) return;
-    auto list = std::make_unique<std::vector<FunctionProto::NativeRegion>>();
+    auto list = std::make_unique<FunctionProto::RegionList>();
     // (Less those dropped, and those of a way in made again: 2026-12-03, a whole function's made again once a
     // callee's body was described, wakeBodyWaiters.)
     auto remade = [&](uint32_t head) {
@@ -8049,6 +8050,7 @@ void publishFunction(VM* by, const VM* asker, FunctionProto& f, const std::vecto
         for (const FunctionProto::NativeRegion& r : *now)
             if (*r.misses < kNativeMissLimit && !remade(r.head)) list->push_back(r);
     list->insert(list->end(), made.begin(), made.end());
+    list->index();
     publishCallCode(f, *list);
     retireDropped(f.regionsNow.load(std::memory_order_relaxed), *list, [&] { f.regionsNow.store(list.get(), std::memory_order_release); });
     f.regionLists.push_back(std::move(list));
@@ -8075,7 +8077,7 @@ struct Build {
 // that one stays.
 void publishCounted(VM* by, const VM* asker, FunctionProto& f, RegionCounts* counted, const std::vector<FunctionProto::NativeRegion>& made) {
     if (made.empty()) return;
-    auto list = std::make_unique<std::vector<FunctionProto::NativeRegion>>();
+    auto list = std::make_unique<FunctionProto::RegionList>();
     std::vector<uint32_t> old;
     if (const auto* now = f.regionsNow.load(std::memory_order_acquire))
         for (const FunctionProto::NativeRegion& r : *now) {
@@ -8091,6 +8093,7 @@ void publishCounted(VM* by, const VM* asker, FunctionProto& f, RegionCounts* cou
         for (const FunctionProto::NativeRegion& r : made) std::fprintf(stderr, " %u%s", r.head, r.first ? "f" : "");
         std::fprintf(stderr, "; function head %u\n", f.nativeCallHead);
     }
+    list->index();
     publishCallCode(f, *list);
     retireDropped(f.regionsNow.load(std::memory_order_relaxed), *list, [&] { f.regionsNow.store(list.get(), std::memory_order_release); });
     f.regionLists.push_back(std::move(list));
@@ -8217,25 +8220,54 @@ private:
     // memory (sharing its pages, emitter plan part 2), all made runnable as it closes, then each
     // published.
     static constexpr size_t kBatch = 16;
+    static constexpr std::chrono::milliseconds kBatchTime{20};
+    // WW_BUILDS_IN_TURN=1: made in the order they were asked for, in batches of kBatch, as before 0.9.50408.
+    static bool inTurn() {
+        static const bool asked = std::getenv("WW_BUILDS_IN_TURN") != nullptr;
+        return asked;
+    }
+    // The build to make next (under lock_): one of a function its program was in when last asked, the innermost first; where none is, the
+    // one waiting longest. Asking costs the program a safe point, so only where there is a choice. (Frostfang's first second: its contact
+    // solver, two thirds of the time, waited behind a dozen functions asked for before it.)
+    std::shared_ptr<Build> next() {
+        auto pick = queue_.begin();
+        if (queue_.size() > 1 && !inTurn()) {
+            int best = -1;
+            for (auto it = queue_.begin(); it != queue_.end(); ++it) {
+                const int in = (*it)->asker->whereIn((*it)->f);
+                if (in >= 0 && (best < 0 || in < best)) best = in, pick = it;
+            }
+            for (const auto& b : queue_) const_cast<VM*>(b->asker)->askWhere();
+        }
+        std::shared_ptr<Build> b = std::move(*pick);
+        queue_.erase(pick);
+        return b;
+    }
     void work() {
         std::unique_lock<std::mutex> hold(lock_);
         for (;;) {
             more_.wait(hold, [&] { return !queue_.empty(); });
-            while (!queue_.empty() && current_.size() < kBatch) {
-                current_.push_back(queue_.front());
-                queue_.pop_front();
-            }
-            hold.unlock();
-            std::vector<std::vector<FunctionProto::NativeRegion>> made(current_.size());
+            std::vector<std::vector<FunctionProto::NativeRegion>> made;
             {
                 native::CodeBatch batch;
                 // (The program ending, the rest of the batch not made, 0.9.50297: stop(), at its exit, waits for the builds under way, and a
                 // batch is up to sixteen; each short program waited at its end for regions it would never run, ww build --exe of a Snippy
                 // program the longer for each of its regions made larger.)
-                for (size_t k = 0; k < current_.size() && !stopping_.load(std::memory_order_relaxed); k++) made[k] = makeBuild(*current_[k]);
+                // (Each taken as the one before it is made, 0.9.50408: next(). And the batch closed once it has taken kBatchTime, as none of it
+                // runs until then.)
+                const auto began = std::chrono::steady_clock::now();
+                while (!queue_.empty() && current_.size() < kBatch && !stopping_.load(std::memory_order_relaxed) &&
+                       (current_.empty() || inTurn() || std::chrono::steady_clock::now() - began < kBatchTime)) {
+                    current_.push_back(next());
+                    Build& b = *current_.back();
+                    hold.unlock();
+                    made.push_back(makeBuild(b));
+                    hold.lock();
+                }
+                hold.unlock();
             }
             if (!stopping_.load(std::memory_order_relaxed))
-                for (size_t k = 0; k < current_.size(); k++) publishBuild(*current_[k], made[k]);
+                for (size_t k = 0; k < made.size(); k++) publishBuild(*current_[k], made[k]);
             hold.lock();
             for (const auto& b : current_) {
                 b->done = true;
@@ -8274,6 +8306,7 @@ std::unique_ptr<NativeSeen> VM::seenForRegions(const FunctionProto& f, const Val
         seen->globalTypes.resize(globalTypes_.size());
         for (size_t k = 0; k < globalTypes_.size(); k++) seen->globalTypes[k] = globalTypes_[k].type;
         seen->loopsCounted = f.nativeLoopsCounted;
+        for (int k = 0; k < 4; k++) seen->several[k] = (root_ != nullptr ? root_ : this)->several_[k];
     }
     return seen;
 }
@@ -9762,18 +9795,14 @@ void traceMiss(const FunctionProto& f, uint32_t at, const Value* base, const Val
 }  // namespace
 
 WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
+    lanesEnd_ = nullptr;  // (no longer the instruction right after: lanesDirect's spare)
     const uint32_t head = static_cast<uint32_t>(ip - code) - static_cast<uint32_t>(kThreaded + kOpBytes);
     const FunctionProto::NativeRegion* region = nullptr;
     // Inside native code from before the regions are looked up till the VM goes on: code retired
     // meanwhile is kept till this VM is out (native/code.cpp).
     codeReader_.enter();
-    const std::vector<FunctionProto::NativeRegion>* regions = frame->closure->proto->regionsNow.load(std::memory_order_acquire);
-    if (regions != nullptr)
-        for (const FunctionProto::NativeRegion& r : *regions)
-            if (r.head == head && *r.misses < kNativeMissLimit) {  // (past its limit: its ways in are to be the VM's again)
-                region = &r;
-                break;
-            }
+    const FunctionProto::RegionList* regions = frame->closure->proto->regionsNow.load(std::memory_order_acquire);
+    if (regions != nullptr) region = regions->find(head, kNativeMissLimit);  // (past its limit: its ways in are to be the VM's again)
     // The region's context is laid in the frame past the function's own slots (nativeContextSlot,
     // 2026-11-19), which a frame made before the function was translated may have no room for:
     // the VM's way there.
@@ -9802,13 +9831,7 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
                 rounds[1] = 1;  // (asked once: not again till it is made again, or that dropped)
                 if (remakeCounted(*const_cast<FunctionProto*>(frame->closure->proto), *region, base, sp)) {
                     regions = frame->closure->proto->regionsNow.load(std::memory_order_acquire);
-                    region = nullptr;
-                    if (regions != nullptr)
-                        for (const FunctionProto::NativeRegion& r : *regions)
-                            if (r.head == at && *r.misses < kNativeMissLimit) {
-                                region = &r;
-                                break;
-                            }
+                    region = regions != nullptr ? regions->find(at, kNativeMissLimit) : nullptr;
                     if (region == nullptr) break;
                 }
             }
@@ -10070,12 +10093,7 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
         if (missed || chained == 3 || next == at) break;
         const TailFn enter = TailTable::nativeEntry();
         if (std::memcmp(code + next, &enter, kThreaded) != 0) break;
-        const FunctionProto::NativeRegion* other = nullptr;
-        for (const FunctionProto::NativeRegion& r : *regions)
-            if (r.head == next && *r.misses < kNativeMissLimit) {
-                other = &r;
-                break;
-            }
+        const FunctionProto::NativeRegion* const other = regions->find(next, kNativeMissLimit);
         if (other == nullptr || other->misses == region->misses) break;
         region = other;
         at = next;
@@ -10819,6 +10837,10 @@ struct CollectionTimed {
 void VM::collectGarbage() {
     const CollectionTimed timed;
     const WhereFor whereFor(*this, Where::Collecting);
+    // (The boxes kept for the next Float4 made are nobody's: freed with the rest, 0.9.50408.)
+    for (ObjValue*& kept : lanesKept_) kept = nullptr;
+    lanesEnd_ = nullptr;
+    lanesMade_ = nullptr;
     liveBytes_ = 0;
     collections_++;  // what MadeType kept may name code freed now
 
@@ -11098,6 +11120,7 @@ void VM::blacken(Obj* obj) {
             liveBytes_ += sizeof(ObjClass);
             markObject(cls->name);
             if (cls->origin != nullptr) markObject(cls->origin);
+            if (cls->paired != nullptr) markObject(cls->paired);
             markObject(cls->super);
             markObject(cls->init);
             for (ObjClosure* maker : cls->supertypeMakers) markObject(maker);
@@ -11227,6 +11250,7 @@ void VM::sweep() {
             // An object of a class has nothing to let go of but its memory (objects plan part 4):
             // given back at once, with no call of a destructor through its table.
             if (obj->type == ObjType::Instance) ObjInstance::operator delete(obj);
+            else if (obj->type == ObjType::Value) ObjValue::operator delete(obj);  // (nor has a value in its box, 0.9.50408)
             else delete obj;
         }
     }

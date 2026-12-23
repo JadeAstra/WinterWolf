@@ -1,0 +1,194 @@
+// Float4, Float2 and their masks in native code (0.9.50408), each loop beside the same sums done one number at a time: values that go
+// round a loop in registers, two that change places, one that is null at first, a loop left early, an item past a list's end, a list
+// that is not of float32s, and a value that changes its class.
+val n = 64
+fun numbers(k : int) : List<float32> => List<float32>(n * 4) { ((it * 37 + k * 11) % 101 - 50) * 0.125 }
+fun same(a : List<float32>, b : List<float32>) : bool {
+  if (a.size != b.size) { return false }
+  for (i in 0..<a.size) { if (a[i] != b[i]) { return false } }
+  return true
+}
+fun close(what : string, right : bool) { println("$what: ${right ? "right" : "WRONG"}") }
+
+// Two values go round the loop, and change places each time.
+fun turns(a : List<float32>, out : List<float32>) {
+  var p = Float4.zero
+  var q = Float4.one
+  for (i in 0..<n) {
+    val x = Float4.read(a, i * 4)
+    val t = p
+    p = q + x
+    q = t - x * 0.5
+    (p * q).write(out, i * 4)
+  }
+}
+fun turnsAlone(a : List<float32>, out : List<float32>) {
+  val p = List<float32>(4) { 0.0 }
+  val q = List<float32>(4) { 1.0 }
+  val h = List<float32>(1) { 0.0 }
+  for (i in 0..<n) {
+    for (k in 0..<4) {
+      val t = p[k]
+      p[k] = q[k] + a[i * 4 + k]
+      h[0] = a[i * 4 + k] * 0.5
+      q[k] = t - h[0]
+      out[i * 4 + k] = p[k] * q[k]
+    }
+  }
+}
+// The most so far, null before the first; left early where one is past `edge`.
+fun most(a : List<float32>, edge : float, from : int) : Float4? {
+  var best : Float4? = null
+  for (i in from..<n) {
+    val x = Float4.read(a, i * 4)
+    if (best == null) { best = x } else { best = Float4.max(best, x) }
+    if (x.above(Float4.all(edge)).any) { return best }
+  }
+  return best
+}
+fun mostAlone(a : List<float32>, edge : float, from : int) : Float4? {
+  val b = List<float32>(4) { 0.0 }
+  for (i in from..<n) {
+    var past = false
+    for (k in 0..<4) {
+      val x = a[i * 4 + k]
+      if (i == from or !(b[k] > x)) { b[k] = x }
+      if (x > edge) { past = true }
+    }
+    if (past) { return Float4.read(b, 0) }
+  }
+  return from < n ? Float4.read(b, 0) : null
+}
+// Rows made columns, and back.
+fun turned(a : List<float32>, out : List<float32>) {
+  for (i in 0..<n / 4) {
+    val r = i * 16
+    val x0 = Float4.read(a, r)
+    val x1 = Float4.read(a, r + 4)
+    val x2 = Float4.read(a, r + 8)
+    val x3 = Float4.read(a, r + 12)
+    val l0 = x0.low(x1)
+    val l1 = x2.low(x3)
+    val h0 = x0.high(x1)
+    val h1 = x2.high(x3)
+    l0.firsts(l1).write(out, r)
+    l0.lasts(l1).write(out, r + 4)
+    h0.firsts(h1).write(out, r + 8)
+    h0.lasts(h1).write(out, r + 12)
+  }
+}
+fun turnedAlone(a : List<float32>, out : List<float32>) {
+  for (i in 0..<n / 4) { for (r in 0..<4) { for (c in 0..<4) { out[i * 16 + c * 4 + r] = a[i * 16 + r * 4 + c] } } }
+}
+// Masks: both, either, turned, all and any; and what each lane is.
+fun counted(a : List<float32>, b : List<float32>) : List<int> {
+  val got = [0, 0, 0, 0]
+  for (i in 0..<n) {
+    val x = Float4.read(a, i * 4)
+    val y = Float4.read(b, i * 4)
+    val m = x.below(y).both(x.atLeast(Float4.all(-3))).either(x.same(y).turned().both(y.above(Float4.all(4.5))))
+    if (m.any) { got[0] += 1 }
+    if (m.all) { got[1] += 1 }
+    if (m.x) { got[2] += 1 }
+    got[3] += m.pick(Float4.one, Float4.zero).sum().toInt()
+  }
+  return got
+}
+fun countedAlone(a : List<float32>, b : List<float32>) : List<int> {
+  val got = [0, 0, 0, 0]
+  for (i in 0..<n) {
+    var many = 0
+    for (k in 0..<4) {
+      val x = a[i * 4 + k]
+      val y = b[i * 4 + k]
+      val m = (x < y and x >= -3) or (x != y and y > 4.5)
+      if (m) { many += 1 }
+      if (m and k == 0) { got[2] += 1 }
+    }
+    if (many > 0) { got[0] += 1 }
+    if (many == 4) { got[1] += 1 }
+    got[3] += many
+  }
+  return got
+}
+// Two floats at once, the inner loop's value kept from the outer one's.
+fun pairs(a : List<float>, out : List<float>) {
+  var all = Float2.zero
+  for (i in 0..<n) {
+    var x = Float2.read(a, i * 2)
+    for (k in 0..<3) { x = x * x - Float2.all(k * 0.5) }
+    all = all + x
+    Float2.min(all, x.abs()).write(out, i * 2)
+  }
+}
+fun pairsAlone(a : List<float>, out : List<float>) {
+  val all = [0.0, 0.0]
+  for (i in 0..<n) {
+    for (h in 0..<2) {
+      var x = a[i * 2 + h]
+      for (k in 0..<3) { x = x * x - k * 0.5 }
+      all[h] = all[h] + x
+      out[i * 2 + h] = all[h] < Math.abs(x) ? all[h] : Math.abs(x)
+    }
+  }
+}
+// Over a list of numbers of groups; what is written read again by the next.
+fun chosen(which : List<int>, a : List<float32>) {
+  val half = Float4.all(0.5)
+  for (g in which) {
+    val at = g * 4
+    (Float4.read(a, at) * half + Float4.read(a, at + 4)).write(a, at + 4)
+  }
+}
+fun chosenAlone(which : List<int>, a : List<float32>) {
+  val h = List<float32>(1) { 0.0 }
+  for (g in which) { for (k in 0..<4) {
+    h[0] = a[g * 4 + k] * 0.5
+    a[g * 4 + 4 + k] = h[0] + a[g * 4 + 4 + k]
+  } }
+}
+var right = [true, true, true, true, true, true, true]
+for (round in 0..<600) {
+  val a = numbers(round)
+  val b = numbers(round * 3 + 1)
+  val x = numbers(0)
+  val y = numbers(0)
+  turns(a, x)
+  turnsAlone(a, y)
+  if (!same(x, y)) { right[0] = false }
+  val edge = (round % 9) * 1.0
+  if (most(a, edge, round % (n + 1)) != mostAlone(a, edge, round % (n + 1))) { right[1] = false }
+  turned(a, x)
+  turnedAlone(a, y)
+  if (!same(x, y)) { right[2] = false }
+  if (counted(a, b) != countedAlone(a, b)) { right[3] = false }
+  val c = a.map { it * 1.0 }.toList()
+  val d = c.toList()
+  val e = c.toList()
+  pairs(c, d)
+  pairsAlone(c, e)
+  if (d != e) { right[4] = false }
+  val which = List<int>(20) { (it * 7 + round) % (n - 1) }
+  chosen(which, x)
+  chosenAlone(which, y)
+  if (!same(x, y)) { right[5] = false }
+}
+for ((k, what) in ["two that change places", "null at first", "rows made columns", "masks", "two floats", "over a list"].withIndex()) { close(what, right[k]) }
+// expect: two that change places: right
+// expect: null at first: right
+// expect: rows made columns: right
+// expect: masks: right
+// expect: two floats: right
+// expect: over a list: right
+
+// Past the end: said, and nothing written.
+val short = List<float32>(6) { 1.0 }
+fun past(to : List<float32>, at : int) : string {
+  try {
+    (Float4.one * 3.0).write(to, at)
+    return "written"
+  } catch (e : IndexOutOfBoundsException) { return "past the end" }
+}
+var told = ""
+for (k in 0..<3000) { told = past(short, k == 2999 ? 3 : 2) }
+println(told, short)  // expect: past the end [1.0, 1.0, 3.0, 3.0, 3.0, 3.0]

@@ -281,15 +281,35 @@ size_t jumpBytes(const Chunk& c, size_t self) {
     return isa::jumpBytes(c.jump, c.wide);
 }
 
+// Whether a family's float registers are read or written whole (Float4, Float2 and their masks: wide_steps.inc).
+bool wideFamily(std::string_view family) {
+    if (family.empty() || (family[0] != 'v' && family[0] != 'm' && family[0] != 'b' && family[0] != 'd' && family[0] != 'h')) return false;
+    static const std::set<std::string_view> made = [] {
+        std::set<std::string_view> s{"vand", "vandn", "vfirsts", "vlasts", "vnot", "vor", "m2bits", "m4bits"};
+        for (const char* const n : {"valpq", "valpm", "valpn", "boxq", "boxm", "boxn", "dstq", "dstm", "dstn", "hidxv2", "hidxv4", "hsetv2", "hsetv4", "v4low", "v4high", "v4of"}) s.insert(n);
+        for (const char* const n : {"v2abs", "v2add", "v2all", "v2div", "v2eq", "v2lane", "v2le", "v2lt", "v2max", "v2min", "v2mul", "v2neg", "v2sqrt", "v2sub", "v2sum", "v4abs", "v4add", "v4all",
+                                    "v4div", "v4eq", "v4lane", "v4le", "v4lt", "v4max", "v4min", "v4mul", "v4neg", "v4sqrt", "v4sub", "v4sum"})
+            s.insert(n);
+        return s;
+    }();
+    return made.count(family) != 0;
+}
+
 }  // namespace
 
 void* Assembler::finish(const std::vector<Step>& exitSteps, size_t* bytes) {
     std::vector<Step> all = steps_;
     const size_t exitAt = all.size();
     all.insert(all.end(), exitSteps.begin(), exitSteps.end());
+    // (Each label's step by its number, 0.9.50408: looked for among them all for every jump before. The first placed counts.)
+    std::vector<size_t> placed;
+    for (const auto& [l, step] : labels_) {
+        if (l < 0) continue;
+        if (static_cast<size_t>(l) >= placed.size()) placed.resize(static_cast<size_t>(l) + 64, SIZE_MAX);
+        if (placed[static_cast<size_t>(l)] == SIZE_MAX) placed[static_cast<size_t>(l)] = step;
+    }
     auto labelled = [&](int label) {
-        for (const auto& [l, step] : labels_)
-            if (l == label) return step;
+        if (label >= 0 && static_cast<size_t>(label) < placed.size() && placed[static_cast<size_t>(label)] != SIZE_MAX) return placed[static_cast<size_t>(label)];
         throw std::runtime_error("native code: a jump to a label never placed");
     };
     // Where a loop goes back to starts on 64 bytes (part 4: on 32, lineEnds took 10% longer as the
@@ -303,6 +323,7 @@ void* Assembler::finish(const std::vector<Step>& exitSteps, size_t* bytes) {
     // Each step as chunks, its pieces. A jump's target is a step, or a piece of its own step,
     // settled once every step has its chunks.
     std::vector<Chunk> chunks;
+    chunks.reserve(all.size() * 2);
     std::vector<size_t> first(all.size() + 1);
     struct Pending {
         size_t chunk;
@@ -312,7 +333,7 @@ void* Assembler::finish(const std::vector<Step>& exitSteps, size_t* bytes) {
         Target target;
     };
     std::vector<Pending> pending;
-    const EmitPlace place{contextSlot};
+    const EmitPlace place{contextSlot, std::any_of(names_.begin(), names_.end(), [](const std::string& n) { return wideFamily(std::string_view(n).substr(0, n.find('_'))); })};
     for (size_t i = 0; i < all.size(); i++) {
         first[i] = chunks.size();
         // The last step of the code and of the way out goes on to nothing after it.
@@ -321,17 +342,17 @@ void* Assembler::finish(const std::vector<Step>& exitSteps, size_t* bytes) {
         if (st.emit == nullptr) throw std::runtime_error("native code: a step with no way of being written");
         Encoder e;
         const bool through = st.emit(e, st, place);
-        const std::vector<isa::Piece>& pieces = e.pieces();
+        std::vector<isa::Piece>& pieces = e.pieces();
         const size_t base = chunks.size();
         std::vector<int> localPiece(static_cast<size_t>(e.labels()), -1);
         for (size_t k = 0; k < pieces.size(); k++)
             if (pieces[k].label >= 0) localPiece[static_cast<size_t>(pieces[k].label)] = static_cast<int>(k);
         for (size_t k = 0; k < pieces.size(); k++) {
-            const isa::Piece& p = pieces[k];
+            isa::Piece& p = pieces[k];
             Chunk& c = chunks.emplace_back();
-            c.code = p.code;
-            c.constants = p.constants;
-            c.refs = p.refs;
+            c.code = std::move(p.code);
+            c.constants = std::move(p.constants);
+            c.refs = std::move(p.refs);
             c.cold = p.cold;
             if (p.jumps) {
                 c.jumps = true;
@@ -667,6 +688,39 @@ static_assert(kIntIn + kIntRegisterCount <= kFloatIn && kFloatIn + kFloatRegiste
                   kFloatOut + kFloatRegisterCount <= kStepSlot,
               "the check's registers each have a slot of their own");
 
+constexpr int64_t kWideIn = 0, kWideOut = 32;
+static_assert(kWideIn + kFloatRegisterCount <= kWideOut && kWideOut + kFloatRegisterCount <= kRegionHomes);
+// What the whole registers hold for a family of these, in run `input`: 32-bit floats, floats, or a mask's answers, each at its edges.
+// (A number that is none only as the processor makes one: which of two such an answer is copied from, nothing says.)
+int wideInput = -1, wideKind = 0;
+void wideCell(int k, uint64_t (&cell)[2]) {
+    using L4 = std::numeric_limits<float>;
+    using L2 = std::numeric_limits<double>;
+#if WW_ARM64
+    constexpr float nan4 = L4::quiet_NaN();
+    constexpr double nan2 = L2::quiet_NaN();
+#else
+    const float nan4 = -L4::quiet_NaN();
+    const double nan2 = -L2::quiet_NaN();
+#endif
+    const float fours[] = {1.5f, -0.0f, 0.0f, nan4, 3.25f, L4::infinity(), -L4::infinity(), 1e-40f, -7.0f, 1.5f, 3e38f, 0.1f, -3e38f, 2.0f, 16777216.0f, -0.3f, 1e-20f};
+    const double twos[] = {1.5, -0.0, 0.0, nan2, 3.25, L2::infinity(), -L2::infinity(), 1e-310, -7.0, 1.5, 1e308, 0.1, -1e308, 2.0, 9007199254740993.0, -0.3, 1e-160, 1e39, -1e-46};
+    const size_t from = static_cast<size_t>(wideInput) * 7 + static_cast<size_t>(k) * 5;
+    if (wideKind == 4) {
+        float v[4];
+        for (size_t i = 0; i < 4; i++) v[i] = fours[(from + i) % std::size(fours)];
+        std::memcpy(cell, v, 16);
+    } else if (wideKind == 2) {
+        double v[2];
+        for (size_t i = 0; i < 2; i++) v[i] = twos[(from + i) % std::size(twos)];
+        std::memcpy(cell, v, 16);
+    } else {
+        uint32_t v[4];
+        for (size_t i = 0; i < 4; i++) v[i] = ((from + from / 3 + (wideKind == 1 ? i : i / 2)) & 1) != 0 ? 0xFFFFFFFFu : 0;
+        std::memcpy(cell, v, 16);
+    }
+}
+
 void* stepRegion(Assembler& a, const std::string& name, Assembler::Make make, int64_t ki, int64_t ret, int64_t slot, size_t* bytes, double kf = 0,
                  int64_t slot2 = kStepSlot2) {
     using M = Assembler::Make;
@@ -674,9 +728,14 @@ void* stepRegion(Assembler& a, const std::string& name, Assembler::Make make, in
     const int jumped = a.label(), left = a.label();
     for (int k = 0; k < kIntRegisterCount; k++) a.add("loadi_" + std::to_string(k), M::Emitted).slot = kIntIn + k;
     for (int k = 0; k < kFloatRegisterCount; k++) a.add("loadf_" + std::to_string(k), M::Emitted).slot = kFloatIn + k;
+    const bool wide = wideFamily(name.substr(0, name.find('_')));  // (a Float4's, 0.9.50408: each float register whole, from cells kWideIn on, to kWideOut on)
+    if (wide)
+        for (int k = 0; k < kFloatRegisterCount; k++) a.add("homelf_" + std::to_string(k), M::Emitted).slot = kWideIn + k;
     auto stores = [&](int64_t gave) {
         for (int k = 0; k < kIntRegisterCount; k++) a.add("storei_" + std::to_string(k), M::Emitted).slot = kIntOut + k;
         for (int k = 0; k < kFloatRegisterCount; k++) a.add("storef_" + std::to_string(k), M::Emitted).slot = kFloatOut + k;
+        if (wide)
+            for (int k = 0; k < kFloatRegisterCount; k++) a.add("homesf_" + std::to_string(k), M::Emitted).slot = kWideOut + k;
         a.add("ret", M::Emitted).ret = gave;
     };
     Step& s = a.add(name, make);
@@ -700,7 +759,7 @@ void* stepRegion(Assembler& a, const std::string& name, Assembler::Make make, in
 struct StepOutcome {
     int64_t gave = 0;
     std::vector<std::pair<uint8_t, uint64_t>> slots;
-    uint64_t homes[kRegionHomes] = {};
+    uint64_t homes[kRegionHomes][2] = {};
     uint64_t words[2] = {};
     uint8_t held[64] = {};
     std::vector<uint8_t> objects;
@@ -900,7 +959,12 @@ StepOutcome runStep(void* code, const std::vector<Value>& frame, uint64_t* words
         return r;
     }();
     c.shared = &shared;
-    for (int k = 0; k < kRegionHomes; k++) c.homes[k] = 0x1111111111111111ull * static_cast<uint64_t>(k % 15 + 1);
+    for (int k = 0; k < kRegionHomes; k++) {
+        c.homes[k][0] = 0x1111111111111111ull * static_cast<uint64_t>(k % 15 + 1);
+        c.homes[k][1] = ~c.homes[k][0];
+        if (wideInput >= 0 && k >= kWideIn && k < kWideIn + kFloatRegisterCount) wideCell(k, c.homes[k]);
+    }
+    std::memset(zeroBox, 0, sizeof zeroBox);
     lookedAt(c);
     checkObjects().reset(heldShape);
     resetFakeObject(heldShape);
@@ -915,6 +979,7 @@ StepOutcome runStep(void* code, const std::vector<Value>& frame, uint64_t* words
     std::memcpy(out.held, heldItems, sizeof out.held);
     out.objects = checkObjects().state();
     out.objects.insert(out.objects.end(), fakeObject, fakeObject + sizeof fakeObject);
+    out.objects.insert(out.objects.end(), zeroBox, zeroBox + sizeof zeroBox);  // (a box's fields, as a step wrote them: 0.9.50408)
     return out;
 }
 
@@ -953,7 +1018,7 @@ std::string checkEmittedSteps(size_t* compared) {
         for (const std::string_view familyView : emittedFamilies()) {
             if (familyView == "ret") continue;  // (no C++: it gives where the VM goes on; every region checks it)
             if (familyView == "ncall" || familyView == "ncallv" || familyView == "inl" || familyView == "nleft" || familyView == "inroom" || familyView == "jnseen" || familyView == "jninst" || familyView == "jnval" || familyView == "objcls" || familyView == "clsis" || familyView == "leavenow" || familyView == "pusho" || familyView == "fitsv" || familyView == "cellv" || familyView == "cellk" || familyView == "cellc" || familyView == "vcell" || familyView == "boxc" || familyView == "slotk" || familyView == "mkobjq" || familyView == "cmpstr" || familyView == "cmpstrk" || familyView == "lookv" || familyView == "hidxv" || familyView == "hashstr") continue;  // (no C++: a call of another region, or its body put in place; tests/native_calls.ww and native_bodies.ww check them)
-            if (familyView == "dsti" || familyView == "dstb" || familyView == "dstf" || familyView == "dsts") continue;  // (a value mkdest checked and made: no slot of the check's holds one; tests/native_value_fields_set.ww, value_in_place.ww check them)
+            if (familyView == "dsti" || familyView == "dstb" || familyView == "dstf" || familyView == "dsts" || familyView == "dstq" || familyView == "dstm" || familyView == "dstn") continue;  // (a value mkdest checked and made: no slot of the check's holds one; tests/native_value_fields_set.ww, value_in_place.ww check them)
             const std::string family(familyView);
             if (pass == 1 && !asking.count(family)) continue;
             const uint64_t askedBefore = processorAsked();
@@ -977,6 +1042,8 @@ std::string checkEmittedSteps(size_t* compared) {
             else if (usesK) ks.assign(std::begin(constants), std::end(constants));
             else if (floatK) ks = {0, 1, 2, 3, 4, 5, 6, 7};
             else if (family == "hidxof" || family == "hidxow" || family == "hsetof" || family == "hchkat") ks = {0, 3, 7, 8, -1, -2, 1 << 20};
+            else if (family == "hidxv4" || family == "hidxv2" || family == "hsetv4" || family == "hsetv2") ks = {0, 3, 4, -1, 1 << 20};
+            else if (family == "v4lane" || family == "v2lane") ks = {0, 1, 2, 3};
             else if (family == "hidxwk" || family.rfind("hidxnk", 0) == 0) ks = {0, 3, 7, 8, -1, 0x100000000ll};
             else if (fieldFamily(family) || family.rfind("valp", 0) == 0 || family.rfind("hvalp", 0) == 0 || family.rfind("hidxp", 0) == 0) ks = {0, 1, 2, 3, 4};
             int combos = 1;
@@ -1037,7 +1104,8 @@ std::string checkEmittedSteps(size_t* compared) {
                         const int64_t slot2 = family.rfind("valp", 0) == 0 || family.rfind("hvalp", 0) == 0 ? (int64_t{7} << 32 | (k % 4) * 2)
                                               : family.rfind("hidxp", 0) == 0               ? (int64_t{6} << 32 | (k % 4) * 2)
                                               : family == "homecopy"                        ? (k + 7) % kRegionHomes
-                                              : family == "hsizew" || family == "hchkat"    ? 1 + k % 2  // (how many may be read, or changed)
+                                              : family == "hchkat"                          ? 1 + k % 4
+                                              : family == "hsizew"                          ? 1 + k % 2  // (how many may be read, or changed)
                                                                                              : kStepSlot2;
                         c.emitted = stepRegion(emitted, name, Assembler::Make::Emitted, field ? kiField : kiE, 7, slot, nullptr, kf, slot2);
                         c.copied = stepRegion(copied, name, Assembler::Make::Called, field ? kiField : kiC, 7, slot, nullptr, kf, slot2);
@@ -1080,7 +1148,7 @@ std::string checkEmittedSteps(size_t* compared) {
                     frame[kStepSlot] = s1;
                     frame[kStepSlot2] = s2;
                     // A box's fields set: what the steps before made, an object of zeros.
-                    if (family == "boxi" || family == "boxb" || family == "boxf" || family == "boxs") {
+                    if (family == "boxi" || family == "boxb" || family == "boxf" || family == "boxs" || family == "boxq" || family == "boxm" || family == "boxn") {
                         frame[kStepSlot].kind = ValueKind::Obj;
                         frame[kStepSlot].as.obj = reinterpret_cast<Obj*>(zeroBox);
                     }
@@ -1089,6 +1157,8 @@ std::string checkEmittedSteps(size_t* compared) {
                         wordsE[0] = wordsC[0] = 999;
                         wordsE[1] = wordsC[1] = static_cast<uint64_t>(input % 3 == 2 ? 3 : input & 1);  // (3: made again, 0.9.50321)
                         heldShape = input + combo;
+                        wideInput = wideFamily(family) ? input + combo % 5 : -1;
+                        wideKind = family.rfind("v4", 0) == 0 ? 4 : family.rfind("v2", 0) == 0 ? 2 : family == "boxm" || family == "m4bits" ? 1 : 0;
                         StepOutcome e = runStep(c.emitted, frame, wordsE, flag);
                         StepOutcome s = runStep(c.copied, frame, wordsC, flag);
                         // A step that writes its answer before it leaves, into a register none of its

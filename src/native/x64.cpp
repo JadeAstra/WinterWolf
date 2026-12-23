@@ -342,6 +342,37 @@ void Encoder::roundsd(Xmm d, Xmm s, uint8_t mode) {
     rr(0x66, false, {0x0F, 0x3A, 0x0B}, d.n, s.n);
     byte(mode);
 }
+void Encoder::ps(Sse op, Xmm d, Xmm s) { rr(0, false, {0x0F, op}, d.n, s.n); }
+void Encoder::cvtps2pd(Xmm d, Xmm s) { rr(0, false, {0x0F, 0x5A}, d.n, s.n); }
+void Encoder::unpcklps(Xmm d, Xmm s) { rr(0, false, {0x0F, 0x14}, d.n, s.n); }
+void Encoder::unpckhps(Xmm d, Xmm s) { rr(0, false, {0x0F, 0x15}, d.n, s.n); }
+void Encoder::packssdw(Xmm d, Xmm s) { rr(0x66, false, {0x0F, 0x6B}, d.n, s.n); }
+void Encoder::packsswb(Xmm d, Xmm s) { rr(0x66, false, {0x0F, 0x63}, d.n, s.n); }
+void Encoder::punpcklbw(Xmm d, Xmm s) { rr(0x66, false, {0x0F, 0x60}, d.n, s.n); }
+void Encoder::punpcklwd(Xmm d, Xmm s) { rr(0x66, false, {0x0F, 0x61}, d.n, s.n); }
+void Encoder::punpckldq(Xmm d, Xmm s) { rr(0x66, false, {0x0F, 0x62}, d.n, s.n); }
+void Encoder::pcmpgtd(Xmm d, Xmm s) { rr(0x66, false, {0x0F, 0x66}, d.n, s.n); }
+void Encoder::pand(Xmm d, Xmm s) { rr(0x66, false, {0x0F, 0xDB}, d.n, s.n); }
+void Encoder::pandn(Xmm d, Xmm s) { rr(0x66, false, {0x0F, 0xDF}, d.n, s.n); }
+void Encoder::por(Xmm d, Xmm s) { rr(0x66, false, {0x0F, 0xEB}, d.n, s.n); }
+void Encoder::cmpps(Xmm d, Xmm s, uint8_t pred) {
+    rr(0, false, {0x0F, 0xC2}, d.n, s.n);
+    byte(pred);
+}
+void Encoder::cmppd(Xmm d, Xmm s, uint8_t pred) {
+    rr(0x66, false, {0x0F, 0xC2}, d.n, s.n);
+    byte(pred);
+}
+void Encoder::shufps(Xmm d, Xmm s, uint8_t imm) {
+    rr(0, false, {0x0F, 0xC6}, d.n, s.n);
+    byte(imm);
+}
+void Encoder::pshufd(Xmm d, Xmm s, uint8_t imm) {
+    rr(0x66, false, {0x0F, 0x70}, d.n, s.n);
+    byte(imm);
+}
+void Encoder::movmskps(Reg d, Xmm s) { rr(0, false, {0x0F, 0x50}, d, s.n); }
+void Encoder::movmskpd(Reg d, Xmm s) { rr(0x66, false, {0x0F, 0x50}, d, s.n); }
 
 // ---- Constants ----
 

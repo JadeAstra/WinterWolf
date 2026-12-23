@@ -132,6 +132,7 @@ public:
 
     // ---- What was written ----
     const std::vector<Piece>& pieces() const { return pieces_; }
+    std::vector<Piece>& pieces() { return pieces_; }  // (to be taken, as the region is laid out)
     // The words alone, every jump short and to a target 0 bytes on, its own labels resolved.
     std::vector<uint8_t> flat() const;
     int label() { return nextLabel_++; }
@@ -234,6 +235,8 @@ public:
     void storeQ(const Mem& m, VReg s);        // str q
     void loadPairD(VReg a, VReg b, const Mem& m);
     void storePairD(const Mem& m, VReg a, VReg b);
+    void loadPairQ(VReg a, VReg b, const Mem& m);
+    void storePairQ(const Mem& m, VReg a, VReg b);
     enum Fop : uint8_t { Fmul, Fdiv, Fadd, Fsub, Fmax, Fmin, Fmaxnm, Fminnm };
     void fop(Fop op, VReg d, VReg n, VReg m);  // d = n op m
     enum Funary : uint8_t { Fabs, Fneg, Fsqrt, Frintn, Frintp, Frintm, Frintz, Frinta };
@@ -255,6 +258,13 @@ public:
     void insV(VReg d, int element, VReg s, int from);  // mov vd.d[element], vn.d[from]
     void cnt8(VReg d, VReg s);                // cnt vd.8b, vn.8b
     void addv8(VReg d, VReg s);               // addv bd, vn.8b
+    // Several numbers at once, in a whole register (0.9.50408): 4 32-bit floats, 2 floats, or bits.
+    enum Vop : uint8_t { Fadd4, Fadd2, Fsub4, Fsub2, Fmul4, Fmul2, Fdiv4, Fdiv2, Fcmeq4, Fcmeq2, Fcmgt4, Fcmgt2, Fcmge4, Fcmge2, Vand, Vbic, Vorr, Bsl, Zip1s, Zip2s, Zip1d, Zip2d, Cmtst4, Cmtst2 };
+    void vop(Vop op, VReg d, VReg n, VReg m);  // d = n op m (Bsl: d = d ? n : m, bit by bit; Vbic: n and not m)
+    enum Vunary : uint8_t { Fneg4, Fneg2, Fabs4, Fabs2, Fsqrt4, Fsqrt2, Vmvn, Addv4, Addp2, Uxtl8, Uxtl4, Uxtl2, Xtn2, Xtn4, Xtn8, TopBits };
+    void vunary(Vunary op, VReg d, VReg n);   // (Uxtl8: 8 bytes made 8 of 16 bits; Xtn8 back; TopBits: each byte's top bit alone)
+    void dupS(VReg d, VReg n, int element);    // dup vd.4s, vn.s[element]
+    void dupD(VReg d, VReg n, int element);    // dup vd.2d, vn.d[element]
 
     // ---- Constants kept after the code (read relative to the instruction) ----
     void loadK(Reg d, int64_t v);                     // ldr x, (literal)

@@ -1016,6 +1016,14 @@ CASE(SetPlace) {
         base[slot] = value;
     else
         setPlace(frame, base[slot], value, place);
+    // (One of std's Float4 and the like made by the instruction before, copied into the variable's place, 0.9.50408: its box nobody's,
+    // kept for the next one made, where the stack's top, which held it, is the variable's own slot or is dropped next.)
+    if (lanesEnd_ == ip - 3) {
+        lanesEnd_ = nullptr;
+        if (value.isObjType(ObjType::Value) && value.as.obj == lanesMade_ && lanesAt_ == sp_ - 1 && base[slot].isRef() &&
+            (base + slot == sp_ - 1 || opAt(ip + kThreaded) == Op::Pop))
+            lanesKept_[lanesMade_->cls->several - 1] = lanesMade_;
+    }
     DONE();
 }
 }
@@ -2281,7 +2289,20 @@ CASE(ClassOrigin) {
     {
     ObjString* origin = asString(consts[READ_U16()]);
     if (!sp_[-1].isObjType(ObjType::Class)) throw runtimeError(Thrown::InternalError, "invalid class declaration");
-    asClass(sp_[-1])->origin = origin;
+    ObjClass* const cls = asClass(sp_[-1]);
+    cls->origin = origin;
+    if (cls->isValue && origin->utf8() == "ww") {
+        static constexpr std::string_view kSeveral[4] = {"Float4", "Mask4", "Float2", "Mask2"};
+        for (int k = 0; k < 4; k++) {
+            if (cls->name->utf8() != kSeveral[k]) continue;
+            cls->several = static_cast<uint8_t>(k + 1);
+            several_[k] = cls;
+            if (ObjClass* const other = several_[k ^ 1]; other != nullptr) {
+                cls->paired = other;
+                other->paired = cls;
+            }
+        }
+    }
     DONE();
 }
 }
@@ -3457,6 +3478,7 @@ CASES(RGetIndexSS, RGetIndexSK) {
     NEXT();
 }
 }
+HAS_COLD(RNeg)
 CASE(RNeg) {
     {
     // u8 A, u8 B, u8 T, u8 S, i32 slow.
@@ -3472,6 +3494,24 @@ CASE(RNeg) {
         sp = base + ip[2];
         ip += 8;
         NEXT();
+    }
+    GO_COLD(RNeg);
+}
+}
+COLD(RNeg) {
+    {
+    const Value b = R_S(1);
+    // One of std's Float4 and the like: done at once, as its other operations are (RInvoke, 0.9.50408).
+    if (const ObjClass* const lanes = b.isObjType(ObjType::Value) ? asValue(b)->cls : b.isRef() ? refClassOrNull(b) : nullptr;
+        lanes != nullptr && lanes->several != 0 && bytesAllocated_ <= nextGC_ && !attention_.load(std::memory_order_relaxed)) {
+        const Value* const method = lanes->methods.find(names.opNeg);
+        if (Value out; method != nullptr && method->isObjType(ObjType::Closure) &&
+                       lanesDirect(*asClosure(*method)->proto, const_cast<ObjClass*>(lanes), names.opNeg, &b, 0, nullptr, out)) {
+            base[ip[0]] = out;
+            sp = base + ip[2];
+            ip += 8;
+            NEXT();
+        }
     }
     base[ip[3]] = Value(b);
     sp = sp_ = base + ip[3] + 1;
@@ -3850,7 +3890,8 @@ CASE(RInvoke) {
         // on every call. A value type's methods are set for good once it is made, as a class's.
         const ObjClass* const cls = refHolderClass(receiver);
         const uint64_t seen = caches[FAST_U16(12)].load(std::memory_order_relaxed);
-        if (cls != nullptr && cls->callId != 0 && (seen >> 48) == (0x8000u | cls->callId))
+        // (Not std's Float4 and the like, whose operations the rare part does with no call, 0.9.50408.)
+        if (cls != nullptr && cls->callId != 0 && (seen >> 48) == (0x8000u | cls->callId) && cls->several == 0)
             QUICK_CALL(reinterpret_cast<ObjClosure*>(seen & 0xFFFFFFFFFFFFull), argc, R_CALL_RETURN(22, 18))
     }
     GO_COLD(RInvoke);
@@ -3889,6 +3930,48 @@ COLD(RInvoke) {
     }
     const ObjString* name = asString(consts[FAST_U16(10)]);
     const bool open = (name->restricted & 1) == 0 || (ip[5] & 16) != 0;
+    // An operation of std's Float4 and the like, done at once (0.9.50408, lanes.cpp).
+    if (ObjClass* const lanes = receiver.isObjType(ObjType::Value) ? asValue(receiver)->cls
+                                : receiver.isObjType(ObjType::Class) ? asClass(receiver)
+                                : receiver.isRef()                   ? const_cast<ObjClass*>(refClassOrNull(receiver))
+                                                                     : nullptr;
+        lanes != nullptr && lanes->several != 0 && bytesAllocated_ <= nextGC_ && !attention_.load(std::memory_order_relaxed)) {
+        // (The method this place called last, where that was one of this class. What the operation just before this instruction made, where
+        // this one ends its slot, is nobody else's: its box is given again, most of a longer sum's. A place that has met another class than
+        // this takes none: what ran there may have kept it.)
+        const bool ofClass = receiver.isObjType(ObjType::Class);
+        std::atomic<uint64_t>& cached = caches[FAST_U16(12)];
+        const uint64_t seen = ofClass ? 0 : cached.load(std::memory_order_relaxed);
+        const ObjClosure* doing = nullptr;
+        ObjValue* spare = nullptr;
+        if (lanes->callId != 0 && (seen >> 48) == (0x8000u | lanes->callId)) {
+            doing = reinterpret_cast<const ObjClosure*>(seen & 0xFFFFFFFFFFFFull);
+            if (lanesEnd_ == ip && (lanesAt_ == base + ip[0] || lanesAt_ >= base + ip[2]) && lanesAt_->isObjType(ObjType::Value) && lanesAt_->as.obj == lanesMade_)
+                spare = lanesMade_;
+        } else if (const Value* const method = !ofClass ? lanes->methods.find(name) : lanes->staticInit == nullptr ? lanes->findStatic(name) : nullptr;
+                   method != nullptr && method->isObjType(ObjType::Closure)) {
+            doing = asClosure(*method);
+            const uint64_t word = reinterpret_cast<uint64_t>(doing);
+            if (!ofClass && lanes->callId != 0 && (word >> 48) == 0) {
+                noteCallClass(*frame->closure->proto, FAST_U16(12), lanes->callId);  // (what a region made later guesses)
+                cached.store(word | (static_cast<uint64_t>(0x8000u | lanes->callId) << 48), std::memory_order_relaxed);
+            }
+        }
+        lanesEnd_ = nullptr;
+        if (Value out; doing != nullptr && lanesDirect(*doing->proto, lanes, name, at, argc, spare, out)) {
+            pendingTypeArgs_ = nullptr;
+            pendingDestination_ = Value::null();
+            if (out.isObjType(ObjType::Value)) {
+                lanesEnd_ = ip + 22 + kThreaded + kOpBytes;  // (where the next instruction finds its operands)
+                lanesAt_ = base + ip[0];
+                lanesMade_ = asValue(out);
+            }
+            base[ip[0]] = out;
+            sp = base + ip[2];
+            ip += 22;
+            NEXT();
+        }
+    }
     if (receiver.isSmall()) {
         // A method of a small value's type, run on the value itself (M6.6 part 5).
         if (open || openName(name, smallClassOf(receiver)))

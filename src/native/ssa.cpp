@@ -165,6 +165,9 @@ private:
         g_->blocks[static_cast<size_t>(b)].entry = e;
         const int wb = newNode(b, NodeKind::WriteBack);
         g_->nodes[static_cast<size_t>(wb)].jumpState = state(ins, exit, wb);
+        // (Its caller's fields, held since before the body wrote one of them, 0.9.50408: read as they were before the call.)
+        if (r_.relookAtWays && r_.ins[static_cast<size_t>(ins)].exits[static_cast<size_t>(exit)].relook)
+            for (const Step& s : r_.prologue) stepNode(b, s, -1, -1);
         loads(b, e);
         edge(from, b);
         g_->blocks[static_cast<size_t>(b)].onFall = onFall;
@@ -298,6 +301,21 @@ private:
                     stepNode(b, s, -1, -1);
                 }
             loads(b, static_cast<int>(e));
+            for (const Step& s : en.steps) {
+                stepNode(b, s, -1, -1);
+                const int id = static_cast<int>(g_->nodes.size()) - 1;
+                Exit out;
+                out.at = en.at;
+                out.top = en.top;
+                out.miss = true;
+                out.leaves = en.leaves;
+                g_->ownExits.push_back(std::move(out));
+                FrameState fs;
+                fs.exit = &g_->ownExits.back();
+                fs.node = id;
+                g_->states.push_back(std::move(fs));
+                g_->nodes[static_cast<size_t>(id)].exitState = static_cast<int>(g_->states.size()) - 1;
+            }
             if (e == 0)
                 for (const Step& s : r_.headOps) {
                     if (s.jumpTo >= 0 || s.jumpExit >= 0 || s.exit >= 0) refuse("a head step that jumps or leaves");

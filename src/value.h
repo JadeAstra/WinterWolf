@@ -1431,6 +1431,10 @@ struct ObjClass final : Obj {
         const uint32_t n = given.fetch_add(1, std::memory_order_relaxed) + 1;
         return n <= 32767 ? static_cast<uint16_t>(n) : 0;
     }
+    // std's values of several numbers (0.9.50408), which native code keeps in one register: 1 Float4, 2 Mask4, 3 Float2, 4 Mask2; 0 for
+    // any other class. `paired`: a Float4's mask's class, and a mask's numbers'.
+    uint8_t several = 0;
+    ObjClass* paired = nullptr;
 };
 
 // A type as the program has it when it runs (M6.6 part 1): what a list or a map was made to

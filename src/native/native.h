@@ -43,6 +43,7 @@ struct Step;
 // What an emitted step is given besides itself: where the region keeps its context.
 struct EmitPlace {
     int64_t contextSlot;
+    bool wide = false;  // whether a float register may hold sixteen bytes that count (a Float4's four, 0.9.50408)
 };
 // An emitted step's instructions written; whether what follows them is ever reached (not after a
 // jump of its own, or a return).
@@ -66,8 +67,8 @@ constexpr int kRegisterRoom = 16;
 struct StepRegisters {
     int64_t i[kIntRegisterCount];
     int64_t pad[kRegisterRoom - kIntRegisterCount];
-    double f[kFloatRegisterCount];
-    double fpad[kRegisterRoom - kFloatRegisterCount];
+    double f[kFloatRegisterCount][2];  // (each whole, sixteen bytes: a Float4's, 0.9.50408)
+    double fpad[(kRegisterRoom - kFloatRegisterCount) * 2];
 };
 // A called step's own constants, kept after the region's code: what its name and the region gave
 // it, its registers by level (A, B, C, as steps.cpp names them), and where the frame keeps the
@@ -262,7 +263,8 @@ struct RegionContext {
     uint64_t heldAt[kRegionFields];
     // Cells a region keeps values in where it has more at once than registers and a value has no
     // slot of its own to be kept in (regions.cpp, spillOne): never read before written.
-    uint64_t homes[kRegionHomes];
+    // (Sixteen bytes each, 0.9.50408: a float's register kept whole, a Float4's four numbers; a whole number or a float in the first eight.)
+    uint64_t homes[kRegionHomes][2];
     // The cells of the variables the function the region runs in captures (its closure's
     // upvalues), as a region reads one (R_GET_UPVALUE, 2026-11-13).
     const void* upvalues;
@@ -280,16 +282,17 @@ struct RegionContext {
     const void* stackEnd;
     NativeLeft* left;
     uint64_t* leftCount;
-    // The region's registers about a step done in C++ (steps.cpp): laid here before its call, read
-    // back after.
-    StepRegisters regs;
-    // Emitter plan part 8: values (two words each) kept here: an object's fields that are no number, as it is
-    // made, and of one kept in registers, as long as it lives (nothing collects meanwhile).
-    uint64_t kept[kRegionKept * 2];
     // What every region of the VM shares that only C++ steps and part 11's read (RegionShared, the VM's own, below):
     // one word, which a call native code makes itself copies (2026-12-02: part 11's eight words more, one by one,
     // made a million calls 1.5 ms slower; with these here a call copies 9 words, 16 before part 11).
     const RegionShared* shared;
+    // The region's registers about a step done in C++ (steps.cpp): laid here before its call, read
+    // back after. (Sixteen bytes off a whole sixteen reach over two cache lines, or two pages, tens of cycles about each such call: a
+    // million values read from a list 19 ms, 38 so. An even number of words before them, checked below.)
+    StepRegisters regs;
+    // Emitter plan part 8: values (two words each) kept here: an object's fields that are no number, as it is
+    // made, and of one kept in registers, as long as it lives (nothing collects meanwhile).
+    uint64_t kept[kRegionKept * 2];
     // A whole function's region run as a call native code made (no VM frame of its own, 2026-12-03: toww's executeOp):
     // the try blocks it is inside, each its stack's top (high 32 bits) and its catch block in the run code (low 32), for
     // VM::pushLeftFrames to push as the VM's where it leaves; zero as each call starts (ncall, ncallv).
@@ -472,6 +475,8 @@ inline constexpr size_t kSharedContextWords[] = {
     offsetof(RegionContext, globals),   offsetof(RegionContext, vm),         offsetof(RegionContext, stackEnd),
     offsetof(RegionContext, left),      offsetof(RegionContext, leftCount),  offsetof(RegionContext, shared),
     offsetof(RegionContext, placesNext), offsetof(RegionContext, placesEnd)};
+static_assert(offsetof(RegionContext, regs) % 16 == 0 && offsetof(StepRegisters, f) % 16 == 0 && offsetof(RegionContext, homes) % 16 == 0,
+              "a register kept whole lies within a cache line");
 // An object a region makes itself (emitter plan part 8): of a class whose initializer only gives fields
 // its arguments and constants (ObjClass::initPlan, fieldsPlan), laid out as the region saw it. Kept as
 // long as the region's code is.

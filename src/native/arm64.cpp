@@ -292,6 +292,8 @@ void Encoder::storePairPre(Reg base, int32_t disp, Reg a, Reg b) { pair(0xA98000
 void Encoder::loadPairPost(Reg a, Reg b, Reg base, int32_t disp) { pair(0xA8C00000u, 8, a, b, at(base, disp)); }
 void Encoder::loadPairD(VReg a, VReg b, const Mem& m) { pair(0x6D400000u, 8, a.n, b.n, m); }
 void Encoder::storePairD(const Mem& m, VReg a, VReg b) { pair(0x6D000000u, 8, a.n, b.n, m); }
+void Encoder::loadPairQ(VReg a, VReg b, const Mem& m) { pair(0xAD400000u, 16, a.n, b.n, m); }
+void Encoder::storePairQ(const Mem& m, VReg a, VReg b) { pair(0xAD000000u, 16, a.n, b.n, m); }
 void Encoder::adr(Reg d, int32_t bytes) {
     word(0x10000000u | static_cast<uint32_t>(bytes & 3) << 29 | static_cast<uint32_t>((bytes >> 2) & 0x7FFFF) << 5 | r5(d));
 }
@@ -430,6 +432,16 @@ void Encoder::insV(VReg d, int element, VReg s, int from) {
 }
 void Encoder::cnt8(VReg d, VReg s) { word(0x0E205800u | r5(s.n) << 5 | r5(d.n)); }
 void Encoder::addv8(VReg d, VReg s) { word(0x0E31B800u | r5(s.n) << 5 | r5(d.n)); }
+void Encoder::vop(Vop op, VReg d, VReg n, VReg m) {
+    static constexpr uint32_t kWords[] = {0x4E20D400u, 0x4E60D400u, 0x4EA0D400u, 0x4EE0D400u, 0x6E20DC00u, 0x6E60DC00u, 0x6E20FC00u, 0x6E60FC00u, 0x4E20E400u, 0x4E60E400u, 0x6EA0E400u, 0x6EE0E400u, 0x6E20E400u, 0x6E60E400u, 0x4E201C00u, 0x4E601C00u, 0x4EA01C00u, 0x6E601C00u, 0x4E803800u, 0x4E807800u, 0x4EC03800u, 0x4EC07800u, 0x4EA08C00u, 0x4EE08C00u};
+    word(kWords[op] | r5(m.n) << 16 | r5(n.n) << 5 | r5(d.n));
+}
+void Encoder::vunary(Vunary op, VReg d, VReg n) {
+    static constexpr uint32_t kWords[] = {0x6EA0F800u, 0x6EE0F800u, 0x4EA0F800u, 0x4EE0F800u, 0x6EA1F800u, 0x6EE1F800u, 0x6E205800u, 0x4EB1B800u, 0x5EF1B800u, 0x2F08A400u, 0x2F10A400u, 0x2F20A400u, 0x0EA12800u, 0x0E612800u, 0x0E212800u, 0x2F090400u};
+    word(kWords[op] | r5(n.n) << 5 | r5(d.n));
+}
+void Encoder::dupS(VReg d, VReg n, int element) { word(0x4E040400u | static_cast<uint32_t>(element) << 19 | r5(n.n) << 5 | r5(d.n)); }
+void Encoder::dupD(VReg d, VReg n, int element) { word(0x4E080400u | static_cast<uint32_t>(element) << 20 | r5(n.n) << 5 | r5(d.n)); }
 
 // ---- Constants ----
 
@@ -565,6 +577,10 @@ std::string checkForms() {
             case Form::InsV: e.insV(va, static_cast<int>(row.imm), vb, row.c); break;
             case Form::Cnt8: e.cnt8(va, vb); break;
             case Form::Addv8: e.addv8(va, vb); break;
+            case Form::Vop: e.vop(static_cast<Encoder::Vop>(row.op), va, vb, vc); break;
+            case Form::Vunary: e.vunary(static_cast<Encoder::Vunary>(row.op), va, vb); break;
+            case Form::DupS: e.dupS(va, vb, static_cast<int>(row.imm)); break;
+            case Form::DupD: e.dupD(va, vb, static_cast<int>(row.imm)); break;
             case Form::Movz: e.movz(a, static_cast<uint16_t>(row.imm), static_cast<int>(row.imm >> 16)); break;
             case Form::Movn: e.movn(a, static_cast<uint16_t>(row.imm), static_cast<int>(row.imm >> 16)); break;
             case Form::Movk: e.movk(a, static_cast<uint16_t>(row.imm), static_cast<int>(row.imm >> 16)); break;
@@ -622,6 +638,8 @@ std::string checkForms() {
             case Form::StorePair: e.storePair(m, a, b); break;
             case Form::LoadPairD: e.loadPairD(va, vb, m); break;
             case Form::StorePairD: e.storePairD(m, va, vb); break;
+            case Form::LoadPairQ: e.loadPairQ(va, vb, m); break;
+            case Form::StorePairQ: e.storePairQ(m, va, vb); break;
             case Form::StorePairPre: e.storePairPre(m.base, m.disp, a, b); break;
             case Form::LoadPairPost: e.loadPairPost(a, b, m.base, m.disp); break;
             case Form::Nop: e.nop(); break;

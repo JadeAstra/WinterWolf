@@ -1,0 +1,114 @@
+// Float4 and Float2 (0.9.50408): every operation beside the same worked out one number at a time, a Float4's rounded to a float32
+// after each; infinities, numbers that are none, -0 and the smallest and largest there are among them; reading and writing lists, past
+// their ends too. All of it often enough that native code does it.
+
+val odd : List<float> = [0.0, -0.0, 1.0, -1.0, 0.1, 1.0e-45, 1.1754943508222875e-38, 3.4028234663852886e38, -3.4028234663852886e38, 1.0e300, 5.0e-324,
+  1.0 / 0.0, -1.0 / 0.0, 0.0 / 0.0, 16777217.0, 3.0000001]
+var seed = 11
+fun next() : float {
+  seed = seed * 48271 % 2147483647
+  val r = seed / 2147483647.0
+  if (seed % 5 == 0) { return odd[seed / 5 % odd.size] }
+  return (r - 0.5) * (seed % 3 == 0 ? 1.0e6 : 4.0)
+}
+// The same bits, or neither a number.
+fun like(a : float, b : float) : bool => a.isNaN() ? b.isNaN() : a == b and 1.0 / a == 1.0 / b
+fun f32(v : float) : float {
+  val one : List<float32> = [0.0]
+  one[0] = v
+  return one[0]
+}
+var wrong = 0
+fun check(what : string, got : List<float>, want : List<float>) {
+  for (i in 0..<want.size) {
+    if (!like(got[i], want[i])) {
+      wrong += 1
+      if (wrong < 10) { println("$what $i: ${got[i]}, not ${want[i]}") }
+    }
+  }
+}
+fun parts(v : Float4) : List<float> => [v.x, v.y, v.z, v.w]
+fun parts(v : Float2) : List<float> => [v.x, v.y]
+fun parts(m : Mask4) : List<float> => [m.x ? 1.0 : 0.0, m.y ? 1.0 : 0.0, m.z ? 1.0 : 0.0, m.w ? 1.0 : 0.0]
+fun parts(m : Mask2) : List<float> => [m.x ? 1.0 : 0.0, m.y ? 1.0 : 0.0]
+fun each(a : List<float>, b : List<float>, does : (float, float) -> float) : List<float> => List<float>(a.size) { i -> does(a[i], b[i]) }
+
+val rounds = Program.environment["WW_TEST_QUICK"] == "1" ? 60 : 2500
+for (round in 0..<rounds) {
+  val a = List<float>(4) { f32(next()) }
+  val b = List<float>(4) { f32(next()) }
+  val p = Float4(a[0], a[1], a[2], a[3])
+  val q = Float4.of(b[0], b[1], b[2], b[3])
+  check("+", parts(p + q), each(a, b) { x, y -> f32(x + y) })
+  check("-", parts(p - q), each(a, b) { x, y -> f32(x - y) })
+  check("*", parts(p * q), each(a, b) { x, y -> f32(x * y) })
+  check("/", parts(p / q), each(a, b) { x, y -> f32(x / y) })
+  check("+ one", parts(p + b[0]), each(a, b) { x, y -> f32(x + b[0]) })
+  check("one -", parts(b[0] - p), each(a, b) { x, y -> f32(b[0] - x) })
+  check("3 *", parts(3 * p), each(a, b) { x, y -> f32(x * 3) })
+  check("-a", parts(-p), each(a, b) { x, y -> -x })
+  check("abs", parts(p.abs()), each(a, b) { x, y -> Math.abs(x) })
+  check("sqrt", parts(p.sqrt()), each(a, b) { x, y -> f32(Math.sqrt(x)) })
+  check("min", parts(Float4.min(p, q)), each(a, b) { x, y -> x < y ? x : y })
+  check("max", parts(Float4.max(p, q)), each(a, b) { x, y -> x > y ? x : y })
+  check("<", parts(p.below(q)), each(a, b) { x, y -> x < y ? 1.0 : 0.0 })
+  check("<=", parts(p.atMost(q)), each(a, b) { x, y -> x <= y ? 1.0 : 0.0 })
+  check(">", parts(p.above(q)), each(a, b) { x, y -> x > y ? 1.0 : 0.0 })
+  check(">=", parts(p.atLeast(q)), each(a, b) { x, y -> x >= y ? 1.0 : 0.0 })
+  check("same", parts(p.same(q)), each(a, b) { x, y -> x == y ? 1.0 : 0.0 })
+  check("pick", parts(p.below(q).pick(p, q)), each(a, b) { x, y -> x < y ? x : y })
+  check("masks", parts(p.below(q).either(p.same(q)).both(p.above(Float4.zero).turned())), each(a, b) { x, y -> (x < y or x == y) and !(x > 0.0) ? 1.0 : 0.0 })
+  check("columns", parts(p.low(q).firsts(q.low(p))) + parts(p.low(q).lasts(q.low(p))) + parts(p.high(q).firsts(q.high(p))) + parts(p.high(q).lasts(q.high(p))),
+        List<float>(16) { i -> i % 4 == 0 or i % 4 == 3 ? a[i / 4] : b[i / 4] })
+  check("sum", [p.sum()], [a[0] + a[1] + a[2] + a[3]])
+
+  val c = List<float>(2) { next() }
+  val d = List<float>(2) { next() }
+  val r = Float2(c[0], c[1])
+  val s = Float2.of(d[0], d[1])
+  check("2 +", parts(r + s), each(c, d) { x, y -> x + y })
+  check("2 -", parts(r - s), each(c, d) { x, y -> x - y })
+  check("2 *", parts(r * s), each(c, d) { x, y -> x * y })
+  check("2 /", parts(r / s), each(c, d) { x, y -> x / y })
+  check("2 one /", parts(1 / r), each(c, d) { x, y -> 1.0 / x })
+  check("2 others", parts(-r) + parts(r.abs()) + parts(r.sqrt()), each(c, d) { x, y -> -x } + each(c, d) { x, y -> Math.abs(x) } + each(c, d) { x, y -> Math.sqrt(x) })
+  check("2 min, max", parts(Float2.min(r, s)) + parts(Float2.max(r, s)), each(c, d) { x, y -> x < y ? x : y } + each(c, d) { x, y -> x > y ? x : y })
+  check("2 masks", parts(r.below(s).either(r.same(s)).both(r.atLeast(Float2.zero).turned())), each(c, d) { x, y -> (x < y or x == y) and !(x >= 0.0) ? 1.0 : 0.0 })
+  check("2 pick", parts(r.above(s).pick(r, s)) + parts(r.atMost(s).pick(r, s)), each(c, d) { x, y -> x > y ? x : y } + each(c, d) { x, y -> x <= y ? x : y })
+  check("2 columns", parts(r.firsts(s)) + parts(r.lasts(s)) + [r.sum()], [c[0], d[0], c[1], d[1], c[0] + c[1]])
+}
+println(wrong, "wrong")                                                   // expect: 0 wrong
+
+// A loop over lists, four and two at a time, beside one at a time.
+fun moved(n : int) : string {
+  val at : List<float32> = List<float32>(n) { it * 0.37 }
+  val by : List<float32> = List<float32>(n) { 5.0 - it * 0.01 }
+  val alone : List<float32> = List<float32>(n) { it * 0.37 }
+  val twice : List<float> = List<float>(n) { it * 0.37 }
+  val half = Float4.all(0.5)
+  val most = Float4.all(40)
+  for (round in 0..<20) {
+    for (i in 0..<n / 4) { Float4.min(Float4.read(at, i * 4) + Float4.read(by, i * 4) * half, most).write(at, i * 4) }
+    for (i in 0..<n / 2) {
+      val v = Float2.read(twice, i * 2) * 1.01 - 0.25
+      v.above(Float2.all(100)).pick(Float2.zero, v).write(twice, i * 2)
+    }
+    for (i in 0..<n) {
+      val half : float32 = by[i] * 0.5
+      val v : float32 = alone[i] + half
+      alone[i] = v < 40.0 ? v : 40.0
+    }
+  }
+  var other = 0
+  for (i in 0..<n) { if (at[i] != alone[i]) { other += 1 } }
+  return "%d apart, %.6f %.6f".format(other, at.sum(), twice.sum())
+}
+println(moved(400))                                                       // expect: 0 apart, 16000.000000 10251.712257
+// Past a list's end: nothing written.
+val few : List<float32> = [1.0, 2.0, 3.0, 4.0, 5.0]
+try { println(Float4.read(few, 2)) } catch (e : IndexOutOfBoundsException) { println(e.message) }        // expect: list index 5 is out of range (size 5)
+try { Float4.one.write(few, 2) } catch (e : IndexOutOfBoundsException) { println(e.message) }            // expect: list index 5 is out of range (size 5)
+try { Float4.one.write(few, -1) } catch (e : IndexOutOfBoundsException) { println(e.message) }           // expect: list index -1 is out of range (size 5): a negative number is no position; the last is [^1]
+println(few)                                                              // expect: [1.0, 2.0, 3.0, 4.0, 5.0]
+println(Float4.of(1, 2, 3, 4), Float2.of(1, 2) == Float2(1.0, 2.0), Float4.one.below(Float4.zero))   // expect: Float4(1.0, 2.0, 3.0, 4.0) true Mask4(false, false, false, false)
+println(Float4.one.above(Float4.zero).all, Float2.one.below(Float2.zero).any)  // expect: true false

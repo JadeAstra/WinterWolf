@@ -443,6 +443,14 @@ public:
     bool addNew(int argc);
     bool insertNew(int argc, bool givesTrue);
     void makeFromHeader(ObjClass* cls, int argc, Value dest, const ObjTypeInfo* made = nullptr);
+    // An operation of std's Float4, Float2, Mask4 or Mask2 (lanes.cpp).
+    bool lanesDirect(const FunctionProto& function, ObjClass* cls, const ObjString* name, const Value* at, int argc, ObjValue* spare, Value& out);
+    // What the last one made at an R_INVOKE, the slot it went to and the instruction after: read by that instruction alone, right after.
+    const uint8_t* lanesEnd_ = nullptr;
+    const Value* lanesAt_ = nullptr;
+    ObjValue* lanesMade_ = nullptr;
+    // A box of each of the four classes nobody has, for the next one made; let go of as a collection starts, which frees it.
+    ObjValue* lanesKept_[4] = {};
     // `cls` with the type arguments `args` (a kTypeArguments type), as a type: found again in
     // ObjTypeInfo::madeAs where the last one asked was of the same class.
     const ObjTypeInfo* typeMadeOf(ObjClass* cls, const ObjTypeInfo* args) {
@@ -514,6 +522,7 @@ public:
     std::unordered_map<const ObjTypeInfo*, uint16_t> valueTypeNumbers_;
     uint16_t nextValueType_ = 1;
     std::vector<ObjClass*> smallKept_;  // the small value types this VM numbered, kept alive
+    ObjClass* several_[4] = {};  // Float4, Mask4, Float2 and Mask2 as they are made (ClassOrigin)
     // The classes of anonymous objects made with type parameters of the code around them (G66),
     // by the global that names the object and the type arguments of the frame that made it:
     // types are made once each and never freed, so their address tells them apart.
@@ -1915,6 +1924,18 @@ public:
     // run while it waits for them).
     bool runsProgramAlone() const { return root_ == nullptr && coreId_ == 0; }
     VM& programVM() { return root_ != nullptr ? *root_ : *this; }
+    // Which functions it was in when last asked, innermost first (0.9.50408): asked by the builder of native code, between two builds,
+    // and said at the next safe point, so that what the program's time goes to is made before the rest (Builder::next). How far in
+    // `f` was: 0 the one running, or its caller's place; -1 none of them.
+    void askWhere() {
+        if (whereAsked_.exchange(true, std::memory_order_relaxed)) return;
+        attention_ = true;
+    }
+    int whereIn(const FunctionProto* f) const {
+        for (int k = 0; k < kWhere; k++)
+            if (ranIn_[k].load(std::memory_order_relaxed) == f) return k;
+        return -1;
+    }
     // Some written: a safe point of the program's VM writes them.
     void wordsWaiting() {
         wordsWaiting_ = true;
@@ -1922,6 +1943,16 @@ public:
     }
 private:
     std::atomic<bool> wordsWaiting_{false};
+    static constexpr int kWhere = 3;
+    std::atomic<bool> whereAsked_{false};
+    std::atomic<const FunctionProto*> ranIn_[kWhere] = {};
+    void sayWhere() {
+        for (int k = 0; k < kWhere; k++) {
+            const ObjClosure* const in = k < frameCount_ ? frames_[static_cast<size_t>(frameCount_ - 1 - k)].closure : nullptr;
+            ranIn_[k].store(in != nullptr ? in->proto : nullptr, std::memory_order_relaxed);
+        }
+        whereAsked_.store(false, std::memory_order_relaxed);
+    }
     size_t liveBytes_ = 0;
     std::vector<Obj*> gray_;
     // A name's hash eight bytes at a time: the library's own goes a byte at a time on Windows,

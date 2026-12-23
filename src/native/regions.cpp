@@ -72,6 +72,11 @@ bool listEndName(const Value& name) {
     return !vm && name.isObjType(ObjType::String) &&
            (asString(name)->utf8() == "last[view List<T>]()\x02" "p:<builtin>" || asString(name)->utf8() == "first[view List<T>]()\x02" "p:<builtin>");
 }
+// WW_LANES_VM=1: Float4, Float2 and their masks the VM's (wide_regions.inc).
+bool lanesVm() {
+    static const bool vm = std::getenv("WW_LANES_VM") != nullptr;
+    return vm;
+}
 bool coerceName(const Value& name, int argc) {
     if (!name.isObjType(ObjType::String)) return false;
     const std::string& word = asString(name)->utf8();
@@ -560,8 +565,8 @@ constexpr int kAnyNumber = 2;  // an operand's class: an int or a float, read as
 // what it reads and writes, what fills its gaps, and where it may go.
 struct LOp {
     std::string stem;
-    std::vector<Reg> named;
-    std::vector<Reg> uses, defs;
+    Few<Reg> named;
+    Few<Reg> uses, defs;
     int64_t ki = 0;
     double kf = 0;
     int64_t slot = 0, slot2 = 0;
@@ -2684,6 +2689,7 @@ struct Region {
             c.write(to, K{static_cast<uint16_t>(v.isByte() ? kByte : kInt)});
             return true;
         }
+        if (lanesConstant(c, to, v)) return true;
         LOp& set = c.op(v.kind == ValueKind::Null ? "setnull" : v.kind == ValueKind::Bool ? (v.as.b ? "settrue" : "setfalse")
                         : v.isChar()             ? "setch"
                         : v.isSmall()            ? "setraw"
@@ -4095,6 +4101,23 @@ struct Region {
         made.ret = toDest ? static_cast<int64_t>(layout->size) : place;
         c.leaves(made);
         c.write(a, K{kMem});
+        if (const uint8_t several = severalOf(boxed); (several == 1 || several == 3) && parts.size() == (several == 1 ? 4u : 2u)) {
+            // (A Float4 or a Float2, 0.9.50408: whole, as every step that reads one does.)
+            std::vector<Reg> given;
+            for (const Part& p : parts) {
+                Reg r = p.reg;
+                if (p.constant) {
+                    r = wideTemp(70 + static_cast<int>(given.size()));
+                    c.op("setfk", {r}, {}, {r}).kf = p.value.as.d;
+                }
+                given.push_back(r);
+            }
+            const Reg whole = wideOf(c, several, given, 60);
+            c.op(toDest ? "dstq" : "boxq", {whole}, {whole}).slot = a;
+            noteValue(s, a, boxed);
+            if (place < 0) wideMade.insert(c.i);
+            return;
+        }
         for (const Part& p : parts) {
             if (p.field->kind == ValueField::Nested) {
                 LOp& l = c.op("dstv");
@@ -4195,6 +4218,11 @@ struct Region {
         made.ki = static_cast<int64_t>(reinterpret_cast<intptr_t>(cls));
         made.ret = -1;
         c.leaves(made);
+        if (const uint8_t several = severalOf(cls); (several == 1 || several == 3) && parts.size() == (several == 1 ? 4u : 2u)) {
+            const Reg whole = wideOf(c, several, parts, 60);
+            c.op("boxq", {whole}, {whole}).slot = a;
+            return;
+        }
         for (size_t k = 0; k < parts.size(); k++) {
             LOp& l = c.op(fieldStep("box", layout->fields[k]), {parts[k]}, {parts[k]});
             l.slot = a;
@@ -4749,16 +4777,25 @@ struct Region {
                 // (Or after a value inside a value read as a Ref to it, refSubPlaced, 0.9.50277.)
                 // (Or any value of a type the region knows, 0.9.50381: `t = t + x`, its call and the SET_PLACE with a POP_UNDER between
                 // them, the VM's at each round: JadeGate's star generator's every sum of vectors.)
-                const ObjClass* const wide = made == madeInPlace.end() && top >= 0 && !wideValuesVm() && callValues.count(c.i - 1) == 0 ? valueClass(s, top) : nullptr;
-                if (const K k = top >= 0 ? s.kind(top) : K{}; made == madeInPlace.end() && top >= 0 && c.i > 0 &&
+                const bool noneMade = made == madeInPlace.end() && top >= 0 && !wideValuesVm() && callValues.count(c.i - 1) == 0;
+                const ObjClass* wide = noneMade ? valueClass(s, top) : nullptr;
+                // (One of std's four as the frame holds it, a box of its own, which valueClass does not know, 0.9.50408: Solver2D.push's `none`,
+                // whose loop had no region where nothing before the SET_PLACE had said what it was.)
+                if (noneMade && wide == nullptr) wide = lanesClass(s, top);
+                // (Another variable's Float4, `var now = none`: read and made again, a copy of its own, so that a register holds it, 0.9.50408.)
+                if (wide != nullptr && severalOf(wide) != 0 && heldIn(s, top) != top && heldIn(s, top) >= 0) wideBox(c, top, wide, wideRead(c, top, wide, 0));
+                if (const int from = top >= 0 ? heldIn(s, top) : -1; made == madeInPlace.end() && top >= 0 && c.i > 0 &&
                                                                ((isCall(ins[static_cast<size_t>(c.i - 1)].op) && afterPlace(c.i - 1)) || refSubPlaced.count(c.i - 1) != 0 || wide) &&
-                                                               (k.bits == kEntry || inMemory(k))) {
-                    if (slot != top) c.writeMemory(slot);
+                                                               from >= 0 && (from == top || (wide != nullptr && severalOf(wide) != 0))) {
+                    // (`from`: another variable's own slot, where one is given to this, `var pushed = none` of Float4s, 0.9.50408.)
+                    if (from != top) c.writeMemoryLater(slot);  // (left there, the VM reads the copy at the top, which may be this slot)
+                    else if (slot != top) c.writeMemory(slot);
                     LOp& l = c.op("setplacev");
                     l.slot = slot;
-                    l.slot2 = top;
+                    l.slot2 = from;
                     l.ret = u8(x, 2);
                     c.leaves(l);
+                    if (from != top) c.write(slot, K{kMem});
                     if (const auto v = callValues.find(c.i - 1); v != callValues.end()) noteValue(s, slot, v->second);
                     else if (wide != nullptr) noteValue(s, slot, wide);
                     if (tracedPlace(c.i)) std::fprintf(stderr, "plan %s %u: set place %d from %d, call value %s\n", f.name.c_str(), x.at, slot, top, callValues.count(c.i - 1) != 0 ? callValues.at(c.i - 1)->name->utf8().c_str() : "none");
@@ -4941,6 +4978,11 @@ struct Region {
                     return;
                 }
                 int cls = useClass(c.i, a, u8(x, 3));
+                // (A List<float32>'s the frame holds there: its items floats, whatever the untyped instruction reading one has beside it, 0.9.50408:
+                // `f[r + 48 + i] / 4`, an int for the 4, whose comparison with a float was then the VM's, World2D.sinking's loop with it.
+                // WW_USE_GUESS_FIRST=1: as before.)
+                static const bool useFirst = std::getenv("WW_USE_GUESS_FIRST") != nullptr;
+                if (cls < 0 && !useFirst && fieldLists.count(list) == 0 && float32List(listOf(frameAt(list)))) cls = CF;
                 if (cls < 0) cls = useClass(c.i, a, u8(x, 3), 0, true);
                 // (The frame's, a guess: not where the region knows the very list, a field's or a global's, and so what it keeps, 0.9.50384:
                 // JadeGate's `sizedTypes[size].isEmpty()`, an item of a list of lists, taken as an int from the list of ints the slot held
@@ -5026,6 +5068,17 @@ struct Region {
                     c.fall(s);
                     return;
                 }
+                // (Not bytes the region knows as such, whatever else the slot holds elsewhere, 0.9.50384: `made[0]` of a Bytes, checked to be
+                // no bytes for a list of ints read into the same slot at another place, a miss each time.)
+                const bool theBytes = theList && held->object.isObjType(ObjType::Bytes);
+                const bool noBytes = cls == CI && c.r.intLists.count(list) && !theBytes;
+                if (noBytes) {
+                    // No bytes, so an int (a byte is left to the VM): kInt, written back as one. Before the item is read (0.9.50408): the read
+                    // may write the index's own register, `m = up[m]`, and the VM would do the instruction again with the new one.
+                    LOp& chk = c.op("chklist");
+                    chk.slot = list;
+                    c.leaves(chk);
+                }
                 const Reg dst{a, static_cast<Cls>(cls)};
                 LOp* l;
                 if (x.op == Op::RGetIndexSK) {
@@ -5038,14 +5091,7 @@ struct Region {
                 }
                 l->slot = list;
                 c.leaves(*l);
-                // (Not bytes the region knows as such, whatever else the slot holds elsewhere, 0.9.50384: `made[0]` of a Bytes, checked to be
-                // no bytes for a list of ints read into the same slot at another place, a miss each time.)
-                const bool theBytes = theList && held->object.isObjType(ObjType::Bytes);
-                if (cls == CI && c.r.intLists.count(list) && !theBytes) {
-                    // No bytes, so an int (a byte is left to the VM): kInt, written back as one.
-                    LOp& chk = c.op("chklist");
-                    chk.slot = list;
-                    c.leaves(chk);
+                if (noBytes) {
                     c.write(a, K{kInt});
                 } else {
                     if (cls == CI) {
@@ -5144,6 +5190,16 @@ struct Region {
             case Op::RGetGlobal: {  // u8 A, u8 T, u8 S, u16 global, i32 slow: slot A = the global (B3)
                 const int a = u8(x, 0);
                 c.writeMemory(a);
+                // (std's Float4 or Float2, 0.9.50408: it, never another: no program can set it. Which the second tier mostly leaves out.)
+                if (const Value* g = globalSeen(u16(x, 3)); g != nullptr && g->isObjType(ObjType::Class) && severalOf(asClass(*g)) != 0) {
+                    LOp& set = c.op("setobj");
+                    set.slot = a;
+                    set.ret = static_cast<int64_t>(reinterpret_cast<intptr_t>(g->as.obj));
+                    noteFieldValue(s, a, *g);
+                    s.top = u8(x, 1);
+                    c.fall(s);
+                    return;
+                }
                 LOp& l = c.op("getg");
                 l.ki = u16(x, 3);
                 l.slot2 = a;
@@ -5332,7 +5388,7 @@ struct Region {
                     c.out.fallsThrough = false;
                     return;
                 }
-                if (coerced(c, name, a, argc, flags)) {
+                if (coerced(c, name, a, argc, flags) || lanes(c, name, a, argc, flags)) {
                     s.top = u8(x, 2);
                     c.fall(s);
                     return;
@@ -5896,7 +5952,7 @@ struct Region {
                         c.fall(s);
                         return;
                     }
-                if (name.isObjType(ObjType::String) && readStatic(c, s, obj, top - 1, asString(name))) {
+                if (name.isObjType(ObjType::String) && (readStatic(c, s, obj, top - 1, asString(name)) || lanesField(c, obj, top - 1, asString(name)))) {
                     c.fall(s);
                     return;
                 }
@@ -7002,7 +7058,7 @@ struct Region {
                 // A field of a value of a value type (M9.5 B1): a Small value or a Ref to an item,
                 // of the type the region or the frame says, the field the cache saw.
                 // (Or, where neither says, the value class whose shape the place's cache saw, 0.9.50277: shapeValueClass; valp* check it.)
-                if (readStatic(c, s, obj, a, slowName(i32(x, 6)))) {
+                if (readStatic(c, s, obj, a, slowName(i32(x, 6))) || lanesField(c, obj, a, slowName(i32(x, 6)))) {
                     s.top = u8(x, 2);
                     c.fall(s);
                     return;
@@ -7586,6 +7642,11 @@ struct Region {
             }
             case Op::RNeg: {  // u8 A, u8 B, u8 T, u8 S, i32 slow
                 const int a = u8(x, 0);
+                if (lanesTurned(c, u8(x, 1), a)) {
+                    s.top = u8(x, 2);
+                    c.fall(s);
+                    return;
+                }
                 // (Of a slot known only as entered: the kind what it makes is read as next, where that is told, 0.9.50382.)
                 const uint16_t held = s.kind(u8(x, 1)).bits;
                 const int used = !mixedHintsVm() && (held == kEntry || inMemory(s.kind(u8(x, 1)))) ? useClass(c.i, a, u8(x, 2)) : -1;
@@ -8485,6 +8546,7 @@ struct Region {
         return true;
     }
 
+#include "wide_regions.inc"
     // Shifts, and &, |, ^ of whole numbers; &+, &- and &* of ints (2026-11-14: ^, >>> and the
     // wrapping three, for a hash written in WinterWolf).
     void bitwise(Ctx& c) {
@@ -8696,11 +8758,19 @@ struct Region {
         auto& given = flowGiven;
         auto& gaveTo = flowGaveTo;
         auto& done = flowDone;
+        // (States moved, and given by one alone compared as they are, 0.9.50408: each a few hundred slots, copied six times a step before.)
         auto recompute = [&](int t) {
+            const auto& from = given[static_cast<size_t>(t)];
+            if (from.size() == 1 && from.begin()->second.known) {
+                const State& only = from.begin()->second;
+                if (done[static_cast<size_t>(t)] && sameState(only, in[static_cast<size_t>(t)])) return false;
+                in[static_cast<size_t>(t)] = only;
+                return true;
+            }
             State st;
             for (const auto& [from, g] : given[static_cast<size_t>(t)]) join(st, g);
             if (done[static_cast<size_t>(t)] && sameState(st, in[static_cast<size_t>(t)])) return false;
-            in[static_cast<size_t>(t)] = st;
+            in[static_cast<size_t>(t)] = std::move(st);
             return true;
         };
         std::vector<int> work;
@@ -8741,15 +8811,21 @@ struct Region {
             // nothing on (stepped through, its state's top unknown, it gave the next a top of -1).
             Result r = in[static_cast<size_t>(i)].known ? transfer(i, in[static_cast<size_t>(i)], false) : Result{};
             std::map<int, State> gives;
-            for (const Edge& e : r.edges) {
+            for (Edge& e : r.edges) {
                 if (e.to < 0 || e.to >= static_cast<int>(n)) refuse("a way past the loop's end");
-                join(gives[e.to], e.state);
+                State& to = gives[e.to];
+                if (!to.known) {
+                    to = std::move(e.state);  // (read by nothing after this)
+                    to.known = true;
+                } else {
+                    join(to, e.state);
+                }
             }
             std::set<int> touched;
-            for (const auto& [t, st] : gives) {
+            for (auto& [t, st] : gives) {
                 auto old = given[static_cast<size_t>(t)].find(i);
                 if (old == given[static_cast<size_t>(t)].end() || !sameState(old->second, st)) {
-                    given[static_cast<size_t>(t)][i] = st;
+                    given[static_cast<size_t>(t)][i] = std::move(st);
                     touched.insert(t);
                 }
             }
@@ -8845,8 +8921,15 @@ struct Region {
             if (e > 0 && e < static_cast<int>(ins.size()) && !outside.count(e) && topAt(e) >= 0) entries.insert(e);
         tops[ins[0].at] = headTop;
         // A round finds the ways in after the islands its states reach, often one more each round
-        // (GIF's LZW writer takes 24): up to 32, the analysis's time held as everywhere else.
-        constexpr int kRounds = 32;
+        // (GIF's LZW writer takes 24): up to 32, the analysis's time held as everywhere else; more in a long loop, one for each eight
+        // instructions (0.9.50408: Frostfang's Solver2D.push, 793 of them, made again from its counts before its rarer branches had
+        // run, each call there an island after the last: refused now and then, as the machine was busy, its first, slow region
+        // kept for good, the belt 2.9 ms a step for 0.55; a round after the first looks only at what is new). WW_ANALYSIS_ROUNDS=n: n.
+        static const int roundsAsked = [] {
+            const char* asked = std::getenv("WW_ANALYSIS_ROUNDS");
+            return asked == nullptr ? 0 : std::atoi(asked);
+        }();
+        const int kRounds = roundsAsked > 0 ? roundsAsked : std::max(32, static_cast<int>(ins.size() / 8));
         // A round after the first starts from what the last found (0.9.50306): only the ways in given their states again, and each
         // instruction whose way on has become a way in after an island (the one before it, and each jumping to it) stepped through
         // again; the rest kept, any change carried on. Once those rounds settle, one more from nothing known, as every round was
@@ -9001,6 +9084,8 @@ struct Region {
                 auto old = comeBack.find(e);
                 same = same && old != comeBack.end() && sameState(old->second, st);
             }
+            if (static const bool said = std::getenv("WW_TRACE_BUILDS") != nullptr; said && same && !warm && round > 16)
+                std::fprintf(stderr, "settled %s at %u after %d rounds\n", f.name.c_str(), ins[0].at, round + 1);
             if (same && !warm) break;
             if (same) coldNext = true;           // settled from what the last round found: checked from nothing known
             else if (round >= kRounds - 1) refuse("what is known where the VM comes back in does not settle");
@@ -9035,7 +9120,7 @@ struct Region {
                                      ins[static_cast<size_t>(t->second)].at, perRound(k));
                     wantMeets(k);
                     vmLoop = {t->second, static_cast<int>(j)};
-                    refuse("the VM's work inside an inner loop, which has a region of its own");
+                    refuse("the VM's work inside an inner loop, which has a region of its own: " + std::string(opName(ins[k].op)) + " at " + std::to_string(ins[k].at));
                 }
         }
         // No way in at an island: the VM runs it as it comes to it. (Its ways there within the
@@ -9602,6 +9687,7 @@ struct Region {
             look.ki = l.ki;  // the place's cache: where the field is in an object of its layout
             if (!changes) look.ret = static_cast<int64_t>(reinterpret_cast<intptr_t>(l.field));  // (its name, for another layout: fieldAt)
             look.slot2 = found->second;
+            look.field = l.field;
             prologue.push_back(look);
             return found->second;
         };
@@ -9673,7 +9759,10 @@ struct Region {
             if (!in[i].known) continue;
             for (LOp& l : results[i].ops) {
                 const bool reads = l.stem == "getpi" || l.stem == "getpf" || l.stem == "getpv";
-                if (l.stem == "getpv" && l.kf != 0) continue;  // (a Ref taken, 0.9.50277: lookp holds none)
+                // (A Ref taken, 0.9.50277: lookp holds none. Of a field the loop writes, a number's, one of its reads as any other: held apart
+                // from it, the field had its new value put back only as the region is left, and `held = held * 31 + by; return held` in a loop
+                // gave the value of the round before, 0.9.50408.)
+                if (l.stem == "getpv" && l.kf != 0 && (l.field == nullptr || !writes(l.field))) continue;
                 if (!reads && l.stem != "setpi" && l.stem != "setpf") continue;
                 if (l.field == nullptr || among(writtenWhole, l.field)) continue;
                 if (writes(l.field)) {
@@ -9781,9 +9870,9 @@ struct Region {
                 if (auto h = heldBy.find(known->from); h != heldBy.end()) return -2 - h->second;
             return -1;
         };
-        auto isRead = [](const std::string& stem) { return stem == "idxf" || stem == "idxfk" || stem == "idxw" || stem == "idxwk" || stem == "idxbool"; };
-        auto isWrite = [](const std::string& stem) { return stem == "setf" || stem == "setwi" || stem == "setwb" || stem == "setbool"; };
-        auto isFloat = [](const std::string& stem) { return stem == "idxf" || stem == "idxfk" || stem == "setf"; };
+        auto isRead = [](const std::string& stem) { return stem == "idxf" || stem == "idxfk" || stem == "idxw" || stem == "idxwk" || stem == "idxbool" || stem == "idxv4" || stem == "idxv2"; };
+        auto isWrite = [](const std::string& stem) { return stem == "setf" || stem == "setwi" || stem == "setwb" || stem == "setbool" || stem == "setv4" || stem == "setv2"; };
+        auto isFloat = [](const std::string& stem) { return stem == "idxf" || stem == "idxfk" || stem == "setf" || stem == "idxv4" || stem == "idxv2" || stem == "setv4" || stem == "setv2"; };
         // A list of a value type's items (M9.5 B1): its items' fields read, or a Ref to one made,
         // and the fields of the values those Refs are in read (valp); an item copied out, set to
         // a value, or a Ref to one made to be changed (B2 for op []=).
@@ -9817,7 +9906,7 @@ struct Region {
                     continue;
                 }
                 if (l.stem.rfind("valp", 0) == 0) {
-                    if (!madeBefore(i, &l)) values.push_back(&l);
+                    if (l.stem != "valpq" && l.stem != "valpm" && l.stem != "valpn" && !madeBefore(i, &l)) values.push_back(&l);
                     continue;
                 }
                 // (A list of values read by index, as it is: its items copied out, emitter plan part 11.4's lists of strings.)
@@ -12885,7 +12974,7 @@ struct Region {
             for (const Edge& e : r.edges)
                 if (e.to >= 0 && static_cast<size_t>(e.to) != i + 1) joined[static_cast<size_t>(e.to)] = true;
         }
-        auto has = [](const std::vector<Reg>& v, const Reg& d) { return std::find(v.begin(), v.end(), d) != v.end(); };
+        auto has = [](const Few<Reg>& v, const Reg& d) { return std::find(v.begin(), v.end(), d) != v.end(); };
         auto exitReads = [&](const ExitPoint& e, const Reg& d) {
             for (const LOp& l : e.stores)
                 if (has(l.uses, d)) return true;
@@ -12948,7 +13037,7 @@ struct Region {
         for (size_t i = 0; i < ins.size(); i++) {
             if (!in[i].known || results[i].island) continue;
             for (size_t p = 0; p < results[i].ops.size(); p++) {
-                const std::vector<Reg> defs = results[i].ops[p].defs;
+                const Few<Reg> defs = results[i].ops[p].defs;
                 for (const Reg& d : defs) {
                     if (d.slot < 0 || has(results[i].ops[p].uses, d)) continue;
                     Web w;
@@ -13306,19 +13395,18 @@ struct Region {
     static LOp storeOf(const State& st, const Reg& r) {
         LOp l;
         l.slot = r.slot;
+        l.stem = storeStem(st, r);
+        if (l.stem == "storew") l.slot2 = st.kind(r.slot).src;
+        return l;
+    }
+    // Its step alone, "" where there is none.
+    static const char* storeStem(const State& st, const Reg& r) {
         const K k = st.kind(r.slot);
         const uint16_t w = static_cast<uint16_t>(k.bits & ~kEntry);
-        if (r.cls == CF) {
-            if (w == kFloat) l.stem = "storef";
-        } else if (w == kInt) {
-            l.stem = "storei";
-        } else if (w == kByte) {
-            l.stem = "storeby";
-        } else if (w == kWhole && k.src >= 0) {
-            l.stem = "storew";
-            l.slot2 = k.src;
-        }
-        return l;
+        if (r.cls == CF) return w == kFloat ? "storef" : "";
+        if (w == kInt) return "storei";
+        if (w == kByte) return "storeby";
+        return w == kWhole && k.src >= 0 ? "storew" : "";
     }
 
     // The slots some state takes another slot to be a copy of, as entered: their memory must
@@ -13344,17 +13432,28 @@ struct Region {
     // entered), the one clashing most for how often it is used. False where there is none.
     // `more`: another in the same round, before what clashes is found again: none but those in their slots.
     bool spillOne(bool more = false) {
-        std::map<Reg, double> used;
-        std::set<Reg> barred;
+        // (Kept by the slot and class of each, 0.9.50408, in maps and sets before, two thirds of the time a spill took. A register
+        // of the region's own, below slot 0, is never chosen: nothing is kept of it.)
+        struct Use {
+            double used = 0;
+            const char* as = nullptr;
+            bool barred = false;
+        };
+        std::vector<Use> of;
+        const auto at = [&](const Reg& r) -> Use& {
+            const size_t k = static_cast<size_t>(r.slot) * 2 + (r.cls == CI ? 0 : 1);
+            if (k >= of.size()) of.resize(k + 64);
+            return of[k];
+        };
         for (const int slot : copySources()) {
-            barred.insert(Reg{slot, CI});
-            barred.insert(Reg{slot, CF});
+            if (slot < 0) continue;
+            at(Reg{slot, CI}).barred = true;
+            at(Reg{slot, CF}).barred = true;
         }
         // And a value written back as one kind at one place and another at another (2026-11-14: an
         // int made a byte in place by toByte(), which checks it and writes nothing): kept in its
         // slot, it would stay the first kind there, as each write leaves it, where a way out after
         // the change wants the second.
-        std::map<Reg, std::string> writtenAs;
         for (size_t i = 0; i < ins.size(); i++) {
             if (!in[i].known) continue;
             const Result& res = results[i];
@@ -13362,28 +13461,34 @@ struct Region {
             const double counted = perRound(i);
             const double weight = counted < 0 ? 1.0 : counted;
             for (const LOp& l : res.ops) {
-                for (const Reg& u : l.uses) used[u] += weight;
+                for (const Reg& u : l.uses)
+                    if (u.slot >= 0) at(u).used += weight;
                 for (const Reg& d : l.defs) {
-                    used[d] += weight * writeWeight();
-                    if (ins[i].op == Op::Numeric || storeOf(res.after, d).stem.empty()) barred.insert(d);
+                    if (d.slot < 0) continue;
+                    Use& u = at(d);
+                    u.used += weight * writeWeight();
+                    if (ins[i].op == Op::Numeric || storeStem(res.after, d)[0] == 0) u.barred = true;
                 }
                 for (const auto* list : {&l.uses, &l.defs})
                     for (const Reg& r : *list) {
                         if (r.slot < 0) continue;
-                        const std::string as = storeOf(res.after, r).stem;
-                        if (auto [seen, added] = writtenAs.emplace(r, as); !added && seen->second != as) barred.insert(r);
+                        Use& u = at(r);
+                        const char* const as = storeStem(res.after, r);
+                        if (u.as == nullptr) u.as = as;
+                        else if (std::strcmp(u.as, as) != 0) u.barred = true;
                     }
             }
         }
         // The steps before the region's first instruction are not rewritten: what they use stays.
         for (const LOp& l : headOps)
             for (const auto* list : {&l.named, &l.uses, &l.defs})
-                for (const Reg& r : *list) barred.insert(r);
+                for (const Reg& r : *list)
+                    if (r.slot >= 0) at(r).barred = true;
         const Reg* best = nullptr;
         double bestScore = -1;
         for (const auto& [r, others] : clash) {
-            if (r.slot < 0 || spilled.count(r) || barred.count(r)) continue;
-            const double score = static_cast<double>(others.size()) / (spillFloor() + used[r]);
+            if (r.slot < 0 || at(r).barred || spilled.count(r)) continue;
+            const double score = static_cast<double>(others.size()) / (spillFloor() + at(r).used);
             if (score > bestScore) {
                 bestScore = score;
                 best = &r;
@@ -13411,8 +13516,14 @@ struct Region {
         for (size_t i = 0; i < ins.size(); i++) {
             if (!in[i].known) continue;
             Result& res = results[i];
+            // (Most use it nowhere, 0.9.50408: their steps not copied.)
+            const auto has = [&](const LOp& l) {
+                return std::find(l.uses.begin(), l.uses.end(), r) != l.uses.end() || std::find(l.defs.begin(), l.defs.end(), r) != l.defs.end();
+            };
+            if (std::any_of(res.ops.begin(), res.ops.end(), has)) {
             std::vector<LOp> out;
-            for (LOp l : res.ops) {
+            out.reserve(res.ops.size() + 4);
+            for (LOp& l : res.ops) {
                 std::vector<LOp> after;
                 const bool reads = std::find(l.uses.begin(), l.uses.end(), r) != l.uses.end();
                 const bool writes = std::find(l.defs.begin(), l.defs.end(), r) != l.defs.end();
@@ -13437,10 +13548,11 @@ struct Region {
                         for (Reg& x : *list)
                             if (x == r) x = t;
                 }
-                out.push_back(l);
-                out.insert(out.end(), after.begin(), after.end());
+                out.push_back(std::move(l));
+                for (LOp& a : after) out.push_back(std::move(a));
             }
             res.ops = std::move(out);
+            }
             // Kept in its slot: nothing of it written back at a way out.
             for (ExitPoint& e : res.exits)
                 std::erase_if(e.stores, [&](const LOp& l) { return !l.named.empty() && l.named[0] == r; });
@@ -14069,6 +14181,7 @@ struct Region {
             "jump", "safepoint", "loopback", "ret", "addf", "subf", "mulf", "divf", "addfk", "subfk", "mulfk", "divfk", "addfkr", "subfkr", "mulfkr", "divfkr",
             "modf", "modfk", "modfkr", "mathf", "mathff", "movf", "negf", "absf", "sqrtf", "minf", "maxf", "setfk", "cvtif", "cvtfi", "floori", "ceili", "roundi", "ltff", "leff", "gtff", "geff", "eqff",
             "ltfk", "lefk", "gtfk", "gefk", "eqfk", "jnltff", "jnleff", "jngtff", "jngeff", "jneqff", "jnltfk", "jnlefk", "jngtfk", "jngefk", "jneqfk", "jgtfk",
+            "hidxv4", "hidxv2", "idxv4", "idxv2", "vand", "vandn", "vor", "vnot", "vfirsts", "vlasts", "v4low", "v4high", "v4of", "m4bits", "m2bits", "v4add", "v4sub", "v4mul", "v4div", "v4min", "v4max", "v4neg", "v4abs", "v4sqrt", "v4lt", "v4le", "v4eq", "v4all", "v4lane", "v4sum", "v2add", "v2sub", "v2mul", "v2div", "v2min", "v2max", "v2neg", "v2abs", "v2sqrt", "v2lt", "v2le", "v2eq", "v2all", "v2lane", "v2sum",
             "jlefk", "loadf", "storef", "homesf", "homelf", "ctxsf", "ctxlf", "ctxsi", "ctxli", "numf", "hidxf", "hidxfk", "hidxw", "hidxwk", "hidxbool",
             "hidxn16s", "hidxn16u", "hidxn32s", "hidxn32u", "hidxnk16s", "hidxnk16u", "hidxnk32s", "hidxnk32u", "hidxn32f", "hidxnk32f", "ctxk", "storew", "idxf", "idxfk", "idxw",
             "idxwk", "sizew", "getpi", "getpf", "notnull", "getg", "clsflag", "hgetpi", "hgetpf", "lookw", "lookf", "lookv", "hidxv", "hidxpb", "hidxpi", "hidxpf", "hidxps",
@@ -14236,12 +14349,29 @@ struct Region {
             // (Each call of the chain in turn, the first's then the others': 7.3.)
             std::vector<const void*> chain{out.ins[i].call};
             for (const auto& more : out.ins[i].more) chain.push_back(more.first);
+            // Whether a call's body writes a field this region holds (0.9.50408: `other.count = i`, its setter's body put in place in a loop that
+            // counts in the same field: the loop read the count it held, and put it back over the setter's). Such a body comes back in as the VM
+            // does, all looked at again. WW_BODY_FIELDS_KEPT=1: not, as before.
+            static const bool fieldsKept = std::getenv("WW_BODY_FIELDS_KEPT") != nullptr;
+            auto writesHeld = [&](const void* call) {
+                const auto body = bodies.find(static_cast<const native::CallInfo*>(call));
+                if (fieldsKept || prologue.empty() || body == bodies.end()) return false;
+                for (const ssa::Instruction& x : body->second->ins)
+                    for (const ssa::Step& s : x.steps) {
+                        if (s.stem != "setpi" && s.stem != "setpf" && s.stem != "setpv" && s.stem != "setpb" && s.stem != "setpc") continue;
+                        // (setpc says no name, nor does setpv of a list, a map or a string, its bit 1 set: any.)
+                        const auto* const name = s.stem == "setpc" || (s.ret & 2) != 0 ? nullptr : reinterpret_cast<const ObjString*>(static_cast<intptr_t>(s.ret & ~int64_t{1}));
+                        for (const LOp& l : prologue)
+                            if (l.field != nullptr && (name == nullptr || name == l.field || name->utf8() == l.field->utf8())) return true;
+                    }
+                return false;
+            };
             // As the caller's code itself (7.2), where every call of the chain has a body that may be so; else
             // each body gone into from the call's way out, after it has written the caller's frame back.
             bool flow = flowing && !out.ins[i].exits.empty();
             for (const void* call : chain) {
                 auto body = bodies.find(static_cast<const native::CallInfo*>(call));
-                const bool can = flow && body != bodies.end() && ssa::canFlow(out, static_cast<int>(i), *body->second, call);
+                const bool can = flow && body != bodies.end() && !writesHeld(call) && ssa::canFlow(out, static_cast<int>(i), *body->second, call);
                 if (flow && !can && traceCalls)
                     std::fprintf(stderr, "body not as its code at %s %u: %s\n", f.name.c_str(), ins[i].at, body == bodies.end() ? "a class with no body" : ssa::flowRefused.c_str());
                 flow = can;
@@ -14262,6 +14392,10 @@ struct Region {
                 const bool put = ssa::putInPlace(out, static_cast<int>(i), out.ins[i].resumeIns, *body->second, c.calleeAt, c.s, c.a, call, own, at, why,
                                                  flow ? &written : nullptr, &argChecks);
                 if (put) starts[k] = at;
+                if (put && writesHeld(call))
+                    for (size_t j = static_cast<size_t>(at); j < out.ins.size(); j++)
+                        for (ssa::Exit& e : out.ins[j].exits)
+                            if (e.toEntry == out.ins[i].resumeIns) e.relook = true;
                 if (put && k == 0 && !flow) out.ins[i].inlineIns = at;
                 if (put && k > 0 && !flow) out.ins[i].more[k - 1].second = at;
                 if (traceCalls)
@@ -14839,7 +14973,12 @@ static bool switchFor(const char* value, const std::string& name) {
     const std::string list = std::string(",") + value + ",";
     return list.find("," + name + ",") != std::string::npos;
 }
+// A call of the name of an operation of Float4, Float2 or their masks.
+bool lanesCall(const FunctionProto& f, const Ins& x) {
+    return x.op == Op::RInvoke && u16(x, 10) < f.constants.size() && Region::lanesName(f.constants[u16(x, 10)], u8(x, 4));
+}
 bool mayDo(const FunctionProto& f, const Ins& x) {
+    if (lanesCall(f, x)) return true;
     if (x.op == Op::RInvoke && !coerceVm() && u16(x, 10) < f.constants.size() && coerceName(f.constants[u16(x, 10)], u8(x, 4))) return true;
     if (x.op == Op::RInvoke && u8(x, 4) == 1 && u16(x, 10) < f.constants.size()) {
         const Value& name = f.constants[u16(x, 10)];
@@ -15189,6 +15328,14 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
                 const char* asked = std::getenv("WW_WHOLE_LEFT_ROUNDS");
                 return asked == nullptr ? uint64_t{64} : std::strtoull(asked, nullptr, 10);
             }();
+            // (And no more than so much done each time in, 0.9.50408, rounds by instructions: a long loop's lists looked at each time round cost
+            // more than going into its own region does. The physics' World2D.strays, 59 times round 137 instructions, 2.4 times slower
+            // kept in. WW_WHOLE_LEFT_WORK: how much; 0: the rounds alone, as before.)
+            static const uint64_t leftWork = [] {
+                const char* asked = std::getenv("WW_WHOLE_LEFT_WORK");
+                return asked == nullptr ? uint64_t{2048} : std::strtoull(asked, nullptr, 10);
+            }();
+            const uint64_t leftMost = leftWork == 0 ? leftRounds : std::min(leftRounds, std::max(uint64_t{8}, leftWork / static_cast<uint64_t>(l.last - l.first + 1)));
             if (keep) {
                 bool few = false, loopMade = false;
                 // (Not counted enough yet, 0.9.50277: none at its head, or its region made first entered fewer times than the rule asks.)
@@ -15221,7 +15368,7 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
                             // (More of any loop where the function, called from native code, was made again as it left too often: each leaving
                             // costs its callers more than some rounds not looked at once do, 0.9.50384: JadeGate's pickBy, 6 to 9 times round
                             // a call as the state has it, dropped for good in one run of two. WW_WHOLE_LEFT_ROUNDS: how many; 8 as before.)
-                            const uint64_t most = first == Op::IterNext || first == Op::IterNextRef ? itemRounds : f.nativeDropRemade != 0 ? leftRounds : 8;
+                            const uint64_t most = first == Op::IterNext || first == Op::IterNextRef ? itemRounds : f.nativeDropRemade != 0 ? leftMost : 8;
                             few = neverRound || ((counted ? entered >= 16 : byTemplate && entered >= 2) && round <= entered * most);
                             few = few && insideFew(entered, [&](uint32_t at) {
                                 const auto it = std::find(r.counts->at.begin(), r.counts->at.end(), at);
@@ -15248,7 +15395,7 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
                             few = was.entered > 0 && insideFew(was.entered, [&](uint32_t at) {
                                       const auto it = std::find_if(was.ran.begin(), was.ran.end(), [&](const auto& r) { return r.first == at; });
                                       return it == was.ran.end() ? UINT64_MAX : it->second;
-                                  }) && was.rounds <= was.entered * (items ? uint64_t{1024} : f.nativeDropRemade != 0 || first == Op::IterNext || first == Op::IterNextRef ? leftRounds : uint64_t{8});
+                                  }) && was.rounds <= was.entered * (items ? uint64_t{1024} : f.nativeDropRemade != 0 || first == Op::IterNext || first == Op::IterNextRef ? leftMost : uint64_t{8});
                             // (WW_TRACE_KEPT: each such loop kept in, of any function.)
                             static const bool traceKept = std::getenv("WW_TRACE_KEPT") != nullptr;
                             if (const char* d = std::getenv("WW_DUMP_NATIVE"); (d != nullptr && f.name == d) || (traceKept && few))
@@ -15297,12 +15444,20 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
         // it has, gone into from this one's code and back into it where that loop ends, and only the rest counts against the limit, twice
         // as long. Drift's moveRaiders, one loop over the raiders of 800 instructions with three short ones in it: only the first `continue`'s
         // way round had a region, 5 instructions, and each raider's step was the VM's. WW_LONG_LOOPS_VM=1: none, as before.
+        static const int most = [] {  // (WW_REGION_MOST=n: how many instructions a region may have)
+            const char* asked = std::getenv("WW_REGION_MOST");
+            return asked == nullptr ? 600 : std::max(std::atoi(asked), 16);
+        }();
         static const bool longLoopsVm = std::getenv("WW_LONG_LOOPS_VM") != nullptr;
         int apart = 0;  // the instructions in loops left out
+        // (Nor do the calls of Float4's, Float2's and masks' own operations count, each a step or two (0.9.50408): Frostfang's Solver2D.push, 792
+        // instructions, half of them such; its inner loop left out, the two each forgot what the variables they share are.)
+        int lanes = 0;
+        for (int k = c.first; k <= c.last; k++) lanes += lanesCall(f, all[static_cast<size_t>(k)]) ? 2 : 0;  // (its result's SET_PLACE, or its argument's GET_LOCAL, with it)
         const bool wholeHere = head == f.nativeCallHead;
         if (!wholeHere) {
             leftOut.clear();
-            if (!longLoopsVm && c.last - c.first > 600)
+            if (!longLoopsVm && c.last - c.first - lanes > most)
                 for (const Candidate& l : loops) {
                     if (l.first <= c.first || l.last >= c.last) continue;
                     bool within = false;
@@ -15385,11 +15540,7 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
             }
         }
         int cut = -1;
-        static const int most = [] {  // (WW_REGION_MOST=n: how many instructions a region may have)
-            const char* asked = std::getenv("WW_REGION_MOST");
-            return asked == nullptr ? 600 : std::max(std::atoi(asked), 16);
-        }();
-        if (c.last - c.first > most && !(!wholeHere && !longLoopsVm && c.last - c.first - apart <= 2 * most)) {
+        if (c.last - c.first - (wholeHere ? 0 : lanes) > most && !(!wholeHere && !longLoopsVm && c.last - c.first - lanes - apart <= 2 * most)) {
             // A whole function's: its first 600 instructions, the rest the VM's, where a jump or the way on goes past them
             // (2026-12-04, Snippy's pyGetItem: `xs[i]` of a list on its first lines, its many other kinds after, no code
             // at all; each caller's loop left for the VM at its call, each time round).
@@ -15558,7 +15709,9 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
             if (bySsa) {
                 described = std::make_shared<ssa::Region>(r.forSsa());
                 ways = part(4, [&] { return ssa::make(*described, dumping, dumping ? &names : nullptr); });
-            } else if (ssa::mode() != ssa::Mode::Off) {
+            } else if (ssa::mode() == ssa::Mode::Graph || ssa::mode() == ssa::Mode::Registers) {
+                // (Only where it looks at them, 0.9.50408: a region that counts was described whole for take(), which did nothing with it, 29% of
+                // the time Frostfang's physics spends making native code.)
                 ssa::take(r.forSsa(), dumping);
             }
             const bool madeBySsa = !ways.empty();  // (else the first tier's, below)
@@ -15658,6 +15811,8 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
                 continue;
             }
             refusals++;
+            static const bool saidWhy = std::getenv("WW_TRACE_BUILDS") != nullptr;
+            if (saidWhy) std::fprintf(stderr, "refused %s at %u: %s\n", f.name.c_str(), all[static_cast<size_t>(c.first)].at, e.what());
             if (dumping) {
                 std::fprintf(stderr, "== %s: no region for the loop at %u: %s\n", f.name.c_str(), all[static_cast<size_t>(c.first)].at, e.what());
                 for (size_t i = 0; i < r.results.size() && i < r.in.size(); i++)

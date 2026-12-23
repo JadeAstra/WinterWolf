@@ -1,0 +1,706 @@
+// How World2D's contacts are solved: four at a time (Float4), those of a group having no body in common that moves, so that the
+// four may be worked out side by side. What the solver reads and writes most is copied for it into two lists of float32s as a step
+// begins, and what came of it back as it ends: `pace`, each body's eight numbers of World2D.going, and `wide`, the groups' rows.
+// The answers do not hang on the computer: the same groups in the same order everywhere.
+import Frostfang.Physics.*
+
+internal class Solver2D {
+  // Of each body that is touched or held, as World2D.going has them: 0 its velocity, x, y and turning   3 how far it has come,
+  // x and y   5 the cosine and sine of how far it has turned   7 how far it has turned. Everything else stands still here, and
+  // so does one past the last body (`idle`), which is what a group's empty places push on.
+  val pace : List<float32> = []
+  private var idle = 0
+  // Of each four of those bodies, each number four times: 0 what makes them faster in a part, x, y and turning   3 what is left
+  // of that by their drag   4 the same turning   5 whether they have weight (1, or 0). And where in `pace` each is.
+  private val drive : List<float32> = []
+  private val whose : List<int> = []
+  private var fours = 0
+  // Of each group its contacts' rows (World2D.rows) turned: the first 12 numbers of a row, then the 12 of its first point (12 to 23 there)
+  // and of its second (26 to 37), each four times, one for each contact.
+  private val wide : List<float32> = []
+  // And its contacts' bodies' places in `pace`, the first's four and the second's four, and the contacts' rows (`empty` where there is
+  // none: a row of zeros after the last contact's).
+  private val who : List<int> = []
+  private val from : List<int> = []
+  private var groups = 0
+  private var empty = 0
+  // What the groups were made of: as long as the same contacts push, the groups stay.
+  private val told : List<int> = []
+  private var toldEnd = -1
+  // The groups anything in bounces.
+  private val bouncing : List<int> = []
+  // Of each body, the kinds of group it is in (a bit each); and of each kind, the group being filled and how full it is.
+  private val taken : List<int> = []
+  private val open : List<int> = []
+  private val full : List<int> = []
+
+  // The bodies in `busy`, by their numbers, set out: `ax`, `ay` gravity in one part of `h` seconds.
+  fun set(world : World2D, busy : view List<int>, h : float) {
+    val v = world.going
+    val d = world.placing
+    val p = pace
+    while (p.size < v.size + 8) { for (i in 0..<8) { p.add(i == 5 ? 1.0 : 0.0) } }
+    idle = v.size
+    fours = (busy.size + 3) / 4
+    val f = drive
+    val w = whose
+    while (f.size < fours * 24) { f.add(0.0) }
+    while (w.size < fours * 4) { w.add(0) }
+    for (i in 0..<busy.size) {
+      val from = busy[i] * 8
+      p[from] = v[from]
+      p[from + 1] = v[from + 1]
+      p[from + 2] = v[from + 2]
+      p[from + 3] = v[from + 3]
+      p[from + 4] = v[from + 4]
+      p[from + 5] = v[from + 5]
+      p[from + 6] = v[from + 6]
+      p[from + 7] = v[from + 7]
+      val at = busy[i] * 24
+      val to = i / 4 * 24 + i % 4
+      w[i] = from
+      // (What is driven has no weight, no pull and no drag: it goes on as it goes.)
+      val weighs = d[at + 7] != 0.0
+      f[to] = weighs ? h * (world.gravityX * d[at + 23] + d[at + 11] * d[at + 7]) : 0.0
+      f[to + 4] = weighs ? h * (world.gravityY * d[at + 23] + d[at + 12] * d[at + 7]) : 0.0
+      f[to + 8] = weighs ? h * d[at + 13] * d[at + 8] : 0.0
+      f[to + 12] = weighs ? 1.0 / (1.0 + h * d[at + 21]) : 1.0
+      f[to + 16] = weighs ? 1.0 / (1.0 + h * d[at + 22]) : 1.0
+      f[to + 20] = weighs ? 1.0 : 0.0
+    }
+    for (i in busy.size..<fours * 4) {
+      w[i] = idle
+      val to = i / 4 * 24 + i % 4
+      for (k in 0..<6) { f[to + k * 4] = 0.0 }
+    }
+  }
+
+  // The contacts in `solved` (World2D.solved, up to `end`) in their groups, their rows turned for them; `last` where in the world's rows its own end.
+  fun gather(world : World2D, solved : view List<int>, end : int, last : int) {
+    val f = world.rows
+    while (f.size < last + 52) { f.add(0.0) }
+    for (i in 0..<10) { Float4.zero.write(f, last + i * 4) }
+    val t = told
+    var same = end == toldEnd and last == empty and t.size > end and t[end] == idle
+    var k = 0
+    while (same and k < end) {
+      same = solved[k] == t[k] and solved[k + 1] == t[k + 1] and solved[k + 2] == t[k + 2] and solved[k + 3] == t[k + 3]
+      k += 4
+    }
+    if (!same) {
+      empty = last
+      while (t.size < end + 1) { t.add(0) }
+      for (i in 0..<end) { t[i] = solved[i] }
+      t[end] = idle
+      toldEnd = end
+      sort(end)
+    }
+    turn(f)
+  }
+  // Each contact in the first kind of group neither of its bodies is in yet.
+  private fun sort(end : int) {
+    val s = told
+    val t = taken
+    val n = full
+    val o = open
+    val w = who
+    val x = from
+    while (t.size < idle / 8 + 1) { t.add(0) }
+    for (i in 0..<t.size) { t[i] = 0 }
+    while (o.size < 61) {
+      o.add(0)
+      n.add(4)
+    }
+    for (i in 0..<61) { n[i] = 4 }
+    val none = idle
+    val nothing = empty
+    var made = 0
+    var k = 0
+    while (k < end) {
+      val a = s[k + 1]
+      val b = s[k + 2]
+      val i = a / 8
+      val j = b / 8
+      // (What does not weigh may be in any number of a group's contacts: nothing pushes it.)
+      val heavyA = (s[k + 3] & 4) != 0
+      val heavyB = (s[k + 3] & 8) != 0
+      var met = 0
+      if (heavyA) { met = t[i] }
+      if (heavyB) { met = met | t[j] }
+      var kind = 0
+      while (kind < 60 and (met >> kind & 1) == 1) { kind += 1 }
+      if (kind < 60) {
+        if (heavyA) { t[i] = t[i] | 1 << kind }
+        if (heavyB) { t[j] = t[j] | 1 << kind }
+      }
+      // (One of a body in sixty kinds of group: a group of its own.)
+      if (n[kind] == 4 or kind == 60) {
+        o[kind] = made
+        n[kind] = 0
+        made += 1
+        while (x.size < made * 4) { x.add(0) }
+        while (w.size < made * 8) { w.add(0) }
+        for (l in 0..<4) { x[made * 4 - 4 + l] = nothing }
+        for (l in 0..<8) { w[made * 8 - 8 + l] = none }
+      }
+      val g = o[kind]
+      val lane = n[kind]
+      n[kind] = lane + 1
+      w[g * 8 + lane] = a
+      w[g * 8 + 4 + lane] = b
+      x[g * 4 + lane] = s[k]
+      k += 4
+    }
+    groups = made
+  }
+  // The rows of each group's four, turned: 16 numbers at a time.
+  private fun turn(f : view List<float32>) {
+    val m = wide
+    val x = from
+    while (m.size < groups * 144) { m.add(0.0) }
+    bouncing.clear()
+    for (g in 0..<groups) {
+      val r0 = x[g * 4]
+      val r1 = x[g * 4 + 1]
+      val r2 = x[g * 4 + 2]
+      val r3 = x[g * 4 + 3]
+      val to = g * 144
+      for (q in 0..<9) {
+        val s = q < 6 ? q * 4 : q * 4 + 2
+        val x0 = Float4.read(f, r0 + s)
+        val x1 = Float4.read(f, r1 + s)
+        val x2 = Float4.read(f, r2 + s)
+        val x3 = Float4.read(f, r3 + s)
+        val l0 = x0.low(x1)
+        val l1 = x2.low(x3)
+        val h0 = x0.high(x1)
+        val h1 = x2.high(x3)
+        val e = to + q * 16
+        l0.firsts(l1).write(m, e)
+        l0.lasts(l1).write(m, e + 4)
+        h0.firsts(h1).write(m, e + 8)
+        h0.lasts(h1).write(m, e + 12)
+      }
+      if (Float4.read(m, to + 28).above(Float4.zero).any) { bouncing.add(g) }
+    }
+  }
+
+  // Back into the world's own: how fast each goes and how far it came, and the pushes.
+  fun giveBack(world : World2D, dt : float) {
+    val v = world.going
+    val p = pace
+    for (i in 0..<fours * 4) {
+      val at = whose[i]
+      if (at == idle) { continue }
+      if (drive[i / 4 * 24 + i % 4 + 20] != 0.0) {
+        v[at] = p[at]
+        v[at + 1] = p[at + 1]
+        v[at + 2] = p[at + 2]
+        v[at + 3] = p[at + 3]
+        v[at + 4] = p[at + 4]
+        v[at + 7] = p[at + 7]
+      } else {
+        // (Driven: just as fast as it was, and as far as that takes it.)
+        v[at + 3] = v[at] * dt
+        v[at + 4] = v[at + 1] * dt
+        v[at + 7] = v[at + 2] * dt
+      }
+      v[at + 5] = p[at + 5]
+      v[at + 6] = p[at + 6]
+      // (It may stand still in the next step.)
+      p[at] = 0.0
+      p[at + 1] = 0.0
+      p[at + 2] = 0.0
+      p[at + 3] = 0.0
+      p[at + 4] = 0.0
+      p[at + 5] = 1.0
+      p[at + 6] = 0.0
+      p[at + 7] = 0.0
+    }
+    val f = world.rows
+    val m = wide
+    val x = from
+    for (g in 0..<groups) {
+      val r0 = x[g * 4]
+      val r1 = x[g * 4 + 1]
+      val r2 = x[g * 4 + 2]
+      val r3 = x[g * 4 + 3]
+      for (q in 0..<4) {
+        // (Of each point the rows' 4 to 11, the pushes among them; the others as they were.)
+        val s = q < 2 ? 16 + q * 4 : 22 + q * 4
+        val e = g * 144 + (q < 2 ? 64 + q * 16 : 80 + q * 16)
+        val x0 = Float4.read(m, e)
+        val x1 = Float4.read(m, e + 4)
+        val x2 = Float4.read(m, e + 8)
+        val x3 = Float4.read(m, e + 12)
+        val l0 = x0.low(x1)
+        val l1 = x2.low(x3)
+        val h0 = x0.high(x1)
+        val h1 = x2.high(x3)
+        l0.firsts(l1).write(f, r0 + s)
+        l0.lasts(l1).write(f, r1 + s)
+        h0.firsts(h1).write(f, r2 + s)
+        h0.lasts(h1).write(f, r3 + s)
+      }
+    }
+  }
+
+  // The bodies made faster by what pulls them, slower by what they go through; none faster than `most`, nor turning faster than
+  // `fastest`.
+  fun speedUp(most : float, fastest : float) {
+    val p = pace
+    val f = drive
+    val w = whose
+    val top = Float4.all(most)
+    val square = Float4.all(most * most)
+    val spin = Float4.all(fastest)
+    val back = Float4.all(-fastest)
+    for (g in 0..<fours) {
+      val q0 = w[g * 4]
+      val q1 = w[g * 4 + 1]
+      val q2 = w[g * 4 + 2]
+      val q3 = w[g * 4 + 3]
+      val r0 = Float4.read(p, q0)
+      val r1 = Float4.read(p, q1)
+      val r2 = Float4.read(p, q2)
+      val r3 = Float4.read(p, q3)
+      val l0 = r0.low(r1)
+      val l1 = r2.low(r3)
+      val h0 = r0.high(r1)
+      val h1 = r2.high(r3)
+      val e = g * 24
+      val slower = Float4.read(f, e + 12)
+      val weighs = Float4.read(f, e + 20).above(Float4.zero)
+      val wasX = l0.firsts(l1)
+      val wasY = l0.lasts(l1)
+      val wasW = h0.firsts(h1)
+      val far = h0.lasts(h1)
+      var x = (wasX + Float4.read(f, e)) * slower
+      var y = (wasY + Float4.read(f, e + 4)) * slower
+      val s = x * x + y * y
+      val less = s.above(square).pick(top / s.sqrt(), Float4.one)
+      x = weighs.pick(x * less, wasX)
+      y = weighs.pick(y * less, wasY)
+      val turns = (wasW + Float4.read(f, e + 8)) * Float4.read(f, e + 16)
+      val z = weighs.pick(Float4.max(back, Float4.min(spin, turns)), wasW)
+      val m0 = x.low(y)
+      val m1 = z.low(far)
+      val m2 = x.high(y)
+      val m3 = z.high(far)
+      m0.firsts(m1).write(p, q0)
+      m0.lasts(m1).write(p, q1)
+      m2.firsts(m3).write(p, q2)
+      m2.lasts(m3).write(p, q3)
+    }
+  }
+
+  // The bodies on their way for `h` seconds.
+  fun go(h : float) {
+    val p = pace
+    val w = whose
+    val time = Float4.all(h)
+    for (g in 0..<fours) {
+      val q0 = w[g * 4]
+      val q1 = w[g * 4 + 1]
+      val q2 = w[g * 4 + 2]
+      val q3 = w[g * 4 + 3]
+      val r0 = Float4.read(p, q0)
+      val r1 = Float4.read(p, q1)
+      val r2 = Float4.read(p, q2)
+      val r3 = Float4.read(p, q3)
+      val s0 = Float4.read(p, q0 + 4)
+      val s1 = Float4.read(p, q1 + 4)
+      val s2 = Float4.read(p, q2 + 4)
+      val s3 = Float4.read(p, q3 + 4)
+      val l0 = r0.low(r1)
+      val l1 = r2.low(r3)
+      val h0 = r0.high(r1)
+      val h1 = r2.high(r3)
+      val k0 = s0.low(s1)
+      val k1 = s2.low(s3)
+      val n0 = s0.high(s1)
+      val n1 = s2.high(s3)
+      val x = l0.firsts(l1)
+      val y = l0.lasts(l1)
+      val z = h0.firsts(h1)
+      val by = z * time
+      val farX = h0.lasts(h1) + x * time
+      val farY = k0.firsts(k1) + y * time
+      val cos = k0.lasts(k1)
+      val sin = n0.firsts(n1)
+      val turned = n0.lasts(n1) + by
+      val c = cos - sin * by
+      val s = sin + cos * by
+      val long = (c * c + s * s).sqrt()
+      val cosine = c / long
+      val sine = s / long
+      val m0 = x.low(y)
+      val m1 = z.low(farX)
+      val m2 = x.high(y)
+      val m3 = z.high(farX)
+      m0.firsts(m1).write(p, q0)
+      m0.lasts(m1).write(p, q1)
+      m2.firsts(m3).write(p, q2)
+      m2.lasts(m3).write(p, q3)
+      val o0 = farY.low(cosine)
+      val o1 = sine.low(turned)
+      val o2 = farY.high(cosine)
+      val o3 = sine.high(turned)
+      o0.firsts(o1).write(p, q0 + 4)
+      o0.lasts(o1).write(p, q1 + 4)
+      o2.firsts(o3).write(p, q2 + 4)
+      o2.lasts(o3).write(p, q3 + 4)
+    }
+  }
+
+  // The last part's pushes, given at once: near what this one's will be.
+  fun warm() {
+    val p = pace
+    val w = who
+    val f = wide
+    for (g in 0..<groups) {
+      val a0 = w[g * 8]
+      val a1 = w[g * 8 + 1]
+      val a2 = w[g * 8 + 2]
+      val a3 = w[g * 8 + 3]
+      val b0 = w[g * 8 + 4]
+      val b1 = w[g * 8 + 5]
+      val b2 = w[g * 8 + 6]
+      val b3 = w[g * 8 + 7]
+      val i0 = Float4.read(p, a0)
+      val i1 = Float4.read(p, a1)
+      val i2 = Float4.read(p, a2)
+      val i3 = Float4.read(p, a3)
+      val j0 = Float4.read(p, b0)
+      val j1 = Float4.read(p, b1)
+      val j2 = Float4.read(p, b2)
+      val j3 = Float4.read(p, b3)
+      val il0 = i0.low(i1)
+      val il1 = i2.low(i3)
+      val ih0 = i0.high(i1)
+      val ih1 = i2.high(i3)
+      val jl0 = j0.low(j1)
+      val jl1 = j2.low(j3)
+      val jh0 = j0.high(j1)
+      val jh1 = j2.high(j3)
+      val vax = il0.firsts(il1)
+      val vay = il0.lasts(il1)
+      var wa = ih0.firsts(ih1)
+      val vbx = jl0.firsts(jl1)
+      val vby = jl0.lasts(jl1)
+      var wb = jh0.firsts(jh1)
+      val farA = ih0.lasts(ih1)
+      val farB = jh0.lasts(jh1)
+      val r = g * 144
+      val nx = Float4.read(f, r)
+      val ny = Float4.read(f, r + 4)
+      // Pushed apart in all, and along the surface, which is the way (ny, -nx).
+      val out0 = Float4.read(f, r + 76)
+      val by0 = Float4.read(f, r + 80)
+      val out1 = Float4.read(f, r + 124)
+      val by1 = Float4.read(f, r + 128)
+      wa = wa - Float4.read(f, r + 12) * (Float4.read(f, r + 48) * out0 - Float4.read(f, r + 56) * by0 + Float4.read(f, r + 96) * out1 - Float4.read(f, r + 104) * by1)
+      wb = wb + Float4.read(f, r + 20) * (Float4.read(f, r + 52) * out0 - Float4.read(f, r + 60) * by0 + Float4.read(f, r + 100) * out1 - Float4.read(f, r + 108) * by1)
+      val out = out0 + out1
+      val by = by0 + by1
+      val x = out * nx + by * ny
+      val y = out * ny - by * nx
+      val ma = Float4.read(f, r + 8)
+      val mb = Float4.read(f, r + 16)
+      val ax = vax - ma * x
+      val ay = vay - ma * y
+      val bx = vbx + mb * x
+      val by2 = vby + mb * y
+      val m0 = ax.low(ay)
+      val m1 = wa.low(farA)
+      val m2 = ax.high(ay)
+      val m3 = wa.high(farA)
+      m0.firsts(m1).write(p, a0)
+      m0.lasts(m1).write(p, a1)
+      m2.firsts(m3).write(p, a2)
+      m2.lasts(m3).write(p, a3)
+      val n0 = bx.low(by2)
+      val n1 = wb.low(farB)
+      val n2 = bx.high(by2)
+      val n3 = wb.high(farB)
+      n0.firsts(n1).write(p, b0)
+      n0.lasts(n1).write(p, b1)
+      n2.firsts(n3).write(p, b2)
+      n2.lasts(n3).write(p, b3)
+    }
+  }
+
+  // Each contact point once: what holds the two apart, then what holds them from sliding. With `soft` they are also moved out of
+  // each other, a little at a time; without, what they were pushed is added up.
+  fun push(soft : bool, perSecond : float, unit : float) {
+    val p = pace
+    val w = who
+    val f = wide
+    val none = Float4.zero
+    val one = Float4.one
+    val each = Float4.all(perSecond)
+    val slop = Float4.all(0.005 * unit)
+    val fastest = Float4.all(-3.0 * unit)
+    for (g in 0..<groups) {
+      val a0 = w[g * 8]
+      val a1 = w[g * 8 + 1]
+      val a2 = w[g * 8 + 2]
+      val a3 = w[g * 8 + 3]
+      val b0 = w[g * 8 + 4]
+      val b1 = w[g * 8 + 5]
+      val b2 = w[g * 8 + 6]
+      val b3 = w[g * 8 + 7]
+      val i0 = Float4.read(p, a0)
+      val i1 = Float4.read(p, a1)
+      val i2 = Float4.read(p, a2)
+      val i3 = Float4.read(p, a3)
+      val j0 = Float4.read(p, b0)
+      val j1 = Float4.read(p, b1)
+      val j2 = Float4.read(p, b2)
+      val j3 = Float4.read(p, b3)
+      val il0 = i0.low(i1)
+      val il1 = i2.low(i3)
+      val ih0 = i0.high(i1)
+      val ih1 = i2.high(i3)
+      val jl0 = j0.low(j1)
+      val jl1 = j2.low(j3)
+      val jh0 = j0.high(j1)
+      val jh1 = j2.high(j3)
+      val vax = il0.firsts(il1)
+      val vay = il0.lasts(il1)
+      var wa = ih0.firsts(ih1)
+      val vbx = jl0.firsts(jl1)
+      val vby = jl0.lasts(jl1)
+      var wb = jh0.firsts(jh1)
+      val farA = ih0.lasts(ih1)
+      val farB = jh0.lasts(jh1)
+      val sa0 = Float4.read(p, a0 + 4)
+      val sa1 = Float4.read(p, a1 + 4)
+      val sa2 = Float4.read(p, a2 + 4)
+      val sa3 = Float4.read(p, a3 + 4)
+      val sb0 = Float4.read(p, b0 + 4)
+      val sb1 = Float4.read(p, b1 + 4)
+      val sb2 = Float4.read(p, b2 + 4)
+      val sb3 = Float4.read(p, b3 + 4)
+      val ka0 = sa0.low(sa1)
+      val ka1 = sa2.low(sa3)
+      val kb0 = sb0.low(sb1)
+      val kb1 = sb2.low(sb3)
+      val ca = ka0.lasts(ka1)
+      val cb = kb0.lasts(kb1)
+      val sina = sa0.high(sa1).firsts(sa2.high(sa3))
+      val sinb = sb0.high(sb1).firsts(sb2.high(sb3))
+      val r = g * 144
+      val nx = Float4.read(f, r)
+      val ny = Float4.read(f, r + 4)
+      val ma = Float4.read(f, r + 8)
+      val ia = Float4.read(f, r + 12)
+      val mb = Float4.read(f, r + 16)
+      val ib = Float4.read(f, r + 20)
+      // How far and how fast the second moves from the first: along the way out, and along the surface, (ny, -nx).
+      val far = (farB - farA) * nx + (kb0.firsts(kb1) - ka0.firsts(ka1)) * ny
+      val dx = vbx - vax
+      val dy = vby - vay
+      var out = dx * nx + dy * ny
+      var by = dx * ny - dy * nx
+      val whole = ma + mb
+      // All the pushes on the two.
+      var pushed = none
+      var rubbed = none
+      for (i in 0..<2) {
+        val e = r + 48 + i * 48
+        val na = Float4.read(f, e)
+        val nb = Float4.read(f, e + 4)
+        val ta = Float4.read(f, e + 8)
+        val tb = Float4.read(f, e + 12)
+        // How far apart now, the points having moved and turned with their bodies.
+        val apart = Float4.read(f, e + 16) + far + tb * cb + nb * sinb - ta * ca - na * sina
+        val old = Float4.read(f, e + 28)
+        val gap = apart * each
+        val clear = apart.above(none)
+        var now = none
+        if (soft) {
+          val extra = clear.pick(gap, Float4.max(Float4.read(f, r + 32) * Float4.min(apart + slop, none), fastest))
+          val part = clear.pick(one, Float4.read(f, r + 36))
+          val give = clear.pick(none, Float4.read(f, r + 40))
+          now = Float4.max(old - Float4.read(f, e + 20) * part * (out + wb * nb - wa * na + extra) - give * old, none)
+        } else {
+          now = Float4.max(old - Float4.read(f, e + 20) * (out + wb * nb - wa * na + clear.pick(gap, none)), none)
+          (Float4.read(f, e + 40) + now).write(f, e + 40)
+        }
+        now.write(f, e + 28)
+        val more = now - old
+        pushed = pushed + more
+        out = out + whole * more
+        wa = wa - ia * na * more
+        wb = wb + ib * nb * more
+        // Along the surface: no more than the friction there is.
+        val most = Float4.read(f, r + 24) * now
+        val had = Float4.read(f, e + 32)
+        val has = Float4.max(-most, Float4.min(most, had - Float4.read(f, e + 24) * (by - wb * tb + wa * ta)))
+        has.write(f, e + 32)
+        val rub = has - had
+        rubbed = rubbed + rub
+        by = by + whole * rub
+        wa = wa + ia * ta * rub
+        wb = wb - ib * tb * rub
+      }
+      val x = pushed * nx + rubbed * ny
+      val y = pushed * ny - rubbed * nx
+      val ax = vax - ma * x
+      val ay = vay - ma * y
+      val bx = vbx + mb * x
+      val by2 = vby + mb * y
+      val m0 = ax.low(ay)
+      val m1 = wa.low(farA)
+      val m2 = ax.high(ay)
+      val m3 = wa.high(farA)
+      m0.firsts(m1).write(p, a0)
+      m0.lasts(m1).write(p, a1)
+      m2.firsts(m3).write(p, a2)
+      m2.lasts(m3).write(p, a3)
+      val n0 = bx.low(by2)
+      val n1 = wb.low(farB)
+      val n2 = bx.high(by2)
+      val n3 = wb.high(farB)
+      n0.firsts(n1).write(p, b0)
+      n0.lasts(n1).write(p, b1)
+      n2.firsts(n3).write(p, b2)
+      n2.lasts(n3).write(p, b3)
+    }
+  }
+
+  // How fast each point of the groups that bounce comes nearer as a part begins.
+  fun near() {
+    val p = pace
+    val w = who
+    val f = wide
+    for (g in bouncing) {
+      val a0 = w[g * 8]
+      val a1 = w[g * 8 + 1]
+      val a2 = w[g * 8 + 2]
+      val a3 = w[g * 8 + 3]
+      val b0 = w[g * 8 + 4]
+      val b1 = w[g * 8 + 5]
+      val b2 = w[g * 8 + 6]
+      val b3 = w[g * 8 + 7]
+      val i0 = Float4.read(p, a0)
+      val i1 = Float4.read(p, a1)
+      val i2 = Float4.read(p, a2)
+      val i3 = Float4.read(p, a3)
+      val j0 = Float4.read(p, b0)
+      val j1 = Float4.read(p, b1)
+      val j2 = Float4.read(p, b2)
+      val j3 = Float4.read(p, b3)
+      val il0 = i0.low(i1)
+      val il1 = i2.low(i3)
+      val ih0 = i0.high(i1)
+      val ih1 = i2.high(i3)
+      val jl0 = j0.low(j1)
+      val jl1 = j2.low(j3)
+      val jh0 = j0.high(j1)
+      val jh1 = j2.high(j3)
+      val vax = il0.firsts(il1)
+      val vay = il0.lasts(il1)
+      val wa = ih0.firsts(ih1)
+      val vbx = jl0.firsts(jl1)
+      val vby = jl0.lasts(jl1)
+      val wb = jh0.firsts(jh1)
+      val r = g * 144
+      val nearing = (vax - vbx) * Float4.read(f, r) + (vay - vby) * Float4.read(f, r + 4)
+      for (i in 0..<2) {
+        val e = r + 48 + i * 48
+        (nearing + wa * Float4.read(f, e) - wb * Float4.read(f, e + 4)).write(f, e + 44)
+      }
+    }
+  }
+  // What bounces, given its speed back in the part it hit in, so that it is on its way again before it comes to anything beyond.
+  // (Given back when the whole step was done, one that met several gained speed from each.)
+  fun rebound(least : float) {
+    val p = pace
+    val w = who
+    val f = wide
+    val none = Float4.zero
+    val slowest = Float4.all(least)
+    for (g in bouncing) {
+      val a0 = w[g * 8]
+      val a1 = w[g * 8 + 1]
+      val a2 = w[g * 8 + 2]
+      val a3 = w[g * 8 + 3]
+      val b0 = w[g * 8 + 4]
+      val b1 = w[g * 8 + 5]
+      val b2 = w[g * 8 + 6]
+      val b3 = w[g * 8 + 7]
+      val i0 = Float4.read(p, a0)
+      val i1 = Float4.read(p, a1)
+      val i2 = Float4.read(p, a2)
+      val i3 = Float4.read(p, a3)
+      val j0 = Float4.read(p, b0)
+      val j1 = Float4.read(p, b1)
+      val j2 = Float4.read(p, b2)
+      val j3 = Float4.read(p, b3)
+      val il0 = i0.low(i1)
+      val il1 = i2.low(i3)
+      val ih0 = i0.high(i1)
+      val ih1 = i2.high(i3)
+      val jl0 = j0.low(j1)
+      val jl1 = j2.low(j3)
+      val jh0 = j0.high(j1)
+      val jh1 = j2.high(j3)
+      var vax = il0.firsts(il1)
+      var vay = il0.lasts(il1)
+      var wa = ih0.firsts(ih1)
+      var vbx = jl0.firsts(jl1)
+      var vby = jl0.lasts(jl1)
+      var wb = jh0.firsts(jh1)
+      val farA = ih0.lasts(ih1)
+      val farB = jh0.lasts(jh1)
+      val r = g * 144
+      val nx = Float4.read(f, r)
+      val ny = Float4.read(f, r + 4)
+      val ma = Float4.read(f, r + 8)
+      val ia = Float4.read(f, r + 12)
+      val mb = Float4.read(f, r + 16)
+      val ib = Float4.read(f, r + 20)
+      val bounce = Float4.read(f, r + 28)
+      for (i in 0..<2) {
+        val e = r + 48 + i * 48
+        val na = Float4.read(f, e)
+        val nb = Float4.read(f, e + 4)
+        val was = Float4.read(f, e + 28)
+        val came = Float4.read(f, e + 44)
+        val nearing = (vbx - vax) * nx + (vby - vay) * ny + wb * nb - wa * na
+        val more = Float4.read(f, e + 20) * (bounce * came - nearing)
+        val hit = was.above(none).both(came.atLeast(slowest)).both(more.above(none)).both(bounce.above(none))
+        if (!hit.any) { continue }
+        // On its way: nothing of this push is the next part's.
+        hit.pick(none, was).write(f, e + 28)
+        hit.pick(none, Float4.read(f, e + 32)).write(f, e + 32)
+        val push = hit.pick(more, none)
+        (Float4.read(f, e + 40) + push).write(f, e + 40)
+        vax = vax - ma * push * nx
+        vay = vay - ma * push * ny
+        wa = wa - ia * na * push
+        vbx = vbx + mb * push * nx
+        vby = vby + mb * push * ny
+        wb = wb + ib * nb * push
+      }
+      val m0 = vax.low(vay)
+      val m1 = wa.low(farA)
+      val m2 = vax.high(vay)
+      val m3 = wa.high(farA)
+      m0.firsts(m1).write(p, a0)
+      m0.lasts(m1).write(p, a1)
+      m2.firsts(m3).write(p, a2)
+      m2.lasts(m3).write(p, a3)
+      val n0 = vbx.low(vby)
+      val n1 = wb.low(farB)
+      val n2 = vbx.high(vby)
+      val n3 = wb.high(farB)
+      n0.firsts(n1).write(p, b0)
+      n0.lasts(n1).write(p, b1)
+      n2.firsts(n3).write(p, b2)
+      n2.lasts(n3).write(p, b3)
+    }
+  }
+}

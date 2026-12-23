@@ -79,6 +79,33 @@ and `a &* b` wrap round where that is meant, as a hash does: `h = (31 &* h &+ c.
 `hashCode` needs no loop of its own: `fun hashCode() : int => hash(x, y)`. It uses a class's
 own `hashCode` for an object of one.
 
+### Several numbers at once: Float4 and Float2
+
+`Float4` is four float32s and `Float2` two floats, each a value whose operations do all of them at
+once. They are for loops that have the same to do for many numbers.
+
+```
+val step = Float4.all(0.25)
+for (i in 0..<xs.size / 4) {
+  val at = Float4.read(xs, i * 4) + Float4.read(speeds, i * 4) * step
+  at.above(edge).pick(edge, at).write(xs, i * 4)      // no further than the edge
+}
+```
+
+| | |
+| --- | --- |
+| `Float4(1.0, 2.0, 3.0, 4.0)`, `Float4.of(1, 2, 3, 4)`, `Float4.all(0.5)`, `Float4.zero`, `Float4.one` | make one; `of` and `all` take ints too |
+| `Float4.read(list, i)`, `v.write(list, i)` | the list's items from `i` on; past its end an error, with nothing written |
+| `a + b`, `a - b`, `a * b`, `a / b`, `-a`, `a.abs()`, `a.sqrt()`, `Float4.min(a, b)`, `Float4.max(a, b)` | each with each; a plain number on either side counts for all |
+| `v.x`, `v.y`, `v.z`, `v.w`, `v.sum()` | one of them; all added up |
+| `a.below(b)`, `a.atMost(b)`, `a.above(b)`, `a.atLeast(b)`, `a.same(b)` | a `Mask4`, an answer for each |
+| `m.pick(yes, no)`, `m.all`, `m.any`, `m.both(n)`, `m.either(n)`, `m.turned()` | each number from one of two by the answers; what the answers say together |
+| `a.low(b)`, `a.high(b)`, `a.firsts(b)`, `a.lasts(b)` | turn rows into columns: of four rows, `a.low(b).firsts(c.low(d))` is every `x` |
+
+`Float2` has the same, with `x` and `y`, a `List<float>` to read and write and a `Mask2`; of the
+last row it has `firsts` and `lasts`. A `Float4`'s numbers are rounded to float32s after each
+operation, as a `List<float32>`'s are, so a loop gives what it would give one number at a time.
+
 ## Strings
 
 `size`, `lastIndex`, `indices` and `code` are read without brackets. Each

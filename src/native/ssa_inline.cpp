@@ -43,7 +43,8 @@ const std::set<std::string, std::less<>>& noSlots() {
         "geik",   "eqik",   "addf",   "subf",   "mulf",   "divf",   "addfk",  "subfk",  "mulfk",  "divfk",  "addfkr", "subfkr", "mulfkr",
         "divfkr", "modf", "modfk", "modfkr", "mathf", "mathff", "negf",   "absf",   "minf",   "maxf",   "floori", "ceili",  "ltff",   "leff",   "gtff",   "geff",   "eqff",   "ltfk",
         "lefk",   "gtfk",   "gefk",   "eqfk",   "jnltff", "jnleff", "jngtff", "jngeff", "jneqff", "jnltfk", "jnlefk", "jngtfk", "jngefk",
-        "jneqfk", "jgtfk",  "jlefk"};
+        "jneqfk", "jgtfk",  "jlefk",
+        "vand", "vandn", "vor", "vnot", "vfirsts", "vlasts", "v4low", "v4high", "v4of", "m4bits", "m2bits", "v4add", "v4sub", "v4mul", "v4div", "v4min", "v4max", "v4neg", "v4abs", "v4sqrt", "v4lt", "v4le", "v4eq", "v4all", "v4lane", "v4sum", "v2add", "v2sub", "v2mul", "v2div", "v2min", "v2max", "v2neg", "v2abs", "v2sqrt", "v2lt", "v2le", "v2eq", "v2all", "v2lane", "v2sum"};
     return stems;
 }
 // Steps whose `slot` (and `slot2`, where it has one) is a slot of the frame. getpi and getpf read a
@@ -61,7 +62,8 @@ const std::set<std::string, std::less<>>& frameSlots() {
                                                 "setpi",  "setpf",  "setpv",  "setpb",  "idxw",    "idxwk",    "idxf",
                                                 "idxfk",  "setwi",  "setf",   "setpc",  "isplace"};
         // (WW_SSA_VALP_OFF=1: the valp steps not known, as before 2026-12-08.)
-        if (std::getenv("WW_SSA_VALP_OFF") == nullptr) s.insert({"valpb", "valpi", "valph", "valpw", "valpf", "valps"});
+        if (std::getenv("WW_SSA_VALP_OFF") == nullptr) s.insert({"valpb", "valpi", "valph", "valpw", "valpf", "valps", "valpq", "valpm", "valpn"});
+        s.insert({"idxv4", "idxv2", "setv4", "setv2"});
         s.insert({"inlpi", "inlpb", "inlpf", "inlps", "inlsi", "inlsb", "inlsf", "inlss"});
         // (0.9.50371: a list's size, a class checked, a number of either kind and two values compared, each reading its slots alone; and
         // constants written. Drift's `fun held() : int => boosts.size`, too small for code of its own and never put in place, the VM's
@@ -89,7 +91,8 @@ bool valueStep(std::string_view stem) {
         return asked == nullptr || std::string(asked) != "0";
     }();
     return on && (stem == "getg" || stem == "mkdest" || stem == "mkbox" || stem == "dsti" || stem == "dstf" || stem == "dstb" || stem == "boxi" ||
-                  stem == "boxf" || stem == "boxb" || stem == "boxs" || stem == "dsts" || stem == "fitst");
+                  stem == "boxf" || stem == "boxb" || stem == "boxs" || stem == "dsts" || stem == "fitst" || stem == "boxq" || stem == "boxm" ||
+                  stem == "boxn" || stem == "dstq" || stem == "dstm" || stem == "dstn");
 }
 // Those of them that write their slot2, a slot of the frame.
 bool writesSlot2(std::string_view stem) { return stem == "getg" || stem == "mkdest" || stem == "mkbox"; }
@@ -100,7 +103,8 @@ bool readsSlotOnly(std::string_view stem) {
            stem == "chkint" || stem == "chkbyk" || stem == "getpi" || stem == "getpf" || stem == "notnull" || stem == "setpi" || stem == "setpf" ||
            stem == "setpv" || stem == "setpb" || stem == "idxw" || stem == "idxwk" || stem == "idxf" || stem == "idxfk" || stem == "setwi" ||
            stem == "setf" || stem == "setpc" || stem == "isplace" || stem == "valpb" || stem == "valpi" || stem == "valph" || stem == "valpw" ||
-           stem == "valpf" || stem == "valps" || stem.substr(0, 4) == "inlp" || stem.substr(0, 4) == "inls" || stem == "sizew" || stem == "objcls" || stem == "numf" || stem == "eqv" || stem == "isent";
+           stem == "valpf" || stem == "valps" || stem == "valpq" || stem == "valpm" || stem == "valpn" || stem == "idxv4" || stem == "idxv2" ||
+           stem == "setv4" || stem == "setv2" || stem.substr(0, 4) == "inlp" || stem.substr(0, 4) == "inls" || stem == "sizew" || stem == "objcls" || stem == "numf" || stem == "eqv" || stem == "isent";
 }
 // Of those, the ones that read a second slot of the frame, slot2 (getpv writes its slot2).
 bool readsSlot2(std::string_view stem) { return stem == "copyslot" || stem == "setpv" || stem == "setpb" || stem == "setpc" || stem == "eqv" || stem == "isent"; }
@@ -130,7 +134,7 @@ struct Renamer {
         }
         return g;
     }
-    void regs(std::vector<Reg>& v) const {
+    void regs(Few<Reg>& v) const {
         for (Reg& g : v) g = reg(g);
     }
     // A step renamed; false where its stem is not one whose slots are known.
@@ -145,8 +149,8 @@ struct Renamer {
             if (s.stem == "mkdest") {
                 s.stem = "mkbox";
                 s.ret = -1;
-            } else if (s.stem == "dsti" || s.stem == "dstf" || s.stem == "dstb" || s.stem == "dsts") {
-                s.stem = s.stem == "dsti" ? "boxi" : s.stem == "dstf" ? "boxf" : s.stem == "dsts" ? "boxs" : "boxb";
+            } else if (s.stem.size() == 4 && s.stem.compare(0, 3, "dst") == 0 && s.stem != "dstv") {
+                s.stem = "box" + s.stem.substr(3);
             }
             return true;
         }
@@ -514,9 +518,18 @@ bool putInPlace(Region& r, int callIns, int resumeIns, const Region& body, int64
                 // Its return: the result (its top's slot) where the VM's RETURN and the call after it
                 // put it, slots S and A, then on into the caller's way in after the call.
                 const int result = e.top - 1;
+                // (An item read as the list held it too, storew, 0.9.50408: `m = up(m)`, the lambda's body `ring[it]` put in place, whose item
+                // is read into its list's own slot; not known here, the slot was taken to hold the result, and the list was given. And a
+                // result written back by a step not known here is no longer taken for one in memory: not put in place.)
                 std::vector<Step> stores;
-                for (const Step& st : e.stores)
-                    if (st.slot == result && frameSlots().count(st.stem) != 0) stores.push_back(st);
+                for (const Step& st : e.stores) {
+                    if (st.slot != result) continue;
+                    if (st.stem != "storew" && frameSlots().count(st.stem) == 0) {
+                        why = "its result written back by " + st.stem;
+                        return false;
+                    }
+                    stores.push_back(st);
+                }
                 if (stores.size() > 1) stores.resize(1);
                 if (stores.empty()) {
                     Step copy;
@@ -528,7 +541,11 @@ bool putInPlace(Region& r, int callIns, int resumeIns, const Region& body, int64
                 rn.regs(put.named);
                 rn.regs(put.uses);
                 rn.regs(put.defs);
-                if (put.stem == "copyslot") put.slot2 = rn.slot(put.slot2);
+                if (put.stem == "copyslot" || put.stem == "storew") put.slot2 = rn.slot(put.slot2);
+                if (put.stem == "storew" && (put.slot2 == s || put.slot2 == a)) {
+                    why = "its result an item of the list where the result goes";
+                    return false;
+                }
                 put.slot = s;
                 e.stores = {put};
                 if (a != s) {

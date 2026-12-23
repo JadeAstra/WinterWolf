@@ -1,13 +1,13 @@
 // Made by tools/emitter/forms_arm64.ww from what Clang's assembler made of each form: do not
 // edit. Each row: the form, its operation or condition, its registers, its memory (base, index,
-// shift, displacement; base 255 for none), its immediate, and its bytes. 4628 forms.
+// shift, displacement; base 255 for none), its immediate, and its bytes. 4836 forms.
 #pragma once
 
 #include <cstdint>
 
 namespace ww::native::arm64::forms {
 
-enum class Form : uint8_t { Mov, Mov32, MovSp, Madd, Msub, Smulh, Umulh, Sdiv, Udiv, Alu, Csel, Clz, Fop, Fmov, FmovToX, FmovFromX, Fcsel, Scvtf, Fcvtzs, MovV, Movz, Movn, Movk, MovRef, Adr, LoadK, LoadDK, LoadQK, AdrK, Br, Blr, Ret, Cbz, Cbnz, Cbz32, Cbnz32, FmovImm, ZeroV, FcmpZero, InsX, UmovX, InsV, Cnt8, Addv8, Fcmp, FcvtSD, FcvtDS, Fcvtms, Fcvtps, Tbz, Tbnz, Alu32, AddImm, LogicImm, LogicImm32, ShiftBy, ShiftImm, Ubfm, Sbfm, Ubfm32, Csinc, Csinv, Csneg, BCond, Rbit, Rev, Load, Load32, LoadByte, LoadSByte, LoadHalf, LoadSHalf, LoadSWord, Store, Store32, Store16, StoreByte, LoadD, StoreD, LoadS, StoreS, LoadQ, StoreQ, LoadPair, StorePair, LoadPairD, StorePairD, StorePairPre, LoadPairPost, Funary, B, Nop, Isb, DmbIsh, Brk, Udf };
+enum class Form : uint8_t { Mov, Mov32, MovSp, Madd, Msub, Smulh, Umulh, Sdiv, Udiv, Alu, Csel, Clz, Fop, Fmov, FmovToX, FmovFromX, Fcsel, Scvtf, Fcvtzs, MovV, Movz, Movn, Movk, MovRef, Adr, LoadK, LoadDK, LoadQK, AdrK, Br, Blr, Ret, Cbz, Cbnz, Cbz32, Cbnz32, FmovImm, ZeroV, FcmpZero, InsX, UmovX, InsV, Cnt8, Addv8, Fcmp, FcvtSD, FcvtDS, Fcvtms, Fcvtps, Tbz, Tbnz, Alu32, AddImm, LogicImm, LogicImm32, ShiftBy, ShiftImm, Ubfm, Sbfm, Ubfm32, Csinc, Csinv, Csneg, BCond, Rbit, Rev, Load, Load32, LoadByte, LoadSByte, LoadHalf, LoadSHalf, LoadSWord, Store, Store32, Store16, StoreByte, LoadD, StoreD, LoadS, StoreS, LoadQ, StoreQ, LoadPair, StorePair, LoadPairD, StorePairD, StorePairPre, LoadPairPost, Funary, Vop, Vunary, DupS, DupD, LoadPairQ, StorePairQ, B, Nop, Isb, DmbIsh, Brk, Udf };
 struct Row {
   Form form;
   uint8_t op, a, b, c, base, index, shift;
@@ -4638,6 +4638,214 @@ inline constexpr Row kRows[] = {
     {Form::Funary, 7, 30, 29, 0, 255, 255, 0, 0, 0, 4, {0xbe, 0x43, 0x66, 0x1e}},  // frinta d30, d29
     {Form::Funary, 7, 17, 31, 0, 255, 255, 0, 0, 0, 4, {0xf1, 0x43, 0x66, 0x1e}},  // frinta d17, d31
     {Form::Funary, 7, 9, 12, 0, 255, 255, 0, 0, 0, 4, {0x89, 0x41, 0x66, 0x1e}},  // frinta d9, d12
+    {Form::Vop, 0, 0, 1, 2, 255, 255, 0, 0, 0, 4, {0x20, 0xd4, 0x22, 0x4e}},  // fadd v0.4s, v1.4s, v2.4s
+    {Form::Vop, 0, 30, 29, 28, 255, 255, 0, 0, 0, 4, {0xbe, 0xd7, 0x3c, 0x4e}},  // fadd v30.4s, v29.4s, v28.4s
+    {Form::Vop, 0, 17, 31, 4, 255, 255, 0, 0, 0, 4, {0xf1, 0xd7, 0x24, 0x4e}},  // fadd v17.4s, v31.4s, v4.4s
+    {Form::Vop, 0, 9, 12, 31, 255, 255, 0, 0, 0, 4, {0x89, 0xd5, 0x3f, 0x4e}},  // fadd v9.4s, v12.4s, v31.4s
+    {Form::Vop, 1, 0, 1, 2, 255, 255, 0, 0, 0, 4, {0x20, 0xd4, 0x62, 0x4e}},  // fadd v0.2d, v1.2d, v2.2d
+    {Form::Vop, 1, 30, 29, 28, 255, 255, 0, 0, 0, 4, {0xbe, 0xd7, 0x7c, 0x4e}},  // fadd v30.2d, v29.2d, v28.2d
+    {Form::Vop, 1, 17, 31, 4, 255, 255, 0, 0, 0, 4, {0xf1, 0xd7, 0x64, 0x4e}},  // fadd v17.2d, v31.2d, v4.2d
+    {Form::Vop, 1, 9, 12, 31, 255, 255, 0, 0, 0, 4, {0x89, 0xd5, 0x7f, 0x4e}},  // fadd v9.2d, v12.2d, v31.2d
+    {Form::Vop, 2, 0, 1, 2, 255, 255, 0, 0, 0, 4, {0x20, 0xd4, 0xa2, 0x4e}},  // fsub v0.4s, v1.4s, v2.4s
+    {Form::Vop, 2, 30, 29, 28, 255, 255, 0, 0, 0, 4, {0xbe, 0xd7, 0xbc, 0x4e}},  // fsub v30.4s, v29.4s, v28.4s
+    {Form::Vop, 2, 17, 31, 4, 255, 255, 0, 0, 0, 4, {0xf1, 0xd7, 0xa4, 0x4e}},  // fsub v17.4s, v31.4s, v4.4s
+    {Form::Vop, 2, 9, 12, 31, 255, 255, 0, 0, 0, 4, {0x89, 0xd5, 0xbf, 0x4e}},  // fsub v9.4s, v12.4s, v31.4s
+    {Form::Vop, 3, 0, 1, 2, 255, 255, 0, 0, 0, 4, {0x20, 0xd4, 0xe2, 0x4e}},  // fsub v0.2d, v1.2d, v2.2d
+    {Form::Vop, 3, 30, 29, 28, 255, 255, 0, 0, 0, 4, {0xbe, 0xd7, 0xfc, 0x4e}},  // fsub v30.2d, v29.2d, v28.2d
+    {Form::Vop, 3, 17, 31, 4, 255, 255, 0, 0, 0, 4, {0xf1, 0xd7, 0xe4, 0x4e}},  // fsub v17.2d, v31.2d, v4.2d
+    {Form::Vop, 3, 9, 12, 31, 255, 255, 0, 0, 0, 4, {0x89, 0xd5, 0xff, 0x4e}},  // fsub v9.2d, v12.2d, v31.2d
+    {Form::Vop, 4, 0, 1, 2, 255, 255, 0, 0, 0, 4, {0x20, 0xdc, 0x22, 0x6e}},  // fmul v0.4s, v1.4s, v2.4s
+    {Form::Vop, 4, 30, 29, 28, 255, 255, 0, 0, 0, 4, {0xbe, 0xdf, 0x3c, 0x6e}},  // fmul v30.4s, v29.4s, v28.4s
+    {Form::Vop, 4, 17, 31, 4, 255, 255, 0, 0, 0, 4, {0xf1, 0xdf, 0x24, 0x6e}},  // fmul v17.4s, v31.4s, v4.4s
+    {Form::Vop, 4, 9, 12, 31, 255, 255, 0, 0, 0, 4, {0x89, 0xdd, 0x3f, 0x6e}},  // fmul v9.4s, v12.4s, v31.4s
+    {Form::Vop, 5, 0, 1, 2, 255, 255, 0, 0, 0, 4, {0x20, 0xdc, 0x62, 0x6e}},  // fmul v0.2d, v1.2d, v2.2d
+    {Form::Vop, 5, 30, 29, 28, 255, 255, 0, 0, 0, 4, {0xbe, 0xdf, 0x7c, 0x6e}},  // fmul v30.2d, v29.2d, v28.2d
+    {Form::Vop, 5, 17, 31, 4, 255, 255, 0, 0, 0, 4, {0xf1, 0xdf, 0x64, 0x6e}},  // fmul v17.2d, v31.2d, v4.2d
+    {Form::Vop, 5, 9, 12, 31, 255, 255, 0, 0, 0, 4, {0x89, 0xdd, 0x7f, 0x6e}},  // fmul v9.2d, v12.2d, v31.2d
+    {Form::Vop, 6, 0, 1, 2, 255, 255, 0, 0, 0, 4, {0x20, 0xfc, 0x22, 0x6e}},  // fdiv v0.4s, v1.4s, v2.4s
+    {Form::Vop, 6, 30, 29, 28, 255, 255, 0, 0, 0, 4, {0xbe, 0xff, 0x3c, 0x6e}},  // fdiv v30.4s, v29.4s, v28.4s
+    {Form::Vop, 6, 17, 31, 4, 255, 255, 0, 0, 0, 4, {0xf1, 0xff, 0x24, 0x6e}},  // fdiv v17.4s, v31.4s, v4.4s
+    {Form::Vop, 6, 9, 12, 31, 255, 255, 0, 0, 0, 4, {0x89, 0xfd, 0x3f, 0x6e}},  // fdiv v9.4s, v12.4s, v31.4s
+    {Form::Vop, 7, 0, 1, 2, 255, 255, 0, 0, 0, 4, {0x20, 0xfc, 0x62, 0x6e}},  // fdiv v0.2d, v1.2d, v2.2d
+    {Form::Vop, 7, 30, 29, 28, 255, 255, 0, 0, 0, 4, {0xbe, 0xff, 0x7c, 0x6e}},  // fdiv v30.2d, v29.2d, v28.2d
+    {Form::Vop, 7, 17, 31, 4, 255, 255, 0, 0, 0, 4, {0xf1, 0xff, 0x64, 0x6e}},  // fdiv v17.2d, v31.2d, v4.2d
+    {Form::Vop, 7, 9, 12, 31, 255, 255, 0, 0, 0, 4, {0x89, 0xfd, 0x7f, 0x6e}},  // fdiv v9.2d, v12.2d, v31.2d
+    {Form::Vop, 8, 0, 1, 2, 255, 255, 0, 0, 0, 4, {0x20, 0xe4, 0x22, 0x4e}},  // fcmeq v0.4s, v1.4s, v2.4s
+    {Form::Vop, 8, 30, 29, 28, 255, 255, 0, 0, 0, 4, {0xbe, 0xe7, 0x3c, 0x4e}},  // fcmeq v30.4s, v29.4s, v28.4s
+    {Form::Vop, 8, 17, 31, 4, 255, 255, 0, 0, 0, 4, {0xf1, 0xe7, 0x24, 0x4e}},  // fcmeq v17.4s, v31.4s, v4.4s
+    {Form::Vop, 8, 9, 12, 31, 255, 255, 0, 0, 0, 4, {0x89, 0xe5, 0x3f, 0x4e}},  // fcmeq v9.4s, v12.4s, v31.4s
+    {Form::Vop, 9, 0, 1, 2, 255, 255, 0, 0, 0, 4, {0x20, 0xe4, 0x62, 0x4e}},  // fcmeq v0.2d, v1.2d, v2.2d
+    {Form::Vop, 9, 30, 29, 28, 255, 255, 0, 0, 0, 4, {0xbe, 0xe7, 0x7c, 0x4e}},  // fcmeq v30.2d, v29.2d, v28.2d
+    {Form::Vop, 9, 17, 31, 4, 255, 255, 0, 0, 0, 4, {0xf1, 0xe7, 0x64, 0x4e}},  // fcmeq v17.2d, v31.2d, v4.2d
+    {Form::Vop, 9, 9, 12, 31, 255, 255, 0, 0, 0, 4, {0x89, 0xe5, 0x7f, 0x4e}},  // fcmeq v9.2d, v12.2d, v31.2d
+    {Form::Vop, 10, 0, 1, 2, 255, 255, 0, 0, 0, 4, {0x20, 0xe4, 0xa2, 0x6e}},  // fcmgt v0.4s, v1.4s, v2.4s
+    {Form::Vop, 10, 30, 29, 28, 255, 255, 0, 0, 0, 4, {0xbe, 0xe7, 0xbc, 0x6e}},  // fcmgt v30.4s, v29.4s, v28.4s
+    {Form::Vop, 10, 17, 31, 4, 255, 255, 0, 0, 0, 4, {0xf1, 0xe7, 0xa4, 0x6e}},  // fcmgt v17.4s, v31.4s, v4.4s
+    {Form::Vop, 10, 9, 12, 31, 255, 255, 0, 0, 0, 4, {0x89, 0xe5, 0xbf, 0x6e}},  // fcmgt v9.4s, v12.4s, v31.4s
+    {Form::Vop, 11, 0, 1, 2, 255, 255, 0, 0, 0, 4, {0x20, 0xe4, 0xe2, 0x6e}},  // fcmgt v0.2d, v1.2d, v2.2d
+    {Form::Vop, 11, 30, 29, 28, 255, 255, 0, 0, 0, 4, {0xbe, 0xe7, 0xfc, 0x6e}},  // fcmgt v30.2d, v29.2d, v28.2d
+    {Form::Vop, 11, 17, 31, 4, 255, 255, 0, 0, 0, 4, {0xf1, 0xe7, 0xe4, 0x6e}},  // fcmgt v17.2d, v31.2d, v4.2d
+    {Form::Vop, 11, 9, 12, 31, 255, 255, 0, 0, 0, 4, {0x89, 0xe5, 0xff, 0x6e}},  // fcmgt v9.2d, v12.2d, v31.2d
+    {Form::Vop, 12, 0, 1, 2, 255, 255, 0, 0, 0, 4, {0x20, 0xe4, 0x22, 0x6e}},  // fcmge v0.4s, v1.4s, v2.4s
+    {Form::Vop, 12, 30, 29, 28, 255, 255, 0, 0, 0, 4, {0xbe, 0xe7, 0x3c, 0x6e}},  // fcmge v30.4s, v29.4s, v28.4s
+    {Form::Vop, 12, 17, 31, 4, 255, 255, 0, 0, 0, 4, {0xf1, 0xe7, 0x24, 0x6e}},  // fcmge v17.4s, v31.4s, v4.4s
+    {Form::Vop, 12, 9, 12, 31, 255, 255, 0, 0, 0, 4, {0x89, 0xe5, 0x3f, 0x6e}},  // fcmge v9.4s, v12.4s, v31.4s
+    {Form::Vop, 13, 0, 1, 2, 255, 255, 0, 0, 0, 4, {0x20, 0xe4, 0x62, 0x6e}},  // fcmge v0.2d, v1.2d, v2.2d
+    {Form::Vop, 13, 30, 29, 28, 255, 255, 0, 0, 0, 4, {0xbe, 0xe7, 0x7c, 0x6e}},  // fcmge v30.2d, v29.2d, v28.2d
+    {Form::Vop, 13, 17, 31, 4, 255, 255, 0, 0, 0, 4, {0xf1, 0xe7, 0x64, 0x6e}},  // fcmge v17.2d, v31.2d, v4.2d
+    {Form::Vop, 13, 9, 12, 31, 255, 255, 0, 0, 0, 4, {0x89, 0xe5, 0x7f, 0x6e}},  // fcmge v9.2d, v12.2d, v31.2d
+    {Form::Vop, 14, 0, 1, 2, 255, 255, 0, 0, 0, 4, {0x20, 0x1c, 0x22, 0x4e}},  // and v0.16b, v1.16b, v2.16b
+    {Form::Vop, 14, 30, 29, 28, 255, 255, 0, 0, 0, 4, {0xbe, 0x1f, 0x3c, 0x4e}},  // and v30.16b, v29.16b, v28.16b
+    {Form::Vop, 14, 17, 31, 4, 255, 255, 0, 0, 0, 4, {0xf1, 0x1f, 0x24, 0x4e}},  // and v17.16b, v31.16b, v4.16b
+    {Form::Vop, 14, 9, 12, 31, 255, 255, 0, 0, 0, 4, {0x89, 0x1d, 0x3f, 0x4e}},  // and v9.16b, v12.16b, v31.16b
+    {Form::Vop, 15, 0, 1, 2, 255, 255, 0, 0, 0, 4, {0x20, 0x1c, 0x62, 0x4e}},  // bic v0.16b, v1.16b, v2.16b
+    {Form::Vop, 15, 30, 29, 28, 255, 255, 0, 0, 0, 4, {0xbe, 0x1f, 0x7c, 0x4e}},  // bic v30.16b, v29.16b, v28.16b
+    {Form::Vop, 15, 17, 31, 4, 255, 255, 0, 0, 0, 4, {0xf1, 0x1f, 0x64, 0x4e}},  // bic v17.16b, v31.16b, v4.16b
+    {Form::Vop, 15, 9, 12, 31, 255, 255, 0, 0, 0, 4, {0x89, 0x1d, 0x7f, 0x4e}},  // bic v9.16b, v12.16b, v31.16b
+    {Form::Vop, 16, 0, 1, 2, 255, 255, 0, 0, 0, 4, {0x20, 0x1c, 0xa2, 0x4e}},  // orr v0.16b, v1.16b, v2.16b
+    {Form::Vop, 16, 30, 29, 28, 255, 255, 0, 0, 0, 4, {0xbe, 0x1f, 0xbc, 0x4e}},  // orr v30.16b, v29.16b, v28.16b
+    {Form::Vop, 16, 17, 31, 4, 255, 255, 0, 0, 0, 4, {0xf1, 0x1f, 0xa4, 0x4e}},  // orr v17.16b, v31.16b, v4.16b
+    {Form::Vop, 16, 9, 12, 31, 255, 255, 0, 0, 0, 4, {0x89, 0x1d, 0xbf, 0x4e}},  // orr v9.16b, v12.16b, v31.16b
+    {Form::Vop, 17, 0, 1, 2, 255, 255, 0, 0, 0, 4, {0x20, 0x1c, 0x62, 0x6e}},  // bsl v0.16b, v1.16b, v2.16b
+    {Form::Vop, 17, 30, 29, 28, 255, 255, 0, 0, 0, 4, {0xbe, 0x1f, 0x7c, 0x6e}},  // bsl v30.16b, v29.16b, v28.16b
+    {Form::Vop, 17, 17, 31, 4, 255, 255, 0, 0, 0, 4, {0xf1, 0x1f, 0x64, 0x6e}},  // bsl v17.16b, v31.16b, v4.16b
+    {Form::Vop, 17, 9, 12, 31, 255, 255, 0, 0, 0, 4, {0x89, 0x1d, 0x7f, 0x6e}},  // bsl v9.16b, v12.16b, v31.16b
+    {Form::Vop, 18, 0, 1, 2, 255, 255, 0, 0, 0, 4, {0x20, 0x38, 0x82, 0x4e}},  // zip1 v0.4s, v1.4s, v2.4s
+    {Form::Vop, 18, 30, 29, 28, 255, 255, 0, 0, 0, 4, {0xbe, 0x3b, 0x9c, 0x4e}},  // zip1 v30.4s, v29.4s, v28.4s
+    {Form::Vop, 18, 17, 31, 4, 255, 255, 0, 0, 0, 4, {0xf1, 0x3b, 0x84, 0x4e}},  // zip1 v17.4s, v31.4s, v4.4s
+    {Form::Vop, 18, 9, 12, 31, 255, 255, 0, 0, 0, 4, {0x89, 0x39, 0x9f, 0x4e}},  // zip1 v9.4s, v12.4s, v31.4s
+    {Form::Vop, 19, 0, 1, 2, 255, 255, 0, 0, 0, 4, {0x20, 0x78, 0x82, 0x4e}},  // zip2 v0.4s, v1.4s, v2.4s
+    {Form::Vop, 19, 30, 29, 28, 255, 255, 0, 0, 0, 4, {0xbe, 0x7b, 0x9c, 0x4e}},  // zip2 v30.4s, v29.4s, v28.4s
+    {Form::Vop, 19, 17, 31, 4, 255, 255, 0, 0, 0, 4, {0xf1, 0x7b, 0x84, 0x4e}},  // zip2 v17.4s, v31.4s, v4.4s
+    {Form::Vop, 19, 9, 12, 31, 255, 255, 0, 0, 0, 4, {0x89, 0x79, 0x9f, 0x4e}},  // zip2 v9.4s, v12.4s, v31.4s
+    {Form::Vop, 20, 0, 1, 2, 255, 255, 0, 0, 0, 4, {0x20, 0x38, 0xc2, 0x4e}},  // zip1 v0.2d, v1.2d, v2.2d
+    {Form::Vop, 20, 30, 29, 28, 255, 255, 0, 0, 0, 4, {0xbe, 0x3b, 0xdc, 0x4e}},  // zip1 v30.2d, v29.2d, v28.2d
+    {Form::Vop, 20, 17, 31, 4, 255, 255, 0, 0, 0, 4, {0xf1, 0x3b, 0xc4, 0x4e}},  // zip1 v17.2d, v31.2d, v4.2d
+    {Form::Vop, 20, 9, 12, 31, 255, 255, 0, 0, 0, 4, {0x89, 0x39, 0xdf, 0x4e}},  // zip1 v9.2d, v12.2d, v31.2d
+    {Form::Vop, 21, 0, 1, 2, 255, 255, 0, 0, 0, 4, {0x20, 0x78, 0xc2, 0x4e}},  // zip2 v0.2d, v1.2d, v2.2d
+    {Form::Vop, 21, 30, 29, 28, 255, 255, 0, 0, 0, 4, {0xbe, 0x7b, 0xdc, 0x4e}},  // zip2 v30.2d, v29.2d, v28.2d
+    {Form::Vop, 21, 17, 31, 4, 255, 255, 0, 0, 0, 4, {0xf1, 0x7b, 0xc4, 0x4e}},  // zip2 v17.2d, v31.2d, v4.2d
+    {Form::Vop, 21, 9, 12, 31, 255, 255, 0, 0, 0, 4, {0x89, 0x79, 0xdf, 0x4e}},  // zip2 v9.2d, v12.2d, v31.2d
+    {Form::Vop, 22, 0, 1, 2, 255, 255, 0, 0, 0, 4, {0x20, 0x8c, 0xa2, 0x4e}},  // cmtst v0.4s, v1.4s, v2.4s
+    {Form::Vop, 22, 30, 29, 28, 255, 255, 0, 0, 0, 4, {0xbe, 0x8f, 0xbc, 0x4e}},  // cmtst v30.4s, v29.4s, v28.4s
+    {Form::Vop, 22, 17, 31, 4, 255, 255, 0, 0, 0, 4, {0xf1, 0x8f, 0xa4, 0x4e}},  // cmtst v17.4s, v31.4s, v4.4s
+    {Form::Vop, 22, 9, 12, 31, 255, 255, 0, 0, 0, 4, {0x89, 0x8d, 0xbf, 0x4e}},  // cmtst v9.4s, v12.4s, v31.4s
+    {Form::Vop, 23, 0, 1, 2, 255, 255, 0, 0, 0, 4, {0x20, 0x8c, 0xe2, 0x4e}},  // cmtst v0.2d, v1.2d, v2.2d
+    {Form::Vop, 23, 30, 29, 28, 255, 255, 0, 0, 0, 4, {0xbe, 0x8f, 0xfc, 0x4e}},  // cmtst v30.2d, v29.2d, v28.2d
+    {Form::Vop, 23, 17, 31, 4, 255, 255, 0, 0, 0, 4, {0xf1, 0x8f, 0xe4, 0x4e}},  // cmtst v17.2d, v31.2d, v4.2d
+    {Form::Vop, 23, 9, 12, 31, 255, 255, 0, 0, 0, 4, {0x89, 0x8d, 0xff, 0x4e}},  // cmtst v9.2d, v12.2d, v31.2d
+    {Form::Vunary, 0, 0, 1, 0, 255, 255, 0, 0, 0, 4, {0x20, 0xf8, 0xa0, 0x6e}},  // fneg v0.4s, v1.4s
+    {Form::Vunary, 0, 30, 29, 0, 255, 255, 0, 0, 0, 4, {0xbe, 0xfb, 0xa0, 0x6e}},  // fneg v30.4s, v29.4s
+    {Form::Vunary, 0, 17, 31, 0, 255, 255, 0, 0, 0, 4, {0xf1, 0xfb, 0xa0, 0x6e}},  // fneg v17.4s, v31.4s
+    {Form::Vunary, 0, 9, 12, 0, 255, 255, 0, 0, 0, 4, {0x89, 0xf9, 0xa0, 0x6e}},  // fneg v9.4s, v12.4s
+    {Form::Vunary, 1, 0, 1, 0, 255, 255, 0, 0, 0, 4, {0x20, 0xf8, 0xe0, 0x6e}},  // fneg v0.2d, v1.2d
+    {Form::Vunary, 1, 30, 29, 0, 255, 255, 0, 0, 0, 4, {0xbe, 0xfb, 0xe0, 0x6e}},  // fneg v30.2d, v29.2d
+    {Form::Vunary, 1, 17, 31, 0, 255, 255, 0, 0, 0, 4, {0xf1, 0xfb, 0xe0, 0x6e}},  // fneg v17.2d, v31.2d
+    {Form::Vunary, 1, 9, 12, 0, 255, 255, 0, 0, 0, 4, {0x89, 0xf9, 0xe0, 0x6e}},  // fneg v9.2d, v12.2d
+    {Form::Vunary, 2, 0, 1, 0, 255, 255, 0, 0, 0, 4, {0x20, 0xf8, 0xa0, 0x4e}},  // fabs v0.4s, v1.4s
+    {Form::Vunary, 2, 30, 29, 0, 255, 255, 0, 0, 0, 4, {0xbe, 0xfb, 0xa0, 0x4e}},  // fabs v30.4s, v29.4s
+    {Form::Vunary, 2, 17, 31, 0, 255, 255, 0, 0, 0, 4, {0xf1, 0xfb, 0xa0, 0x4e}},  // fabs v17.4s, v31.4s
+    {Form::Vunary, 2, 9, 12, 0, 255, 255, 0, 0, 0, 4, {0x89, 0xf9, 0xa0, 0x4e}},  // fabs v9.4s, v12.4s
+    {Form::Vunary, 3, 0, 1, 0, 255, 255, 0, 0, 0, 4, {0x20, 0xf8, 0xe0, 0x4e}},  // fabs v0.2d, v1.2d
+    {Form::Vunary, 3, 30, 29, 0, 255, 255, 0, 0, 0, 4, {0xbe, 0xfb, 0xe0, 0x4e}},  // fabs v30.2d, v29.2d
+    {Form::Vunary, 3, 17, 31, 0, 255, 255, 0, 0, 0, 4, {0xf1, 0xfb, 0xe0, 0x4e}},  // fabs v17.2d, v31.2d
+    {Form::Vunary, 3, 9, 12, 0, 255, 255, 0, 0, 0, 4, {0x89, 0xf9, 0xe0, 0x4e}},  // fabs v9.2d, v12.2d
+    {Form::Vunary, 4, 0, 1, 0, 255, 255, 0, 0, 0, 4, {0x20, 0xf8, 0xa1, 0x6e}},  // fsqrt v0.4s, v1.4s
+    {Form::Vunary, 4, 30, 29, 0, 255, 255, 0, 0, 0, 4, {0xbe, 0xfb, 0xa1, 0x6e}},  // fsqrt v30.4s, v29.4s
+    {Form::Vunary, 4, 17, 31, 0, 255, 255, 0, 0, 0, 4, {0xf1, 0xfb, 0xa1, 0x6e}},  // fsqrt v17.4s, v31.4s
+    {Form::Vunary, 4, 9, 12, 0, 255, 255, 0, 0, 0, 4, {0x89, 0xf9, 0xa1, 0x6e}},  // fsqrt v9.4s, v12.4s
+    {Form::Vunary, 5, 0, 1, 0, 255, 255, 0, 0, 0, 4, {0x20, 0xf8, 0xe1, 0x6e}},  // fsqrt v0.2d, v1.2d
+    {Form::Vunary, 5, 30, 29, 0, 255, 255, 0, 0, 0, 4, {0xbe, 0xfb, 0xe1, 0x6e}},  // fsqrt v30.2d, v29.2d
+    {Form::Vunary, 5, 17, 31, 0, 255, 255, 0, 0, 0, 4, {0xf1, 0xfb, 0xe1, 0x6e}},  // fsqrt v17.2d, v31.2d
+    {Form::Vunary, 5, 9, 12, 0, 255, 255, 0, 0, 0, 4, {0x89, 0xf9, 0xe1, 0x6e}},  // fsqrt v9.2d, v12.2d
+    {Form::Vunary, 6, 0, 1, 0, 255, 255, 0, 0, 0, 4, {0x20, 0x58, 0x20, 0x6e}},  // mvn v0.16b, v1.16b
+    {Form::Vunary, 6, 30, 29, 0, 255, 255, 0, 0, 0, 4, {0xbe, 0x5b, 0x20, 0x6e}},  // mvn v30.16b, v29.16b
+    {Form::Vunary, 6, 17, 31, 0, 255, 255, 0, 0, 0, 4, {0xf1, 0x5b, 0x20, 0x6e}},  // mvn v17.16b, v31.16b
+    {Form::Vunary, 6, 9, 12, 0, 255, 255, 0, 0, 0, 4, {0x89, 0x59, 0x20, 0x6e}},  // mvn v9.16b, v12.16b
+    {Form::Vunary, 7, 0, 1, 0, 255, 255, 0, 0, 0, 4, {0x20, 0xb8, 0xb1, 0x4e}},  // addv s0, v1.4s
+    {Form::Vunary, 7, 30, 29, 0, 255, 255, 0, 0, 0, 4, {0xbe, 0xbb, 0xb1, 0x4e}},  // addv s30, v29.4s
+    {Form::Vunary, 7, 17, 31, 0, 255, 255, 0, 0, 0, 4, {0xf1, 0xbb, 0xb1, 0x4e}},  // addv s17, v31.4s
+    {Form::Vunary, 7, 9, 12, 0, 255, 255, 0, 0, 0, 4, {0x89, 0xb9, 0xb1, 0x4e}},  // addv s9, v12.4s
+    {Form::Vunary, 8, 0, 1, 0, 255, 255, 0, 0, 0, 4, {0x20, 0xb8, 0xf1, 0x5e}},  // addp d0, v1.2d
+    {Form::Vunary, 8, 30, 29, 0, 255, 255, 0, 0, 0, 4, {0xbe, 0xbb, 0xf1, 0x5e}},  // addp d30, v29.2d
+    {Form::Vunary, 8, 17, 31, 0, 255, 255, 0, 0, 0, 4, {0xf1, 0xbb, 0xf1, 0x5e}},  // addp d17, v31.2d
+    {Form::Vunary, 8, 9, 12, 0, 255, 255, 0, 0, 0, 4, {0x89, 0xb9, 0xf1, 0x5e}},  // addp d9, v12.2d
+    {Form::Vunary, 9, 0, 1, 0, 255, 255, 0, 0, 0, 4, {0x20, 0xa4, 0x08, 0x2f}},  // uxtl v0.8h, v1.8b
+    {Form::Vunary, 9, 30, 29, 0, 255, 255, 0, 0, 0, 4, {0xbe, 0xa7, 0x08, 0x2f}},  // uxtl v30.8h, v29.8b
+    {Form::Vunary, 9, 17, 31, 0, 255, 255, 0, 0, 0, 4, {0xf1, 0xa7, 0x08, 0x2f}},  // uxtl v17.8h, v31.8b
+    {Form::Vunary, 9, 9, 12, 0, 255, 255, 0, 0, 0, 4, {0x89, 0xa5, 0x08, 0x2f}},  // uxtl v9.8h, v12.8b
+    {Form::Vunary, 10, 0, 1, 0, 255, 255, 0, 0, 0, 4, {0x20, 0xa4, 0x10, 0x2f}},  // uxtl v0.4s, v1.4h
+    {Form::Vunary, 10, 30, 29, 0, 255, 255, 0, 0, 0, 4, {0xbe, 0xa7, 0x10, 0x2f}},  // uxtl v30.4s, v29.4h
+    {Form::Vunary, 10, 17, 31, 0, 255, 255, 0, 0, 0, 4, {0xf1, 0xa7, 0x10, 0x2f}},  // uxtl v17.4s, v31.4h
+    {Form::Vunary, 10, 9, 12, 0, 255, 255, 0, 0, 0, 4, {0x89, 0xa5, 0x10, 0x2f}},  // uxtl v9.4s, v12.4h
+    {Form::Vunary, 11, 0, 1, 0, 255, 255, 0, 0, 0, 4, {0x20, 0xa4, 0x20, 0x2f}},  // uxtl v0.2d, v1.2s
+    {Form::Vunary, 11, 30, 29, 0, 255, 255, 0, 0, 0, 4, {0xbe, 0xa7, 0x20, 0x2f}},  // uxtl v30.2d, v29.2s
+    {Form::Vunary, 11, 17, 31, 0, 255, 255, 0, 0, 0, 4, {0xf1, 0xa7, 0x20, 0x2f}},  // uxtl v17.2d, v31.2s
+    {Form::Vunary, 11, 9, 12, 0, 255, 255, 0, 0, 0, 4, {0x89, 0xa5, 0x20, 0x2f}},  // uxtl v9.2d, v12.2s
+    {Form::Vunary, 12, 0, 1, 0, 255, 255, 0, 0, 0, 4, {0x20, 0x28, 0xa1, 0x0e}},  // xtn v0.2s, v1.2d
+    {Form::Vunary, 12, 30, 29, 0, 255, 255, 0, 0, 0, 4, {0xbe, 0x2b, 0xa1, 0x0e}},  // xtn v30.2s, v29.2d
+    {Form::Vunary, 12, 17, 31, 0, 255, 255, 0, 0, 0, 4, {0xf1, 0x2b, 0xa1, 0x0e}},  // xtn v17.2s, v31.2d
+    {Form::Vunary, 12, 9, 12, 0, 255, 255, 0, 0, 0, 4, {0x89, 0x29, 0xa1, 0x0e}},  // xtn v9.2s, v12.2d
+    {Form::Vunary, 13, 0, 1, 0, 255, 255, 0, 0, 0, 4, {0x20, 0x28, 0x61, 0x0e}},  // xtn v0.4h, v1.4s
+    {Form::Vunary, 13, 30, 29, 0, 255, 255, 0, 0, 0, 4, {0xbe, 0x2b, 0x61, 0x0e}},  // xtn v30.4h, v29.4s
+    {Form::Vunary, 13, 17, 31, 0, 255, 255, 0, 0, 0, 4, {0xf1, 0x2b, 0x61, 0x0e}},  // xtn v17.4h, v31.4s
+    {Form::Vunary, 13, 9, 12, 0, 255, 255, 0, 0, 0, 4, {0x89, 0x29, 0x61, 0x0e}},  // xtn v9.4h, v12.4s
+    {Form::Vunary, 14, 0, 1, 0, 255, 255, 0, 0, 0, 4, {0x20, 0x28, 0x21, 0x0e}},  // xtn v0.8b, v1.8h
+    {Form::Vunary, 14, 30, 29, 0, 255, 255, 0, 0, 0, 4, {0xbe, 0x2b, 0x21, 0x0e}},  // xtn v30.8b, v29.8h
+    {Form::Vunary, 14, 17, 31, 0, 255, 255, 0, 0, 0, 4, {0xf1, 0x2b, 0x21, 0x0e}},  // xtn v17.8b, v31.8h
+    {Form::Vunary, 14, 9, 12, 0, 255, 255, 0, 0, 0, 4, {0x89, 0x29, 0x21, 0x0e}},  // xtn v9.8b, v12.8h
+    {Form::Vunary, 15, 0, 1, 0, 255, 255, 0, 0, 0, 4, {0x20, 0x04, 0x09, 0x2f}},  // ushr v0.8b, v1.8b, #7
+    {Form::Vunary, 15, 30, 29, 0, 255, 255, 0, 0, 0, 4, {0xbe, 0x07, 0x09, 0x2f}},  // ushr v30.8b, v29.8b, #7
+    {Form::Vunary, 15, 17, 31, 0, 255, 255, 0, 0, 0, 4, {0xf1, 0x07, 0x09, 0x2f}},  // ushr v17.8b, v31.8b, #7
+    {Form::Vunary, 15, 9, 12, 0, 255, 255, 0, 0, 0, 4, {0x89, 0x05, 0x09, 0x2f}},  // ushr v9.8b, v12.8b, #7
+    {Form::DupS, 0, 0, 1, 0, 255, 255, 0, 0, 0, 4, {0x20, 0x04, 0x04, 0x4e}},  // dup v0.4s, v1.s[0]
+    {Form::DupS, 0, 0, 1, 0, 255, 255, 0, 0, 1, 4, {0x20, 0x04, 0x0c, 0x4e}},  // dup v0.4s, v1.s[1]
+    {Form::DupS, 0, 0, 1, 0, 255, 255, 0, 0, 2, 4, {0x20, 0x04, 0x14, 0x4e}},  // dup v0.4s, v1.s[2]
+    {Form::DupS, 0, 0, 1, 0, 255, 255, 0, 0, 3, 4, {0x20, 0x04, 0x1c, 0x4e}},  // dup v0.4s, v1.s[3]
+    {Form::DupD, 0, 0, 1, 0, 255, 255, 0, 0, 0, 4, {0x20, 0x04, 0x08, 0x4e}},  // dup v0.2d, v1.d[0]
+    {Form::DupD, 0, 0, 1, 0, 255, 255, 0, 0, 1, 4, {0x20, 0x04, 0x18, 0x4e}},  // dup v0.2d, v1.d[1]
+    {Form::DupS, 0, 30, 29, 0, 255, 255, 0, 0, 0, 4, {0xbe, 0x07, 0x04, 0x4e}},  // dup v30.4s, v29.s[0]
+    {Form::DupS, 0, 30, 29, 0, 255, 255, 0, 0, 1, 4, {0xbe, 0x07, 0x0c, 0x4e}},  // dup v30.4s, v29.s[1]
+    {Form::DupS, 0, 30, 29, 0, 255, 255, 0, 0, 2, 4, {0xbe, 0x07, 0x14, 0x4e}},  // dup v30.4s, v29.s[2]
+    {Form::DupS, 0, 30, 29, 0, 255, 255, 0, 0, 3, 4, {0xbe, 0x07, 0x1c, 0x4e}},  // dup v30.4s, v29.s[3]
+    {Form::DupD, 0, 30, 29, 0, 255, 255, 0, 0, 0, 4, {0xbe, 0x07, 0x08, 0x4e}},  // dup v30.2d, v29.d[0]
+    {Form::DupD, 0, 30, 29, 0, 255, 255, 0, 0, 1, 4, {0xbe, 0x07, 0x18, 0x4e}},  // dup v30.2d, v29.d[1]
+    {Form::DupS, 0, 17, 31, 0, 255, 255, 0, 0, 0, 4, {0xf1, 0x07, 0x04, 0x4e}},  // dup v17.4s, v31.s[0]
+    {Form::DupS, 0, 17, 31, 0, 255, 255, 0, 0, 1, 4, {0xf1, 0x07, 0x0c, 0x4e}},  // dup v17.4s, v31.s[1]
+    {Form::DupS, 0, 17, 31, 0, 255, 255, 0, 0, 2, 4, {0xf1, 0x07, 0x14, 0x4e}},  // dup v17.4s, v31.s[2]
+    {Form::DupS, 0, 17, 31, 0, 255, 255, 0, 0, 3, 4, {0xf1, 0x07, 0x1c, 0x4e}},  // dup v17.4s, v31.s[3]
+    {Form::DupD, 0, 17, 31, 0, 255, 255, 0, 0, 0, 4, {0xf1, 0x07, 0x08, 0x4e}},  // dup v17.2d, v31.d[0]
+    {Form::DupD, 0, 17, 31, 0, 255, 255, 0, 0, 1, 4, {0xf1, 0x07, 0x18, 0x4e}},  // dup v17.2d, v31.d[1]
+    {Form::DupS, 0, 9, 12, 0, 255, 255, 0, 0, 0, 4, {0x89, 0x05, 0x04, 0x4e}},  // dup v9.4s, v12.s[0]
+    {Form::DupS, 0, 9, 12, 0, 255, 255, 0, 0, 1, 4, {0x89, 0x05, 0x0c, 0x4e}},  // dup v9.4s, v12.s[1]
+    {Form::DupS, 0, 9, 12, 0, 255, 255, 0, 0, 2, 4, {0x89, 0x05, 0x14, 0x4e}},  // dup v9.4s, v12.s[2]
+    {Form::DupS, 0, 9, 12, 0, 255, 255, 0, 0, 3, 4, {0x89, 0x05, 0x1c, 0x4e}},  // dup v9.4s, v12.s[3]
+    {Form::DupD, 0, 9, 12, 0, 255, 255, 0, 0, 0, 4, {0x89, 0x05, 0x08, 0x4e}},  // dup v9.2d, v12.d[0]
+    {Form::DupD, 0, 9, 12, 0, 255, 255, 0, 0, 1, 4, {0x89, 0x05, 0x18, 0x4e}},  // dup v9.2d, v12.d[1]
+    {Form::LoadPairQ, 0, 0, 1, 0, 2, 255, 0, 16, 0, 4, {0x40, 0x84, 0x40, 0xad}},  // ldp q0, q1, [x2, #16]
+    {Form::StorePairQ, 0, 0, 1, 0, 2, 255, 0, 16, 0, 4, {0x40, 0x84, 0x00, 0xad}},  // stp q0, q1, [x2, #16]
+    {Form::LoadPairQ, 0, 29, 30, 0, 2, 255, 0, 16, 0, 4, {0x5d, 0xf8, 0x40, 0xad}},  // ldp q29, q30, [x2, #16]
+    {Form::StorePairQ, 0, 29, 30, 0, 2, 255, 0, 16, 0, 4, {0x5d, 0xf8, 0x00, 0xad}},  // stp q29, q30, [x2, #16]
+    {Form::LoadPairQ, 0, 19, 31, 0, 2, 255, 0, 16, 0, 4, {0x53, 0xfc, 0x40, 0xad}},  // ldp q19, q31, [x2, #16]
+    {Form::StorePairQ, 0, 19, 31, 0, 2, 255, 0, 16, 0, 4, {0x53, 0xfc, 0x00, 0xad}},  // stp q19, q31, [x2, #16]
+    {Form::LoadPairQ, 0, 0, 1, 0, 31, 255, 0, -1024, 0, 4, {0xe0, 0x07, 0x60, 0xad}},  // ldp q0, q1, [sp, #-1024]
+    {Form::StorePairQ, 0, 0, 1, 0, 31, 255, 0, -1024, 0, 4, {0xe0, 0x07, 0x20, 0xad}},  // stp q0, q1, [sp, #-1024]
+    {Form::LoadPairQ, 0, 29, 30, 0, 31, 255, 0, -1024, 0, 4, {0xfd, 0x7b, 0x60, 0xad}},  // ldp q29, q30, [sp, #-1024]
+    {Form::StorePairQ, 0, 29, 30, 0, 31, 255, 0, -1024, 0, 4, {0xfd, 0x7b, 0x20, 0xad}},  // stp q29, q30, [sp, #-1024]
+    {Form::LoadPairQ, 0, 19, 31, 0, 31, 255, 0, -1024, 0, 4, {0xf3, 0x7f, 0x60, 0xad}},  // ldp q19, q31, [sp, #-1024]
+    {Form::StorePairQ, 0, 19, 31, 0, 31, 255, 0, -1024, 0, 4, {0xf3, 0x7f, 0x20, 0xad}},  // stp q19, q31, [sp, #-1024]
+    {Form::LoadPairQ, 0, 0, 1, 0, 28, 255, 0, 1008, 0, 4, {0x80, 0x87, 0x5f, 0xad}},  // ldp q0, q1, [x28, #1008]
+    {Form::StorePairQ, 0, 0, 1, 0, 28, 255, 0, 1008, 0, 4, {0x80, 0x87, 0x1f, 0xad}},  // stp q0, q1, [x28, #1008]
+    {Form::LoadPairQ, 0, 29, 30, 0, 28, 255, 0, 1008, 0, 4, {0x9d, 0xfb, 0x5f, 0xad}},  // ldp q29, q30, [x28, #1008]
+    {Form::StorePairQ, 0, 29, 30, 0, 28, 255, 0, 1008, 0, 4, {0x9d, 0xfb, 0x1f, 0xad}},  // stp q29, q30, [x28, #1008]
+    {Form::LoadPairQ, 0, 19, 31, 0, 28, 255, 0, 1008, 0, 4, {0x93, 0xff, 0x5f, 0xad}},  // ldp q19, q31, [x28, #1008]
+    {Form::StorePairQ, 0, 19, 31, 0, 28, 255, 0, 1008, 0, 4, {0x93, 0xff, 0x1f, 0xad}},  // stp q19, q31, [x28, #1008]
+    {Form::LoadPairQ, 0, 0, 1, 0, 9, 255, 0, 0, 0, 4, {0x20, 0x05, 0x40, 0xad}},  // ldp q0, q1, [x9]
+    {Form::StorePairQ, 0, 0, 1, 0, 9, 255, 0, 0, 0, 4, {0x20, 0x05, 0x00, 0xad}},  // stp q0, q1, [x9]
+    {Form::LoadPairQ, 0, 29, 30, 0, 9, 255, 0, 0, 0, 4, {0x3d, 0x79, 0x40, 0xad}},  // ldp q29, q30, [x9]
+    {Form::StorePairQ, 0, 29, 30, 0, 9, 255, 0, 0, 0, 4, {0x3d, 0x79, 0x00, 0xad}},  // stp q29, q30, [x9]
+    {Form::LoadPairQ, 0, 19, 31, 0, 9, 255, 0, 0, 0, 4, {0x33, 0x7d, 0x40, 0xad}},  // ldp q19, q31, [x9]
+    {Form::StorePairQ, 0, 19, 31, 0, 9, 255, 0, 0, 0, 4, {0x33, 0x7d, 0x00, 0xad}},  // stp q19, q31, [x9]
     {Form::B, 0, 0, 0, 0, 255, 255, 0, 0, 0, 4, {0x00, 0x00, 0x00, 0x14}},  // b .
     {Form::Nop, 0, 0, 0, 0, 255, 255, 0, 0, 0, 4, {0x1f, 0x20, 0x03, 0xd5}},  // nop
     {Form::Isb, 0, 0, 0, 0, 255, 255, 0, 0, 0, 4, {0xdf, 0x3f, 0x03, 0xd5}},  // isb

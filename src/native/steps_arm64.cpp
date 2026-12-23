@@ -691,17 +691,19 @@ STEP(chklist) {
     return true;
 }
 STEP(homesi) {
-    e.store(ctxAt(e, p, offsetof(RegionContext, homes) + static_cast<size_t>(st.slot) * 8), I(st, 0));
+    e.store(ctxAt(e, p, offsetof(RegionContext, homes) + static_cast<size_t>(st.slot) * 16), I(st, 0));
     return true;
 }
 STEP(homeli) {
-    e.load(I(st, 0), ctxAt(e, p, offsetof(RegionContext, homes) + static_cast<size_t>(st.slot) * 8));
+    e.load(I(st, 0), ctxAt(e, p, offsetof(RegionContext, homes) + static_cast<size_t>(st.slot) * 16));
     return true;
 }
 // Cell ww_slot = cell ww_slot2 (the SSA tier's move from one cell to another), through kF2 as copyslot.
 STEP(homecopy) {
-    e.loadD(kF2, ctxAt(e, p, offsetof(RegionContext, homes) + static_cast<size_t>(st.slot2) * 8));
-    e.storeD(ctxAt(e, p, offsetof(RegionContext, homes) + static_cast<size_t>(st.slot) * 8), kF2);
+    for (size_t k = 0; k < 16; k += 8) {
+        e.load(kScratch, ctxAt(e, p, offsetof(RegionContext, homes) + static_cast<size_t>(st.slot2) * 16 + k));
+        e.store(ctxAt(e, p, offsetof(RegionContext, homes) + static_cast<size_t>(st.slot) * 16 + k), kScratch);
+    }
     return true;
 }
 // A call from native code to native code (emitter plan part 6), as steps_x64.cpp's ncall: the same
@@ -1639,7 +1641,7 @@ STEP(mulfkr) { (void)p; return floatBinKr<Enc::Fmul>(e, st); }
 STEP(divfkr) { (void)p; return floatBinKr<Enc::Fdiv>(e, st); }
 STEP(movf) {
     (void)p;
-    if (st.regs[0] != st.regs[1]) e.fmov(F(st, 0), F(st, 1));
+    if (st.regs[0] != st.regs[1]) e.movV(F(st, 0), F(st, 1));
     return true;
 }
 STEP(negf) { (void)p; e.funary(Enc::Fneg, F(st, 0), F(st, 1)); return true; }
@@ -1763,11 +1765,11 @@ STEP(jgtfk) { (void)p; return jumpFK<FCmp::Gt, true>(e, st); }
 STEP(jlefk) { (void)p; return jumpFK<FCmp::Le, true>(e, st); }
 
 STEP(homesf) {
-    e.storeD(ctxAt(e, p, offsetof(RegionContext, homes) + static_cast<size_t>(st.slot) * 8), F(st, 0));
+    e.storeQ(ctxAt(e, p, offsetof(RegionContext, homes) + static_cast<size_t>(st.slot) * 16, 16), F(st, 0));  // (whole: it may be a Float4's four)
     return true;
 }
 STEP(homelf) {
-    e.loadD(F(st, 0), ctxAt(e, p, offsetof(RegionContext, homes) + static_cast<size_t>(st.slot) * 8));
+    e.loadQ(F(st, 0), ctxAt(e, p, offsetof(RegionContext, homes) + static_cast<size_t>(st.slot) * 16, 16));
     return true;
 }
 STEP(ctxsf) {
@@ -1942,7 +1944,23 @@ STEP(hidxow) {
     e.bind(done);
     return true;
 }
+// x16 = how many items the List<float32> looked at once as ww_slot has; leaving where it is none, or may not be changed where `change`.
+void heldFloat32s(Encoder& e, const Step& st, const EmitPlace& p, bool change) {
+    e.load(kScratch, heldWord(e, p, st, 3));
+    e.logicImm(Enc::And, kScratch2, kScratch, change ? 0xFF : 0x7F);
+    e.addImm(Enc::Subs, zr, kScratch2, Lay::kHeldNarrow + Lay::kNarrowFloat32 + (change ? 0x80 : 0));
+    e.jump(NE, exit());
+    e.shiftImm(Enc::Lsr, kScratch, kScratch, 8);
+}
 STEP(hchkat) {
+    if (st.slot2 > 2) {  // (a List<float32>'s: 3 how many may be read, 4 changed)
+        heldFloat32s(e, st, p, st.slot2 == 4);
+        Reg index = I(st, 0);
+        if (st.ki != 0) addK(e, index = kScratch2, I(st, 0), st.ki);
+        e.cmp(index, kScratch);
+        e.jump(HS, exit());
+        return true;
+    }
     checkPast(e, st, p, I(st, 0), static_cast<int>(st.slot2));
     return true;
 }
@@ -3293,7 +3311,7 @@ STEP(ret) {
 // The registers laid in the context that the step's function reads or may change: those its name
 // gives (its operands and answers, each of the three taken as an int's and a float's) and those
 // the platform's calls do not keep (AAPCS64: x0 to x15 and the floats' but for d8 to d15's low
-// halves); the step's function called with the frame and its constants (kept after the region's
+// halves), and all the floats' where one may hold a Float4; the step's function called with the frame and its constants (kept after the region's
 // code); those registers read back; then on where the function says: 1 to the step's jump, 2 out,
 // else the next step.
 void callStep(Encoder& e, const Step& st, const EmitPlace& p) {
@@ -3301,7 +3319,7 @@ void callStep(Encoder& e, const Step& st, const EmitPlace& p) {
     const int64_t fAt = static_cast<int64_t>(offsetof(StepRegisters, f));
     auto named = [&](int k) { return st.regs[0] == k || st.regs[1] == k || st.regs[2] == k; };
     auto layI = [&](int k) { return named(k) || k >= kKeptInts; };
-    auto layF = [&](int k) { return named(k) || k >= kKeptFloats; };
+    auto layF = [&](int k) { return named(k) || k >= kKeptFloats || p.wide; };
     auto each = [&](bool store) {
         addressOf(e, kAddr, kBase, regs);
         for (int k = 0; k < kIntRegisterCount; k++) {
@@ -3318,15 +3336,22 @@ void callStep(Encoder& e, const Step& st, const EmitPlace& p) {
         }
         for (int k = 0; k < kFloatRegisterCount; k++) {
             if (!layF(k)) continue;
-            const int32_t o = static_cast<int32_t>(fAt + 8 * k);
+            const int32_t o = static_cast<int32_t>(fAt + 16 * k);
             if (k + 1 < kFloatRegisterCount && layF(k + 1)) {
-                if (store) e.storePairD(at(kAddr, o), fv(k), fv(k + 1));
-                else e.loadPairD(fv(k), fv(k + 1), at(kAddr, o));
-                k++;
-            } else if (store) {
-                e.storeD(at(kAddr, o), fv(k));
+                if (p.wide) {
+                    if (store) e.storePairQ(at(kAddr, o), fv(k), fv(k + 1));
+                    else e.loadPairQ(fv(k), fv(k + 1), at(kAddr, o));
+                    k++;
+                    continue;
+                }
+            }
+            // (Eight bytes of each where none may be a Float4's: as x86-64's, no sixteen read where the function wrote eight.)
+            if (p.wide) {
+                if (store) e.storeQ(at(kAddr, o), fv(k));
+                else e.loadQ(fv(k), at(kAddr, o));
             } else {
-                e.loadD(fv(k), at(kAddr, o));
+                if (store) e.storeD(at(kAddr, o), fv(k));
+                else e.loadD(fv(k), at(kAddr, o));
             }
         }
     };
@@ -3358,6 +3383,8 @@ STEP(called) {
     return true;
 }
 
+#include "wide_arm64.inc"
+
 #undef STEP
 
 struct Family {
@@ -3366,49 +3393,55 @@ struct Family {
 };
 // In name order, for the binary search (each family's registers are its C++ step's: steps.cpp).
 constexpr Family kFamilies[] = {
-    {"absf", absf}, {"absi", absi}, {"addf", addf}, {"addfk", addfk}, {"addfkr", addfkr}, {"addi", addi},
-    {"addik", addik}, {"addikr", addikr}, {"addwi", addwi}, {"addwik", addwik}, {"andi", andi}, {"andik", andik},
-    {"boxb", boxb}, {"boxc", boxc}, {"boxf", boxf}, {"boxi", boxi}, {"boxs", boxs}, {"ceili", ceili}, {"cellc", cellc}, {"cellk", cellk}, {"cellv", cellv}, {"chkbyk", chkbyk}, {"chkbyte", chkbyte},
-    {"chkdivi", chkdivi}, {"chkf", chkf}, {"chkgek", chkgek}, {"chki", chki}, {"chkint", chkint}, {"chkle", chkle}, {"chklist", chklist}, {"chkshift", chkshift},
-    {"clsflag", clsflag}, {"clsis", clsis}, {"cmpstr", cmpstr}, {"cmpstrk", cmpstrk}, {"copyslot", copyslot}, {"count", count}, {"ctxk", ctxk}, {"ctxlf", ctxlf}, {"ctxli", ctxli},
-    {"ctxsf", ctxsf}, {"ctxsi", ctxsi}, {"cvtfi", cvtfi}, {"cvtif", cvtif}, {"deci", deci}, {"divf", divf},
-    {"divfk", divfk}, {"divfkr", divfkr}, {"divi", divi}, {"divik", divik}, {"eqchk", eqchk}, {"eqff", eqff}, {"eqfk", eqfk},
-    {"eqii", eqii}, {"eqik", eqik}, {"fitsv", fitsv}, {"floori", floori}, {"geff", geff}, {"gefk", gefk}, {"geii", geii},
-    {"geik", geik}, {"getg", getg}, {"getpf", getpf}, {"getpi", getpi}, {"getpv", getpv}, {"getuv", getuv}, {"gtff", gtff},
-    {"gtfk", gtfk}, {"gtii", gtii}, {"gtik", gtik}, {"hashstr", hashstr}, {"hchkat", hchkat}, {"hgetpf", hgetpf}, {"hgetpi", hgetpi},
-    {"hgetpv", hgetpv}, {"hidxbool", hidxbool}, {"hidxf", hidxf}, {"hidxfk", hidxfk}, {"hidxn16s", hidxn16s}, {"hidxn16u", hidxn16u}, {"hidxn32f", hidxn32f},
-    {"hidxn32s", hidxn32s}, {"hidxn32u", hidxn32u}, {"hidxnk16s", hidxnk16s}, {"hidxnk16u", hidxnk16u}, {"hidxnk32f", hidxnk32f}, {"hidxnk32s", hidxnk32s}, {"hidxnk32u", hidxnk32u},
-    {"hidxof", hidxof}, {"hidxow", hidxow}, {"hidxp2h", hidxp2h}, {"hidxp2i", hidxp2i}, {"hidxp2w", hidxp2w}, {"hidxpb", hidxpb}, {"hidxpf", hidxpf},
-    {"hidxpi", hidxpi}, {"hidxps", hidxps}, {"hidxv", hidxv}, {"hidxw", hidxw}, {"hidxwk", hidxwk}, {"hiref", hiref}, {"homecopy", homecopy},
+    {"absf", absf}, {"absi", absi}, {"addf", addf}, {"addfk", addfk}, {"addfkr", addfkr}, {"addi", addi}, {"addik", addik}, {"addikr", addikr},
+    {"addwi", addwi}, {"addwik", addwik}, {"andi", andi}, {"andik", andik}, {"boxb", boxb}, {"boxc", boxc}, {"boxf", boxf}, {"boxi", boxi},
+    {"boxm", boxm}, {"boxn", boxn}, {"boxq", boxq}, {"boxs", boxs}, {"ceili", ceili}, {"cellc", cellc}, {"cellk", cellk}, {"cellv", cellv},
+    {"chkbyk", chkbyk}, {"chkbyte", chkbyte}, {"chkdivi", chkdivi}, {"chkf", chkf}, {"chkgek", chkgek}, {"chki", chki}, {"chkint", chkint},
+    {"chkle", chkle}, {"chklist", chklist}, {"chkshift", chkshift}, {"clsflag", clsflag}, {"clsis", clsis}, {"cmpstr", cmpstr}, {"cmpstrk", cmpstrk},
+    {"copyslot", copyslot}, {"count", count}, {"ctxk", ctxk}, {"ctxlf", ctxlf}, {"ctxli", ctxli}, {"ctxsf", ctxsf}, {"ctxsi", ctxsi},
+    {"cvtfi", cvtfi}, {"cvtif", cvtif}, {"deci", deci}, {"divf", divf}, {"divfk", divfk}, {"divfkr", divfkr}, {"divi", divi}, {"divik", divik},
+    {"dstm", dstm}, {"dstn", dstn}, {"dstq", dstq}, {"eqchk", eqchk}, {"eqff", eqff}, {"eqfk", eqfk}, {"eqii", eqii}, {"eqik", eqik},
+    {"fitsv", fitsv}, {"floori", floori}, {"geff", geff}, {"gefk", gefk}, {"geii", geii}, {"geik", geik}, {"getg", getg}, {"getpf", getpf},
+    {"getpi", getpi}, {"getpv", getpv}, {"getuv", getuv}, {"gtff", gtff}, {"gtfk", gtfk}, {"gtii", gtii}, {"gtik", gtik}, {"hashstr", hashstr},
+    {"hchkat", hchkat}, {"hgetpf", hgetpf}, {"hgetpi", hgetpi}, {"hgetpv", hgetpv}, {"hidxbool", hidxbool}, {"hidxf", hidxf}, {"hidxfk", hidxfk},
+    {"hidxn16s", hidxn16s}, {"hidxn16u", hidxn16u}, {"hidxn32f", hidxn32f}, {"hidxn32s", hidxn32s}, {"hidxn32u", hidxn32u}, {"hidxnk16s", hidxnk16s},
+    {"hidxnk16u", hidxnk16u}, {"hidxnk32f", hidxnk32f}, {"hidxnk32s", hidxnk32s}, {"hidxnk32u", hidxnk32u}, {"hidxof", hidxof}, {"hidxow", hidxow},
+    {"hidxp2h", hidxp2h}, {"hidxp2i", hidxp2i}, {"hidxp2w", hidxp2w}, {"hidxpb", hidxpb}, {"hidxpf", hidxpf}, {"hidxpi", hidxpi}, {"hidxps", hidxps},
+    {"hidxv", hidxv}, {"hidxv2", hidxv2}, {"hidxv4", hidxv4}, {"hidxw", hidxw}, {"hidxwk", hidxwk}, {"hiref", hiref}, {"homecopy", homecopy},
     {"homelf", homelf}, {"homeli", homeli}, {"homesf", homesf}, {"homesi", homesi}, {"hpushf", hpushf}, {"hpushi", hpushi}, {"hpushn32f", hpushn32f},
-    {"hsetbool", hsetbool}, {"hsetf", hsetf}, {"hsetn32f", hsetn32f}, {"hsetnb16s", hsetnb16s}, {"hsetnb16u", hsetnb16u}, {"hsetnb32s", hsetnb32s}, {"hsetnb32u", hsetnb32u},
-    {"hsetni16s", hsetni16s}, {"hsetni16u", hsetni16u}, {"hsetni32s", hsetni32s}, {"hsetni32u", hsetni32u}, {"hsetof", hsetof}, {"hsetwb", hsetwb}, {"hsetwi", hsetwi},
-    {"hsizew", hsizew}, {"hvalpb", hvalpb}, {"hvalpf", hvalpf}, {"hvalph", hvalph}, {"hvalpi", hvalpi}, {"hvalps", hvalps}, {"hvalpw", hvalpw},
-    {"idxf", idxf},
-    {"idxfk", idxfk}, {"idxw", idxw}, {"idxwk", idxwk}, {"inci", inci}, {"inl", inl}, {"inroom", inroom}, {"isent", isent}, {"isnull", isnull}, {"iterf", iterf},
-    {"iteri", iteri}, {"iterv", iterv}, {"jeqii", jeqii}, {"jeqik", jeqik}, {"jfalse", jfalse}, {"jgeii", jgeii},
-    {"jgtfk", jgtfk}, {"jlefk", jlefk}, {"jneii", jneii}, {"jneqff", jneqff}, {"jneqfk", jneqfk}, {"jneqii", jneqii},
-    {"jneqik", jneqik}, {"jngeff", jngeff}, {"jngefk", jngefk}, {"jngeii", jngeii}, {"jngeik", jngeik}, {"jngtff", jngtff},
-    {"jngtfk", jngtfk}, {"jngtii", jngtii}, {"jngtik", jngtik}, {"jninst", jninst}, {"jnleff", jnleff}, {"jnlefk", jnlefk}, {"jnleii", jnleii},
-    {"jnleik", jnleik}, {"jnltff", jnltff}, {"jnltfk", jnltfk}, {"jnltii", jnltii}, {"jnltik", jnltik}, {"jnseen", jnseen}, {"jnval", jnval}, {"jtrue", jtrue},
-    {"jump", jump}, {"keepl", keepl}, {"leff", leff}, {"lefk", lefk}, {"leii", leii}, {"leik", leik},
-    {"loadf", loadf}, {"loadflag", loadflag}, {"loadi", loadi}, {"lookadd", lookadd}, {"lookf", lookf}, {"lookv", lookv}, {"lookw", lookw}, {"loopback", loopback},
-    {"loopbackc", loopbackc}, {"loopbackn", loopbackn}, {"loopeqii", loopeqii}, {"loopeqik", loopeqik}, {"loopgeii", loopgeii}, {"loopgeik", loopgeik},
-    {"loopgtii", loopgtii}, {"loopgtik", loopgtik}, {"loopleii", loopleii}, {"loopleik", loopleik}, {"loopltii", loopltii}, {"loopltik", loopltik},
-    {"loopneii", loopneii}, {"loopneik", loopneik}, {"ltff", ltff}, {"ltfk", ltfk}, {"ltii", ltii}, {"ltik", ltik}, {"lzcnti", lzcnti},
-    {"maxf", maxf}, {"maxi", maxi}, {"minf", minf}, {"mini", mini}, {"mkobjq", mkobjq}, {"modi", modi}, {"modik", modik},
-    {"movf", movf}, {"movi", movi}, {"mulf", mulf}, {"mulfk", mulfk}, {"mulfkr", mulfkr}, {"muli", muli},
-    {"mulik", mulik}, {"mulikr", mulikr}, {"ncall", ncall}, {"ncallv", ncallv}, {"negf", negf}, {"negi", negi}, {"nleft", nleft}, {"noflag", noflag}, {"notflag", notflag},
-    {"notnull", notnull}, {"nullslot", nullslot}, {"numf", numf}, {"objcls", objcls}, {"ori", ori}, {"orik", orik}, {"packb", packb},
-    {"poisonslot", poisonslot}, {"popcnti", popcnti}, {"pushf", pushf}, {"pushi", pushi}, {"pusho", pusho}, {"rcntae", rcntae}, {"rcntai", rcntai}, {"rcntde", rcntde},
-    {"rcntdi", rcntdi}, {"rdbw", rdbw}, {"ret", ret}, {"roundi", roundi}, {"safepoint", safepoint}, {"sameobj", sameobj}, {"setf", setf}, {"setfalse", setfalse},
-    {"setfk", setfk}, {"setik", setik}, {"setnull", setnull}, {"setobj", setobj}, {"setpf", setpf}, {"setpi", setpi}, {"setraw", setraw}, {"settrue", settrue},
-    {"setwb", setwb}, {"setwi", setwi}, {"shli", shli}, {"shlik", shlik}, {"shri", shri}, {"shrik", shrik},
-    {"sizew", sizew}, {"slotk", slotk}, {"sqrtf", sqrtf}, {"storeb", storeb}, {"storeby", storeby}, {"storef", storef}, {"storei", storei},
-    {"storew", storew}, {"subf", subf}, {"subfk", subfk}, {"subfkr", subfkr}, {"subi", subi}, {"subik", subik},
-    {"subikr", subikr}, {"tof32", tof32}, {"tzcnti", tzcnti}, {"ushr32", ushr32}, {"ushri", ushri}, {"ushrik", ushrik}, {"valpb", valpb}, {"valpf", valpf},
-    {"valph", valph}, {"valpi", valpi}, {"valps", valps}, {"valpw", valpw}, {"vcell", vcell}, {"waddi", waddi}, {"waddik", waddik}, {"wmuli", wmuli},
-    {"wmulik", wmulik}, {"wsubi", wsubi}, {"wsubik", wsubik}, {"xori", xori}, {"xorik", xorik},
+    {"hsetbool", hsetbool}, {"hsetf", hsetf}, {"hsetn32f", hsetn32f}, {"hsetnb16s", hsetnb16s}, {"hsetnb16u", hsetnb16u}, {"hsetnb32s", hsetnb32s},
+    {"hsetnb32u", hsetnb32u}, {"hsetni16s", hsetni16s}, {"hsetni16u", hsetni16u}, {"hsetni32s", hsetni32s}, {"hsetni32u", hsetni32u},
+    {"hsetof", hsetof}, {"hsetv2", hsetv2}, {"hsetv4", hsetv4}, {"hsetwb", hsetwb}, {"hsetwi", hsetwi}, {"hsizew", hsizew}, {"hvalpb", hvalpb},
+    {"hvalpf", hvalpf}, {"hvalph", hvalph}, {"hvalpi", hvalpi}, {"hvalps", hvalps}, {"hvalpw", hvalpw}, {"idxf", idxf}, {"idxfk", idxfk},
+    {"idxw", idxw}, {"idxwk", idxwk}, {"inci", inci}, {"inl", inl}, {"inroom", inroom}, {"isent", isent}, {"isnull", isnull}, {"iterf", iterf},
+    {"iteri", iteri}, {"iterv", iterv}, {"jeqii", jeqii}, {"jeqik", jeqik}, {"jfalse", jfalse}, {"jgeii", jgeii}, {"jgtfk", jgtfk}, {"jlefk", jlefk},
+    {"jneii", jneii}, {"jneqff", jneqff}, {"jneqfk", jneqfk}, {"jneqii", jneqii}, {"jneqik", jneqik}, {"jngeff", jngeff}, {"jngefk", jngefk},
+    {"jngeii", jngeii}, {"jngeik", jngeik}, {"jngtff", jngtff}, {"jngtfk", jngtfk}, {"jngtii", jngtii}, {"jngtik", jngtik}, {"jninst", jninst},
+    {"jnleff", jnleff}, {"jnlefk", jnlefk}, {"jnleii", jnleii}, {"jnleik", jnleik}, {"jnltff", jnltff}, {"jnltfk", jnltfk}, {"jnltii", jnltii},
+    {"jnltik", jnltik}, {"jnseen", jnseen}, {"jnval", jnval}, {"jtrue", jtrue}, {"jump", jump}, {"keepl", keepl}, {"leff", leff}, {"lefk", lefk},
+    {"leii", leii}, {"leik", leik}, {"loadf", loadf}, {"loadflag", loadflag}, {"loadi", loadi}, {"lookadd", lookadd}, {"lookf", lookf},
+    {"lookv", lookv}, {"lookw", lookw}, {"loopback", loopback}, {"loopbackc", loopbackc}, {"loopbackn", loopbackn}, {"loopeqii", loopeqii},
+    {"loopeqik", loopeqik}, {"loopgeii", loopgeii}, {"loopgeik", loopgeik}, {"loopgtii", loopgtii}, {"loopgtik", loopgtik}, {"loopleii", loopleii},
+    {"loopleik", loopleik}, {"loopltii", loopltii}, {"loopltik", loopltik}, {"loopneii", loopneii}, {"loopneik", loopneik}, {"ltff", ltff},
+    {"ltfk", ltfk}, {"ltii", ltii}, {"ltik", ltik}, {"lzcnti", lzcnti}, {"m2bits", m2bits}, {"m4bits", m4bits}, {"maxf", maxf}, {"maxi", maxi},
+    {"minf", minf}, {"mini", mini}, {"mkobjq", mkobjq}, {"modi", modi}, {"modik", modik}, {"movf", movf}, {"movi", movi}, {"mulf", mulf},
+    {"mulfk", mulfk}, {"mulfkr", mulfkr}, {"muli", muli}, {"mulik", mulik}, {"mulikr", mulikr}, {"ncall", ncall}, {"ncallv", ncallv}, {"negf", negf},
+    {"negi", negi}, {"nleft", nleft}, {"noflag", noflag}, {"notflag", notflag}, {"notnull", notnull}, {"nullslot", nullslot}, {"numf", numf},
+    {"objcls", objcls}, {"ori", ori}, {"orik", orik}, {"packb", packb}, {"poisonslot", poisonslot}, {"popcnti", popcnti}, {"pushf", pushf},
+    {"pushi", pushi}, {"pusho", pusho}, {"rcntae", rcntae}, {"rcntai", rcntai}, {"rcntde", rcntde}, {"rcntdi", rcntdi}, {"rdbw", rdbw}, {"ret", ret},
+    {"roundi", roundi}, {"safepoint", safepoint}, {"sameobj", sameobj}, {"setf", setf}, {"setfalse", setfalse}, {"setfk", setfk}, {"setik", setik},
+    {"setnull", setnull}, {"setobj", setobj}, {"setpf", setpf}, {"setpi", setpi}, {"setraw", setraw}, {"settrue", settrue}, {"setwb", setwb},
+    {"setwi", setwi}, {"shli", shli}, {"shlik", shlik}, {"shri", shri}, {"shrik", shrik}, {"sizew", sizew}, {"slotk", slotk}, {"sqrtf", sqrtf},
+    {"storeb", storeb}, {"storeby", storeby}, {"storef", storef}, {"storei", storei}, {"storew", storew}, {"subf", subf}, {"subfk", subfk},
+    {"subfkr", subfkr}, {"subi", subi}, {"subik", subik}, {"subikr", subikr}, {"tof32", tof32}, {"tzcnti", tzcnti}, {"ushr32", ushr32},
+    {"ushri", ushri}, {"ushrik", ushrik}, {"v2abs", v2abs}, {"v2add", v2add}, {"v2all", v2all}, {"v2div", v2div}, {"v2eq", v2eq}, {"v2lane", v2lane},
+    {"v2le", v2le}, {"v2lt", v2lt}, {"v2max", v2max}, {"v2min", v2min}, {"v2mul", v2mul}, {"v2neg", v2neg}, {"v2sqrt", v2sqrt}, {"v2sub", v2sub},
+    {"v2sum", v2sum}, {"v4abs", v4abs}, {"v4add", v4add}, {"v4all", v4all}, {"v4div", v4div}, {"v4eq", v4eq}, {"v4high", v4high}, {"v4lane", v4lane},
+    {"v4le", v4le}, {"v4low", v4low}, {"v4lt", v4lt}, {"v4max", v4max}, {"v4min", v4min}, {"v4mul", v4mul}, {"v4neg", v4neg}, {"v4of", v4of},
+    {"v4sqrt", v4sqrt}, {"v4sub", v4sub}, {"v4sum", v4sum}, {"valpb", valpb}, {"valpf", valpf}, {"valph", valph}, {"valpi", valpi}, {"valpm", valpm},
+    {"valpn", valpn}, {"valpq", valpq}, {"valps", valps}, {"valpw", valpw}, {"vand", vand}, {"vandn", vandn}, {"vcell", vcell}, {"vfirsts", vfirsts},
+    {"vlasts", vlasts}, {"vnot", vnot}, {"vor", vor}, {"waddi", waddi}, {"waddik", waddik}, {"wmuli", wmuli}, {"wmulik", wmulik}, {"wsubi", wsubi},
+    {"wsubik", wsubik}, {"xori", xori}, {"xorik", xorik},
 };
 
 }  // namespace

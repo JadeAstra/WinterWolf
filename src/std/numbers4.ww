@@ -1,0 +1,257 @@
+// ---- Several numbers worked on at once (0.9.50408) ----
+// Float4 is four float32s and Float2 two floats, each a value that every operation works on all at once: `a * b` is a.x * b.x,
+// a.y * b.y and so on. Native code keeps one in one register of the processor and makes each operation one instruction, so that a
+// loop that has the same to do for many numbers does four, or two, in the time of one. What compares gives a Mask4 or a Mask2, an
+// answer for each, and pick() takes each number from one of two by it: such code has no `if` in it.
+//
+//   val step = Float4.all(0.25)
+//   for (i in 0..<n / 4) {
+//     val at = Float4.read(xs, i * 4) + Float4.read(speeds, i * 4) * step
+//     at.above(edge).pick(edge, at).write(xs, i * 4)       // no further than the edge
+//   }
+//
+// The answers are the ones the numbers give one by one, a float32's rounded after each operation; so they are the same with native
+// code and without.
+
+// Four float32s, x, y, z and w.
+value Float4(val x : float32, val y : float32, val z : float32, val w : float32) {
+  static {
+    // Four numbers, ints or floats.
+    fun of(x : Number, y : Number, z : Number, w : Number) : Float4 => Float4(x.toFloat(), y.toFloat(), z.toFloat(), w.toFloat())
+    // The same number four times.
+    fun all(v : Number) : Float4 {
+      val f = v.toFloat()
+      return Float4(f, f, f, f)
+    }
+    // Four of a list's items, from `at` on.
+    fun read(from : view List<float32>, at : int) : Float4 => Float4(from[at], from[at + 1], from[at + 2], from[at + 3])
+    // The smaller of each two; b's where either is not a number, and of 0 and -0.
+    fun min(a : Float4, b : Float4) : Float4 => Float4(a.x < b.x ? a.x : b.x, a.y < b.y ? a.y : b.y, a.z < b.z ? a.z : b.z, a.w < b.w ? a.w : b.w)
+    // The larger of each two; b's where either is not a number, and of 0 and -0.
+    fun max(a : Float4, b : Float4) : Float4 => Float4(a.x > b.x ? a.x : b.x, a.y > b.y ? a.y : b.y, a.z > b.z ? a.z : b.z, a.w > b.w ? a.w : b.w)
+    // 0, four times.
+    val zero : Float4 = Float4(0.0, 0.0, 0.0, 0.0)
+    // 1, four times.
+    val one : Float4 = Float4(1.0, 1.0, 1.0, 1.0)
+  }
+
+  // The sums.
+  op +(o : Float4) : Float4 => Float4(x + o.x, y + o.y, z + o.z, w + o.w)
+  // The sums with one number.
+  op +(o : float) : Float4 => this + Float4.all(o)
+  // The sums with one int.
+  op +(o : int) : Float4 => this + Float4.all(o)
+  // The differences.
+  op -(o : Float4) : Float4 => Float4(x - o.x, y - o.y, z - o.z, w - o.w)
+  // The differences with one number.
+  op -(o : float) : Float4 => this - Float4.all(o)
+  // The differences with one int.
+  op -(o : int) : Float4 => this - Float4.all(o)
+  // The products.
+  op *(o : Float4) : Float4 => Float4(x * o.x, y * o.y, z * o.z, w * o.w)
+  // The products with one number.
+  op *(o : float) : Float4 => this * Float4.all(o)
+  // The products with one int.
+  op *(o : int) : Float4 => this * Float4.all(o)
+  // The quotients; by 0 an infinity, or not a number for 0 / 0.
+  op /(o : Float4) : Float4 => Float4(x / o.x, y / o.y, z / o.z, w / o.w)
+  // The quotients with one number.
+  op /(o : float) : Float4 => this / Float4.all(o)
+  // The quotients with one int.
+  op /(o : int) : Float4 => this / Float4.all(o)
+  // Each turned round.
+  op -() : Float4 => Float4(-x, -y, -z, -w)
+  // Each without its sign.
+  fun abs() : Float4 => Float4(Math.abs(x), Math.abs(y), Math.abs(z), Math.abs(w))
+  // Each one's square root; not a number for one below 0.
+  fun sqrt() : Float4 => Float4(Math.sqrt(x), Math.sqrt(y), Math.sqrt(z), Math.sqrt(w))
+
+  // Which are less than o's.
+  fun below(o : Float4) : Mask4 => Mask4(x < o.x, y < o.y, z < o.z, w < o.w)
+  // Which are less than o's or the same.
+  fun atMost(o : Float4) : Mask4 => Mask4(x <= o.x, y <= o.y, z <= o.z, w <= o.w)
+  // Which are more than o's.
+  fun above(o : Float4) : Mask4 => Mask4(x > o.x, y > o.y, z > o.z, w > o.w)
+  // Which are more than o's or the same.
+  fun atLeast(o : Float4) : Mask4 => Mask4(x >= o.x, y >= o.y, z >= o.z, w >= o.w)
+  // Which are the same. (`==` says whether all are.)
+  fun same(o : Float4) : Mask4 => Mask4(x == o.x, y == o.y, z == o.z, w == o.w)
+
+  // The first two of both, by turns: x, o.x, y, o.y. With high(), firsts() and lasts(), rows become columns: of a, b, c and d,
+  // `a.low(b).firsts(c.low(d))` is every x, `a.low(b).lasts(c.low(d))` every y, and with high() for low() every z and every w.
+  fun low(o : Float4) : Float4 => Float4(x, o.x, y, o.y)
+  // The last two of both, by turns: z, o.z, w, o.w.
+  fun high(o : Float4) : Float4 => Float4(z, o.z, w, o.w)
+  // The first two of each: x, y, o.x, o.y.
+  fun firsts(o : Float4) : Float4 => Float4(x, y, o.x, o.y)
+  // The last two of each: z, w, o.z, o.w.
+  fun lasts(o : Float4) : Float4 => Float4(z, w, o.z, o.w)
+
+  // All added up.
+  fun sum() : float => x + y + z + w
+  // Puts them in a list's items from `at` on: all, or none where they are not all in the list.
+  fun write(to : List<float32>, at : int) {
+    val first = to[at]  // (Asked first, so that nothing is written where it is not there.)
+    to[at + 3] = w
+    to[at + 2] = z
+    to[at + 1] = y
+    to[at] = x
+  }
+  // As text: "Float4(1.0, 2.0, 3.0, 4.0)".
+  override fun toString() : string => "Float4($x, $y, $z, $w)"
+}
+
+// Four answers, of Float4's comparisons.
+value Mask4(val x : bool, val y : bool, val z : bool, val w : bool) {
+  // Whether all are true.
+  val all : bool
+    get() => x and y and z and w
+  // Whether one or more is true.
+  val any : bool
+    get() => x or y or z or w
+  // Each of `yes` where true, of `no` where not.
+  fun pick(yes : Float4, no : Float4) : Float4 => Float4(x ? yes.x : no.x, y ? yes.y : no.y, z ? yes.z : no.z, w ? yes.w : no.w)
+  // Where both are true.
+  fun both(o : Mask4) : Mask4 => Mask4(x and o.x, y and o.y, z and o.z, w and o.w)
+  // Where either is true, or both.
+  fun either(o : Mask4) : Mask4 => Mask4(x or o.x, y or o.y, z or o.z, w or o.w)
+  // The other way round.
+  fun turned() : Mask4 => Mask4(!x, !y, !z, !w)
+  // As text: "Mask4(true, true, true, true)".
+  override fun toString() : string => "Mask4($x, $y, $z, $w)"
+}
+
+// A number and each of the four: the sums.
+op float.+(o : Float4) : Float4 => Float4.all(this) + o
+// A number and each of the four: the differences.
+op float.-(o : Float4) : Float4 => Float4.all(this) - o
+// A number and each of the four: the products.
+op float.*(o : Float4) : Float4 => Float4.all(this) * o
+// A number and each of the four: the quotients.
+op float./(o : Float4) : Float4 => Float4.all(this) / o
+// An int and each of the four: the sums.
+op int.+(o : Float4) : Float4 => Float4.all(this) + o
+// An int and each of the four: the differences.
+op int.-(o : Float4) : Float4 => Float4.all(this) - o
+// An int and each of the four: the products.
+op int.*(o : Float4) : Float4 => Float4.all(this) * o
+// An int and each of the four: the quotients.
+op int./(o : Float4) : Float4 => Float4.all(this) / o
+
+// Two floats, x and y.
+value Float2(val x : float, val y : float) {
+  static {
+    // Two numbers, ints or floats.
+    fun of(x : Number, y : Number) : Float2 => Float2(x.toFloat(), y.toFloat())
+    // The same number two times.
+    fun all(v : Number) : Float2 {
+      val f = v.toFloat()
+      return Float2(f, f)
+    }
+    // Two of a list's items, from `at` on.
+    fun read(from : view List<float>, at : int) : Float2 => Float2(from[at], from[at + 1])
+    // The smaller of each two; b's where either is not a number, and of 0 and -0.
+    fun min(a : Float2, b : Float2) : Float2 => Float2(a.x < b.x ? a.x : b.x, a.y < b.y ? a.y : b.y)
+    // The larger of each two; b's where either is not a number, and of 0 and -0.
+    fun max(a : Float2, b : Float2) : Float2 => Float2(a.x > b.x ? a.x : b.x, a.y > b.y ? a.y : b.y)
+    // 0, two times.
+    val zero : Float2 = Float2(0.0, 0.0)
+    // 1, two times.
+    val one : Float2 = Float2(1.0, 1.0)
+  }
+
+  // The sums.
+  op +(o : Float2) : Float2 => Float2(x + o.x, y + o.y)
+  // The sums with one number.
+  op +(o : float) : Float2 => this + Float2.all(o)
+  // The sums with one int.
+  op +(o : int) : Float2 => this + Float2.all(o)
+  // The differences.
+  op -(o : Float2) : Float2 => Float2(x - o.x, y - o.y)
+  // The differences with one number.
+  op -(o : float) : Float2 => this - Float2.all(o)
+  // The differences with one int.
+  op -(o : int) : Float2 => this - Float2.all(o)
+  // The products.
+  op *(o : Float2) : Float2 => Float2(x * o.x, y * o.y)
+  // The products with one number.
+  op *(o : float) : Float2 => this * Float2.all(o)
+  // The products with one int.
+  op *(o : int) : Float2 => this * Float2.all(o)
+  // The quotients; by 0 an infinity, or not a number for 0 / 0.
+  op /(o : Float2) : Float2 => Float2(x / o.x, y / o.y)
+  // The quotients with one number.
+  op /(o : float) : Float2 => this / Float2.all(o)
+  // The quotients with one int.
+  op /(o : int) : Float2 => this / Float2.all(o)
+  // Each turned round.
+  op -() : Float2 => Float2(-x, -y)
+  // Each without its sign.
+  fun abs() : Float2 => Float2(Math.abs(x), Math.abs(y))
+  // Each one's square root; not a number for one below 0.
+  fun sqrt() : Float2 => Float2(Math.sqrt(x), Math.sqrt(y))
+
+  // Which are less than o's.
+  fun below(o : Float2) : Mask2 => Mask2(x < o.x, y < o.y)
+  // Which are less than o's or the same.
+  fun atMost(o : Float2) : Mask2 => Mask2(x <= o.x, y <= o.y)
+  // Which are more than o's.
+  fun above(o : Float2) : Mask2 => Mask2(x > o.x, y > o.y)
+  // Which are more than o's or the same.
+  fun atLeast(o : Float2) : Mask2 => Mask2(x >= o.x, y >= o.y)
+  // Which are the same. (`==` says whether all are.)
+  fun same(o : Float2) : Mask2 => Mask2(x == o.x, y == o.y)
+
+  // The first of each: x, o.x.
+  fun firsts(o : Float2) : Float2 => Float2(x, o.x)
+  // The last of each: y, o.y.
+  fun lasts(o : Float2) : Float2 => Float2(y, o.y)
+
+  // All added up.
+  fun sum() : float => x + y
+  // Puts them in a list's items from `at` on: all, or none where they are not all in the list.
+  fun write(to : List<float>, at : int) {
+    val first = to[at]  // (Asked first, so that nothing is written where it is not there.)
+    to[at + 1] = y
+    to[at] = x
+  }
+  // As text: "Float2(1.0, 2.0)".
+  override fun toString() : string => "Float2($x, $y)"
+}
+
+// Two answers, of Float2's comparisons.
+value Mask2(val x : bool, val y : bool) {
+  // Whether all are true.
+  val all : bool
+    get() => x and y
+  // Whether one or more is true.
+  val any : bool
+    get() => x or y
+  // Each of `yes` where true, of `no` where not.
+  fun pick(yes : Float2, no : Float2) : Float2 => Float2(x ? yes.x : no.x, y ? yes.y : no.y)
+  // Where both are true.
+  fun both(o : Mask2) : Mask2 => Mask2(x and o.x, y and o.y)
+  // Where either is true, or both.
+  fun either(o : Mask2) : Mask2 => Mask2(x or o.x, y or o.y)
+  // The other way round.
+  fun turned() : Mask2 => Mask2(!x, !y)
+  // As text: "Mask2(true, true)".
+  override fun toString() : string => "Mask2($x, $y)"
+}
+
+// A number and each of the two: the sums.
+op float.+(o : Float2) : Float2 => Float2.all(this) + o
+// A number and each of the two: the differences.
+op float.-(o : Float2) : Float2 => Float2.all(this) - o
+// A number and each of the two: the products.
+op float.*(o : Float2) : Float2 => Float2.all(this) * o
+// A number and each of the two: the quotients.
+op float./(o : Float2) : Float2 => Float2.all(this) / o
+// An int and each of the two: the sums.
+op int.+(o : Float2) : Float2 => Float2.all(this) + o
+// An int and each of the two: the differences.
+op int.-(o : Float2) : Float2 => Float2.all(this) - o
+// An int and each of the two: the products.
+op int.*(o : Float2) : Float2 => Float2.all(this) * o
+// An int and each of the two: the quotients.
+op int./(o : Float2) : Float2 => Float2.all(this) / o

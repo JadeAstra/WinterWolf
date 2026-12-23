@@ -731,6 +731,8 @@ struct FunctionProto {
     int quickArity = -1;
     // And the fewest it may pass, the rest left to their defaults, which it fills in itself.
     int quickFewest = 0;
+    // Of a method of std's Float4 and the like: which of the operations src/lanes.cpp does (0: not asked yet, 1: none).
+    uint8_t lanes = 0;
 
     // Fewest arguments a call may pass. Parameters beyond that have default values, which the
     // function fills in itself (see DefaultArg). -1 means "the same as arity".
@@ -1035,19 +1037,37 @@ struct FunctionProto {
     // The regions made so far as published: a list never changed once published, replaced whole
     // as a loop's regions are added (under VM::nativeFirst's lock), so that a core reading it as
     // another adds reads a whole one; every list kept for as long as the function is.
+    // (With where each way in's first is, 0.9.50408: a function of twenty loops was looked through from its first each time one was gone into,
+    // half of what going in costs.)
+    struct RegionList : std::vector<NativeRegion> {
+        static constexpr size_t kPlaces = 64;
+        uint32_t from[kPlaces];
+        static size_t placeOf(uint32_t head) { return (head ^ head >> 6) % kPlaces; }
+        // Once all are in, before it is published.
+        void index() {
+            for (uint32_t& at : from) at = UINT32_MAX;
+            for (size_t k = size(); k-- > 0;) from[placeOf((*this)[k].head)] = static_cast<uint32_t>(k);
+        }
+        // The first with a way in at `head` that has not missed `most` times; null where none.
+        const NativeRegion* find(uint32_t head, uint32_t most) const {
+            for (size_t k = from[placeOf(head)]; k < size(); k++)
+                if (const NativeRegion& r = (*this)[k]; r.head == head && *r.misses < most) return &r;
+            return nullptr;
+        }
+    };
     struct RegionsNow {
-        std::atomic<const std::vector<NativeRegion>*> list{nullptr};
+        std::atomic<const RegionList*> list{nullptr};
         RegionsNow() = default;
         RegionsNow(RegionsNow&& other) noexcept : list(other.list.load()) {}  // a function read later is moved in
         RegionsNow& operator=(RegionsNow&& other) noexcept {
             list.store(other.list.load());
             return *this;
         }
-        const std::vector<NativeRegion>* load(std::memory_order order) const { return list.load(order); }
-        void store(const std::vector<NativeRegion>* to, std::memory_order order) { list.store(to, order); }
+        const RegionList* load(std::memory_order order) const { return list.load(order); }
+        void store(const RegionList* to, std::memory_order order) { list.store(to, order); }
     };
     RegionsNow regionsNow;
-    std::vector<std::unique_ptr<std::vector<NativeRegion>>> regionLists;
+    std::vector<std::unique_ptr<RegionList>> regionLists;
     std::vector<DeclarationSpan> spans;    // a module's: the code of each top-level declaration
     std::vector<Value> constants;          // ints, floats and interned strings
     std::vector<uint16_t> workerNames;     // which of them name a worker's script: "\x01<module>\x01<path>"
@@ -1182,10 +1202,11 @@ void loadBody(FunctionProto& f);
 // The slots a function's regions' context takes in its frame (FunctionProto::nativeContextSlot):
 // native.cpp checks native::RegionContext fits.
 // (ARM64's registers about a step done in C++ take 16 more: emitter plan part 5.)
+// (Each cell and each float register kept whole, sixteen bytes, since 0.9.50408: 40 and 48 more.)
 #if defined(__aarch64__) || defined(_M_ARM64)
-constexpr int kNativeContextSlots = 260;
+constexpr int kNativeContextSlots = 308;
 #else
-constexpr int kNativeContextSlots = 244;
+constexpr int kNativeContextSlots = 284;
 #endif
 
 struct StackSteps {
@@ -1316,6 +1337,8 @@ struct NativeSeen {
         uint32_t count = 0;
     };
     std::unordered_map<uint32_t, std::vector<CallClass>> callClasses;
+    // Std's Float4, Mask4, Float2 and Mask2 (0.9.50408): what an operation whose name says it is of one is guessed to be called on.
+    const ObjClass* several[4] = {};
     std::unordered_set<uint32_t> manyClasses;
     // And for those, every class they met (FunctionProto::CallClasses::many, part 7.4), kept among the roots.
     std::unordered_map<uint32_t, std::vector<const ObjClass*>> manyClassesMet;

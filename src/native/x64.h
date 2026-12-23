@@ -113,6 +113,7 @@ public:
 
     // ---- What was written ----
     const std::vector<Piece>& pieces() const { return pieces_; }
+    std::vector<Piece>& pieces() { return pieces_; }  // (to be taken, as the region is laid out)
     // The bytes alone, every jump written in 32 bits to a target 0 bytes on, and labels of the
     // encoder's own resolved (the test of the forms; a step's code is laid out by the region).
     std::vector<uint8_t> flat() const;
@@ -225,6 +226,26 @@ public:
     void pxor(Xmm d, Xmm s);
     void cmpsd(Xmm d, Xmm s, uint8_t pred);      // cmpsd xmm, xmm, pred (0 eq, 1 lt, 2 le, 4 neq, ...)
     void roundsd(Xmm d, Xmm s, uint8_t mode);    // SSE4.1: only where the processor has it
+    // Four 32-bit floats, or two floats, at once (0.9.50408: Float4 and Float2, wide_x64.inc).
+    void ps(Sse op, Xmm d, Xmm s);               // op ps xmm, xmm
+    void cvtps2pd(Xmm d, Xmm s);                 // the two low 32-bit floats as two floats
+    void unpcklps(Xmm d, Xmm s);                 // d.x, s.x, d.y, s.y
+    void unpckhps(Xmm d, Xmm s);                 // d.z, s.z, d.w, s.w
+    void packssdw(Xmm d, Xmm s);                 // eight 16-bit numbers of two times four of 32
+    void packsswb(Xmm d, Xmm s);                 // sixteen bytes of two times eight of 16
+    void punpcklbw(Xmm d, Xmm s);                // the low bytes of both by turns
+    void punpcklwd(Xmm d, Xmm s);                // the low 16-bit numbers of both by turns
+    void punpckldq(Xmm d, Xmm s);                // the low 32-bit numbers of both by turns
+    void pcmpgtd(Xmm d, Xmm s);                  // each 32-bit number all ones where d > s, else 0
+    void pand(Xmm d, Xmm s);
+    void pandn(Xmm d, Xmm s);                    // ~d & s
+    void por(Xmm d, Xmm s);
+    void cmpps(Xmm d, Xmm s, uint8_t pred);
+    void cmppd(Xmm d, Xmm s, uint8_t pred);
+    void shufps(Xmm d, Xmm s, uint8_t imm);
+    void pshufd(Xmm d, Xmm s, uint8_t imm);
+    void movmskps(Reg d, Xmm s);                 // the sign bits of the four, bits 0 to 3
+    void movmskpd(Reg d, Xmm s);                 // and of the two
 
     // ---- Constants kept after the code (16 bytes, read relative to the instruction) ----
     // The address operand of a constant: written by the instruction functions given `k`.

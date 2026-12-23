@@ -44,17 +44,27 @@ struct Facts {
 
 // Steps that write no field of any object and change no list (beside those whose slots are not known).
 bool writesNoField(const Step& s) {
-    static const std::set<std::string> writing = {"setpi", "setpf", "hsetpi", "hsetpf", "putp", "boxi", "boxf", "boxc", "boxiv",
-                                                  "mkobj", "mkobjat", "mkobjq", "pusho", "rcntae", "rcntai", "rcntde", "rcntdi", "boxb", "mkbox", "mkvalat", "plcmk", "setplacev",
-                                                  "mkdest", "dsti", "dstf", "dstb", "dsts", "boxs", "setitem", "itmsi", "itmsb", "itmsf", "itmss", "setplaceref", "inlsi", "inlsb", "inlsf", "inlss"};
+    // (Nor changes a list: an item added makes `while (rows.size < n) { rows.add(0.0) }` another size each time round, 0.9.50408.)
+    if (s.stem.rfind("push", 0) == 0 || s.stem.rfind("hpush", 0) == 0) return false;
+    static const std::set<std::string> writing = {"setpi", "setpf", "setpv", "setpb", "setpc", "hsetpi", "hsetpf", "putp", "boxi", "boxf", "boxc", "boxiv",
+                                                  "mkobj", "mkobjat", "mkobjq", "pusho", "rcntae", "rcntai", "rcntde", "rcntdi", "boxb", "mkbox", "mkvalat", "plcat", "plcmk", "setplacev",
+                                                  "boxq", "boxm", "boxn", "dstq", "dstm", "dstn", "itmsq", "itmsm", "itmsn", "mkdest", "dsti", "dstf", "dstb", "dsts", "boxs", "setitem", "itmsi", "itmsb", "itmsf", "itmss", "setplaceref", "inlsi", "inlsb", "inlsf", "inlss"};
     return writing.count(s.stem) == 0;
 }
 // Steps that read their one slot by `slot` alone, which may read another slot holding the same value.
 bool readsSlotOnly(const Step& s) {
     return s.stem == "clsflag" || s.stem == "getpi" || s.stem == "getpf" || s.stem == "notnull" || s.stem == "isnull";
 }
+// A Float4, a Float2 or a mask read whole (0.9.50408): what its slot holds, by its class.
+bool wholeRead(const Step& s) { return s.stem == "valpq" || s.stem == "valpm" || s.stem == "valpn"; }
+// A read of a field of what a slot of the frame holds.
+bool readsHeld(const Step& s) { return s.stem == "getpi" || s.stem == "getpf" || wholeRead(s); }
 // A field read's key, or false where it has none (its cache not filled, or not a number's).
 bool fieldKey(const Step& s, int value, FieldKey& key) {
+    if (wholeRead(s)) {
+        key = FieldKey{value, s.stem, s.ki, s.slot2};
+        return true;
+    }
     if (s.stem == "getpi" || s.stem == "getpf") {
         if (s.ki == 0) return false;
         const uint64_t seen = reinterpret_cast<const std::atomic<uint64_t>*>(static_cast<intptr_t>(s.ki))->load(std::memory_order_relaxed);
@@ -134,7 +144,7 @@ private:
         }
         FieldKey key;
         int value = -1;
-        const bool field = (s.stem == "getpi" || s.stem == "getpf") ? (value = valueAt(st, i, k, static_cast<int>(s.slot)), fieldKey(s, value, key))
+        const bool field = readsHeld(s) ? (value = valueAt(st, i, k, static_cast<int>(s.slot)), fieldKey(s, value, key))
                                                                     : fieldKey(s, -1, key);
         if (!writesNoField(s)) st.fields.clear();
         for (const int w : writes) st.holds[w] = fresh(st, i, k, w);
@@ -268,7 +278,7 @@ private:
                 }
                 FieldKey key;
                 int value = -1;
-                if (s.stem == "getpi" || s.stem == "getpf") {
+                if (readsHeld(s)) {
                     const auto h = st.holds.find(static_cast<int>(s.slot));
                     if (h == st.holds.end()) return;
                     value = h->second;
@@ -480,6 +490,7 @@ bool registersAlone(const std::string& stem) {
         "movi",  "movf",  "setik", "setfk", "cvtif", "andi",  "ori",   "xori",  "andik", "orik",  "xorik", "shlik", "shrik", "ushrik",
         "shli",  "shri",  "ushri", "ushr32", "waddi", "wsubi", "wmuli", "waddik", "wsubik", "wmulik", "addwi", "addwik", "mini", "maxi",
         "addf",  "subf",  "mulf",  "divf",  "addfk", "subfk", "mulfk", "divfk", "addfkr", "subfkr", "mulfkr", "divfkr", "modf", "modfk", "modfkr", "mathf", "mathff", "negf", "absf",
+        "vand", "vandn", "vor", "vnot", "vfirsts", "vlasts", "v4low", "v4high", "v4of", "m4bits", "m2bits", "v4add", "v4sub", "v4mul", "v4div", "v4min", "v4max", "v4neg", "v4abs", "v4sqrt", "v4lt", "v4le", "v4eq", "v4all", "v4lane", "v4sum", "v2add", "v2sub", "v2mul", "v2div", "v2min", "v2max", "v2neg", "v2abs", "v2sqrt", "v2lt", "v2le", "v2eq", "v2all", "v2lane", "v2sum",
         "minf",  "maxf",  "sqrtf", "tof32", "ltii",  "leii",  "gtii",  "geii",  "eqii",  "ltik",  "leik",  "gtik",  "geik",  "eqik",  "ltff",
         "leff",  "gtff",  "geff",  "eqff",  "ltfk",  "lefk",  "gtfk",  "gefk",  "eqfk"};
     return pure.count(stem) != 0;
@@ -685,12 +696,14 @@ private:
             size_t pos = 0;
             int64_t c = 0;
             bool write = false;
+            int more = 0;           // how many items past it are read or written with it
             size_t use = 0;         // which of the step's uses the index is
             std::vector<int> adds;  // the checked additions on its way
             bool done = false;
         };
         std::map<std::pair<int64_t, int>, std::vector<Item>> rows;  // (list, the value) -> its items, in order
         std::set<int64_t> anew;  // lists looked at anew in the middle of the region
+        std::map<int64_t, bool> four;  // whether a list is one of float32s, read four at a time
         std::map<int, size_t> place;
         for (const int b : g_.rpo) {
             const Block& blk = g_.blocks[static_cast<size_t>(b)];
@@ -703,10 +716,13 @@ private:
                 // (A list of values' look has the list's number in slot2's low byte, the others in ki; lookp a field.)
                 if (s.stem.rfind("look", 0) == 0 && s.stem.rfind("lookp", 0) != 0 && !blk.preds.empty())
                     anew.insert(s.stem.rfind("looki", 0) == 0 ? s.slot2 & 0xFF : s.ki);
-                const bool write = s.stem == "hsetf";
-                if (s.proven || n.exitState < 0 || (!write && s.stem != "hidxf" && s.stem != "hidxw") || s.named.size() != 2) continue;
+                const bool wide = s.stem == "hidxv4" || s.stem == "hidxv2" || s.stem == "hsetv4" || s.stem == "hsetv2";  // (several items from one on, 0.9.50408)
+                const bool write = s.stem == "hsetf" || s.stem == "hsetv4" || s.stem == "hsetv2";
+                if (s.proven || n.exitState < 0 || (!write && !wide && s.stem != "hidxf" && s.stem != "hidxw") || s.named.size() != 2) continue;
                 Item it;
                 it.id = id, it.block = b, it.pos = k, it.write = write;
+                if (wide) it.c = s.ki, it.more = s.stem == "hidxv4" || s.stem == "hsetv4" ? 3 : 1;
+                four[s.slot] = four[s.slot] || it.more == 3;
                 bool found = false;
                 for (size_t u = 0; u < s.uses.size() && u < n.uses.size(); u++)
                     if (s.uses[u] == s.named[1]) it.use = u, found = true;
@@ -741,7 +757,7 @@ private:
                     if (x.done) continue;
                     if (x.block == d ? !alone || k == first : !alone && dominates(g_, d, x.block) && alwaysComesTo(d, x.block)) row.push_back(&x);
                 }
-                if (row.size() == 1 && row[0]->c == 0) {
+                if (row.size() == 1 && row[0]->c == 0 && row[0]->more == 0) {
                     row[0]->done = true;
                     continue;
                 }
@@ -751,7 +767,7 @@ private:
                     bool writes = false;
                     int at = items[first].id;
                     for (const Item* x : row) {
-                        lo = std::min(lo, x->c), hi = std::max(hi, x->c);
+                        lo = std::min(lo, x->c), hi = std::max(hi, x->c + x->more);
                         writes = writes || x->write;
                         // (Before the first of the additions too, which are then sure to fit.)
                         if (x->block != d) continue;
@@ -761,7 +777,7 @@ private:
                     const FrameState state = g_.states[static_cast<size_t>(g_.nodes[static_cast<size_t>(at)].exitState)];
                     for (const int64_t c : {lo, hi}) {
                         const Reg r = ownReg();
-                        g_.ownSteps.push_back(made("hchkat", {r}, {r}, {}, c, key.first, writes ? 2 : 1));
+                        g_.ownSteps.push_back(made("hchkat", {r}, {r}, {}, c, key.first, (writes ? 2 : 1) + (four[key.first] ? 2 : 0)));
                         Node n;
                         n.kind = NodeKind::Step;
                         n.block = d;
@@ -800,7 +816,7 @@ private:
                     Node& n = g_.nodes[static_cast<size_t>(x->id)];
                     Step s = *n.step;
                     const Reg r = ownReg();
-                    s.stem = s.stem == "hidxf" ? "hidxof" : s.stem == "hidxw" ? "hidxow" : "hsetof";
+                    if (x->more == 0) s.stem = s.stem == "hidxf" ? "hidxof" : s.stem == "hidxw" ? "hidxow" : "hsetof";
                     s.ki = x->c;
                     s.named[1] = r;
                     s.uses[x->use] = r;
@@ -877,7 +893,7 @@ private:
     }
     int nextReg_ = -7000000;  // (registers of the pass's own, below part 9.2's)
     Reg ownReg() { return Reg{nextReg_--, Int}; }
-    static Step made(const char* stem, std::vector<Reg> named, std::vector<Reg> uses, std::vector<Reg> defs, int64_t ki = 0, int64_t slot = 0,
+    static Step made(const char* stem, Few<Reg> named, Few<Reg> uses, Few<Reg> defs, int64_t ki = 0, int64_t slot = 0,
                      int64_t slot2 = 0) {
         Step s;
         s.stem = stem;
@@ -1138,7 +1154,7 @@ private:
                 may = written.count(-1) == 0 && written.count(static_cast<int>(s.slot)) == 0;
             } else if (s.stem == "hgetpi" || s.stem == "hgetpf") {
                 may = !fieldsChange;
-            } else if (s.stem == "getpi" || s.stem == "getpf" || s.stem == "sizew") {
+            } else if (s.stem == "getpi" || s.stem == "getpf" || s.stem == "sizew" || wholeRead(s)) {
                 may = !fieldsChange && written.count(-1) == 0 && written.count(static_cast<int>(s.slot)) == 0;
             } else if (s.stem == "addi" || s.stem == "subi" || s.stem == "muli" || s.stem == "addik" || s.stem == "subik" || s.stem == "mulik" ||
                        s.stem == "negi") {
