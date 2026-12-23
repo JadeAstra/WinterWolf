@@ -3592,6 +3592,18 @@ struct Checker::Impl {
         return name == "toString" || name == "hashCode" || name == "equals";
     }
 
+    // A call of one of them on a value that declares none of its own: `5b.toString()`, `flag.hashCode()`. Its arguments
+    // are checked and its result typed as std declares it for any value (core.ww).
+    Type builtinMemberCall(const CallExpr& c, const MemberExpr& m) {
+        for (const ExprPtr& a : c.args) expr(*a);
+        const size_t takes = m.name == "equals" ? 1 : 0;
+        if (!c.hasSpread && c.args.size() > takes)
+            report(*c.args[takes], m.name + "(...) takes " + (takes == 1 ? "1 argument" : "0 arguments") + ", not more");
+        else if (!c.hasSpread && c.args.size() < takes)
+            report(m, "equals(...) needs a value for 'other'");
+        return Type::of(m.name == "toString" ? Type::String : m.name == "hashCode" ? Type::Int : Type::Bool);
+    }
+
     // Whether a member not found on a class should be reported. Every field is declared
     // (R24), so a class's members are known unless one of its supertypes cannot be seen.
     bool reportMissing(ClassInfo* k, const std::string& name) {
@@ -12446,6 +12458,7 @@ struct Checker::Impl {
         if (!ext.empty()) return callFunctions(ext, c, m.name, {}, &plain);
         // A method an extend's interface brings a built-in type (G30).
         if (std::vector<FuncInfo*> fitted = fitMethods(plain, m.name); !fitted.empty()) return callFunctions(fitted, c, m.name, {}, &plain);
+        if (builtinMember(m.name) && plain.known()) return builtinMemberCall(c, m);
         for (const ExprPtr& a : c.args) expr(*a);
         // A change asked of a map's values, which show the map and change with it alone (G22).
         if (plain.kind == Type::Values && (listChangingName(m.name, c.args.size()) || m.name == "add" || m.name == "addAll" || m.name == "put")) {
@@ -12888,8 +12901,8 @@ struct Checker::Impl {
                         Type plain = withNull(obj, false);
                         return callFunctions(ext, c, m.name, {}, &plain);
                     }
-                    for (const ExprPtr& a : c.args) expr(*a);
-                    return unknownType();
+                    const Type result = builtinMemberCall(c, m);
+                    return m.safe ? withNull(result) : result;
                 }
                 report(m, "'" + m.name + "' cannot be called on a value of type any; cast it first (x as Type) or test it (if (x is Type))");
                 for (const ExprPtr& a : c.args) expr(*a);

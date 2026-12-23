@@ -461,6 +461,7 @@ and brackets as tall as what they hold. It is written as for a calculator, not i
 `_`, comparisons, calls, `sqrt(...)`, rows in square brackets (`[[1, 2], [3, 4]]`) and Greek letters by
 name. What is no formula, or not one yet, is shown as its text.
 
+`MathTypeset.parse(text)` gives a formula taken apart, for a program that writes it another way.
 `MathBlock` holds lines of them, each edited where it stands. The program works them out: it is told of
 each edit (`onEdit`, and `onLinesChanged` for a line put in or taken out) and answers with
 `setResults(results, wrong, wrongNames)`, which puts a value after each line and marks in red what is
