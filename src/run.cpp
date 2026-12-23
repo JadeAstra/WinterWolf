@@ -279,6 +279,13 @@ int runBundled(const std::filesystem::path& exe, std::vector<std::string> script
     VM vm;
     vm.scriptArgs = std::move(scriptArgs);
     Program program;
+    // The native-code builder stopped before any of these goes, however this returns. The code a program compiled as it ran (exec,
+    // Compiler.compile) is another Program's, whose functions call this one's: ~Program waits for the builds of its own functions alone,
+    // and a build of such a function under way read this one's as they were freed (found 2026-12-23: a crash after all the output,
+    // 7 runs in 10 of a Snippy program that ended as its exec's functions were being built).
+    struct BuildsDone {
+        ~BuildsDone() { stopNativeBuilds(); }
+    } buildsDone;
     try {
         readProgram(program, vm, bytecode);
     } catch (const std::runtime_error& e) {

@@ -1,0 +1,37 @@
+// A built program that ends while native code is still being made for functions it compiled as it ran (a Snippy program's exec),
+// which call its own. Until 2026-12-23 its own functions were freed under that build, and it crashed after all its output, most runs
+// of this one. Run ten times, then five times each ending by sys.exit(3) and by an error nobody catches: each ends as it should. Run by ww itself; a built program, started alone, has no ww to ask.
+//
+// The programs it starts carry WW_BUILDS_AS_IT_ENDS_CHILD, and this test, finding it, starts nothing.
+
+val command = Process.currentCommand()
+if (Program.environment["WW_BUILDS_AS_IT_ENDS_CHILD"] != null) {
+  println("started by itself: nothing done")
+} else if (command.size < 2 or FilePath(command[0]).nameWithoutExtension != "ww") {
+  println("at its end: 10 of 10 as they should be\nby sys.exit(3): 5 of 5 as they should be\nby an error: 5 of 5 as they should be")
+} else {
+  val dir = FilePath.createTempDirectory("builds-as-it-ends")
+  val script = FilePath(dir, "ends.py")
+  script.writeText("import sys\n\ndef cube(n):\n    total = 0\n    for i in range(n):\n        total += i * i % 7\n    return total\n\nns = {'cube': cube}\nexec('''\n" +
+                   "def outer(n):\n    total = 0\n    for i in range(n):\n        total += cube(3) + i\n    return total\n" +
+                   "def again(n):\n    total = 0\n    for i in range(n):\n        total += outer(2) - i\n    return total\n''', ns)\n" +
+                   "print(ns['outer'](400), ns['again'](400))\n" +
+                   "if sys.argv[1] == 'exit':\n    sys.exit(3)\nif sys.argv[1] == 'error':\n    raise ValueError('at the end')\n")
+  val built = FilePath(dir, "ends.exe")
+  val setting = {"WW_BUILDS_AS_IT_ENDS_CHILD": "1"}
+  val made = Process.run([command[0], "build", "--exe", script.text, "-o", built.text], directory = dir, environment = setting)
+  if (made.exitCode != 0) { println("not built: ${made.error.take(300)}") }
+  fun ends(how : string, times : int, code : int) : int throws IOException | TimeoutException {
+    var right = 0
+    for (i in 1..times) {
+      val r = Process.run([built.text, how], directory = dir, environment = setting)
+      val said = how == "error" ? r.error.contains("ValueError: at the end") : r.error == ""
+      if (r.exitCode == code and r.output.trim() == "81800 -75400" and said) { right += 1 } else { println("$how: exit ${r.exitCode}, ${r.output.trim()}, ${r.error.take(500)}") }
+    }
+    return right
+  }
+  println("at its end: ${ends("end", 10, 0)} of 10 as they should be")    // expect: at its end: 10 of 10 as they should be
+  println("by sys.exit(3): ${ends("exit", 5, 3)} of 5 as they should be")  // expect: by sys.exit(3): 5 of 5 as they should be
+  println("by an error: ${ends("error", 5, 1)} of 5 as they should be")    // expect: by an error: 5 of 5 as they should be
+  dir.deleteRecursively()
+}

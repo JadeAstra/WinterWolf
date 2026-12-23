@@ -1275,6 +1275,8 @@ int runFile(const std::string& path, std::vector<std::string> scriptArgs) {
         vm.leftAsTheProcessEnds = true;
         (void)programOwner.release();
         (void)sessionOwner.release();
+    } else {
+        stopNativeBuilds();  // before the program is freed, as where one built ends (run.cpp, runBundled)
     }
     return code;
 }

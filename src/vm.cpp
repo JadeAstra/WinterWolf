@@ -207,11 +207,14 @@ VM::VM(bool worker)
 }
 
 VM::~VM() {
-    ownedSession.reset();  // before the VM's objects, as a run from source drops its session first
     profile::detach(*this);
     dropWaitingBuilds();  // what this VM asked the builder for, which reads its objects
     parallelPool_.reset();  // its cores first: they work on this VM's objects
     dropWaitingBuilds();    // (and the run code words its cores left waiting for it as they ended)
+    // Before the VM's objects, as a run from source drops its session first; and after the builds: one of a function of the program's own
+    // reads the functions it calls, this session's among them (0.9.50409: first here, a worker that had compiled code could bring the whole
+    // program down as it ended).
+    ownedSession.reset();
     releaseForeignCallbacks(*this);
     releaseAllBlocks();
     Obj* obj = objects_;
