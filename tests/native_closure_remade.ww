@@ -1,0 +1,55 @@
+// A function held in a field and called in a loop, then let go and made again: native code knew it by its address, and called the new one,
+// put where the old one had been, with the old one's captured variables: to 0.9.50413, "cannot index a value of type Type" here in round
+// 85, and a crash in Jade's hit test of a page (the milestone's GC stress, 2026-12-24). GC stress collects at every safe point, so that a
+// new function lies where the last one lay: run by ww itself with it; a built program, started alone, has no ww to ask.
+//
+// The program it starts carries WW_CLOSURE_CHILD, and this test, finding it, does its work.
+class Box(val x : int, val y : int, val w : int, val h : int) {
+  val lines : List<int> = [1]
+  fun contains(px : int, py : int) : bool => px >= x and py >= y and px < x + w and py < y + h
+}
+
+class Finder {
+  private var met : ((int, bool) -> unit)? = null
+  private var shifts : Map<int, int> = {:}
+  private fun shiftOf(i : int) : int => shifts[i] ?: 0
+
+  // What is at (x, y), each told to `met`, which holds this call's own list.
+  fun at(boxes : view List<Box>, x : int, y : int) : List<Pair<int, bool>> {
+    val out : List<Pair<int, bool>> = []
+    met = { i, words ->
+      if (boxes[i].contains(x, y - shiftOf(i)) or words) { out.add(i to words) }
+    }
+    paint(boxes)
+    met = null
+    return out.reversed()
+  }
+  private fun paint(boxes : view List<Box>) {
+    for (i in 0 ..< boxes.size) { ground(i) }
+    for (i in 0 ..< boxes.size) { words(boxes, i) }
+  }
+  private fun ground(i : int) { if (met != null) { met!!(i, false) } }
+  private fun words(boxes : view List<Box>, i : int) { if (met != null) { if (boxes[i].lines.isNotEmpty()) { met!!(i, true) } } }
+}
+
+fun work() : int {
+  val boxes = List<Box>(12) { Box(it * 3, 0, 40, 40) }
+  val finder = Finder()
+  var sum = 0
+  for (round in 0 ..< 300) {
+    for ((i, words) in finder.at(boxes, round % 50, round % 45)) { sum = (sum * 7 + i + (words ? 1 : 0)) % 1000003 }
+  }
+  return sum
+}
+
+val command = Process.currentCommand()
+if (Program.environment["WW_CLOSURE_CHILD"] != null) {
+  println(work())
+  exit(0)
+} else if (command.size < 2 or FilePath(command[0]).nameWithoutExtension != "ww") {
+  println("collected all the time: ${work()}")
+} else {
+  val p = Process.run(command, environment = {"WW_CLOSURE_CHILD": "1", "WW_GC_STRESS": "1", "WW_NATIVE_BACKGROUND": "0"}, timeout = 100.seconds)
+  println("collected all the time: ${p.output.trim()}${p.error.trim()}")   // expect: collected all the time: 883918
+}
+println("as it is: ${work()}")   // expect: as it is: 883918

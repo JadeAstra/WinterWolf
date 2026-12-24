@@ -1207,11 +1207,11 @@ struct Region {
             std::fprintf(stderr, "plan %s %u: callee slot %d kind %x src %d, known %s\n", f.name.c_str(), x.at, u8(x, 1), static_cast<unsigned>(s.kind(u8(x, 1)).bits),
                          s.kind(u8(x, 1)).src, v == nullptr ? "none" : v->isObjType(ObjType::Closure) ? "a closure" : "another value");
         if (v == nullptr || !v->isObjType(ObjType::Closure)) return;
-        // A function a variable of the frame held as the region was made, or one the function captures (2026-12-04):
-        // a local function, made again each time its maker runs (Snippy's `def` inside a `def`), called as any of its
-        // prototype. One a global or a field held: the very one, its body put in place where small.
-        const Fact* const known = factOf(s, u8(x, 1));
-        plannedByProto = known == nullptr || !known->hasObject || known->captured;
+        // Called as any of its prototype (CallInfo::byProto): a local function is made again each time its maker runs (2026-12-04, Snippy's
+        // `def` inside a `def`). And so is one a field or a global held (0.9.50414), which was called as the very one, by its address, with
+        // its captured cells' address: nothing keeps it, and once another took its place in memory the check held and the cells were the old
+        // one's (a listener set, called, set to null and made afresh: tests/native_closure_remade.ww).
+        plannedByProto = true;
         planFor(s, registerCall(x, 18, 14, false), x, i, asClosure(*v), nullptr);
         plannedByProto = false;
     }
@@ -7781,8 +7781,7 @@ struct Region {
                 if (stackCall(s, x, ops)) {
                     if (planning(c.i))
                         if (const Value* v = valueSeen(s, ops.f); v != nullptr && v->isObjType(ObjType::Closure)) {
-                            const Fact* const known = factOf(s, ops.f);
-                            plannedByProto = known == nullptr || !known->hasObject || known->captured;
+                            plannedByProto = true;  // (as planCall says)
                             planFor(s, ops, x, c.i, asClosure(*v), nullptr);
                             plannedByProto = false;
                         }
