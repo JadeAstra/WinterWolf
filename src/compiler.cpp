@@ -3410,14 +3410,14 @@ private:
         // (`with(g) { width }`, the object of a block copied in place or an inline extension's receiver): read from
         // it, as `g.width`, not looked for as the program runs (2026-12-03: GET_IMPLICIT, which native code leaves
         // to the VM; a callee with such a body was 20 times slower than one with `g.width`).
-        if (!implicitSlots_.empty() && session_.checker != nullptr && session_.checker->readsInnermostReceiver(at)) {
+        if (!typeName_ && !implicitSlots_.empty() && session_.checker != nullptr && session_.checker->readsInnermostReceiver(at)) {
             emit(Op::GetLocal, implicitSlots_.back());
             emit(Op::GetProp, stringConstant(name));
             return;
         }
         // The same of an extension function's own receiver (2026-12-04: toww's `fun OpContext.opWidth(...)`, whose
         // `is32BitOp` each call left its native code).
-        if (implicitSlots_.empty() && frame_ == nullptr && fs_->isExtension && session_.checker != nullptr && session_.checker->readsInnermostReceiver(at)) {
+        if (!typeName_ && implicitSlots_.empty() && frame_ == nullptr && fs_->isExtension && session_.checker != nullptr && session_.checker->readsInnermostReceiver(at)) {
             emitGet("this", at);
             emit(Op::GetProp, stringConstant(name));
             return;
