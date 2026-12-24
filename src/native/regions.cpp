@@ -13407,6 +13407,10 @@ struct Region {
 
     std::set<Reg> spilled;
     int temps = 0;
+    // The register such a value is read into for one step, or written from: numbered apart from every instruction's own temporaries (-100 and
+    // on; until 0.9.50413 these had the same names, and one of a Float4's four numbers could be read over the two already put together).
+    static constexpr int kSpillTemps = -10000;
+    Reg spillTemp(Cls cls) { return Reg{kSpillTemps - temps++, cls}; }
 
     // What is written back of a slot as the state `st` has it: its step, or "" where that is not
     // one kind.
@@ -13546,7 +13550,7 @@ struct Region {
                 const bool reads = std::find(l.uses.begin(), l.uses.end(), r) != l.uses.end();
                 const bool writes = std::find(l.defs.begin(), l.defs.end(), r) != l.defs.end();
                 if (reads || writes) {
-                    const Reg t{-100 - temps++, r.cls};
+                    const Reg t = spillTemp(r.cls);
                     madeBySpill.insert(t);
                     if (reads) {
                         LOp load;
@@ -13846,7 +13850,7 @@ struct Region {
                 const bool reads = std::find(l.uses.begin(), l.uses.end(), r) != l.uses.end();
                 const bool writes = std::find(l.defs.begin(), l.defs.end(), r) != l.defs.end();
                 if (reads || writes) {
-                    const Reg t{-100 - temps++, r.cls};
+                    const Reg t = spillTemp(r.cls);
                     madeBySpill.insert(t);
                     if (reads) {
                         LOp load;
@@ -13961,7 +13965,7 @@ struct Region {
                 const bool reads = std::find(l.uses.begin(), l.uses.end(), r) != l.uses.end();
                 const bool writes = std::find(l.defs.begin(), l.defs.end(), r) != l.defs.end();
                 if (reads || writes) {
-                    const Reg t{-100 - temps++, r.cls};
+                    const Reg t = spillTemp(r.cls);
                     madeBySpill.insert(t);
                     if (reads) out.push_back(loadOf(t));
                     if (writes) {
@@ -13982,7 +13986,7 @@ struct Region {
                 std::vector<LOp> stores;
                 for (LOp l : e.stores) {
                     if (std::find(l.uses.begin(), l.uses.end(), r) != l.uses.end()) {
-                        const Reg t{-100 - temps++, r.cls};
+                        const Reg t = spillTemp(r.cls);
                         madeBySpill.insert(t);
                         stores.push_back(loadOf(t));
                         for (auto* list : {&l.named, &l.uses, &l.defs})
