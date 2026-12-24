@@ -14,19 +14,21 @@ val launcherParts = [
 // tabs with no view of their kind, whether a tab said it comes later, and what it left in its temporary folder.
 //
 // Safe whatever goes wrong: the program it starts opens hidden windows only, ends within 100 seconds (540 under GC stress),
-// and is held to limits.
+// and is held to 2 GB. The address sanitizer's build is given 300 seconds and 4 GB: a part takes 2.0 GB there, 0.36 otherwise.
 fun driveLauncher(part : int, steps : string = "") {
   val views = launcherParts[part - 1]
   val stressed = Program.environment["WW_GC_STRESS"] != null
   val command = Process.currentCommand()
+  // Told as the runner tells it: by the sanitizer's runtime beside ww.
+  val sanitized = FilePath(FilePath(command[0]).absolute.parent!!, "clang_rt.asan_dynamic-x86_64.dll").exists()
   val here = FilePath(command[command.size - 1]).parent ?: FilePath(".")
   val launcher = here.resolve("../examples/launcher.ww").toString()
   val own = FilePath.createTempDirectory("jade-launcher")
   val environment = {"TEMP": own.toString(), "TMP": own.toString(), "TMPDIR": own.toString()}
   val all = views.keys.map { "click \"$it\"\nshow" }.join("\n") + "\n" + steps
   val ran = Process.run([command[0], "drive", launcher, "-e", all, "--tabs=" + views.keys.join(",")],
-                        limits = ProcessLimits(memory = 2 * 1024 * 1024 * 1024, processes = 4),
-                        timeout = stressed ? 540.seconds : 100.seconds, environment = environment)
+                        limits = ProcessLimits(memory = (sanitized ? 4 : 2) * 1024 * 1024 * 1024, processes = 4),
+                        timeout = stressed ? 540.seconds : sanitized ? 300.seconds : 100.seconds, environment = environment)
   val lines = ran.output.trim().split("\n").map { it.trim() }
   println(ran.exitCode, ran.exitCode == 0 ? lines[lines.size - 1] : lines.takeLast(12).join(" | ") + " | " + ran.error)
   // What `show` listed after each tab was clicked.
