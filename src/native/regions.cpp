@@ -14446,6 +14446,11 @@ struct Region {
                     // number loaded afresh where it is read; 2026-11-29, tools/fuzz/fuzz.ww --methods: `c` pushed
                     // for `c.n = h0(h0(..), ..)` never made, and c.n set on an int).
                     x.steps = written.stores;
+                    // (But not WW_CHECK_LIVE's poison (stores): the body starts, and leaves, with the same copies made again,
+                    // from slots as they were entered, which the region wrote nowhere and so nulls nowhere, though the VM
+                    // reads them no more; poisoned here they were read (2026-12-24: `with(b) { width + area }`, area a
+                    // getter put in place). Each way out of the body poisons them after its copies, as any other.)
+                    std::erase_if(x.steps, [](const ssa::Step& st) { return st.stem == "poisonslot"; });
                     ssa::Step inRoom;
                     inRoom.stem = "inroom";
                     inRoom.slot = room;

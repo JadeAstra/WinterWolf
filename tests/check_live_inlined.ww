@@ -1,0 +1,55 @@
+// WW_CHECK_LIVE=1 puts a value no instruction takes in each slot native code leaves unwritten as the VM reads it no more: a program
+// that then fails has one the VM reads after all. A getter or method put in place as its caller's code copies its receiver from such a
+// slot as it starts, after the setting had already spoiled it: right without the setting, and failing with it from 0.9.50278 to
+// 0.9.50411 (the milestone's check-live run, 2026-12-24). Run by ww itself; a built program, started alone, has no ww to ask.
+//
+// The programs it starts carry WW_CHECK_LIVE_CHILD, and this test, finding it, starts nothing.
+
+val command = Process.currentCommand()
+if (Program.environment["WW_CHECK_LIVE_CHILD"] != null) {
+  println("started by itself: nothing done")
+} else if (command.size < 2 or FilePath(command[0]).nameWithoutExtension != "ww") {
+  println("with: 0 240000\nleft midway: 0 320480\na set's item: 0 21000")
+} else {
+  val dir = FilePath.createTempDirectory("check-live-inlined")
+  fun run(name : string, code : string) : string throws IOException | TimeoutException {
+    val file = FilePath(dir, name)
+    file.writeText(code)
+    val done = Process.run([command[0], file.text], environment = {"WW_CHECK_LIVE": "1", "WW_NATIVE_BACKGROUND": "0", "WW_CHECK_LIVE_CHILD": "1"})
+    return "${done.exitCode} ${done.output.trim()}${done.error.trim().take(300)}"
+  }
+  // The object read as a field, then as a getter's receiver.
+  println("with:", run("with.ww", """class Box(val width : int, var height : int) {
+  val area : int
+    get() => width * height
+}
+fun sub(b : Box) : int => with(b) { width + area }
+var sum = 0
+val b = Box(2, 3)
+for (i in 0 ..< 30000) { sum += sub(b) }
+println(sum)
+"""))   // expect: with: 0 240000
+  // The getter leaving native code midway, where the VM goes on in its frame: a float where it had met ints.
+  println("left midway:", run("midway.ww", """class Box(val width : Number, var height : Number) {
+  val area : Number
+    get() => width * height
+}
+fun sub(b : Box) : Number => with(b) { width + area }
+val b = Box(2, 3)
+val f = Box(2, 3.5)
+var sum = 0
+for (i in 0 ..< 40000) {
+  val s = sub(i % 1000 >= 988 ? f : b)
+  sum += Math.floor(s).toInt()
+}
+println(sum)
+"""))   // expect: left midway: 0 320480
+  // A Snippy set's item, given by its iterator's method.
+  println("a set's item:", run("item.py", """total = 0
+for k in range(3000):
+    for v in {7}:
+        total += v
+print(total)
+"""))   // expect: a set's item: 0 21000
+  dir.deleteRecursively()
+}
