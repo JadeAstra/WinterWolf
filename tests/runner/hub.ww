@@ -18,6 +18,7 @@ import "engine".*
 import "window".*
 import "machines".*
 import "hublink".*
+import "memorywatch".*
 
 val folder = hubFolder()
 val runsFolder = FilePath(folder, "runs")
@@ -782,6 +783,17 @@ fun handOver() {
 
 // ---- What runners ask ----
 
+val endedForMemory = Lock()
+val endedPrograms : List<EndedForMemory> = []
+fun memoryLines() : List<string> {
+  val most = hubMemoryLimit()
+  val lines = [most == null ? "memory: not watched (run.ww --hub memory 8)" :
+               "memory: a ww or ff past ${most!! / (1024 * 1024 * 1024)} GB with what it started is ended (run.ww --hub memory)"]
+  endedForMemory.useKey {
+    for (e in endedPrograms.reversed().take(5)) { lines.add("  ${clockText(e.at)}: ${e.text}") }
+  }
+  return lines
+}
 fun hubStatusText() : string {
   val lines : List<string> = []
   hub.useKey {
@@ -809,6 +821,7 @@ fun hubStatusText() : string {
   lines.add("test servers free: " + (free.isEmpty() ? "none" : free.join(", ")))
   lines.add("a run that may move goes to the first free of: ${hubOrder().map { it == "here" ? "this computer" : it }.join(", ")}" +
             (free.any { it !in hubOrder() } ? ", then the other servers" : ""))
+  lines.addAll(memoryLines())
   return lines.join("\n")
 }
 
@@ -1184,6 +1197,38 @@ thread(daemon = true) {
       pump()
     }
     Thread.sleep(2.seconds)
+  }
+}
+
+// Each second: a ww or ff that takes this computer's memory ended (memorywatch.ww). Not a test's hub's, which
+// would look at the programs of the hub it runs under.
+if (FilePath.separator == "\\" and (Program.environment["WW_TEST_HUB_PORT"] ?: "") == "") {
+  thread(daemon = true) {
+    var told = ""
+    try {
+      val watch = MemoryWatch(Process.currentPid())
+      while (true) {
+        try {
+          val most = hubMemoryLimit()
+          for (e in most == null ? [] : watch.look(most!!)) {
+            say("memory: ${e.text}")
+            endedForMemory.useKey {
+              endedPrograms.add(e)
+              if (endedPrograms.size > 20) { endedPrograms.removeAt(0) }
+            }
+            dirty = true
+          }
+        } catch (e : Exception) {
+          if (told != "$e") {
+            told = "$e"
+            say("memory not looked at: $e")
+          }
+        }
+        Thread.sleep(1.seconds)
+      }
+    } catch (e : Exception) {
+      say("the memory is not watched: $e")
+    }
   }
 }
 

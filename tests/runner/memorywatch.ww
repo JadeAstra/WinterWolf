@@ -1,0 +1,232 @@
+// The watch over programs that take the memory of the computer the test hub is on (the user, 2026-12-25,
+// after two Snips tests started without the runner held 62 GB of 32 and the computer stood still: "the test
+// hub should be looking for things like that and ending them before they make the computer unresponsive").
+// The runner holds each check it runs to a limit of its own (--memory); a ww started without it had none.
+//
+// Once a second the hub has Windows' list of what runs. Looked at and ended are ww, ff and all they started, in
+// turn too, and still once the ww that started it has ended (the user: "the hub should only be ending ww and ff
+// processes, not other programs", then "anything ww starts should be ended as well if it's taking over the
+// system's resources"): never a program that none of them started, whatever it holds. Each is measured with
+// all it started, from the first ww on; but a runner, a hub and a test server start checks side by side, so
+// each of theirs is measured on its own, and they themselves alone. Ended, the whole of it, is:
+//   - one past the limit (8 GB, or what its runner was given with --memory, where more);
+//   - while less than a tenth of the computer's memory is free, for three looks, the largest past half of it.
+import Jade.*
+
+// One program as the system lists it: its memory is what it alone has asked for and holds, in memory or
+// in the page file.
+class Running(val pid : int, val parent : int, val started : int, val name : string, val bytes : int) {
+  var command : string? = null    // looked up when needed, "" where the system does not say
+}
+
+// What was ended: for the hub's log and its window.
+class EndedForMemory(val text : string, val pid : int, val at : Instant)
+
+// A program to be ended with all it started, itself the first, what they hold together, and why.
+class ToEnd(val whole : List<Running>, val bytes : int, val why : string)
+
+class MemoryWatch {
+  private val self : int
+  private val under : int?        // a test's: only what that program started is looked at
+  private val known : Map<int, Running> = {:}
+  private var lowLooks = 0
+  // ww, ff and what they started, as of the last look: process id to when it started.
+  private val startedByOurs : Map<int, int> = {:}
+  private val wwName = Regex("^(?i)(ww|ff)(-\\d[^\\\\/]*)?\\.exe$")
+  private val gigabyte = 1024 * 1024 * 1024
+  private val system : ForeignFunction
+  private val ofProcess : ForeignFunction
+  private val open : ForeignFunction
+  private val close : ForeignFunction
+  private val times : ForeignFunction
+  private val terminate : ForeignFunction
+  private val memoryStatus : ForeignFunction
+  private var buffer = Memory(1024 * 1024)
+  private val returned = Memory(8)
+
+  fun init(self : int, under : int? = null) {
+    this.self = self
+    this.under = under
+    val ntdll = Library("ntdll")
+    val kernel32 = Library("kernel32")
+    system = ntdll.function("NtQuerySystemInformation", [CType.uint32, CType.pointer, CType.uint32, CType.pointer], CType.uint32)
+    ofProcess = ntdll.function("NtQueryInformationProcess", [CType.pointer, CType.uint32, CType.pointer, CType.uint32, CType.pointer], CType.uint32)
+    open = kernel32.function("OpenProcess", [CType.uint32, CType.int32, CType.uint32], CType.pointer)
+    close = kernel32.function("CloseHandle", [CType.pointer], CType.int32)
+    times = kernel32.function("GetProcessTimes", [CType.pointer, CType.pointer, CType.pointer, CType.pointer, CType.pointer], CType.int32)
+    terminate = kernel32.function("TerminateProcess", [CType.pointer, CType.uint32], CType.int32)
+    memoryStatus = kernel32.function("GlobalMemoryStatusEx", [CType.pointer], CType.int32)
+  }
+
+  // All that runs, by process id. (SYSTEM_PROCESS_INFORMATION, x64 and ARM64.)
+  fun list() : Map<int, Running> throws IOException {
+    var status = system.call(5, buffer, buffer.size, returned)
+    var tries = 0
+    while (status == 0xC0000004 and tries < 8) {   // the buffer too small
+      val more = Math.max(buffer.size * 2, returned.uint32(0) + 256 * 1024)
+      buffer.close()
+      buffer = Memory(more)
+      status = system.call(5, buffer, buffer.size, returned)
+      tries += 1
+    }
+    if (status != 0) { throw IOException("the system does not list what runs (0x${status.toString(16)})") }
+    val out : Map<int, Running> = {:}
+    var at = 0
+    while (true) {
+      val pid = buffer.int64(at + 80)
+      val started = buffer.int64(at + 32)
+      val bytes = buffer.int64(at + 184)
+      val was = known[pid]
+      val same = was != null and was!!.started == started
+      val length = buffer.uint16(at + 56)
+      val name = same ? was!!.name : length == 0 ? "" : buffer.string16(buffer.pointer(at + 64) - buffer.address, length / 2)
+      val now = Running(pid, buffer.int64(at + 88), started, name, bytes)
+      if (same) {
+        now.command = was!!.command
+      }
+      out[pid] = now
+      val next = buffer.uint32(at)
+      if (next == 0) { break }
+      at += next
+    }
+    known.clear()
+    for ((k, v) in out) { known[k] = v }
+    return out
+  }
+
+  // The part of the computer's memory that is free, 0 to 1.
+  private fun freePart() : float {
+    Memory(64).use { m ->
+      m.putInt32(0, 64)
+      if (memoryStatus.call(m) == 0 or m.int64(8) == 0) { return 1.0 }
+      return m.int64(16).toFloat() / m.int64(8).toFloat()
+    }
+  }
+
+  // Its handle, if it is still the program that was listed (a process id is given out again); 0 if not.
+  private fun handleOf(p : Running, access : int) : int {
+    val h = open.call(access, 0, p.pid)
+    if (h == 0) { return 0 }
+    Memory(32).use { t ->
+      if (times.call(h, t, t.address + 8, t.address + 16, t.address + 24) != 0 and t.int64(0) == p.started) { return h }
+    }
+    close.call(h)
+    return 0
+  }
+
+  fun commandOf(p : Running) : string {
+    if (p.command != null) { return p.command!! }
+    var text = ""
+    val h = handleOf(p, 0x1000)
+    if (h != 0) {
+      Memory(70000).use { m ->
+        // ProcessCommandLineInformation: a UNICODE_STRING, its text after it in the same block.
+        if (ofProcess.call(h, 60, m, 70000, returned) == 0 and m.uint16(0) > 0) {
+          text = m.string16(m.pointer(8) - m.address, m.uint16(0) / 2)
+        }
+      }
+      close.call(h)
+    }
+    p.command = text
+    return text
+  }
+
+  // ww.exe or ff.exe, or one kept under its version (ww-0.10.00003-old.exe).
+  private fun isWw(p : Running) : bool => wwName.find(p.name) != null
+
+  // A program that runs checks side by side.
+  private fun isRunner(p : Running) : bool =>
+    p.pid == self or p.pid == under or (isWw(p) and Regex("[\\\\/](run|hub|server)\\.ww\\b").find(commandOf(p)) != null)
+
+  // One look: what it ended. `limit` in bytes; free, the part of the memory free (a test's).
+  fun look(limit : int, free : float? = null) : List<EndedForMemory> =>
+    choose(list(), limit, free ?: freePart()).map { end(it.whole, it.bytes, it.why) }
+
+  // What of `all` is to be ended, nothing ended yet.
+  fun choose(all : view Map<int, Running>, limit : int, free : float) : List<ToEnd> {
+    // Its parent, where that still runs (one that ended may have its number given to a later program).
+    fun parentOf(p : Running) : Running? {
+      val up = all[p.parent]
+      return up != null and up!!.pid != p.pid and up!!.started <= p.started ? up : null
+    }
+    // ww, ff and all they started: those known from an earlier look, and those under one, however deep.
+    val ours : Map<int, int> = {:}
+    for (p in all.values) {
+      if (isWw(p) or startedByOurs[p.pid] == p.started) { ours[p.pid] = p.started }
+    }
+    var more = true
+    while (more) {
+      more = false
+      for (p in all.values) {
+        if (p.pid in ours.keys) { continue }
+        val up = parentOf(p)
+        if (up != null and up!!.pid in ours.keys) {
+          ours[p.pid] = p.started
+          more = true
+        }
+      }
+    }
+    startedByOurs.clear()
+    for ((k, v) in ours) { startedByOurs[k] = v }
+
+    val children : Map<int, List<Running>> = {:}
+    for (p in all.values) {
+      val up = parentOf(p)
+      if (up != null) { children.getOrPut(up!!.pid) { [] }.add(p) }
+    }
+    lowLooks = free < 0.1 ? lowLooks + 1 : 0
+    val out : List<ToEnd> = []
+    var largest : ToEnd? = null
+    for (p in all.values) {
+      if (p.pid !in ours.keys or p.pid == self or p.pid == under) { continue }
+      val parent = parentOf(p)
+      if (under != null and parent?.pid != under) { continue }
+      // Measured with the one that started it.
+      if (parent != null and parent!!.pid in ours.keys and !isRunner(parent!!)) { continue }
+      val whole : List<Running> = [p]
+      if (!isRunner(p)) {
+        var i = 0
+        while (i < whole.size) {
+          whole.addAll(children[whole[i].pid] ?: [])
+          i += 1
+        }
+      }
+      var bytes = 0
+      for (w in whole) { bytes += w.bytes }
+      var most = limit
+      if (parent != null and isWw(parent!!) and bytes > limit) {
+        val given = Regex("--memory\"?\\s+\"?(\\d+)").find(commandOf(parent!!))
+        if (given != null) { most = Math.max(most, given!!.groups[1]!!.value.toInt() * gigabyte) }
+      }
+      if (bytes > most) {
+        out.add(ToEnd(whole, bytes, "the most is ${sizeText(most)}"))
+      } else if (largest == null or bytes > largest!!.bytes) {
+        largest = ToEnd(whole, bytes, "less than a tenth of this computer's memory was free")
+      }
+    }
+    if (out.isEmpty() and lowLooks >= 3 and largest != null and largest!!.bytes > limit / 2) { out.add(largest!!) }
+    if (!out.isEmpty()) { lowLooks = 0 }
+    return out
+  }
+
+  private fun end(whole : List<Running>, bytes : int, why : string) : EndedForMemory {
+    val first = whole[0]
+    val command = commandOf(first)
+    var gone = 0
+    // The first first, so that it starts none again. 137: a program killed, as Linux says it.
+    for (p in whole) {
+      val h = handleOf(p, 0x1001)
+      if (h == 0) { continue }
+      if (terminate.call(h, 137) != 0) { gone += 1 }
+      close.call(h)
+    }
+    val shown = command == "" ? first.name : command.size > 300 ? command[..<300] + "..." : command
+    return EndedForMemory("${gone > 0 ? "ended" : "could not end"} process ${first.pid}" + (whole.size > 1 ? " and ${whole.size - 1} it started" : "") +
+                          ", which held ${sizeText(bytes)} ($why): $shown", first.pid, Instant.now())
+  }
+
+  private fun sizeText(bytes : int) : string {
+    val tenths = (bytes * 10 + gigabyte / 2) / gigabyte
+    return tenths == 0 ? "${bytes / (1024 * 1024)} MB" : "${tenths / 10}.${tenths % 10} GB"
+  }
+}

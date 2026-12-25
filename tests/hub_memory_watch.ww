@@ -1,0 +1,118 @@
+// The test hub's watch over programs that take the computer's memory (tests/runner/memorywatch.ww): one past the
+// limit is ended, with what it started; one below it goes on, as does one started by a runner with a larger
+// --memory; short of memory, the largest is ended; what a ww started is measured and ended with it, and no program that
+// none started ever is. Only programs this test started are looked at and ended.
+// from source only: it starts ww again with this file, and imports the runner's
+// windows only: the watch is the hub's, a window on Windows
+import "runner/memorywatch".*
+
+const megabyte = 1024 * 1024
+val command = Process.currentCommand()
+val mark = Program.environment["WW_WATCH_TEST"] ?: ""
+
+if (mark != "") {
+  // Started by the test below: holds as many megabytes as it is told, says so, and waits to be ended (60 s at most).
+  val words = mark.split(" ")
+  val held = Bytes(words[0].toInt() * megabyte)
+  for (i in 0 ..< held.size step 4096) { held[i] = 1 }
+  if (words.size > 1) {
+    val more = Process(command, environment = {"WW_WATCH_TEST": words[1]}, output = Stream.pipe)
+    more.output.readLine()
+    println("${more.pid}")
+  } else {
+    println("ready")
+  }
+  Program.output.flush()
+  Thread.sleep(60.seconds)
+  println(held.size)
+  exit(0)
+}
+
+fun start(what : string) : Pair<Process, string> {
+  val p = Process(command, environment = {"WW_WATCH_TEST": what}, limits = ProcessLimits(processes = 8))
+  return Pair(p, p.output.readLine() ?: "ended early: ${p.error.readText()}")
+}
+
+val watch = MemoryWatch(-1, under = Process.currentPid())
+val (small, a) = start("10")
+val (large, b) = start("700")
+println(a, b)                                            // expect: ready ready
+val first = watch.look(600 * megabyte, free = 0.5)
+println(first.size, first.map { it.pid } == [large.pid])   // expect: 1 true
+// (With the console Windows gives it, where it does: a program it started.)
+println(first[0].text.startsWith("ended process ${large.pid}") and first[0].text.contains(", which held "), first[0].text.contains("the most is 0.6 GB"), first[0].text.contains("hub_memory_watch.ww"))   // expect: true true true
+println(large.waitFor(20.seconds))                       // expect: 137
+println(small.isAlive)                                   // expect: true
+
+// One that holds little itself, but more than the limit with what it started: both ended.
+val (first2, inner) = start("350 350")
+val listed = watch.list()
+println(listed[inner.toInt()]!!.parent == first2.pid)    // expect: true
+val second = watch.look(600 * megabyte, free = 0.5)
+println(second.size, second[0].text.contains(" it started, which held "))   // expect: 1 true
+println(first2.waitFor(20.seconds))                      // expect: 137
+val until = clock() + 20.0
+while (watch.list()[inner.toInt()] != null and clock() < until) { Thread.sleep(50.milliseconds) }
+println(watch.list()[inner.toInt()] == null)             // expect: true
+
+// Below the limit, and the computer short of memory: only after three looks, and only one past half the limit.
+val (middle, c) = start("500")
+println(c, watch.look(700 * megabyte, free = 0.05).size, watch.look(700 * megabyte, free = 0.05).size)   // expect: ready 0 0
+println(watch.look(700 * megabyte, free = 0.05).map { it.pid } == [middle.pid])   // expect: true
+println(middle.waitFor(20.seconds))                      // expect: 137
+for (i in 1..4) { watch.look(700 * megabyte, free = 0.05) }
+println(small.isAlive)                                   // expect: true
+small.kill()
+
+// Started by a runner given more with --memory (a ww whose command says so): held to that, not to the hub's limit.
+val runner = Process(command + ["/run.ww", "--memory", "1"], environment = {"WW_WATCH_TEST": "10 700"}, limits = ProcessLimits(processes = 8))
+val check = runner.output.readLine()!!.toInt()
+val ofRunner = MemoryWatch(-1, under = runner.pid)
+println(ofRunner.look(600 * megabyte, free = 0.5).size, ofRunner.list()[check]!!.bytes > 600 * megabyte)   // expect: 0 true
+runner.kill()
+
+// What a ww started goes the same way, whatever it is: the same program under another name.
+val folder = FilePath.createTempDirectory("ww-watch")
+val other = FilePath(folder, "other.exe")
+FilePath(command[0]).copyTo(other)
+for (f in FilePath(command[0]).absolute.parent!!.list()) {
+  if (f.name.lower().endsWith(".dll")) { f.copyTo(FilePath(folder, f.name)) }
+}
+val built = Process([other.text] + command.drop(1), environment = {"WW_WATCH_TEST": "700"}, limits = ProcessLimits(processes = 8))
+println(built.output.readLine(), watch.look(600 * megabyte, free = 0.5).map { it.pid } == [built.pid])   // expect: ready true
+println(built.waitFor(20.seconds))                       // expect: 137
+folder.deleteRecursively()
+
+// Which are chosen, of made-up lists (nothing here is ended): name, process id, its parent's, when started, gigabytes.
+fun listOf(vararg rows : any) : Map<int, Running> {
+  val out : Map<int, Running> = {:}
+  for (r in rows) {
+    val f = (r as string).split(" ")
+    val p = Running(f[1].toInt(), f[2].toInt(), f[3].toInt(), f[0], f[4].toInt() * 1024 * megabyte)
+    p.command = f.drop(5).join(" ")
+    out[p.pid] = p
+  }
+  return out
+}
+val chooser = MemoryWatch(10)      // the hub is process 10
+fun chosen(all : Map<int, Running>, free : float = 0.5) : string =>
+  chooser.choose(all, 8 * 1024 * megabyte, free).map { it.whole.map { p -> "${p.name}/${p.pid}" }.join("+") }.join(", ")
+
+val desktop = ["explorer.exe 1 0 1 1", "firefox.exe 2 1 2 30", "game.exe 3 1 2 20", "ww.exe 10 1 5 9 ww.exe D:\\hub\\hub.ww"]
+// Programs that no ww started, and the hub itself: left, however large and however little is free.
+println("[" + chosen(listOf(*desktop)) + "]")            // expect: []
+for (i in 1..4) { println("[" + chosen(listOf(*desktop), free = 0.01) + "]") }   // expect: []
+// expect: []
+// expect: []
+// expect: []
+// What a ww started, and what that started, with it; the browser beside them left.
+println(chosen(listOf(*desktop, "ww.exe 20 1 6 1", "hello.exe 21 20 7 4", "helper.exe 22 21 8 4")))   // expect: ww.exe/20+hello.exe/21+helper.exe/22
+// Its ww ended since: still known as started by one. The same number given to a later program: not.
+println(chosen(listOf(*desktop, "hello.exe 21 20 7 9")))   // expect: hello.exe/21
+println("[" + chosen(listOf(*desktop, "word.exe 21 1 99 9")) + "]")   // expect: []
+// A program whose parent's number went to a later ww was not started by it.
+println("[" + chosen(listOf(*desktop, "word.exe 30 40 7 9", "ww.exe 40 1 50 1")) + "]")   // expect: []
+// A run's checks side by side are measured one by one, not together, and the runner is not ended with one.
+val run = "ww.exe 50 10 60 1 ww.exe D:\\a\\tests\\runner\\run.ww"
+println("[" + chosen(listOf(*desktop, run, "ww.exe 51 50 61 6", "ww.exe 52 50 61 6", "hello.exe 53 50 61 6")) + "]")   // expect: []
+println(chosen(listOf(*desktop, run, "ww.exe 51 50 61 6", "ww.exe 52 50 61 9", "hello.exe 53 50 61 10")))   // expect: ww.exe/52, hello.exe/53
