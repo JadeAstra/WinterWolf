@@ -1,0 +1,577 @@
+// The language of Frostfang's 3D programs, read: words and signs, and the tree they make
+// (docs/frostfang.md, "Programs for the graphics card"). It is the language of Shader's, a subset of
+// GLSL, with what drawing in 3D and working on the card need besides. ShaderCompiler makes SPIR-V of
+// the tree; another card's language could be made of it as well.
+
+// What is wrong in a program, with the line it is on.
+internal fun __shaderWrong(line : int, what : string) : IllegalArgumentException => IllegalArgumentException("line $line of the shader: $what")
+
+internal enum ShaderTokenKind { word, number, sign, end }
+// A word, a number or a sign, and its line.
+internal class ShaderToken(val kind : ShaderTokenKind, val text : string, val line : int)
+
+internal class ShaderLexer {
+  static {
+    // The signs of more than one character, the longest first.
+    private val signs = ["<<=", ">>=", "++", "--", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "^^", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="]
+    private val single = "+-*/%<>=!&|^~?:;,.(){}[]"
+
+    fun tokens(source : string) : List<ShaderToken> {
+      val out : List<ShaderToken> = []
+      val n = source.size
+      var i = 0
+      var line = 1
+      while (i < n) {
+        val c = source[i]
+        if (c == '\n') {
+          line += 1
+          i += 1
+        } else if (c == ' ' or c == '\t' or c == '\r') {
+          i += 1
+        } else if (c == '/' and i + 1 < n and source[i + 1] == '/') {
+          while (i < n and source[i] != '\n') { i += 1 }
+        } else if (c == '/' and i + 1 < n and source[i + 1] == '*') {
+          val from = line
+          i += 2
+          while (i < n and !(source[i] == '*' and i + 1 < n and source[i + 1] == '/')) {
+            if (source[i] == '\n') { line += 1 }
+            i += 1
+          }
+          if (i >= n) { throw __shaderWrong(from, "a comment /* is never closed") }
+          i += 2
+        } else if (letter(c)) {
+          val start = i
+          while (i < n and (letter(source[i]) or digit(source[i]))) { i += 1 }
+          out.add(ShaderToken(ShaderTokenKind.word, source[start..<i], line))
+        } else if (digit(c) or (c == '.' and i + 1 < n and digit(source[i + 1]))) {
+          val start = i
+          if (c == '0' and i + 1 < n and (source[i + 1] == 'x' or source[i + 1] == 'X')) {
+            i += 2
+            while (i < n and (digit(source[i]) or letter(source[i]))) { i += 1 }
+          } else {
+            while (i < n and (digit(source[i]) or letter(source[i]) or source[i] == '.' or
+                              ((source[i] == '+' or source[i] == '-') and (source[i - 1] == 'e' or source[i - 1] == 'E')))) { i += 1 }
+          }
+          out.add(ShaderToken(ShaderTokenKind.number, source[start..<i], line))
+        } else if (c == '#') {
+          throw __shaderWrong(line, "the preprocessor (#) is not in Frostfang's subset of GLSL")
+        } else {
+          val sign = signs.firstOrNull { i + it.size <= n and source[i..<i + it.size] == it } ?: (single.contains("$c") ? "$c" : null)
+          if (sign == null) { throw __shaderWrong(line, "'$c' means nothing here") }
+          out.add(ShaderToken(ShaderTokenKind.sign, sign!!, line))
+          i += sign!!.size
+        }
+      }
+      out.add(ShaderToken(ShaderTokenKind.end, "", line))
+      return out
+    }
+    private fun letter(c : char) : bool => (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_'
+    private fun digit(c : char) : bool => c >= '0' and c <= '9'
+  }
+}
+
+// ---- The tree: what has a value ----
+
+internal abstract class ShaderExpression(val line : int)
+// A number as written, of the type its form says: 1 an int, 1u a uint, 1.0 a float; or true, false.
+internal class ShaderNumber(line : int, val type : string, val value : Number) : ShaderExpression(line)
+internal class ShaderName(line : int, val name : string) : ShaderExpression(line)
+// A function called, or a value made of a type: vec3(1.0), Blade(place, 2), vec2[](a, b).
+internal class ShaderCall(line : int, val name : string, val arguments : List<ShaderExpression>) : ShaderExpression(line)
+internal class ShaderMade(line : int, val type : ShaderTypeName, val arguments : List<ShaderExpression>) : ShaderExpression(line)
+internal class ShaderIndex(line : int, val of : ShaderExpression, val index : ShaderExpression) : ShaderExpression(line)
+internal class ShaderPart(line : int, val of : ShaderExpression, val name : string) : ShaderExpression(line)
+// name.length()
+internal class ShaderLength(line : int, val of : ShaderExpression) : ShaderExpression(line)
+internal class ShaderUnary(line : int, val sign : string, val of : ShaderExpression) : ShaderExpression(line)
+// ++ and --, before what they change or after it.
+internal class ShaderStep(line : int, val sign : string, val of : ShaderExpression, val before : bool) : ShaderExpression(line)
+internal class ShaderBinary(line : int, val sign : string, val left : ShaderExpression, val right : ShaderExpression) : ShaderExpression(line)
+internal class ShaderAssign(line : int, val sign : string, val to : ShaderExpression, val value : ShaderExpression) : ShaderExpression(line)
+internal class ShaderChoice(line : int, val test : ShaderExpression, val yes : ShaderExpression, val no : ShaderExpression) : ShaderExpression(line)
+// a, b
+internal class ShaderComma(line : int, val first : ShaderExpression, val second : ShaderExpression) : ShaderExpression(line)
+
+// A type as written: its name and the size of each array it is, outermost first, null for [].
+internal class ShaderTypeName(val line : int, val name : string, val sizes : List<ShaderExpression?>)
+
+// ---- What is done ----
+
+internal abstract class ShaderStatement(val line : int)
+internal class ShaderBlock(line : int, val body : List<ShaderStatement>) : ShaderStatement(line)
+internal class ShaderVariable(val line : int, val type : ShaderTypeName, val name : string, val value : ShaderExpression?)
+internal class ShaderDeclare(line : int, val constant : bool, val made : List<ShaderVariable>) : ShaderStatement(line)
+internal class ShaderDo(line : int, val what : ShaderExpression) : ShaderStatement(line)
+internal class ShaderIf(line : int, val test : ShaderExpression, val yes : ShaderStatement, val no : ShaderStatement?) : ShaderStatement(line)
+// for, while (no first and no step) and do (the condition asked after the body).
+internal class ShaderLoop(line : int, val first : ShaderStatement?, val test : ShaderExpression?, val step : ShaderExpression?, val body : ShaderStatement,
+                          val after : bool) : ShaderStatement(line)
+// break, continue, discard
+internal class ShaderLeave(line : int, val word : string) : ShaderStatement(line)
+internal class ShaderReturn(line : int, val value : ShaderExpression?) : ShaderStatement(line)
+
+// ---- What is declared ----
+
+internal class ShaderParameter(val line : int, val way : string, val type : ShaderTypeName, val name : string)   // way: in, out or inout
+internal class ShaderFunction(val line : int, val type : ShaderTypeName, val name : string, val parameters : List<ShaderParameter>, val body : ShaderBlock)
+internal class ShaderStruct(val line : int, val name : string, val parts : List<ShaderVariable>)
+// uniform, varying, buffer or shared, const or a plain variable of the whole program ("").
+internal class ShaderGlobal(val line : int, val way : string, val words : List<string>, val variable : ShaderVariable)
+
+internal class ShaderTree {
+  val structs : List<ShaderStruct> = []
+  val globals : List<ShaderGlobal> = []
+  val functions : List<ShaderFunction> = []
+  // How many go together in a group of work: layout(local_size_x = ...) in;
+  var group : List<int>? = null
+}
+
+// Reads a program: ShaderParser(source).tree().
+internal class ShaderParser(source : string) {
+  static {
+    val typeWords : Set<string> = [
+      "void", "float", "int", "uint", "bool", "vec2", "vec3", "vec4", "ivec2", "ivec3", "ivec4", "uvec2", "uvec3", "uvec4", "bvec2", "bvec3", "bvec4",
+      "mat2", "mat3", "mat4"
+    ].toSet()
+    // Words of GLSL that this language has and Shader's has not.
+    private val more : Set<string> = ["uint", "uvec2", "uvec3", "uvec4", "struct", "varying", "flat", "layout", "buffer", "shared", "readonly", "writeonly"].toSet()
+    private val kept : Set<string> = ["uniform", "const", "in", "out", "inout", "if", "else", "for", "while", "do", "break", "continue", "return", "discard", "true",
+                                      "false", "sampler2D"].toSet()
+    private val levels : List<List<string>> = [["||"], ["^^"], ["&&"], ["|"], ["^"], ["&"], ["==", "!="], ["<", ">", "<=", ">="], ["<<", ">>"], ["+", "-"],
+                                               ["*", "/", "%"]]
+    private val assigning : Set<string> = ["=", "+=", "-=", "*=", "/=", "%=", "<<=", ">>=", "&=", "|=", "^="].toSet()
+  }
+  private val tokens = ShaderLexer.tokens(source)
+  private var at = 0
+  private val structNames : Set<string> = Set<string>()
+  private var depth = 0
+
+  private val now : ShaderToken
+    get() => tokens[at]
+  private fun next() : ShaderToken {
+    val t = tokens[at]
+    if (t.kind != ShaderTokenKind.end) { at += 1 }
+    return t
+  }
+  private fun ahead(by : int) : string => at + by < tokens.size ? tokens[at + by].text : ""
+  private fun wrong(what : string) : IllegalArgumentException => __shaderWrong(now.line, what)
+  private fun seen() : string => now.kind == ShaderTokenKind.end ? "the shader's end" : "'${now.text}'"
+  private fun has(sign : string) : bool => now.text == sign and now.kind != ShaderTokenKind.number
+  private fun take(sign : string) : bool {
+    if (!has(sign)) { return false }
+    at += 1
+    return true
+  }
+  private fun need(sign : string, where : string) {
+    if (!take(sign)) { throw wrong("expected '$sign' $where, found ${seen()}") }
+  }
+  // A name the program gives something.
+  private fun name(what : string) : string {
+    val t = now
+    if (t.kind != ShaderTokenKind.word) { throw wrong("expected a name for $what, found ${seen()}") }
+    checkWord(t)
+    if (typeWords.contains(t.text) or more.contains(t.text) or kept.contains(t.text)) { throw wrong("'${t.text}' is a word of the language, not a name for $what") }
+    at += 1
+    return t.text
+  }
+  private fun checkWord(t : ShaderToken) {
+    val word = t.text
+    if (word.startsWith("gl_")) { throw __shaderWrong(t.line, "$word: names starting gl_ are GLSL's own, not in the subset (vertex, instance, pixel, item and the like stand for them)") }
+    if (word.contains("__")) { throw __shaderWrong(t.line, "$word: names with __ in them are kept by GLSL") }
+    if (ShaderSubset.refusedWords.contains(word) and !more.contains(word)) { throw __shaderWrong(t.line, "$word is not in Frostfang's subset of GLSL") }
+  }
+  private fun atType() : bool => now.kind == ShaderTokenKind.word and (typeWords.contains(now.text) or structNames.contains(now.text))
+
+  fun tree() : ShaderTree {
+    val tree = ShaderTree()
+    while (now.kind != ShaderTokenKind.end) {
+      if (take(";")) { continue }
+      if (has("struct")) { tree.structs.add(structHere()) }
+      else if (has("layout")) { tree.group = groupHere(tree) }
+      else { declaration(tree) }
+    }
+    return tree
+  }
+
+  private fun structHere() : ShaderStruct {
+    val line = next().line
+    val called = name("a struct")
+    if (structNames.contains(called)) { throw __shaderWrong(line, "there is a struct $called already") }
+    need("{", "after struct $called")
+    val parts : List<ShaderVariable> = []
+    while (!take("}")) {
+      if (!atType()) { throw wrong("expected a type in struct $called, found ${seen()}") }
+      parts.addAll(variables(typeHere(), "a part of $called", false))
+      need(";", "after a part of struct $called")
+    }
+    need(";", "after struct $called { }")
+    if (parts.isEmpty()) { throw __shaderWrong(line, "struct $called has nothing in it") }
+    structNames.add(called)
+    return ShaderStruct(line, called, parts)
+  }
+
+  // layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+  private fun groupHere(tree : ShaderTree) : List<int> {
+    val line = next().line
+    val says = "layout is only for how many go together in a group of work(): layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;"
+    if (tree.group != null) { throw __shaderWrong(line, "the size of a group is given twice") }
+    val sizes = [1, 1, 1]
+    need("(", "after layout")
+    do {
+      val which = ["local_size_x", "local_size_y", "local_size_z"].indexOf(now.text)
+      if (which < 0) { throw wrong(says) }
+      at += 1
+      need("=", "after ${tokens[at - 1].text}")
+      val n = now.kind == ShaderTokenKind.number ? now.text.toIntOrNull() : null
+      if (n == null or n!! < 1) { throw wrong("a group's size is a whole number from 1, not ${seen()}") }
+      sizes[which] = n!!
+      at += 1
+    } while (take(","))
+    need(")", "after layout's sizes")
+    if (!take("in")) { throw wrong(says) }
+    need(";", "after layout(...) in")
+    return sizes
+  }
+
+  private fun declaration(tree : ShaderTree) {
+    val line = now.line
+    val words : List<string> = []
+    var way = ""
+    while (["uniform", "varying", "flat", "buffer", "shared", "const", "readonly", "writeonly", "in", "out", "inout"].contains(now.text)) {
+      val word = next().text
+      if (word == "in" or word == "out" or word == "inout") {
+        throw __shaderWrong(line, "$word: a shader declares no inputs or outputs; what corner() hands on to shade() is a varying, and what each is given has a name (vertex, instance, pixel, item)")
+      }
+      if (word == "flat" or word == "readonly" or word == "writeonly") {
+        if (words.contains(word)) { throw __shaderWrong(line, "$word is there twice") }
+        words.add(word)
+      } else {
+        if (way != "") { throw __shaderWrong(line, "a declaration is $way or $word, not both") }
+        way = word
+      }
+    }
+    if (words.contains("flat") and way != "varying") { throw __shaderWrong(line, "flat is for a varying") }
+    if ((words.contains("readonly") or words.contains("writeonly")) and way != "buffer") { throw __shaderWrong(line, "readonly and writeonly are for a buffer") }
+    if (has("sampler2D")) { throw wrong("sampler2D: programs of the 3D read no pictures yet") }
+    if (now.kind == ShaderTokenKind.word) { checkWord(now) }
+    if (!atType()) { throw wrong("expected a declaration, found ${seen()}") }
+    val of = typeHere()
+    if (way == "" and now.kind == ShaderTokenKind.word and ahead(1) == "(") {
+      function(tree, line, of)
+      return
+    }
+    for (v in variables(of, "a variable", true)) { tree.globals.add(ShaderGlobal(line, way, words, v)) }
+    need(";", "after a declaration")
+  }
+
+  private fun function(tree : ShaderTree, line : int, of : ShaderTypeName) {
+    val called = name("a function")
+    need("(", "after the function's name")
+    val parameters : List<ShaderParameter> = []
+    if (has("void") and ahead(1) == ")") { at += 1 }
+    if (!take(")")) {
+      do {
+        val from = now.line
+        take("const")
+        val way = has("in") or has("out") or has("inout") ? next().text : "in"
+        if (now.kind == ShaderTokenKind.word) { checkWord(now) }
+        if (!atType()) { throw wrong("expected a parameter's type, found ${seen()}") }
+        val type = typeHere()
+        val named = now.kind == ShaderTokenKind.word ? name("a parameter") : ""
+        parameters.add(ShaderParameter(from, way, sized(type), named))
+      } while (take(","))
+      need(")", "after the parameters of $called()")
+    }
+    if (take(";")) { return }   // told of before it is written: functions may call those after them anyway
+    if (!has("{")) { throw wrong("expected '{' after $called(), found ${seen()}") }
+    tree.functions.add(ShaderFunction(line, of, called, parameters, block()))
+  }
+
+  // A type: its name and any [size] after it.
+  private fun typeHere() : ShaderTypeName {
+    val t = next()
+    return sized(ShaderTypeName(t.line, t.text, []))
+  }
+  // The same with the sizes that come next, an array of what it is: float[2] a[3] is 3 of float[2].
+  private fun sized(type : ShaderTypeName) : ShaderTypeName {
+    if (!has("[")) { return type }
+    val sizes : List<ShaderExpression?> = []
+    while (take("[")) {
+      if (take("]")) { sizes.add(null) } else {
+        sizes.add(choice())
+        need("]", "after an array's size")
+      }
+    }
+    return ShaderTypeName(type.line, type.name, sizes + type.sizes)
+  }
+  private fun variables(of : ShaderTypeName, what : string, valued : bool) : List<ShaderVariable> {
+    val made : List<ShaderVariable> = []
+    do {
+      val line = now.line
+      val called = name(what)
+      val type = sized(of)
+      var value : ShaderExpression? = null
+      if (has("=")) {
+        if (!valued) { throw wrong("$what is given no value where it is declared") }
+        at += 1
+        value = assignment()
+      }
+      made.add(ShaderVariable(line, type, called, value))
+    } while (take(","))
+    return made
+  }
+
+  // ---- What is done ----
+
+  private fun block() : ShaderBlock {
+    val line = now.line
+    need("{", "here")
+    val body : List<ShaderStatement> = []
+    while (!take("}")) {
+      if (now.kind == ShaderTokenKind.end) { throw __shaderWrong(line, "a { is never closed") }
+      body.add(statement())
+    }
+    return ShaderBlock(line, body)
+  }
+
+  private fun statement() : ShaderStatement {
+    deeper()
+    val made = statementHere()
+    depth -= 1
+    return made
+  }
+  private fun deeper() {
+    depth += 1
+    if (depth > 200) { throw wrong("it goes too deep: more than 200 of one thing inside another") }
+  }
+  private fun statementHere() : ShaderStatement {
+    val line = now.line
+    if (has("{")) { return block() }
+    if (take(";")) { return ShaderBlock(line, []) }
+    if (now.kind == ShaderTokenKind.word) {
+      val word = now.text
+      if (word == "if") {
+        at += 1
+        val asked = condition("if")
+        val yes = statement()
+        return ShaderIf(line, asked, yes, take("else") ? statement() : null)
+      }
+      if (word == "while") {
+        at += 1
+        val asked = condition("while")
+        return ShaderLoop(line, null, asked, null, statement(), false)
+      }
+      if (word == "do") {
+        at += 1
+        val body = statement()
+        need("while", "after do { }")
+        val asked = condition("while")
+        need(";", "after do { } while (...)")
+        return ShaderLoop(line, null, asked, null, body, true)
+      }
+      if (word == "for") {
+        at += 1
+        need("(", "after for")
+        var first : ShaderStatement? = null
+        if (!take(";")) {
+          first = simple()
+          need(";", "after a for's first part")
+        }
+        val asked = has(";") ? null : expression()
+        need(";", "after a for's condition")
+        val step = has(")") ? null : expression()
+        need(")", "after for (...")
+        return ShaderLoop(line, first, asked, step, statement(), false)
+      }
+      if (word == "break" or word == "continue" or word == "discard") {
+        at += 1
+        need(";", "after $word")
+        return ShaderLeave(line, word)
+      }
+      if (word == "return") {
+        at += 1
+        val value = has(";") ? null : expression()
+        need(";", "after return")
+        return ShaderReturn(line, value)
+      }
+      if (word == "uniform" or word == "varying" or word == "buffer" or word == "shared") { throw wrong("$word is declared outside functions") }
+      if (word == "struct") { throw wrong("a struct is declared outside functions") }
+    }
+    val made = simple()
+    if (made is ShaderDo and made.what is ShaderName and tokens[at].kind == ShaderTokenKind.word) { throw __shaderWrong(made.line, "there is no type ${(made.what as ShaderName).name}") }
+    need(";", "after it")
+    return made
+  }
+  private fun condition(of : string) : ShaderExpression {
+    need("(", "after $of")
+    val asked = expression()
+    need(")", "after $of (...")
+    return asked
+  }
+  // A declaration of variables or something done.
+  private fun simple() : ShaderStatement {
+    val line = now.line
+    val constant = take("const")
+    if (constant and !atType()) { throw wrong("expected a type after const, found ${seen()}") }
+    if (constant or (atType() and ahead(1) != "(" and !makesArray())) {
+      return ShaderDeclare(line, constant, variables(typeHere(), "a variable", true))
+    }
+    return ShaderDo(line, expression())
+  }
+  // Whether vec2[...](...) is here, a value and not a declaration.
+  private fun makesArray() : bool {
+    var i = at + 1
+    while (tokens[i].text == "[") {
+      var open = 0
+      do {
+        if (tokens[i].text == "[") { open += 1 } else if (tokens[i].text == "]") { open -= 1 }
+        if (tokens[i].kind == ShaderTokenKind.end) { return false }
+        i += 1
+      } while (open > 0)
+    }
+    return tokens[i].text == "("
+  }
+
+  // ---- What has a value ----
+
+  private fun expression() : ShaderExpression {
+    var e = assignment()
+    while (has(",")) {
+      val line = next().line
+      e = ShaderComma(line, e, assignment())
+    }
+    return e
+  }
+  private fun assignment() : ShaderExpression {
+    deeper()
+    var made = choice()
+    if (now.kind == ShaderTokenKind.sign and assigning.contains(now.text)) {
+      val t = next()
+      made = ShaderAssign(t.line, t.text, made, assignment())
+    }
+    depth -= 1
+    return made
+  }
+  private fun choice() : ShaderExpression {
+    val asked = binary(0)
+    if (!has("?")) { return asked }
+    val line = next().line
+    deeper()
+    val yes = assignment()
+    need(":", "in a ? b : c")
+    val no = assignment()
+    depth -= 1
+    return ShaderChoice(line, asked, yes, no)
+  }
+  private fun binary(level : int) : ShaderExpression {
+    if (level == levels.size) { return unary() }
+    var left = binary(level + 1)
+    while (now.kind == ShaderTokenKind.sign and levels[level].contains(now.text)) {
+      val t = next()
+      left = ShaderBinary(t.line, t.text, left, binary(level + 1))
+    }
+    return left
+  }
+  private fun unary() : ShaderExpression {
+    val t = now
+    if (t.kind == ShaderTokenKind.sign) {
+      if (t.text == "++" or t.text == "--" or t.text == "-" or t.text == "+" or t.text == "!" or t.text == "~") {
+        at += 1
+        deeper()
+        val of = unary()
+        depth -= 1
+        return t.text == "++" or t.text == "--" ? ShaderStep(t.line, t.text, of, true) : ShaderUnary(t.line, t.text, of)
+      }
+    }
+    return after(primary())
+  }
+  private fun after(from : ShaderExpression) : ShaderExpression {
+    var e = from
+    while (true) {
+      val line = now.line
+      if (take("[")) {
+        val index = expression()
+        need("]", "after an index")
+        e = ShaderIndex(line, e, index)
+      } else if (take(".")) {
+        if (now.kind != ShaderTokenKind.word) { throw wrong("expected a name after '.', found ${seen()}") }
+        val part = next().text
+        if (has("(")) {
+          at += 1
+          if (part != "length" or !take(")")) { throw __shaderWrong(line, "there is nothing to call but .length()") }
+          e = ShaderLength(line, e)
+        } else { e = ShaderPart(line, e, part) }
+      } else if (has("++") or has("--")) {
+        e = ShaderStep(line, next().text, e, false)
+      } else { return e }
+    }
+    return e
+  }
+  private fun primary() : ShaderExpression {
+    val t = now
+    if (take("(")) {
+      val inside = expression()
+      need(")", "to close a (")
+      return inside
+    }
+    if (t.kind == ShaderTokenKind.number) {
+      at += 1
+      return number(t)
+    }
+    if (t.kind == ShaderTokenKind.word) {
+      if (t.text == "true" or t.text == "false") {
+        at += 1
+        return ShaderNumber(t.line, "bool", t.text == "true" ? 1 : 0)
+      }
+      if (atType()) {
+        val of = typeHere()
+        if (!has("(")) { throw wrong("expected '(' after the type ${of.name}, found ${seen()}") }
+        return ShaderMade(t.line, of, arguments())
+      }
+      checkWord(t)
+      if (kept.contains(t.text) or more.contains(t.text)) { throw wrong("expected a value, found '${t.text}'") }
+      at += 1
+      return has("(") ? ShaderCall(t.line, t.text, arguments()) : ShaderName(t.line, t.text)
+    }
+    throw wrong("expected a value, found ${seen()}")
+  }
+  private fun arguments() : List<ShaderExpression> {
+    need("(", "here")
+    val made : List<ShaderExpression> = []
+    if (has("void") and ahead(1) == ")") { at += 1 }
+    if (take(")")) { return made }
+    do { made.add(assignment()) } while (take(","))
+    need(")", "after what a function is given")
+    return made
+  }
+  private fun number(t : ShaderToken) : ShaderNumber {
+    var text = t.text
+    val bad = { why : string -> __shaderWrong(t.line, "'${t.text}' is not a number" + (why == "" ? "" : ": $why")) }
+    if (text.startsWith("0x") or text.startsWith("0X")) {
+      val unsigned = text.endsWith("u") or text.endsWith("U")
+      val digits = text[2..<text.size - (unsigned ? 1 : 0)]
+      var value = 0
+      if (digits == "" or digits.size > 8) { throw bad("0x and up to 8 digits") }
+      for (c in digits) {
+        val digit = "0123456789abcdef".indexOf("$c".lower())
+        if (digit < 0) { throw bad("") }
+        value = value * 16 + digit
+      }
+      return ShaderNumber(t.line, unsigned ? "uint" : "int", unsigned or value < 0x80000000 ? value : value - 0x100000000)
+    }
+    if (text.contains(".") or text.contains("e") or text.contains("E") or text.endsWith("f") or text.endsWith("F")) {
+      if (text.endsWith("f") or text.endsWith("F")) { text = text[0..<text.size - 1] }
+      if (text.contains("_")) { throw bad("") }
+      val value = (text.startsWith(".") ? "0" + text : text.endsWith(".") ? text + "0" : text.replace(".e", ".0e").replace(".E", ".0E")).toFloatOrNull()
+      if (value == null) { throw bad("") }
+      return ShaderNumber(t.line, "float", value!!)
+    }
+    val unsigned = text.endsWith("u") or text.endsWith("U")
+    if (unsigned) { text = text[0..<text.size - 1] }
+    if (text.size > 1 and text[0] == '0') { throw bad("GLSL would read it by eights; write it without the 0 before it") }
+    val value = text.contains("_") ? null : text.toIntOrNull()
+    if (value == null) { throw bad("") }
+    if (value!! > (unsigned ? 0xFFFFFFFF : 0x7FFFFFFF)) { throw bad("it is too large for ${unsigned ? "a uint" : "an int"}") }
+    return ShaderNumber(t.line, unsigned ? "uint" : "int", value!!)
+  }
+}

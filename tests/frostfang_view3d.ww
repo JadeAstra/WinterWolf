@@ -12,42 +12,20 @@ fun tried(f : () -> unit) : string {
   return "no error"
 }
 
-// Corners at the picture's top left, top right and bottom left, `told[0]` of the way across and down
-// from the middle, all of the colour told: half of the picture, cut from corner to corner. (The colour
+// Corners at the picture's top left, top right and bottom left, `reach` of the way across and down
+// from the middle, all of one colour: half of the picture, cut from corner to corner. (The colour
 // goes by way of the corners: read by the pixels themselves, Mesa's drawing without a card, WSL's, has
 // a quick way for them that makes the whole of a 64 by 64 block white. LP_PERF=no_rast_linear is right.)
-fun corners() : Bytes {
-  val m = SpirvModule()
-  val vec2 = m.vector(2)
-  val vec4 = m.vector(4)
-  val index = m.global(SpirvModule.input, m.uint(), SpirvModule.builtIn, SpirvModule.vertexIndex)
-  val place = m.global(SpirvModule.output, vec4, SpirvModule.builtIn, SpirvModule.position)
-  val color = m.global(SpirvModule.output, vec4, SpirvModule.location, 0)
-  val told = m.told(5)
-  val places = [[-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0]].map { p -> m.once(SpirvModule.constantComposite, p.map { m.constant(it) }, vec2) }
-  val three = m.once(SpirvModule.typeArray, [vec2, m.constant(3)])
-  val all = m.once(SpirvModule.constantComposite, places, three)
-  m.main(false, [index, place, color]) {
-    m.put(m.code, SpirvModule.store, [color, m.make(SpirvModule.compositeConstruct, vec4, (1..4).map { m.toldAt(told, it) })])
-    val table = m.make(SpirvModule.variable, m.pointer(SpirvModule.functionLocal, three), [SpirvModule.functionLocal, all])
-    val mine = m.make(SpirvModule.accessChain, m.pointer(SpirvModule.functionLocal, vec2), [table, m.make(SpirvModule.load, m.uint(), [index])])
-    val p = m.make(SpirvModule.load, vec2, [mine])
-    val x = m.make(SpirvModule.fMul, m.float(), [m.make(SpirvModule.compositeExtract, m.float(), [p, 0]), m.toldAt(told, 0)])
-    val y = m.make(SpirvModule.fMul, m.float(), [m.make(SpirvModule.compositeExtract, m.float(), [p, 1]), m.toldAt(told, 0)])
-    m.put(m.code, SpirvModule.store, [place, m.make(SpirvModule.compositeConstruct, vec4, [x, y, m.constant(0.0), m.constant(1.0)])])
+val half = """
+  uniform float reach;
+  uniform vec4 color;
+  varying vec4 tint;
+  vec4 corner() {
+    tint = color;
+    return vec4(vec2[](vec2(-1, -1), vec2(1, -1), vec2(-1, 1))[vertex] * reach, 0, 1);
   }
-  return m.bytes()
-}
-fun colors() : Bytes {
-  val m = SpirvModule()
-  val vec4 = m.vector(4)
-  val out = m.global(SpirvModule.output, vec4, SpirvModule.location, 0)
-  val color = m.global(SpirvModule.input, vec4, SpirvModule.location, 0)
-  m.main(true, [color, out]) {
-    m.put(m.code, SpirvModule.store, [out, m.make(SpirvModule.load, vec4, [color])])
-  }
-  return m.bytes()
-}
+  vec4 shade() { return tint; }
+"""
 
 val red = Color(255, 0, 0)
 val green = Color(0, 255, 0)
@@ -62,9 +40,11 @@ fun checks() : List<string> {
   expect("clear", view.toImage()[10, 10].alpha == 0)
   expect("its size", view.deviceWidth == 64 and view.deviceHeight == 48 and view.aspect > 1.33)
 
-  val program = Program3D(corners(), colors())
+  val program = Program3D(half)
+  program["reach"] = 1
+  program["color"] = red
   // The triangle: over the top left half, the colour behind elsewhere. Its rows go down.
-  view.draw(blue) { it.triangles(program, 3, [1.0, 1.0, 0.0, 0.0, 1.0]) }
+  view.draw(blue) { it.triangles(program, 3) }
   var px = view.toImage()
   expect("top left red", px[2, 2] == red)
   expect("top right red", px[58, 1] == red)
@@ -72,8 +52,10 @@ fun checks() : List<string> {
   expect("bottom right blue", px[60, 44] == blue)
 
   // See-through colours, multiplied by their alpha, over the colour behind.
-  view.draw(blue) { it.triangles(program, 3, [1.0, 0.5, 0.0, 0.0, 0.5]) }
+  program["color"] = Color(255, 0, 0, 128)
+  view.draw(blue) { it.triangles(program, 3) }
   expect("half red", near(view.toImage()[2, 2], Color(128, 0, 128)))
+  program["color"] = red
   // A background that is itself see-through.
   view.draw(Color(255, 0, 0, 128))
   expect("half clear", near(view.toImage()[30, 30], Color(255, 0, 0, 128)))
@@ -128,7 +110,7 @@ fun checks() : List<string> {
   val pressed = [0]
   val under = DrawnView({ canvas ->
     val v = View3D(canvas.width, canvas.height)
-    v.draw(blue) { it.triangles(program, 3, [1.0, 1.0, 0.0, 0.0, 1.0]) }
+    v.draw(blue) { it.triangles(program, 3) }
     canvas.draw(v, 0, 0)
   }, over = grid { row { cell(button("Press") { pressed[0] += 1 }, anchor = Anchor.southeast, weightX = 1.0, weightY = 1.0) } })
   val whole = Component(under).renderFrame(200, 120)
@@ -136,9 +118,7 @@ fun checks() : List<string> {
   expect("the button over it", whole[185, 108] != blue)
 
   // What it refuses.
-  expect("not SPIR-V", tried { Program3D(Bytes(24), colors()) } == "the vertex shader is not SPIR-V")
   expect("a size", tried { View3D(0, 4) } == "a View3D is at least 1 unit each way, not 0 by 4")
-  expect("too many numbers", tried { view.draw { it.triangles(program, 3, (0..32).map { 0.0 }) } } == "a program is told up to 32 numbers, not 33")
   expect("one at a time", tried { view.draw { fitted.draw(red) } } == "a picture is being drawn in 3D already")
   var kept : Frame3D? = null
   view.draw { kept = it }

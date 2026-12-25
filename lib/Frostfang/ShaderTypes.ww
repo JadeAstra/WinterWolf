@@ -1,0 +1,97 @@
+// The types of Frostfang's 3D programs, how each lies in a buffer, and the values and places
+// ShaderCompiler works with.
+
+internal enum ShaderKind { nothing, scalar, vector, matrix, array, struct }
+
+internal class ShaderType(val kind : ShaderKind, val name : string, val base : string = "", val size : int = 1, val element : ShaderType? = null,
+                          val parts : List<ShaderTypePart> = []) {
+  static {
+    val nothing = ShaderType(ShaderKind.nothing, "void")
+    val float = ShaderType(ShaderKind.scalar, "float", "float")
+    val int = ShaderType(ShaderKind.scalar, "int", "int")
+    val uint = ShaderType(ShaderKind.scalar, "uint", "uint")
+    val bool = ShaderType(ShaderKind.scalar, "bool", "bool")
+    private val basic : Map<string, ShaderType> = {"void": nothing, "float": float, "int": int, "uint": uint, "bool": bool}
+    // One of the language's own by its name, or null.
+    fun named(name : string) : ShaderType? {
+      if (basic.isEmpty() or !basic.keys.contains("mat4")) {
+        for ((letter, one) in [Pair("", float), Pair("i", int), Pair("u", uint), Pair("b", bool)]) {
+          for (n in 2..4) { basic["${letter}vec$n"] = ShaderType(ShaderKind.vector, "${letter}vec$n", one.base, n, one) }
+        }
+        for (n in 2..4) { basic["mat$n"] = ShaderType(ShaderKind.matrix, "mat$n", "float", n, basic["vec$n"]) }
+      }
+      return basic[name]
+    }
+    // So many of a scalar: itself for one.
+    fun many(base : string, size : int) : ShaderType =>
+      named(size == 1 ? base : (base == "float" ? "" : base[0..<1]) + "vec$size")!!
+  }
+  // Its name with a or an before it.
+  val an : string
+    get() => ("aeioAEIOU".contains("${name[0]}") ? "an " : "a ") + name
+  val scalar : bool
+    get() => kind == ShaderKind.scalar
+  val vector : bool
+    get() => kind == ShaderKind.vector
+  val matrix : bool
+    get() => kind == ShaderKind.matrix
+  // An array with no size, in a buffer.
+  val open : bool
+    get() => kind == ShaderKind.array and size < 0
+  // How many scalars a scalar, a vector or a matrix is.
+  val scalars : int
+    get() => kind == ShaderKind.scalar ? 1 : kind == ShaderKind.matrix ? size * size : size
+  fun part(called : string) : int => parts.indexOfFirst { it.name == called }
+  // Whether there is a bool in it.
+  fun hasBool() : bool => base == "bool" or (element?.hasBool() ?: false) or parts.any { it.type.hasBool() }
+
+  // ---- How it lies in a buffer: std430, as GLSL calls it. A vec3 begins where a vec4 could. ----
+
+  fun align() : int {
+    if (kind == ShaderKind.vector) { return size == 2 ? 8 : 16 }
+    if (kind == ShaderKind.matrix or kind == ShaderKind.array) { return element!!.align() }
+    if (kind == ShaderKind.struct) { return parts.map { it.type.align() }.max()!! }
+    return 4
+  }
+  fun bytes() : int {
+    if (kind == ShaderKind.vector) { return size * 4 }
+    if (kind == ShaderKind.matrix or kind == ShaderKind.array) { return element!!.stride() * Math.max(size, 0) }
+    if (kind == ShaderKind.struct) { return up(offsets().last() + parts.last().type.bytes(), align()) }
+    return 4
+  }
+  // From one of them to the next in an array.
+  fun stride() : int => up(bytes(), align())
+  // Where each part of a struct begins.
+  fun offsets() : List<int> {
+    var at = 0
+    val made : List<int> = []
+    for (p in parts) {
+      at = up(at, p.type.align())
+      made.add(at)
+      at += p.type.bytes()
+    }
+    return made
+  }
+  private fun up(n : int, to : int) : int => (n + to - 1) / to * to
+}
+internal class ShaderTypePart(val name : string, val type : ShaderType)
+
+// A value worked out: its number in the module. `number` is a constant scalar's own (a bool's 0 or
+// 1), `parts` a constant vector's or array's or struct's.
+internal class ShaderValue(val type : ShaderType, val id : int, val number : Number? = null, val parts : List<ShaderValue>? = null) {
+  val constant : bool
+    get() => number != null or parts != null
+}
+
+// A place a value is read from or written to: from `root`, by `chain`. `laid` in a buffer or among
+// the uniforms; `picked` the parts of a vector, whose type `whole` is; `fixed` why it is not written to.
+internal class ShaderPlace(val type : ShaderType, val storage : int, val root : int, val chain : List<int> = [], val laid : bool = false,
+                           val fixed : string? = null, val whole : ShaderType? = null, val picked : List<int>? = null, val unread : bool = false)
+
+// What a name stands for: a place, a value, or something the card gives, asked for as it is used.
+internal class ShaderSymbol(val name : string, val type : ShaderType, val place : ShaderPlace? = null, val value : ShaderValue? = null, val card : bool = false)
+
+// A uniform, as a program is told it: where its bytes begin.
+internal class ShaderUniform(val name : string, val type : ShaderType, val at : int)
+// A buffer of a program's, by its number there; whether work() writes in it.
+internal class ShaderBufferPlace(val name : string, val type : ShaderType, val writes : bool)

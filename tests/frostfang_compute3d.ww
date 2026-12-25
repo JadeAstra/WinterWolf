@@ -1,0 +1,425 @@
+// needs windows: it works on the graphics card
+// Frostfang's programs for the graphics card (docs/frostfang.md, "Programs for the graphics card"):
+// what each sign, each function and each statement gives there, against what it is to give, worked
+// out here. Each is asked twice: of values the program reads, and of constants, which the compiler
+// works out itself where it can. On a machine without Vulkan 1.3 nothing is asked.
+// Quick (WW_TEST_QUICK=1, under GC stress), what is done many times over is done fewer.
+import Jade.*
+import Frostfang.*
+
+val wrong : List<string> = []
+val quick = Program.environment["WW_TEST_QUICK"] == "1"
+
+// ---- Expressions ----
+
+val a = 2.75
+val b = -1.5
+val i = -17
+val j = 5
+val u = 0xF0F0F0F0
+val w = 13
+val v = [1.0, -2.0, 3.0]
+val q = [0.5, 0.25, -4.0]
+val m = [2.0, 0.0, 1.0, -1.0, 3.0, 0.0, 0.5, 0.0, 4.0]    // column by column
+
+fun each(x : List<float>, f : (float) -> float) : List<float> => x.map(f)
+fun both(x : List<float>, y : List<float>, f : (float, float) -> float) : List<float> => (0..<x.size).map { f(x[it], y[it]) }
+fun dot(x : List<float>, y : List<float>) : float => both(x, y) { p, r -> p * r }.sum()
+fun column(c : int) : List<float> => m[c * 3..<c * 3 + 3]
+fun row(r : int) : List<float> => [m[r], m[r + 3], m[r + 6]]
+fun hyp(x : List<float>) : float => Math.sqrt(dot(x, x))
+fun bits(x : int, from : int, n : int) : int => (x >> from) & ((1 << n) - 1)
+
+// What is asked, its type, and what it is to give. (true is 1.)
+val every : List<List<any>> = [
+  // Signs, between floats, ints, uints and mixed.
+  ["a + b", "float", [1.25]], ["a - b", "float", [4.25]], ["a * b", "float", [-4.125]], ["a / b", "float", [a / b]], ["-a", "float", [-2.75]], ["+a", "float", [2.75]],
+  ["i + j", "int", [-12]], ["i - j", "int", [-22]], ["i * j", "int", [-85]], ["i / j", "int", [-3]], ["i % j", "int", [-2]], ["j % i", "int", [5]], ["i % -5", "int", [-2]],
+  ["-i", "int", [17]], ["~j", "int", [-6]], ["i & 255", "int", [239]], ["i | 6", "int", [i | 6]], ["i ^ j", "int", [i ^ j]], ["j << 3", "int", [40]], ["i >> 2", "int", [-5]],
+  ["j << 33", "int", [10]], ["u >> 35u", "uint", [0x1E1E1E1E]], ["u >> 4", "uint", [0x0F0F0F0F]], ["u << 4u", "uint", [0x0F0F0F00]], ["u / w", "uint", [0xF0F0F0F0 / 13]],
+  ["u % w", "uint", [0xF0F0F0F0 % 13]], ["u * w", "uint", [(0xF0F0F0F0 * 13) & 0xFFFFFFFF]], ["u + u", "uint", [0xE1E1E1E0]], ["w - u", "uint", [(13 - 0xF0F0F0F0) & 0xFFFFFFFF]],
+  ["-w", "uint", [0xFFFFFFF3]], ["~u", "uint", [0x0F0F0F0F]], ["i + a", "float", [-14.25]], ["j * 2.0", "float", [10.0]], ["w + j", "uint", [18]], ["i * 1000000007", "int", [ShaderSigned.of(-17 * 1000000007)]],
+  // Compared, and bools.
+  ["a < b", "bool", [0]], ["a > b", "bool", [1]], ["i <= j", "bool", [1]], ["i >= j", "bool", [0]], ["u > w", "bool", [1]], ["u < w", "bool", [0]], ["a == 2.75", "bool", [1]],
+  ["i != j", "bool", [1]], ["!(i < j)", "bool", [0]], ["i < j && a < b", "bool", [0]], ["i < j || a < b", "bool", [1]], ["i < j ^^ a > b", "bool", [0]],
+  ["a > b ? i : j", "int", [-17]], ["a < b ? v : q", "vec3", q], ["a < b ? a / b : length(v)", "float", [hyp(v)]], ["v == v", "bool", [1]], ["v != q", "bool", [1]], ["mm == mm * 2.0", "bool", [0]],
+  // Made of others.
+  ["int(a)", "int", [2]], ["int(b)", "int", [-1]], ["uint(a)", "uint", [2]], ["uint(i)", "uint", [0xFFFFFFEF]], ["float(u)", "float", [4042322160.0]], ["float(i)", "float", [-17.0]],
+  ["bool(b)", "bool", [1]], ["int(true)", "int", [1]], ["float(a > b)", "float", [1.0]], ["vec3(a)", "vec3", [a, a, a]], ["vec4(v, b)", "vec4", v + [b]], ["vec3(a, i, u > w)", "vec3", [a, -17.0, 1.0]],
+  ["vec2(v)", "vec2", [1.0, -2.0]], ["ivec3(v)", "ivec3", [1, -2, 3]], ["uvec2(w, j)", "uvec2", [13, 5]], ["bvec3(v - 1.0)", "bvec3", [0, 1, 1]], ["mat3(2.0) * v", "vec3", [2.0, -4.0, 6.0]],
+  ["mat2(mm)[1]", "vec2", [-1.0, 3.0]], ["mat4(mm)[3]", "vec4", [0.0, 0.0, 0.0, 1.0]], ["mat2(1, 2, 3, 4) * vec2(1, 10)", "vec2", [31.0, 42.0]], ["mat2(v.xy, q.yz)[1].y", "float", [-4.0]],
+  ["float[](a, b, 3.0)[1]", "float", [b]], ["float[3](a, b, 3.0).length()", "int", [3]], ["Two(a, ivec2(i, j)).many.y", "int", [5]], ["Two(a, ivec2(3)) == Two(a, ivec2(3, 3))", "bool", [1]],
+  // Parts.
+  ["v.z", "float", [3.0]], ["v.zyx", "vec3", [3.0, -2.0, 1.0]], ["v.rgb.gb", "vec2", [-2.0, 3.0]], ["v.xxyy", "vec4", [1.0, 1.0, -2.0, -2.0]], ["v[j - 3]", "float", [3.0]], ["(v + q)[j - 4]", "float", [-1.75]],
+  ["mm[1]", "vec3", column(1)], ["mm[j - 3].x", "float", [0.5]], ["mm[2][j - 3]", "float", [4.0]], ["(mm + mm)[j - 4][1]", "float", [6.0]], ["table[j]", "int", [25]], ["table[j - 5]", "int", [0]], ["v.length()", "int", [3]],
+  // Vectors and matrices.
+  ["v + q", "vec3", both(v, q) { p, r -> p + r }], ["v * q", "vec3", both(v, q) { p, r -> p * r }], ["v / q", "vec3", both(v, q) { p, r -> p / r }], ["v * a", "vec3", each(v) { it * a }],
+  ["a * v", "vec3", each(v) { it * a }], ["a / v", "vec3", each(v) { a / it }], ["-v", "vec3", each(v) { -it }], ["2 - v", "vec3", each(v) { 2 - it }], ["ivec3(i, j, 7) % 4", "ivec3", [-1, 1, 3]],
+  ["ivec3(i, j, 7) >> ivec3(1, 2, 3)", "ivec3", [-9, 1, 0]], ["uvec2(u, w) & 0xFFu", "uvec2", [0xF0, 13]], ["mm * v", "vec3", (0..2).map { dot(row(it), v) }], ["v * mm", "vec3", (0..2).map { dot(v, column(it)) }],
+  ["(mm * mm)[2]", "vec3", (0..2).map { dot(row(it), column(2)) }], ["(mm * 2.0)[0]", "vec3", each(column(0)) { it * 2 }], ["(1.0 + mm)[1]", "vec3", each(column(1)) { it + 1 }], ["(-mm)[1]", "vec3", each(column(1)) { -it }],
+  ["(mm / 2.0)[2]", "vec3", each(column(2)) { it / 2 }], ["(mm - mm)[2]", "vec3", [0.0, 0.0, 0.0]], ["transpose(mm)[0]", "vec3", row(0)], ["determinant(mm)", "float", [22.5]],
+  ["(inverse(mm) * mm)[1]", "vec3", [0.0, 1.0, 0.0]], ["outerProduct(v, q)[2]", "vec3", each(v) { it * -4 }], ["matrixCompMult(mm, mm)[0]", "vec3", [4.0, 0.0, 1.0]],
+  // GLSL's functions.
+  ["abs(b)", "float", [1.5]], ["abs(i)", "int", [17]], ["abs(v)", "vec3", [1.0, 2.0, 3.0]], ["sign(b)", "float", [-1.0]], ["sign(i)", "int", [-1]], ["sign(w)", "uint", [1]], ["min(a, b)", "float", [b]], ["max(i, j)", "int", [5]],
+  ["min(u, w)", "uint", [13]], ["max(v, 0.0)", "vec3", [1.0, 0.0, 3.0]], ["clamp(v, 0.0, 1.0)", "vec3", [1.0, 0.0, 1.0]], ["clamp(i, -3, 3)", "int", [-3]], ["clamp(u, 0u, w)", "uint", [13]],
+  ["floor(b)", "float", [-2.0]], ["ceil(b)", "float", [-1.0]], ["trunc(b)", "float", [-1.0]], ["round(a)", "float", [3.0]], ["roundEven(2.5)", "float", [2.0]], ["fract(b)", "float", [0.5]], ["mod(b, 1.0)", "float", [0.5]],
+  ["mod(v, 2.0)", "vec3", [1.0, 0.0, 1.0]], ["mod(v, q)", "vec3", [0.0, 0.0, -1.0]], ["mix(a, b, 0.25)", "float", [1.6875]], ["mix(v, q, 0.5)", "vec3", both(v, q) { p, r -> (p + r) / 2 }], ["mix(v, q, lessThan(v, q))", "vec3", [1.0, 0.25, 3.0]],
+  ["step(0.0, v)", "vec3", [1.0, 0.0, 1.0]], ["smoothstep(0.0, 4.0, a)", "float", [0.6875 * 0.6875 * (3 - 2 * 0.6875)]], ["fma(a, b, 1.0)", "float", [-3.125]], ["sqrt(a)", "float", [Math.sqrt(a)]], ["inversesqrt(4.0 * a)", "float", [1 / Math.sqrt(11.0)]],
+  ["pow(a, 2.5)", "float", [Math.pow(a, 2.5)]], ["exp(b)", "float", [Math.exp(b)]], ["log(a)", "float", [Math.ln(a)]], ["exp2(b)", "float", [Math.pow(2.0, b)]], ["log2(a)", "float", [Math.ln(a) / Math.ln(2.0)]],
+  ["radians(a)", "float", [a * Math.pi / 180]], ["degrees(b)", "float", [b * 180 / Math.pi]], ["sin(a)", "float", [Math.sin(a)]], ["cos(a)", "float", [Math.cos(a)]], ["tan(b)", "float", [Math.tan(b)]], ["asin(0.1 * a)", "float", [Math.asin(0.275)]],
+  ["acos(0.1 * a)", "float", [Math.acos(0.275)]], ["atan(a)", "float", [Math.atan(a)]], ["atan(a, b)", "float", [Math.atan2(a, b)]], ["sinh(b)", "float", [(Math.exp(b) - Math.exp(-b)) / 2]], ["cosh(b)", "float", [(Math.exp(b) + Math.exp(-b)) / 2]],
+  ["tanh(b)", "float", [1 - 2 / (Math.exp(2 * b) + 1)]], ["asinh(a)", "float", [Math.ln(a + Math.sqrt(a * a + 1))]], ["acosh(a)", "float", [Math.ln(a + Math.sqrt(a * a - 1))]], ["atanh(0.1 * a)", "float", [0.5 * Math.ln(1.275 / 0.725)]],
+  ["length(v)", "float", [hyp(v)]], ["distance(v, q)", "float", [hyp(both(v, q) { p, r -> p - r })]], ["dot(v, q)", "float", [dot(v, q)]], ["dot(a, b)", "float", [a * b]], ["cross(v, q)", "vec3", [7.25, 5.5, 1.25]],
+  ["normalize(v)", "vec3", each(v) { it / hyp(v) }], ["faceforward(v, q, v)", "vec3", v], ["reflect(v, vec3(0, 1, 0))", "vec3", [1.0, 2.0, 3.0]], ["refract(vec3(0, -1, 0), vec3(0, 1, 0), 0.5)", "vec3", [0.0, -1.0, 0.0]],
+  ["isnan(b)", "bool", [0]], ["isinf(v)", "bvec3", [0, 0, 0]], ["any(lessThan(v, q))", "bool", [1]], ["all(lessThan(v, q))", "bool", [0]], ["not(greaterThan(v, q))", "bvec3", [0, 1, 0]], ["equal(ivec2(i, j), ivec2(5))", "bvec2", [0, 1]],
+  ["notEqual(v, v)", "bvec3", [0, 0, 0]], ["greaterThanEqual(uvec2(u, w), uvec2(w))", "bvec2", [1, 1]], ["lessThanEqual(v, q)", "bvec3", [0, 1, 0]],
+  // Bits.
+  ["bitCount(u)", "int", [16]], ["bitCount(i)", "int", [31]], ["bitfieldReverse(w)", "uint", [0xB0000000]], ["findLSB(u)", "int", [4]], ["findMSB(w)", "int", [3]], ["findMSB(i)", "int", [4]], ["findLSB(0)", "int", [-1]],
+  ["bitfieldExtract(u, 4, 8)", "uint", [bits(u, 4, 8)]], ["bitfieldExtract(i, 0, 3)", "int", [-1]], ["bitfieldInsert(w, u, 8, 8)", "uint", [0xF00D]], ["floatBitsToUint(a)", "uint", [0x40300000]], ["floatBitsToInt(b)", "int", [-1077936128]],
+  ["uintBitsToFloat(0x40300000u)", "float", [2.75]], ["intBitsToFloat(floatBitsToInt(v))", "vec3", v], ["packUnorm4x8(vec4(1, 0, 0.2, 1))", "uint", [0xFF3300FF]], ["unpackUnorm4x8(0xFF3300FFu)", "vec4", [1.0, 0.0, 0.2, 1.0]],
+  ["unpackSnorm4x8(packSnorm4x8(vec4(-1, 1, 0, 0)))", "vec4", [-1.0, 1.0, 0.0, 0.0]], ["unpackHalf2x16(packHalf2x16(vec2(a, b)))", "vec2", [a, b]], ["packHalf2x16(vec2(a, b))", "uint", [0xBE004180]],
+  ["unpackUnorm2x16(packUnorm2x16(vec2(1, 0)))", "vec2", [1.0, 0.0]], ["unpackSnorm2x16(packSnorm2x16(vec2(-1, 1)))", "vec2", [-1.0, 1.0]],
+  // Changed as they are read, one after another, functions called.
+  ["(n = 3, n++ + n)", "int", [7]], ["(n = 3, ++n * n--)", "int", [16]], ["(n = 3) + n", "int", [6]], ["(n += j, n *= 2, n <<= 1, n - 1)", "int", [19]], ["twice(a) + twice(j)", "float", [15.5]],
+  ["(f = 1.0, change(f, g), f + 10.0 * g)", "float", [23.0]], ["(p = v, p.zx = p.xz, p)", "vec3", [3.0, -2.0, 1.0]], ["(p = v, p.yz *= 2.0, p)", "vec3", [1.0, -4.0, 6.0]], ["(p = v, change(p.x, p.z), p)", "vec3", [3.0, -2.0, 2.0]],
+  ["(k = mat3(1.0), k[1] = v, k[2][0] = 7.0, k * vec3(1, 1, 1))", "vec3", [9.0, -2.0, 4.0]], ["later(4)", "int", [24]], ["none.x + float(nothing) + (off ? 1.0 : 0.0)", "float", [0.0]]
+]
+// Whole numbers as the card has them.
+class ShaderSigned {
+  static {
+    fun of(n : int) : int {
+      val low = n & 0xFFFFFFFF
+      return low >= 0x80000000 ? low - 0x100000000 : low
+    }
+  }
+}
+
+val given = """
+  struct Two { float one; ivec2 many; };
+  float twice(float x) { return x * 2.0; }
+  int twice(int x) { return x * 2; }
+  void change(inout float x, out float y) { x += 2.0; y = x - 1.0; }
+  int later(int n) { return bang(n); }
+  int bang(int n) { int r = 1; for (int i = 2; i <= n; i++) r *= i; return r; }
+  const int table[6] = int[6](0, 1, 4, 9, 16, 25);
+  vec3 none; int nothing; bool off;
+"""
+fun counted(type : string) : int => type.last().isDigit() ? "${type.last()}".toInt() : 1
+fun kindOf(type : string) : string {
+  if (type.startsWith("bvec") or type == "bool") { return "bool" }
+  if (type.startsWith("ivec") or type == "int") { return "int" }
+  return type.startsWith("uvec") or type == "uint" ? "uint" : "float"
+}
+// (Quick, one in six: two programs of all of them are some minutes each to compile, a collection at every step.)
+val asked = (0..<every.size).filter { !quick or it % 6 == 0 }.map { every[it] }.toList()
+val places : List<int> = []
+var total = 0
+for (one in asked) {
+  places.add(total)
+  total += counted(one[1] as string)
+}
+
+fun program(constant : bool) : string {
+  val out = StringBuilder()
+  out.append("buffer uint results[];\n$given\n")
+  val values = "float a = 2.75; float b = -1.5; int i = -17; int j = 5; uint u = 0xF0F0F0F0u; uint w = 13u; vec3 v = vec3(1, -2, 3); vec3 q = vec3(0.5, 0.25, -4); mat3 mm = mat3(2, 0, 1, -1, 3, 0, 0.5, 0, 4);"
+  if (constant) { out.append(values.split(";").filter { it.trim() != "" }.map { "const ${it.trim()};\n" }.join("")) }
+  else { out.append("struct Values { float a; float b; int i; int j; uint u; uint w; vec3 v; vec3 q; mat3 m; };\nreadonly buffer Values from;\n") }
+  // A function each, that a card's compiler has less at once to go through.
+  for (n in 0..<asked.size) {
+    val type = asked[n][1] as string
+    out.append("void ask$n() {\n")
+    if (!constant) { out.append("  float a = from.a; float b = from.b; int i = from.i; int j = from.j; uint u = from.u; uint w = from.w; vec3 v = from.v; vec3 q = from.q; mat3 mm = from.m;\n") }
+    out.append("  int n; float f; float g; vec3 p; mat3 k;\n  $type r = ${asked[n][0]};\n")
+    for (at in 0..<counted(type)) {
+      val part = counted(type) == 1 ? "r" : "r[$at]"
+      val kind = kindOf(type)
+      out.append("  results[${places[n] + at}] = ${kind == "float" ? "floatBitsToUint($part)" : "uint($part)"};\n")
+    }
+    out.append("}\n")
+  }
+  out.append("void work() {\n${(0..<asked.size).map { "  ask$it();\n" }.join("")}}\n")
+  return out.toString()
+}
+
+fun ask(constant : bool) {
+  val p = Compute3D(program(constant))
+  val results = Buffer3D(total * 4)
+  p["results"] = results
+  if (!constant) {
+    val from = Bytes(p.bytesOf("from"))
+    fun put(name : string, values : List<float>, gap : int = 0) {
+      for (n in 0..<values.size) { from.putFloat32(p.offsetOf("from", name) + n * 4 + (gap > 0 ? n / gap * 4 : 0), values[n]) }
+    }
+    put("a", [a])
+    put("b", [b])
+    from.putInt32(p.offsetOf("from", "i"), i)
+    from.putInt32(p.offsetOf("from", "j"), j)
+    from.putInt32(p.offsetOf("from", "u"), ShaderSigned.of(u))
+    from.putInt32(p.offsetOf("from", "w"), w)
+    put("v", v)
+    put("q", q)
+    put("m", m, 3)
+    p["from"] = Buffer3D.of(from)
+  }
+  p.run(1)
+  val got = results.read()
+  for (n in 0..<asked.size) {
+    val type = asked[n][1] as string
+    val right = asked[n][2] as List<any>
+    val kind = kindOf(type)
+    // An arc is as near as the card makes it: Vulkan asks 4096 units in the last place of atan, 0.0005 at 1,
+    // and AMD's acos and the software Vulkan's are 0.00015 off.
+    val text = asked[n][0] as string
+    val slack = ["asin(", "acos(", "atan("].any { text.startsWith(it) } ? 0.0005 : 0.0001
+    val gave = (0..<counted(type)).map { k ->
+      val at = (places[n] + k) * 4
+      kind == "float" ? got.float32(at) : kind == "int" ? got.int32(at) : got.uint32(at)
+    }
+    val ok = right.size == gave.size and (0..<gave.size).all { k ->
+      val x = (gave[k] as Number).toFloat()
+      val y = (right[k] as Number).toFloat()
+      x == y or (kind == "float" and Math.abs(x - y) <= slack * Math.max(1.0, Math.abs(y)))
+    }
+    if (!ok) { wrong.add("${constant ? "constant " : ""}${asked[n][0]} gives $gave, not $right") }
+  }
+}
+
+// ---- Statements, buffers, groups ----
+
+fun ints(b : Buffer3D) : List<int> {
+  val bytes = b.read()
+  return (0..<bytes.size / 4).map { bytes.int32(it * 4) }
+}
+fun same(what : string, got : any?, right : any?) { if ("$got" != "$right") { wrong.add("$what gives $got, not $right") } }
+
+fun statements() {
+  val p = Compute3D("""
+    buffer int r[];
+    int early(int n) { if (n > 3) { return 1; } else if (n < 0) return -1; r[20] += 1; return 0; }
+    int looped(int n) { while (true) { if (n > 100) return n; n = n * 3 + 1; } }
+    int found(int n) {
+      for (int i = 0; i < 10; i++) { for (int j = 0; j < 10; j++) { if (i * j == n) return i * 100 + j; } }
+      return -1;
+    }
+    bool touched(int at) { r[at] += 1; return true; }
+    void work() {
+      int sum = 0;
+      for (int i = 0; i < 10; i++) { if (i == 3) continue; if (i == 8) break; sum += i; }
+      r[0] = sum;                                       // 0+1+2+4+5+6+7
+      int n = 0; do { n++; if (n == 2) continue; } while (n < 5); r[1] = n;
+      int k = 100; while (k > 7) k /= 2; r[2] = k;
+      r[3] = early(5) * 100 + early(-5) * 10 + early(1);
+      r[4] = looped(2);
+      r[5] = found(42);
+      for (;;) { r[6]++; if (r[6] >= 6) break; }
+      if (false && touched(7)) r[8] = 1;                // the second is not asked
+      if (true || touched(7)) r[8] += 2;
+      if (r[8] == 2 && touched(7)) r[8] += 4;
+      r[9] = r[8] > 2 ? (touched(10) ? 5 : 6) : (touched(11) ? 7 : 8);
+      { int sum = 9; r[12] = sum; } r[13] = sum;        // a name again within
+      int grid[2][3]; for (int y = 0; y < 2; y++) for (int x = 0; x < 3; x++) grid[y][x] = y * 10 + x;
+      r[14] = grid[1][2] + grid.length() * 100 + grid[0].length() * 1000;
+      int copy[2][3] = grid; copy[1][2] = 0; r[15] = grid[1][2];
+      r[16] = int(item.x + group.x + itemInGroup.x + indexInGroup);
+      int fresh[4]; r[17] = fresh[0] + fresh[3];
+      for (int t = 0; t < 3; t++) { int held; held += 5; r[18] = held; }   // begins at 0 each time
+      r[19] = int(r.length());
+    }
+  """)
+  val r = Buffer3D(21 * 4)
+  p["r"] = r
+  p.run(1)
+  same("the statements", ints(r), [25, 5, 6, 90, 202, 607, 6, 1, 6, 5, 1, 0, 9, 25, 3212, 12, 0, 0, 5, 21, 1])
+
+  // Structs and arrays in buffers, taken over and put back whole and in parts.
+  val s = Compute3D("""
+    struct Inner { vec3 at; uint kind; };
+    struct Outer { float first; Inner in3[2]; mat2 turn; vec2 last; float tail[3]; };
+    readonly buffer Outer from[];
+    buffer Outer to[];
+    buffer float sums[4];
+    Outer swapped(Outer o) { Inner t = o.in3[0]; o.in3[0] = o.in3[1]; o.in3[1] = t; return o; }
+    void work() {
+      Outer o = from[1];
+      to[0] = swapped(o);
+      to[1] = from[0];
+      to[1].in3[item.x].at.y = 99.0;
+      to[1].turn = o.turn * 2.0;
+      to[1].tail[1 + int(item.x)] += 0.5;
+      float all[4] = float[](o.first, o.last.x, o.tail[2], o.turn[1].x);
+      sums = all;
+    }
+  """)
+  same("an Outer's bytes", s.bytesOf("from"), 96)
+  same("its parts", ["first", "in3", "turn", "last", "tail"].map { s.offsetOf("from", it) }, [0, 16, 48, 64, 72])
+  val each = s.bytesOf("from")
+  val from = Bytes(each * 2)
+  for (n in 0..<from.size / 4) { from.putFloat32(n * 4, n) }
+  val to = Buffer3D(each * 2)
+  val sums = Buffer3D(16)
+  s["from"] = Buffer3D.of(from)
+  s["to"] = to
+  s["sums"] = sums
+  s.run(1)
+  val got = to.read()
+  val at = { n : int -> got.float32(n * 4) }
+  // (Words 0 to 23 are the first, 24 to 47 the second; 1 to 3 and 21 to 23 lie between parts.)
+  same("swapped", [0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15, 16, 17, 18, 20].map { at(it) }, [24, 32, 33, 34, 35, 28, 29, 30, 31, 36, 39, 40, 41, 42, 44].map { it.toFloat() })
+  same("parts put", [24, 28, 29, 30, 36, 39, 42, 43, 44].map { at(it) }, [0.0, 4.0, 99.0, 6.0, 72.0, 78.0, 18.0, 19.5, 20.0])
+  val all = sums.read()
+  same("an array put", (0..3).map { all.float32(it * 4) }, [24.0, 40.0, 44.0, 38.0])
+
+  // Many items in many groups, shared, with atomics: each number counted once.
+  val c = Compute3D("""
+    layout(local_size_x = 16, local_size_y = 4) in;
+    readonly buffer uint numbers[];
+    buffer uint counts[16];
+    buffer int most;
+    buffer uint firsts;
+    shared uint here[16];
+    uniform uint many;
+    void work() {
+      uint n = group.x * 64u + indexInGroup;
+      if (indexInGroup < 16u) here[indexInGroup] = 0u;
+      barrier();
+      if (n < many) atomicAdd(here[numbers[n] & 15u], 1u);
+      atomicMax(most, int(n));
+      atomicCompSwap(firsts, 0u, 1u + (n & 0u));
+      barrier();
+      if (indexInGroup < 16u) atomicAdd(counts[indexInGroup], here[indexInGroup]);
+    }
+  """)
+  val many = 10000
+  val numbers = Bytes(many * 4)
+  val right = (0..<16).map { 0 }.toList()
+  for (n in 0..<many) {
+    numbers.putInt32(n * 4, n * n + n / 7)
+    right[(n * n + n / 7) & 15] += 1
+  }
+  val counts = Buffer3D(64)
+  val most = Buffer3D(4)
+  val firsts = Buffer3D(4)
+  c["numbers"] = Buffer3D.of(numbers)
+  c["counts"] = counts
+  c["most"] = most
+  c["firsts"] = firsts
+  c["many"] = many
+  same("a group", c.group, [16, 4, 1])
+  c.run((many + 63) / 64)
+  same("counted", ints(counts), right)
+  same("the most", ints(most)[0], (many + 63) / 64 * 64 - 1)
+  same("the first", ints(firsts)[0], 1)
+
+  // Many runs one after another, each on what the last left; what is put in between comes between.
+  val d = Compute3D("layout(local_size_x = 32) in; buffer int x[]; uniform int by; void work() { x[item.x] = x[item.x] * by + int(item.x); }")
+  val x = Buffer3D(32 * 4)
+  d["x"] = x
+  val here = (0..<32).map { 0 }.toList()
+  for (n in 1..40) {
+    d["by"] = n % 3
+    d.run(1)
+    for (k in 0..<32) { here[k] = here[k] * (n % 3) + k }
+    if (n % 10 == 0) {
+      val seven = Bytes(4)
+      seven.putInt32(0, 7)
+      x.write(20, seven)
+      here[5] = 7
+    }
+  }
+  same("one after another", ints(x), here)
+  same("read in part", x.read(20, 4).int32(0), here[5])
+  // Large, taken along in pieces of its own size.
+  val large = Bytes(5000000)
+  for (n in 0..<1000) { large.putInt32(n * 5000, n) }
+  val big = Buffer3D.of(large)
+  same("large", big.read() == large, true)
+  // More told than is kept back: the card gets on with it, in its order.
+  val total = Buffer3D(4)
+  val t = Compute3D("buffer uint sum; readonly buffer uint more[]; void work() { sum += more[more.length() - 1]; }")
+  val some = Buffer3D(1 << 20)
+  t["sum"] = total
+  t["more"] = some
+  val last = Bytes(1 << 20)
+  val (writes, runs) = quick ? Pair(80, 600) : Pair(200, 3000)
+  for (n in 1..writes) {
+    last.putInt32((1 << 20) - 4, n)
+    some.write(0, last)
+    t.run(1)
+  }
+  for (n in 1..runs) { t.run(1) }
+  same("all told", ints(total)[0], writes * (writes + 1) / 2 + runs * writes)
+  // Outside a buffer: nothing is spoilt, whatever it gives.
+  val o = Compute3D("buffer int x[]; void work() { x[1000000] = 5; x[0] = x.length(); }")
+  o["x"] = x
+  o.run(1)
+  same("outside", ints(x)[0], 32)
+  for (n in 1..(quick ? 30 : 300)) {
+    val b = Buffer3D(256)
+    d["x"] = Buffer3D(128)
+    d.run(1)
+    b.dispose()
+  }
+}
+
+// ---- Let go of by the collector, the card not done with them ----
+
+val words = 1 << 18
+// Work that takes the card a while, from a buffer and by a program that nothing holds when this is done.
+fun leave(total : Buffer3D, n : int) {
+  val bytes = Bytes(words * 4)
+  bytes.fill(n.toByte())
+  val from = Buffer3D.of(bytes)
+  val p = Compute3D("""
+    layout(local_size_x = 64) in;
+    readonly buffer int from[];
+    buffer int total[];
+    void work() {
+      int sum = 0;
+      for (int round = 0; round < 64; round++) sum += from[(item.x * 97u + uint(round) * 4099u) % uint(from.length())] & 255;
+      atomicAdd(total[0], sum);
+    }
+  """)
+  p["from"] = from
+  p["total"] = total
+  p.run(words / 64)
+}
+// Others in the place of what was let go of, with other things in them.
+fun others() : List<Buffer3D> {
+  val bytes = Bytes(words * 4)
+  bytes.fill(0x55)
+  return (1..4).map { Buffer3D.of(bytes) }.toList()
+}
+fun left() {
+  val view = View3D(16, 16)
+  for (sent in [false, true]) {
+    val total = Buffer3D(4)
+    var right = 0
+    for (n in 1..(quick ? 4 : 12)) {
+      leave(total, n)
+      right += n * 64 * words
+      // The card has it, and is at it: a picture's end sends what it has been told.
+      if (sent) { view.draw(Color.black) { } }
+      Program.collectGarbage()
+      others()
+      Program.collectGarbage()
+    }
+    same("left, ${sent ? "sent" : "told"}", ints(total)[0], right)
+  }
+  // A picture goes the same way, drawn into and let go of.
+  for (n in 1..(quick ? 5 : 20)) {
+    View3D(256, 256).draw(Color.white) { }
+    Program.collectGarbage()
+  }
+}
+
+val missing = GraphicsCard3D.missing
+if (missing == null) {
+  ask(false)
+  ask(true)
+  statements()
+  left()
+}
+for (one in wrong) { println(one) }
+println("wrong: ${wrong.size}")
+// expect: wrong: 0

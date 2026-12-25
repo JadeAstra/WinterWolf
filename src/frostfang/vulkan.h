@@ -44,6 +44,10 @@ FF_VK_HANDLE(VkPipelineLayout)
 FF_VK_HANDLE(VkPipelineCache)
 FF_VK_HANDLE(VkRenderPass)
 FF_VK_HANDLE(VkDescriptorSetLayout)
+FF_VK_HANDLE(VkDescriptorPool)
+FF_VK_HANDLE(VkDescriptorSet)
+FF_VK_HANDLE(VkSampler)
+FF_VK_HANDLE(VkBufferView)
 #undef FF_VK_HANDLE
 static_assert(sizeof(VkImage) == 8, "a 64-bit machine");
 
@@ -53,7 +57,8 @@ using VkDeviceSize = uint64_t;
 using VkResult = int32_t;
 using VkStructureType = int32_t;
 
-const VkResult VK_SUCCESS = 0, VK_TIMEOUT = 2, VK_ERROR_OUT_OF_DEVICE_MEMORY = -2, VK_ERROR_DEVICE_LOST = -4;
+const VkResult VK_SUCCESS = 0, VK_TIMEOUT = 2, VK_ERROR_OUT_OF_DEVICE_MEMORY = -2, VK_ERROR_DEVICE_LOST = -4, VK_ERROR_OUT_OF_POOL_MEMORY = -1000069000,
+               VK_ERROR_FRAGMENTED_POOL = -12;
 const uint32_t VK_API_VERSION_1_3 = (1u << 22) | (3u << 12);
 const uint32_t VK_QUEUE_FAMILY_IGNORED = ~0u, VK_QUEUE_FAMILY_EXTERNAL = ~1u;
 
@@ -67,7 +72,9 @@ const VkStructureType VK_STRUCTURE_TYPE_APPLICATION_INFO = 0, VK_STRUCTURE_TYPE_
                       VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO = 20, VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO = 22,
                       VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO = 23, VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO = 24,
                       VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO = 26, VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO = 27,
-                      VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO = 28, VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO = 30,
+                      VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO = 28, VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO = 29,
+                      VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO = 30, VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO = 32,
+                      VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO = 33, VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO = 34, VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET = 35,
                       VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO = 39, VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO = 40,
                       VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO = 42, VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER = 45, VK_STRUCTURE_TYPE_MEMORY_BARRIER = 46;
 const VkStructureType VK_STRUCTURE_TYPE_RENDERING_INFO = 1000044000, VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO = 1000044001,
@@ -93,17 +100,18 @@ const VkFlags VK_IMAGE_USAGE_TRANSFER_SRC_BIT = 1, VK_IMAGE_USAGE_TRANSFER_DST_B
 const uint32_t VK_IMAGE_LAYOUT_UNDEFINED = 0, VK_IMAGE_LAYOUT_GENERAL = 1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL = 2,
                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL = 6;
 const VkFlags VK_IMAGE_ASPECT_COLOR_BIT = 1, VK_SAMPLE_COUNT_1_BIT = 1;
-const VkFlags VK_BUFFER_USAGE_TRANSFER_DST_BIT = 2;
-const VkFlags VK_SHADER_STAGE_VERTEX_BIT = 1, VK_SHADER_STAGE_FRAGMENT_BIT = 0x10;
+const VkFlags VK_BUFFER_USAGE_TRANSFER_SRC_BIT = 1, VK_BUFFER_USAGE_TRANSFER_DST_BIT = 2, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT = 0x20;
+const uint32_t VK_DESCRIPTOR_TYPE_STORAGE_BUFFER = 7;
+const VkFlags VK_SHADER_STAGE_VERTEX_BIT = 1, VK_SHADER_STAGE_FRAGMENT_BIT = 0x10, VK_SHADER_STAGE_COMPUTE_BIT = 0x20;
 const uint32_t VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST = 3, VK_DYNAMIC_STATE_VIEWPORT = 0, VK_DYNAMIC_STATE_SCISSOR = 1;
 const uint32_t VK_BLEND_FACTOR_ONE = 1, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA = 7;
 const uint32_t VK_ATTACHMENT_LOAD_OP_CLEAR = 1, VK_ATTACHMENT_STORE_OP_STORE = 0;
-const uint32_t VK_PIPELINE_BIND_POINT_GRAPHICS = 0, VK_COMMAND_BUFFER_LEVEL_PRIMARY = 0;
+const uint32_t VK_PIPELINE_BIND_POINT_GRAPHICS = 0, VK_PIPELINE_BIND_POINT_COMPUTE = 1, VK_COMMAND_BUFFER_LEVEL_PRIMARY = 0;
 const VkFlags VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT = 2, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT = 1, VK_FENCE_CREATE_SIGNALED_BIT = 1;
 const VkFlags VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT = 1, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT = 0x400, VK_PIPELINE_STAGE_TRANSFER_BIT = 0x1000,
-              VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT = 0x2000, VK_PIPELINE_STAGE_HOST_BIT = 0x4000;
+              VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT = 0x2000, VK_PIPELINE_STAGE_HOST_BIT = 0x4000, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT = 0x10000;
 const VkFlags VK_ACCESS_COLOR_ATTACHMENT_READ_BIT = 0x80, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT = 0x100, VK_ACCESS_TRANSFER_READ_BIT = 0x800,
-              VK_ACCESS_TRANSFER_WRITE_BIT = 0x1000, VK_ACCESS_HOST_READ_BIT = 0x2000;
+              VK_ACCESS_TRANSFER_WRITE_BIT = 0x1000, VK_ACCESS_HOST_READ_BIT = 0x2000, VK_ACCESS_MEMORY_READ_BIT = 0x8000, VK_ACCESS_MEMORY_WRITE_BIT = 0x10000;
 #ifdef _WIN32
 const VkFlags kSharedHandle = 2;  // VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT, and the same for semaphores
 #else
@@ -154,13 +162,27 @@ struct VkInstanceCreateInfo {
     uint32_t enabledExtensionCount;
     const char* const* ppEnabledExtensionNames;
 };
+// VkPhysicalDeviceLimits, of which what is not read here goes by its size: up to maxComputeWorkGroupSize.
+struct VkPhysicalDeviceLimits {
+    uint32_t images[7];
+    uint32_t maxStorageBufferRange;
+    uint32_t others[46];
+    uint32_t maxComputeSharedMemorySize;
+    uint32_t maxComputeWorkGroupCount[3];
+    uint32_t maxComputeWorkGroupInvocations;
+    uint32_t maxComputeWorkGroupSize[3];
+};
+static_assert(offsetof(VkPhysicalDeviceLimits, maxComputeSharedMemorySize) == 216, "as Vulkan has it");
 // VkPhysicalDeviceProperties, of which only the beginning is read: its limits and what follows them
 // are room (the whole is 824 bytes, which the driver writes).
 struct VkPhysicalDeviceProperties {
     uint32_t apiVersion, driverVersion, vendorID, deviceID, deviceType;
     char deviceName[256];
     uint8_t pipelineCacheUUID[16];
-    alignas(8) uint8_t limitsAndSparse[528];
+    union alignas(8) {
+        VkPhysicalDeviceLimits limits;
+        uint8_t limitsAndSparse[528];
+    };
 };
 static_assert(sizeof(VkPhysicalDeviceProperties) == 824, "as Vulkan has it");
 struct VkPhysicalDeviceProperties2 {
@@ -182,6 +204,11 @@ struct VkPhysicalDeviceFeatures2 {
     VkStructureType sType;
     void* pNext;
     VkBool32 features[55];
+};
+// The first of VkPhysicalDeviceFeatures, and the others by their number.
+struct VkPhysicalDeviceFeatures {
+    VkBool32 robustBufferAccess;
+    VkBool32 others[54];
 };
 struct VkPhysicalDeviceDynamicRenderingFeatures {
     VkStructureType sType;
@@ -226,7 +253,7 @@ struct VkDeviceCreateInfo {
     const char* const* ppEnabledLayerNames;
     uint32_t enabledExtensionCount;
     const char* const* ppEnabledExtensionNames;
-    const void* pEnabledFeatures;
+    const VkPhysicalDeviceFeatures* pEnabledFeatures;
 };
 struct VkMemoryRequirements {
     VkDeviceSize size, alignment;
@@ -314,6 +341,52 @@ struct VkBufferCreateInfo {
     uint32_t sharingMode;
     uint32_t queueFamilyIndexCount;
     const uint32_t* pQueueFamilyIndices;
+};
+struct VkBufferCopy {
+    VkDeviceSize srcOffset, dstOffset, size;
+};
+struct VkDescriptorSetLayoutBinding {
+    uint32_t binding, descriptorType, descriptorCount;
+    VkFlags stageFlags;
+    const VkSampler* pImmutableSamplers;
+};
+struct VkDescriptorSetLayoutCreateInfo {
+    VkStructureType sType;
+    const void* pNext;
+    VkFlags flags;
+    uint32_t bindingCount;
+    const VkDescriptorSetLayoutBinding* pBindings;
+};
+struct VkDescriptorPoolSize {
+    uint32_t type, descriptorCount;
+};
+struct VkDescriptorPoolCreateInfo {
+    VkStructureType sType;
+    const void* pNext;
+    VkFlags flags;
+    uint32_t maxSets;
+    uint32_t poolSizeCount;
+    const VkDescriptorPoolSize* pPoolSizes;
+};
+struct VkDescriptorSetAllocateInfo {
+    VkStructureType sType;
+    const void* pNext;
+    VkDescriptorPool descriptorPool;
+    uint32_t descriptorSetCount;
+    const VkDescriptorSetLayout* pSetLayouts;
+};
+struct VkDescriptorBufferInfo {
+    VkBuffer buffer;
+    VkDeviceSize offset, range;
+};
+struct VkWriteDescriptorSet {
+    VkStructureType sType;
+    const void* pNext;
+    VkDescriptorSet dstSet;
+    uint32_t dstBinding, dstArrayElement, descriptorCount, descriptorType;
+    const void* pImageInfo;
+    const VkDescriptorBufferInfo* pBufferInfo;
+    const VkBufferView* pTexelBufferView;
 };
 struct VkImageSubresourceLayers {
     VkFlags aspectMask;
@@ -452,6 +525,15 @@ struct VkGraphicsPipelineCreateInfo {
     VkPipeline basePipelineHandle;
     int32_t basePipelineIndex;
 };
+struct VkComputePipelineCreateInfo {
+    VkStructureType sType;
+    const void* pNext;
+    VkFlags flags;
+    VkPipelineShaderStageCreateInfo stage;
+    VkPipelineLayout layout;
+    VkPipeline basePipelineHandle;
+    int32_t basePipelineIndex;
+};
 struct VkCommandPoolCreateInfo {
     VkStructureType sType;
     const void* pNext;
@@ -580,6 +662,16 @@ using Allocator = const void*;  // always null: the driver's own
     F(DestroyShaderModule, void, (VkDevice, VkShaderModule, Allocator))                                                                              \
     F(CreatePipelineLayout, VkResult, (VkDevice, const VkPipelineLayoutCreateInfo*, Allocator, VkPipelineLayout*))                                   \
     F(CreateGraphicsPipelines, VkResult, (VkDevice, VkPipelineCache, uint32_t, const VkGraphicsPipelineCreateInfo*, Allocator, VkPipeline*))         \
+    F(CreateComputePipelines, VkResult, (VkDevice, VkPipelineCache, uint32_t, const VkComputePipelineCreateInfo*, Allocator, VkPipeline*))               \
+    F(CreateDescriptorSetLayout, VkResult, (VkDevice, const VkDescriptorSetLayoutCreateInfo*, Allocator, VkDescriptorSetLayout*))                        \
+    F(CreateDescriptorPool, VkResult, (VkDevice, const VkDescriptorPoolCreateInfo*, Allocator, VkDescriptorPool*))                                       \
+    F(ResetDescriptorPool, VkResult, (VkDevice, VkDescriptorPool, VkFlags))                                                                              \
+    F(AllocateDescriptorSets, VkResult, (VkDevice, const VkDescriptorSetAllocateInfo*, VkDescriptorSet*))                                                \
+    F(UpdateDescriptorSets, void, (VkDevice, uint32_t, const VkWriteDescriptorSet*, uint32_t, const void*))                                              \
+    F(CmdBindDescriptorSets, void, (VkCommandBuffer, uint32_t, VkPipelineLayout, uint32_t, uint32_t, const VkDescriptorSet*, uint32_t, const uint32_t*)) \
+    F(CmdDispatch, void, (VkCommandBuffer, uint32_t, uint32_t, uint32_t))                                                                                \
+    F(CmdCopyBuffer, void, (VkCommandBuffer, VkBuffer, VkBuffer, uint32_t, const VkBufferCopy*))                                                         \
+    F(CmdFillBuffer, void, (VkCommandBuffer, VkBuffer, VkDeviceSize, VkDeviceSize, uint32_t))                                                            \
     F(DestroyPipeline, void, (VkDevice, VkPipeline, Allocator))                                                                                      \
     F(CmdPipelineBarrier, void, (VkCommandBuffer, VkFlags, VkFlags, VkFlags, uint32_t, const VkMemoryBarrier*, uint32_t, const void*, uint32_t,      \
                                  const VkImageMemoryBarrier*))                                                                                       \

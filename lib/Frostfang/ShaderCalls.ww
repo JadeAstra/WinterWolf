@@ -1,0 +1,289 @@
+// The functions the language of 3D programs has of its own (docs/frostfang.md, "Programs for the
+// graphics card"): one call of one, checked and written.
+internal class ShaderCalls(val stage : ShaderStage, val call : ShaderCall) {
+  static {
+    // Of floats, each part by itself: the number in GLSL.std.450, how many are given, and which of
+    // them may be a single float beside vectors.
+    private val ofFloats : Map<string, List<int>> = {
+      "round": [1, 1], "roundEven": [2, 1], "trunc": [3, 1], "floor": [8, 1], "ceil": [9, 1], "fract": [10, 1], "radians": [11, 1], "degrees": [12, 1],
+      "sin": [13, 1], "cos": [14, 1], "tan": [15, 1], "asin": [16, 1], "acos": [17, 1], "sinh": [19, 1], "cosh": [20, 1], "tanh": [21, 1], "asinh": [22, 1],
+      "acosh": [23, 1], "atanh": [24, 1], "pow": [26, 2], "exp": [27, 1], "log": [28, 1], "exp2": [29, 1], "log2": [30, 1], "sqrt": [31, 1],
+      "inversesqrt": [32, 1], "step": [48, 2, 0], "smoothstep": [49, 3, 0, 1], "fma": [50, 3], "normalize": [69, 1]
+    }
+    // Of any numbers: the number for floats, ints and uints, how many, which may be single.
+    private val ofNumbers : Map<string, List<int>> = {"abs": [4, 5, 0, 1], "sign": [6, 7, 0, 1], "min": [37, 39, 38, 2, 1], "max": [40, 42, 41, 2, 1], "clamp": [43, 45, 44, 3, 1, 2]}
+    private val comparing : Map<string, string> = {"lessThan": "<", "lessThanEqual": "<=", "greaterThan": ">", "greaterThanEqual": ">=", "equal": "==", "notEqual": "!="}
+    // How the pixels beside it differ.
+    private val sloping : Map<string, int> = {"dFdx": 207, "dFdy": 208, "fwidth": 209}
+    private val packing : Map<string, List<string>> = {
+      "packSnorm4x8": ["54", "vec4", "uint"], "packUnorm4x8": ["55", "vec4", "uint"], "packSnorm2x16": ["56", "vec2", "uint"], "packUnorm2x16": ["57", "vec2", "uint"],
+      "packHalf2x16": ["58", "vec2", "uint"], "unpackSnorm2x16": ["60", "uint", "vec2"], "unpackUnorm2x16": ["61", "uint", "vec2"],
+      "unpackHalf2x16": ["62", "uint", "vec2"], "unpackSnorm4x8": ["63", "uint", "vec4"], "unpackUnorm4x8": ["64", "uint", "vec4"]
+    }
+    private val bits : Map<string, List<string>> = {"floatBitsToInt": ["float", "int"], "floatBitsToUint": ["float", "uint"], "intBitsToFloat": ["int", "float"],
+                                                    "uintBitsToFloat": ["uint", "float"]}
+    // For ints and for uints.
+    private val atomics : Map<string, List<int>> = {"atomicAdd": [234, 234], "atomicMin": [236, 237], "atomicMax": [238, 239], "atomicAnd": [240, 240], "atomicOr": [241, 241],
+                                                    "atomicXor": [242, 242], "atomicExchange": [229, 229], "atomicCompSwap": [230, 230]}
+    private val others : Set<string> = [
+      "atan", "mod", "mix", "isnan", "isinf", "length", "distance", "dot", "cross", "faceforward", "reflect", "refract", "transpose", "determinant", "inverse",
+      "outerProduct", "matrixCompMult", "any", "all", "not", "bitCount", "bitfieldReverse", "findLSB", "findMSB", "bitfieldExtract", "bitfieldInsert", "barrier", "memoryBarrier"
+    ].toSet()
+
+    fun known(name : string) : bool =>
+      ofFloats.keys.contains(name) or ofNumbers.keys.contains(name) or comparing.keys.contains(name) or sloping.keys.contains(name) or packing.keys.contains(name) or
+      bits.keys.contains(name) or atomics.keys.contains(name) or others.contains(name)
+
+    // The instruction for < > <= >= between numbers of a kind.
+    fun compare(sign : string, base : string) : int {
+      val which = base == "float" ? 0 : base == "int" ? 1 : 2
+      return when (sign) {
+        "<" -> [SpirvModule.fOrdLessThan, SpirvModule.sLessThan, SpirvModule.uLessThan][which]
+        ">" -> [SpirvModule.fOrdGreaterThan, SpirvModule.sGreaterThan, SpirvModule.uGreaterThan][which]
+        "<=" -> [SpirvModule.fOrdLessThanEqual, SpirvModule.sLessThanEqual, SpirvModule.uLessThanEqual][which]
+        else -> [SpirvModule.fOrdGreaterThanEqual, SpirvModule.sGreaterThanEqual, SpirvModule.uGreaterThanEqual][which]
+      }
+    }
+    fun arithmetic(sign : string, base : string) : int {
+      val floats = base == "float"
+      return when (sign) {
+        "+" -> floats ? SpirvModule.fAdd : SpirvModule.iAdd
+        "-" -> floats ? SpirvModule.fSub : SpirvModule.iSub
+        "*" -> floats ? SpirvModule.fMul : SpirvModule.iMul
+        "/" -> floats ? SpirvModule.fDiv : base == "int" ? SpirvModule.sDiv : SpirvModule.uDiv
+        "%" -> SpirvModule.uMod
+        "&" -> SpirvModule.bitwiseAnd
+        "|" -> SpirvModule.bitwiseOr
+        else -> SpirvModule.bitwiseXor
+      }
+    }
+  }
+  private val name = call.name
+  private val m = stage.m
+  private val float = ShaderType.float
+  private val uint = ShaderType.uint
+  private val int = ShaderType.int
+  private val bool = ShaderType.bool
+
+  private fun wrong(what : string) : IllegalArgumentException => __shaderWrong(call.line, what)
+  private fun wrongFor(values : List<ShaderValue>) : IllegalArgumentException => wrong("no $name() takes (${values.map { it.type.name }.join(", ")})")
+  private fun make(instruction : int, type : ShaderType, operands : List<int>) : ShaderValue => ShaderValue(type, m.make(instruction, stage.typeId(type), operands))
+  private fun glsl(number : int, type : ShaderType, values : List<ShaderValue>) : ShaderValue => ShaderValue(type, m.glslCall(number, stage.typeId(type), values.map { it.id }))
+  private fun count(n : int) {
+    if (call.arguments.size != n) { throw wrong("$name() takes $n value${n == 1 ? "" : "s"}, not ${call.arguments.size}") }
+  }
+  private fun values(n : int) : List<ShaderValue> {
+    count(n)
+    return call.arguments.map { stage.value(it) }
+  }
+  // Scalars and vectors all as one kind of number and one size, those listed in `single` spread.
+  private fun alike(values : List<ShaderValue>, base : string, single : List<int> = []) : List<ShaderValue> {
+    for (v in values) {
+      if ((!v.type.scalar and !v.type.vector) or v.type.base == "bool" or (base != "float" and v.type.base == "float")) { throw wrongFor(values) }
+    }
+    val size = values.map { it.type.size }.max()!!
+    for (i in 0..<values.size) { if (values[i].type.size != size and !(values[i].type.scalar and single.contains(i))) { throw wrongFor(values) } }
+    return values.map { stage.spreadTo(stage.cast(it, base), size) }
+  }
+  private fun baseOf(values : List<ShaderValue>) : string {
+    if (values.any { it.type.base == "" or it.type.base == "bool" }) { throw wrongFor(values) }
+    return values.any { it.type.base == "float" } ? "float" : values.any { it.type.base == "uint" } ? "uint" : "int"
+  }
+  private fun only(where : string) {
+    if (stage.begin != "" and stage.begin != where) { throw wrong("$name() is for $where(), and ${stage.begin}() comes to it") }
+  }
+
+  fun made() : ShaderValue? {
+    val floats = ofFloats[name]
+    if (floats != null) {
+      val v = alike(values(floats[1]), "float", floats.drop(2))
+      return glsl(floats[0], v[0].type, v)
+    }
+    val numbers = ofNumbers[name]
+    if (numbers != null) {
+      val given = values(numbers[3])
+      val base = baseOf(given)
+      val v = alike(given, base, numbers.drop(4))
+      if (base == "uint" and numbers[2] == 0) {   // what is never below zero: abs is itself, sign 0 or 1
+        return name == "abs" ? v[0] : glsl(38, v[0].type, [v[0], stage.spreadTo(stage.number(1, uint), v[0].type.size)])
+      }
+      return glsl(numbers[base == "float" ? 0 : base == "int" ? 1 : 2], v[0].type, v)
+    }
+    val sign = comparing[name]
+    if (sign != null) { return compared(sign!!) }
+    val slope = sloping[name]
+    if (slope != null) {
+      only("shade")
+      val v = alike(values(1), "float")[0]
+      return make(slope!!, v.type, [v.id])
+    }
+    val packed = packing[name]
+    if (packed != null) {
+      val from = ShaderType.named(packed[1])!!
+      return glsl(packed[0].toInt(), ShaderType.named(packed[2])!!, [stage.given(values(1)[0], from, call.line, "what $name() is given")])
+    }
+    val bit = bits[name]
+    if (bit != null) {
+      val v = values(1)
+      if (v[0].type.base != bit[0]) { throw wrongFor(v) }
+      return make(SpirvModule.bitcast, ShaderType.many(bit[1], v[0].type.size), [v[0].id])
+    }
+    if (atomics.keys.contains(name)) { return atomic() }
+    return other()
+  }
+
+  private fun compared(sign : string) : ShaderValue {
+    val v = values(2)
+    if (!v[0].type.vector or !v[1].type.vector or v[0].type.size != v[1].type.size) { throw wrongFor(v) }
+    val type = ShaderType.many("bool", v[0].type.size)
+    val same = sign == "==" or sign == "!="
+    if (same and v[0].type.base == "bool" and v[1].type.base == "bool") {
+      return make(sign == "==" ? SpirvModule.logicalEqual : SpirvModule.logicalNotEqual, type, [v[0].id, v[1].id])
+    }
+    val base = baseOf(v)
+    val how = !same ? compare(sign, base) : base == "float" ? (sign == "==" ? SpirvModule.fOrdEqual : SpirvModule.fUnordNotEqual) :
+              (sign == "==" ? SpirvModule.iEqual : SpirvModule.iNotEqual)
+    return make(how, type, [stage.cast(v[0], base).id, stage.cast(v[1], base).id])
+  }
+
+  private fun atomic() : ShaderValue {
+    only("work")
+    val swap = name == "atomicCompSwap"
+    count(swap ? 3 : 2)
+    val p = stage.atomicPlace(call.arguments[0], name)
+    val v = call.arguments.drop(1).map { stage.given(stage.value(it), p.type, call.line, "what $name() is given") }
+    // Among all of the card's work where it is in a buffer, among the group's where it is shared.
+    val scope = m.constant(p.storage == SpirvModule.workgroup ? 2 : 1)
+    val alone = m.constant(0)
+    val at = stage.atomicPointer(p)
+    val how = atomics[name]!![p.type.base == "int" ? 0 : 1]
+    if (swap) { return make(how, p.type, [at, scope, alone, alone, v[1].id, v[0].id]) }
+    return make(how, p.type, [at, scope, alone, v[0].id])
+  }
+
+  private fun matrixOnly() : ShaderValue {
+    val v = values(1)
+    if (!v[0].type.matrix) { throw wrongFor(v) }
+    return v[0]
+  }
+  // Two float vectors of one size, or two floats.
+  private fun pair() : List<ShaderValue> => alike(values(2), "float")
+  private fun wholes(v : ShaderValue) : ShaderValue {
+    if (v.type.base != "int" and v.type.base != "uint") { throw wrongFor([v]) }
+    return v
+  }
+
+  private fun other() : ShaderValue? {
+    when (name) {
+      "atan" -> {
+        if (call.arguments.size == 2) {
+          val v = pair()
+          return glsl(25, v[0].type, v)
+        }
+        val v = alike(values(1), "float")
+        return glsl(18, v[0].type, v)
+      }
+      "mod" -> {
+        val v = alike(values(2), "float", [1])
+        return make(SpirvModule.fMod, v[0].type, [v[0].id, v[1].id])
+      }
+      "mix" -> {
+        val v = values(3)
+        if (v[2].type.base == "bool") {
+          val type = v[0].type
+          if (v[1].type !== type or v[2].type.size != type.size or (!type.scalar and !type.vector)) { throw wrongFor(v) }
+          return make(SpirvModule.select, type, [v[2].id, v[1].id, v[0].id])
+        }
+        val all = alike(v, "float", [2])
+        return glsl(46, all[0].type, all)
+      }
+      "isnan", "isinf" -> {
+        val v = alike(values(1), "float")[0]
+        return make(name == "isnan" ? SpirvModule.isNan : SpirvModule.isInf, ShaderType.many("bool", v.type.size), [v.id])
+      }
+      "length" -> { return glsl(66, float, alike(values(1), "float")) }
+      "distance" -> { return glsl(67, float, pair()) }
+      "dot" -> {
+        val v = pair()
+        return make(v[0].type.scalar ? SpirvModule.fMul : SpirvModule.dot, float, [v[0].id, v[1].id])
+      }
+      "cross" -> {
+        val v = pair()
+        if (v[0].type.size != 3) { throw wrongFor(v) }
+        return glsl(68, v[0].type, v)
+      }
+      "faceforward" -> {
+        val v = alike(values(3), "float")
+        return glsl(70, v[0].type, v)
+      }
+      "reflect" -> {
+        val v = pair()
+        return glsl(71, v[0].type, v)
+      }
+      "refract" -> {
+        val v = values(3)
+        val two = alike([v[0], v[1]], "float")
+        return glsl(72, two[0].type, two + [stage.given(v[2], float, call.line, "refract()'s last")])
+      }
+      "transpose" -> {
+        val v = matrixOnly()
+        return make(SpirvModule.transpose, v.type, [v.id])
+      }
+      "determinant" -> { return glsl(33, float, [matrixOnly()]) }
+      "inverse" -> {
+        val v = matrixOnly()
+        return glsl(34, v.type, [v])
+      }
+      "outerProduct" -> {
+        val v = pair()
+        if (v[0].type.scalar) { throw wrongFor(v) }
+        return make(SpirvModule.outerProduct, ShaderType.named("mat${v[0].type.size}")!!, [v[0].id, v[1].id])
+      }
+      "matrixCompMult" -> {
+        val v = values(2)
+        val type = v[0].type
+        if (!type.matrix or v[1].type !== type) { throw wrongFor(v) }
+        val column = type.element!!
+        return stage.composed(type, (0..<type.size).map { c ->
+          val two = v.map { make(SpirvModule.compositeExtract, column, [it.id, c]).id }
+          make(SpirvModule.fMul, column, two)
+        })
+      }
+      "any", "all", "not" -> {
+        val v = values(1)
+        if (v[0].type.base != "bool" or !v[0].type.vector) { throw wrongFor(v) }
+        return make(name == "any" ? SpirvModule.any : name == "all" ? SpirvModule.all : SpirvModule.logicalNot, name == "not" ? v[0].type : bool, [v[0].id])
+      }
+      "bitfieldReverse" -> {
+        val v = wholes(values(1)[0])
+        return make(SpirvModule.bitReverse, v.type, [v.id])
+      }
+      "bitCount", "findLSB", "findMSB" -> {
+        val v = wholes(values(1)[0])
+        val type = ShaderType.many("int", v.type.size)
+        if (name == "bitCount") { return make(SpirvModule.bitCount, type, [v.id]) }
+        return glsl(name == "findLSB" ? 73 : v.type.base == "int" ? 74 : 75, type, [v])
+      }
+      "bitfieldExtract", "bitfieldInsert" -> {
+        val more = name == "bitfieldInsert"
+        val v = values(more ? 4 : 3)
+        wholes(v[0])
+        val from = stage.given(v[v.size - 2], int, call.line, "where $name() begins").id
+        val bits = stage.given(v[v.size - 1], int, call.line, "how many bits $name() takes").id
+        if (more) { return make(SpirvModule.bitFieldInsert, v[0].type, [v[0].id, stage.given(v[1], v[0].type, call.line, "what bitfieldInsert() puts in").id, from, bits]) }
+        return make(v[0].type.base == "int" ? SpirvModule.bitFieldSExtract : SpirvModule.bitFieldUExtract, v[0].type, [v[0].id, from, bits])
+      }
+      "barrier", "memoryBarrier" -> {
+        only("work")
+        count(0)
+        // What was written before it in buffers and shared is there for what comes after it.
+        val written = m.constant(0x148)
+        if (name == "barrier") { m.put(m.code, SpirvModule.controlBarrier, [m.constant(2), m.constant(2), written]) }
+        else { m.put(m.code, SpirvModule.memoryBarrier, [m.constant(1), written]) }
+        return null
+      }
+      else -> throw wrong("the compiler does not know $name()")
+    }
+    return null
+  }
+}

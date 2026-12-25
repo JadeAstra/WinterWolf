@@ -1,0 +1,561 @@
+// needs windows: it draws on the graphics card
+// Frostfang's compiler for the graphics card (docs/frostfang.md, "Programs for the graphics card"),
+// asked of programs made at random. Each is written as text, for the card, and as what it does, for
+// WinterWolf: every pixel is worked out here too, and the card is to give the same, in whole numbers
+// to the last bit. Floats may differ a little; where a little is made much of (the sine of thousands,
+// two that are all but alike compared) is found by working it out again from numbers a few millionths
+// off, and a pixel that comes out another then is not asked about.
+//
+// The same text is drawn by OpenGL as well, whose driver compiles it, being GLSL. That one is not
+// always right (NVIDIA's gives one in some four hundred wrong), so what it gives is only counted. FF_SEED
+// and FF_PROGRAMS ask for other programs, by hand. Quick (WW_TEST_QUICK=1, under GC stress), four programs
+// are made, and a pixel in twenty-nine of each is asked about.
+import Jade.*
+import Frostfang.*
+
+// ---- What a program is made of: its text, and what it does ----
+
+class Made(val text : string, val value : (List<any>) -> any)
+class Done(val text : string, val run : (List<any>) -> int)       // 0: on; 1: out of the loop; 2: round again
+
+fun wrap(n : int) : int {
+  val low = n & 0xFFFFFFFF
+  return low >= 0x80000000 ? low - 0x100000000 : low
+}
+fun whole(v : any) : int => v as int
+fun real(v : any) : float => v as float
+fun yes(v : any) : bool => v as bool
+fun ints(v : any) : view List<int> => v as List<int>
+fun reals(v : any) : view List<float> => v as List<float>
+fun number32(x : float) : float => narrow.putFloat32(0, x).float32(0)
+val narrow = Bytes(4)
+fun blend(a : int, b : int) : int => a > b ? wrap(a - (b >> 1)) : b ^ wrap(a << 2)
+fun atInt(sign : string, a : int, b : int) : int => when (sign) {
+  "+" -> wrap(a + b)
+  "-" -> wrap(a - b)
+  "*" -> wrap(a * b)
+  "&" -> a & b
+  "|" -> a | b
+  "^" -> a ^ b
+  "min" -> Math.min(a, b)
+  else -> Math.max(a, b)
+}
+fun atReal(sign : string, a : float, b : float) : float => number32(sign == "+" ? a + b : sign == "-" ? a - b : a * b)
+fun compared(sign : string, a : int, b : int) : bool => when (sign) {
+  "<" -> a < b
+  ">" -> a > b
+  "<=" -> a <= b
+  ">=" -> a >= b
+  "==" -> a == b
+  else -> a != b
+}
+fun smooth(x : float) : float {
+  val t = Math.max(0.0, Math.min(1.0, (x + 3.0) / 7.0))
+  return t * t * (3.0 - 2.0 * t)
+}
+fun tanh(x : float) : float => x > 20 ? 1.0 : x < -20 ? -1.0 : 1.0 - 2.0 / (Math.exp(2.0 * x) + 1.0)
+
+// The sine of a large number is each card's own: a pixel that asks for one is not asked about, nor one
+// that comes to no number.
+var unsure = false
+fun sine(x : float) { if (!(Math.abs(x) < 100.0)) { unsure = true } }
+
+// The same numbers each time, from a seed.
+class Dice(var at : int) {
+  fun nextInt(from : int, until : int) : int {
+    at = (at * 1103515245 + 12345) & 0x7FFFFFFF
+    return from + (at >> 8) % (until - from)
+  }
+}
+
+class Maker(val random : Dice) {
+  // The variables there are, by their types, and those that may be given a value; each has a place in
+  // the list a program works on.
+  private var names : Map<string, List<string>> = {:}
+  private var written : List<string> = []
+  private val places : Map<string, int> = {:}
+  private var next = 0
+  private var loops = 0
+
+  private fun pick(of : view List<string>) : string => of[random.nextInt(0, of.size)]
+  private fun chance(percent : int) : bool => random.nextInt(0, 100) < percent
+  private fun place(name : string) : int => places.getOrPut(name) { places.size }
+  val size : int
+    get() => places.size
+
+  // An expression of a type, brackets around it where it needs them.
+  fun made(type : string, deep : int) : Made {
+    if (deep <= 0 or chance(15)) { return leaf(type) }
+    val e = { t : string -> made(t, deep - 1) }
+    return when (type) {
+      "int" -> anInt(e)
+      "bool" -> aBool(e)
+      "ivec3" -> anIvec3(e)
+      "float" -> aFloat(e)
+      "vec3" -> aVec3(e)
+      else -> aMat2(e)
+    }
+  }
+  private fun leaf(type : string) : Made {
+    val of = names[type] ?: []
+    if (of.isNotEmpty() and chance(80)) {
+      val n = pick(of)
+      val at = place(n)
+      return Made(n) { it[at] }
+    }
+    if (type == "int") {
+      val n = random.nextInt(-9, 10)
+      return Made("($n)") { n }
+    }
+    if (type == "float") {
+      val x = random.nextInt(-20, 21) / 8.0
+      return Made("($x)") { x }
+    }
+    if (type == "bool") {
+      val (a, b) = Pair(leaf("int"), leaf("int"))
+      return Made("(${a.text} < ${b.text})") { whole(a.value(it)) < whole(b.value(it)) }
+    }
+    if (type == "mat2") {
+      val x = (0..3).map { random.nextInt(-20, 21) / 8.0 }.toList()
+      return Made("mat2(${x.join(", ")})") { x }
+    }
+    val (a, b, c) = type == "ivec3" ? Triple(leaf("int"), leaf("int"), leaf("int")) : Triple(leaf("float"), leaf("float"), leaf("float"))
+    return three(type, a, b, c)
+  }
+  private fun three(type : string, a : Made, b : Made, c : Made) : Made {
+    val text = "$type(${a.text}, ${b.text}, ${c.text})"
+    return type == "ivec3" ? Made(text) { [whole(a.value(it)), whole(b.value(it)), whole(c.value(it))] } :
+                             Made(text) { [real(a.value(it)), real(b.value(it)), real(c.value(it))] }
+  }
+  // One of two of a type, by a bool.
+  private fun either(type : string, e : (string) -> Made) : Made {
+    val (c, a, b) = Triple(e("bool"), e(type), e(type))
+    return Made("(${c.text} ? ${a.text} : ${b.text})") { yes(c.value(it)) ? a.value(it) : b.value(it) }
+  }
+
+  private fun anInt(e : (string) -> Made) : Made {
+    val which = random.nextInt(0, 17)
+    if (which <= 3 or which == 6) {
+      val sign = which == 6 ? pick(["&", "|", "^"]) : ["+", "+", "-", "*"][which]
+      val (a, b) = Pair(e("int"), e("int"))
+      return Made("(${a.text} $sign ${b.text})") { atInt(sign, whole(a.value(it)), whole(b.value(it))) }
+    }
+    if (which == 9) { return either("int", e) }
+    if (which == 10) {
+      val name = pick(["min", "max"])
+      val (a, b) = Pair(e("int"), e("int"))
+      return Made("$name(${a.text}, ${b.text})") { atInt(name, whole(a.value(it)), whole(b.value(it))) }
+    }
+    if (which == 11) {
+      val part = pick(["x", "y", "z", "r", "g"])
+      val at = part == "x" or part == "r" ? 0 : part == "z" ? 2 : 1
+      val v = e("ivec3")
+      return Made("${v.text}.$part") { ints(v.value(it))[at] }
+    }
+    if (which == 12) {
+      val (v, i) = Pair(e("ivec3"), e("int"))
+      return Made("${v.text}[${i.text} & 1]") { ints(v.value(it))[whole(i.value(it)) & 1] }
+    }
+    if (which == 15) {
+      val b = e("bool")
+      return Made("int(${b.text})") { yes(b.value(it)) ? 1 : 0 }
+    }
+    if (which == 16) {
+      val (a, b) = Pair(e("int"), e("int"))
+      return Made("blend(${a.text}, ${b.text})") { blend(whole(a.value(it)), whole(b.value(it))) }
+    }
+    val a = e("int")
+    return when (which) {
+      4 -> { val n = random.nextInt(1, 12)
+        Made("(${a.text} / $n)") { whole(a.value(it)) / n } }
+      5 -> { val n = random.nextInt(1, 40)
+        Made("((${a.text} & 0xFFFF) % $n)") { (whole(a.value(it)) & 0xFFFF) % n } }
+      7 -> { val n = random.nextInt(0, 9)
+        Made("(${a.text} << $n)") { wrap(whole(a.value(it)) << n) } }
+      8 -> { val n = random.nextInt(0, 9)
+        Made("(${a.text} >> $n)") { whole(a.value(it)) >> n } }
+      13 -> Made("(-${a.text})") { wrap(-whole(a.value(it))) }
+      else -> Made("(~${a.text})") { ~whole(a.value(it)) }
+    }
+  }
+  private fun aBool(e : (string) -> Made) : Made {
+    val which = random.nextInt(0, 8)
+    if (which <= 2) {
+      val sign = pick(["<", ">", "<=", ">=", "==", "!="])
+      val (a, b) = Pair(e("int"), e("int"))
+      return Made("(${a.text} $sign ${b.text})") { compared(sign, whole(a.value(it)), whole(b.value(it))) }
+    }
+    if (which == 3) {
+      val sign = pick(["&&", "||", "^^", "==", "!="])
+      val (a, b) = Pair(e("bool"), e("bool"))
+      return Made("(${a.text} $sign ${b.text})") {
+        val (x, y) = Pair(yes(a.value(it)), yes(b.value(it)))
+        sign == "&&" ? x and y : sign == "||" ? x or y : sign == "==" ? x == y : x != y
+      }
+    }
+    if (which == 4) {
+      val a = e("bool")
+      return Made("(!${a.text})") { !yes(a.value(it)) }
+    }
+    if (which <= 6) {
+      val (a, b) = Pair(e("ivec3"), e("ivec3"))
+      if (which == 5) {
+        val sign = pick(["==", "!="])
+        return Made("(${a.text} $sign ${b.text})") { (ints(a.value(it)) == ints(b.value(it))) == (sign == "==") }
+      }
+      val all = chance(50)
+      val name = pick(["lessThan", "greaterThanEqual", "equal", "notEqual"])
+      val sign = name == "lessThan" ? "<" : name == "equal" ? "==" : name == "notEqual" ? "!=" : ">="
+      return Made("${all ? "all" : "any"}($name(${a.text}, ${b.text}))") { s ->
+        val (x, y) = Pair(ints(a.value(s)), ints(b.value(s)))
+        val each = (0..2).map { compared(sign, x[it], y[it]) }
+        all ? each.all { it } : each.any { it }
+      }
+    }
+    val a = e("int")
+    return Made("bool(${a.text})") { whole(a.value(it)) != 0 }
+  }
+  private val order : Map<string, List<int>> = {"zyx": [2, 1, 0], "xxy": [0, 0, 1], "yzx": [1, 2, 0], "bgr": [2, 1, 0], "zzz": [2, 2, 2], "x": [0], "yz": [1, 2], "zx": [2, 0], "rgb": [0, 1, 2]}
+  private fun anIvec3(e : (string) -> Made) : Made {
+    val which = random.nextInt(0, 8)
+    if (which <= 2) {
+      val sign = pick(which == 2 ? ["+", "-", "*", "&"] : ["+", "-", "*", "&", "|", "^"])
+      val (a, b) = Pair(e("ivec3"), e(which == 2 ? "int" : "ivec3"))
+      return Made("(${a.text} $sign ${b.text})") { s ->
+        val x = ints(a.value(s))
+        val y = b.value(s)
+        (0..2).map { atInt(sign, x[it], y is int ? y : ints(y)[it]) }.toList()
+      }
+    }
+    if (which == 4) { return three("ivec3", e("int"), e("int"), e("int")) }
+    if (which == 5) { return either("ivec3", e) }
+    if (which == 7) {
+      val a = e("int")
+      return Made("ivec3(${a.text})") { val n = whole(a.value(it))
+        [n, n, n] }
+    }
+    val a = e("ivec3")
+    if (which == 6) { return Made("abs(${a.text})") { ints(a.value(it)).map { n -> wrap(Math.abs(n)) }.toList() } }
+    val by = pick(["zyx", "xxy", "yzx", "bgr", "zzz"])
+    val parts = order[by]!!
+    return Made("${a.text}.$by") { val v = ints(a.value(it))
+      [v[parts[0]], v[parts[1]], v[parts[2]]] }
+  }
+  private fun aFloat(e : (string) -> Made) : Made {
+    val which = random.nextInt(0, 14)
+    if (which <= 2) {
+      val sign = which == 2 ? "/" : pick(["+", "-", "*"])
+      val (a, b) = Pair(e("float"), e("float"))
+      return which == 2 ? Made("(${a.text} / (1.5 + abs(${b.text})))") { number32(real(a.value(it)) / (1.5 + Math.abs(real(b.value(it))))) } :
+                          Made("(${a.text} $sign ${b.text})") { atReal(sign, real(a.value(it)), real(b.value(it))) }
+    }
+    if (which == 6) {
+      val (a, b) = Pair(e("vec3"), e("vec3"))
+      return Made("dot(${a.text}, ${b.text})") { val (x, y) = Pair(reals(a.value(it)), reals(b.value(it)))
+        number32(x[0] * y[0] + x[1] * y[1] + x[2] * y[2]) }
+    }
+    if (which == 7) {
+      val a = e("vec3")
+      return Made("length(${a.text})") { val x = reals(a.value(it))
+        number32(Math.sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2])) }
+    }
+    if (which == 8) {
+      val (a, b) = Pair(e("float"), e("float"))
+      return Made("mix(${a.text}, ${b.text}, 0.25)") { number32(real(a.value(it)) * 0.75 + real(b.value(it)) * 0.25) }
+    }
+    if (which == 9) {
+      val part = pick(["x", "y", "z", "b"])
+      val at = part == "x" ? 0 : part == "y" ? 1 : 2
+      val a = e("vec3")
+      return Made("${a.text}.$part") { reals(a.value(it))[at] }
+    }
+    if (which == 10) {
+      val a = e("int")
+      return Made("float(${a.text} & 63)") { (whole(a.value(it)) & 63).toFloat() }
+    }
+    if (which == 11) { return either("float", e) }
+    val name = which == 3 ? pick(["sin", "cos", "atan", "tanh"]) : ""
+    val a = e("float")
+    val of = { s : List<any> -> real(a.value(s)) }
+    return when (which) {
+      3 -> Made("$name(${a.text})") { val x = of(it)
+        if (name != "atan" and name != "tanh") { sine(x) }
+        number32(name == "sin" ? Math.sin(x) : name == "cos" ? Math.cos(x) : name == "atan" ? Math.atan(x) : tanh(x)) }
+      4 -> Made("fract(${a.text} * 0.37)") { val x = of(it) * 0.37
+        if (!(Math.abs(x) < 1000.0)) { unsure = true }
+        unsure ? 0.0 : number32(x - Math.floor(x)) }
+      5 -> Made("sqrt(abs(${a.text}))") { number32(Math.sqrt(Math.abs(of(it)))) }
+      12 -> Made("smoothstep(-3.0, 4.0, ${a.text})") { number32(smooth(of(it))) }
+      else -> Made("clamp(${a.text}, -2.0, 3.5)") { Math.max(-2.0, Math.min(3.5, of(it))) }
+    }
+  }
+  private fun aVec3(e : (string) -> Made) : Made {
+    val which = random.nextInt(0, 9)
+    if (which == 3) { return three("vec3", e("float"), e("float"), e("float")) }
+    if (which <= 2 or which == 7) {
+      val sign = which == 2 ? "*" : which == 7 ? "max" : pick(["+", "-", "*"])
+      val (a, b) = Pair(e("vec3"), e(which >= 2 ? "float" : "vec3"))
+      return Made(which == 7 ? "max(${a.text}, ${b.text})" : "(${a.text} $sign ${b.text})") { s ->
+        val x = reals(a.value(s))
+        val y = b.value(s)
+        (0..2).map { val z = y is float ? y : reals(y)[it]
+          which == 7 ? Math.max(x[it], z) : atReal(sign, x[it], z) }.toList()
+      }
+    }
+    if (which == 4) {
+      val (m, v, f) = Triple(e("mat2"), e("vec3"), e("float"))
+      return Made("vec3(${m.text} * ${v.text}.xz, ${f.text})") {
+        val (k, x) = Pair(reals(m.value(it)), reals(v.value(it)))
+        [number32(k[0] * x[0] + k[2] * x[2]), number32(k[1] * x[0] + k[3] * x[2]), real(f.value(it))]
+      }
+    }
+    if (which == 5) {
+      val (a, b) = Pair(e("vec3"), e("vec3"))
+      return Made("cross(${a.text}, ${b.text})") {
+        val (x, y) = Pair(reals(a.value(it)), reals(b.value(it)))
+        [number32(x[1] * y[2] - y[1] * x[2]), number32(x[2] * y[0] - y[2] * x[0]), number32(x[0] * y[1] - y[0] * x[1])]
+      }
+    }
+    if (which == 6) {
+      val a = e("vec3")
+      val by = pick(["zyx", "xxy", "yzx"])
+      val parts = order[by]!!
+      return Made("${a.text}.$by") { val v = reals(a.value(it))
+        [v[parts[0]], v[parts[1]], v[parts[2]]] }
+    }
+    val a = e("ivec3")
+    return Made("vec3(${a.text} & 7)") { ints(a.value(it)).map { n -> (n & 7).toFloat() }.toList() }
+  }
+  private fun aMat2(e : (string) -> Made) : Made {
+    val which = random.nextInt(0, 4)
+    if (which == 3) {
+      val (a, b, v) = Triple(e("float"), e("float"), e("vec3"))
+      return Made("mat2(${a.text}, ${b.text}, ${v.text}.yz)") { val (x, y) = Pair(real(a.value(it)), real(b.value(it)))
+        val z = reals(v.value(it))
+        [x, y, z[1], z[2]] }
+    }
+    val a = e("mat2")
+    if (which == 1) { return Made("transpose(${a.text})") { val x = reals(a.value(it))
+      [x[0], x[2], x[1], x[3]] } }
+    if (which == 2) {
+      val b = e("float")
+      return Made("(${a.text} + ${b.text})") { val x = reals(a.value(it))
+        val y = real(b.value(it))
+        x.map { n -> number32(n + y) }.toList() }
+    }
+    val b = e("mat2")
+    return Made("(${a.text} * ${b.text})") { val (x, y) = Pair(reals(a.value(it)), reals(b.value(it)))
+      [number32(x[0] * y[0] + x[2] * y[1]), number32(x[1] * y[0] + x[3] * y[1]), number32(x[0] * y[2] + x[2] * y[3]), number32(x[1] * y[2] + x[3] * y[3])] }
+  }
+
+  // ---- Statements ----
+
+  private fun set(n : string, sign : string, v : Made) : Done {
+    val at = place(n)
+    return Done("$n $sign ${v.text};") { it[at] = sign == "=" ? v.value(it) : atInt(sign[0..<1], whole(it[at]), whole(v.value(it)))
+      0 }
+  }
+  private fun parts(n : string, by : string, sign : string, v : Made) : Done {
+    val at = place(n)
+    val which = order[by]!!
+    return Done("$n.$by $sign ${v.text};") { s ->
+      val y = v.value(s)
+      val old = s[at]
+      if (old is List<int>) {
+        val x = old.toList()
+        for (p in which) { x[p] = atInt(sign[0..<1], x[p], whole(y)) }
+        s[at] = x
+      } else {
+        val x = reals(old).toList()
+        for (p in which) { x[p] = atReal(sign[0..<1], x[p], real(y)) }
+        s[at] = x
+      }
+      0
+    }
+  }
+  private fun within(what : () -> Done) : Done {
+    val before : Map<string, List<string>> = {:}
+    for (type in names.keys) { before[type] = names[type]!!.toList() }
+    val put = written.toList()
+    val done = what()
+    names = before
+    written = put
+    return done
+  }
+  private fun some(first : List<Done>, count : int, kinds : view List<string>, deep : int) : Done {
+    val list = first.toList()
+    for (i in 1..count) { list.add(statement(kinds, deep)) }
+    return Done(list.map { it.text }.join("\n")) { s ->
+      var way = 0
+      for (d in list) {
+        way = d.run(s)
+        if (way != 0) { break }
+      }
+      way
+    }
+  }
+  private fun typeOf(n : string) : string => names.keys.toList().first { (names[it] ?: []).contains(n) }
+  fun statement(kinds : view List<string>, deep : int) : Done {
+    val which = random.nextInt(0, 12)
+    if (written.isEmpty() or which < 3) {
+      val type = pick(kinds)
+      val v = made(type, 3)
+      next += 1
+      val n = "v$next"
+      names.getOrPut(type) { [] }.add(n)
+      written.add(n)
+      val d = set(n, "=", v)
+      return Done("$type ${d.text}", d.run)
+    }
+    if (which < 7 or deep == 0) {
+      val n = pick(written)
+      val type = typeOf(n)
+      if (type == "int") { return set(n, pick(["=", "+=", "-=", "*=", "^=", "|=", "&="]), made("int", 3)) }
+      if (type == "ivec3" and chance(50)) { return parts(n, pick(["x", "yz", "zx", "rgb"]), "+=", made("int", 2)) }
+      if (type == "vec3" and chance(50)) { return parts(n, pick(["x", "yz", "zx", "bgr"]), pick(["+=", "*="]), made("float", 2)) }
+      return set(n, "=", made(type, 3))
+    }
+    if (which < 9) {
+      val c = made("bool", 2)
+      val a = within { some([], random.nextInt(1, 4), kinds, deep - 1) }
+      if (chance(40)) { return Done("if (${c.text}) {\n${a.text}\n}") { yes(c.value(it)) ? a.run(it) : 0 } }
+      val b = within { some([], random.nextInt(1, 4), kinds, deep - 1) }
+      return Done("if (${c.text}) {\n${a.text}\n} else {\n${b.text}\n}") { yes(c.value(it)) ? a.run(it) : b.run(it) }
+    }
+    if (which < 11) {
+      next += 1
+      val n = "i$next"
+      val at = place(n)
+      val kind = random.nextInt(0, 3)
+      val most = random.nextInt(2, 7)
+      val more = Done("$n++;") { it[at] = whole(it[at]) + 1
+        0 }
+      loops += 1
+      val body = within {
+        names.getOrPut("int") { [] }.add(n)
+        some(kind == 0 ? [] : [more], random.nextInt(1, 4), kinds, deep - 1)
+      }
+      loops -= 1
+      val text = kind == 0 ? "for (int $n = 0; $n < $most; $n++) {\n${body.text}\n}" : kind == 1 ? "int $n = 0;\nwhile ($n < $most) {\n${body.text}\n}" :
+                             "int $n = 0;\ndo {\n${body.text}\n} while ($n < $most);"
+      return Done(text) { s ->
+        s[at] = 0
+        while (kind == 2 or whole(s[at]) < most) {
+          if (body.run(s) == 1) { break }
+          if (kind == 0) { s[at] = whole(s[at]) + 1 }
+          if (kind == 2 and whole(s[at]) >= most) { break }
+        }
+        0
+      }
+    }
+    if (loops > 0) {
+      val c = made("bool", 2)
+      val out = chance(50)
+      return Done("if (${c.text}) ${out ? "break" : "continue"};") { yes(c.value(it)) ? (out ? 1 : 2) : 0 }
+    }
+    val c = made("bool", 1)
+    val at = place("v0")
+    return Done("${c.text} ? v0++ : v0--;") { it[at] = wrap(whole(it[at]) + (yes(c.value(it)) ? 1 : -1))
+      0 }
+  }
+
+  // `vec4 body(vec2 at)`: a colour made of ints alone, or of floats too.
+  fun program(ints : bool) : Work {
+    names = {"int": ["v0", "w0"]}
+    written = ["v0", "w0"]
+    val (v0, w0, f0, p0) = [place("v0"), place("w0"), place("f0"), place("p0")]
+    if (!ints) {
+      names["float"] = ["f0"]
+      names["vec3"] = ["p0"]
+      written.addAll(["f0", "p0"])
+    }
+    val body = some([], random.nextInt(5, 10), ints ? ["int", "int", "ivec3", "bool"] : ["int", "ivec3", "float", "float", "vec3", "vec3", "mat2"], 2)
+    val last = made(ints ? "ivec3" : "vec3", 2)
+    val text = "int blend(int a, int b) { if (a > b) return a - (b >> 1); return b ^ (a << 2); }\nvec4 body(vec2 at) {\n" +
+               "int v0 = int(at.x * 32.0);\nint w0 = int(at.y * 32.0);\n" + (ints ? "" : "float f0 = at.x * 3.0 - 1.0;\nvec3 p0 = vec3(at, 0.5);\n") + body.text +
+               (ints ? "\nreturn vec4(vec3((${last.text} ^ (v0 >> 8)) & 255) / 255.0, 1.0);\n}\n" : "\nreturn vec4(0.5 + 0.5 * sin(${last.text}), 1.0);\n}\n")
+    // The colour of a pixel, its numbers `off` by so much of themselves.
+    return Work(text) { x, y, off ->
+      val s : List<any> = (0..<size).map { 0 as any }.toList()
+      val (u, v) = Pair((x + 0.5) / 32.0, (y + 0.5) / 32.0)
+      s[v0] = x
+      s[w0] = y
+      s[f0] = number32((u * 3.0 - 1.0) * (1.0 + off))
+      s[p0] = [number32(u * (1.0 - off)), number32(v * (1.0 - off)), number32(0.5 * (1.0 + off))]
+      body.run(s)
+      val c = last.value(s)
+      if (!ints) { for (k in reals(c)) { sine(k) } }
+      unsure ? [0, 0, 0] : ints ? ints3(c, whole(s[v0]) >> 8) : reals(c).map { Math.round((0.5 + 0.5 * Math.sin(it)) * 255).toInt() }.toList()
+    }
+  }
+  private fun ints3(c : any, by : int) : List<int> => ints(c).map { (it ^ by) & 255 }.toList()
+}
+class Work(val text : string, val pixel : (int, int, float) -> List<int>)
+
+// ---- Drawn, and compared ----
+
+fun apart(p : view List<int>, q : view List<int>) : int => Math.max(Math.abs(p[0] - q[0]), Math.max(Math.abs(p[1] - q[1]), Math.abs(p[2] - q[2])))
+fun parts(c : Color) : List<int> => [c.red, c.green, c.blue]
+val quick = Program.environment["WW_TEST_QUICK"] == "1"
+val every = quick ? 29 : 1
+var looked = 0
+var steady = 0
+var driver = 0
+
+fun compare(n : int, seed : int, ints : bool, withDriver : bool) : string? {
+  val work = Maker(Dice(seed * 1000 + n)).program(ints)
+  val s = Surface(32, 32)
+  val view = View3D(32, 32)
+  try {
+    view.draw(Color(9, 9, 9)) { it.triangles(Program3D("${work.text}
+      varying vec2 at;
+      vec4 corner() { at = vec2(vertex & 1, vertex >> 1) * 2.0; return vec4(at * 2.0 - 1.0, 0, 1); }
+      vec4 shade() { return body(at); }"), 3) }
+  } catch (e : IllegalArgumentException) { return "program $n of seed $seed is refused: ${e.message}\n${work.text}" }
+  if (withDriver) { View2D(s.canvas()).shade(Shader("${work.text}\nvec4 shade() { return body(uv); }"), 0, 0, 32, 32) }
+  val a = s.toImage()
+  val b = view.toImage()
+  val off : List<string> = []
+  var offThere = 0
+  var asked = 0
+  val slack = ints ? 0 : 3
+  for (y in 0..<32) {
+    for (x in 0..<32) {
+      if ((y * 32 + x) % every != 0) { continue }
+      looked += 1
+      unsure = false
+      val right = work.pixel(x, y, 0.0)
+      if (!ints and (unsure or apart(work.pixel(x, y, 0.000003), right) > 1 or apart(work.pixel(x, y, -0.000003), right) > 1)) { continue }
+      asked += 1
+      if (apart(parts(b[x, y]), right) > slack) { off.add("($x, $y) is ${parts(b[x, y])}, not $right") }
+      if (withDriver and apart(parts(a[x, y]), right) > slack) { offThere += 1 }
+    }
+  }
+  steady += asked
+  s.dispose()
+  view.dispose()
+  if (offThere > (ints ? 0 : 5)) { driver += 1 }
+  // (Floats that both compilers' programs have a little off are the card's, not the compiler's.)
+  if (off.size > (ints ? 0 : 5 + offThere * 2)) { return "program $n of seed $seed differs in ${off.size} pixels of $asked (the driver's own in $offThere): ${off.take(3).join("; ")}\n${work.text}" }
+  return null
+}
+
+val seed = Program.environment["FF_SEED"]?.toInt() ?: 1
+val many = Program.environment["FF_PROGRAMS"]?.toInt() ?: (quick ? 4 : 24)
+val missing = GraphicsCard3D.missing
+var differ = 0
+if (missing == null) {
+  for (n in 0..<many) {
+    val what = compare(n, seed, n % 2 == 0, true)
+    if (what != null) {
+      differ += 1
+      if (differ <= 3) { println(what) }
+    }
+  }
+  if (Program.environment["FF_SEED"] != null) { println("the driver's own differ: $driver of $many; asked of ${steady * 100 / looked} pixels in a hundred") }
+}
+println("differ: $differ")
+// Most of what is drawn is asked about.
+println("steady: ${missing != null or steady > looked * 0.7}")
+// expect: differ: 0
+// expect: steady: true

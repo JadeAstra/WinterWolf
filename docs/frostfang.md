@@ -229,7 +229,7 @@ that Jade draws with OpenGL.
 
 ```ww
 val view = View3D(800, 600)
-view.draw(Color(0x18222E)) { frame -> frame.triangles(program, 3, [turn, view.aspect]) }
+view.draw(Color(0x18222E)) { frame -> frame.triangles(program, 3) }
 canvas.draw(view, 0, 0)                                 // among the canvas's own calls, in the order drawn
 ```
 
@@ -238,10 +238,9 @@ it, `toImage()` reads it. `draw(background) { frame -> ... }` draws it anew, one
 canvas drew from it before keeps what it showed then. `View3D.fitting(canvas, old)` gives one of a
 canvas's size, the old one while that has not changed.
 
-**`frame.triangles(program, corners, told, instances)`** draws triangles, `told` up to 32 numbers its
-shaders are given. **`Program3D(corners, colors)`** is the two shaders, for now as SPIR-V, the form
-Vulkan takes: `SpirvModule` writes it, an instruction at a time (`examples/triangle.ww`). Frostfang's
-own compiler, from the language [shaders](#shaders) are written in, comes next.
+**`frame.triangles(program, corners, instances)`** draws triangles of so many corners, three each, all
+of it so many times over, with a program that says where the corners are and what colour the pixels
+are ([below](#programs-for-the-graphics-card)).
 
 Vulkan and OpenGL share the picture on the card and wait for one another there, so that nothing is
 copied. Where the card's driver cannot do that, each picture goes through memory:
@@ -252,6 +251,108 @@ nothing else installed; `GraphicsCard3D.missing` says why where there is none, a
 Frostfang does without. A sandbox draws no 3D, nor, yet, a game served to browsers.
 
 For widgets over it, a `DrawnView` (Jade): what the program draws, with a widget laid over it.
+
+### Programs for the graphics card
+
+What the card runs in 3D is written in the language [shaders](#shaders) are written in, GLSL without
+its preprocessor, and more of it: whole numbers without a sign, structs, buffers, and work done for
+many things at once. Frostfang compiles it itself, to what Vulkan takes, so a program is read the
+same way on every machine, and what is wrong in one is said with its line.
+
+A **`Program3D(source)`** draws. Its `corner()` gives where each corner is, and its `shade()` the
+colour of each pixel, not multiplied by its alpha:
+
+```ww
+val blades = Program3D("""
+  struct Blade { vec3 root; float height; };
+  readonly buffer Blade blades[];
+  uniform mat4 view;
+  varying float up;
+
+  vec4 corner() {
+    Blade b = blades[instance];
+    up = float(vertex / 2);
+    vec3 at = b.root + vec3(0.02 * float(vertex % 2), b.height * up, 0);
+    return view * vec4(at, 1);
+  }
+  vec4 shade() { return vec4(0.1, 0.3 + 0.4 * up, 0.1, 1); }
+""")
+blades["blades"] = buffer
+blades["view"] = numbers                                // 16 of them, column by column
+view.draw(Color.black) { it.triangles(blades, 3, instances = 10000) }
+```
+
+Where a corner is, is told as Vulkan has it: `x` from -1 at the left to 1 at the right, `y` from -1 at
+the top to 1 at the bottom, `z` from 0 near to 1 far, all divided by `w`. (Nothing is hidden behind
+anything yet: what is drawn later lies over it.) A **`varying`** hands a value on from the corners to
+the pixels between them, each a mix of its triangle's three by how near they are; `flat varying` hands
+on its first corner's as it is, and whole numbers must.
+
+A **`Compute3D(source)`** works. Its `work()` is done for each of many items, all at once, reading and
+writing buffers. The items come in groups, whose size the program says and which may share variables;
+`run(across, down, deep)` says how many groups:
+
+```ww
+val double = Compute3D("""
+  layout(local_size_x = 64) in;
+  buffer float values[];
+  void work() { if (item.x < values.length()) values[item.x] *= 2.0; }
+""")
+double["values"] = buffer
+double.run(16)                                          // 16 groups of 64: 1024 items
+```
+
+What each is given:
+
+| name | in | what it is |
+|---|---|---|
+| `vertex` | `corner()` | an `int`: which corner, from 0 |
+| `instance` | `corner()` | an `int`: which time over, from 0 |
+| `pixel` | `shade()` | a `vec2`: the pixel's middle, from the picture's top left corner |
+| `depth` | `shade()` | a `float`: how far it is, 0 to 1 |
+| `front` | `shade()` | a `bool`: whether its triangle's corners go round counter-clockwise as seen |
+| `item` | `work()` | a `uvec3`: which item, of all of them |
+| `group` | `work()` | a `uvec3`: which group |
+| `itemInGroup`, `indexInGroup` | `work()` | a `uvec3`: which of its group; the same as one `uint` |
+
+**Uniforms and buffers** are set by name, `program[name] = value`, and stay until they are set again. A
+uniform is a number, a bool, a vector, a square matrix or an array of them, set to numbers, bools and
+Colors as a shader's; together they take up to 128 bytes, and what is more goes in a buffer. A buffer
+is a **`Buffer3D`**, memory of the card's: `Buffer3D(size)`, all nought, or `Buffer3D.of(bytes)`;
+`write(at, bytes)`, and `read(at, count)`, which waits for the card. A program has up to 16. It is
+declared `buffer Blade blades[];` (as many as there is room for: `blades.length()`), or with a size, or
+as one thing; `readonly` or `writeonly` where that is all it does. Only `work()` writes in buffers.
+
+Everything told to the card is done in the order it is told, whatever it is: what is put in a buffer,
+a program's work, a picture. Only `read` waits; a run of work costs the program next to nothing.
+
+**How a buffer's bytes lie.** Each number is 4 bytes, the low byte first; a `vec2` begins on a multiple of
+8 bytes, a `vec3` or a `vec4` on one of 16, and a number may follow a `vec3` in its last 4. An array's
+values, a matrix's columns and a struct begin as the largest of their parts do, and take up a whole
+number of that: a `vec3` in an array takes 16 bytes. (It is GLSL's `std430`.) `program.bytesOf("blades")`
+gives how many each takes and `program.offsetOf("blades", "height")` where a part begins.
+
+**The language**, where it is more than a shader's, or not the same:
+
+- `uint` and its vectors; bits taken, put and counted (`bitfieldExtract`, `bitCount`, `findMSB`), packed
+  (`packUnorm4x8`, `packHalf2x16`) and read as another kind (`floatBitsToUint`); `inverse`,
+  `outerProduct`, `matrixCompMult`, `fma`, `roundEven`;
+- structs, arrays of arrays, and functions used before they are written. A function does not come back to
+  itself: a card cannot;
+- `asin`, `acos` and `atan` are as near as the card makes them, which may be 0.0005 off;
+- in `work()`: `shared` variables, `barrier()`, `memoryBarrier()`, and `atomicAdd`, `Min`, `Max`, `And`,
+  `Or`, `Xor`, `Exchange` and `CompSwap` on an `int` or a `uint` in a buffer or `shared`;
+- what GLSL leaves open has an answer: a variable not given a value begins at nought (but not a `shared`
+  one); a shift is by its count's last five bits; `a % b` has `a`'s sign, as in WinterWolf; what is
+  outside a buffer reads as nought or something else of the buffer's, and is written nowhere;
+- a type does not come by itself where something would be lost: an `int` becomes a `uint` or a `float`,
+  a `uint` a `float`, and nothing else does; `int(x)` and its like say so;
+- no pictures yet (`sampler2D`, `texture()`), and no `switch`, `double` or matrix that is not square.
+
+`examples/triangle.ww` draws a triangle; `examples/swarm.ww` moves and draws two hundred thousand birds.
+
+All of a program is checked, also what nothing uses. Making one takes a few thousandths of a second and
+the card's driver its own time besides, so programs are made once and kept.
 
 ## Assets
 

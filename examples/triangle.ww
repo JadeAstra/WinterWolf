@@ -3,59 +3,31 @@
 //
 //   ff examples/triangle.ww
 //
-// (ff, not ww: the 3D is Frostfang's.) Its two shaders are written here an instruction at a time;
-// Frostfang's compiler for them comes next.
+// (ff, not ww: the 3D is Frostfang's.)
 import Jade.*
 import Frostfang.*
 
-// Where each corner is: a third of a turn from the last, about the middle, and as far from it
-// whatever the window's shape; and its colour, handed on to the pixels between.
-fun corners() : Bytes {
-  val m = SpirvModule()
-  val vec3 = m.vector(3)
-  val vec4 = m.vector(4)
-  val index = m.global(SpirvModule.input, m.uint(), SpirvModule.builtIn, SpirvModule.vertexIndex)
-  val place = m.global(SpirvModule.output, vec4, SpirvModule.builtIn, SpirvModule.position)
-  val color = m.global(SpirvModule.output, vec3, SpirvModule.location, 0)
-  val told = m.told(3)   // the turn, and how far a corner is from the middle across and down
-  val colors = [[0.95, 0.35, 0.30], [0.35, 0.85, 0.45], [0.30, 0.55, 1.00]].map { rgb ->
-    m.once(SpirvModule.constantComposite, rgb.map { m.constant(it) }, vec3)
-  }
-  val three = m.once(SpirvModule.typeArray, [vec3, m.constant(3)])
-  val all = m.once(SpirvModule.constantComposite, colors, three)
-  m.main(false, [index, place, color]) {
-    val table = m.make(SpirvModule.variable, m.pointer(SpirvModule.functionLocal, three), [SpirvModule.functionLocal, all])
-    val i = m.make(SpirvModule.load, m.uint(), [index])
-    val mine = m.make(SpirvModule.accessChain, m.pointer(SpirvModule.functionLocal, vec3), [table, i])
-    m.put(m.code, SpirvModule.store, [color, m.make(SpirvModule.load, vec3, [mine])])
-    val thirds = m.make(SpirvModule.fMul, m.float(), [m.make(SpirvModule.convertUToF, m.float(), [i]), m.constant(Math.pi * 2 / 3)])
-    val angle = m.make(SpirvModule.fAdd, m.float(), [thirds, m.toldAt(told, 0)])
-    val x = m.make(SpirvModule.fMul, m.float(), [m.glslCall(13, m.float(), [angle]), m.toldAt(told, 1)])
-    val y = m.make(SpirvModule.fMul, m.float(), [m.glslCall(14, m.float(), [angle]), m.toldAt(told, 2)])
-    m.put(m.code, SpirvModule.store, [place, m.make(SpirvModule.compositeConstruct, vec4, [x, y, m.constant(0.0), m.constant(1.0)])])
-  }
-  return m.bytes()
-}
+// The program the card runs: where each corner is, a third of a turn from the last about the middle
+// and as far from it whatever the window's shape, and its colour, handed on to the pixels between.
+val source = """
+  uniform float turn;
+  uniform vec2 reach;       // how far a corner is from the middle, across and down
+  varying vec3 tint;
+  const vec3 tints[] = vec3[](vec3(0.95, 0.35, 0.30), vec3(0.35, 0.85, 0.45), vec3(0.30, 0.55, 1.00));
 
-// What colour each pixel is: what the corners' come to there.
-fun colors() : Bytes {
-  val m = SpirvModule()
-  val vec3 = m.vector(3)
-  val vec4 = m.vector(4)
-  val color = m.global(SpirvModule.input, vec3, SpirvModule.location, 0)
-  val out = m.global(SpirvModule.output, vec4, SpirvModule.location, 0)
-  m.main(true, [color, out]) {
-    val c = m.make(SpirvModule.load, vec3, [color])
-    m.put(m.code, SpirvModule.store, [out, m.make(SpirvModule.compositeConstruct, vec4, [c, m.constant(1.0)])])
+  vec4 corner() {
+    float angle = turn + radians(120.0) * float(vertex);
+    tint = tints[vertex];
+    return vec4(vec2(sin(angle), cos(angle)) * reach, 0, 1);
   }
-  return m.bytes()
-}
+  vec4 shade() { return vec4(tint, 1); }
+"""
 
 val missing = GraphicsCard3D.missing
 if (missing != null) {
   Window(label("  $missing.  "), "A triangle", 640, 120).show()
 } else {
-  val triangle = Program3D(corners(), colors())
+  val triangle = Program3D(source)
   var turn = 0.0
   var direction = 1.0
   var last = Native.nanoTime()
@@ -91,7 +63,9 @@ if (missing != null) {
     val v = View3D.fitting(canvas, view)
     view = v
     val reach = 0.8 * Math.min(v.deviceWidth, v.deviceHeight)
-    v.draw(Color(0x18222E)) { frame -> frame.triangles(triangle, 3, [turn, reach / v.deviceWidth, reach / v.deviceHeight]) }
+    triangle["turn"] = turn
+    triangle["reach"] = [reach / v.deviceWidth, reach / v.deviceHeight]
+    v.draw(Color(0x18222E)) { it.triangles(triangle, 3) }
     canvas.draw(v, 0, 0)
   }, over, live = true)
 

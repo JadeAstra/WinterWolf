@@ -1,0 +1,124 @@
+// Two hundred thousand birds, moved and drawn by the graphics card: a Compute3D works out where each
+// flies next, in the card's own memory, and a Program3D draws them from there. The program itself
+// only says how much time has gone by.
+//
+//   ff examples/swarm.ww
+//
+// (ff, not ww: the 3D is Frostfang's.)
+import Jade.*
+import Frostfang.*
+
+val many = 200000
+
+// Each bird is drawn to a point that wanders, held to a ring about it, and pushed along by a wind
+// that differs from place to place.
+val fly = """
+  layout(local_size_x = 64) in;
+  struct Bird { vec3 at; float hue; vec3 way; float mass; };
+  buffer Bird birds[];
+  uniform float time;
+  uniform float passed;
+  uniform bool scatter;
+
+  // Numbers that look like chance, from a whole one.
+  uint mixed(uint n) { n ^= n >> 16; n *= 0x7feb352du; n ^= n >> 15; n *= 0x846ca68bu; return n ^ (n >> 16); }
+  float chance(inout uint n) { n = mixed(n + 0x9e3779b9u); return float(n >> 8) / 16777216.0; }
+
+  vec3 wind(vec3 p) {
+    return vec3(sin(p.y * 2.3 + time * 0.7) + cos(p.z * 1.9), sin(p.z * 2.1 - time * 0.5) + cos(p.x * 2.6), sin(p.x * 1.7 + time * 0.3) + cos(p.y * 2.9));
+  }
+  void work() {
+    if (item.x >= birds.length()) return;
+    Bird b = birds[item.x];
+    if (b.mass == 0.0 || scatter) {
+      uint n = item.x * 7u + uint(time * 60.0);
+      vec3 to = vec3(chance(n), chance(n), chance(n)) * 2.0 - 1.0;
+      if (b.mass == 0.0) { b.mass = 0.6 + chance(n); b.hue = chance(n); b.at = to; }
+      else b.way += normalize(to) * (1.0 + 3.0 * chance(n));
+    }
+    vec3 middle = 0.2 * vec3(sin(time * 0.41), sin(time * 0.33 + 1.0), cos(time * 0.27));
+    vec3 off = b.at - middle;
+    float far = max(length(off), 0.001);
+    vec3 pull = -off / far * (far - 0.4) * 9.0 + cross(vec3(0.2, 1, 0.1), off) * 1.1 + wind(b.at * 2.5) * 1.1;
+    b.way = (b.way + pull * passed / b.mass) * exp(-0.9 * passed);
+    b.at += b.way * passed;
+    birds[item.x] = b;
+  }
+"""
+
+val look = """
+  struct Bird { vec3 at; float hue; vec3 way; float mass; };
+  readonly buffer Bird birds[];
+  uniform float aspect;
+  uniform float turn;
+  flat varying vec4 tint;
+
+  vec3 seen(vec3 p) { return vec3(p.x * cos(turn) + p.z * sin(turn), p.y, p.z * cos(turn) - p.x * sin(turn)); }
+  vec4 corner() {
+    Bird b = birds[instance];
+    vec3 at = seen(b.at);
+    vec3 way = seen(b.way);
+    float near = 1.0 / (3.0 + at.z);
+    // A dart, as long as the bird is fast.
+    vec2 along = normalize(way.xy + vec2(0.0001, 0));
+    vec2 across = vec2(-along.y, along.x);
+    vec2 part = vertex == 0 ? along * (0.006 + 0.007 * length(way.xy)) : across * (vertex == 1 ? 0.0022 : -0.0022);
+    vec3 warm = 0.5 + 0.5 * cos(6.2831853 * (vec3(0.0, 0.33, 0.67) + 0.55 + 0.25 * b.hue + 0.12 * length(b.way)));
+    tint = vec4(warm, clamp(near * near * 3.0, 0.1, 0.8));
+    return vec4((at.xy + part) * near * 1.9 * vec2(1.0 / aspect, -1.0), 0.5, 1);
+  }
+  vec4 shade() { return tint; }
+"""
+
+val missing = GraphicsCard3D.missing
+if (missing != null) {
+  Window(label("  $missing.  "), "A swarm", 640, 120).show()
+} else {
+  val move = Compute3D(fly)
+  val draw = Program3D(look)
+  val birds = Buffer3D(many * move.bytesOf("birds"))
+  move["birds"] = birds
+  draw["birds"] = birds
+
+  val began = Native.nanoTime()
+  var last = began
+  var scatter = false
+  var view : View3D? = null
+  var frames = 0
+  var countedFrom = began
+  val rate = label("")
+  rate.foreground = Color.white
+
+  val over = grid {
+    insets = Insets(14, 14, 14, 14)
+    row {
+      cell(button("Scatter") { scatter = true }, anchor = Anchor.west)
+      cell(rate, anchor = Anchor.east, weightX = 1.0)
+    }
+    row { cell(label(""), colSpan = 2, weightY = 1.0) }
+  }
+  val scene = DrawnView({ canvas ->
+    val now = Native.nanoTime()
+    move["time"] = (now - began) / 1e9
+    move["passed"] = Math.min(0.05, (now - last) / 1e9)
+    move["scatter"] = scatter
+    move.run((many + 63) / 64)
+    scatter = false
+    last = now
+    frames += 1
+    val v = View3D.fitting(canvas, view)
+    view = v
+    draw["aspect"] = v.aspect
+    draw["turn"] = (now - began) / 1e9 * 0.1
+    v.draw(Color(0x0B1018)) { it.triangles(draw, 3, instances = many) }
+    canvas.draw(v, 0, 0)
+  }, over, live = true)
+  // (Not where it is drawn: a label given a longer text is laid out again, which comes before the drawing.)
+  EventLoop.every(1.seconds) {
+    val now = Native.nanoTime()
+    (rate.content as Label).text = "$many birds, ${Math.round(frames * 1e9 / (now - countedFrom)).toInt()} frames a second"
+    frames = 0
+    countedFrom = now
+  }
+  Window(Component(scene), "A swarm", 1000, 700).show()
+}

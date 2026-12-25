@@ -1,0 +1,229 @@
+import Jade.*
+
+// Programs the graphics card runs in 3D, written in Frostfang's language for them (docs/frostfang.md,
+// "Programs for the graphics card"): GLSL as Shader's subset has it, with buffers, structs, whole
+// numbers without a sign and work for many at once. Frostfang compiles them itself, and says what is
+// wrong with one and in which line.
+//
+//   val blades = Program3D("""
+//     struct Blade { vec3 root; float height; };
+//     readonly buffer Blade blades[];
+//     uniform mat4 view;
+//     varying float up;
+//
+//     vec4 corner() {                        // where a corner is
+//       Blade b = blades[instance];
+//       up = float(vertex / 2);
+//       vec3 at = b.root + vec3(0.02 * float(vertex % 2), b.height * up, 0);
+//       return view * vec4(at, 1);
+//     }
+//     vec4 shade() { return vec4(0.1, 0.3 + 0.4 * up, 0.1, 1); }   // what colour a pixel is
+//   """)
+//   blades["blades"] = buffer
+//   blades["view"] = numbers       // 16, column by column
+//   view.draw(Color.black) { it.triangles(blades, 3, instances = 10000) }
+
+// What Program3D and Compute3D have alike: uniforms and buffers, set by name; what is set stays
+// until it is set again.
+abstract class CardProgram {
+  // What was written, as given.
+  val source : string
+  internal val compiled : ShaderCompiler
+  private val numbers : Bytes
+  private val given : List<Buffer3D?> = []
+
+  internal fun init(source : string, working : bool) {
+    this.source = source
+    compiled = ShaderCompiler(source, working)
+    numbers = Bytes(compiled.told)
+    for (b in compiled.buffers) { given.add(null) }
+  }
+  internal abstract val nativeHandle : any
+
+  // The names of its uniforms and its buffers, each in the order they are declared.
+  val uniforms : List<string>
+    get() => compiled.uniforms.map { it.name }
+  val buffers : List<string>
+    get() => compiled.buffers.map { it.name }
+  // The type of a uniform or a buffer as it is written, "vec3" or "Blade[]"; null for a name it has not.
+  fun typeOf(name : string) : string? =>
+    (compiled.uniforms.firstOrNull { it.name == name }?.type ?: compiled.buffers.firstOrNull { it.name == name }?.type)?.name
+
+  // Sets a uniform: a number or a bool; a Color (a vec3 takes its red, green and blue, a vec4 its
+  // alpha too, from 0 to 1); a list of numbers for a vector, a matrix (column by column) or an array,
+  // or of Colors for an array. Or gives it a buffer. An IllegalArgumentException for a name it has not,
+  // or a value that does not fit.
+  op []=(name : string, value : any?) {
+    val b = compiled.buffers.indexOfFirst { it.name == name }
+    if (b >= 0) {
+      setBuffer(b, value)
+      return
+    }
+    val u = compiled.uniforms.firstOrNull { it.name == name }
+    if (u == null) {
+      val has = uniforms + buffers
+      throw IllegalArgumentException("the program has no uniform or buffer $name" + (has.isEmpty() ? "" : " (it has ${has.join(", ")})"))
+    }
+    val to = u!!
+    val list : List<any?> = []
+    flatten(to, value, list)
+    var size = to.type.scalars
+    var each = to.type
+    while (each.kind == ShaderKind.array) { each = each.element!! }
+    if (to.type.kind == ShaderKind.array) {
+      size = each.scalars
+      var t = to.type
+      while (t.kind == ShaderKind.array) {
+        size *= t.size
+        t = t.element!!
+      }
+    }
+    if (list.size != size) { throw IllegalArgumentException("$name is ${to.type.an}, $size number${size == 1 ? "" : "s"}, and is set to ${list.size}") }
+    // Looked over first, so that one that does not fit changes nothing.
+    for (v in list) {
+      if (!(v is Number) and !(v is bool)) { throw IllegalArgumentException("a uniform is set to numbers, bools or Colors, not $v") }
+      if (each.base != "float" and each.base != "bool" and v is Number and v.toInt() != v) { throw IllegalArgumentException("$name is ${to.type.an}, of whole numbers, not $v") }
+    }
+    put(to.type, to.at, list, 0)
+  }
+
+  private fun flatten(to : ShaderUniform, value : any?, list : List<any?>) {
+    if (value is List) { for (v in value) { flatten(to, v, list) } }
+    else if (value is Color) {
+      var t = to.type
+      while (t.kind == ShaderKind.array) { t = t.element!! }
+      if (t.name != "vec3" and t.name != "vec4") { throw IllegalArgumentException("a Color sets a vec3 or a vec4, not a ${t.name}") }
+      list.addAll([value.red / 255.0, value.green / 255.0, value.blue / 255.0])
+      if (t.size == 4) { list.add(value.alpha / 255.0) }
+    }
+    else { list.add(value) }
+  }
+  // Lays numbers down as the type does in the card's memory; gives how many of the list it has had.
+  private fun put(type : ShaderType, at : int, list : List<any?>, from : int) : int {
+    if (type.scalar) {
+      val v = list[from]
+      val n = v is bool ? (v ? 1 : 0) : v as Number
+      if (type.base == "float") { numbers.putFloat32(at, n) }
+      else { numbers.putInt32(at, type.base == "bool" ? (n != 0 ? 1 : 0) : ShaderNumbers.signed(n.toInt())) }
+      return from + 1
+    }
+    var next = from
+    val stride = type.vector ? 4 : type.element!!.stride()
+    for (i in 0..<type.size) { next = put(type.element!!, at + i * stride, list, next) }
+    return next
+  }
+
+  private fun setBuffer(index : int, value : any?) {
+    val to = compiled.buffers[index]
+    if (!(value is Buffer3D)) { throw IllegalArgumentException("${to.name} is a buffer, and is given a Buffer3D, not $value") }
+    val least = to.type.open ? to.type.element!!.stride() : to.type.bytes()
+    if (value.size < least) {
+      throw IllegalArgumentException("${to.name} is ${to.type.an}, ${to.type.open ? "each of" : "of"} $least bytes, and the buffer has ${value.size}")
+    }
+    given[index] = value
+  }
+
+  // How many bytes a buffer takes in the card's memory: each value of one written with [], or all.
+  fun bytesOf(buffer : string) : int {
+    val type = bufferNamed(buffer).type
+    return type.open ? type.element!!.stride() : type.bytes()
+  }
+  // Where a part begins among those bytes: offsetOf("blades", "height").
+  fun offsetOf(buffer : string, part : string) : int {
+    var type = bufferNamed(buffer).type
+    if (type.open) { type = type.element!! }
+    val at = type.kind == ShaderKind.struct ? type.part(part) : -1
+    if (at < 0) { throw IllegalArgumentException("${type.an} has no $part") }
+    return type.offsets()[at]
+  }
+  private fun bufferNamed(name : string) : ShaderBufferPlace =>
+    compiled.buffers.firstOrNull { it.name == name } ?: throw IllegalArgumentException("the program has no buffer $name")
+
+  // Lets go of it on the card now, rather than when it is no longer used.
+  fun dispose() { __frostfang.spaceRelease(nativeHandle) }
+
+  internal val toldNumbers : Bytes
+    get() => numbers
+  internal fun givenBuffers() : List<any> {
+    val handles : List<any> = []
+    for (i in 0..<given.size) {
+      val b = given[i]
+      if (b == null) { throw IllegalStateException("the program's buffer ${compiled.buffers[i].name} has been given none") }
+      handles.add(b.nativeHandle)
+    }
+    return handles
+  }
+  internal fun writing() : List<bool> => compiled.buffers.map { it.writes }
+}
+
+// One that draws: vec4 corner() says where each corner of what is drawn is, and vec4 shade() what
+// colour each pixel is, not multiplied by its alpha.
+class Program3D : CardProgram {
+  private val handle : any
+  // An IllegalArgumentException, with the line, for a program that is wrong.
+  fun init(source : string) {
+    super.init(source, false)
+    handle = __frostfang.spaceProgram(compiled.modules[0], compiled.modules[1], compiled.told, writing())
+  }
+  internal override val nativeHandle : any
+    get() => handle
+}
+
+// One that works: void work(), done for each of many items at once, reading and writing buffers.
+//
+//   val double = Compute3D("""
+//     layout(local_size_x = 64) in;
+//     buffer float values[];
+//     void work() { values[item.x] *= 2.0; }
+//   """)
+//   double["values"] = buffer
+//   double.run(16)                 // 16 groups of 64: 1024 items
+class Compute3D : CardProgram {
+  private val handle : any
+  fun init(source : string) {
+    super.init(source, true)
+    handle = __frostfang.spaceCompute(compiled.modules[0], compiled.told, writing(), group, compiled.shared)
+  }
+  internal override val nativeHandle : any
+    get() => handle
+  // How many items a group has each way, as its layout() says.
+  val group : List<int>
+    get() => (compiled.tree.group ?: [1, 1, 1]).toList()
+
+  // Does the work with so many groups each way. The card does it after all it has been told before,
+  // and before all it is told after: nothing waits for it here. Not while a View3D is drawn.
+  fun run(across : int, down : int = 1, deep : int = 1) { __frostfang.spaceRun(handle, across, down, deep, toldNumbers, givenBuffers()) }
+}
+
+// Bytes in the graphics card's memory, for its programs to read and write. What is put in one and
+// read out of it lies as the programs have it: numbers of 4 bytes, the low byte first; a vec2 on a
+// multiple of 8, a vec3 or vec4 of 16 (docs/frostfang.md says it whole).
+class Buffer3D {
+  // How many bytes it has.
+  val size : int
+  private val handle : any
+
+  // So many bytes, all nought.
+  fun init(size : int) {
+    this.size = size
+    handle = __frostfang.spaceBuffer(size)
+  }
+  static {
+    // One with these in it.
+    fun of(bytes : Bytes) : Buffer3D {
+      val made = Buffer3D(bytes.size)
+      made.write(0, bytes)
+      return made
+    }
+  }
+  internal val nativeHandle : any
+    get() => handle
+
+  // Puts bytes in it from `at` on, once the card has done all it was told before.
+  fun write(at : int, bytes : Bytes) { __frostfang.spaceWrite(handle, at, bytes) }
+  // The bytes there, after all the card has been told so far: this waits for it.
+  fun read(at : int = 0, count : int = size - at) : Bytes => __frostfang.spaceRead(handle, at, count)
+
+  // Lets go of it on the card now, rather than when it is no longer used.
+  fun dispose() { __frostfang.spaceRelease(handle) }
+}

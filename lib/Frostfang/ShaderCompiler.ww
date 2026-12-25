@@ -1,0 +1,1266 @@
+// The compiler of Frostfang's 3D programs: from their language (docs/frostfang.md, "Programs for the
+// graphics card") to SPIR-V, what Vulkan takes. The tree is ShaderParser's; one ShaderStage writes
+// the module for each of the functions the card begins at, corner(), shade() or work(), checking
+// types as it goes, and what none of them uses is checked all the same.
+
+internal class ShaderCompiler {
+  internal val tree : ShaderTree
+  // The modules: corner()'s and shade()'s, or work()'s.
+  val modules : List<Bytes> = []
+  internal var uniforms : List<ShaderUniform> = []
+  internal var buffers : List<ShaderBufferPlace> = []
+  // The bytes the uniforms take.
+  internal var told = 0
+  // The bytes a group shares.
+  internal var shared = 0
+
+  fun init(source : string, working : bool) {
+    this.tree = ShaderParser(source).tree()
+    val begins = working ? ["work"] : ["corner", "shade"]
+    val others = working ? ["corner", "shade"] : ["work"]
+    for (f in tree.functions) {
+      if (others.contains(f.name)) {
+        throw __shaderWrong(f.line, working ? "${f.name}() is for drawing (Program3D); this one works (Compute3D) and has work()" : "work() is for Compute3D; a program that draws has corner() and shade()")
+      }
+    }
+    val group = tree.group ?: [1, 1, 1]
+    if (group[0] * group[1] * group[2] > 1024) { throw IllegalArgumentException("a group of work() has up to 1024 items, not ${group[0] * group[1] * group[2]}") }
+    if (tree.group != null and !working) { throw IllegalArgumentException("a group's size (layout) is for work(), not for a program that draws") }
+    val used : Set<ShaderFunction> = Set<ShaderFunction>()
+    for (name in begins) {
+      val f = tree.functions.firstOrNull { it.name == name }
+      if (f == null) { throw IllegalArgumentException(working ? "the program has no void work(), what is done for each item" :
+        name == "corner" ? "the program has no vec4 corner(), which gives where a corner is" : "the program has no vec4 shade(), which gives the colour of a pixel") }
+      val stage = ShaderStage(tree, name)
+      modules.add(stage.whole(f!!))
+      uniforms = stage.uniforms
+      buffers = stage.buffers
+      told = stage.told
+      shared = stage.shared
+      used.addAll(stage.reached)
+    }
+    val idle = tree.functions.filter { !used.contains(it) }
+    if (idle.isNotEmpty()) { ShaderStage(tree, "").only(idle) }
+  }
+}
+
+// A function as calls see it: its types and its number in the module.
+internal class ShaderCallable(val of : ShaderFunction, val type : ShaderType, val parameters : List<ShaderType>, val id : int)
+
+// The module of one stage: `begin` is corner, shade or work, or "" where functions are only checked.
+internal class ShaderStage(val tree : ShaderTree, val begin : string) {
+  val m = SpirvModule()
+  val uniforms : List<ShaderUniform> = []
+  val buffers : List<ShaderBufferPlace> = []
+  var told = 0
+  var shared = 0
+  val reached : Set<ShaderFunction> = Set<ShaderFunction>()
+
+  private val structs : Map<string, ShaderType> = {:}
+  private val making : List<string> = []                    // structs and constants being made, to see one within itself
+  private val arrays : Map<string, ShaderType> = {:}
+  private val plainIds : Map<string, int> = {:}
+  private val laidIds : Map<string, int> = {:}
+  private val globals : Map<string, ShaderSymbol> = {:}
+  private val fromCard : Map<string, ShaderPlace> = {:}
+  private val pipeline : List<int> = []                      // the pipeline's variables this stage reads and writes
+  private val callables : Map<string, List<ShaderCallable>> = {:}
+  private val waiting : List<ShaderCallable> = []
+  private val calls : Map<string, Set<string>> = {:}         // which function calls which, by their numbers
+  private val constantPlaces : Map<int, int> = {:}           // constants kept where they can be looked into
+  private var starting = 0                                   // the function that gives the program's variables their first values
+
+  // The function being written.
+  private var scopes : List<Map<string, ShaderSymbol>> = []
+  private var current : ShaderCallable? = null
+  private var loops : List<ShaderLoopHere> = []
+  private var ended = false                                  // nothing goes on from here
+
+  private fun wrong(line : int, what : string) : IllegalArgumentException => __shaderWrong(line, what)
+  private fun an(type : ShaderType) : string => type.an
+
+  // ---- The whole ----
+
+  // The module of the function the card begins at.
+  fun whole(f : ShaderFunction) : Bytes {
+    declare()
+    val wanted = begin == "work" ? "void" : "vec4"
+    val here = callables[f.name]!!.first { it.of === f }
+    if (here.type.name != wanted or f.parameters.isNotEmpty()) { throw wrong(f.line, "it is $wanted ${f.name}(), with nothing between the brackets") }
+    if (callables[f.name]!!.size > 1) { throw wrong(callables[f.name]!![1].of.line, "there are two of ${f.name}()") }
+    val main = m.result()
+    val nothing = idOf(ShaderType.nothing)
+    val vec4 = ShaderType.named("vec4")!!
+    m.function(main, nothing, []) {
+      m.make(SpirvModule.functionCall, nothing, [starting])
+      val gives = m.make(SpirvModule.functionCall, idOf(here.type), [here.id])
+      if (begin != "work") {
+        val out = m.global(SpirvModule.output, idOf(vec4))
+        pipeline.add(out)
+        if (begin == "corner") {
+          m.say(out, SpirvModule.builtIn, [SpirvModule.position])
+          m.put(m.code, SpirvModule.store, [out, gives])
+        } else {
+          // A colour as shade() gives it, not multiplied by its alpha; the picture's are.
+          m.say(out, SpirvModule.location, [0])
+          val alpha = m.make(SpirvModule.compositeExtract, m.float(), [gives, 3])
+          val rgb = (0..2).map { m.make(SpirvModule.fMul, m.float(), [m.make(SpirvModule.compositeExtract, m.float(), [gives, it]), alpha]) }
+          m.put(m.code, SpirvModule.store, [out, m.make(SpirvModule.compositeConstruct, idOf(vec4), rgb + [alpha])])
+        }
+      }
+      m.put(m.code, SpirvModule.returnNothing, [])
+    }
+    ask(here)
+    writeWaiting()
+    m.entry(begin == "corner" ? SpirvModule.corners : begin == "shade" ? SpirvModule.pixels : SpirvModule.computing, main, pipeline)
+    if (begin == "shade") { m.mode(main, SpirvModule.originUpperLeft) }
+    if (begin == "work") { m.mode(main, SpirvModule.localSize, tree.group ?: [1, 1, 1]) }
+    return m.bytes()
+  }
+  // Functions checked, and nothing made of them.
+  fun only(list : List<ShaderFunction>) {
+    declare()
+    for (f in list) { ask(callables[f.name]!!.first { it.of === f }) }
+    writeWaiting()
+  }
+
+  private fun ask(c : ShaderCallable) {
+    if (reached.contains(c.of)) { return }
+    reached.add(c.of)
+    waiting.add(c)
+  }
+  private fun writeWaiting() {
+    while (waiting.isNotEmpty()) { write(waiting.removeAt(waiting.size - 1)) }
+    // A function that comes back to itself: the card has no stack for it.
+    val clear : Set<string> = Set<string>()
+    for (from in calls.keys) { circle(from, [], clear) }
+  }
+  private fun circle(from : string, way : List<string>, clear : Set<string>) {
+    if (clear.contains(from)) { return }
+    if (way.contains(from)) {
+      val f = callables.values.flatMap { it }.first { "${it.id}" == from }.of
+      throw wrong(f.line, "${f.name}() calls itself, by way of others or at once, which a graphics card cannot do")
+    }
+    for (to in calls[from] ?: Set<string>()) { circle(to, way + [from], clear) }
+    clear.add(from)
+  }
+
+  // ---- Types ----
+
+  fun typeOf(written : ShaderTypeName, openly : bool = false) : ShaderType {
+    var type = ShaderType.named(written.name) ?: structNamed(written.name, written.line)
+    for (i in written.sizes.size - 1 downTo 0) {
+      val size = written.sizes[i]
+      if (type.kind == ShaderKind.nothing) { throw wrong(written.line, "there are no arrays of void") }
+      if (size == null and !(openly and i == 0)) { throw wrong(written.line, "an array's size is given, but for the last [] of a buffer and where its values are") }
+      if (type.open) { throw wrong(written.line, "only the first [] of a buffer is without a size") }
+      type = arrayOf(type, size == null ? -1 : sizeOf(size!!))
+    }
+    return type
+  }
+  private fun arrayOf(of : ShaderType, size : int) : ShaderType {
+    // The outermost size first, as GLSL writes it: 3 of float[2] is float[3][2].
+    val bracket = of.name.contains("[") ? of.name.indexOf("[") : of.name.size
+    val name = of.name[0..<bracket] + (size < 0 ? "[]" : "[$size]") + of.name[bracket..<of.name.size]
+    val had = arrays[name]
+    if (had != null) { return had }
+    val made = ShaderType(ShaderKind.array, name, "", size, of)
+    arrays[name] = made
+    return made
+  }
+  private fun sizeOf(e : ShaderExpression) : int {
+    val v = value(e)
+    if (v.number == null or (v.type.base != "int" and v.type.base != "uint")) { throw wrong(e.line, "an array's size is a constant whole number") }
+    val n = v.number as int
+    if (n < 1 or n > 65536) { throw wrong(e.line, "an array has from 1 to 65536 values, not $n") }
+    return n
+  }
+  private fun structNamed(name : string, line : int) : ShaderType {
+    val had = structs[name]
+    if (had != null) { return had }
+    val of = tree.structs.firstOrNull { it.name == name }
+    if (of == null) { throw wrong(line, "there is no type $name") }
+    if (making.contains(name)) { throw wrong(line, "struct $name holds itself") }
+    making.add(name)
+    val parts : List<ShaderTypePart> = []
+    for (p in of!!.parts) {
+      if (parts.any { it.name == p.name }) { throw wrong(p.line, "struct $name has two of ${p.name}") }
+      val type = typeOf(p.type)
+      if (type.kind == ShaderKind.nothing) { throw wrong(p.line, "nothing is void but what a function gives") }
+      parts.add(ShaderTypePart(p.name, type))
+    }
+    making.removeAt(making.size - 1)
+    val made = ShaderType(ShaderKind.struct, name, "", 1, null, parts)
+    structs[name] = made
+    return made
+  }
+
+  // A type's number: as the program works with it, or `laid` as it lies in a buffer.
+  private fun idOf(type : ShaderType, laid : bool = false) : int {
+    val had = (laid ? laidIds : plainIds)[type.name]
+    if (had != null) { return had }
+    val made = laid ? laidId(type) : plainId(type)
+    (laid ? laidIds : plainIds)[type.name] = made
+    return made
+  }
+  private fun plainId(type : ShaderType) : int {
+    if (type.kind == ShaderKind.nothing) { return m.once(SpirvModule.typeVoid, []) }
+    if (type.scalar) { return type.base == "float" ? m.float() : type.base == "int" ? m.int() : type.base == "uint" ? m.uint() : m.bool() }
+    if (type.vector) { return m.vector(type.size, idOf(type.element!!)) }
+    if (type.matrix) { return m.once(SpirvModule.typeMatrix, [idOf(type.element!!), type.size]) }
+    if (type.kind == ShaderKind.array) { return m.typeOfItsOwn(SpirvModule.typeArray, [idOf(type.element!!), m.constant(type.size)]) }
+    return m.typeOfItsOwn(SpirvModule.typeStruct, type.parts.map { idOf(it.type) })
+  }
+  private fun laidId(type : ShaderType) : int {
+    if (type.base == "bool") { return m.uint() }
+    if (type.scalar or type.vector or type.matrix) { return idOf(type) }
+    if (type.kind == ShaderKind.array) {
+      val of = idOf(type.element!!, true)
+      val made = type.open ? m.typeOfItsOwn(SpirvModule.typeRuntimeArray, [of]) : m.typeOfItsOwn(SpirvModule.typeArray, [of, m.constant(type.size)])
+      m.say(made, SpirvModule.arrayStride, [type.element!!.stride()])
+      return made
+    }
+    return laidStruct(type.parts.map { it.type }, type.offsets())
+  }
+  private fun laidStruct(types : List<ShaderType>, offsets : List<int>) : int {
+    val made = m.typeOfItsOwn(SpirvModule.typeStruct, types.map { idOf(it, true) })
+    for (i in 0..<types.size) {
+      m.sayPart(made, i, SpirvModule.offset, [offsets[i]])
+      var inner = types[i]
+      while (inner.kind == ShaderKind.array) { inner = inner.element!! }
+      if (inner.matrix) {
+        m.sayPart(made, i, SpirvModule.colMajor)
+        m.sayPart(made, i, SpirvModule.matrixStride, [inner.element!!.stride()])
+      }
+    }
+    return made
+  }
+
+  // ---- What is declared ----
+
+  private fun declare() {
+    starting = m.result()
+    for (g in tree.globals) {
+      val name = g.variable.name
+      if (tree.globals.any { it !== g and it.variable.name == name }) { throw wrong(g.variable.line, "there are two of $name") }
+      if (tree.functions.any { it.name == name }) { throw wrong(g.variable.line, "$name is a function as well") }
+    }
+    m.function(starting, idOf(ShaderType.nothing), []) {
+      scopes = [{:}]
+      for (s in tree.structs) { structNamed(s.name, s.line) }
+      uniformsMade()
+      for (g in tree.globals) { globalNamed(g.variable.name) }
+      m.put(m.code, SpirvModule.returnNothing, [])
+    }
+    for (f in tree.functions) {
+      if (ShaderCalls.known(f.name)) { throw wrong(f.line, "${f.name}() is the language's own") }
+      if (tree.structs.any { it.name == f.name }) { throw wrong(f.line, "${f.name} is a struct as well") }
+      val types = f.parameters.map { p ->
+        val t = typeOf(p.type)
+        if (t.kind == ShaderKind.nothing) { throw wrong(p.line, "nothing is void but what a function gives") }
+        t
+      }
+      val list = callables.getOrPut(f.name) { [] }
+      if (list.any { had -> had.parameters.map { it.name } == types.map { it.name } }) { throw wrong(f.line, "there are two of ${f.name}(${types.map { it.name }.join(", ")})") }
+      list.add(ShaderCallable(f, typeOf(f.type), types, m.result()))
+    }
+  }
+
+  // The uniforms: all in one struct, what a program is told with each drawing.
+  private fun uniformsMade() {
+    val list = tree.globals.filter { it.way == "uniform" }
+    if (list.isEmpty()) { return }
+    val offsets : List<int> = []
+    for (g in list) {
+      val v = g.variable
+      if (v.value != null) { throw wrong(v.line, "a uniform is given its value from outside: ${v.name}") }
+      val type = typeOf(v.type)
+      if (type.kind == ShaderKind.nothing or type.kind == ShaderKind.struct) { throw wrong(v.line, "a uniform is numbers, bools, vectors, matrices or arrays of them, not ${type.name}") }
+      if (type.hasBool() and !type.scalar) { throw wrong(v.line, "a uniform is one bool or none, not ${type.name}") }
+      told = (told + type.align() - 1) / type.align() * type.align()
+      offsets.add(told)
+      uniforms.add(ShaderUniform(v.name, type, told))
+      told += type.bytes()
+    }
+    if (told > 128) { throw wrong(list.last().line, "the uniforms take $told bytes, and a program is told up to 128 with each drawing: put more in a buffer") }
+    val struct = laidStruct(uniforms.map { it.type }, offsets)
+    m.say(struct, SpirvModule.block)
+    val root = m.global(SpirvModule.pushConstant, struct)
+    for (i in 0..<uniforms.size) {
+      val u = uniforms[i]
+      globals[u.name] = ShaderSymbol(u.name, u.type, ShaderPlace(u.type, SpirvModule.pushConstant, root, [number(i).id], true, "${u.name} is a uniform, set from outside"))
+    }
+  }
+
+  private fun globalNamed(name : string) : ShaderSymbol? {
+    val had = globals[name]
+    if (had != null) { return had }
+    val g = tree.globals.firstOrNull { it.variable.name == name }
+    if (g == null) { return null }
+    val v = g!!.variable
+    if (making.contains(name)) { throw wrong(v.line, "$name is made of itself") }
+    making.add(name)
+    val made = globalMade(g!!, v)
+    making.removeAt(making.size - 1)
+    globals[name] = made
+    return made
+  }
+  private fun globalMade(g : ShaderGlobal, v : ShaderVariable) : ShaderSymbol {
+    if (g.way == "buffer") { return bufferMade(g, v) }
+    if (g.way == "const") { return constantMade(v) }
+    val type = declaredType(v)
+    if (g.way == "varying") {
+      if (v.value != null) { throw wrong(v.line, "corner() gives a varying its value: ${v.name}") }
+      if (begin == "work") { throw wrong(v.line, "varyings are for a program that draws") }
+      if (!type.scalar and !type.vector and !type.matrix or type.base == "bool") { throw wrong(v.line, "a varying is a number, a vector of them or a matrix, not ${type.name}") }
+      val flat = g.words.contains("flat")
+      if (type.base != "float" and !flat) { throw wrong(v.line, "a varying of whole numbers is the same all over a triangle: flat varying ${type.name} ${v.name}") }
+      var place = 0
+      for (before in tree.globals) {
+        if (before === g) { break }
+        if (before.way == "varying") {
+          val t = typeOf(before.variable.type)
+          place += t.matrix ? t.size : 1
+        }
+      }
+      if (place + (type.matrix ? type.size : 1) > 16) { throw wrong(v.line, "too many varyings: up to 16 vectors go from corner() to shade()") }
+      val storage = begin == "shade" ? SpirvModule.input : SpirvModule.output
+      val id = m.global(storage, idOf(type))
+      pipeline.add(id)
+      m.say(id, SpirvModule.location, [place])
+      if (flat and begin == "shade") { m.say(id, SpirvModule.flat) }
+      if (begin != "shade") { m.put(m.code, SpirvModule.store, [id, m.zero(idOf(type))]) }
+      return ShaderSymbol(v.name, type, ShaderPlace(type, storage, id, fixed = begin == "shade" ? "${v.name} is a varying, which corner() gives its value" : null))
+    }
+    if (g.way == "shared") {
+      if (begin != "work" and begin != "") { throw wrong(v.line, "shared is for work(): what a group of it has together") }
+      if (v.value != null) { throw wrong(v.line, "a shared variable begins as nothing in particular; work() gives it its value: ${v.name}") }
+      shared += type.bytes()
+      return ShaderSymbol(v.name, type, ShaderPlace(type, SpirvModule.workgroup, m.global(SpirvModule.workgroup, idOf(type))))
+    }
+    val first = v.value == null ? ShaderValue(type, m.zero(idOf(type))) : given(value(v.value!!), type, v.line, v.name)
+    val id = m.global(SpirvModule.privately, idOf(type))
+    m.put(m.code, SpirvModule.store, [id, first.id])
+    return ShaderSymbol(v.name, type, ShaderPlace(type, SpirvModule.privately, id))
+  }
+  private fun constantMade(v : ShaderVariable) : ShaderSymbol {
+    if (v.value == null) { throw wrong(v.line, "a const is given its value where it is declared: ${v.name}") }
+    val made = given(value(v.value!!), declaredType(v), v.line, v.name)
+    if (made.constant) { return ShaderSymbol(v.name, made.type, null, made) }
+    val outside = scopes.size == 1
+    val id = outside ? m.global(SpirvModule.privately, idOf(made.type)) : m.local(idOf(made.type))
+    m.put(m.code, SpirvModule.store, [id, made.id])
+    return ShaderSymbol(v.name, made.type, ShaderPlace(made.type, outside ? SpirvModule.privately : SpirvModule.functionLocal, id, fixed = "${v.name} is const"))
+  }
+  // A variable's type; the size of vec2 a[] = vec2[](...) is its value's.
+  private fun declaredType(v : ShaderVariable) : ShaderType {
+    var written = v.type
+    if (written.sizes.isNotEmpty() and written.sizes[0] == null and v.value is ShaderMade) {
+      val from = v.value as ShaderMade
+      written = ShaderTypeName(written.line, written.name, sizedAs(from.arguments.size, written))
+    }
+    val type = typeOf(written)
+    if (type.kind == ShaderKind.nothing) { throw wrong(v.line, "nothing is void but what a function gives") }
+    return type
+  }
+  // The sizes of a type written with [], which is of so many.
+  private fun sizedAs(size : int, written : ShaderTypeName) : List<ShaderExpression?> {
+    val sizes : List<ShaderExpression?> = written.sizes.toList()
+    sizes[0] = ShaderNumber(written.line, "int", size)
+    return sizes
+  }
+  private fun bufferMade(g : ShaderGlobal, v : ShaderVariable) : ShaderSymbol {
+    if (v.value != null) { throw wrong(v.line, "a buffer has what is in it: ${v.name}") }
+    val type = typeOf(v.type, true)
+    if (type.kind == ShaderKind.nothing or type.hasBool()) { throw wrong(v.line, "a buffer holds no ${type.kind == ShaderKind.nothing ? "void" : "bools (a uint, 0 or 1, does)"}: ${v.name}") }
+    val index = tree.globals.filter { it.way == "buffer" }.indexOfFirst { it === g }
+    if (index >= 16) { throw wrong(v.line, "a program has up to 16 buffers: ${v.name} is one more") }
+    val drawing = begin == "corner" or begin == "shade"
+    val reading = g.words.contains("readonly")
+    val writing = g.words.contains("writeonly")
+    if (reading and writing) { throw wrong(v.line, "${v.name} is readonly or writeonly, not both") }
+    if (drawing and writing) { throw wrong(v.line, "a program that draws reads its buffers; only work() writes in one: ${v.name}") }
+    val struct = m.typeOfItsOwn(SpirvModule.typeStruct, [idOf(type, true)])
+    var inner = type
+    while (inner.kind == ShaderKind.array) { inner = inner.element!! }
+    m.sayPart(struct, 0, SpirvModule.offset, [0])
+    if (inner.matrix) {
+      m.sayPart(struct, 0, SpirvModule.colMajor)
+      m.sayPart(struct, 0, SpirvModule.matrixStride, [inner.element!!.stride()])
+    }
+    if (drawing or reading) { m.sayPart(struct, 0, SpirvModule.nonWritable) }
+    if (writing) { m.sayPart(struct, 0, SpirvModule.nonReadable) }
+    m.say(struct, SpirvModule.block)
+    val id = m.global(SpirvModule.storageBuffer, struct)
+    m.say(id, SpirvModule.descriptorSet, [0])
+    m.say(id, SpirvModule.binding, [index])
+    buffers.add(ShaderBufferPlace(v.name, type, !drawing and !reading))
+    val fixed = reading ? "${v.name} is readonly" : drawing ? "only work() writes in a buffer: ${v.name}" : null
+    return ShaderSymbol(v.name, type, ShaderPlace(type, SpirvModule.storageBuffer, id, [number(0).id], true, fixed, unread = writing))
+  }
+
+  // What each stage is given by the card, by its name.
+  private fun givenNamed(name : string, line : int) : ShaderValue? {
+    val (stage, type, built) = when (name) {
+      "vertex" -> Triple("corner", "int", SpirvModule.vertexIndex)
+      "instance" -> Triple("corner", "int", SpirvModule.instanceIndex)
+      "pixel" -> Triple("shade", "vec4", SpirvModule.fragCoord)
+      "depth" -> Triple("shade", "vec4", SpirvModule.fragCoord)
+      "front" -> Triple("shade", "bool", SpirvModule.frontFacing)
+      "item" -> Triple("work", "uvec3", SpirvModule.globalInvocationId)
+      "group" -> Triple("work", "uvec3", SpirvModule.workgroupId)
+      "itemInGroup" -> Triple("work", "uvec3", SpirvModule.localInvocationId)
+      "indexInGroup" -> Triple("work", "uint", SpirvModule.localInvocationIndex)
+      else -> Triple("", "", 0)
+    }
+    if (stage == "") { return null }
+    if (begin != "" and begin != stage) { throw wrong(line, "$name is given to $stage(), not to $begin()") }
+    val of = ShaderType.named(type)!!
+    val place = fromCard.getOrPut("$built") {
+      val id = m.global(SpirvModule.input, idOf(of))
+      m.say(id, SpirvModule.builtIn, [built])
+      pipeline.add(id)
+      ShaderPlace(of, SpirvModule.input, id)
+    }
+    val whole = load(place)
+    if (name == "pixel") { return pick(whole, [0, 1]) }
+    if (name == "depth") { return pick(whole, [2]) }
+    return whole
+  }
+
+  // ---- A function ----
+
+  private fun write(c : ShaderCallable) {
+    val f = c.of
+    current = c
+    loops = []
+    ended = false
+    val scope : Map<string, ShaderSymbol> = {:}
+    scopes = [{:}, scope]
+    val types = (0..<c.parameters.size).map { i ->
+      f.parameters[i].way == "in" ? idOf(c.parameters[i]) : m.pointer(SpirvModule.functionLocal, idOf(c.parameters[i]))
+    }
+    m.function(c.id, idOf(c.type), types) { ids ->
+      for (i in 0..<ids.size) {
+        val p = f.parameters[i]
+        var root = ids[i]
+        if (p.way == "in") {
+          root = m.local(types[i])
+          m.put(m.code, SpirvModule.store, [root, ids[i]])
+        }
+        if (p.name == "") { continue }
+        if (scope.keys.contains(p.name)) { throw wrong(p.line, "${f.name}() has two parameters ${p.name}") }
+        scope[p.name] = ShaderSymbol(p.name, c.parameters[i], ShaderPlace(c.parameters[i], SpirvModule.functionLocal, root))
+      }
+      for (s in f.body.body) { statement(s) }
+      if (!ended) {
+        if (c.type.kind == ShaderKind.nothing) { m.put(m.code, SpirvModule.returnNothing, []) }
+        else { throw wrong(f.line, "${f.name}() gives ${an(c.type)}, and can come to its end without a return") }
+      }
+    }
+    current = null
+  }
+
+  // ---- What is done ----
+
+  // From here nothing goes on: what comes after is still checked, and goes nowhere.
+  private fun end(instruction : int, operands : view List<int> = []) {
+    m.put(m.code, instruction, operands)
+    m.code = []
+    ended = true
+  }
+  // On from another place: `into` is the code it is written in.
+  private fun from(label : int, into : List<int>) {
+    m.code = into
+    ended = false
+    m.put(into, SpirvModule.label, [label])
+  }
+  private fun goTo(label : int) { if (!ended) { m.put(m.code, SpirvModule.branch, [label]) } }
+
+  private fun inside(what : () -> unit) {
+    scopes.add({:})
+    what()
+    scopes.removeAt(scopes.size - 1)
+  }
+
+  private fun statement(s : ShaderStatement) {
+    when (s) {
+      is ShaderBlock -> inside { for (one in s.body) { statement(one) } }
+      is ShaderDeclare -> { for (v in s.made) { declareHere(v, s.constant) } }
+      is ShaderDo -> done(s.what)
+      is ShaderIf -> choose(s)
+      is ShaderLoop -> inside { loop(s) }
+      is ShaderLeave -> leave(s)
+      is ShaderReturn -> {
+        val c = current!!
+        if (s.value == null) {
+          if (c.type.kind != ShaderKind.nothing) { throw wrong(s.line, "${c.of.name}() gives ${an(c.type)}: return one") }
+          end(SpirvModule.returnNothing)
+        } else {
+          if (c.type.kind == ShaderKind.nothing) { throw wrong(s.line, "${c.of.name}() is void and gives nothing") }
+          end(SpirvModule.returnValue, [given(value(s.value!!), c.type, s.line, "what ${c.of.name}() gives").id])
+        }
+      }
+      else -> throw wrong(s.line, "a statement the compiler does not know")
+    }
+  }
+  private fun declareHere(v : ShaderVariable, constant : bool) {
+    if (scopes.last().keys.contains(v.name)) { throw wrong(v.line, "${v.name} is declared here already") }
+    if (constant) {
+      scopes.last()[v.name] = constantMade(v)
+      return
+    }
+    val type = declaredType(v)
+    val first = v.value == null ? m.zero(idOf(type)) : given(value(v.value!!), type, v.line, v.name).id
+    val id = m.local(idOf(type))
+    m.put(m.code, SpirvModule.store, [id, first])
+    scopes.last()[v.name] = ShaderSymbol(v.name, type, ShaderPlace(type, SpirvModule.functionLocal, id))
+  }
+  // Something done for what it does: its value may be nothing.
+  private fun done(e : ShaderExpression) {
+    if (e is ShaderCall) { call(e) }
+    else if (e is ShaderComma) {
+      done(e.first)
+      done(e.second)
+    }
+    else { value(e) }
+  }
+  private fun asked(e : ShaderExpression, of : string) : ShaderValue {
+    val v = value(e)
+    if (v.type !== ShaderType.bool) { throw wrong(e.line, "$of asks for a bool, not ${an(v.type)}") }
+    return v
+  }
+
+  private fun choose(s : ShaderIf) {
+    val test = asked(s.test, "if").id
+    val over = ended
+    val into = m.code
+    val yes = m.result()
+    val after = m.result()
+    val no = s.no == null ? after : m.result()
+    m.put(into, SpirvModule.selectionMerge, [after, 0])
+    m.put(into, SpirvModule.branchConditional, [test, yes, no])
+    from(yes, into)
+    inside { statement(s.yes) }
+    goTo(after)
+    var goesOn = !ended or s.no == null
+    if (s.no != null) {
+      from(no, into)
+      inside { statement(s.no!!) }
+      goTo(after)
+      goesOn = goesOn or !ended
+    }
+    from(after, into)
+    if (!goesOn) { end(SpirvModule.unreachable) }
+    ended = ended or over
+  }
+
+  private fun loop(s : ShaderLoop) {
+    if (s.first != null) { statement(s.first!!) }
+    val over = ended
+    val into = m.code
+    val head = m.result()
+    val start = m.result()
+    val body = m.result()
+    val again = m.result()
+    val here = ShaderLoopHere(m.result(), again)
+    m.put(into, SpirvModule.branch, [head])
+    from(head, into)
+    m.put(into, SpirvModule.loopMerge, [here.after, again, 0])
+    m.put(into, SpirvModule.branch, [start])
+    from(start, into)
+    // (while (true) goes on until something leaves it, and what comes after may never be reached.)
+    val first = s.after or s.test == null ? null : asked(s.test!!, "a loop")
+    if (first != null and first.number != 1) {
+      m.put(m.code, SpirvModule.branchConditional, [first.id, body, here.after])
+      here.left = true
+    } else { m.put(into, SpirvModule.branch, [body]) }
+    from(body, into)
+    loops.add(here)
+    inside { statement(s.body) }
+    loops.removeAt(loops.size - 1)
+    goTo(again)
+    from(again, into)
+    if (s.step != null) { done(s.step!!) }
+    val last = s.after ? asked(s.test!!, "a loop") : null
+    if (last != null and last.number != 1) {
+      m.put(m.code, SpirvModule.branchConditional, [last.id, head, here.after])
+      here.left = true
+    } else { m.put(into, SpirvModule.branch, [head]) }
+    from(here.after, into)
+    if (!here.left) { end(SpirvModule.unreachable) }
+    ended = ended or over
+  }
+  private fun leave(s : ShaderLeave) {
+    if (s.word == "discard") {
+      if (begin != "shade" and begin != "") { throw wrong(s.line, "discard is for shade(), which then draws nothing") }
+      end(SpirvModule.kill)
+      return
+    }
+    if (loops.isEmpty()) { throw wrong(s.line, "${s.word} is for a loop") }
+    if (s.word == "break") {
+      if (!ended) { loops.last().left = true }
+      end(SpirvModule.branch, [loops.last().after])
+    } else { end(SpirvModule.branch, [loops.last().again]) }
+  }
+
+  // ---- Constants, types made of others ----
+
+  fun number(n : Number, type : ShaderType = ShaderType.int) : ShaderValue {
+    if (type.base == "float") {
+      val f = ShaderNumbers.float32(n.toFloat())
+      return ShaderValue(type, m.constant(f), f)
+    }
+    if (type.base == "bool") { return ShaderValue(type, m.constant(n != 0), n != 0 ? 1 : 0) }
+    val whole = type.base == "int" ? ShaderNumbers.signed(n.toInt()) : n.toInt() & 0xFFFFFFFF
+    return ShaderValue(type, m.constant(whole, idOf(type)), whole)
+  }
+  // A value of parts: a constant where they all are.
+  private fun made(type : ShaderType, parts : List<ShaderValue>) : ShaderValue {
+    val ids = parts.map { it.id }
+    if (parts.all { it.constant }) { return ShaderValue(type, m.once(SpirvModule.constantComposite, ids, idOf(type)), null, parts) }
+    return ShaderValue(type, m.make(SpirvModule.compositeConstruct, idOf(type), ids))
+  }
+  private fun part(v : ShaderValue, index : int, type : ShaderType) : ShaderValue {
+    if (v.parts != null) { return v.parts!![index] }
+    return ShaderValue(type, m.make(SpirvModule.compositeExtract, idOf(type), [v.id, index]))
+  }
+  // Every scalar of a scalar, a vector or a matrix.
+  private fun scalars(v : ShaderValue) : List<ShaderValue> {
+    if (v.type.scalar) { return [v] }
+    val of = v.type.element!!
+    val parts = (0..<v.type.size).map { part(v, it, of) }
+    return v.type.matrix ? parts.flatMap { scalars(it) } : parts
+  }
+  private fun spread(v : ShaderValue, size : int) : ShaderValue {
+    if (size == 1 or !v.type.scalar) { return v }
+    return made(ShaderType.many(v.type.base, size), (1..size).map { v })
+  }
+  private fun pick(v : ShaderValue, which : List<int>) : ShaderValue {
+    val of = v.type.element!!
+    if (which.size == 1) { return part(v, which[0], of) }
+    val type = ShaderType.many(v.type.base, which.size)
+    if (v.parts != null) { return made(type, which.map { v.parts!![it] }) }
+    return ShaderValue(type, m.make(SpirvModule.vectorShuffle, idOf(type), [v.id, v.id] + which))
+  }
+
+  // A scalar or a vector as another kind of number.
+  fun cast(v : ShaderValue, base : string) : ShaderValue {
+    val from = v.type.base
+    if (from == base) { return v }
+    val size = v.type.size
+    val type = ShaderType.many(base, size)
+    val n = v.number
+    if (n != null) { return base == "bool" ? number(n != 0 ? 1 : 0, type) : number(ShaderNumbers.cast(n, base), type) }
+    if (v.parts != null) { return made(type, v.parts!!.map { cast(it, base) }) }
+    if (from == "bool") {
+      return ShaderValue(type, m.make(SpirvModule.select, idOf(type), [v.id, spread(number(1, ShaderType.named(base)!!), size).id, spread(number(0, ShaderType.named(base)!!), size).id]))
+    }
+    if (base == "bool") {
+      return ShaderValue(type, m.make(from == "float" ? SpirvModule.fUnordNotEqual : SpirvModule.iNotEqual, idOf(type), [v.id, m.zero(idOf(v.type))]))
+    }
+    val how = from == "float" ? (base == "int" ? SpirvModule.convertFToS : SpirvModule.convertFToU) :
+              base == "float" ? (from == "int" ? SpirvModule.convertSToF : SpirvModule.convertUToF) : SpirvModule.bitcast
+    return ShaderValue(type, m.make(how, idOf(type), [v.id]))
+  }
+  // Whether one becomes the other by itself: an int a uint or a float, a uint a float.
+  private fun becomes(from : ShaderType, to : ShaderType) : bool {
+    if (from === to) { return true }
+    if (from.kind != to.kind or (!from.scalar and !from.vector) or from.size != to.size) { return false }
+    return (from.base == "int" and (to.base == "uint" or to.base == "float")) or (from.base == "uint" and to.base == "float")
+  }
+  // A value for something of a type.
+  fun given(v : ShaderValue, to : ShaderType, line : int, what : string) : ShaderValue {
+    if (v.type === to) { return v }
+    if (!becomes(v.type, to)) {
+      throw wrong(line, "$what is ${an(to)}, not ${an(v.type)}" + (to.base != "" and v.type.kind == to.kind and v.type.size == to.size ? ": ${to.name}(...) makes one" : ""))
+    }
+    return cast(v, to.base)
+  }
+
+  // ---- Places ----
+
+  private fun pointerTo(p : ShaderPlace, type : ShaderType, more : List<int> = []) : int {
+    val chain = p.chain + more
+    if (chain.isEmpty()) { return p.root }
+    return m.make(SpirvModule.accessChain, m.pointer(p.storage, idOf(type, p.laid)), [p.root] + chain)
+  }
+  fun load(p : ShaderPlace) : ShaderValue {
+    if (p.picked != null) { return pick(load(ShaderPlace(p.whole!!, p.storage, p.root, p.chain, p.laid)), p.picked!!) }
+    val t = p.type
+    if (p.laid and (t.kind == ShaderKind.array or t.kind == ShaderKind.struct)) {
+      // Laid out as it is there it is another type, taken over a part at a time.
+      val parts = (0..<(t.kind == ShaderKind.array ? t.size : t.parts.size)).map { load(partOf(p, it, number(it).id)) }
+      return ShaderValue(t, m.make(SpirvModule.compositeConstruct, idOf(t), parts.map { it.id }))
+    }
+    val id = m.make(SpirvModule.load, idOf(t, p.laid), [pointerTo(p, t)])
+    if (p.laid and t.base == "bool") { return ShaderValue(t, m.make(SpirvModule.iNotEqual, idOf(t), [id, m.constant(0)])) }
+    return ShaderValue(t, id)
+  }
+  private fun partOf(p : ShaderPlace, index : int, id : int) : ShaderPlace {
+    val type = p.type.kind == ShaderKind.struct ? p.type.parts[index].type : p.type.element!!
+    return ShaderPlace(type, p.storage, p.root, p.chain + [id], p.laid, p.fixed, unread = p.unread)
+  }
+  fun store(p : ShaderPlace, v : ShaderValue) {
+    val t = p.type
+    if (p.picked != null) {
+      val of = p.whole!!.element!!
+      for (i in 0..<p.picked!!.size) {
+        m.put(m.code, SpirvModule.store, [pointerTo(p, of, [number(p.picked!![i]).id]), part(v, i, of).id])
+      }
+      return
+    }
+    if (p.laid and (t.kind == ShaderKind.array or t.kind == ShaderKind.struct)) {
+      for (i in 0..<(t.kind == ShaderKind.array ? t.size : t.parts.size)) {
+        val to = partOf(p, i, number(i).id)
+        store(to, part(v, i, to.type))
+      }
+      return
+    }
+    m.put(m.code, SpirvModule.store, [pointerTo(p, t), v.id])
+  }
+
+  // The place something names, or null where it is a value and no place.
+  private fun placeOf(e : ShaderExpression) : ShaderPlace? {
+    if (e is ShaderName) { return named(e).place }
+    if (e is ShaderIndex) {
+      val of = placeOf(e.of)
+      if (of == null) { return null }
+      val base = of!!
+      if (base.picked != null) { throw wrong(e.line, "a part picked by name and then by number cannot be given a value: name it") }
+      return partOf(base, 0, indexInto(e, base.type).id)
+    }
+    if (e is ShaderPart) {
+      val of = placeOf(e.of)
+      if (of == null) { return null }
+      val base = of!!
+      if (base.type.kind == ShaderKind.struct) {
+        val at = structPart(base.type, e)
+        return partOf(base, at, number(at).id)
+      }
+      val which = picked(base.type, e)
+      val really = base.picked == null ? which : which.map { base.picked!![it] }
+      val vector = base.picked == null ? base.type : base.whole!!
+      if (really.size == 1) { return ShaderPlace(vector.element!!, base.storage, base.root, base.chain + [number(really[0]).id], base.laid, base.fixed, unread = base.unread) }
+      return ShaderPlace(ShaderType.many(vector.base, really.size), base.storage, base.root, base.chain, base.laid, base.fixed, vector, really, base.unread)
+    }
+    return null
+  }
+  private fun placeToWrite(e : ShaderExpression, how : string) : ShaderPlace {
+    val p = placeOf(e)
+    if (p == null) {
+      if (e is ShaderName) { throw wrong(e.line, "${e.name} is ${named(e).card ? "given by the card" : "const"}, and cannot be $how") }
+      throw wrong(e.line, "this is a value and not a place: it cannot be $how")
+    }
+    if (p.fixed != null) { throw wrong(e.line, p.fixed!! + ", and cannot be $how") }
+    if (p.type.open) { throw wrong(e.line, "the whole of a buffer cannot be $how at once") }
+    if (p.picked != null and p.picked!!.toSet().size != p.picked!!.size) { throw wrong(e.line, "the same part is there twice, and cannot be $how") }
+    return p
+  }
+  private fun indexInto(e : ShaderIndex, type : ShaderType) : ShaderValue {
+    if (type.kind == ShaderKind.struct or type.scalar or type.kind == ShaderKind.nothing) { throw wrong(e.line, "${an(type)} has no [ ]") }
+    val i = value(e.index)
+    if (i.type !== ShaderType.int and i.type !== ShaderType.uint) { throw wrong(e.line, "an index is an int or a uint, not ${an(i.type)}") }
+    if (i.number != null and ((i.number as int) < 0 or (type.size >= 0 and (i.number as int) >= type.size))) {
+      throw wrong(e.line, "there is no [${i.number}] in ${an(type)}")
+    }
+    return i
+  }
+  private fun structPart(type : ShaderType, e : ShaderPart) : int {
+    val at = type.part(e.name)
+    if (at < 0) { throw wrong(e.line, "${an(type)} has no ${e.name}: it has ${type.parts.map { it.name }.join(", ")}") }
+    return at
+  }
+  // The parts a .xyz, .rgb or .st names.
+  private fun picked(type : ShaderType, e : ShaderPart) : List<int> {
+    if (!type.vector) { throw wrong(e.line, "${an(type)} has no .${e.name}") }
+    val names = ["xyzw", "rgba", "stpq"].firstOrNull { set -> e.name.all { set.contains("$it") } }
+    if (names == null or e.name.size > 4) { throw wrong(e.line, "${an(type)} has no .${e.name}: its parts are x, y, z, w or r, g, b, a, up to four at once") }
+    val which : List<int> = []
+    for (c in e.name) {
+      val at = names!!.indexOf("$c")
+      if (at >= type.size) { throw wrong(e.line, "${an(type)} has no $c") }
+      which.add(at)
+    }
+    return which
+  }
+
+  private fun named(e : ShaderName) : ShaderSymbol {
+    for (i in scopes.size - 1 downTo 0) {
+      val s = scopes[i][e.name]
+      if (s != null) { return s }
+    }
+    val g = globalNamed(e.name)
+    if (g != null) { return g }
+    val v = givenNamed(e.name, e.line)
+    if (v != null) { return ShaderSymbol(e.name, v.type, null, v, true) }
+    if (callables.keys.contains(e.name) or ShaderCalls.known(e.name)) { throw wrong(e.line, "${e.name} is a function: ${e.name}(...) calls it") }
+    if (e.name == "uv" or e.name == "local" or e.name == "size" or e.name == "time" or e.name == "pixelsPerUnit") {
+      throw wrong(e.line, "there is no ${e.name}: it is given to a Shader's shade(), and a 3D program declares its own (a varying, a uniform)")
+    }
+    throw wrong(e.line, "there is no ${e.name}")
+  }
+
+  // ---- What has a value ----
+
+  fun value(e : ShaderExpression) : ShaderValue {
+    return when (e) {
+      is ShaderNumber -> number(e.value, ShaderType.named(e.type)!!)
+      is ShaderName -> {
+        val s = named(e)
+        s.value ?: read(s.place!!, e.line)
+      }
+      is ShaderIndex -> {
+        val of = placeOf(e.of)
+        of != null and of!!.picked == null ? read(partOf(of!!, 0, indexInto(e, of!!.type).id), e.line) :
+          indexed(e, of == null ? value(e.of) : read(of!!, e.line))
+      }
+      is ShaderPart -> {
+        val p = placeOf(e)
+        p != null ? read(p!!, e.line) : partNamed(e)
+      }
+      is ShaderLength -> length(e)
+      is ShaderCall -> {
+        val v = call(e)
+        if (v == null) { throw wrong(e.line, "${e.name}() gives nothing") }
+        v!!
+      }
+      is ShaderMade -> construct(e)
+      is ShaderUnary -> unary(e)
+      is ShaderStep -> step(e)
+      is ShaderBinary -> e.sign == "&&" or e.sign == "||" ? either(e) : binary(e.sign, value(e.left), value(e.right), e.line)
+      is ShaderAssign -> assign(e)
+      is ShaderChoice -> choice(e)
+      is ShaderComma -> {
+        done(e.first)
+        value(e.second)
+      }
+      else -> throw wrong(e.line, "a value the compiler does not know")
+    }
+  }
+  private fun read(p : ShaderPlace, line : int) : ShaderValue {
+    if (p.type.open) { throw wrong(line, "the whole of a buffer is not read at once: take [i] of it, or its .length()") }
+    if (p.unread) { throw wrong(line, "the buffer is writeonly, and is not read") }
+    return load(p)
+  }
+  private fun indexed(e : ShaderIndex, of : ShaderValue) : ShaderValue {
+    val i = indexInto(e, of.type)
+    val type = of.type.element!!
+    if (i.number != null) { return part(of, i.number as int, type) }
+    if (of.type.vector) { return ShaderValue(type, m.make(SpirvModule.vectorExtractDynamic, idOf(type), [of.id, i.id])) }
+    // Kept in a variable to be looked into: a constant in one for the whole program.
+    val id = idOf(of.type)
+    if (of.constant) {
+      val at = constantPlaces.getOrPut(of.id) { m.global(SpirvModule.privately, id, of.id) }
+      return load(ShaderPlace(type, SpirvModule.privately, at, [i.id]))
+    }
+    val at = m.local(id)
+    m.put(m.code, SpirvModule.store, [at, of.id])
+    return load(ShaderPlace(type, SpirvModule.functionLocal, at, [i.id]))
+  }
+  private fun partNamed(e : ShaderPart) : ShaderValue {
+    val of = value(e.of)
+    if (of.type.kind == ShaderKind.struct) {
+      val at = structPart(of.type, e)
+      return part(of, at, of.type.parts[at].type)
+    }
+    return pick(of, picked(of.type, e))
+  }
+  private fun length(e : ShaderLength) : ShaderValue {
+    val p = placeOf(e.of)
+    val type = p == null ? value(e.of).type : p!!.type
+    if (type.open) { return cast(ShaderValue(ShaderType.uint, m.make(SpirvModule.arrayLength, m.uint(), [p!!.root, 0])), "int") }
+    if (type.scalar or type.kind == ShaderKind.struct or type.kind == ShaderKind.nothing) { throw wrong(e.line, "${an(type)} has no length(); length(v) is how long a vector is") }
+    return number(type.size)
+  }
+
+  // A value made of a type: float(n), vec3(xy, 1.0), mat3(m), Blade(place, 2.0), vec2[](a, b).
+  private fun construct(e : ShaderMade) : ShaderValue {
+    val values = e.arguments.map { value(it) }
+    var written = e.type
+    if (written.sizes.isNotEmpty() and written.sizes[0] == null) { written = ShaderTypeName(written.line, written.name, sizedAs(values.size, written)) }
+    if (values.isEmpty()) { throw wrong(e.line, "${written.name}() is made of nothing") }
+    val type = typeOf(written)
+    if (type.kind == ShaderKind.nothing) { throw wrong(e.line, "nothing is made of void") }
+    if (type.kind == ShaderKind.array or type.kind == ShaderKind.struct) {
+      val wants = type.kind == ShaderKind.array ? (0..<type.size).map { type.element!! } : type.parts.map { it.type }
+      if (wants.size != values.size) { throw wrong(e.line, "${an(type)} is made of ${wants.size} value${wants.size == 1 ? "" : "s"}, not ${values.size}") }
+      return made(type, (0..<wants.size).map { given(values[it], wants[it], e.line, type.kind == ShaderKind.array ? "each value of ${an(type)}" : "${type.name}'s ${type.parts[it].name}") })
+    }
+    for (v in values) {
+      if (!v.type.scalar and !v.type.vector and !v.type.matrix) { throw wrong(e.line, "${an(type)} is not made of ${an(v.type)}") }
+    }
+    val first = values[0]
+    if (type.scalar) {
+      if (values.size != 1) { throw wrong(e.line, "${an(type)} is made of one value") }
+      return cast(scalars(first)[0], type.base)
+    }
+    if (type.vector) {
+      if (values.size == 1 and first.type.scalar) { return spread(cast(first, type.base), type.size) }
+      if (values.size == 1 and first.type.vector and first.type.size >= type.size) {
+        return cast(first.type.size == type.size ? first : pick(first, (0..<type.size).toList()), type.base)
+      }
+      return made(type, enough(values, type.size, type, e.line).map { cast(it, type.base) })
+    }
+    val column = type.element!!
+    if (values.size == 1 and first.type.scalar) {
+      val on = cast(first, "float")
+      val off = number(0, ShaderType.float)
+      return made(type, (0..<type.size).map { c -> made(column, (0..<type.size).map { it == c ? on : off }) })
+    }
+    if (values.size == 1 and first.type.matrix) {
+      if (first.type === type) { return first }
+      return made(type, (0..<type.size).map { c ->
+        val had = c < first.type.size ? scalars(part(first, c, first.type.element!!)) : []
+        made(column, (0..<type.size).map { it < had.size ? had[it] : number(it == c ? 1 : 0, ShaderType.float) })
+      })
+    }
+    if (values.size == type.size and values.all { it.type.vector and it.type.size == type.size }) { return made(type, values.map { cast(it, "float") }) }
+    val all = enough(values, type.size * type.size, type, e.line).map { cast(it, "float") }
+    return made(type, (0..<type.size).map { c -> made(column, all[c * type.size..<(c + 1) * type.size]) })
+  }
+  private fun enough(values : List<ShaderValue>, wants : int, type : ShaderType, line : int) : List<ShaderValue> {
+    var had = 0
+    for (v in values) {
+      if (had >= wants) { throw wrong(line, "${an(type)} is made of $wants numbers, and here there are more") }
+      had += v.type.scalars
+    }
+    if (had < wants) { throw wrong(line, "${an(type)} is made of $wants numbers, not $had") }
+    return values.flatMap { scalars(it) }.take(wants)
+  }
+
+  private fun unary(e : ShaderUnary) : ShaderValue {
+    val v = value(e.of)
+    val t = v.type
+    val name = "${e.sign} of ${an(t)}"
+    if (e.sign == "!") {
+      if (t !== ShaderType.bool) { throw wrong(e.line, "$name: ! is of a bool" + (t.base == "bool" ? "; not(...) is of a vector of them" : "")) }
+      return v.number != null ? number(v.number == 0 ? 1 : 0, t) : ShaderValue(t, m.make(SpirvModule.logicalNot, idOf(t), [v.id]))
+    }
+    if (t.base == "" or t.base == "bool") { throw wrong(e.line, "there is no $name") }
+    if (e.sign == "+") { return v }
+    if (e.sign == "~") {
+      if (t.base == "float") { throw wrong(e.line, "there is no $name: ~ is of whole numbers") }
+      return v.number != null ? number(-1 - (v.number as int), t) : ShaderValue(t, m.make(SpirvModule.not, idOf(t), [v.id]))
+    }
+    return negated(v)
+  }
+  private fun negated(v : ShaderValue) : ShaderValue {
+    val n = v.number
+    if (n != null) { return number(-n, v.type) }
+    if (v.parts != null) { return made(v.type, v.parts!!.map { negated(it) }) }
+    if (v.type.matrix) { return byColumns(v.type) { negated(part(v, it, v.type.element!!)) } }
+    return ShaderValue(v.type, m.make(v.type.base == "float" ? SpirvModule.fNegate : SpirvModule.sNegate, idOf(v.type), [v.id]))
+  }
+  private fun byColumns(type : ShaderType, each : (int) -> ShaderValue) : ShaderValue => made(type, (0..<type.size).map { each(it) })
+
+  private fun step(e : ShaderStep) : ShaderValue {
+    val p = placeToWrite(e.of, "changed by ${e.sign}")
+    if ((!p.type.scalar and !p.type.vector) or p.type.base == "bool") { throw wrong(e.line, "there is no ${e.sign} of ${an(p.type)}") }
+    val before = read(p, e.line)
+    val after = binary(e.sign == "++" ? "+" : "-", before, number(1, ShaderType.named(p.type.base)!!), e.line)
+    store(p, after)
+    return e.before ? after : before
+  }
+  private fun assign(e : ShaderAssign) : ShaderValue {
+    val p = placeToWrite(e.to, "given a value")
+    var v = value(e.value)
+    if (e.sign != "=") {
+      v = binary(e.sign[0..<e.sign.size - 1], read(p, e.line), v, e.line)
+    }
+    val fits = given(v, p.type, e.line, e.sign == "=" ? "what is on the left" : "what ${e.sign} gives here")
+    store(p, fits)
+    return fits
+  }
+
+  // Whether something is worked out for no more than its value, and cheaply, so that it may be
+  // worked out where it turns out not to be wanted.
+  private fun plain(e : ShaderExpression) : bool {
+    if (e is ShaderNumber or e is ShaderName) { return true }
+    if (e is ShaderPart) { return plain(e.of) }
+    if (e is ShaderUnary) { return plain(e.of) }
+    if (e is ShaderBinary) { return e.sign != "/" and e.sign != "%" and plain(e.left) and plain(e.right) }
+    return false
+  }
+  // a && b, a || b: b worked out only where a does not say already.
+  private fun either(e : ShaderBinary) : ShaderValue {
+    val left = value(e.left)
+    val bad = { t : ShaderType -> wrong(e.line, "${e.sign} is between bools, not ${an(t)}") }
+    if (left.type !== ShaderType.bool) { throw bad(left.type) }
+    if (plain(e.right)) {
+      val right = value(e.right)
+      if (right.type !== ShaderType.bool) { throw bad(right.type) }
+      return ShaderValue(left.type, m.make(e.sign == "&&" ? SpirvModule.logicalAnd : SpirvModule.logicalOr, m.bool(), [left.id, right.id]))
+    }
+    val kept = m.local(m.bool())
+    m.put(m.code, SpirvModule.store, [kept, left.id])
+    val into = m.code
+    val more = m.result()
+    val after = m.result()
+    m.put(into, SpirvModule.selectionMerge, [after, 0])
+    m.put(into, SpirvModule.branchConditional, [left.id] + (e.sign == "&&" ? [more, after] : [after, more]))
+    m.put(into, SpirvModule.label, [more])
+    val right = value(e.right)
+    if (right.type !== ShaderType.bool) { throw bad(right.type) }
+    m.put(m.code, SpirvModule.store, [kept, right.id])
+    m.put(m.code, SpirvModule.branch, [after])
+    m.put(into, SpirvModule.label, [after])
+    return ShaderValue(left.type, m.make(SpirvModule.load, m.bool(), [kept]))
+  }
+  // a ? b : c, the one that is wanted worked out and not the other.
+  private fun choice(e : ShaderChoice) : ShaderValue {
+    val test = asked(e.test, "? :").id
+    val into = m.code
+    val one : List<int> = []
+    m.code = one
+    var a = value(e.yes)
+    val two : List<int> = []
+    m.code = two
+    var b = value(e.no)
+    val type = becomes(b.type, a.type) ? a.type : b.type
+    if (type.kind == ShaderKind.nothing or !becomes(a.type, type)) { throw wrong(e.line, "? : is between two of one type, not ${an(a.type)} and ${an(b.type)}") }
+    m.code = one
+    a = given(a, type, e.line, "it")
+    m.code = two
+    b = given(b, type, e.line, "it")
+    if (plain(e.yes) and plain(e.no) and (type.scalar or type.vector)) {
+      into.addAll(one)
+      into.addAll(two)
+      m.code = into
+      val each = type.size == 1 ? test : m.make(SpirvModule.compositeConstruct, idOf(ShaderType.many("bool", type.size)), (1..type.size).map { test })
+      return ShaderValue(type, m.make(SpirvModule.select, idOf(type), [each, a.id, b.id]))
+    }
+    val kept = m.local(idOf(type))
+    val yes = m.result()
+    val no = m.result()
+    val after = m.result()
+    m.put(one, SpirvModule.store, [kept, a.id])
+    m.put(two, SpirvModule.store, [kept, b.id])
+    m.put(into, SpirvModule.selectionMerge, [after, 0])
+    m.put(into, SpirvModule.branchConditional, [test, yes, no])
+    m.put(into, SpirvModule.label, [yes])
+    into.addAll(one)
+    m.put(into, SpirvModule.branch, [after])
+    m.put(into, SpirvModule.label, [no])
+    into.addAll(two)
+    m.put(into, SpirvModule.branch, [after])
+    m.put(into, SpirvModule.label, [after])
+    m.code = into
+    return ShaderValue(type, m.make(SpirvModule.load, idOf(type), [kept]))
+  }
+
+  // ---- Signs between two ----
+
+  fun binary(sign : string, left : ShaderValue, right : ShaderValue, line : int) : ShaderValue {
+    val a = left.type
+    val b = right.type
+    val none = { -> wrong(line, "there is no ${a.name} $sign ${b.name}") }
+    if (sign == "==" or sign == "!=") {
+      val type = becomes(b, a) ? a : b
+      if (!becomes(a, type) or type.kind == ShaderKind.nothing) { throw none() }
+      val same = equal(given(left, type, line, "it"), given(right, type, line, "it"))
+      return sign == "==" ? same : ShaderValue(same.type, m.make(SpirvModule.logicalNot, m.bool(), [same.id]))
+    }
+    if (sign == "&&" or sign == "||" or sign == "^^") {
+      if (a !== ShaderType.bool or b !== ShaderType.bool) { throw none() }
+      return ShaderValue(a, m.make(sign == "&&" ? SpirvModule.logicalAnd : sign == "||" ? SpirvModule.logicalOr : SpirvModule.logicalNotEqual, m.bool(), [left.id, right.id]))
+    }
+    if (a.base == "" or b.base == "" or a.base == "bool" or b.base == "bool") { throw none() }
+    if (a.matrix or b.matrix) {
+      if (!["+", "-", "*", "/"].contains(sign)) { throw none() }
+      return withMatrix(sign, left, right, none)
+    }
+    if (a.vector and b.vector and a.size != b.size) { throw none() }
+    val size = Math.max(a.size, b.size)
+    if (["<", ">", "<=", ">="].contains(sign)) {
+      if (size > 1) { throw wrong(line, "$sign is between two numbers; lessThan(a, b) and its like are between vectors") }
+      val base = between(a.base, b.base)
+      return ShaderValue(ShaderType.bool, m.make(ShaderCalls.compare(sign, base), m.bool(), [cast(left, base).id, cast(right, base).id]))
+    }
+    if (sign == "<<" or sign == ">>") {
+      if (a.base == "float" or b.base == "float" or (a.scalar and b.vector)) { throw none() }
+      // A count from 0 to 31, more counted round from 0 again: GLSL leaves it open, and cards differ.
+      val count = spread(right.number != null ? number((right.number as int) & 31, b) : binary("&", right, number(31, ShaderType.named(b.base)!!), line), size)
+      val how = sign == "<<" ? SpirvModule.shiftLeftLogical : a.base == "int" ? SpirvModule.shiftRightArithmetic : SpirvModule.shiftRightLogical
+      if (left.number != null and count.number != null) {
+        val x = left.number as int
+        val by = count.number as int
+        return number(sign == "<<" ? (x << by) & 0xFFFFFFFF : x >> by, a)
+      }
+      return ShaderValue(a, m.make(how, idOf(a), [left.id, count.id]))
+    }
+    val base = between(a.base, b.base)
+    val type = ShaderType.many(base, size)
+    if (["%", "&", "|", "^"].contains(sign) and base == "float") { throw wrong(line, "there is no ${a.name} $sign ${b.name}" + (sign == "%" ? ": mod(a, b) is of floats" : "")) }
+    val x = cast(left, base)
+    val y = cast(right, base)
+    if (x.number != null and y.number != null) {
+      val known = ShaderNumbers.fold(sign, x.number!!, y.number!!, base)
+      if (known != null) { return number(known!!, type) }
+      if (base != "float") { throw wrong(line, "a whole number divided by 0") }
+    }
+    if (sign == "*" and base == "float" and size > 1 and (a.scalar or b.scalar)) {
+      return ShaderValue(type, m.make(SpirvModule.vectorTimesScalar, idOf(type), a.scalar ? [y.id, x.id] : [x.id, y.id]))
+    }
+    val p = spread(x, size)
+    val q = spread(y, size)
+    if (sign == "%" and base == "int") {
+      // What is left keeps the sign of what was divided, as WinterWolf's own %: SPIR-V's leaves it
+      // open where either is below zero.
+      val times = m.make(SpirvModule.sDiv, idOf(type), [p.id, q.id])
+      return ShaderValue(type, m.make(SpirvModule.iSub, idOf(type), [p.id, m.make(SpirvModule.iMul, idOf(type), [times, q.id])]))
+    }
+    return ShaderValue(type, m.make(ShaderCalls.arithmetic(sign, base), idOf(type), [p.id, q.id]))
+  }
+  private fun between(a : string, b : string) : string => a == "float" or b == "float" ? "float" : a == "uint" or b == "uint" ? "uint" : "int"
+
+  private fun withMatrix(sign : string, left : ShaderValue, right : ShaderValue, none : () -> IllegalArgumentException) : ShaderValue {
+    val a = left.type
+    val b = right.type
+    val type = a.matrix ? a : b
+    if (a.size != b.size and !a.scalar and !b.scalar) { throw none() }
+    if (sign == "*") {
+      if (a.matrix and b.matrix) { return ShaderValue(a, m.make(SpirvModule.matrixTimesMatrix, idOf(a), [left.id, right.id])) }
+      if (b.vector) { return ShaderValue(type.element!!, m.make(SpirvModule.matrixTimesVector, idOf(type.element!!), [left.id, cast(right, "float").id])) }
+      if (a.vector) { return ShaderValue(type.element!!, m.make(SpirvModule.vectorTimesMatrix, idOf(type.element!!), [cast(left, "float").id, right.id])) }
+      return ShaderValue(type, m.make(SpirvModule.matrixTimesScalar, idOf(type), a.scalar ? [right.id, cast(left, "float").id] : [left.id, cast(right, "float").id]))
+    }
+    if (a.vector or b.vector) { throw none() }
+    // Column by column.
+    val column = type.element!!
+    return byColumns(type) { c ->
+      val p = a.matrix ? part(left, c, column) : spread(cast(left, "float"), type.size)
+      val q = b.matrix ? part(right, c, column) : spread(cast(right, "float"), type.size)
+      binary(sign, p, q, 0)
+    }
+  }
+  // Whether two of one type are the same in all their parts.
+  private fun equal(a : ShaderValue, b : ShaderValue) : ShaderValue {
+    val t = a.type
+    if (t.scalar or t.vector) {
+      val type = ShaderType.many("bool", t.size)
+      val each = m.make(t.base == "float" ? SpirvModule.fOrdEqual : t.base == "bool" ? SpirvModule.logicalEqual : SpirvModule.iEqual, idOf(type), [a.id, b.id])
+      return ShaderValue(ShaderType.bool, t.scalar ? each : m.make(SpirvModule.all, m.bool(), [each]))
+    }
+    var same = m.constant(true)
+    for (i in 0..<(t.kind == ShaderKind.struct ? t.parts.size : t.size)) {
+      val of = t.kind == ShaderKind.struct ? t.parts[i].type : t.element!!
+      same = m.make(SpirvModule.logicalAnd, m.bool(), [same, equal(part(a, i, of), part(b, i, of)).id])
+    }
+    return ShaderValue(ShaderType.bool, same)
+  }
+
+  // ---- Calls ----
+
+  // What a function gives, null for one that gives nothing.
+  private fun call(e : ShaderCall) : ShaderValue? {
+    for (i in scopes.size - 1 downTo 0) { if (scopes[i].keys.contains(e.name)) { throw wrong(e.line, "${e.name} is a variable here, not a function") } }
+    val own = callables[e.name]
+    if (own != null) { return callOwn(e, own!!) }
+    if (ShaderCalls.known(e.name)) { return ShaderCalls(this, e).made() }
+    if (e.name.startsWith("texture") or e.name.startsWith("texel")) { throw wrong(e.line, "${e.name}(): programs of the 3D read no pictures yet") }
+    if (ShaderSubset.refused.contains(e.name)) { throw wrong(e.line, "${e.name}() is not in Frostfang's subset of GLSL") }
+    throw wrong(e.line, "there is no function ${e.name}()")
+  }
+  private fun callOwn(e : ShaderCall, own : List<ShaderCallable>) : ShaderValue? {
+    val n = e.arguments.size
+    val fitting = own.filter { it.parameters.size == n }
+    if (fitting.isEmpty()) { throw wrong(e.line, "${e.name}() takes ${own.map { it.parameters.size }.join(" or ")} value${own.size == 1 and own[0].parameters.size == 1 ? "" : "s"}, not $n") }
+    // What each is given: a place where it may be written to.
+    val places : List<ShaderPlace?> = []
+    val values : List<ShaderValue?> = []
+    for (i in 0..<n) {
+      if (fitting.any { it.of.parameters[i].way != "in" }) {
+        places.add(placeToWrite(e.arguments[i], "given to ${e.name}(), which writes to it"))
+        values.add(null)
+      } else {
+        places.add(null)
+        values.add(value(e.arguments[i]))
+      }
+    }
+    val types = (0..<n).map { places[it]?.type ?: values[it]!!.type }
+    val exact = fitting.filter { c -> (0..<n).all { c.parameters[it] === types[it] } }
+    val able = exact.isNotEmpty() ? exact : fitting.filter { c -> (0..<n).all { places[it] == null ? becomes(types[it], c.parameters[it]) : c.parameters[it] === types[it] } }
+    if (able.size != 1) {
+      throw wrong(e.line, "${able.isEmpty() ? "no" : "more than one"} ${e.name}() takes (${types.map { it.name }.join(", ")}); there is " +
+                          own.map { c -> "${e.name}(${c.parameters.map { it.name }.join(", ")})" }.join(", "))
+    }
+    val to = able[0]
+    val handed : List<int> = []
+    val back : List<Pair<ShaderPlace, int>> = []
+    for (i in 0..<n) {
+      val p = places[i]
+      if (p == null) {
+        handed.add(given(values[i]!!, to.parameters[i], e.line, "what ${e.name}() is given").id)
+        continue
+      }
+      // In a variable of its own, taken back when it is done.
+      val at = m.local(idOf(p.type))
+      m.put(m.code, SpirvModule.store, [at, to.of.parameters[i].way == "inout" ? read(p, e.line).id : m.zero(idOf(p.type))])
+      handed.add(at)
+      back.add(Pair(p!!, at))
+    }
+    if (current != null) { calls.getOrPut("${current!!.id}") { Set<string>() }.add("${to.id}") }
+    ask(to)
+    val r = m.make(SpirvModule.functionCall, idOf(to.type), [to.id] + handed)
+    for ((p, at) in back) { store(p, load(ShaderPlace(p.type, SpirvModule.functionLocal, at))) }
+    return to.type.kind == ShaderKind.nothing ? null : ShaderValue(to.type, r)
+  }
+  // The place an atomic works on.
+  fun atomicPlace(e : ShaderExpression, name : string) : ShaderPlace {
+    val p = placeToWrite(e, "changed by $name()")
+    if ((p.storage != SpirvModule.storageBuffer and p.storage != SpirvModule.workgroup) or p.picked != null) { throw wrong(e.line, "$name() is of an int or a uint in a buffer or shared") }
+    if (p.type !== ShaderType.int and p.type !== ShaderType.uint) { throw wrong(e.line, "$name() is of an int or a uint, not ${an(p.type)}") }
+    return p
+  }
+  fun atomicPointer(p : ShaderPlace) : int => pointerTo(p, p.type)
+  fun typeId(type : ShaderType) : int => idOf(type)
+  fun spreadTo(v : ShaderValue, size : int) : ShaderValue => spread(v, size)
+  fun composed(type : ShaderType, parts : List<ShaderValue>) : ShaderValue => made(type, parts)
+}
+
+internal class ShaderLoopHere(val after : int, val again : int) {
+  var left = false     // whether anything goes to `after`
+}
+
+// Numbers worked out while compiling, as the card would.
+internal class ShaderNumbers {
+  static {
+    private val four = Bytes(4)
+    fun float32(f : float) : float => Bytes(4).putFloat32(0, f).float32(0)
+    fun signed(n : int) : int {
+      val low = n & 0xFFFFFFFF
+      return low >= 0x80000000 ? low - 0x100000000 : low
+    }
+    // To an int or a uint: towards zero, what is out of reach at its edge.
+    fun cast(n : Number, base : string) : Number {
+      if (base == "float") { return n.toFloat() }
+      if (n is int) { return n }
+      val f = n.toFloat()
+      if (f.isNaN()) { return 0 }
+      return base == "int" ? Math.max(-2147483648.0, Math.min(2147483647.0, f)).toInt() : Math.max(0.0, Math.min(4294967295.0, f)).toInt()
+    }
+    // Null where it is not worked out here: a whole number divided by zero.
+    fun fold(sign : string, a : Number, b : Number, base : string) : Number? {
+      if (base == "float") {
+        val x = a.toFloat()
+        val y = b.toFloat()
+        return sign == "+" ? x + y : sign == "-" ? x - y : sign == "*" ? x * y : x / y
+      }
+      val x = a.toInt()
+      val y = b.toInt()
+      if ((sign == "/" or sign == "%") and y == 0) { return null }
+      return when (sign) {
+        "+" -> x + y
+        "-" -> x - y
+        // (Two of 32 bits can be more than 63 together, of which the low 32 are wanted.)
+        "*" -> (x & 0xFFFF) * y + ((((x >> 16) * (y & 0xFFFF)) & 0xFFFF) << 16)
+        "/" -> x / y
+        "%" -> x % y
+        "&" -> x & y
+        "|" -> x | y
+        else -> x ^ y
+      }
+    }
+  }
+}

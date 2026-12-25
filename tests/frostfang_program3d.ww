@@ -1,0 +1,308 @@
+// needs windows: it draws on the graphics card, into pictures off the screen
+// Frostfang's programs for the graphics card (docs/frostfang.md, "Programs for the graphics card"):
+// what corner() hands on to shade(), what each is given, uniforms and buffers set by name, what is
+// told to the card done in its order, and what is refused, in what words. On a machine without
+// Vulkan 1.3 only the refusals of the language are asked, which need no card.
+import Jade.*
+import Frostfang.*
+
+val missing = GraphicsCard3D.missing
+fun tried(f : () -> unit) : string {
+  try { f() } catch (e : Exception) { return e.message ?: "" }
+  return "no error"
+}
+val wrong : List<string> = []
+fun same(what : string, got : any?, right : any?) { if ("$got" != "$right") { wrong.add("$what: $got, not $right") } }
+
+// Two triangles over the whole of a picture, `at` from (0, 0) at its top left corner to (1, 1).
+val whole = """
+  varying vec2 at;
+  vec4 corner() {
+    at = vec2[](vec2(0, 0), vec2(1, 0), vec2(0, 1), vec2(0, 1), vec2(1, 0), vec2(1, 1))[vertex];
+    return vec4(at * 2.0 - 1.0, 0.25, 1);
+  }
+"""
+fun drawn(program : Program3D, corners : int = 6, instances : int = 1, size : int = 32) : Image {
+  val v = View3D(size, size)
+  v.draw(Color(10, 20, 30)) { it.triangles(program, corners, instances) }
+  val image = v.toImage()
+  v.dispose()
+  return image
+}
+
+fun drawing() {
+  // Handed on between the corners, and the pixel's own middle.
+  var p = drawn(Program3D("$whole vec4 shade() { return vec4(at, abs(at.x * 32.0 - pixel.x) + abs(at.y * 32.0 - pixel.y) < 0.01 ? 1.0 : 0.0, 1); }"))
+  same("across", (0..3).map { p[it * 10, 0].red }, (0..3).map { Math.round((it * 10 + 0.5) / 32 * 255).toInt() })
+  same("down", (0..3).map { p[0, it * 10].green }, (0..3).map { Math.round((it * 10 + 0.5) / 32 * 255).toInt() })
+  same("pixel", p[13, 21].blue, 255)
+  same("its depth", drawn(Program3D("$whole vec4 shade() { return vec4(depth * 4.0, 0, 0, 1); }"))[3, 3], Color(255, 0, 0))
+  // Its alpha multiplied here, and nothing drawn.
+  p = drawn(Program3D("$whole vec4 shade() { if (pixel.x < 16.0) discard; return vec4(1, 1, 1, 0.5); }"))
+  same("discarded", p[4, 4], Color(10, 20, 30))
+  same("half", p[20, 4].red in 132..133, true)
+  // Whole numbers handed on as the first corner has them, a matrix, and what corner() left alone.
+  p = drawn(Program3D("""
+    flat varying ivec2 which; varying mat2 turn; varying float left; flat varying uint big;
+    vec4 corner() {
+      which = ivec2(vertex, -vertex);
+      turn = mat2(1, 2, 3, 4);
+      big = 0xFFFFFFFFu;
+      vec2 at = vec2(vertex % 2, vertex / 2) * 2.0;
+      return vec4(at * 2.0 - 1.0, 0, 1);
+    }
+    vec4 shade() { return vec4(which == ivec2(0) ? 1 : 0, turn * vec2(1, 1) == vec2(4, 6) && left == 0.0 ? 1 : 0, big == 0xFFFFFFFFu ? 1 : 0, 1); }
+  """), 3)
+  same("flat, matrix, left", p[5, 5], Color.white)
+  // Many at once from a buffer, each its own place and colour; round which way as seen.
+  val squares = Program3D("""
+    struct Square { vec2 at; uint color; };
+    readonly buffer Square squares[];
+    uniform float size;
+    uniform bool backwards;
+    flat varying vec4 tint;
+    vec4 corner() {
+      Square s = squares[instance];
+      tint = unpackUnorm4x8(s.color);
+      int v = backwards ? 5 - vertex : vertex;
+      vec2 at = vec2[](vec2(0, 0), vec2(1, 0), vec2(0, 1), vec2(0, 1), vec2(1, 0), vec2(1, 1))[v];
+      return vec4((s.at + at * size) / 16.0 - 1.0, 0, 1);
+    }
+    vec4 shade() { return front ? vec4(tint.rgb, 1) : vec4(1) - vec4(tint.rgb, 0); }
+  """)
+  same("what it has", squares.uniforms + squares.buffers, ["size", "backwards", "squares"])
+  same("their types", ["size", "backwards", "squares", "none"].map { squares.typeOf(it) }, ["float", "bool", "Square[]", null])
+  same("a square's bytes", [squares.bytesOf("squares"), squares.offsetOf("squares", "color")], [16, 8])
+  val bytes = Bytes(16 * 16)
+  for (n in 0..<16) {
+    bytes.putFloat32(n * 16, n % 4 * 8)
+    bytes.putFloat32(n * 16 + 4, n / 4 * 8)
+    bytes.putInt32(n * 16 + 8, n * 16 + n * 8 * 256)
+  }
+  val buffer = Buffer3D.of(bytes)
+  squares["squares"] = buffer
+  squares["size"] = 6
+  p = drawn(squares, 6, 16)
+  val clockwise = p[2, 2] == Color(0, 0, 0)
+  same("round", clockwise, false)
+  squares["backwards"] = true
+  p = drawn(squares, 6, 16)
+  same("squares", (0..<16).filter { p[it % 4 * 8 + 3, it / 4 * 8 + 3] != Color(it * 16, it * 8, 0) }, [])
+  same("between", p[7, 7], Color(10, 20, 30))
+
+  // Uniforms of each kind, as they are set; what does not fit changes nothing.
+  val u = Program3D("""
+    uniform vec3 a; uniform float b; uniform ivec2 c; uniform mat3 d; uniform vec4 e; uniform float f[2]; uniform uint g; uniform bool h;
+    $whole
+    vec4 shade() {
+      bool one = a == vec3(1, 2, 3) && b == 4.0 && c == ivec2(-5, 6) && d == mat3(1, 2, 3, 4, 5, 6, 7, 8, 9);
+      bool two = f[0] == 0.5 && f[1] == 1.5 && g == 4000000000u && h;
+      return vec4(one ? 1 : 0, two ? 1 : 0, 0, 1) + vec4(0, 0, e.b * e.a, 0);
+    }
+  """)
+  u["a"] = [1, 2, 3]
+  u["b"] = 4
+  u["c"] = [-5, 6]
+  u["d"] = [[1, 2, 3], [4, 5, 6], [7, 8, 9]]
+  u["e"] = Color(1, 2, 255, 255)
+  u["f"] = [0.5, 1.5]
+  u["g"] = 4000000000
+  u["h"] = true
+  same("uniforms", drawn(u)[4, 4], Color.white)
+  same("too few", tried { u["a"] = [9, 9] }, "a is a vec3, 3 numbers, and is set to 2")
+  same("not whole", tried { u["c"] = [9, 9.5] }, "c is an ivec2, of whole numbers, not 9.5")
+  same("no number", tried { u["b"] = "4" }, "a uniform is set to numbers, bools or Colors, not 4")
+  same("a Color", tried { u["b"] = Color.white }, "a Color sets a vec3 or a vec4, not a float")
+  same("no such", tried { squares["at"] = 1 }, "the program has no uniform or buffer at (it has size, backwards, squares)")
+  same("no buffer", tried { squares["squares"] = 1 }, "squares is a buffer, and is given a Buffer3D, not 1")
+  same("uniforms after", drawn(u)[4, 4], Color.white)
+
+  // In the order told: put, worked on, drawn, worked on again, drawn again.
+  val work = Compute3D("struct Square { vec2 at; uint color; }; layout(local_size_x = 16) in; buffer Square s[]; uniform uint by; void work() { s[item.x].color += by; }")
+  work["s"] = buffer
+  val a = View3D(32, 32)
+  val b = View3D(32, 32)
+  work["by"] = 0x100000
+  work.run(1)
+  a.draw { it.triangles(squares, 6, 16) }
+  work.run(1)
+  b.draw { it.triangles(squares, 6, 16) }
+  buffer.write(8, Bytes(4))
+  same("then", [a.toImage()[3, 3], b.toImage()[3, 3], drawn(squares, 6, 16)[3, 3]], [Color(0, 0, 16), Color(0, 0, 32), Color(0, 0, 0)])
+  // Let go of while the card may still be at them.
+  for (n in 0..<50) {
+    val c = Compute3D("layout(local_size_x = 16) in; buffer uint s[]; void work() { s[item.x] = ${n}u; }")
+    val to = Buffer3D(64)
+    c["s"] = to
+    c.run(1)
+    if (n % 10 == 9) { same("the last", to.read(60).int32(0), n) }
+    c.dispose()
+    to.dispose()
+  }
+
+  // What is refused as it is used.
+  same("none given", tried { Compute3D("buffer int x[]; void work() { x[0] = 1; }").run(1) }, "the program's buffer x has been given none")
+  same("too small", tried { squares["squares"] = Buffer3D(8) }, "squares is a Square[], each of 16 bytes, and the buffer has 8")
+  same("while drawing", tried { a.draw { work.run(1) } }, "a picture is being drawn in 3D: work is done before or after it")
+  same("written while drawing", tried { a.draw { buffer.write(0, Bytes(4)) } }, "a picture is being drawn in 3D: a buffer is written in before or after it")
+  same("outside", tried { buffer.write(250, Bytes(8)) }, "8 bytes from 250 do not fit in a buffer of 256")
+  same("read outside", tried { buffer.read(250, 8) }, "8 bytes from 250 are not in a buffer of 256")
+  same("no size", tried { Buffer3D(0) }.startsWith("a buffer has from 1 to "), true)
+  val gone = Buffer3D(256)
+  squares["squares"] = gone
+  gone.dispose()
+  same("gone", tried { a.draw { it.triangles(squares, 6) } }, "the buffer has been disposed of")
+  work.dispose()
+  same("the program gone", tried { work.run(1) }, "the program has been disposed of")
+  same("groups", tried { Compute3D("void work() { }").run(-1) }.startsWith("work is done by 0 to "), true)
+  // And draws after them as before.
+  squares["squares"] = buffer
+  same("after", drawn(squares, 6, 16)[11, 3], Color(16, 8, 32))
+}
+if (missing == null) { drawing() }
+for (one in wrong) { println(one) }
+println("wrong: ${wrong.size}")
+// expect: wrong: 0
+
+// ---- What the language refuses ----
+
+val bad : List<List<any>> = [
+  ["vec4 corner() { return vec4(1) }\nvec4 shade() { return vec4(1); }", false],
+  ["vec4 corner() { return vec4(1); }", false],
+  ["vec4 shade() { return vec4(1); }", false],
+  ["void work() { }", false], ["vec4 shade() { return vec4(1); }\nvoid work() { }", true], ["int a;", true],
+  ["#define A 1", true], ["void work() { gl_Position = 1; }", true], ["void work() { switch (1) { } }", true], ["void work() { double d; }", true],
+  ["uniform sampler2D s;\nvoid work() { }", true], ["void work() { /* never", true], ["void work() { int x = 3 $ 4; }", true], ["void work() {", true],
+  // Names.
+  ["void work() { x = 1; }", true], ["void work() { f(1); }", true], ["void work() { int a; int a; }", true], ["int a; float a;\nvoid work() { }", true], ["int a; void a() { }\nvoid work() { }", true],
+  ["void work() { vec2 p = uv; }", true], ["void work() { vec2 p = pixel; }", true], ["void work() { sin = 1.0; }", true], ["void sin(float x) { }\nvoid work() { }", true], ["void work() { Blade b; }", true],
+  ["void work() { int sin = 1; float x = sin(1.0); }", true], ["int f(int a) { return 1; } float f(int b) { return 1.0; }\nvoid work() { }", true], ["void work() { }\nvoid work() { }", true], ["int work() { return 1; }", true],
+  ["void work(int a) { }", true],
+  // Types.
+  ["void work() { int x = 1.5; }", true], ["void work() { float x = true; }", true], ["void work() { bool b = 1; }", true], ["void work() { vec3 v = vec2(1); }", true], ["void work() { vec3 v = vec3(1, 2); }", true],
+  ["void work() { vec2 v = vec2(1, 2, 3); }", true], ["void work() { if (1) { } }", true], ["void work() { while (1.0) { } }", true], ["void work() { int x = 1 + true; }", true], ["void work() { vec3 v = vec3(1) + vec2(1); }", true],
+  ["void work() { bool b = vec2(1) < vec2(2); }", true], ["void work() { float x = 1.0 % 2.0; }", true], ["void work() { int x = 1 && 2; }", true], ["void work() { int x = 1 / 0; }", true], ["void work() { vec2 v; v.z = 1.0; }", true],
+  ["void work() { vec2 v; v.xx = vec2(1); }", true], ["void work() { vec2 v; v.xg = vec2(1); }", true], ["void work() { vec2 v; float x = v[2]; }", true], ["void work() { int a[3]; a[3] = 1; }", true], ["void work() { int a[3]; a[1.0] = 1; }", true],
+  ["void work() { int a[0]; }", true], ["void work() { int n = 3; int a[n]; }", true], ["void work() { int a[]; }", true], ["void work() { float x = sin(1, 2); }", true], ["void work() { float x = sin(true); }", true], ["void work() { vec3 x = cross(vec2(1), vec2(1)); }", true],
+  ["struct A { float x; };\nvoid work() { A a; a.y = 1.0; }", true], ["struct A { float x; };\nvoid work() { A a = A(1.0, 2.0); }", true], ["struct A { A a; };\nvoid work() { }", true], ["struct A { float x; float x; };\nvoid work() { }", true], ["void work() { float x = 1.0; x.y = 1.0; }", true],
+  // Functions.
+  ["int f(int a) { }\nvoid work() { }", true], ["int f(int a) { if (a > 1) { return 1; } }\nvoid work() { }", true], ["void f() { return 1; }\nvoid work() { }", true], ["int f() { return; }\nvoid work() { }", true],
+  ["int f(int a) { return f(a); }\nvoid work() { }", true], ["int g(int a) { return f(a); }\nint f(int a) { return g(a); }\nvoid work() { f(1); }", true], ["int f(int a) { return a; }\nvoid work() { f(1.5); }", true],
+  ["int f(int a) { return a; }\nvoid work() { f(1, 2); }", true], ["void f(out int a) { }\nvoid work() { f(3); }", true], ["void f(out int a) { }\nvoid work() { float x; f(x); }", true], ["void f() { }\nvoid work() { int x = f(); }", true],
+  ["int f(int a, float b) { return 1; } int f(float a, int b) { return 1; }\nvoid work() { f(1, 1); }", true],
+  // Places.
+  ["const int n = 3;\nvoid work() { n = 4; }", true], ["uniform int n;\nvoid work() { n = 4; }", true], ["void work() { item.x = 4u; }", true], ["void work() { 3 = 4; }", true], ["readonly buffer int x[];\nvoid work() { x[0] = 1; }", true],
+  ["writeonly buffer int x[];\nvoid work() { int y = x[0]; }", true], ["buffer int x[];\nvoid work() { int y[3] = x; }", true], ["buffer int x[];\nvec4 corner() { x[0] = 1; return vec4(1); }\nvec4 shade() { return vec4(1); }", false],
+  ["buffer bool x[];\nvoid work() { }", true], ["uniform float x = 1.0;\nvoid work() { }", true], ["uniform mat4 a; uniform mat4 b;\nuniform float c;\nvoid work() { }", true], ["const float x;\nvoid work() { }", true],
+  ["void work() { int x; atomicAdd(x, 1); }", true], ["buffer float x[];\nvoid work() { atomicAdd(x[0], 1); }", true], ["void f() { uniform int x; }\nvoid work() { }", true],
+  // Where each is for.
+  ["void work() { discard; }", true], ["void work() { float x = dFdx(1.0); }", true], ["vec4 corner() { barrier(); return vec4(1); }\nvec4 shade() { return vec4(1); }", false], ["void work() { break; }", true], ["varying float x;\nvoid work() { }", true],
+  ["varying int x;\nvec4 corner() { return vec4(1); }\nvec4 shade() { return vec4(1); }", false], ["varying float x;\nvec4 corner() { return vec4(1); }\nvec4 shade() { x = 1.0; return vec4(1); }", false],
+  ["shared int x;\nvec4 corner() { return vec4(1); }\nvec4 shade() { return vec4(1); }", false], ["layout(local_size_x = 8) in;\nvec4 corner() { return vec4(1); }\nvec4 shade() { return vec4(1); }", false], ["layout(local_size_x = 64, local_size_y = 64) in;\nvoid work() { }", true],
+  ["vec4 corner() { return vec4(vertex); }\nvec4 shade() { return vec4(vertex); }", false], ["void work() { float x = texture(1, 2); }", true], ["void work() { vec2 v = modf(1.0, 2.0); }", true]
+]
+for (one in bad) {
+  val source = one[0] as string
+  val says = tried { if (one[1] as bool) { Compute3D(source) } else { Program3D(source) } }
+  println(says)
+}
+// expect: line 1 of the shader: expected ';' after return, found '}'
+// expect: the program has no vec4 shade(), which gives the colour of a pixel
+// expect: the program has no vec4 corner(), which gives where a corner is
+// expect: line 1 of the shader: work() is for Compute3D; a program that draws has corner() and shade()
+// expect: line 1 of the shader: shade() is for drawing (Program3D); this one works (Compute3D) and has work()
+// expect: the program has no void work(), what is done for each item
+// expect: line 1 of the shader: the preprocessor (#) is not in Frostfang's subset of GLSL
+// expect: line 1 of the shader: gl_Position: names starting gl_ are GLSL's own, not in the subset (vertex, instance, pixel, item and the like stand for them)
+// expect: line 1 of the shader: switch is not in Frostfang's subset of GLSL
+// expect: line 1 of the shader: double is not in Frostfang's subset of GLSL
+// expect: line 1 of the shader: sampler2D: programs of the 3D read no pictures yet
+// expect: line 1 of the shader: a comment /* is never closed
+// expect: line 1 of the shader: '$' means nothing here
+// expect: line 1 of the shader: a { is never closed
+// expect: line 1 of the shader: there is no x
+// expect: line 1 of the shader: there is no function f()
+// expect: line 1 of the shader: a is declared here already
+// expect: line 1 of the shader: there are two of a
+// expect: line 1 of the shader: a is a function as well
+// expect: line 1 of the shader: there is no uv: it is given to a Shader's shade(), and a 3D program declares its own (a varying, a uniform)
+// expect: line 1 of the shader: pixel is given to shade(), not to work()
+// expect: line 1 of the shader: sin is a function: sin(...) calls it
+// expect: line 1 of the shader: sin() is the language's own
+// expect: line 1 of the shader: there is no type Blade
+// expect: line 1 of the shader: sin is a variable here, not a function
+// expect: line 1 of the shader: there are two of f(int)
+// expect: line 2 of the shader: there are two of work()
+// expect: line 1 of the shader: it is void work(), with nothing between the brackets
+// expect: line 1 of the shader: it is void work(), with nothing between the brackets
+// expect: line 1 of the shader: x is an int, not a float: int(...) makes one
+// expect: line 1 of the shader: x is a float, not a bool: float(...) makes one
+// expect: line 1 of the shader: b is a bool, not an int: bool(...) makes one
+// expect: line 1 of the shader: v is a vec3, not a vec2
+// expect: line 1 of the shader: a vec3 is made of 3 numbers, not 2
+// expect: line 1 of the shader: a vec2 is made of 2 numbers, and here there are more
+// expect: line 1 of the shader: if asks for a bool, not an int
+// expect: line 1 of the shader: a loop asks for a bool, not a float
+// expect: line 1 of the shader: there is no int + bool
+// expect: line 1 of the shader: there is no vec3 + vec2
+// expect: line 1 of the shader: < is between two numbers; lessThan(a, b) and its like are between vectors
+// expect: line 1 of the shader: there is no float % float: mod(a, b) is of floats
+// expect: line 1 of the shader: && is between bools, not an int
+// expect: line 1 of the shader: a whole number divided by 0
+// expect: line 1 of the shader: a vec2 has no z
+// expect: line 1 of the shader: the same part is there twice, and cannot be given a value
+// expect: line 1 of the shader: a vec2 has no .xg: its parts are x, y, z, w or r, g, b, a, up to four at once
+// expect: line 1 of the shader: there is no [2] in a vec2
+// expect: line 1 of the shader: there is no [3] in an int[3]
+// expect: line 1 of the shader: an index is an int or a uint, not a float
+// expect: line 1 of the shader: an array has from 1 to 65536 values, not 0
+// expect: line 1 of the shader: an array's size is a constant whole number
+// expect: line 1 of the shader: an array's size is given, but for the last [] of a buffer and where its values are
+// expect: line 1 of the shader: sin() takes 1 value, not 2
+// expect: line 1 of the shader: no sin() takes (bool)
+// expect: line 1 of the shader: no cross() takes (vec2, vec2)
+// expect: line 2 of the shader: an A has no y: it has x
+// expect: line 2 of the shader: an A is made of 1 value, not 2
+// expect: line 1 of the shader: expected a type in struct A, found 'A'
+// expect: line 1 of the shader: struct A has two of x
+// expect: line 1 of the shader: a float has no .y
+// expect: line 1 of the shader: f() gives an int, and can come to its end without a return
+// expect: line 1 of the shader: f() gives an int, and can come to its end without a return
+// expect: line 1 of the shader: f() is void and gives nothing
+// expect: line 1 of the shader: f() gives an int: return one
+// expect: line 1 of the shader: f() calls itself, by way of others or at once, which a graphics card cannot do
+// expect: line 2 of the shader: f() calls itself, by way of others or at once, which a graphics card cannot do
+// expect: line 2 of the shader: no f() takes (float); there is f(int)
+// expect: line 2 of the shader: f() takes 1 value, not 2
+// expect: line 2 of the shader: this is a value and not a place: it cannot be given to f(), which writes to it
+// expect: line 2 of the shader: no f() takes (float); there is f(int)
+// expect: line 2 of the shader: f() gives nothing
+// expect: line 2 of the shader: more than one f() takes (int, int); there is f(int, float), f(float, int)
+// expect: line 2 of the shader: n is const, and cannot be given a value
+// expect: line 2 of the shader: n is a uniform, set from outside, and cannot be given a value
+// expect: line 1 of the shader: this is a value and not a place: it cannot be given a value
+// expect: line 1 of the shader: this is a value and not a place: it cannot be given a value
+// expect: line 2 of the shader: x is readonly, and cannot be given a value
+// expect: line 2 of the shader: the buffer is writeonly, and is not read
+// expect: line 2 of the shader: the whole of a buffer is not read at once: take [i] of it, or its .length()
+// expect: line 2 of the shader: only work() writes in a buffer: x, and cannot be given a value
+// expect: line 1 of the shader: a buffer holds no bools (a uint, 0 or 1, does): x
+// expect: line 1 of the shader: a uniform is given its value from outside: x
+// expect: line 2 of the shader: the uniforms take 132 bytes, and a program is told up to 128 with each drawing: put more in a buffer
+// expect: line 1 of the shader: a const is given its value where it is declared: x
+// expect: line 1 of the shader: atomicAdd() is of an int or a uint in a buffer or shared
+// expect: line 2 of the shader: atomicAdd() is of an int or a uint, not a float
+// expect: line 1 of the shader: uniform is declared outside functions
+// expect: line 1 of the shader: discard is for shade(), which then draws nothing
+// expect: line 1 of the shader: dFdx() is for shade(), and work() comes to it
+// expect: line 1 of the shader: barrier() is for work(), and corner() comes to it
+// expect: line 1 of the shader: break is for a loop
+// expect: line 1 of the shader: varyings are for a program that draws
+// expect: line 1 of the shader: a varying of whole numbers is the same all over a triangle: flat varying int x
+// expect: line 3 of the shader: x is a varying, which corner() gives its value, and cannot be given a value
+// expect: line 1 of the shader: shared is for work(): what a group of it has together
+// expect: a group's size (layout) is for work(), not for a program that draws
+// expect: a group of work() has up to 1024 items, not 4096
+// expect: line 2 of the shader: vertex is given to corner(), not to shade()
+// expect: line 1 of the shader: texture(): programs of the 3D read no pictures yet
+// expect: line 1 of the shader: modf() is not in Frostfang's subset of GLSL
