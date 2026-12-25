@@ -269,6 +269,7 @@ fun secondsLeft(e : Entry) : float {
 // How far a run is: its checks done of those of the setting it is in, and how many failed; for a
 // run of several settings (--stress), which setting, and what failed in those it has ended.
 fun progressOf(e : Entry) : string {
+  if (isBuild(e)) { return "a build" }
   val done = e.items.count { it.status == Status.passed or it.status == Status.failed or it.status == Status.skipped }
   val failed = e.items.count { it.status == Status.failed }
   val total = e.settingChecks > 0 ? e.settingChecks : e.items.size
@@ -393,9 +394,14 @@ fun setPaused(place : string, on : bool) : string {
   return said.isEmpty() ? what : what + "; " + said.join("; ")
 }
 
+// A build, on this computer (run.ww --build-with) or on a server (--build).
+fun isBuild(e : Entry) : bool => !e.quiet and ("--build-with" in e.arguments or "--build" in e.arguments)
+// A build for a server whose name was not given: never begun here.
+fun needsServer(e : Entry) : bool => e.where == "here" and isBuild(e) and !("--build-with" in e.arguments)
+
 fun movable(e : Entry) : bool =>
   e.where == "here" and !e.quiet and e.environment.keys.all { it in hubTestVariables } and
-  !e.arguments.any { it in ["--here", "--remote", "--snapshot", "--no-hold"] }
+  !e.arguments.any { it in ["--here", "--remote", "--snapshot", "--no-hold", "--build-with"] }
 
 // Each computer's next entry started where nothing holds it; a run that may move sent to the first
 // free place in the hub's order (this computer, where the order does not name it, after those it
@@ -421,6 +427,7 @@ fun pump() {
         var to : string? = null
         for (p in order + free.filter { it !in order }) {
           if (p == "here") {
+            if (needsServer(e)) { continue }
             if (!hereBusy) { break }
           } else if (p in free and p !in busy and !isPaused(p) and !entries.any { q -> q.where == p and q.state == "queued" }) {
             to = p
@@ -431,7 +438,8 @@ fun pump() {
           e.where = to!!
           e.arguments = ["--remote", to!!] + e.arguments
           e.movedFrom = hereBusy ? "this computer busy" : "the hub's order"
-          val note = (hereBusy ? "this computer is busy: the run goes to $to, which is free"
+          val note = needsServer(e) ? "the build goes to $to, which is free" :
+                     (hereBusy ? "this computer is busy: the run goes to $to, which is free"
                                : "the run goes to $to, free and before this computer in the hub's order") + " (--here keeps a run here)"
           e.why = ""
           e.tell?.invoke({"note": note})
@@ -439,7 +447,17 @@ fun pump() {
           dirty = true
         }
       }
-      if (e.state != "queued" or e.where in busy) { continue }
+      if (e.state != "queued") { continue }
+      if (needsServer(e)) {
+        val why = "waiting for a Windows test server that is free"
+        if (e.why != why) {
+          e.why = why
+          e.tell?.invoke({"note": why})
+          dirty = true
+        }
+        continue
+      }
+      if (e.where in busy) { continue }
       val coming = freeServersLock.useKey { e.where in downStartable }
       if (coming and !e.quiet) {
         val why = "waiting: ${e.where} is being brought up"
@@ -461,7 +479,7 @@ fun pump() {
         continue
       }
       busy.add(e.where)
-      if (e.where == "here" and !e.quiet) {
+      if (e.where == "here" and !e.quiet and !isBuild(e)) {
         if (outside != null) {
           val why = "waiting for $outside"
           if (e.why != why) {
@@ -503,7 +521,7 @@ fun pump() {
     val ahead : Map<string, int> = {:}
     for (e in entries) {
       if (e.active) { ahead[e.where] = (ahead[e.where] ?: 0) + 1 }
-      if (e.state == "queued") {
+      if (e.state == "queued" and !needsServer(e)) {
         val n = ahead[e.where] ?: 0
         val holder = activeAt(e.where)
         val why = e.why.startsWith("waiting for") or e.why.endsWith("is paused") ? e.why :
@@ -549,7 +567,9 @@ fun childArguments(e : Entry) : List<string> {
   val out : List<string> = []
   var j = 0
   val a = e.arguments
-  while (j < a.size) {
+  // A build's own command last, as given, after what is added here.
+  val command = "--build-with" in a ? a.drop(a.indexOf("--build-with")) : []
+  while (j < a.size - command.size) {
     val x = a[j]
     val value = j + 1 < a.size ? a[j + 1] : ""
     when (x) {
@@ -595,6 +615,9 @@ fun childArguments(e : Entry) : List<string> {
     e.live = FilePath(f, "live.txt")
     out.addAll(["--live", e.live!!.text])
   }
+  // The compilers of a build together hold more than a check (memorywatch.ww): 2 GB each.
+  if (!command.isEmpty()) { out.addAll(["--memory", "${Math.max(8, 2 * hubBuildJobs())}"]) }
+  out.addAll(command)
   return out
 }
 
@@ -687,7 +710,7 @@ suspend fun runEntry(e : Entry) {
       return
     }
     e.exit = code
-    e.state = e.stopAsked ? "stopped" : code == 0 ? "passed" : code == 1 ? "failed" : "ended"
+    e.state = e.stopAsked ? "stopped" : code == 0 ? "passed" : code == 1 or isBuild(e) ? "failed" : "ended"
     if (e.state == "ended") { e.why = "exit code $code" }
     // The report, as the window's run writes it: whole, moved into place.
     val report = e.report
@@ -1265,6 +1288,7 @@ fun stateText(e : Entry) : string {
   if (e.quiet) {
     return e.state == "holding" ? "quiet until ${clockText(e.until)}" : e.state == "queued" ? "waiting" : "ended"
   }
+  if (e.state == "running" and isBuild(e)) { return "building" }
   if (e.state == "running") {
     val done = e.items.count { it.status == Status.passed or it.status == Status.failed or it.status == Status.skipped }
     val failed = e.items.count { it.status == Status.failed }
@@ -1274,7 +1298,7 @@ fun stateText(e : Entry) : string {
   }
   return when (e.state) {
     "queued" -> "waiting"
-    "passed" -> "passed"
+    "passed" -> isBuild(e) ? "built" : "passed"
     "failed" -> "FAILED"
     "stopped" -> "stopped"
     else -> e.why != "" ? e.why : e.state

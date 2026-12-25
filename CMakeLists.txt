@@ -15,6 +15,24 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
+# How many compilers a build with Ninja runs at once, whatever -j says (the user, 2026-12-25, of a build that held a
+# computer's 32 threads: "cpu is at 100"): a quarter of the processor's threads, but at least 8. WW_BUILD_JOBS, given to
+# cmake or in the environment as it configures, sets another number; 0 is no limit.
+cmake_host_system_information(RESULT WW_THREADS QUERY NUMBER_OF_LOGICAL_CORES)
+math(EXPR WW_JOBS "${WW_THREADS} / 4")
+if(WW_JOBS LESS 8)
+  set(WW_JOBS 8)
+endif()
+if(DEFINED WW_BUILD_JOBS)
+  set(WW_JOBS "${WW_BUILD_JOBS}")
+elseif(DEFINED ENV{WW_BUILD_JOBS})
+  set(WW_JOBS "$ENV{WW_BUILD_JOBS}")
+endif()
+if(WW_JOBS GREATER 0)
+  set_property(GLOBAL PROPERTY JOB_POOLS ww_compile=${WW_JOBS})
+  set(CMAKE_JOB_POOL_COMPILE ww_compile)
+endif()
+
 # Link the C++ runtime into the executable: ww.exe, and the programs that
 # `ww build --exe` makes from it, then run on machines without Visual Studio's runtime.
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")

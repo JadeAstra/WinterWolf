@@ -77,6 +77,13 @@
 //                         line of the build printed; the ww.exe made written to <exe>, and the exit
 //                         code the build's (the user, 2026-12-09: builds on the AMD computer while
 //                         this one times)
+//                         Through the hub (below) without --remote it goes to the first Windows
+//                         server free, and waits where none is
+//   --build-with <command ...>  (last) that command run on this computer as a build is: at low
+//                         priority, with at most so many compilers at once (--hub builds), in its
+//                         turn among the hub's runs here, ended or paused with them; its exit code.
+//                         A batch file, or a program and its arguments; it has the hub's
+//                         environment, not the shell's this was started in
 //   --settings [name=value...]  with --remote, last: what the computer there has and how busy it is
 //                         (processor, load, memory free, graphics card), and the server's settings
 //                         for runs, changed first where given: parallel=6 gc-parallel=4 memory=3
@@ -126,6 +133,7 @@
 //   --hub tmp <folder>    each run the hub starts keeps its temporary files in a folder of its own
 //                         in this one (TMP, TEMP, TMPDIR), let go of as it ends: a folder the virus
 //                         scanner leaves out; --hub tmp off for the system's again
+//   --hub builds <n>      how many compilers a build on this computer runs at once (8)
 //   --hub memory <GB>     the most a ww or ff on this computer may hold with what it started, however it
 //                         was started, before the hub ends it (8; a check given more with --memory keeps
 //                         that); also ended is the largest past half of it while under a tenth of the
@@ -145,6 +153,7 @@ import "engine".*
 import "window".*
 import "machines".*
 import "hublink".*
+import "buildhere".*
 
 fun usage(why : string) : int {
   try { Program.errors.println("run.ww: $why") } catch (e : IOException) { }
@@ -187,6 +196,7 @@ var pairName = ""
 var pairPortGiven = 0
 var sendTo : string? = null
 var buildOut : FilePath? = null
+val buildWith : List<string> = []   // --build-with's command
 var settingsAsked = false
 val settingsGiven : List<string> = []
 var logsOf : string? = null
@@ -199,6 +209,7 @@ val startAsked : List<string> = []
 var hubAsked : string? = null
 var hubTmpAsked = ""   // --hub tmp's folder, or off
 var hubOrderAsked = ""   // --hub order's names, or off
+var hubBuildsAsked = ""  // --hub builds' number of compilers
 var hubMemoryAsked = ""  // --hub memory's gigabytes, or off
 var quietAsked : string? = null
 var quietReason = ""
@@ -283,6 +294,10 @@ while (i < arguments.size) {
         hubOrderAsked = i + 1 < arguments.size ? arguments[i + 1] : ""
         i += 1
       }
+      if (hubAsked == "builds") {
+        hubBuildsAsked = i + 1 < arguments.size ? arguments[i + 1] : ""
+        i += 1
+      }
       if (hubAsked == "memory") {
         hubMemoryAsked = i + 1 < arguments.size ? arguments[i + 1] : ""
         i += 1
@@ -296,6 +311,11 @@ while (i < arguments.size) {
     "--tunnel" -> {
       tunnelName = value
       for (f in arguments.drop(i + 2)) { tunnelAsked.add(f) }
+      i = arguments.size
+    }
+    "--build-with" -> {
+      if (value == "") { bad = "--build-with takes the command that builds, last" }
+      buildWith.addAll(arguments.drop(i + 1))
       i = arguments.size
     }
     "--start" -> {
@@ -418,7 +438,14 @@ if (hubAsked != null) {
         println(hubMemoryAsked == "off" ? "the hub no longer ends programs that take this computer's memory" :
                 "the hub ends a ww or ff here that holds more than $most GB with what it started")
       }
-      else -> exit(usage("--hub takes on, off, status, show, restart, tmp, order or memory"))
+      "builds" -> {
+        val most = hubBuildsAsked.toIntOrNull() ?: 0
+        if (most < 1) { exit(usage("--hub builds takes the number of compilers a build here runs at once, from 1")) }
+        hubFolder().mkdir()
+        FilePath(hubFolder(), "builds.txt").writeText("$most\n")
+        println("a build on this computer runs at most $most compilers at once, from the next one on")
+      }
+      else -> exit(usage("--hub takes on, off, status, show, restart, tmp, order, memory or builds"))
     }
   } catch (e : IOException) {
     exit(usage("the test hub: ${e.message}"))
@@ -455,7 +482,9 @@ if (quietAsked != null) {
 }
 // A run, through the hub where it is on here; the window alone, the hub's window brought up.
 if (hubOn() and !noHoldAsked and snapshot == null and pairCode == null and logsOf == null and tunnelName == null and startName == null and sendTo == null and
-    !settingsAsked and buildOut == null) {
+    !settingsAsked) {
+  // A build of --build with no server named goes to the first free one.
+  if (buildOut != null or !buildWith.isEmpty()) { exit(runThroughHub(runnerWw, runnerFolder, arguments, remoteName ?: "here")) }
   if (console or runAtOnce or only != null) {
     exit(runThroughHub(runnerWw, runnerFolder, arguments, remoteName ?: "here"))
   }
@@ -468,6 +497,9 @@ if (hubOn() and !noHoldAsked and snapshot == null and pairCode == null and logsO
   }
   exit(0)
 }
+
+// A build here, and nothing else: the hub's, or with no hub on.
+if (!buildWith.isEmpty()) { exit(buildHere(buildWith, pauseFile)) }
 
 // This computer's key, made the first time it is asked for.
 fun clientKeys() : Keys => Keys(FilePath(clientState, "key"), "ww test runner ${System.hostName}")

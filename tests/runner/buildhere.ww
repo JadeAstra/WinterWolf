@@ -1,0 +1,66 @@
+// A build of ww on this computer, by whatever command makes it (run.ww --build-with <command ...>): the user,
+// 2026-12-25: "can all builds be done through the ww test hub so that the ww test hub can set and enforce rules?"
+// Asked of the hub it waits its turn among this computer's runs and quiet holds, one at a time, and is shown,
+// stopped and paused as a run is. The rules, held to whatever the command says:
+//   - low priority, which all it starts has too: anything else on the computer goes first;
+//   - at most so many compilers at once (run.ww --hub builds <n>, 8 by default), told to cmake and to
+//     CMakeLists.txt's own limit (WW_BUILD_JOBS), into WSL too;
+//   - all of it on twice as many of the processor's threads, the last ones, whatever number it was told: the
+//     rest are free of it. (Windows' programs; those in WSL are WSL's.)
+import Jade.*
+import "engine".*
+import "hublink".*
+
+fun buildHere(command : view List<string>, pauseFile : FilePath?) : int {
+  val jobs = hubBuildJobs()
+  val onWindows = FilePath.separator == "\\"
+  val words : List<string> = command.toList()
+  // A batch file is cmd's to run.
+  if (onWindows and (words[0].lower().endsWith(".bat") or words[0].lower().endsWith(".cmd"))) {
+    words[0] = words[0].replace("/", "\\")
+    words.addAll(0, ["cmd.exe", "/d", "/c"])
+  }
+  // The build's priority and threads: this program's own as it starts it, which what it starts takes over, and
+  // given back after. This one is not held to them: on a busy computer a build resumed stayed frozen for more than
+  // a minute, the one to resume it as low as the build (hub_builds.ww on amd, 2026-12-25).
+  val kernel32 : Library? = onWindows ? Library("kernel32") : null
+  var threads = 0
+  var all = 0
+  fun hold(on : bool) {
+    if (kernel32 == null) { return }
+    val self = kernel32!!.function("GetCurrentProcess", [], CType.pointer).call()
+    kernel32!!.function("SetPriorityClass", [CType.pointer, CType.uint32], CType.int32).call(self, on ? 0x40 : 0x20)   // idle, normal
+    if (threads == 0) { return }
+    var mask = 0
+    for (t in (on ? all - threads : 0) ..< all) { mask = mask | (1 << t) }
+    kernel32!!.function("SetProcessAffinityMask", [CType.pointer, CType.int64], CType.int32).call(self, mask)
+  }
+  if (kernel32 != null) {
+    all = kernel32!!.function("GetActiveProcessorCount", [CType.uint16], CType.uint32).call(0xFFFF)
+    if (all <= 64 and 2 * jobs < all) { threads = 2 * jobs }
+  }
+  val environment : Map<string, string?> = {"CMAKE_BUILD_PARALLEL_LEVEL": "$jobs", "WW_BUILD_JOBS": "$jobs"}
+  val passed = Program.environment["WSLENV"] ?: ""
+  environment["WSLENV"] = (passed == "" ? "" : passed + ":") + "CMAKE_BUILD_PARALLEL_LEVEL/u:WW_BUILD_JOBS/u"
+  println("building at low priority, at most $jobs compilers at once" + (threads > 0 ? ", on $threads of this computer's threads" : "") + ": ${words.join(" ")}")
+  Program.output.flush()
+  val from = clock()
+  hold(true)
+  val p = Process(words, environment = environment, input = Stream.discard, output = Stream.inherit, error = Stream.inherit,
+                  limits = ProcessLimits(processes = 500))
+  hold(false)
+  var frozen = false
+  var code : int? = null
+  while (code == null) {
+    code = p.waitFor(500.milliseconds)
+    val wanted = pauseFile != null and pauseFile!!.exists()
+    if (code == null and wanted != frozen) {
+      freezeTrees([p.pid], wanted) { println(it) }
+      frozen = wanted
+      println(frozen ? "PAUSED: the build frozen until resumed" : "RESUMED")
+      Program.output.flush()
+    }
+  }
+  println(code == 0 ? "BUILT in ${Math.round(clock() - from)} s" : "the build FAILED, exit code $code")
+  return code!!
+}

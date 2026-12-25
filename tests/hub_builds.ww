@@ -1,0 +1,112 @@
+// Builds through the test hub (run.ww --build-with, tests/runner/buildhere.ww; the user, 2026-12-25: "can all builds
+// be done through the ww test hub so that the ww test hub can set and enforce rules?"): at low priority, on some of the
+// threads, told how many compilers; its exit code and what it prints given back; one at a time, in turn with quiet
+// holds; frozen while this computer is paused; ended when the one that asked goes away; the number set. A build for a
+// server (--build) waits while none is free. A hub of its own, as in remote_hub.ww.
+// from source only: it starts the runner next to this file
+// windows only: the hub is this computer's window, on Windows
+import "runner/hublink".*
+
+val ww = Process.currentCommand()[0]
+val runner = FilePath(FilePath(Process.currentCommand()[1]).absolute.parent!!, "runner/run.ww").text
+val dir = FilePath.createTempDirectory("ww-hub")
+
+// Not ports the system gives out (remote_hub.ww says why).
+fun freePort() : int {
+  while (true) {
+    val p = Math.randomInt(20000, 32000)
+    try {
+      ServerSocket(p, bindAddress = IpAddress.loopback).close()
+      return p
+    } catch (e : IOException) { }
+  }
+}
+val hubAt = freePort()
+val environment : Map<string, string?> = {"LOCALAPPDATA": dir.text, "WW_TEST_HUB": null, "WW_TEST_HUB_PORT": "$hubAt",
+                                          "WW_TEST_RUN_PORT": "${freePort()}", "WW_TEST_HUB_HIDDEN": "1"}
+for (k in Program.environment.names) {
+  if (k.upper().startsWith("WW_") and k !in environment.keys) { environment[k] = null }
+}
+fun run(arguments : List<string>) : ProcessResult =>
+  Process.run([ww, runner] + arguments, directory = dir, environment = environment, timeout = 180.seconds)
+fun start(arguments : List<string>) : Process =>
+  Process([ww, runner] + arguments, directory = dir, environment = environment, limits = ProcessLimits(processes = 64))
+fun status() : string => run(["--hub"]).output
+suspend fun waitFor(what : () -> bool) : bool {
+  val until = clock() + 60.0
+  while (clock() < until) {
+    if (what()) { return true }
+    Thread.sleep(100.milliseconds)
+  }
+  return false
+}
+// A batch file standing for a build's.
+fun batch(name : string, lines : string) : string {
+  val f = FilePath(dir, name + ".bat")
+  f.writeText("@echo off\r\n" + lines.replace("\n", "\r\n") + "\r\n")
+  return f.text
+}
+// One that counts up in a file until it is ended (90 s at most).
+fun counting(name : string) : string =>
+  batch(name, "for /l %%i in (1,1,450) do (\n  echo %%i>>\"${FilePath(dir, name + ".txt").text}\"\n  ping -n 1 -w 200 127.0.0.1 >nul\n  powershell -NoProfile -Command \"Start-Sleep -Milliseconds 200\"\n)")
+fun counted(name : string) : int {
+  try { return FilePath(dir, name + ".txt").readText().size } catch (e : IOException) { return 0 }
+}
+
+println(run(["--hub", "on"]).exitCode)                   // expect: 0
+
+// What a build is given, and what it gives back.
+val rules = batch("rules", "echo jobs %CMAKE_BUILD_PARALLEL_LEVEL% and %WW_BUILD_JOBS%\n" +
+  "powershell -NoProfile -Command \"\$p = Get-Process -Id \$PID; 'priority ' + \$p.PriorityClass; \$n = 0; \$a = [uint64]\$p.ProcessorAffinity.ToInt64(); while (\$a) { \$n += \$a -band 1; \$a = \$a -shr 1 }; 'threads ' + \$n\"\n" +
+  "echo given %1\nexit /b 7")
+println(run(["--hub", "builds", "2"]).output.trim())     // expect: a build on this computer runs at most 2 compilers at once, from the next one on
+val first = run(["--build-with", rules, "--console"])
+println(first.exitCode)                                  // expect: 7
+println(first.output.contains("jobs 2 and 2"), first.output.contains("priority Idle"), first.output.contains("given --console"))   // expect: true true true
+val few = System.processors <= 4                     // (All of them where there are no more than twice the compilers.)
+println(few or first.output.contains("threads 4"), first.output.contains("the build FAILED, exit code 7"))   // expect: true true
+println(status().contains("this computer: free"))        // expect: true
+
+// One at a time: the second waits for the first.
+val a = start(["--build-with", counting("a")])
+println(waitFor({ -> counted("a") > 0 }))                // expect: true
+val b = start(["--build-with", counting("b")])
+println(waitFor({ -> status().contains("then run") }), counted("b"))   // expect: true 0
+println(status().contains("a build, since"))             // expect: true
+
+// Frozen while this computer is paused, and on from there.
+run(["--pause", "here"])
+suspend fun still() : bool {
+  val n = counted("a")
+  Thread.sleep(2.seconds)
+  return counted("a") == n
+}
+println(waitFor({ -> still() }))                         // expect: true
+val paused = counted("a")
+run(["--resume", "here"])
+println(waitFor({ -> counted("a") > paused }))           // expect: true
+
+// The one that asked goes away: its build is ended, and the next begins.
+a.kill()
+println(waitFor({ -> counted("b") > 0 }))                // expect: true
+println(still())                                         // expect: true
+b.kill()
+println(waitFor({ -> status().contains("this computer: free") }))   // expect: true
+
+// A quiet hold keeps a build waiting.
+println(run(["--quiet", "10m", "a timing"]).exitCode)    // expect: 0
+val c = start(["--build-with", counting("c")])
+println(waitFor({ -> status().contains("then run") }), counted("c"))   // expect: true 0
+run(["--quiet", "off"])
+println(waitFor({ -> counted("c") > 0 }))                // expect: true
+c.kill()
+
+// One for a server, with none named: it waits for one, not taking this computer.
+val d = start(["--build", FilePath(dir, "made.exe").text])
+println((d.error.readLine() ?: "").contains("waiting for a Windows test server that is free"))   // expect: true
+println(waitFor({ -> status().contains("this computer: free") }))   // expect: true
+d.kill()
+
+run(["--hub", "off"])
+println(waitFor({ -> !listensHere(hubAt) }))             // expect: true
+try { dir.deleteRecursively() } catch (e : IOException) { }   // the hub's ww may be a moment ending

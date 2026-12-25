@@ -1354,6 +1354,8 @@ fun buildScript(t : Toolchain, src : FilePath, out : FilePath) : string {
     "if not exist \"${out.text}\\CMakeCache.txt\" cmake -S \"${src.text}\" -B \"${out.text}\" -G Ninja -DCMAKE_BUILD_TYPE=Release " +
     "\"-DCMAKE_C_COMPILER=$llvm\\clang-cl.exe\" \"-DCMAKE_CXX_COMPILER=$llvm\\clang-cl.exe\" \"-DCMAKE_LINKER=$llvm\\lld-link.exe\" " +
     "\"-DCMAKE_AR=$llvm\\llvm-lib.exe\" \"-DCMAKE_MT=$llvm\\llvm-mt.exe\" -DWW_ATTACH_PRELUDE=ON || exit /b 92\r\n" +
+    // A build here has the computer to itself, no limit of compilers (CMakeLists.txt's WW_BUILD_JOBS).
+    "cmake -S \"${src.text}\" -B \"${out.text}\" -DWW_BUILD_JOBS=0 >nul || exit /b 92\r\n" +
     "cmake --build \"${out.text}\" || exit /b 93\r\n"
 }
 
@@ -1670,6 +1672,32 @@ suspend fun update(wire : Wire, who : string, asked : view Map<string, any?>) th
   restartAs([Swap(me, fresh, FilePath(me.parent!!, me.nameWithoutExtension + ".old.exe"))], asked["fingerprint"] as string)
 }
 
+// Why the server would not start from what was sent, or null where it would: its code compiled by the ww
+// sent, with the libraries in that ww, before this one lets go of anything. (ubuntu, 2026-12-25: sent a ww
+// with a half-written library file in it, it was gone for the two minutes it waited for the new one; the
+// user: "the hub shows ubuntu as off but the test server is still running there".)
+suspend fun cannotRun(swaps : List<Swap>) : string? {
+  val trial = FilePath(sourceFolder!!, "trial")
+  try {
+    trial.deleteRecursively()
+    trial.mkdir()
+    for (f in sourceFiles().drop(1)) {
+      (swaps.firstOrNull { it.target == f }?.fresh ?: f).copyTo(FilePath(trial, f.name))
+    }
+    val its = swaps.firstOrNull { it.target == me }?.fresh ?: me
+    val done = Process.run([its.text, "check", FilePath(trial, sourceFiles()[1].name).text], timeout = 120.seconds)
+    if (done.exitCode == 0) { return null }
+    val said = (done.error + done.output).trim().lines().take(3).join(" ")
+    return said != "" ? said : "ww check ended with ${done.exitCode}"
+  } catch (e : TimeoutException) {
+    return "its code did not compile within 120 s"
+  } catch (e : IOException) {
+    return "${e.message}"
+  } finally {
+    try { trial.deleteRecursively() } catch (e : IOException) { }
+  }
+}
+
 // A new ww, server.ww and remote.ww, for one run from its source: taken, each checked against its
 // hash, put beside its own as .new, and in their places once no run is going.
 suspend fun updateSource(wire : Wire, who : string, asked : view Map<string, any?>) throws IOException {
@@ -1711,6 +1739,12 @@ suspend fun updateSource(wire : Wire, who : string, asked : view Map<string, any
     }
     swaps.add(Swap(target!!, fresh, FilePath(target!!.parent!!, name + ".old")))
     total += size
+  }
+  val wrong = cannotRun(swaps)
+  if (wrong != null) {
+    for (s in swaps) { try { s.fresh.deleteIfExists() } catch (e : IOException) { } }
+    say("$who: an update of its source not taken, this server goes on as it is: $wrong")
+    throw IOException("the ww and runner sent cannot run a test server, which goes on with its own: $wrong")
   }
   slot.useKey {
     waitUntil { !running }

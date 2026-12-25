@@ -346,53 +346,9 @@ class Suite(val options : Options) {
       pausedNow.set(on)
       liveProcesses.toList()
     }
-    freezeTrees(processes.map { it.pid }, on)
+    freezeTrees(processes.map { it.pid }, on) { tell(it) }
     tell(on ? "PAUSED: ${processes.size} programs of the checks running frozen, none begun until resumed" : "RESUMED")
   }
-  // Freezes the programs with these process ids and all they started, or lets them go on: by the
-  // system's own means, not a call of ww's, so that a runner run by an older ww (a server's, testing
-  // an older build) pauses as well. Linux: SIGSTOP and SIGCONT to each, the tree found from /proc,
-  // looked for twice (one may start another meanwhile). Windows: NtSuspendProcess and
-  // NtResumeProcess from PowerShell, the tree found from Win32_Process, twice in the same way.
-  private fun freezeTrees(roots : List<int>, on : bool) {
-    if (roots.isEmpty()) { return }
-    try {
-      if (onWindows) {
-        val act = on ? "NtSuspendProcess" : "NtResumeProcess"
-        val script = "\$ErrorActionPreference='SilentlyContinue'; " +
-          "Add-Type -Namespace WwRunner -Name Freeze -MemberDefinition '[DllImport(\"ntdll.dll\")] public static extern int $act(IntPtr h);'; " +
-          "\$done = @{}; foreach (\$look in 1..2) { \$all = Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId; " +
-          "\$tree = @(${roots.join(",")}); \$i = 0; while (\$i -lt \$tree.Count) { foreach (\$c in \$all) { if (\$c.ParentProcessId -eq \$tree[\$i] -and \$tree -notcontains \$c.ProcessId) { \$tree += \$c.ProcessId } }; \$i++ }; " +
-          "foreach (\$id in \$tree) { if (-not \$done.ContainsKey(\$id)) { \$done[\$id] = 1; \$p = [Diagnostics.Process]::GetProcessById(\$id); if (\$p) { [void][WwRunner.Freeze]::$act(\$p.Handle) } } } }"
-        Process.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], timeout = 60.seconds)
-      } else {
-        val done : Set<int> = setOf()
-        for (look in 0..<(on ? 2 : 1)) {
-          val parents : Map<int, int> = {:}
-          for (d in FilePath("/proc").list()) {
-            val id = d.name.toIntOrNull() ?: continue
-            try {
-              val stat = FilePath(d, "stat").readText()
-              val after = stat.substringAfterLast(")").trim().split(" ")
-              if (after.size > 1) { parents[id] = after[1].toIntOrNull() ?: 0 }
-            } catch (e : IOException) { }
-          }
-          val tree : List<int> = roots.toList()
-          var i = 0
-          while (i < tree.size) {
-            for ((id, parent) in parents) { if (parent == tree[i] and id !in tree) { tree.add(id) } }
-            i += 1
-          }
-          val fresh = tree.filter { it !in done }
-          for (id in fresh) { done.add(id) }
-          if (fresh.isNotEmpty()) { Process.run(["kill", on ? "-STOP" : "-CONT"] + fresh.map { "$it" }, timeout = 30.seconds) }
-        }
-      }
-    } catch (e : Exception) {
-      tell("${on ? "PAUSE" : "RESUME"} not done in full: ${e.message}")
-    }
-  }
-
   // Until not paused (or the run stops).
   private suspend fun waitWhilePaused() {
     while (pausedNow.get() and !stoppingNow()) { Thread.sleep(250.milliseconds) }
@@ -403,7 +359,7 @@ class Suite(val options : Options) {
       liveProcesses.add(p)
       pausedNow.get()
     }
-    if (frozen) { freezeTrees([p.pid], true) }
+    if (frozen) { freezeTrees([p.pid], true) { tell(it) } }
   }
   private fun ended(p : Process) { pauseLock.useKey { liveProcesses.remove(p) } }
   private fun beat(file : FilePath) {
@@ -1698,3 +1654,49 @@ fun cacheScenarios() : List<Scenario> => [
           Pair("main.ww", "import lib.*\nclass Box(val n : int) {\n  fun more() : int {\n    var t = 0\n    for (i in 0 ..< n) { t += twice(i) }\n    return t\n  }\n}\nprint(Box(4).more())")],
          command = ["dis"], sameAgain = true)]),
 ]
+
+// Freezes the programs with these process ids and all they started, or lets them go on: by the
+// system's own means, not a call of ww's, so that a runner run by an older ww (a server's, testing
+// an older build) pauses as well. Linux: SIGSTOP and SIGCONT to each, the tree found from /proc,
+// looked for twice (one may start another meanwhile). Windows: NtSuspendProcess and
+// NtResumeProcess from PowerShell, the tree found from Win32_Process, twice in the same way.
+// $p emptied before each: for a program ended since the list was made it kept the one before, which was
+// frozen twice and let go of once (a build's conhost, frozen for good: hub_builds.ww on amd, 2026-12-25).
+fun freezeTrees(roots : List<int>, on : bool, tell : (string) -> unit) {
+  if (roots.isEmpty()) { return }
+  try {
+    if (FilePath.separator == "\\") {
+      val act = on ? "NtSuspendProcess" : "NtResumeProcess"
+      val script = "\$ErrorActionPreference='SilentlyContinue'; " +
+        "Add-Type -Namespace WwRunner -Name Freeze -MemberDefinition '[DllImport(\"ntdll.dll\")] public static extern int $act(IntPtr h);'; " +
+        "\$done = @{}; foreach (\$look in 1..2) { \$all = Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId; " +
+        "\$tree = @(${roots.join(",")}); \$i = 0; while (\$i -lt \$tree.Count) { foreach (\$c in \$all) { if (\$c.ParentProcessId -eq \$tree[\$i] -and \$tree -notcontains \$c.ProcessId) { \$tree += \$c.ProcessId } }; \$i++ }; " +
+        "foreach (\$id in \$tree) { if (-not \$done.ContainsKey(\$id)) { \$done[\$id] = 1; \$p = \$null; \$p = [Diagnostics.Process]::GetProcessById(\$id); if (\$p) { [void][WwRunner.Freeze]::$act(\$p.Handle) } } } }"
+      Process.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], timeout = 60.seconds)
+    } else {
+      val done : Set<int> = setOf()
+      for (look in 0..<(on ? 2 : 1)) {
+        val parents : Map<int, int> = {:}
+        for (d in FilePath("/proc").list()) {
+          val id = d.name.toIntOrNull() ?: continue
+          try {
+            val stat = FilePath(d, "stat").readText()
+            val after = stat.substringAfterLast(")").trim().split(" ")
+            if (after.size > 1) { parents[id] = after[1].toIntOrNull() ?: 0 }
+          } catch (e : IOException) { }
+        }
+        val tree : List<int> = roots.toList()
+        var i = 0
+        while (i < tree.size) {
+          for ((id, parent) in parents) { if (parent == tree[i] and id !in tree) { tree.add(id) } }
+          i += 1
+        }
+        val fresh = tree.filter { it !in done }
+        for (id in fresh) { done.add(id) }
+        if (fresh.isNotEmpty()) { Process.run(["kill", on ? "-STOP" : "-CONT"] + fresh.map { "$it" }, timeout = 30.seconds) }
+      }
+    }
+  } catch (e : Exception) {
+    tell("${on ? "PAUSE" : "RESUME"} not done in full: ${e.message}")
+  }
+}
