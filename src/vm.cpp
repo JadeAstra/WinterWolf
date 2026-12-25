@@ -9831,7 +9831,7 @@ int64_t VM::runRegions(const FunctionProto& f, const FunctionProto::NativeRegion
         }
     if (twin == nullptr) return native::runRegion(region.code, base);
     // (WW_SSA_STATS: how many ran by both, compared, and in turn, said as the program ends.)
-    static std::atomic<uint64_t> compared{0}, inTurn{0}, stopped{0}, atOnce{0};
+    static std::atomic<uint64_t> compared{0}, inTurn{0}, stopped{0}, atOnce{0}, wentOn{0}, elsewhere{0};
     static const bool told = [] {
         if (std::getenv("WW_SSA_STATS") != nullptr)
             std::atexit([] {
@@ -9840,9 +9840,10 @@ int64_t VM::runRegions(const FunctionProto& f, const FunctionProto::NativeRegion
                 const bool toFile = std::string(asked) != "1";
                 std::FILE* to = toFile ? std::fopen(asked, "a") : stderr;
                 if (to == nullptr) return;
-                std::fprintf(to, "ssa: %llu runs by both tiers compared, %llu by each in turn, %llu not compared (the VM asked native code to stop), %llu left by the SSA tier at once\n",
+                std::fprintf(to, "ssa: %llu runs by both tiers compared, %llu by each in turn, %llu not compared (the VM asked native code to stop), %llu left by the SSA tier at once, %llu gone on with by the first tier from the loop's start, %llu left by a check of its own in a round\n",
                              static_cast<unsigned long long>(compared.load()), static_cast<unsigned long long>(inTurn.load()), static_cast<unsigned long long>(stopped.load()),
-                             static_cast<unsigned long long>(atOnce.load()));
+                             static_cast<unsigned long long>(atOnce.load()), static_cast<unsigned long long>(wentOn.load()),
+                             static_cast<unsigned long long>(elsewhere.load()));
                 if (toFile) std::fclose(to);
             });
         return true;
@@ -9880,15 +9881,41 @@ int64_t VM::runRegions(const FunctionProto& f, const FunctionProto::NativeRegion
         atOnce.fetch_add(1, std::memory_order_relaxed);
         return out;
     }
+    // (The SSA tier back where it came in, some rounds done: such a check made each time round as the loop begins, a row's items
+    // looked at once for all, where the first tier goes on to the item that is not there. The VM goes on from either to the same
+    // end. So the first tier's code goes on from the frame the SSA tier left, and is to leave where it did by itself, with the
+    // same in its slots: the rounds the SSA tier did are compared so, and the frame and context put back as it left them. 0.10.00007.)
+    int64_t left = out;
+    std::vector<uint8_t> leftSlots;
+    if (static_cast<uint32_t>(out) == at && static_cast<uint32_t>(first) != at) {
+        leftSlots.resize(bytes);
+        std::vector<uint8_t> contextLeft(sizeof context);
+        std::memcpy(leftSlots.data(), base, bytes);
+        std::memcpy(contextLeft.data(), &context, sizeof context);
+        std::memcpy(&context, contextBefore.data(), sizeof context);
+        left = native::runRegion(twin->code, base);
+        std::memcpy(&context, contextLeft.data(), sizeof context);
+        if (attention_.load(std::memory_order_relaxed)) {
+            std::memcpy(base, leftSlots.data(), bytes);
+            stopped.fetch_add(1, std::memory_order_relaxed);
+            return out;
+        }
+        wentOn.fetch_add(1, std::memory_order_relaxed);
+    } else if (static_cast<uint32_t>(out) != static_cast<uint32_t>(first) && (static_cast<uint64_t>(out) >> 48 & (1 | uint64_t{1} << (native::kOutAgain - 48))) != 0) {
+        // (And one in the middle of a round, where the first tier's code has no way in: a step that could not do its instruction,
+        // left to the VM. Nothing to compare with. A way out with no such step is one the first tier takes too.)
+        elsewhere.fetch_add(1, std::memory_order_relaxed);
+        return out;
+    }
     // (A callee's return marked in its way out, part 6, and a call's miss as another class's, part 7.3: the SSA tier's
     // marks alone, the first tier's code has none.)
     const int64_t marked = (int64_t{1} << native::kOutReturns) | (int64_t{1} << native::kOutClassMiss) | (int64_t{1} << native::kOutAgain);
-    if ((out & ~marked) != (first & ~marked)) {
+    if ((left & ~marked) != (first & ~marked)) {
         wrong = "the first tier left at " + std::to_string(static_cast<uint32_t>(first)) + " top " + std::to_string((static_cast<uint64_t>(first) >> 32) & 0xFFFF) +
-                ", the SSA tier at " + std::to_string(static_cast<uint32_t>(out)) + " top " + std::to_string((static_cast<uint64_t>(out) >> 32) & 0xFFFF);
+                ", the SSA tier at " + std::to_string(static_cast<uint32_t>(left)) + " top " + std::to_string((static_cast<uint64_t>(left) >> 32) & 0xFFFF) + (leftSlots.empty() ? "" : " (the first tier on from where it left, its loop's start)");
     } else {
-        const int top = static_cast<int>((static_cast<uint64_t>(out) >> 32) & 0xFFFF);
-        const uint32_t to = static_cast<uint32_t>(out);
+        const int top = static_cast<int>((static_cast<uint64_t>(left) >> 32) & 0xFFFF);
+        const uint32_t to = static_cast<uint32_t>(left);
         for (int s = 0; s < top && s < contextSlot && wrong.empty(); s++) {
             if (!f.slotLiveAt(to, s)) continue;
             const uint8_t* a = firstSlots.data() + static_cast<size_t>(s) * sizeof(Value);
@@ -9919,6 +9946,7 @@ int64_t VM::runRegions(const FunctionProto& f, const FunctionProto::NativeRegion
         std::fflush(stderr);
         std::abort();
     }
+    if (!leftSlots.empty()) std::memcpy(base, leftSlots.data(), bytes);
     return out;
 }
 

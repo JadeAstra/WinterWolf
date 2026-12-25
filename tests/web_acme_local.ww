@@ -45,6 +45,9 @@ class FakeCa {
   var termsUrl : string? = "https://ca.test/terms"
   // The certificate (its ARI id) whose renewal window is open now.
   var renewFor : string? = null
+  // Called as it is asked when to renew, and for an order, before it answers.
+  var atRenewal : (() -> unit)? = null
+  var atOrder : (() -> unit)? = null
   var refused = 0
   var posts = 0
   val nonces : Set<string> = Set<string>()
@@ -137,6 +140,8 @@ class FakeCa {
       }
       "order" -> {
         if (id != null) { return json(orderJson(id!!)) }
+        val before = atOrder
+        if (before != null) { before!!() }
         if (rateLimited) {
           return problem(429, "rateLimited", "too many certificates (5) already issued for this exact set of identifiers in the last 168h0m0s", 3600)
         }
@@ -265,6 +270,8 @@ class FakeCa {
   }
 
   fun renewal(id : string) : HttpResponse {
+    val before = atRenewal
+    if (before != null) { before!!() }
     val now = Instant.now()
     val r = id == renewFor ? HttpResponse.json({"suggestedWindow": {"start": "${now - 2.hours}", "end": "${now - 1.hours}"}})
                      : HttpResponse.json({"suggestedWindow": {"start": "${now + 30.days}", "end": "${now + 31.days}"},
@@ -428,6 +435,43 @@ println("a new connection:", fresh.peerCertificates[0].serialNumber == second.se
 // expect: a new connection: true
 fresh.close()
 again.stop()
+
+// ---- Stopped in the middle of something ----
+// Nothing begins and nothing is told once it is stopped (0.10.00007: an error of a renewal begun just before was told after the
+// program had ended its CA). Here the CA stops it, as it is asked: first when to renew the saved one, which it answers with "now".
+val orders = ca.orders.size
+var asked = 0
+var told = 0
+var stopping : AcmeRenewal? = null
+fun renewalToStop() : AcmeRenewal => AcmeRenewal(acme, ["site.test"], alpn, folder, onError = { e -> told += 1 }) { id ->
+  ca.renewFor = AcmeClient.certificateId(id.certificates[0])
+}
+ca.atRenewal = {
+  asked += 1
+  stopping!!.stop()
+}
+stopping = renewalToStop()
+stopping!!.start()
+Thread.sleep(2.seconds)
+println("stopped as it asks when:", asked, "asked,", ca.orders.size - orders, "ordered,", told, "told")
+// expect: stopped as it asks when: 1 asked, 0 ordered, 0 told
+ca.atRenewal = null
+// Then as it orders, which the CA refuses.
+asked = 0
+ca.rateLimited = true
+ca.atOrder = {
+  asked += 1
+  stopping!!.stop()
+}
+stopping = renewalToStop()
+stopping!!.start()
+val until = Instant.now() + 60.seconds
+while (asked == 0 and Instant.now() < until) { Thread.sleep(50.milliseconds) }
+Thread.sleep(1.seconds)
+println("stopped as it orders:", asked, "asked,", told, "told")
+// expect: stopped as it orders: 1 asked, 0 told
+ca.atOrder = null
+ca.rateLimited = false
 
 top.deleteRecursively()
 secure.stop()

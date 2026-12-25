@@ -18,20 +18,32 @@ val home = Program.environment["HOME"] ?: "."
 val found = Process.run("find", "$home/pebble", "-type", "f", "-name", "pebble", timeout = 10.seconds).output.lines().filter { it.trim() != "" }
 if (found.isEmpty()) { throw IllegalStateException("no pebble under $home/pebble: tools/acme/pebble-setup.sh puts it there") }
 
+// A port for Pebble, which wants a number. Not one the system gives out (from 32768 on), which any program beside this one may be
+// given before Pebble has it; the servers here take theirs at once and keep them (2026-12-25: beside other copies of this test one
+// found its port taken, once in 213).
 fun freePort() : int {
-  val s = ServerSocket(0, bindAddress = "127.0.0.1")
-  val p = s.localPort
-  s.close()
-  return p
+  while (true) {
+    val p = Math.randomInt(20000, 32000)
+    try {
+      ServerSocket(p, bindAddress = "127.0.0.1").close()
+      return p
+    } catch (e : IOException) { }
+  }
 }
 
 // ---- The names Pebble looks up ----
 val dnsLock = Lock()
 val txt : Map<string, List<string>> = {:}
 // Over UDP and TCP (where an answer is too long, or a resolver tries again), on one port.
-val dnsPort = freePort()
-val dnsTcp = ServerSocket(dnsPort, bindAddress = "127.0.0.1")
-val dnsSocket = DatagramSocket(dnsPort, "127.0.0.1")
+fun dnsServers() : Pair<ServerSocket, DatagramSocket> throws IOException {
+  while (true) {
+    val tcp = ServerSocket(0, bindAddress = "127.0.0.1")
+    try {
+      return Pair(tcp, DatagramSocket(tcp.localPort, "127.0.0.1"))
+    } catch (e : IOException) { tcp.close() }
+  }
+}
+val (dnsTcp, dnsSocket) = dnsServers()
 val dnsErrors : List<string> = []
 dnsSocket.readTimeout = 200.milliseconds
 var dnsRunning = true
@@ -111,6 +123,16 @@ val dnsTcpThread = thread(daemon = true) {
   }
 }
 
+// ---- The program's servers ----
+val router = HttpRouter().get("/") { r -> HttpResponse.text("hello") }
+val plain = HttpServer(0, router, bindAddress = "127.0.0.1").start()
+val ownKey = P256PrivateKey.generate()
+var live = TlsServerOptions(TlsIdentity(ownKey, [Certificate.make(ownKey, "", ["site.test"], validFor = 1.days)]), alpn = ["http/1.1"])
+val alpn = AcmeChallenge.tlsAlpn()
+val secure = HttpServer(0, router, tls = alpn.serving { live }, bindAddress = "127.0.0.1").start()
+val httpPort = plain.port
+val tlsPort = secure.port
+
 // ---- Pebble ----
 val work = FilePath.createTempDirectory("pebble")
 val tlsCaKey = P256PrivateKey.generate()
@@ -119,47 +141,49 @@ val tlsKey = P256PrivateKey.generate()
 val tlsCert = Certificate.make(tlsKey, "", ["localhost", "127.0.0.1"], validFor = 1.days, issuer = tlsCa, issuerKey = tlsCaKey)
 FilePath(work, "cert.pem").writeText(tlsCert.toPem())
 FilePath(work, "key.pem").writeText(PrivateKeys.toPem(tlsKey))
-val acmePort = freePort()
-val managePort = freePort()
-val httpPort = freePort()
-val tlsPort = freePort()
-val config = {"pebble": {
-  "listenAddress": "127.0.0.1:$acmePort", "managementListenAddress": "127.0.0.1:$managePort",
-  "certificate": FilePath(work, "cert.pem").text, "privateKey": FilePath(work, "key.pem").text,
-  "httpPort": httpPort, "tlsPort": tlsPort, "ocspResponderURL": "", "externalAccountBindingRequired": false,
-  "domainBlocklist": ["blocked.test"], "retryAfter": {"authz": 1, "order": 1}, "keyAlgorithm": "ecdsa",
-  "profiles": {"default": {"description": "90 days", "validityPeriod": 7776000},
-               "shortlived": {"description": "6 days", "validityPeriod": 518400},
-               "brief": {"description": "40 seconds", "validityPeriod": 40}}}}
-FilePath(work, "pebble.json").writeText(Json.write(config))
-val pebble = Process(found[0], "-config", FilePath(work, "pebble.json").text, "-dnsserver", "127.0.0.1:${dnsSocket.localPort}", "-strict",
-                     directory = work, environment = {"PEBBLE_VA_NOSLEEP": "1", "PEBBLE_WFE_NONCEREJECT": "10", "PEBBLE_AUTHZREUSE": "0"},
-                     output = FilePath(work, "pebble.log"), error = Stream.toOutput)
+// Pebble at `acmePort`, its management at `managePort`.
+fun startPebble(acmePort : int, managePort : int) : Process throws IOException {
+  val config = {"pebble": {
+    "listenAddress": "127.0.0.1:$acmePort", "managementListenAddress": "127.0.0.1:$managePort",
+    "certificate": FilePath(work, "cert.pem").text, "privateKey": FilePath(work, "key.pem").text,
+    "httpPort": httpPort, "tlsPort": tlsPort, "ocspResponderURL": "", "externalAccountBindingRequired": false,
+    "domainBlocklist": ["blocked.test"], "retryAfter": {"authz": 1, "order": 1}, "keyAlgorithm": "ecdsa",
+    "profiles": {"default": {"description": "90 days", "validityPeriod": 7776000},
+                 "shortlived": {"description": "6 days", "validityPeriod": 518400},
+                 "brief": {"description": "40 seconds", "validityPeriod": 40}}}}
+  FilePath(work, "pebble.json").writeText(Json.write(config))
+  return Process(found[0], "-config", FilePath(work, "pebble.json").text, "-dnsserver", "127.0.0.1:${dnsSocket.localPort}", "-strict",
+                 directory = work, environment = {"PEBBLE_VA_NOSLEEP": "1", "PEBBLE_WFE_NONCEREJECT": "10", "PEBBLE_AUTHZREUSE": "0"},
+                 output = FilePath(work, "pebble.log"), error = Stream.toOutput)
+}
 val toPebble = TrustStore([tlsCa])
-val directory = "https://127.0.0.1:$acmePort/dir"
 val manage = HttpClient(timeout = 10.seconds, trust = toPebble)
-var up = false
+var acmePort = freePort()
+var managePort = freePort()
+var pebble = startPebble(acmePort, managePort)
+// Pebble's root, new at each start: what its certificates are checked up to.
+var root : string? = null
 for (i in 0..<100) {
   try {
-    if (manage.get(directory).isSuccess) {
-      up = true
+    val asked = manage.get("https://127.0.0.1:$managePort/roots/0")
+    if (asked.isSuccess and manage.get("https://127.0.0.1:$acmePort/dir").isSuccess) {
+      root = asked.text
       break
     }
   } catch (e : IOException) {
   }
+  // (Ended at once where another program had a port of its own meanwhile: begun again at others.)
+  if (!pebble.isAlive and FilePath(work, "pebble.log").readText().contains("address already in use")) {
+    acmePort = freePort()
+    managePort = freePort()
+    pebble = startPebble(acmePort, managePort)
+  }
   Thread.sleep(100.milliseconds)
 }
-if (!up) { throw IllegalStateException("Pebble did not start: ${FilePath(work, "pebble.log").readText()}") }
-// Pebble's root, new at each start: what its certificates are checked up to.
-val roots = TrustStore.fromPem(manage.get("https://127.0.0.1:$managePort/roots/0").text)
+if (root == null) { throw IllegalStateException("Pebble did not start: ${FilePath(work, "pebble.log").readText()}") }
+val directory = "https://127.0.0.1:$acmePort/dir"
+val roots = TrustStore.fromPem(root!!)
 
-// ---- The program's servers ----
-val router = HttpRouter().get("/") { r -> HttpResponse.text("hello") }
-val plain = HttpServer(httpPort, router, bindAddress = "127.0.0.1").start()
-val ownKey = P256PrivateKey.generate()
-var live = TlsServerOptions(TlsIdentity(ownKey, [Certificate.make(ownKey, "", ["site.test"], validFor = 1.days)]), alpn = ["http/1.1"])
-val alpn = AcmeChallenge.tlsAlpn()
-val secure = HttpServer(tlsPort, router, tls = alpn.serving { live }, bindAddress = "127.0.0.1").start()
 val http = AcmeChallenge.http(router)
 val dns = AcmeChallenge.dns({ name, value -> dnsLock.useKey {
   if (txt[name] == null) { txt[name] = [] }

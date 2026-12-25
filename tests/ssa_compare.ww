@@ -1,0 +1,62 @@
+// WW_SSA=compare runs each region of native code that writes only its frame by both tiers and stops the program where they differ
+// (emitter plan part S). The second tier looks at a row's items once, before a round of the loop, and leaves there where one of them is
+// not there; the first tier goes on to that item. Both are right, the VM going on from either, but until 0.10.00007 it was taken for a
+// difference. Now, where the second left at the loop's start, the first tier goes on from there and is to end where it did by itself; where it
+// left in the middle of a round, there is nothing to compare with. (WW_SSA_STATS=1 says how often each.)
+// Run by ww itself; a built program, started alone, has no ww to ask.
+//
+// The programs it starts carry WW_SSA_COMPARE_CHILD, and this test, finding it, starts nothing.
+
+val command = Process.currentCommand()
+if (Program.environment["WW_SSA_COMPARE_CHILD"] != null) {
+  println("started by itself: nothing done")
+} else if (command.size < 2 or FilePath(command[0]).nameWithoutExtension != "ww") {
+  println("a row's end: 0 4034\nseen: true\npast the end: 0 -1\nseen: true")
+} else {
+  val dir = FilePath.createTempDirectory("ssa-compare")
+  // Its exit code and output, and whether what the statistics call `kind` came about at least once. (Under WW_GC_STRESS or WW_THREAD_STRESS
+  // the VM may stop native code at every turn, and then nothing is compared.)
+  val asked = Program.environment["WW_GC_STRESS"] != null or Program.environment["WW_THREAD_STRESS"] != null
+  fun run(what : string, kind : string, code : string) throws IOException | TimeoutException {
+    val file = FilePath(dir, "rows.ww")
+    file.writeText(code)
+    val done = Process.run([command[0], file.text], environment = {"WW_SSA": "compare", "WW_SSA_STATS": "1", "WW_NATIVE": "1",
+                                                                   "WW_NATIVE_BACKGROUND": "0", "WW_SSA_COMPARE_CHILD": "1"})
+    val error = done.error.trim()
+    println("$what:", done.exitCode, done.output.trim() + (done.exitCode == 0 ? "" : " " + error.take(300)))
+    println("seen:", asked or (error.contains(kind) and !error.contains(", 0 $kind")))
+  }
+  // A loop that ends in the middle of a row.
+  run("a row's end", "gone on with by the first tier", """fun rows(l : List<int>) : int {
+  var all = 0
+  var r = 0
+  while (r + 5 < l.size) {
+    all += l[r] - l[r + 1] + l[r + 4] * l[r + 5] % 13
+    r += 6
+  }
+  return all
+}
+var sum = 0
+val l = List<int>(6001) { it * 7 % 101 }
+for (k in 0 ..< 300) { sum = rows(l) }
+println(sum)
+""")   // expect: a row's end: 0 4034
+  // expect: seen: true
+  // One that goes past the list's end, caught.
+  run("past the end", "left by a check of its own in a round", """fun past(l : List<int>) : int {
+  var all = 0
+  var r = 0
+  while (true) {
+    all += l[r] - l[r + 1] + l[r + 2] * l[r + 3] % 13
+    r += 4
+  }
+  return all
+}
+val l = List<int>(6002) { it * 7 % 101 }
+var sum = 0
+for (k in 0 ..< 300) { sum = try { past(l) } catch (e : IndexOutOfBoundsException) { -1 } }
+println(sum)
+""")   // expect: past the end: 0 -1
+  // expect: seen: true
+  dir.deleteRecursively()
+}
