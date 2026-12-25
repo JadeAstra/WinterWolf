@@ -3239,6 +3239,8 @@ private:
         }
         if (expr.kind != ExprKind::Name || kindName(expr) != nullptr || isKnownName(static_cast<const NameExpr&>(expr).name)) return compileExpr(expr);
         const std::string& name = static_cast<const NameExpr&>(expr).name;
+        if (classSide() == ClassSide::Instance && directThis() && class_->hasSuper && session_.checker != nullptr && session_.checker->readsInnermostReceiver(expr))
+            return compileExpr(expr);  // (one the class inherits: emitGet's)
         line_ = expr.line;
         int toEnd = -1;
         if (mayBeMemberHere()) {
@@ -3436,6 +3438,19 @@ private:
                     emitImplicit(Op::GetImplicit, name);  // in a function inside the method
                 }
                 return;
+            }
+            // A public field or property the class has from one above it, the object the code runs on directly, as the checker found: read from
+            // it, as `this.name` (0.10.00006: GET_IMPLICIT looked for it as the program ran, and native code left it to the VM: NativeCanvas.use,
+            // before each thing drawn). (Not a type's name: the one a result is checked by is asked for
+            // at the place of the expression after the `=>`.) WW_INHERITED_BY_NAME=1: as before.
+            if (!typeName_ && side == ClassSide::Instance && class_->hasSuper && directThis() && class_->statics.count(name) == 0 && session_.checker != nullptr &&
+                session_.checker->readsInnermostReceiver(at)) {
+                static const bool byName = std::getenv("WW_INHERITED_BY_NAME") != nullptr;
+                if (!byName) {
+                    emitThisValue();
+                    emit(Op::GetOwn, stringConstant(name));
+                    return;
+                }
             }
             if (class_->statics.count(name) != 0) {
                 // An inherited member, or one of a lambda's receiver, comes before a static.

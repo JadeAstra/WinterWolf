@@ -338,12 +338,21 @@ struct ObjClass;
 struct KeyMethods {
     virtual bool hashOf(const ObjClass* cls, const Value& v, size_t& out) = 0;
     virtual bool equalOf(const ObjClass* cls, const Value& a, const Value& b, bool& out) = 0;
+    virtual bool ownKeysOf(const ObjClass* cls) = 0;  // whether it has an == or a hashCode of its own
     [[noreturn]] virtual void refuseKey(const Value& key) = 0;
 
 protected:
     ~KeyMethods() = default;
 };
 extern thread_local KeyMethods* keyMethods;
+// Whether comparing and hashing the value runs no WinterWolf code and looks at no object that may be another core's or change (0.10.00006, native
+// code's `p == q` of two Pairs, `p in list`, `set.remove(p)`): a number, a string, null, an object that is only itself, or a value whose class
+// has no == nor hashCode of its own, each of its fields such.
+bool plainKey(const Value& v, int depth = 0);
+// Whether two such values are equal, as == tells.
+bool plainSame(const Value& a, const Value& b);
+// Whether two values are the same as a key is, in one walk: 1 or 0, or -1 where one may have an == of its own (plainKey of both, then plainSame).
+int plainCompare(const Value& a, const Value& b);
 
 // How many characters (Unicode code points) a piece of UTF-8 text holds.
 size_t countCharacters(std::string_view s);
@@ -644,6 +653,9 @@ public:
     // == of its own (the VM's lookup then). The key itself one that has none (a number, a string).
     int findPlain(const Value& key, const Value*& out) const;
     void addNew(const Value& key, const Value& value, uint32_t hash);
+    // Makes this empty map hold what `from` does, as it holds it: the entries and the index copied whole, no
+    // key hashed nor compared again (Set(set), 0.10.00006). The entries taken out are left behind.
+    void copyFrom(const ValueMap& from);
 
     // Includes removed entries (live == false); iterate by index and skip those.
     const std::vector<Entry>& entries() const { return entries_; }
@@ -1059,6 +1071,9 @@ const SandboxEntry* sandboxEntryOf(const std::string& name);
 // The names of the statics of built-in classes marked leaf (ObjNative::leaf, 0.9.50277): a function's region may start at a call of
 // one on a global (regions.cpp's functionHeadOf, made before the program runs, which knows no global's value).
 inline constexpr const char* kLeafStaticNames[] = {"width", "charWidth"};
+// And of Math's functions of floats with an ofFloat or ofFloats of their own (below), for the same.
+inline constexpr const char* kFloatMathNames[] = {"sqrt", "sin", "cos", "tan", "ln", "exp", "log10", "log2", "asin", "acos", "atan", "sinh", "cosh", "tanh",
+                                                  "asinh", "acosh", "atanh", "expm1", "log1p", "pow", "atan2", "hypot", "erf", "erfc", "cbrt"};
 
 struct ObjNative final : Obj {
     const std::string name;

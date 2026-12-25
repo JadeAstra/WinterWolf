@@ -1274,6 +1274,9 @@ void* take(size_t size) {
     Pool& p = ownPool();
     if (FreeBlock* block = p.free[k]) {
         p.free[k] = block->next;
+        // (The next to be handed out brought near: the blocks a collection gave back lie anywhere, and reading its link was a miss each
+        // time, a fifth of a program that makes many small sets. 0.10.00006.)
+        __builtin_prefetch(block->next, 1);
         p.given[k]--;
         return block;
     }
@@ -1410,6 +1413,77 @@ const Value* ValueMap::find(const Value& key, uint32_t hash) const {
     return &entries_[slots_[static_cast<size_t>(at)] - 1].value;
 }
 
+static bool plainBytes(const ObjClass* cls, const uint8_t* bytes, int depth) {
+    if (depth > 6 || keyMethods == nullptr || cls->unstableKey || (cls->ownKeys == 1 ? false : keyMethods->ownKeysOf(cls))) return false;
+    const ValueLayout* const layout = cls->layout.load(std::memory_order_acquire);
+    if (layout == nullptr) return false;
+    for (const ValueField& field : layout->fields) {
+        const uint8_t* const p = bytes + field.offset;
+        if (field.kind == ValueField::Object ? !plainKey(objectAt(p), depth + 1)
+            : field.kind == ValueField::Any  ? !plainKey(valueAt(p), depth + 1)
+                                             : field.kind == ValueField::Nested && !plainBytes(field.cls, p, depth + 1))
+            return false;
+    }
+    return true;
+}
+
+bool plainKey(const Value& v, int depth) {
+    const ObjClass* cls = nullptr;
+    const uint8_t* bytes = nullptr;
+    switch (v.kind) {
+        case ValueKind::Undefined:
+        case ValueKind::EnumName: return false;
+        case ValueKind::Obj:
+            if (v.as.obj->type == ObjType::String) return true;
+            if (v.as.obj->type == ObjType::Instance) {
+                const ObjClass* const of = asInstance(v)->cls;
+                return !of->isData && keyMethods != nullptr && (of->ownKeys == 1 || !keyMethods->ownKeysOf(of));
+            }
+            return v.as.obj->type == ObjType::Value && readableHere(v) && valueForm(v, cls, bytes) && plainBytes(cls, bytes, depth);
+        case ValueKind::Ref:
+            if (v.as.obj == nullptr || !readableHere(v)) return false;
+            [[fallthrough]];
+        case ValueKind::Small: return valueForm(v, cls, bytes) && plainBytes(cls, bytes, depth);
+        default: return true;
+    }
+}
+
+bool plainSame(const Value& a, const Value& b) {
+    const ObjClass *ca = nullptr, *cb = nullptr;
+    const uint8_t *pa = nullptr, *pb = nullptr;
+    const bool x = valueForm(a, ca, pa), y = valueForm(b, cb, pb);
+    if (!x && !y) return valuesEqual(a, b);
+    return x && y && ca == cb && valueBytesEqual(*ca->layout.load(std::memory_order_acquire), pa, pb, 0);
+}
+
+int plainCompare(const Value& a, const Value& b) {
+    const ObjClass *ca = nullptr, *cb = nullptr;
+    const uint8_t *pa = nullptr, *pb = nullptr;
+    const auto here = [](const Value& v) { return v.kind == ValueKind::Small || (v.as.obj != nullptr && readableHere(v)); };
+    // (Of one type with no == of its own, whose fields are numbers: told here, field by field. Anything else met, all the way round.)
+    if (mayOwnKeys(a) && mayOwnKeys(b) && here(a) && here(b) && valueForm(a, ca, pa) && valueForm(b, cb, pb) && ca == cb && ca->ownKeys == 1 && !ca->unstableKey) {
+        bool told = true;
+        for (const ValueField& field : ca->layout.load(std::memory_order_acquire)->fields) {
+            const uint8_t* const p = pa + field.offset;
+            const uint8_t* const q = pb + field.offset;
+            if (field.kind == ValueField::Any && p[0] == static_cast<uint8_t>(ValueKind::Int) && q[0] == p[0]) {
+                if (valueAt(p).as.i != valueAt(q).as.i) return 0;
+            } else if (field.kind == ValueField::Int) {
+                if (std::memcmp(p, q, 8) != 0) return 0;
+            } else if (field.kind == ValueField::Float) {
+                if (!(floatAt(p) == floatAt(q))) return 0;
+            } else if (field.kind == ValueField::Bool) {
+                if (*p != *q) return 0;
+            } else {
+                told = false;
+                break;
+            }
+        }
+        if (told) return 1;
+    }
+    return !plainKey(a) || !plainKey(b) ? -1 : plainSame(a, b) ? 1 : 0;
+}
+
 int ValueMap::findPlain(const Value& key, const Value*& out) const {
     if (live_ == 0) return 0;
     const uint32_t hash = hashOf(key);
@@ -1419,7 +1493,7 @@ int ValueMap::findPlain(const Value& key, const Value*& out) const {
         if (slot == 0) return 0;
         if (slot == kGone || entries_[slot - 1].hash != hash) continue;
         const Value& stored = entries_[slot - 1].key;
-        if (mayOwnKeys(stored)) return -1;
+        if (mayOwnKeys(stored) && !plainKey(stored)) return -1;  // (a Pair, say, compared field by field: 0.10.00006)
         if (keysEqual(stored, key, 0)) {
             out = &entries_[slot - 1].value;
             return 1;
@@ -1465,6 +1539,26 @@ void ValueMap::addNew(const Value& key, const Value& value, uint32_t hash) {
     if (slots_[at] == 0) used_++;
     slots_[at] = static_cast<uint32_t>(entries_.size());
     live_++;
+    version_++;
+}
+
+void ValueMap::copyFrom(const ValueMap& from) {
+    if (from.live_ == 0) return;
+    std::vector<Entry> entries;
+    entries.reserve(from.slots_.size() * 3 / 4);  // (room as addNew makes it: a few more need no more memory)
+    std::vector<uint32_t> slots;
+    if (from.entries_.size() == from.live_ && from.used_ == from.live_) {
+        entries.insert(entries.end(), from.entries_.begin(), from.entries_.end());
+        slots = from.slots_;
+    } else {
+        for (const Entry& e : from.entries_)
+            if (e.live) entries.push_back(e);
+        slots = indexFor(entries, from.slots_.size(), from.shift_);
+    }
+    entries_ = std::move(entries);
+    slots_ = std::move(slots);
+    live_ = used_ = from.live_;
+    shift_ = from.shift_;
     version_++;
 }
 

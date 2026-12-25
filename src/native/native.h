@@ -506,6 +506,12 @@ struct NativeStaticCall {
     // argc parts; 3 and 4 a slice of the string in slot `receiver` by the ints x[0] and x[1], the end left out (3, `..<`) or in (4, `..`),
     // as RANGE right before an index makes it; 5 the character of the string in slot `receiver` at the int x[0]. 6 the code of the char in slot `receiver`. Anything but strings, numbers, bools, characters and null among them: the VM's.
     uint8_t textOp = 0;
+    // Or a number worked out as the VM does, whether each is an int or a float (0.10.00006): '+', '-', '*' and '/' of x[0] and x[1], 'n'
+    // x[0] negated, 'a' without its sign.
+    char numberOp = 0;
+    // Or what a list or a set is asked of a value (0.10.00006, VM::valueOpForRegion): 'c', 'i', 'r', 'R', 'A',
+    // and std's 'u' union, 't' toSet, 'n' intersect, 's' subtract, 'C' containsAll of a set (the call's type arguments in slot x[1]); beside `builtin`.
+    char valueOp = 0;
     // The arguments the slots after the receiver's (0.9.50371: INVOKE, a call of more than R_INVOKE holds, Frostfang's marksDraw of 13).
     bool stack = false;
 };
@@ -631,6 +637,8 @@ struct alignas(64) CallInfo {
     // For a parameter of a value type kept in the value itself (0.9.50277: colors_values's `blend(over : Rgba, ..)`): the
     // type's number (ObjClass::smallId) its argument's slot must hold, its kind Small; 0 for none. (Read as `classes`.)
     uint32_t smalls[kNativeCallArgs] = {};
+    // Its class, for one that came in a box all the same (0.10.00006: Canvas.color's `value`, of a list of colours made one by one).
+    const void* smallOf[kNativeCallArgs] = {};
     // For a parameter of a value type kept in a box or a place (0.9.50277: owned_calls's `keep(b : Box)`, given `Box(i, i + 1)`
     // made in a frame's place): bit k set where `classes[k]` is such a type's class, its argument a Ref, none deep, to a frame's
     // place of the class, or a box of it (no instance, which the check of a class's asks for); anything else the VM's call.

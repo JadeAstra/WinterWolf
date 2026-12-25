@@ -684,6 +684,7 @@ COLD(GetOwn) {
             DONE();
         }
         if (const Value* getter = box->cls->getters.find(name)) {
+            if (caches != nullptr) noteGetter(*frame->closure->proto, static_cast<uint16_t>(cache), caches, box->cls);
             SAVE_IP();
             callClosure(asClosure(*getter), 0);
             LOAD_FRAME();
@@ -697,6 +698,14 @@ COLD(GetOwn) {
             if (caches != nullptr && at->as.i <= 0xFFFF)
                 caches[cache].store(static_cast<uint64_t>(cls->shape) << 32 | static_cast<uint64_t>(at->as.i) << 16,
                                     std::memory_order_relaxed);
+            DONE();
+        }
+        // (Its getter called here too, and noted, 0.10.00006: `color.argb` before each thing drawn, through getProperty before.)
+        if (const Value* getter = cls->getters.find(name)) {
+            if (caches != nullptr) noteGetter(*frame->closure->proto, static_cast<uint16_t>(cache), caches, cls);
+            SAVE_IP();
+            callClosure(asClosure(*getter), 0);
+            LOAD_FRAME();
             DONE();
         }
     } else if (obj.isRef()) {
@@ -714,6 +723,7 @@ COLD(GetOwn) {
             DONE();
         }
         if (const Value* getter = refClass(obj)->getters.find(name)) {
+            if (caches != nullptr) noteGetter(*frame->closure->proto, static_cast<uint16_t>(cache), caches, refClass(obj));
             SAVE_IP();
             callClosure(asClosure(*getter), 0);
             LOAD_FRAME();

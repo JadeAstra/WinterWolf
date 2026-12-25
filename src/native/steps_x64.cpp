@@ -323,12 +323,27 @@ void argClasses(Encoder& e, const CallInfo& c, int slow) {
             e.jump(E, local(fine));
         }
         if (c.smalls[k] != 0) {  // (a value kept in the value itself: kind Small, its type's number in the high 32 bits)
+            const int boxed = e.label();
             e.cmpByteImm(slotAt(c.x[k]), Lay::kKindSmall);
-            e.jump(NE, local(slow));
+            e.jump(NE, local(boxed));
             e.load(r8, slotAt(c.x[k]));
             e.shiftImm(Enc::Shr, r8, 32);
             e.aluImm(Enc::Cmp, r8, static_cast<int32_t>(c.smalls[k]));
             e.jump(NE, local(slow));
+            e.jump(local(fine));
+            e.bind(boxed);  // (or in a box of its class)
+            if (c.smallOf[k] == nullptr) {
+                e.jump(local(slow));
+            } else {
+                e.cmpByteImm(slotAt(c.x[k]), Lay::kKindObj);
+                e.jump(NE, local(slow));
+                e.load(r8, slotAt(c.x[k], 8));
+                e.cmpByteImm(at(r8, Lay::kObjType), Lay::kTypeValue);
+                e.jump(NE, local(slow));
+                e.movImm64(r9, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.smallOf[k])));
+                e.aluLoad(Enc::Cmp, r9, at(r8, Lay::kPlaceClass));
+                e.jump(NE, local(slow));
+            }
             e.bind(fine);
             continue;
         }
@@ -2411,6 +2426,26 @@ STEP(numf) {
     return true;
 }
 
+// Two slots of an int or a float each, one of them a float (steps.cpp's eitherf).
+STEP(eitherf) {
+    (void)p;
+    const int other = e.label(), done = e.label();
+    e.cmpByteImm(slotAt(st.slot), Lay::kKindFloat);
+    e.jump(NE, local(other));
+    e.cmpByteImm(slotAt(st.slot2), Lay::kKindFloat);
+    e.jump(E, local(done));
+    e.cmpByteImm(slotAt(st.slot2), Lay::kKindInt);
+    e.jump(NE, exit());
+    e.jump(local(done));
+    e.bind(other);
+    e.cmpByteImm(slotAt(st.slot), Lay::kKindInt);
+    e.jump(NE, exit());
+    e.cmpByteImm(slotAt(st.slot2), Lay::kKindFloat);
+    e.jump(NE, exit());
+    e.bind(done);
+    return true;
+}
+
 // ---- Lists looked at once (part 3: the hidx and hset steps) ----
 
 // The context's words for the list a step goes through (lists + 4 * ww_slot): its items' address
@@ -4166,17 +4201,37 @@ STEP(setpc) {
         e.cmpByteImm(slotAt(st.slot2), Lay::kKindNull);
         e.jump(E, local(fine));
     }
-    e.cmpByteImm(slotAt(st.slot2), Lay::kKindObj);
-    e.jump(NE, exit());
-    e.load(kScratch, slotAt(st.slot2, 8));
-    e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeInstance);
-    e.jump(NE, exit());
-    e.movImm64(kScratch2, st.ret & ~int64_t{1});
-    e.aluLoad(Enc::Cmp, kScratch2, at(kScratch, Lay::kInstClass));
-    e.jump(E, local(fine));
-    e.load(kScratch, at(kScratch, Lay::kInstClass));  // (or its parent's)
-    e.aluLoad(Enc::Cmp, kScratch2, at(kScratch, Lay::kClassSuper));
-    e.jump(NE, exit());
+    if (const int32_t small = static_cast<int32_t>(seen & 0xFFFF); small != 0) {  // (a value type's: kept in itself, or in a box)
+        const int boxed = e.label();
+        e.cmpByteImm(slotAt(st.slot2), Lay::kKindSmall);
+        e.jump(NE, local(boxed));
+        e.load(kScratch, slotAt(st.slot2));
+        e.shiftImm(Enc::Shr, kScratch, 32);
+        e.aluImm(Enc::Cmp, kScratch, small);
+        e.jump(NE, exit());
+        e.jump(local(fine));
+        e.bind(boxed);
+        e.cmpByteImm(slotAt(st.slot2), Lay::kKindObj);
+        e.jump(NE, exit());
+        e.load(kScratch, slotAt(st.slot2, 8));
+        e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeValue);
+        e.jump(NE, exit());
+        e.movImm64(kScratch2, st.ret & ~int64_t{1});
+        e.aluLoad(Enc::Cmp, kScratch2, at(kScratch, Lay::kPlaceClass));
+        e.jump(NE, exit());
+    } else {
+        e.cmpByteImm(slotAt(st.slot2), Lay::kKindObj);
+        e.jump(NE, exit());
+        e.load(kScratch, slotAt(st.slot2, 8));
+        e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeInstance);
+        e.jump(NE, exit());
+        e.movImm64(kScratch2, st.ret & ~int64_t{1});
+        e.aluLoad(Enc::Cmp, kScratch2, at(kScratch, Lay::kInstClass));
+        e.jump(E, local(fine));
+        e.load(kScratch, at(kScratch, Lay::kInstClass));  // (or its parent's)
+        e.aluLoad(Enc::Cmp, kScratch2, at(kScratch, Lay::kClassSuper));
+        e.jump(NE, exit());
+    }
     e.bind(fine);
     objectOf(e, st, Lay::kTypeInstance, exit());
     e.movImm64(kScratch2, static_cast<int64_t>(seen >> 32));
@@ -5178,7 +5233,7 @@ constexpr Family kFamilies[] = {
     {"chkle", chkle}, {"chklist", chklist}, {"chkshift", chkshift}, {"clsflag", clsflag}, {"clsis", clsis}, {"cmpstr", cmpstr}, {"cmpstrk", cmpstrk},
     {"copyslot", copyslot}, {"count", count}, {"ctxk", ctxk}, {"ctxlf", ctxlf}, {"ctxli", ctxli}, {"ctxsf", ctxsf}, {"ctxsi", ctxsi},
     {"cvtfi", cvtfi}, {"cvtif", cvtif}, {"deci", deci}, {"divf", divf}, {"divfk", divfk}, {"divfkr", divfkr}, {"divi", divi}, {"divik", divik},
-    {"dstb", dstb}, {"dstf", dstf}, {"dsti", dsti}, {"dstm", dstm}, {"dstn", dstn}, {"dstq", dstq}, {"dsts", dsts}, {"eqchk", eqchk}, {"eqff", eqff},
+    {"dstb", dstb}, {"dstf", dstf}, {"dsti", dsti}, {"dstm", dstm}, {"dstn", dstn}, {"dstq", dstq}, {"dsts", dsts}, {"eitherf", eitherf}, {"eqchk", eqchk}, {"eqff", eqff},
     {"eqfk", eqfk}, {"eqii", eqii}, {"eqik", eqik}, {"fitsv", fitsv}, {"floori", floori}, {"geff", geff}, {"gefk", gefk}, {"geii", geii},
     {"geik", geik}, {"getg", getg}, {"getpf", getpf}, {"getpi", getpi}, {"getpv", getpv}, {"getuv", getuv}, {"gtff", gtff}, {"gtfk", gtfk},
     {"gtii", gtii}, {"gtik", gtik}, {"hashstr", hashstr}, {"hchkall", hchkall}, {"hchkat", hchkat}, {"hgetpf", hgetpf}, {"hgetpi", hgetpi}, {"hgetpv", hgetpv},

@@ -729,6 +729,24 @@ STENCIL(eqv) {
     i9 = same;
     NEXT;
 }
+// Two numbers in slots ww_slot and ww_slot2 (or, ww_ret given, a constant's value there), each an int or a float whichever it is
+// (0.10.00006: `x < radius` of fields that are Numbers): the flag = whether the first is less (ww_ki 'l'), at most ('e'), greater ('g') or
+// at least ('G') the second, as the VM's compareSlow tells; anything but an int or a float, the VM's.
+STENCIL(numcmp) {
+    const Slot& a = (*slotAt(base));
+    const Slot& b = ww_ret != 0 ? *reinterpret_cast<const Slot*>(ww_ret) : (*slot2At(base));
+    const int64_t op = ww_ki;
+    const auto compared = [op](auto x, auto y) {
+        return op == 'l' ? x < y : op == 'e' ? x <= y : op == 'g' ? x > y : x >= y;
+    };
+    if (a.kind == kKindInt && b.kind == kKindInt) {
+        i9 = compared(a.i, b.i);
+    } else {
+        if ((a.kind != kKindInt && a.kind != kKindFloat) || (b.kind != kKindInt && b.kind != kKindFloat)) EXIT;
+        i9 = compared(a.kind == kKindFloat ? a.d : static_cast<double>(a.i), b.kind == kKindFloat ? b.d : static_cast<double>(b.i));
+    }
+    NEXT;
+}
 // ia = the hashCode() of the string in slot ww_slot (emitter plan part 11.4), as the VM gives it (ctx->textHash);
 // anything else the VM's.
 #define HASHSTR(a, ...)                                                         \
@@ -2708,12 +2726,12 @@ STENCIL(keepl) {
 // numbered (ww_slot2 >> 32), or a Ref, none deep, to an item of a list of the class ww_ki's
 // items, or one in a box or a place (boxedBytes); the field (ww_slot2 & 0xFFFFFFFF) bytes into
 // it. Anything else the VM's.
-INLINE const uint8_t* valueField(const Slot& s, Frame base) {
+INLINE const uint8_t* valueField(const Slot& s, Frame base, int64_t what) {
     // Its kind, how deep, where in the item and the index or type number, in one word.
     const uint64_t head = word<uint64_t>(reinterpret_cast<const uint8_t*>(&s));
-    const uint32_t offset = static_cast<uint32_t>(ww_slot2);
+    const uint32_t offset = static_cast<uint32_t>(what);
     if ((head & 0xFF) == kKindSmall) {
-        if ((head >> 32) != static_cast<uint64_t>(ww_slot2) >> 32) return nullptr;
+        if ((head >> 32) != static_cast<uint64_t>(what) >> 32) return nullptr;
         return reinterpret_cast<const uint8_t*>(&s.i) + offset;
     }
     if (const uint8_t* const boxed = boxedBytes(base, s, head)) return boxed + offset;
@@ -2730,6 +2748,56 @@ INLINE const uint8_t* valueField(const Slot& s, Frame base) {
     const uint64_t index = head >> 32;
     if (index >= word<uint64_t>(pack + kPackCount) || nullItem(pack, index)) return nullptr;
     return word<const uint8_t*>(pack + kPackBlock) + index * word<uint32_t>(pack + kPackWidth) + offset;
+}
+INLINE const uint8_t* valueField(const Slot& s, Frame base) { return valueField(s, base, ww_slot2); }
+// Slot ww_slot2 = a field, of a value type kept in the value itself, of the value in slot ww_slot (as valpi's; its class ww_ki): a copy, as
+// the VM gives (0.10.00006: `ball.color`, the balls values in a list). ww_ret: the class's number, the field's offset, its class's number
+// and its bytes, sixteen bits each from the lowest.
+STENCIL(valsm) {
+    const uint64_t what = static_cast<uint64_t>(ww_ret);
+    const uint8_t* const at = valueField((*slotAt(base)), base, static_cast<int64_t>((what & 0xFFFF) << 32 | ((what >> 16) & 0xFFFF)));
+    if (at == nullptr) EXIT;
+    uint64_t bits = 0;
+    for (uint64_t k = 0; k < (what >> 48); k++) bits |= static_cast<uint64_t>(at[k]) << (8 * k);
+    putValue(&(*slot2At(base)), kKindSmall | ((what >> 32) & 0xFFFF) << 32, bits);
+    NEXT;
+}
+// A field, of a type its value must say itself (`any`, a type parameter: a Pair's `first`), of the value in slot ww_slot, as valpi's: an int's
+// or a float's payload, where it holds one (0.10.00006: sudoku's `cell.first`, a miss each time and its loops dropped); anyfv: copied to
+// slot ww_slot2 whatever it holds, or an object's (null for none), or a bool's. ww_ret there: the class's number, the field's offset and
+// which of the three, sixteen bits each from the lowest.
+#define ANYFI(a, ...)                                                           \
+    STENCIL(anyfi_##a) {                                                        \
+        const uint8_t* at = valueField((*slotAt(base)), base);                   \
+        if (at == nullptr || at[0] != kKindInt) EXIT;                            \
+        i##a = word<int64_t>(at + 8);                                           \
+        NEXT;                                                                   \
+    }
+I_A(ANYFI, x)
+#define ANYFF(a, ...)                                                           \
+    STENCIL(anyff_##a) {                                                        \
+        const uint8_t* at = valueField((*slotAt(base)), base);                   \
+        if (at == nullptr || at[0] != kKindFloat) EXIT;                          \
+        f##a = word<double>(at + 8);                                            \
+        NEXT;                                                                   \
+    }
+F_W(ANYFF, x)
+STENCIL(anyfv) {
+    const uint64_t what = static_cast<uint64_t>(ww_ret);
+    const uint8_t* const at = valueField((*slotAt(base)), base, static_cast<int64_t>((what & 0xFFFF) << 32 | ((what >> 16) & 0xFFFF)));
+    if (at == nullptr) EXIT;
+    if ((what >> 32) == 1) {
+        const uint64_t object = word<uint64_t>(at);
+        storeSlot2At(base, object != 0 ? kKindObj : kKindNull, object);
+        NEXT;
+    }
+    if ((what >> 32) == 2) {
+        storeSlot2At(base, kKindBool, at[0] != 0);
+        NEXT;
+    }
+    if (at[0] == kKindRef || at[0] == kKindUndefined) EXIT;
+    std::memcpy(&(*slot2At(base)), at, sizeof(Slot));
+    NEXT;
 }
 // i9 = whether the values in slots ww_slot and ww_slot2 are the same, byte for byte (2026-11-14:
 // a value type whose == is its bytes', regions.cpp's bytesCompared): each a Small value of the
@@ -3103,6 +3171,12 @@ STENCIL(chkretl) {
         NEXT;                                                                   \
     }
 F_W(NUMF, x)
+// Two slots each checked to hold an int or a float, at least one of them a float (0.10.00006): what +, -, * and / of them give is a float's.
+STENCIL(eitherf) {
+    const uint8_t a = (*slotAt(base)).kind, b = (*slot2At(base)).kind;
+    if (!((a == kKindFloat && (b == kKindFloat || b == kKindInt)) || (a == kKindInt && b == kKindFloat))) EXIT;
+    NEXT;
+}
 // A slot checked to hold a byte (what the region takes a slot entered as a byte to hold).
 STENCIL(chkbyk) {
     if ((*slotAt(base)).kind != kKindByte) EXIT;
@@ -3253,6 +3327,15 @@ STENCIL(setpc) {
     const int64_t type = ww_ret & ~int64_t{1};
     if (v.kind == kKindNull) {
         if ((ww_ret & 1) == 0) EXIT;
+    } else if (const uint32_t small = static_cast<uint32_t>(seen & 0xFFFF); small != 0) {
+        // (A value type's, 0.10.00006, its number in bits 0 to 15: a value kept in itself, or one in a box.)
+        if (v.kind == kKindSmall) {
+            uint64_t head;
+            std::memcpy(&head, &v, 8);
+            if (static_cast<uint32_t>(head >> 32) != small) EXIT;
+        } else if (v.kind != kKindObj || v.p[kObjType] != kTypeValue || word<int64_t>(v.p + kPlaceClass) != type) {
+            EXIT;
+        }
     } else {
         if (v.kind != kKindObj || v.p[kObjType] != kTypeInstance) EXIT;
         const uint8_t* const cls = word<const uint8_t*>(v.p + kInstClass);

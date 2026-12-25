@@ -806,12 +806,29 @@ void argClasses(Encoder& e, const CallInfo& c, int slow) {
             e.jump(EQ, local(fine));
         }
         if (c.smalls[k] != 0) {  // (a value kept in the value itself, as x86-64's argClasses)
+            const int boxed = e.label();
             cmpK(e, x1, Lay::kKindSmall);
-            e.jump(NE, local(slow));
+            e.jump(NE, local(boxed));
             e.load(x1, slotAt(e, c.x[k], 0, 8));
             e.shiftImm(Enc::Lsr, x1, x1, 32);
             cmpK(e, x1, static_cast<int64_t>(c.smalls[k]));
             e.jump(NE, local(slow));
+            e.jump(local(fine));
+            e.bind(boxed);  // (or in a box of its class)
+            if (c.smallOf[k] == nullptr) {
+                e.jump(local(slow));
+            } else {
+                cmpK(e, x1, Lay::kKindObj);
+                e.jump(NE, local(slow));
+                e.load(x3, slotAt(e, c.x[k], 8, 8));
+                e.loadByte(x1, at(x3, Lay::kObjType));
+                cmpK(e, x1, Lay::kTypeValue);
+                e.jump(NE, local(slow));
+                e.load(x1, at(x3, Lay::kPlaceClass));
+                e.movImm(x3, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.smallOf[k])));
+                e.cmp(x1, x3);
+                e.jump(NE, local(slow));
+            }
             e.bind(fine);
             continue;
         }
@@ -1848,6 +1865,30 @@ STEP(numf) {
     e.jump(NE, exit());
     e.load(kScratch, slotAt(e, st.slot, 8, 8));
     e.scvtf(F(st, 0), kScratch);
+    e.bind(done);
+    return true;
+}
+
+// Two slots of an int or a float each, one of them a float (steps.cpp's eitherf).
+STEP(eitherf) {
+    (void)p;
+    const int other = e.label(), done = e.label();
+    const auto isKind = [&](int64_t slot, int kind) {
+        kindOf(e, kScratch, slot);
+        e.addImm(Enc::Subs, zr, kScratch, kind);
+    };
+    isKind(st.slot, Lay::kKindFloat);
+    e.jump(NE, local(other));
+    isKind(st.slot2, Lay::kKindFloat);
+    e.jump(EQ, local(done));
+    isKind(st.slot2, Lay::kKindInt);
+    e.jump(NE, exit());
+    e.jump(local(done));
+    e.bind(other);
+    isKind(st.slot, Lay::kKindInt);
+    e.jump(NE, exit());
+    isKind(st.slot2, Lay::kKindFloat);
+    e.jump(NE, exit());
     e.bind(done);
     return true;
 }
@@ -3643,7 +3684,7 @@ constexpr Family kFamilies[] = {
     {"chkle", chkle}, {"chklist", chklist}, {"chkshift", chkshift}, {"clsflag", clsflag}, {"clsis", clsis}, {"cmpstr", cmpstr}, {"cmpstrk", cmpstrk},
     {"copyslot", copyslot}, {"count", count}, {"ctxk", ctxk}, {"ctxlf", ctxlf}, {"ctxli", ctxli}, {"ctxsf", ctxsf}, {"ctxsi", ctxsi},
     {"cvtfi", cvtfi}, {"cvtif", cvtif}, {"deci", deci}, {"divf", divf}, {"divfk", divfk}, {"divfkr", divfkr}, {"divi", divi}, {"divik", divik},
-    {"dstm", dstm}, {"dstn", dstn}, {"dstq", dstq}, {"eqchk", eqchk}, {"eqff", eqff}, {"eqfk", eqfk}, {"eqii", eqii}, {"eqik", eqik},
+    {"dstm", dstm}, {"dstn", dstn}, {"dstq", dstq}, {"eitherf", eitherf}, {"eqchk", eqchk}, {"eqff", eqff}, {"eqfk", eqfk}, {"eqii", eqii}, {"eqik", eqik},
     {"fitsv", fitsv}, {"floori", floori}, {"geff", geff}, {"gefk", gefk}, {"geii", geii}, {"geik", geik}, {"getg", getg}, {"getpf", getpf},
     {"getpi", getpi}, {"getpv", getpv}, {"getuv", getuv}, {"gtff", gtff}, {"gtfk", gtfk}, {"gtii", gtii}, {"gtik", gtik}, {"hashstr", hashstr},
     {"hchkall", hchkall}, {"hchkat", hchkat}, {"hgetpf", hgetpf}, {"hgetpi", hgetpi}, {"hgetpv", hgetpv}, {"hidxbool", hidxbool}, {"hidxf", hidxf}, {"hidxfk", hidxfk},

@@ -6647,6 +6647,13 @@ struct Checker::Impl {
                 Member m = lookupMember(self.kind == Type::Class && !self.nullable ? self : selfType(ctx->cls), n.name);
                 noteKeyMember(m, n.name);
                 if (receiverBetween && (m.field || m.getter) && silent == 0) classReadsPastReceiver.insert(&n);
+                // (Read off the object the method runs on, with nothing between: Compiler::emitGet, 0.10.00006.)
+                if (!receiverBetween && !ctx->isLambda && (m.field || m.getter) && silent == 0) {
+                    const auto* const memberDecl = m.field != nullptr ? m.field->decl : nullptr;
+                    const uint8_t access = m.field != nullptr ? (memberDecl != nullptr ? memberDecl->access : kAccessWordNone)
+                                                              : (m.getter->decl != nullptr ? m.getter->decl->access : kAccessWordNone);
+                    if (access != kAccessWordPrivate) innermostReceiverReads.insert(&n);
+                }
                 if (m.field) {
                     noteAccessor(m.field, false, n);
                     noteLockedRead(m.field, n, nullptr);

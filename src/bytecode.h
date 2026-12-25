@@ -993,7 +993,11 @@ struct FunctionProto {
     uint8_t nativeCalledEarly = 0;
     // Whether its code was taken out of its slot for good (it left too often, or missed past the limit): a
     // caller's region counts a call that finds it so as a miss, and no region made after plans one.
+    // (2: for leaving too often, which may be judged again: VM::judgeDropped, 0.10.00006.)
     uint8_t nativeCallDropped = 0;
+    // One so dropped: how often the VM went in at its start since, how many of those returned, and how many times it was taken back.
+    uint32_t nativeDroppedIn = 0, nativeDroppedReturned = 0;
+    uint8_t nativeTakenBack = 0;
     // An extension function some R_INVOKE's cache has held for an object's class (2026-12-04): its body never put in a
     // caller's region in place of the call (a later extension of the name may come before it for that class, which
     // drops it: VM::extensionsChange).

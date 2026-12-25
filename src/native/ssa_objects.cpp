@@ -136,6 +136,8 @@ Touch touches(const Step& s) {
         all.put("copyslot", 10);
         all.put("cmpstr", 11);
         all.put("eqv", 11);
+        all.put("numcmp", 11);
+        all.put("eitherf", 11);
         all.put("cmpstrk", 12);
         all.put("hashstr", 12);
         all.put("cellv", 13);

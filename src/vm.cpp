@@ -6204,6 +6204,8 @@ static bool hasOwnKeys(const ObjClass* cls, const Names& names) {
     return cls->ownKeys == 2;
 }
 
+bool VM::ownKeysOf(const ObjClass* cls) { return hasOwnKeys(cls, names); }
+
 bool VM::hashOf(const ObjClass* cls, const Value& v, size_t& out) {
     if (!hasOwnKeys(cls, names)) return false;
     const Value* method = cls->methods.find(names.hashCode);
@@ -6672,6 +6674,15 @@ constexpr uint64_t kSeenSetter = 4;
 void VM::noteSetter(const FunctionProto& caller, uint16_t cache, std::atomic<uint64_t>* caches, const ObjClass* cls) {
     if (caches[cache].load(std::memory_order_relaxed) == 0) caches[cache].store(kSeenSetter, std::memory_order_relaxed);
     if (caches[cache].load(std::memory_order_relaxed) == kSeenSetter) noteCallClass(caller, cache, cls->callId);
+}
+
+// The class of a value whose getter a GetProp place called, noted as an object's is (0.10.00006): a region made again, with no frame to look at,
+// took `color.argb` for a field, a miss at each colour. WW_VALUE_GETTERS_UNSEEN=1: not noted, as before.
+void VM::noteGetter(const FunctionProto& caller, uint16_t cache, std::atomic<uint64_t>* caches, const ObjClass* cls) {
+    static const bool unseen = std::getenv("WW_VALUE_GETTERS_UNSEEN") != nullptr;
+    if (unseen) return;
+    if (caches[cache].load(std::memory_order_relaxed) == 0) caches[cache].store(kSeenGetter, std::memory_order_relaxed);
+    if (caches[cache].load(std::memory_order_relaxed) == kSeenGetter) noteCallClass(caller, cache, cls->callId);
 }
 
 void VM::cacheExtension(const FunctionProto& caller, const Value& receiver, const ObjString* name, uint16_t cache, std::atomic<uint64_t>* caches) {
@@ -9076,6 +9087,120 @@ bool VM::writeFieldForRegion(void* vm, const void* made, const void* field, cons
     return true;
 }
 
+// What a list or a set is asked of a value (NativeStaticCall::valueOp, 0.10.00006: sudoku's `p in exclude`, `candidates.remove(digit)`,
+// `c4.removeAll(union)`): 'c' whether a list holds it, 'i' where, 'r' taken out of a set, 'R' and 'A' the items of another set taken out of or
+// added to one. All of it compared field by field (plainKey), so that nothing of WinterWolf's runs; false, with nothing done, where it may.
+// Whether two types say the same.
+static bool sameTypeInfo(const ObjTypeInfo* a, const ObjTypeInfo* b) {
+    if (a == b) return true;
+    if (a == nullptr || b == nullptr || a->id != b->id || a->nullable != b->nullable || a->cls != b->cls || a->args.size() != b->args.size()) return false;
+    for (size_t k = 0; k < a->args.size(); k++)
+        if (!sameTypeInfo(a->args[k], b->args[k])) return false;
+    return true;
+}
+bool VM::valueOpForRegion(const native::NativeStaticCall& c, Value* slots, const Value& receiver) {
+    const Value arg = c.argc == 0 ? Value::null() : (c.flags & 1) != 0 ? static_cast<const Value*>(c.constants)[c.x[0]] : slots[c.x[0]];
+    if (classOf(receiver) != nullptr) return false;
+    if (c.valueOp == 'c' || c.valueOp == 'i') {
+        if (!receiver.isObjType(ObjType::List) || !plainKey(arg)) return false;
+        ObjList* const list = asList(receiver);
+        int64_t at = -1;
+        const size_t n = list->size();
+        for (size_t i = 0; i < n; i++) {
+            const Value item = listGet(list, i);
+            const int same = plainCompare(item, arg);
+            if (same < 0) return false;
+            if (same != 0) {
+                at = static_cast<int64_t>(i);
+                break;
+            }
+        }
+        slots[c.result] = c.valueOp == 'c' ? Value::boolean(at >= 0) : Value::integer(at);
+        return true;
+    }
+    if (!receiver.isObjType(ObjType::Set) || asSet(receiver)->view()) return false;
+    ObjSet* const set = asSet(receiver);
+    if (c.valueOp == 'u' || c.valueOp == 't' || c.valueOp == 'n' || c.valueOp == 's' || c.valueOp == 'C') {
+        // (What std's set.ww makes, where the name still finds std's: a set of this one's type, its items as they are kept.)
+        const ObjString* const name = static_cast<const ObjString*>(c.name);
+        const Value* const found = typeExtensions_[kTypeSet].find(name);
+        if (found == nullptr || !found->isObjType(ObjType::Closure) || findNativeMethod(receiver, name) != nullptr) return false;
+        const FunctionProto* const p = asClosure(*found)->proto;
+        if (p->library > kEverywhere) return false;
+        if (c.valueOp != 'C') {
+            // (The set made is of the call's own T, in slot x[1]: this one's, else the VM's.)
+            const Value& given = slots[c.x[1]];
+            if (set->type == nullptr || set->type->args.size() != 1 || !given.isObjType(ObjType::TypeInfo)) return false;
+            const ObjTypeInfo* const t = static_cast<const ObjTypeInfo*>(given.as.obj);
+            if (t->args.size() != 1 || !sameTypeInfo(t->args[0], set->type->args[0])) return false;
+        }
+        const ObjSet* other = nullptr;
+        if (c.valueOp != 't') {
+            if (!arg.isObjType(ObjType::Set) || asSet(arg)->view()) return false;
+            other = asSet(arg);
+            for (const ObjSet* const s : {static_cast<const ObjSet*>(set), other})
+                for (const ValueMap::Entry& e : s->items.entries())
+                    if (e.live && e.key.kind != ValueKind::Int && !plainKey(e.key)) return false;
+        }
+        if (c.valueOp == 'C') {
+            bool all = true;
+            for (const ValueMap::Entry& e : other->items.entries())
+                if (e.live && set->items.find(e.key, e.hash) == nullptr) {
+                    all = false;
+                    break;
+                }
+            slots[c.result] = Value::boolean(all);
+            return true;
+        }
+        ObjSet* const made = newSet(set->type);
+        if (c.valueOp == 'n' || c.valueOp == 's') {
+            // (intersect: the other's items that are here, in its order; subtract: this one's that are not there.)
+            const ObjSet* const from = c.valueOp == 'n' ? other : set;
+            const ObjSet* const in = c.valueOp == 'n' ? set : other;
+            for (const ValueMap::Entry& e : from->items.entries())
+                if (e.live && (in->items.find(e.key, e.hash) != nullptr) == (c.valueOp == 'n')) made->items.addNew(e.key, Value::null(), e.hash);
+        } else {
+            made->items.copyFrom(set->items);
+            if (other != nullptr)
+                for (const ValueMap::Entry& e : other->items.entries())
+                    if (e.live && made->items.find(e.key, e.hash) == nullptr) made->items.addNew(e.key, Value::null(), e.hash);
+        }
+        account(64 * made->items.size());
+        slots[c.result] = Value::object(made);
+        if (bytesAllocated_ > nextGC_) attention_ = true;
+        return true;
+    }
+    if (set->frozen != 0 || set->core != coreId_) return false;
+    if (c.valueOp == 'r') {
+        if (!plainKey(arg)) return false;
+        const Value* found = nullptr;
+        const int there = set->items.findPlain(arg, found);
+        if (there < 0) return false;
+        slots[c.result] = Value::boolean(there == 1 && set->items.remove(arg));
+        return true;
+    }
+    if (!arg.isObjType(ObjType::Set) || asSet(arg)->view() || asSet(arg) == set) return false;
+    const ObjSet* const from = asSet(arg);
+    for (const ObjSet* const s : {static_cast<const ObjSet*>(set), from})
+        for (const ValueMap::Entry& e : s->items.entries())
+            if (e.live && e.key.kind != ValueKind::Int && !plainKey(e.key)) return false;
+    bool changed = false;
+    for (const ValueMap::Entry& e : from->items.entries()) {
+        if (!e.live) continue;
+        if (c.valueOp == 'R') {
+            if (set->items.size() == 0) break;
+            changed = set->items.remove(e.key) || changed;
+        } else if (set->items.find(e.key, e.hash) == nullptr) {
+            set->items.addNew(e.key, Value::null(), e.hash);
+            account(64);
+            changed = true;
+        }
+    }
+    slots[c.result] = Value::boolean(changed);
+    if (bytesAllocated_ > nextGC_) attention_ = true;
+    return true;
+}
+
 // A call native code makes of a class's static that is C++ (0.9.50277, step callnat): as invoke and callValue make it, where
 // the receiver is still the class the region saw, its static one marked leaf and nothing asks for the VM's own ways (a sandbox
 // refusing it, a core of a parallel section, names pending, a type given, a place for its result, an argument a Ref the VM would
@@ -9085,6 +9210,28 @@ bool VM::callNativeForRegion(void* vm, const void* call, void* base) noexcept {
     VM& self = *static_cast<VM*>(vm);
     const auto& c = *static_cast<const native::NativeStaticCall*>(call);
     Value* const slots = static_cast<Value*>(base);
+    if (c.numberOp != 0) {
+        // (A number worked out as the VM works it out, 0.10.00006; false where it is to say or do it itself.)
+        const Value* const constants = static_cast<const Value*>(c.constants);
+        const Value a = (c.flags & 1) != 0 ? constants[c.x[0]] : slots[c.x[0]];
+        const Value b = c.argc < 2 ? Value::integer(0) : (c.flags & 2) != 0 ? constants[c.x[1]] : slots[c.x[1]];
+        if (!(a.isInt() || a.isFloat()) || !(b.isInt() || b.isFloat())) return false;
+        if (c.argc < 2 && a.isFloat()) {
+            slots[c.result] = Value::number(c.numberOp == 'n' ? -a.as.d : std::fabs(a.as.d));
+            return true;
+        }
+        if (a.isInt() && b.isInt()) {
+            const int64_t x = c.argc < 2 ? 0 : a.as.i, y = c.argc < 2 ? a.as.i : b.as.i;
+            int64_t made = 0;
+            if (c.numberOp == 'a' && y >= 0) made = y;
+            else if (c.numberOp == '+' ? addOverflows(x, y, made) : c.numberOp == '*' ? mulOverflows(x, y, made) : c.numberOp == '/' ? true : subOverflows(x, y, made)) return false;
+            slots[c.result] = Value::integer(made);
+            return true;
+        }
+        const double x = a.isFloat() ? a.as.d : static_cast<double>(a.as.i), y = b.isFloat() ? b.as.d : static_cast<double>(b.as.i);
+        slots[c.result] = Value::number(c.numberOp == '+' ? x + y : c.numberOp == '-' ? x - y : c.numberOp == '*' ? x * y : x / y);
+        return true;
+    }
     const Value& receiver = slots[c.receiver];
     if (c.textOp != 0) {
         // (Text made as the VM makes it, 0.9.50297: R_ADD's join, BUILD_STRING, RANGE's slice. No part an object but a string, so no
@@ -9191,9 +9338,16 @@ bool VM::callNativeForRegion(void* vm, const void* call, void* base) noexcept {
             slots[c.result] = Value::null();
             return true;
         }
-        if (!(receiver.isString() || receiver.isObjType(ObjType::List) || bytesRead) || (self.coreId_ != 0 && !bytesRead) || self.pendingEnums_ != 0 ||
+        if (!(receiver.isString() || receiver.isObjType(ObjType::List) || bytesRead || (c.valueOp != 0 && receiver.isObjType(ObjType::Set))) || (self.coreId_ != 0 && !bytesRead) || self.pendingEnums_ != 0 ||
             self.pendingTypeArgs_ != nullptr || !self.pendingDestination_.isNull())
             return false;
+        if (c.valueOp != 0) {
+            try {
+                return self.valueOpForRegion(c, slots, receiver);
+            } catch (...) {
+                return false;  // (no memory for one more: done again from the start by the VM, which gives the same)
+            }
+        }
         // (A list's few, 0.9.50297: sort, sorted, reverse, reversed, contains, indexOf, lastIndexOf, which the region alone calls so: every
         // item a string, a number, a bool, a character or null, so that no compareTo or equals of WinterWolf's runs. Sorting moves items
         // only once it has compared them, and none of these throws on such items: done once.)
@@ -9381,6 +9535,10 @@ int VM::sameForRegion(void* vm, const void* first, const void* second) noexcept 
     const Value& a = *static_cast<const Value*>(first);
     const Value& b = *static_cast<const Value*>(second);
     auto odd = [](const Value& v) { return v.kind == ValueKind::Ref || v.kind == ValueKind::Undefined || v.kind == ValueKind::EnumName; };
+    // (Two values of value types, in whatever form, that compare as their fields do, 0.10.00006: sudoku's `p4 == p` of two Pairs, the VM's before.)
+    static const bool valuesVm = std::getenv("WW_EQ_VALUES_VM") != nullptr;
+    const auto ofValue = [](const Value& v) { return v.isSmall() || v.isRef() || v.isObjType(ObjType::Value); };
+    if (!valuesVm && self.coreId_ == 0 && ofValue(a) && ofValue(b)) return plainCompare(a, b);
     if (odd(a) || odd(b) || self.coreId_ != 0) return -1;
     auto ownEq = [&](const ObjClass* cls) { return cls->methods.find(self.names.opEq) != nullptr; };
     if (a.isSmall() || b.isSmall()) {
@@ -9455,7 +9613,8 @@ bool VM::plainKeyForRegion(const Value& k) {
         case ValueKind::Bool:
         case ValueKind::Char:
         case ValueKind::Null: return true;
-        case ValueKind::Obj: return k.as.obj->type == ObjType::String;
+        case ValueKind::Obj: return k.as.obj->type == ObjType::String || (k.as.obj->type == ObjType::Value && plainKey(k));
+        case ValueKind::Small: return plainKey(k);
         default: return false;
     }
 }
@@ -9866,6 +10025,39 @@ bool VM::outOfDate(FunctionProto& f, const FunctionProto* callee, int most) {
     if (traced) std::fprintf(stderr, "out of date: %s, left at a call of %s, made again at its next return (%d)\n", f.name.c_str(), callee->name.c_str(), f.nativeOutOfDate);
     return true;
 }
+// `f`, its frame at `base`, left native code at a call of `callee`, which has code: where a task's stack, which starts small and grows as the VM
+// needs it, has no room for the two as native code lays them, each with its context (kNativeContextSlots), it is grown to have it. The VM lays the
+// callee over the caller's context, so it had room itself and never grew it: a function called from native code a few calls into a task was
+// the VM's every time, all of a Lykos script's whose top level waits (0.10.00006). WW_TASK_STACK_AS_BEFORE=1: not grown.
+void VM::roomForNativeCall(const FunctionProto& f, const FunctionProto* callee, const Value* base) {
+    static const bool asBefore = std::getenv("WW_TASK_STACK_AS_BEFORE") != nullptr;
+    if (asBefore || callee == nullptr || !context_->growable || !callee->translated() || !callee->nativeCallable || callee->nativeContextSlot <= 0 || f.nativeContextSlot <= 0) return;
+    const Value* const top = base + f.nativeContextSlot + callee->nativeContextSlot + 3 * kNativeContextSlots;
+    if (top > stackEnd_) growContext(top, frameCount_);
+}
+// A function dropped as a callee for leaving too often, gone into by the VM since at its start: a callee again where it now returns seven
+// times in eight, its callers made again as they leave at its call (outOfDate). At most three times, each after four times as many.
+// What it was dropped for may have been its first work alone: JadeGate's clustersIn, whose cells near the core each hold several clusters, left
+// at each of 65 calls, then at one in twenty of two million (0.10.00006). WW_DROPPED_FOR_GOOD=1: never, as before.
+void VM::judgeDropped(FunctionProto& f, bool returned) {
+    static const bool forGood = std::getenv("WW_DROPPED_FOR_GOOD") != nullptr;
+    if (forGood || coreId_ != 0 || f.nativeCallDropped != 2 || f.nativeTakenBack >= 3) return;
+    if (returned) f.nativeDroppedReturned++;
+    if (++f.nativeDroppedIn < uint32_t{4096} << 2 * f.nativeTakenBack) return;
+    const bool well = uint64_t{f.nativeDroppedReturned} * 8 >= uint64_t{f.nativeDroppedIn} * 7;
+    f.nativeDroppedIn = f.nativeDroppedReturned = 0;
+    if (!well) return;
+    std::lock_guard<std::mutex> states(nativeStates);
+    const auto* const regions = f.regionsNow.load(std::memory_order_acquire);
+    if (regions == nullptr || f.nativeCallDropped != 2) return;
+    f.nativeTakenBack++;
+    f.nativeCallsLeft = 0;
+    f.nativeCalled->made = 0;
+    f.nativeCallDropped = 0;
+    publishCallCode(f, *regions);
+    static const bool traced = std::getenv("WW_TRACE_CALLS") != nullptr;
+    if (traced) std::fprintf(stderr, "  a callee again: %s (%d)\n", f.name.c_str(), f.nativeTakenBack);
+}
 void VM::pushLeftFrames(CallFrame*& frame, Value*& base, const uint8_t*& code, const Value*& consts, std::atomic<uint64_t>*& caches, const uint8_t*& ip,
                         Value*& sp) {
     frame->ip = ip;
@@ -9969,6 +10161,7 @@ void VM::pushLeftFrames(CallFrame*& frame, Value*& base, const uint8_t*& code, c
             std::fprintf(stderr, "  at %s: callee %s callable %d dropped %d calls %u code %d\n", opName(op), callee != nullptr ? callee->name.c_str() : "-",
                          callee != nullptr && callee->nativeCallable ? 1 : 0, callee != nullptr ? callee->nativeCallDropped : 0,
                          callee != nullptr ? callee->nativeCalls : 0, callee != nullptr && callee->nativeCalled->code != nullptr ? 1 : 0);
+        if (((in.out >> 48) & 1) == 0) roomForNativeCall(*proto, callee, base);
         // (Its calls still counted for its region, nativeCalls: not yet made, nor refused, which would leave it so for good.)
         // (Asked for and in the builder's hands, 0.10.00002: Frostfang's World2D.refitAll, made again and dropped as BoxTree.moveAll was
         // being made, then its caller for it, up to World2D.step, whose calls were the VM's from then on. WW_ASKED_COUNTED=1: counted.)
@@ -10030,7 +10223,8 @@ void VM::pushLeftFrames(CallFrame*& frame, Value*& base, const uint8_t*& code, c
             }
         }
         proto->nativeCalled->code = nullptr;
-        proto->nativeCallDropped = 1;
+        proto->nativeCallDropped = 2;
+        proto->nativeDroppedIn = proto->nativeDroppedReturned = 0;
         if (traced) std::fprintf(stderr, "  dropped as a callee: %s, left too often again (%llu left, %llu made)\n", proto->name.c_str(),
                                  static_cast<unsigned long long>(proto->nativeCallsLeft), static_cast<unsigned long long>(proto->nativeCalled->made));
     }
@@ -10297,6 +10491,8 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
         where_.store(static_cast<uint8_t>(Where::Native), std::memory_order_relaxed);
         const int64_t out = runRegions(*frame->closure->proto, *region, *regions, at, base, contextSlot);
         where_.store(whereWas, std::memory_order_relaxed);
+        if (const FunctionProto& f = *frame->closure->proto; f.nativeCallDropped != 0 && at == f.nativeCallHead) [[unlikely]]
+            judgeDropped(const_cast<FunctionProto&>(f), ((static_cast<uint64_t>(out) >> native::kOutReturns) & 1) != 0);
         // Gone on from it into another of the function's, no VM between (step link, 0.10.00002): that one is what it left, its misses and
         // counts that one's, and the regions as they are now.
         bool linkGone = false;
@@ -10340,7 +10536,8 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
             if (((static_cast<uint64_t>(out) >> native::kOutClassMiss) & 1) != 0 && missSlot != nullptr) {
                 const int slot = std::atoi(missSlot);
                 const Value& v = base[slot];
-                std::fprintf(stderr, "  class miss: slot %d %s %s\n", slot, v.isObjType(ObjType::Instance) ? "instance" : v.isNull() ? "null" : "other",
+                if (v.isObjType(ObjType::Value)) std::fprintf(stderr, "  class miss: value of %s %p small %u several %d\n", reinterpret_cast<const ObjValue*>(v.as.obj)->cls->name->utf8().c_str(), static_cast<const void*>(reinterpret_cast<const ObjValue*>(v.as.obj)->cls), reinterpret_cast<const ObjValue*>(v.as.obj)->cls->smallId, static_cast<int>(reinterpret_cast<const ObjValue*>(v.as.obj)->cls->several));
+                std::fprintf(stderr, "  class miss: slot %d %s %s\n", slot, v.isObjType(ObjType::Instance) ? "instance" : v.isNull() ? "null" : v.kind == ValueKind::Small ? "small" : v.kind == ValueKind::Ref ? "a Ref" : v.isObjType(ObjType::Value) ? "boxed" : "other",
                              v.isObjType(ObjType::Instance) ? asInstance(v)->cls->name->utf8().c_str() : "");
             }
         }
@@ -10483,9 +10680,11 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
     // (A whole function's, left at a call of one that has code since: made again, outOfDate. One leaving in sixteen looked at.)
     if (region != nullptr && !leftUnder) {
         FunctionProto& f = *const_cast<FunctionProto*>(frame->closure->proto);
-        if ((++f.nativeLeavings & 15) == 0 && f.nativeOutOfDate < 6 && f.nativeCallHead != UINT32_MAX && f.nativeCalls == UINT32_MAX) {
+        if ((++f.nativeLeavings & 15) == 0) {
             Op op = Op::Return;
-            outOfDate(f, calledAt(f, ip, base, sp, op), 1);
+            const FunctionProto* const callee = calledAt(f, ip, base, sp, op);
+            roomForNativeCall(f, callee, base);
+            if (f.nativeOutOfDate < 6 && f.nativeCallHead != UINT32_MAX && f.nativeCalls == UINT32_MAX) outOfDate(f, callee, 1);
         }
     }
     // Left at a return whose word asks for the whole function's region made (again) there (nativeReturn): made, as

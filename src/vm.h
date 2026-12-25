@@ -1292,6 +1292,7 @@ public:
     // for a key that can change.
     bool hashOf(const ObjClass* cls, const Value& v, size_t& out) override;
     bool equalOf(const ObjClass* cls, const Value& a, const Value& b, bool& out) override;
+    bool ownKeysOf(const ObjClass* cls) override;
     [[noreturn]] void refuseKey(const Value& key) override;
     // Says which of a type's built-in methods change the value they are called on, and which
     // built-in functions are not for a parallel section (by the object they belong to).
@@ -1868,6 +1869,7 @@ private:
     static bool refClassForRegion(const void* value, const void* cls) noexcept;
     static void fieldDestinationForRegion(const void* obj, const void* name, void* out) noexcept;
     static void placesNextForRegion(void* vm, void* ctx) noexcept;
+    bool valueOpForRegion(const native::NativeStaticCall& c, Value* slots, const Value& receiver);
     static bool callNativeForRegion(void* vm, const void* call, void* base) noexcept;
     static bool writeFieldForRegion(void* vm, const void* made, const void* field, const void* cls, const void* value) noexcept;
     static bool setInlineForRegion(void* vm, const void* obj, const void* cache, const void* given) noexcept;
@@ -1909,6 +1911,8 @@ private:
     // The function called at `ip` (a run instruction, what a region leaves out before a call gone past), as the frame says; null where none is.
     static const FunctionProto* calledAt(const FunctionProto& f, const uint8_t* ip, const Value* base, const Value* sp, Op& op);
     bool outOfDate(FunctionProto& f, const FunctionProto* callee, int most);
+    void roomForNativeCall(const FunctionProto& f, const FunctionProto* callee, const Value* base);
+    [[gnu::noinline, gnu::cold]] void judgeDropped(FunctionProto& f, bool returned);
     void pushLeftFrames(CallFrame*& frame, Value*& base, const uint8_t*& code, const Value*& consts, std::atomic<uint64_t>*& caches, const uint8_t*& ip, Value*& sp);
     void traceCallExit(const FunctionProto& f, int64_t out, const uint8_t* code, const Value* base, const Value* consts, uint32_t at,
                        const FunctionProto::NativeRegion& region, const Value* sp);
@@ -2099,6 +2103,7 @@ private:
     void cacheExtension(const FunctionProto& caller, const Value& receiver, const ObjString* name, uint16_t cache, std::atomic<uint64_t>* caches);
     // SET_PROP's call of a setter noted in cache `cache` (kSeenSetter) and the class among those the place met.
     void noteSetter(const FunctionProto& caller, uint16_t cache, std::atomic<uint64_t>* caches, const ObjClass* cls);
+    void noteGetter(const FunctionProto& caller, uint16_t cache, std::atomic<uint64_t>* caches, const ObjClass* cls);
     const Value* superMethod(Value super, Value self, const ObjString* name) const;
 
     // Extension functions on the built-in types, by TypeId; on null; and on every value.

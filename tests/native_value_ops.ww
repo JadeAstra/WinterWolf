@@ -1,0 +1,85 @@
+// What native code asks of lists and sets by values' own ways (0.10.00006): `==` of two values, `in` and indexOf of a list, a set's remove,
+// removeAll and addAll, union, toSet, intersect, subtract and containsAll, fields of values of any type; and what it leaves to the VM: an
+// == or hashCode of the program's own, views, a set seen as one of a wider type, an extension of the same name.
+value Odd(val n : int) { op ==(other : any?) : bool => other is Odd and other.n % 10 == n % 10; fun hashCode() : int => n % 10 }
+value Spot(val x : int, val y : float, val on : bool)
+value Named(val name : string?, val of : Pair<int, int>)
+class Tag(val n : int) { op ==(other : any?) : bool => other is Tag and other.n / 2 == n / 2; fun hashCode() : int => n / 2 }
+
+fun pairs(cells : Set<Pair<int, int>>, skip : List<Pair<int, int>>, p : Pair<int, int>, n : int) : int {
+  var sum = 0
+  for (i in 0..<n) {
+    for (cell in cells) {
+      if (cell == p or cell in skip) { continue }
+      sum += cell.first * 3 + cell.second + skip.indexOf(cell)
+    }
+  }
+  return sum
+}
+val cells : Set<Pair<int, int>> = (0..8).map { Pair(it, 8 - it) }.toSet()
+println(pairs(cells, [Pair(1, 7), Pair(9, 9), Pair(2, 6)], Pair(4, 4), 3000), pairs(cells, [], Pair(4, 5), 3000))   // expect: 300000 405000
+
+fun sets(a : view Set<int>, b : view Set<int>, n : int) : string {
+  var sizes = 0
+  var last : view Set<int> = a
+  for (i in 0..<n) {
+    val u = a.union(b.union(a))
+    val m = u.toSet()
+    if (m.remove(i % 9)) { sizes += 1 }
+    if (m.remove(100)) { sizes += 1000000 }
+    m.removeAll(b)
+    m.addAll(a)
+    sizes += u.size + m.size + a.intersect(b).size * 100 + b.subtract(a).size * 1000
+    if (u.containsAll(a) and !a.containsAll(u)) { sizes += 10000 }
+    last = m
+  }
+  return "$sizes $last"
+}
+println(sets(setOf(1, 2, 3), setOf(3, 4), 3000))   // expect: 33322334 {1, 2, 3}
+println(sets(setOf(5), setOf<int>(), 3000), sets(setOf(1, 2).frozen(), setOf(2, 7), 3000))   // expect: 6333 {5} 33316001 {1, 2}
+
+// Values with an == of their own, or whose parts have one.
+fun odd(all : Set<Odd>, list : List<Odd>, p : Odd, n : int) : int {
+  var sum = 0
+  for (i in 0..<n) { for (o in all) { if (o == p) { sum += 1 }; if (o in list) { sum += 100 } } }
+  return sum
+}
+println(odd(setOf(Odd(1), Odd(2), Odd(3)), [Odd(12), Odd(33)], Odd(21), 2000))   // expect: 402000
+fun tags(all : Set<Pair<Tag, int>>, p : Pair<Tag, int>, n : int) : int {
+  var sum = 0
+  for (i in 0..<n) { for (o in all) { if (o == p) { sum += o.first.n } } }
+  return sum
+}
+println(tags(setOf(Pair(Tag(4), 1), Pair(Tag(6), 1)), Pair(Tag(5), 1), 2000))   // expect: 8000
+
+// Fields of each kind; a pair of a float and of a string, one after ints.
+fun fields(spots : List<Spot>, names : List<Named>, some : List<Pair<any, any>>, n : int) : string {
+  var x = 0; var y = 0.0; var on = 0; var letters = 0; var none = 0; var ints = 0; var others = 0
+  for (i in 0..<n) {
+    for (s in spots) { x += s.x; y += s.y; if (s.on) { on += 1 } }
+    for (m in names) { val name = m.name; if (name == null) { none += 1 } else { letters += name.size }; ints += m.of.second }
+    for (p in some) { val f = p.first; if (f is int) { ints += f } else { others += 1 } }
+  }
+  return "$x $y $on $letters $none $ints $others"
+}
+println(fields([Spot(1, 0.5, true), Spot(2, 0.25, false)], [Named("abc", Pair(1, 2)), Named(null, Pair(3, 4))], [Pair(1, 2), Pair("a", 1), Pair(2.5, 3)], 2000))   // expect: 6000 1500.0 2000 6000 2000 14000 4000
+println(Spot(1, 0.0, true) == Spot(1, -0.0, true), Pair(1, 2) == Pair(1.0, 2), Pair(0.0 / 0.0, 1) == Pair(0.0 / 0.0, 1))   // expect: true true false
+
+// Views and wider types: what a set made of another is a set of.
+fun wide(a : Set<any>, b : view Set<any>, n : int) : bool {
+  var made : any = 0
+  for (i in 0..<n) { made = a.union(b) }
+  return made is Set<any>
+}
+val m = mapOf<int, string>()
+for (i in 0..5) { m[i] = "v$i" }
+fun keys(m : Map<int, string>, s : Set<int>, n : int) : int {
+  var sum = 0
+  for (i in 0..<n) { sum += s.union(m.keys).size; if (m.keys.containsAll(s)) { sum += 100 } }
+  return sum
+}
+println(wide(setOf<any>(1, "a"), setOf(1, 2), 2000), keys(m, setOf(1, 9), 2000), keys(m, setOf(1), 2000))   // expect: true 14000 212000
+
+// Every item taken out, one at a time.
+fun takenOut(s : Set<int>, n : int) : int { var sum = 0; for (i in 0..<n) { if (s.remove(i)) { sum += 1 } }; return sum }
+println(takenOut((0..<3000).toSet(), 3000))   // expect: 3000

@@ -621,7 +621,8 @@ Entry makeEntry() {
     // sp as the way in starts), and an FDE: after the frame record, the frame address sp + 176 and
     // x29 and x30 at its start; after x29 is set, the frame address x29 + 176; each saved register
     // at its place. (DWARF numbers: x0 to x30 are 0 to 30, d0 to d31 64 to 95.)
-    static std::vector<uint8_t> out;
+    // (Never freed, 0.10.00006: registered to the end, and read by whatever is thrown as the program ends.)
+    static std::vector<uint8_t>& out = *new std::vector<uint8_t>();
     out.assign(4, 0);
     for (uint8_t x : {uint8_t{0}, uint8_t{0}, uint8_t{0}, uint8_t{0}, uint8_t{1}, uint8_t{'z'}, uint8_t{'R'}, uint8_t{0}}) out.push_back(x);
     uleb(out, 4);
@@ -777,7 +778,8 @@ Entry makeEntry() {
     // A CIE as the regions' (the frame address rsp + 8, the return address at it - 8), and an FDE:
     // after each push the frame address 8 further and the register at it - 8 (n + 1); after the
     // room, further still.
-    static std::vector<uint8_t> out;
+    // (Never freed, 0.10.00006: registered to the end, and read by whatever is thrown as the program ends.)
+    static std::vector<uint8_t>& out = *new std::vector<uint8_t>();
     out.assign(4, 0);
     for (uint8_t x : {uint8_t{0}, uint8_t{0}, uint8_t{0}, uint8_t{0}, uint8_t{1}, uint8_t{'z'}, uint8_t{'R'}, uint8_t{0}}) out.push_back(x);
     uleb(out, 1);
@@ -870,7 +872,8 @@ SharedPages makeShared() {
     if (!runnable(page, size)) return {};
 #if !defined(_WIN32)
     // One function throughout, its return on top of the stack (as a region's between its steps).
-    static std::vector<uint8_t> out;
+    // (Never freed, 0.10.00006: registered to the end, and read by whatever is thrown as the program ends.)
+    static std::vector<uint8_t>& out = *new std::vector<uint8_t>();
     out.assign(4, 0);
     for (uint8_t x : {uint8_t{0}, uint8_t{0}, uint8_t{0}, uint8_t{0}, uint8_t{1}, uint8_t{'z'}, uint8_t{'R'}, uint8_t{0}}) out.push_back(x);
     uleb(out, 1);

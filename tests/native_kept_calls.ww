@@ -1,0 +1,81 @@
+// Calls native code makes itself, kept so (0.10.00006, JadeGate's star generator): a function whose answer is an int made one way
+// and a parameter the other; one that left native code at each of its first calls and seldom after, a callee again; a local given a new
+// value before it is read again, where the VM comes back in; a field written on an object whose slot held a value of another type.
+// The answers are the VM's, and native code's trace says the calls were kept.
+class Facts(val mass : float, val life : float)
+value Spot(val x : float, val y : float)
+
+class Rng(var state : int) {
+  fun next() : int {
+    state = state &+ 0x9e3779b97f4a7c15
+    return state ^ (state >>> 31)
+  }
+}
+
+class Sky(val seed : int) {
+  val rng = Rng(seed)
+  val facts = List(8) { Facts(it * 3.5, 10.0 - it) }
+  val lists : Map<int, List<int>> = {:}
+
+  // An int made one way, the parameter the other, at the return.
+  fun aged(kind : int, age : float) : int {
+    val f = facts[kind]
+    if (f.life >= age) { return kind }
+    val left = f.mass > 20.0 ? 7 : (f.mass > 8.0 ? 5 : -1)
+    return left >= 0 ? left : kind
+  }
+  // Leaves at `distinct()`, a generic function's call, where there are two or more.
+  fun near(at : int, many : int) : List<int> {
+    val out : List<int> = []
+    for (k in 0..<many) { out.add((at + k * 3) % 4) }
+    if (out.size < 2) { return out }
+    return out.distinct()
+  }
+  // `count` is not read again before it is given `field`, where the VM comes back in after the lookup.
+  fun star(number : int, all : int, many : int) : int {
+    var count = all
+    val r = lists[number &+ 100]
+    if (r != null) { return -1 }
+    val here = near(number, many)
+    if (!here.isEmpty()) {
+      val field = here.distinct().size + aged(number & 7, (number % 13).toFloat())
+      if (number % 7 == 0) { rng.state = field }
+      count = field + here.size
+    }
+    rng.state = seed ^ number
+    val spot = Spot(count * 0.5, number * 0.25)
+    val a = rng.next() >>> 60
+    return a + aged(count & 7, spot.x) + (spot.y).toInt() % 5
+  }
+}
+
+fun work() : int {
+  val sky = Sky(12345)
+  var sum = 0
+  for (i in 0..<60000) { sum = sum * 31 % 1000003 + sky.star(i, i % 9, 3) }
+  for (i in 0..<200000) { sum = sum * 31 % 1000003 + sky.star(i, i % 9, i % 40 == 0 ? 2 : i % 2) }
+  return sum
+}
+
+val command = Process.currentCommand()
+if (Program.arguments.size > 0) {
+  println(work())
+} else {
+  println(work())  // expect: 443072
+  // (What its trace says, where it is run by ww: one built, or on another machine's emulator, has the answer alone; so has one run with a collection
+  // due at every step, WW_GC_STRESS, where each list made and added to leaves native code for it, or with each C++ function's result checked,
+  // WW_CHECK_NATIVE_RESULTS, a check the VM makes: near leaves at every item added, and is rightly not taken back; or
+  // WW_NATIVE_LEAVE, made to leave at every way out.)
+  var wrong = false
+  if (Program.environment["WW_GC_STRESS"] == null and Program.environment["WW_CHECK_NATIVE_RESULTS"] == null and Program.environment["WW_NATIVE_LEAVE"] == null and command.size > 1 and FilePath(command[0]).nameWithoutExtension == "ww") {
+    val traced = {"WW_TRACE_CALLS": "1", "WW_TRACE_BUILDS": "1", "WW_TRACE_ISLANDS": "1"}
+    val r = Process.run([command[0], command[1], "traced"], environment = traced)
+    val dropped = r.error.contains("dropped as a callee: Sky.near")
+    val again = r.error.contains("a callee again: Sky.near")
+    val refused = r.error.contains("refused Sky.aged")
+    val left = r.error.contains("island: R_SET_PROP_SS at") and r.error.contains("(Sky.star)")
+    wrong = r.exitCode != 0 or r.output.trim() != "443072" or refused or left or (dropped and !again)
+    if (wrong) { println("exit ${r.exitCode}, ${r.output.trim()}, dropped $dropped, again $again, refused $refused, left at the write $left") }
+  }
+  if (!wrong) { println("its calls kept in native code") }  // expect: its calls kept in native code
+}

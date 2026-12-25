@@ -1,0 +1,98 @@
+// A small value (a Color, four bytes) in native code, 0.10.00006: written to a field through a setter, read back and its getter called, as
+// Jade's canvas does before each thing it draws; kept in the value itself or, made by a constructor of its own, in a box; one kept inside
+// another value, read off a list of them; null and a wrong kind where the types say so.
+value Tint(val r : byte, val g : byte, val b : byte, val a : byte = 255) : Paint2 {
+  constructor(rgb : int) : this(((rgb >> 16) & 255).toByte(), ((rgb >> 8) & 255).toByte(), (rgb & 255).toByte())
+  val packed : int
+    get() => (a.toInt() << 24) | (r.toInt() << 16) | (g.toInt() << 8) | b.toInt()
+}
+interface Paint2 {}
+class Shade(val name : string) : Paint2
+class Base1(val n : int)
+class Under(n : int) : Base1(n)
+
+abstract class Surface {
+  var seen = 0
+  var shade : Shade? = null
+  var over : Paint2? = null
+  var kept : Base1? = null
+  var tint : Tint = Tint(0)
+    set(value) { field = value; shade = null; over = null }
+  var held : Base1 = Base1(0)
+    set(value) { field = value; seen += value.n }
+  var perhaps : Tint? = null
+    set(value) { field = value; seen += 1 }
+}
+class Screen(val scale : Number) : Surface() {
+  var sent = -1
+  var changes = 0
+  fun use() { val packed = tint.packed; if (sent != packed) { sent = packed; changes += 1 } }
+}
+value Spot(val x : float, val tint : Tint, val size : int)
+class Dot(var x : Number, val tint : Tint)
+
+val tints = [Tint(255, 0, 0), Tint(0x00FF00), Tint(1, 2, 3, 4), Tint(0x0A0B0C)]
+val one = Tint(0x112233)
+fun paint(s : Screen, n : int) : string {
+  s.changes = 0
+  for (i in 0..<n) { s.tint = tints[i % 4]; s.use() }
+  return "${s.changes} ${s.sent} ${s.tint}"
+}
+val dots : List<Dot> = []
+val spots : List<Spot> = []
+for (i in 0..<40) { dots.add(Dot(i, tints[i % 4])); spots.add(Spot(i * 0.5, tints[(i / 2).toInt() % 4], i)) }
+fun paintDots(s : Screen, rounds : int) : int {
+  s.changes = 0
+  for (k in 0..<rounds) { for (d in dots) { s.tint = d.tint; s.use() } }
+  return s.changes
+}
+fun paintSpots(s : Screen, rounds : int) : string {
+  s.changes = 0
+  var sum = 0
+  for (k in 0..<rounds) { for (d in spots) { s.tint = d.tint; s.use(); sum += d.tint.packed & 255 } }
+  return "${s.changes} $sum"
+}
+fun mixed(s : Screen, n : int) : string {
+  s.seen = 0
+  var count = 0
+  for (i in 0..<n) {
+    s.held = i % 3 == 0 ? Under(2) : Base1(1)
+    s.perhaps = i % 5 == 0 ? null : (i % 2 == 0 ? one : tints[i % 4])
+    if (s.perhaps == null) { count += 1 }
+  }
+  return "${s.seen} $count ${s.perhaps}"
+}
+val screen = Screen(1)
+for (k in 0..<3) { println(paint(screen, 3000)) }
+println("${paintDots(screen, 200)} ${paintSpots(screen, 200)}")
+println(mixed(screen, 6000))
+
+// The fields the setter clears, cleared each time; and one given an object, a child of its class, another's.
+screen.shade = Shade("dark")
+screen.over = Shade("over")
+screen.tint = one
+println("${screen.shade} ${screen.over} ${screen.tint.packed}")
+fun give(s : any, given : any) : string {
+  val screenOf : any = s
+  try { (screenOf as Screen).held = given as Base1; return "taken" } catch (e : ClassCastException) { return "refused" }
+}
+var taken = 0
+var refused = 0
+for (i in 0..<3000) { if (give(screen, i % 10 == 9 ? "text" : (i % 2 == 0 ? Base1(1) : Under(3))) == "taken") { taken += 1 } else { refused += 1 } }
+println("$taken $refused")
+
+// The getter of a value whose place meets two classes, and a field of the same name.
+value Other(val packed : int)
+fun packedOf(x : any) : int => x is Tint ? x.packed : (x as Other).packed
+var packs = 0
+for (i in 0..<4000) { packs += packedOf(i % 2 == 0 ? tints[i % 4] : Other(i)) & 1023 }
+println(packs)
+
+// expect: 3000 4278848268 Tint(r=10, g=11, b=12, a=255)
+// expect: 3000 4278848268 Tint(r=10, g=11, b=12, a=255)
+// expect: 3000 4278848268 Tint(r=10, g=11, b=12, a=255)
+// expect: 8000 4000 30000
+// expect: 14000 1200 Tint(r=10, g=11, b=12, a=255)
+// expect: null null 4279312947
+// expect: 2700 300
+// expect: 1516728

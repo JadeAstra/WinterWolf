@@ -1,0 +1,55 @@
+// Native code in a task (0.10.00006). A task's stack starts small and grows as the VM needs it. A call native code makes needs more room
+// than the VM's, each function's context beside its slots, so in a task whose stack was just short of it every such call was left to the VM,
+// for good. And a function left at such a call was taken as made before the one it calls had code, which it was not, and made again, six
+// times over. The answers are the same in and out of a task; what native code's trace counts says that the calls stay native, and, with the
+// stack kept as it was (WW_TASK_STACK_AS_BEFORE), that nothing is made again and again for it.
+fun asFloat(v : any?) : float => v is int ? (v as int).toFloat() : v as float
+fun sameNumber(a : any, b : any) : bool {
+  if (a is int and b is int) { return (a as int) == (b as int) }
+  val x = asFloat(a)
+  val y = asFloat(b)
+  if (x.isNaN()) { return y.isNaN() }
+  return x == y and (x != 0.0 or 1.0 / x == 1.0 / y)
+}
+val keys : List<any> = [1, 2.0, 2.5, 7, 7.0, 1.0, 4, 0.5]
+fun work(n : int) : int {
+  var sum = 0
+  for (i in 0..<n) { if (sameNumber(keys[i & 7], keys[(i * 3) & 7])) { sum += i & 15 } }
+  return sum
+}
+fun both() {
+  println(work(20000))
+  if (Program.arguments.size > 0) { Program.errors.println("in a task") }
+  task { println(work(20000)) }
+  EventLoop.run()
+}
+
+val command = Process.currentCommand()
+if (Program.arguments.size > 0) {
+  both()
+} else {
+  both()
+  // expect: 30000
+  // expect: 30000
+  // (The trace, where it is run by ww, and not with a collection due at every step, which each making of an object leaves native code for.)
+  if (Program.environment["WW_GC_STRESS"] == null and command.size > 1 and FilePath(command[0]).nameWithoutExtension == "ww") {
+    for (kept in [false, true]) {
+      val traced : Map<string, string?> = {"WW_NATIVE": null, "WW_NATIVE_BACKGROUND": "0", "WW_TRACE_BUILDS": "1", "WW_TRACE_EXITS": "100000000",
+                                           "WW_TASK_STACK_AS_BEFORE": kept ? "1" : null}
+      val r = Process.run([command[0], command[1], "traced"], environment = traced)
+      val lines = r.error.lines()
+      val at = lines.indexOf("in a task")
+      val inTask = lines.drop(at + 1)
+      val made = inTask.count { it.contains("build sameNumber ") }
+      // (How often the VM went into sameNumber's code: in the task once a call, as before it, not again after each call of asFloat.)
+      val before = lines.take(at).count { it.contains("region sameNumber: in at") }
+      val after = inTask.count { it.contains("region sameNumber: in at") }
+      val fine = r.exitCode == 0 and at > 0 and before > 1000 and made <= 1 and (kept or after <= before + before / 5)
+      println(fine ? "fine" : "exit ${r.exitCode}, made again in the task $made, gone into $before times before, $after in it")
+    }
+  } else {
+    println("fine\nfine")
+  }
+  // expect: fine
+  // expect: fine
+}

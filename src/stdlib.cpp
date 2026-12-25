@@ -1328,6 +1328,14 @@ void registerSetMethods(VM& vm) {
     vm.defineMethod(T, "__frozenHere", 0, 0, [](VM& vm, Value self, int, Value*) -> Value { return vm.frozenHere(self); });
     // Set(), or Set(from): the items of a list, a range, another set, a string or a map.
     vm.defineNative("Set", 0, 1, [](VM& vm, int argc, Value* args) -> Value {
+        // Of a set, no view: its type and its items as they are kept, nothing hashed again (0.10.00006).
+        if (argc > 0 && args[0].isObjType(ObjType::Set) && !asSet(args[0])->view()) {
+            ObjSet* set = vm.newSet(asSet(args[0])->type);
+            TempRoot keep(vm, Value::object(set));
+            set->items.copyFrom(asSet(args[0])->items);
+            vm.account(64 * set->items.size());
+            return Value::object(set);
+        }
         // Made from a list, a set or a map's values that know what they hold, it holds the same (G25).
         ObjTypeInfo* item = nullptr;
         if (argc > 0 && args[0].isObjType(ObjType::List) && asList(args[0])->type != nullptr && !asList(args[0])->type->args.empty())
@@ -1361,6 +1369,18 @@ void registerSetMethods(VM& vm) {
         ObjSet* set = asSet(self);
         if (set->view()) throw vm.viewChanged(set);
         bool changed = false;
+        // Another set's items straight from it, by position: a key's == or hashCode may change it (0.10.00006).
+        if (args[0].isObjType(ObjType::Set) && !asSet(args[0])->view() && asSet(args[0]) != set) {
+            const ObjSet* from = asSet(args[0]);
+            for (size_t i = 0; i < from->items.entries().size(); i++) {
+                const ValueMap::Entry entry = from->items.entries()[i];
+                if (!entry.live || set->items.find(entry.key, entry.hash) != nullptr) continue;
+                set->items.addNew(entry.key, Value::null(), entry.hash);
+                vm.account(64);
+                changed = true;
+            }
+            return Value::boolean(changed);
+        }
         for (const Value& item : vm.itemsOf(args[0], "addAll()")) changed = vm.setAdd(set, item) || changed;
         return Value::boolean(changed);
     });
@@ -1370,6 +1390,16 @@ void registerSetMethods(VM& vm) {
         if (set->view()) throw vm.viewChanged(set);
         const bool condition = what.isObjType(ObjType::Closure) || what.isObjType(ObjType::BoundMethod) || what.isObjType(ObjType::Native) ||
                                what.isObjType(ObjType::BoundNative);
+        // What another set holds, taken out item by item: no copy of either (0.10.00006).
+        if (!keepMatches && what.isObjType(ObjType::Set) && !asSet(what)->view() && asSet(what) != set) {
+            const ObjSet* others = asSet(what);
+            bool changed = false;
+            for (size_t i = 0; i < others->items.entries().size() && set->items.size() != 0; i++) {
+                const ValueMap::Entry entry = others->items.entries()[i];
+                if (entry.live) changed = set->items.remove(entry.key) || changed;
+            }
+            return Value::boolean(changed);
+        }
         ObjSet* from = nullptr;
         if (!condition) {
             from = vm.newSet(nullptr);

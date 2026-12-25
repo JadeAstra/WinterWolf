@@ -69,7 +69,7 @@ const std::set<std::string, std::less<>>& frameSlots() {
         // constants written. Drift's `fun held() : int => boosts.size`, too small for code of its own and never put in place, the VM's
         // call at every item of `ships.sortedByDescending { it.held() }`. WW_INLINE_READS=0: not known, as before.)
         if (const char* asked = std::getenv("WW_INLINE_READS"); asked == nullptr || std::string(asked) != "0")
-            s.insert({"sizew", "objcls", "numf", "eqv", "isent", "mapgetv", "setobj", "setraw", "setch"});
+            s.insert({"sizew", "objcls", "numf", "eitherf", "eqv", "numcmp", "isent", "mapgetv", "setobj", "setraw", "setch"});
         return s;
     }();
     return stems;
@@ -104,10 +104,10 @@ bool readsSlotOnly(std::string_view stem) {
            stem == "setpv" || stem == "setpb" || stem == "idxw" || stem == "idxwk" || stem == "idxf" || stem == "idxfk" || stem == "setwi" ||
            stem == "setf" || stem == "setpc" || stem == "isplace" || stem == "valpb" || stem == "valpi" || stem == "valph" || stem == "valpw" ||
            stem == "valpf" || stem == "valps" || stem == "valpq" || stem == "valpm" || stem == "valpn" || stem == "idxv4" || stem == "idxv2" ||
-           stem == "setv4" || stem == "setv2" || stem.substr(0, 4) == "inlp" || stem.substr(0, 4) == "inls" || stem == "sizew" || stem == "objcls" || stem == "numf" || stem == "eqv" || stem == "isent";
+           stem == "setv4" || stem == "setv2" || stem.substr(0, 4) == "inlp" || stem.substr(0, 4) == "inls" || stem == "sizew" || stem == "objcls" || stem == "numf" || stem == "eitherf" || stem == "eqv" || stem == "numcmp" || stem == "isent";
 }
 // Of those, the ones that read a second slot of the frame, slot2 (getpv writes its slot2).
-bool readsSlot2(std::string_view stem) { return stem == "copyslot" || stem == "setpv" || stem == "setpb" || stem == "setpc" || stem == "eqv" || stem == "isent"; }
+bool readsSlot2(std::string_view stem) { return stem == "copyslot" || stem == "setpv" || stem == "setpb" || stem == "setpc" || stem == "eqv" || stem == "numcmp" || stem == "eitherf" || stem == "isent"; }
 
 struct Renamer {
     int64_t calleeAt = 0;

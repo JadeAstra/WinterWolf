@@ -999,6 +999,7 @@ void registerMath(VM& vm) {
         for (const Value& x : vm.listCopy(asList(args[0]))) v.push_back(vm.toNumber(x, "Math.hypot() coordinate"));
         return Value::number(fmath::hypot(v.data(), v.size()));
     });
+    asNative(*math->statics.find(vm.intern("hypot")))->ofFloats = [](double x, double y) -> double { return fmath::hypot(x, y); };
     // The distance between two points, each a list of coordinates (plans/math-plan.html).
     def("distance", 2, 2, [](VM& vm, int, Value* args) -> Value {
         if (!args[0].isObjType(ObjType::List) || !args[1].isObjType(ObjType::List))
@@ -1015,6 +1016,9 @@ void registerMath(VM& vm) {
     def("lnGamma", 1, 1, [](VM& vm, int, Value* args) -> Value { return Value::number(fmath::lnGamma(vm.toNumber(args[0], "Math.lnGamma() argument"))); });
     def("erf", 1, 1, [](VM& vm, int, Value* args) -> Value { return Value::number(fmath::erf(vm.toNumber(args[0], "Math.erf() argument"))); });
     def("erfc", 1, 1, [](VM& vm, int, Value* args) -> Value { return Value::number(fmath::erfc(vm.toNumber(args[0], "Math.erfc() argument"))); });
+    asNative(*math->statics.find(vm.intern("cbrt")))->ofFloat = fmath::cbrt;
+    asNative(*math->statics.find(vm.intern("erf")))->ofFloat = fmath::erf;
+    asNative(*math->statics.find(vm.intern("erfc")))->ofFloat = fmath::erfc;
     def("fma", 3, 3, [](VM& vm, int, Value* args) -> Value {
         return Value::number(fmath::fma(vm.toNumber(args[0], "Math.fma() argument"), vm.toNumber(args[1], "Math.fma() argument"), vm.toNumber(args[2], "Math.fma() argument")));
     });
