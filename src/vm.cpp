@@ -2032,6 +2032,15 @@ WwThrow VM::outOfMemory() {
 
 std::vector<std::string> VM::captureTrace() const { return captureTraceFrom(frameCount_ - 1); }
 
+// Where in p's run code `ip` is; its start, where p is not translated yet.
+static size_t runOffset(const uint8_t* ip, const FunctionProto& p) { return inTranslate(ip) ? 0 : static_cast<size_t>(ip - p.run.data()); }
+// The line at `offset` of its run code, for a frame at `ip`: its stack code's first where it is not translated yet, its run code's lines perhaps
+// being made by another core.
+static int runLineAt(const uint8_t* ip, const FunctionProto& p, size_t offset) {
+    if (inTranslate(ip)) return p.lines.empty() ? 0 : p.lines[0];
+    return offset < p.runLines.size() ? p.runLines[offset] : 0;
+}
+
 // A sample for ww --profile: every call under way, innermost first, calls put in place as the
 // calls they were (as captureTraceFrom), on the thread running.
 void VM::takeSample() {
@@ -2040,9 +2049,9 @@ void VM::takeSample() {
     for (int i = frameCount_ - 1; i >= 0; i--) {
         const CallFrame& f = frames_[static_cast<size_t>(i)];
         const FunctionProto* p = f.closure->proto;
-        size_t offset = f.ip != nullptr ? static_cast<size_t>(f.ip - p->run.data()) : 0;
+        size_t offset = f.ip != nullptr ? runOffset(f.ip, *p) : 0;
         if (offset > 0) offset--;
-        int at = offset < p->runLines.size() ? p->runLines[offset] : 0;
+        int at = runLineAt(f.ip, *p, offset);
         while (at >= kInlinedLine && static_cast<size_t>(at - kInlinedLine) < p->inlined.size()) {
             const FunctionProto::InlinedCall& call = p->inlined[static_cast<size_t>(at - kInlinedLine)];
             calls.push_back(profile::Call{call.name, call.source, call.line});
@@ -2050,7 +2059,7 @@ void VM::takeSample() {
         }
         // A lambda is known by where it is written.
         std::string name = p->name;
-        if (name == "<lambda>" && !p->runLines.empty() && p->runLines.front() > 0 && p->runLines.front() < kInlinedLine)
+        if (name == "<lambda>" && !inTranslate(f.ip) && !p->runLines.empty() && p->runLines.front() > 0 && p->runLines.front() < kInlinedLine)
             name += ":" + std::to_string(p->runLines.front());
         calls.push_back(profile::Call{std::move(name), p->source, at});
     }
@@ -2169,9 +2178,9 @@ std::vector<std::string> VM::captureTraceFrom(int top) const {
         const FunctionProto* p = f.closure->proto;
         // (A parallel section's own loop over a piece's items, __parallelEach since 2026-12-07, __parallelReplace and __parallelMap since 0.9.5235: not said, as the C++ loop before it was not.)
         if (p->source == "<std>" && (p->name == "__parallelEach" || p->name == "__parallelReplace" || p->name == "__parallelMap")) continue;
-        size_t offset = static_cast<size_t>(f.ip - p->run.data());
+        size_t offset = runOffset(f.ip, *p);
         if (offset > 0) offset--;
-        int at = p->runLines[offset];
+        int at = runLineAt(f.ip, *p, offset);
         // Calls put in place (FunctionProto::inlined), innermost first, as the calls they were.
         while (at >= kInlinedLine && static_cast<size_t>(at - kInlinedLine) < p->inlined.size()) {
             const FunctionProto::InlinedCall& call = p->inlined[static_cast<size_t>(at - kInlinedLine)];
@@ -2228,10 +2237,10 @@ Value VM::rawTrace(int top) {
     for (int i = top; i >= 0; i--) {
         const CallFrame& f = frames_[static_cast<size_t>(i)];
         const FunctionProto* p = f.closure->proto;
-        size_t offset = static_cast<size_t>(f.ip - p->run.data());
+        size_t offset = runOffset(f.ip, *p);
         if (offset > 0) offset--;
         values.push_back(Value::integer(static_cast<int64_t>(reinterpret_cast<intptr_t>(p))));
-        values.push_back(Value::integer(p->runLines[offset]));
+        values.push_back(Value::integer(runLineAt(f.ip, *p, offset)));
         values.push_back(Value::integer(static_cast<int64_t>(f.repeats)));
     }
     account(values.size() * sizeof(Value));
@@ -2313,9 +2322,9 @@ Value VM::scriptFrames(const std::function<bool(const std::string&)>& snippy) {
     for (int i = frameCount_ - 1; i >= 0; i--) {
         const CallFrame& f = frames_[static_cast<size_t>(i)];
         const FunctionProto* p = f.closure->proto;
-        size_t offset = static_cast<size_t>(f.ip - p->run.data());
+        size_t offset = runOffset(f.ip, *p);
         if (offset > 0) offset--;
-        int at = p->runLines[offset];
+        int at = runLineAt(f.ip, *p, offset);
         while (at >= kInlinedLine && static_cast<size_t>(at - kInlinedLine) < p->inlined.size()) {
             const FunctionProto::InlinedCall& call = p->inlined[static_cast<size_t>(at - kInlinedLine)];
             if (snippy(call.source)) trace.push_back("at " + call.name + " (" + call.source + ":" + std::to_string(call.line) + ")");
@@ -2339,9 +2348,9 @@ int64_t VM::snippyDepth() {
     for (int i = frameCount_ - 1; i >= 0; i--) {
         const CallFrame& f = frames_[static_cast<size_t>(i)];
         const FunctionProto* p = f.closure->proto;
-        size_t offset = static_cast<size_t>(f.ip - p->run.data());
+        size_t offset = runOffset(f.ip, *p);
         if (offset > 0) offset--;
-        int at = p->runLines[offset];
+        int at = runLineAt(f.ip, *p, offset);
         while (at >= kInlinedLine && static_cast<size_t>(at - kInlinedLine) < p->inlined.size()) {
             const FunctionProto::InlinedCall& call = p->inlined[static_cast<size_t>(at - kInlinedLine)];
             if (call.name != "<script>" && snippy(call.source)) depth++;
@@ -2701,6 +2710,7 @@ const ObjTypeInfo* VM::joinTypeArgs(const ObjTypeInfo* outer, int base, const Ob
 void VM::callClosure(ObjClosure* closure, int argc, bool packed) {
     if (closure->proto->chooser) closure = chooseForm(static_cast<const ObjForms*>(closure), sp_ - argc, argc, nullptr, 0);
     const FunctionProto* proto = closure->proto;
+    const uint8_t* const start = proto->startsAt();  // (before maxStack)
     if (proto->varargIndex >= 0 && !packed) argc = packVarargs(proto, argc);
     if (argc != proto->arity && (argc > proto->arity || argc < proto->requiredArgs()))
         checkArity(proto->name, proto->requiredArgs(), proto->arity, argc);
@@ -2739,7 +2749,7 @@ void VM::callClosure(ObjClosure* closure, int argc, bool packed) {
         if ((proto->typeArgs & kTakesDestination) != 0) frameDestination(frameCount_ - 1) = pendingDestination_;
     }
     pendingDestination_ = Value::null();
-    frame.ip = proto->run.data();
+    frame.ip = start;
     frame.base = base;
 }
 
@@ -4938,15 +4948,15 @@ bool VM::construct(ObjClass* cls, int argc, bool packed, const Value* captures, 
         nameEntry(instance, cls->nextEntry, cls->nextOrdinal);
         cls->nextEntry = nullptr;
     }
-    if (cls->planLater && coreId_ == 0) [[unlikely]]  // (the program's own thread alone)
+    if (coreId_ == 0 && cls->planLater) [[unlikely]]  // (the program's own thread alone)
         planHeaderLater(cls);
     // Declared fields get their initial values before the initializer runs: here, with no call,
     // where the fields' function only gives them constants and each fits (objects plan part 4).
-    if (!(cls->fieldsPlanned && fieldsFromPlan(instance, cls->fieldInits[0]->proto, cls->fieldsPlan, nullptr)))
+    if (!(cls->fieldsPlanSeen() && fieldsFromPlan(instance, cls->fieldInits[0]->proto, cls->fieldsPlan, nullptr)))
         for (size_t i = 0; i < cls->fieldInits.size(); i++) callWithReceiver(Value::object(instance), cls->fieldInits[i]);
     // An initializer that only gives fields its arguments and constants: given here, with no
     // frame for it, where each fits.
-    if (cls->initPlanned && !packed && pendingEnums_ == 0 && argc == cls->init->proto->arity && fieldsFromPlan(instance, cls->init->proto, cls->initPlan, sp_ - argc)) {
+    if (cls->initPlanSeen() && !packed && pendingEnums_ == 0 && argc == cls->init->proto->arity && fieldsFromPlan(instance, cls->init->proto, cls->initPlan, sp_ - argc)) {
         instance->constructing = false;
         sp_ -= argc;
         return false;
@@ -5093,8 +5103,11 @@ void VM::planHeaderLater(ObjClass* cls) {
 
 bool VM::fieldsFromPlan(ObjInstance* instance, const FunctionProto* fn, const std::vector<ObjClass::PlannedField>& plan, const Value* args) {
     if (instance->core != coreId_) return false;
+    // Not run yet: it has its caches to go by from its first run on. (Asked so, and not by the caches alone: they are there before that where a
+    // parallel section has begun since (Program::readyForCores), and made anew by whichever core translates it, those before them gone.)
+    if (!fn->translated()) return false;
     const std::atomic<uint64_t>* const caches = fn->caches.get();
-    if (caches == nullptr) return false;  // not run yet: it makes its caches as it first runs
+    if (caches == nullptr) return false;
     const ObjClass* const cls = instance->cls;
     for (const ObjClass::PlannedField& planned : plan)
         if (planned.cache >= fn->cacheCount || planned.checkedType != 0) return false;  // (a checked argument: the function checks it, 0.9.50277)
@@ -6920,7 +6933,7 @@ void VM::runHere(int baseFrame) {
         frame = &frames_[static_cast<size_t>(frameCount_ - 1)]; \
         ip = frame->ip;                                      \
         base = frame->base;                                  \
-        code = frame->closure->proto->run.data();            \
+        code = frame->closure->proto->startsAt();            \
         ADDRESS_CODE(frame->closure->proto);                 \
         consts = frame->closure->proto->constants.data();    \
         caches = frame->closure->proto->caches.get();        \
@@ -6991,6 +7004,7 @@ void VM::runHere(int baseFrame) {
     {                                                                                                         \
         ObjClosure* const quick_ = (callee);                                                                  \
         const FunctionProto* const proto_ = quick_->proto;                                                    \
+        const uint8_t* const start_ = proto_->startsAt();  /* (before maxStack) */                            \
         Value* const base_ = sp - (argc) - 1;                                                                 \
         if ((argc) <= proto_->quickArity && (argc) >= proto_->quickFewest && pendingEnums_ == 0 &&            \
             frameCount_ < frameLimit_ && stackEnd_ - base_ >= proto_->maxStack && bytesAllocated_ <= nextGC_ &&\
@@ -7001,14 +7015,14 @@ void VM::runHere(int baseFrame) {
             CallFrame& next_ = frames_[static_cast<size_t>(frameCount_++)];                                   \
             next_.dropResult = 0; next_.repeats = 0;                                                                             \
             next_.closure = quick_;                                                                           \
-            next_.ip = proto_->run.data();                                                                    \
+            next_.ip = start_;                                                                                \
             next_.base = base_;                                                                               \
             /* Where its result goes, for a function that takes it; for any other, none (M6.6 part 4). */  \
             if (proto_->typeArgs != 0) frameDestination(frameCount_ - 1) = pendingDestination_;               \
             pendingDestination_ = Value::null();                                                              \
             /* The new frame's registers from what is at hand, not read back from it (LOAD_FRAME). */      \
             frame = &next_;                                                                                   \
-            ip = proto_->run.data();                                                                          \
+            ip = start_;                                                                                      \
             base = base_;                                                                                     \
             code = ip;                                                                                        \
             ADDRESS_CODE(proto_);                                                                             \
@@ -9825,7 +9839,8 @@ const FunctionProto* VM::calledAt(const FunctionProto& f, const uint8_t* ip, con
 // dropped, or not, as the builder's thread came to them: a step of its physics went to the VM and back 8 to 15 times. WW_OUT_OF_DATE_KEPT=1: as before.
 bool VM::outOfDate(FunctionProto& f, const FunctionProto* callee, int most) {
     static const bool kept = std::getenv("WW_OUT_OF_DATE_KEPT") != nullptr;
-    if (kept || coreId_ != 0 || f.nativeOutOfDate >= 6 || f.nativeCallHead == UINT32_MAX || callee == nullptr || callee == &f || !callee->nativeCallable ||
+    if (kept || coreId_ != 0 || f.nativeOutOfDate >= 6 || f.nativeCallHead == UINT32_MAX || callee == nullptr || callee == &f || !callee->translated() ||
+        !callee->nativeCallable ||
         callee->nativeCallDropped != 0 || std::atomic_ref<void* const>(callee->nativeCalled->code).load(std::memory_order_acquire) == nullptr)
         return false;
     if (f.nativeCalls != UINT32_MAX || f.nativeWholeAsked) return true;  // (being made)
@@ -9947,7 +9962,9 @@ void VM::pushLeftFrames(CallFrame*& frame, Value*& base, const uint8_t*& code, c
     // code was being made.)
     {
         Op op = Op::Return;
-        const FunctionProto* const callee = calledAt(*proto, ip, base, sp, op);
+        // (One not translated yet, perhaps being so by another core: as none, having nothing of what is asked here.)
+        const FunctionProto* const at = calledAt(*proto, ip, base, sp, op);
+        const FunctionProto* const callee = at != nullptr && at->translated() ? at : nullptr;
         if (traced)
             std::fprintf(stderr, "  at %s: callee %s callable %d dropped %d calls %u code %d\n", opName(op), callee != nullptr ? callee->name.c_str() : "-",
                          callee != nullptr && callee->nativeCallable ? 1 : 0, callee != nullptr ? callee->nativeCallDropped : 0,

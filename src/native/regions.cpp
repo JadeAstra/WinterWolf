@@ -1673,7 +1673,8 @@ struct Region {
         if (f.nativeContextSlot <= 0) return;
         const int argc = ops.argc, flags = ops.flags;
         FunctionProto& p = *const_cast<FunctionProto*>(closure->proto);
-        if (p.nativeCallDropped != 0) {  // (no callee's any more: the VM's call, as before part 6)
+        // (Of one translated: what is asked here is made with its run code, by whichever core calls it first, 0.10.00004.)
+        if (p.translated() && p.nativeCallDropped != 0) {  // (no callee's any more: the VM's call, as before part 6)
             if (std::getenv("WW_TRACE_CALLS") != nullptr) std::fprintf(stderr, "no call planned at %s %u: %s dropped\n", f.name.c_str(), x.at, p.name.c_str());
             return;
         }
@@ -16484,7 +16485,7 @@ std::unique_ptr<NativeSeen> takeSeen(const FunctionProto& f, const Value* frame,
                 break;
         }
     };
-    const int live = frame == nullptr ? 0 : std::max(0, std::min(frameSlots, f.nativeContextSlot > 0 ? f.nativeContextSlot : f.maxStack));
+    const int live = frame == nullptr ? 0 : std::max(0, std::min(frameSlots, f.nativeContextSlot > 0 ? f.nativeContextSlot : static_cast<int>(f.maxStack)));
     s.frame.assign(frame, frame + live);
     s.frameSmall.assign(static_cast<size_t>(live), nullptr);
     s.frameValue.assign(static_cast<size_t>(live), nullptr);

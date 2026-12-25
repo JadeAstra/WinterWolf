@@ -248,7 +248,7 @@ public:
         f_.runLiveAt.clear();
         f_.runOrigins.clear();
         f_.runLive.clear();
-        f_.runLiveWords = static_cast<uint8_t>((std::max(f_.maxStack, 1) + 63) / 64);
+        f_.runLiveWords = static_cast<uint8_t>((std::max<int>(f_.maxStack, 1) + 63) / 64);
         if (rs_ && f_.maxStack > 255) fail("more than 255 slots");
         findLeaders();
         findCaptured();
@@ -390,7 +390,7 @@ private:
     // The slots a function made here keeps by reference: never read through a note, as the
     // function may change them while the note stands.
     void findCaptured() {
-        captured_.assign(static_cast<size_t>(std::max(f_.maxStack, 1)) + 1, false);
+        captured_.assign(static_cast<size_t>(std::max<int>(f_.maxStack, 1)) + 1, false);
         for (size_t at = 0; at < n_; at += instructionSize(code_, at)) {
             const Op op = static_cast<Op>(code_[at]);
             if (op == Op::Closure || op == Op::MakeForms || op == Op::MethodForms || op == Op::StaticForms) {
@@ -1324,7 +1324,7 @@ void threadCode(FunctionProto& f, size_t opBytes) {
     f.nativeCalls = 0;
     f.nativeCallsAgain = false;
     f.nativeReturns.clear();
-    f.nativeCalled->code = nullptr;
+    std::atomic_ref<void*>(f.nativeCalled->code).store(nullptr, std::memory_order_relaxed);
     f.nativeCallMisses = nullptr;
     f.nativeCallable = false;
     f.nativeParamChecks.clear();
@@ -1409,15 +1409,38 @@ std::unique_ptr<NativeSeen> (*takeNativeSeen)(const FunctionProto& f, const Valu
                                               const void* vm, const Value* upvalues, size_t upvalueCount) = nullptr;
 void (*dropNativeBuildsOf)(const std::vector<std::unique_ptr<FunctionProto>>& owned) = nullptr;
 
-void runLater(FunctionProto& f) {
+bool translatedLate() { return writeRunAddresses != nullptr && !debugging; }
+
+// The instruction Translate as run code: with room for its address.
+static std::vector<uint8_t> translateCode() {
     std::vector<uint8_t> run(kThreaded, 0);
     run.push_back(static_cast<uint8_t>(static_cast<int>(Op::Translate) & 0xFF));
     run.push_back(static_cast<uint8_t>(static_cast<int>(Op::Translate) >> 8));
-    f.run = std::move(run);
+    return run;
+}
+// The one every function begins with until it is translated.
+static const std::vector<uint8_t>& translateFirst() {
+    static const std::vector<uint8_t>* const kept = [] {
+        auto* const f = new FunctionProto();
+        f->run = translateCode();
+        if (writeRunAddresses != nullptr) writeRunAddresses(*f);
+        return &f->run;
+    }();
+    return *kept;
+}
+bool inTranslate(const uint8_t* ip) {
+    if (!translatedLate()) return false;
+    const std::vector<uint8_t>& first = translateFirst();
+    return ip >= first.data() && ip <= first.data() + first.size();
+}
+
+void runLater(FunctionProto& f) {
+    f.run = translateCode();
     f.runLines.assign(f.run.size(), f.lines.empty() ? 0 : f.lines[0]);
     f.runRights.clear();
     f.addressed.done.store(false, std::memory_order_relaxed);
     if (writeRunAddresses != nullptr) writeRunAddresses(f);
+    f.startsHere(translatedLate() ? translateFirst().data() : f.run.data());
 }
 
 // The length of the run code's instruction whose opcode is at `at`, and its name.

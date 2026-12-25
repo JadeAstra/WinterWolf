@@ -725,6 +725,43 @@ constexpr uint16_t kEverywhere = 1;
 constexpr char kLibraryMark = '\x02';
 
 // A compiled function: the unit the compiler emits and the bytecode file stores.
+// What a function has from the moment it is translated, which a core of a parallel section may look at while another core translates it, at its
+// first call (0.10.00004): one word each, read and written whole. Looked at before that is over, it is only looked at: what is used of it is
+// read again once the function's entry or its `translated` was read with what came before them (acquire), or by Translate under its lock.
+class SharedInt {
+public:
+    SharedInt(int v = 0) : v_(v) {}
+    SharedInt(const SharedInt& o) : v_(static_cast<int>(o)) {}
+    SharedInt& operator=(const SharedInt& o) { return *this = static_cast<int>(o); }
+    // (Not written where it is that already: checked again as it is translated, a function's stack is the size it was.)
+    SharedInt& operator=(int v) {
+        if (v != static_cast<int>(*this)) v_.store(v, std::memory_order_relaxed);
+        return *this;
+    }
+    operator int() const { return v_.load(std::memory_order_relaxed); }
+
+private:
+    std::atomic<int> v_;
+};
+class SharedCaches {
+public:
+    using Word = std::atomic<uint64_t>;
+    SharedCaches() = default;
+    ~SharedCaches() { delete[] get(); }
+    SharedCaches(SharedCaches&& o) noexcept : at_(o.at_.exchange(nullptr)) {}
+    SharedCaches& operator=(SharedCaches&& o) noexcept {
+        reset(o.at_.exchange(nullptr));
+        return *this;
+    }
+    void reset(Word* to = nullptr) { delete[] at_.exchange(to); }
+    Word* get() const { return at_.load(std::memory_order_relaxed); }
+    Word& operator[](size_t i) const { return get()[i]; }
+    bool operator==(std::nullptr_t) const { return get() == nullptr; }
+
+private:
+    std::atomic<Word*> at_{nullptr};
+};
+
 struct FunctionProto {
     std::string name;
     std::string source;
@@ -770,7 +807,13 @@ struct FunctionProto {
     std::vector<ObjString*> paramNames;
 
     // Stack slots the function needs, counted from its frame base. Filled in by verifyFunction.
-    int maxStack = 0;
+    SharedInt maxStack;
+    // Where a call of it begins (0.10.00004): its run code's start once it is translated, before that the one instruction Translate that
+    // every function has until then, which is never gone. Changed last of all as it is translated, so that a core of a parallel section that
+    // finds it there finds the rest as well (maxStack read after it), and one that finds the other translates it, or waits for who does.
+    const uint8_t* entry = nullptr;
+    const uint8_t* startsAt() const { return std::atomic_ref<const uint8_t*>(const_cast<const uint8_t*&>(entry)).load(std::memory_order_acquire); }
+    void startsHere(const uint8_t* at) { std::atomic_ref<const uint8_t*>(entry).store(at, std::memory_order_release); }
     // For a function that only reads a field of its receiver and returns it, as `get() => field`
     // does: the field's name, so that a getter of that kind is read as its field (M6.7). Filled
     // in by verifyFunction; null for any other.
@@ -1152,7 +1195,8 @@ struct FunctionProto {
     // (ObjClass::shape) in its high 32 bits and the field's place in bits 16 to 31, and for a
     // SetProp or SetOwn the field's type in bits 8 to 15; 0 when nothing is there yet.
     // Made empty by verifyFunction; not part of the program as it is written out.
-    std::unique_ptr<std::atomic<uint64_t>[]> caches;
+    // (Used by a function's own code, or by another once `translated` says they are there: translating it may make them anew.)
+    SharedCaches caches;
     uint32_t cacheCount = 0;
 
     // What its file has in reach, which calls of extension functions in it go by; none for a
@@ -1479,12 +1523,15 @@ public:
     bool resourcesPacked = false;
     std::vector<Resource> resources;
 
-    // Every function's run code made that is not made yet: before a parallel section, whose
-    // cores share the functions and must not make one's run code while another runs it.
-    void translateAll();
+    // Every function read and checked that is not yet: before a parallel section, whose cores share the functions, and make names of no
+    // program's. Each is translated at its first call, by whichever core makes it (0.10.00004: all of them here before, 105 ms for the
+    // standard library's 4,700, almost none ever called). Where the VM's loop or the debugger needs them all translated, that too.
+    // WW_TRANSLATE_ALL=1: so.
+    void readyForCores();
 
 private:
     std::vector<std::unique_ptr<FunctionProto>> owned_;
+    size_t ready_ = 0;  // how many of them readyForCores has seen to
 };
 
 // Checks that every operand of `f` is in range and that the stack depth is consistent on
@@ -1498,6 +1545,10 @@ void verifyFunction(FunctionProto& f, const Program& program, bool now = false, 
 void translateNow(FunctionProto& f);
 // A function's run code until its first call: the one instruction Translate (registers.cpp).
 void runLater(FunctionProto& f);
+// Whether functions may be translated while other cores run: each instruction's address written as the code is made, no debugger.
+bool translatedLate();
+// Whether `ip` is in the instruction Translate every function begins with until it is translated (FunctionProto::entry).
+bool inTranslate(const uint8_t* ip);
 
 // For the compiler, part-way through a function: how many stack slots are in use where the
 // code written so far ends, counted from the frame base, or -1 if that point is never reached.

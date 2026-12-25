@@ -1293,6 +1293,7 @@ void verifyFunction(FunctionProto& f, const Program& program, bool now, bool tru
     if (!later) {
         f.untranslated = nullptr;
         translate(f, depths, f.unverified ? nullptr : &steps);
+        f.startsHere(f.run.data());
     } else {
         // Its run code made at its first call: a program's start reads the whole standard
         // library, and translating it all took 11 of its 14 ms (M9/M10).
@@ -1353,16 +1354,29 @@ void translateNow(FunctionProto& f) {
     }
     f.addressed.done.store(false, std::memory_order_relaxed);
     translate(f, depths, depths.empty() ? nullptr : &steps);
+    f.startsHere(f.run.data());  // (all of it made before)
     std::atomic_ref<const Program*>(f.untranslated).store(nullptr, std::memory_order_release);  // (FunctionProto::translated: all of it made before)
 }
 
-void Program::translateAll() {
+void Program::readyForCores() {
+    static const bool allAsked = std::getenv("WW_TRANSLATE_ALL") != nullptr;
+    const bool late = translatedLate() && !allAsked;
+    if (ready_ > owned_.size()) ready_ = 0;
     // By index: a function whose body is read only now (loadBody) adds its nested functions to
     // owned_ as it is translated, which may move the list, and they are translated too.
-    for (size_t i = 0; i < owned_.size(); i++) {
-        FunctionProto* f = owned_[i].get();
-        if (f->untranslated != nullptr) translateNow(*f);
+    for (size_t i = ready_; i < owned_.size(); i++) {
+        FunctionProto* const f = owned_[i].get();
+        if (f->untranslated == nullptr) continue;
+        if (!late) {
+            translateNow(*f);
+            continue;
+        }
+        loadBody(*f);
+        if (!f->unverified) continue;
+        analyzeStack(*f, *f->untranslated, false);
+        f->unverified = false;
     }
+    ready_ = owned_.size();
 }
 
 // ---- Disassembly ----

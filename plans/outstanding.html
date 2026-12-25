@@ -1039,6 +1039,15 @@ Plain().close()   // IllegalStateException as Plain is made</pre>
 <h3>A function translated as another core starts it</h3>
 <p class="status"><span class="label">Recommended</span> Done</p>
 <p><em>Not a fault, found 2026-11-18.</em> Noted from reading for <a href="#o-pstress">o-pstress</a>: a function's run code is made at its first call (<code>Translate</code>, <code>translateNow</code>), which replaces <code>f.run</code> in steps, so a core calling the function meanwhile would read code half made or let go. It cannot happen: the outermost parallel section translates every function of the program before any core starts (<code>Program::translateAll</code>, <code>parallel.cpp</code>), and threads that take turns never give way inside a translation. A fix written for it (calls taking a published pointer to whole code) was tried and dropped as not needed; a test making cores call 300 functions first in their own orders, and one pausing 20 ms inside a translation, crashed neither way.</p>
+<p><em>The published pointer is in after all (0.10.00004),</em> for the first section&#8217;s time, the translation of everything before it having taken 119 ms, and for code of another program, which that did not reach (<a href="#o-first-section">below</a>).</p>
+</section>
+
+<section class="item" id="o-first-section">
+<h3>The first parallel section, 119 ms</h3>
+<p class="status"><span class="label">Recommended</span> Done</p>
+<p><em>Done 2026-12-25 (0.10.00004; the user, 2026-12-23, from profiling the examples: drawing calls, set operations, the first parallel section).</em> A program&#8217;s first parallel section translated every function of the program and of std before its cores started, some 4,700, almost none ever called: 119 ms, now 8. They are read and checked only (<code>Program::readyForCores</code>, 7 ms), and each is translated at its first call by whichever core makes it, the others waiting for it. A call begins at <code>FunctionProto::entry</code>: until a function is translated, one <code>Translate</code> instruction that all of them share and that is never let go, then its own code, the pointer changed last of all, so that a core that finds it finds the rest (its stack&#8217;s size) as well. Every other section, and a program without one, is as before. WW_TRANSLATE_ALL=1: as before.</p>
+<p>What a core may look at of a function while another translates it is one word each, read and written whole (its stack&#8217;s size, where its caches are, its entry), and only looked at: it is read again once the entry, or <code>translated</code>, was read with all that came before it, or by <code>Translate</code> under its lock. What uses a function&#8217;s caches from outside it (<code>fieldsFromPlan</code>, which gives a new object its fields with no call), or what native code has of it, asks <code>translated</code> first: translating may make the caches anew. The thread sanitizer names none of these any more; what it still names in these tests, main has as well (the values looked at before native code is made of a function, a field&#8217;s class found by two cores at once, the counts a region is made again by).</p>
+<p>Test: <code>parallel_first_calls.ww</code>: cores calling functions never called before, at once, each in an order of its own: a program compiled just before that has the section, and one whose functions a section of another calls.</p>
 </section>
 
 <section class="item" id="o-reflect-section">
@@ -1921,7 +1930,8 @@ println(seen)                       // {20: 39744, 7: 256}, and not {20: 40000}<
 
 <section class="item" id="o-translate-other-program">
 <h3>Code of another Program first run inside a parallel section</h3>
-<p class="status"><span class="label">Condition</span> Checked when next working on parallel sections or <code>Compiler.compile</code></p>
+<p class="status"><span class="label">Recommended</span> Done</p>
+<p><em>Closed 2026-12-25 (0.10.00004).</em> It was a fault: functions of code compiled just before, given to a section of this program&#8217;s and first called there, ended 4 runs of 25 on 0.10.00003 with a crash, and none of 25 since. A function&#8217;s first call inside a section is now safe whichever program it is of: it is translated by one core and begun by the others only once whole (<a href="#o-first-section">the first parallel section</a>); <code>parallel_first_calls.ww</code> does what the last sentence below asks.</p>
 <p>Found 2026-11-25 by the same audit, uncertain: <code>Program::translateAll</code> (called by the outermost parallel section before its cores start, so that no two cores translate one function at once) covers the section's own program. A closure from code <code>Compiler.compile</code> loaded with names of its own, never run before the section, might be translated by two cores at once, one replacing <code>f.run</code> while the other runs the old one. Not confirmed that such code can reach a section untranslated; a test would call, inside <code>parallelChunks</code>, a function of a <code>Script</code> compiled just before and never called.</p>
 </section>
 

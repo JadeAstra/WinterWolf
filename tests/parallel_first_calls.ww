@@ -1,0 +1,42 @@
+// Functions first called by many cores at once (0.10.00004): each translated by whichever core calls it first, the others waiting for it or
+// finding it done; in programs compiled just before, so that every round finds them new, each piece calling them in an order of its own.
+fun source(round : int) : string {
+  val out = StringBuilder()
+  out.append("class Box(val n : int) {\n")
+  for (k in 0..<40) { out.append("  fun m$k(x : int) : int { var s = n; for (i in 0..<3) { s += x * $k + i }; return s }\n") }
+  out.append("}\n")
+  for (k in 0..<120) {
+    val body = when (k % 4) {
+      0 -> "var s = $round; for (i in 0..<5) { s += x + i * $k }; return s"
+      1 -> "return x < 2 ? $k : f${k - 1}(x - 1) + 1"
+      2 -> "val b = Box(x); return b.m${k % 40}(2) + [1, 2, x].map { it * $k }.sum()"
+      else -> "return try { if (x % 3 == 0) { throw Exception(\"$k\") }; x } catch (e : Exception) { (e.message ?: \"0\").toInt() }"
+    }
+    out.append("fun f$k(x : int) : int { $body }\n")
+  }
+  out.append("fun all(from : int) : int { var s = 0; for (j in 0..<120) { s += when ((j * 7 + from * 13) % 120) {\n")
+  for (k in 0..<120) { out.append("  $k -> f$k(5)\n") }
+  out.append("  else -> 0 } }; return s }\n")
+  out.append("val here = (0..<64).toList().parallelStream().map { all(it) }.toList()\n")
+  out.append("var wrong = 0; for (h in here) { if (h != here[0]) { wrong += 1 } }\n")
+  out.append("\"\${here[0]} \$wrong\"\n")
+  return out.toString()
+}
+var sum = 0
+var bad = 0
+for (round in 0..<30) {
+  val said = Compiler.run(source(round)).toString()
+  val parts = said.split(" ")
+  sum += parts[0].toInt()
+  if (parts[1] != "0") { bad += 1 }
+}
+println(sum, bad)   // expect: 1663200 0
+
+// And functions of another program, given back by code compiled just before and never called, first called inside a section of this one's.
+var wrong = 0
+for (round in 0..<20) {
+  val made = Compiler.run("fun part(x : int) : int { var s = $round; for (i in 0..<4) { s += x * i }; return s }\nclass Kept(val by : int) { fun of(x : int) : int => part(x) + by }\nval kept = Kept(3)\nval given = { x : int -> kept.of(x) + part(x + 1) }\ngiven") as (int) -> int
+  val got = (0..<64).toList().parallelStream().map { made(it) }.toList()
+  for (x in 0..<64) { if (got[x] != 2 * round + 12 * x + 9) { wrong += 1 } }
+}
+println(wrong)   // expect: 0
