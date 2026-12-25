@@ -1,0 +1,89 @@
+// A list of completions under a text area or a code view of a program's own: completing(area) { completer }.
+import Jade.*
+
+// The names that begin as what is typed; each shown with a word on it.
+val names = object : Completer {
+  private fun typed(text : string, caret : int) : string => Regex("[a-z]*$").find(text[0 ..< caret])!!.value
+  override fun candidates(text : string, caret : int, asked : bool) : List<string> {
+    val t = typed(text, caret)
+    return t == "" and !asked ? [] : ["print", "private", "return"].filter { it.startsWith(t) and it != t }
+  }
+  override fun accept(text : string, caret : int, choice : string) : Pair<string, int>? {
+    val at = caret - typed(text, caret).size
+    return (text[0 ..< at] + choice + text[caret ..]) to at + choice.size
+  }
+  override fun row(choice : string) : string => "$choice: ${choice.size} letters"
+}
+
+// An area in a component, and the list over it as the window would show it.
+class Shown(val area : TextArea) {
+  val comp = Component(area)
+  var list : Component? = null
+  init {
+    comp.layout(400, 200)
+    comp.renderToImage(400, 200)
+    Jade.onOverlayNeeded { c, x, y -> list = c }
+    area.model.setFocused(true)
+  }
+  fun type(text : string) { for (c in text) { comp.dispatch(Event.KeyType("$c")) } }
+  fun key(k : Key) { comp.dispatch(Event.KeyPress(k)) }
+  fun rows() : List<string> {
+    if (list == null) { return [] }
+    val size = list!!.prefSize()
+    return list!!.record(size.width, size.height).filter { it is DrawOp.Text }.map { (it as DrawOp.Text).text }
+  }
+}
+
+{
+  // Offered as it is typed into, shown with what the completer says of each, and put in as it is.
+  val s = Shown(CodeView("", "winterwolf"))
+  val popup = completing(s.area) { names }
+  s.type("p")
+  print(popup.choices, s.rows(), "")
+  s.key(Key.down)
+  s.key(Key.enter)
+  println(s.area.model.text, popup.isOpen, s.list == null)
+  // expect: ["print", "private"] ["print: 5 letters", "private: 7 letters"] private false true
+}
+{
+  // The keys the list leaves are whose they were before it: a script's own, which steps with F10.
+  val s = Shown(TextArea(SharedTextModel("")))
+  val had : List<string> = []
+  s.area.onKeyIntercept = {
+    had.add("${it.key}")
+    it.key == Key.f10
+  }
+  val popup = completing(s.area) { names }
+  s.type("r")
+  s.key(Key.f10)
+  s.key(Key.enter)
+  s.key(Key.enter)
+  println(had, s.area.model.text.lines())                        // expect: ["f10", "enter"] ["return", ""]
+}
+{
+  // Closed when the caret goes elsewhere, by a key or a press, and when the keyboard does; offered when it is asked for.
+  val s = Shown(TextArea(SharedTextModel("x ")))
+  val popup = completing(s.area) { names }
+  s.key(Key.end)
+  s.type("p")
+  print(popup.isOpen, "")
+  s.key(Key.home)
+  print(popup.isOpen, "")
+  s.key(Key.end)
+  s.type("r")
+  print(popup.isOpen, "")
+  s.area.model.setFocused(false)
+  print(popup.isOpen, s.list == null, "")
+  s.area.model.setFocused(true)
+  s.area.onComplete!!()
+  print(popup.choices, "")
+  s.area.onCaretClick!!()
+  println(popup.isOpen)                                          // expect: true false true false true ["print", "private"] false
+}
+{
+  // With nothing to complete by there is no list.
+  val s = Shown(TextArea(SharedTextModel("")))
+  val popup = completing(s.area) { null }
+  s.type("p")
+  println(popup.isOpen, s.area.model.text)                       // expect: false p
+}
