@@ -1,0 +1,174 @@
+// needs windows: it draws on the graphics card, into pictures off the screen
+// Frostfang's drawing in 3D (plans/jadegate-plan.html, question 14, step 1): a triangle by Vulkan in
+// a picture Jade's OpenGL draws from, whichever way the two come by it, and widgets over it. On a
+// machine without Vulkan 1.3 the program says so and nothing else is asked of it.
+import Jade.*
+import Frostfang.*
+
+fun near(a : Color, b : Color, by : int = 2) : bool =>
+  Math.abs(a.red - b.red) <= by and Math.abs(a.green - b.green) <= by and Math.abs(a.blue - b.blue) <= by and Math.abs(a.alpha - b.alpha) <= by
+fun tried(f : () -> unit) : string {
+  try { f() } catch (e : Exception) { return e.message ?: "" }
+  return "no error"
+}
+
+// Corners at the picture's top left, top right and bottom left, `told[0]` of the way across and down
+// from the middle, all of the colour told: half of the picture, cut from corner to corner. (The colour
+// goes by way of the corners: read by the pixels themselves, Mesa's drawing without a card, WSL's, has
+// a quick way for them that makes the whole of a 64 by 64 block white. LP_PERF=no_rast_linear is right.)
+fun corners() : Bytes {
+  val m = SpirvModule()
+  val vec2 = m.vector(2)
+  val vec4 = m.vector(4)
+  val index = m.global(SpirvModule.input, m.uint(), SpirvModule.builtIn, SpirvModule.vertexIndex)
+  val place = m.global(SpirvModule.output, vec4, SpirvModule.builtIn, SpirvModule.position)
+  val color = m.global(SpirvModule.output, vec4, SpirvModule.location, 0)
+  val told = m.told(5)
+  val places = [[-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0]].map { p -> m.once(SpirvModule.constantComposite, p.map { m.constant(it) }, vec2) }
+  val three = m.once(SpirvModule.typeArray, [vec2, m.constant(3)])
+  val all = m.once(SpirvModule.constantComposite, places, three)
+  m.main(false, [index, place, color]) {
+    m.put(m.code, SpirvModule.store, [color, m.make(SpirvModule.compositeConstruct, vec4, (1..4).map { m.toldAt(told, it) })])
+    val table = m.make(SpirvModule.variable, m.pointer(SpirvModule.functionLocal, three), [SpirvModule.functionLocal, all])
+    val mine = m.make(SpirvModule.accessChain, m.pointer(SpirvModule.functionLocal, vec2), [table, m.make(SpirvModule.load, m.uint(), [index])])
+    val p = m.make(SpirvModule.load, vec2, [mine])
+    val x = m.make(SpirvModule.fMul, m.float(), [m.make(SpirvModule.compositeExtract, m.float(), [p, 0]), m.toldAt(told, 0)])
+    val y = m.make(SpirvModule.fMul, m.float(), [m.make(SpirvModule.compositeExtract, m.float(), [p, 1]), m.toldAt(told, 0)])
+    m.put(m.code, SpirvModule.store, [place, m.make(SpirvModule.compositeConstruct, vec4, [x, y, m.constant(0.0), m.constant(1.0)])])
+  }
+  return m.bytes()
+}
+fun colors() : Bytes {
+  val m = SpirvModule()
+  val vec4 = m.vector(4)
+  val out = m.global(SpirvModule.output, vec4, SpirvModule.location, 0)
+  val color = m.global(SpirvModule.input, vec4, SpirvModule.location, 0)
+  m.main(true, [color, out]) {
+    m.put(m.code, SpirvModule.store, [out, m.make(SpirvModule.load, vec4, [color])])
+  }
+  return m.bytes()
+}
+
+val red = Color(255, 0, 0)
+val green = Color(0, 255, 0)
+val blue = Color(0, 0, 255)
+
+fun checks() : List<string> {
+  val wrong : List<string> = []
+  fun expect(what : string, right : bool) { if (!right) { wrong.add(what) } }
+
+  // A picture is clear when it is made.
+  val view = View3D(64, 48)
+  expect("clear", view.toImage()[10, 10].alpha == 0)
+  expect("its size", view.deviceWidth == 64 and view.deviceHeight == 48 and view.aspect > 1.33)
+
+  val program = Program3D(corners(), colors())
+  // The triangle: over the top left half, the colour behind elsewhere. Its rows go down.
+  view.draw(blue) { it.triangles(program, 3, [1.0, 1.0, 0.0, 0.0, 1.0]) }
+  var px = view.toImage()
+  expect("top left red", px[2, 2] == red)
+  expect("top right red", px[58, 1] == red)
+  expect("bottom left red", px[1, 42] == red)
+  expect("bottom right blue", px[60, 44] == blue)
+
+  // See-through colours, multiplied by their alpha, over the colour behind.
+  view.draw(blue) { it.triangles(program, 3, [1.0, 0.5, 0.0, 0.0, 0.5]) }
+  expect("half red", near(view.toImage()[2, 2], Color(128, 0, 128)))
+  // A background that is itself see-through.
+  view.draw(Color(255, 0, 0, 128))
+  expect("half clear", near(view.toImage()[30, 30], Color(255, 0, 0, 128)))
+
+  // Laid on another picture among Jade's own drawing, in the order drawn: under what comes after,
+  // over what came before; twice, each time as it then was.
+  val s = Surface(64, 48)
+  val c = s.canvas()
+  c.color = green
+  c.fillRect(0, 0, 64, 48)
+  view.draw(red)
+  c.draw(view, 0, 0, 32, 24)
+  view.draw(blue)
+  c.draw(view, 32, 0, 32, 24)
+  c.color = Color.white
+  c.fillRect(8, 8, 8, 8)
+  px = s.toImage()
+  expect("first as it was", px[2, 2] == red)
+  expect("then as it is", px[40, 2] == blue)
+  expect("drawn over", px[10, 10] == Color.white)
+  expect("left alone", px[10, 40] == green)
+
+  // Many frames one after another, each read: no frame is seen before it is drawn.
+  var right = 0
+  for (i in 0..<60) {
+    view.draw(Color(i * 4, 255 - i * 4, i))
+    if (near(view.toImage()[5, 5], Color(i * 4, 255 - i * 4, i), 1)) { right += 1 }
+  }
+  expect("sixty frames ($right)", right == 60)
+
+  // Jade draws on it too, and it is drawn anew after.
+  val on = view.canvas()
+  on.color = green
+  on.fillRect(0, 0, 10, 10)
+  expect("drawn on by Jade", view.toImage()[5, 5] == green)
+  view.draw(red)
+  expect("anew", view.toImage()[5, 5] == red)
+
+  // Pictures of many sizes, made and let go of; one as large as a canvas.
+  for (i in 1..20) {
+    val v = View3D(i * 37, i * 19)
+    v.draw(Color(i, i, i))
+    expect("size $i", v.toImage()[i * 37 - 1, i * 19 - 1] == Color(i, i, i))
+    // Made and let go of at once, again and again: AMD's OpenGL takes a picture in on a thread of its own.
+    for (n in 1..20) { View3D(16 + n, 16).dispose() }
+    v.dispose()
+  }
+  val fitted = View3D.fitting(c, null)
+  expect("fits", fitted.width == 64 and fitted.height == 48 and View3D.fitting(c, fitted) === fitted)
+
+  // Under a widget, in a window: Jade's button over the triangle.
+  val pressed = [0]
+  val under = DrawnView({ canvas ->
+    val v = View3D(canvas.width, canvas.height)
+    v.draw(blue) { it.triangles(program, 3, [1.0, 1.0, 0.0, 0.0, 1.0]) }
+    canvas.draw(v, 0, 0)
+  }, over = grid { row { cell(button("Press") { pressed[0] += 1 }, anchor = Anchor.southeast, weightX = 1.0, weightY = 1.0) } })
+  val whole = Component(under).renderFrame(200, 120)
+  expect("under the widgets", whole[5, 5] == red and whole[80, 110] == blue)
+  expect("the button over it", whole[185, 108] != blue)
+
+  // What it refuses.
+  expect("not SPIR-V", tried { Program3D(Bytes(24), colors()) } == "the vertex shader is not SPIR-V")
+  expect("a size", tried { View3D(0, 4) } == "a View3D is at least 1 unit each way, not 0 by 4")
+  expect("too many numbers", tried { view.draw { it.triangles(program, 3, (0..32).map { 0.0 }) } } == "a program is told up to 32 numbers, not 33")
+  expect("one at a time", tried { view.draw { fitted.draw(red) } } == "a picture is being drawn in 3D already")
+  var kept : Frame3D? = null
+  view.draw { kept = it }
+  expect("after its end", tried { kept!!.triangles(program, 3) } == "what was being drawn in 3D is done")
+  // And draws after them as before.
+  view.draw(red)
+  expect("after refusals", view.toImage()[5, 5] == red)
+  return wrong
+}
+
+val missing = GraphicsCard3D.missing
+if (missing != null) {
+  // (no Vulkan here: $missing)
+  println("wrong: []")
+} else {
+  println("wrong: ${checks()}")
+}
+// expect: wrong: []
+
+// A sandbox has no 3D.
+Sandbox.run {
+  println(tried { View3D(8, 8) })
+}
+// expect: a sandbox does not draw in 3D (Frostfang): it reaches past the sandbox
+
+// And all of it again with each picture copied through memory, as where a driver cannot share one.
+if (missing == null and Program.environment["FF_3D_SHARE"] == null) {
+  val copied = Process.run(Process.currentCommand(), environment = {"FF_3D_SHARE": "0"})
+  println("copied: ${copied.output.lines().first()}${copied.error}")
+} else {
+  println("copied: wrong: []")
+}
+// expect: copied: wrong: []

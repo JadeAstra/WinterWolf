@@ -1,0 +1,169 @@
+// SPIR-V, the form Vulkan takes shaders in: a list of 32-bit words, one instruction after another,
+// each naming the results of others by number. This writes one, an instruction at a time, put in the
+// order the format wants whatever order they are written in. (SPIR-V 1.3, section 2.)
+//
+//   val m = SpirvModule()
+//   val float = m.once(SpirvModule.typeFloat, [32])
+//   val half = m.constant(0.5)
+//   m.put(m.code, SpirvModule.store, [place, half])
+//   m.bytes()
+//
+// Frostfang's compiler for shaders is to write with it.
+class SpirvModule {
+  static {
+    // The instructions used so far, by their numbers there.
+    val extInstImport = 11
+    val extInst = 12
+    val memoryModel = 14
+    val entryPoint = 15
+    val executionMode = 16
+    val capability = 17
+    val typeVoid = 19
+    val typeInt = 21
+    val typeFloat = 22
+    val typeVector = 23
+    val typeArray = 28
+    val typeStruct = 30
+    val typePointer = 32
+    val typeFunction = 33
+    val constantNumber = 43
+    val constantComposite = 44
+    val function = 54
+    val functionEnd = 56
+    val variable = 59
+    val load = 61
+    val store = 62
+    val accessChain = 65
+    val decorate = 71
+    val memberDecorate = 72
+    val compositeConstruct = 80
+    val compositeExtract = 81
+    val convertUToF = 112
+    val fAdd = 129
+    val fMul = 133
+    val fDiv = 136
+    val label = 248
+    val returnNothing = 253
+    // Where a variable is.
+    val input = 1
+    val output = 3
+    val functionLocal = 7
+    val pushConstant = 9
+    // What is said of one: decorate's, and what the pipeline gives and takes.
+    val block = 2
+    val builtIn = 11
+    val location = 30
+    val offset = 35
+    val position = 0
+    val vertexIndex = 42
+  }
+
+  private var last = 0
+  // The parts of a module, in the order they go: what it needs, its beginning, what is said of its
+  // variables; types, constants and variables; functions.
+  private val needs : List<int> = []
+  private val entry : List<int> = []
+  val said : List<int> = []
+  val shared : List<int> = []
+  val code : List<int> = []
+  private val made : Map<string, int> = {:}
+  private var glsl = 0
+
+  fun init() {
+    put(needs, SpirvModule.capability, [1])   // Shader
+    glsl = result()
+    put(needs, SpirvModule.extInstImport, [glsl] + words("GLSL.std.450"))
+    put(needs, SpirvModule.memoryModel, [0, 1])   // logical addresses, GLSL's memory
+  }
+
+  // Another number, for a result.
+  fun result() : int {
+    last += 1
+    return last
+  }
+
+  // An instruction with its operands, at the end of a part.
+  fun put(part : List<int>, instruction : int, operands : view List<int>) {
+    part.add(((operands.size + 1) << 16) | instruction)
+    part.addAll(operands)
+  }
+  // One with a result of a type, in the code; its number.
+  fun make(instruction : int, type : int, operands : view List<int>) : int {
+    val r = result()
+    put(code, instruction, [type, r] + operands)
+    return r
+  }
+  // A type, a constant: written where it is first asked for and the same number after. `type` is a
+  // constant's own.
+  fun once(instruction : int, operands : view List<int>, type : int = 0) : int {
+    val key = "$instruction $type $operands"
+    val had = made[key]
+    if (had != null) { return had }
+    val r = result()
+    put(shared, instruction, (type == 0 ? [r] : [type, r]) + operands)
+    made[key] = r
+    return r
+  }
+  fun float() : int => once(SpirvModule.typeFloat, [32])
+  fun vector(size : int) : int => once(SpirvModule.typeVector, [float(), size])
+  fun uint() : int => once(SpirvModule.typeInt, [32, 0])
+  fun pointer(storage : int, to : int) : int => once(SpirvModule.typePointer, [storage, to])
+  fun constant(value : float) : int => once(SpirvModule.constantNumber, [Bytes(4).putFloat32(0, value).uint32(0)], float())
+  fun constant(value : int) : int => once(SpirvModule.constantNumber, [value], uint())
+
+  // A variable of the pipeline's, in `storage`, with what is said of it (its place, or what is built in).
+  fun global(storage : int, type : int, decoration : int, value : int) : int {
+    val r = result()
+    put(shared, SpirvModule.variable, [pointer(storage, type), r, storage])
+    put(said, SpirvModule.decorate, [r, decoration, value])
+    return r
+  }
+  // The numbers a drawing tells the program, `count` floats one after another.
+  fun told(count : int) : int {
+    val struct = result()
+    put(shared, SpirvModule.typeStruct, [struct] + (0..<count).map { float() })
+    put(said, SpirvModule.decorate, [struct, SpirvModule.block])
+    for (i in 0..<count) { put(said, SpirvModule.memberDecorate, [struct, i, SpirvModule.offset, i * 4]) }
+    val r = result()
+    put(shared, SpirvModule.variable, [pointer(SpirvModule.pushConstant, struct), r, SpirvModule.pushConstant])
+    return r
+  }
+  // One of them, read.
+  fun toldAt(told : int, index : int) : int {
+    val place = make(SpirvModule.accessChain, pointer(SpirvModule.pushConstant, float()), [told, constant(index)])
+    return make(SpirvModule.load, float(), [place])
+  }
+  // A function of GLSL's, by its number in GLSL.std.450 (13 sin, 14 cos).
+  fun glslCall(number : int, type : int, operands : view List<int>) : int => make(SpirvModule.extInst, type, [glsl, number] + operands)
+
+  // The one function, main, that `body` writes: of a shader for corners, or for pixels. `reached` are
+  // the variables of the pipeline's it reads and writes.
+  fun main(forPixels : bool, reached : view List<int>, body : () -> unit) {
+    val nothing = once(SpirvModule.typeVoid, [])
+    val type = once(SpirvModule.typeFunction, [nothing])
+    val main = result()
+    put(entry, SpirvModule.entryPoint, [forPixels ? 4 : 0, main] + words("main") + reached)
+    if (forPixels) { put(entry, SpirvModule.executionMode, [main, 7]) }   // its rows from the top
+    put(code, SpirvModule.function, [nothing, main, 0, type])
+    put(code, SpirvModule.label, [result()])
+    body()
+    put(code, SpirvModule.returnNothing, [])
+    put(code, SpirvModule.functionEnd, [])
+  }
+
+  // A text in words: its bytes, a zero after them, and zeros up to a whole word.
+  private fun words(text : string) : List<int> {
+    val bytes = text.toBytes()
+    val whole = Bytes((bytes.size / 4 + 1) * 4)
+    for (i in 0..<bytes.size) { whole[i] = bytes[i] }
+    return (0..<whole.size / 4).map { whole.uint32(it * 4) }
+  }
+
+  // All of it: the header, then the parts.
+  fun bytes() : Bytes {
+    val all = [0x07230203, 0x00010300, 0, last + 1, 0] + needs + entry + said + shared + code
+    val out = Bytes(all.size * 4)
+    for (i in 0..<all.size) { out.putUint32(i * 4, all[i]) }
+    return out
+  }
+}

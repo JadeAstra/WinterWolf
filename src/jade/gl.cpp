@@ -3,6 +3,7 @@
 
 #include "gl.h"
 
+#include <cstring>
 #include <string>
 
 #include "platform.h"
@@ -33,7 +34,24 @@ bool overriddenPlatform(Platform*& made, std::string& error) {
     return true;
 }
 
+static void* (*finder)(const char* name) = nullptr;
+
+void* glFunction(const char* name) { return finder != nullptr ? finder(name) : nullptr; }
+
+bool glHasExtension(const char* name) {
+    const auto getStringi = reinterpret_cast<const GLubyte*(APIENTRY*)(GLenum, GLuint)>(glFunction("glGetStringi"));
+    if (getStringi == nullptr) return false;
+    GLint count = 0;
+    glGetIntegerv(0x821D, &count);  // GL_NUM_EXTENSIONS
+    for (GLint i = 0; i < count; i++) {
+        const auto* one = reinterpret_cast<const char*>(getStringi(0x1F03, static_cast<GLuint>(i)));  // GL_EXTENSIONS
+        if (one != nullptr && std::strcmp(one, name) == 0) return true;
+    }
+    return false;
+}
+
 bool loadGl(void* (*find)(const char* name), const char*& missing) {
+    finder = find;
     bool complete = true;
     auto fetch = [&](auto& slot, const char* name) {
         slot = reinterpret_cast<std::remove_reference_t<decltype(slot)>>(find(name));

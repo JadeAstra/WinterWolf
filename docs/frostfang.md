@@ -222,6 +222,37 @@ The driver checks the rest and its words come back in the error.
 A sandbox makes no shaders: the card runs them beyond a sandbox's limits. It draws sprites and
 marks with their own looks, on its own pictures.
 
+## Drawing in 3D
+
+The first part of Frostfang's 3D: pictures drawn by the graphics card with Vulkan, shown in a window
+that Jade draws with OpenGL.
+
+```ww
+val view = View3D(800, 600)
+view.draw(Color(0x18222E)) { frame -> frame.triangles(program, 3, [turn, view.aspect]) }
+canvas.draw(view, 0, 0)                                 // among the canvas's own calls, in the order drawn
+```
+
+**`View3D(width, height, scale)`** is a `Surface`: a canvas draws it, a sprite or a shader is made of
+it, `toImage()` reads it. `draw(background) { frame -> ... }` draws it anew, one at a time, and what a
+canvas drew from it before keeps what it showed then. `View3D.fitting(canvas, old)` gives one of a
+canvas's size, the old one while that has not changed.
+
+**`frame.triangles(program, corners, told, instances)`** draws triangles, `told` up to 32 numbers its
+shaders are given. **`Program3D(corners, colors)`** is the two shaders, for now as SPIR-V, the form
+Vulkan takes: `SpirvModule` writes it, an instruction at a time (`examples/triangle.ww`). Frostfang's
+own compiler, from the language [shaders](#shaders) are written in, comes next.
+
+Vulkan and OpenGL share the picture on the card and wait for one another there, so that nothing is
+copied. Where the card's driver cannot do that, each picture goes through memory:
+`GraphicsCard3D.copiedBecause` says why, null where they are shared, and `FF_3D_SHARE=0` asks for it.
+`FF_3D_TRACE=1` tells on the error output each step of starting the card and making a picture, as it begins.
+`GraphicsCard3D.name` and `vulkan` say what draws. It needs a card with Vulkan 1.3 and its driver,
+nothing else installed; `GraphicsCard3D.missing` says why where there is none, and the rest of
+Frostfang does without. A sandbox draws no 3D, nor, yet, a game served to browsers.
+
+For widgets over it, a `DrawnView` (Jade): what the program draws, with a widget laid over it.
+
 ## Assets
 
 `Assets` loads the program's resources by name (the folder `resources` beside the main file,

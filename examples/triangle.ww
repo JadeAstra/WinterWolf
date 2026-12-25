@@ -1,0 +1,99 @@
+// A triangle drawn by the graphics card with Vulkan, in a window that Jade draws with OpenGL: its
+// button and its words lie over it. The first step of Frostfang's 3D.
+//
+//   ff examples/triangle.ww
+//
+// (ff, not ww: the 3D is Frostfang's.) Its two shaders are written here an instruction at a time;
+// Frostfang's compiler for them comes next.
+import Jade.*
+import Frostfang.*
+
+// Where each corner is: a third of a turn from the last, about the middle, and as far from it
+// whatever the window's shape; and its colour, handed on to the pixels between.
+fun corners() : Bytes {
+  val m = SpirvModule()
+  val vec3 = m.vector(3)
+  val vec4 = m.vector(4)
+  val index = m.global(SpirvModule.input, m.uint(), SpirvModule.builtIn, SpirvModule.vertexIndex)
+  val place = m.global(SpirvModule.output, vec4, SpirvModule.builtIn, SpirvModule.position)
+  val color = m.global(SpirvModule.output, vec3, SpirvModule.location, 0)
+  val told = m.told(3)   // the turn, and how far a corner is from the middle across and down
+  val colors = [[0.95, 0.35, 0.30], [0.35, 0.85, 0.45], [0.30, 0.55, 1.00]].map { rgb ->
+    m.once(SpirvModule.constantComposite, rgb.map { m.constant(it) }, vec3)
+  }
+  val three = m.once(SpirvModule.typeArray, [vec3, m.constant(3)])
+  val all = m.once(SpirvModule.constantComposite, colors, three)
+  m.main(false, [index, place, color]) {
+    val table = m.make(SpirvModule.variable, m.pointer(SpirvModule.functionLocal, three), [SpirvModule.functionLocal, all])
+    val i = m.make(SpirvModule.load, m.uint(), [index])
+    val mine = m.make(SpirvModule.accessChain, m.pointer(SpirvModule.functionLocal, vec3), [table, i])
+    m.put(m.code, SpirvModule.store, [color, m.make(SpirvModule.load, vec3, [mine])])
+    val thirds = m.make(SpirvModule.fMul, m.float(), [m.make(SpirvModule.convertUToF, m.float(), [i]), m.constant(Math.pi * 2 / 3)])
+    val angle = m.make(SpirvModule.fAdd, m.float(), [thirds, m.toldAt(told, 0)])
+    val x = m.make(SpirvModule.fMul, m.float(), [m.glslCall(13, m.float(), [angle]), m.toldAt(told, 1)])
+    val y = m.make(SpirvModule.fMul, m.float(), [m.glslCall(14, m.float(), [angle]), m.toldAt(told, 2)])
+    m.put(m.code, SpirvModule.store, [place, m.make(SpirvModule.compositeConstruct, vec4, [x, y, m.constant(0.0), m.constant(1.0)])])
+  }
+  return m.bytes()
+}
+
+// What colour each pixel is: what the corners' come to there.
+fun colors() : Bytes {
+  val m = SpirvModule()
+  val vec3 = m.vector(3)
+  val vec4 = m.vector(4)
+  val color = m.global(SpirvModule.input, vec3, SpirvModule.location, 0)
+  val out = m.global(SpirvModule.output, vec4, SpirvModule.location, 0)
+  m.main(true, [color, out]) {
+    val c = m.make(SpirvModule.load, vec3, [color])
+    m.put(m.code, SpirvModule.store, [out, m.make(SpirvModule.compositeConstruct, vec4, [c, m.constant(1.0)])])
+  }
+  return m.bytes()
+}
+
+val missing = GraphicsCard3D.missing
+if (missing != null) {
+  Window(label("  $missing.  "), "A triangle", 640, 120).show()
+} else {
+  val triangle = Program3D(corners(), colors())
+  var turn = 0.0
+  var direction = 1.0
+  var last = Native.nanoTime()
+  var view : View3D? = null
+  var frames = 0
+  var countedFrom = last
+
+  val rate = label("")
+  val how = GraphicsCard3D.copiedBecause
+  val about = label("${GraphicsCard3D.name}, Vulkan ${GraphicsCard3D.vulkan}: " + (how == null ? "the picture shared on the card" : "the picture copied ($how)"))
+  for (words in [rate, about]) { words.foreground = Color.white }
+
+  val over = grid {
+    insets = Insets(14, 14, 14, 14)
+    row {
+      cell(button("Turn the other way") { direction = -direction }, anchor = Anchor.west)
+      cell(rate, anchor = Anchor.east, weightX = 1.0)
+    }
+    row { cell(label(""), colSpan = 2, weightY = 1.0) }
+    row { cell(about, colSpan = 2, anchor = Anchor.west) }
+  }
+
+  val scene = DrawnView({ canvas ->
+    val now = Native.nanoTime()
+    turn += direction * (now - last) / 1e9
+    last = now
+    frames += 1
+    if (now - countedFrom >= 1000000000) {
+      (rate.content as Label).text = "${Math.round(frames * 1e9 / (now - countedFrom)).toInt()} frames a second"
+      frames = 0
+      countedFrom = now
+    }
+    val v = View3D.fitting(canvas, view)
+    view = v
+    val reach = 0.8 * Math.min(v.deviceWidth, v.deviceHeight)
+    v.draw(Color(0x18222E)) { frame -> frame.triangles(triangle, 3, [turn, reach / v.deviceWidth, reach / v.deviceHeight]) }
+    canvas.draw(v, 0, 0)
+  }, over, live = true)
+
+  Window(Component(scene), "A triangle, by Vulkan", 900, 640).show()
+}

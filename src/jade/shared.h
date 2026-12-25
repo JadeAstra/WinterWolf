@@ -21,5 +21,8 @@ Renderer& drawingRenderer(VM& vm);
 // pictures made in it, and draws from an image's copy but never on it. An error if it has been
 // disposed of.
 int drawingSurface(VM& vm, Value picture, bool write);
+// A surface made for a program (Renderer::adoptSurface), as the value a program has for one of its own
+// making (surfaceCreate): the code running now may draw on it, the collector lets go of it.
+Value drawingValue(VM& vm, int surface);
 
 }  // namespace ww::jade

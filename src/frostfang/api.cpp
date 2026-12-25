@@ -17,6 +17,7 @@ void (*padsSource)(std::vector<PadState>& pads) = nullptr;
 namespace ww {
 
 void registerFrostfangDrawing(VM& vm, ObjClass* lib);  // draw.cpp
+void registerFrostfangSpace(VM& vm, ObjClass* lib);    // space.cpp
 
 void registerFrostfang(VM& vm) {
     ObjClass* lib = vm.alloc<ObjClass>(vm.intern("frostfang"));
@@ -53,6 +54,8 @@ void registerFrostfang(VM& vm) {
 
     // ---- Drawing for games: sprites, marks and shaders (draw.cpp) ----
     registerFrostfangDrawing(vm, lib);
+    // ---- Drawing in three dimensions, with Vulkan (space.cpp) ----
+    registerFrostfangSpace(vm, lib);
 
     // Those native code calls itself (ObjNative::leaf, 0.9.50371): they run no WinterWolf code, whatever they are given.
     for (const char* name : {"pads", "marksLook", "shaderUniforms", "shaderSet", "shaderDraw", "marksMake", "marksDraw", "spriteTransform", "sprite"})

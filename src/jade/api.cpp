@@ -1442,6 +1442,13 @@ int drawingSurface(VM& vm, Value picture, bool write) {
     return surfaceOf(vm, picture, write);
 }
 
+Value drawingValue(VM& vm, int surface) {
+    const Surface* s = need(vm).surface(surface);
+    if (s != nullptr) vm.account(static_cast<size_t>(s->width) * static_cast<size_t>(s->height) * 4);  // as surfaceCreate
+    state().owners[surface] = hostNumber(vm);
+    return Value::object(vm.alloc<ObjResource>("surface", surface, &Renderer::releaseLater));
+}
+
 }  // namespace jade
 
 }  // namespace ww

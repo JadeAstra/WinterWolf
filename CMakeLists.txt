@@ -5,7 +5,7 @@ cmake_minimum_required(VERSION 3.20)
 # M9 and M10 together (plans/M10-plan.html) are 0.10.0.
 # Between milestones each minor build counts up after it (the user, 2026-11-17): 0.9.5001, 0.9.5002... and after 0.10.0:
 # 0.10.00001, 0.10.00002...
-project(WinterWolf VERSION 0.10.00015 LANGUAGES CXX)
+project(WinterWolf VERSION 0.10.00016 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -216,6 +216,7 @@ add_library(ff_engine OBJECT
   src/frostfang/gamepad.cpp
   src/frostfang/api.cpp
   src/frostfang/draw.cpp
+  src/frostfang/space.cpp
 )
 # Its sound (jadegate-plan.html, part E6), a part of its own (.wwa, src/section_ffsound.h): a game
 # that plays none is built without it.

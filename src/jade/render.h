@@ -17,6 +17,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -32,6 +33,9 @@ namespace ww::jade {
 struct Surface {
     int width = 0, height = 0;
     GLuint texture = 0, framebuffer = 0;
+    // What is to be let go of after its texture is: where the texture lies in memory that another
+    // part of the program made and draws in too (Frostfang's 3D, by Vulkan). Null for Jade's own.
+    std::shared_ptr<void> keeps;
 };
 
 class Renderer {
@@ -44,6 +48,10 @@ public:
     // -- Surfaces --
     // A new one, every pixel clear. 0 if it cannot be made (too large).
     int createSurface(int width, int height);
+    // A surface of a texture made elsewhere, its first row the top one, colours multiplied by their alpha:
+    // the renderer's from now on, and `keeps` held until it is gone. 0 if it cannot be drawn on, the
+    // texture then deleted.
+    int adoptSurface(GLuint texture, int width, int height, std::shared_ptr<void> keeps);
     void destroySurface(int id);
     // Destroys one later, from the drawing thread: for the collector, which runs on any thread.
     static void releaseLater(int64_t id);

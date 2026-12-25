@@ -169,6 +169,11 @@ extern GlApi gl;
 // Fills `gl` through a function that finds an OpenGL function by name (the window system's
 // own). False, with the name of the first one missing, if the driver lacks any.
 bool loadGl(void* (*find)(const char* name), const char*& missing);
+// A function of OpenGL's by its name, as loadGl found those of `gl`, for one an extension adds that not
+// every driver has; null where there is no OpenGL. A driver may give something for a name it does not
+// have, so ask it for the extension first (glHasExtension).
+void* glFunction(const char* name);
+bool glHasExtension(const char* name);
 
 class Platform;
 // Platform::get's first question: whether another window system has been put in the system's

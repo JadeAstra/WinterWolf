@@ -336,6 +336,28 @@ int Renderer::createSurface(int width, int height) {
     return id;
 }
 
+int Renderer::adoptSurface(GLuint texture, int width, int height, std::shared_ptr<void> keeps) {
+    drainReleased();
+    auto made = std::make_unique<Surface>();
+    made->width = width;
+    made->height = height;
+    made->texture = texture;
+    made->keeps = std::move(keeps);
+    gl.GenFramebuffers(1, &made->framebuffer);
+    gl.BindFramebuffer(kFramebuffer, made->framebuffer);
+    gl.FramebufferTexture2D(kFramebuffer, kColorAttachment0, GL_TEXTURE_2D, texture, 0);
+    const bool complete = gl.CheckFramebufferStatus(kFramebuffer) == kFramebufferComplete;
+    gl.BindFramebuffer(kFramebuffer, 0);
+    if (!complete) {
+        gl.DeleteFramebuffers(1, &made->framebuffer);
+        glDeleteTextures(1, &made->texture);
+        return 0;
+    }
+    const int id = nextSurface_++;
+    surfaces_[id] = std::move(made);
+    return id;
+}
+
 void Renderer::destroySurface(int id) {
     Surface* s = surface(id);
     if (s == nullptr) return;

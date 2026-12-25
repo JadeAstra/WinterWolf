@@ -506,6 +506,10 @@ editor.onSave = { result, separate -> viewer.show(PictureInfo("photo.png", resul
 Window(viewer.component, "photo.jpg", 900, 700).show()
 ```
 
+A `DrawnView(draw, over, live)` is a widget the program draws itself, on a canvas of its size, with
+another widget laid over all of it: a game's world under its buttons. It is drawn again when it is
+told it has changed (`owner.invalidate()`) or, `live`, each frame while it is shown.
+
 An `ImageView` shows a picture named by a path, a `file:` or a `data:` address (not one on the web), or
 one given to it: an `Image`, an `Animation`, which plays, or an `SvgPicture`. With one of `width` and
 `height` the other follows; `fitToWidth` keeps it inside its column; `alt` is written where it cannot be

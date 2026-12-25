@@ -1,0 +1,58 @@
+// A widget that the program draws itself, with a widget over it: a game's world under its menus
+// and counts, a 3D view under its buttons.
+//
+//   val view = DrawnView({ canvas -> world.drawOn(canvas) }, over = grid { ... }, live = true)
+//   Window(Component(view), "The world").show()
+//
+// `over` fills it, laid out as any widget is; where it draws nothing, what is drawn under it shows.
+// It is drawn again when it is told that it has changed (owner.invalidate()) or, `live`, each frame
+// for as long as it is shown.
+class DrawnView : Content, Container, Timed {
+  override var owner : Component? = null
+  // What draws it, on a canvas of its size.
+  var draw : (Canvas) -> unit
+  val over : Component?
+  var live = false
+    set(on) {
+      field = on
+      owner?.invalidate()
+    }
+
+  fun init(draw : (Canvas) -> unit, over : Component? = null, live : bool = false) {
+    this.draw = draw
+    this.over = over
+    this.live = live
+  }
+
+  override fun sizes() : Sizes {
+    val most = Size(int.maxValue, int.maxValue)
+    if (over == null) { return Sizes(Size(0, 0), Size(320, 240), most) }
+    return Sizes(over.minSize(), over.prefSize(), most)
+  }
+
+  override fun layoutChildren(width : int, height : int) {
+    if (over == null) { return }
+    over.layout(width, height)
+    over.bounds = Rect(0, 0, width, height)
+  }
+  override fun shownChildren() : List<Component> => over == null ? [] : [over]
+  override fun childAtPoint(px : int, py : int) : PositionalChild? =>
+    over != null and over.visible and over.bounds.contains(px, py) ? PositionalChild(over, 0, 0) : null
+  // What is under changes without the widget being told.
+  override fun keepsPicture() : bool => false
+
+  override fun paint(canvas : Canvas) {
+    draw(canvas)
+    if (over != null and over.visible) {
+      val sub = canvas.sub(0, 0, canvas.width, canvas.height)
+      try {
+        over.paintInto(sub)
+      } finally {
+        sub.dispose()
+      }
+    }
+    // Asked for each time it is drawn, so that out of view it stops (Jade.wakeAt).
+    if (live) { Jade.wakeAt(Native.nanoTime(), this) }
+  }
+  override fun timeCame(now : int) { owner?.invalidate() }
+}
