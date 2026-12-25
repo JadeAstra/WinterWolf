@@ -1043,10 +1043,10 @@ Characters ObjString::slice(size_t begin, size_t end) const {
 
 namespace objectMemory {
 
-#if defined(__SANITIZE_ADDRESS__)
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
 #define WW_OBJECT_HEAP 1
 #elif defined(__has_feature)
-#if __has_feature(address_sanitizer)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
 #define WW_OBJECT_HEAP 1
 #endif
 #endif
@@ -1498,11 +1498,32 @@ KeptBlocks& keptBlocks() {
     static KeptBlocks* made = new KeptBlocks();  // never destroyed: lists may be freed at exit
     return *made;
 }
+// A block of 1 KB or more starts at a whole cache line (0.10.00002): of items of 64 bytes, or eight floats a body, each lies in one line and not
+// in two. The heap's address is in the word before it. (Under the address sanitizer the heap's own, so that it sees past a block's end.)
+constexpr size_t kLinedFrom = 1024, kLine = 64;
+#ifdef WW_OBJECT_HEAP
+constexpr size_t kLineRoom = 0;
+#else
+constexpr size_t kLineRoom = kLine;
+#endif
+void* lined(void* heaps) noexcept {
+    if (kLineRoom == 0 || heaps == nullptr) return heaps;
+    // (The heap's are 16 apart: at least 16 bytes before.)
+    uint8_t* const p = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(heaps) + kLine) & ~uintptr_t{kLine - 1});
+    std::memcpy(p - sizeof heaps, &heaps, sizeof heaps);
+    return p;
+}
+void* unlined(void* p) noexcept {
+    if (kLineRoom == 0) return p;
+    void* heaps;
+    std::memcpy(&heaps, static_cast<uint8_t*>(p) - sizeof heaps, sizeof heaps);
+    return heaps;
+}
 }  // namespace
 
 void* takeItemBlock(size_t bytes, bool zeroed) {
     if (bytes < kKeptFrom) {
-        void* p = ::operator new(bytes);
+        void* p = bytes < kLinedFrom ? ::operator new(bytes) : lined(::operator new(bytes + kLineRoom));
         if (zeroed) std::memset(p, 0, bytes);
         return p;
     }
@@ -1522,11 +1543,11 @@ void* takeItemBlock(size_t bytes, bool zeroed) {
             return p;
         }
     }
-    void* p = zeroed ? std::calloc(bytes, 1) : std::malloc(bytes);
+    void* p = lined(zeroed ? std::calloc(bytes + kLineRoom, 1) : std::malloc(bytes + kLineRoom));
     if (p == nullptr) {
         // Memory short: what is kept goes back, then once more.
         releaseItemBlocks();
-        p = zeroed ? std::calloc(bytes, 1) : std::malloc(bytes);
+        p = lined(zeroed ? std::calloc(bytes + kLineRoom, 1) : std::malloc(bytes + kLineRoom));
         if (p == nullptr) throw std::bad_alloc();
     }
     std::lock_guard<std::mutex> hold(k.lock);
@@ -1537,7 +1558,7 @@ void* takeItemBlock(size_t bytes, bool zeroed) {
 void giveItemBlock(void* p, size_t bytes) noexcept {
     if (p == nullptr) return;
     if (bytes < kKeptFrom) {
-        ::operator delete(p);
+        ::operator delete(bytes < kLinedFrom ? p : unlined(p));
         return;
     }
     KeptBlocks& k = keptBlocks();
@@ -1554,12 +1575,12 @@ void giveItemBlock(void* p, size_t bytes) noexcept {
         } catch (...) {
         }
     }
-    if (!kept) std::free(p);
+    if (!kept) std::free(unlined(p));
     // The oldest given back, until what is kept is within its limit.
     size_t drop = 0;
     while (k.keptBytes > kKeptAtMost && drop < k.kept.size()) {
         k.keptBytes -= k.kept[drop].second;
-        std::free(k.kept[drop++].first);
+        std::free(unlined(k.kept[drop++].first));
     }
     k.kept.erase(k.kept.begin(), k.kept.begin() + static_cast<std::ptrdiff_t>(drop));
 }
@@ -1572,7 +1593,7 @@ void releaseItemBlocks() noexcept {
         freed.swap(k.kept);
         k.keptBytes = 0;
     }
-    for (const auto& [p, size] : freed) std::free(p);
+    for (const auto& [p, size] : freed) std::free(unlined(p));
 }
 
 size_t keptItemBytes() noexcept {

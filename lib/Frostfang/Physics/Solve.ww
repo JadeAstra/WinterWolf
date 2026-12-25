@@ -22,6 +22,8 @@ internal class Solver2D {
   // none: a row of zeros after the last contact's).
   private val who : List<int> = []
   private val from : List<int> = []
+  // And how many points those have, the most of its four: with one (circles, corners), nothing is done for the second, which would come to 0.
+  private val many : List<int> = []
   private var groups = 0
   private var empty = 0
   // What the groups were made of: as long as the same contacts push, the groups stay.
@@ -29,6 +31,9 @@ internal class Solver2D {
   private var toldEnd = -1
   // The groups anything in bounces.
   private val bouncing : List<int> = []
+  // Those of them with a point that comes fast enough to in the part that is being done (near), the first `hard` here.
+  private val hitting : List<int> = []
+  private var hard = 0
   // Of each body, the kinds of group it is in (a bit each); and of each kind, the group being filled and how full it is.
   private val taken : List<int> = []
   private val open : List<int> = []
@@ -46,48 +51,58 @@ internal class Solver2D {
     val w = whose
     while (f.size < fours * 24) { f.add(0.0) }
     while (w.size < fours * 4) { w.add(0) }
+    val pushing = world.pushed
+    val pushes = world.pushes
+    val gx = world.gravityX
+    val gy = world.gravityY
     for (i in 0..<busy.size) {
       val from = busy[i] * 8
       p[from] = v[from]
       p[from + 1] = v[from + 1]
       p[from + 2] = v[from + 2]
-      p[from + 3] = v[from + 3]
-      p[from + 4] = v[from + 4]
-      p[from + 5] = v[from + 5]
-      p[from + 6] = v[from + 6]
-      p[from + 7] = v[from + 7]
       val at = busy[i] * 24
-      val to = i / 4 * 24 + i % 4
+      val to = (i >> 2) * 24 + (i & 3)
       w[i] = from
-      // (What is driven has no weight, no pull and no drag: it goes on as it goes.)
-      val weighs = d[at + 7] != 0.0
-      f[to] = weighs ? h * (world.gravityX * d[at + 23] + d[at + 11] * d[at + 7]) : 0.0
-      f[to + 4] = weighs ? h * (world.gravityY * d[at + 23] + d[at + 12] * d[at + 7]) : 0.0
-      f[to + 8] = weighs ? h * d[at + 13] * d[at + 8] : 0.0
-      f[to + 12] = weighs ? 1.0 / (1.0 + h * d[at + 21]) : 1.0
-      f[to + 16] = weighs ? 1.0 / (1.0 + h * d[at + 22]) : 1.0
-      f[to + 20] = weighs ? 1.0 : 0.0
+      val own = d[at + 16]
+      if (own != 0.0) {
+        if (pushing) {
+          val by = busy[i] * 3
+          f[to] = h * (gx * d[at + 22] + pushes[by] * own)
+          f[to + 4] = h * (gy * d[at + 22] + pushes[by + 1] * own)
+          f[to + 8] = h * pushes[by + 2] * d[at + 17]
+        } else {
+          f[to] = h * (gx * d[at + 22])
+          f[to + 4] = h * (gy * d[at + 22])
+          f[to + 8] = 0.0
+        }
+        f[to + 12] = 1.0 / (1.0 + h * d[at + 20])
+        f[to + 16] = 1.0 / (1.0 + h * d[at + 21])
+        f[to + 20] = 1.0
+      } else {
+        // (What is driven has no weight, no pull and no drag: it goes on as it goes.)
+        f[to] = 0.0
+        f[to + 4] = 0.0
+        f[to + 8] = 0.0
+        f[to + 12] = 1.0
+        f[to + 16] = 1.0
+        f[to + 20] = 0.0
+      }
     }
     for (i in busy.size..<fours * 4) {
       w[i] = idle
-      val to = i / 4 * 24 + i % 4
+      val to = (i >> 2) * 24 + (i & 3)
       for (k in 0..<6) { f[to + k * 4] = 0.0 }
     }
   }
 
-  // The contacts in `solved` (World2D.solved, up to `end`) in their groups, their rows turned for them; `last` where in the world's rows its own end.
-  fun gather(world : World2D, solved : view List<int>, end : int, last : int) {
+  // The contacts in `solved` (World2D.solved, up to `end`) in their groups, their rows turned for them; `last` where in the world's rows its own end;
+  // `anew` where they may not be those of the last call.
+  fun gather(world : World2D, solved : view List<int>, end : int, last : int, anew : bool) {
     val f = world.rows
     while (f.size < last + 52) { f.add(0.0) }
     for (i in 0..<10) { Float4.zero.write(f, last + i * 4) }
     val t = told
-    var same = end == toldEnd and last == empty and t.size > end and t[end] == idle
-    var k = 0
-    while (same and k < end) {
-      same = solved[k] == t[k] and solved[k + 1] == t[k + 1] and solved[k + 2] == t[k + 2] and solved[k + 3] == t[k + 3]
-      k += 4
-    }
-    if (!same) {
+    if (anew or end != toldEnd or last != empty or t.size <= end or t[end] != idle) {
       empty = last
       while (t.size < end + 1) { t.add(0) }
       for (i in 0..<end) { t[i] = solved[i] }
@@ -105,6 +120,7 @@ internal class Solver2D {
     val o = open
     val w = who
     val x = from
+    val c = many
     while (t.size < idle / 8 + 1) { t.add(0) }
     for (i in 0..<t.size) { t[i] = 0 }
     while (o.size < 61) {
@@ -112,6 +128,10 @@ internal class Solver2D {
       n.add(4)
     }
     for (i in 0..<61) { n[i] = 4 }
+    // (Room for as many groups as there may be, so that the loop below adds to no list.)
+    while (x.size < end) { x.add(0) }
+    while (w.size < end * 2) { w.add(0) }
+    while (c.size < end / 4) { c.add(0) }
     val none = idle
     val nothing = empty
     var made = 0
@@ -122,26 +142,38 @@ internal class Solver2D {
       val i = a / 8
       val j = b / 8
       // (What does not weigh may be in any number of a group's contacts: nothing pushes it.)
-      val heavyA = (s[k + 3] & 4) != 0
-      val heavyB = (s[k + 3] & 8) != 0
+      val heavyA = s[k + 3] & 4
+      val heavyB = s[k + 3] & 8
       var met = 0
-      if (heavyA) { met = t[i] }
-      if (heavyB) { met = met | t[j] }
+      if (heavyA != 0) { met = t[i] }
+      if (heavyB != 0) { met = met | t[j] }
       var kind = 0
       while (kind < 60 and (met >> kind & 1) == 1) { kind += 1 }
       if (kind < 60) {
-        if (heavyA) { t[i] = t[i] | 1 << kind }
-        if (heavyB) { t[j] = t[j] | 1 << kind }
+        val bit = 1 << kind
+        if (heavyA != 0) { t[i] = t[i] | bit }
+        if (heavyB != 0) { t[j] = t[j] | bit }
       }
       // (One of a body in sixty kinds of group: a group of its own.)
       if (n[kind] == 4 or kind == 60) {
+        val p = made * 4
+        val q = made * 8
         o[kind] = made
         n[kind] = 0
+        c[made] = 1
         made += 1
-        while (x.size < made * 4) { x.add(0) }
-        while (w.size < made * 8) { w.add(0) }
-        for (l in 0..<4) { x[made * 4 - 4 + l] = nothing }
-        for (l in 0..<8) { w[made * 8 - 8 + l] = none }
+        x[p] = nothing
+        x[p + 1] = nothing
+        x[p + 2] = nothing
+        x[p + 3] = nothing
+        w[q] = none
+        w[q + 1] = none
+        w[q + 2] = none
+        w[q + 3] = none
+        w[q + 4] = none
+        w[q + 5] = none
+        w[q + 6] = none
+        w[q + 7] = none
       }
       val g = o[kind]
       val lane = n[kind]
@@ -149,6 +181,7 @@ internal class Solver2D {
       w[g * 8 + lane] = a
       w[g * 8 + 4 + lane] = b
       x[g * 4 + lane] = s[k]
+      if ((s[k + 3] & 3) == 2) { c[g] = 2 }
       k += 4
     }
     groups = made
@@ -158,14 +191,16 @@ internal class Solver2D {
     val m = wide
     val x = from
     while (m.size < groups * 144) { m.add(0.0) }
-    bouncing.clear()
+    val c = many
+    val rebounding = bouncing
+    rebounding.clear()
     for (g in 0..<groups) {
       val r0 = x[g * 4]
       val r1 = x[g * 4 + 1]
       val r2 = x[g * 4 + 2]
       val r3 = x[g * 4 + 3]
       val to = g * 144
-      for (q in 0..<9) {
+      for (q in 0..<3 + c[g] * 3) {
         val s = q < 6 ? q * 4 : q * 4 + 2
         val x0 = Float4.read(f, r0 + s)
         val x1 = Float4.read(f, r1 + s)
@@ -181,18 +216,30 @@ internal class Solver2D {
         h0.firsts(h1).write(m, e + 8)
         h0.lasts(h1).write(m, e + 12)
       }
-      if (Float4.read(m, to + 28).above(Float4.zero).any) { bouncing.add(g) }
+      if (Float4.read(m, to + 28).above(Float4.zero).any) { rebounding.add(g) }
     }
   }
 
-  // Back into the world's own: how fast each goes and how far it came, and the pushes.
-  fun giveBack(world : World2D, dt : float) {
+  // How far the bodies that are not among `fast` go in the step at most: what they go, squared, and what they turn. (Of each apart:
+  // together at least what any one goes.)
+  var goneMost = 0.0
+  var turnedMost = 0.0
+  // Back into the world's own: how fast each goes and how far it came, and the pushes. Those that go so far that they might go through
+  // something, over half their own thinness, are added to `fast`.
+  fun giveBack(world : World2D, dt : float, fast : List<int>) {
     val v = world.going
+    val d = world.placing
+    var most = goneMost
+    var turned = turnedMost
     val p = pace
+    val w = whose
+    val u = drive
+    val none = Float4.zero
+    val unturned = Float4(0.0, 1.0, 0.0, 0.0)
     for (i in 0..<fours * 4) {
-      val at = whose[i]
+      val at = w[i]
       if (at == idle) { continue }
-      if (drive[i / 4 * 24 + i % 4 + 20] != 0.0) {
+      if (u[(i >> 2) * 24 + (i & 3) + 20] != 0.0) {
         v[at] = p[at]
         v[at + 1] = p[at + 1]
         v[at + 2] = p[at + 2]
@@ -208,24 +255,29 @@ internal class Solver2D {
       v[at + 5] = p[at + 5]
       v[at + 6] = p[at + 6]
       // (It may stand still in the next step.)
-      p[at] = 0.0
-      p[at + 1] = 0.0
-      p[at + 2] = 0.0
-      p[at + 3] = 0.0
-      p[at + 4] = 0.0
-      p[at + 5] = 1.0
-      p[at + 6] = 0.0
-      p[at + 7] = 0.0
+      none.write(p, at)
+      unturned.write(p, at + 4)
+      val gone = Float2.read(v, at + 3)
+      val way = (gone * gone).sum()
+      val far = d[at * 3 + 15] * 0.5
+      val swing = Math.abs(v[at + 7]) * d[at * 3 + 3]
+      if (way > far * far or swing > far) { fast.add(at / 8) } else {
+        if (way > most) { most = way }
+        if (swing > turned) { turned = swing }
+      }
     }
+    goneMost = most
+    turnedMost = turned
     val f = world.rows
     val m = wide
     val x = from
+    val c = many
     for (g in 0..<groups) {
       val r0 = x[g * 4]
       val r1 = x[g * 4 + 1]
       val r2 = x[g * 4 + 2]
       val r3 = x[g * 4 + 3]
-      for (q in 0..<4) {
+      for (q in 0..<c[g] * 2) {
         // (Of each point the rows' 4 to 11, the pushes among them; the others as they were.)
         val s = q < 2 ? 16 + q * 4 : 22 + q * 4
         val e = g * 144 + (q < 2 ? 64 + q * 16 : 80 + q * 16)
@@ -242,6 +294,23 @@ internal class Solver2D {
         h0.firsts(h1).write(f, r2 + s)
         h0.lasts(h1).write(f, r3 + s)
       }
+    }
+  }
+
+  // All parts of a step in which nothing is joined to anything: as World2D.solve() has them.
+  // (A function of its own, so that native code goes from one to the next.)
+  fun run(parts : int, h : float, most : float, fastest : float, unit : float, least : float) {
+    val perSecond = 1.0 / h
+    val bounces = !bouncing.isEmpty()
+    hard = 0
+    for (k in 0..<parts) {
+      speedUp(most, fastest)
+      if (bounces) { near(least) }
+      warm()
+      push(true, perSecond, unit)
+      go(h)
+      push(false, perSecond, unit)
+      if (hard > 0) { rebound(least) }
     }
   }
 
@@ -358,6 +427,7 @@ internal class Solver2D {
     val p = pace
     val w = who
     val f = wide
+    val c = many
     for (g in 0..<groups) {
       val a0 = w[g * 8]
       val a1 = w[g * 8 + 1]
@@ -395,14 +465,20 @@ internal class Solver2D {
       val nx = Float4.read(f, r)
       val ny = Float4.read(f, r + 4)
       // Pushed apart in all, and along the surface, which is the way (ny, -nx).
-      val out0 = Float4.read(f, r + 76)
-      val by0 = Float4.read(f, r + 80)
-      val out1 = Float4.read(f, r + 124)
-      val by1 = Float4.read(f, r + 128)
-      wa = wa - Float4.read(f, r + 12) * (Float4.read(f, r + 48) * out0 - Float4.read(f, r + 56) * by0 + Float4.read(f, r + 96) * out1 - Float4.read(f, r + 104) * by1)
-      wb = wb + Float4.read(f, r + 20) * (Float4.read(f, r + 52) * out0 - Float4.read(f, r + 60) * by0 + Float4.read(f, r + 100) * out1 - Float4.read(f, r + 108) * by1)
-      val out = out0 + out1
-      val by = by0 + by1
+      var out = Float4.read(f, r + 76)
+      var by = Float4.read(f, r + 80)
+      var turnA = Float4.read(f, r + 48) * out - Float4.read(f, r + 56) * by
+      var turnB = Float4.read(f, r + 52) * out - Float4.read(f, r + 60) * by
+      if (c[g] == 2) {
+        val out1 = Float4.read(f, r + 124)
+        val by1 = Float4.read(f, r + 128)
+        turnA = turnA + Float4.read(f, r + 96) * out1 - Float4.read(f, r + 104) * by1
+        turnB = turnB + Float4.read(f, r + 100) * out1 - Float4.read(f, r + 108) * by1
+        out = out + out1
+        by = by + by1
+      }
+      wa = wa - Float4.read(f, r + 12) * turnA
+      wb = wb + Float4.read(f, r + 20) * turnB
       val x = out * nx + by * ny
       val y = out * ny - by * nx
       val ma = Float4.read(f, r + 8)
@@ -436,6 +512,7 @@ internal class Solver2D {
     val p = pace
     val w = who
     val f = wide
+    val c = many
     val none = Float4.zero
     val one = Float4.one
     val each = Float4.all(perSecond)
@@ -507,7 +584,7 @@ internal class Solver2D {
       // All the pushes on the two.
       var pushed = none
       var rubbed = none
-      for (i in 0..<2) {
+      for (i in 0..<c[g]) {
         val e = r + 48 + i * 48
         val na = Float4.read(f, e)
         val nb = Float4.read(f, e + 4)
@@ -518,15 +595,15 @@ internal class Solver2D {
         val old = Float4.read(f, e + 28)
         val gap = apart * each
         val clear = apart.above(none)
-        var now = none
-        if (soft) {
+        val now = if (soft) {
           val extra = clear.pick(gap, Float4.max(Float4.read(f, r + 32) * Float4.min(apart + slop, none), fastest))
           val part = clear.pick(one, Float4.read(f, r + 36))
           val give = clear.pick(none, Float4.read(f, r + 40))
-          now = Float4.max(old - Float4.read(f, e + 20) * part * (out + wb * nb - wa * na + extra) - give * old, none)
+          Float4.max(old - Float4.read(f, e + 20) * part * (out + wb * nb - wa * na + extra) - give * old, none)
         } else {
-          now = Float4.max(old - Float4.read(f, e + 20) * (out + wb * nb - wa * na + clear.pick(gap, none)), none)
-          (Float4.read(f, e + 40) + now).write(f, e + 40)
+          val still = Float4.max(old - Float4.read(f, e + 20) * (out + wb * nb - wa * na + clear.pick(gap, none)), none)
+          (Float4.read(f, e + 40) + still).write(f, e + 40)
+          still
         }
         now.write(f, e + 28)
         val more = now - old
@@ -570,12 +647,20 @@ internal class Solver2D {
     }
   }
 
-  // How fast each point of the groups that bounce comes nearer as a part begins.
-  fun near() {
+  // How fast each point of the groups that bounce comes nearer as a part begins, and in which any does at `least` or faster.
+  fun near(least : float) {
     val p = pace
     val w = who
     val f = wide
-    for (g in bouncing) {
+    val c = many
+    val list = bouncing
+    val fast = hitting
+    while (fast.size < list.size) { fast.add(0) }
+    val slowest = Float4.all(least)
+    val none = Float4.zero
+    var some = 0
+    for (k in 0..<list.size) {
+      val g = list[k]
       val a0 = w[g * 8]
       val a1 = w[g * 8 + 1]
       val a2 = w[g * 8 + 2]
@@ -608,11 +693,20 @@ internal class Solver2D {
       val wb = jh0.firsts(jh1)
       val r = g * 144
       val nearing = (vax - vbx) * Float4.read(f, r) + (vay - vby) * Float4.read(f, r + 4)
-      for (i in 0..<2) {
-        val e = r + 48 + i * 48
-        (nearing + wa * Float4.read(f, e) - wb * Float4.read(f, e + 4)).write(f, e + 44)
+      val one = nearing + wa * Float4.read(f, r + 48) - wb * Float4.read(f, r + 52)
+      one.write(f, r + 92)
+      var most = one
+      if (c[g] == 2) {
+        val other = nearing + wa * Float4.read(f, r + 96) - wb * Float4.read(f, r + 100)
+        other.write(f, r + 140)
+        most = Float4.max(one, other)
+      }
+      if (most.atLeast(slowest).both(Float4.read(f, r + 28).above(none)).any) {
+        fast[some] = g
+        some += 1
       }
     }
+    hard = some
   }
   // What bounces, given its speed back in the part it hit in, so that it is on its way again before it comes to anything beyond.
   // (Given back when the whole step was done, one that met several gained speed from each.)
@@ -622,7 +716,10 @@ internal class Solver2D {
     val f = wide
     val none = Float4.zero
     val slowest = Float4.all(least)
-    for (g in bouncing) {
+    val c = many
+    val list = hitting
+    for (k in 0..<hard) {
+      val g = list[k]
       val a0 = w[g * 8]
       val a1 = w[g * 8 + 1]
       val a2 = w[g * 8 + 2]
@@ -663,7 +760,7 @@ internal class Solver2D {
       val mb = Float4.read(f, r + 16)
       val ib = Float4.read(f, r + 20)
       val bounce = Float4.read(f, r + 28)
-      for (i in 0..<2) {
+      for (i in 0..<c[g]) {
         val e = r + 48 + i * 48
         val na = Float4.read(f, e)
         val nb = Float4.read(f, e + 4)

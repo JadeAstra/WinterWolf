@@ -1,13 +1,13 @@
 // Made by tools/emitter/forms.ww from what Clang's assembler made of each form: do not edit.
 // Each row: the form, its operation or condition, its registers, its memory (base, index, scale,
-// displacement; base 255 for none), its immediate, and its bytes. 4474 forms.
+// displacement; base 255 for none), its immediate, and its bytes. 5540 forms.
 #pragma once
 
 #include <cstdint>
 
 namespace ww::native::x64::forms {
 
-enum class Form : uint8_t { Mov, Mov32, MovzxByte, Imul, Test, Test32, TestByte, Popcnt, Lzcnt, Tzcnt, Alu, Alu32, Cmov, Set, MovImm32, MovImmU32, MovImm64, Neg, Not, Inc, Dec, Idiv, Div, Bswap, CallReg, Push, Pop, TestImm, AluImm, ImulImm, ShiftCl, ShiftImm, Load, Load32, LoadByte, LoadSByte, LoadWord16, LoadSWord16, LoadSDword, Store, Store32, Store16, StoreByte, Lea, AluLoad, AluStore, StoreImm32, IncMem, StoreByteImm, CmpByteImm, TestByteMemImm, AluMemImm, Movsd, Movapd, Ucomisd, Cvtsd2ss, Cvtss2sd, Xorpd, Andpd, Unpcklpd, Unpckhpd, Punpcklqdq, Movhlps, Movlhps, Shufpd, Pxor, Cmpsd, Roundsd, Sd, Pd, Ps, Cvtps2pd, Unpcklps, Unpckhps, Packssdw, Packsswb, Punpcklbw, Punpcklwd, Punpckldq, Pcmpgtd, Pand, Pandn, Por, Cmpps, Cmppd, Shufps, Pshufd, Movmskps, Movmskpd, MovqToXmm, MovqFromXmm, Cvtsi2sd, Cvttsd2si, SdLoad, Loadsd, Storesd, MovlpdLoad, MovhpdLoad, MovhpdStore, Loadupd, Storeupd, Loadapd, UcomisdLoad, AndpdLoad, XorpdLoad, Cqo, Ret, Ud2, Nop };
+enum class Form : uint8_t { Mov, Mov32, MovzxByte, Imul, Test, Test32, TestByte, Popcnt, Lzcnt, Tzcnt, Alu, Alu32, Cmov, Set, MovImm32, MovImmU32, MovImm64, Neg, Not, Inc, Dec, Idiv, Div, ImulWide, Div32, Bswap, CallReg, Push, Pop, TestImm, AluImm, ImulImm, ShiftCl, ShiftImm, Load, Load32, LoadByte, LoadSByte, LoadWord16, LoadSWord16, LoadSDword, Store, Store32, Store16, StoreByte, Lea, AluLoad, AluStore, StoreImm32, IncMem, StoreByteImm, CmpByteImm, TestByteMemImm, AluMemImm, Movsd, Movapd, Ucomisd, Cvtsd2ss, Cvtss2sd, Xorpd, Andpd, Unpcklpd, Unpckhpd, Punpcklqdq, Movhlps, Movlhps, Shufpd, Pxor, Cmpsd, Roundsd, Sd, Pd, Ps, Cvtps2pd, Unpcklps, Unpckhps, Packssdw, Packsswb, Punpcklbw, Punpcklwd, Punpckldq, Pcmpgtd, Pand, Pandn, Por, Cmpps, Cmppd, Shufps, Pshufd, Movmskps, Movmskpd, MovqToXmm, MovqFromXmm, Cvtsi2sd, Cvttsd2si, SdLoad, Loadsd, Storesd, MovlpdLoad, MovhpdLoad, MovhpdStore, Loadupd, Storeupd, Loadapd, UcomisdLoad, AndpdLoad, XorpdLoad, Three, ThreeLoad, Cqo, Ret, Ud2, Nop };
 struct Row {
   Form form;
   uint8_t op, a, b, base, index, scale;
@@ -620,6 +620,8 @@ inline constexpr Row kRows[] = {
     {Form::Dec, 0, 0, 0, 255, 255, 1, 0, 0, 3, {0x48, 0xff, 0xc8}},  // dec rax
     {Form::Idiv, 0, 0, 0, 255, 255, 1, 0, 0, 3, {0x48, 0xf7, 0xf8}},  // idiv rax
     {Form::Div, 0, 0, 0, 255, 255, 1, 0, 0, 3, {0x48, 0xf7, 0xf0}},  // div rax
+    {Form::ImulWide, 0, 0, 0, 255, 255, 1, 0, 0, 3, {0x48, 0xf7, 0xe8}},  // imul rax
+    {Form::Div32, 0, 0, 0, 255, 255, 1, 0, 0, 2, {0xf7, 0xf0}},  // div eax
     {Form::Bswap, 0, 0, 0, 255, 255, 1, 0, 0, 3, {0x48, 0x0f, 0xc8}},  // bswap rax
     {Form::CallReg, 0, 0, 0, 255, 255, 1, 0, 0, 2, {0xff, 0xd0}},  // call rax
     {Form::Push, 0, 0, 0, 255, 255, 1, 0, 0, 1, {0x50}},  // push rax
@@ -656,6 +658,8 @@ inline constexpr Row kRows[] = {
     {Form::Dec, 0, 1, 0, 255, 255, 1, 0, 0, 3, {0x48, 0xff, 0xc9}},  // dec rcx
     {Form::Idiv, 0, 1, 0, 255, 255, 1, 0, 0, 3, {0x48, 0xf7, 0xf9}},  // idiv rcx
     {Form::Div, 0, 1, 0, 255, 255, 1, 0, 0, 3, {0x48, 0xf7, 0xf1}},  // div rcx
+    {Form::ImulWide, 0, 1, 0, 255, 255, 1, 0, 0, 3, {0x48, 0xf7, 0xe9}},  // imul rcx
+    {Form::Div32, 0, 1, 0, 255, 255, 1, 0, 0, 2, {0xf7, 0xf1}},  // div ecx
     {Form::Bswap, 0, 1, 0, 255, 255, 1, 0, 0, 3, {0x48, 0x0f, 0xc9}},  // bswap rcx
     {Form::CallReg, 0, 1, 0, 255, 255, 1, 0, 0, 2, {0xff, 0xd1}},  // call rcx
     {Form::Push, 0, 1, 0, 255, 255, 1, 0, 0, 1, {0x51}},  // push rcx
@@ -692,6 +696,8 @@ inline constexpr Row kRows[] = {
     {Form::Dec, 0, 2, 0, 255, 255, 1, 0, 0, 3, {0x48, 0xff, 0xca}},  // dec rdx
     {Form::Idiv, 0, 2, 0, 255, 255, 1, 0, 0, 3, {0x48, 0xf7, 0xfa}},  // idiv rdx
     {Form::Div, 0, 2, 0, 255, 255, 1, 0, 0, 3, {0x48, 0xf7, 0xf2}},  // div rdx
+    {Form::ImulWide, 0, 2, 0, 255, 255, 1, 0, 0, 3, {0x48, 0xf7, 0xea}},  // imul rdx
+    {Form::Div32, 0, 2, 0, 255, 255, 1, 0, 0, 2, {0xf7, 0xf2}},  // div edx
     {Form::Bswap, 0, 2, 0, 255, 255, 1, 0, 0, 3, {0x48, 0x0f, 0xca}},  // bswap rdx
     {Form::CallReg, 0, 2, 0, 255, 255, 1, 0, 0, 2, {0xff, 0xd2}},  // call rdx
     {Form::Push, 0, 2, 0, 255, 255, 1, 0, 0, 1, {0x52}},  // push rdx
@@ -728,6 +734,8 @@ inline constexpr Row kRows[] = {
     {Form::Dec, 0, 3, 0, 255, 255, 1, 0, 0, 3, {0x48, 0xff, 0xcb}},  // dec rbx
     {Form::Idiv, 0, 3, 0, 255, 255, 1, 0, 0, 3, {0x48, 0xf7, 0xfb}},  // idiv rbx
     {Form::Div, 0, 3, 0, 255, 255, 1, 0, 0, 3, {0x48, 0xf7, 0xf3}},  // div rbx
+    {Form::ImulWide, 0, 3, 0, 255, 255, 1, 0, 0, 3, {0x48, 0xf7, 0xeb}},  // imul rbx
+    {Form::Div32, 0, 3, 0, 255, 255, 1, 0, 0, 2, {0xf7, 0xf3}},  // div ebx
     {Form::Bswap, 0, 3, 0, 255, 255, 1, 0, 0, 3, {0x48, 0x0f, 0xcb}},  // bswap rbx
     {Form::CallReg, 0, 3, 0, 255, 255, 1, 0, 0, 2, {0xff, 0xd3}},  // call rbx
     {Form::Push, 0, 3, 0, 255, 255, 1, 0, 0, 1, {0x53}},  // push rbx
@@ -764,6 +772,8 @@ inline constexpr Row kRows[] = {
     {Form::Dec, 0, 4, 0, 255, 255, 1, 0, 0, 3, {0x48, 0xff, 0xcc}},  // dec rsp
     {Form::Idiv, 0, 4, 0, 255, 255, 1, 0, 0, 3, {0x48, 0xf7, 0xfc}},  // idiv rsp
     {Form::Div, 0, 4, 0, 255, 255, 1, 0, 0, 3, {0x48, 0xf7, 0xf4}},  // div rsp
+    {Form::ImulWide, 0, 4, 0, 255, 255, 1, 0, 0, 3, {0x48, 0xf7, 0xec}},  // imul rsp
+    {Form::Div32, 0, 4, 0, 255, 255, 1, 0, 0, 2, {0xf7, 0xf4}},  // div esp
     {Form::Bswap, 0, 4, 0, 255, 255, 1, 0, 0, 3, {0x48, 0x0f, 0xcc}},  // bswap rsp
     {Form::CallReg, 0, 4, 0, 255, 255, 1, 0, 0, 2, {0xff, 0xd4}},  // call rsp
     {Form::Push, 0, 4, 0, 255, 255, 1, 0, 0, 1, {0x54}},  // push rsp
@@ -800,6 +810,8 @@ inline constexpr Row kRows[] = {
     {Form::Dec, 0, 5, 0, 255, 255, 1, 0, 0, 3, {0x48, 0xff, 0xcd}},  // dec rbp
     {Form::Idiv, 0, 5, 0, 255, 255, 1, 0, 0, 3, {0x48, 0xf7, 0xfd}},  // idiv rbp
     {Form::Div, 0, 5, 0, 255, 255, 1, 0, 0, 3, {0x48, 0xf7, 0xf5}},  // div rbp
+    {Form::ImulWide, 0, 5, 0, 255, 255, 1, 0, 0, 3, {0x48, 0xf7, 0xed}},  // imul rbp
+    {Form::Div32, 0, 5, 0, 255, 255, 1, 0, 0, 2, {0xf7, 0xf5}},  // div ebp
     {Form::Bswap, 0, 5, 0, 255, 255, 1, 0, 0, 3, {0x48, 0x0f, 0xcd}},  // bswap rbp
     {Form::CallReg, 0, 5, 0, 255, 255, 1, 0, 0, 2, {0xff, 0xd5}},  // call rbp
     {Form::Push, 0, 5, 0, 255, 255, 1, 0, 0, 1, {0x55}},  // push rbp
@@ -836,6 +848,8 @@ inline constexpr Row kRows[] = {
     {Form::Dec, 0, 6, 0, 255, 255, 1, 0, 0, 3, {0x48, 0xff, 0xce}},  // dec rsi
     {Form::Idiv, 0, 6, 0, 255, 255, 1, 0, 0, 3, {0x48, 0xf7, 0xfe}},  // idiv rsi
     {Form::Div, 0, 6, 0, 255, 255, 1, 0, 0, 3, {0x48, 0xf7, 0xf6}},  // div rsi
+    {Form::ImulWide, 0, 6, 0, 255, 255, 1, 0, 0, 3, {0x48, 0xf7, 0xee}},  // imul rsi
+    {Form::Div32, 0, 6, 0, 255, 255, 1, 0, 0, 2, {0xf7, 0xf6}},  // div esi
     {Form::Bswap, 0, 6, 0, 255, 255, 1, 0, 0, 3, {0x48, 0x0f, 0xce}},  // bswap rsi
     {Form::CallReg, 0, 6, 0, 255, 255, 1, 0, 0, 2, {0xff, 0xd6}},  // call rsi
     {Form::Push, 0, 6, 0, 255, 255, 1, 0, 0, 1, {0x56}},  // push rsi
@@ -872,6 +886,8 @@ inline constexpr Row kRows[] = {
     {Form::Dec, 0, 7, 0, 255, 255, 1, 0, 0, 3, {0x48, 0xff, 0xcf}},  // dec rdi
     {Form::Idiv, 0, 7, 0, 255, 255, 1, 0, 0, 3, {0x48, 0xf7, 0xff}},  // idiv rdi
     {Form::Div, 0, 7, 0, 255, 255, 1, 0, 0, 3, {0x48, 0xf7, 0xf7}},  // div rdi
+    {Form::ImulWide, 0, 7, 0, 255, 255, 1, 0, 0, 3, {0x48, 0xf7, 0xef}},  // imul rdi
+    {Form::Div32, 0, 7, 0, 255, 255, 1, 0, 0, 2, {0xf7, 0xf7}},  // div edi
     {Form::Bswap, 0, 7, 0, 255, 255, 1, 0, 0, 3, {0x48, 0x0f, 0xcf}},  // bswap rdi
     {Form::CallReg, 0, 7, 0, 255, 255, 1, 0, 0, 2, {0xff, 0xd7}},  // call rdi
     {Form::Push, 0, 7, 0, 255, 255, 1, 0, 0, 1, {0x57}},  // push rdi
@@ -908,6 +924,8 @@ inline constexpr Row kRows[] = {
     {Form::Dec, 0, 8, 0, 255, 255, 1, 0, 0, 3, {0x49, 0xff, 0xc8}},  // dec r8
     {Form::Idiv, 0, 8, 0, 255, 255, 1, 0, 0, 3, {0x49, 0xf7, 0xf8}},  // idiv r8
     {Form::Div, 0, 8, 0, 255, 255, 1, 0, 0, 3, {0x49, 0xf7, 0xf0}},  // div r8
+    {Form::ImulWide, 0, 8, 0, 255, 255, 1, 0, 0, 3, {0x49, 0xf7, 0xe8}},  // imul r8
+    {Form::Div32, 0, 8, 0, 255, 255, 1, 0, 0, 3, {0x41, 0xf7, 0xf0}},  // div r8d
     {Form::Bswap, 0, 8, 0, 255, 255, 1, 0, 0, 3, {0x49, 0x0f, 0xc8}},  // bswap r8
     {Form::CallReg, 0, 8, 0, 255, 255, 1, 0, 0, 3, {0x41, 0xff, 0xd0}},  // call r8
     {Form::Push, 0, 8, 0, 255, 255, 1, 0, 0, 2, {0x41, 0x50}},  // push r8
@@ -944,6 +962,8 @@ inline constexpr Row kRows[] = {
     {Form::Dec, 0, 9, 0, 255, 255, 1, 0, 0, 3, {0x49, 0xff, 0xc9}},  // dec r9
     {Form::Idiv, 0, 9, 0, 255, 255, 1, 0, 0, 3, {0x49, 0xf7, 0xf9}},  // idiv r9
     {Form::Div, 0, 9, 0, 255, 255, 1, 0, 0, 3, {0x49, 0xf7, 0xf1}},  // div r9
+    {Form::ImulWide, 0, 9, 0, 255, 255, 1, 0, 0, 3, {0x49, 0xf7, 0xe9}},  // imul r9
+    {Form::Div32, 0, 9, 0, 255, 255, 1, 0, 0, 3, {0x41, 0xf7, 0xf1}},  // div r9d
     {Form::Bswap, 0, 9, 0, 255, 255, 1, 0, 0, 3, {0x49, 0x0f, 0xc9}},  // bswap r9
     {Form::CallReg, 0, 9, 0, 255, 255, 1, 0, 0, 3, {0x41, 0xff, 0xd1}},  // call r9
     {Form::Push, 0, 9, 0, 255, 255, 1, 0, 0, 2, {0x41, 0x51}},  // push r9
@@ -980,6 +1000,8 @@ inline constexpr Row kRows[] = {
     {Form::Dec, 0, 10, 0, 255, 255, 1, 0, 0, 3, {0x49, 0xff, 0xca}},  // dec r10
     {Form::Idiv, 0, 10, 0, 255, 255, 1, 0, 0, 3, {0x49, 0xf7, 0xfa}},  // idiv r10
     {Form::Div, 0, 10, 0, 255, 255, 1, 0, 0, 3, {0x49, 0xf7, 0xf2}},  // div r10
+    {Form::ImulWide, 0, 10, 0, 255, 255, 1, 0, 0, 3, {0x49, 0xf7, 0xea}},  // imul r10
+    {Form::Div32, 0, 10, 0, 255, 255, 1, 0, 0, 3, {0x41, 0xf7, 0xf2}},  // div r10d
     {Form::Bswap, 0, 10, 0, 255, 255, 1, 0, 0, 3, {0x49, 0x0f, 0xca}},  // bswap r10
     {Form::CallReg, 0, 10, 0, 255, 255, 1, 0, 0, 3, {0x41, 0xff, 0xd2}},  // call r10
     {Form::Push, 0, 10, 0, 255, 255, 1, 0, 0, 2, {0x41, 0x52}},  // push r10
@@ -1016,6 +1038,8 @@ inline constexpr Row kRows[] = {
     {Form::Dec, 0, 11, 0, 255, 255, 1, 0, 0, 3, {0x49, 0xff, 0xcb}},  // dec r11
     {Form::Idiv, 0, 11, 0, 255, 255, 1, 0, 0, 3, {0x49, 0xf7, 0xfb}},  // idiv r11
     {Form::Div, 0, 11, 0, 255, 255, 1, 0, 0, 3, {0x49, 0xf7, 0xf3}},  // div r11
+    {Form::ImulWide, 0, 11, 0, 255, 255, 1, 0, 0, 3, {0x49, 0xf7, 0xeb}},  // imul r11
+    {Form::Div32, 0, 11, 0, 255, 255, 1, 0, 0, 3, {0x41, 0xf7, 0xf3}},  // div r11d
     {Form::Bswap, 0, 11, 0, 255, 255, 1, 0, 0, 3, {0x49, 0x0f, 0xcb}},  // bswap r11
     {Form::CallReg, 0, 11, 0, 255, 255, 1, 0, 0, 3, {0x41, 0xff, 0xd3}},  // call r11
     {Form::Push, 0, 11, 0, 255, 255, 1, 0, 0, 2, {0x41, 0x53}},  // push r11
@@ -1052,6 +1076,8 @@ inline constexpr Row kRows[] = {
     {Form::Dec, 0, 12, 0, 255, 255, 1, 0, 0, 3, {0x49, 0xff, 0xcc}},  // dec r12
     {Form::Idiv, 0, 12, 0, 255, 255, 1, 0, 0, 3, {0x49, 0xf7, 0xfc}},  // idiv r12
     {Form::Div, 0, 12, 0, 255, 255, 1, 0, 0, 3, {0x49, 0xf7, 0xf4}},  // div r12
+    {Form::ImulWide, 0, 12, 0, 255, 255, 1, 0, 0, 3, {0x49, 0xf7, 0xec}},  // imul r12
+    {Form::Div32, 0, 12, 0, 255, 255, 1, 0, 0, 3, {0x41, 0xf7, 0xf4}},  // div r12d
     {Form::Bswap, 0, 12, 0, 255, 255, 1, 0, 0, 3, {0x49, 0x0f, 0xcc}},  // bswap r12
     {Form::CallReg, 0, 12, 0, 255, 255, 1, 0, 0, 3, {0x41, 0xff, 0xd4}},  // call r12
     {Form::Push, 0, 12, 0, 255, 255, 1, 0, 0, 2, {0x41, 0x54}},  // push r12
@@ -1088,6 +1114,8 @@ inline constexpr Row kRows[] = {
     {Form::Dec, 0, 13, 0, 255, 255, 1, 0, 0, 3, {0x49, 0xff, 0xcd}},  // dec r13
     {Form::Idiv, 0, 13, 0, 255, 255, 1, 0, 0, 3, {0x49, 0xf7, 0xfd}},  // idiv r13
     {Form::Div, 0, 13, 0, 255, 255, 1, 0, 0, 3, {0x49, 0xf7, 0xf5}},  // div r13
+    {Form::ImulWide, 0, 13, 0, 255, 255, 1, 0, 0, 3, {0x49, 0xf7, 0xed}},  // imul r13
+    {Form::Div32, 0, 13, 0, 255, 255, 1, 0, 0, 3, {0x41, 0xf7, 0xf5}},  // div r13d
     {Form::Bswap, 0, 13, 0, 255, 255, 1, 0, 0, 3, {0x49, 0x0f, 0xcd}},  // bswap r13
     {Form::CallReg, 0, 13, 0, 255, 255, 1, 0, 0, 3, {0x41, 0xff, 0xd5}},  // call r13
     {Form::Push, 0, 13, 0, 255, 255, 1, 0, 0, 2, {0x41, 0x55}},  // push r13
@@ -1124,6 +1152,8 @@ inline constexpr Row kRows[] = {
     {Form::Dec, 0, 14, 0, 255, 255, 1, 0, 0, 3, {0x49, 0xff, 0xce}},  // dec r14
     {Form::Idiv, 0, 14, 0, 255, 255, 1, 0, 0, 3, {0x49, 0xf7, 0xfe}},  // idiv r14
     {Form::Div, 0, 14, 0, 255, 255, 1, 0, 0, 3, {0x49, 0xf7, 0xf6}},  // div r14
+    {Form::ImulWide, 0, 14, 0, 255, 255, 1, 0, 0, 3, {0x49, 0xf7, 0xee}},  // imul r14
+    {Form::Div32, 0, 14, 0, 255, 255, 1, 0, 0, 3, {0x41, 0xf7, 0xf6}},  // div r14d
     {Form::Bswap, 0, 14, 0, 255, 255, 1, 0, 0, 3, {0x49, 0x0f, 0xce}},  // bswap r14
     {Form::CallReg, 0, 14, 0, 255, 255, 1, 0, 0, 3, {0x41, 0xff, 0xd6}},  // call r14
     {Form::Push, 0, 14, 0, 255, 255, 1, 0, 0, 2, {0x41, 0x56}},  // push r14
@@ -1160,6 +1190,8 @@ inline constexpr Row kRows[] = {
     {Form::Dec, 0, 15, 0, 255, 255, 1, 0, 0, 3, {0x49, 0xff, 0xcf}},  // dec r15
     {Form::Idiv, 0, 15, 0, 255, 255, 1, 0, 0, 3, {0x49, 0xf7, 0xff}},  // idiv r15
     {Form::Div, 0, 15, 0, 255, 255, 1, 0, 0, 3, {0x49, 0xf7, 0xf7}},  // div r15
+    {Form::ImulWide, 0, 15, 0, 255, 255, 1, 0, 0, 3, {0x49, 0xf7, 0xef}},  // imul r15
+    {Form::Div32, 0, 15, 0, 255, 255, 1, 0, 0, 3, {0x41, 0xf7, 0xf7}},  // div r15d
     {Form::Bswap, 0, 15, 0, 255, 255, 1, 0, 0, 3, {0x49, 0x0f, 0xcf}},  // bswap r15
     {Form::CallReg, 0, 15, 0, 255, 255, 1, 0, 0, 3, {0x41, 0xff, 0xd7}},  // call r15
     {Form::Push, 0, 15, 0, 255, 255, 1, 0, 0, 2, {0x41, 0x57}},  // push r15
@@ -2498,11 +2530,11 @@ inline constexpr Row kRows[] = {
     {Form::AluMemImm, 7, 0, 0, 5, 255, 1, 74565, 3, 8, {0x48, 0x83, 0xbd, 0x45, 0x23, 0x01, 0x00, 0x03}},  // cmp qword ptr [rbp + 74565], 3
     {Form::AluMemImm, 7, 0, 0, 5, 255, 1, 74565, 4096, 11, {0x48, 0x81, 0xbd, 0x45, 0x23, 0x01, 0x00, 0x00, 0x10, 0x00, 0x00}},  // cmp qword ptr [rbp + 74565], 0x1000
     {Form::Movsd, 0, 0, 2, 255, 255, 1, 0, 0, 4, {0xf2, 0x0f, 0x10, 0xc2}},  // movsd xmm0, xmm2
-    {Form::Movapd, 0, 0, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x28, 0xc2}},  // movapd xmm0, xmm2
+    {Form::Movapd, 0, 0, 2, 255, 255, 1, 0, 0, 3, {0x0f, 0x28, 0xc2}},  // movaps xmm0, xmm2
     {Form::Ucomisd, 0, 0, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x2e, 0xc2}},  // ucomisd xmm0, xmm2
     {Form::Cvtsd2ss, 0, 0, 2, 255, 255, 1, 0, 0, 4, {0xf2, 0x0f, 0x5a, 0xc2}},  // cvtsd2ss xmm0, xmm2
     {Form::Cvtss2sd, 0, 0, 2, 255, 255, 1, 0, 0, 4, {0xf3, 0x0f, 0x5a, 0xc2}},  // cvtss2sd xmm0, xmm2
-    {Form::Xorpd, 0, 0, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x57, 0xc2}},  // xorpd xmm0, xmm2
+    {Form::Xorpd, 0, 0, 2, 255, 255, 1, 0, 0, 3, {0x0f, 0x57, 0xc2}},  // xorps xmm0, xmm2
     {Form::Andpd, 0, 0, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x54, 0xc2}},  // andpd xmm0, xmm2
     {Form::Unpcklpd, 0, 0, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x14, 0xc2}},  // unpcklpd xmm0, xmm2
     {Form::Unpckhpd, 0, 0, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x15, 0xc2}},  // unpckhpd xmm0, xmm2
@@ -2510,7 +2542,7 @@ inline constexpr Row kRows[] = {
     {Form::Movhlps, 0, 0, 2, 255, 255, 1, 0, 0, 3, {0x0f, 0x12, 0xc2}},  // movhlps xmm0, xmm2
     {Form::Movlhps, 0, 0, 2, 255, 255, 1, 0, 0, 3, {0x0f, 0x16, 0xc2}},  // movlhps xmm0, xmm2
     {Form::Shufpd, 0, 0, 2, 255, 255, 1, 0, 1, 5, {0x66, 0x0f, 0xc6, 0xc2, 0x01}},  // shufpd xmm0, xmm2, 1
-    {Form::Pxor, 0, 0, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0xef, 0xc2}},  // pxor xmm0, xmm2
+    {Form::Pxor, 0, 0, 2, 255, 255, 1, 0, 0, 3, {0x0f, 0x57, 0xc2}},  // xorps xmm0, xmm2
     {Form::Cmpsd, 1, 0, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x0f, 0xc2, 0xc2, 0x01}},  // cmpltsd xmm0, xmm2
     {Form::Roundsd, 0, 0, 2, 255, 255, 1, 0, 9, 6, {0x66, 0x0f, 0x3a, 0x0b, 0xc2, 0x09}},  // roundsd xmm0, xmm2, 9
     {Form::Sd, 88, 0, 2, 255, 255, 1, 0, 0, 4, {0xf2, 0x0f, 0x58, 0xc2}},  // addsd xmm0, xmm2
@@ -2539,11 +2571,11 @@ inline constexpr Row kRows[] = {
     {Form::Cvtsi2sd, 0, 0, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x48, 0x0f, 0x2a, 0xc2}},  // cvtsi2sd xmm0, rdx
     {Form::Cvttsd2si, 0, 2, 0, 255, 255, 1, 0, 0, 5, {0xf2, 0x48, 0x0f, 0x2c, 0xd0}},  // cvttsd2si rdx, xmm0
     {Form::Movsd, 0, 1, 2, 255, 255, 1, 0, 0, 4, {0xf2, 0x0f, 0x10, 0xca}},  // movsd xmm1, xmm2
-    {Form::Movapd, 0, 1, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x28, 0xca}},  // movapd xmm1, xmm2
+    {Form::Movapd, 0, 1, 2, 255, 255, 1, 0, 0, 3, {0x0f, 0x28, 0xca}},  // movaps xmm1, xmm2
     {Form::Ucomisd, 0, 1, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x2e, 0xca}},  // ucomisd xmm1, xmm2
     {Form::Cvtsd2ss, 0, 1, 2, 255, 255, 1, 0, 0, 4, {0xf2, 0x0f, 0x5a, 0xca}},  // cvtsd2ss xmm1, xmm2
     {Form::Cvtss2sd, 0, 1, 2, 255, 255, 1, 0, 0, 4, {0xf3, 0x0f, 0x5a, 0xca}},  // cvtss2sd xmm1, xmm2
-    {Form::Xorpd, 0, 1, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x57, 0xca}},  // xorpd xmm1, xmm2
+    {Form::Xorpd, 0, 1, 2, 255, 255, 1, 0, 0, 3, {0x0f, 0x57, 0xca}},  // xorps xmm1, xmm2
     {Form::Andpd, 0, 1, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x54, 0xca}},  // andpd xmm1, xmm2
     {Form::Unpcklpd, 0, 1, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x14, 0xca}},  // unpcklpd xmm1, xmm2
     {Form::Unpckhpd, 0, 1, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x15, 0xca}},  // unpckhpd xmm1, xmm2
@@ -2551,7 +2583,7 @@ inline constexpr Row kRows[] = {
     {Form::Movhlps, 0, 1, 2, 255, 255, 1, 0, 0, 3, {0x0f, 0x12, 0xca}},  // movhlps xmm1, xmm2
     {Form::Movlhps, 0, 1, 2, 255, 255, 1, 0, 0, 3, {0x0f, 0x16, 0xca}},  // movlhps xmm1, xmm2
     {Form::Shufpd, 0, 1, 2, 255, 255, 1, 0, 1, 5, {0x66, 0x0f, 0xc6, 0xca, 0x01}},  // shufpd xmm1, xmm2, 1
-    {Form::Pxor, 0, 1, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0xef, 0xca}},  // pxor xmm1, xmm2
+    {Form::Pxor, 0, 1, 2, 255, 255, 1, 0, 0, 3, {0x0f, 0x57, 0xca}},  // xorps xmm1, xmm2
     {Form::Cmpsd, 1, 1, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x0f, 0xc2, 0xca, 0x01}},  // cmpltsd xmm1, xmm2
     {Form::Roundsd, 0, 1, 2, 255, 255, 1, 0, 9, 6, {0x66, 0x0f, 0x3a, 0x0b, 0xca, 0x09}},  // roundsd xmm1, xmm2, 9
     {Form::Sd, 88, 1, 2, 255, 255, 1, 0, 0, 4, {0xf2, 0x0f, 0x58, 0xca}},  // addsd xmm1, xmm2
@@ -2580,11 +2612,11 @@ inline constexpr Row kRows[] = {
     {Form::Cvtsi2sd, 0, 1, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x48, 0x0f, 0x2a, 0xca}},  // cvtsi2sd xmm1, rdx
     {Form::Cvttsd2si, 0, 2, 1, 255, 255, 1, 0, 0, 5, {0xf2, 0x48, 0x0f, 0x2c, 0xd1}},  // cvttsd2si rdx, xmm1
     {Form::Movsd, 0, 2, 2, 255, 255, 1, 0, 0, 4, {0xf2, 0x0f, 0x10, 0xd2}},  // movsd xmm2, xmm2
-    {Form::Movapd, 0, 2, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x28, 0xd2}},  // movapd xmm2, xmm2
+    {Form::Movapd, 0, 2, 2, 255, 255, 1, 0, 0, 3, {0x0f, 0x28, 0xd2}},  // movaps xmm2, xmm2
     {Form::Ucomisd, 0, 2, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x2e, 0xd2}},  // ucomisd xmm2, xmm2
     {Form::Cvtsd2ss, 0, 2, 2, 255, 255, 1, 0, 0, 4, {0xf2, 0x0f, 0x5a, 0xd2}},  // cvtsd2ss xmm2, xmm2
     {Form::Cvtss2sd, 0, 2, 2, 255, 255, 1, 0, 0, 4, {0xf3, 0x0f, 0x5a, 0xd2}},  // cvtss2sd xmm2, xmm2
-    {Form::Xorpd, 0, 2, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x57, 0xd2}},  // xorpd xmm2, xmm2
+    {Form::Xorpd, 0, 2, 2, 255, 255, 1, 0, 0, 3, {0x0f, 0x57, 0xd2}},  // xorps xmm2, xmm2
     {Form::Andpd, 0, 2, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x54, 0xd2}},  // andpd xmm2, xmm2
     {Form::Unpcklpd, 0, 2, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x14, 0xd2}},  // unpcklpd xmm2, xmm2
     {Form::Unpckhpd, 0, 2, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x15, 0xd2}},  // unpckhpd xmm2, xmm2
@@ -2592,7 +2624,7 @@ inline constexpr Row kRows[] = {
     {Form::Movhlps, 0, 2, 2, 255, 255, 1, 0, 0, 3, {0x0f, 0x12, 0xd2}},  // movhlps xmm2, xmm2
     {Form::Movlhps, 0, 2, 2, 255, 255, 1, 0, 0, 3, {0x0f, 0x16, 0xd2}},  // movlhps xmm2, xmm2
     {Form::Shufpd, 0, 2, 2, 255, 255, 1, 0, 1, 5, {0x66, 0x0f, 0xc6, 0xd2, 0x01}},  // shufpd xmm2, xmm2, 1
-    {Form::Pxor, 0, 2, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0xef, 0xd2}},  // pxor xmm2, xmm2
+    {Form::Pxor, 0, 2, 2, 255, 255, 1, 0, 0, 3, {0x0f, 0x57, 0xd2}},  // xorps xmm2, xmm2
     {Form::Cmpsd, 1, 2, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x0f, 0xc2, 0xd2, 0x01}},  // cmpltsd xmm2, xmm2
     {Form::Roundsd, 0, 2, 2, 255, 255, 1, 0, 9, 6, {0x66, 0x0f, 0x3a, 0x0b, 0xd2, 0x09}},  // roundsd xmm2, xmm2, 9
     {Form::Sd, 88, 2, 2, 255, 255, 1, 0, 0, 4, {0xf2, 0x0f, 0x58, 0xd2}},  // addsd xmm2, xmm2
@@ -2621,11 +2653,11 @@ inline constexpr Row kRows[] = {
     {Form::Cvtsi2sd, 0, 2, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x48, 0x0f, 0x2a, 0xd2}},  // cvtsi2sd xmm2, rdx
     {Form::Cvttsd2si, 0, 2, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x48, 0x0f, 0x2c, 0xd2}},  // cvttsd2si rdx, xmm2
     {Form::Movsd, 0, 3, 2, 255, 255, 1, 0, 0, 4, {0xf2, 0x0f, 0x10, 0xda}},  // movsd xmm3, xmm2
-    {Form::Movapd, 0, 3, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x28, 0xda}},  // movapd xmm3, xmm2
+    {Form::Movapd, 0, 3, 2, 255, 255, 1, 0, 0, 3, {0x0f, 0x28, 0xda}},  // movaps xmm3, xmm2
     {Form::Ucomisd, 0, 3, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x2e, 0xda}},  // ucomisd xmm3, xmm2
     {Form::Cvtsd2ss, 0, 3, 2, 255, 255, 1, 0, 0, 4, {0xf2, 0x0f, 0x5a, 0xda}},  // cvtsd2ss xmm3, xmm2
     {Form::Cvtss2sd, 0, 3, 2, 255, 255, 1, 0, 0, 4, {0xf3, 0x0f, 0x5a, 0xda}},  // cvtss2sd xmm3, xmm2
-    {Form::Xorpd, 0, 3, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x57, 0xda}},  // xorpd xmm3, xmm2
+    {Form::Xorpd, 0, 3, 2, 255, 255, 1, 0, 0, 3, {0x0f, 0x57, 0xda}},  // xorps xmm3, xmm2
     {Form::Andpd, 0, 3, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x54, 0xda}},  // andpd xmm3, xmm2
     {Form::Unpcklpd, 0, 3, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x14, 0xda}},  // unpcklpd xmm3, xmm2
     {Form::Unpckhpd, 0, 3, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x15, 0xda}},  // unpckhpd xmm3, xmm2
@@ -2633,7 +2665,7 @@ inline constexpr Row kRows[] = {
     {Form::Movhlps, 0, 3, 2, 255, 255, 1, 0, 0, 3, {0x0f, 0x12, 0xda}},  // movhlps xmm3, xmm2
     {Form::Movlhps, 0, 3, 2, 255, 255, 1, 0, 0, 3, {0x0f, 0x16, 0xda}},  // movlhps xmm3, xmm2
     {Form::Shufpd, 0, 3, 2, 255, 255, 1, 0, 1, 5, {0x66, 0x0f, 0xc6, 0xda, 0x01}},  // shufpd xmm3, xmm2, 1
-    {Form::Pxor, 0, 3, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0xef, 0xda}},  // pxor xmm3, xmm2
+    {Form::Pxor, 0, 3, 2, 255, 255, 1, 0, 0, 3, {0x0f, 0x57, 0xda}},  // xorps xmm3, xmm2
     {Form::Cmpsd, 1, 3, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x0f, 0xc2, 0xda, 0x01}},  // cmpltsd xmm3, xmm2
     {Form::Roundsd, 0, 3, 2, 255, 255, 1, 0, 9, 6, {0x66, 0x0f, 0x3a, 0x0b, 0xda, 0x09}},  // roundsd xmm3, xmm2, 9
     {Form::Sd, 88, 3, 2, 255, 255, 1, 0, 0, 4, {0xf2, 0x0f, 0x58, 0xda}},  // addsd xmm3, xmm2
@@ -2662,11 +2694,11 @@ inline constexpr Row kRows[] = {
     {Form::Cvtsi2sd, 0, 3, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x48, 0x0f, 0x2a, 0xda}},  // cvtsi2sd xmm3, rdx
     {Form::Cvttsd2si, 0, 2, 3, 255, 255, 1, 0, 0, 5, {0xf2, 0x48, 0x0f, 0x2c, 0xd3}},  // cvttsd2si rdx, xmm3
     {Form::Movsd, 0, 4, 2, 255, 255, 1, 0, 0, 4, {0xf2, 0x0f, 0x10, 0xe2}},  // movsd xmm4, xmm2
-    {Form::Movapd, 0, 4, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x28, 0xe2}},  // movapd xmm4, xmm2
+    {Form::Movapd, 0, 4, 2, 255, 255, 1, 0, 0, 3, {0x0f, 0x28, 0xe2}},  // movaps xmm4, xmm2
     {Form::Ucomisd, 0, 4, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x2e, 0xe2}},  // ucomisd xmm4, xmm2
     {Form::Cvtsd2ss, 0, 4, 2, 255, 255, 1, 0, 0, 4, {0xf2, 0x0f, 0x5a, 0xe2}},  // cvtsd2ss xmm4, xmm2
     {Form::Cvtss2sd, 0, 4, 2, 255, 255, 1, 0, 0, 4, {0xf3, 0x0f, 0x5a, 0xe2}},  // cvtss2sd xmm4, xmm2
-    {Form::Xorpd, 0, 4, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x57, 0xe2}},  // xorpd xmm4, xmm2
+    {Form::Xorpd, 0, 4, 2, 255, 255, 1, 0, 0, 3, {0x0f, 0x57, 0xe2}},  // xorps xmm4, xmm2
     {Form::Andpd, 0, 4, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x54, 0xe2}},  // andpd xmm4, xmm2
     {Form::Unpcklpd, 0, 4, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x14, 0xe2}},  // unpcklpd xmm4, xmm2
     {Form::Unpckhpd, 0, 4, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x15, 0xe2}},  // unpckhpd xmm4, xmm2
@@ -2674,7 +2706,7 @@ inline constexpr Row kRows[] = {
     {Form::Movhlps, 0, 4, 2, 255, 255, 1, 0, 0, 3, {0x0f, 0x12, 0xe2}},  // movhlps xmm4, xmm2
     {Form::Movlhps, 0, 4, 2, 255, 255, 1, 0, 0, 3, {0x0f, 0x16, 0xe2}},  // movlhps xmm4, xmm2
     {Form::Shufpd, 0, 4, 2, 255, 255, 1, 0, 1, 5, {0x66, 0x0f, 0xc6, 0xe2, 0x01}},  // shufpd xmm4, xmm2, 1
-    {Form::Pxor, 0, 4, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0xef, 0xe2}},  // pxor xmm4, xmm2
+    {Form::Pxor, 0, 4, 2, 255, 255, 1, 0, 0, 3, {0x0f, 0x57, 0xe2}},  // xorps xmm4, xmm2
     {Form::Cmpsd, 1, 4, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x0f, 0xc2, 0xe2, 0x01}},  // cmpltsd xmm4, xmm2
     {Form::Roundsd, 0, 4, 2, 255, 255, 1, 0, 9, 6, {0x66, 0x0f, 0x3a, 0x0b, 0xe2, 0x09}},  // roundsd xmm4, xmm2, 9
     {Form::Sd, 88, 4, 2, 255, 255, 1, 0, 0, 4, {0xf2, 0x0f, 0x58, 0xe2}},  // addsd xmm4, xmm2
@@ -2703,11 +2735,11 @@ inline constexpr Row kRows[] = {
     {Form::Cvtsi2sd, 0, 4, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x48, 0x0f, 0x2a, 0xe2}},  // cvtsi2sd xmm4, rdx
     {Form::Cvttsd2si, 0, 2, 4, 255, 255, 1, 0, 0, 5, {0xf2, 0x48, 0x0f, 0x2c, 0xd4}},  // cvttsd2si rdx, xmm4
     {Form::Movsd, 0, 5, 2, 255, 255, 1, 0, 0, 4, {0xf2, 0x0f, 0x10, 0xea}},  // movsd xmm5, xmm2
-    {Form::Movapd, 0, 5, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x28, 0xea}},  // movapd xmm5, xmm2
+    {Form::Movapd, 0, 5, 2, 255, 255, 1, 0, 0, 3, {0x0f, 0x28, 0xea}},  // movaps xmm5, xmm2
     {Form::Ucomisd, 0, 5, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x2e, 0xea}},  // ucomisd xmm5, xmm2
     {Form::Cvtsd2ss, 0, 5, 2, 255, 255, 1, 0, 0, 4, {0xf2, 0x0f, 0x5a, 0xea}},  // cvtsd2ss xmm5, xmm2
     {Form::Cvtss2sd, 0, 5, 2, 255, 255, 1, 0, 0, 4, {0xf3, 0x0f, 0x5a, 0xea}},  // cvtss2sd xmm5, xmm2
-    {Form::Xorpd, 0, 5, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x57, 0xea}},  // xorpd xmm5, xmm2
+    {Form::Xorpd, 0, 5, 2, 255, 255, 1, 0, 0, 3, {0x0f, 0x57, 0xea}},  // xorps xmm5, xmm2
     {Form::Andpd, 0, 5, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x54, 0xea}},  // andpd xmm5, xmm2
     {Form::Unpcklpd, 0, 5, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x14, 0xea}},  // unpcklpd xmm5, xmm2
     {Form::Unpckhpd, 0, 5, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x15, 0xea}},  // unpckhpd xmm5, xmm2
@@ -2715,7 +2747,7 @@ inline constexpr Row kRows[] = {
     {Form::Movhlps, 0, 5, 2, 255, 255, 1, 0, 0, 3, {0x0f, 0x12, 0xea}},  // movhlps xmm5, xmm2
     {Form::Movlhps, 0, 5, 2, 255, 255, 1, 0, 0, 3, {0x0f, 0x16, 0xea}},  // movlhps xmm5, xmm2
     {Form::Shufpd, 0, 5, 2, 255, 255, 1, 0, 1, 5, {0x66, 0x0f, 0xc6, 0xea, 0x01}},  // shufpd xmm5, xmm2, 1
-    {Form::Pxor, 0, 5, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0xef, 0xea}},  // pxor xmm5, xmm2
+    {Form::Pxor, 0, 5, 2, 255, 255, 1, 0, 0, 3, {0x0f, 0x57, 0xea}},  // xorps xmm5, xmm2
     {Form::Cmpsd, 1, 5, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x0f, 0xc2, 0xea, 0x01}},  // cmpltsd xmm5, xmm2
     {Form::Roundsd, 0, 5, 2, 255, 255, 1, 0, 9, 6, {0x66, 0x0f, 0x3a, 0x0b, 0xea, 0x09}},  // roundsd xmm5, xmm2, 9
     {Form::Sd, 88, 5, 2, 255, 255, 1, 0, 0, 4, {0xf2, 0x0f, 0x58, 0xea}},  // addsd xmm5, xmm2
@@ -2744,11 +2776,11 @@ inline constexpr Row kRows[] = {
     {Form::Cvtsi2sd, 0, 5, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x48, 0x0f, 0x2a, 0xea}},  // cvtsi2sd xmm5, rdx
     {Form::Cvttsd2si, 0, 2, 5, 255, 255, 1, 0, 0, 5, {0xf2, 0x48, 0x0f, 0x2c, 0xd5}},  // cvttsd2si rdx, xmm5
     {Form::Movsd, 0, 6, 2, 255, 255, 1, 0, 0, 4, {0xf2, 0x0f, 0x10, 0xf2}},  // movsd xmm6, xmm2
-    {Form::Movapd, 0, 6, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x28, 0xf2}},  // movapd xmm6, xmm2
+    {Form::Movapd, 0, 6, 2, 255, 255, 1, 0, 0, 3, {0x0f, 0x28, 0xf2}},  // movaps xmm6, xmm2
     {Form::Ucomisd, 0, 6, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x2e, 0xf2}},  // ucomisd xmm6, xmm2
     {Form::Cvtsd2ss, 0, 6, 2, 255, 255, 1, 0, 0, 4, {0xf2, 0x0f, 0x5a, 0xf2}},  // cvtsd2ss xmm6, xmm2
     {Form::Cvtss2sd, 0, 6, 2, 255, 255, 1, 0, 0, 4, {0xf3, 0x0f, 0x5a, 0xf2}},  // cvtss2sd xmm6, xmm2
-    {Form::Xorpd, 0, 6, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x57, 0xf2}},  // xorpd xmm6, xmm2
+    {Form::Xorpd, 0, 6, 2, 255, 255, 1, 0, 0, 3, {0x0f, 0x57, 0xf2}},  // xorps xmm6, xmm2
     {Form::Andpd, 0, 6, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x54, 0xf2}},  // andpd xmm6, xmm2
     {Form::Unpcklpd, 0, 6, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x14, 0xf2}},  // unpcklpd xmm6, xmm2
     {Form::Unpckhpd, 0, 6, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x15, 0xf2}},  // unpckhpd xmm6, xmm2
@@ -2756,7 +2788,7 @@ inline constexpr Row kRows[] = {
     {Form::Movhlps, 0, 6, 2, 255, 255, 1, 0, 0, 3, {0x0f, 0x12, 0xf2}},  // movhlps xmm6, xmm2
     {Form::Movlhps, 0, 6, 2, 255, 255, 1, 0, 0, 3, {0x0f, 0x16, 0xf2}},  // movlhps xmm6, xmm2
     {Form::Shufpd, 0, 6, 2, 255, 255, 1, 0, 1, 5, {0x66, 0x0f, 0xc6, 0xf2, 0x01}},  // shufpd xmm6, xmm2, 1
-    {Form::Pxor, 0, 6, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0xef, 0xf2}},  // pxor xmm6, xmm2
+    {Form::Pxor, 0, 6, 2, 255, 255, 1, 0, 0, 3, {0x0f, 0x57, 0xf2}},  // xorps xmm6, xmm2
     {Form::Cmpsd, 1, 6, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x0f, 0xc2, 0xf2, 0x01}},  // cmpltsd xmm6, xmm2
     {Form::Roundsd, 0, 6, 2, 255, 255, 1, 0, 9, 6, {0x66, 0x0f, 0x3a, 0x0b, 0xf2, 0x09}},  // roundsd xmm6, xmm2, 9
     {Form::Sd, 88, 6, 2, 255, 255, 1, 0, 0, 4, {0xf2, 0x0f, 0x58, 0xf2}},  // addsd xmm6, xmm2
@@ -2785,11 +2817,11 @@ inline constexpr Row kRows[] = {
     {Form::Cvtsi2sd, 0, 6, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x48, 0x0f, 0x2a, 0xf2}},  // cvtsi2sd xmm6, rdx
     {Form::Cvttsd2si, 0, 2, 6, 255, 255, 1, 0, 0, 5, {0xf2, 0x48, 0x0f, 0x2c, 0xd6}},  // cvttsd2si rdx, xmm6
     {Form::Movsd, 0, 7, 2, 255, 255, 1, 0, 0, 4, {0xf2, 0x0f, 0x10, 0xfa}},  // movsd xmm7, xmm2
-    {Form::Movapd, 0, 7, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x28, 0xfa}},  // movapd xmm7, xmm2
+    {Form::Movapd, 0, 7, 2, 255, 255, 1, 0, 0, 3, {0x0f, 0x28, 0xfa}},  // movaps xmm7, xmm2
     {Form::Ucomisd, 0, 7, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x2e, 0xfa}},  // ucomisd xmm7, xmm2
     {Form::Cvtsd2ss, 0, 7, 2, 255, 255, 1, 0, 0, 4, {0xf2, 0x0f, 0x5a, 0xfa}},  // cvtsd2ss xmm7, xmm2
     {Form::Cvtss2sd, 0, 7, 2, 255, 255, 1, 0, 0, 4, {0xf3, 0x0f, 0x5a, 0xfa}},  // cvtss2sd xmm7, xmm2
-    {Form::Xorpd, 0, 7, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x57, 0xfa}},  // xorpd xmm7, xmm2
+    {Form::Xorpd, 0, 7, 2, 255, 255, 1, 0, 0, 3, {0x0f, 0x57, 0xfa}},  // xorps xmm7, xmm2
     {Form::Andpd, 0, 7, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x54, 0xfa}},  // andpd xmm7, xmm2
     {Form::Unpcklpd, 0, 7, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x14, 0xfa}},  // unpcklpd xmm7, xmm2
     {Form::Unpckhpd, 0, 7, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x15, 0xfa}},  // unpckhpd xmm7, xmm2
@@ -2797,7 +2829,7 @@ inline constexpr Row kRows[] = {
     {Form::Movhlps, 0, 7, 2, 255, 255, 1, 0, 0, 3, {0x0f, 0x12, 0xfa}},  // movhlps xmm7, xmm2
     {Form::Movlhps, 0, 7, 2, 255, 255, 1, 0, 0, 3, {0x0f, 0x16, 0xfa}},  // movlhps xmm7, xmm2
     {Form::Shufpd, 0, 7, 2, 255, 255, 1, 0, 1, 5, {0x66, 0x0f, 0xc6, 0xfa, 0x01}},  // shufpd xmm7, xmm2, 1
-    {Form::Pxor, 0, 7, 2, 255, 255, 1, 0, 0, 4, {0x66, 0x0f, 0xef, 0xfa}},  // pxor xmm7, xmm2
+    {Form::Pxor, 0, 7, 2, 255, 255, 1, 0, 0, 3, {0x0f, 0x57, 0xfa}},  // xorps xmm7, xmm2
     {Form::Cmpsd, 1, 7, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x0f, 0xc2, 0xfa, 0x01}},  // cmpltsd xmm7, xmm2
     {Form::Roundsd, 0, 7, 2, 255, 255, 1, 0, 9, 6, {0x66, 0x0f, 0x3a, 0x0b, 0xfa, 0x09}},  // roundsd xmm7, xmm2, 9
     {Form::Sd, 88, 7, 2, 255, 255, 1, 0, 0, 4, {0xf2, 0x0f, 0x58, 0xfa}},  // addsd xmm7, xmm2
@@ -2826,11 +2858,11 @@ inline constexpr Row kRows[] = {
     {Form::Cvtsi2sd, 0, 7, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x48, 0x0f, 0x2a, 0xfa}},  // cvtsi2sd xmm7, rdx
     {Form::Cvttsd2si, 0, 2, 7, 255, 255, 1, 0, 0, 5, {0xf2, 0x48, 0x0f, 0x2c, 0xd7}},  // cvttsd2si rdx, xmm7
     {Form::Movsd, 0, 8, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x10, 0xc2}},  // movsd xmm8, xmm2
-    {Form::Movapd, 0, 8, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x28, 0xc2}},  // movapd xmm8, xmm2
+    {Form::Movapd, 0, 8, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x28, 0xc2}},  // movaps xmm8, xmm2
     {Form::Ucomisd, 0, 8, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x2e, 0xc2}},  // ucomisd xmm8, xmm2
     {Form::Cvtsd2ss, 0, 8, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x5a, 0xc2}},  // cvtsd2ss xmm8, xmm2
     {Form::Cvtss2sd, 0, 8, 2, 255, 255, 1, 0, 0, 5, {0xf3, 0x44, 0x0f, 0x5a, 0xc2}},  // cvtss2sd xmm8, xmm2
-    {Form::Xorpd, 0, 8, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x57, 0xc2}},  // xorpd xmm8, xmm2
+    {Form::Xorpd, 0, 8, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x57, 0xc2}},  // xorps xmm8, xmm2
     {Form::Andpd, 0, 8, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x54, 0xc2}},  // andpd xmm8, xmm2
     {Form::Unpcklpd, 0, 8, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x14, 0xc2}},  // unpcklpd xmm8, xmm2
     {Form::Unpckhpd, 0, 8, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x15, 0xc2}},  // unpckhpd xmm8, xmm2
@@ -2838,7 +2870,7 @@ inline constexpr Row kRows[] = {
     {Form::Movhlps, 0, 8, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x12, 0xc2}},  // movhlps xmm8, xmm2
     {Form::Movlhps, 0, 8, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x16, 0xc2}},  // movlhps xmm8, xmm2
     {Form::Shufpd, 0, 8, 2, 255, 255, 1, 0, 1, 6, {0x66, 0x44, 0x0f, 0xc6, 0xc2, 0x01}},  // shufpd xmm8, xmm2, 1
-    {Form::Pxor, 0, 8, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0xef, 0xc2}},  // pxor xmm8, xmm2
+    {Form::Pxor, 0, 8, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x57, 0xc2}},  // xorps xmm8, xmm2
     {Form::Cmpsd, 1, 8, 2, 255, 255, 1, 0, 0, 6, {0xf2, 0x44, 0x0f, 0xc2, 0xc2, 0x01}},  // cmpltsd xmm8, xmm2
     {Form::Roundsd, 0, 8, 2, 255, 255, 1, 0, 9, 7, {0x66, 0x44, 0x0f, 0x3a, 0x0b, 0xc2, 0x09}},  // roundsd xmm8, xmm2, 9
     {Form::Sd, 88, 8, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x58, 0xc2}},  // addsd xmm8, xmm2
@@ -2867,11 +2899,11 @@ inline constexpr Row kRows[] = {
     {Form::Cvtsi2sd, 0, 8, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x4c, 0x0f, 0x2a, 0xc2}},  // cvtsi2sd xmm8, rdx
     {Form::Cvttsd2si, 0, 2, 8, 255, 255, 1, 0, 0, 5, {0xf2, 0x49, 0x0f, 0x2c, 0xd0}},  // cvttsd2si rdx, xmm8
     {Form::Movsd, 0, 9, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x10, 0xca}},  // movsd xmm9, xmm2
-    {Form::Movapd, 0, 9, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x28, 0xca}},  // movapd xmm9, xmm2
+    {Form::Movapd, 0, 9, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x28, 0xca}},  // movaps xmm9, xmm2
     {Form::Ucomisd, 0, 9, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x2e, 0xca}},  // ucomisd xmm9, xmm2
     {Form::Cvtsd2ss, 0, 9, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x5a, 0xca}},  // cvtsd2ss xmm9, xmm2
     {Form::Cvtss2sd, 0, 9, 2, 255, 255, 1, 0, 0, 5, {0xf3, 0x44, 0x0f, 0x5a, 0xca}},  // cvtss2sd xmm9, xmm2
-    {Form::Xorpd, 0, 9, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x57, 0xca}},  // xorpd xmm9, xmm2
+    {Form::Xorpd, 0, 9, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x57, 0xca}},  // xorps xmm9, xmm2
     {Form::Andpd, 0, 9, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x54, 0xca}},  // andpd xmm9, xmm2
     {Form::Unpcklpd, 0, 9, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x14, 0xca}},  // unpcklpd xmm9, xmm2
     {Form::Unpckhpd, 0, 9, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x15, 0xca}},  // unpckhpd xmm9, xmm2
@@ -2879,7 +2911,7 @@ inline constexpr Row kRows[] = {
     {Form::Movhlps, 0, 9, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x12, 0xca}},  // movhlps xmm9, xmm2
     {Form::Movlhps, 0, 9, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x16, 0xca}},  // movlhps xmm9, xmm2
     {Form::Shufpd, 0, 9, 2, 255, 255, 1, 0, 1, 6, {0x66, 0x44, 0x0f, 0xc6, 0xca, 0x01}},  // shufpd xmm9, xmm2, 1
-    {Form::Pxor, 0, 9, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0xef, 0xca}},  // pxor xmm9, xmm2
+    {Form::Pxor, 0, 9, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x57, 0xca}},  // xorps xmm9, xmm2
     {Form::Cmpsd, 1, 9, 2, 255, 255, 1, 0, 0, 6, {0xf2, 0x44, 0x0f, 0xc2, 0xca, 0x01}},  // cmpltsd xmm9, xmm2
     {Form::Roundsd, 0, 9, 2, 255, 255, 1, 0, 9, 7, {0x66, 0x44, 0x0f, 0x3a, 0x0b, 0xca, 0x09}},  // roundsd xmm9, xmm2, 9
     {Form::Sd, 88, 9, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x58, 0xca}},  // addsd xmm9, xmm2
@@ -2908,11 +2940,11 @@ inline constexpr Row kRows[] = {
     {Form::Cvtsi2sd, 0, 9, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x4c, 0x0f, 0x2a, 0xca}},  // cvtsi2sd xmm9, rdx
     {Form::Cvttsd2si, 0, 2, 9, 255, 255, 1, 0, 0, 5, {0xf2, 0x49, 0x0f, 0x2c, 0xd1}},  // cvttsd2si rdx, xmm9
     {Form::Movsd, 0, 10, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x10, 0xd2}},  // movsd xmm10, xmm2
-    {Form::Movapd, 0, 10, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x28, 0xd2}},  // movapd xmm10, xmm2
+    {Form::Movapd, 0, 10, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x28, 0xd2}},  // movaps xmm10, xmm2
     {Form::Ucomisd, 0, 10, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x2e, 0xd2}},  // ucomisd xmm10, xmm2
     {Form::Cvtsd2ss, 0, 10, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x5a, 0xd2}},  // cvtsd2ss xmm10, xmm2
     {Form::Cvtss2sd, 0, 10, 2, 255, 255, 1, 0, 0, 5, {0xf3, 0x44, 0x0f, 0x5a, 0xd2}},  // cvtss2sd xmm10, xmm2
-    {Form::Xorpd, 0, 10, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x57, 0xd2}},  // xorpd xmm10, xmm2
+    {Form::Xorpd, 0, 10, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x57, 0xd2}},  // xorps xmm10, xmm2
     {Form::Andpd, 0, 10, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x54, 0xd2}},  // andpd xmm10, xmm2
     {Form::Unpcklpd, 0, 10, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x14, 0xd2}},  // unpcklpd xmm10, xmm2
     {Form::Unpckhpd, 0, 10, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x15, 0xd2}},  // unpckhpd xmm10, xmm2
@@ -2920,7 +2952,7 @@ inline constexpr Row kRows[] = {
     {Form::Movhlps, 0, 10, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x12, 0xd2}},  // movhlps xmm10, xmm2
     {Form::Movlhps, 0, 10, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x16, 0xd2}},  // movlhps xmm10, xmm2
     {Form::Shufpd, 0, 10, 2, 255, 255, 1, 0, 1, 6, {0x66, 0x44, 0x0f, 0xc6, 0xd2, 0x01}},  // shufpd xmm10, xmm2, 1
-    {Form::Pxor, 0, 10, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0xef, 0xd2}},  // pxor xmm10, xmm2
+    {Form::Pxor, 0, 10, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x57, 0xd2}},  // xorps xmm10, xmm2
     {Form::Cmpsd, 1, 10, 2, 255, 255, 1, 0, 0, 6, {0xf2, 0x44, 0x0f, 0xc2, 0xd2, 0x01}},  // cmpltsd xmm10, xmm2
     {Form::Roundsd, 0, 10, 2, 255, 255, 1, 0, 9, 7, {0x66, 0x44, 0x0f, 0x3a, 0x0b, 0xd2, 0x09}},  // roundsd xmm10, xmm2, 9
     {Form::Sd, 88, 10, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x58, 0xd2}},  // addsd xmm10, xmm2
@@ -2949,11 +2981,11 @@ inline constexpr Row kRows[] = {
     {Form::Cvtsi2sd, 0, 10, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x4c, 0x0f, 0x2a, 0xd2}},  // cvtsi2sd xmm10, rdx
     {Form::Cvttsd2si, 0, 2, 10, 255, 255, 1, 0, 0, 5, {0xf2, 0x49, 0x0f, 0x2c, 0xd2}},  // cvttsd2si rdx, xmm10
     {Form::Movsd, 0, 11, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x10, 0xda}},  // movsd xmm11, xmm2
-    {Form::Movapd, 0, 11, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x28, 0xda}},  // movapd xmm11, xmm2
+    {Form::Movapd, 0, 11, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x28, 0xda}},  // movaps xmm11, xmm2
     {Form::Ucomisd, 0, 11, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x2e, 0xda}},  // ucomisd xmm11, xmm2
     {Form::Cvtsd2ss, 0, 11, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x5a, 0xda}},  // cvtsd2ss xmm11, xmm2
     {Form::Cvtss2sd, 0, 11, 2, 255, 255, 1, 0, 0, 5, {0xf3, 0x44, 0x0f, 0x5a, 0xda}},  // cvtss2sd xmm11, xmm2
-    {Form::Xorpd, 0, 11, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x57, 0xda}},  // xorpd xmm11, xmm2
+    {Form::Xorpd, 0, 11, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x57, 0xda}},  // xorps xmm11, xmm2
     {Form::Andpd, 0, 11, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x54, 0xda}},  // andpd xmm11, xmm2
     {Form::Unpcklpd, 0, 11, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x14, 0xda}},  // unpcklpd xmm11, xmm2
     {Form::Unpckhpd, 0, 11, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x15, 0xda}},  // unpckhpd xmm11, xmm2
@@ -2961,7 +2993,7 @@ inline constexpr Row kRows[] = {
     {Form::Movhlps, 0, 11, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x12, 0xda}},  // movhlps xmm11, xmm2
     {Form::Movlhps, 0, 11, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x16, 0xda}},  // movlhps xmm11, xmm2
     {Form::Shufpd, 0, 11, 2, 255, 255, 1, 0, 1, 6, {0x66, 0x44, 0x0f, 0xc6, 0xda, 0x01}},  // shufpd xmm11, xmm2, 1
-    {Form::Pxor, 0, 11, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0xef, 0xda}},  // pxor xmm11, xmm2
+    {Form::Pxor, 0, 11, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x57, 0xda}},  // xorps xmm11, xmm2
     {Form::Cmpsd, 1, 11, 2, 255, 255, 1, 0, 0, 6, {0xf2, 0x44, 0x0f, 0xc2, 0xda, 0x01}},  // cmpltsd xmm11, xmm2
     {Form::Roundsd, 0, 11, 2, 255, 255, 1, 0, 9, 7, {0x66, 0x44, 0x0f, 0x3a, 0x0b, 0xda, 0x09}},  // roundsd xmm11, xmm2, 9
     {Form::Sd, 88, 11, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x58, 0xda}},  // addsd xmm11, xmm2
@@ -2990,11 +3022,11 @@ inline constexpr Row kRows[] = {
     {Form::Cvtsi2sd, 0, 11, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x4c, 0x0f, 0x2a, 0xda}},  // cvtsi2sd xmm11, rdx
     {Form::Cvttsd2si, 0, 2, 11, 255, 255, 1, 0, 0, 5, {0xf2, 0x49, 0x0f, 0x2c, 0xd3}},  // cvttsd2si rdx, xmm11
     {Form::Movsd, 0, 12, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x10, 0xe2}},  // movsd xmm12, xmm2
-    {Form::Movapd, 0, 12, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x28, 0xe2}},  // movapd xmm12, xmm2
+    {Form::Movapd, 0, 12, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x28, 0xe2}},  // movaps xmm12, xmm2
     {Form::Ucomisd, 0, 12, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x2e, 0xe2}},  // ucomisd xmm12, xmm2
     {Form::Cvtsd2ss, 0, 12, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x5a, 0xe2}},  // cvtsd2ss xmm12, xmm2
     {Form::Cvtss2sd, 0, 12, 2, 255, 255, 1, 0, 0, 5, {0xf3, 0x44, 0x0f, 0x5a, 0xe2}},  // cvtss2sd xmm12, xmm2
-    {Form::Xorpd, 0, 12, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x57, 0xe2}},  // xorpd xmm12, xmm2
+    {Form::Xorpd, 0, 12, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x57, 0xe2}},  // xorps xmm12, xmm2
     {Form::Andpd, 0, 12, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x54, 0xe2}},  // andpd xmm12, xmm2
     {Form::Unpcklpd, 0, 12, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x14, 0xe2}},  // unpcklpd xmm12, xmm2
     {Form::Unpckhpd, 0, 12, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x15, 0xe2}},  // unpckhpd xmm12, xmm2
@@ -3002,7 +3034,7 @@ inline constexpr Row kRows[] = {
     {Form::Movhlps, 0, 12, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x12, 0xe2}},  // movhlps xmm12, xmm2
     {Form::Movlhps, 0, 12, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x16, 0xe2}},  // movlhps xmm12, xmm2
     {Form::Shufpd, 0, 12, 2, 255, 255, 1, 0, 1, 6, {0x66, 0x44, 0x0f, 0xc6, 0xe2, 0x01}},  // shufpd xmm12, xmm2, 1
-    {Form::Pxor, 0, 12, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0xef, 0xe2}},  // pxor xmm12, xmm2
+    {Form::Pxor, 0, 12, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x57, 0xe2}},  // xorps xmm12, xmm2
     {Form::Cmpsd, 1, 12, 2, 255, 255, 1, 0, 0, 6, {0xf2, 0x44, 0x0f, 0xc2, 0xe2, 0x01}},  // cmpltsd xmm12, xmm2
     {Form::Roundsd, 0, 12, 2, 255, 255, 1, 0, 9, 7, {0x66, 0x44, 0x0f, 0x3a, 0x0b, 0xe2, 0x09}},  // roundsd xmm12, xmm2, 9
     {Form::Sd, 88, 12, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x58, 0xe2}},  // addsd xmm12, xmm2
@@ -3031,11 +3063,11 @@ inline constexpr Row kRows[] = {
     {Form::Cvtsi2sd, 0, 12, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x4c, 0x0f, 0x2a, 0xe2}},  // cvtsi2sd xmm12, rdx
     {Form::Cvttsd2si, 0, 2, 12, 255, 255, 1, 0, 0, 5, {0xf2, 0x49, 0x0f, 0x2c, 0xd4}},  // cvttsd2si rdx, xmm12
     {Form::Movsd, 0, 13, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x10, 0xea}},  // movsd xmm13, xmm2
-    {Form::Movapd, 0, 13, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x28, 0xea}},  // movapd xmm13, xmm2
+    {Form::Movapd, 0, 13, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x28, 0xea}},  // movaps xmm13, xmm2
     {Form::Ucomisd, 0, 13, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x2e, 0xea}},  // ucomisd xmm13, xmm2
     {Form::Cvtsd2ss, 0, 13, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x5a, 0xea}},  // cvtsd2ss xmm13, xmm2
     {Form::Cvtss2sd, 0, 13, 2, 255, 255, 1, 0, 0, 5, {0xf3, 0x44, 0x0f, 0x5a, 0xea}},  // cvtss2sd xmm13, xmm2
-    {Form::Xorpd, 0, 13, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x57, 0xea}},  // xorpd xmm13, xmm2
+    {Form::Xorpd, 0, 13, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x57, 0xea}},  // xorps xmm13, xmm2
     {Form::Andpd, 0, 13, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x54, 0xea}},  // andpd xmm13, xmm2
     {Form::Unpcklpd, 0, 13, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x14, 0xea}},  // unpcklpd xmm13, xmm2
     {Form::Unpckhpd, 0, 13, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x15, 0xea}},  // unpckhpd xmm13, xmm2
@@ -3043,7 +3075,7 @@ inline constexpr Row kRows[] = {
     {Form::Movhlps, 0, 13, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x12, 0xea}},  // movhlps xmm13, xmm2
     {Form::Movlhps, 0, 13, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x16, 0xea}},  // movlhps xmm13, xmm2
     {Form::Shufpd, 0, 13, 2, 255, 255, 1, 0, 1, 6, {0x66, 0x44, 0x0f, 0xc6, 0xea, 0x01}},  // shufpd xmm13, xmm2, 1
-    {Form::Pxor, 0, 13, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0xef, 0xea}},  // pxor xmm13, xmm2
+    {Form::Pxor, 0, 13, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x57, 0xea}},  // xorps xmm13, xmm2
     {Form::Cmpsd, 1, 13, 2, 255, 255, 1, 0, 0, 6, {0xf2, 0x44, 0x0f, 0xc2, 0xea, 0x01}},  // cmpltsd xmm13, xmm2
     {Form::Roundsd, 0, 13, 2, 255, 255, 1, 0, 9, 7, {0x66, 0x44, 0x0f, 0x3a, 0x0b, 0xea, 0x09}},  // roundsd xmm13, xmm2, 9
     {Form::Sd, 88, 13, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x58, 0xea}},  // addsd xmm13, xmm2
@@ -3072,11 +3104,11 @@ inline constexpr Row kRows[] = {
     {Form::Cvtsi2sd, 0, 13, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x4c, 0x0f, 0x2a, 0xea}},  // cvtsi2sd xmm13, rdx
     {Form::Cvttsd2si, 0, 2, 13, 255, 255, 1, 0, 0, 5, {0xf2, 0x49, 0x0f, 0x2c, 0xd5}},  // cvttsd2si rdx, xmm13
     {Form::Movsd, 0, 14, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x10, 0xf2}},  // movsd xmm14, xmm2
-    {Form::Movapd, 0, 14, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x28, 0xf2}},  // movapd xmm14, xmm2
+    {Form::Movapd, 0, 14, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x28, 0xf2}},  // movaps xmm14, xmm2
     {Form::Ucomisd, 0, 14, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x2e, 0xf2}},  // ucomisd xmm14, xmm2
     {Form::Cvtsd2ss, 0, 14, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x5a, 0xf2}},  // cvtsd2ss xmm14, xmm2
     {Form::Cvtss2sd, 0, 14, 2, 255, 255, 1, 0, 0, 5, {0xf3, 0x44, 0x0f, 0x5a, 0xf2}},  // cvtss2sd xmm14, xmm2
-    {Form::Xorpd, 0, 14, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x57, 0xf2}},  // xorpd xmm14, xmm2
+    {Form::Xorpd, 0, 14, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x57, 0xf2}},  // xorps xmm14, xmm2
     {Form::Andpd, 0, 14, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x54, 0xf2}},  // andpd xmm14, xmm2
     {Form::Unpcklpd, 0, 14, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x14, 0xf2}},  // unpcklpd xmm14, xmm2
     {Form::Unpckhpd, 0, 14, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x15, 0xf2}},  // unpckhpd xmm14, xmm2
@@ -3084,7 +3116,7 @@ inline constexpr Row kRows[] = {
     {Form::Movhlps, 0, 14, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x12, 0xf2}},  // movhlps xmm14, xmm2
     {Form::Movlhps, 0, 14, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x16, 0xf2}},  // movlhps xmm14, xmm2
     {Form::Shufpd, 0, 14, 2, 255, 255, 1, 0, 1, 6, {0x66, 0x44, 0x0f, 0xc6, 0xf2, 0x01}},  // shufpd xmm14, xmm2, 1
-    {Form::Pxor, 0, 14, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0xef, 0xf2}},  // pxor xmm14, xmm2
+    {Form::Pxor, 0, 14, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x57, 0xf2}},  // xorps xmm14, xmm2
     {Form::Cmpsd, 1, 14, 2, 255, 255, 1, 0, 0, 6, {0xf2, 0x44, 0x0f, 0xc2, 0xf2, 0x01}},  // cmpltsd xmm14, xmm2
     {Form::Roundsd, 0, 14, 2, 255, 255, 1, 0, 9, 7, {0x66, 0x44, 0x0f, 0x3a, 0x0b, 0xf2, 0x09}},  // roundsd xmm14, xmm2, 9
     {Form::Sd, 88, 14, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x58, 0xf2}},  // addsd xmm14, xmm2
@@ -3113,11 +3145,11 @@ inline constexpr Row kRows[] = {
     {Form::Cvtsi2sd, 0, 14, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x4c, 0x0f, 0x2a, 0xf2}},  // cvtsi2sd xmm14, rdx
     {Form::Cvttsd2si, 0, 2, 14, 255, 255, 1, 0, 0, 5, {0xf2, 0x49, 0x0f, 0x2c, 0xd6}},  // cvttsd2si rdx, xmm14
     {Form::Movsd, 0, 15, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x10, 0xfa}},  // movsd xmm15, xmm2
-    {Form::Movapd, 0, 15, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x28, 0xfa}},  // movapd xmm15, xmm2
+    {Form::Movapd, 0, 15, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x28, 0xfa}},  // movaps xmm15, xmm2
     {Form::Ucomisd, 0, 15, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x2e, 0xfa}},  // ucomisd xmm15, xmm2
     {Form::Cvtsd2ss, 0, 15, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x5a, 0xfa}},  // cvtsd2ss xmm15, xmm2
     {Form::Cvtss2sd, 0, 15, 2, 255, 255, 1, 0, 0, 5, {0xf3, 0x44, 0x0f, 0x5a, 0xfa}},  // cvtss2sd xmm15, xmm2
-    {Form::Xorpd, 0, 15, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x57, 0xfa}},  // xorpd xmm15, xmm2
+    {Form::Xorpd, 0, 15, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x57, 0xfa}},  // xorps xmm15, xmm2
     {Form::Andpd, 0, 15, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x54, 0xfa}},  // andpd xmm15, xmm2
     {Form::Unpcklpd, 0, 15, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x14, 0xfa}},  // unpcklpd xmm15, xmm2
     {Form::Unpckhpd, 0, 15, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x15, 0xfa}},  // unpckhpd xmm15, xmm2
@@ -3125,7 +3157,7 @@ inline constexpr Row kRows[] = {
     {Form::Movhlps, 0, 15, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x12, 0xfa}},  // movhlps xmm15, xmm2
     {Form::Movlhps, 0, 15, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x16, 0xfa}},  // movlhps xmm15, xmm2
     {Form::Shufpd, 0, 15, 2, 255, 255, 1, 0, 1, 6, {0x66, 0x44, 0x0f, 0xc6, 0xfa, 0x01}},  // shufpd xmm15, xmm2, 1
-    {Form::Pxor, 0, 15, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0xef, 0xfa}},  // pxor xmm15, xmm2
+    {Form::Pxor, 0, 15, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x57, 0xfa}},  // xorps xmm15, xmm2
     {Form::Cmpsd, 1, 15, 2, 255, 255, 1, 0, 0, 6, {0xf2, 0x44, 0x0f, 0xc2, 0xfa, 0x01}},  // cmpltsd xmm15, xmm2
     {Form::Roundsd, 0, 15, 2, 255, 255, 1, 0, 9, 7, {0x66, 0x44, 0x0f, 0x3a, 0x0b, 0xfa, 0x09}},  // roundsd xmm15, xmm2, 9
     {Form::Sd, 88, 15, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x58, 0xfa}},  // addsd xmm15, xmm2
@@ -3154,11 +3186,11 @@ inline constexpr Row kRows[] = {
     {Form::Cvtsi2sd, 0, 15, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x4c, 0x0f, 0x2a, 0xfa}},  // cvtsi2sd xmm15, rdx
     {Form::Cvttsd2si, 0, 2, 15, 255, 255, 1, 0, 0, 5, {0xf2, 0x49, 0x0f, 0x2c, 0xd7}},  // cvttsd2si rdx, xmm15
     {Form::Movsd, 0, 11, 0, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x10, 0xd8}},  // movsd xmm11, xmm0
-    {Form::Movapd, 0, 11, 0, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x28, 0xd8}},  // movapd xmm11, xmm0
+    {Form::Movapd, 0, 11, 0, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x28, 0xd8}},  // movaps xmm11, xmm0
     {Form::Ucomisd, 0, 11, 0, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x2e, 0xd8}},  // ucomisd xmm11, xmm0
     {Form::Cvtsd2ss, 0, 11, 0, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x5a, 0xd8}},  // cvtsd2ss xmm11, xmm0
     {Form::Cvtss2sd, 0, 11, 0, 255, 255, 1, 0, 0, 5, {0xf3, 0x44, 0x0f, 0x5a, 0xd8}},  // cvtss2sd xmm11, xmm0
-    {Form::Xorpd, 0, 11, 0, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x57, 0xd8}},  // xorpd xmm11, xmm0
+    {Form::Xorpd, 0, 11, 0, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x57, 0xd8}},  // xorps xmm11, xmm0
     {Form::Andpd, 0, 11, 0, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x54, 0xd8}},  // andpd xmm11, xmm0
     {Form::Unpcklpd, 0, 11, 0, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x14, 0xd8}},  // unpcklpd xmm11, xmm0
     {Form::Unpckhpd, 0, 11, 0, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x15, 0xd8}},  // unpckhpd xmm11, xmm0
@@ -3166,7 +3198,7 @@ inline constexpr Row kRows[] = {
     {Form::Movhlps, 0, 11, 0, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x12, 0xd8}},  // movhlps xmm11, xmm0
     {Form::Movlhps, 0, 11, 0, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x16, 0xd8}},  // movlhps xmm11, xmm0
     {Form::Shufpd, 0, 11, 0, 255, 255, 1, 0, 1, 6, {0x66, 0x44, 0x0f, 0xc6, 0xd8, 0x01}},  // shufpd xmm11, xmm0, 1
-    {Form::Pxor, 0, 11, 0, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0xef, 0xd8}},  // pxor xmm11, xmm0
+    {Form::Pxor, 0, 11, 0, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x57, 0xd8}},  // xorps xmm11, xmm0
     {Form::Cmpsd, 1, 11, 0, 255, 255, 1, 0, 0, 6, {0xf2, 0x44, 0x0f, 0xc2, 0xd8, 0x01}},  // cmpltsd xmm11, xmm0
     {Form::Roundsd, 0, 11, 0, 255, 255, 1, 0, 9, 7, {0x66, 0x44, 0x0f, 0x3a, 0x0b, 0xd8, 0x09}},  // roundsd xmm11, xmm0, 9
     {Form::Sd, 88, 11, 0, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x58, 0xd8}},  // addsd xmm11, xmm0
@@ -3195,11 +3227,11 @@ inline constexpr Row kRows[] = {
     {Form::Cvtsi2sd, 0, 11, 0, 255, 255, 1, 0, 0, 5, {0xf2, 0x4c, 0x0f, 0x2a, 0xd8}},  // cvtsi2sd xmm11, rax
     {Form::Cvttsd2si, 0, 0, 11, 255, 255, 1, 0, 0, 5, {0xf2, 0x49, 0x0f, 0x2c, 0xc3}},  // cvttsd2si rax, xmm11
     {Form::Movsd, 0, 11, 1, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x10, 0xd9}},  // movsd xmm11, xmm1
-    {Form::Movapd, 0, 11, 1, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x28, 0xd9}},  // movapd xmm11, xmm1
+    {Form::Movapd, 0, 11, 1, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x28, 0xd9}},  // movaps xmm11, xmm1
     {Form::Ucomisd, 0, 11, 1, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x2e, 0xd9}},  // ucomisd xmm11, xmm1
     {Form::Cvtsd2ss, 0, 11, 1, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x5a, 0xd9}},  // cvtsd2ss xmm11, xmm1
     {Form::Cvtss2sd, 0, 11, 1, 255, 255, 1, 0, 0, 5, {0xf3, 0x44, 0x0f, 0x5a, 0xd9}},  // cvtss2sd xmm11, xmm1
-    {Form::Xorpd, 0, 11, 1, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x57, 0xd9}},  // xorpd xmm11, xmm1
+    {Form::Xorpd, 0, 11, 1, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x57, 0xd9}},  // xorps xmm11, xmm1
     {Form::Andpd, 0, 11, 1, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x54, 0xd9}},  // andpd xmm11, xmm1
     {Form::Unpcklpd, 0, 11, 1, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x14, 0xd9}},  // unpcklpd xmm11, xmm1
     {Form::Unpckhpd, 0, 11, 1, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x15, 0xd9}},  // unpckhpd xmm11, xmm1
@@ -3207,7 +3239,7 @@ inline constexpr Row kRows[] = {
     {Form::Movhlps, 0, 11, 1, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x12, 0xd9}},  // movhlps xmm11, xmm1
     {Form::Movlhps, 0, 11, 1, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x16, 0xd9}},  // movlhps xmm11, xmm1
     {Form::Shufpd, 0, 11, 1, 255, 255, 1, 0, 1, 6, {0x66, 0x44, 0x0f, 0xc6, 0xd9, 0x01}},  // shufpd xmm11, xmm1, 1
-    {Form::Pxor, 0, 11, 1, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0xef, 0xd9}},  // pxor xmm11, xmm1
+    {Form::Pxor, 0, 11, 1, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x57, 0xd9}},  // xorps xmm11, xmm1
     {Form::Cmpsd, 1, 11, 1, 255, 255, 1, 0, 0, 6, {0xf2, 0x44, 0x0f, 0xc2, 0xd9, 0x01}},  // cmpltsd xmm11, xmm1
     {Form::Roundsd, 0, 11, 1, 255, 255, 1, 0, 9, 7, {0x66, 0x44, 0x0f, 0x3a, 0x0b, 0xd9, 0x09}},  // roundsd xmm11, xmm1, 9
     {Form::Sd, 88, 11, 1, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x58, 0xd9}},  // addsd xmm11, xmm1
@@ -3236,11 +3268,11 @@ inline constexpr Row kRows[] = {
     {Form::Cvtsi2sd, 0, 11, 1, 255, 255, 1, 0, 0, 5, {0xf2, 0x4c, 0x0f, 0x2a, 0xd9}},  // cvtsi2sd xmm11, rcx
     {Form::Cvttsd2si, 0, 1, 11, 255, 255, 1, 0, 0, 5, {0xf2, 0x49, 0x0f, 0x2c, 0xcb}},  // cvttsd2si rcx, xmm11
     {Form::Movsd, 0, 11, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x10, 0xda}},  // movsd xmm11, xmm2
-    {Form::Movapd, 0, 11, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x28, 0xda}},  // movapd xmm11, xmm2
+    {Form::Movapd, 0, 11, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x28, 0xda}},  // movaps xmm11, xmm2
     {Form::Ucomisd, 0, 11, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x2e, 0xda}},  // ucomisd xmm11, xmm2
     {Form::Cvtsd2ss, 0, 11, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x5a, 0xda}},  // cvtsd2ss xmm11, xmm2
     {Form::Cvtss2sd, 0, 11, 2, 255, 255, 1, 0, 0, 5, {0xf3, 0x44, 0x0f, 0x5a, 0xda}},  // cvtss2sd xmm11, xmm2
-    {Form::Xorpd, 0, 11, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x57, 0xda}},  // xorpd xmm11, xmm2
+    {Form::Xorpd, 0, 11, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x57, 0xda}},  // xorps xmm11, xmm2
     {Form::Andpd, 0, 11, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x54, 0xda}},  // andpd xmm11, xmm2
     {Form::Unpcklpd, 0, 11, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x14, 0xda}},  // unpcklpd xmm11, xmm2
     {Form::Unpckhpd, 0, 11, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x15, 0xda}},  // unpckhpd xmm11, xmm2
@@ -3248,7 +3280,7 @@ inline constexpr Row kRows[] = {
     {Form::Movhlps, 0, 11, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x12, 0xda}},  // movhlps xmm11, xmm2
     {Form::Movlhps, 0, 11, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x16, 0xda}},  // movlhps xmm11, xmm2
     {Form::Shufpd, 0, 11, 2, 255, 255, 1, 0, 1, 6, {0x66, 0x44, 0x0f, 0xc6, 0xda, 0x01}},  // shufpd xmm11, xmm2, 1
-    {Form::Pxor, 0, 11, 2, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0xef, 0xda}},  // pxor xmm11, xmm2
+    {Form::Pxor, 0, 11, 2, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x57, 0xda}},  // xorps xmm11, xmm2
     {Form::Cmpsd, 1, 11, 2, 255, 255, 1, 0, 0, 6, {0xf2, 0x44, 0x0f, 0xc2, 0xda, 0x01}},  // cmpltsd xmm11, xmm2
     {Form::Roundsd, 0, 11, 2, 255, 255, 1, 0, 9, 7, {0x66, 0x44, 0x0f, 0x3a, 0x0b, 0xda, 0x09}},  // roundsd xmm11, xmm2, 9
     {Form::Sd, 88, 11, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x58, 0xda}},  // addsd xmm11, xmm2
@@ -3277,11 +3309,11 @@ inline constexpr Row kRows[] = {
     {Form::Cvtsi2sd, 0, 11, 2, 255, 255, 1, 0, 0, 5, {0xf2, 0x4c, 0x0f, 0x2a, 0xda}},  // cvtsi2sd xmm11, rdx
     {Form::Cvttsd2si, 0, 2, 11, 255, 255, 1, 0, 0, 5, {0xf2, 0x49, 0x0f, 0x2c, 0xd3}},  // cvttsd2si rdx, xmm11
     {Form::Movsd, 0, 11, 3, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x10, 0xdb}},  // movsd xmm11, xmm3
-    {Form::Movapd, 0, 11, 3, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x28, 0xdb}},  // movapd xmm11, xmm3
+    {Form::Movapd, 0, 11, 3, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x28, 0xdb}},  // movaps xmm11, xmm3
     {Form::Ucomisd, 0, 11, 3, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x2e, 0xdb}},  // ucomisd xmm11, xmm3
     {Form::Cvtsd2ss, 0, 11, 3, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x5a, 0xdb}},  // cvtsd2ss xmm11, xmm3
     {Form::Cvtss2sd, 0, 11, 3, 255, 255, 1, 0, 0, 5, {0xf3, 0x44, 0x0f, 0x5a, 0xdb}},  // cvtss2sd xmm11, xmm3
-    {Form::Xorpd, 0, 11, 3, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x57, 0xdb}},  // xorpd xmm11, xmm3
+    {Form::Xorpd, 0, 11, 3, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x57, 0xdb}},  // xorps xmm11, xmm3
     {Form::Andpd, 0, 11, 3, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x54, 0xdb}},  // andpd xmm11, xmm3
     {Form::Unpcklpd, 0, 11, 3, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x14, 0xdb}},  // unpcklpd xmm11, xmm3
     {Form::Unpckhpd, 0, 11, 3, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x15, 0xdb}},  // unpckhpd xmm11, xmm3
@@ -3289,7 +3321,7 @@ inline constexpr Row kRows[] = {
     {Form::Movhlps, 0, 11, 3, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x12, 0xdb}},  // movhlps xmm11, xmm3
     {Form::Movlhps, 0, 11, 3, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x16, 0xdb}},  // movlhps xmm11, xmm3
     {Form::Shufpd, 0, 11, 3, 255, 255, 1, 0, 1, 6, {0x66, 0x44, 0x0f, 0xc6, 0xdb, 0x01}},  // shufpd xmm11, xmm3, 1
-    {Form::Pxor, 0, 11, 3, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0xef, 0xdb}},  // pxor xmm11, xmm3
+    {Form::Pxor, 0, 11, 3, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x57, 0xdb}},  // xorps xmm11, xmm3
     {Form::Cmpsd, 1, 11, 3, 255, 255, 1, 0, 0, 6, {0xf2, 0x44, 0x0f, 0xc2, 0xdb, 0x01}},  // cmpltsd xmm11, xmm3
     {Form::Roundsd, 0, 11, 3, 255, 255, 1, 0, 9, 7, {0x66, 0x44, 0x0f, 0x3a, 0x0b, 0xdb, 0x09}},  // roundsd xmm11, xmm3, 9
     {Form::Sd, 88, 11, 3, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x58, 0xdb}},  // addsd xmm11, xmm3
@@ -3318,11 +3350,11 @@ inline constexpr Row kRows[] = {
     {Form::Cvtsi2sd, 0, 11, 3, 255, 255, 1, 0, 0, 5, {0xf2, 0x4c, 0x0f, 0x2a, 0xdb}},  // cvtsi2sd xmm11, rbx
     {Form::Cvttsd2si, 0, 3, 11, 255, 255, 1, 0, 0, 5, {0xf2, 0x49, 0x0f, 0x2c, 0xdb}},  // cvttsd2si rbx, xmm11
     {Form::Movsd, 0, 11, 4, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x10, 0xdc}},  // movsd xmm11, xmm4
-    {Form::Movapd, 0, 11, 4, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x28, 0xdc}},  // movapd xmm11, xmm4
+    {Form::Movapd, 0, 11, 4, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x28, 0xdc}},  // movaps xmm11, xmm4
     {Form::Ucomisd, 0, 11, 4, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x2e, 0xdc}},  // ucomisd xmm11, xmm4
     {Form::Cvtsd2ss, 0, 11, 4, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x5a, 0xdc}},  // cvtsd2ss xmm11, xmm4
     {Form::Cvtss2sd, 0, 11, 4, 255, 255, 1, 0, 0, 5, {0xf3, 0x44, 0x0f, 0x5a, 0xdc}},  // cvtss2sd xmm11, xmm4
-    {Form::Xorpd, 0, 11, 4, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x57, 0xdc}},  // xorpd xmm11, xmm4
+    {Form::Xorpd, 0, 11, 4, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x57, 0xdc}},  // xorps xmm11, xmm4
     {Form::Andpd, 0, 11, 4, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x54, 0xdc}},  // andpd xmm11, xmm4
     {Form::Unpcklpd, 0, 11, 4, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x14, 0xdc}},  // unpcklpd xmm11, xmm4
     {Form::Unpckhpd, 0, 11, 4, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x15, 0xdc}},  // unpckhpd xmm11, xmm4
@@ -3330,7 +3362,7 @@ inline constexpr Row kRows[] = {
     {Form::Movhlps, 0, 11, 4, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x12, 0xdc}},  // movhlps xmm11, xmm4
     {Form::Movlhps, 0, 11, 4, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x16, 0xdc}},  // movlhps xmm11, xmm4
     {Form::Shufpd, 0, 11, 4, 255, 255, 1, 0, 1, 6, {0x66, 0x44, 0x0f, 0xc6, 0xdc, 0x01}},  // shufpd xmm11, xmm4, 1
-    {Form::Pxor, 0, 11, 4, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0xef, 0xdc}},  // pxor xmm11, xmm4
+    {Form::Pxor, 0, 11, 4, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x57, 0xdc}},  // xorps xmm11, xmm4
     {Form::Cmpsd, 1, 11, 4, 255, 255, 1, 0, 0, 6, {0xf2, 0x44, 0x0f, 0xc2, 0xdc, 0x01}},  // cmpltsd xmm11, xmm4
     {Form::Roundsd, 0, 11, 4, 255, 255, 1, 0, 9, 7, {0x66, 0x44, 0x0f, 0x3a, 0x0b, 0xdc, 0x09}},  // roundsd xmm11, xmm4, 9
     {Form::Sd, 88, 11, 4, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x58, 0xdc}},  // addsd xmm11, xmm4
@@ -3359,11 +3391,11 @@ inline constexpr Row kRows[] = {
     {Form::Cvtsi2sd, 0, 11, 4, 255, 255, 1, 0, 0, 5, {0xf2, 0x4c, 0x0f, 0x2a, 0xdc}},  // cvtsi2sd xmm11, rsp
     {Form::Cvttsd2si, 0, 4, 11, 255, 255, 1, 0, 0, 5, {0xf2, 0x49, 0x0f, 0x2c, 0xe3}},  // cvttsd2si rsp, xmm11
     {Form::Movsd, 0, 11, 5, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x10, 0xdd}},  // movsd xmm11, xmm5
-    {Form::Movapd, 0, 11, 5, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x28, 0xdd}},  // movapd xmm11, xmm5
+    {Form::Movapd, 0, 11, 5, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x28, 0xdd}},  // movaps xmm11, xmm5
     {Form::Ucomisd, 0, 11, 5, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x2e, 0xdd}},  // ucomisd xmm11, xmm5
     {Form::Cvtsd2ss, 0, 11, 5, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x5a, 0xdd}},  // cvtsd2ss xmm11, xmm5
     {Form::Cvtss2sd, 0, 11, 5, 255, 255, 1, 0, 0, 5, {0xf3, 0x44, 0x0f, 0x5a, 0xdd}},  // cvtss2sd xmm11, xmm5
-    {Form::Xorpd, 0, 11, 5, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x57, 0xdd}},  // xorpd xmm11, xmm5
+    {Form::Xorpd, 0, 11, 5, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x57, 0xdd}},  // xorps xmm11, xmm5
     {Form::Andpd, 0, 11, 5, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x54, 0xdd}},  // andpd xmm11, xmm5
     {Form::Unpcklpd, 0, 11, 5, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x14, 0xdd}},  // unpcklpd xmm11, xmm5
     {Form::Unpckhpd, 0, 11, 5, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x15, 0xdd}},  // unpckhpd xmm11, xmm5
@@ -3371,7 +3403,7 @@ inline constexpr Row kRows[] = {
     {Form::Movhlps, 0, 11, 5, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x12, 0xdd}},  // movhlps xmm11, xmm5
     {Form::Movlhps, 0, 11, 5, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x16, 0xdd}},  // movlhps xmm11, xmm5
     {Form::Shufpd, 0, 11, 5, 255, 255, 1, 0, 1, 6, {0x66, 0x44, 0x0f, 0xc6, 0xdd, 0x01}},  // shufpd xmm11, xmm5, 1
-    {Form::Pxor, 0, 11, 5, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0xef, 0xdd}},  // pxor xmm11, xmm5
+    {Form::Pxor, 0, 11, 5, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x57, 0xdd}},  // xorps xmm11, xmm5
     {Form::Cmpsd, 1, 11, 5, 255, 255, 1, 0, 0, 6, {0xf2, 0x44, 0x0f, 0xc2, 0xdd, 0x01}},  // cmpltsd xmm11, xmm5
     {Form::Roundsd, 0, 11, 5, 255, 255, 1, 0, 9, 7, {0x66, 0x44, 0x0f, 0x3a, 0x0b, 0xdd, 0x09}},  // roundsd xmm11, xmm5, 9
     {Form::Sd, 88, 11, 5, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x58, 0xdd}},  // addsd xmm11, xmm5
@@ -3400,11 +3432,11 @@ inline constexpr Row kRows[] = {
     {Form::Cvtsi2sd, 0, 11, 5, 255, 255, 1, 0, 0, 5, {0xf2, 0x4c, 0x0f, 0x2a, 0xdd}},  // cvtsi2sd xmm11, rbp
     {Form::Cvttsd2si, 0, 5, 11, 255, 255, 1, 0, 0, 5, {0xf2, 0x49, 0x0f, 0x2c, 0xeb}},  // cvttsd2si rbp, xmm11
     {Form::Movsd, 0, 11, 6, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x10, 0xde}},  // movsd xmm11, xmm6
-    {Form::Movapd, 0, 11, 6, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x28, 0xde}},  // movapd xmm11, xmm6
+    {Form::Movapd, 0, 11, 6, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x28, 0xde}},  // movaps xmm11, xmm6
     {Form::Ucomisd, 0, 11, 6, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x2e, 0xde}},  // ucomisd xmm11, xmm6
     {Form::Cvtsd2ss, 0, 11, 6, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x5a, 0xde}},  // cvtsd2ss xmm11, xmm6
     {Form::Cvtss2sd, 0, 11, 6, 255, 255, 1, 0, 0, 5, {0xf3, 0x44, 0x0f, 0x5a, 0xde}},  // cvtss2sd xmm11, xmm6
-    {Form::Xorpd, 0, 11, 6, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x57, 0xde}},  // xorpd xmm11, xmm6
+    {Form::Xorpd, 0, 11, 6, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x57, 0xde}},  // xorps xmm11, xmm6
     {Form::Andpd, 0, 11, 6, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x54, 0xde}},  // andpd xmm11, xmm6
     {Form::Unpcklpd, 0, 11, 6, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x14, 0xde}},  // unpcklpd xmm11, xmm6
     {Form::Unpckhpd, 0, 11, 6, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x15, 0xde}},  // unpckhpd xmm11, xmm6
@@ -3412,7 +3444,7 @@ inline constexpr Row kRows[] = {
     {Form::Movhlps, 0, 11, 6, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x12, 0xde}},  // movhlps xmm11, xmm6
     {Form::Movlhps, 0, 11, 6, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x16, 0xde}},  // movlhps xmm11, xmm6
     {Form::Shufpd, 0, 11, 6, 255, 255, 1, 0, 1, 6, {0x66, 0x44, 0x0f, 0xc6, 0xde, 0x01}},  // shufpd xmm11, xmm6, 1
-    {Form::Pxor, 0, 11, 6, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0xef, 0xde}},  // pxor xmm11, xmm6
+    {Form::Pxor, 0, 11, 6, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x57, 0xde}},  // xorps xmm11, xmm6
     {Form::Cmpsd, 1, 11, 6, 255, 255, 1, 0, 0, 6, {0xf2, 0x44, 0x0f, 0xc2, 0xde, 0x01}},  // cmpltsd xmm11, xmm6
     {Form::Roundsd, 0, 11, 6, 255, 255, 1, 0, 9, 7, {0x66, 0x44, 0x0f, 0x3a, 0x0b, 0xde, 0x09}},  // roundsd xmm11, xmm6, 9
     {Form::Sd, 88, 11, 6, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x58, 0xde}},  // addsd xmm11, xmm6
@@ -3441,11 +3473,11 @@ inline constexpr Row kRows[] = {
     {Form::Cvtsi2sd, 0, 11, 6, 255, 255, 1, 0, 0, 5, {0xf2, 0x4c, 0x0f, 0x2a, 0xde}},  // cvtsi2sd xmm11, rsi
     {Form::Cvttsd2si, 0, 6, 11, 255, 255, 1, 0, 0, 5, {0xf2, 0x49, 0x0f, 0x2c, 0xf3}},  // cvttsd2si rsi, xmm11
     {Form::Movsd, 0, 11, 7, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x10, 0xdf}},  // movsd xmm11, xmm7
-    {Form::Movapd, 0, 11, 7, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x28, 0xdf}},  // movapd xmm11, xmm7
+    {Form::Movapd, 0, 11, 7, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x28, 0xdf}},  // movaps xmm11, xmm7
     {Form::Ucomisd, 0, 11, 7, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x2e, 0xdf}},  // ucomisd xmm11, xmm7
     {Form::Cvtsd2ss, 0, 11, 7, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x5a, 0xdf}},  // cvtsd2ss xmm11, xmm7
     {Form::Cvtss2sd, 0, 11, 7, 255, 255, 1, 0, 0, 5, {0xf3, 0x44, 0x0f, 0x5a, 0xdf}},  // cvtss2sd xmm11, xmm7
-    {Form::Xorpd, 0, 11, 7, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x57, 0xdf}},  // xorpd xmm11, xmm7
+    {Form::Xorpd, 0, 11, 7, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x57, 0xdf}},  // xorps xmm11, xmm7
     {Form::Andpd, 0, 11, 7, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x54, 0xdf}},  // andpd xmm11, xmm7
     {Form::Unpcklpd, 0, 11, 7, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x14, 0xdf}},  // unpcklpd xmm11, xmm7
     {Form::Unpckhpd, 0, 11, 7, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x15, 0xdf}},  // unpckhpd xmm11, xmm7
@@ -3453,7 +3485,7 @@ inline constexpr Row kRows[] = {
     {Form::Movhlps, 0, 11, 7, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x12, 0xdf}},  // movhlps xmm11, xmm7
     {Form::Movlhps, 0, 11, 7, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x16, 0xdf}},  // movlhps xmm11, xmm7
     {Form::Shufpd, 0, 11, 7, 255, 255, 1, 0, 1, 6, {0x66, 0x44, 0x0f, 0xc6, 0xdf, 0x01}},  // shufpd xmm11, xmm7, 1
-    {Form::Pxor, 0, 11, 7, 255, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0xef, 0xdf}},  // pxor xmm11, xmm7
+    {Form::Pxor, 0, 11, 7, 255, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x57, 0xdf}},  // xorps xmm11, xmm7
     {Form::Cmpsd, 1, 11, 7, 255, 255, 1, 0, 0, 6, {0xf2, 0x44, 0x0f, 0xc2, 0xdf, 0x01}},  // cmpltsd xmm11, xmm7
     {Form::Roundsd, 0, 11, 7, 255, 255, 1, 0, 9, 7, {0x66, 0x44, 0x0f, 0x3a, 0x0b, 0xdf, 0x09}},  // roundsd xmm11, xmm7, 9
     {Form::Sd, 88, 11, 7, 255, 255, 1, 0, 0, 5, {0xf2, 0x44, 0x0f, 0x58, 0xdf}},  // addsd xmm11, xmm7
@@ -3482,11 +3514,11 @@ inline constexpr Row kRows[] = {
     {Form::Cvtsi2sd, 0, 11, 7, 255, 255, 1, 0, 0, 5, {0xf2, 0x4c, 0x0f, 0x2a, 0xdf}},  // cvtsi2sd xmm11, rdi
     {Form::Cvttsd2si, 0, 7, 11, 255, 255, 1, 0, 0, 5, {0xf2, 0x49, 0x0f, 0x2c, 0xfb}},  // cvttsd2si rdi, xmm11
     {Form::Movsd, 0, 11, 8, 255, 255, 1, 0, 0, 5, {0xf2, 0x45, 0x0f, 0x10, 0xd8}},  // movsd xmm11, xmm8
-    {Form::Movapd, 0, 11, 8, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x28, 0xd8}},  // movapd xmm11, xmm8
+    {Form::Movapd, 0, 11, 8, 255, 255, 1, 0, 0, 4, {0x45, 0x0f, 0x28, 0xd8}},  // movaps xmm11, xmm8
     {Form::Ucomisd, 0, 11, 8, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x2e, 0xd8}},  // ucomisd xmm11, xmm8
     {Form::Cvtsd2ss, 0, 11, 8, 255, 255, 1, 0, 0, 5, {0xf2, 0x45, 0x0f, 0x5a, 0xd8}},  // cvtsd2ss xmm11, xmm8
     {Form::Cvtss2sd, 0, 11, 8, 255, 255, 1, 0, 0, 5, {0xf3, 0x45, 0x0f, 0x5a, 0xd8}},  // cvtss2sd xmm11, xmm8
-    {Form::Xorpd, 0, 11, 8, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x57, 0xd8}},  // xorpd xmm11, xmm8
+    {Form::Xorpd, 0, 11, 8, 255, 255, 1, 0, 0, 4, {0x45, 0x0f, 0x57, 0xd8}},  // xorps xmm11, xmm8
     {Form::Andpd, 0, 11, 8, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x54, 0xd8}},  // andpd xmm11, xmm8
     {Form::Unpcklpd, 0, 11, 8, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x14, 0xd8}},  // unpcklpd xmm11, xmm8
     {Form::Unpckhpd, 0, 11, 8, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x15, 0xd8}},  // unpckhpd xmm11, xmm8
@@ -3494,7 +3526,7 @@ inline constexpr Row kRows[] = {
     {Form::Movhlps, 0, 11, 8, 255, 255, 1, 0, 0, 4, {0x45, 0x0f, 0x12, 0xd8}},  // movhlps xmm11, xmm8
     {Form::Movlhps, 0, 11, 8, 255, 255, 1, 0, 0, 4, {0x45, 0x0f, 0x16, 0xd8}},  // movlhps xmm11, xmm8
     {Form::Shufpd, 0, 11, 8, 255, 255, 1, 0, 1, 6, {0x66, 0x45, 0x0f, 0xc6, 0xd8, 0x01}},  // shufpd xmm11, xmm8, 1
-    {Form::Pxor, 0, 11, 8, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0xef, 0xd8}},  // pxor xmm11, xmm8
+    {Form::Pxor, 0, 11, 8, 255, 255, 1, 0, 0, 4, {0x45, 0x0f, 0x57, 0xd8}},  // xorps xmm11, xmm8
     {Form::Cmpsd, 1, 11, 8, 255, 255, 1, 0, 0, 6, {0xf2, 0x45, 0x0f, 0xc2, 0xd8, 0x01}},  // cmpltsd xmm11, xmm8
     {Form::Roundsd, 0, 11, 8, 255, 255, 1, 0, 9, 7, {0x66, 0x45, 0x0f, 0x3a, 0x0b, 0xd8, 0x09}},  // roundsd xmm11, xmm8, 9
     {Form::Sd, 88, 11, 8, 255, 255, 1, 0, 0, 5, {0xf2, 0x45, 0x0f, 0x58, 0xd8}},  // addsd xmm11, xmm8
@@ -3523,11 +3555,11 @@ inline constexpr Row kRows[] = {
     {Form::Cvtsi2sd, 0, 11, 8, 255, 255, 1, 0, 0, 5, {0xf2, 0x4d, 0x0f, 0x2a, 0xd8}},  // cvtsi2sd xmm11, r8
     {Form::Cvttsd2si, 0, 8, 11, 255, 255, 1, 0, 0, 5, {0xf2, 0x4d, 0x0f, 0x2c, 0xc3}},  // cvttsd2si r8, xmm11
     {Form::Movsd, 0, 11, 9, 255, 255, 1, 0, 0, 5, {0xf2, 0x45, 0x0f, 0x10, 0xd9}},  // movsd xmm11, xmm9
-    {Form::Movapd, 0, 11, 9, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x28, 0xd9}},  // movapd xmm11, xmm9
+    {Form::Movapd, 0, 11, 9, 255, 255, 1, 0, 0, 4, {0x45, 0x0f, 0x28, 0xd9}},  // movaps xmm11, xmm9
     {Form::Ucomisd, 0, 11, 9, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x2e, 0xd9}},  // ucomisd xmm11, xmm9
     {Form::Cvtsd2ss, 0, 11, 9, 255, 255, 1, 0, 0, 5, {0xf2, 0x45, 0x0f, 0x5a, 0xd9}},  // cvtsd2ss xmm11, xmm9
     {Form::Cvtss2sd, 0, 11, 9, 255, 255, 1, 0, 0, 5, {0xf3, 0x45, 0x0f, 0x5a, 0xd9}},  // cvtss2sd xmm11, xmm9
-    {Form::Xorpd, 0, 11, 9, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x57, 0xd9}},  // xorpd xmm11, xmm9
+    {Form::Xorpd, 0, 11, 9, 255, 255, 1, 0, 0, 4, {0x45, 0x0f, 0x57, 0xd9}},  // xorps xmm11, xmm9
     {Form::Andpd, 0, 11, 9, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x54, 0xd9}},  // andpd xmm11, xmm9
     {Form::Unpcklpd, 0, 11, 9, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x14, 0xd9}},  // unpcklpd xmm11, xmm9
     {Form::Unpckhpd, 0, 11, 9, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x15, 0xd9}},  // unpckhpd xmm11, xmm9
@@ -3535,7 +3567,7 @@ inline constexpr Row kRows[] = {
     {Form::Movhlps, 0, 11, 9, 255, 255, 1, 0, 0, 4, {0x45, 0x0f, 0x12, 0xd9}},  // movhlps xmm11, xmm9
     {Form::Movlhps, 0, 11, 9, 255, 255, 1, 0, 0, 4, {0x45, 0x0f, 0x16, 0xd9}},  // movlhps xmm11, xmm9
     {Form::Shufpd, 0, 11, 9, 255, 255, 1, 0, 1, 6, {0x66, 0x45, 0x0f, 0xc6, 0xd9, 0x01}},  // shufpd xmm11, xmm9, 1
-    {Form::Pxor, 0, 11, 9, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0xef, 0xd9}},  // pxor xmm11, xmm9
+    {Form::Pxor, 0, 11, 9, 255, 255, 1, 0, 0, 4, {0x45, 0x0f, 0x57, 0xd9}},  // xorps xmm11, xmm9
     {Form::Cmpsd, 1, 11, 9, 255, 255, 1, 0, 0, 6, {0xf2, 0x45, 0x0f, 0xc2, 0xd9, 0x01}},  // cmpltsd xmm11, xmm9
     {Form::Roundsd, 0, 11, 9, 255, 255, 1, 0, 9, 7, {0x66, 0x45, 0x0f, 0x3a, 0x0b, 0xd9, 0x09}},  // roundsd xmm11, xmm9, 9
     {Form::Sd, 88, 11, 9, 255, 255, 1, 0, 0, 5, {0xf2, 0x45, 0x0f, 0x58, 0xd9}},  // addsd xmm11, xmm9
@@ -3564,11 +3596,11 @@ inline constexpr Row kRows[] = {
     {Form::Cvtsi2sd, 0, 11, 9, 255, 255, 1, 0, 0, 5, {0xf2, 0x4d, 0x0f, 0x2a, 0xd9}},  // cvtsi2sd xmm11, r9
     {Form::Cvttsd2si, 0, 9, 11, 255, 255, 1, 0, 0, 5, {0xf2, 0x4d, 0x0f, 0x2c, 0xcb}},  // cvttsd2si r9, xmm11
     {Form::Movsd, 0, 11, 10, 255, 255, 1, 0, 0, 5, {0xf2, 0x45, 0x0f, 0x10, 0xda}},  // movsd xmm11, xmm10
-    {Form::Movapd, 0, 11, 10, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x28, 0xda}},  // movapd xmm11, xmm10
+    {Form::Movapd, 0, 11, 10, 255, 255, 1, 0, 0, 4, {0x45, 0x0f, 0x28, 0xda}},  // movaps xmm11, xmm10
     {Form::Ucomisd, 0, 11, 10, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x2e, 0xda}},  // ucomisd xmm11, xmm10
     {Form::Cvtsd2ss, 0, 11, 10, 255, 255, 1, 0, 0, 5, {0xf2, 0x45, 0x0f, 0x5a, 0xda}},  // cvtsd2ss xmm11, xmm10
     {Form::Cvtss2sd, 0, 11, 10, 255, 255, 1, 0, 0, 5, {0xf3, 0x45, 0x0f, 0x5a, 0xda}},  // cvtss2sd xmm11, xmm10
-    {Form::Xorpd, 0, 11, 10, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x57, 0xda}},  // xorpd xmm11, xmm10
+    {Form::Xorpd, 0, 11, 10, 255, 255, 1, 0, 0, 4, {0x45, 0x0f, 0x57, 0xda}},  // xorps xmm11, xmm10
     {Form::Andpd, 0, 11, 10, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x54, 0xda}},  // andpd xmm11, xmm10
     {Form::Unpcklpd, 0, 11, 10, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x14, 0xda}},  // unpcklpd xmm11, xmm10
     {Form::Unpckhpd, 0, 11, 10, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x15, 0xda}},  // unpckhpd xmm11, xmm10
@@ -3576,7 +3608,7 @@ inline constexpr Row kRows[] = {
     {Form::Movhlps, 0, 11, 10, 255, 255, 1, 0, 0, 4, {0x45, 0x0f, 0x12, 0xda}},  // movhlps xmm11, xmm10
     {Form::Movlhps, 0, 11, 10, 255, 255, 1, 0, 0, 4, {0x45, 0x0f, 0x16, 0xda}},  // movlhps xmm11, xmm10
     {Form::Shufpd, 0, 11, 10, 255, 255, 1, 0, 1, 6, {0x66, 0x45, 0x0f, 0xc6, 0xda, 0x01}},  // shufpd xmm11, xmm10, 1
-    {Form::Pxor, 0, 11, 10, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0xef, 0xda}},  // pxor xmm11, xmm10
+    {Form::Pxor, 0, 11, 10, 255, 255, 1, 0, 0, 4, {0x45, 0x0f, 0x57, 0xda}},  // xorps xmm11, xmm10
     {Form::Cmpsd, 1, 11, 10, 255, 255, 1, 0, 0, 6, {0xf2, 0x45, 0x0f, 0xc2, 0xda, 0x01}},  // cmpltsd xmm11, xmm10
     {Form::Roundsd, 0, 11, 10, 255, 255, 1, 0, 9, 7, {0x66, 0x45, 0x0f, 0x3a, 0x0b, 0xda, 0x09}},  // roundsd xmm11, xmm10, 9
     {Form::Sd, 88, 11, 10, 255, 255, 1, 0, 0, 5, {0xf2, 0x45, 0x0f, 0x58, 0xda}},  // addsd xmm11, xmm10
@@ -3605,11 +3637,11 @@ inline constexpr Row kRows[] = {
     {Form::Cvtsi2sd, 0, 11, 10, 255, 255, 1, 0, 0, 5, {0xf2, 0x4d, 0x0f, 0x2a, 0xda}},  // cvtsi2sd xmm11, r10
     {Form::Cvttsd2si, 0, 10, 11, 255, 255, 1, 0, 0, 5, {0xf2, 0x4d, 0x0f, 0x2c, 0xd3}},  // cvttsd2si r10, xmm11
     {Form::Movsd, 0, 11, 11, 255, 255, 1, 0, 0, 5, {0xf2, 0x45, 0x0f, 0x10, 0xdb}},  // movsd xmm11, xmm11
-    {Form::Movapd, 0, 11, 11, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x28, 0xdb}},  // movapd xmm11, xmm11
+    {Form::Movapd, 0, 11, 11, 255, 255, 1, 0, 0, 4, {0x45, 0x0f, 0x28, 0xdb}},  // movaps xmm11, xmm11
     {Form::Ucomisd, 0, 11, 11, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x2e, 0xdb}},  // ucomisd xmm11, xmm11
     {Form::Cvtsd2ss, 0, 11, 11, 255, 255, 1, 0, 0, 5, {0xf2, 0x45, 0x0f, 0x5a, 0xdb}},  // cvtsd2ss xmm11, xmm11
     {Form::Cvtss2sd, 0, 11, 11, 255, 255, 1, 0, 0, 5, {0xf3, 0x45, 0x0f, 0x5a, 0xdb}},  // cvtss2sd xmm11, xmm11
-    {Form::Xorpd, 0, 11, 11, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x57, 0xdb}},  // xorpd xmm11, xmm11
+    {Form::Xorpd, 0, 11, 11, 255, 255, 1, 0, 0, 4, {0x45, 0x0f, 0x57, 0xdb}},  // xorps xmm11, xmm11
     {Form::Andpd, 0, 11, 11, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x54, 0xdb}},  // andpd xmm11, xmm11
     {Form::Unpcklpd, 0, 11, 11, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x14, 0xdb}},  // unpcklpd xmm11, xmm11
     {Form::Unpckhpd, 0, 11, 11, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x15, 0xdb}},  // unpckhpd xmm11, xmm11
@@ -3617,7 +3649,7 @@ inline constexpr Row kRows[] = {
     {Form::Movhlps, 0, 11, 11, 255, 255, 1, 0, 0, 4, {0x45, 0x0f, 0x12, 0xdb}},  // movhlps xmm11, xmm11
     {Form::Movlhps, 0, 11, 11, 255, 255, 1, 0, 0, 4, {0x45, 0x0f, 0x16, 0xdb}},  // movlhps xmm11, xmm11
     {Form::Shufpd, 0, 11, 11, 255, 255, 1, 0, 1, 6, {0x66, 0x45, 0x0f, 0xc6, 0xdb, 0x01}},  // shufpd xmm11, xmm11, 1
-    {Form::Pxor, 0, 11, 11, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0xef, 0xdb}},  // pxor xmm11, xmm11
+    {Form::Pxor, 0, 11, 11, 255, 255, 1, 0, 0, 4, {0x45, 0x0f, 0x57, 0xdb}},  // xorps xmm11, xmm11
     {Form::Cmpsd, 1, 11, 11, 255, 255, 1, 0, 0, 6, {0xf2, 0x45, 0x0f, 0xc2, 0xdb, 0x01}},  // cmpltsd xmm11, xmm11
     {Form::Roundsd, 0, 11, 11, 255, 255, 1, 0, 9, 7, {0x66, 0x45, 0x0f, 0x3a, 0x0b, 0xdb, 0x09}},  // roundsd xmm11, xmm11, 9
     {Form::Sd, 88, 11, 11, 255, 255, 1, 0, 0, 5, {0xf2, 0x45, 0x0f, 0x58, 0xdb}},  // addsd xmm11, xmm11
@@ -3646,11 +3678,11 @@ inline constexpr Row kRows[] = {
     {Form::Cvtsi2sd, 0, 11, 11, 255, 255, 1, 0, 0, 5, {0xf2, 0x4d, 0x0f, 0x2a, 0xdb}},  // cvtsi2sd xmm11, r11
     {Form::Cvttsd2si, 0, 11, 11, 255, 255, 1, 0, 0, 5, {0xf2, 0x4d, 0x0f, 0x2c, 0xdb}},  // cvttsd2si r11, xmm11
     {Form::Movsd, 0, 11, 12, 255, 255, 1, 0, 0, 5, {0xf2, 0x45, 0x0f, 0x10, 0xdc}},  // movsd xmm11, xmm12
-    {Form::Movapd, 0, 11, 12, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x28, 0xdc}},  // movapd xmm11, xmm12
+    {Form::Movapd, 0, 11, 12, 255, 255, 1, 0, 0, 4, {0x45, 0x0f, 0x28, 0xdc}},  // movaps xmm11, xmm12
     {Form::Ucomisd, 0, 11, 12, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x2e, 0xdc}},  // ucomisd xmm11, xmm12
     {Form::Cvtsd2ss, 0, 11, 12, 255, 255, 1, 0, 0, 5, {0xf2, 0x45, 0x0f, 0x5a, 0xdc}},  // cvtsd2ss xmm11, xmm12
     {Form::Cvtss2sd, 0, 11, 12, 255, 255, 1, 0, 0, 5, {0xf3, 0x45, 0x0f, 0x5a, 0xdc}},  // cvtss2sd xmm11, xmm12
-    {Form::Xorpd, 0, 11, 12, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x57, 0xdc}},  // xorpd xmm11, xmm12
+    {Form::Xorpd, 0, 11, 12, 255, 255, 1, 0, 0, 4, {0x45, 0x0f, 0x57, 0xdc}},  // xorps xmm11, xmm12
     {Form::Andpd, 0, 11, 12, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x54, 0xdc}},  // andpd xmm11, xmm12
     {Form::Unpcklpd, 0, 11, 12, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x14, 0xdc}},  // unpcklpd xmm11, xmm12
     {Form::Unpckhpd, 0, 11, 12, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x15, 0xdc}},  // unpckhpd xmm11, xmm12
@@ -3658,7 +3690,7 @@ inline constexpr Row kRows[] = {
     {Form::Movhlps, 0, 11, 12, 255, 255, 1, 0, 0, 4, {0x45, 0x0f, 0x12, 0xdc}},  // movhlps xmm11, xmm12
     {Form::Movlhps, 0, 11, 12, 255, 255, 1, 0, 0, 4, {0x45, 0x0f, 0x16, 0xdc}},  // movlhps xmm11, xmm12
     {Form::Shufpd, 0, 11, 12, 255, 255, 1, 0, 1, 6, {0x66, 0x45, 0x0f, 0xc6, 0xdc, 0x01}},  // shufpd xmm11, xmm12, 1
-    {Form::Pxor, 0, 11, 12, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0xef, 0xdc}},  // pxor xmm11, xmm12
+    {Form::Pxor, 0, 11, 12, 255, 255, 1, 0, 0, 4, {0x45, 0x0f, 0x57, 0xdc}},  // xorps xmm11, xmm12
     {Form::Cmpsd, 1, 11, 12, 255, 255, 1, 0, 0, 6, {0xf2, 0x45, 0x0f, 0xc2, 0xdc, 0x01}},  // cmpltsd xmm11, xmm12
     {Form::Roundsd, 0, 11, 12, 255, 255, 1, 0, 9, 7, {0x66, 0x45, 0x0f, 0x3a, 0x0b, 0xdc, 0x09}},  // roundsd xmm11, xmm12, 9
     {Form::Sd, 88, 11, 12, 255, 255, 1, 0, 0, 5, {0xf2, 0x45, 0x0f, 0x58, 0xdc}},  // addsd xmm11, xmm12
@@ -3687,11 +3719,11 @@ inline constexpr Row kRows[] = {
     {Form::Cvtsi2sd, 0, 11, 12, 255, 255, 1, 0, 0, 5, {0xf2, 0x4d, 0x0f, 0x2a, 0xdc}},  // cvtsi2sd xmm11, r12
     {Form::Cvttsd2si, 0, 12, 11, 255, 255, 1, 0, 0, 5, {0xf2, 0x4d, 0x0f, 0x2c, 0xe3}},  // cvttsd2si r12, xmm11
     {Form::Movsd, 0, 11, 13, 255, 255, 1, 0, 0, 5, {0xf2, 0x45, 0x0f, 0x10, 0xdd}},  // movsd xmm11, xmm13
-    {Form::Movapd, 0, 11, 13, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x28, 0xdd}},  // movapd xmm11, xmm13
+    {Form::Movapd, 0, 11, 13, 255, 255, 1, 0, 0, 4, {0x45, 0x0f, 0x28, 0xdd}},  // movaps xmm11, xmm13
     {Form::Ucomisd, 0, 11, 13, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x2e, 0xdd}},  // ucomisd xmm11, xmm13
     {Form::Cvtsd2ss, 0, 11, 13, 255, 255, 1, 0, 0, 5, {0xf2, 0x45, 0x0f, 0x5a, 0xdd}},  // cvtsd2ss xmm11, xmm13
     {Form::Cvtss2sd, 0, 11, 13, 255, 255, 1, 0, 0, 5, {0xf3, 0x45, 0x0f, 0x5a, 0xdd}},  // cvtss2sd xmm11, xmm13
-    {Form::Xorpd, 0, 11, 13, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x57, 0xdd}},  // xorpd xmm11, xmm13
+    {Form::Xorpd, 0, 11, 13, 255, 255, 1, 0, 0, 4, {0x45, 0x0f, 0x57, 0xdd}},  // xorps xmm11, xmm13
     {Form::Andpd, 0, 11, 13, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x54, 0xdd}},  // andpd xmm11, xmm13
     {Form::Unpcklpd, 0, 11, 13, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x14, 0xdd}},  // unpcklpd xmm11, xmm13
     {Form::Unpckhpd, 0, 11, 13, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x15, 0xdd}},  // unpckhpd xmm11, xmm13
@@ -3699,7 +3731,7 @@ inline constexpr Row kRows[] = {
     {Form::Movhlps, 0, 11, 13, 255, 255, 1, 0, 0, 4, {0x45, 0x0f, 0x12, 0xdd}},  // movhlps xmm11, xmm13
     {Form::Movlhps, 0, 11, 13, 255, 255, 1, 0, 0, 4, {0x45, 0x0f, 0x16, 0xdd}},  // movlhps xmm11, xmm13
     {Form::Shufpd, 0, 11, 13, 255, 255, 1, 0, 1, 6, {0x66, 0x45, 0x0f, 0xc6, 0xdd, 0x01}},  // shufpd xmm11, xmm13, 1
-    {Form::Pxor, 0, 11, 13, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0xef, 0xdd}},  // pxor xmm11, xmm13
+    {Form::Pxor, 0, 11, 13, 255, 255, 1, 0, 0, 4, {0x45, 0x0f, 0x57, 0xdd}},  // xorps xmm11, xmm13
     {Form::Cmpsd, 1, 11, 13, 255, 255, 1, 0, 0, 6, {0xf2, 0x45, 0x0f, 0xc2, 0xdd, 0x01}},  // cmpltsd xmm11, xmm13
     {Form::Roundsd, 0, 11, 13, 255, 255, 1, 0, 9, 7, {0x66, 0x45, 0x0f, 0x3a, 0x0b, 0xdd, 0x09}},  // roundsd xmm11, xmm13, 9
     {Form::Sd, 88, 11, 13, 255, 255, 1, 0, 0, 5, {0xf2, 0x45, 0x0f, 0x58, 0xdd}},  // addsd xmm11, xmm13
@@ -3728,11 +3760,11 @@ inline constexpr Row kRows[] = {
     {Form::Cvtsi2sd, 0, 11, 13, 255, 255, 1, 0, 0, 5, {0xf2, 0x4d, 0x0f, 0x2a, 0xdd}},  // cvtsi2sd xmm11, r13
     {Form::Cvttsd2si, 0, 13, 11, 255, 255, 1, 0, 0, 5, {0xf2, 0x4d, 0x0f, 0x2c, 0xeb}},  // cvttsd2si r13, xmm11
     {Form::Movsd, 0, 11, 14, 255, 255, 1, 0, 0, 5, {0xf2, 0x45, 0x0f, 0x10, 0xde}},  // movsd xmm11, xmm14
-    {Form::Movapd, 0, 11, 14, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x28, 0xde}},  // movapd xmm11, xmm14
+    {Form::Movapd, 0, 11, 14, 255, 255, 1, 0, 0, 4, {0x45, 0x0f, 0x28, 0xde}},  // movaps xmm11, xmm14
     {Form::Ucomisd, 0, 11, 14, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x2e, 0xde}},  // ucomisd xmm11, xmm14
     {Form::Cvtsd2ss, 0, 11, 14, 255, 255, 1, 0, 0, 5, {0xf2, 0x45, 0x0f, 0x5a, 0xde}},  // cvtsd2ss xmm11, xmm14
     {Form::Cvtss2sd, 0, 11, 14, 255, 255, 1, 0, 0, 5, {0xf3, 0x45, 0x0f, 0x5a, 0xde}},  // cvtss2sd xmm11, xmm14
-    {Form::Xorpd, 0, 11, 14, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x57, 0xde}},  // xorpd xmm11, xmm14
+    {Form::Xorpd, 0, 11, 14, 255, 255, 1, 0, 0, 4, {0x45, 0x0f, 0x57, 0xde}},  // xorps xmm11, xmm14
     {Form::Andpd, 0, 11, 14, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x54, 0xde}},  // andpd xmm11, xmm14
     {Form::Unpcklpd, 0, 11, 14, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x14, 0xde}},  // unpcklpd xmm11, xmm14
     {Form::Unpckhpd, 0, 11, 14, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x15, 0xde}},  // unpckhpd xmm11, xmm14
@@ -3740,7 +3772,7 @@ inline constexpr Row kRows[] = {
     {Form::Movhlps, 0, 11, 14, 255, 255, 1, 0, 0, 4, {0x45, 0x0f, 0x12, 0xde}},  // movhlps xmm11, xmm14
     {Form::Movlhps, 0, 11, 14, 255, 255, 1, 0, 0, 4, {0x45, 0x0f, 0x16, 0xde}},  // movlhps xmm11, xmm14
     {Form::Shufpd, 0, 11, 14, 255, 255, 1, 0, 1, 6, {0x66, 0x45, 0x0f, 0xc6, 0xde, 0x01}},  // shufpd xmm11, xmm14, 1
-    {Form::Pxor, 0, 11, 14, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0xef, 0xde}},  // pxor xmm11, xmm14
+    {Form::Pxor, 0, 11, 14, 255, 255, 1, 0, 0, 4, {0x45, 0x0f, 0x57, 0xde}},  // xorps xmm11, xmm14
     {Form::Cmpsd, 1, 11, 14, 255, 255, 1, 0, 0, 6, {0xf2, 0x45, 0x0f, 0xc2, 0xde, 0x01}},  // cmpltsd xmm11, xmm14
     {Form::Roundsd, 0, 11, 14, 255, 255, 1, 0, 9, 7, {0x66, 0x45, 0x0f, 0x3a, 0x0b, 0xde, 0x09}},  // roundsd xmm11, xmm14, 9
     {Form::Sd, 88, 11, 14, 255, 255, 1, 0, 0, 5, {0xf2, 0x45, 0x0f, 0x58, 0xde}},  // addsd xmm11, xmm14
@@ -3769,11 +3801,11 @@ inline constexpr Row kRows[] = {
     {Form::Cvtsi2sd, 0, 11, 14, 255, 255, 1, 0, 0, 5, {0xf2, 0x4d, 0x0f, 0x2a, 0xde}},  // cvtsi2sd xmm11, r14
     {Form::Cvttsd2si, 0, 14, 11, 255, 255, 1, 0, 0, 5, {0xf2, 0x4d, 0x0f, 0x2c, 0xf3}},  // cvttsd2si r14, xmm11
     {Form::Movsd, 0, 11, 15, 255, 255, 1, 0, 0, 5, {0xf2, 0x45, 0x0f, 0x10, 0xdf}},  // movsd xmm11, xmm15
-    {Form::Movapd, 0, 11, 15, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x28, 0xdf}},  // movapd xmm11, xmm15
+    {Form::Movapd, 0, 11, 15, 255, 255, 1, 0, 0, 4, {0x45, 0x0f, 0x28, 0xdf}},  // movaps xmm11, xmm15
     {Form::Ucomisd, 0, 11, 15, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x2e, 0xdf}},  // ucomisd xmm11, xmm15
     {Form::Cvtsd2ss, 0, 11, 15, 255, 255, 1, 0, 0, 5, {0xf2, 0x45, 0x0f, 0x5a, 0xdf}},  // cvtsd2ss xmm11, xmm15
     {Form::Cvtss2sd, 0, 11, 15, 255, 255, 1, 0, 0, 5, {0xf3, 0x45, 0x0f, 0x5a, 0xdf}},  // cvtss2sd xmm11, xmm15
-    {Form::Xorpd, 0, 11, 15, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x57, 0xdf}},  // xorpd xmm11, xmm15
+    {Form::Xorpd, 0, 11, 15, 255, 255, 1, 0, 0, 4, {0x45, 0x0f, 0x57, 0xdf}},  // xorps xmm11, xmm15
     {Form::Andpd, 0, 11, 15, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x54, 0xdf}},  // andpd xmm11, xmm15
     {Form::Unpcklpd, 0, 11, 15, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x14, 0xdf}},  // unpcklpd xmm11, xmm15
     {Form::Unpckhpd, 0, 11, 15, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0x15, 0xdf}},  // unpckhpd xmm11, xmm15
@@ -3781,7 +3813,7 @@ inline constexpr Row kRows[] = {
     {Form::Movhlps, 0, 11, 15, 255, 255, 1, 0, 0, 4, {0x45, 0x0f, 0x12, 0xdf}},  // movhlps xmm11, xmm15
     {Form::Movlhps, 0, 11, 15, 255, 255, 1, 0, 0, 4, {0x45, 0x0f, 0x16, 0xdf}},  // movlhps xmm11, xmm15
     {Form::Shufpd, 0, 11, 15, 255, 255, 1, 0, 1, 6, {0x66, 0x45, 0x0f, 0xc6, 0xdf, 0x01}},  // shufpd xmm11, xmm15, 1
-    {Form::Pxor, 0, 11, 15, 255, 255, 1, 0, 0, 5, {0x66, 0x45, 0x0f, 0xef, 0xdf}},  // pxor xmm11, xmm15
+    {Form::Pxor, 0, 11, 15, 255, 255, 1, 0, 0, 4, {0x45, 0x0f, 0x57, 0xdf}},  // xorps xmm11, xmm15
     {Form::Cmpsd, 1, 11, 15, 255, 255, 1, 0, 0, 6, {0xf2, 0x45, 0x0f, 0xc2, 0xdf, 0x01}},  // cmpltsd xmm11, xmm15
     {Form::Roundsd, 0, 11, 15, 255, 255, 1, 0, 9, 7, {0x66, 0x45, 0x0f, 0x3a, 0x0b, 0xdf, 0x09}},  // roundsd xmm11, xmm15, 9
     {Form::Sd, 88, 11, 15, 255, 255, 1, 0, 0, 5, {0xf2, 0x45, 0x0f, 0x58, 0xdf}},  // addsd xmm11, xmm15
@@ -4317,84 +4349,84 @@ inline constexpr Row kRows[] = {
     {Form::MovhpdStore, 0, 9, 0, 13, 255, 1, 0, 0, 6, {0x66, 0x45, 0x0f, 0x17, 0x4d, 0x00}},  // movhpd qword ptr [r13], xmm9
     {Form::MovhpdStore, 0, 9, 0, 12, 9, 8, -4096, 0, 10, {0x66, 0x47, 0x0f, 0x17, 0x8c, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // movhpd qword ptr [r12 + r9*8 - 4096], xmm9
     {Form::MovhpdStore, 0, 9, 0, 5, 255, 1, 74565, 0, 9, {0x66, 0x44, 0x0f, 0x17, 0x8d, 0x45, 0x23, 0x01, 0x00}},  // movhpd qword ptr [rbp + 74565], xmm9
-    {Form::Loadupd, 0, 0, 0, 3, 255, 1, 8, 0, 5, {0xf3, 0x0f, 0x6f, 0x43, 0x08}},  // movdqu xmm0, xmmword ptr [rbx + 8]
-    {Form::Loadupd, 0, 1, 0, 3, 255, 1, 8, 0, 5, {0xf3, 0x0f, 0x6f, 0x4b, 0x08}},  // movdqu xmm1, xmmword ptr [rbx + 8]
-    {Form::Loadupd, 0, 2, 0, 3, 255, 1, 8, 0, 5, {0xf3, 0x0f, 0x6f, 0x53, 0x08}},  // movdqu xmm2, xmmword ptr [rbx + 8]
-    {Form::Loadupd, 0, 3, 0, 3, 255, 1, 8, 0, 5, {0xf3, 0x0f, 0x6f, 0x5b, 0x08}},  // movdqu xmm3, xmmword ptr [rbx + 8]
-    {Form::Loadupd, 0, 4, 0, 3, 255, 1, 8, 0, 5, {0xf3, 0x0f, 0x6f, 0x63, 0x08}},  // movdqu xmm4, xmmword ptr [rbx + 8]
-    {Form::Loadupd, 0, 5, 0, 3, 255, 1, 8, 0, 5, {0xf3, 0x0f, 0x6f, 0x6b, 0x08}},  // movdqu xmm5, xmmword ptr [rbx + 8]
-    {Form::Loadupd, 0, 6, 0, 3, 255, 1, 8, 0, 5, {0xf3, 0x0f, 0x6f, 0x73, 0x08}},  // movdqu xmm6, xmmword ptr [rbx + 8]
-    {Form::Loadupd, 0, 7, 0, 3, 255, 1, 8, 0, 5, {0xf3, 0x0f, 0x6f, 0x7b, 0x08}},  // movdqu xmm7, xmmword ptr [rbx + 8]
-    {Form::Loadupd, 0, 8, 0, 3, 255, 1, 8, 0, 6, {0xf3, 0x44, 0x0f, 0x6f, 0x43, 0x08}},  // movdqu xmm8, xmmword ptr [rbx + 8]
-    {Form::Loadupd, 0, 9, 0, 3, 255, 1, 8, 0, 6, {0xf3, 0x44, 0x0f, 0x6f, 0x4b, 0x08}},  // movdqu xmm9, xmmword ptr [rbx + 8]
-    {Form::Loadupd, 0, 10, 0, 3, 255, 1, 8, 0, 6, {0xf3, 0x44, 0x0f, 0x6f, 0x53, 0x08}},  // movdqu xmm10, xmmword ptr [rbx + 8]
-    {Form::Loadupd, 0, 11, 0, 3, 255, 1, 8, 0, 6, {0xf3, 0x44, 0x0f, 0x6f, 0x5b, 0x08}},  // movdqu xmm11, xmmword ptr [rbx + 8]
-    {Form::Loadupd, 0, 12, 0, 3, 255, 1, 8, 0, 6, {0xf3, 0x44, 0x0f, 0x6f, 0x63, 0x08}},  // movdqu xmm12, xmmword ptr [rbx + 8]
-    {Form::Loadupd, 0, 13, 0, 3, 255, 1, 8, 0, 6, {0xf3, 0x44, 0x0f, 0x6f, 0x6b, 0x08}},  // movdqu xmm13, xmmword ptr [rbx + 8]
-    {Form::Loadupd, 0, 14, 0, 3, 255, 1, 8, 0, 6, {0xf3, 0x44, 0x0f, 0x6f, 0x73, 0x08}},  // movdqu xmm14, xmmword ptr [rbx + 8]
-    {Form::Loadupd, 0, 15, 0, 3, 255, 1, 8, 0, 6, {0xf3, 0x44, 0x0f, 0x6f, 0x7b, 0x08}},  // movdqu xmm15, xmmword ptr [rbx + 8]
-    {Form::Loadupd, 0, 2, 0, 0, 255, 1, 0, 0, 4, {0xf3, 0x0f, 0x6f, 0x10}},  // movdqu xmm2, xmmword ptr [rax]
-    {Form::Loadupd, 0, 2, 0, 4, 255, 1, 8, 0, 6, {0xf3, 0x0f, 0x6f, 0x54, 0x24, 0x08}},  // movdqu xmm2, xmmword ptr [rsp + 8]
-    {Form::Loadupd, 0, 2, 0, 13, 255, 1, 0, 0, 6, {0xf3, 0x41, 0x0f, 0x6f, 0x55, 0x00}},  // movdqu xmm2, xmmword ptr [r13]
-    {Form::Loadupd, 0, 2, 0, 12, 9, 8, -4096, 0, 10, {0xf3, 0x43, 0x0f, 0x6f, 0x94, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // movdqu xmm2, xmmword ptr [r12 + r9*8 - 4096]
-    {Form::Loadupd, 0, 2, 0, 5, 255, 1, 74565, 0, 8, {0xf3, 0x0f, 0x6f, 0x95, 0x45, 0x23, 0x01, 0x00}},  // movdqu xmm2, xmmword ptr [rbp + 74565]
-    {Form::Loadupd, 0, 9, 0, 0, 255, 1, 0, 0, 5, {0xf3, 0x44, 0x0f, 0x6f, 0x08}},  // movdqu xmm9, xmmword ptr [rax]
-    {Form::Loadupd, 0, 9, 0, 4, 255, 1, 8, 0, 7, {0xf3, 0x44, 0x0f, 0x6f, 0x4c, 0x24, 0x08}},  // movdqu xmm9, xmmword ptr [rsp + 8]
-    {Form::Loadupd, 0, 9, 0, 13, 255, 1, 0, 0, 6, {0xf3, 0x45, 0x0f, 0x6f, 0x4d, 0x00}},  // movdqu xmm9, xmmword ptr [r13]
-    {Form::Loadupd, 0, 9, 0, 12, 9, 8, -4096, 0, 10, {0xf3, 0x47, 0x0f, 0x6f, 0x8c, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // movdqu xmm9, xmmword ptr [r12 + r9*8 - 4096]
-    {Form::Loadupd, 0, 9, 0, 5, 255, 1, 74565, 0, 9, {0xf3, 0x44, 0x0f, 0x6f, 0x8d, 0x45, 0x23, 0x01, 0x00}},  // movdqu xmm9, xmmword ptr [rbp + 74565]
-    {Form::Storeupd, 0, 0, 0, 3, 255, 1, 8, 0, 5, {0xf3, 0x0f, 0x7f, 0x43, 0x08}},  // movdqu xmmword ptr [rbx + 8], xmm0
-    {Form::Storeupd, 0, 1, 0, 3, 255, 1, 8, 0, 5, {0xf3, 0x0f, 0x7f, 0x4b, 0x08}},  // movdqu xmmword ptr [rbx + 8], xmm1
-    {Form::Storeupd, 0, 2, 0, 3, 255, 1, 8, 0, 5, {0xf3, 0x0f, 0x7f, 0x53, 0x08}},  // movdqu xmmword ptr [rbx + 8], xmm2
-    {Form::Storeupd, 0, 3, 0, 3, 255, 1, 8, 0, 5, {0xf3, 0x0f, 0x7f, 0x5b, 0x08}},  // movdqu xmmword ptr [rbx + 8], xmm3
-    {Form::Storeupd, 0, 4, 0, 3, 255, 1, 8, 0, 5, {0xf3, 0x0f, 0x7f, 0x63, 0x08}},  // movdqu xmmword ptr [rbx + 8], xmm4
-    {Form::Storeupd, 0, 5, 0, 3, 255, 1, 8, 0, 5, {0xf3, 0x0f, 0x7f, 0x6b, 0x08}},  // movdqu xmmword ptr [rbx + 8], xmm5
-    {Form::Storeupd, 0, 6, 0, 3, 255, 1, 8, 0, 5, {0xf3, 0x0f, 0x7f, 0x73, 0x08}},  // movdqu xmmword ptr [rbx + 8], xmm6
-    {Form::Storeupd, 0, 7, 0, 3, 255, 1, 8, 0, 5, {0xf3, 0x0f, 0x7f, 0x7b, 0x08}},  // movdqu xmmword ptr [rbx + 8], xmm7
-    {Form::Storeupd, 0, 8, 0, 3, 255, 1, 8, 0, 6, {0xf3, 0x44, 0x0f, 0x7f, 0x43, 0x08}},  // movdqu xmmword ptr [rbx + 8], xmm8
-    {Form::Storeupd, 0, 9, 0, 3, 255, 1, 8, 0, 6, {0xf3, 0x44, 0x0f, 0x7f, 0x4b, 0x08}},  // movdqu xmmword ptr [rbx + 8], xmm9
-    {Form::Storeupd, 0, 10, 0, 3, 255, 1, 8, 0, 6, {0xf3, 0x44, 0x0f, 0x7f, 0x53, 0x08}},  // movdqu xmmword ptr [rbx + 8], xmm10
-    {Form::Storeupd, 0, 11, 0, 3, 255, 1, 8, 0, 6, {0xf3, 0x44, 0x0f, 0x7f, 0x5b, 0x08}},  // movdqu xmmword ptr [rbx + 8], xmm11
-    {Form::Storeupd, 0, 12, 0, 3, 255, 1, 8, 0, 6, {0xf3, 0x44, 0x0f, 0x7f, 0x63, 0x08}},  // movdqu xmmword ptr [rbx + 8], xmm12
-    {Form::Storeupd, 0, 13, 0, 3, 255, 1, 8, 0, 6, {0xf3, 0x44, 0x0f, 0x7f, 0x6b, 0x08}},  // movdqu xmmword ptr [rbx + 8], xmm13
-    {Form::Storeupd, 0, 14, 0, 3, 255, 1, 8, 0, 6, {0xf3, 0x44, 0x0f, 0x7f, 0x73, 0x08}},  // movdqu xmmword ptr [rbx + 8], xmm14
-    {Form::Storeupd, 0, 15, 0, 3, 255, 1, 8, 0, 6, {0xf3, 0x44, 0x0f, 0x7f, 0x7b, 0x08}},  // movdqu xmmword ptr [rbx + 8], xmm15
-    {Form::Storeupd, 0, 2, 0, 0, 255, 1, 0, 0, 4, {0xf3, 0x0f, 0x7f, 0x10}},  // movdqu xmmword ptr [rax], xmm2
-    {Form::Storeupd, 0, 2, 0, 4, 255, 1, 8, 0, 6, {0xf3, 0x0f, 0x7f, 0x54, 0x24, 0x08}},  // movdqu xmmword ptr [rsp + 8], xmm2
-    {Form::Storeupd, 0, 2, 0, 13, 255, 1, 0, 0, 6, {0xf3, 0x41, 0x0f, 0x7f, 0x55, 0x00}},  // movdqu xmmword ptr [r13], xmm2
-    {Form::Storeupd, 0, 2, 0, 12, 9, 8, -4096, 0, 10, {0xf3, 0x43, 0x0f, 0x7f, 0x94, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // movdqu xmmword ptr [r12 + r9*8 - 4096], xmm2
-    {Form::Storeupd, 0, 2, 0, 5, 255, 1, 74565, 0, 8, {0xf3, 0x0f, 0x7f, 0x95, 0x45, 0x23, 0x01, 0x00}},  // movdqu xmmword ptr [rbp + 74565], xmm2
-    {Form::Storeupd, 0, 9, 0, 0, 255, 1, 0, 0, 5, {0xf3, 0x44, 0x0f, 0x7f, 0x08}},  // movdqu xmmword ptr [rax], xmm9
-    {Form::Storeupd, 0, 9, 0, 4, 255, 1, 8, 0, 7, {0xf3, 0x44, 0x0f, 0x7f, 0x4c, 0x24, 0x08}},  // movdqu xmmword ptr [rsp + 8], xmm9
-    {Form::Storeupd, 0, 9, 0, 13, 255, 1, 0, 0, 6, {0xf3, 0x45, 0x0f, 0x7f, 0x4d, 0x00}},  // movdqu xmmword ptr [r13], xmm9
-    {Form::Storeupd, 0, 9, 0, 12, 9, 8, -4096, 0, 10, {0xf3, 0x47, 0x0f, 0x7f, 0x8c, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // movdqu xmmword ptr [r12 + r9*8 - 4096], xmm9
-    {Form::Storeupd, 0, 9, 0, 5, 255, 1, 74565, 0, 9, {0xf3, 0x44, 0x0f, 0x7f, 0x8d, 0x45, 0x23, 0x01, 0x00}},  // movdqu xmmword ptr [rbp + 74565], xmm9
-    {Form::Loadapd, 0, 0, 0, 3, 255, 1, 8, 0, 5, {0x66, 0x0f, 0x6f, 0x43, 0x08}},  // movdqa xmm0, xmmword ptr [rbx + 8]
-    {Form::Loadapd, 0, 1, 0, 3, 255, 1, 8, 0, 5, {0x66, 0x0f, 0x6f, 0x4b, 0x08}},  // movdqa xmm1, xmmword ptr [rbx + 8]
-    {Form::Loadapd, 0, 2, 0, 3, 255, 1, 8, 0, 5, {0x66, 0x0f, 0x6f, 0x53, 0x08}},  // movdqa xmm2, xmmword ptr [rbx + 8]
-    {Form::Loadapd, 0, 3, 0, 3, 255, 1, 8, 0, 5, {0x66, 0x0f, 0x6f, 0x5b, 0x08}},  // movdqa xmm3, xmmword ptr [rbx + 8]
-    {Form::Loadapd, 0, 4, 0, 3, 255, 1, 8, 0, 5, {0x66, 0x0f, 0x6f, 0x63, 0x08}},  // movdqa xmm4, xmmword ptr [rbx + 8]
-    {Form::Loadapd, 0, 5, 0, 3, 255, 1, 8, 0, 5, {0x66, 0x0f, 0x6f, 0x6b, 0x08}},  // movdqa xmm5, xmmword ptr [rbx + 8]
-    {Form::Loadapd, 0, 6, 0, 3, 255, 1, 8, 0, 5, {0x66, 0x0f, 0x6f, 0x73, 0x08}},  // movdqa xmm6, xmmword ptr [rbx + 8]
-    {Form::Loadapd, 0, 7, 0, 3, 255, 1, 8, 0, 5, {0x66, 0x0f, 0x6f, 0x7b, 0x08}},  // movdqa xmm7, xmmword ptr [rbx + 8]
-    {Form::Loadapd, 0, 8, 0, 3, 255, 1, 8, 0, 6, {0x66, 0x44, 0x0f, 0x6f, 0x43, 0x08}},  // movdqa xmm8, xmmword ptr [rbx + 8]
-    {Form::Loadapd, 0, 9, 0, 3, 255, 1, 8, 0, 6, {0x66, 0x44, 0x0f, 0x6f, 0x4b, 0x08}},  // movdqa xmm9, xmmword ptr [rbx + 8]
-    {Form::Loadapd, 0, 10, 0, 3, 255, 1, 8, 0, 6, {0x66, 0x44, 0x0f, 0x6f, 0x53, 0x08}},  // movdqa xmm10, xmmword ptr [rbx + 8]
-    {Form::Loadapd, 0, 11, 0, 3, 255, 1, 8, 0, 6, {0x66, 0x44, 0x0f, 0x6f, 0x5b, 0x08}},  // movdqa xmm11, xmmword ptr [rbx + 8]
-    {Form::Loadapd, 0, 12, 0, 3, 255, 1, 8, 0, 6, {0x66, 0x44, 0x0f, 0x6f, 0x63, 0x08}},  // movdqa xmm12, xmmword ptr [rbx + 8]
-    {Form::Loadapd, 0, 13, 0, 3, 255, 1, 8, 0, 6, {0x66, 0x44, 0x0f, 0x6f, 0x6b, 0x08}},  // movdqa xmm13, xmmword ptr [rbx + 8]
-    {Form::Loadapd, 0, 14, 0, 3, 255, 1, 8, 0, 6, {0x66, 0x44, 0x0f, 0x6f, 0x73, 0x08}},  // movdqa xmm14, xmmword ptr [rbx + 8]
-    {Form::Loadapd, 0, 15, 0, 3, 255, 1, 8, 0, 6, {0x66, 0x44, 0x0f, 0x6f, 0x7b, 0x08}},  // movdqa xmm15, xmmword ptr [rbx + 8]
-    {Form::Loadapd, 0, 2, 0, 0, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x6f, 0x10}},  // movdqa xmm2, xmmword ptr [rax]
-    {Form::Loadapd, 0, 2, 0, 4, 255, 1, 8, 0, 6, {0x66, 0x0f, 0x6f, 0x54, 0x24, 0x08}},  // movdqa xmm2, xmmword ptr [rsp + 8]
-    {Form::Loadapd, 0, 2, 0, 13, 255, 1, 0, 0, 6, {0x66, 0x41, 0x0f, 0x6f, 0x55, 0x00}},  // movdqa xmm2, xmmword ptr [r13]
-    {Form::Loadapd, 0, 2, 0, 12, 9, 8, -4096, 0, 10, {0x66, 0x43, 0x0f, 0x6f, 0x94, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // movdqa xmm2, xmmword ptr [r12 + r9*8 - 4096]
-    {Form::Loadapd, 0, 2, 0, 5, 255, 1, 74565, 0, 8, {0x66, 0x0f, 0x6f, 0x95, 0x45, 0x23, 0x01, 0x00}},  // movdqa xmm2, xmmword ptr [rbp + 74565]
-    {Form::Loadapd, 0, 9, 0, 0, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x6f, 0x08}},  // movdqa xmm9, xmmword ptr [rax]
-    {Form::Loadapd, 0, 9, 0, 4, 255, 1, 8, 0, 7, {0x66, 0x44, 0x0f, 0x6f, 0x4c, 0x24, 0x08}},  // movdqa xmm9, xmmword ptr [rsp + 8]
-    {Form::Loadapd, 0, 9, 0, 13, 255, 1, 0, 0, 6, {0x66, 0x45, 0x0f, 0x6f, 0x4d, 0x00}},  // movdqa xmm9, xmmword ptr [r13]
-    {Form::Loadapd, 0, 9, 0, 12, 9, 8, -4096, 0, 10, {0x66, 0x47, 0x0f, 0x6f, 0x8c, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // movdqa xmm9, xmmword ptr [r12 + r9*8 - 4096]
-    {Form::Loadapd, 0, 9, 0, 5, 255, 1, 74565, 0, 9, {0x66, 0x44, 0x0f, 0x6f, 0x8d, 0x45, 0x23, 0x01, 0x00}},  // movdqa xmm9, xmmword ptr [rbp + 74565]
+    {Form::Loadupd, 0, 0, 0, 3, 255, 1, 8, 0, 4, {0x0f, 0x10, 0x43, 0x08}},  // movups xmm0, xmmword ptr [rbx + 8]
+    {Form::Loadupd, 0, 1, 0, 3, 255, 1, 8, 0, 4, {0x0f, 0x10, 0x4b, 0x08}},  // movups xmm1, xmmword ptr [rbx + 8]
+    {Form::Loadupd, 0, 2, 0, 3, 255, 1, 8, 0, 4, {0x0f, 0x10, 0x53, 0x08}},  // movups xmm2, xmmword ptr [rbx + 8]
+    {Form::Loadupd, 0, 3, 0, 3, 255, 1, 8, 0, 4, {0x0f, 0x10, 0x5b, 0x08}},  // movups xmm3, xmmword ptr [rbx + 8]
+    {Form::Loadupd, 0, 4, 0, 3, 255, 1, 8, 0, 4, {0x0f, 0x10, 0x63, 0x08}},  // movups xmm4, xmmword ptr [rbx + 8]
+    {Form::Loadupd, 0, 5, 0, 3, 255, 1, 8, 0, 4, {0x0f, 0x10, 0x6b, 0x08}},  // movups xmm5, xmmword ptr [rbx + 8]
+    {Form::Loadupd, 0, 6, 0, 3, 255, 1, 8, 0, 4, {0x0f, 0x10, 0x73, 0x08}},  // movups xmm6, xmmword ptr [rbx + 8]
+    {Form::Loadupd, 0, 7, 0, 3, 255, 1, 8, 0, 4, {0x0f, 0x10, 0x7b, 0x08}},  // movups xmm7, xmmword ptr [rbx + 8]
+    {Form::Loadupd, 0, 8, 0, 3, 255, 1, 8, 0, 5, {0x44, 0x0f, 0x10, 0x43, 0x08}},  // movups xmm8, xmmword ptr [rbx + 8]
+    {Form::Loadupd, 0, 9, 0, 3, 255, 1, 8, 0, 5, {0x44, 0x0f, 0x10, 0x4b, 0x08}},  // movups xmm9, xmmword ptr [rbx + 8]
+    {Form::Loadupd, 0, 10, 0, 3, 255, 1, 8, 0, 5, {0x44, 0x0f, 0x10, 0x53, 0x08}},  // movups xmm10, xmmword ptr [rbx + 8]
+    {Form::Loadupd, 0, 11, 0, 3, 255, 1, 8, 0, 5, {0x44, 0x0f, 0x10, 0x5b, 0x08}},  // movups xmm11, xmmword ptr [rbx + 8]
+    {Form::Loadupd, 0, 12, 0, 3, 255, 1, 8, 0, 5, {0x44, 0x0f, 0x10, 0x63, 0x08}},  // movups xmm12, xmmword ptr [rbx + 8]
+    {Form::Loadupd, 0, 13, 0, 3, 255, 1, 8, 0, 5, {0x44, 0x0f, 0x10, 0x6b, 0x08}},  // movups xmm13, xmmword ptr [rbx + 8]
+    {Form::Loadupd, 0, 14, 0, 3, 255, 1, 8, 0, 5, {0x44, 0x0f, 0x10, 0x73, 0x08}},  // movups xmm14, xmmword ptr [rbx + 8]
+    {Form::Loadupd, 0, 15, 0, 3, 255, 1, 8, 0, 5, {0x44, 0x0f, 0x10, 0x7b, 0x08}},  // movups xmm15, xmmword ptr [rbx + 8]
+    {Form::Loadupd, 0, 2, 0, 0, 255, 1, 0, 0, 3, {0x0f, 0x10, 0x10}},  // movups xmm2, xmmword ptr [rax]
+    {Form::Loadupd, 0, 2, 0, 4, 255, 1, 8, 0, 5, {0x0f, 0x10, 0x54, 0x24, 0x08}},  // movups xmm2, xmmword ptr [rsp + 8]
+    {Form::Loadupd, 0, 2, 0, 13, 255, 1, 0, 0, 5, {0x41, 0x0f, 0x10, 0x55, 0x00}},  // movups xmm2, xmmword ptr [r13]
+    {Form::Loadupd, 0, 2, 0, 12, 9, 8, -4096, 0, 9, {0x43, 0x0f, 0x10, 0x94, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // movups xmm2, xmmword ptr [r12 + r9*8 - 4096]
+    {Form::Loadupd, 0, 2, 0, 5, 255, 1, 74565, 0, 7, {0x0f, 0x10, 0x95, 0x45, 0x23, 0x01, 0x00}},  // movups xmm2, xmmword ptr [rbp + 74565]
+    {Form::Loadupd, 0, 9, 0, 0, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x10, 0x08}},  // movups xmm9, xmmword ptr [rax]
+    {Form::Loadupd, 0, 9, 0, 4, 255, 1, 8, 0, 6, {0x44, 0x0f, 0x10, 0x4c, 0x24, 0x08}},  // movups xmm9, xmmword ptr [rsp + 8]
+    {Form::Loadupd, 0, 9, 0, 13, 255, 1, 0, 0, 5, {0x45, 0x0f, 0x10, 0x4d, 0x00}},  // movups xmm9, xmmword ptr [r13]
+    {Form::Loadupd, 0, 9, 0, 12, 9, 8, -4096, 0, 9, {0x47, 0x0f, 0x10, 0x8c, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // movups xmm9, xmmword ptr [r12 + r9*8 - 4096]
+    {Form::Loadupd, 0, 9, 0, 5, 255, 1, 74565, 0, 8, {0x44, 0x0f, 0x10, 0x8d, 0x45, 0x23, 0x01, 0x00}},  // movups xmm9, xmmword ptr [rbp + 74565]
+    {Form::Storeupd, 0, 0, 0, 3, 255, 1, 8, 0, 4, {0x0f, 0x11, 0x43, 0x08}},  // movups xmmword ptr [rbx + 8], xmm0
+    {Form::Storeupd, 0, 1, 0, 3, 255, 1, 8, 0, 4, {0x0f, 0x11, 0x4b, 0x08}},  // movups xmmword ptr [rbx + 8], xmm1
+    {Form::Storeupd, 0, 2, 0, 3, 255, 1, 8, 0, 4, {0x0f, 0x11, 0x53, 0x08}},  // movups xmmword ptr [rbx + 8], xmm2
+    {Form::Storeupd, 0, 3, 0, 3, 255, 1, 8, 0, 4, {0x0f, 0x11, 0x5b, 0x08}},  // movups xmmword ptr [rbx + 8], xmm3
+    {Form::Storeupd, 0, 4, 0, 3, 255, 1, 8, 0, 4, {0x0f, 0x11, 0x63, 0x08}},  // movups xmmword ptr [rbx + 8], xmm4
+    {Form::Storeupd, 0, 5, 0, 3, 255, 1, 8, 0, 4, {0x0f, 0x11, 0x6b, 0x08}},  // movups xmmword ptr [rbx + 8], xmm5
+    {Form::Storeupd, 0, 6, 0, 3, 255, 1, 8, 0, 4, {0x0f, 0x11, 0x73, 0x08}},  // movups xmmword ptr [rbx + 8], xmm6
+    {Form::Storeupd, 0, 7, 0, 3, 255, 1, 8, 0, 4, {0x0f, 0x11, 0x7b, 0x08}},  // movups xmmword ptr [rbx + 8], xmm7
+    {Form::Storeupd, 0, 8, 0, 3, 255, 1, 8, 0, 5, {0x44, 0x0f, 0x11, 0x43, 0x08}},  // movups xmmword ptr [rbx + 8], xmm8
+    {Form::Storeupd, 0, 9, 0, 3, 255, 1, 8, 0, 5, {0x44, 0x0f, 0x11, 0x4b, 0x08}},  // movups xmmword ptr [rbx + 8], xmm9
+    {Form::Storeupd, 0, 10, 0, 3, 255, 1, 8, 0, 5, {0x44, 0x0f, 0x11, 0x53, 0x08}},  // movups xmmword ptr [rbx + 8], xmm10
+    {Form::Storeupd, 0, 11, 0, 3, 255, 1, 8, 0, 5, {0x44, 0x0f, 0x11, 0x5b, 0x08}},  // movups xmmword ptr [rbx + 8], xmm11
+    {Form::Storeupd, 0, 12, 0, 3, 255, 1, 8, 0, 5, {0x44, 0x0f, 0x11, 0x63, 0x08}},  // movups xmmword ptr [rbx + 8], xmm12
+    {Form::Storeupd, 0, 13, 0, 3, 255, 1, 8, 0, 5, {0x44, 0x0f, 0x11, 0x6b, 0x08}},  // movups xmmword ptr [rbx + 8], xmm13
+    {Form::Storeupd, 0, 14, 0, 3, 255, 1, 8, 0, 5, {0x44, 0x0f, 0x11, 0x73, 0x08}},  // movups xmmword ptr [rbx + 8], xmm14
+    {Form::Storeupd, 0, 15, 0, 3, 255, 1, 8, 0, 5, {0x44, 0x0f, 0x11, 0x7b, 0x08}},  // movups xmmword ptr [rbx + 8], xmm15
+    {Form::Storeupd, 0, 2, 0, 0, 255, 1, 0, 0, 3, {0x0f, 0x11, 0x10}},  // movups xmmword ptr [rax], xmm2
+    {Form::Storeupd, 0, 2, 0, 4, 255, 1, 8, 0, 5, {0x0f, 0x11, 0x54, 0x24, 0x08}},  // movups xmmword ptr [rsp + 8], xmm2
+    {Form::Storeupd, 0, 2, 0, 13, 255, 1, 0, 0, 5, {0x41, 0x0f, 0x11, 0x55, 0x00}},  // movups xmmword ptr [r13], xmm2
+    {Form::Storeupd, 0, 2, 0, 12, 9, 8, -4096, 0, 9, {0x43, 0x0f, 0x11, 0x94, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // movups xmmword ptr [r12 + r9*8 - 4096], xmm2
+    {Form::Storeupd, 0, 2, 0, 5, 255, 1, 74565, 0, 7, {0x0f, 0x11, 0x95, 0x45, 0x23, 0x01, 0x00}},  // movups xmmword ptr [rbp + 74565], xmm2
+    {Form::Storeupd, 0, 9, 0, 0, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x11, 0x08}},  // movups xmmword ptr [rax], xmm9
+    {Form::Storeupd, 0, 9, 0, 4, 255, 1, 8, 0, 6, {0x44, 0x0f, 0x11, 0x4c, 0x24, 0x08}},  // movups xmmword ptr [rsp + 8], xmm9
+    {Form::Storeupd, 0, 9, 0, 13, 255, 1, 0, 0, 5, {0x45, 0x0f, 0x11, 0x4d, 0x00}},  // movups xmmword ptr [r13], xmm9
+    {Form::Storeupd, 0, 9, 0, 12, 9, 8, -4096, 0, 9, {0x47, 0x0f, 0x11, 0x8c, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // movups xmmword ptr [r12 + r9*8 - 4096], xmm9
+    {Form::Storeupd, 0, 9, 0, 5, 255, 1, 74565, 0, 8, {0x44, 0x0f, 0x11, 0x8d, 0x45, 0x23, 0x01, 0x00}},  // movups xmmword ptr [rbp + 74565], xmm9
+    {Form::Loadapd, 0, 0, 0, 3, 255, 1, 8, 0, 4, {0x0f, 0x28, 0x43, 0x08}},  // movaps xmm0, xmmword ptr [rbx + 8]
+    {Form::Loadapd, 0, 1, 0, 3, 255, 1, 8, 0, 4, {0x0f, 0x28, 0x4b, 0x08}},  // movaps xmm1, xmmword ptr [rbx + 8]
+    {Form::Loadapd, 0, 2, 0, 3, 255, 1, 8, 0, 4, {0x0f, 0x28, 0x53, 0x08}},  // movaps xmm2, xmmword ptr [rbx + 8]
+    {Form::Loadapd, 0, 3, 0, 3, 255, 1, 8, 0, 4, {0x0f, 0x28, 0x5b, 0x08}},  // movaps xmm3, xmmword ptr [rbx + 8]
+    {Form::Loadapd, 0, 4, 0, 3, 255, 1, 8, 0, 4, {0x0f, 0x28, 0x63, 0x08}},  // movaps xmm4, xmmword ptr [rbx + 8]
+    {Form::Loadapd, 0, 5, 0, 3, 255, 1, 8, 0, 4, {0x0f, 0x28, 0x6b, 0x08}},  // movaps xmm5, xmmword ptr [rbx + 8]
+    {Form::Loadapd, 0, 6, 0, 3, 255, 1, 8, 0, 4, {0x0f, 0x28, 0x73, 0x08}},  // movaps xmm6, xmmword ptr [rbx + 8]
+    {Form::Loadapd, 0, 7, 0, 3, 255, 1, 8, 0, 4, {0x0f, 0x28, 0x7b, 0x08}},  // movaps xmm7, xmmword ptr [rbx + 8]
+    {Form::Loadapd, 0, 8, 0, 3, 255, 1, 8, 0, 5, {0x44, 0x0f, 0x28, 0x43, 0x08}},  // movaps xmm8, xmmword ptr [rbx + 8]
+    {Form::Loadapd, 0, 9, 0, 3, 255, 1, 8, 0, 5, {0x44, 0x0f, 0x28, 0x4b, 0x08}},  // movaps xmm9, xmmword ptr [rbx + 8]
+    {Form::Loadapd, 0, 10, 0, 3, 255, 1, 8, 0, 5, {0x44, 0x0f, 0x28, 0x53, 0x08}},  // movaps xmm10, xmmword ptr [rbx + 8]
+    {Form::Loadapd, 0, 11, 0, 3, 255, 1, 8, 0, 5, {0x44, 0x0f, 0x28, 0x5b, 0x08}},  // movaps xmm11, xmmword ptr [rbx + 8]
+    {Form::Loadapd, 0, 12, 0, 3, 255, 1, 8, 0, 5, {0x44, 0x0f, 0x28, 0x63, 0x08}},  // movaps xmm12, xmmword ptr [rbx + 8]
+    {Form::Loadapd, 0, 13, 0, 3, 255, 1, 8, 0, 5, {0x44, 0x0f, 0x28, 0x6b, 0x08}},  // movaps xmm13, xmmword ptr [rbx + 8]
+    {Form::Loadapd, 0, 14, 0, 3, 255, 1, 8, 0, 5, {0x44, 0x0f, 0x28, 0x73, 0x08}},  // movaps xmm14, xmmword ptr [rbx + 8]
+    {Form::Loadapd, 0, 15, 0, 3, 255, 1, 8, 0, 5, {0x44, 0x0f, 0x28, 0x7b, 0x08}},  // movaps xmm15, xmmword ptr [rbx + 8]
+    {Form::Loadapd, 0, 2, 0, 0, 255, 1, 0, 0, 3, {0x0f, 0x28, 0x10}},  // movaps xmm2, xmmword ptr [rax]
+    {Form::Loadapd, 0, 2, 0, 4, 255, 1, 8, 0, 5, {0x0f, 0x28, 0x54, 0x24, 0x08}},  // movaps xmm2, xmmword ptr [rsp + 8]
+    {Form::Loadapd, 0, 2, 0, 13, 255, 1, 0, 0, 5, {0x41, 0x0f, 0x28, 0x55, 0x00}},  // movaps xmm2, xmmword ptr [r13]
+    {Form::Loadapd, 0, 2, 0, 12, 9, 8, -4096, 0, 9, {0x43, 0x0f, 0x28, 0x94, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // movaps xmm2, xmmword ptr [r12 + r9*8 - 4096]
+    {Form::Loadapd, 0, 2, 0, 5, 255, 1, 74565, 0, 7, {0x0f, 0x28, 0x95, 0x45, 0x23, 0x01, 0x00}},  // movaps xmm2, xmmword ptr [rbp + 74565]
+    {Form::Loadapd, 0, 9, 0, 0, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x28, 0x08}},  // movaps xmm9, xmmword ptr [rax]
+    {Form::Loadapd, 0, 9, 0, 4, 255, 1, 8, 0, 6, {0x44, 0x0f, 0x28, 0x4c, 0x24, 0x08}},  // movaps xmm9, xmmword ptr [rsp + 8]
+    {Form::Loadapd, 0, 9, 0, 13, 255, 1, 0, 0, 5, {0x45, 0x0f, 0x28, 0x4d, 0x00}},  // movaps xmm9, xmmword ptr [r13]
+    {Form::Loadapd, 0, 9, 0, 12, 9, 8, -4096, 0, 9, {0x47, 0x0f, 0x28, 0x8c, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // movaps xmm9, xmmword ptr [r12 + r9*8 - 4096]
+    {Form::Loadapd, 0, 9, 0, 5, 255, 1, 74565, 0, 8, {0x44, 0x0f, 0x28, 0x8d, 0x45, 0x23, 0x01, 0x00}},  // movaps xmm9, xmmword ptr [rbp + 74565]
     {Form::UcomisdLoad, 0, 0, 0, 3, 255, 1, 8, 0, 5, {0x66, 0x0f, 0x2e, 0x43, 0x08}},  // ucomisd xmm0, qword ptr [rbx + 8]
     {Form::UcomisdLoad, 0, 1, 0, 3, 255, 1, 8, 0, 5, {0x66, 0x0f, 0x2e, 0x4b, 0x08}},  // ucomisd xmm1, qword ptr [rbx + 8]
     {Form::UcomisdLoad, 0, 2, 0, 3, 255, 1, 8, 0, 5, {0x66, 0x0f, 0x2e, 0x53, 0x08}},  // ucomisd xmm2, qword ptr [rbx + 8]
@@ -4447,32 +4479,1066 @@ inline constexpr Row kRows[] = {
     {Form::AndpdLoad, 0, 9, 0, 13, 255, 1, 0, 0, 6, {0x66, 0x45, 0x0f, 0x54, 0x4d, 0x00}},  // andpd xmm9, xmmword ptr [r13]
     {Form::AndpdLoad, 0, 9, 0, 12, 9, 8, -4096, 0, 10, {0x66, 0x47, 0x0f, 0x54, 0x8c, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // andpd xmm9, xmmword ptr [r12 + r9*8 - 4096]
     {Form::AndpdLoad, 0, 9, 0, 5, 255, 1, 74565, 0, 9, {0x66, 0x44, 0x0f, 0x54, 0x8d, 0x45, 0x23, 0x01, 0x00}},  // andpd xmm9, xmmword ptr [rbp + 74565]
-    {Form::XorpdLoad, 0, 0, 0, 3, 255, 1, 8, 0, 5, {0x66, 0x0f, 0x57, 0x43, 0x08}},  // xorpd xmm0, xmmword ptr [rbx + 8]
-    {Form::XorpdLoad, 0, 1, 0, 3, 255, 1, 8, 0, 5, {0x66, 0x0f, 0x57, 0x4b, 0x08}},  // xorpd xmm1, xmmword ptr [rbx + 8]
-    {Form::XorpdLoad, 0, 2, 0, 3, 255, 1, 8, 0, 5, {0x66, 0x0f, 0x57, 0x53, 0x08}},  // xorpd xmm2, xmmword ptr [rbx + 8]
-    {Form::XorpdLoad, 0, 3, 0, 3, 255, 1, 8, 0, 5, {0x66, 0x0f, 0x57, 0x5b, 0x08}},  // xorpd xmm3, xmmword ptr [rbx + 8]
-    {Form::XorpdLoad, 0, 4, 0, 3, 255, 1, 8, 0, 5, {0x66, 0x0f, 0x57, 0x63, 0x08}},  // xorpd xmm4, xmmword ptr [rbx + 8]
-    {Form::XorpdLoad, 0, 5, 0, 3, 255, 1, 8, 0, 5, {0x66, 0x0f, 0x57, 0x6b, 0x08}},  // xorpd xmm5, xmmword ptr [rbx + 8]
-    {Form::XorpdLoad, 0, 6, 0, 3, 255, 1, 8, 0, 5, {0x66, 0x0f, 0x57, 0x73, 0x08}},  // xorpd xmm6, xmmword ptr [rbx + 8]
-    {Form::XorpdLoad, 0, 7, 0, 3, 255, 1, 8, 0, 5, {0x66, 0x0f, 0x57, 0x7b, 0x08}},  // xorpd xmm7, xmmword ptr [rbx + 8]
-    {Form::XorpdLoad, 0, 8, 0, 3, 255, 1, 8, 0, 6, {0x66, 0x44, 0x0f, 0x57, 0x43, 0x08}},  // xorpd xmm8, xmmword ptr [rbx + 8]
-    {Form::XorpdLoad, 0, 9, 0, 3, 255, 1, 8, 0, 6, {0x66, 0x44, 0x0f, 0x57, 0x4b, 0x08}},  // xorpd xmm9, xmmword ptr [rbx + 8]
-    {Form::XorpdLoad, 0, 10, 0, 3, 255, 1, 8, 0, 6, {0x66, 0x44, 0x0f, 0x57, 0x53, 0x08}},  // xorpd xmm10, xmmword ptr [rbx + 8]
-    {Form::XorpdLoad, 0, 11, 0, 3, 255, 1, 8, 0, 6, {0x66, 0x44, 0x0f, 0x57, 0x5b, 0x08}},  // xorpd xmm11, xmmword ptr [rbx + 8]
-    {Form::XorpdLoad, 0, 12, 0, 3, 255, 1, 8, 0, 6, {0x66, 0x44, 0x0f, 0x57, 0x63, 0x08}},  // xorpd xmm12, xmmword ptr [rbx + 8]
-    {Form::XorpdLoad, 0, 13, 0, 3, 255, 1, 8, 0, 6, {0x66, 0x44, 0x0f, 0x57, 0x6b, 0x08}},  // xorpd xmm13, xmmword ptr [rbx + 8]
-    {Form::XorpdLoad, 0, 14, 0, 3, 255, 1, 8, 0, 6, {0x66, 0x44, 0x0f, 0x57, 0x73, 0x08}},  // xorpd xmm14, xmmword ptr [rbx + 8]
-    {Form::XorpdLoad, 0, 15, 0, 3, 255, 1, 8, 0, 6, {0x66, 0x44, 0x0f, 0x57, 0x7b, 0x08}},  // xorpd xmm15, xmmword ptr [rbx + 8]
-    {Form::XorpdLoad, 0, 2, 0, 0, 255, 1, 0, 0, 4, {0x66, 0x0f, 0x57, 0x10}},  // xorpd xmm2, xmmword ptr [rax]
-    {Form::XorpdLoad, 0, 2, 0, 4, 255, 1, 8, 0, 6, {0x66, 0x0f, 0x57, 0x54, 0x24, 0x08}},  // xorpd xmm2, xmmword ptr [rsp + 8]
-    {Form::XorpdLoad, 0, 2, 0, 13, 255, 1, 0, 0, 6, {0x66, 0x41, 0x0f, 0x57, 0x55, 0x00}},  // xorpd xmm2, xmmword ptr [r13]
-    {Form::XorpdLoad, 0, 2, 0, 12, 9, 8, -4096, 0, 10, {0x66, 0x43, 0x0f, 0x57, 0x94, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // xorpd xmm2, xmmword ptr [r12 + r9*8 - 4096]
-    {Form::XorpdLoad, 0, 2, 0, 5, 255, 1, 74565, 0, 8, {0x66, 0x0f, 0x57, 0x95, 0x45, 0x23, 0x01, 0x00}},  // xorpd xmm2, xmmword ptr [rbp + 74565]
-    {Form::XorpdLoad, 0, 9, 0, 0, 255, 1, 0, 0, 5, {0x66, 0x44, 0x0f, 0x57, 0x08}},  // xorpd xmm9, xmmword ptr [rax]
-    {Form::XorpdLoad, 0, 9, 0, 4, 255, 1, 8, 0, 7, {0x66, 0x44, 0x0f, 0x57, 0x4c, 0x24, 0x08}},  // xorpd xmm9, xmmword ptr [rsp + 8]
-    {Form::XorpdLoad, 0, 9, 0, 13, 255, 1, 0, 0, 6, {0x66, 0x45, 0x0f, 0x57, 0x4d, 0x00}},  // xorpd xmm9, xmmword ptr [r13]
-    {Form::XorpdLoad, 0, 9, 0, 12, 9, 8, -4096, 0, 10, {0x66, 0x47, 0x0f, 0x57, 0x8c, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // xorpd xmm9, xmmword ptr [r12 + r9*8 - 4096]
-    {Form::XorpdLoad, 0, 9, 0, 5, 255, 1, 74565, 0, 9, {0x66, 0x44, 0x0f, 0x57, 0x8d, 0x45, 0x23, 0x01, 0x00}},  // xorpd xmm9, xmmword ptr [rbp + 74565]
+    {Form::XorpdLoad, 0, 0, 0, 3, 255, 1, 8, 0, 4, {0x0f, 0x57, 0x43, 0x08}},  // xorps xmm0, xmmword ptr [rbx + 8]
+    {Form::XorpdLoad, 0, 1, 0, 3, 255, 1, 8, 0, 4, {0x0f, 0x57, 0x4b, 0x08}},  // xorps xmm1, xmmword ptr [rbx + 8]
+    {Form::XorpdLoad, 0, 2, 0, 3, 255, 1, 8, 0, 4, {0x0f, 0x57, 0x53, 0x08}},  // xorps xmm2, xmmword ptr [rbx + 8]
+    {Form::XorpdLoad, 0, 3, 0, 3, 255, 1, 8, 0, 4, {0x0f, 0x57, 0x5b, 0x08}},  // xorps xmm3, xmmword ptr [rbx + 8]
+    {Form::XorpdLoad, 0, 4, 0, 3, 255, 1, 8, 0, 4, {0x0f, 0x57, 0x63, 0x08}},  // xorps xmm4, xmmword ptr [rbx + 8]
+    {Form::XorpdLoad, 0, 5, 0, 3, 255, 1, 8, 0, 4, {0x0f, 0x57, 0x6b, 0x08}},  // xorps xmm5, xmmword ptr [rbx + 8]
+    {Form::XorpdLoad, 0, 6, 0, 3, 255, 1, 8, 0, 4, {0x0f, 0x57, 0x73, 0x08}},  // xorps xmm6, xmmword ptr [rbx + 8]
+    {Form::XorpdLoad, 0, 7, 0, 3, 255, 1, 8, 0, 4, {0x0f, 0x57, 0x7b, 0x08}},  // xorps xmm7, xmmword ptr [rbx + 8]
+    {Form::XorpdLoad, 0, 8, 0, 3, 255, 1, 8, 0, 5, {0x44, 0x0f, 0x57, 0x43, 0x08}},  // xorps xmm8, xmmword ptr [rbx + 8]
+    {Form::XorpdLoad, 0, 9, 0, 3, 255, 1, 8, 0, 5, {0x44, 0x0f, 0x57, 0x4b, 0x08}},  // xorps xmm9, xmmword ptr [rbx + 8]
+    {Form::XorpdLoad, 0, 10, 0, 3, 255, 1, 8, 0, 5, {0x44, 0x0f, 0x57, 0x53, 0x08}},  // xorps xmm10, xmmword ptr [rbx + 8]
+    {Form::XorpdLoad, 0, 11, 0, 3, 255, 1, 8, 0, 5, {0x44, 0x0f, 0x57, 0x5b, 0x08}},  // xorps xmm11, xmmword ptr [rbx + 8]
+    {Form::XorpdLoad, 0, 12, 0, 3, 255, 1, 8, 0, 5, {0x44, 0x0f, 0x57, 0x63, 0x08}},  // xorps xmm12, xmmword ptr [rbx + 8]
+    {Form::XorpdLoad, 0, 13, 0, 3, 255, 1, 8, 0, 5, {0x44, 0x0f, 0x57, 0x6b, 0x08}},  // xorps xmm13, xmmword ptr [rbx + 8]
+    {Form::XorpdLoad, 0, 14, 0, 3, 255, 1, 8, 0, 5, {0x44, 0x0f, 0x57, 0x73, 0x08}},  // xorps xmm14, xmmword ptr [rbx + 8]
+    {Form::XorpdLoad, 0, 15, 0, 3, 255, 1, 8, 0, 5, {0x44, 0x0f, 0x57, 0x7b, 0x08}},  // xorps xmm15, xmmword ptr [rbx + 8]
+    {Form::XorpdLoad, 0, 2, 0, 0, 255, 1, 0, 0, 3, {0x0f, 0x57, 0x10}},  // xorps xmm2, xmmword ptr [rax]
+    {Form::XorpdLoad, 0, 2, 0, 4, 255, 1, 8, 0, 5, {0x0f, 0x57, 0x54, 0x24, 0x08}},  // xorps xmm2, xmmword ptr [rsp + 8]
+    {Form::XorpdLoad, 0, 2, 0, 13, 255, 1, 0, 0, 5, {0x41, 0x0f, 0x57, 0x55, 0x00}},  // xorps xmm2, xmmword ptr [r13]
+    {Form::XorpdLoad, 0, 2, 0, 12, 9, 8, -4096, 0, 9, {0x43, 0x0f, 0x57, 0x94, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // xorps xmm2, xmmword ptr [r12 + r9*8 - 4096]
+    {Form::XorpdLoad, 0, 2, 0, 5, 255, 1, 74565, 0, 7, {0x0f, 0x57, 0x95, 0x45, 0x23, 0x01, 0x00}},  // xorps xmm2, xmmword ptr [rbp + 74565]
+    {Form::XorpdLoad, 0, 9, 0, 0, 255, 1, 0, 0, 4, {0x44, 0x0f, 0x57, 0x08}},  // xorps xmm9, xmmword ptr [rax]
+    {Form::XorpdLoad, 0, 9, 0, 4, 255, 1, 8, 0, 6, {0x44, 0x0f, 0x57, 0x4c, 0x24, 0x08}},  // xorps xmm9, xmmword ptr [rsp + 8]
+    {Form::XorpdLoad, 0, 9, 0, 13, 255, 1, 0, 0, 5, {0x45, 0x0f, 0x57, 0x4d, 0x00}},  // xorps xmm9, xmmword ptr [r13]
+    {Form::XorpdLoad, 0, 9, 0, 12, 9, 8, -4096, 0, 9, {0x47, 0x0f, 0x57, 0x8c, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // xorps xmm9, xmmword ptr [r12 + r9*8 - 4096]
+    {Form::XorpdLoad, 0, 9, 0, 5, 255, 1, 74565, 0, 8, {0x44, 0x0f, 0x57, 0x8d, 0x45, 0x23, 0x01, 0x00}},  // xorps xmm9, xmmword ptr [rbp + 74565]
+    {Form::Three, 0, 0, 2, 255, 255, 1, 0, 1, 4, {0xc5, 0xf0, 0x58, 0xc2}},  // vaddps xmm0, xmm1, xmm2
+    {Form::Three, 0, 3, 4, 255, 255, 1, 0, 3, 4, {0xc5, 0xe0, 0x58, 0xdc}},  // vaddps xmm3, xmm3, xmm4
+    {Form::Three, 0, 5, 5, 255, 255, 1, 0, 6, 4, {0xc5, 0xc8, 0x58, 0xed}},  // vaddps xmm5, xmm6, xmm5
+    {Form::Three, 0, 7, 7, 255, 255, 1, 0, 7, 4, {0xc5, 0xc0, 0x58, 0xff}},  // vaddps xmm7, xmm7, xmm7
+    {Form::Three, 0, 9, 3, 255, 255, 1, 0, 2, 4, {0xc5, 0x68, 0x58, 0xcb}},  // vaddps xmm9, xmm2, xmm3
+    {Form::Three, 0, 4, 1, 255, 255, 1, 0, 10, 4, {0xc5, 0xa8, 0x58, 0xe1}},  // vaddps xmm4, xmm10, xmm1
+    {Form::Three, 0, 12, 14, 255, 255, 1, 0, 13, 5, {0xc4, 0x41, 0x10, 0x58, 0xe6}},  // vaddps xmm12, xmm13, xmm14
+    {Form::Three, 0, 8, 15, 255, 255, 1, 0, 8, 5, {0xc4, 0x41, 0x38, 0x58, 0xc7}},  // vaddps xmm8, xmm8, xmm15
+    {Form::Three, 0, 1, 9, 255, 255, 1, 0, 15, 5, {0xc4, 0xc1, 0x00, 0x58, 0xc9}},  // vaddps xmm1, xmm15, xmm9
+    {Form::Three, 0, 15, 11, 255, 255, 1, 0, 11, 5, {0xc4, 0x41, 0x20, 0x58, 0xfb}},  // vaddps xmm15, xmm11, xmm11
+    {Form::Three, 1, 0, 2, 255, 255, 1, 0, 1, 4, {0xc5, 0xf0, 0x5c, 0xc2}},  // vsubps xmm0, xmm1, xmm2
+    {Form::Three, 1, 3, 4, 255, 255, 1, 0, 3, 4, {0xc5, 0xe0, 0x5c, 0xdc}},  // vsubps xmm3, xmm3, xmm4
+    {Form::Three, 1, 5, 5, 255, 255, 1, 0, 6, 4, {0xc5, 0xc8, 0x5c, 0xed}},  // vsubps xmm5, xmm6, xmm5
+    {Form::Three, 1, 7, 7, 255, 255, 1, 0, 7, 4, {0xc5, 0xc0, 0x5c, 0xff}},  // vsubps xmm7, xmm7, xmm7
+    {Form::Three, 1, 9, 3, 255, 255, 1, 0, 2, 4, {0xc5, 0x68, 0x5c, 0xcb}},  // vsubps xmm9, xmm2, xmm3
+    {Form::Three, 1, 4, 1, 255, 255, 1, 0, 10, 4, {0xc5, 0xa8, 0x5c, 0xe1}},  // vsubps xmm4, xmm10, xmm1
+    {Form::Three, 1, 12, 14, 255, 255, 1, 0, 13, 5, {0xc4, 0x41, 0x10, 0x5c, 0xe6}},  // vsubps xmm12, xmm13, xmm14
+    {Form::Three, 1, 8, 15, 255, 255, 1, 0, 8, 5, {0xc4, 0x41, 0x38, 0x5c, 0xc7}},  // vsubps xmm8, xmm8, xmm15
+    {Form::Three, 1, 1, 9, 255, 255, 1, 0, 15, 5, {0xc4, 0xc1, 0x00, 0x5c, 0xc9}},  // vsubps xmm1, xmm15, xmm9
+    {Form::Three, 1, 15, 11, 255, 255, 1, 0, 11, 5, {0xc4, 0x41, 0x20, 0x5c, 0xfb}},  // vsubps xmm15, xmm11, xmm11
+    {Form::Three, 1, 2, 12, 255, 255, 1, 0, 1, 5, {0xc4, 0xc1, 0x70, 0x5c, 0xd4}},  // vsubps xmm2, xmm1, xmm12
+    {Form::Three, 1, 11, 8, 255, 255, 1, 0, 4, 5, {0xc4, 0x41, 0x58, 0x5c, 0xd8}},  // vsubps xmm11, xmm4, xmm8
+    {Form::Three, 2, 0, 2, 255, 255, 1, 0, 1, 4, {0xc5, 0xf0, 0x59, 0xc2}},  // vmulps xmm0, xmm1, xmm2
+    {Form::Three, 2, 3, 4, 255, 255, 1, 0, 3, 4, {0xc5, 0xe0, 0x59, 0xdc}},  // vmulps xmm3, xmm3, xmm4
+    {Form::Three, 2, 5, 5, 255, 255, 1, 0, 6, 4, {0xc5, 0xc8, 0x59, 0xed}},  // vmulps xmm5, xmm6, xmm5
+    {Form::Three, 2, 7, 7, 255, 255, 1, 0, 7, 4, {0xc5, 0xc0, 0x59, 0xff}},  // vmulps xmm7, xmm7, xmm7
+    {Form::Three, 2, 9, 3, 255, 255, 1, 0, 2, 4, {0xc5, 0x68, 0x59, 0xcb}},  // vmulps xmm9, xmm2, xmm3
+    {Form::Three, 2, 4, 1, 255, 255, 1, 0, 10, 4, {0xc5, 0xa8, 0x59, 0xe1}},  // vmulps xmm4, xmm10, xmm1
+    {Form::Three, 2, 12, 14, 255, 255, 1, 0, 13, 5, {0xc4, 0x41, 0x10, 0x59, 0xe6}},  // vmulps xmm12, xmm13, xmm14
+    {Form::Three, 2, 8, 15, 255, 255, 1, 0, 8, 5, {0xc4, 0x41, 0x38, 0x59, 0xc7}},  // vmulps xmm8, xmm8, xmm15
+    {Form::Three, 2, 1, 9, 255, 255, 1, 0, 15, 5, {0xc4, 0xc1, 0x00, 0x59, 0xc9}},  // vmulps xmm1, xmm15, xmm9
+    {Form::Three, 2, 15, 11, 255, 255, 1, 0, 11, 5, {0xc4, 0x41, 0x20, 0x59, 0xfb}},  // vmulps xmm15, xmm11, xmm11
+    {Form::Three, 3, 0, 2, 255, 255, 1, 0, 1, 4, {0xc5, 0xf0, 0x5e, 0xc2}},  // vdivps xmm0, xmm1, xmm2
+    {Form::Three, 3, 3, 4, 255, 255, 1, 0, 3, 4, {0xc5, 0xe0, 0x5e, 0xdc}},  // vdivps xmm3, xmm3, xmm4
+    {Form::Three, 3, 5, 5, 255, 255, 1, 0, 6, 4, {0xc5, 0xc8, 0x5e, 0xed}},  // vdivps xmm5, xmm6, xmm5
+    {Form::Three, 3, 7, 7, 255, 255, 1, 0, 7, 4, {0xc5, 0xc0, 0x5e, 0xff}},  // vdivps xmm7, xmm7, xmm7
+    {Form::Three, 3, 9, 3, 255, 255, 1, 0, 2, 4, {0xc5, 0x68, 0x5e, 0xcb}},  // vdivps xmm9, xmm2, xmm3
+    {Form::Three, 3, 4, 1, 255, 255, 1, 0, 10, 4, {0xc5, 0xa8, 0x5e, 0xe1}},  // vdivps xmm4, xmm10, xmm1
+    {Form::Three, 3, 12, 14, 255, 255, 1, 0, 13, 5, {0xc4, 0x41, 0x10, 0x5e, 0xe6}},  // vdivps xmm12, xmm13, xmm14
+    {Form::Three, 3, 8, 15, 255, 255, 1, 0, 8, 5, {0xc4, 0x41, 0x38, 0x5e, 0xc7}},  // vdivps xmm8, xmm8, xmm15
+    {Form::Three, 3, 1, 9, 255, 255, 1, 0, 15, 5, {0xc4, 0xc1, 0x00, 0x5e, 0xc9}},  // vdivps xmm1, xmm15, xmm9
+    {Form::Three, 3, 15, 11, 255, 255, 1, 0, 11, 5, {0xc4, 0x41, 0x20, 0x5e, 0xfb}},  // vdivps xmm15, xmm11, xmm11
+    {Form::Three, 3, 2, 12, 255, 255, 1, 0, 1, 5, {0xc4, 0xc1, 0x70, 0x5e, 0xd4}},  // vdivps xmm2, xmm1, xmm12
+    {Form::Three, 3, 11, 8, 255, 255, 1, 0, 4, 5, {0xc4, 0x41, 0x58, 0x5e, 0xd8}},  // vdivps xmm11, xmm4, xmm8
+    {Form::Three, 4, 0, 2, 255, 255, 1, 0, 1, 4, {0xc5, 0xf0, 0x5d, 0xc2}},  // vminps xmm0, xmm1, xmm2
+    {Form::Three, 4, 3, 4, 255, 255, 1, 0, 3, 4, {0xc5, 0xe0, 0x5d, 0xdc}},  // vminps xmm3, xmm3, xmm4
+    {Form::Three, 4, 5, 5, 255, 255, 1, 0, 6, 4, {0xc5, 0xc8, 0x5d, 0xed}},  // vminps xmm5, xmm6, xmm5
+    {Form::Three, 4, 7, 7, 255, 255, 1, 0, 7, 4, {0xc5, 0xc0, 0x5d, 0xff}},  // vminps xmm7, xmm7, xmm7
+    {Form::Three, 4, 9, 3, 255, 255, 1, 0, 2, 4, {0xc5, 0x68, 0x5d, 0xcb}},  // vminps xmm9, xmm2, xmm3
+    {Form::Three, 4, 4, 1, 255, 255, 1, 0, 10, 4, {0xc5, 0xa8, 0x5d, 0xe1}},  // vminps xmm4, xmm10, xmm1
+    {Form::Three, 4, 12, 14, 255, 255, 1, 0, 13, 5, {0xc4, 0x41, 0x10, 0x5d, 0xe6}},  // vminps xmm12, xmm13, xmm14
+    {Form::Three, 4, 8, 15, 255, 255, 1, 0, 8, 5, {0xc4, 0x41, 0x38, 0x5d, 0xc7}},  // vminps xmm8, xmm8, xmm15
+    {Form::Three, 4, 1, 9, 255, 255, 1, 0, 15, 5, {0xc4, 0xc1, 0x00, 0x5d, 0xc9}},  // vminps xmm1, xmm15, xmm9
+    {Form::Three, 4, 15, 11, 255, 255, 1, 0, 11, 5, {0xc4, 0x41, 0x20, 0x5d, 0xfb}},  // vminps xmm15, xmm11, xmm11
+    {Form::Three, 5, 0, 2, 255, 255, 1, 0, 1, 4, {0xc5, 0xf0, 0x5f, 0xc2}},  // vmaxps xmm0, xmm1, xmm2
+    {Form::Three, 5, 3, 4, 255, 255, 1, 0, 3, 4, {0xc5, 0xe0, 0x5f, 0xdc}},  // vmaxps xmm3, xmm3, xmm4
+    {Form::Three, 5, 5, 5, 255, 255, 1, 0, 6, 4, {0xc5, 0xc8, 0x5f, 0xed}},  // vmaxps xmm5, xmm6, xmm5
+    {Form::Three, 5, 7, 7, 255, 255, 1, 0, 7, 4, {0xc5, 0xc0, 0x5f, 0xff}},  // vmaxps xmm7, xmm7, xmm7
+    {Form::Three, 5, 9, 3, 255, 255, 1, 0, 2, 4, {0xc5, 0x68, 0x5f, 0xcb}},  // vmaxps xmm9, xmm2, xmm3
+    {Form::Three, 5, 4, 1, 255, 255, 1, 0, 10, 4, {0xc5, 0xa8, 0x5f, 0xe1}},  // vmaxps xmm4, xmm10, xmm1
+    {Form::Three, 5, 12, 14, 255, 255, 1, 0, 13, 5, {0xc4, 0x41, 0x10, 0x5f, 0xe6}},  // vmaxps xmm12, xmm13, xmm14
+    {Form::Three, 5, 8, 15, 255, 255, 1, 0, 8, 5, {0xc4, 0x41, 0x38, 0x5f, 0xc7}},  // vmaxps xmm8, xmm8, xmm15
+    {Form::Three, 5, 1, 9, 255, 255, 1, 0, 15, 5, {0xc4, 0xc1, 0x00, 0x5f, 0xc9}},  // vmaxps xmm1, xmm15, xmm9
+    {Form::Three, 5, 15, 11, 255, 255, 1, 0, 11, 5, {0xc4, 0x41, 0x20, 0x5f, 0xfb}},  // vmaxps xmm15, xmm11, xmm11
+    {Form::Three, 6, 0, 2, 255, 255, 1, 0, 1, 4, {0xc5, 0xf1, 0x58, 0xc2}},  // vaddpd xmm0, xmm1, xmm2
+    {Form::Three, 6, 3, 4, 255, 255, 1, 0, 3, 4, {0xc5, 0xe1, 0x58, 0xdc}},  // vaddpd xmm3, xmm3, xmm4
+    {Form::Three, 6, 5, 5, 255, 255, 1, 0, 6, 4, {0xc5, 0xc9, 0x58, 0xed}},  // vaddpd xmm5, xmm6, xmm5
+    {Form::Three, 6, 7, 7, 255, 255, 1, 0, 7, 4, {0xc5, 0xc1, 0x58, 0xff}},  // vaddpd xmm7, xmm7, xmm7
+    {Form::Three, 6, 9, 3, 255, 255, 1, 0, 2, 4, {0xc5, 0x69, 0x58, 0xcb}},  // vaddpd xmm9, xmm2, xmm3
+    {Form::Three, 6, 4, 1, 255, 255, 1, 0, 10, 4, {0xc5, 0xa9, 0x58, 0xe1}},  // vaddpd xmm4, xmm10, xmm1
+    {Form::Three, 6, 12, 14, 255, 255, 1, 0, 13, 5, {0xc4, 0x41, 0x11, 0x58, 0xe6}},  // vaddpd xmm12, xmm13, xmm14
+    {Form::Three, 6, 8, 15, 255, 255, 1, 0, 8, 5, {0xc4, 0x41, 0x39, 0x58, 0xc7}},  // vaddpd xmm8, xmm8, xmm15
+    {Form::Three, 6, 1, 9, 255, 255, 1, 0, 15, 5, {0xc4, 0xc1, 0x01, 0x58, 0xc9}},  // vaddpd xmm1, xmm15, xmm9
+    {Form::Three, 6, 15, 11, 255, 255, 1, 0, 11, 5, {0xc4, 0x41, 0x21, 0x58, 0xfb}},  // vaddpd xmm15, xmm11, xmm11
+    {Form::Three, 7, 0, 2, 255, 255, 1, 0, 1, 4, {0xc5, 0xf1, 0x5c, 0xc2}},  // vsubpd xmm0, xmm1, xmm2
+    {Form::Three, 7, 3, 4, 255, 255, 1, 0, 3, 4, {0xc5, 0xe1, 0x5c, 0xdc}},  // vsubpd xmm3, xmm3, xmm4
+    {Form::Three, 7, 5, 5, 255, 255, 1, 0, 6, 4, {0xc5, 0xc9, 0x5c, 0xed}},  // vsubpd xmm5, xmm6, xmm5
+    {Form::Three, 7, 7, 7, 255, 255, 1, 0, 7, 4, {0xc5, 0xc1, 0x5c, 0xff}},  // vsubpd xmm7, xmm7, xmm7
+    {Form::Three, 7, 9, 3, 255, 255, 1, 0, 2, 4, {0xc5, 0x69, 0x5c, 0xcb}},  // vsubpd xmm9, xmm2, xmm3
+    {Form::Three, 7, 4, 1, 255, 255, 1, 0, 10, 4, {0xc5, 0xa9, 0x5c, 0xe1}},  // vsubpd xmm4, xmm10, xmm1
+    {Form::Three, 7, 12, 14, 255, 255, 1, 0, 13, 5, {0xc4, 0x41, 0x11, 0x5c, 0xe6}},  // vsubpd xmm12, xmm13, xmm14
+    {Form::Three, 7, 8, 15, 255, 255, 1, 0, 8, 5, {0xc4, 0x41, 0x39, 0x5c, 0xc7}},  // vsubpd xmm8, xmm8, xmm15
+    {Form::Three, 7, 1, 9, 255, 255, 1, 0, 15, 5, {0xc4, 0xc1, 0x01, 0x5c, 0xc9}},  // vsubpd xmm1, xmm15, xmm9
+    {Form::Three, 7, 15, 11, 255, 255, 1, 0, 11, 5, {0xc4, 0x41, 0x21, 0x5c, 0xfb}},  // vsubpd xmm15, xmm11, xmm11
+    {Form::Three, 7, 2, 12, 255, 255, 1, 0, 1, 5, {0xc4, 0xc1, 0x71, 0x5c, 0xd4}},  // vsubpd xmm2, xmm1, xmm12
+    {Form::Three, 7, 11, 8, 255, 255, 1, 0, 4, 5, {0xc4, 0x41, 0x59, 0x5c, 0xd8}},  // vsubpd xmm11, xmm4, xmm8
+    {Form::Three, 8, 0, 2, 255, 255, 1, 0, 1, 4, {0xc5, 0xf1, 0x59, 0xc2}},  // vmulpd xmm0, xmm1, xmm2
+    {Form::Three, 8, 3, 4, 255, 255, 1, 0, 3, 4, {0xc5, 0xe1, 0x59, 0xdc}},  // vmulpd xmm3, xmm3, xmm4
+    {Form::Three, 8, 5, 5, 255, 255, 1, 0, 6, 4, {0xc5, 0xc9, 0x59, 0xed}},  // vmulpd xmm5, xmm6, xmm5
+    {Form::Three, 8, 7, 7, 255, 255, 1, 0, 7, 4, {0xc5, 0xc1, 0x59, 0xff}},  // vmulpd xmm7, xmm7, xmm7
+    {Form::Three, 8, 9, 3, 255, 255, 1, 0, 2, 4, {0xc5, 0x69, 0x59, 0xcb}},  // vmulpd xmm9, xmm2, xmm3
+    {Form::Three, 8, 4, 1, 255, 255, 1, 0, 10, 4, {0xc5, 0xa9, 0x59, 0xe1}},  // vmulpd xmm4, xmm10, xmm1
+    {Form::Three, 8, 12, 14, 255, 255, 1, 0, 13, 5, {0xc4, 0x41, 0x11, 0x59, 0xe6}},  // vmulpd xmm12, xmm13, xmm14
+    {Form::Three, 8, 8, 15, 255, 255, 1, 0, 8, 5, {0xc4, 0x41, 0x39, 0x59, 0xc7}},  // vmulpd xmm8, xmm8, xmm15
+    {Form::Three, 8, 1, 9, 255, 255, 1, 0, 15, 5, {0xc4, 0xc1, 0x01, 0x59, 0xc9}},  // vmulpd xmm1, xmm15, xmm9
+    {Form::Three, 8, 15, 11, 255, 255, 1, 0, 11, 5, {0xc4, 0x41, 0x21, 0x59, 0xfb}},  // vmulpd xmm15, xmm11, xmm11
+    {Form::Three, 9, 0, 2, 255, 255, 1, 0, 1, 4, {0xc5, 0xf1, 0x5e, 0xc2}},  // vdivpd xmm0, xmm1, xmm2
+    {Form::Three, 9, 3, 4, 255, 255, 1, 0, 3, 4, {0xc5, 0xe1, 0x5e, 0xdc}},  // vdivpd xmm3, xmm3, xmm4
+    {Form::Three, 9, 5, 5, 255, 255, 1, 0, 6, 4, {0xc5, 0xc9, 0x5e, 0xed}},  // vdivpd xmm5, xmm6, xmm5
+    {Form::Three, 9, 7, 7, 255, 255, 1, 0, 7, 4, {0xc5, 0xc1, 0x5e, 0xff}},  // vdivpd xmm7, xmm7, xmm7
+    {Form::Three, 9, 9, 3, 255, 255, 1, 0, 2, 4, {0xc5, 0x69, 0x5e, 0xcb}},  // vdivpd xmm9, xmm2, xmm3
+    {Form::Three, 9, 4, 1, 255, 255, 1, 0, 10, 4, {0xc5, 0xa9, 0x5e, 0xe1}},  // vdivpd xmm4, xmm10, xmm1
+    {Form::Three, 9, 12, 14, 255, 255, 1, 0, 13, 5, {0xc4, 0x41, 0x11, 0x5e, 0xe6}},  // vdivpd xmm12, xmm13, xmm14
+    {Form::Three, 9, 8, 15, 255, 255, 1, 0, 8, 5, {0xc4, 0x41, 0x39, 0x5e, 0xc7}},  // vdivpd xmm8, xmm8, xmm15
+    {Form::Three, 9, 1, 9, 255, 255, 1, 0, 15, 5, {0xc4, 0xc1, 0x01, 0x5e, 0xc9}},  // vdivpd xmm1, xmm15, xmm9
+    {Form::Three, 9, 15, 11, 255, 255, 1, 0, 11, 5, {0xc4, 0x41, 0x21, 0x5e, 0xfb}},  // vdivpd xmm15, xmm11, xmm11
+    {Form::Three, 9, 2, 12, 255, 255, 1, 0, 1, 5, {0xc4, 0xc1, 0x71, 0x5e, 0xd4}},  // vdivpd xmm2, xmm1, xmm12
+    {Form::Three, 9, 11, 8, 255, 255, 1, 0, 4, 5, {0xc4, 0x41, 0x59, 0x5e, 0xd8}},  // vdivpd xmm11, xmm4, xmm8
+    {Form::Three, 10, 0, 2, 255, 255, 1, 0, 1, 4, {0xc5, 0xf3, 0x58, 0xc2}},  // vaddsd xmm0, xmm1, xmm2
+    {Form::Three, 10, 3, 4, 255, 255, 1, 0, 3, 4, {0xc5, 0xe3, 0x58, 0xdc}},  // vaddsd xmm3, xmm3, xmm4
+    {Form::Three, 10, 5, 5, 255, 255, 1, 0, 6, 4, {0xc5, 0xcb, 0x58, 0xed}},  // vaddsd xmm5, xmm6, xmm5
+    {Form::Three, 10, 7, 7, 255, 255, 1, 0, 7, 4, {0xc5, 0xc3, 0x58, 0xff}},  // vaddsd xmm7, xmm7, xmm7
+    {Form::Three, 10, 9, 3, 255, 255, 1, 0, 2, 4, {0xc5, 0x6b, 0x58, 0xcb}},  // vaddsd xmm9, xmm2, xmm3
+    {Form::Three, 10, 4, 1, 255, 255, 1, 0, 10, 4, {0xc5, 0xab, 0x58, 0xe1}},  // vaddsd xmm4, xmm10, xmm1
+    {Form::Three, 10, 12, 14, 255, 255, 1, 0, 13, 5, {0xc4, 0x41, 0x13, 0x58, 0xe6}},  // vaddsd xmm12, xmm13, xmm14
+    {Form::Three, 10, 8, 15, 255, 255, 1, 0, 8, 5, {0xc4, 0x41, 0x3b, 0x58, 0xc7}},  // vaddsd xmm8, xmm8, xmm15
+    {Form::Three, 10, 1, 9, 255, 255, 1, 0, 15, 5, {0xc4, 0xc1, 0x03, 0x58, 0xc9}},  // vaddsd xmm1, xmm15, xmm9
+    {Form::Three, 10, 15, 11, 255, 255, 1, 0, 11, 5, {0xc4, 0x41, 0x23, 0x58, 0xfb}},  // vaddsd xmm15, xmm11, xmm11
+    {Form::Three, 11, 0, 2, 255, 255, 1, 0, 1, 4, {0xc5, 0xf3, 0x5c, 0xc2}},  // vsubsd xmm0, xmm1, xmm2
+    {Form::Three, 11, 3, 4, 255, 255, 1, 0, 3, 4, {0xc5, 0xe3, 0x5c, 0xdc}},  // vsubsd xmm3, xmm3, xmm4
+    {Form::Three, 11, 5, 5, 255, 255, 1, 0, 6, 4, {0xc5, 0xcb, 0x5c, 0xed}},  // vsubsd xmm5, xmm6, xmm5
+    {Form::Three, 11, 7, 7, 255, 255, 1, 0, 7, 4, {0xc5, 0xc3, 0x5c, 0xff}},  // vsubsd xmm7, xmm7, xmm7
+    {Form::Three, 11, 9, 3, 255, 255, 1, 0, 2, 4, {0xc5, 0x6b, 0x5c, 0xcb}},  // vsubsd xmm9, xmm2, xmm3
+    {Form::Three, 11, 4, 1, 255, 255, 1, 0, 10, 4, {0xc5, 0xab, 0x5c, 0xe1}},  // vsubsd xmm4, xmm10, xmm1
+    {Form::Three, 11, 12, 14, 255, 255, 1, 0, 13, 5, {0xc4, 0x41, 0x13, 0x5c, 0xe6}},  // vsubsd xmm12, xmm13, xmm14
+    {Form::Three, 11, 8, 15, 255, 255, 1, 0, 8, 5, {0xc4, 0x41, 0x3b, 0x5c, 0xc7}},  // vsubsd xmm8, xmm8, xmm15
+    {Form::Three, 11, 1, 9, 255, 255, 1, 0, 15, 5, {0xc4, 0xc1, 0x03, 0x5c, 0xc9}},  // vsubsd xmm1, xmm15, xmm9
+    {Form::Three, 11, 15, 11, 255, 255, 1, 0, 11, 5, {0xc4, 0x41, 0x23, 0x5c, 0xfb}},  // vsubsd xmm15, xmm11, xmm11
+    {Form::Three, 11, 2, 12, 255, 255, 1, 0, 1, 5, {0xc4, 0xc1, 0x73, 0x5c, 0xd4}},  // vsubsd xmm2, xmm1, xmm12
+    {Form::Three, 11, 11, 8, 255, 255, 1, 0, 4, 5, {0xc4, 0x41, 0x5b, 0x5c, 0xd8}},  // vsubsd xmm11, xmm4, xmm8
+    {Form::Three, 12, 0, 2, 255, 255, 1, 0, 1, 4, {0xc5, 0xf3, 0x59, 0xc2}},  // vmulsd xmm0, xmm1, xmm2
+    {Form::Three, 12, 3, 4, 255, 255, 1, 0, 3, 4, {0xc5, 0xe3, 0x59, 0xdc}},  // vmulsd xmm3, xmm3, xmm4
+    {Form::Three, 12, 5, 5, 255, 255, 1, 0, 6, 4, {0xc5, 0xcb, 0x59, 0xed}},  // vmulsd xmm5, xmm6, xmm5
+    {Form::Three, 12, 7, 7, 255, 255, 1, 0, 7, 4, {0xc5, 0xc3, 0x59, 0xff}},  // vmulsd xmm7, xmm7, xmm7
+    {Form::Three, 12, 9, 3, 255, 255, 1, 0, 2, 4, {0xc5, 0x6b, 0x59, 0xcb}},  // vmulsd xmm9, xmm2, xmm3
+    {Form::Three, 12, 4, 1, 255, 255, 1, 0, 10, 4, {0xc5, 0xab, 0x59, 0xe1}},  // vmulsd xmm4, xmm10, xmm1
+    {Form::Three, 12, 12, 14, 255, 255, 1, 0, 13, 5, {0xc4, 0x41, 0x13, 0x59, 0xe6}},  // vmulsd xmm12, xmm13, xmm14
+    {Form::Three, 12, 8, 15, 255, 255, 1, 0, 8, 5, {0xc4, 0x41, 0x3b, 0x59, 0xc7}},  // vmulsd xmm8, xmm8, xmm15
+    {Form::Three, 12, 1, 9, 255, 255, 1, 0, 15, 5, {0xc4, 0xc1, 0x03, 0x59, 0xc9}},  // vmulsd xmm1, xmm15, xmm9
+    {Form::Three, 12, 15, 11, 255, 255, 1, 0, 11, 5, {0xc4, 0x41, 0x23, 0x59, 0xfb}},  // vmulsd xmm15, xmm11, xmm11
+    {Form::Three, 13, 0, 2, 255, 255, 1, 0, 1, 4, {0xc5, 0xf3, 0x5e, 0xc2}},  // vdivsd xmm0, xmm1, xmm2
+    {Form::Three, 13, 3, 4, 255, 255, 1, 0, 3, 4, {0xc5, 0xe3, 0x5e, 0xdc}},  // vdivsd xmm3, xmm3, xmm4
+    {Form::Three, 13, 5, 5, 255, 255, 1, 0, 6, 4, {0xc5, 0xcb, 0x5e, 0xed}},  // vdivsd xmm5, xmm6, xmm5
+    {Form::Three, 13, 7, 7, 255, 255, 1, 0, 7, 4, {0xc5, 0xc3, 0x5e, 0xff}},  // vdivsd xmm7, xmm7, xmm7
+    {Form::Three, 13, 9, 3, 255, 255, 1, 0, 2, 4, {0xc5, 0x6b, 0x5e, 0xcb}},  // vdivsd xmm9, xmm2, xmm3
+    {Form::Three, 13, 4, 1, 255, 255, 1, 0, 10, 4, {0xc5, 0xab, 0x5e, 0xe1}},  // vdivsd xmm4, xmm10, xmm1
+    {Form::Three, 13, 12, 14, 255, 255, 1, 0, 13, 5, {0xc4, 0x41, 0x13, 0x5e, 0xe6}},  // vdivsd xmm12, xmm13, xmm14
+    {Form::Three, 13, 8, 15, 255, 255, 1, 0, 8, 5, {0xc4, 0x41, 0x3b, 0x5e, 0xc7}},  // vdivsd xmm8, xmm8, xmm15
+    {Form::Three, 13, 1, 9, 255, 255, 1, 0, 15, 5, {0xc4, 0xc1, 0x03, 0x5e, 0xc9}},  // vdivsd xmm1, xmm15, xmm9
+    {Form::Three, 13, 15, 11, 255, 255, 1, 0, 11, 5, {0xc4, 0x41, 0x23, 0x5e, 0xfb}},  // vdivsd xmm15, xmm11, xmm11
+    {Form::Three, 13, 2, 12, 255, 255, 1, 0, 1, 5, {0xc4, 0xc1, 0x73, 0x5e, 0xd4}},  // vdivsd xmm2, xmm1, xmm12
+    {Form::Three, 13, 11, 8, 255, 255, 1, 0, 4, 5, {0xc4, 0x41, 0x5b, 0x5e, 0xd8}},  // vdivsd xmm11, xmm4, xmm8
+    {Form::Three, 14, 0, 2, 255, 255, 1, 0, 1, 4, {0xc5, 0xf3, 0x5d, 0xc2}},  // vminsd xmm0, xmm1, xmm2
+    {Form::Three, 14, 3, 4, 255, 255, 1, 0, 3, 4, {0xc5, 0xe3, 0x5d, 0xdc}},  // vminsd xmm3, xmm3, xmm4
+    {Form::Three, 14, 5, 5, 255, 255, 1, 0, 6, 4, {0xc5, 0xcb, 0x5d, 0xed}},  // vminsd xmm5, xmm6, xmm5
+    {Form::Three, 14, 7, 7, 255, 255, 1, 0, 7, 4, {0xc5, 0xc3, 0x5d, 0xff}},  // vminsd xmm7, xmm7, xmm7
+    {Form::Three, 14, 9, 3, 255, 255, 1, 0, 2, 4, {0xc5, 0x6b, 0x5d, 0xcb}},  // vminsd xmm9, xmm2, xmm3
+    {Form::Three, 14, 4, 1, 255, 255, 1, 0, 10, 4, {0xc5, 0xab, 0x5d, 0xe1}},  // vminsd xmm4, xmm10, xmm1
+    {Form::Three, 14, 12, 14, 255, 255, 1, 0, 13, 5, {0xc4, 0x41, 0x13, 0x5d, 0xe6}},  // vminsd xmm12, xmm13, xmm14
+    {Form::Three, 14, 8, 15, 255, 255, 1, 0, 8, 5, {0xc4, 0x41, 0x3b, 0x5d, 0xc7}},  // vminsd xmm8, xmm8, xmm15
+    {Form::Three, 14, 1, 9, 255, 255, 1, 0, 15, 5, {0xc4, 0xc1, 0x03, 0x5d, 0xc9}},  // vminsd xmm1, xmm15, xmm9
+    {Form::Three, 14, 15, 11, 255, 255, 1, 0, 11, 5, {0xc4, 0x41, 0x23, 0x5d, 0xfb}},  // vminsd xmm15, xmm11, xmm11
+    {Form::Three, 15, 0, 2, 255, 255, 1, 0, 1, 4, {0xc5, 0xf3, 0x5f, 0xc2}},  // vmaxsd xmm0, xmm1, xmm2
+    {Form::Three, 15, 3, 4, 255, 255, 1, 0, 3, 4, {0xc5, 0xe3, 0x5f, 0xdc}},  // vmaxsd xmm3, xmm3, xmm4
+    {Form::Three, 15, 5, 5, 255, 255, 1, 0, 6, 4, {0xc5, 0xcb, 0x5f, 0xed}},  // vmaxsd xmm5, xmm6, xmm5
+    {Form::Three, 15, 7, 7, 255, 255, 1, 0, 7, 4, {0xc5, 0xc3, 0x5f, 0xff}},  // vmaxsd xmm7, xmm7, xmm7
+    {Form::Three, 15, 9, 3, 255, 255, 1, 0, 2, 4, {0xc5, 0x6b, 0x5f, 0xcb}},  // vmaxsd xmm9, xmm2, xmm3
+    {Form::Three, 15, 4, 1, 255, 255, 1, 0, 10, 4, {0xc5, 0xab, 0x5f, 0xe1}},  // vmaxsd xmm4, xmm10, xmm1
+    {Form::Three, 15, 12, 14, 255, 255, 1, 0, 13, 5, {0xc4, 0x41, 0x13, 0x5f, 0xe6}},  // vmaxsd xmm12, xmm13, xmm14
+    {Form::Three, 15, 8, 15, 255, 255, 1, 0, 8, 5, {0xc4, 0x41, 0x3b, 0x5f, 0xc7}},  // vmaxsd xmm8, xmm8, xmm15
+    {Form::Three, 15, 1, 9, 255, 255, 1, 0, 15, 5, {0xc4, 0xc1, 0x03, 0x5f, 0xc9}},  // vmaxsd xmm1, xmm15, xmm9
+    {Form::Three, 15, 15, 11, 255, 255, 1, 0, 11, 5, {0xc4, 0x41, 0x23, 0x5f, 0xfb}},  // vmaxsd xmm15, xmm11, xmm11
+    {Form::Three, 16, 0, 2, 255, 255, 1, 0, 1, 4, {0xc5, 0xf3, 0x51, 0xc2}},  // vsqrtsd xmm0, xmm1, xmm2
+    {Form::Three, 16, 3, 4, 255, 255, 1, 0, 3, 4, {0xc5, 0xe3, 0x51, 0xdc}},  // vsqrtsd xmm3, xmm3, xmm4
+    {Form::Three, 16, 5, 5, 255, 255, 1, 0, 6, 4, {0xc5, 0xcb, 0x51, 0xed}},  // vsqrtsd xmm5, xmm6, xmm5
+    {Form::Three, 16, 7, 7, 255, 255, 1, 0, 7, 4, {0xc5, 0xc3, 0x51, 0xff}},  // vsqrtsd xmm7, xmm7, xmm7
+    {Form::Three, 16, 9, 3, 255, 255, 1, 0, 2, 4, {0xc5, 0x6b, 0x51, 0xcb}},  // vsqrtsd xmm9, xmm2, xmm3
+    {Form::Three, 16, 4, 1, 255, 255, 1, 0, 10, 4, {0xc5, 0xab, 0x51, 0xe1}},  // vsqrtsd xmm4, xmm10, xmm1
+    {Form::Three, 16, 12, 14, 255, 255, 1, 0, 13, 5, {0xc4, 0x41, 0x13, 0x51, 0xe6}},  // vsqrtsd xmm12, xmm13, xmm14
+    {Form::Three, 16, 8, 15, 255, 255, 1, 0, 8, 5, {0xc4, 0x41, 0x3b, 0x51, 0xc7}},  // vsqrtsd xmm8, xmm8, xmm15
+    {Form::Three, 16, 1, 9, 255, 255, 1, 0, 15, 5, {0xc4, 0xc1, 0x03, 0x51, 0xc9}},  // vsqrtsd xmm1, xmm15, xmm9
+    {Form::Three, 16, 15, 11, 255, 255, 1, 0, 11, 5, {0xc4, 0x41, 0x23, 0x51, 0xfb}},  // vsqrtsd xmm15, xmm11, xmm11
+    {Form::Three, 16, 2, 12, 255, 255, 1, 0, 1, 5, {0xc4, 0xc1, 0x73, 0x51, 0xd4}},  // vsqrtsd xmm2, xmm1, xmm12
+    {Form::Three, 16, 11, 8, 255, 255, 1, 0, 4, 5, {0xc4, 0x41, 0x5b, 0x51, 0xd8}},  // vsqrtsd xmm11, xmm4, xmm8
+    {Form::Three, 17, 0, 2, 255, 255, 1, 0, 1, 4, {0xc5, 0xf0, 0x57, 0xc2}},  // vxorps xmm0, xmm1, xmm2
+    {Form::Three, 17, 3, 4, 255, 255, 1, 0, 3, 4, {0xc5, 0xe0, 0x57, 0xdc}},  // vxorps xmm3, xmm3, xmm4
+    {Form::Three, 17, 5, 5, 255, 255, 1, 0, 6, 4, {0xc5, 0xc8, 0x57, 0xed}},  // vxorps xmm5, xmm6, xmm5
+    {Form::Three, 17, 7, 7, 255, 255, 1, 0, 7, 4, {0xc5, 0xc0, 0x57, 0xff}},  // vxorps xmm7, xmm7, xmm7
+    {Form::Three, 17, 9, 3, 255, 255, 1, 0, 2, 4, {0xc5, 0x68, 0x57, 0xcb}},  // vxorps xmm9, xmm2, xmm3
+    {Form::Three, 17, 4, 1, 255, 255, 1, 0, 10, 4, {0xc5, 0xa8, 0x57, 0xe1}},  // vxorps xmm4, xmm10, xmm1
+    {Form::Three, 17, 12, 14, 255, 255, 1, 0, 13, 5, {0xc4, 0x41, 0x10, 0x57, 0xe6}},  // vxorps xmm12, xmm13, xmm14
+    {Form::Three, 17, 8, 15, 255, 255, 1, 0, 8, 5, {0xc4, 0x41, 0x38, 0x57, 0xc7}},  // vxorps xmm8, xmm8, xmm15
+    {Form::Three, 17, 1, 9, 255, 255, 1, 0, 15, 5, {0xc4, 0xc1, 0x00, 0x57, 0xc9}},  // vxorps xmm1, xmm15, xmm9
+    {Form::Three, 17, 15, 11, 255, 255, 1, 0, 11, 5, {0xc4, 0x41, 0x20, 0x57, 0xfb}},  // vxorps xmm15, xmm11, xmm11
+    {Form::Three, 18, 0, 2, 255, 255, 1, 0, 1, 4, {0xc5, 0xf1, 0x54, 0xc2}},  // vandpd xmm0, xmm1, xmm2
+    {Form::Three, 18, 3, 4, 255, 255, 1, 0, 3, 4, {0xc5, 0xe1, 0x54, 0xdc}},  // vandpd xmm3, xmm3, xmm4
+    {Form::Three, 18, 5, 5, 255, 255, 1, 0, 6, 4, {0xc5, 0xc9, 0x54, 0xed}},  // vandpd xmm5, xmm6, xmm5
+    {Form::Three, 18, 7, 7, 255, 255, 1, 0, 7, 4, {0xc5, 0xc1, 0x54, 0xff}},  // vandpd xmm7, xmm7, xmm7
+    {Form::Three, 18, 9, 3, 255, 255, 1, 0, 2, 4, {0xc5, 0x69, 0x54, 0xcb}},  // vandpd xmm9, xmm2, xmm3
+    {Form::Three, 18, 4, 1, 255, 255, 1, 0, 10, 4, {0xc5, 0xa9, 0x54, 0xe1}},  // vandpd xmm4, xmm10, xmm1
+    {Form::Three, 18, 12, 14, 255, 255, 1, 0, 13, 5, {0xc4, 0x41, 0x11, 0x54, 0xe6}},  // vandpd xmm12, xmm13, xmm14
+    {Form::Three, 18, 8, 15, 255, 255, 1, 0, 8, 5, {0xc4, 0x41, 0x39, 0x54, 0xc7}},  // vandpd xmm8, xmm8, xmm15
+    {Form::Three, 18, 1, 9, 255, 255, 1, 0, 15, 5, {0xc4, 0xc1, 0x01, 0x54, 0xc9}},  // vandpd xmm1, xmm15, xmm9
+    {Form::Three, 18, 15, 11, 255, 255, 1, 0, 11, 5, {0xc4, 0x41, 0x21, 0x54, 0xfb}},  // vandpd xmm15, xmm11, xmm11
+    {Form::Three, 19, 0, 2, 255, 255, 1, 0, 1, 4, {0xc5, 0xf0, 0x14, 0xc2}},  // vunpcklps xmm0, xmm1, xmm2
+    {Form::Three, 19, 3, 4, 255, 255, 1, 0, 3, 4, {0xc5, 0xe0, 0x14, 0xdc}},  // vunpcklps xmm3, xmm3, xmm4
+    {Form::Three, 19, 5, 5, 255, 255, 1, 0, 6, 4, {0xc5, 0xc8, 0x14, 0xed}},  // vunpcklps xmm5, xmm6, xmm5
+    {Form::Three, 19, 7, 7, 255, 255, 1, 0, 7, 4, {0xc5, 0xc0, 0x14, 0xff}},  // vunpcklps xmm7, xmm7, xmm7
+    {Form::Three, 19, 9, 3, 255, 255, 1, 0, 2, 4, {0xc5, 0x68, 0x14, 0xcb}},  // vunpcklps xmm9, xmm2, xmm3
+    {Form::Three, 19, 4, 1, 255, 255, 1, 0, 10, 4, {0xc5, 0xa8, 0x14, 0xe1}},  // vunpcklps xmm4, xmm10, xmm1
+    {Form::Three, 19, 12, 14, 255, 255, 1, 0, 13, 5, {0xc4, 0x41, 0x10, 0x14, 0xe6}},  // vunpcklps xmm12, xmm13, xmm14
+    {Form::Three, 19, 8, 15, 255, 255, 1, 0, 8, 5, {0xc4, 0x41, 0x38, 0x14, 0xc7}},  // vunpcklps xmm8, xmm8, xmm15
+    {Form::Three, 19, 1, 9, 255, 255, 1, 0, 15, 5, {0xc4, 0xc1, 0x00, 0x14, 0xc9}},  // vunpcklps xmm1, xmm15, xmm9
+    {Form::Three, 19, 15, 11, 255, 255, 1, 0, 11, 5, {0xc4, 0x41, 0x20, 0x14, 0xfb}},  // vunpcklps xmm15, xmm11, xmm11
+    {Form::Three, 19, 2, 12, 255, 255, 1, 0, 1, 5, {0xc4, 0xc1, 0x70, 0x14, 0xd4}},  // vunpcklps xmm2, xmm1, xmm12
+    {Form::Three, 19, 11, 8, 255, 255, 1, 0, 4, 5, {0xc4, 0x41, 0x58, 0x14, 0xd8}},  // vunpcklps xmm11, xmm4, xmm8
+    {Form::Three, 20, 0, 2, 255, 255, 1, 0, 1, 4, {0xc5, 0xf0, 0x15, 0xc2}},  // vunpckhps xmm0, xmm1, xmm2
+    {Form::Three, 20, 3, 4, 255, 255, 1, 0, 3, 4, {0xc5, 0xe0, 0x15, 0xdc}},  // vunpckhps xmm3, xmm3, xmm4
+    {Form::Three, 20, 5, 5, 255, 255, 1, 0, 6, 4, {0xc5, 0xc8, 0x15, 0xed}},  // vunpckhps xmm5, xmm6, xmm5
+    {Form::Three, 20, 7, 7, 255, 255, 1, 0, 7, 4, {0xc5, 0xc0, 0x15, 0xff}},  // vunpckhps xmm7, xmm7, xmm7
+    {Form::Three, 20, 9, 3, 255, 255, 1, 0, 2, 4, {0xc5, 0x68, 0x15, 0xcb}},  // vunpckhps xmm9, xmm2, xmm3
+    {Form::Three, 20, 4, 1, 255, 255, 1, 0, 10, 4, {0xc5, 0xa8, 0x15, 0xe1}},  // vunpckhps xmm4, xmm10, xmm1
+    {Form::Three, 20, 12, 14, 255, 255, 1, 0, 13, 5, {0xc4, 0x41, 0x10, 0x15, 0xe6}},  // vunpckhps xmm12, xmm13, xmm14
+    {Form::Three, 20, 8, 15, 255, 255, 1, 0, 8, 5, {0xc4, 0x41, 0x38, 0x15, 0xc7}},  // vunpckhps xmm8, xmm8, xmm15
+    {Form::Three, 20, 1, 9, 255, 255, 1, 0, 15, 5, {0xc4, 0xc1, 0x00, 0x15, 0xc9}},  // vunpckhps xmm1, xmm15, xmm9
+    {Form::Three, 20, 15, 11, 255, 255, 1, 0, 11, 5, {0xc4, 0x41, 0x20, 0x15, 0xfb}},  // vunpckhps xmm15, xmm11, xmm11
+    {Form::Three, 20, 2, 12, 255, 255, 1, 0, 1, 5, {0xc4, 0xc1, 0x70, 0x15, 0xd4}},  // vunpckhps xmm2, xmm1, xmm12
+    {Form::Three, 20, 11, 8, 255, 255, 1, 0, 4, 5, {0xc4, 0x41, 0x58, 0x15, 0xd8}},  // vunpckhps xmm11, xmm4, xmm8
+    {Form::Three, 21, 0, 2, 255, 255, 1, 0, 1, 4, {0xc5, 0xf1, 0x14, 0xc2}},  // vunpcklpd xmm0, xmm1, xmm2
+    {Form::Three, 21, 3, 4, 255, 255, 1, 0, 3, 4, {0xc5, 0xe1, 0x14, 0xdc}},  // vunpcklpd xmm3, xmm3, xmm4
+    {Form::Three, 21, 5, 5, 255, 255, 1, 0, 6, 4, {0xc5, 0xc9, 0x14, 0xed}},  // vunpcklpd xmm5, xmm6, xmm5
+    {Form::Three, 21, 7, 7, 255, 255, 1, 0, 7, 4, {0xc5, 0xc1, 0x14, 0xff}},  // vunpcklpd xmm7, xmm7, xmm7
+    {Form::Three, 21, 9, 3, 255, 255, 1, 0, 2, 4, {0xc5, 0x69, 0x14, 0xcb}},  // vunpcklpd xmm9, xmm2, xmm3
+    {Form::Three, 21, 4, 1, 255, 255, 1, 0, 10, 4, {0xc5, 0xa9, 0x14, 0xe1}},  // vunpcklpd xmm4, xmm10, xmm1
+    {Form::Three, 21, 12, 14, 255, 255, 1, 0, 13, 5, {0xc4, 0x41, 0x11, 0x14, 0xe6}},  // vunpcklpd xmm12, xmm13, xmm14
+    {Form::Three, 21, 8, 15, 255, 255, 1, 0, 8, 5, {0xc4, 0x41, 0x39, 0x14, 0xc7}},  // vunpcklpd xmm8, xmm8, xmm15
+    {Form::Three, 21, 1, 9, 255, 255, 1, 0, 15, 5, {0xc4, 0xc1, 0x01, 0x14, 0xc9}},  // vunpcklpd xmm1, xmm15, xmm9
+    {Form::Three, 21, 15, 11, 255, 255, 1, 0, 11, 5, {0xc4, 0x41, 0x21, 0x14, 0xfb}},  // vunpcklpd xmm15, xmm11, xmm11
+    {Form::Three, 21, 2, 12, 255, 255, 1, 0, 1, 5, {0xc4, 0xc1, 0x71, 0x14, 0xd4}},  // vunpcklpd xmm2, xmm1, xmm12
+    {Form::Three, 21, 11, 8, 255, 255, 1, 0, 4, 5, {0xc4, 0x41, 0x59, 0x14, 0xd8}},  // vunpcklpd xmm11, xmm4, xmm8
+    {Form::Three, 22, 0, 2, 255, 255, 1, 0, 1, 4, {0xc5, 0xf1, 0x15, 0xc2}},  // vunpckhpd xmm0, xmm1, xmm2
+    {Form::Three, 22, 3, 4, 255, 255, 1, 0, 3, 4, {0xc5, 0xe1, 0x15, 0xdc}},  // vunpckhpd xmm3, xmm3, xmm4
+    {Form::Three, 22, 5, 5, 255, 255, 1, 0, 6, 4, {0xc5, 0xc9, 0x15, 0xed}},  // vunpckhpd xmm5, xmm6, xmm5
+    {Form::Three, 22, 7, 7, 255, 255, 1, 0, 7, 4, {0xc5, 0xc1, 0x15, 0xff}},  // vunpckhpd xmm7, xmm7, xmm7
+    {Form::Three, 22, 9, 3, 255, 255, 1, 0, 2, 4, {0xc5, 0x69, 0x15, 0xcb}},  // vunpckhpd xmm9, xmm2, xmm3
+    {Form::Three, 22, 4, 1, 255, 255, 1, 0, 10, 4, {0xc5, 0xa9, 0x15, 0xe1}},  // vunpckhpd xmm4, xmm10, xmm1
+    {Form::Three, 22, 12, 14, 255, 255, 1, 0, 13, 5, {0xc4, 0x41, 0x11, 0x15, 0xe6}},  // vunpckhpd xmm12, xmm13, xmm14
+    {Form::Three, 22, 8, 15, 255, 255, 1, 0, 8, 5, {0xc4, 0x41, 0x39, 0x15, 0xc7}},  // vunpckhpd xmm8, xmm8, xmm15
+    {Form::Three, 22, 1, 9, 255, 255, 1, 0, 15, 5, {0xc4, 0xc1, 0x01, 0x15, 0xc9}},  // vunpckhpd xmm1, xmm15, xmm9
+    {Form::Three, 22, 15, 11, 255, 255, 1, 0, 11, 5, {0xc4, 0x41, 0x21, 0x15, 0xfb}},  // vunpckhpd xmm15, xmm11, xmm11
+    {Form::Three, 22, 2, 12, 255, 255, 1, 0, 1, 5, {0xc4, 0xc1, 0x71, 0x15, 0xd4}},  // vunpckhpd xmm2, xmm1, xmm12
+    {Form::Three, 22, 11, 8, 255, 255, 1, 0, 4, 5, {0xc4, 0x41, 0x59, 0x15, 0xd8}},  // vunpckhpd xmm11, xmm4, xmm8
+    {Form::Three, 23, 0, 2, 255, 255, 1, 0, 1, 4, {0xc5, 0xf0, 0x12, 0xc2}},  // vmovhlps xmm0, xmm1, xmm2
+    {Form::Three, 23, 3, 4, 255, 255, 1, 0, 3, 4, {0xc5, 0xe0, 0x12, 0xdc}},  // vmovhlps xmm3, xmm3, xmm4
+    {Form::Three, 23, 5, 5, 255, 255, 1, 0, 6, 4, {0xc5, 0xc8, 0x12, 0xed}},  // vmovhlps xmm5, xmm6, xmm5
+    {Form::Three, 23, 7, 7, 255, 255, 1, 0, 7, 4, {0xc5, 0xc0, 0x12, 0xff}},  // vmovhlps xmm7, xmm7, xmm7
+    {Form::Three, 23, 9, 3, 255, 255, 1, 0, 2, 4, {0xc5, 0x68, 0x12, 0xcb}},  // vmovhlps xmm9, xmm2, xmm3
+    {Form::Three, 23, 4, 1, 255, 255, 1, 0, 10, 4, {0xc5, 0xa8, 0x12, 0xe1}},  // vmovhlps xmm4, xmm10, xmm1
+    {Form::Three, 23, 12, 14, 255, 255, 1, 0, 13, 5, {0xc4, 0x41, 0x10, 0x12, 0xe6}},  // vmovhlps xmm12, xmm13, xmm14
+    {Form::Three, 23, 8, 15, 255, 255, 1, 0, 8, 5, {0xc4, 0x41, 0x38, 0x12, 0xc7}},  // vmovhlps xmm8, xmm8, xmm15
+    {Form::Three, 23, 1, 9, 255, 255, 1, 0, 15, 5, {0xc4, 0xc1, 0x00, 0x12, 0xc9}},  // vmovhlps xmm1, xmm15, xmm9
+    {Form::Three, 23, 15, 11, 255, 255, 1, 0, 11, 5, {0xc4, 0x41, 0x20, 0x12, 0xfb}},  // vmovhlps xmm15, xmm11, xmm11
+    {Form::Three, 23, 2, 12, 255, 255, 1, 0, 1, 5, {0xc4, 0xc1, 0x70, 0x12, 0xd4}},  // vmovhlps xmm2, xmm1, xmm12
+    {Form::Three, 23, 11, 8, 255, 255, 1, 0, 4, 5, {0xc4, 0x41, 0x58, 0x12, 0xd8}},  // vmovhlps xmm11, xmm4, xmm8
+    {Form::Three, 24, 0, 2, 255, 255, 1, 0, 1, 4, {0xc5, 0xf0, 0x16, 0xc2}},  // vmovlhps xmm0, xmm1, xmm2
+    {Form::Three, 24, 3, 4, 255, 255, 1, 0, 3, 4, {0xc5, 0xe0, 0x16, 0xdc}},  // vmovlhps xmm3, xmm3, xmm4
+    {Form::Three, 24, 5, 5, 255, 255, 1, 0, 6, 4, {0xc5, 0xc8, 0x16, 0xed}},  // vmovlhps xmm5, xmm6, xmm5
+    {Form::Three, 24, 7, 7, 255, 255, 1, 0, 7, 4, {0xc5, 0xc0, 0x16, 0xff}},  // vmovlhps xmm7, xmm7, xmm7
+    {Form::Three, 24, 9, 3, 255, 255, 1, 0, 2, 4, {0xc5, 0x68, 0x16, 0xcb}},  // vmovlhps xmm9, xmm2, xmm3
+    {Form::Three, 24, 4, 1, 255, 255, 1, 0, 10, 4, {0xc5, 0xa8, 0x16, 0xe1}},  // vmovlhps xmm4, xmm10, xmm1
+    {Form::Three, 24, 12, 14, 255, 255, 1, 0, 13, 5, {0xc4, 0x41, 0x10, 0x16, 0xe6}},  // vmovlhps xmm12, xmm13, xmm14
+    {Form::Three, 24, 8, 15, 255, 255, 1, 0, 8, 5, {0xc4, 0x41, 0x38, 0x16, 0xc7}},  // vmovlhps xmm8, xmm8, xmm15
+    {Form::Three, 24, 1, 9, 255, 255, 1, 0, 15, 5, {0xc4, 0xc1, 0x00, 0x16, 0xc9}},  // vmovlhps xmm1, xmm15, xmm9
+    {Form::Three, 24, 15, 11, 255, 255, 1, 0, 11, 5, {0xc4, 0x41, 0x20, 0x16, 0xfb}},  // vmovlhps xmm15, xmm11, xmm11
+    {Form::Three, 24, 2, 12, 255, 255, 1, 0, 1, 5, {0xc4, 0xc1, 0x70, 0x16, 0xd4}},  // vmovlhps xmm2, xmm1, xmm12
+    {Form::Three, 24, 11, 8, 255, 255, 1, 0, 4, 5, {0xc4, 0x41, 0x58, 0x16, 0xd8}},  // vmovlhps xmm11, xmm4, xmm8
+    {Form::Three, 25, 0, 2, 255, 255, 1, 0, 1, 4, {0xc5, 0xf1, 0x6c, 0xc2}},  // vpunpcklqdq xmm0, xmm1, xmm2
+    {Form::Three, 25, 3, 4, 255, 255, 1, 0, 3, 4, {0xc5, 0xe1, 0x6c, 0xdc}},  // vpunpcklqdq xmm3, xmm3, xmm4
+    {Form::Three, 25, 5, 5, 255, 255, 1, 0, 6, 4, {0xc5, 0xc9, 0x6c, 0xed}},  // vpunpcklqdq xmm5, xmm6, xmm5
+    {Form::Three, 25, 7, 7, 255, 255, 1, 0, 7, 4, {0xc5, 0xc1, 0x6c, 0xff}},  // vpunpcklqdq xmm7, xmm7, xmm7
+    {Form::Three, 25, 9, 3, 255, 255, 1, 0, 2, 4, {0xc5, 0x69, 0x6c, 0xcb}},  // vpunpcklqdq xmm9, xmm2, xmm3
+    {Form::Three, 25, 4, 1, 255, 255, 1, 0, 10, 4, {0xc5, 0xa9, 0x6c, 0xe1}},  // vpunpcklqdq xmm4, xmm10, xmm1
+    {Form::Three, 25, 12, 14, 255, 255, 1, 0, 13, 5, {0xc4, 0x41, 0x11, 0x6c, 0xe6}},  // vpunpcklqdq xmm12, xmm13, xmm14
+    {Form::Three, 25, 8, 15, 255, 255, 1, 0, 8, 5, {0xc4, 0x41, 0x39, 0x6c, 0xc7}},  // vpunpcklqdq xmm8, xmm8, xmm15
+    {Form::Three, 25, 1, 9, 255, 255, 1, 0, 15, 5, {0xc4, 0xc1, 0x01, 0x6c, 0xc9}},  // vpunpcklqdq xmm1, xmm15, xmm9
+    {Form::Three, 25, 15, 11, 255, 255, 1, 0, 11, 5, {0xc4, 0x41, 0x21, 0x6c, 0xfb}},  // vpunpcklqdq xmm15, xmm11, xmm11
+    {Form::Three, 25, 2, 12, 255, 255, 1, 0, 1, 5, {0xc4, 0xc1, 0x71, 0x6c, 0xd4}},  // vpunpcklqdq xmm2, xmm1, xmm12
+    {Form::Three, 25, 11, 8, 255, 255, 1, 0, 4, 5, {0xc4, 0x41, 0x59, 0x6c, 0xd8}},  // vpunpcklqdq xmm11, xmm4, xmm8
+    {Form::Three, 26, 0, 2, 255, 255, 1, 0, 1, 4, {0xc5, 0xf1, 0x62, 0xc2}},  // vpunpckldq xmm0, xmm1, xmm2
+    {Form::Three, 26, 3, 4, 255, 255, 1, 0, 3, 4, {0xc5, 0xe1, 0x62, 0xdc}},  // vpunpckldq xmm3, xmm3, xmm4
+    {Form::Three, 26, 5, 5, 255, 255, 1, 0, 6, 4, {0xc5, 0xc9, 0x62, 0xed}},  // vpunpckldq xmm5, xmm6, xmm5
+    {Form::Three, 26, 7, 7, 255, 255, 1, 0, 7, 4, {0xc5, 0xc1, 0x62, 0xff}},  // vpunpckldq xmm7, xmm7, xmm7
+    {Form::Three, 26, 9, 3, 255, 255, 1, 0, 2, 4, {0xc5, 0x69, 0x62, 0xcb}},  // vpunpckldq xmm9, xmm2, xmm3
+    {Form::Three, 26, 4, 1, 255, 255, 1, 0, 10, 4, {0xc5, 0xa9, 0x62, 0xe1}},  // vpunpckldq xmm4, xmm10, xmm1
+    {Form::Three, 26, 12, 14, 255, 255, 1, 0, 13, 5, {0xc4, 0x41, 0x11, 0x62, 0xe6}},  // vpunpckldq xmm12, xmm13, xmm14
+    {Form::Three, 26, 8, 15, 255, 255, 1, 0, 8, 5, {0xc4, 0x41, 0x39, 0x62, 0xc7}},  // vpunpckldq xmm8, xmm8, xmm15
+    {Form::Three, 26, 1, 9, 255, 255, 1, 0, 15, 5, {0xc4, 0xc1, 0x01, 0x62, 0xc9}},  // vpunpckldq xmm1, xmm15, xmm9
+    {Form::Three, 26, 15, 11, 255, 255, 1, 0, 11, 5, {0xc4, 0x41, 0x21, 0x62, 0xfb}},  // vpunpckldq xmm15, xmm11, xmm11
+    {Form::Three, 26, 2, 12, 255, 255, 1, 0, 1, 5, {0xc4, 0xc1, 0x71, 0x62, 0xd4}},  // vpunpckldq xmm2, xmm1, xmm12
+    {Form::Three, 26, 11, 8, 255, 255, 1, 0, 4, 5, {0xc4, 0x41, 0x59, 0x62, 0xd8}},  // vpunpckldq xmm11, xmm4, xmm8
+    {Form::Three, 27, 0, 2, 255, 255, 1, 0, 1, 4, {0xc5, 0xf1, 0x61, 0xc2}},  // vpunpcklwd xmm0, xmm1, xmm2
+    {Form::Three, 27, 3, 4, 255, 255, 1, 0, 3, 4, {0xc5, 0xe1, 0x61, 0xdc}},  // vpunpcklwd xmm3, xmm3, xmm4
+    {Form::Three, 27, 5, 5, 255, 255, 1, 0, 6, 4, {0xc5, 0xc9, 0x61, 0xed}},  // vpunpcklwd xmm5, xmm6, xmm5
+    {Form::Three, 27, 7, 7, 255, 255, 1, 0, 7, 4, {0xc5, 0xc1, 0x61, 0xff}},  // vpunpcklwd xmm7, xmm7, xmm7
+    {Form::Three, 27, 9, 3, 255, 255, 1, 0, 2, 4, {0xc5, 0x69, 0x61, 0xcb}},  // vpunpcklwd xmm9, xmm2, xmm3
+    {Form::Three, 27, 4, 1, 255, 255, 1, 0, 10, 4, {0xc5, 0xa9, 0x61, 0xe1}},  // vpunpcklwd xmm4, xmm10, xmm1
+    {Form::Three, 27, 12, 14, 255, 255, 1, 0, 13, 5, {0xc4, 0x41, 0x11, 0x61, 0xe6}},  // vpunpcklwd xmm12, xmm13, xmm14
+    {Form::Three, 27, 8, 15, 255, 255, 1, 0, 8, 5, {0xc4, 0x41, 0x39, 0x61, 0xc7}},  // vpunpcklwd xmm8, xmm8, xmm15
+    {Form::Three, 27, 1, 9, 255, 255, 1, 0, 15, 5, {0xc4, 0xc1, 0x01, 0x61, 0xc9}},  // vpunpcklwd xmm1, xmm15, xmm9
+    {Form::Three, 27, 15, 11, 255, 255, 1, 0, 11, 5, {0xc4, 0x41, 0x21, 0x61, 0xfb}},  // vpunpcklwd xmm15, xmm11, xmm11
+    {Form::Three, 27, 2, 12, 255, 255, 1, 0, 1, 5, {0xc4, 0xc1, 0x71, 0x61, 0xd4}},  // vpunpcklwd xmm2, xmm1, xmm12
+    {Form::Three, 27, 11, 8, 255, 255, 1, 0, 4, 5, {0xc4, 0x41, 0x59, 0x61, 0xd8}},  // vpunpcklwd xmm11, xmm4, xmm8
+    {Form::Three, 28, 0, 2, 255, 255, 1, 0, 1, 4, {0xc5, 0xf1, 0x60, 0xc2}},  // vpunpcklbw xmm0, xmm1, xmm2
+    {Form::Three, 28, 3, 4, 255, 255, 1, 0, 3, 4, {0xc5, 0xe1, 0x60, 0xdc}},  // vpunpcklbw xmm3, xmm3, xmm4
+    {Form::Three, 28, 5, 5, 255, 255, 1, 0, 6, 4, {0xc5, 0xc9, 0x60, 0xed}},  // vpunpcklbw xmm5, xmm6, xmm5
+    {Form::Three, 28, 7, 7, 255, 255, 1, 0, 7, 4, {0xc5, 0xc1, 0x60, 0xff}},  // vpunpcklbw xmm7, xmm7, xmm7
+    {Form::Three, 28, 9, 3, 255, 255, 1, 0, 2, 4, {0xc5, 0x69, 0x60, 0xcb}},  // vpunpcklbw xmm9, xmm2, xmm3
+    {Form::Three, 28, 4, 1, 255, 255, 1, 0, 10, 4, {0xc5, 0xa9, 0x60, 0xe1}},  // vpunpcklbw xmm4, xmm10, xmm1
+    {Form::Three, 28, 12, 14, 255, 255, 1, 0, 13, 5, {0xc4, 0x41, 0x11, 0x60, 0xe6}},  // vpunpcklbw xmm12, xmm13, xmm14
+    {Form::Three, 28, 8, 15, 255, 255, 1, 0, 8, 5, {0xc4, 0x41, 0x39, 0x60, 0xc7}},  // vpunpcklbw xmm8, xmm8, xmm15
+    {Form::Three, 28, 1, 9, 255, 255, 1, 0, 15, 5, {0xc4, 0xc1, 0x01, 0x60, 0xc9}},  // vpunpcklbw xmm1, xmm15, xmm9
+    {Form::Three, 28, 15, 11, 255, 255, 1, 0, 11, 5, {0xc4, 0x41, 0x21, 0x60, 0xfb}},  // vpunpcklbw xmm15, xmm11, xmm11
+    {Form::Three, 28, 2, 12, 255, 255, 1, 0, 1, 5, {0xc4, 0xc1, 0x71, 0x60, 0xd4}},  // vpunpcklbw xmm2, xmm1, xmm12
+    {Form::Three, 28, 11, 8, 255, 255, 1, 0, 4, 5, {0xc4, 0x41, 0x59, 0x60, 0xd8}},  // vpunpcklbw xmm11, xmm4, xmm8
+    {Form::Three, 29, 0, 2, 255, 255, 1, 0, 1, 4, {0xc5, 0xf1, 0x6b, 0xc2}},  // vpackssdw xmm0, xmm1, xmm2
+    {Form::Three, 29, 3, 4, 255, 255, 1, 0, 3, 4, {0xc5, 0xe1, 0x6b, 0xdc}},  // vpackssdw xmm3, xmm3, xmm4
+    {Form::Three, 29, 5, 5, 255, 255, 1, 0, 6, 4, {0xc5, 0xc9, 0x6b, 0xed}},  // vpackssdw xmm5, xmm6, xmm5
+    {Form::Three, 29, 7, 7, 255, 255, 1, 0, 7, 4, {0xc5, 0xc1, 0x6b, 0xff}},  // vpackssdw xmm7, xmm7, xmm7
+    {Form::Three, 29, 9, 3, 255, 255, 1, 0, 2, 4, {0xc5, 0x69, 0x6b, 0xcb}},  // vpackssdw xmm9, xmm2, xmm3
+    {Form::Three, 29, 4, 1, 255, 255, 1, 0, 10, 4, {0xc5, 0xa9, 0x6b, 0xe1}},  // vpackssdw xmm4, xmm10, xmm1
+    {Form::Three, 29, 12, 14, 255, 255, 1, 0, 13, 5, {0xc4, 0x41, 0x11, 0x6b, 0xe6}},  // vpackssdw xmm12, xmm13, xmm14
+    {Form::Three, 29, 8, 15, 255, 255, 1, 0, 8, 5, {0xc4, 0x41, 0x39, 0x6b, 0xc7}},  // vpackssdw xmm8, xmm8, xmm15
+    {Form::Three, 29, 1, 9, 255, 255, 1, 0, 15, 5, {0xc4, 0xc1, 0x01, 0x6b, 0xc9}},  // vpackssdw xmm1, xmm15, xmm9
+    {Form::Three, 29, 15, 11, 255, 255, 1, 0, 11, 5, {0xc4, 0x41, 0x21, 0x6b, 0xfb}},  // vpackssdw xmm15, xmm11, xmm11
+    {Form::Three, 29, 2, 12, 255, 255, 1, 0, 1, 5, {0xc4, 0xc1, 0x71, 0x6b, 0xd4}},  // vpackssdw xmm2, xmm1, xmm12
+    {Form::Three, 29, 11, 8, 255, 255, 1, 0, 4, 5, {0xc4, 0x41, 0x59, 0x6b, 0xd8}},  // vpackssdw xmm11, xmm4, xmm8
+    {Form::Three, 30, 0, 2, 255, 255, 1, 0, 1, 4, {0xc5, 0xf1, 0x63, 0xc2}},  // vpacksswb xmm0, xmm1, xmm2
+    {Form::Three, 30, 3, 4, 255, 255, 1, 0, 3, 4, {0xc5, 0xe1, 0x63, 0xdc}},  // vpacksswb xmm3, xmm3, xmm4
+    {Form::Three, 30, 5, 5, 255, 255, 1, 0, 6, 4, {0xc5, 0xc9, 0x63, 0xed}},  // vpacksswb xmm5, xmm6, xmm5
+    {Form::Three, 30, 7, 7, 255, 255, 1, 0, 7, 4, {0xc5, 0xc1, 0x63, 0xff}},  // vpacksswb xmm7, xmm7, xmm7
+    {Form::Three, 30, 9, 3, 255, 255, 1, 0, 2, 4, {0xc5, 0x69, 0x63, 0xcb}},  // vpacksswb xmm9, xmm2, xmm3
+    {Form::Three, 30, 4, 1, 255, 255, 1, 0, 10, 4, {0xc5, 0xa9, 0x63, 0xe1}},  // vpacksswb xmm4, xmm10, xmm1
+    {Form::Three, 30, 12, 14, 255, 255, 1, 0, 13, 5, {0xc4, 0x41, 0x11, 0x63, 0xe6}},  // vpacksswb xmm12, xmm13, xmm14
+    {Form::Three, 30, 8, 15, 255, 255, 1, 0, 8, 5, {0xc4, 0x41, 0x39, 0x63, 0xc7}},  // vpacksswb xmm8, xmm8, xmm15
+    {Form::Three, 30, 1, 9, 255, 255, 1, 0, 15, 5, {0xc4, 0xc1, 0x01, 0x63, 0xc9}},  // vpacksswb xmm1, xmm15, xmm9
+    {Form::Three, 30, 15, 11, 255, 255, 1, 0, 11, 5, {0xc4, 0x41, 0x21, 0x63, 0xfb}},  // vpacksswb xmm15, xmm11, xmm11
+    {Form::Three, 30, 2, 12, 255, 255, 1, 0, 1, 5, {0xc4, 0xc1, 0x71, 0x63, 0xd4}},  // vpacksswb xmm2, xmm1, xmm12
+    {Form::Three, 30, 11, 8, 255, 255, 1, 0, 4, 5, {0xc4, 0x41, 0x59, 0x63, 0xd8}},  // vpacksswb xmm11, xmm4, xmm8
+    {Form::Three, 31, 0, 2, 255, 255, 1, 0, 1, 4, {0xc5, 0xf1, 0x66, 0xc2}},  // vpcmpgtd xmm0, xmm1, xmm2
+    {Form::Three, 31, 3, 4, 255, 255, 1, 0, 3, 4, {0xc5, 0xe1, 0x66, 0xdc}},  // vpcmpgtd xmm3, xmm3, xmm4
+    {Form::Three, 31, 5, 5, 255, 255, 1, 0, 6, 4, {0xc5, 0xc9, 0x66, 0xed}},  // vpcmpgtd xmm5, xmm6, xmm5
+    {Form::Three, 31, 7, 7, 255, 255, 1, 0, 7, 4, {0xc5, 0xc1, 0x66, 0xff}},  // vpcmpgtd xmm7, xmm7, xmm7
+    {Form::Three, 31, 9, 3, 255, 255, 1, 0, 2, 4, {0xc5, 0x69, 0x66, 0xcb}},  // vpcmpgtd xmm9, xmm2, xmm3
+    {Form::Three, 31, 4, 1, 255, 255, 1, 0, 10, 4, {0xc5, 0xa9, 0x66, 0xe1}},  // vpcmpgtd xmm4, xmm10, xmm1
+    {Form::Three, 31, 12, 14, 255, 255, 1, 0, 13, 5, {0xc4, 0x41, 0x11, 0x66, 0xe6}},  // vpcmpgtd xmm12, xmm13, xmm14
+    {Form::Three, 31, 8, 15, 255, 255, 1, 0, 8, 5, {0xc4, 0x41, 0x39, 0x66, 0xc7}},  // vpcmpgtd xmm8, xmm8, xmm15
+    {Form::Three, 31, 1, 9, 255, 255, 1, 0, 15, 5, {0xc4, 0xc1, 0x01, 0x66, 0xc9}},  // vpcmpgtd xmm1, xmm15, xmm9
+    {Form::Three, 31, 15, 11, 255, 255, 1, 0, 11, 5, {0xc4, 0x41, 0x21, 0x66, 0xfb}},  // vpcmpgtd xmm15, xmm11, xmm11
+    {Form::Three, 31, 2, 12, 255, 255, 1, 0, 1, 5, {0xc4, 0xc1, 0x71, 0x66, 0xd4}},  // vpcmpgtd xmm2, xmm1, xmm12
+    {Form::Three, 31, 11, 8, 255, 255, 1, 0, 4, 5, {0xc4, 0x41, 0x59, 0x66, 0xd8}},  // vpcmpgtd xmm11, xmm4, xmm8
+    {Form::Three, 32, 0, 2, 255, 255, 1, 0, 1, 4, {0xc5, 0xf1, 0xdb, 0xc2}},  // vpand xmm0, xmm1, xmm2
+    {Form::Three, 32, 3, 4, 255, 255, 1, 0, 3, 4, {0xc5, 0xe1, 0xdb, 0xdc}},  // vpand xmm3, xmm3, xmm4
+    {Form::Three, 32, 5, 5, 255, 255, 1, 0, 6, 4, {0xc5, 0xc9, 0xdb, 0xed}},  // vpand xmm5, xmm6, xmm5
+    {Form::Three, 32, 7, 7, 255, 255, 1, 0, 7, 4, {0xc5, 0xc1, 0xdb, 0xff}},  // vpand xmm7, xmm7, xmm7
+    {Form::Three, 32, 9, 3, 255, 255, 1, 0, 2, 4, {0xc5, 0x69, 0xdb, 0xcb}},  // vpand xmm9, xmm2, xmm3
+    {Form::Three, 32, 4, 1, 255, 255, 1, 0, 10, 4, {0xc5, 0xa9, 0xdb, 0xe1}},  // vpand xmm4, xmm10, xmm1
+    {Form::Three, 32, 12, 14, 255, 255, 1, 0, 13, 5, {0xc4, 0x41, 0x11, 0xdb, 0xe6}},  // vpand xmm12, xmm13, xmm14
+    {Form::Three, 32, 8, 15, 255, 255, 1, 0, 8, 5, {0xc4, 0x41, 0x39, 0xdb, 0xc7}},  // vpand xmm8, xmm8, xmm15
+    {Form::Three, 32, 1, 9, 255, 255, 1, 0, 15, 5, {0xc4, 0xc1, 0x01, 0xdb, 0xc9}},  // vpand xmm1, xmm15, xmm9
+    {Form::Three, 32, 15, 11, 255, 255, 1, 0, 11, 5, {0xc4, 0x41, 0x21, 0xdb, 0xfb}},  // vpand xmm15, xmm11, xmm11
+    {Form::Three, 33, 0, 2, 255, 255, 1, 0, 1, 4, {0xc5, 0xf1, 0xdf, 0xc2}},  // vpandn xmm0, xmm1, xmm2
+    {Form::Three, 33, 3, 4, 255, 255, 1, 0, 3, 4, {0xc5, 0xe1, 0xdf, 0xdc}},  // vpandn xmm3, xmm3, xmm4
+    {Form::Three, 33, 5, 5, 255, 255, 1, 0, 6, 4, {0xc5, 0xc9, 0xdf, 0xed}},  // vpandn xmm5, xmm6, xmm5
+    {Form::Three, 33, 7, 7, 255, 255, 1, 0, 7, 4, {0xc5, 0xc1, 0xdf, 0xff}},  // vpandn xmm7, xmm7, xmm7
+    {Form::Three, 33, 9, 3, 255, 255, 1, 0, 2, 4, {0xc5, 0x69, 0xdf, 0xcb}},  // vpandn xmm9, xmm2, xmm3
+    {Form::Three, 33, 4, 1, 255, 255, 1, 0, 10, 4, {0xc5, 0xa9, 0xdf, 0xe1}},  // vpandn xmm4, xmm10, xmm1
+    {Form::Three, 33, 12, 14, 255, 255, 1, 0, 13, 5, {0xc4, 0x41, 0x11, 0xdf, 0xe6}},  // vpandn xmm12, xmm13, xmm14
+    {Form::Three, 33, 8, 15, 255, 255, 1, 0, 8, 5, {0xc4, 0x41, 0x39, 0xdf, 0xc7}},  // vpandn xmm8, xmm8, xmm15
+    {Form::Three, 33, 1, 9, 255, 255, 1, 0, 15, 5, {0xc4, 0xc1, 0x01, 0xdf, 0xc9}},  // vpandn xmm1, xmm15, xmm9
+    {Form::Three, 33, 15, 11, 255, 255, 1, 0, 11, 5, {0xc4, 0x41, 0x21, 0xdf, 0xfb}},  // vpandn xmm15, xmm11, xmm11
+    {Form::Three, 33, 2, 12, 255, 255, 1, 0, 1, 5, {0xc4, 0xc1, 0x71, 0xdf, 0xd4}},  // vpandn xmm2, xmm1, xmm12
+    {Form::Three, 33, 11, 8, 255, 255, 1, 0, 4, 5, {0xc4, 0x41, 0x59, 0xdf, 0xd8}},  // vpandn xmm11, xmm4, xmm8
+    {Form::Three, 34, 0, 2, 255, 255, 1, 0, 1, 4, {0xc5, 0xf1, 0xeb, 0xc2}},  // vpor xmm0, xmm1, xmm2
+    {Form::Three, 34, 3, 4, 255, 255, 1, 0, 3, 4, {0xc5, 0xe1, 0xeb, 0xdc}},  // vpor xmm3, xmm3, xmm4
+    {Form::Three, 34, 5, 5, 255, 255, 1, 0, 6, 4, {0xc5, 0xc9, 0xeb, 0xed}},  // vpor xmm5, xmm6, xmm5
+    {Form::Three, 34, 7, 7, 255, 255, 1, 0, 7, 4, {0xc5, 0xc1, 0xeb, 0xff}},  // vpor xmm7, xmm7, xmm7
+    {Form::Three, 34, 9, 3, 255, 255, 1, 0, 2, 4, {0xc5, 0x69, 0xeb, 0xcb}},  // vpor xmm9, xmm2, xmm3
+    {Form::Three, 34, 4, 1, 255, 255, 1, 0, 10, 4, {0xc5, 0xa9, 0xeb, 0xe1}},  // vpor xmm4, xmm10, xmm1
+    {Form::Three, 34, 12, 14, 255, 255, 1, 0, 13, 5, {0xc4, 0x41, 0x11, 0xeb, 0xe6}},  // vpor xmm12, xmm13, xmm14
+    {Form::Three, 34, 8, 15, 255, 255, 1, 0, 8, 5, {0xc4, 0x41, 0x39, 0xeb, 0xc7}},  // vpor xmm8, xmm8, xmm15
+    {Form::Three, 34, 1, 9, 255, 255, 1, 0, 15, 5, {0xc4, 0xc1, 0x01, 0xeb, 0xc9}},  // vpor xmm1, xmm15, xmm9
+    {Form::Three, 34, 15, 11, 255, 255, 1, 0, 11, 5, {0xc4, 0x41, 0x21, 0xeb, 0xfb}},  // vpor xmm15, xmm11, xmm11
+    {Form::Three, 35, 0, 2, 255, 255, 1, 0, 1, 4, {0xc5, 0xf3, 0x10, 0xc2}},  // vmovsd xmm0, xmm1, xmm2
+    {Form::Three, 35, 3, 4, 255, 255, 1, 0, 3, 4, {0xc5, 0xe3, 0x10, 0xdc}},  // vmovsd xmm3, xmm3, xmm4
+    {Form::Three, 35, 5, 5, 255, 255, 1, 0, 6, 4, {0xc5, 0xcb, 0x10, 0xed}},  // vmovsd xmm5, xmm6, xmm5
+    {Form::Three, 35, 7, 7, 255, 255, 1, 0, 7, 4, {0xc5, 0xc3, 0x10, 0xff}},  // vmovsd xmm7, xmm7, xmm7
+    {Form::Three, 35, 9, 3, 255, 255, 1, 0, 2, 4, {0xc5, 0x6b, 0x10, 0xcb}},  // vmovsd xmm9, xmm2, xmm3
+    {Form::Three, 35, 4, 1, 255, 255, 1, 0, 10, 4, {0xc5, 0xab, 0x10, 0xe1}},  // vmovsd xmm4, xmm10, xmm1
+    {Form::Three, 35, 12, 14, 255, 255, 1, 0, 13, 5, {0xc4, 0x41, 0x13, 0x10, 0xe6}},  // vmovsd xmm12, xmm13, xmm14
+    {Form::Three, 35, 8, 15, 255, 255, 1, 0, 8, 5, {0xc4, 0x41, 0x3b, 0x10, 0xc7}},  // vmovsd xmm8, xmm8, xmm15
+    {Form::Three, 35, 15, 11, 255, 255, 1, 0, 11, 5, {0xc4, 0x41, 0x23, 0x10, 0xfb}},  // vmovsd xmm15, xmm11, xmm11
+    {Form::Three, 35, 11, 8, 255, 255, 1, 0, 4, 5, {0xc4, 0x41, 0x5b, 0x10, 0xd8}},  // vmovsd xmm11, xmm4, xmm8
+    {Form::Three, 36, 0, 2, 255, 255, 1, 0, 1, 5, {0xc5, 0xf0, 0xc6, 0xc2, 0x01}},  // vshufps xmm0, xmm1, xmm2, 1
+    {Form::Three, 36, 3, 4, 255, 255, 1, 0, 3, 5, {0xc5, 0xe0, 0xc6, 0xdc, 0x01}},  // vshufps xmm3, xmm3, xmm4, 1
+    {Form::Three, 36, 5, 5, 255, 255, 1, 0, 6, 5, {0xc5, 0xc8, 0xc6, 0xed, 0x01}},  // vshufps xmm5, xmm6, xmm5, 1
+    {Form::Three, 36, 7, 7, 255, 255, 1, 0, 7, 5, {0xc5, 0xc0, 0xc6, 0xff, 0x01}},  // vshufps xmm7, xmm7, xmm7, 1
+    {Form::Three, 36, 9, 3, 255, 255, 1, 0, 2, 5, {0xc5, 0x68, 0xc6, 0xcb, 0x01}},  // vshufps xmm9, xmm2, xmm3, 1
+    {Form::Three, 36, 4, 1, 255, 255, 1, 0, 10, 5, {0xc5, 0xa8, 0xc6, 0xe1, 0x01}},  // vshufps xmm4, xmm10, xmm1, 1
+    {Form::Three, 36, 12, 14, 255, 255, 1, 0, 13, 6, {0xc4, 0x41, 0x10, 0xc6, 0xe6, 0x01}},  // vshufps xmm12, xmm13, xmm14, 1
+    {Form::Three, 36, 8, 15, 255, 255, 1, 0, 8, 6, {0xc4, 0x41, 0x38, 0xc6, 0xc7, 0x01}},  // vshufps xmm8, xmm8, xmm15, 1
+    {Form::Three, 36, 1, 9, 255, 255, 1, 0, 15, 6, {0xc4, 0xc1, 0x00, 0xc6, 0xc9, 0x01}},  // vshufps xmm1, xmm15, xmm9, 1
+    {Form::Three, 36, 15, 11, 255, 255, 1, 0, 11, 6, {0xc4, 0x41, 0x20, 0xc6, 0xfb, 0x01}},  // vshufps xmm15, xmm11, xmm11, 1
+    {Form::Three, 36, 2, 12, 255, 255, 1, 0, 1, 6, {0xc4, 0xc1, 0x70, 0xc6, 0xd4, 0x01}},  // vshufps xmm2, xmm1, xmm12, 1
+    {Form::Three, 36, 11, 8, 255, 255, 1, 0, 4, 6, {0xc4, 0x41, 0x58, 0xc6, 0xd8, 0x01}},  // vshufps xmm11, xmm4, xmm8, 1
+    {Form::Three, 37, 0, 2, 255, 255, 1, 0, 1, 5, {0xc5, 0xf1, 0xc6, 0xc2, 0x01}},  // vshufpd xmm0, xmm1, xmm2, 1
+    {Form::Three, 37, 3, 4, 255, 255, 1, 0, 3, 5, {0xc5, 0xe1, 0xc6, 0xdc, 0x01}},  // vshufpd xmm3, xmm3, xmm4, 1
+    {Form::Three, 37, 5, 5, 255, 255, 1, 0, 6, 5, {0xc5, 0xc9, 0xc6, 0xed, 0x01}},  // vshufpd xmm5, xmm6, xmm5, 1
+    {Form::Three, 37, 7, 7, 255, 255, 1, 0, 7, 5, {0xc5, 0xc1, 0xc6, 0xff, 0x01}},  // vshufpd xmm7, xmm7, xmm7, 1
+    {Form::Three, 37, 9, 3, 255, 255, 1, 0, 2, 5, {0xc5, 0x69, 0xc6, 0xcb, 0x01}},  // vshufpd xmm9, xmm2, xmm3, 1
+    {Form::Three, 37, 4, 1, 255, 255, 1, 0, 10, 5, {0xc5, 0xa9, 0xc6, 0xe1, 0x01}},  // vshufpd xmm4, xmm10, xmm1, 1
+    {Form::Three, 37, 12, 14, 255, 255, 1, 0, 13, 6, {0xc4, 0x41, 0x11, 0xc6, 0xe6, 0x01}},  // vshufpd xmm12, xmm13, xmm14, 1
+    {Form::Three, 37, 8, 15, 255, 255, 1, 0, 8, 6, {0xc4, 0x41, 0x39, 0xc6, 0xc7, 0x01}},  // vshufpd xmm8, xmm8, xmm15, 1
+    {Form::Three, 37, 1, 9, 255, 255, 1, 0, 15, 6, {0xc4, 0xc1, 0x01, 0xc6, 0xc9, 0x01}},  // vshufpd xmm1, xmm15, xmm9, 1
+    {Form::Three, 37, 15, 11, 255, 255, 1, 0, 11, 6, {0xc4, 0x41, 0x21, 0xc6, 0xfb, 0x01}},  // vshufpd xmm15, xmm11, xmm11, 1
+    {Form::Three, 37, 2, 12, 255, 255, 1, 0, 1, 6, {0xc4, 0xc1, 0x71, 0xc6, 0xd4, 0x01}},  // vshufpd xmm2, xmm1, xmm12, 1
+    {Form::Three, 37, 11, 8, 255, 255, 1, 0, 4, 6, {0xc4, 0x41, 0x59, 0xc6, 0xd8, 0x01}},  // vshufpd xmm11, xmm4, xmm8, 1
+    {Form::Three, 38, 0, 2, 255, 255, 1, 0, 1, 5, {0xc5, 0xf0, 0xc2, 0xc2, 0x01}},  // vcmpps xmm0, xmm1, xmm2, 1
+    {Form::Three, 38, 3, 4, 255, 255, 1, 0, 3, 5, {0xc5, 0xe0, 0xc2, 0xdc, 0x01}},  // vcmpps xmm3, xmm3, xmm4, 1
+    {Form::Three, 38, 5, 5, 255, 255, 1, 0, 6, 5, {0xc5, 0xc8, 0xc2, 0xed, 0x01}},  // vcmpps xmm5, xmm6, xmm5, 1
+    {Form::Three, 38, 7, 7, 255, 255, 1, 0, 7, 5, {0xc5, 0xc0, 0xc2, 0xff, 0x01}},  // vcmpps xmm7, xmm7, xmm7, 1
+    {Form::Three, 38, 9, 3, 255, 255, 1, 0, 2, 5, {0xc5, 0x68, 0xc2, 0xcb, 0x01}},  // vcmpps xmm9, xmm2, xmm3, 1
+    {Form::Three, 38, 4, 1, 255, 255, 1, 0, 10, 5, {0xc5, 0xa8, 0xc2, 0xe1, 0x01}},  // vcmpps xmm4, xmm10, xmm1, 1
+    {Form::Three, 38, 12, 14, 255, 255, 1, 0, 13, 6, {0xc4, 0x41, 0x10, 0xc2, 0xe6, 0x01}},  // vcmpps xmm12, xmm13, xmm14, 1
+    {Form::Three, 38, 8, 15, 255, 255, 1, 0, 8, 6, {0xc4, 0x41, 0x38, 0xc2, 0xc7, 0x01}},  // vcmpps xmm8, xmm8, xmm15, 1
+    {Form::Three, 38, 1, 9, 255, 255, 1, 0, 15, 6, {0xc4, 0xc1, 0x00, 0xc2, 0xc9, 0x01}},  // vcmpps xmm1, xmm15, xmm9, 1
+    {Form::Three, 38, 15, 11, 255, 255, 1, 0, 11, 6, {0xc4, 0x41, 0x20, 0xc2, 0xfb, 0x01}},  // vcmpps xmm15, xmm11, xmm11, 1
+    {Form::Three, 38, 2, 12, 255, 255, 1, 0, 1, 6, {0xc4, 0xc1, 0x70, 0xc2, 0xd4, 0x01}},  // vcmpps xmm2, xmm1, xmm12, 1
+    {Form::Three, 38, 11, 8, 255, 255, 1, 0, 4, 6, {0xc4, 0x41, 0x58, 0xc2, 0xd8, 0x01}},  // vcmpps xmm11, xmm4, xmm8, 1
+    {Form::Three, 39, 0, 2, 255, 255, 1, 0, 1, 5, {0xc5, 0xf1, 0xc2, 0xc2, 0x01}},  // vcmppd xmm0, xmm1, xmm2, 1
+    {Form::Three, 39, 3, 4, 255, 255, 1, 0, 3, 5, {0xc5, 0xe1, 0xc2, 0xdc, 0x01}},  // vcmppd xmm3, xmm3, xmm4, 1
+    {Form::Three, 39, 5, 5, 255, 255, 1, 0, 6, 5, {0xc5, 0xc9, 0xc2, 0xed, 0x01}},  // vcmppd xmm5, xmm6, xmm5, 1
+    {Form::Three, 39, 7, 7, 255, 255, 1, 0, 7, 5, {0xc5, 0xc1, 0xc2, 0xff, 0x01}},  // vcmppd xmm7, xmm7, xmm7, 1
+    {Form::Three, 39, 9, 3, 255, 255, 1, 0, 2, 5, {0xc5, 0x69, 0xc2, 0xcb, 0x01}},  // vcmppd xmm9, xmm2, xmm3, 1
+    {Form::Three, 39, 4, 1, 255, 255, 1, 0, 10, 5, {0xc5, 0xa9, 0xc2, 0xe1, 0x01}},  // vcmppd xmm4, xmm10, xmm1, 1
+    {Form::Three, 39, 12, 14, 255, 255, 1, 0, 13, 6, {0xc4, 0x41, 0x11, 0xc2, 0xe6, 0x01}},  // vcmppd xmm12, xmm13, xmm14, 1
+    {Form::Three, 39, 8, 15, 255, 255, 1, 0, 8, 6, {0xc4, 0x41, 0x39, 0xc2, 0xc7, 0x01}},  // vcmppd xmm8, xmm8, xmm15, 1
+    {Form::Three, 39, 1, 9, 255, 255, 1, 0, 15, 6, {0xc4, 0xc1, 0x01, 0xc2, 0xc9, 0x01}},  // vcmppd xmm1, xmm15, xmm9, 1
+    {Form::Three, 39, 15, 11, 255, 255, 1, 0, 11, 6, {0xc4, 0x41, 0x21, 0xc2, 0xfb, 0x01}},  // vcmppd xmm15, xmm11, xmm11, 1
+    {Form::Three, 39, 2, 12, 255, 255, 1, 0, 1, 6, {0xc4, 0xc1, 0x71, 0xc2, 0xd4, 0x01}},  // vcmppd xmm2, xmm1, xmm12, 1
+    {Form::Three, 39, 11, 8, 255, 255, 1, 0, 4, 6, {0xc4, 0x41, 0x59, 0xc2, 0xd8, 0x01}},  // vcmppd xmm11, xmm4, xmm8, 1
+    {Form::Three, 40, 0, 2, 255, 255, 1, 0, 1, 5, {0xc5, 0xf3, 0xc2, 0xc2, 0x01}},  // vcmpsd xmm0, xmm1, xmm2, 1
+    {Form::Three, 40, 3, 4, 255, 255, 1, 0, 3, 5, {0xc5, 0xe3, 0xc2, 0xdc, 0x01}},  // vcmpsd xmm3, xmm3, xmm4, 1
+    {Form::Three, 40, 5, 5, 255, 255, 1, 0, 6, 5, {0xc5, 0xcb, 0xc2, 0xed, 0x01}},  // vcmpsd xmm5, xmm6, xmm5, 1
+    {Form::Three, 40, 7, 7, 255, 255, 1, 0, 7, 5, {0xc5, 0xc3, 0xc2, 0xff, 0x01}},  // vcmpsd xmm7, xmm7, xmm7, 1
+    {Form::Three, 40, 9, 3, 255, 255, 1, 0, 2, 5, {0xc5, 0x6b, 0xc2, 0xcb, 0x01}},  // vcmpsd xmm9, xmm2, xmm3, 1
+    {Form::Three, 40, 4, 1, 255, 255, 1, 0, 10, 5, {0xc5, 0xab, 0xc2, 0xe1, 0x01}},  // vcmpsd xmm4, xmm10, xmm1, 1
+    {Form::Three, 40, 12, 14, 255, 255, 1, 0, 13, 6, {0xc4, 0x41, 0x13, 0xc2, 0xe6, 0x01}},  // vcmpsd xmm12, xmm13, xmm14, 1
+    {Form::Three, 40, 8, 15, 255, 255, 1, 0, 8, 6, {0xc4, 0x41, 0x3b, 0xc2, 0xc7, 0x01}},  // vcmpsd xmm8, xmm8, xmm15, 1
+    {Form::Three, 40, 1, 9, 255, 255, 1, 0, 15, 6, {0xc4, 0xc1, 0x03, 0xc2, 0xc9, 0x01}},  // vcmpsd xmm1, xmm15, xmm9, 1
+    {Form::Three, 40, 15, 11, 255, 255, 1, 0, 11, 6, {0xc4, 0x41, 0x23, 0xc2, 0xfb, 0x01}},  // vcmpsd xmm15, xmm11, xmm11, 1
+    {Form::Three, 40, 2, 12, 255, 255, 1, 0, 1, 6, {0xc4, 0xc1, 0x73, 0xc2, 0xd4, 0x01}},  // vcmpsd xmm2, xmm1, xmm12, 1
+    {Form::Three, 40, 11, 8, 255, 255, 1, 0, 4, 6, {0xc4, 0x41, 0x5b, 0xc2, 0xd8, 0x01}},  // vcmpsd xmm11, xmm4, xmm8, 1
+    {Form::ThreeLoad, 0, 0, 0, 3, 255, 1, 8, 0, 5, {0xc5, 0xfb, 0x58, 0x43, 0x08}},  // vaddsd xmm0, xmm0, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 0, 1, 0, 3, 255, 1, 8, 0, 5, {0xc5, 0xfb, 0x58, 0x4b, 0x08}},  // vaddsd xmm1, xmm0, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 0, 2, 0, 3, 255, 1, 8, 0, 5, {0xc5, 0xfb, 0x58, 0x53, 0x08}},  // vaddsd xmm2, xmm0, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 0, 3, 0, 3, 255, 1, 8, 0, 5, {0xc5, 0xfb, 0x58, 0x5b, 0x08}},  // vaddsd xmm3, xmm0, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 0, 4, 0, 3, 255, 1, 8, 0, 5, {0xc5, 0xfb, 0x58, 0x63, 0x08}},  // vaddsd xmm4, xmm0, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 0, 5, 0, 3, 255, 1, 8, 0, 5, {0xc5, 0xfb, 0x58, 0x6b, 0x08}},  // vaddsd xmm5, xmm0, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 0, 6, 0, 3, 255, 1, 8, 0, 5, {0xc5, 0xfb, 0x58, 0x73, 0x08}},  // vaddsd xmm6, xmm0, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 0, 7, 0, 3, 255, 1, 8, 0, 5, {0xc5, 0xfb, 0x58, 0x7b, 0x08}},  // vaddsd xmm7, xmm0, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 0, 8, 0, 3, 255, 1, 8, 0, 5, {0xc5, 0x7b, 0x58, 0x43, 0x08}},  // vaddsd xmm8, xmm0, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 0, 9, 0, 3, 255, 1, 8, 0, 5, {0xc5, 0x7b, 0x58, 0x4b, 0x08}},  // vaddsd xmm9, xmm0, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 0, 10, 0, 3, 255, 1, 8, 0, 5, {0xc5, 0x7b, 0x58, 0x53, 0x08}},  // vaddsd xmm10, xmm0, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 0, 11, 0, 3, 255, 1, 8, 0, 5, {0xc5, 0x7b, 0x58, 0x5b, 0x08}},  // vaddsd xmm11, xmm0, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 0, 12, 0, 3, 255, 1, 8, 0, 5, {0xc5, 0x7b, 0x58, 0x63, 0x08}},  // vaddsd xmm12, xmm0, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 0, 13, 0, 3, 255, 1, 8, 0, 5, {0xc5, 0x7b, 0x58, 0x6b, 0x08}},  // vaddsd xmm13, xmm0, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 0, 14, 0, 3, 255, 1, 8, 0, 5, {0xc5, 0x7b, 0x58, 0x73, 0x08}},  // vaddsd xmm14, xmm0, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 0, 15, 0, 3, 255, 1, 8, 0, 5, {0xc5, 0x7b, 0x58, 0x7b, 0x08}},  // vaddsd xmm15, xmm0, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 0, 2, 0, 0, 255, 1, 0, 0, 4, {0xc5, 0xfb, 0x58, 0x10}},  // vaddsd xmm2, xmm0, qword ptr [rax]
+    {Form::ThreeLoad, 0, 2, 0, 4, 255, 1, 8, 0, 6, {0xc5, 0xfb, 0x58, 0x54, 0x24, 0x08}},  // vaddsd xmm2, xmm0, qword ptr [rsp + 8]
+    {Form::ThreeLoad, 0, 2, 0, 13, 255, 1, 0, 0, 6, {0xc4, 0xc1, 0x7b, 0x58, 0x55, 0x00}},  // vaddsd xmm2, xmm0, qword ptr [r13]
+    {Form::ThreeLoad, 0, 2, 0, 12, 9, 8, -4096, 0, 10, {0xc4, 0x81, 0x7b, 0x58, 0x94, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vaddsd xmm2, xmm0, qword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 0, 2, 0, 5, 255, 1, 74565, 0, 8, {0xc5, 0xfb, 0x58, 0x95, 0x45, 0x23, 0x01, 0x00}},  // vaddsd xmm2, xmm0, qword ptr [rbp + 74565]
+    {Form::ThreeLoad, 0, 9, 0, 0, 255, 1, 0, 0, 4, {0xc5, 0x7b, 0x58, 0x08}},  // vaddsd xmm9, xmm0, qword ptr [rax]
+    {Form::ThreeLoad, 0, 9, 0, 4, 255, 1, 8, 0, 6, {0xc5, 0x7b, 0x58, 0x4c, 0x24, 0x08}},  // vaddsd xmm9, xmm0, qword ptr [rsp + 8]
+    {Form::ThreeLoad, 0, 9, 0, 13, 255, 1, 0, 0, 6, {0xc4, 0x41, 0x7b, 0x58, 0x4d, 0x00}},  // vaddsd xmm9, xmm0, qword ptr [r13]
+    {Form::ThreeLoad, 0, 9, 0, 12, 9, 8, -4096, 0, 10, {0xc4, 0x01, 0x7b, 0x58, 0x8c, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vaddsd xmm9, xmm0, qword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 0, 9, 0, 5, 255, 1, 74565, 0, 8, {0xc5, 0x7b, 0x58, 0x8d, 0x45, 0x23, 0x01, 0x00}},  // vaddsd xmm9, xmm0, qword ptr [rbp + 74565]
+    {Form::ThreeLoad, 0, 0, 0, 3, 255, 1, 8, 8, 5, {0xc5, 0xbb, 0x58, 0x43, 0x08}},  // vaddsd xmm0, xmm8, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 0, 1, 0, 3, 255, 1, 8, 8, 5, {0xc5, 0xbb, 0x58, 0x4b, 0x08}},  // vaddsd xmm1, xmm8, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 0, 2, 0, 3, 255, 1, 8, 8, 5, {0xc5, 0xbb, 0x58, 0x53, 0x08}},  // vaddsd xmm2, xmm8, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 0, 3, 0, 3, 255, 1, 8, 8, 5, {0xc5, 0xbb, 0x58, 0x5b, 0x08}},  // vaddsd xmm3, xmm8, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 0, 4, 0, 3, 255, 1, 8, 8, 5, {0xc5, 0xbb, 0x58, 0x63, 0x08}},  // vaddsd xmm4, xmm8, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 0, 5, 0, 3, 255, 1, 8, 8, 5, {0xc5, 0xbb, 0x58, 0x6b, 0x08}},  // vaddsd xmm5, xmm8, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 0, 6, 0, 3, 255, 1, 8, 8, 5, {0xc5, 0xbb, 0x58, 0x73, 0x08}},  // vaddsd xmm6, xmm8, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 0, 7, 0, 3, 255, 1, 8, 8, 5, {0xc5, 0xbb, 0x58, 0x7b, 0x08}},  // vaddsd xmm7, xmm8, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 0, 8, 0, 3, 255, 1, 8, 8, 5, {0xc5, 0x3b, 0x58, 0x43, 0x08}},  // vaddsd xmm8, xmm8, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 0, 9, 0, 3, 255, 1, 8, 8, 5, {0xc5, 0x3b, 0x58, 0x4b, 0x08}},  // vaddsd xmm9, xmm8, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 0, 10, 0, 3, 255, 1, 8, 8, 5, {0xc5, 0x3b, 0x58, 0x53, 0x08}},  // vaddsd xmm10, xmm8, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 0, 11, 0, 3, 255, 1, 8, 8, 5, {0xc5, 0x3b, 0x58, 0x5b, 0x08}},  // vaddsd xmm11, xmm8, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 0, 12, 0, 3, 255, 1, 8, 8, 5, {0xc5, 0x3b, 0x58, 0x63, 0x08}},  // vaddsd xmm12, xmm8, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 0, 13, 0, 3, 255, 1, 8, 8, 5, {0xc5, 0x3b, 0x58, 0x6b, 0x08}},  // vaddsd xmm13, xmm8, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 0, 14, 0, 3, 255, 1, 8, 8, 5, {0xc5, 0x3b, 0x58, 0x73, 0x08}},  // vaddsd xmm14, xmm8, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 0, 15, 0, 3, 255, 1, 8, 8, 5, {0xc5, 0x3b, 0x58, 0x7b, 0x08}},  // vaddsd xmm15, xmm8, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 0, 2, 0, 0, 255, 1, 0, 8, 4, {0xc5, 0xbb, 0x58, 0x10}},  // vaddsd xmm2, xmm8, qword ptr [rax]
+    {Form::ThreeLoad, 0, 2, 0, 4, 255, 1, 8, 8, 6, {0xc5, 0xbb, 0x58, 0x54, 0x24, 0x08}},  // vaddsd xmm2, xmm8, qword ptr [rsp + 8]
+    {Form::ThreeLoad, 0, 2, 0, 13, 255, 1, 0, 8, 6, {0xc4, 0xc1, 0x3b, 0x58, 0x55, 0x00}},  // vaddsd xmm2, xmm8, qword ptr [r13]
+    {Form::ThreeLoad, 0, 2, 0, 12, 9, 8, -4096, 8, 10, {0xc4, 0x81, 0x3b, 0x58, 0x94, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vaddsd xmm2, xmm8, qword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 0, 2, 0, 5, 255, 1, 74565, 8, 8, {0xc5, 0xbb, 0x58, 0x95, 0x45, 0x23, 0x01, 0x00}},  // vaddsd xmm2, xmm8, qword ptr [rbp + 74565]
+    {Form::ThreeLoad, 0, 9, 0, 0, 255, 1, 0, 8, 4, {0xc5, 0x3b, 0x58, 0x08}},  // vaddsd xmm9, xmm8, qword ptr [rax]
+    {Form::ThreeLoad, 0, 9, 0, 4, 255, 1, 8, 8, 6, {0xc5, 0x3b, 0x58, 0x4c, 0x24, 0x08}},  // vaddsd xmm9, xmm8, qword ptr [rsp + 8]
+    {Form::ThreeLoad, 0, 9, 0, 13, 255, 1, 0, 8, 6, {0xc4, 0x41, 0x3b, 0x58, 0x4d, 0x00}},  // vaddsd xmm9, xmm8, qword ptr [r13]
+    {Form::ThreeLoad, 0, 9, 0, 12, 9, 8, -4096, 8, 10, {0xc4, 0x01, 0x3b, 0x58, 0x8c, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vaddsd xmm9, xmm8, qword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 0, 9, 0, 5, 255, 1, 74565, 8, 8, {0xc5, 0x3b, 0x58, 0x8d, 0x45, 0x23, 0x01, 0x00}},  // vaddsd xmm9, xmm8, qword ptr [rbp + 74565]
+    {Form::ThreeLoad, 1, 0, 0, 3, 255, 1, 8, 1, 5, {0xc5, 0xf3, 0x5c, 0x43, 0x08}},  // vsubsd xmm0, xmm1, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 1, 1, 0, 3, 255, 1, 8, 1, 5, {0xc5, 0xf3, 0x5c, 0x4b, 0x08}},  // vsubsd xmm1, xmm1, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 1, 2, 0, 3, 255, 1, 8, 1, 5, {0xc5, 0xf3, 0x5c, 0x53, 0x08}},  // vsubsd xmm2, xmm1, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 1, 3, 0, 3, 255, 1, 8, 1, 5, {0xc5, 0xf3, 0x5c, 0x5b, 0x08}},  // vsubsd xmm3, xmm1, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 1, 4, 0, 3, 255, 1, 8, 1, 5, {0xc5, 0xf3, 0x5c, 0x63, 0x08}},  // vsubsd xmm4, xmm1, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 1, 5, 0, 3, 255, 1, 8, 1, 5, {0xc5, 0xf3, 0x5c, 0x6b, 0x08}},  // vsubsd xmm5, xmm1, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 1, 6, 0, 3, 255, 1, 8, 1, 5, {0xc5, 0xf3, 0x5c, 0x73, 0x08}},  // vsubsd xmm6, xmm1, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 1, 7, 0, 3, 255, 1, 8, 1, 5, {0xc5, 0xf3, 0x5c, 0x7b, 0x08}},  // vsubsd xmm7, xmm1, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 1, 8, 0, 3, 255, 1, 8, 1, 5, {0xc5, 0x73, 0x5c, 0x43, 0x08}},  // vsubsd xmm8, xmm1, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 1, 9, 0, 3, 255, 1, 8, 1, 5, {0xc5, 0x73, 0x5c, 0x4b, 0x08}},  // vsubsd xmm9, xmm1, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 1, 10, 0, 3, 255, 1, 8, 1, 5, {0xc5, 0x73, 0x5c, 0x53, 0x08}},  // vsubsd xmm10, xmm1, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 1, 11, 0, 3, 255, 1, 8, 1, 5, {0xc5, 0x73, 0x5c, 0x5b, 0x08}},  // vsubsd xmm11, xmm1, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 1, 12, 0, 3, 255, 1, 8, 1, 5, {0xc5, 0x73, 0x5c, 0x63, 0x08}},  // vsubsd xmm12, xmm1, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 1, 13, 0, 3, 255, 1, 8, 1, 5, {0xc5, 0x73, 0x5c, 0x6b, 0x08}},  // vsubsd xmm13, xmm1, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 1, 14, 0, 3, 255, 1, 8, 1, 5, {0xc5, 0x73, 0x5c, 0x73, 0x08}},  // vsubsd xmm14, xmm1, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 1, 15, 0, 3, 255, 1, 8, 1, 5, {0xc5, 0x73, 0x5c, 0x7b, 0x08}},  // vsubsd xmm15, xmm1, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 1, 2, 0, 0, 255, 1, 0, 1, 4, {0xc5, 0xf3, 0x5c, 0x10}},  // vsubsd xmm2, xmm1, qword ptr [rax]
+    {Form::ThreeLoad, 1, 2, 0, 4, 255, 1, 8, 1, 6, {0xc5, 0xf3, 0x5c, 0x54, 0x24, 0x08}},  // vsubsd xmm2, xmm1, qword ptr [rsp + 8]
+    {Form::ThreeLoad, 1, 2, 0, 13, 255, 1, 0, 1, 6, {0xc4, 0xc1, 0x73, 0x5c, 0x55, 0x00}},  // vsubsd xmm2, xmm1, qword ptr [r13]
+    {Form::ThreeLoad, 1, 2, 0, 12, 9, 8, -4096, 1, 10, {0xc4, 0x81, 0x73, 0x5c, 0x94, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vsubsd xmm2, xmm1, qword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 1, 2, 0, 5, 255, 1, 74565, 1, 8, {0xc5, 0xf3, 0x5c, 0x95, 0x45, 0x23, 0x01, 0x00}},  // vsubsd xmm2, xmm1, qword ptr [rbp + 74565]
+    {Form::ThreeLoad, 1, 9, 0, 0, 255, 1, 0, 1, 4, {0xc5, 0x73, 0x5c, 0x08}},  // vsubsd xmm9, xmm1, qword ptr [rax]
+    {Form::ThreeLoad, 1, 9, 0, 4, 255, 1, 8, 1, 6, {0xc5, 0x73, 0x5c, 0x4c, 0x24, 0x08}},  // vsubsd xmm9, xmm1, qword ptr [rsp + 8]
+    {Form::ThreeLoad, 1, 9, 0, 13, 255, 1, 0, 1, 6, {0xc4, 0x41, 0x73, 0x5c, 0x4d, 0x00}},  // vsubsd xmm9, xmm1, qword ptr [r13]
+    {Form::ThreeLoad, 1, 9, 0, 12, 9, 8, -4096, 1, 10, {0xc4, 0x01, 0x73, 0x5c, 0x8c, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vsubsd xmm9, xmm1, qword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 1, 9, 0, 5, 255, 1, 74565, 1, 8, {0xc5, 0x73, 0x5c, 0x8d, 0x45, 0x23, 0x01, 0x00}},  // vsubsd xmm9, xmm1, qword ptr [rbp + 74565]
+    {Form::ThreeLoad, 1, 0, 0, 3, 255, 1, 8, 9, 5, {0xc5, 0xb3, 0x5c, 0x43, 0x08}},  // vsubsd xmm0, xmm9, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 1, 1, 0, 3, 255, 1, 8, 9, 5, {0xc5, 0xb3, 0x5c, 0x4b, 0x08}},  // vsubsd xmm1, xmm9, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 1, 2, 0, 3, 255, 1, 8, 9, 5, {0xc5, 0xb3, 0x5c, 0x53, 0x08}},  // vsubsd xmm2, xmm9, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 1, 3, 0, 3, 255, 1, 8, 9, 5, {0xc5, 0xb3, 0x5c, 0x5b, 0x08}},  // vsubsd xmm3, xmm9, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 1, 4, 0, 3, 255, 1, 8, 9, 5, {0xc5, 0xb3, 0x5c, 0x63, 0x08}},  // vsubsd xmm4, xmm9, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 1, 5, 0, 3, 255, 1, 8, 9, 5, {0xc5, 0xb3, 0x5c, 0x6b, 0x08}},  // vsubsd xmm5, xmm9, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 1, 6, 0, 3, 255, 1, 8, 9, 5, {0xc5, 0xb3, 0x5c, 0x73, 0x08}},  // vsubsd xmm6, xmm9, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 1, 7, 0, 3, 255, 1, 8, 9, 5, {0xc5, 0xb3, 0x5c, 0x7b, 0x08}},  // vsubsd xmm7, xmm9, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 1, 8, 0, 3, 255, 1, 8, 9, 5, {0xc5, 0x33, 0x5c, 0x43, 0x08}},  // vsubsd xmm8, xmm9, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 1, 9, 0, 3, 255, 1, 8, 9, 5, {0xc5, 0x33, 0x5c, 0x4b, 0x08}},  // vsubsd xmm9, xmm9, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 1, 10, 0, 3, 255, 1, 8, 9, 5, {0xc5, 0x33, 0x5c, 0x53, 0x08}},  // vsubsd xmm10, xmm9, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 1, 11, 0, 3, 255, 1, 8, 9, 5, {0xc5, 0x33, 0x5c, 0x5b, 0x08}},  // vsubsd xmm11, xmm9, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 1, 12, 0, 3, 255, 1, 8, 9, 5, {0xc5, 0x33, 0x5c, 0x63, 0x08}},  // vsubsd xmm12, xmm9, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 1, 13, 0, 3, 255, 1, 8, 9, 5, {0xc5, 0x33, 0x5c, 0x6b, 0x08}},  // vsubsd xmm13, xmm9, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 1, 14, 0, 3, 255, 1, 8, 9, 5, {0xc5, 0x33, 0x5c, 0x73, 0x08}},  // vsubsd xmm14, xmm9, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 1, 15, 0, 3, 255, 1, 8, 9, 5, {0xc5, 0x33, 0x5c, 0x7b, 0x08}},  // vsubsd xmm15, xmm9, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 1, 2, 0, 0, 255, 1, 0, 9, 4, {0xc5, 0xb3, 0x5c, 0x10}},  // vsubsd xmm2, xmm9, qword ptr [rax]
+    {Form::ThreeLoad, 1, 2, 0, 4, 255, 1, 8, 9, 6, {0xc5, 0xb3, 0x5c, 0x54, 0x24, 0x08}},  // vsubsd xmm2, xmm9, qword ptr [rsp + 8]
+    {Form::ThreeLoad, 1, 2, 0, 13, 255, 1, 0, 9, 6, {0xc4, 0xc1, 0x33, 0x5c, 0x55, 0x00}},  // vsubsd xmm2, xmm9, qword ptr [r13]
+    {Form::ThreeLoad, 1, 2, 0, 12, 9, 8, -4096, 9, 10, {0xc4, 0x81, 0x33, 0x5c, 0x94, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vsubsd xmm2, xmm9, qword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 1, 2, 0, 5, 255, 1, 74565, 9, 8, {0xc5, 0xb3, 0x5c, 0x95, 0x45, 0x23, 0x01, 0x00}},  // vsubsd xmm2, xmm9, qword ptr [rbp + 74565]
+    {Form::ThreeLoad, 1, 9, 0, 0, 255, 1, 0, 9, 4, {0xc5, 0x33, 0x5c, 0x08}},  // vsubsd xmm9, xmm9, qword ptr [rax]
+    {Form::ThreeLoad, 1, 9, 0, 4, 255, 1, 8, 9, 6, {0xc5, 0x33, 0x5c, 0x4c, 0x24, 0x08}},  // vsubsd xmm9, xmm9, qword ptr [rsp + 8]
+    {Form::ThreeLoad, 1, 9, 0, 13, 255, 1, 0, 9, 6, {0xc4, 0x41, 0x33, 0x5c, 0x4d, 0x00}},  // vsubsd xmm9, xmm9, qword ptr [r13]
+    {Form::ThreeLoad, 1, 9, 0, 12, 9, 8, -4096, 9, 10, {0xc4, 0x01, 0x33, 0x5c, 0x8c, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vsubsd xmm9, xmm9, qword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 1, 9, 0, 5, 255, 1, 74565, 9, 8, {0xc5, 0x33, 0x5c, 0x8d, 0x45, 0x23, 0x01, 0x00}},  // vsubsd xmm9, xmm9, qword ptr [rbp + 74565]
+    {Form::ThreeLoad, 2, 0, 0, 3, 255, 1, 8, 2, 5, {0xc5, 0xeb, 0x59, 0x43, 0x08}},  // vmulsd xmm0, xmm2, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 2, 1, 0, 3, 255, 1, 8, 2, 5, {0xc5, 0xeb, 0x59, 0x4b, 0x08}},  // vmulsd xmm1, xmm2, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 2, 2, 0, 3, 255, 1, 8, 2, 5, {0xc5, 0xeb, 0x59, 0x53, 0x08}},  // vmulsd xmm2, xmm2, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 2, 3, 0, 3, 255, 1, 8, 2, 5, {0xc5, 0xeb, 0x59, 0x5b, 0x08}},  // vmulsd xmm3, xmm2, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 2, 4, 0, 3, 255, 1, 8, 2, 5, {0xc5, 0xeb, 0x59, 0x63, 0x08}},  // vmulsd xmm4, xmm2, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 2, 5, 0, 3, 255, 1, 8, 2, 5, {0xc5, 0xeb, 0x59, 0x6b, 0x08}},  // vmulsd xmm5, xmm2, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 2, 6, 0, 3, 255, 1, 8, 2, 5, {0xc5, 0xeb, 0x59, 0x73, 0x08}},  // vmulsd xmm6, xmm2, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 2, 7, 0, 3, 255, 1, 8, 2, 5, {0xc5, 0xeb, 0x59, 0x7b, 0x08}},  // vmulsd xmm7, xmm2, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 2, 8, 0, 3, 255, 1, 8, 2, 5, {0xc5, 0x6b, 0x59, 0x43, 0x08}},  // vmulsd xmm8, xmm2, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 2, 9, 0, 3, 255, 1, 8, 2, 5, {0xc5, 0x6b, 0x59, 0x4b, 0x08}},  // vmulsd xmm9, xmm2, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 2, 10, 0, 3, 255, 1, 8, 2, 5, {0xc5, 0x6b, 0x59, 0x53, 0x08}},  // vmulsd xmm10, xmm2, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 2, 11, 0, 3, 255, 1, 8, 2, 5, {0xc5, 0x6b, 0x59, 0x5b, 0x08}},  // vmulsd xmm11, xmm2, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 2, 12, 0, 3, 255, 1, 8, 2, 5, {0xc5, 0x6b, 0x59, 0x63, 0x08}},  // vmulsd xmm12, xmm2, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 2, 13, 0, 3, 255, 1, 8, 2, 5, {0xc5, 0x6b, 0x59, 0x6b, 0x08}},  // vmulsd xmm13, xmm2, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 2, 14, 0, 3, 255, 1, 8, 2, 5, {0xc5, 0x6b, 0x59, 0x73, 0x08}},  // vmulsd xmm14, xmm2, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 2, 15, 0, 3, 255, 1, 8, 2, 5, {0xc5, 0x6b, 0x59, 0x7b, 0x08}},  // vmulsd xmm15, xmm2, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 2, 2, 0, 0, 255, 1, 0, 2, 4, {0xc5, 0xeb, 0x59, 0x10}},  // vmulsd xmm2, xmm2, qword ptr [rax]
+    {Form::ThreeLoad, 2, 2, 0, 4, 255, 1, 8, 2, 6, {0xc5, 0xeb, 0x59, 0x54, 0x24, 0x08}},  // vmulsd xmm2, xmm2, qword ptr [rsp + 8]
+    {Form::ThreeLoad, 2, 2, 0, 13, 255, 1, 0, 2, 6, {0xc4, 0xc1, 0x6b, 0x59, 0x55, 0x00}},  // vmulsd xmm2, xmm2, qword ptr [r13]
+    {Form::ThreeLoad, 2, 2, 0, 12, 9, 8, -4096, 2, 10, {0xc4, 0x81, 0x6b, 0x59, 0x94, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vmulsd xmm2, xmm2, qword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 2, 2, 0, 5, 255, 1, 74565, 2, 8, {0xc5, 0xeb, 0x59, 0x95, 0x45, 0x23, 0x01, 0x00}},  // vmulsd xmm2, xmm2, qword ptr [rbp + 74565]
+    {Form::ThreeLoad, 2, 9, 0, 0, 255, 1, 0, 2, 4, {0xc5, 0x6b, 0x59, 0x08}},  // vmulsd xmm9, xmm2, qword ptr [rax]
+    {Form::ThreeLoad, 2, 9, 0, 4, 255, 1, 8, 2, 6, {0xc5, 0x6b, 0x59, 0x4c, 0x24, 0x08}},  // vmulsd xmm9, xmm2, qword ptr [rsp + 8]
+    {Form::ThreeLoad, 2, 9, 0, 13, 255, 1, 0, 2, 6, {0xc4, 0x41, 0x6b, 0x59, 0x4d, 0x00}},  // vmulsd xmm9, xmm2, qword ptr [r13]
+    {Form::ThreeLoad, 2, 9, 0, 12, 9, 8, -4096, 2, 10, {0xc4, 0x01, 0x6b, 0x59, 0x8c, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vmulsd xmm9, xmm2, qword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 2, 9, 0, 5, 255, 1, 74565, 2, 8, {0xc5, 0x6b, 0x59, 0x8d, 0x45, 0x23, 0x01, 0x00}},  // vmulsd xmm9, xmm2, qword ptr [rbp + 74565]
+    {Form::ThreeLoad, 2, 0, 0, 3, 255, 1, 8, 10, 5, {0xc5, 0xab, 0x59, 0x43, 0x08}},  // vmulsd xmm0, xmm10, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 2, 1, 0, 3, 255, 1, 8, 10, 5, {0xc5, 0xab, 0x59, 0x4b, 0x08}},  // vmulsd xmm1, xmm10, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 2, 2, 0, 3, 255, 1, 8, 10, 5, {0xc5, 0xab, 0x59, 0x53, 0x08}},  // vmulsd xmm2, xmm10, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 2, 3, 0, 3, 255, 1, 8, 10, 5, {0xc5, 0xab, 0x59, 0x5b, 0x08}},  // vmulsd xmm3, xmm10, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 2, 4, 0, 3, 255, 1, 8, 10, 5, {0xc5, 0xab, 0x59, 0x63, 0x08}},  // vmulsd xmm4, xmm10, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 2, 5, 0, 3, 255, 1, 8, 10, 5, {0xc5, 0xab, 0x59, 0x6b, 0x08}},  // vmulsd xmm5, xmm10, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 2, 6, 0, 3, 255, 1, 8, 10, 5, {0xc5, 0xab, 0x59, 0x73, 0x08}},  // vmulsd xmm6, xmm10, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 2, 7, 0, 3, 255, 1, 8, 10, 5, {0xc5, 0xab, 0x59, 0x7b, 0x08}},  // vmulsd xmm7, xmm10, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 2, 8, 0, 3, 255, 1, 8, 10, 5, {0xc5, 0x2b, 0x59, 0x43, 0x08}},  // vmulsd xmm8, xmm10, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 2, 9, 0, 3, 255, 1, 8, 10, 5, {0xc5, 0x2b, 0x59, 0x4b, 0x08}},  // vmulsd xmm9, xmm10, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 2, 10, 0, 3, 255, 1, 8, 10, 5, {0xc5, 0x2b, 0x59, 0x53, 0x08}},  // vmulsd xmm10, xmm10, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 2, 11, 0, 3, 255, 1, 8, 10, 5, {0xc5, 0x2b, 0x59, 0x5b, 0x08}},  // vmulsd xmm11, xmm10, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 2, 12, 0, 3, 255, 1, 8, 10, 5, {0xc5, 0x2b, 0x59, 0x63, 0x08}},  // vmulsd xmm12, xmm10, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 2, 13, 0, 3, 255, 1, 8, 10, 5, {0xc5, 0x2b, 0x59, 0x6b, 0x08}},  // vmulsd xmm13, xmm10, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 2, 14, 0, 3, 255, 1, 8, 10, 5, {0xc5, 0x2b, 0x59, 0x73, 0x08}},  // vmulsd xmm14, xmm10, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 2, 15, 0, 3, 255, 1, 8, 10, 5, {0xc5, 0x2b, 0x59, 0x7b, 0x08}},  // vmulsd xmm15, xmm10, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 2, 2, 0, 0, 255, 1, 0, 10, 4, {0xc5, 0xab, 0x59, 0x10}},  // vmulsd xmm2, xmm10, qword ptr [rax]
+    {Form::ThreeLoad, 2, 2, 0, 4, 255, 1, 8, 10, 6, {0xc5, 0xab, 0x59, 0x54, 0x24, 0x08}},  // vmulsd xmm2, xmm10, qword ptr [rsp + 8]
+    {Form::ThreeLoad, 2, 2, 0, 13, 255, 1, 0, 10, 6, {0xc4, 0xc1, 0x2b, 0x59, 0x55, 0x00}},  // vmulsd xmm2, xmm10, qword ptr [r13]
+    {Form::ThreeLoad, 2, 2, 0, 12, 9, 8, -4096, 10, 10, {0xc4, 0x81, 0x2b, 0x59, 0x94, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vmulsd xmm2, xmm10, qword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 2, 2, 0, 5, 255, 1, 74565, 10, 8, {0xc5, 0xab, 0x59, 0x95, 0x45, 0x23, 0x01, 0x00}},  // vmulsd xmm2, xmm10, qword ptr [rbp + 74565]
+    {Form::ThreeLoad, 2, 9, 0, 0, 255, 1, 0, 10, 4, {0xc5, 0x2b, 0x59, 0x08}},  // vmulsd xmm9, xmm10, qword ptr [rax]
+    {Form::ThreeLoad, 2, 9, 0, 4, 255, 1, 8, 10, 6, {0xc5, 0x2b, 0x59, 0x4c, 0x24, 0x08}},  // vmulsd xmm9, xmm10, qword ptr [rsp + 8]
+    {Form::ThreeLoad, 2, 9, 0, 13, 255, 1, 0, 10, 6, {0xc4, 0x41, 0x2b, 0x59, 0x4d, 0x00}},  // vmulsd xmm9, xmm10, qword ptr [r13]
+    {Form::ThreeLoad, 2, 9, 0, 12, 9, 8, -4096, 10, 10, {0xc4, 0x01, 0x2b, 0x59, 0x8c, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vmulsd xmm9, xmm10, qword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 2, 9, 0, 5, 255, 1, 74565, 10, 8, {0xc5, 0x2b, 0x59, 0x8d, 0x45, 0x23, 0x01, 0x00}},  // vmulsd xmm9, xmm10, qword ptr [rbp + 74565]
+    {Form::ThreeLoad, 3, 0, 0, 3, 255, 1, 8, 3, 5, {0xc5, 0xe3, 0x5e, 0x43, 0x08}},  // vdivsd xmm0, xmm3, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 3, 1, 0, 3, 255, 1, 8, 3, 5, {0xc5, 0xe3, 0x5e, 0x4b, 0x08}},  // vdivsd xmm1, xmm3, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 3, 2, 0, 3, 255, 1, 8, 3, 5, {0xc5, 0xe3, 0x5e, 0x53, 0x08}},  // vdivsd xmm2, xmm3, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 3, 3, 0, 3, 255, 1, 8, 3, 5, {0xc5, 0xe3, 0x5e, 0x5b, 0x08}},  // vdivsd xmm3, xmm3, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 3, 4, 0, 3, 255, 1, 8, 3, 5, {0xc5, 0xe3, 0x5e, 0x63, 0x08}},  // vdivsd xmm4, xmm3, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 3, 5, 0, 3, 255, 1, 8, 3, 5, {0xc5, 0xe3, 0x5e, 0x6b, 0x08}},  // vdivsd xmm5, xmm3, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 3, 6, 0, 3, 255, 1, 8, 3, 5, {0xc5, 0xe3, 0x5e, 0x73, 0x08}},  // vdivsd xmm6, xmm3, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 3, 7, 0, 3, 255, 1, 8, 3, 5, {0xc5, 0xe3, 0x5e, 0x7b, 0x08}},  // vdivsd xmm7, xmm3, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 3, 8, 0, 3, 255, 1, 8, 3, 5, {0xc5, 0x63, 0x5e, 0x43, 0x08}},  // vdivsd xmm8, xmm3, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 3, 9, 0, 3, 255, 1, 8, 3, 5, {0xc5, 0x63, 0x5e, 0x4b, 0x08}},  // vdivsd xmm9, xmm3, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 3, 10, 0, 3, 255, 1, 8, 3, 5, {0xc5, 0x63, 0x5e, 0x53, 0x08}},  // vdivsd xmm10, xmm3, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 3, 11, 0, 3, 255, 1, 8, 3, 5, {0xc5, 0x63, 0x5e, 0x5b, 0x08}},  // vdivsd xmm11, xmm3, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 3, 12, 0, 3, 255, 1, 8, 3, 5, {0xc5, 0x63, 0x5e, 0x63, 0x08}},  // vdivsd xmm12, xmm3, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 3, 13, 0, 3, 255, 1, 8, 3, 5, {0xc5, 0x63, 0x5e, 0x6b, 0x08}},  // vdivsd xmm13, xmm3, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 3, 14, 0, 3, 255, 1, 8, 3, 5, {0xc5, 0x63, 0x5e, 0x73, 0x08}},  // vdivsd xmm14, xmm3, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 3, 15, 0, 3, 255, 1, 8, 3, 5, {0xc5, 0x63, 0x5e, 0x7b, 0x08}},  // vdivsd xmm15, xmm3, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 3, 2, 0, 0, 255, 1, 0, 3, 4, {0xc5, 0xe3, 0x5e, 0x10}},  // vdivsd xmm2, xmm3, qword ptr [rax]
+    {Form::ThreeLoad, 3, 2, 0, 4, 255, 1, 8, 3, 6, {0xc5, 0xe3, 0x5e, 0x54, 0x24, 0x08}},  // vdivsd xmm2, xmm3, qword ptr [rsp + 8]
+    {Form::ThreeLoad, 3, 2, 0, 13, 255, 1, 0, 3, 6, {0xc4, 0xc1, 0x63, 0x5e, 0x55, 0x00}},  // vdivsd xmm2, xmm3, qword ptr [r13]
+    {Form::ThreeLoad, 3, 2, 0, 12, 9, 8, -4096, 3, 10, {0xc4, 0x81, 0x63, 0x5e, 0x94, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vdivsd xmm2, xmm3, qword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 3, 2, 0, 5, 255, 1, 74565, 3, 8, {0xc5, 0xe3, 0x5e, 0x95, 0x45, 0x23, 0x01, 0x00}},  // vdivsd xmm2, xmm3, qword ptr [rbp + 74565]
+    {Form::ThreeLoad, 3, 9, 0, 0, 255, 1, 0, 3, 4, {0xc5, 0x63, 0x5e, 0x08}},  // vdivsd xmm9, xmm3, qword ptr [rax]
+    {Form::ThreeLoad, 3, 9, 0, 4, 255, 1, 8, 3, 6, {0xc5, 0x63, 0x5e, 0x4c, 0x24, 0x08}},  // vdivsd xmm9, xmm3, qword ptr [rsp + 8]
+    {Form::ThreeLoad, 3, 9, 0, 13, 255, 1, 0, 3, 6, {0xc4, 0x41, 0x63, 0x5e, 0x4d, 0x00}},  // vdivsd xmm9, xmm3, qword ptr [r13]
+    {Form::ThreeLoad, 3, 9, 0, 12, 9, 8, -4096, 3, 10, {0xc4, 0x01, 0x63, 0x5e, 0x8c, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vdivsd xmm9, xmm3, qword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 3, 9, 0, 5, 255, 1, 74565, 3, 8, {0xc5, 0x63, 0x5e, 0x8d, 0x45, 0x23, 0x01, 0x00}},  // vdivsd xmm9, xmm3, qword ptr [rbp + 74565]
+    {Form::ThreeLoad, 3, 0, 0, 3, 255, 1, 8, 11, 5, {0xc5, 0xa3, 0x5e, 0x43, 0x08}},  // vdivsd xmm0, xmm11, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 3, 1, 0, 3, 255, 1, 8, 11, 5, {0xc5, 0xa3, 0x5e, 0x4b, 0x08}},  // vdivsd xmm1, xmm11, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 3, 2, 0, 3, 255, 1, 8, 11, 5, {0xc5, 0xa3, 0x5e, 0x53, 0x08}},  // vdivsd xmm2, xmm11, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 3, 3, 0, 3, 255, 1, 8, 11, 5, {0xc5, 0xa3, 0x5e, 0x5b, 0x08}},  // vdivsd xmm3, xmm11, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 3, 4, 0, 3, 255, 1, 8, 11, 5, {0xc5, 0xa3, 0x5e, 0x63, 0x08}},  // vdivsd xmm4, xmm11, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 3, 5, 0, 3, 255, 1, 8, 11, 5, {0xc5, 0xa3, 0x5e, 0x6b, 0x08}},  // vdivsd xmm5, xmm11, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 3, 6, 0, 3, 255, 1, 8, 11, 5, {0xc5, 0xa3, 0x5e, 0x73, 0x08}},  // vdivsd xmm6, xmm11, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 3, 7, 0, 3, 255, 1, 8, 11, 5, {0xc5, 0xa3, 0x5e, 0x7b, 0x08}},  // vdivsd xmm7, xmm11, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 3, 8, 0, 3, 255, 1, 8, 11, 5, {0xc5, 0x23, 0x5e, 0x43, 0x08}},  // vdivsd xmm8, xmm11, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 3, 9, 0, 3, 255, 1, 8, 11, 5, {0xc5, 0x23, 0x5e, 0x4b, 0x08}},  // vdivsd xmm9, xmm11, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 3, 10, 0, 3, 255, 1, 8, 11, 5, {0xc5, 0x23, 0x5e, 0x53, 0x08}},  // vdivsd xmm10, xmm11, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 3, 11, 0, 3, 255, 1, 8, 11, 5, {0xc5, 0x23, 0x5e, 0x5b, 0x08}},  // vdivsd xmm11, xmm11, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 3, 12, 0, 3, 255, 1, 8, 11, 5, {0xc5, 0x23, 0x5e, 0x63, 0x08}},  // vdivsd xmm12, xmm11, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 3, 13, 0, 3, 255, 1, 8, 11, 5, {0xc5, 0x23, 0x5e, 0x6b, 0x08}},  // vdivsd xmm13, xmm11, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 3, 14, 0, 3, 255, 1, 8, 11, 5, {0xc5, 0x23, 0x5e, 0x73, 0x08}},  // vdivsd xmm14, xmm11, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 3, 15, 0, 3, 255, 1, 8, 11, 5, {0xc5, 0x23, 0x5e, 0x7b, 0x08}},  // vdivsd xmm15, xmm11, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 3, 2, 0, 0, 255, 1, 0, 11, 4, {0xc5, 0xa3, 0x5e, 0x10}},  // vdivsd xmm2, xmm11, qword ptr [rax]
+    {Form::ThreeLoad, 3, 2, 0, 4, 255, 1, 8, 11, 6, {0xc5, 0xa3, 0x5e, 0x54, 0x24, 0x08}},  // vdivsd xmm2, xmm11, qword ptr [rsp + 8]
+    {Form::ThreeLoad, 3, 2, 0, 13, 255, 1, 0, 11, 6, {0xc4, 0xc1, 0x23, 0x5e, 0x55, 0x00}},  // vdivsd xmm2, xmm11, qword ptr [r13]
+    {Form::ThreeLoad, 3, 2, 0, 12, 9, 8, -4096, 11, 10, {0xc4, 0x81, 0x23, 0x5e, 0x94, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vdivsd xmm2, xmm11, qword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 3, 2, 0, 5, 255, 1, 74565, 11, 8, {0xc5, 0xa3, 0x5e, 0x95, 0x45, 0x23, 0x01, 0x00}},  // vdivsd xmm2, xmm11, qword ptr [rbp + 74565]
+    {Form::ThreeLoad, 3, 9, 0, 0, 255, 1, 0, 11, 4, {0xc5, 0x23, 0x5e, 0x08}},  // vdivsd xmm9, xmm11, qword ptr [rax]
+    {Form::ThreeLoad, 3, 9, 0, 4, 255, 1, 8, 11, 6, {0xc5, 0x23, 0x5e, 0x4c, 0x24, 0x08}},  // vdivsd xmm9, xmm11, qword ptr [rsp + 8]
+    {Form::ThreeLoad, 3, 9, 0, 13, 255, 1, 0, 11, 6, {0xc4, 0x41, 0x23, 0x5e, 0x4d, 0x00}},  // vdivsd xmm9, xmm11, qword ptr [r13]
+    {Form::ThreeLoad, 3, 9, 0, 12, 9, 8, -4096, 11, 10, {0xc4, 0x01, 0x23, 0x5e, 0x8c, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vdivsd xmm9, xmm11, qword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 3, 9, 0, 5, 255, 1, 74565, 11, 8, {0xc5, 0x23, 0x5e, 0x8d, 0x45, 0x23, 0x01, 0x00}},  // vdivsd xmm9, xmm11, qword ptr [rbp + 74565]
+    {Form::ThreeLoad, 4, 0, 0, 3, 255, 1, 8, 4, 5, {0xc5, 0xdb, 0x5d, 0x43, 0x08}},  // vminsd xmm0, xmm4, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 4, 1, 0, 3, 255, 1, 8, 4, 5, {0xc5, 0xdb, 0x5d, 0x4b, 0x08}},  // vminsd xmm1, xmm4, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 4, 2, 0, 3, 255, 1, 8, 4, 5, {0xc5, 0xdb, 0x5d, 0x53, 0x08}},  // vminsd xmm2, xmm4, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 4, 3, 0, 3, 255, 1, 8, 4, 5, {0xc5, 0xdb, 0x5d, 0x5b, 0x08}},  // vminsd xmm3, xmm4, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 4, 4, 0, 3, 255, 1, 8, 4, 5, {0xc5, 0xdb, 0x5d, 0x63, 0x08}},  // vminsd xmm4, xmm4, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 4, 5, 0, 3, 255, 1, 8, 4, 5, {0xc5, 0xdb, 0x5d, 0x6b, 0x08}},  // vminsd xmm5, xmm4, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 4, 6, 0, 3, 255, 1, 8, 4, 5, {0xc5, 0xdb, 0x5d, 0x73, 0x08}},  // vminsd xmm6, xmm4, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 4, 7, 0, 3, 255, 1, 8, 4, 5, {0xc5, 0xdb, 0x5d, 0x7b, 0x08}},  // vminsd xmm7, xmm4, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 4, 8, 0, 3, 255, 1, 8, 4, 5, {0xc5, 0x5b, 0x5d, 0x43, 0x08}},  // vminsd xmm8, xmm4, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 4, 9, 0, 3, 255, 1, 8, 4, 5, {0xc5, 0x5b, 0x5d, 0x4b, 0x08}},  // vminsd xmm9, xmm4, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 4, 10, 0, 3, 255, 1, 8, 4, 5, {0xc5, 0x5b, 0x5d, 0x53, 0x08}},  // vminsd xmm10, xmm4, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 4, 11, 0, 3, 255, 1, 8, 4, 5, {0xc5, 0x5b, 0x5d, 0x5b, 0x08}},  // vminsd xmm11, xmm4, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 4, 12, 0, 3, 255, 1, 8, 4, 5, {0xc5, 0x5b, 0x5d, 0x63, 0x08}},  // vminsd xmm12, xmm4, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 4, 13, 0, 3, 255, 1, 8, 4, 5, {0xc5, 0x5b, 0x5d, 0x6b, 0x08}},  // vminsd xmm13, xmm4, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 4, 14, 0, 3, 255, 1, 8, 4, 5, {0xc5, 0x5b, 0x5d, 0x73, 0x08}},  // vminsd xmm14, xmm4, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 4, 15, 0, 3, 255, 1, 8, 4, 5, {0xc5, 0x5b, 0x5d, 0x7b, 0x08}},  // vminsd xmm15, xmm4, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 4, 2, 0, 0, 255, 1, 0, 4, 4, {0xc5, 0xdb, 0x5d, 0x10}},  // vminsd xmm2, xmm4, qword ptr [rax]
+    {Form::ThreeLoad, 4, 2, 0, 4, 255, 1, 8, 4, 6, {0xc5, 0xdb, 0x5d, 0x54, 0x24, 0x08}},  // vminsd xmm2, xmm4, qword ptr [rsp + 8]
+    {Form::ThreeLoad, 4, 2, 0, 13, 255, 1, 0, 4, 6, {0xc4, 0xc1, 0x5b, 0x5d, 0x55, 0x00}},  // vminsd xmm2, xmm4, qword ptr [r13]
+    {Form::ThreeLoad, 4, 2, 0, 12, 9, 8, -4096, 4, 10, {0xc4, 0x81, 0x5b, 0x5d, 0x94, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vminsd xmm2, xmm4, qword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 4, 2, 0, 5, 255, 1, 74565, 4, 8, {0xc5, 0xdb, 0x5d, 0x95, 0x45, 0x23, 0x01, 0x00}},  // vminsd xmm2, xmm4, qword ptr [rbp + 74565]
+    {Form::ThreeLoad, 4, 9, 0, 0, 255, 1, 0, 4, 4, {0xc5, 0x5b, 0x5d, 0x08}},  // vminsd xmm9, xmm4, qword ptr [rax]
+    {Form::ThreeLoad, 4, 9, 0, 4, 255, 1, 8, 4, 6, {0xc5, 0x5b, 0x5d, 0x4c, 0x24, 0x08}},  // vminsd xmm9, xmm4, qword ptr [rsp + 8]
+    {Form::ThreeLoad, 4, 9, 0, 13, 255, 1, 0, 4, 6, {0xc4, 0x41, 0x5b, 0x5d, 0x4d, 0x00}},  // vminsd xmm9, xmm4, qword ptr [r13]
+    {Form::ThreeLoad, 4, 9, 0, 12, 9, 8, -4096, 4, 10, {0xc4, 0x01, 0x5b, 0x5d, 0x8c, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vminsd xmm9, xmm4, qword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 4, 9, 0, 5, 255, 1, 74565, 4, 8, {0xc5, 0x5b, 0x5d, 0x8d, 0x45, 0x23, 0x01, 0x00}},  // vminsd xmm9, xmm4, qword ptr [rbp + 74565]
+    {Form::ThreeLoad, 4, 0, 0, 3, 255, 1, 8, 12, 5, {0xc5, 0x9b, 0x5d, 0x43, 0x08}},  // vminsd xmm0, xmm12, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 4, 1, 0, 3, 255, 1, 8, 12, 5, {0xc5, 0x9b, 0x5d, 0x4b, 0x08}},  // vminsd xmm1, xmm12, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 4, 2, 0, 3, 255, 1, 8, 12, 5, {0xc5, 0x9b, 0x5d, 0x53, 0x08}},  // vminsd xmm2, xmm12, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 4, 3, 0, 3, 255, 1, 8, 12, 5, {0xc5, 0x9b, 0x5d, 0x5b, 0x08}},  // vminsd xmm3, xmm12, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 4, 4, 0, 3, 255, 1, 8, 12, 5, {0xc5, 0x9b, 0x5d, 0x63, 0x08}},  // vminsd xmm4, xmm12, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 4, 5, 0, 3, 255, 1, 8, 12, 5, {0xc5, 0x9b, 0x5d, 0x6b, 0x08}},  // vminsd xmm5, xmm12, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 4, 6, 0, 3, 255, 1, 8, 12, 5, {0xc5, 0x9b, 0x5d, 0x73, 0x08}},  // vminsd xmm6, xmm12, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 4, 7, 0, 3, 255, 1, 8, 12, 5, {0xc5, 0x9b, 0x5d, 0x7b, 0x08}},  // vminsd xmm7, xmm12, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 4, 8, 0, 3, 255, 1, 8, 12, 5, {0xc5, 0x1b, 0x5d, 0x43, 0x08}},  // vminsd xmm8, xmm12, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 4, 9, 0, 3, 255, 1, 8, 12, 5, {0xc5, 0x1b, 0x5d, 0x4b, 0x08}},  // vminsd xmm9, xmm12, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 4, 10, 0, 3, 255, 1, 8, 12, 5, {0xc5, 0x1b, 0x5d, 0x53, 0x08}},  // vminsd xmm10, xmm12, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 4, 11, 0, 3, 255, 1, 8, 12, 5, {0xc5, 0x1b, 0x5d, 0x5b, 0x08}},  // vminsd xmm11, xmm12, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 4, 12, 0, 3, 255, 1, 8, 12, 5, {0xc5, 0x1b, 0x5d, 0x63, 0x08}},  // vminsd xmm12, xmm12, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 4, 13, 0, 3, 255, 1, 8, 12, 5, {0xc5, 0x1b, 0x5d, 0x6b, 0x08}},  // vminsd xmm13, xmm12, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 4, 14, 0, 3, 255, 1, 8, 12, 5, {0xc5, 0x1b, 0x5d, 0x73, 0x08}},  // vminsd xmm14, xmm12, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 4, 15, 0, 3, 255, 1, 8, 12, 5, {0xc5, 0x1b, 0x5d, 0x7b, 0x08}},  // vminsd xmm15, xmm12, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 4, 2, 0, 0, 255, 1, 0, 12, 4, {0xc5, 0x9b, 0x5d, 0x10}},  // vminsd xmm2, xmm12, qword ptr [rax]
+    {Form::ThreeLoad, 4, 2, 0, 4, 255, 1, 8, 12, 6, {0xc5, 0x9b, 0x5d, 0x54, 0x24, 0x08}},  // vminsd xmm2, xmm12, qword ptr [rsp + 8]
+    {Form::ThreeLoad, 4, 2, 0, 13, 255, 1, 0, 12, 6, {0xc4, 0xc1, 0x1b, 0x5d, 0x55, 0x00}},  // vminsd xmm2, xmm12, qword ptr [r13]
+    {Form::ThreeLoad, 4, 2, 0, 12, 9, 8, -4096, 12, 10, {0xc4, 0x81, 0x1b, 0x5d, 0x94, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vminsd xmm2, xmm12, qword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 4, 2, 0, 5, 255, 1, 74565, 12, 8, {0xc5, 0x9b, 0x5d, 0x95, 0x45, 0x23, 0x01, 0x00}},  // vminsd xmm2, xmm12, qword ptr [rbp + 74565]
+    {Form::ThreeLoad, 4, 9, 0, 0, 255, 1, 0, 12, 4, {0xc5, 0x1b, 0x5d, 0x08}},  // vminsd xmm9, xmm12, qword ptr [rax]
+    {Form::ThreeLoad, 4, 9, 0, 4, 255, 1, 8, 12, 6, {0xc5, 0x1b, 0x5d, 0x4c, 0x24, 0x08}},  // vminsd xmm9, xmm12, qword ptr [rsp + 8]
+    {Form::ThreeLoad, 4, 9, 0, 13, 255, 1, 0, 12, 6, {0xc4, 0x41, 0x1b, 0x5d, 0x4d, 0x00}},  // vminsd xmm9, xmm12, qword ptr [r13]
+    {Form::ThreeLoad, 4, 9, 0, 12, 9, 8, -4096, 12, 10, {0xc4, 0x01, 0x1b, 0x5d, 0x8c, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vminsd xmm9, xmm12, qword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 4, 9, 0, 5, 255, 1, 74565, 12, 8, {0xc5, 0x1b, 0x5d, 0x8d, 0x45, 0x23, 0x01, 0x00}},  // vminsd xmm9, xmm12, qword ptr [rbp + 74565]
+    {Form::ThreeLoad, 5, 0, 0, 3, 255, 1, 8, 5, 5, {0xc5, 0xd3, 0x5f, 0x43, 0x08}},  // vmaxsd xmm0, xmm5, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 5, 1, 0, 3, 255, 1, 8, 5, 5, {0xc5, 0xd3, 0x5f, 0x4b, 0x08}},  // vmaxsd xmm1, xmm5, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 5, 2, 0, 3, 255, 1, 8, 5, 5, {0xc5, 0xd3, 0x5f, 0x53, 0x08}},  // vmaxsd xmm2, xmm5, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 5, 3, 0, 3, 255, 1, 8, 5, 5, {0xc5, 0xd3, 0x5f, 0x5b, 0x08}},  // vmaxsd xmm3, xmm5, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 5, 4, 0, 3, 255, 1, 8, 5, 5, {0xc5, 0xd3, 0x5f, 0x63, 0x08}},  // vmaxsd xmm4, xmm5, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 5, 5, 0, 3, 255, 1, 8, 5, 5, {0xc5, 0xd3, 0x5f, 0x6b, 0x08}},  // vmaxsd xmm5, xmm5, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 5, 6, 0, 3, 255, 1, 8, 5, 5, {0xc5, 0xd3, 0x5f, 0x73, 0x08}},  // vmaxsd xmm6, xmm5, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 5, 7, 0, 3, 255, 1, 8, 5, 5, {0xc5, 0xd3, 0x5f, 0x7b, 0x08}},  // vmaxsd xmm7, xmm5, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 5, 8, 0, 3, 255, 1, 8, 5, 5, {0xc5, 0x53, 0x5f, 0x43, 0x08}},  // vmaxsd xmm8, xmm5, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 5, 9, 0, 3, 255, 1, 8, 5, 5, {0xc5, 0x53, 0x5f, 0x4b, 0x08}},  // vmaxsd xmm9, xmm5, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 5, 10, 0, 3, 255, 1, 8, 5, 5, {0xc5, 0x53, 0x5f, 0x53, 0x08}},  // vmaxsd xmm10, xmm5, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 5, 11, 0, 3, 255, 1, 8, 5, 5, {0xc5, 0x53, 0x5f, 0x5b, 0x08}},  // vmaxsd xmm11, xmm5, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 5, 12, 0, 3, 255, 1, 8, 5, 5, {0xc5, 0x53, 0x5f, 0x63, 0x08}},  // vmaxsd xmm12, xmm5, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 5, 13, 0, 3, 255, 1, 8, 5, 5, {0xc5, 0x53, 0x5f, 0x6b, 0x08}},  // vmaxsd xmm13, xmm5, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 5, 14, 0, 3, 255, 1, 8, 5, 5, {0xc5, 0x53, 0x5f, 0x73, 0x08}},  // vmaxsd xmm14, xmm5, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 5, 15, 0, 3, 255, 1, 8, 5, 5, {0xc5, 0x53, 0x5f, 0x7b, 0x08}},  // vmaxsd xmm15, xmm5, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 5, 2, 0, 0, 255, 1, 0, 5, 4, {0xc5, 0xd3, 0x5f, 0x10}},  // vmaxsd xmm2, xmm5, qword ptr [rax]
+    {Form::ThreeLoad, 5, 2, 0, 4, 255, 1, 8, 5, 6, {0xc5, 0xd3, 0x5f, 0x54, 0x24, 0x08}},  // vmaxsd xmm2, xmm5, qword ptr [rsp + 8]
+    {Form::ThreeLoad, 5, 2, 0, 13, 255, 1, 0, 5, 6, {0xc4, 0xc1, 0x53, 0x5f, 0x55, 0x00}},  // vmaxsd xmm2, xmm5, qword ptr [r13]
+    {Form::ThreeLoad, 5, 2, 0, 12, 9, 8, -4096, 5, 10, {0xc4, 0x81, 0x53, 0x5f, 0x94, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vmaxsd xmm2, xmm5, qword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 5, 2, 0, 5, 255, 1, 74565, 5, 8, {0xc5, 0xd3, 0x5f, 0x95, 0x45, 0x23, 0x01, 0x00}},  // vmaxsd xmm2, xmm5, qword ptr [rbp + 74565]
+    {Form::ThreeLoad, 5, 9, 0, 0, 255, 1, 0, 5, 4, {0xc5, 0x53, 0x5f, 0x08}},  // vmaxsd xmm9, xmm5, qword ptr [rax]
+    {Form::ThreeLoad, 5, 9, 0, 4, 255, 1, 8, 5, 6, {0xc5, 0x53, 0x5f, 0x4c, 0x24, 0x08}},  // vmaxsd xmm9, xmm5, qword ptr [rsp + 8]
+    {Form::ThreeLoad, 5, 9, 0, 13, 255, 1, 0, 5, 6, {0xc4, 0x41, 0x53, 0x5f, 0x4d, 0x00}},  // vmaxsd xmm9, xmm5, qword ptr [r13]
+    {Form::ThreeLoad, 5, 9, 0, 12, 9, 8, -4096, 5, 10, {0xc4, 0x01, 0x53, 0x5f, 0x8c, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vmaxsd xmm9, xmm5, qword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 5, 9, 0, 5, 255, 1, 74565, 5, 8, {0xc5, 0x53, 0x5f, 0x8d, 0x45, 0x23, 0x01, 0x00}},  // vmaxsd xmm9, xmm5, qword ptr [rbp + 74565]
+    {Form::ThreeLoad, 5, 0, 0, 3, 255, 1, 8, 13, 5, {0xc5, 0x93, 0x5f, 0x43, 0x08}},  // vmaxsd xmm0, xmm13, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 5, 1, 0, 3, 255, 1, 8, 13, 5, {0xc5, 0x93, 0x5f, 0x4b, 0x08}},  // vmaxsd xmm1, xmm13, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 5, 2, 0, 3, 255, 1, 8, 13, 5, {0xc5, 0x93, 0x5f, 0x53, 0x08}},  // vmaxsd xmm2, xmm13, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 5, 3, 0, 3, 255, 1, 8, 13, 5, {0xc5, 0x93, 0x5f, 0x5b, 0x08}},  // vmaxsd xmm3, xmm13, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 5, 4, 0, 3, 255, 1, 8, 13, 5, {0xc5, 0x93, 0x5f, 0x63, 0x08}},  // vmaxsd xmm4, xmm13, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 5, 5, 0, 3, 255, 1, 8, 13, 5, {0xc5, 0x93, 0x5f, 0x6b, 0x08}},  // vmaxsd xmm5, xmm13, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 5, 6, 0, 3, 255, 1, 8, 13, 5, {0xc5, 0x93, 0x5f, 0x73, 0x08}},  // vmaxsd xmm6, xmm13, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 5, 7, 0, 3, 255, 1, 8, 13, 5, {0xc5, 0x93, 0x5f, 0x7b, 0x08}},  // vmaxsd xmm7, xmm13, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 5, 8, 0, 3, 255, 1, 8, 13, 5, {0xc5, 0x13, 0x5f, 0x43, 0x08}},  // vmaxsd xmm8, xmm13, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 5, 9, 0, 3, 255, 1, 8, 13, 5, {0xc5, 0x13, 0x5f, 0x4b, 0x08}},  // vmaxsd xmm9, xmm13, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 5, 10, 0, 3, 255, 1, 8, 13, 5, {0xc5, 0x13, 0x5f, 0x53, 0x08}},  // vmaxsd xmm10, xmm13, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 5, 11, 0, 3, 255, 1, 8, 13, 5, {0xc5, 0x13, 0x5f, 0x5b, 0x08}},  // vmaxsd xmm11, xmm13, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 5, 12, 0, 3, 255, 1, 8, 13, 5, {0xc5, 0x13, 0x5f, 0x63, 0x08}},  // vmaxsd xmm12, xmm13, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 5, 13, 0, 3, 255, 1, 8, 13, 5, {0xc5, 0x13, 0x5f, 0x6b, 0x08}},  // vmaxsd xmm13, xmm13, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 5, 14, 0, 3, 255, 1, 8, 13, 5, {0xc5, 0x13, 0x5f, 0x73, 0x08}},  // vmaxsd xmm14, xmm13, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 5, 15, 0, 3, 255, 1, 8, 13, 5, {0xc5, 0x13, 0x5f, 0x7b, 0x08}},  // vmaxsd xmm15, xmm13, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 5, 2, 0, 0, 255, 1, 0, 13, 4, {0xc5, 0x93, 0x5f, 0x10}},  // vmaxsd xmm2, xmm13, qword ptr [rax]
+    {Form::ThreeLoad, 5, 2, 0, 4, 255, 1, 8, 13, 6, {0xc5, 0x93, 0x5f, 0x54, 0x24, 0x08}},  // vmaxsd xmm2, xmm13, qword ptr [rsp + 8]
+    {Form::ThreeLoad, 5, 2, 0, 13, 255, 1, 0, 13, 6, {0xc4, 0xc1, 0x13, 0x5f, 0x55, 0x00}},  // vmaxsd xmm2, xmm13, qword ptr [r13]
+    {Form::ThreeLoad, 5, 2, 0, 12, 9, 8, -4096, 13, 10, {0xc4, 0x81, 0x13, 0x5f, 0x94, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vmaxsd xmm2, xmm13, qword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 5, 2, 0, 5, 255, 1, 74565, 13, 8, {0xc5, 0x93, 0x5f, 0x95, 0x45, 0x23, 0x01, 0x00}},  // vmaxsd xmm2, xmm13, qword ptr [rbp + 74565]
+    {Form::ThreeLoad, 5, 9, 0, 0, 255, 1, 0, 13, 4, {0xc5, 0x13, 0x5f, 0x08}},  // vmaxsd xmm9, xmm13, qword ptr [rax]
+    {Form::ThreeLoad, 5, 9, 0, 4, 255, 1, 8, 13, 6, {0xc5, 0x13, 0x5f, 0x4c, 0x24, 0x08}},  // vmaxsd xmm9, xmm13, qword ptr [rsp + 8]
+    {Form::ThreeLoad, 5, 9, 0, 13, 255, 1, 0, 13, 6, {0xc4, 0x41, 0x13, 0x5f, 0x4d, 0x00}},  // vmaxsd xmm9, xmm13, qword ptr [r13]
+    {Form::ThreeLoad, 5, 9, 0, 12, 9, 8, -4096, 13, 10, {0xc4, 0x01, 0x13, 0x5f, 0x8c, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vmaxsd xmm9, xmm13, qword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 5, 9, 0, 5, 255, 1, 74565, 13, 8, {0xc5, 0x13, 0x5f, 0x8d, 0x45, 0x23, 0x01, 0x00}},  // vmaxsd xmm9, xmm13, qword ptr [rbp + 74565]
+    {Form::ThreeLoad, 6, 0, 0, 3, 255, 1, 8, 6, 5, {0xc5, 0xcb, 0x51, 0x43, 0x08}},  // vsqrtsd xmm0, xmm6, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 6, 1, 0, 3, 255, 1, 8, 6, 5, {0xc5, 0xcb, 0x51, 0x4b, 0x08}},  // vsqrtsd xmm1, xmm6, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 6, 2, 0, 3, 255, 1, 8, 6, 5, {0xc5, 0xcb, 0x51, 0x53, 0x08}},  // vsqrtsd xmm2, xmm6, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 6, 3, 0, 3, 255, 1, 8, 6, 5, {0xc5, 0xcb, 0x51, 0x5b, 0x08}},  // vsqrtsd xmm3, xmm6, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 6, 4, 0, 3, 255, 1, 8, 6, 5, {0xc5, 0xcb, 0x51, 0x63, 0x08}},  // vsqrtsd xmm4, xmm6, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 6, 5, 0, 3, 255, 1, 8, 6, 5, {0xc5, 0xcb, 0x51, 0x6b, 0x08}},  // vsqrtsd xmm5, xmm6, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 6, 6, 0, 3, 255, 1, 8, 6, 5, {0xc5, 0xcb, 0x51, 0x73, 0x08}},  // vsqrtsd xmm6, xmm6, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 6, 7, 0, 3, 255, 1, 8, 6, 5, {0xc5, 0xcb, 0x51, 0x7b, 0x08}},  // vsqrtsd xmm7, xmm6, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 6, 8, 0, 3, 255, 1, 8, 6, 5, {0xc5, 0x4b, 0x51, 0x43, 0x08}},  // vsqrtsd xmm8, xmm6, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 6, 9, 0, 3, 255, 1, 8, 6, 5, {0xc5, 0x4b, 0x51, 0x4b, 0x08}},  // vsqrtsd xmm9, xmm6, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 6, 10, 0, 3, 255, 1, 8, 6, 5, {0xc5, 0x4b, 0x51, 0x53, 0x08}},  // vsqrtsd xmm10, xmm6, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 6, 11, 0, 3, 255, 1, 8, 6, 5, {0xc5, 0x4b, 0x51, 0x5b, 0x08}},  // vsqrtsd xmm11, xmm6, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 6, 12, 0, 3, 255, 1, 8, 6, 5, {0xc5, 0x4b, 0x51, 0x63, 0x08}},  // vsqrtsd xmm12, xmm6, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 6, 13, 0, 3, 255, 1, 8, 6, 5, {0xc5, 0x4b, 0x51, 0x6b, 0x08}},  // vsqrtsd xmm13, xmm6, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 6, 14, 0, 3, 255, 1, 8, 6, 5, {0xc5, 0x4b, 0x51, 0x73, 0x08}},  // vsqrtsd xmm14, xmm6, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 6, 15, 0, 3, 255, 1, 8, 6, 5, {0xc5, 0x4b, 0x51, 0x7b, 0x08}},  // vsqrtsd xmm15, xmm6, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 6, 2, 0, 0, 255, 1, 0, 6, 4, {0xc5, 0xcb, 0x51, 0x10}},  // vsqrtsd xmm2, xmm6, qword ptr [rax]
+    {Form::ThreeLoad, 6, 2, 0, 4, 255, 1, 8, 6, 6, {0xc5, 0xcb, 0x51, 0x54, 0x24, 0x08}},  // vsqrtsd xmm2, xmm6, qword ptr [rsp + 8]
+    {Form::ThreeLoad, 6, 2, 0, 13, 255, 1, 0, 6, 6, {0xc4, 0xc1, 0x4b, 0x51, 0x55, 0x00}},  // vsqrtsd xmm2, xmm6, qword ptr [r13]
+    {Form::ThreeLoad, 6, 2, 0, 12, 9, 8, -4096, 6, 10, {0xc4, 0x81, 0x4b, 0x51, 0x94, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vsqrtsd xmm2, xmm6, qword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 6, 2, 0, 5, 255, 1, 74565, 6, 8, {0xc5, 0xcb, 0x51, 0x95, 0x45, 0x23, 0x01, 0x00}},  // vsqrtsd xmm2, xmm6, qword ptr [rbp + 74565]
+    {Form::ThreeLoad, 6, 9, 0, 0, 255, 1, 0, 6, 4, {0xc5, 0x4b, 0x51, 0x08}},  // vsqrtsd xmm9, xmm6, qword ptr [rax]
+    {Form::ThreeLoad, 6, 9, 0, 4, 255, 1, 8, 6, 6, {0xc5, 0x4b, 0x51, 0x4c, 0x24, 0x08}},  // vsqrtsd xmm9, xmm6, qword ptr [rsp + 8]
+    {Form::ThreeLoad, 6, 9, 0, 13, 255, 1, 0, 6, 6, {0xc4, 0x41, 0x4b, 0x51, 0x4d, 0x00}},  // vsqrtsd xmm9, xmm6, qword ptr [r13]
+    {Form::ThreeLoad, 6, 9, 0, 12, 9, 8, -4096, 6, 10, {0xc4, 0x01, 0x4b, 0x51, 0x8c, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vsqrtsd xmm9, xmm6, qword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 6, 9, 0, 5, 255, 1, 74565, 6, 8, {0xc5, 0x4b, 0x51, 0x8d, 0x45, 0x23, 0x01, 0x00}},  // vsqrtsd xmm9, xmm6, qword ptr [rbp + 74565]
+    {Form::ThreeLoad, 6, 0, 0, 3, 255, 1, 8, 14, 5, {0xc5, 0x8b, 0x51, 0x43, 0x08}},  // vsqrtsd xmm0, xmm14, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 6, 1, 0, 3, 255, 1, 8, 14, 5, {0xc5, 0x8b, 0x51, 0x4b, 0x08}},  // vsqrtsd xmm1, xmm14, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 6, 2, 0, 3, 255, 1, 8, 14, 5, {0xc5, 0x8b, 0x51, 0x53, 0x08}},  // vsqrtsd xmm2, xmm14, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 6, 3, 0, 3, 255, 1, 8, 14, 5, {0xc5, 0x8b, 0x51, 0x5b, 0x08}},  // vsqrtsd xmm3, xmm14, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 6, 4, 0, 3, 255, 1, 8, 14, 5, {0xc5, 0x8b, 0x51, 0x63, 0x08}},  // vsqrtsd xmm4, xmm14, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 6, 5, 0, 3, 255, 1, 8, 14, 5, {0xc5, 0x8b, 0x51, 0x6b, 0x08}},  // vsqrtsd xmm5, xmm14, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 6, 6, 0, 3, 255, 1, 8, 14, 5, {0xc5, 0x8b, 0x51, 0x73, 0x08}},  // vsqrtsd xmm6, xmm14, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 6, 7, 0, 3, 255, 1, 8, 14, 5, {0xc5, 0x8b, 0x51, 0x7b, 0x08}},  // vsqrtsd xmm7, xmm14, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 6, 8, 0, 3, 255, 1, 8, 14, 5, {0xc5, 0x0b, 0x51, 0x43, 0x08}},  // vsqrtsd xmm8, xmm14, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 6, 9, 0, 3, 255, 1, 8, 14, 5, {0xc5, 0x0b, 0x51, 0x4b, 0x08}},  // vsqrtsd xmm9, xmm14, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 6, 10, 0, 3, 255, 1, 8, 14, 5, {0xc5, 0x0b, 0x51, 0x53, 0x08}},  // vsqrtsd xmm10, xmm14, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 6, 11, 0, 3, 255, 1, 8, 14, 5, {0xc5, 0x0b, 0x51, 0x5b, 0x08}},  // vsqrtsd xmm11, xmm14, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 6, 12, 0, 3, 255, 1, 8, 14, 5, {0xc5, 0x0b, 0x51, 0x63, 0x08}},  // vsqrtsd xmm12, xmm14, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 6, 13, 0, 3, 255, 1, 8, 14, 5, {0xc5, 0x0b, 0x51, 0x6b, 0x08}},  // vsqrtsd xmm13, xmm14, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 6, 14, 0, 3, 255, 1, 8, 14, 5, {0xc5, 0x0b, 0x51, 0x73, 0x08}},  // vsqrtsd xmm14, xmm14, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 6, 15, 0, 3, 255, 1, 8, 14, 5, {0xc5, 0x0b, 0x51, 0x7b, 0x08}},  // vsqrtsd xmm15, xmm14, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 6, 2, 0, 0, 255, 1, 0, 14, 4, {0xc5, 0x8b, 0x51, 0x10}},  // vsqrtsd xmm2, xmm14, qword ptr [rax]
+    {Form::ThreeLoad, 6, 2, 0, 4, 255, 1, 8, 14, 6, {0xc5, 0x8b, 0x51, 0x54, 0x24, 0x08}},  // vsqrtsd xmm2, xmm14, qword ptr [rsp + 8]
+    {Form::ThreeLoad, 6, 2, 0, 13, 255, 1, 0, 14, 6, {0xc4, 0xc1, 0x0b, 0x51, 0x55, 0x00}},  // vsqrtsd xmm2, xmm14, qword ptr [r13]
+    {Form::ThreeLoad, 6, 2, 0, 12, 9, 8, -4096, 14, 10, {0xc4, 0x81, 0x0b, 0x51, 0x94, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vsqrtsd xmm2, xmm14, qword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 6, 2, 0, 5, 255, 1, 74565, 14, 8, {0xc5, 0x8b, 0x51, 0x95, 0x45, 0x23, 0x01, 0x00}},  // vsqrtsd xmm2, xmm14, qword ptr [rbp + 74565]
+    {Form::ThreeLoad, 6, 9, 0, 0, 255, 1, 0, 14, 4, {0xc5, 0x0b, 0x51, 0x08}},  // vsqrtsd xmm9, xmm14, qword ptr [rax]
+    {Form::ThreeLoad, 6, 9, 0, 4, 255, 1, 8, 14, 6, {0xc5, 0x0b, 0x51, 0x4c, 0x24, 0x08}},  // vsqrtsd xmm9, xmm14, qword ptr [rsp + 8]
+    {Form::ThreeLoad, 6, 9, 0, 13, 255, 1, 0, 14, 6, {0xc4, 0x41, 0x0b, 0x51, 0x4d, 0x00}},  // vsqrtsd xmm9, xmm14, qword ptr [r13]
+    {Form::ThreeLoad, 6, 9, 0, 12, 9, 8, -4096, 14, 10, {0xc4, 0x01, 0x0b, 0x51, 0x8c, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vsqrtsd xmm9, xmm14, qword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 6, 9, 0, 5, 255, 1, 74565, 14, 8, {0xc5, 0x0b, 0x51, 0x8d, 0x45, 0x23, 0x01, 0x00}},  // vsqrtsd xmm9, xmm14, qword ptr [rbp + 74565]
+    {Form::ThreeLoad, 7, 0, 0, 3, 255, 1, 8, 7, 5, {0xc5, 0xc1, 0x54, 0x43, 0x08}},  // vandpd xmm0, xmm7, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 7, 1, 0, 3, 255, 1, 8, 7, 5, {0xc5, 0xc1, 0x54, 0x4b, 0x08}},  // vandpd xmm1, xmm7, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 7, 2, 0, 3, 255, 1, 8, 7, 5, {0xc5, 0xc1, 0x54, 0x53, 0x08}},  // vandpd xmm2, xmm7, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 7, 3, 0, 3, 255, 1, 8, 7, 5, {0xc5, 0xc1, 0x54, 0x5b, 0x08}},  // vandpd xmm3, xmm7, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 7, 4, 0, 3, 255, 1, 8, 7, 5, {0xc5, 0xc1, 0x54, 0x63, 0x08}},  // vandpd xmm4, xmm7, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 7, 5, 0, 3, 255, 1, 8, 7, 5, {0xc5, 0xc1, 0x54, 0x6b, 0x08}},  // vandpd xmm5, xmm7, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 7, 6, 0, 3, 255, 1, 8, 7, 5, {0xc5, 0xc1, 0x54, 0x73, 0x08}},  // vandpd xmm6, xmm7, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 7, 7, 0, 3, 255, 1, 8, 7, 5, {0xc5, 0xc1, 0x54, 0x7b, 0x08}},  // vandpd xmm7, xmm7, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 7, 8, 0, 3, 255, 1, 8, 7, 5, {0xc5, 0x41, 0x54, 0x43, 0x08}},  // vandpd xmm8, xmm7, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 7, 9, 0, 3, 255, 1, 8, 7, 5, {0xc5, 0x41, 0x54, 0x4b, 0x08}},  // vandpd xmm9, xmm7, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 7, 10, 0, 3, 255, 1, 8, 7, 5, {0xc5, 0x41, 0x54, 0x53, 0x08}},  // vandpd xmm10, xmm7, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 7, 11, 0, 3, 255, 1, 8, 7, 5, {0xc5, 0x41, 0x54, 0x5b, 0x08}},  // vandpd xmm11, xmm7, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 7, 12, 0, 3, 255, 1, 8, 7, 5, {0xc5, 0x41, 0x54, 0x63, 0x08}},  // vandpd xmm12, xmm7, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 7, 13, 0, 3, 255, 1, 8, 7, 5, {0xc5, 0x41, 0x54, 0x6b, 0x08}},  // vandpd xmm13, xmm7, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 7, 14, 0, 3, 255, 1, 8, 7, 5, {0xc5, 0x41, 0x54, 0x73, 0x08}},  // vandpd xmm14, xmm7, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 7, 15, 0, 3, 255, 1, 8, 7, 5, {0xc5, 0x41, 0x54, 0x7b, 0x08}},  // vandpd xmm15, xmm7, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 7, 2, 0, 0, 255, 1, 0, 7, 4, {0xc5, 0xc1, 0x54, 0x10}},  // vandpd xmm2, xmm7, xmmword ptr [rax]
+    {Form::ThreeLoad, 7, 2, 0, 4, 255, 1, 8, 7, 6, {0xc5, 0xc1, 0x54, 0x54, 0x24, 0x08}},  // vandpd xmm2, xmm7, xmmword ptr [rsp + 8]
+    {Form::ThreeLoad, 7, 2, 0, 13, 255, 1, 0, 7, 6, {0xc4, 0xc1, 0x41, 0x54, 0x55, 0x00}},  // vandpd xmm2, xmm7, xmmword ptr [r13]
+    {Form::ThreeLoad, 7, 2, 0, 12, 9, 8, -4096, 7, 10, {0xc4, 0x81, 0x41, 0x54, 0x94, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vandpd xmm2, xmm7, xmmword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 7, 2, 0, 5, 255, 1, 74565, 7, 8, {0xc5, 0xc1, 0x54, 0x95, 0x45, 0x23, 0x01, 0x00}},  // vandpd xmm2, xmm7, xmmword ptr [rbp + 74565]
+    {Form::ThreeLoad, 7, 9, 0, 0, 255, 1, 0, 7, 4, {0xc5, 0x41, 0x54, 0x08}},  // vandpd xmm9, xmm7, xmmword ptr [rax]
+    {Form::ThreeLoad, 7, 9, 0, 4, 255, 1, 8, 7, 6, {0xc5, 0x41, 0x54, 0x4c, 0x24, 0x08}},  // vandpd xmm9, xmm7, xmmword ptr [rsp + 8]
+    {Form::ThreeLoad, 7, 9, 0, 13, 255, 1, 0, 7, 6, {0xc4, 0x41, 0x41, 0x54, 0x4d, 0x00}},  // vandpd xmm9, xmm7, xmmword ptr [r13]
+    {Form::ThreeLoad, 7, 9, 0, 12, 9, 8, -4096, 7, 10, {0xc4, 0x01, 0x41, 0x54, 0x8c, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vandpd xmm9, xmm7, xmmword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 7, 9, 0, 5, 255, 1, 74565, 7, 8, {0xc5, 0x41, 0x54, 0x8d, 0x45, 0x23, 0x01, 0x00}},  // vandpd xmm9, xmm7, xmmword ptr [rbp + 74565]
+    {Form::ThreeLoad, 7, 0, 0, 3, 255, 1, 8, 15, 5, {0xc5, 0x81, 0x54, 0x43, 0x08}},  // vandpd xmm0, xmm15, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 7, 1, 0, 3, 255, 1, 8, 15, 5, {0xc5, 0x81, 0x54, 0x4b, 0x08}},  // vandpd xmm1, xmm15, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 7, 2, 0, 3, 255, 1, 8, 15, 5, {0xc5, 0x81, 0x54, 0x53, 0x08}},  // vandpd xmm2, xmm15, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 7, 3, 0, 3, 255, 1, 8, 15, 5, {0xc5, 0x81, 0x54, 0x5b, 0x08}},  // vandpd xmm3, xmm15, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 7, 4, 0, 3, 255, 1, 8, 15, 5, {0xc5, 0x81, 0x54, 0x63, 0x08}},  // vandpd xmm4, xmm15, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 7, 5, 0, 3, 255, 1, 8, 15, 5, {0xc5, 0x81, 0x54, 0x6b, 0x08}},  // vandpd xmm5, xmm15, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 7, 6, 0, 3, 255, 1, 8, 15, 5, {0xc5, 0x81, 0x54, 0x73, 0x08}},  // vandpd xmm6, xmm15, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 7, 7, 0, 3, 255, 1, 8, 15, 5, {0xc5, 0x81, 0x54, 0x7b, 0x08}},  // vandpd xmm7, xmm15, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 7, 8, 0, 3, 255, 1, 8, 15, 5, {0xc5, 0x01, 0x54, 0x43, 0x08}},  // vandpd xmm8, xmm15, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 7, 9, 0, 3, 255, 1, 8, 15, 5, {0xc5, 0x01, 0x54, 0x4b, 0x08}},  // vandpd xmm9, xmm15, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 7, 10, 0, 3, 255, 1, 8, 15, 5, {0xc5, 0x01, 0x54, 0x53, 0x08}},  // vandpd xmm10, xmm15, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 7, 11, 0, 3, 255, 1, 8, 15, 5, {0xc5, 0x01, 0x54, 0x5b, 0x08}},  // vandpd xmm11, xmm15, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 7, 12, 0, 3, 255, 1, 8, 15, 5, {0xc5, 0x01, 0x54, 0x63, 0x08}},  // vandpd xmm12, xmm15, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 7, 13, 0, 3, 255, 1, 8, 15, 5, {0xc5, 0x01, 0x54, 0x6b, 0x08}},  // vandpd xmm13, xmm15, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 7, 14, 0, 3, 255, 1, 8, 15, 5, {0xc5, 0x01, 0x54, 0x73, 0x08}},  // vandpd xmm14, xmm15, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 7, 15, 0, 3, 255, 1, 8, 15, 5, {0xc5, 0x01, 0x54, 0x7b, 0x08}},  // vandpd xmm15, xmm15, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 7, 2, 0, 0, 255, 1, 0, 15, 4, {0xc5, 0x81, 0x54, 0x10}},  // vandpd xmm2, xmm15, xmmword ptr [rax]
+    {Form::ThreeLoad, 7, 2, 0, 4, 255, 1, 8, 15, 6, {0xc5, 0x81, 0x54, 0x54, 0x24, 0x08}},  // vandpd xmm2, xmm15, xmmword ptr [rsp + 8]
+    {Form::ThreeLoad, 7, 2, 0, 13, 255, 1, 0, 15, 6, {0xc4, 0xc1, 0x01, 0x54, 0x55, 0x00}},  // vandpd xmm2, xmm15, xmmword ptr [r13]
+    {Form::ThreeLoad, 7, 2, 0, 12, 9, 8, -4096, 15, 10, {0xc4, 0x81, 0x01, 0x54, 0x94, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vandpd xmm2, xmm15, xmmword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 7, 2, 0, 5, 255, 1, 74565, 15, 8, {0xc5, 0x81, 0x54, 0x95, 0x45, 0x23, 0x01, 0x00}},  // vandpd xmm2, xmm15, xmmword ptr [rbp + 74565]
+    {Form::ThreeLoad, 7, 9, 0, 0, 255, 1, 0, 15, 4, {0xc5, 0x01, 0x54, 0x08}},  // vandpd xmm9, xmm15, xmmword ptr [rax]
+    {Form::ThreeLoad, 7, 9, 0, 4, 255, 1, 8, 15, 6, {0xc5, 0x01, 0x54, 0x4c, 0x24, 0x08}},  // vandpd xmm9, xmm15, xmmword ptr [rsp + 8]
+    {Form::ThreeLoad, 7, 9, 0, 13, 255, 1, 0, 15, 6, {0xc4, 0x41, 0x01, 0x54, 0x4d, 0x00}},  // vandpd xmm9, xmm15, xmmword ptr [r13]
+    {Form::ThreeLoad, 7, 9, 0, 12, 9, 8, -4096, 15, 10, {0xc4, 0x01, 0x01, 0x54, 0x8c, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vandpd xmm9, xmm15, xmmword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 7, 9, 0, 5, 255, 1, 74565, 15, 8, {0xc5, 0x01, 0x54, 0x8d, 0x45, 0x23, 0x01, 0x00}},  // vandpd xmm9, xmm15, xmmword ptr [rbp + 74565]
+    {Form::ThreeLoad, 8, 0, 0, 3, 255, 1, 8, 0, 5, {0xc5, 0xf8, 0x57, 0x43, 0x08}},  // vxorps xmm0, xmm0, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 8, 1, 0, 3, 255, 1, 8, 0, 5, {0xc5, 0xf8, 0x57, 0x4b, 0x08}},  // vxorps xmm1, xmm0, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 8, 2, 0, 3, 255, 1, 8, 0, 5, {0xc5, 0xf8, 0x57, 0x53, 0x08}},  // vxorps xmm2, xmm0, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 8, 3, 0, 3, 255, 1, 8, 0, 5, {0xc5, 0xf8, 0x57, 0x5b, 0x08}},  // vxorps xmm3, xmm0, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 8, 4, 0, 3, 255, 1, 8, 0, 5, {0xc5, 0xf8, 0x57, 0x63, 0x08}},  // vxorps xmm4, xmm0, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 8, 5, 0, 3, 255, 1, 8, 0, 5, {0xc5, 0xf8, 0x57, 0x6b, 0x08}},  // vxorps xmm5, xmm0, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 8, 6, 0, 3, 255, 1, 8, 0, 5, {0xc5, 0xf8, 0x57, 0x73, 0x08}},  // vxorps xmm6, xmm0, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 8, 7, 0, 3, 255, 1, 8, 0, 5, {0xc5, 0xf8, 0x57, 0x7b, 0x08}},  // vxorps xmm7, xmm0, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 8, 8, 0, 3, 255, 1, 8, 0, 5, {0xc5, 0x78, 0x57, 0x43, 0x08}},  // vxorps xmm8, xmm0, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 8, 9, 0, 3, 255, 1, 8, 0, 5, {0xc5, 0x78, 0x57, 0x4b, 0x08}},  // vxorps xmm9, xmm0, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 8, 10, 0, 3, 255, 1, 8, 0, 5, {0xc5, 0x78, 0x57, 0x53, 0x08}},  // vxorps xmm10, xmm0, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 8, 11, 0, 3, 255, 1, 8, 0, 5, {0xc5, 0x78, 0x57, 0x5b, 0x08}},  // vxorps xmm11, xmm0, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 8, 12, 0, 3, 255, 1, 8, 0, 5, {0xc5, 0x78, 0x57, 0x63, 0x08}},  // vxorps xmm12, xmm0, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 8, 13, 0, 3, 255, 1, 8, 0, 5, {0xc5, 0x78, 0x57, 0x6b, 0x08}},  // vxorps xmm13, xmm0, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 8, 14, 0, 3, 255, 1, 8, 0, 5, {0xc5, 0x78, 0x57, 0x73, 0x08}},  // vxorps xmm14, xmm0, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 8, 15, 0, 3, 255, 1, 8, 0, 5, {0xc5, 0x78, 0x57, 0x7b, 0x08}},  // vxorps xmm15, xmm0, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 8, 2, 0, 0, 255, 1, 0, 0, 4, {0xc5, 0xf8, 0x57, 0x10}},  // vxorps xmm2, xmm0, xmmword ptr [rax]
+    {Form::ThreeLoad, 8, 2, 0, 4, 255, 1, 8, 0, 6, {0xc5, 0xf8, 0x57, 0x54, 0x24, 0x08}},  // vxorps xmm2, xmm0, xmmword ptr [rsp + 8]
+    {Form::ThreeLoad, 8, 2, 0, 13, 255, 1, 0, 0, 6, {0xc4, 0xc1, 0x78, 0x57, 0x55, 0x00}},  // vxorps xmm2, xmm0, xmmword ptr [r13]
+    {Form::ThreeLoad, 8, 2, 0, 12, 9, 8, -4096, 0, 10, {0xc4, 0x81, 0x78, 0x57, 0x94, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vxorps xmm2, xmm0, xmmword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 8, 2, 0, 5, 255, 1, 74565, 0, 8, {0xc5, 0xf8, 0x57, 0x95, 0x45, 0x23, 0x01, 0x00}},  // vxorps xmm2, xmm0, xmmword ptr [rbp + 74565]
+    {Form::ThreeLoad, 8, 9, 0, 0, 255, 1, 0, 0, 4, {0xc5, 0x78, 0x57, 0x08}},  // vxorps xmm9, xmm0, xmmword ptr [rax]
+    {Form::ThreeLoad, 8, 9, 0, 4, 255, 1, 8, 0, 6, {0xc5, 0x78, 0x57, 0x4c, 0x24, 0x08}},  // vxorps xmm9, xmm0, xmmword ptr [rsp + 8]
+    {Form::ThreeLoad, 8, 9, 0, 13, 255, 1, 0, 0, 6, {0xc4, 0x41, 0x78, 0x57, 0x4d, 0x00}},  // vxorps xmm9, xmm0, xmmword ptr [r13]
+    {Form::ThreeLoad, 8, 9, 0, 12, 9, 8, -4096, 0, 10, {0xc4, 0x01, 0x78, 0x57, 0x8c, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vxorps xmm9, xmm0, xmmword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 8, 9, 0, 5, 255, 1, 74565, 0, 8, {0xc5, 0x78, 0x57, 0x8d, 0x45, 0x23, 0x01, 0x00}},  // vxorps xmm9, xmm0, xmmword ptr [rbp + 74565]
+    {Form::ThreeLoad, 8, 0, 0, 3, 255, 1, 8, 8, 5, {0xc5, 0xb8, 0x57, 0x43, 0x08}},  // vxorps xmm0, xmm8, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 8, 1, 0, 3, 255, 1, 8, 8, 5, {0xc5, 0xb8, 0x57, 0x4b, 0x08}},  // vxorps xmm1, xmm8, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 8, 2, 0, 3, 255, 1, 8, 8, 5, {0xc5, 0xb8, 0x57, 0x53, 0x08}},  // vxorps xmm2, xmm8, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 8, 3, 0, 3, 255, 1, 8, 8, 5, {0xc5, 0xb8, 0x57, 0x5b, 0x08}},  // vxorps xmm3, xmm8, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 8, 4, 0, 3, 255, 1, 8, 8, 5, {0xc5, 0xb8, 0x57, 0x63, 0x08}},  // vxorps xmm4, xmm8, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 8, 5, 0, 3, 255, 1, 8, 8, 5, {0xc5, 0xb8, 0x57, 0x6b, 0x08}},  // vxorps xmm5, xmm8, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 8, 6, 0, 3, 255, 1, 8, 8, 5, {0xc5, 0xb8, 0x57, 0x73, 0x08}},  // vxorps xmm6, xmm8, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 8, 7, 0, 3, 255, 1, 8, 8, 5, {0xc5, 0xb8, 0x57, 0x7b, 0x08}},  // vxorps xmm7, xmm8, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 8, 8, 0, 3, 255, 1, 8, 8, 5, {0xc5, 0x38, 0x57, 0x43, 0x08}},  // vxorps xmm8, xmm8, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 8, 9, 0, 3, 255, 1, 8, 8, 5, {0xc5, 0x38, 0x57, 0x4b, 0x08}},  // vxorps xmm9, xmm8, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 8, 10, 0, 3, 255, 1, 8, 8, 5, {0xc5, 0x38, 0x57, 0x53, 0x08}},  // vxorps xmm10, xmm8, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 8, 11, 0, 3, 255, 1, 8, 8, 5, {0xc5, 0x38, 0x57, 0x5b, 0x08}},  // vxorps xmm11, xmm8, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 8, 12, 0, 3, 255, 1, 8, 8, 5, {0xc5, 0x38, 0x57, 0x63, 0x08}},  // vxorps xmm12, xmm8, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 8, 13, 0, 3, 255, 1, 8, 8, 5, {0xc5, 0x38, 0x57, 0x6b, 0x08}},  // vxorps xmm13, xmm8, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 8, 14, 0, 3, 255, 1, 8, 8, 5, {0xc5, 0x38, 0x57, 0x73, 0x08}},  // vxorps xmm14, xmm8, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 8, 15, 0, 3, 255, 1, 8, 8, 5, {0xc5, 0x38, 0x57, 0x7b, 0x08}},  // vxorps xmm15, xmm8, xmmword ptr [rbx + 8]
+    {Form::ThreeLoad, 8, 2, 0, 0, 255, 1, 0, 8, 4, {0xc5, 0xb8, 0x57, 0x10}},  // vxorps xmm2, xmm8, xmmword ptr [rax]
+    {Form::ThreeLoad, 8, 2, 0, 4, 255, 1, 8, 8, 6, {0xc5, 0xb8, 0x57, 0x54, 0x24, 0x08}},  // vxorps xmm2, xmm8, xmmword ptr [rsp + 8]
+    {Form::ThreeLoad, 8, 2, 0, 13, 255, 1, 0, 8, 6, {0xc4, 0xc1, 0x38, 0x57, 0x55, 0x00}},  // vxorps xmm2, xmm8, xmmword ptr [r13]
+    {Form::ThreeLoad, 8, 2, 0, 12, 9, 8, -4096, 8, 10, {0xc4, 0x81, 0x38, 0x57, 0x94, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vxorps xmm2, xmm8, xmmword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 8, 2, 0, 5, 255, 1, 74565, 8, 8, {0xc5, 0xb8, 0x57, 0x95, 0x45, 0x23, 0x01, 0x00}},  // vxorps xmm2, xmm8, xmmword ptr [rbp + 74565]
+    {Form::ThreeLoad, 8, 9, 0, 0, 255, 1, 0, 8, 4, {0xc5, 0x38, 0x57, 0x08}},  // vxorps xmm9, xmm8, xmmword ptr [rax]
+    {Form::ThreeLoad, 8, 9, 0, 4, 255, 1, 8, 8, 6, {0xc5, 0x38, 0x57, 0x4c, 0x24, 0x08}},  // vxorps xmm9, xmm8, xmmword ptr [rsp + 8]
+    {Form::ThreeLoad, 8, 9, 0, 13, 255, 1, 0, 8, 6, {0xc4, 0x41, 0x38, 0x57, 0x4d, 0x00}},  // vxorps xmm9, xmm8, xmmword ptr [r13]
+    {Form::ThreeLoad, 8, 9, 0, 12, 9, 8, -4096, 8, 10, {0xc4, 0x01, 0x38, 0x57, 0x8c, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vxorps xmm9, xmm8, xmmword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 8, 9, 0, 5, 255, 1, 74565, 8, 8, {0xc5, 0x38, 0x57, 0x8d, 0x45, 0x23, 0x01, 0x00}},  // vxorps xmm9, xmm8, xmmword ptr [rbp + 74565]
+    {Form::ThreeLoad, 9, 0, 0, 3, 255, 1, 8, 1, 5, {0xc5, 0xf1, 0x12, 0x43, 0x08}},  // vmovlpd xmm0, xmm1, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 9, 1, 0, 3, 255, 1, 8, 1, 5, {0xc5, 0xf1, 0x12, 0x4b, 0x08}},  // vmovlpd xmm1, xmm1, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 9, 2, 0, 3, 255, 1, 8, 1, 5, {0xc5, 0xf1, 0x12, 0x53, 0x08}},  // vmovlpd xmm2, xmm1, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 9, 3, 0, 3, 255, 1, 8, 1, 5, {0xc5, 0xf1, 0x12, 0x5b, 0x08}},  // vmovlpd xmm3, xmm1, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 9, 4, 0, 3, 255, 1, 8, 1, 5, {0xc5, 0xf1, 0x12, 0x63, 0x08}},  // vmovlpd xmm4, xmm1, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 9, 5, 0, 3, 255, 1, 8, 1, 5, {0xc5, 0xf1, 0x12, 0x6b, 0x08}},  // vmovlpd xmm5, xmm1, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 9, 6, 0, 3, 255, 1, 8, 1, 5, {0xc5, 0xf1, 0x12, 0x73, 0x08}},  // vmovlpd xmm6, xmm1, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 9, 7, 0, 3, 255, 1, 8, 1, 5, {0xc5, 0xf1, 0x12, 0x7b, 0x08}},  // vmovlpd xmm7, xmm1, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 9, 8, 0, 3, 255, 1, 8, 1, 5, {0xc5, 0x71, 0x12, 0x43, 0x08}},  // vmovlpd xmm8, xmm1, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 9, 9, 0, 3, 255, 1, 8, 1, 5, {0xc5, 0x71, 0x12, 0x4b, 0x08}},  // vmovlpd xmm9, xmm1, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 9, 10, 0, 3, 255, 1, 8, 1, 5, {0xc5, 0x71, 0x12, 0x53, 0x08}},  // vmovlpd xmm10, xmm1, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 9, 11, 0, 3, 255, 1, 8, 1, 5, {0xc5, 0x71, 0x12, 0x5b, 0x08}},  // vmovlpd xmm11, xmm1, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 9, 12, 0, 3, 255, 1, 8, 1, 5, {0xc5, 0x71, 0x12, 0x63, 0x08}},  // vmovlpd xmm12, xmm1, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 9, 13, 0, 3, 255, 1, 8, 1, 5, {0xc5, 0x71, 0x12, 0x6b, 0x08}},  // vmovlpd xmm13, xmm1, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 9, 14, 0, 3, 255, 1, 8, 1, 5, {0xc5, 0x71, 0x12, 0x73, 0x08}},  // vmovlpd xmm14, xmm1, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 9, 15, 0, 3, 255, 1, 8, 1, 5, {0xc5, 0x71, 0x12, 0x7b, 0x08}},  // vmovlpd xmm15, xmm1, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 9, 2, 0, 0, 255, 1, 0, 1, 4, {0xc5, 0xf1, 0x12, 0x10}},  // vmovlpd xmm2, xmm1, qword ptr [rax]
+    {Form::ThreeLoad, 9, 2, 0, 4, 255, 1, 8, 1, 6, {0xc5, 0xf1, 0x12, 0x54, 0x24, 0x08}},  // vmovlpd xmm2, xmm1, qword ptr [rsp + 8]
+    {Form::ThreeLoad, 9, 2, 0, 13, 255, 1, 0, 1, 6, {0xc4, 0xc1, 0x71, 0x12, 0x55, 0x00}},  // vmovlpd xmm2, xmm1, qword ptr [r13]
+    {Form::ThreeLoad, 9, 2, 0, 12, 9, 8, -4096, 1, 10, {0xc4, 0x81, 0x71, 0x12, 0x94, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vmovlpd xmm2, xmm1, qword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 9, 2, 0, 5, 255, 1, 74565, 1, 8, {0xc5, 0xf1, 0x12, 0x95, 0x45, 0x23, 0x01, 0x00}},  // vmovlpd xmm2, xmm1, qword ptr [rbp + 74565]
+    {Form::ThreeLoad, 9, 9, 0, 0, 255, 1, 0, 1, 4, {0xc5, 0x71, 0x12, 0x08}},  // vmovlpd xmm9, xmm1, qword ptr [rax]
+    {Form::ThreeLoad, 9, 9, 0, 4, 255, 1, 8, 1, 6, {0xc5, 0x71, 0x12, 0x4c, 0x24, 0x08}},  // vmovlpd xmm9, xmm1, qword ptr [rsp + 8]
+    {Form::ThreeLoad, 9, 9, 0, 13, 255, 1, 0, 1, 6, {0xc4, 0x41, 0x71, 0x12, 0x4d, 0x00}},  // vmovlpd xmm9, xmm1, qword ptr [r13]
+    {Form::ThreeLoad, 9, 9, 0, 12, 9, 8, -4096, 1, 10, {0xc4, 0x01, 0x71, 0x12, 0x8c, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vmovlpd xmm9, xmm1, qword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 9, 9, 0, 5, 255, 1, 74565, 1, 8, {0xc5, 0x71, 0x12, 0x8d, 0x45, 0x23, 0x01, 0x00}},  // vmovlpd xmm9, xmm1, qword ptr [rbp + 74565]
+    {Form::ThreeLoad, 9, 0, 0, 3, 255, 1, 8, 9, 5, {0xc5, 0xb1, 0x12, 0x43, 0x08}},  // vmovlpd xmm0, xmm9, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 9, 1, 0, 3, 255, 1, 8, 9, 5, {0xc5, 0xb1, 0x12, 0x4b, 0x08}},  // vmovlpd xmm1, xmm9, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 9, 2, 0, 3, 255, 1, 8, 9, 5, {0xc5, 0xb1, 0x12, 0x53, 0x08}},  // vmovlpd xmm2, xmm9, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 9, 3, 0, 3, 255, 1, 8, 9, 5, {0xc5, 0xb1, 0x12, 0x5b, 0x08}},  // vmovlpd xmm3, xmm9, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 9, 4, 0, 3, 255, 1, 8, 9, 5, {0xc5, 0xb1, 0x12, 0x63, 0x08}},  // vmovlpd xmm4, xmm9, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 9, 5, 0, 3, 255, 1, 8, 9, 5, {0xc5, 0xb1, 0x12, 0x6b, 0x08}},  // vmovlpd xmm5, xmm9, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 9, 6, 0, 3, 255, 1, 8, 9, 5, {0xc5, 0xb1, 0x12, 0x73, 0x08}},  // vmovlpd xmm6, xmm9, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 9, 7, 0, 3, 255, 1, 8, 9, 5, {0xc5, 0xb1, 0x12, 0x7b, 0x08}},  // vmovlpd xmm7, xmm9, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 9, 8, 0, 3, 255, 1, 8, 9, 5, {0xc5, 0x31, 0x12, 0x43, 0x08}},  // vmovlpd xmm8, xmm9, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 9, 9, 0, 3, 255, 1, 8, 9, 5, {0xc5, 0x31, 0x12, 0x4b, 0x08}},  // vmovlpd xmm9, xmm9, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 9, 10, 0, 3, 255, 1, 8, 9, 5, {0xc5, 0x31, 0x12, 0x53, 0x08}},  // vmovlpd xmm10, xmm9, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 9, 11, 0, 3, 255, 1, 8, 9, 5, {0xc5, 0x31, 0x12, 0x5b, 0x08}},  // vmovlpd xmm11, xmm9, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 9, 12, 0, 3, 255, 1, 8, 9, 5, {0xc5, 0x31, 0x12, 0x63, 0x08}},  // vmovlpd xmm12, xmm9, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 9, 13, 0, 3, 255, 1, 8, 9, 5, {0xc5, 0x31, 0x12, 0x6b, 0x08}},  // vmovlpd xmm13, xmm9, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 9, 14, 0, 3, 255, 1, 8, 9, 5, {0xc5, 0x31, 0x12, 0x73, 0x08}},  // vmovlpd xmm14, xmm9, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 9, 15, 0, 3, 255, 1, 8, 9, 5, {0xc5, 0x31, 0x12, 0x7b, 0x08}},  // vmovlpd xmm15, xmm9, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 9, 2, 0, 0, 255, 1, 0, 9, 4, {0xc5, 0xb1, 0x12, 0x10}},  // vmovlpd xmm2, xmm9, qword ptr [rax]
+    {Form::ThreeLoad, 9, 2, 0, 4, 255, 1, 8, 9, 6, {0xc5, 0xb1, 0x12, 0x54, 0x24, 0x08}},  // vmovlpd xmm2, xmm9, qword ptr [rsp + 8]
+    {Form::ThreeLoad, 9, 2, 0, 13, 255, 1, 0, 9, 6, {0xc4, 0xc1, 0x31, 0x12, 0x55, 0x00}},  // vmovlpd xmm2, xmm9, qword ptr [r13]
+    {Form::ThreeLoad, 9, 2, 0, 12, 9, 8, -4096, 9, 10, {0xc4, 0x81, 0x31, 0x12, 0x94, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vmovlpd xmm2, xmm9, qword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 9, 2, 0, 5, 255, 1, 74565, 9, 8, {0xc5, 0xb1, 0x12, 0x95, 0x45, 0x23, 0x01, 0x00}},  // vmovlpd xmm2, xmm9, qword ptr [rbp + 74565]
+    {Form::ThreeLoad, 9, 9, 0, 0, 255, 1, 0, 9, 4, {0xc5, 0x31, 0x12, 0x08}},  // vmovlpd xmm9, xmm9, qword ptr [rax]
+    {Form::ThreeLoad, 9, 9, 0, 4, 255, 1, 8, 9, 6, {0xc5, 0x31, 0x12, 0x4c, 0x24, 0x08}},  // vmovlpd xmm9, xmm9, qword ptr [rsp + 8]
+    {Form::ThreeLoad, 9, 9, 0, 13, 255, 1, 0, 9, 6, {0xc4, 0x41, 0x31, 0x12, 0x4d, 0x00}},  // vmovlpd xmm9, xmm9, qword ptr [r13]
+    {Form::ThreeLoad, 9, 9, 0, 12, 9, 8, -4096, 9, 10, {0xc4, 0x01, 0x31, 0x12, 0x8c, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vmovlpd xmm9, xmm9, qword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 9, 9, 0, 5, 255, 1, 74565, 9, 8, {0xc5, 0x31, 0x12, 0x8d, 0x45, 0x23, 0x01, 0x00}},  // vmovlpd xmm9, xmm9, qword ptr [rbp + 74565]
+    {Form::ThreeLoad, 10, 0, 0, 3, 255, 1, 8, 2, 5, {0xc5, 0xe9, 0x16, 0x43, 0x08}},  // vmovhpd xmm0, xmm2, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 10, 1, 0, 3, 255, 1, 8, 2, 5, {0xc5, 0xe9, 0x16, 0x4b, 0x08}},  // vmovhpd xmm1, xmm2, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 10, 2, 0, 3, 255, 1, 8, 2, 5, {0xc5, 0xe9, 0x16, 0x53, 0x08}},  // vmovhpd xmm2, xmm2, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 10, 3, 0, 3, 255, 1, 8, 2, 5, {0xc5, 0xe9, 0x16, 0x5b, 0x08}},  // vmovhpd xmm3, xmm2, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 10, 4, 0, 3, 255, 1, 8, 2, 5, {0xc5, 0xe9, 0x16, 0x63, 0x08}},  // vmovhpd xmm4, xmm2, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 10, 5, 0, 3, 255, 1, 8, 2, 5, {0xc5, 0xe9, 0x16, 0x6b, 0x08}},  // vmovhpd xmm5, xmm2, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 10, 6, 0, 3, 255, 1, 8, 2, 5, {0xc5, 0xe9, 0x16, 0x73, 0x08}},  // vmovhpd xmm6, xmm2, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 10, 7, 0, 3, 255, 1, 8, 2, 5, {0xc5, 0xe9, 0x16, 0x7b, 0x08}},  // vmovhpd xmm7, xmm2, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 10, 8, 0, 3, 255, 1, 8, 2, 5, {0xc5, 0x69, 0x16, 0x43, 0x08}},  // vmovhpd xmm8, xmm2, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 10, 9, 0, 3, 255, 1, 8, 2, 5, {0xc5, 0x69, 0x16, 0x4b, 0x08}},  // vmovhpd xmm9, xmm2, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 10, 10, 0, 3, 255, 1, 8, 2, 5, {0xc5, 0x69, 0x16, 0x53, 0x08}},  // vmovhpd xmm10, xmm2, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 10, 11, 0, 3, 255, 1, 8, 2, 5, {0xc5, 0x69, 0x16, 0x5b, 0x08}},  // vmovhpd xmm11, xmm2, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 10, 12, 0, 3, 255, 1, 8, 2, 5, {0xc5, 0x69, 0x16, 0x63, 0x08}},  // vmovhpd xmm12, xmm2, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 10, 13, 0, 3, 255, 1, 8, 2, 5, {0xc5, 0x69, 0x16, 0x6b, 0x08}},  // vmovhpd xmm13, xmm2, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 10, 14, 0, 3, 255, 1, 8, 2, 5, {0xc5, 0x69, 0x16, 0x73, 0x08}},  // vmovhpd xmm14, xmm2, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 10, 15, 0, 3, 255, 1, 8, 2, 5, {0xc5, 0x69, 0x16, 0x7b, 0x08}},  // vmovhpd xmm15, xmm2, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 10, 2, 0, 0, 255, 1, 0, 2, 4, {0xc5, 0xe9, 0x16, 0x10}},  // vmovhpd xmm2, xmm2, qword ptr [rax]
+    {Form::ThreeLoad, 10, 2, 0, 4, 255, 1, 8, 2, 6, {0xc5, 0xe9, 0x16, 0x54, 0x24, 0x08}},  // vmovhpd xmm2, xmm2, qword ptr [rsp + 8]
+    {Form::ThreeLoad, 10, 2, 0, 13, 255, 1, 0, 2, 6, {0xc4, 0xc1, 0x69, 0x16, 0x55, 0x00}},  // vmovhpd xmm2, xmm2, qword ptr [r13]
+    {Form::ThreeLoad, 10, 2, 0, 12, 9, 8, -4096, 2, 10, {0xc4, 0x81, 0x69, 0x16, 0x94, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vmovhpd xmm2, xmm2, qword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 10, 2, 0, 5, 255, 1, 74565, 2, 8, {0xc5, 0xe9, 0x16, 0x95, 0x45, 0x23, 0x01, 0x00}},  // vmovhpd xmm2, xmm2, qword ptr [rbp + 74565]
+    {Form::ThreeLoad, 10, 9, 0, 0, 255, 1, 0, 2, 4, {0xc5, 0x69, 0x16, 0x08}},  // vmovhpd xmm9, xmm2, qword ptr [rax]
+    {Form::ThreeLoad, 10, 9, 0, 4, 255, 1, 8, 2, 6, {0xc5, 0x69, 0x16, 0x4c, 0x24, 0x08}},  // vmovhpd xmm9, xmm2, qword ptr [rsp + 8]
+    {Form::ThreeLoad, 10, 9, 0, 13, 255, 1, 0, 2, 6, {0xc4, 0x41, 0x69, 0x16, 0x4d, 0x00}},  // vmovhpd xmm9, xmm2, qword ptr [r13]
+    {Form::ThreeLoad, 10, 9, 0, 12, 9, 8, -4096, 2, 10, {0xc4, 0x01, 0x69, 0x16, 0x8c, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vmovhpd xmm9, xmm2, qword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 10, 9, 0, 5, 255, 1, 74565, 2, 8, {0xc5, 0x69, 0x16, 0x8d, 0x45, 0x23, 0x01, 0x00}},  // vmovhpd xmm9, xmm2, qword ptr [rbp + 74565]
+    {Form::ThreeLoad, 10, 0, 0, 3, 255, 1, 8, 10, 5, {0xc5, 0xa9, 0x16, 0x43, 0x08}},  // vmovhpd xmm0, xmm10, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 10, 1, 0, 3, 255, 1, 8, 10, 5, {0xc5, 0xa9, 0x16, 0x4b, 0x08}},  // vmovhpd xmm1, xmm10, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 10, 2, 0, 3, 255, 1, 8, 10, 5, {0xc5, 0xa9, 0x16, 0x53, 0x08}},  // vmovhpd xmm2, xmm10, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 10, 3, 0, 3, 255, 1, 8, 10, 5, {0xc5, 0xa9, 0x16, 0x5b, 0x08}},  // vmovhpd xmm3, xmm10, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 10, 4, 0, 3, 255, 1, 8, 10, 5, {0xc5, 0xa9, 0x16, 0x63, 0x08}},  // vmovhpd xmm4, xmm10, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 10, 5, 0, 3, 255, 1, 8, 10, 5, {0xc5, 0xa9, 0x16, 0x6b, 0x08}},  // vmovhpd xmm5, xmm10, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 10, 6, 0, 3, 255, 1, 8, 10, 5, {0xc5, 0xa9, 0x16, 0x73, 0x08}},  // vmovhpd xmm6, xmm10, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 10, 7, 0, 3, 255, 1, 8, 10, 5, {0xc5, 0xa9, 0x16, 0x7b, 0x08}},  // vmovhpd xmm7, xmm10, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 10, 8, 0, 3, 255, 1, 8, 10, 5, {0xc5, 0x29, 0x16, 0x43, 0x08}},  // vmovhpd xmm8, xmm10, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 10, 9, 0, 3, 255, 1, 8, 10, 5, {0xc5, 0x29, 0x16, 0x4b, 0x08}},  // vmovhpd xmm9, xmm10, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 10, 10, 0, 3, 255, 1, 8, 10, 5, {0xc5, 0x29, 0x16, 0x53, 0x08}},  // vmovhpd xmm10, xmm10, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 10, 11, 0, 3, 255, 1, 8, 10, 5, {0xc5, 0x29, 0x16, 0x5b, 0x08}},  // vmovhpd xmm11, xmm10, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 10, 12, 0, 3, 255, 1, 8, 10, 5, {0xc5, 0x29, 0x16, 0x63, 0x08}},  // vmovhpd xmm12, xmm10, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 10, 13, 0, 3, 255, 1, 8, 10, 5, {0xc5, 0x29, 0x16, 0x6b, 0x08}},  // vmovhpd xmm13, xmm10, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 10, 14, 0, 3, 255, 1, 8, 10, 5, {0xc5, 0x29, 0x16, 0x73, 0x08}},  // vmovhpd xmm14, xmm10, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 10, 15, 0, 3, 255, 1, 8, 10, 5, {0xc5, 0x29, 0x16, 0x7b, 0x08}},  // vmovhpd xmm15, xmm10, qword ptr [rbx + 8]
+    {Form::ThreeLoad, 10, 2, 0, 0, 255, 1, 0, 10, 4, {0xc5, 0xa9, 0x16, 0x10}},  // vmovhpd xmm2, xmm10, qword ptr [rax]
+    {Form::ThreeLoad, 10, 2, 0, 4, 255, 1, 8, 10, 6, {0xc5, 0xa9, 0x16, 0x54, 0x24, 0x08}},  // vmovhpd xmm2, xmm10, qword ptr [rsp + 8]
+    {Form::ThreeLoad, 10, 2, 0, 13, 255, 1, 0, 10, 6, {0xc4, 0xc1, 0x29, 0x16, 0x55, 0x00}},  // vmovhpd xmm2, xmm10, qword ptr [r13]
+    {Form::ThreeLoad, 10, 2, 0, 12, 9, 8, -4096, 10, 10, {0xc4, 0x81, 0x29, 0x16, 0x94, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vmovhpd xmm2, xmm10, qword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 10, 2, 0, 5, 255, 1, 74565, 10, 8, {0xc5, 0xa9, 0x16, 0x95, 0x45, 0x23, 0x01, 0x00}},  // vmovhpd xmm2, xmm10, qword ptr [rbp + 74565]
+    {Form::ThreeLoad, 10, 9, 0, 0, 255, 1, 0, 10, 4, {0xc5, 0x29, 0x16, 0x08}},  // vmovhpd xmm9, xmm10, qword ptr [rax]
+    {Form::ThreeLoad, 10, 9, 0, 4, 255, 1, 8, 10, 6, {0xc5, 0x29, 0x16, 0x4c, 0x24, 0x08}},  // vmovhpd xmm9, xmm10, qword ptr [rsp + 8]
+    {Form::ThreeLoad, 10, 9, 0, 13, 255, 1, 0, 10, 6, {0xc4, 0x41, 0x29, 0x16, 0x4d, 0x00}},  // vmovhpd xmm9, xmm10, qword ptr [r13]
+    {Form::ThreeLoad, 10, 9, 0, 12, 9, 8, -4096, 10, 10, {0xc4, 0x01, 0x29, 0x16, 0x8c, 0xcc, 0x00, 0xf0, 0xff, 0xff}},  // vmovhpd xmm9, xmm10, qword ptr [r12 + r9*8 - 4096]
+    {Form::ThreeLoad, 10, 9, 0, 5, 255, 1, 74565, 10, 8, {0xc5, 0x29, 0x16, 0x8d, 0x45, 0x23, 0x01, 0x00}},  // vmovhpd xmm9, xmm10, qword ptr [rbp + 74565]
     {Form::Cqo, 0, 0, 0, 255, 255, 1, 0, 0, 2, {0x48, 0x99}},  // cqo
     {Form::Ret, 0, 0, 0, 255, 255, 1, 0, 0, 1, {0xc3}},  // ret
     {Form::Ud2, 0, 0, 0, 255, 255, 1, 0, 0, 2, {0x0f, 0x0b}},  // ud2

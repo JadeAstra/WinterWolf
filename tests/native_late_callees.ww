@@ -1,0 +1,105 @@
+// Callers and callees made native at different times (0.10.00002). A function made while one it calls had no code yet is made again once
+// that one has it, and is not dropped for the calls it left at (VM::outOfDate); a function whose whole work is a loop is called, its loop
+// native, not put in place (Region::onIntoLoops); a slot that holds an argument first and a list's item after it is read as an int from
+// both (`s = next[s]`). The answers, errors and stack traces as without native code.
+class Chain(n : int) {
+  val next : List<int> = []
+  val small = Bytes(256)
+  var late = false
+  init { for (i in 0..<n) { next.add(i == 0 ? -1 : (i * 7 + 3) % i) } }
+  fun follow(from : int, all : List<int>) {
+    var s = from
+    while (s >= 0) {
+      all.add(s)
+      s = next[s]
+    }
+  }
+  fun followBytes(from : int) : int {
+    var s = from
+    var sum = 0
+    while (s > 0) {
+      sum += s
+      s = small[s]
+    }
+    return sum
+  }
+  // Not called until `late`: the ones above it are made with no code to call here.
+  fun rare(x : int) : int {
+    var v = x
+    for (i in 0..<4) { v = (v * 31 + i) & 0xFFFFF }
+    v = v ^ (v >>> 5)
+    v = (v * 13 + x) & 0xFFFFF
+    if (v == 77) { throw IllegalStateException("77 at $x") }
+    return v
+  }
+  fun inner(x : int) : int {
+    var v = (x * 17 + 5) & 0xFFFF
+    v = v ^ (v >>> 3)
+    v = (v * 29 + 11) & 0xFFFF
+    if (late) { v = (v + rare(x)) & 0xFFFF }
+    v = v ^ (v >>> 7)
+    return v
+  }
+  fun outer(x : int) : int {
+    var v = inner(x)
+    v = (v * 7 + inner(v)) & 0xFFFF
+    v = v ^ (v >>> 2)
+    if (late) { v = (v + rare(v)) & 0xFFFF }
+    v = (v * 3 + x) & 0xFFFF
+    return v
+  }
+  // Whole work a loop.
+  fun sweep(xs : List<int>, n : int) {
+    for (i in 0..<n) { xs[i] = (xs[i] * 5 + i) & 0xFFFF }
+  }
+}
+
+fun drive(c : Chain, rounds : int) : int {
+  var t = 0
+  for (i in 0..<rounds) { t = (t * 3 + c.outer(i & 1023)) & 0xFFFFF }
+  return t
+}
+fun followAll(c : Chain, rounds : int) : int {
+  val all : List<int> = []
+  var t = 0
+  for (i in 0..<rounds) {
+    all.clear()
+    c.follow(i % c.next.size, all)
+    t = (t * 3 + all.size + all[all.size - 1]) & 0xFFFFF
+  }
+  return t
+}
+fun sweepAll(c : Chain, rounds : int) : int {
+  val xs = List<int>(40) { it }
+  for (i in 0..<rounds) { c.sweep(xs, i % 41) }
+  var t = 0
+  for (x in xs) { t = (t * 3 + x) & 0xFFFFF }
+  return t
+}
+val c = Chain(300)
+for (i in 1..<256) { c.small[i] = ((i * 5 + 1) % i).toByte() }
+for (round in 0..<3) { println(drive(c, 4000), followAll(c, 3000), sweepAll(c, 3000)) }
+var t = 0
+for (i in 0..<4000) { t = (t * 3 + c.followBytes(i & 255)) & 0xFFFFF }
+println(t)
+c.late = true
+for (round in 0..<4) { println(drive(c, 4000)) }
+c.late = false
+println(drive(c, 4000))
+c.late = true
+println(drive(c, 4000))
+
+// An item past the list's end, from the followed list.
+c.next[5] = 1000
+try { println(followAll(c, 3000)) } catch (e) { println(e.message) }
+// expect: 542526 69008 430023
+// expect: 542526 69008 430023
+// expect: 542526 69008 430023
+// expect: 101712
+// expect: 780252
+// expect: 780252
+// expect: 780252
+// expect: 780252
+// expect: 542526
+// expect: 780252
+// expect: list index 1000 is out of range (size 300)

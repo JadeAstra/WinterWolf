@@ -1324,19 +1324,20 @@ void threadCode(FunctionProto& f, size_t opBytes) {
     f.nativeCalls = 0;
     f.nativeCallsAgain = false;
     f.nativeReturns.clear();
-    f.nativeCallCode = nullptr;
+    f.nativeCalled->code = nullptr;
     f.nativeCallMisses = nullptr;
     f.nativeCallable = false;
     f.nativeParamChecks.clear();
     f.nativeClassParams.clear();
     f.nativeReturnType = 0;
     f.nativeReturnGlobal = UINT16_MAX;
-    f.nativeCallsMade = 0;
+    f.nativeCalled->made = 0;
     f.nativeCallsLeft = 0;
     f.nativeWholeWaits = 0;
     f.nativeLoopsCounted.clear();
     f.nativePlaceCount = 0;
     f.nativeWholeWaiting = false;
+    f.nativeWholeAsked = false;
     f.nativeCallDropped = 0;
     bool loops = false;
     // (WW_TRACE_HEADS=name or *: whether its regions are looked for at all, 2026-12-07.)
@@ -1372,8 +1373,11 @@ void threadCode(FunctionProto& f, size_t opBytes) {
         loops = !named && findNativeLoops != nullptr && findNativeLoops(f);
         // Room past its slots for its regions' context (FunctionProto::nativeContextSlot).
         if (loops && f.nativeContextSlot == 0) {
-            f.nativeContextSlot = f.maxStack;
-            f.maxStack += kNativeContextSlots;
+            // (At a whole 128 of them (0.10.00002): functions called one after another from one place then have their contexts in the same lines of
+            // the cache. Each at its own end, a step of Frostfang's physics went through 100 lines more. WW_CONTEXT_WHOLE=n: n of them.)
+            static const int whole = std::getenv("WW_CONTEXT_WHOLE") != nullptr ? std::max(1, std::atoi(std::getenv("WW_CONTEXT_WHOLE"))) : 128;
+            f.nativeContextSlot = (f.maxStack + whole - 1) / whole * whole;
+            f.maxStack = f.nativeContextSlot + kNativeContextSlots;
         }
     }
     // Kept for the regions only where there are loops to make them of; where each instruction comes

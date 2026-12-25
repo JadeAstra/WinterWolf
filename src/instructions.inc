@@ -588,6 +588,7 @@ COLD(GetOwn) {
     if (obj.isObjType(ObjType::Instance)) {
         ObjInstance* instance = asInstance(obj);
         guardRead(instance);
+        if (caches != nullptr) native::seenAnother(&caches[cache], caches[cache].load(std::memory_order_relaxed), instance->shape);
         const int64_t at = instance->fieldIndex(name);
         if (at >= 0 && instance->fields()[at].kind != ValueKind::Undefined) {
             const Value slot = instance->fields()[at];
@@ -3930,7 +3931,19 @@ COLD(RInvoke) {
     }
     const ObjString* name = asString(consts[FAST_U16(10)]);
     const bool open = (name->restricted & 1) == 0 || (ip[5] & 16) != 0;
-    // An operation of std's Float4 and the like, done at once (0.9.50408, lanes.cpp).
+    // A method its class keeps from some code, not from this (an internal one, most often): the place's cache keeps it as it does an open
+    // one's from now on, and the class it met is noted, so that the next call is quick, and native code's (0.10.00002, openToCode).
+    if (!open && receiver.isObjType(ObjType::Instance)) {
+        const ObjInstance* const instance = asInstance(receiver);
+        const ObjClass* const cls = instance->cls;
+        if ((instance->core == 0 || instance->core == coreId_) && cls->callId != 0 && !openName(name, cls) && openToCode(*frame->closure->proto, cls, name))
+            if (const Value* const method = cls->methods.find(name); method != nullptr && method->isObjType(ObjType::Closure)) {
+                noteCallClass(*frame->closure->proto, FAST_U16(12), cls->callId);
+                if (const uint64_t closure = reinterpret_cast<uint64_t>(asClosure(*method)); (closure >> 48) == 0)
+                    caches[FAST_U16(12)].store(closure | (static_cast<uint64_t>(0x8000u | cls->callId) << 48), std::memory_order_relaxed);
+            }
+    }
+    // An operation of std's Float4 and the like, done at once (0.10.00002, lanes.cpp).
     if (ObjClass* const lanes = receiver.isObjType(ObjType::Value) ? asValue(receiver)->cls
                                 : receiver.isObjType(ObjType::Class) ? asClass(receiver)
                                 : receiver.isRef()                   ? const_cast<ObjClass*>(refClassOrNull(receiver))

@@ -66,7 +66,7 @@ struct StemTable {
         int kind = 0;
     };
     static constexpr size_t kSize = 2048;
-    std::vector<Entry> at = std::vector<Entry>(kSize);
+    Many<Entry> at = Many<Entry>(kSize);
     static bool key(const std::string& s, uint64_t& a, uint64_t& b) {
         const size_t n = s.size();
         const char* const p = s.data();
@@ -110,19 +110,19 @@ Touch touches(const Step& s) {
         "ltii",   "leii",   "gtii",   "geii",   "eqii",   "ltik",   "leik",   "gtik",   "geik",   "eqik",   "addf",   "subf",   "mulf",   "divf",
         "addfk",  "subfk",  "mulfk",  "divfk",  "addfkr", "subfkr", "mulfkr", "divfkr", "modf", "modfk", "modfkr", "mathf", "mathff", "negf",   "absf",   "minf",   "maxf",   "floori", "ceili",
         "ltff",   "leff",   "gtff",   "geff",   "eqff",   "ltfk",   "lefk",   "gtfk",   "gefk",   "eqfk",   "jnltff", "jnleff", "jngtff", "jngeff",
-        "jneqff", "jnltfk", "jnlefk", "jngtfk", "jngefk", "jneqfk", "jgtfk",  "jlefk",  "safepoint", "loopback", "inroom", "packb", "clsis", "cellk", "cellc",
+        "jneqff", "jnltfk", "jnlefk", "jngtfk", "jngefk", "jneqfk", "jgtfk",  "jlefk", "jltff", "jleff", "jgtff", "jgeff", "jeqff", "jltfk", "jgefk", "jeqfk",  "safepoint", "loopback", "inroom", "packb", "clsis", "cellk", "cellc",
         "hidxf", "hidxfk", "hidxw", "hidxwk", "hidxbool", "hidxn16s", "hidxn16u", "hidxn32s", "hidxn32u", "hidxnk16s", "hidxnk16u", "hidxnk32s",
-        "hidxnk32u", "hidxn32f", "hidxnk32f", "hsetn32f", "hidxpb", "hidxpi", "hidxpf", "hidxps", "tof32", "hidxp2i", "hidxp2w", "hidxp2h", "hsetf", "hsetwi", "hsetwb", "hsetbool", "hgetpi", "hgetpf",
+        "hidxnk32u", "hidxn32f", "hidxnk32f", "hsetn32f", "hidxpb", "hidxpi", "hidxpf", "hidxps", "tof32", "hidxp2i", "hidxp2w", "hidxp2h", "hsetf", "hsetwi", "hsetwb", "hsetni16s", "hsetni16u", "hsetni32s", "hsetni32u", "hsetnb16s", "hsetnb16u", "hsetnb32s", "hsetnb32u", "hsetbool", "hgetpi", "hgetpf",
         "hsetpi", "hsetpf", "putp", "rcntae", "rcntai", "rcntde", "rcntdi", "ctxsi", "ctxli", "ctxsf", "ctxlf", "homesi", "homeli", "homesf",
-        "homelf", "ret",
+        "homelf", "link", "ret",
         "vand", "vandn", "vor", "vnot", "vfirsts", "vlasts", "v4low", "v4high", "v4of", "m4bits", "m2bits", "v4add", "v4sub", "v4mul", "v4div", "v4min", "v4max", "v4neg", "v4abs", "v4sqrt", "v4lt", "v4le", "v4eq", "v4all", "v4lane", "v4sum", "v2add", "v2sub", "v2mul", "v2div", "v2min", "v2max", "v2neg", "v2abs", "v2sqrt", "v2lt", "v2le", "v2eq", "v2all", "v2lane", "v2sum",
-        "hidxv4", "hidxv2", "hsetv4", "hsetv2"
+        "hidxv4", "hidxv2", "hsetv4", "hsetv2", "hidxof", "hidxow", "hsetof", "hidxos", "hsetos", "hidxo32", "hseto32", "hsetow", "lookints", "hchkat", "hchkall", "hsizew", "chkgek", "chkle"
 };
     static const std::set<std::string> reads = {"isnull", "loadflag", "loadi", "loadf", "chki", "chklist", "fitot", "chkf", "chkint", "chkbyk",
                                                 "getpi",  "getpf",    "notnull", "clsflag", "setpi", "setpf", "boxi", "boxf", "boxc", "objcls", "fitsv", "sizew", "idxf", "idxfk", "idxw", "idxwk", "isplace",
-                                                "boxb", "boxs", "valpb", "valpi", "valph", "valpw", "valpf", "valps", "valpq", "valpm", "valpn", "boxq", "boxm", "boxn", "dsti", "dstf", "dstb", "dsts", "dstq", "dstm", "dstn", "itmsq", "itmsm", "itmsn", "idxv4", "idxv2", "setv4", "setv2", "keepl",
+                                                "boxb", "boxs", "valpb", "valpi", "valph", "valpw", "valpf", "valps", "valpq", "valpm", "valpn", "boxq", "boxm", "boxn", "dsti", "dstf", "dstb", "dsts", "dstq", "dstm", "dstn", "itmsq", "itmsm", "itmsn", "idxv4", "idxv2", "setv4", "setv2", "setf", "setwi", "setwb", "setbool", "keepl",
                                                 "inlpi", "inlpb", "inlpf", "inlps", "inlsi", "inlsb", "inlsf", "inlss",
-                                                "itmsi", "itmsb", "itmsf", "itmss", "idxpb", "idxpi", "idxpf", "idxps"};
+                                                "itmsi", "itmsb", "itmsf", "itmss", "idxpb", "idxpi", "idxpf", "idxps", "lookf", "lookfs", "lookns", "lookw", "lookbool", "lookv"};
     static const std::set<std::string> writes = {"storei", "storeby", "storeb", "storef", "nullslot", "poisonslot", "setnull", "settrue", "setfalse", "mkobjat", "mkobjq", "vcell", "slotk", "mkvalat", "plcat", "plcmk", "setobj", "setch", "setraw"};
     const int slot = static_cast<int>(s.slot), slot2 = static_cast<int>(s.slot2);
     // (Found by the name's bytes as two numbers, 0.9.50408: this is asked of every step for every value looked at, and a hash of the
@@ -181,6 +181,14 @@ Touch touches(const Step& s) {
         return all;
     }();
     const int kind = kinds.of(s.stem);
+    // (A number set into a list, setf and its like, touches the list's slot alone, its number and place in registers, 0.10.00002: until
+    // then no Float4 was kept in registers past one. WW_SET_ITEM_UNKNOWN=1: as before.)
+    static const bool setsUnknown = std::getenv("WW_SET_ITEM_UNKNOWN") != nullptr;
+    if (setsUnknown && kind == 2 && (s.stem == "setf" || s.stem == "setwi" || s.stem == "setwb" || s.stem == "setbool")) {
+        Touch any;
+        any.known = false;
+        return any;
+    }
     Touch t;
     if (kind == 1) return t;
     // (The loops' jumps back: a comparison of registers.)
@@ -300,15 +308,15 @@ struct Flow {
     struct WayOut {
         Bits reads, writes;
     };
-    std::vector<std::vector<WayOut>> outs;  // (by instruction; none yet where empty)
+    std::vector<Many<WayOut>> outs;  // (by instruction; none yet where empty)
     void changed(int i) {
         stale.insert(i);
         if (static_cast<size_t>(i) < outs.size()) outs[static_cast<size_t>(i)].clear();
     }
     const WayOut& wayOut(int i, int e) {
         if (outs.size() < r.ins.size()) outs.resize(r.ins.size());
-        std::vector<WayOut>& of = outs[static_cast<size_t>(i)];
-        const std::vector<Exit>& exits = r.ins[static_cast<size_t>(i)].exits;
+        Many<WayOut>& of = outs[static_cast<size_t>(i)];
+        const Many<Exit>& exits = r.ins[static_cast<size_t>(i)].exits;
         if (of.size() < exits.size()) of.resize(exits.size());
         WayOut& w = of[static_cast<size_t>(e)];
         if (!w.reads.empty()) return w;
@@ -689,7 +697,8 @@ const bool isFloat = s.stem == "getpf" || s.stem == "setpf";
             if (s.stem == "copyslot") copied = Is;
             else if (inStores) return no("a way out's step: " + s.stem);
             else if (classItself != nullptr) {
-                if (s.stem != "objcls" || reinterpret_cast<const void*>(static_cast<intptr_t>(s.ki)) != classItself) return no("a step on it: " + s.stem);
+                // (Asked whether it is that class, or called for one, `Float2(x, y)`: mkbox's own asking, 0.10.00002.)
+                if ((s.stem != "objcls" && (s.stem != "mkbox" || from != static_cast<int>(s.slot))) || reinterpret_cast<const void*>(static_cast<intptr_t>(s.ki)) != classItself) return no("a step on it: " + s.stem);
             }
             else if (isValueRead(s.stem)) {
                 if (valueFieldOf(s) == nullptr) return no("a field not known: " + s.stem);
@@ -1022,8 +1031,8 @@ const bool isFloat = s.stem == "getpf" || s.stem == "setpf";
     }
     // The steps that make it into `slots` from its registers.
     // `leaving`: on a way out to the VM, where a variable's is made in its place (0.9.50408).
-    std::vector<Step> making(const std::vector<int>& all, bool leaving = false) {
-        std::vector<Step> out;
+    Many<Step> making(const std::vector<int>& all, bool leaving = false) {
+        Many<Step> out;
         std::vector<int> slots = all;
         auto inFields = [&](int64_t slot) {
             for (const auto& [offset, reg] : fields) {
@@ -1191,7 +1200,7 @@ const bool isFloat = s.stem == "getpf" || s.stem == "setpf";
         };
         for (const int i : held) {
             if (!at(i).known) continue;
-            const std::vector<Step>& steps = at(i).steps;
+            const Many<Step>& steps = at(i).steps;
             for (const Step& s : steps) {
                 if (s.stem == "setplacev") meets(static_cast<int>(s.slot), s.ret);
                 else if (s.stem == "copyslot") givenNext(i, static_cast<int>(s.slot));
@@ -1209,7 +1218,7 @@ const bool isFloat = s.stem == "getpf" || s.stem == "setpf";
             int at;
         };
         std::vector<Cloned> clones;
-        std::vector<std::vector<Step>> firsts;  // (each clone's making of it, before what the way out writes back)
+        std::vector<Many<Step>> firsts;  // (each clone's making of it, before what the way out writes back)
         std::vector<int> exitsNow(r.ins.size());
         for (size_t i = 0; i < r.ins.size(); i++) exitsNow[i] = static_cast<int>(r.ins[i].exits.size());
         auto cloneOf = [&](int i, int e, const std::vector<int>& slots) {
@@ -1220,7 +1229,7 @@ const bool isFloat = s.stem == "getpf" || s.stem == "setpf";
             return clones.back().at;
         };
         struct Rewritten {
-            std::vector<Step> steps;
+            Many<Step> steps;
             bool changed = false;  // (steps: those it is to have)
             int fallExit = -1;
         };
@@ -1302,9 +1311,9 @@ const bool isFloat = s.stem == "getpf" || s.stem == "setpf";
                 int is = clones[k].exit;
                 if (last) taken.insert(is);
                 else is = static_cast<int>(x.exits.size()), x.exits.push_back(Exit(x.exits[static_cast<size_t>(clones[k].exit)]));
-                std::vector<Step>& stores = x.exits[static_cast<size_t>(is)].stores;
+                Many<Step>& stores = x.exits[static_cast<size_t>(is)].stores;
                 stores.insert(stores.begin(), std::make_move_iterator(firsts[k].begin()), std::make_move_iterator(firsts[k].end()));
-                if (std::vector<Flow::WayOut>& of = flow.outs[static_cast<size_t>(i)]; static_cast<size_t>(is) < of.size()) of[static_cast<size_t>(is)] = {};
+                if (Many<Flow::WayOut>& of = flow.outs[static_cast<size_t>(i)]; static_cast<size_t>(is) < of.size()) of[static_cast<size_t>(is)] = {};
                 moved_[clones[k].at] = is;
             }
             auto now_ = [&](int& e) {
@@ -1350,9 +1359,9 @@ const bool isFloat = s.stem == "getpf" || s.stem == "setpf";
         return false;
     }
     // A step as it is with the object in registers, put after `out`.
-    bool change(int i, int k, Step& s, const State& st, std::vector<Step>& out) {
+    bool change(int i, int k, Step& s, const State& st, Many<Step>& out) {
         if (const auto made = madeAt.find({i, k}); made != madeAt.end()) {
-            const std::vector<Step> making_ = making(made->second);
+            const Many<Step> making_ = making(made->second);
             out.insert(out.end(), making_.begin(), making_.end());
         }
         if (const Maker* const made = makerOf(i, k); made != nullptr) {
@@ -1430,6 +1439,11 @@ const bool isFloat = s.stem == "getpf" || s.stem == "setpf";
             return true;
         }
         if (classItself != nullptr && s.stem == "objcls") return true;  // (it is)
+        if (classItself != nullptr && s.stem == "mkbox") {
+            s.slot = -1;  // (none to ask)
+            out.push_back(s);
+            return true;
+        }
         if (isValueRead(s.stem)) {
             const Reg* const f = valueFieldOf(s);
             if (f == nullptr || s.defs.size() != 1) return no("a field not known");
@@ -1638,7 +1652,7 @@ void leaveNowAndThen(Region& r) {
     }
     for (Instruction& x : r.ins) {
         if (!x.known) continue;
-        std::vector<Step> steps;
+        Many<Step> steps;
         std::map<int, int> forced;  // each way out's copy that is no miss
         for (const Step& s : x.steps) {
             if (s.exit >= 0 && x.exits[static_cast<size_t>(s.exit)].toEntry < 0) {
@@ -1700,7 +1714,7 @@ static int keepTogether(Region& r, Flow& flow, int& own) {
     int kept = 0, making = 0;
     auto whole = [&](const Step& s) { return s.stem == "mkbox" && s.slot < 0 && reinterpret_cast<const ObjClass*>(static_cast<intptr_t>(s.ki))->several != 0; };
     auto stepOf = [&](const Left& l) {
-        const std::vector<Step>& steps = r.ins[static_cast<size_t>(l.ins)].steps;
+        const Many<Step>& steps = r.ins[static_cast<size_t>(l.ins)].steps;
         for (size_t k = 0; k < steps.size(); k++)
             if (steps[k].making == l.making) return static_cast<int>(k);
         return -1;

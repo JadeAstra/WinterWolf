@@ -1,9 +1,11 @@
+#include <bit>
 #include <array>
 // The steps native code writes itself on x86-64 (emitter plan parts 2 and 3): each a function
 // writing a step's instructions, or its commonest case and a call of the step's C++ (steps.cpp)
 // for the rest; a step not here is a call of its C++ alone. The conventions (emitter plan part 4):
-// the frame in r12; i0 to i11 in r13, r14, r15, rdi, rsi, rdx, rcx, r8, r9, r11, rax, rbx; a
-// comparison's answer in i9; floats f0 to f11 in xmm0 to xmm11, each whole; r10, rbp and xmm12 to
+// the frame in rbx (0.10.00002: r12 before, which every instruction that names it as an address takes a byte more for, or two); i0 to i11 in
+// r13, r14, r15, rdi, rsi, rdx, rcx, r8, r9, r11, rax, r12; a
+// comparison's answer in i9; floats f0 to f12 in xmm0 to xmm12, each whole; r10, rbp and xmm13 to
 // xmm15 free for a step's own work. A step leaves every register it does not write as it found it,
 // and the flags are nobody's between steps.
 //
@@ -16,6 +18,7 @@
 #include <functional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include "native.h"
 #include "layout.h"
@@ -28,8 +31,9 @@ namespace {
 using namespace x64;
 namespace Lay = layout;
 
-constexpr Reg kBase = r12;
-constexpr Reg kInts[kIntRegisterCount] = {r13, r14, r15, rdi, rsi, rdx, rcx, r8, r9, r11, rax, rbx};
+constexpr Reg kBase = rbx;  // (kBaseAhead bytes past its first slot, code.cpp's entry())
+constexpr int32_t kAhead = kBaseAhead;
+constexpr Reg kInts[kIntRegisterCount] = {r13, r14, r15, rdi, rsi, rdx, rcx, r8, r9, r11, rax, r12};
 constexpr Reg kFlag = r11;  // i9
 constexpr Reg kScratch = r10, kScratch2 = rbp;
 
@@ -39,13 +43,13 @@ Reg I(const Step& st, int k) { return kInts[st.regs[k]]; }
 Mem slotAt(int64_t slot, int part = 0) {
     const int64_t v = slot * 16 + part;
     if (slot < 0 || v > INT32_MAX) throw std::runtime_error("native code: a slot too far for an instruction to reach");
-    return at(kBase, static_cast<int32_t>(v));
+    return at(kBase, static_cast<int32_t>(v - kAhead));
 }
 // A word of the region's context, laid in the frame past the function's slots.
 Mem contextAt(const EmitPlace& p, size_t offset) {
     const int64_t v = p.contextSlot * 16 + static_cast<int64_t>(offset);
     if (p.contextSlot < 0 || v > INT32_MAX) throw std::runtime_error("native code: a region with no room for its context");
-    return at(kBase, static_cast<int32_t>(v));
+    return at(kBase, static_cast<int32_t>(v - kAhead));
 }
 bool fits32(int64_t v) { return v >= INT32_MIN && v <= INT32_MAX; }
 
@@ -92,12 +96,96 @@ void divide(Encoder& e, Reg a, Reg b, bool byK, int64_t k, bool remainder) {
         divisor = b;
     }
     if (a != rax) e.mov(rax, a);
+    // (Both of 32 bits and neither negative, as nearly all are: divided so, a third of the time or less where a processor's 64-bit
+    // division is slow, Intel's before 2019: 26 cycles for 42 to 95. 0.10.00002.)
+    const int wide = e.label(), done = e.label();
+    if (!byK) {
+        e.mov(kScratch2, rax);
+        e.alu(Encoder::Or, kScratch2, divisor);
+        e.shiftImm(Encoder::Shr, kScratch2, 32);
+        e.jump(NE, local(wide));
+        e.alu32(Encoder::Xor, rdx, rdx);
+        e.div32(divisor);
+        e.jump(local(done));
+        e.bind(wide);
+    }
     e.cqo();
     e.idiv(divisor);
+    e.bind(done);
     const Reg result = remainder ? rdx : rax;
     if (a != result) e.mov(a, result);
     if (a != rax) e.movqFromXmm(rax, xmm(15));
     if (a != rdx) e.movqFromXmm(rdx, xmm(14));
+}
+
+// a = b divided by K, 2 or more (or what is left): by shifts where K is a power of two, by a multiplication otherwise, no division (0.10.00002;
+// a 64-bit division takes 42 to 95 cycles on Intel's processors before 2019, 10 to 18 on newer ones). The multiplier and the shift as Hacker's
+// Delight finds them (chapter 10, signed). WW_DIVIDE_IDIV=1: by division, as before.
+bool dividedByK(Encoder& e, Reg a, Reg b, int64_t k, bool remainder) {
+    static const bool off = std::getenv("WW_DIVIDE_IDIV") != nullptr;
+    if (off || k < 2) return false;
+    if ((k & (k - 1)) == 0) {
+        const uint8_t n = static_cast<uint8_t>(std::countr_zero(static_cast<uint64_t>(k)));
+        // (What is below 0 rounded up, towards 0.)
+        if (k - 1 <= INT32_MAX) {
+            e.lea(kScratch, at(b, static_cast<int32_t>(k - 1)));
+        } else {
+            e.movImm(kScratch, k - 1);
+            e.alu(Encoder::Add, kScratch, b);
+        }
+        e.test(b, b);
+        e.cmov(GE, kScratch, b);
+        if (!remainder) {
+            e.shiftImm(Encoder::Sar, kScratch, n);
+            e.mov(a, kScratch);
+            return true;
+        }
+        if (-k >= INT32_MIN) {
+            e.aluImm(Encoder::And, kScratch, static_cast<int32_t>(-k));
+        } else {
+            e.movImm(kScratch2, -k);
+            e.alu(Encoder::And, kScratch, kScratch2);
+        }
+        if (a != b) e.mov(a, b);
+        e.alu(Encoder::Sub, a, kScratch);
+        return true;
+    }
+    const uint64_t d = static_cast<uint64_t>(k), two63 = uint64_t{1} << 63, most = two63 - 1 - two63 % d;
+    int p = 63;
+    uint64_t q1 = two63 / most, r1 = two63 - q1 * most, q2 = two63 / d, r2 = two63 - q2 * d, delta = 0;
+    do {
+        p++;
+        q1 *= 2, r1 *= 2;
+        if (r1 >= most) q1++, r1 -= most;
+        q2 *= 2, r2 *= 2;
+        if (r2 >= d) q2++, r2 -= d;
+        delta = d - r2;
+    } while (q1 < delta || (q1 == delta && r1 == 0));
+    const int64_t by = static_cast<int64_t>(q2 + 1);
+    const int shift = p - 64;
+    if (a != rax) e.movqToXmm(xmm(15), rax);
+    if (a != rdx) e.movqToXmm(xmm(14), rdx);
+    e.mov(kScratch, b);
+    e.movImm(rax, by);
+    e.imulWide(kScratch);
+    if (by < 0) e.alu(Encoder::Add, rdx, kScratch);
+    if (shift > 0) e.shiftImm(Encoder::Sar, rdx, static_cast<uint8_t>(shift));
+    e.mov(kScratch2, kScratch);
+    e.shiftImm(Encoder::Shr, kScratch2, 63);
+    e.alu(Encoder::Add, kScratch2, rdx);
+    if (remainder) {
+        if (k <= INT32_MAX) {
+            e.imulImm(kScratch2, kScratch2, static_cast<int32_t>(k));
+        } else {
+            e.movImm(rax, k);
+            e.imul(kScratch2, rax);
+        }
+        e.alu(Encoder::Sub, kScratch, kScratch2);
+    }
+    if (a != rax) e.movqFromXmm(rax, xmm(15));
+    if (a != rdx) e.movqFromXmm(rdx, xmm(14));
+    e.mov(a, remainder ? kScratch : kScratch2);
+    return true;
 }
 
 // a = a shifted by (b & 63), the count in cl (rcx is i6), kept in r10 about it.
@@ -156,6 +244,20 @@ using Enc = Encoder;
 
 // A step done by its C++ function (below): what an emitted step does where it does not do the work.
 void callStep(Encoder& e, const Step& st, const EmitPlace& p);
+// Whether the object in r10 is of a type and may be read here (below, by the lists' steps).
+void readableHead(Encoder& e, const EmitPlace& p, uint8_t type, const Target& other, const Target& no);
+// The same at a label of a step that has done what it does most often: out of the way (cold, 0.10.00002). A few hundred bytes, the
+// registers laid out and taken back, in the middle of the code before: a step's fields and lists read by checks were ten times the code
+// that ran, more than what the processor keeps at hand (Frostfang's physics on a core with 256 KB of second cache: a third of its time).
+// WW_SLOW_INLINE=1: as before.
+void slowPart(Encoder& e, int slow, const Step& st, const EmitPlace& p) {
+    static const bool inPlace = std::getenv("WW_SLOW_INLINE") != nullptr;
+    e.jump(next());
+    if (!inPlace) e.cold();
+    e.bind(slow);
+    callStep(e, st, p);
+    if (!inPlace) e.jump(next());
+}
 
 // The receiver of a method of a value type (CallInfo::valueClass, 2026-12-07): a Ref, none deep, to an item of a list
 // holding the class's values (a for loop's variable over them), or to a frame's place of the class; or a box of it.
@@ -326,6 +428,22 @@ void inPlaceCheckedK(Encoder& e, Enc::Alu op, Reg a, int32_t k) {
 template <Enc::Alu op>
 bool checked3(Encoder& e, const Step& st) {
     const Reg a = I(st, 0), b = I(st, 1), c = I(st, 2);
+    if (st.proven) {
+        if (a == b) {
+            e.alu(op, a, c);
+        } else if (op == Enc::Add) {
+            if (a == c) e.alu(op, a, b);
+            else e.lea(a, at(b, c, 1));
+        } else if (a != c) {
+            e.mov(a, b);
+            e.alu(op, a, c);
+        } else {
+            e.mov(kScratch, b);
+            e.alu(op, kScratch, c);
+            e.mov(a, kScratch);
+        }
+        return true;
+    }
     if (a != b && a != c) {
         e.mov(a, b);
         e.alu(op, a, c);
@@ -351,6 +469,11 @@ STEP(subi) { (void)p; return checked3<Enc::Sub>(e, st); }
 STEP(muli) {
     (void)p;
     const Reg a = I(st, 0), b = I(st, 1), c = I(st, 2);
+    if (st.proven) {
+        if (a != b && a != c) e.mov(a, b);
+        e.imul(a, a == c ? b : c);
+        return true;
+    }
     if (a != b && a != c) {
         e.mov(a, b);
         e.imul(a, c);
@@ -421,12 +544,14 @@ STEP(divi) { (void)p; divide(e, I(st, 0), I(st, 1), false, 0, false); return tru
 STEP(modi) { (void)p; divide(e, I(st, 0), I(st, 1), false, 0, true); return true; }
 STEP(divik) {
     (void)p;
+    if (dividedByK(e, I(st, 0), I(st, 1), st.ki, false)) return true;
     if (I(st, 0) != I(st, 1)) e.mov(I(st, 0), I(st, 1));
     divide(e, I(st, 0), noReg, true, st.ki, false);
     return true;
 }
 STEP(modik) {
     (void)p;
+    if (dividedByK(e, I(st, 0), I(st, 1), st.ki, true)) return true;
     if (I(st, 0) != I(st, 1)) e.mov(I(st, 0), I(st, 1));
     divide(e, I(st, 0), noReg, true, st.ki, true);
     return true;
@@ -464,7 +589,9 @@ STEP(maxi) {
 template <Enc::Alu op>
 bool withK(Encoder& e, const Step& st) {
     const Reg a = I(st, 0), b = I(st, 1);
-    if (fits32(st.ki)) {
+    if ((op == Enc::Add || op == Enc::Sub) && a != b && fits32(st.ki) && fits32(-st.ki)) {  // (one instruction, 0.10.00002)
+        e.lea(a, at(b, static_cast<int32_t>(op == Enc::Add ? st.ki : -st.ki)));
+    } else if (fits32(st.ki)) {
         if (a != b) e.mov(a, b);
         e.aluImm(op, a, static_cast<int32_t>(st.ki));
     } else {
@@ -724,8 +851,7 @@ STEP(cmpstr) {
         e.movImm(kFlag, 0);
         e.jump(next());
     }
-    e.bind(slow);
-    callStep(e, st, p);
+    slowPart(e, slow, st, p);
     return true;
 }
 // A string against a constant string (ww_slot2), as cmpstr: the same string, or for == another length or both hashes
@@ -781,8 +907,7 @@ STEP(cmpstrk) {
         e.movImm(kFlag, 0);
         e.jump(next());
     }
-    e.bind(slow);
-    callStep(e, st, p);
+    slowPart(e, slow, st, p);
     return true;
 }
 // ia = the hashCode() of the string in slot ww_slot (part 11.4): its hash where already worked out (the word's bit 32
@@ -797,9 +922,7 @@ STEP(hashstr) {
     e.aluMemImm(Enc::Cmp, at(kScratch, Lay::kStringHash), 0);
     e.jump(E, local(slow));
     e.loadSDword(I(st, 0), at(kScratch, Lay::kStringHash));
-    e.jump(next());
-    e.bind(slow);
-    callStep(e, st, p);
+    slowPart(e, slow, st, p);
     return true;
 }
 STEP(isnull) {
@@ -819,9 +942,7 @@ STEP(eqchk) {
     e.alu32(Enc::Xor, kFlag, kFlag);
     cmpK(e, kScratch, st.ki);
     e.set(st.slot2 == 'l' ? L : st.slot2 == 'e' ? LE : st.slot2 == 'g' ? G : st.slot2 == 'G' ? GE : E, kFlag);
-    e.jump(next());
-    e.bind(slow);
-    callStep(e, st, p);
+    slowPart(e, slow, st, p);
     return true;
 }
 // IDENTICAL of two objects: the flag = the very same object, or both null; a string, a value in its box, anything
@@ -909,7 +1030,7 @@ STEP(storeb) {
 }
 STEP(nullslot) {
     (void)p;
-    e.pxor(xmm(14), xmm(14));
+    if (!st.based) e.pxor(xmm(14), xmm(14));  // (else nothing is in it still, from the step before)
     e.storeupd(slotAt(st.slot), xmm(14));
     return true;
 }
@@ -1046,24 +1167,46 @@ void refTaken(Encoder& e, const EmitPlace& p, const CallInfo& c, Target left) {
     e.jump(NE, left);
     e.bind(plain);
 }
+// Where a call's slots and contexts are, said in its CallInfo for the shared way into it: false where said otherwise already.
+bool saysWhere(const CallInfo& c, int64_t contextSlot) {
+    const int32_t f = c.f * Lay::kValueSize, to = static_cast<int32_t>(c.calleeAt * Lay::kValueSize), context = static_cast<int32_t>(contextSlot * Lay::kValueSize);
+    const int32_t callee = static_cast<int32_t>((c.calleeAt + c.calleeContext) * Lay::kValueSize);
+    if (c.calleeContextAt == 0) c.fAt = f, c.toAt = to, c.contextAt = context, c.calleeContextAt = callee;
+    return c.fAt == f && c.toAt == to && c.contextAt == context && c.calleeContextAt == callee;
+}
 STEP(ncall) {
     const CallInfo& c = *reinterpret_cast<const CallInfo*>(static_cast<intptr_t>(st.ki));
     const int slow = e.label(), left = e.label(), missed = e.label(), none = e.label();
+    const Target onward = ww::native::next();
     const int next = e.label();  // (the next class's call in a chain: 7.3)
     const int other = c.chained ? next : missed;  // (another function or class: a chained call goes on to the next, 7.3)
     const int64_t to = c.calleeAt;  // the callee's frame, in the caller's slots
     auto ctx = [&](size_t offset) { return contextAt(p, offset); };
     auto callee = [&](size_t offset) { return slotAt(to + c.calleeContext, static_cast<int>(offset)); };
+    // (By the shared way into a call, Shared::Method, but for the few it does not know: WW_CALLS_WRITTEN_OUT=1, all written out.)
+    static const bool writtenOut = std::getenv("WW_CALLS_WRITTEN_OUT") != nullptr;
+    const void* const method = !writtenOut && !c.valueClass && !c.byProto && c.staticOf == nullptr && c.makes == nullptr && c.calleeEnd - c.calleeContext == contextSlots() &&
+                                       saysWhere(c, p.contextSlot)
+                                   ? sharedStep(Shared::Method)
+                                   : nullptr;
+    const int bad = e.label();
+    if (method != nullptr) {
+        e.movImm64(rcx, static_cast<int64_t>(reinterpret_cast<intptr_t>(&c)));
+        e.movRef(kScratch, Ref{RefKind::Function, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(method))});
+        e.callReg(kScratch);
+        e.jump(NE, local(bad));
+    }
     // The function the region saw; or for a method, the object an instance of the class the region
     // saw, shared or this core's (as the VM's RInvoke takes it): a miss where not. Then the callee's
     // code: where there is none, a miss where it was taken away for good, else the VM's call.
-    if (c.valueClass) {
+    if (method != nullptr) {
+    } else if (c.valueClass) {
         valueReceiver(e, c, other);  // (a value of the class where it is kept, 2026-12-07)
     } else {
         e.cmpByteImm(slotAt(c.f), Lay::kKindObj);
         e.jump(NE, local(other));
     }
-    if (c.valueClass) {
+    if (method != nullptr || c.valueClass) {
     } else if (c.cls == nullptr && c.byProto) {
         // (A function a captured variable held: any made of its prototype, each time its maker runs, its own
         // captured cells given to the callee below.)
@@ -1099,19 +1242,28 @@ STEP(ncall) {
         e.aluLoad(Enc::Cmp, rcx, at(r9, Lay::kInstClass));
         e.jump(NE, local(other));
     }
-    e.movImm64(rax, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.code)));
-    e.load(rax, at(rax));
-    e.test(rax, rax);
-    e.jump(E, local(none));
+    if (method == nullptr) {
+        e.movImm64(rax, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.code)));
+        e.load(rax, at(rax));
+        e.test(rax, rax);
+        e.jump(E, local(none));
+    }
     // Each argument in a slot of the kind its parameter's check takes (CHECK_LOCAL's quick way); for an int, a byte
     // too, made an int in the callee's frame below, as CHECK_LOCAL's rare way widens it (VM::widenedByte). (2026-12-07:
     // toww's writeChanged, `vm.onWatchedWrite(idx, oldByte, value)` of `val oldByte = ram[idx]`, the VM's call at
     // every byte written, writeChanged dropped as a callee for it. WW_NCALL_BYTES_AS_BEFORE=1: a byte the VM's call.)
     static const bool bytesAsBefore = std::getenv("WW_NCALL_BYTES_AS_BEFORE") != nullptr;
+    std::vector<std::pair<int, int>> widened;  // (an int's argument that is a byte, out of the way: where to, and back)
     for (int k = 0; k < c.argc; k++)
         if (c.kinds[k] == Lay::kKindInt && !bytesAsBefore) {
             const int ok = e.label();
             e.cmpByteImm(slotAt(c.x[k]), Lay::kKindInt);
+            if (method != nullptr) {
+                widened.emplace_back(e.label(), ok);
+                e.jump(NE, local(widened.back().first));
+                e.bind(ok);
+                continue;
+            }
             e.jump(E, local(ok));
             e.cmpByteImm(slotAt(c.x[k]), Lay::kKindByte);
             e.jump(NE, local(slow));
@@ -1128,13 +1280,14 @@ STEP(ncall) {
             e.jump(NE, local(slow));
         }
     argClasses(e, c, slow);
-    // Native levels left, room for the callee's frame and context, nothing asked (the poll).
-    e.load(rdx, ctx(offsetof(RegionContext, callsLeft)));
-    e.test(rdx, rdx);
-    e.jump(LE, local(slow));
-    e.lea(r8, slotAt(to + c.calleeEnd));
-    e.aluLoad(Enc::Cmp, r8, ctx(offsetof(RegionContext, stackEnd)));
-    e.jump(A, local(slow));
+    // (An object made: mkblank's in the callee's slot 0, or none and the VM's call.)
+    if (c.makes != nullptr) {
+        e.cmpByteImm(slotAt(to), Lay::kKindObj);
+        e.jump(NE, local(slow));
+    }
+    // By the shared way into a callee (0.10.00002, native.h: Shared::Enter): its checks, and the callee's context filled, but for what the
+    // call itself says of its places and its result's below.
+    const void* const shared = method != nullptr ? method : c.calleeEnd - c.calleeContext == contextSlots() ? sharedStep(Shared::Enter) : nullptr;
     // A callee with places (0.9.50277, CallInfo::placeCount): room for them in the line's arena past the caller's (placesNext, which
     // plcnext found); none, the VM's call, which gives them as ENTER_PLACES does.
     if (c.placeCount > 0) {
@@ -1145,16 +1298,36 @@ STEP(ncall) {
         e.aluLoad(Enc::Cmp, r9, ctx(offsetof(RegionContext, placesEnd)));
         e.jump(A, local(slow));
     }
-    e.load(r8, ctx(offsetof(RegionContext, attention)));
-    e.cmpByteImm(at(r8), 0);
-    e.jump(NE, local(slow));
+    if (method != nullptr) {
+    } else if (shared != nullptr) {
+        if (c.byProto) {
+            e.load(r8, slotAt(c.f, 8));
+            e.load(r8, at(r8, Lay::kClosureUpvalues));
+        } else {
+            e.movImm64(r8, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.upvalues)));
+        }
+        e.movImm64(r9, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.made)));
+        e.lea(kScratch2, ctx(0));
+        e.lea(r11, callee(0));
+        e.movRef(kScratch, Ref{RefKind::Function, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(shared))});
+        e.callReg(kScratch);
+        e.jump(NE, local(slow));
+    } else {
+        // Native levels left, room for the callee's frame and context, nothing asked (the poll).
+        e.load(rdx, ctx(offsetof(RegionContext, callsLeft)));
+        e.test(rdx, rdx);
+        e.jump(LE, local(slow));
+        e.lea(r8, slotAt(to + c.calleeEnd));
+        e.aluLoad(Enc::Cmp, r8, ctx(offsetof(RegionContext, stackEnd)));
+        e.jump(A, local(slow));
+        e.load(r8, ctx(offsetof(RegionContext, attention)));
+        e.cmpByteImm(at(r8), 0);
+        e.jump(NE, local(slow));
+    }
     // The function and the arguments, each copied whole (R_CALL_PUT).
     // (Of a call that makes an object, 0.9.50277: the object mkblank made in the callee's slot 0, as VM::construct puts it there; null
     // there where it made none, the VM's call.)
-    if (c.makes != nullptr) {
-        e.cmpByteImm(slotAt(to), Lay::kKindObj);
-        e.jump(NE, local(slow));
-    } else {
+    if (c.makes == nullptr && method == nullptr) {
         e.loadupd(xmm(14), slotAt(c.f));
         e.storeupd(slotAt(to), xmm(14));
     }
@@ -1173,33 +1346,36 @@ STEP(ncall) {
         e.storeupd(slotAt(to + k), xmm(14));
         if (c.kinds[k - 1] == Lay::kKindInt && !bytesAsBefore) e.storeByteImm(slotAt(to + k), Lay::kKindInt);  // (a byte widened)
     }
-    // The callee's context: what every frame shares, the caller's; its own captured variables, no
-    // places, one level fewer left.
-    for (const size_t word : kSharedContextWords) {
-        e.load(r9, ctx(word));
-        e.store(callee(word), r9);
+    if (shared == nullptr) {
+        // The callee's context: what every frame shares, the caller's; its own captured variables, no
+        // places, one level fewer left.
+        for (const size_t word : kSharedContextWords) {
+            e.load(r9, ctx(word));
+            e.store(callee(word), r9);
+        }
+        if (c.byProto) {  // (the closure's own, CallInfo::byProto)
+            e.load(r9, slotAt(c.f, 8));
+            e.load(r9, at(r9, Lay::kClosureUpvalues));
+        } else {
+            e.movImm64(r9, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.upvalues)));
+        }
+        e.store(callee(offsetof(RegionContext, upvalues)), r9);
+        // Counted (how often a callee leaves is weighed against it: VM::pushLeftFrames), in the callee's word by core 0 alone
+        // (2026-12-07: every core of a parallel section counting in the one word took it from each other at each call); another
+        // core counts in the callee's context's own `tries`, zeroed just below, chosen by a cmov: a branch here cost toww 1.5%.
+        // WW_COUNT_ALL_CORES=1: every core in the callee's word, as before.
+        static const bool allCores = std::getenv("WW_COUNT_ALL_CORES") != nullptr;
+        e.movImm64(r9, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.made)));
+        if (!allCores) {
+            e.lea(r8, callee(offsetof(RegionContext, tries)));
+            e.aluMemImm(Enc::Cmp, ctx(offsetof(RegionContext, core)), 0);
+            e.cmov(NE, r9, r8);
+        }
+        e.incMem(at(r9));
+        e.alu32(Enc::Xor, r9, r9);
+        e.store(callee(offsetof(RegionContext, tries)), r9);
+        e.store(callee(offsetof(RegionContext, linked)), r9);
     }
-    if (c.byProto) {  // (the closure's own, CallInfo::byProto)
-        e.load(r9, slotAt(c.f, 8));
-        e.load(r9, at(r9, Lay::kClosureUpvalues));
-    } else {
-        e.movImm64(r9, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.upvalues)));
-    }
-    e.store(callee(offsetof(RegionContext, upvalues)), r9);
-    // Counted (how often a callee leaves is weighed against it: VM::pushLeftFrames), in the callee's word by core 0 alone
-    // (2026-12-07: every core of a parallel section counting in the one word took it from each other at each call); another
-    // core counts in the callee's context's own `tries`, zeroed just below, chosen by a cmov: a branch here cost toww 1.5%.
-    // WW_COUNT_ALL_CORES=1: every core in the callee's word, as before.
-    static const bool allCores = std::getenv("WW_COUNT_ALL_CORES") != nullptr;
-    e.movImm64(r9, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.made)));
-    if (!allCores) {
-        e.lea(r8, callee(offsetof(RegionContext, tries)));
-        e.aluMemImm(Enc::Cmp, ctx(offsetof(RegionContext, core)), 0);
-        e.cmov(NE, r9, r8);
-    }
-    e.incMem(at(r9));
-    e.alu32(Enc::Xor, r9, r9);
-    e.store(callee(offsetof(RegionContext, tries)), r9);
     // Its places (0.9.50277): its first, place 0, the last of its run (place k k strides down, as VM::placeOf finds them), and where a
     // callee of its own starts past them; none, none (and the caller's placesNext, copied with the shared words, passed on).
     if (c.placeCount > 0) {
@@ -1209,37 +1385,46 @@ STEP(ncall) {
         e.lea(r9, at(r8, c.placeCount * Lay::kPlaceStride));
         e.store(callee(offsetof(RegionContext, placesNext)), r9);
         e.alu32(Enc::Xor, r9, r9);
-    } else {
+    } else if (shared == nullptr) {
         e.store(callee(offsetof(RegionContext, places)), r9);
     }
     // Where its result is made: the caller's, right after a WITH_FRAME_DESTINATION left out (CallInfo::passesDest), else none.
     if (c.destSlot >= 0) e.lea(r9, slotAt(c.destSlot));  // (right after a WITH_DESTINATION_AT: the place in that slot, CallInfo::destSlot)
     else if (c.passesDest) e.load(r9, ctx(offsetof(RegionContext, dest)));
     else if (c.keptDest != nullptr) e.movImm64(r9, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.keptDest)));  // (an undefined Value)
-    e.store(callee(offsetof(RegionContext, dest)), r9);
-    e.dec(rdx);
-    e.store(callee(offsetof(RegionContext, callsLeft)), rdx);
+    if (shared == nullptr || c.destSlot >= 0 || c.passesDest || c.keptDest != nullptr) e.store(callee(offsetof(RegionContext, dest)), r9);
+    if (shared == nullptr) {
+        e.dec(rdx);
+        e.store(callee(offsetof(RegionContext, callsLeft)), rdx);
+    }
     // Called, its frame's slots in the frame register.
-    e.lea(kBase, slotAt(to));
-    e.aluImm(Enc::Sub, rsp, 8);
-    e.callReg(rax);
-    e.aluImm(Enc::Add, rsp, 8);
-    e.lea(kBase, at(kBase, -static_cast<int32_t>(to * Lay::kValueSize)));
-    // Its return: its result (on top of its frame, not a Ref, which the VM's RETURN would not take
-    // quickly) where the VM's RETURN puts it (slot S) and the call after it (slot A).
-    e.mov(rcx, rax);
-    e.shiftImm(Enc::Shr, rcx, kOutReturns);
-    e.testImm(rcx, 1);
-    e.jump(E, local(left));
-    e.mov(rcx, rax);
-    e.shiftImm(Enc::Shr, rcx, 32);
-    e.aluImm(Enc::And, rcx, 0xFFFF);
-    e.shiftImm(Enc::Shl, rcx, 4);
-    e.lea(rdx, slotAt(to));
-    e.alu(Enc::Add, rdx, rcx);
-    e.cmpByteImm(at(rdx, -Lay::kValueSize), Lay::kKindRef);
-    refTaken(e, p, c, local(left));
-    e.loadupd(xmm(14), at(rdx, -Lay::kValueSize));
+    e.lea(kBase, at(kBase, static_cast<int32_t>(to * Lay::kValueSize)));
+    if (const void* const go = method != nullptr && c.keptDest == nullptr && !c.passesDest && c.destSlot < 0 ? sharedStep(Shared::Go) : nullptr; go != nullptr) {
+        e.movRef(kScratch, Ref{RefKind::Function, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(go))});
+        e.callReg(kScratch);
+        e.lea(kBase, at(kBase, -static_cast<int32_t>(to * Lay::kValueSize)));  // (the flags as they were)
+        e.jump(NE, local(left));
+    } else {
+        e.aluImm(Enc::Sub, rsp, 8);
+        e.callReg(rax);
+        e.aluImm(Enc::Add, rsp, 8);
+        e.lea(kBase, at(kBase, -static_cast<int32_t>(to * Lay::kValueSize)));
+        // Its return: its result (on top of its frame, not a Ref, which the VM's RETURN would not take
+        // quickly) where the VM's RETURN puts it (slot S) and the call after it (slot A).
+        e.mov(rcx, rax);
+        e.shiftImm(Enc::Shr, rcx, kOutReturns);
+        e.testImm(rcx, 1);
+        e.jump(E, local(left));
+        e.mov(rcx, rax);
+        e.shiftImm(Enc::Shr, rcx, 32);
+        e.aluImm(Enc::And, rcx, 0xFFFF);
+        e.shiftImm(Enc::Shl, rcx, 4);
+        e.lea(rdx, slotAt(to));
+        e.alu(Enc::Add, rdx, rcx);
+        e.cmpByteImm(at(rdx, -Lay::kValueSize), Lay::kKindRef);
+        refTaken(e, p, c, local(left));
+        e.loadupd(xmm(14), at(rdx, -Lay::kValueSize));
+    }
     e.storeupd(slotAt(c.s), xmm(14));
     if (c.a != c.s) e.storeupd(slotAt(c.a), xmm(14));
     // (Of a call that made an object, 0.9.50277: the object made no longer being made, as RETURN_INIT leaves it; the one in the callee's
@@ -1249,6 +1434,25 @@ STEP(ncall) {
         e.storeByteImm(at(r8, Lay::kInstConstructing), 0);
     }
     e.jump(region(st.jump));
+    // The rest, seldom come to, out of the way (0.10.00002). In a chain the next class's call follows.
+    e.bind(next);
+    e.jump(onward);
+    e.cold();
+    if (method != nullptr) {
+        e.bind(bad);
+        e.aluImm(Enc::Cmp, kScratch, 2);
+        e.jump(E, local(none));
+        e.jump(A, local(slow));
+        e.jump(local(other));
+        for (size_t k = 0, n = 0; k < static_cast<size_t>(c.argc) && n < widened.size(); k++) {
+            if (c.kinds[k] != Lay::kKindInt) continue;
+            e.bind(widened[n].first);
+            e.cmpByteImm(slotAt(c.x[k]), Lay::kKindByte);
+            e.jump(NE, local(slow));
+            e.jump(local(widened[n].second));
+            n++;
+        }
+    }
     // It left for the VM: its frame kept (S in its way out's top byte), and this region leaves too.
     e.bind(left);
     e.load(rcx, ctx(offsetof(RegionContext, leftCount)));
@@ -1283,8 +1487,7 @@ STEP(ncall) {
     e.ret();
     e.bind(slow);
     // (In a chain, where this class's call cannot be made here, the VM's call: past the others' checks, which would miss.)
-    if (c.chained && st.exit >= 0) e.jump(exit());
-    e.bind(next);
+    e.jump(c.chained && st.exit >= 0 ? exit() : onward);
     return true;
 }
 // A method call met by more than four classes (emitter plan part 7.4), after a call island's stores: ncall's
@@ -1397,13 +1600,14 @@ STEP(ncallv) {
     e.alu32(Enc::Xor, r9, r9);
     e.store(at(r10, static_cast<int32_t>(offsetof(RegionContext, places))), r9);
     e.store(at(r10, static_cast<int32_t>(offsetof(RegionContext, tries))), r9);
+    e.store(at(r10, static_cast<int32_t>(offsetof(RegionContext, linked))), r9);
     if (c.destSlot >= 0) e.lea(r9, slotAt(c.destSlot));  // (as ncall's)
     else if (c.passesDest) e.load(r9, ctx(offsetof(RegionContext, dest)));
     else if (c.keptDest != nullptr) e.movImm64(r9, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.keptDest)));
     e.store(at(r10, static_cast<int32_t>(offsetof(RegionContext, dest))), r9);
     e.dec(rdx);
     e.store(at(r10, static_cast<int32_t>(offsetof(RegionContext, callsLeft))), rdx);
-    e.lea(kBase, slotAt(to));
+    e.lea(kBase, at(kBase, static_cast<int32_t>(to * Lay::kValueSize)));
     e.aluImm(Enc::Sub, rsp, 8);
     e.callReg(rax);
     e.aluImm(Enc::Add, rsp, 8);
@@ -1630,18 +1834,10 @@ STEP(inroom) {
 // instance, or another core's): each class's check after it then only compares its class (jnseen, st.slot2 1).
 STEP(jninst) {
     const CallInfo& c = *reinterpret_cast<const CallInfo*>(static_cast<intptr_t>(st.ki));
-    const int shared = e.label();
     e.cmpByteImm(slotAt(c.f), Lay::kKindObj);
     e.jump(NE, region(st.jump));
     e.load(kScratch, slotAt(c.f, 8));
-    e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeInstance);
-    e.jump(NE, region(st.jump));
-    e.loadByte(kScratch2, at(kScratch, Lay::kObjCore));
-    e.test(kScratch2, kScratch2);
-    e.jump(E, local(shared));
-    e.aluLoad(Enc::Cmp, kScratch2, contextAt(p, offsetof(RegionContext, core)));
-    e.jump(NE, region(st.jump));
-    e.bind(shared);
+    readableHead(e, p, Lay::kTypeInstance, region(st.jump), region(st.jump));
     return true;
 }
 // On to st.jump where a method of a value type's receiver is not a value of its class where it is kept (0.9.50277: its body put
@@ -1729,15 +1925,7 @@ STEP(jnseen) {
         e.jump(NE, region(st.jump));
         return true;
     }
-    const int shared = e.label();
-    e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeInstance);
-    e.jump(NE, region(st.jump));
-    e.loadByte(kScratch2, at(kScratch, Lay::kObjCore));
-    e.test(kScratch2, kScratch2);
-    e.jump(E, local(shared));
-    e.aluLoad(Enc::Cmp, kScratch2, contextAt(p, offsetof(RegionContext, core)));
-    e.jump(NE, region(st.jump));
-    e.bind(shared);
+    readableHead(e, p, Lay::kTypeInstance, region(st.jump), region(st.jump));
     e.movImm64(kScratch2, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.cls)));
     e.aluLoad(Enc::Cmp, kScratch2, at(kScratch, Lay::kInstClass));
     e.jump(NE, region(st.jump));
@@ -1781,6 +1969,82 @@ STEP(count) {
     e.incMem(at(kScratch));
     return true;
 }
+// A way out at a place another region of the function has a way in at: on into that one, no VM between, where the cell (ww_ki, a
+// FunctionProto::NativeLinkCell's word) says which (0.10.00002); else the `ret` after it. Not while the VM is asked for, so that a loop of
+// regions, each the way out of another, is left as any is. What VM::nativeEnter does for a region it goes into, done here: its context's
+// lists and held fields nothing where it looks at any, and one that counts what it runs counted, out to the VM where that is to look.
+// (The cell's word read, NativeLink::word(), its code's address left in rax: `out` where there is none, the VM is asked for, or one that counts is to be looked at.
+// `context`: a word of the region's context. rcx, rdx, r8, r9, xmm14 gone.)
+template <class Context>
+void followLink(Encoder& e, Context context, int out) {
+    const int counts = e.label(), counted = e.label(), done = e.label();
+    e.load(rax, at(r9));
+    e.test(rax, rax);
+    e.jump(E, local(out));
+    e.load(r8, context(offsetof(RegionContext, attention)));
+    e.cmpByteImm(at(r8), 0);
+    e.jump(NE, local(out));
+    e.testImm(rax, static_cast<int32_t>(NativeLink::kCounts));
+    e.jump(NE, local(counts));
+    e.bind(counted);
+    e.store(context(offsetof(RegionContext, linked)), rax);
+    e.testImm(rax, static_cast<int32_t>(NativeLink::kClears));
+    e.jump(E, local(done));
+    e.xorpd(xmm(14), xmm(14));
+    for (size_t k = 0; k < sizeof(RegionContext::heldAt); k += 16) e.storeupd(context(offsetof(RegionContext, heldAt) + k), xmm(14));
+    e.jump(local(done));
+    e.bind(counts);
+    const auto rest = [](size_t o) { return at(r8, static_cast<int32_t>(o)); };
+    e.load(r9, at(r9, 8));  // (the link itself: of the same code, else set anew in between)
+    e.test(r9, r9);
+    e.jump(E, local(out));
+    e.mov(rcx, rax);
+    e.shiftImm(Enc::Shr, rcx, NativeLink::kCodeAt);
+    e.aluLoad(Enc::Cmp, rcx, at(r9, static_cast<int32_t>(offsetof(NativeLink, code))));
+    e.jump(NE, local(out));
+    e.load(r8, at(r9, static_cast<int32_t>(offsetof(NativeLink, how))));
+    e.aluImm(Enc::And, r8, -static_cast<int32_t>(NativeLink::kHow) - 1);
+    e.load(rdx, rest(offsetof(NativeLinkRest, asks)));
+    e.aluMemImm(Enc::Cmp, at(rdx), 2);
+    e.jump(E, local(out));
+    e.load(rdx, rest(offsetof(NativeLinkRest, entries)));
+    e.load(rcx, at(rdx));
+    e.inc(rcx);
+    e.load(r8, rest(offsetof(NativeLinkRest, entriesNext)));
+    e.aluLoad(Enc::Cmp, rcx, at(r8));
+    e.jump(AE, local(out));
+    e.store(at(rdx), rcx);
+    e.jump(local(counted));
+    e.bind(done);
+    e.shiftImm(Enc::Shr, rax, NativeLink::kCodeAt);
+}
+STEP(link) {
+    if (const void* const shared = sharedStep(Shared::Link)) {
+        const int none = e.label();
+        if (st.ret != 0) e.movImm64(rdx, st.ret);
+        else e.alu32(Enc::Xor, rdx, rdx);
+        e.movImm64(r9, st.ki);
+        e.lea(kScratch2, contextAt(p, 0));
+        e.movRef(kScratch, Ref{RefKind::Function, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(shared))});
+        e.callReg(kScratch);
+        e.test(rax, rax);
+        e.jump(E, local(none));
+        e.jumpReg(rax);
+        e.bind(none);
+        return true;
+    }
+    const int out = e.label();
+    if (st.ret != 0) {  // (this region's own ask to be made again)
+        e.movImm64(rcx, st.ret);
+        e.aluMemImm(Enc::Cmp, at(rcx), 2);
+        e.jump(E, local(out));
+    }
+    e.movImm64(r9, st.ki);
+    followLink(e, [&](size_t o) { return contextAt(p, o); }, out);
+    e.jumpReg(rax);
+    e.bind(out);
+    return true;
+}
 STEP(ret) {
     (void)p;
     e.movImm(rax, st.ret);
@@ -1790,7 +2054,7 @@ STEP(ret) {
 
 // ---- Floats (part 3; whole registers since part 4) ----
 
-// Float register n: the whole XMM register n (f0 to f11 in xmm0 to xmm11; xmm12 to xmm15 a step's
+// Float register n: the whole XMM register n (f0 to f12 in xmm0 to xmm12; xmm13 to xmm15 a step's
 // own). A step that writes one writes it whole, so nothing waits on what it held before.
 Xmm fx(int n) { return xmm(n); }
 int Fn(const Step& st, int k) { return st.regs[k]; }
@@ -1819,10 +2083,12 @@ bool floatOp(Encoder& e, Enc::Sse op, int a, int b, int c) {
     const Xmm ra = fx(a), vb = fx(b), vc = fx(c);
     if (b == a) {
         e.sd(op, ra, vc);
-    } else if (c == a && commutes(op)) {  // b op c = c op b
+    } else if (c == a && commutes(op) && !e.given(vc)) {  // b op c = c op b
         e.sd(op, ra, vb);
     } else if (c != a) {
         e.movapd(ra, vb);
+        e.sd(op, ra, vc);
+    } else if (e.first(vb)) {
         e.sd(op, ra, vc);
     } else {
         e.movapd(xmm(15), vb);
@@ -1851,6 +2117,10 @@ bool floatBinKr(Encoder& e, const Step& st) {
         return true;
     }
     e.loadsdK(xmm(15), st.kf);
+    if (e.first(xmm(15))) {
+        e.sd(op, fx(a), vb);
+        return true;
+    }
     e.sd(op, xmm(15), vb);
     writeF(e, a, xmm(15));
     return true;
@@ -1974,8 +2244,8 @@ STEP(roundi) {
     e.set(AE, kScratch);
     e.movzxByte(kScratch, kScratch);
     e.alu(Enc::Add, a, kScratch);
-    e.loadsdK(xmm(12), -0.5);
-    e.ucomisd(xmm(12), xmm(13));
+    e.loadsdK(xmm(14), -0.5);
+    e.ucomisd(xmm(14), xmm(13));
     e.set(AE, kScratch);
     e.movzxByte(kScratch, kScratch);
     e.alu(Enc::Sub, a, kScratch);
@@ -2079,6 +2349,21 @@ STEP(jngefk) { (void)p; return jumpFK<FCmp::Ge, false>(e, st); }
 STEP(jneqfk) { (void)p; return jumpFK<FCmp::Eq, false>(e, st); }
 STEP(jgtfk) { (void)p; return jumpFK<FCmp::Gt, true>(e, st); }
 STEP(jlefk) { (void)p; return jumpFK<FCmp::Le, true>(e, st); }
+// Where it holds (0.10.00002).
+template <FCmp c>
+bool jumpOnFF(Encoder& e, const Step& st) {
+    const Xmm va = F(st, 0), vb = F(st, 1);
+    jumpOnFloats(e, c, compareFloats(e, c, va, vb), true, st.jump);
+    return true;
+}
+STEP(jltff) { (void)p; return jumpOnFF<FCmp::Lt>(e, st); }
+STEP(jleff) { (void)p; return jumpOnFF<FCmp::Le>(e, st); }
+STEP(jgtff) { (void)p; return jumpOnFF<FCmp::Gt>(e, st); }
+STEP(jgeff) { (void)p; return jumpOnFF<FCmp::Ge>(e, st); }
+STEP(jeqff) { (void)p; return jumpOnFF<FCmp::Eq>(e, st); }
+STEP(jltfk) { (void)p; return jumpFK<FCmp::Lt, true>(e, st); }
+STEP(jgefk) { (void)p; return jumpFK<FCmp::Ge, true>(e, st); }
+STEP(jeqfk) { (void)p; return jumpFK<FCmp::Eq, true>(e, st); }
 
 // Slots, homes and a loop template's words.
 STEP(loadf) { (void)p; loadF(e, Fn(st, 0), slotAt(st.slot, 8)); return true; }
@@ -2194,7 +2479,7 @@ Mem itemAt(Encoder& e, Reg from, const Index& ix, int width) {
 // more on each read for shorter displacements).
 bool heldFloat(Encoder& e, const Step& st, const EmitPlace& p, const Index& ix, bool set) {
     indexUnder(e, heldWord(p, st, set ? 2 : 1), ix);
-    e.load(kScratch, heldWord(p, st, 0));
+    if (!st.based) e.load(kScratch, heldWord(p, st, 0));
     const Mem m = itemAt(e, kScratch, ix, 8);
     if (set) storeF(e, m, Fn(st, 0));
     else loadF(e, Fn(st, 0), m);
@@ -2205,9 +2490,13 @@ STEP(hidxfk) { return heldFloat(e, st, p, byK(st.ki), false); }
 STEP(hsetf) { return heldFloat(e, st, p, checked(st, byReg(I(st, 1))), true); }
 // ia = the item: a byte where word 3 is 3 (bytes), an int otherwise.
 bool heldWhole(Encoder& e, const Step& st, const EmitPlace& p, const Index& ix) {
-    const int bytes = e.label(), done = e.label();
     indexUnder(e, heldWord(p, st, 1), ix);
-    e.load(kScratch, heldWord(p, st, 0));
+    if (!st.based) e.load(kScratch, heldWord(p, st, 0));
+    if (st.slot2 == kIntsAlone) {
+        e.load(I(st, 0), itemAt(e, kScratch, ix, 8));
+        return true;
+    }
+    const int bytes = e.label(), done = e.label();
     e.aluMemImm(Enc::Cmp, heldWord(p, st, 3), 3);
     e.jump(E, local(bytes));
     e.load(I(st, 0), itemAt(e, kScratch, ix, 8));
@@ -2225,19 +2514,25 @@ void checkAt(Encoder& e, const Step& st, const EmitPlace& p, Reg r, int word) {
     if (st.ki == 0) {
         e.aluLoad(Enc::Cmp, r, heldWord(p, st, word));
     } else {
-        e.lea(kScratch, at(r, static_cast<int32_t>(st.ki)));
-        e.aluLoad(Enc::Cmp, kScratch, heldWord(p, st, word));
+        e.lea(kScratch2, at(r, static_cast<int32_t>(st.ki)));
+        e.aluLoad(Enc::Cmp, kScratch2, heldWord(p, st, word));
     }
     e.jump(AE, exit());
 }
-// r10 = how many items the List<float32> looked at once as ww_slot has; leaving where it is none, or may not be changed where `change`.
-void heldFloat32s(Encoder& e, const Step& st, const EmitPlace& p, bool change) {
-    e.load(kScratch, heldWord(p, st, 3));
-    e.mov(kScratch2, kScratch);
-    e.aluImm(Enc::And, kScratch2, change ? 0xFF : 0x7F);
-    e.aluImm(Enc::Cmp, kScratch2, Lay::kHeldNarrow + Lay::kNarrowFloat32 + (change ? 0x80 : 0));
-    e.jump(NE, exit());
-    e.shiftImm(Enc::Shr, kScratch, 8);
+// Leaving unless r + ww_ki is under what the List<float32> looked at once as ww_slot has (native.h, RegionContext::lists): `word` 0 how many
+// may be read, 1 changed, 2 and 3 where the first of four may be.
+Mem singleWord(const EmitPlace& p, const Step& st, int w) {
+    if (st.slot < 0 || st.slot >= kRegionLists) throw std::runtime_error("native code: a list looked at past those a region has");
+    return contextAt(p, offsetof(RegionContext, lists) + static_cast<size_t>((kRegionLists + st.slot) * 4 + w) * 8);
+}
+void checkSingles(Encoder& e, const Step& st, const EmitPlace& p, Reg r, int word) {
+    if (st.ki == 0) {
+        e.aluLoad(Enc::Cmp, r, singleWord(p, st, word));
+    } else {
+        e.lea(kScratch2, at(r, static_cast<int32_t>(st.ki)));  // (kScratch left as it is: Step::based)
+        e.aluLoad(Enc::Cmp, kScratch2, singleWord(p, st, word));
+    }
+    e.jump(AE, exit());
 }
 Mem itemPast(const Step& st, Reg from, Reg r, int width) {
     if (st.ki < -(int64_t{1} << 27) || st.ki > (int64_t{1} << 27)) throw std::runtime_error("native code: an item's constant past its address's reach");
@@ -2246,18 +2541,52 @@ Mem itemPast(const Step& st, Reg from, Reg r, int width) {
 bool heldFloatAt(Encoder& e, const Step& st, const EmitPlace& p, bool set) {
     const Mem m = itemPast(st, kScratch, I(st, 1), 8);
     if (!st.proven) checkAt(e, st, p, I(st, 1), set ? 2 : 1);
-    e.load(kScratch, heldWord(p, st, 0));
+    if (!st.based) e.load(kScratch, heldWord(p, st, 0));
     if (set) storeF(e, m, Fn(st, 0));
     else loadF(e, Fn(st, 0), m);
     return true;
 }
+// The same in a List<float32> (0.10.00002).
+void loadFloat32(Encoder& e, int n, const Mem& m);
+void storeFloat32(Encoder& e, const Mem& m, int n);
+bool heldFloat32At(Encoder& e, const Step& st, const EmitPlace& p, bool set) {
+    const Mem m = itemPast(st, kScratch, I(st, 1), 4);
+    if (!st.proven) checkSingles(e, st, p, I(st, 1), set ? 1 : 0);
+    if (!st.based) e.load(kScratch, heldWord(p, st, 0));
+    if (set) storeFloat32(e, m, Fn(st, 0));
+    else loadFloat32(e, Fn(st, 0), m);
+    return true;
+}
+STEP(hidxos) { return heldFloat32At(e, st, p, false); }
+STEP(hsetos) { return heldFloat32At(e, st, p, true); }
 STEP(hidxof) { return heldFloatAt(e, st, p, false); }
 STEP(hsetof) { return heldFloatAt(e, st, p, true); }
+// The same in a List<int32> (0.10.00002): one set to more than it holds is the VM's, which says so, whatever proved its place.
+void fitsInt32(Encoder& e, Reg r);
+STEP(hidxo32) {
+    const Mem m = itemPast(st, kScratch, I(st, 1), 4);
+    if (!st.proven) checkSingles(e, st, p, I(st, 1), 0);
+    if (!st.based) e.load(kScratch, heldWord(p, st, 0));
+    e.loadSDword(I(st, 0), m);
+    return true;
+}
+STEP(hseto32) {
+    const Mem m = itemPast(st, kScratch, I(st, 1), 4);
+    if (!st.proven) checkSingles(e, st, p, I(st, 1), 1);
+    fitsInt32(e, I(st, 0));
+    if (!st.based) e.load(kScratch, heldWord(p, st, 0));
+    e.store32(m, I(st, 0));
+    return true;
+}
 STEP(hidxow) {
-    const int bytes = e.label(), done = e.label();
     const Mem whole = itemPast(st, kScratch, I(st, 1), 8), byte = itemPast(st, kScratch, I(st, 1), 1);
     if (!st.proven) checkAt(e, st, p, I(st, 1), 1);
-    e.load(kScratch, heldWord(p, st, 0));
+    if (!st.based) e.load(kScratch, heldWord(p, st, 0));
+    if (st.slot2 == kIntsAlone) {
+        e.load(I(st, 0), whole);
+        return true;
+    }
+    const int bytes = e.label(), done = e.label();
     e.aluMemImm(Enc::Cmp, heldWord(p, st, 3), 3);
     e.jump(E, local(bytes));
     e.load(I(st, 0), whole);
@@ -2267,20 +2596,45 @@ STEP(hidxow) {
     e.bind(done);
     return true;
 }
+// The other way: into ints of eight bytes alone (kIntsAlone).
+STEP(hsetow) {
+    const Mem whole = itemPast(st, kScratch, I(st, 1), 8);
+    if (!st.proven) checkAt(e, st, p, I(st, 1), 2);
+    if (!st.based) e.load(kScratch, heldWord(p, st, 0));
+    e.store(whole, I(st, 0));
+    return true;
+}
 STEP(hchkat) {
     itemPast(st, kScratch, I(st, 0), 8);
-    if (st.slot2 > 2) {  // (a List<float32>'s: 3 how many may be read, 4 changed)
-        heldFloat32s(e, st, p, st.slot2 == 4);
-        if (st.ki == 0) {
-            e.alu(Enc::Cmp, I(st, 0), kScratch);
-        } else {
-            e.lea(kScratch2, at(I(st, 0), static_cast<int32_t>(st.ki)));
-            e.alu(Enc::Cmp, kScratch2, kScratch);
-        }
-        e.jump(AE, exit());
+    if (st.slot2 > 2) {  // (a List<float32>'s: 3 how many may be read, 4 changed, 5 and 6 where the first of four may be)
+        checkSingles(e, st, p, I(st, 0), static_cast<int>(st.slot2) - 3);
         return true;
     }
     checkAt(e, st, p, I(st, 0), static_cast<int>(st.slot2));
+    return true;
+}
+// Leaving unless four indexes and all up to K past each are within the list's items: at once where all four or-ed together are, none of them being
+// more than that or below 0 then; else, as they may be yet, each by itself.
+STEP(hchkall) {
+    const int each = e.label();
+    const auto word = [&] { return st.slot2 > 2 ? singleWord(p, st, static_cast<int>(st.slot2) - 3) : heldWord(p, st, static_cast<int>(st.slot2)); };
+    e.mov(kScratch2, I(st, 0));
+    for (int k = 1; k < 4; k++) e.alu(Enc::Or, kScratch2, I(st, k));
+    e.jump(S, local(each));  // (one is below 0: K past it might not be)
+    e.aluImm(Enc::Add, kScratch2, static_cast<int32_t>(st.ki));
+    e.aluLoad(Enc::Cmp, kScratch2, word());
+    e.jump(AE, local(each));
+    e.later([&e, &st, each, word] {
+        e.bind(each);
+        for (int k = 0; k < 4; k++) {
+            e.test(I(st, k), I(st, k));
+            e.jump(S, exit());
+            e.lea(kScratch2, at(I(st, k), static_cast<int32_t>(st.ki)));
+            e.aluLoad(Enc::Cmp, kScratch2, word());
+            e.jump(AE, exit());
+        }
+        e.jump(next());
+    });
     return true;
 }
 // A loop's bounds checked once before it (emitter plan part 10): ia = a held list's size, how many may be read
@@ -2305,6 +2659,12 @@ STEP(chkle) {
 bool heldSetWhole(Encoder& e, const Step& st, const EmitPlace& p, bool check) {
     const Index ix = checked(st, byReg(I(st, 1)));
     const Reg a = I(st, 0);
+    if (st.slot2 == kIntsAlone) {
+        indexUnder(e, heldWord(p, st, 2), ix);
+        if (!st.based) e.load(kScratch, heldWord(p, st, 0));
+        e.store(itemAt(e, kScratch, ix, 8), a);
+        return true;
+    }
     const int bytes = e.label(), done = e.label();
     e.lea(kScratch, heldWord(p, st, 0));
     indexUnder(e, at(kScratch, 16), ix);
@@ -2373,7 +2733,8 @@ void storeFloat32(Encoder& e, const Mem& m, int n) {
 }
 // fa = the 32-bit float item, or the item = fa rounded to the nearest (a List<float32>, 0.9.50381).
 bool heldFloat32(Encoder& e, const Step& st, const EmitPlace& p, const Index& ix, bool set) {
-    heldNarrowIs(e, st, p, Narrow::F32, ix, set);
+    indexUnder(e, singleWord(p, st, set ? 1 : 0), ix);
+    e.load(kScratch, heldWord(p, st, 0));
     const Mem m = itemAt(e, kScratch, ix, 4);
     if (set) storeFloat32(e, m, Fn(st, 0));
     else loadFloat32(e, Fn(st, 0), m);
@@ -2482,6 +2843,125 @@ void objectOf(Encoder& e, const Step& st, uint8_t type, const Target& no) {
     e.cmpByteImm(at(kScratch, Lay::kObjType), type);
     e.jump(NE, no);
 }
+// To `other` where the object in r10 is not of `type`, to `no` where another core's. Its type, its core, whether it is frozen and whether a
+// worker's compared at once (0.10.00002, value.h: Obj): one of no core's, neither frozen nor a worker's, as nearly every one is; the rest
+// told apart out of the way. (Three jumps, and a third of a field read's bytes, before.)
+void readableHead(Encoder& e, const EmitPlace& p, uint8_t type, const Target& other, const Target& no) {
+    static_assert(Lay::kObjCore == Lay::kObjType + 1 && Lay::kObjFrozen == Lay::kObjType + 2 && Lay::kObjOutside == Lay::kObjType + 3);
+    const int rare = e.label(), fine = e.label();
+    e.cmp32MemImm(at(kScratch, Lay::kObjType), type);
+    e.jump(NE, local(rare));
+    e.bind(fine);
+    const Mem core = contextAt(p, offsetof(RegionContext, core));
+    e.later([&e, rare, fine, type, other, no, core] {
+        e.bind(rare);
+        e.cmpByteImm(at(kScratch, Lay::kObjType), type);
+        e.jump(NE, other);
+        e.loadByte(kScratch2, at(kScratch, Lay::kObjCore));
+        e.test32(kScratch2, kScratch2);
+        e.jump(E, local(fine));
+        e.aluLoad(Enc::Cmp, kScratch2, core);
+        e.jump(E, local(fine));
+        e.jump(no);
+    });
+}
+// r10 = the list in slot ww_slot, which may be read here (not the one lent to the section, nor another core's: to `no`); to `other` where
+// it holds no list.
+void readableList(Encoder& e, const Step& st, const EmitPlace& p, const Target& other, const Target& no) {
+    e.cmpByteImm(slotAt(st.slot), Lay::kKindObj);
+    e.jump(NE, other);
+    e.load(kScratch, slotAt(st.slot, 8));
+    readableHead(e, p, Lay::kTypeList, other, no);
+    e.aluLoad(Enc::Cmp, kScratch, contextAt(p, offsetof(RegionContext, band)));
+    e.jump(E, no);
+}
+// r10 = the list in slot ww_slot, which may be changed here (its core's own, not frozen: RegionContext::ownList); else to `no`.
+void ownList(Encoder& e, const Step& st, const EmitPlace& p, const Target& no) {
+    e.cmpByteImm(slotAt(st.slot), Lay::kKindObj);
+    e.jump(NE, no);
+    e.load(kScratch, slotAt(st.slot, 8));
+    e.load32(kScratch2, at(kScratch, Lay::kObjType));
+    e.aluLoad(Enc::Cmp, kScratch2, contextAt(p, offsetof(RegionContext, ownList)));
+    e.jump(NE, no);
+}
+// A call of a built-in done in C++, but a list's clear() (0.10.00002): its count nothing and its items' end their start, as VM::listClear leaves
+// them, where this core may change it. Most lists cleared so are empty already or hold numbers, and the way through C++ is a page of code
+// and data nothing else in a loop needs. WW_LIST_CLEAR_CALLED=1: called, as before.
+STEP(callnat) {
+    const NativeStaticCall& c = *reinterpret_cast<const NativeStaticCall*>(static_cast<intptr_t>(st.ret));
+    static const bool called = std::getenv("WW_LIST_CLEAR_CALLED") != nullptr;
+    if (!c.clears || called) {
+        callStep(e, st, p);
+        return true;
+    }
+    const int slow = e.label(), values = e.label(), done = e.label();
+    Step list = st;
+    list.slot = st.slot + c.receiver;
+    ownList(e, list, p, local(slow));
+    e.load(kScratch2, at(kScratch, Lay::kListPack));
+    e.test(kScratch2, kScratch2);
+    e.jump(E, local(values));
+    e.storeImm32(at(kScratch2, Lay::kPackCount), 0);
+    e.load(kScratch, at(kScratch2, Lay::kPackBlock));
+    e.store(at(kScratch2, Lay::kPackBlock + 8), kScratch);
+    e.jump(local(done));
+    e.bind(values);
+    e.load(kScratch2, at(kScratch, Lay::kListItems));
+    e.store(at(kScratch, Lay::kListItems + 8), kScratch2);
+    e.bind(done);
+    e.xorpd(xmm(14), xmm(14));
+    e.storeupd(slotAt(st.slot + c.result), xmm(14));
+    slowPart(e, slow, st, p);
+    return true;
+}
+// A list added to looked at once (as steps.cpp's): its pack, where it is packed as ww_slot2 says, none null, and this core may change it;
+// else the C++ step, which says there is none.
+STEP(lookadd) {
+    if (st.ki < 0 || st.ki >= kRegionLists) throw std::runtime_error("native code: a list looked at past those a region has");
+    const auto h = [&](int w) { return contextAt(p, offsetof(RegionContext, lists) + static_cast<size_t>(st.ki * 4 + w) * 8); };
+    const int slow = e.label();
+    ownList(e, st, p, local(slow));
+    e.aluLoad(Enc::Cmp, kScratch, contextAt(p, offsetof(RegionContext, band)));
+    e.jump(E, local(slow));
+    e.load(kScratch, at(kScratch, Lay::kListPack));
+    e.test(kScratch, kScratch);
+    e.jump(E, local(slow));
+    // (Its store, whether nullable, what its narrow items are and nothing: four bytes at once.)
+    const int32_t head = st.slot2 == Lay::kStoreNarrow ? Lay::kStoreNarrow | Lay::kNarrowFloat32 << 16 : static_cast<int32_t>(st.slot2 & 0xFF);
+    e.cmp32MemImm(at(kScratch, Lay::kPackStore), head);
+    e.jump(NE, local(slow));
+    e.xorpd(xmm(14), xmm(14));
+    e.store(h(0), kScratch);
+    e.storesd(h(1), xmm(14));
+    e.storeupd(h(2), xmm(14));
+    slowPart(e, slow, st, p);
+    return true;
+}
+// Where a callee's places start, found once a region's frame (as steps.cpp's).
+STEP(plcnext) {
+    const int slow = e.label();
+    e.aluMemImm(Enc::Cmp, contextAt(p, offsetof(RegionContext, placesNext)), 0);
+    e.jump(E, local(slow));
+    slowPart(e, slow, st, p);
+    return true;
+}
+// A value made in its place of the frame (as steps.cpp's), its fields written next: the class, no type of its own, and nothing in it.
+STEP(plcat) {
+    const int slow = e.label();
+    e.load(kScratch, contextAt(p, offsetof(RegionContext, places)));
+    e.test(kScratch, kScratch);
+    e.jump(E, local(slow));
+    if (st.ret != 0) e.lea(kScratch, at(kScratch, static_cast<int32_t>(-st.ret * Lay::kPlaceStride)));
+    e.movImm(kScratch2, st.ki);
+    e.store(at(kScratch, Lay::kPlaceClass), kScratch2);
+    e.xorpd(xmm(14), xmm(14));
+    e.storesd(at(kScratch, Lay::kPlaceType), xmm(14));
+    static_assert(Lay::kPlaceBytes % 16 == 0);
+    for (int k = 0; k < Lay::kPlaceBytes; k += 16) e.storeupd(at(kScratch, Lay::kPlaceData + k), xmm(14));
+    storeSlot(e, slotAt(st.slot), Lay::kKindRef, kScratch);
+    slowPart(e, slow, st, p);
+    return true;
+}
 // To `no` where the object in r10 may not be read here: the one lent to the section, or another
 // core's (0: no core's, any may).
 void mayRead(Encoder& e, const EmitPlace& p, const Target& no) {
@@ -2506,45 +2986,42 @@ void mayChange(Encoder& e, const EmitPlace& p, const Target& no, bool frozen = t
     }
 }
 // r10 = the list in r10's packed items of the kind `store`, none null; to `no` where not.
+// (Whether the pack in r10 is of the kind, none of its items null: what it holds, whether any may be null and which narrow items, at once.
+// Of kStoreNarrow: 32-bit floats.)
+void packHead(Encoder& e, uint8_t store, uint8_t narrow = Lay::kNarrowFloat32) {
+    static_assert(Lay::kPackStore == 0 && Lay::kPackNullable == 1 && Lay::kPackNarrow == 2);
+    e.cmp32MemImm(at(kScratch, Lay::kPackStore), store | (store == Lay::kStoreNarrow ? narrow << 16 : 0));
+}
 void packOf(Encoder& e, uint8_t store, const Target& no) {
     e.load(kScratch, at(kScratch, Lay::kListPack));
     e.test(kScratch, kScratch);
     e.jump(E, no);
-    e.cmpByteImm(at(kScratch, Lay::kPackStore), store);
-    e.jump(NE, no);
-    e.cmpByteImm(at(kScratch, Lay::kPackNullable), 0);
+    packHead(e, store);
     e.jump(NE, no);
 }
 
-// r10 = the items' address of the List<float32> whose pack r10 has, item `ix` in it; else out (0.9.50381).
-void float32Items(Encoder& e, const Index& ix) {
-    e.cmpByteImm(at(kScratch, Lay::kPackStore), Lay::kStoreNarrow);
-    e.jump(NE, exit());
-    e.cmpByteImm(at(kScratch, Lay::kPackNarrow), Lay::kNarrowFloat32);
-    e.jump(NE, exit());
-    e.cmpByteImm(at(kScratch, Lay::kPackNullable), 0);
-    e.jump(NE, exit());
+// r10 = the items' address of the List<float32> whose pack r10 has, item `ix` in it; else to `no` (0.9.50381).
+void float32Items(Encoder& e, const Index& ix, const Target& no) {
+    packHead(e, Lay::kStoreNarrow);
+    e.jump(NE, no);
     indexUnder(e, at(kScratch, Lay::kPackCount), ix);
     e.load(kScratch, at(kScratch, Lay::kPackBlock));
 }
 // fa = float item ic (or K) of a packed list of floats or 32-bit floats, none null; anything else the VM's.
 bool listFloat(Encoder& e, const Step& st, const EmitPlace& p, const Index& ix) {
     const int narrow = e.label();
-    objectOf(e, st, Lay::kTypeList, exit());
-    mayRead(e, p, exit());
+    readableList(e, st, p, exit(), exit());
     e.load(kScratch, at(kScratch, Lay::kListPack));
     e.test(kScratch, kScratch);
     e.jump(E, exit());
-    e.cmpByteImm(at(kScratch, Lay::kPackStore), Lay::kStoreFloats);
+    packHead(e, Lay::kStoreFloats);
     e.jump(NE, local(narrow));
-    e.cmpByteImm(at(kScratch, Lay::kPackNullable), 0);
-    e.jump(NE, exit());
     indexUnder(e, at(kScratch, Lay::kPackCount), ix);
     e.load(kScratch, at(kScratch, Lay::kPackBlock));
     loadF(e, Fn(st, 0), itemAt(e, kScratch, ix, 8));
     e.jump(next());
     e.bind(narrow);
-    float32Items(e, ix);
+    float32Items(e, ix, exit());
     loadFloat32(e, Fn(st, 0), itemAt(e, kScratch, ix, 4));
     return true;
 }
@@ -2555,8 +3032,7 @@ STEP(idxfk) { return listFloat(e, st, p, byK(st.ki)); }
 STEP(setf) {
     const int slow = e.label(), narrow = e.label();
     const Index ix = byReg(I(st, 1));
-    objectOf(e, st, Lay::kTypeList, exit());
-    mayChange(e, p, exit());
+    ownList(e, st, p, exit());
     e.load(kScratch, at(kScratch, Lay::kListPack));
     e.test(kScratch, kScratch);
     e.jump(E, exit());
@@ -2569,26 +3045,46 @@ STEP(setf) {
     storeF(e, itemAt(e, kScratch, ix, 8), Fn(st, 0));
     e.jump(next());
     e.bind(narrow);  // (a List<float32>)
-    float32Items(e, ix);
+    float32Items(e, ix, local(slow));
     storeFloat32(e, itemAt(e, kScratch, ix, 4), Fn(st, 0));
-    e.jump(next());
-    e.bind(slow);
-    callStep(e, st, p);
+    slowPart(e, slow, st, p);
     return true;
 }
-// ia = whole number item ic (or K): a packed list of ints, none null, here; bytes, a List<byte>,
-// a list of two- or four-byte whole numbers by the C++ step.
+// Out of the way, at `other`, the pack in r10 (or 0) not one of ints: r10 = a List<int32>'s items' address, item `ix` in it (0.10.00002, the C++ step's
+// before); else to `slow`.
+void int32Items(Encoder& e, const Index& ix, const Target& slow) {
+    e.test(kScratch, kScratch);
+    e.jump(E, slow);
+    e.cmp32MemImm(at(kScratch, Lay::kPackStore), Lay::kStoreNarrow | Lay::kNarrowInt32 << 16);
+    e.jump(NE, slow);
+    indexUnder(e, at(kScratch, Lay::kPackCount), ix);
+    e.load(kScratch, at(kScratch, Lay::kPackBlock));
+}
+// Leaving unless `r` is one of 32 bits.
+void fitsInt32(Encoder& e, Reg r) {
+    e.mov(kScratch2, r);
+    e.shiftImm(Enc::Shl, kScratch2, 32);
+    e.shiftImm(Enc::Sar, kScratch2, 32);
+    e.alu(Enc::Cmp, kScratch2, r);
+    e.jump(NE, exit());
+}
+// ia = whole number item ic (or K): a packed list of ints or of 32-bit ones, none null, here; bytes, a List<byte>,
+// a list of other narrow whole numbers by the C++ step.
 bool listWhole(Encoder& e, const Step& st, const EmitPlace& p, const Index& ix) {
     const int slow = e.label();
-    objectOf(e, st, Lay::kTypeList, local(slow));
-    mayRead(e, p, exit());
-    packOf(e, Lay::kStoreInts, local(slow));
+    const int other = e.label();
+    e.later([&e, &st, ix, other, slow] {
+        e.bind(other);
+        int32Items(e, ix, local(slow));
+        e.loadSDword(I(st, 0), itemAt(e, kScratch, ix, 4));
+        e.jump(next());
+    });
+    readableList(e, st, p, local(slow), exit());
+    packOf(e, Lay::kStoreInts, local(other));
     indexUnder(e, at(kScratch, Lay::kPackCount), ix);
     e.load(kScratch, at(kScratch, Lay::kPackBlock));
     e.load(I(st, 0), itemAt(e, kScratch, ix, 8));
-    e.jump(next());
-    e.bind(slow);
-    callStep(e, st, p);
+    slowPart(e, slow, st, p);
     return true;
 }
 // ia = one of Bytes' whole-number readers at ic (as steps.cpp's rdbw): bytes, and the position holding st.ki & 15 bytes, or out.
@@ -2623,15 +3119,20 @@ STEP(idxwk) { return listWhole(e, st, p, byK(st.ki)); }
 bool setWhole(Encoder& e, const Step& st, const EmitPlace& p) {
     const int slow = e.label();
     const Index ix = byReg(I(st, 1));
-    objectOf(e, st, Lay::kTypeList, local(slow));
-    mayChange(e, p, local(slow));
-    packOf(e, Lay::kStoreInts, local(slow));
+    const int other = e.label();
+    e.later([&e, &st, ix, other, slow] {
+        e.bind(other);
+        int32Items(e, ix, local(slow));
+        fitsInt32(e, I(st, 0));
+        e.store32(itemAt(e, kScratch, ix, 4), I(st, 0));
+        e.jump(next());
+    });
+    ownList(e, st, p, local(slow));
+    packOf(e, Lay::kStoreInts, local(other));
     indexUnder(e, at(kScratch, Lay::kPackCount), ix);
     e.load(kScratch, at(kScratch, Lay::kPackBlock));
     e.store(itemAt(e, kScratch, ix, 8), I(st, 0));
-    e.jump(next());
-    e.bind(slow);
-    callStep(e, st, p);
+    slowPart(e, slow, st, p);
     return true;
 }
 STEP(setwi) { return setWhole(e, st, p); }
@@ -2646,33 +3147,39 @@ STEP(setwb) {
     e.alu(Enc::Sub, kScratch2, kScratch);
     indexUnderReg(e, kScratch2, ix);
     e.storeByte(itemAt(e, kScratch, ix, 1), I(st, 0));
-    e.jump(next());
-    e.bind(slow);
-    callStep(e, st, p);
+    slowPart(e, slow, st, p);
     return true;
 }
 // ia = the size of a packed list here; any other list, bytes or a string by the C++ step.
 STEP(sizew) {
-    const int slow = e.label(), list = e.label();
+    const int slow = e.label(), text = e.label(), values = e.label();
+    e.later([&e, &st, text, slow, values] {
+        e.bind(text);
+        e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeString);
+        e.jump(NE, local(slow));
+        e.load(I(st, 0), at(kScratch, Lay::kStringLength));
+        e.jump(next());
+        // A list kept as values (0.10.00002, a C++ call each time before): its items' first and end, sixteen bytes each.
+        e.bind(values);
+        e.load(kScratch, slotAt(st.slot, 8));
+        e.load(kScratch2, at(kScratch, Lay::kListItems + 8));
+        e.aluLoad(Enc::Sub, kScratch2, at(kScratch, Lay::kListItems));
+        e.shiftImm(Enc::Shr, kScratch2, 4);
+        e.mov(I(st, 0), kScratch2);
+        e.jump(next());
+    });
     // (A string's: its length, which never changes, whoever holds it; 2026-12-01, a C++ call each time before.)
     e.cmpByteImm(slotAt(st.slot), Lay::kKindObj);
     e.jump(NE, local(slow));
     e.load(kScratch, slotAt(st.slot, 8));
-    e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeString);
-    e.jump(NE, local(list));
-    e.load(I(st, 0), at(kScratch, Lay::kStringLength));
-    e.jump(next());
-    e.bind(list);
-    e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeList);
-    e.jump(NE, local(slow));
-    mayRead(e, p, exit());
+    readableHead(e, p, Lay::kTypeList, local(text), exit());
+    e.aluLoad(Enc::Cmp, kScratch, contextAt(p, offsetof(RegionContext, band)));
+    e.jump(E, exit());
     e.load(kScratch, at(kScratch, Lay::kListPack));
     e.test(kScratch, kScratch);
-    e.jump(E, local(slow));
+    e.jump(E, local(values));
     e.load(I(st, 0), at(kScratch, Lay::kPackCount));
-    e.jump(next());
-    e.bind(slow);
-    callStep(e, st, p);
+    slowPart(e, slow, st, p);
     return true;
 }
 // The next item of a for over a packed list of floats (ints), none null, into fa (ia); to the
@@ -2728,39 +3235,56 @@ STEP(iteri) { return iterPacked(e, st, p, Lay::kStoreInts); }
 // loop's code, 2026-12-08, lineEnds' rare add 6% slower with them in it). The true not written where
 // kf is 1 (dropped at once).
 bool pushPacked(Encoder& e, const Step& st, const EmitPlace& p, uint8_t store, bool held = false) {
-    const int slow = e.label();
+    const int slow = e.label(), other = !held && store != Lay::kStoreNarrow ? e.label() : slow;
     if (held) {
         if (st.ki < 0 || st.ki >= kRegionLists) throw std::runtime_error("native code: a list looked at past those a region has");
         e.load(kScratch, contextAt(p, offsetof(RegionContext, lists) + static_cast<size_t>(st.ki) * 32));
         e.test(kScratch, kScratch);
         e.jump(E, local(slow));
     } else {
-        objectOf(e, st, Lay::kTypeList, local(slow));
-        mayChange(e, p, local(slow));
+        ownList(e, st, p, local(slow));
         e.aluLoad(Enc::Cmp, kScratch, contextAt(p, offsetof(RegionContext, band)));
         e.jump(E, local(slow));
-        packOf(e, store, local(slow));
+        e.load(kScratch, at(kScratch, Lay::kListPack));
+        e.test(kScratch, kScratch);
+        e.jump(E, local(slow));
+        packHead(e, store);
+        e.jump(NE, local(other));
     }
-    e.load(kScratch2, at(kScratch, Lay::kPackBlock + 16));
-    e.aluLoad(Enc::Sub, kScratch2, at(kScratch, Lay::kPackBlock + 8));
-    const int width = store == Lay::kStoreNarrow ? 4 : 8;  // (kStoreNarrow: a List<float32>)
-    e.aluImm(Enc::Cmp, kScratch2, width);
-    e.jump(B, local(slow));
-    e.load(kScratch2, at(kScratch, Lay::kPackBlock + 8));
-    if (store == Lay::kStoreNarrow) storeFloat32(e, at(kScratch2), Fn(st, 0));
-    else if (store == Lay::kStoreFloats) storeF(e, at(kScratch2), Fn(st, 0));
-    else e.store(at(kScratch2), I(st, 0));
-    e.aluImm(Enc::Add, kScratch2, width);
-    e.store(at(kScratch, Lay::kPackBlock + 8), kScratch2);
-    e.incMem(at(kScratch, Lay::kPackCount));
-    // (kf 1: the true dropped at once, a POP next; regions.cpp.)
-    if (st.kf == 0) {
-        e.movImm(kScratch2, 1);
-        storeSlot(e, slotAt(st.slot2), Lay::kKindBool, kScratch2);
+    const bool whole = store == Lay::kStoreInts;
+    auto push = [&e, &st, slow, whole](uint8_t kept) {
+        if (whole && kept == Lay::kStoreNarrow) fitsInt32(e, I(st, 0));
+        e.load(kScratch2, at(kScratch, Lay::kPackBlock + 16));
+        e.aluLoad(Enc::Sub, kScratch2, at(kScratch, Lay::kPackBlock + 8));
+        const int width = kept == Lay::kStoreNarrow ? 4 : 8;  // (kStoreNarrow: a List<float32>, or of int32)
+        e.aluImm(Enc::Cmp, kScratch2, width);
+        e.jump(B, local(slow));
+        e.load(kScratch2, at(kScratch, Lay::kPackBlock + 8));
+        if (whole && kept == Lay::kStoreNarrow) e.store32(at(kScratch2), I(st, 0));
+        else if (kept == Lay::kStoreNarrow) storeFloat32(e, at(kScratch2), Fn(st, 0));
+        else if (kept == Lay::kStoreFloats) storeF(e, at(kScratch2), Fn(st, 0));
+        else e.store(at(kScratch2), I(st, 0));
+        e.aluImm(Enc::Add, kScratch2, width);
+        e.store(at(kScratch, Lay::kPackBlock + 8), kScratch2);
+        e.incMem(at(kScratch, Lay::kPackCount));
+        // (kf 1: the true dropped at once, a POP next; regions.cpp.)
+        if (st.kf == 0) {
+            e.movImm(kScratch2, 1);
+            storeSlot(e, slotAt(st.slot2), Lay::kKindBool, kScratch2);
+        }
+    };
+    push(store);
+    // (A float added to a List<float32>, 0.10.00002: where the loop's code was made before the list was seen. An int to a List<int32>, 0.10.00002.)
+    if (other != slow) {
+        e.later([&e, push, other, slow, whole] {
+            e.bind(other);
+            packHead(e, Lay::kStoreNarrow, whole ? Lay::kNarrowInt32 : Lay::kNarrowFloat32);
+            e.jump(NE, local(slow));
+            push(Lay::kStoreNarrow);
+            e.jump(next());
+        });
     }
-    e.jump(next());
-    e.bind(slow);
-    callStep(e, st, p);
+    slowPart(e, slow, st, p);
     return true;
 }
 STEP(pushi) { return pushPacked(e, st, p, Lay::kStoreInts); }
@@ -2769,10 +3293,6 @@ STEP(hpushi) { return pushPacked(e, st, p, Lay::kStoreInts, true); }
 STEP(hpushf) { return pushPacked(e, st, p, Lay::kStoreFloats, true); }
 STEP(hpushn32f) { return pushPacked(e, st, p, Lay::kStoreNarrow, true); }  // (a List<float32>, as lookadd looked for)
 // A list added to looked at once (steps.cpp's lookadd): its C++, once as the region starts.
-STEP(lookadd) {
-    callStep(e, st, p);
-    return true;
-}
 
 // r10 = the place of the field the cache word at ww_ki says, in the object of a class slot ww_slot
 // holds, its layout the one the cache saw, where this core may read it; xmm13 = the cache's word.
@@ -2826,25 +3346,121 @@ void numberField(Encoder& e, uint8_t kind) {
 int otherShapeOf(Encoder& e, const Step& st) { return st.ret != 0 ? e.label() : -1; }
 void readOtherShape(Encoder& e, const Step& st, const EmitPlace& p, int otherShape) {
     if (otherShape < 0) return;
+    slowPart(e, otherShape, st, p);
+}
+// A field read (into f0 or i0, or the slot ww_slot2) of an object of the very layout the cache's word was as the region was written (Step::
+// seen): the layout and the place in the code itself, a quarter of the bytes. False where the word says nothing of use. Anything else to
+// `general`, which is laid out of the way: the step as it is without this.
+bool seenField(Encoder& e, const Step& st, const EmitPlace& p, char kind, int general) {
+    const uint64_t w = st.seen;
+    const int32_t shape = static_cast<int32_t>(w >> 32), offset = static_cast<int32_t>((w >> 16) & 0xFFFF);
+    const bool payload = (w & 0x80) != 0;
+    if (shape == 0) return false;
+    const uint8_t wanted = kind == 'i' ? Lay::kKindInt : Lay::kKindFloat;
+    if (kind != 'v' && payload && (w & 3) != wanted) return false;
+    if (!st.readable && !st.one) {
+        e.cmpByteImm(slotAt(st.slot), Lay::kKindObj);
+        e.jump(NE, local(general));
+    }
+    if (!st.held) e.load(kScratch, slotAt(st.slot, 8));
+    if (!st.readable) {
+        readableHead(e, p, Lay::kTypeInstance, local(general), local(general));
+    }
+    if (!st.shaped) {
+        e.cmp32MemImm(at(kScratch, Lay::kInstShape), shape);
+        e.jump(NE, local(general));
+    }
+    // (Any other way: an object of another layout is the VM's, where a step after this one goes by what this finds.)
+    const auto ofThis = [&] {
+        if (!st.pins) return;
+        const int mine = e.label();
+        e.cmpByteImm(slotAt(st.slot), Lay::kKindObj);
+        e.jump(NE, exit());
+        e.load(kScratch, slotAt(st.slot, 8));
+        e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeInstance);
+        e.jump(NE, exit());
+        e.cmp32MemImm(at(kScratch, Lay::kInstShape), shape);
+        e.jump(E, local(mine));
+        e.movImm64(kScratch, static_cast<int64_t>(reinterpret_cast<intptr_t>(&mixedPlace(reinterpret_cast<const void*>(static_cast<intptr_t>(st.ki))))));
+        e.incMem(at(kScratch));  // (this place no more, as the region is made again)
+        e.jump(exit());
+        e.bind(mine);
+    };
+    const Mem at0 = at(kScratch, offset);
+    if (kind != 'v') {
+        if (!payload) {
+            e.cmpByteImm(at0, wanted);
+            e.jump(NE, local(general));
+        }
+        const Mem m = at(kScratch, payload ? offset : offset + 8);
+        if (kind == 'i') e.load(I(st, 0), m);
+        else loadF(e, Fn(st, 0), m);
+    } else if (payload) {
+        e.movImm(kScratch2, static_cast<int64_t>(w & 3));
+        e.movqToXmm(xmm(14), kScratch2);
+        e.loadsd(xmm(15), at0);
+        e.punpcklqdq(xmm(14), xmm(15));
+        e.storeupd(slotAt(st.slot2), xmm(14));
+    } else {
+        // (Null, a bool, a number or an object, the kinds before undefined, first; the rest out of the way.)
+        static_assert(Lay::kKindUndefined == 5 && Lay::kKindObj == 4);
+        const int rare = e.label(), copy = e.label();
+        e.cmpByteImm(at0, Lay::kKindUndefined);
+        e.jump(AE, local(rare));
+        e.bind(copy);
+        e.loadupd(xmm(14), at0);
+        e.storeupd(slotAt(st.slot2), xmm(14));
+        e.jump(next());
+        e.cold();
+        e.bind(rare);
+        e.jump(E, local(general));
+        if (st.kf == 0) {
+            e.cmpByteImm(at0, Lay::kKindRef);
+            e.jump(E, local(general));
+        }
+        e.jump(local(copy));
+        e.bind(general);
+        e.nextIs = e.label();
+        ofThis();
+        return true;
+    }
     e.jump(next());
-    e.bind(otherShape);
-    callStep(e, st, p);
+    e.cold();
+    e.nextIs = e.label();
+    e.bind(general);
+    ofThis();
+    return true;
+}
+bool seenAs(Encoder& e, const Step& st, const EmitPlace& p, char kind) {
+    if ((st.seen >> 32) == 0 || (st.seen >> 63) != 0) return false;
+    return seenField(e, st, p, kind, e.label());
+}
+// A read's end where seenField() came before it: what was laid out of the way goes back.
+// (The object again in the step's own register, where the next step may want it: Step::held.)
+bool fieldReadEnds(Encoder& e, const Step& st, bool seen) {
+    if (!seen) return true;
+    e.bind(std::exchange(e.nextIs, -1));
+    e.load(kScratch, slotAt(st.slot, 8));
+    e.jump(next());
+    return true;
 }
 STEP(getpi) {
+    const bool seen = seenAs(e, st, p, 'i');
     const int other = otherShapeOf(e, st);
     fieldAt(e, st, p, false, other);
     numberField(e, Lay::kKindInt);
     e.load(I(st, 0), at(kScratch));
     readOtherShape(e, st, p, other);
-    return true;
+    return fieldReadEnds(e, st, seen);
 }
 STEP(getpf) {
+    const bool seen = seenAs(e, st, p, 'f');
     const int other = otherShapeOf(e, st);
     fieldAt(e, st, p, false, other);
     numberField(e, Lay::kKindFloat);
     loadF(e, Fn(st, 0), at(kScratch));
     readOtherShape(e, st, p, other);
-    return true;
+    return fieldReadEnds(e, st, seen);
 }
 
 // The next item of a for over a list kept as values, copied to slot ww_slot2; to the jump's target
@@ -2882,9 +3498,7 @@ STEP(iterv) {
     e.storeupd(slotAt(st.slot2), xmm(14));
     e.movqFromXmm(kScratch, xmm(13));
     e.incMem(at(kScratch, Lay::kIterIndex));
-    e.jump(next());
-    e.bind(packed);
-    callStep(e, st, p);
+    slowPart(e, packed, st, p);
     return true;
 }
 
@@ -3244,9 +3858,7 @@ bool valueField(Encoder& e, const Step& st, const EmitPlace& p) {
     e.movqFromXmm(kScratch, xmm(15));
     e.aluLoad(Enc::Add, kScratch2, at(kScratch, Lay::kPackBlock));
     loadField(at(kScratch2, static_cast<int32_t>(offset)));
-    e.jump(next());
-    e.bind(called);
-    callStep(e, st, p);
+    slowPart(e, called, st, p);
     return true;
 }
 STEP(valpb) { return valueField<1, false, false>(e, st, p); }
@@ -3306,9 +3918,7 @@ bool setValueField(Encoder& e, const Step& st, const EmitPlace& p) {
     else if (isFloat) storeF(e, m, Fn(st, 0));
     else if (width == 8) e.store(m, I(st, 0));
     else e.storeByte(m, I(st, 0));
-    e.jump(next());
-    e.bind(called);
-    callStep(e, st, p);
+    slowPart(e, called, st, p);
     return true;
 }
 // A field of the value mkdest just made in slot ww_slot written (dsti, dstb, dstf: regions.cpp's makeValue), at ww_ki in
@@ -3364,6 +3974,7 @@ STEP(setvpb) { return setValueField<1, false>(e, st, p); }
 // Slot ww_slot2 = a field of any kind, as the VM copies it: kept as its payload alone (its kind in
 // the cache's bits 0 and 1), or as a value (not a Ref or unset: the VM's).
 STEP(getpv) {
+    const bool seen = seenAs(e, st, p, 'v');
     const int asValue = e.label(), other = otherShapeOf(e, st);
     fieldAt(e, st, p, false, other);
     e.movqFromXmm(kScratch2, xmm(13));
@@ -3385,6 +3996,61 @@ STEP(getpv) {
     e.loadupd(xmm(14), at(kScratch));
     e.storeupd(slotAt(st.slot2), xmm(14));
     readOtherShape(e, st, p, other);
+    return fieldReadEnds(e, st, seen);
+}
+// A number or a bool written to a field of an object of the very layout its place's word was (Step::seen), as seenField() reads one: the layout
+// and the place in the code. False where the word says it is not to be written so at once. The rest out of the way, the step as it is without
+// this; fieldSetEnds() goes on from it. (0.10.00002: 140 bytes at each write before, some forty with nothing known. WW_SET_FIELD_LONG=1: so.)
+bool seenSet(Encoder& e, const Step& st, const EmitPlace& p, uint8_t kind, uint8_t typeId) {
+    const uint64_t w = st.seen;
+    const int32_t shape = static_cast<int32_t>(w >> 32), offset = static_cast<int32_t>((w >> 16) & 0xFFFF);
+    if (shape == 0 || (w >> 63) != 0) return false;
+    const bool payload = (w & 0x80) != 0;
+    const uint8_t type = static_cast<uint8_t>(w >> 8);
+    if (payload ? (w & 0x63) != kind : (w & 3) != 0 || (type != 0 && type != typeId && !(type == 3 && kind != Lay::kKindBool))) return false;
+    const int general = e.label();
+    if (!st.readable && !st.one) {
+        e.cmpByteImm(slotAt(st.slot), Lay::kKindObj);
+        e.jump(NE, local(general));
+    }
+    e.load(kScratch, slotAt(st.slot, 8));
+    if (!st.readable && !st.one) {
+        e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeInstance);
+        e.jump(NE, local(general));
+    }
+    e.loadByte(kScratch2, at(kScratch, Lay::kObjCore));  // (this core's own alone)
+    e.aluLoad(Enc::Cmp, kScratch2, contextAt(p, offsetof(RegionContext, core)));
+    e.jump(NE, local(general));
+    if (!st.shaped) {
+        e.cmp32MemImm(at(kScratch, Lay::kInstShape), shape);
+        e.jump(NE, local(general));
+    }
+    const Mem to = at(kScratch, offset);
+    if (kind == Lay::kKindBool) {
+        if (payload) {
+            e.loadByte(kScratch2, slotAt(st.slot2, 8));
+            e.store(to, kScratch2);
+        } else {
+            e.loadupd(xmm(14), slotAt(st.slot2));
+            e.storeupd(to, xmm(14));
+        }
+    } else if (payload) {
+        if (kind == Lay::kKindFloat) storeF(e, to, Fn(st, 0));
+        else e.store(to, I(st, 0));
+    } else {
+        if (kind == Lay::kKindFloat) storeFloatSlot(e, to, Fn(st, 0));
+        else storeSlot(e, to, Lay::kKindInt, I(st, 0));
+    }
+    e.jump(next());
+    e.cold();
+    e.nextIs = e.label();
+    e.bind(general);
+    return true;
+}
+bool fieldSetEnds(Encoder& e, bool seen) {
+    if (!seen) return true;
+    e.bind(std::exchange(e.nextIs, -1));
+    e.jump(next());
     return true;
 }
 // A number written to a field, as the VM's SetProp does at once: kept as its payload alone (its
@@ -3392,6 +4058,7 @@ STEP(getpv) {
 // declared with no type or that number's type, no other bit in the cache's word; the rest by the
 // C++ step, or the VM's.
 bool setNumber(Encoder& e, const Step& st, const EmitPlace& p, uint8_t kind, uint8_t typeId) {
+    const bool seen = seenSet(e, st, p, kind, typeId);
     const int slow = e.label(), asValue = e.label();
     fieldAt(e, st, p, true, st.ret != 0 ? slow : -1);  // (of another layout: the C++ step, fieldSet, 0.9.50371)
     e.movqFromXmm(kScratch2, xmm(13));
@@ -3419,10 +4086,39 @@ bool setNumber(Encoder& e, const Step& st, const EmitPlace& p, uint8_t kind, uin
     e.bind(typed);
     if (kind == Lay::kKindFloat) storeFloatSlot(e, at(kScratch), Fn(st, 0));
     else storeSlot(e, at(kScratch), Lay::kKindInt, I(st, 0));
+    slowPart(e, slow, st, p);
+    return fieldSetEnds(e, seen);
+}
+// A bool written to a field, kept as its payload alone or as a value with no type or its own (as steps.cpp's setNumberField for one); any
+// other, one set only once or with a bit for whether it is set, the C++ step's.
+STEP(setpb) {
+    const int slow = e.label(), typed = e.label(), payload = e.label();
+    e.cmpByteImm(slotAt(st.slot2), Lay::kKindBool);
+    e.jump(NE, exit());
+    const bool seen = seenSet(e, st, p, Lay::kKindBool, 5);  // (kTypeBool)
+    fieldAt(e, st, p, true, slow);
+    e.movqFromXmm(kScratch2, xmm(13));
+    e.testImm(kScratch2, 0x80);
+    e.jump(NE, local(payload));
+    e.testImm(kScratch2, 3);
+    e.jump(NE, local(slow));
+    e.shiftImm(Enc::Shr, kScratch2, 8);
+    e.aluImm(Enc::And, kScratch2, 0xFF);
+    e.jump(E, local(typed));
+    e.aluImm(Enc::Cmp, kScratch2, 5);  // (kTypeBool)
+    e.jump(NE, local(slow));
+    e.bind(typed);
+    e.loadupd(xmm(14), slotAt(st.slot2));
+    e.storeupd(at(kScratch), xmm(14));
     e.jump(next());
-    e.bind(slow);
-    callStep(e, st, p);
-    return true;
+    e.bind(payload);
+    e.aluImm(Enc::And, kScratch2, 0x63);
+    e.aluImm(Enc::Cmp, kScratch2, Lay::kKindBool);
+    e.jump(NE, local(slow));
+    e.loadByte(kScratch2, slotAt(st.slot2, 8));
+    e.store(at(kScratch), kScratch2);
+    slowPart(e, slow, st, p);
+    return fieldSetEnds(e, seen);
 }
 STEP(setpi) { return setNumber(e, st, p, Lay::kKindInt, Lay::kTypeIdInt); }
 STEP(setpf) { return setNumber(e, st, p, Lay::kKindFloat, Lay::kTypeIdFloat); }
@@ -3458,9 +4154,7 @@ STEP(setpv) {
     e.jump(E, exit());
     e.loadupd(xmm(14), slotAt(st.slot2));
     e.storeupd(at(kScratch), xmm(14));
-    e.jump(next());
-    e.bind(slow);
-    callStep(e, st, p);
+    slowPart(e, slow, st, p);
     return true;
 }
 // A field of a class's type written whole, its value's class checked (as steps.cpp's setpc): the value first, then
@@ -3501,16 +4195,98 @@ STEP(setpc) {
 // context's words 4k to 4k + 3 (k the step's constant) given its items' address, how many may be
 // read, how many changed, and what they are. Here a packed list of ints (floats), none null, and
 // bytes; the rest (a List<byte>, narrower items, anything else) by the step's C++.
-bool lookList(Encoder& e, const Step& st, const EmitPlace& p, bool floats) {
+// A field looked at once, by its number (RegionContext::held): its sixteen bytes.
+Mem heldField(const EmitPlace& p, int64_t k, int off) { return contextAt(p, offsetof(RegionContext, held) + static_cast<size_t>(k) * 16 + static_cast<size_t>(off)); }
+bool lookList(Encoder& e, const Step& st, const EmitPlace& p, bool floats, bool field = false) {
+    const auto from = [&](int off) { return field ? heldField(p, st.slot, off) : slotAt(st.slot, off); };
     if (st.ki < 0 || st.ki >= kRegionLists) throw std::runtime_error("native code: a list looked at past those a region has");
+    if (const void* const shared = sharedStep(floats ? Shared::LookFloats : Shared::LookInts, static_cast<int>(st.ki))) {
+        const int slow = e.label();
+        e.loadupd(xmm(14), from(0));
+        e.lea(kScratch2, contextAt(p, 0));
+        e.movRef(kScratch, Ref{RefKind::Function, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(shared))});
+        e.callReg(kScratch);
+        e.jump(NE, local(slow));
+        slowPart(e, slow, st, p);
+        return true;
+    }
     auto h = [&](int w) { return contextAt(p, offsetof(RegionContext, lists) + static_cast<size_t>(st.ki * 4 + w) * 8); };
+    auto single = [&](int w) { return contextAt(p, offsetof(RegionContext, lists) + static_cast<size_t>((kRegionLists + st.ki) * 4 + w) * 8); };
+    auto noSingles = [&] {
+        if (!floats) return;
+        e.xorpd(xmm(14), xmm(14));
+        e.storeupd(single(0), xmm(14));
+        e.storeupd(single(2), xmm(14));
+    };
     const Mem core = contextAt(p, offsetof(RegionContext, core)), band = contextAt(p, offsetof(RegionContext, band));
     const int slow = e.label(), list = e.label(), same = e.label(), lent = e.label(), done = e.label();
-    e.cmpByteImm(slotAt(st.slot), Lay::kKindObj);
+    e.cmpByteImm(from(0), Lay::kKindObj);
     e.jump(NE, local(slow));
-    e.load(kScratch, slotAt(st.slot, 8));
+    e.load(kScratch, from(8));
     e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeList);
-    e.jump(E, local(list));
+    // (What it nearly always is first, 0.10.00002: a list of its core's own, neither frozen nor lent, of the kind, or of 32-bit floats; the
+    // rest laid out of the way. WW_SLOW_INLINE=1: as before.)
+    static const bool allInPlace = std::getenv("WW_SLOW_INLINE") != nullptr;
+    static const bool narrowCalled = std::getenv("WW_LOOK_FLOAT32_CALLED") != nullptr;
+    if (!allInPlace) {
+        const int bytes = e.label(), shared = e.label(), narrow = floats && !narrowCalled ? e.label() : slow;
+        e.jump(NE, local(bytes));
+        e.load(kScratch2, at(kScratch, Lay::kListPack));
+        e.test(kScratch2, kScratch2);
+        e.jump(E, local(slow));
+        e.cmpByteImm(at(kScratch2, Lay::kPackNullable), 0);
+        e.jump(NE, local(slow));
+        e.cmpByteImm(at(kScratch, Lay::kObjFrozen), 0);
+        e.jump(NE, local(shared));
+        e.aluLoad(Enc::Cmp, kScratch, band);
+        e.jump(E, local(shared));
+        e.loadByte(kScratch, at(kScratch, Lay::kObjCore));
+        e.aluLoad(Enc::Cmp, kScratch, core);
+        e.jump(NE, local(shared));
+        e.load(kScratch, at(kScratch2, Lay::kPackBlock));
+        e.cmpByteImm(at(kScratch2, Lay::kPackStore), floats ? Lay::kStoreFloats : Lay::kStoreInts);
+        e.load(kScratch2, at(kScratch2, Lay::kPackCount));
+        e.jump(NE, local(narrow));
+        e.store(h(0), kScratch);
+        e.store(h(1), kScratch2);
+        e.store(h(2), kScratch2);
+        e.storeImm32(h(3), floats ? 2 : 1);
+        noSingles();
+        e.jump(next());
+        if (narrow != slow) {
+            e.bind(narrow);
+            e.movqToXmm(xmm(14), kScratch2);
+            e.punpcklqdq(xmm(14), xmm(14));
+            e.storeupd(single(0), xmm(14));
+            e.shiftImm(Enc::Shl, kScratch2, 8);
+            e.store(h(0), kScratch);
+            e.load(kScratch, from(8));
+            e.load(kScratch, at(kScratch, Lay::kListPack));
+            e.cmpByteImm(at(kScratch, Lay::kPackStore), Lay::kStoreNarrow);
+            e.jump(NE, local(slow));
+            e.cmpByteImm(at(kScratch, Lay::kPackNarrow), Lay::kNarrowFloat32);
+            e.jump(NE, local(slow));
+            e.aluImm(Enc::Or, kScratch2, Lay::kHeldNarrow + Lay::kNarrowFloat32 | 0x80);
+            e.store(h(3), kScratch2);
+            e.alu32(Enc::Xor, kScratch, kScratch);
+            e.store(h(1), kScratch);
+            e.store(h(2), kScratch);
+            e.shiftImm(Enc::Shr, kScratch2, 8);
+            e.aluImm(Enc::Sub, kScratch2, 3);
+            e.cmov(B, kScratch2, kScratch);
+            e.movqToXmm(xmm(14), kScratch2);
+            e.punpcklqdq(xmm(14), xmm(14));
+            e.storeupd(single(2), xmm(14));
+            e.jump(next());
+        }
+        e.cold();
+        e.bind(shared);
+        e.load(kScratch, from(8));
+        e.jump(local(list));
+        e.bind(bytes);
+    } else {
+        e.jump(E, local(list));
+    }
     if (floats) {
         e.jump(local(slow));
     } else {
@@ -3548,6 +4324,7 @@ bool lookList(Encoder& e, const Step& st, const EmitPlace& p, bool floats) {
     e.storesd(h(1), xmm(15));
     e.storesd(h(2), xmm(15));
     e.storeImm32(h(3), floats ? 2 : 1);
+    noSingles();
     e.loadByte(kScratch2, at(kScratch, Lay::kObjCore));
     e.aluLoad(Enc::Cmp, kScratch2, core);
     e.jump(E, local(same));
@@ -3565,13 +4342,66 @@ bool lookList(Encoder& e, const Step& st, const EmitPlace& p, bool floats) {
     e.aluLoad(Enc::Cmp, kScratch, band);
     e.jump(NE, local(done));
     e.storeImm32(h(1), 0);
-    e.jump(local(done));
-    e.bind(slow);
-    callStep(e, st, p);
     e.bind(done);
+    slowPart(e, slow, st, p);
     return true;
 }
 STEP(lookw) { return lookList(e, st, p, false); }
+// Where a list's steps go through ints of eight bytes alone: bytes are as no items (kIntsAlone).
+STEP(lookints) {
+    if (st.ki < 0 || st.ki >= kRegionLists) throw std::runtime_error("native code: a list looked at past those a region has");
+    const auto h = [&](int w) { return contextAt(p, offsetof(RegionContext, lists) + static_cast<size_t>(st.ki * 4 + w) * 8); };
+    const int bytes = e.label();
+    e.aluMemImm(Enc::Cmp, h(3), 3);
+    e.jump(E, local(bytes));
+    e.jump(next());
+    e.cold();
+    e.bind(bytes);
+    e.storeImm32(h(1), 0);
+    e.storeImm32(h(2), 0);
+    e.jump(next());
+    return true;
+}
+// The same of the list a field looked at once holds (0.10.00002, a C++ call each before: a loop begins with some of them, a function's with many).
+STEP(lookwh) { return lookList(e, st, p, false, true); }
+STEP(lookfh) { return lookList(e, st, p, true, true); }
+// A field looked at once, held as ww_slot2: where the object is one this core may read, laid out as the cache saw as this was made, and what
+// the field holds is a plain value; anything else by the C++ step.
+STEP(lookp) {
+    const uint64_t w = st.seen;
+    const int32_t shape = static_cast<int32_t>(w >> 32), offset = static_cast<int32_t>((w >> 16) & 0xFFFF);
+    static const bool called = std::getenv("WW_LOOK_FIELD_CALLED") != nullptr;
+    if (shape == 0 || (w >> 63) != 0 || called) {
+        callStep(e, st, p);
+        return true;
+    }
+    const int slow = e.label();
+    if (!st.readable && !st.one) {
+        e.cmpByteImm(slotAt(st.slot), Lay::kKindObj);
+        e.jump(NE, local(slow));
+    }
+    e.load(kScratch, slotAt(st.slot, 8));
+    if (!st.readable) readableHead(e, p, Lay::kTypeInstance, local(slow), local(slow));
+    if (!st.shaped) {
+        e.cmp32MemImm(at(kScratch, Lay::kInstShape), shape);
+        e.jump(NE, local(slow));
+    }
+    if ((w & 0x80) != 0) {
+        e.movImm(kScratch2, static_cast<int64_t>(w & 3));
+        e.movqToXmm(xmm(14), kScratch2);
+        e.loadsd(xmm(15), at(kScratch, offset));
+        e.punpcklqdq(xmm(14), xmm(15));
+    } else {
+        // (Null, a bool, a number or an object: the kinds before undefined.)
+        static_assert(Lay::kKindUndefined == 5 && Lay::kKindObj == 4);
+        e.cmpByteImm(at(kScratch, offset), Lay::kKindUndefined);
+        e.jump(AE, local(slow));
+        e.loadupd(xmm(14), at(kScratch, offset));
+    }
+    e.storeupd(heldField(p, st.slot2, 0), xmm(14));
+    slowPart(e, slow, st, p);
+    return true;
+}
 // A list of values looked at once (part 11): the C++ step's, once as the region starts.
 STEP(lookv) {
     callStep(e, st, p);
@@ -3590,6 +4420,73 @@ STEP(hidxv) {
     return true;
 }
 STEP(lookf) { return lookList(e, st, p, true); }
+// A list looked at once whose items are 32-bit floats, for the steps through them alone (0.10.00002): a List<float32> its core's own, neither
+// frozen nor lent, here; anything else by the C++ step.
+// ... or 32-bit whole numbers (lookns, 0.10.00002).
+bool lookNarrow(Encoder& e, const Step& st, const EmitPlace& p, bool whole, bool field = false) {
+    const auto from = [&](int off) { return field ? heldField(p, st.slot, off) : slotAt(st.slot, off); };
+    if (st.ki < 0 || st.ki >= kRegionLists) throw std::runtime_error("native code: a list looked at past those a region has");
+    if (const void* const shared = sharedStep(whole ? Shared::LookInt32s : Shared::LookSingles, static_cast<int>(st.ki))) {
+        const int slow = e.label();
+        e.loadupd(xmm(14), from(0));
+        e.lea(kScratch2, contextAt(p, 0));
+        e.movRef(kScratch, Ref{RefKind::Function, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(shared))});
+        e.callReg(kScratch);
+        e.jump(NE, local(slow));
+        slowPart(e, slow, st, p);
+        return true;
+    }
+    auto h = [&](int w) { return contextAt(p, offsetof(RegionContext, lists) + static_cast<size_t>(st.ki * 4 + w) * 8); };
+    auto single = [&](int w) { return contextAt(p, offsetof(RegionContext, lists) + static_cast<size_t>((kRegionLists + st.ki) * 4 + w) * 8); };
+    const int slow = e.label();
+    e.cmpByteImm(from(0), Lay::kKindObj);
+    e.jump(NE, local(slow));
+    e.load(kScratch, from(8));
+    e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeList);
+    e.jump(NE, local(slow));
+    e.cmpByteImm(at(kScratch, Lay::kObjFrozen), 0);
+    e.jump(NE, local(slow));
+    e.loadByte(kScratch2, at(kScratch, Lay::kObjCore));
+    e.aluLoad(Enc::Cmp, kScratch2, contextAt(p, offsetof(RegionContext, core)));
+    e.jump(NE, local(slow));
+    e.aluLoad(Enc::Cmp, kScratch, contextAt(p, offsetof(RegionContext, band)));
+    e.jump(E, local(slow));
+    e.load(kScratch, at(kScratch, Lay::kListPack));
+    e.test(kScratch, kScratch);
+    e.jump(E, local(slow));
+    static_assert(Lay::kPackStore == 0 && Lay::kPackNullable == 1);
+    e.loadWord16(kScratch2, at(kScratch, Lay::kPackStore));  // (narrow items, none null)
+    e.aluImm(Enc::Cmp, kScratch2, Lay::kStoreNarrow);
+    e.jump(NE, local(slow));
+    e.cmpByteImm(at(kScratch, Lay::kPackNarrow), whole ? Lay::kNarrowInt32 : Lay::kNarrowFloat32);
+    e.jump(NE, local(slow));
+    e.load(kScratch2, at(kScratch, Lay::kPackBlock));
+    e.load(kScratch, at(kScratch, Lay::kPackCount));
+    e.store(h(0), kScratch2);
+    e.store(single(0), kScratch);
+    e.store(single(1), kScratch);
+    e.xorpd(xmm(14), xmm(14));
+    e.storeupd(h(1), xmm(14));
+    if (whole) {
+        e.mov(kScratch2, kScratch);
+        e.shiftImm(Enc::Shl, kScratch2, 8);
+        e.aluImm(Enc::Or, kScratch2, (Lay::kHeldNarrow + Lay::kNarrowInt32) | 0x80);
+        e.store(h(3), kScratch2);
+    } else {
+        e.storesd(h(3), xmm(14));
+    }
+    e.alu32(Enc::Xor, kScratch2, kScratch2);
+    e.aluImm(Enc::Sub, kScratch, 3);
+    e.cmov(B, kScratch, kScratch2);
+    e.store(single(2), kScratch);
+    e.store(single(3), kScratch);
+    slowPart(e, slow, st, p);
+    return true;
+}
+STEP(lookfs) { return lookNarrow(e, st, p, false); }
+STEP(lookns) { return lookNarrow(e, st, p, true); }
+STEP(lookfsh) { return lookNarrow(e, st, p, false, true); }
+STEP(looknsh) { return lookNarrow(e, st, p, true, true); }
 
 // ---- Lists of a value type's items looked at once (part 3) ----
 
@@ -3729,22 +4626,25 @@ bool keptByCallsF(int n) {
 // registers read back; then on where the function says: 1 to the step's jump, 2 out, else the next
 // step. The arguments as the platform passes them (Windows x64: rcx and rdx; System V: rdi and
 // rsi), the call through code.cpp's thunk (callThunk), which makes the room the call wants: the
-// region never moves the stack. r12, the frame, both platforms keep.
-// (The floats' registers whole only in a region that may hold a Float4 in one, 0.9.50408: a float the function writes, eight bytes, read
+// region never moves the stack. rbx, the frame, both platforms keep.
+// (The floats' registers whole only in a region that may hold a Float4 in one, 0.10.00002: a float the function writes, eight bytes, read
 // back as sixteen waits till the write is done, which made a million particles drawn a quarter slower.)
+// Where a called step's answer (r10) goes on: 1 to the step's jump, 2 out, else the next step.
+void wentOn(Encoder& e, const Step& st) {
+    if (st.jump >= 0) {
+        e.aluImm(Enc::Cmp, kScratch, 1);
+        e.jump(E, region(st.jump));
+        e.jump(A, exit());
+    } else {
+        e.test(kScratch, kScratch);
+        e.jump(NE, exit());
+    }
+}
 void callStep(Encoder& e, const Step& st, const EmitPlace& p) {
     const size_t regs = offsetof(RegionContext, regs);
     auto named = [&](int k) { return st.regs[0] == k || st.regs[1] == k || st.regs[2] == k; };
     auto layI = [&](int k) { return named(k) || !keptByCalls(kInts[k]); };
     auto layF = [&](int k) { return named(k) || !keptByCallsF(k); };
-    for (int k = 0; k < kIntRegisterCount; k++)
-        if (layI(k)) e.store(contextAt(p, regs + offsetof(StepRegisters, i) + 8 * static_cast<size_t>(k)), kInts[k]);
-    for (int k = 0; k < kFloatRegisterCount; k++)
-        if (layF(k)) {
-            const Mem m = contextAt(p, regs + offsetof(StepRegisters, f) + 16 * static_cast<size_t>(k));
-            if (p.wide) e.storeupd(m, fx(k));
-            else e.storesd(m, fx(k));
-        }
     StepArgs a{};
     a.ki = st.ki;
     a.kf = st.kf;
@@ -3758,7 +4658,15 @@ void callStep(Encoder& e, const Step& st, const EmitPlace& p) {
 #else
     constexpr Reg first = rdi, second = rsi;
 #endif
-    e.mov(first, kBase);
+    for (int k = 0; k < kIntRegisterCount; k++)
+        if (layI(k)) e.store(contextAt(p, regs + offsetof(StepRegisters, i) + 8 * static_cast<size_t>(k)), kInts[k]);
+    for (int k = 0; k < kFloatRegisterCount; k++)
+        if (layF(k)) {
+            const Mem m = contextAt(p, regs + offsetof(StepRegisters, f) + 16 * static_cast<size_t>(k));
+            if (p.wide) e.storeupd(m, fx(k));
+            else e.storesd(m, fx(k));
+        }
+    e.lea(first, at(kBase, -kAhead));
     e.leaK(second, &a, sizeof a);
     e.movRef(rax, Ref{RefKind::Function, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(st.call))});
     e.movRef(kScratch, Ref{RefKind::Function, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(callThunk()))});
@@ -3772,14 +4680,316 @@ void callStep(Encoder& e, const Step& st, const EmitPlace& p) {
             if (p.wide) e.loadupd(fx(k), m);
             else e.loadsd(fx(k), m);
         }
-    if (st.jump >= 0) {
-        e.aluImm(Enc::Cmp, kScratch, 1);
-        e.jump(E, region(st.jump));
-        e.jump(A, exit());
-    } else {
-        e.test(kScratch, kScratch);
-        e.jump(NE, exit());
+    wentOn(e, st);
+}
+// A list looked at (native.h, Shared::LookInts, LookFloats, LookSingles), as lookw, lookf and lookfs write it out: its value in xmm14, the
+// region's context in rbp, and which of the region's lists it is said by the way in (r10, kSharedEntry apart from a whole 128). The zero
+// flag set where it was done; else the C++ step's to do. rax kept on the stack, rcx in xmm13, a step's own.
+SharedCode sharedLook(Shared which) {
+    const bool floats = which == Shared::LookFloats, wholes = which == Shared::LookInt32s, singlesOnly = which == Shared::LookSingles || wholes;
+    Encoder e;
+    const Reg h = rax, pack = rcx, o = kScratch;
+    const int no = e.label(), yes = e.label(), lent = e.label(), list = e.label(), common = e.label();
+    std::vector<uint8_t> ways;
+    auto word = [&](int w) { return at(h, w * 8); };
+    auto single = [&](int w) { return at(h, (kRegionLists * 4 + w) * 8); };
+    const Mem core = at(kScratch2, static_cast<int32_t>(offsetof(RegionContext, core))), band = at(kScratch2, static_cast<int32_t>(offsetof(RegionContext, band)));
+    // The ways in: each a jump (five bytes as written here), filled up to its eight.
+    static_assert(kRegionLists * kSharedEntry <= 128);
+    for (int k = 0; k < kRegionLists; k++) {
+        e.jump(local(common));
+        e.nop(3);
     }
+    e.bind(common);
+    e.push(rax);
+    e.movqToXmm(xmm(13), rcx);
+    e.mov(h, kScratch);
+    e.aluImm(Enc::And, h, 127);
+    static_assert(kSharedEntry * 4 == 4 * 8);
+    e.shiftImm(Enc::Shl, h, 2);
+    e.lea(h, at(kScratch2, h, 1, static_cast<int32_t>(offsetof(RegionContext, lists))));
+    e.movqFromXmm(o, xmm(14));
+    e.movzxByte(pack, o);
+    e.aluImm(Enc::Cmp, pack, Lay::kKindObj);
+    e.jump(NE, local(no));
+    e.unpckhpd(xmm(14), xmm(14));
+    e.movqFromXmm(o, xmm(14));
+    e.cmpByteImm(at(o, Lay::kObjType), Lay::kTypeList);
+    const int bytes = e.label(), narrow = floats ? e.label() : no;
+    e.jump(NE, local(floats || singlesOnly ? no : bytes));
+    e.load(pack, at(o, Lay::kListPack));
+    e.test(pack, pack);
+    e.jump(E, local(no));
+    e.cmpByteImm(at(pack, Lay::kPackNullable), 0);
+    e.jump(NE, local(no));
+    const int shared = singlesOnly ? no : list;
+    e.cmpByteImm(at(o, Lay::kObjFrozen), 0);
+    e.jump(NE, local(shared));
+    e.aluLoad(Enc::Cmp, o, band);
+    e.jump(E, local(shared));
+    e.loadByte(o, at(o, Lay::kObjCore));
+    e.aluLoad(Enc::Cmp, o, core);
+    e.jump(NE, local(shared));
+    e.load(o, at(pack, Lay::kPackBlock));
+    auto noSingles = [&] {
+        if (!floats) return;
+        e.xorpd(xmm(14), xmm(14));
+        e.storeupd(single(0), xmm(14));
+        e.storeupd(single(2), xmm(14));
+    };
+    // A List<float32>'s: how many may be read and changed of it alone, and each less three.
+    auto asSingles = [&] {
+        e.cmpByteImm(at(pack, Lay::kPackStore), Lay::kStoreNarrow);
+        e.jump(NE, local(no));
+        e.cmpByteImm(at(pack, Lay::kPackNarrow), wholes ? Lay::kNarrowInt32 : Lay::kNarrowFloat32);
+        e.jump(NE, local(no));
+        e.load(pack, at(pack, Lay::kPackCount));
+        e.store(word(0), o);
+        e.store(single(0), pack);
+        e.store(single(1), pack);
+        e.xorpd(xmm(14), xmm(14));
+        e.storeupd(word(1), xmm(14));
+        if (singlesOnly && !wholes) {
+            e.storesd(word(3), xmm(14));
+        } else {
+            e.mov(o, pack);
+            e.shiftImm(Enc::Shl, o, 8);
+            e.aluImm(Enc::Or, o, (Lay::kHeldNarrow + (wholes ? Lay::kNarrowInt32 : Lay::kNarrowFloat32)) | 0x80);
+            e.store(word(3), o);
+        }
+        e.alu32(Enc::Xor, o, o);
+        e.aluImm(Enc::Sub, pack, 3);
+        e.cmov(B, pack, o);
+        e.store(single(2), pack);
+        e.store(single(3), pack);
+        e.jump(local(yes));
+    };
+    if (singlesOnly) {
+        asSingles();
+    } else {
+        e.cmpByteImm(at(pack, Lay::kPackStore), floats ? Lay::kStoreFloats : Lay::kStoreInts);
+        e.jump(NE, local(narrow));
+        e.load(pack, at(pack, Lay::kPackCount));
+        e.store(word(0), o);
+        e.store(word(1), pack);
+        e.store(word(2), pack);
+        e.storeImm32(word(3), floats ? 2 : 1);
+        noSingles();
+    }
+    e.bind(yes);
+    e.movqFromXmm(rcx, xmm(13));
+    e.pop(rax);
+    e.alu32(Enc::Xor, kScratch, kScratch);
+    e.ret();
+    if (floats) {
+        e.bind(narrow);
+        asSingles();
+    }
+    if (!singlesOnly) {
+        // Frozen, another core's or lent to a section: what may be changed, and read, less.
+        e.bind(list);
+        e.movqFromXmm(o, xmm(14));
+        e.cmpByteImm(at(pack, Lay::kPackStore), floats ? Lay::kStoreFloats : Lay::kStoreInts);
+        e.jump(NE, local(no));
+        e.loadsd(xmm(15), at(pack, Lay::kPackBlock));
+        e.storesd(word(0), xmm(15));
+        e.loadsd(xmm(15), at(pack, Lay::kPackCount));
+        e.storesd(word(1), xmm(15));
+        e.storesd(word(2), xmm(15));
+        e.storeImm32(word(3), floats ? 2 : 1);
+        noSingles();
+        e.movqToXmm(xmm(14), o);  // (cleared by noSingles)
+        const int same = e.label();
+        e.loadByte(pack, at(o, Lay::kObjCore));
+        e.aluLoad(Enc::Cmp, pack, core);
+        e.jump(E, local(same));
+        e.storeImm32(word(2), 0);
+        e.test32(pack, pack);
+        e.jump(E, local(lent));
+        e.storeImm32(word(1), 0);
+        e.jump(local(lent));
+        e.bind(same);
+        e.cmpByteImm(at(o, Lay::kObjFrozen), 0);
+        e.jump(E, local(lent));
+        e.storeImm32(word(2), 0);
+        e.bind(lent);
+        e.aluLoad(Enc::Cmp, o, band);
+        e.jump(NE, local(yes));
+        e.storeImm32(word(1), 0);
+        e.jump(local(yes));
+        if (!floats) {
+            // Bytes: may be changed by its core's own (a Bytes is never frozen).
+            e.bind(bytes);
+            e.cmpByteImm(at(o, Lay::kObjType), Lay::kTypeBytes);
+            e.jump(NE, local(no));
+            e.load(pack, at(o, Lay::kBytesData));
+            e.store(word(0), pack);
+            e.load(pack, at(o, Lay::kBytesData + 8));
+            e.aluLoad(Enc::Sub, pack, at(o, Lay::kBytesData));
+            e.store(word(1), pack);
+            e.store(word(2), pack);
+            e.storeImm32(word(3), 3);
+            e.loadByte(pack, at(o, Lay::kObjCore));
+            e.aluLoad(Enc::Cmp, pack, core);
+            e.jump(E, local(lent));
+            e.storeImm32(word(2), 0);
+            e.test32(pack, pack);
+            e.jump(E, local(lent));
+            e.storeImm32(word(1), 0);
+            e.jump(local(lent));
+        }
+    }
+    e.bind(no);
+    e.movqFromXmm(rcx, xmm(13));
+    e.pop(rax);
+    e.test(kBase, kBase);  // (never zero)
+    e.ret();
+    return {floats ? "(shared look, floats)" : wholes ? "(shared look, int32s)" : singlesOnly ? "(shared look, float32s)" : "(shared look, ints)", e.flat()};
+}
+
+// The callee's context filled (r11 its, rbp the caller's, r8 the callee's captured variables, r9 where its calls are counted): `no` where no
+// level or room is left, `out` with the flags unequal where something was asked of this thread. `t`: a register to work with; rdx, r8, r9 gone.
+void enterBody(Encoder& e, Reg t, int no, int out) {
+    const auto from = [](size_t o) { return at(kScratch2, static_cast<int32_t>(o)); };
+    const auto to = [](size_t o) { return at(r11, static_cast<int32_t>(o)); };
+    e.load(rdx, from(offsetof(RegionContext, callsLeft)));
+    e.test(rdx, rdx);
+    e.jump(LE, local(no));
+    e.lea(t, to(static_cast<size_t>(contextSlots()) * Lay::kValueSize));
+    e.aluLoad(Enc::Cmp, t, from(offsetof(RegionContext, stackEnd)));
+    e.jump(A, local(no));
+    e.load(t, from(offsetof(RegionContext, attention)));
+    e.cmpByteImm(at(t), 0);
+    e.jump(NE, local(out));
+    for (const size_t word : kSharedContextWords) {
+        e.load(t, from(word));
+        e.store(to(word), t);
+    }
+    e.store(to(offsetof(RegionContext, upvalues)), r8);
+    if (std::getenv("WW_COUNT_ALL_CORES") == nullptr) {
+        e.lea(r8, to(offsetof(RegionContext, tries)));
+        e.aluMemImm(Enc::Cmp, from(offsetof(RegionContext, core)), 0);
+        e.cmov(NE, r9, r8);
+    }
+    e.incMem(at(r9));
+    e.dec(rdx);
+    e.store(to(offsetof(RegionContext, callsLeft)), rdx);
+    e.alu32(Enc::Xor, r9, r9);
+    for (const size_t word : {offsetof(RegionContext, tries), offsetof(RegionContext, linked), offsetof(RegionContext, places), offsetof(RegionContext, dest)}) e.store(to(word), r9);
+}
+// Into a callee (native.h, Shared::Enter), as `ncall` writes it out: the caller's context in rbp and the callee's in r11, the callee's
+// captured variables in r8, where the call is counted in r9; rax, the callee's code, kept. The zero flag set where it may be called: levels
+// left, room for its frame, nothing asked; and its context filled, with no places of its own and nowhere given for its result.
+SharedCode sharedEnter() {
+    Encoder e;
+    const int no = e.label(), out = e.label();
+    enterBody(e, rcx, no, out);
+    e.bind(out);  // (the flags of the comparison with 0, or of the xor)
+    e.ret();
+    e.bind(no);
+    e.test(kBase, kBase);  // (never zero)
+    e.ret();
+    return {"(shared way into a callee)", e.flat()};
+}
+
+// What a call of a function or a method asks before its arguments (native.h, Shared::Method), as `ncall` wrote it out: its CallInfo in rcx,
+// which is kept. The function seen, or an object of the class seen that this core may use; its code, in rax; levels and room left; the callee's
+// context filled, and the function or object put in its slot 0. r10: 0 and equal; else 1 another function or class, 2 no code, 3 the VM's call.
+SharedCode sharedMethod() {
+    Encoder e;
+    const int other = e.label(), none = e.label(), slow = e.label(), method = e.label(), enter = e.label(), own = e.label(), said = e.label();
+    const auto info = [](size_t o) { return at(rcx, static_cast<int32_t>(o)); };
+    e.loadSDword(rdx, info(offsetof(CallInfo, fAt)));
+    e.loadSDword(kScratch2, info(offsetof(CallInfo, contextAt)));
+    e.lea(kScratch2, at(kScratch2, kBase, 1, -kAhead));
+    e.cmpByteImm(at(kBase, rdx, 1, -kAhead), Lay::kKindObj);
+    e.jump(NE, local(other));
+    e.load(r9, at(kBase, rdx, 1, 8 - kAhead));
+    e.load(r8, info(offsetof(CallInfo, cls)));
+    e.test(r8, r8);
+    e.jump(NE, local(method));
+    e.aluLoad(Enc::Cmp, r9, info(offsetof(CallInfo, closure)));
+    e.jump(NE, local(other));
+    e.bind(enter);
+    e.load(rax, info(offsetof(CallInfo, code)));
+    e.load(rax, at(rax));
+    e.test(rax, rax);
+    e.jump(E, local(none));
+    e.loadupd(xmm(14), at(kBase, rdx, 1, -kAhead));
+    e.loadSDword(r11, info(offsetof(CallInfo, calleeContextAt)));
+    e.lea(r11, at(r11, kBase, 1, -kAhead));
+    e.load(r8, info(offsetof(CallInfo, upvalues)));
+    e.load(r9, info(offsetof(CallInfo, made)));
+    enterBody(e, kScratch, slow, slow);
+    e.loadSDword(rdx, info(offsetof(CallInfo, toAt)));
+    e.storeupd(at(kBase, rdx, 1, -kAhead), xmm(14));
+    e.alu32(Enc::Xor, kScratch, kScratch);
+    e.ret();
+    e.bind(method);
+    e.cmpByteImm(at(r9, Lay::kObjType), Lay::kTypeInstance);
+    e.jump(NE, local(other));
+    e.aluLoad(Enc::Cmp, r8, at(r9, Lay::kInstClass));
+    e.loadByte(r8, at(r9, Lay::kObjCore));
+    e.jump(NE, local(other));
+    e.test(r8, r8);
+    e.jump(E, local(enter));
+    e.aluLoad(Enc::Cmp, r8, at(kScratch2, static_cast<int32_t>(offsetof(RegionContext, core))));
+    e.jump(E, local(enter));
+    e.bind(slow);
+    e.movImm(kScratch, 3);
+    e.jump(local(said));
+    e.bind(other);
+    e.movImm(kScratch, 1);
+    e.jump(local(said));
+    e.bind(none);
+    e.movImm(kScratch, 2);
+    e.bind(said);
+    e.test(kScratch, kScratch);
+    e.ret();
+    (void)own;
+    return {"(shared way into a call)", e.flat()};
+}
+// The callee's code run (native.h, Shared::Go): it in rax, its frame's first slot in the frame register. Its result in xmm14, and equal, where
+// it returned one the VM's RETURN takes quickly (no Ref); else unequal, its way out in rax.
+SharedCode sharedGo() {
+    Encoder e;
+    const int left = e.label();
+    e.callReg(rax);
+    e.mov(rcx, rax);
+    e.shiftImm(Enc::Shr, rcx, kOutReturns);
+    e.testImm(rcx, 1);
+    e.jump(E, local(left));
+    e.mov(rcx, rax);
+    e.shiftImm(Enc::Shr, rcx, 32);
+    e.aluImm(Enc::And, rcx, 0xFFFF);
+    e.shiftImm(Enc::Shl, rcx, 4);
+    e.cmpByteImm(at(kBase, rcx, 1, -Lay::kValueSize - kAhead), Lay::kKindRef);
+    e.jump(E, local(left));
+    e.loadupd(xmm(14), at(kBase, rcx, 1, -Lay::kValueSize - kAhead));
+    e.alu32(Enc::Xor, rcx, rcx);
+    e.ret();
+    e.bind(left);
+    e.test(kBase, kBase);  // (never zero)
+    e.ret();
+    return {"(shared call of a callee)", e.flat()};
+}
+
+// The way from one region into another (native.h, Shared::Link), as `link` writes it out: the cell in r9, the word this region asks to be
+// made again by in rdx (0: none), the context in rbp; rax the code to go on in, 0 for the VM.
+SharedCode sharedLink() {
+    Encoder e;
+    const int no = e.label(), unasked = e.label();
+    e.test(rdx, rdx);
+    e.jump(E, local(unasked));
+    e.aluMemImm(Enc::Cmp, at(rdx), 2);
+    e.jump(E, local(no));
+    e.bind(unasked);
+    followLink(e, [](size_t o) { return at(kScratch2, static_cast<int32_t>(o)); }, no);
+    e.ret();
+    e.bind(no);
+    e.alu32(Enc::Xor, rax, rax);
+    e.ret();
+    return {"(shared link)", e.flat()};
 }
 // An object the region kept in registers, made where it leaves (part 8's mkobjat) in the code itself (emitter
 // plan part 11): a block of its size from the thread's pool (its list of free ones, else cut from its chunk), the
@@ -3852,9 +5062,7 @@ STEP(mkobjq) {
     e.movqFromXmm(kScratch2, xmm(15));
     e.storeImm32(slotAt(st.slot), Lay::kKindObj);  // (the kind and its 7 bytes of nothing, then the object: two stores)
     e.store(slotAt(st.slot, 8), kScratch2);
-    e.jump(next());
-    e.bind(slow);
-    callStep(e, st, p);
+    slowPart(e, slow, st, p);
     return true;
 }
 // Whether a std::vector is three words, its first item's address, its end's and its room's end, as both
@@ -3918,9 +5126,7 @@ STEP(pusho) {
     e.aluMemImm(Enc::Add, at(kScratch), 16);
     e.storeImm32(slotAt(answer), Lay::kKindBool);
     e.storeImm32(slotAt(answer, 8), 1);
-    e.jump(next());
-    e.bind(slow);
-    callStep(e, st, p);
+    slowPart(e, slow, st, p);
     return true;
 }
 // An int's bit counts in its own register (emitter plan part 11.3): POPCNT, LZCNT, TZCNT where the processor has
@@ -3967,7 +5173,7 @@ struct Family {
 constexpr Family kFamilies[] = {
     {"absf", absf}, {"absi", absi}, {"addf", addf}, {"addfk", addfk}, {"addfkr", addfkr}, {"addi", addi}, {"addik", addik}, {"addikr", addikr},
     {"addwi", addwi}, {"addwik", addwik}, {"andi", andi}, {"andik", andik}, {"boxb", boxb}, {"boxc", boxc}, {"boxf", boxf}, {"boxi", boxi},
-    {"boxm", boxm}, {"boxn", boxn}, {"boxq", boxq}, {"boxs", boxs}, {"ceili", ceili}, {"cellc", cellc}, {"cellk", cellk}, {"cellv", cellv},
+    {"boxm", boxm}, {"boxn", boxn}, {"boxq", boxq}, {"boxs", boxs}, {"callnat", callnat}, {"ceili", ceili}, {"cellc", cellc}, {"cellk", cellk}, {"cellv", cellv},
     {"chkbyk", chkbyk}, {"chkbyte", chkbyte}, {"chkdivi", chkdivi}, {"chkf", chkf}, {"chkgek", chkgek}, {"chki", chki}, {"chkint", chkint},
     {"chkle", chkle}, {"chklist", chklist}, {"chkshift", chkshift}, {"clsflag", clsflag}, {"clsis", clsis}, {"cmpstr", cmpstr}, {"cmpstrk", cmpstrk},
     {"copyslot", copyslot}, {"count", count}, {"ctxk", ctxk}, {"ctxlf", ctxlf}, {"ctxli", ctxli}, {"ctxsf", ctxsf}, {"ctxsi", ctxsi},
@@ -3975,36 +5181,36 @@ constexpr Family kFamilies[] = {
     {"dstb", dstb}, {"dstf", dstf}, {"dsti", dsti}, {"dstm", dstm}, {"dstn", dstn}, {"dstq", dstq}, {"dsts", dsts}, {"eqchk", eqchk}, {"eqff", eqff},
     {"eqfk", eqfk}, {"eqii", eqii}, {"eqik", eqik}, {"fitsv", fitsv}, {"floori", floori}, {"geff", geff}, {"gefk", gefk}, {"geii", geii},
     {"geik", geik}, {"getg", getg}, {"getpf", getpf}, {"getpi", getpi}, {"getpv", getpv}, {"getuv", getuv}, {"gtff", gtff}, {"gtfk", gtfk},
-    {"gtii", gtii}, {"gtik", gtik}, {"hashstr", hashstr}, {"hchkat", hchkat}, {"hgetpf", hgetpf}, {"hgetpi", hgetpi}, {"hgetpv", hgetpv},
+    {"gtii", gtii}, {"gtik", gtik}, {"hashstr", hashstr}, {"hchkall", hchkall}, {"hchkat", hchkat}, {"hgetpf", hgetpf}, {"hgetpi", hgetpi}, {"hgetpv", hgetpv},
     {"hidxbool", hidxbool}, {"hidxf", hidxf}, {"hidxfk", hidxfk}, {"hidxn16s", hidxn16s}, {"hidxn16u", hidxn16u}, {"hidxn32f", hidxn32f},
     {"hidxn32s", hidxn32s}, {"hidxn32u", hidxn32u}, {"hidxnk16s", hidxnk16s}, {"hidxnk16u", hidxnk16u}, {"hidxnk32f", hidxnk32f},
-    {"hidxnk32s", hidxnk32s}, {"hidxnk32u", hidxnk32u}, {"hidxof", hidxof}, {"hidxow", hidxow}, {"hidxp2h", hidxp2h}, {"hidxp2i", hidxp2i},
+    {"hidxnk32s", hidxnk32s}, {"hidxnk32u", hidxnk32u}, {"hidxo32", hidxo32}, {"hidxof", hidxof}, {"hidxos", hidxos}, {"hidxow", hidxow}, {"hidxp2h", hidxp2h}, {"hidxp2i", hidxp2i},
     {"hidxp2w", hidxp2w}, {"hidxpb", hidxpb}, {"hidxpf", hidxpf}, {"hidxpi", hidxpi}, {"hidxps", hidxps}, {"hidxv", hidxv}, {"hidxv2", hidxv2},
     {"hidxv4", hidxv4}, {"hidxw", hidxw}, {"hidxwk", hidxwk}, {"hiref", hiref}, {"homecopy", homecopy}, {"homelf", homelf}, {"homeli", homeli},
     {"homesf", homesf}, {"homesi", homesi}, {"hpushf", hpushf}, {"hpushi", hpushi}, {"hpushn32f", hpushn32f}, {"hsetbool", hsetbool},
     {"hsetf", hsetf}, {"hsetn32f", hsetn32f}, {"hsetnb16s", hsetnb16s}, {"hsetnb16u", hsetnb16u}, {"hsetnb32s", hsetnb32s}, {"hsetnb32u", hsetnb32u},
-    {"hsetni16s", hsetni16s}, {"hsetni16u", hsetni16u}, {"hsetni32s", hsetni32s}, {"hsetni32u", hsetni32u}, {"hsetof", hsetof}, {"hsetv2", hsetv2},
+    {"hsetni16s", hsetni16s}, {"hsetni16u", hsetni16u}, {"hsetni32s", hsetni32s}, {"hsetni32u", hsetni32u}, {"hseto32", hseto32}, {"hsetof", hsetof}, {"hsetos", hsetos}, {"hsetow", hsetow}, {"hsetv2", hsetv2},
     {"hsetv4", hsetv4}, {"hsetwb", hsetwb}, {"hsetwi", hsetwi}, {"hsizew", hsizew}, {"hvalpb", hvalpb}, {"hvalpf", hvalpf}, {"hvalph", hvalph},
-    {"hvalpi", hvalpi}, {"hvalps", hvalps}, {"hvalpw", hvalpw}, {"idxf", idxf}, {"idxfk", idxfk}, {"idxw", idxw}, {"idxwk", idxwk}, {"inci", inci},
-    {"inl", inl}, {"inroom", inroom}, {"isent", isent}, {"iskind", iskind}, {"isnull", isnull}, {"iterf", iterf}, {"iteri", iteri}, {"iterv", iterv},
-    {"jeqii", jeqii}, {"jeqik", jeqik}, {"jfalse", jfalse}, {"jgeii", jgeii}, {"jgtfk", jgtfk}, {"jlefk", jlefk}, {"jneii", jneii},
+    {"hvalpi", hvalpi}, {"hvalps", hvalps}, {"hvalpw", hvalpw}, {"idxf", idxf}, {"idxfk", idxfk}, {"idxv2", idxv2}, {"idxv4", idxv4}, {"idxw", idxw}, {"idxwk", idxwk}, {"inci", inci},
+    {"inl", inl}, {"inroom", inroom}, {"isent", isent}, {"iskind", iskind}, {"isnull", isnull}, {"iterf", iterf}, {"iteri", iteri}, {"iterv", iterv}, {"jeqff", jeqff}, {"jeqfk", jeqfk},
+    {"jeqii", jeqii}, {"jeqik", jeqik}, {"jfalse", jfalse}, {"jgeff", jgeff}, {"jgefk", jgefk}, {"jgeii", jgeii}, {"jgtff", jgtff}, {"jgtfk", jgtfk}, {"jleff", jleff}, {"jlefk", jlefk}, {"jltff", jltff}, {"jltfk", jltfk}, {"jneii", jneii},
     {"jneqff", jneqff}, {"jneqfk", jneqfk}, {"jneqii", jneqii}, {"jneqik", jneqik}, {"jngeff", jngeff}, {"jngefk", jngefk}, {"jngeii", jngeii},
     {"jngeik", jngeik}, {"jngtff", jngtff}, {"jngtfk", jngtfk}, {"jngtii", jngtii}, {"jngtik", jngtik}, {"jninst", jninst}, {"jnleff", jnleff},
     {"jnlefk", jnlefk}, {"jnleii", jnleii}, {"jnleik", jnleik}, {"jnltff", jnltff}, {"jnltfk", jnltfk}, {"jnltii", jnltii}, {"jnltik", jnltik},
     {"jnseen", jnseen}, {"jnval", jnval}, {"jtrue", jtrue}, {"jump", jump}, {"keepl", keepl}, {"leff", leff}, {"lefk", lefk}, {"leii", leii},
-    {"leik", leik}, {"loadf", loadf}, {"loadflag", loadflag}, {"loadi", loadi}, {"lookadd", lookadd}, {"lookf", lookf}, {"lookv", lookv},
-    {"lookw", lookw}, {"loopback", loopback}, {"loopbackc", loopbackc}, {"loopbackn", loopbackn}, {"loopeqii", loopeqii}, {"loopeqik", loopeqik},
+    {"leik", leik}, {"link", link}, {"loadf", loadf}, {"loadflag", loadflag}, {"loadi", loadi}, {"lookadd", lookadd}, {"lookf", lookf}, {"lookfh", lookfh}, {"lookfs", lookfs}, {"lookfsh", lookfsh}, {"lookints", lookints}, {"lookns", lookns}, {"looknsh", looknsh}, {"lookp", lookp}, {"lookv", lookv},
+    {"lookw", lookw}, {"lookwh", lookwh}, {"loopback", loopback}, {"loopbackc", loopbackc}, {"loopbackn", loopbackn}, {"loopeqii", loopeqii}, {"loopeqik", loopeqik},
     {"loopgeii", loopgeii}, {"loopgeik", loopgeik}, {"loopgtii", loopgtii}, {"loopgtik", loopgtik}, {"loopleii", loopleii}, {"loopleik", loopleik},
     {"loopltii", loopltii}, {"loopltik", loopltik}, {"loopneii", loopneii}, {"loopneik", loopneik}, {"ltff", ltff}, {"ltfk", ltfk}, {"ltii", ltii},
     {"ltik", ltik}, {"lzcnti", lzcnti}, {"m2bits", m2bits}, {"m4bits", m4bits}, {"maxf", maxf}, {"maxi", maxi}, {"minf", minf}, {"mini", mini},
     {"mkobjq", mkobjq}, {"modi", modi}, {"modik", modik}, {"movf", movf}, {"movi", movi}, {"mulf", mulf}, {"mulfk", mulfk}, {"mulfkr", mulfkr},
     {"muli", muli}, {"mulik", mulik}, {"mulikr", mulikr}, {"ncall", ncall}, {"ncallv", ncallv}, {"negf", negf}, {"negi", negi}, {"nleft", nleft},
     {"noflag", noflag}, {"notflag", notflag}, {"notnull", notnull}, {"nullslot", nullslot}, {"numf", numf}, {"objcls", objcls}, {"ori", ori},
-    {"orik", orik}, {"packb", packb}, {"poisonslot", poisonslot}, {"popcnti", popcnti}, {"pushf", pushf}, {"pushi", pushi}, {"pusho", pusho},
+    {"orik", orik}, {"packb", packb}, {"plcat", plcat}, {"plcnext", plcnext}, {"poisonslot", poisonslot}, {"popcnti", popcnti}, {"pushf", pushf}, {"pushi", pushi}, {"pusho", pusho},
     {"rcntae", rcntae}, {"rcntai", rcntai}, {"rcntde", rcntde}, {"rcntdi", rcntdi}, {"rdbw", rdbw}, {"ret", ret}, {"roundi", roundi},
     {"safepoint", safepoint}, {"sameobj", sameobj}, {"setf", setf}, {"setfalse", setfalse}, {"setfk", setfk}, {"setik", setik}, {"setnull", setnull},
-    {"setobj", setobj}, {"setpc", setpc}, {"setpf", setpf}, {"setpi", setpi}, {"setpv", setpv}, {"setraw", setraw}, {"settrue", settrue},
-    {"setvpb", setvpb}, {"setvpf", setvpf}, {"setvpi", setvpi}, {"setvps", setvps}, {"setwb", setwb}, {"setwi", setwi}, {"shli", shli},
+    {"setobj", setobj}, {"setpb", setpb}, {"setpc", setpc}, {"setpf", setpf}, {"setpi", setpi}, {"setpv", setpv}, {"setraw", setraw}, {"settrue", settrue},
+    {"setv2", setv2}, {"setv4", setv4}, {"setvpb", setvpb}, {"setvpf", setvpf}, {"setvpi", setvpi}, {"setvps", setvps}, {"setwb", setwb}, {"setwi", setwi}, {"shli", shli},
     {"shlik", shlik}, {"shri", shri}, {"shrik", shrik}, {"sizew", sizew}, {"slotk", slotk}, {"sqrtf", sqrtf}, {"storeb", storeb},
     {"storeby", storeby}, {"storef", storef}, {"storei", storei}, {"storew", storew}, {"subf", subf}, {"subfk", subfk}, {"subfkr", subfkr},
     {"subi", subi}, {"subik", subik}, {"subikr", subikr}, {"tof32", tof32}, {"tzcnti", tzcnti}, {"ushr32", ushr32}, {"ushri", ushri},
@@ -4072,7 +5278,16 @@ bool emittedStep(std::string_view name, Step& st, bool calledOnly) {
     // (ret has no C++ step: what it gives is where the VM goes on, not a way on. It has no registers.)
     const CalledFamily* kinds = calledFamily(family);
     if (kinds == nullptr) {
-        if (cut != name.size()) return false;
+        // (hchkall: four int registers, one more than a C++ step takes. tests/native_four_rows.ww checks it.)
+        int named = 0;
+        size_t k = cut;
+        while (family == "hchkall" && k < name.size() && name[k] == '_' && named < 4) {
+            int v = 0, digits = 0;
+            for (k++; k < name.size() && name[k] >= '0' && name[k] <= '9' && digits < 3; k++, digits++) v = v * 10 + (name[k] - '0');
+            if (digits == 0 || v >= kIntRegisterCount) return false;
+            st.regs[named++] = static_cast<uint8_t>(v);
+        }
+        if (k != name.size() || (family == "hchkall") != (named == 4)) return false;
         st.emit = f.emit;
         return true;
     }
@@ -4107,6 +5322,10 @@ bool writesBeforeLeaving(std::string_view family) {
     for (const std::string_view w : kWriters)
         if (w == family) return true;
     return false;
+}
+// The steps' shared code, in the order of native.h's Shared.
+std::vector<SharedCode> sharedCode() {
+    return {sharedLook(Shared::LookInts), sharedLook(Shared::LookFloats), sharedLook(Shared::LookSingles), sharedLook(Shared::LookInt32s), sharedLink(), sharedEnter(), sharedMethod(), sharedGo()};
 }
 int emittedRegisters(std::string_view family) {
     const CalledFamily* f = calledFamily(family);

@@ -66,7 +66,7 @@ struct Block {
 struct Graph {
     const Region* region = nullptr;
     std::vector<Block> blocks;
-    std::vector<Node> nodes;
+    Many<Node> nodes;
     std::vector<Value> values;
     std::vector<FrameState> states;
     std::vector<int> entryBlocks;  // each way in's block, by Region::entries
@@ -133,10 +133,10 @@ struct MOp {
 // A run of the code at a label, going on into the next unless its last does not.
 struct Piece {
     int label = -1;
-    std::vector<MOp> ops;
+    Many<MOp> ops;
 };
 struct Code {
-    std::vector<Piece> pieces;
+    Many<Piece> pieces;
     std::vector<int> entryLabels;  // each way in's (Region::entries)
     int labels = 0;
     int cells = 0;                 // the cells it keeps values in (the last of them for moves in a circle)

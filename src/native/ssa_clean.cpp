@@ -11,6 +11,7 @@
 // ways out (where it is made instead, last of their stores: such a copy is made for a check of `this`, then for
 // a field read of it, at each method body put in place) is left out.
 // A way in knows nothing; neither does a step whose slots are not known, nor, of fields, one that may write one.
+#include "native.h"
 #include "ssa.h"
 #include "ssa_graph.h"
 
@@ -23,7 +24,9 @@
 #include <map>
 #include <set>
 #include <string>
+#include <string_view>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -39,15 +42,17 @@ struct Facts {
     std::map<int, int> holds;                    // slot -> its value's number
     std::set<std::pair<int, int64_t>> classes;   // (value, the global holding the class) checked
     std::map<FieldKey, Reg> fields;              // a field read, and the pass's register holding it
-    bool operator==(const Facts& o) const { return holds == o.holds && classes == o.classes && fields == o.fields; }
+    int flag = -1;                               // the slot whose bool the flag's register holds too, -1 none (0.10.00002)
+    bool operator==(const Facts& o) const { return holds == o.holds && classes == o.classes && fields == o.fields && flag == o.flag; }
 };
 
 // Steps that write no field of any object and change no list (beside those whose slots are not known).
 bool writesNoField(const Step& s) {
     // (Nor changes a list: an item added makes `while (rows.size < n) { rows.add(0.0) }` another size each time round, 0.9.50408.)
     if (s.stem.rfind("push", 0) == 0 || s.stem.rfind("hpush", 0) == 0) return false;
+    if (s.stem == "callnat" && reinterpret_cast<const native::NativeStaticCall*>(static_cast<intptr_t>(s.ret))->shortens) return false;  // (0.10.00002)
     static const std::set<std::string> writing = {"setpi", "setpf", "setpv", "setpb", "setpc", "hsetpi", "hsetpf", "putp", "boxi", "boxf", "boxc", "boxiv",
-                                                  "mkobj", "mkobjat", "mkobjq", "pusho", "rcntae", "rcntai", "rcntde", "rcntdi", "boxb", "mkbox", "mkvalat", "plcat", "plcmk", "setplacev",
+                                                  "mkobj", "mkobjat", "mkobjq", "pusho", "boxb", "mkbox", "mkvalat", "plcat", "plcmk", "setplacev",
                                                   "boxq", "boxm", "boxn", "dstq", "dstm", "dstn", "itmsq", "itmsm", "itmsn", "mkdest", "dsti", "dstf", "dstb", "dsts", "boxs", "setitem", "itmsi", "itmsb", "itmsf", "itmss", "setplaceref", "inlsi", "inlsb", "inlsf", "inlss"};
     return writing.count(s.stem) == 0;
 }
@@ -88,6 +93,7 @@ public:
         if (!follow()) return 0;
         int left = answer();
         left += dropCopies();
+        left += dropBools();
         return left;
     }
 
@@ -132,7 +138,9 @@ private:
 
     // Step k of instruction i, its part in what is known (`st` before it, after it once done).
     void transfer(Facts& st, int i, int k, const Step& s) {
+        const int flag = st.flag;
         if (s.stem == "copyslot") {
+            if (flag == static_cast<int>(s.slot)) st.flag = -1;
             const int v = valueAt(st, i, k, static_cast<int>(s.slot2));
             st.holds[static_cast<int>(s.slot)] = v;
             return;
@@ -142,6 +150,11 @@ private:
             st = Facts{};
             return;
         }
+        // (The flag: what is stored from it or loaded into it, until it or the slot is written.)
+        const Reg flagReg{r_.flagSlot, Int};
+        const bool calls = s.stem.rfind("callnat", 0) == 0 || s.stem.rfind("ncall", 0) == 0 || s.stem.rfind("inl", 0) == 0;
+        if (s.stem == "storeb" || s.stem == "loadflag") st.flag = static_cast<int>(s.slot);
+        else if (calls || std::find(s.defs.begin(), s.defs.end(), flagReg) != s.defs.end() || std::find(writes.begin(), writes.end(), flag) != writes.end()) st.flag = -1;
         FieldKey key;
         int value = -1;
         const bool field = readsHeld(s) ? (value = valueAt(st, i, k, static_cast<int>(s.slot)), fieldKey(s, value, key))
@@ -165,6 +178,7 @@ private:
         }
         Facts& now = in_[k];
         Facts both;
+        both.flag = now.flag == st.flag ? now.flag : -1;
         for (const auto& [slot, v] : now.holds)
             if (auto o = st.holds.find(slot); o != st.holds.end() && o->second == v) both.holds[slot] = v;
         for (const auto& c : now.classes)
@@ -254,6 +268,7 @@ private:
             Reg from;
         };
         std::vector<std::pair<int, int>> answered;  // (instruction, the check's step), its jump the next
+        std::vector<std::pair<int, int>> loaded;    // loads of a bool the flag holds
         std::vector<Use> moves;
         std::set<std::pair<int, int>> giving;       // field reads whose register a later one reads
         std::map<Reg, std::pair<int, int>> givenBy;
@@ -265,6 +280,13 @@ private:
                 if (k < 0) return;
                 const Step& s = x.steps[static_cast<size_t>(k)];
                 Facts st = before;
+                // (A bool just stored from the flag: `a or b`, whose answer is stored on each way and loaded where they meet, 12 instructions
+                // each. WW_FLAG_AGAIN=1: loaded, as before.)
+                static const bool flagAgain = std::getenv("WW_FLAG_AGAIN") != nullptr;
+                if (s.stem == "loadflag") {
+                    if (!flagAgain && st.flag >= 0 && st.flag == static_cast<int>(s.slot) && s.jumpTo < 0 && s.jumpExit < 0) loaded.push_back({i, k});
+                    return;
+                }
                 if (s.stem == "clsflag" && !s.defs.empty() && k + 1 < static_cast<int>(x.steps.size())) {
                     const Step& j = x.steps[static_cast<size_t>(k) + 1];
                     const auto h = st.holds.find(static_cast<int>(s.slot));
@@ -299,6 +321,7 @@ private:
             byIns[i].push_back({k, 0});
             byIns[i].push_back({k + 1, 0});
         }
+        for (const auto& [i, k] : loaded) byIns[i].push_back({k, 0});
         std::map<std::pair<int, int>, Reg> moveFrom;
         for (const Use& u : moves) {
             byIns[u.i].push_back({u.k, 1});
@@ -315,7 +338,7 @@ private:
                 else if (w == 0 || found->second == 0) found->second = 0;
                 else found->second = 2;
             }
-            std::vector<Step> steps;
+            Many<Step> steps;
             for (int k = 0; k < static_cast<int>(x.steps.size()); k++) {
                 const Step& s = x.steps[static_cast<size_t>(k)];
                 const auto w = what.find(k);
@@ -364,8 +387,8 @@ private:
 
     // Whether the copy into slot d of slot s at step k of instruction i may be left out: every step that may read
     // d before it is written again one that may read s (`redirect`), every way out that may see it one it can be
-    // made at (`exits`).
-    bool unread(int i, int k, int d, int s, std::vector<std::pair<int, int>>& redirect, std::set<std::pair<int, int>>& exits) {
+    // made at (`exits`). With `flag` a bool stored from the flag: read by nothing, and made at a way out where the flag still holds it.
+    bool unread(int i, int k, int d, int s, std::vector<std::pair<int, int>>& redirect, std::set<std::pair<int, int>>& exits, bool flag = false) {
         std::set<std::pair<int, int>> seen;
         std::vector<std::pair<int, int>> work{{i, k + 1}};
         auto why = [&](int line) {
@@ -395,7 +418,7 @@ private:
                 return true;
             }
             if (d >= ex.top) return true;
-            if (writing || s >= ex.top || !same(st, d, s)) return why(__LINE__);
+            if (writing || (flag ? st.flag != d : s >= ex.top || !same(st, d, s))) return why(__LINE__);
             exits.insert({j, e});
             return true;
         };
@@ -422,7 +445,7 @@ private:
             const bool writesD = std::find(writes.begin(), writes.end(), d) != writes.end();
             const bool writesS = std::find(writes.begin(), writes.end(), s) != writes.end();
             if (readsD) {
-                if (!readsSlotOnly(t) || t.slot != d || !same(st, d, s)) return why(__LINE__);
+                if (flag || !readsSlotOnly(t) || t.slot != d || !same(st, d, s)) return why(__LINE__);
                 redirect.push_back({j, m});
             }
             for (const int e : {t.exit, t.jumpExit})
@@ -432,6 +455,33 @@ private:
             work.push_back({j, m + 1});
         }
         return true;
+    }
+
+    // Bools stored from the flag that nothing reads then (0.10.00002).
+    int dropBools() {
+        knownBefore();
+        int left = 0;
+        for (int i = 0; i < static_cast<int>(r_.ins.size()); i++) {
+            for (int k = 0; k < static_cast<int>(at(i).steps.size()); k++) {
+                if (!at(i).known || before_[static_cast<size_t>(i)].empty()) break;
+                const Step c = at(i).steps[static_cast<size_t>(k)];
+                if (c.stem != "storeb" || c.exit >= 0 || c.jumpExit >= 0 || c.jumpTo >= 0) continue;
+                const int d = static_cast<int>(c.slot);
+                std::vector<std::pair<int, int>> redirect;
+                std::set<std::pair<int, int>> exits;
+                if (!unread(i, k, d, -2, redirect, exits, true)) continue;
+                for (const auto& [j, e] : exits) {
+                    auto& stores = at(j).exits[static_cast<size_t>(e)].stores;
+                    if (std::none_of(stores.begin(), stores.end(), [&](const Step& x) { return x.stem == "storeb" && x.slot == d; })) stores.push_back(c);
+                }
+                Instruction& x = at(i);
+                x.steps.erase(x.steps.begin() + k);
+                before_[static_cast<size_t>(i)].erase(before_[static_cast<size_t>(i)].begin() + k);
+                k--;
+                left++;
+            }
+        }
+        return left;
     }
 
     int dropCopies() {
@@ -503,9 +553,11 @@ public:
     int run() {
         int left = numberValues();
         left += dropUnread();
+        left += jumpOnComparisons();
         left += hoist();
         left += checkRows();
-        left += uncheckFitting();
+        left += dropAsked();
+        if (const int fit = uncheckFitting(); fit > 0) left += fit + dropUnread();  // (an addition kept only for its check)
         return left;
     }
 
@@ -567,81 +619,480 @@ private:
     }
     // ---- Overflow checks where the result fits (part 10.3) ----
 
-    // The range of each whole number value where it is known without a loop's phis (a constant, a value masked by
-    // a constant, a shift right, a size, and what checked or wrapping steps with a constant make of those); a checked
-    // add, subtract or multiply by a constant whose result is then known to fit made the wrapping one, its way out
-    // dropped.
+    // The range of each whole number value, and a checked add, subtract or multiply whose result is then known to fit made the wrapping one, its
+    // way out dropped. Known (0.10.00002): a constant, a size, an item of a list of 16- or 32-bit numbers, a masked, shifted or divided number, what
+    // is made of those; round a loop too, a phi's what comes to it, worked out until it holds; less by the comparisons and the checked
+    // indexes on the way to where it is read. What a loop counts by a constant has gone round kRoundsAtMost times at most (a year, a round each
+    // cycle), whatever its end is. WW_FITS=0: none; WW_FITS=1: as before, no loop's phis, comparisons, items nor numbers of two values.
+    using Wide = __int128;  // (worked with alone, never kept: memory of new's is at 8 bytes, not 16)
+    struct Range {
+        int64_t lo = 1, hi = 0;  // (as made: nothing comes here)
+        bool none() const { return lo > hi; }
+        bool operator==(const Range&) const = default;
+    };
+    static constexpr int64_t kLeast = INT64_MIN, kMostInt = INT64_MAX, kSizeAtMost = int64_t{1} << 56, kRoundsAtMost = int64_t{1} << 57;
+    // Two bounds worked out: as they are where both fit, else any (`fitting`); or each brought to what fits (`within`).
+    static Range fitting(Wide lo, Wide hi) { return lo < kLeast || hi > kMostInt ? kAny : Range{static_cast<int64_t>(lo), static_cast<int64_t>(hi)}; }
+    static int64_t within(Wide x) { return static_cast<int64_t>(std::clamp<Wide>(x, kLeast, kMostInt)); }
+    static constexpr Range kAny{kLeast, kMostInt};
+    enum class Does : uint8_t { Other, Constant, Copy, Mask, UnsignedRight, Right, Divide, Rest, Size, Item16, Item16u, Item32, Item32u, Few, AddK, SubK, MulK, Add, Sub, Mul, Up, Down, Least, Most };
+    struct Fact {  // a value beside another (or a constant), from a place on
+        int block = -1;
+        size_t pos = 0;  // (after this node of it; 0: from its start)
+        char is = 0;     // '<', '>', '=': at most, at least, equal to
+        int other = -1;
+        int64_t k = 0;   // (added to the other, or by itself)
+    };
+    static Does doesOf(const std::string& s) {
+        static const std::unordered_map<std::string_view, Does> all = {
+            {"setik", Does::Constant}, {"movi", Does::Copy}, {"andik", Does::Mask}, {"ushrik", Does::UnsignedRight}, {"shrik", Does::Right}, {"divik", Does::Divide},
+            {"modik", Does::Rest}, {"sizew", Does::Size}, {"hsizew", Does::Size}, {"hidxn16s", Does::Item16}, {"hidxnk16s", Does::Item16}, {"hidxn16u", Does::Item16u},
+            {"hidxnk16u", Does::Item16u}, {"hidxn32s", Does::Item32}, {"hidxnk32s", Does::Item32}, {"hidxo32", Does::Item32}, {"hidxn32u", Does::Item32u},
+            {"hidxnk32u", Does::Item32u}, {"lzcnti", Does::Few}, {"tzcnti", Does::Few}, {"popcnti", Does::Few}, {"addik", Does::AddK}, {"waddik", Does::AddK},
+            {"addwik", Does::AddK}, {"subik", Does::SubK}, {"wsubik", Does::SubK}, {"mulik", Does::MulK}, {"wmulik", Does::MulK}, {"addi", Does::Add}, {"waddi", Does::Add},
+            {"addwi", Does::Add}, {"subi", Does::Sub}, {"wsubi", Does::Sub}, {"muli", Does::Mul}, {"wmuli", Does::Mul}, {"inci", Does::Up}, {"deci", Does::Down},
+            {"mini", Does::Least}, {"maxi", Does::Most}};
+        const auto found = all.find(s);
+        return found == all.end() ? Does::Other : found->second;
+    }
+    // What a jump on a comparison says: of its first value beside its second (or its constant), where it jumps; '!' (not equal) says nothing.
+    static char saysOf(const std::string& s, bool& constant) {
+        size_t at = s.rfind("loop", 0) == 0 ? 4 : s.size() == 5 && s[0] == 'j' ? 1 : s.size() == 6 && s[0] == 'j' && s[1] == 'n' ? 2 : 0;
+        if (at == 0 || s.size() != at + 4 || s[at + 2] != 'i' || (s[at + 3] != 'i' && s[at + 3] != 'k')) return 0;
+        constant = s[at + 3] == 'k';
+        const std::string_view op = std::string_view(s).substr(at, 2);
+        char c = op == "lt" ? '<' : op == "le" ? 'l' : op == "gt" ? '>' : op == "ge" ? 'g' : op == "eq" ? '=' : op == "ne" ? '!' : 0;
+        return at == 2 && c != 0 ? otherwiseOf(c) : c;
+    }
+    static char otherwiseOf(char c) { return c == '<' ? 'g' : c == 'l' ? '>' : c == '>' ? 'l' : c == 'g' ? '<' : c == '=' ? '!' : '='; }
+
     int uncheckFitting() {
-        static const bool on = [] {
+        static const int way = [] {
             const char* asked = std::getenv("WW_FITS");
-            return asked == nullptr || std::string(asked) != "0";
+            return asked == nullptr ? 2 : std::atoi(asked);
         }();
-        if (!on) return 0;
-        struct Range {
-            bool known = false;
-            __int128 lo = 0, hi = 0;
+        if (way == 0) return 0;
+        const bool whole = way != 1;
+        // The nodes that say anything of a whole number, in the order the code runs, and whether there is anything to win.
+        struct Item {
+            int id;
+            size_t pos;
+            Does does;
         };
-        std::vector<Range> range(g_.values.size());
-        const __int128 kMin = INT64_MIN, kMax = INT64_MAX;
-        auto of = [&](int v) -> Range { return v >= 0 && static_cast<size_t>(v) < range.size() ? range[static_cast<size_t>(v)] : Range{}; };
-        int unchecked = 0;
+        std::vector<Item> items;
+        int toWin = 0;
+        // (Of a row checked at both its ends, checkRows, the check at its low end: for nothing where its index is known not to be below it.)
+        const auto twin = [&](const std::vector<int>& nodes, size_t k) {
+            if (k + 1 >= nodes.size()) return false;
+            const Node& n = g_.nodes[static_cast<size_t>(nodes[k])];
+            const Node& next = g_.nodes[static_cast<size_t>(nodes[k + 1])];
+            return n.kind == NodeKind::Step && next.kind == NodeKind::Step && n.step != nullptr && next.step != nullptr && n.step->stem == "hchkat" && next.step->stem == "hchkat" &&
+                   n.step->slot == next.step->slot && n.step->ki <= next.step->ki && n.uses.size() == 1 && n.uses == next.uses;
+        };
         for (const int b : g_.rpo) {
-            for (const int id : g_.blocks[static_cast<size_t>(b)].nodes) {
-                Node& n = g_.nodes[static_cast<size_t>(id)];
-                if (n.kind != NodeKind::Step || n.step == nullptr || n.defs.size() != 1) continue;
-                if (static_cast<size_t>(n.defs[0]) >= range.size()) continue;
-                const std::string& s = n.step->stem;
-                const __int128 k = n.step->ki;
-                Range r;
-                const Range a = n.uses.empty() ? Range{} : of(n.uses[0]);
-                if (s == "setik") {
-                    r = Range{true, k, k};
-                } else if (s == "movi") {
-                    r = a;
-                } else if (s == "andik" && k >= 0) {
-                    r = Range{true, 0, a.known && a.lo >= 0 ? std::min(a.hi, k) : k};
-                } else if (s == "ushrik" && k > 0 && k < 64) {
-                    r = Range{true, 0, (static_cast<__int128>(1) << (64 - static_cast<int>(k))) - 1};
-                } else if ((s == "shrik") && a.known && k >= 0 && k < 64) {
-                    r = Range{true, a.lo >> static_cast<int>(k), a.hi >> static_cast<int>(k)};
-                } else if (s == "sizew" || s == "hsizew") {
-                    r = Range{true, 0, kMax};
-                } else if (a.known && (s == "addik" || s == "waddik" || s == "subik" || s == "wsubik" || s == "mulik" || s == "wmulik")) {
-                    __int128 lo, hi;
-                    if (s == "addik" || s == "waddik") {
-                        lo = a.lo + k;
-                        hi = a.hi + k;
-                    } else if (s == "subik" || s == "wsubik") {
-                        lo = a.lo - k;
-                        hi = a.hi - k;
-                    } else {
-                        // (Products of bounds of at most 2^63 by a constant of at most 2^63 fit in 127 bits.)
-                        lo = std::min(a.lo * k, a.hi * k);
-                        hi = std::max(a.lo * k, a.hi * k);
-                    }
-                    if (lo >= kMin && hi <= kMax) {
-                        r = Range{true, lo, hi};
-                        // A checked one whose result fits: the wrapping one, nothing checked.
-                        if ((s == "addik" || s == "subik" || s == "mulik") && n.exitState >= 0 && n.step->named.size() == 2) {
-                            Step w = *n.step;
-                            w.stem = "w" + s;
-                            w.exit = -1;
-                            g_.ownSteps.push_back(std::move(w));
-                            n.step = &g_.ownSteps.back();
-                            FrameState& old = g_.states[static_cast<size_t>(n.exitState)];
-                            old.uses.clear();
-                            old.node = -1;
-                            n.exitState = -1;
-                            unchecked++;
-                        }
-                    }
+            const std::vector<int>& nodes = g_.blocks[static_cast<size_t>(b)].nodes;
+            for (size_t k = 0; k < nodes.size(); k++) {
+                const Node& n = g_.nodes[static_cast<size_t>(nodes[k])];
+                if (whole && twin(nodes, k)) toWin++;
+                if (n.defs.size() != 1 || static_cast<size_t>(n.defs[0]) >= g_.values.size()) continue;
+                if (n.kind == NodeKind::Phi) {
+                    if (whole && g_.values[static_cast<size_t>(n.defs[0])].reg.cls == 0) items.push_back({nodes[k], k, Does::Other});
+                } else if (n.kind == NodeKind::Step && n.step != nullptr) {
+                    const Does d = doesOf(n.step->stem);
+                    if (d == Does::Other || (!whole && (d == Does::Divide || d == Does::Rest || (d >= Does::Item16 && d <= Does::Few) || d >= Does::Add || n.step->stem == "addwik"))) continue;
+                    items.push_back({nodes[k], k, d});
+                    if (n.exitState >= 0 && (d == Does::AddK || d == Does::SubK || d == Does::MulK || (d >= Does::Add && d <= Does::Up))) toWin++;
                 }
-                range[static_cast<size_t>(n.defs[0])] = r;
             }
         }
+        if (toWin == 0) return 0;
+        std::vector<Range> range(g_.values.size(), kAny);
+        for (const Item& it : items) range[static_cast<size_t>(g_.nodes[static_cast<size_t>(it.id)].defs[0])] = Range{};
+        std::vector<std::vector<Fact>> facts(whole ? g_.values.size() : 0);
+        if (whole) factsOnTheWay(facts);
+        // A value's range where it is read: at node `pos` of block `b`.
+        auto by = [&](Range r, const Fact& f) {
+            Range o{f.k, f.k};
+            if (f.other >= 0) {
+                o = range[static_cast<size_t>(f.other)];
+                if (o.none()) return Range{};
+                o = Range{within(static_cast<Wide>(o.lo) + f.k), within(static_cast<Wide>(o.hi) + f.k)};
+            }
+            if (f.is != '>') r.hi = std::min(r.hi, o.hi);
+            if (f.is != '<') r.lo = std::max(r.lo, o.lo);
+            return r;
+        };
+        auto read = [&](int v, int b, size_t pos) -> Range {
+            if (v < 0 || static_cast<size_t>(v) >= range.size()) return kAny;
+            Range r = range[static_cast<size_t>(v)];
+            if (!whole) return r;
+            for (const Fact& f : facts[static_cast<size_t>(v)])
+                if (!r.none() && (f.block == b ? f.pos <= pos : dominates(g_, f.block, b))) r = by(r, f);
+            return r;
+        };
+        // (What a jump at `p`'s end says of a value on its way to `b`.)
+        auto along = [&](int v, int p, int b) -> Range {
+            const Block& from = g_.blocks[static_cast<size_t>(p)];
+            Range r = read(v, p, from.nodes.size() + 1);
+            std::vector<std::pair<int, Fact>> said;
+            if (!r.none()) saidBetween(p, b, said);
+            for (const auto& [of, f] : said)
+                if (of == v && !r.none()) r = by(r, f);
+            return r;
+        };
+        // What an add, a subtract or a multiply comes to: whether anything comes there, and all of it fits.
+        auto worked = [&](const Node& n, Does d, size_t pos, bool& fits) -> Range {
+            fits = false;
+            const Range a = read(n.uses[0], n.block, pos);
+            const Range c = n.uses.size() > 1 ? read(n.uses[1], n.block, pos) : Range{n.step->ki, n.step->ki};
+            if (a.none() || c.none()) return Range{};
+            Wide lo = a.lo, hi = a.hi;
+            switch (d) {
+                case Does::AddK: case Does::Add: lo += c.lo, hi += c.hi; break;
+                case Does::SubK: case Does::Sub: lo -= c.hi, hi -= c.lo; break;
+                case Does::Up: lo += 1, hi += 1; break;
+                case Does::Down: lo -= 1, hi -= 1; break;
+                default: {  // (products of numbers of at most 2^63 fit in 127 bits)
+                    const Wide w = lo * c.lo, x = lo * c.hi, y = hi * c.lo, z = hi * c.hi;
+                    lo = std::min({w, x, y, z}), hi = std::max({w, x, y, z});
+                }
+            }
+            fits = lo >= kLeast && hi <= kMostInt;
+            return fitting(lo, hi);
+        };
+        auto give = [&](const Item& it) -> Range {
+            const Node& n = g_.nodes[static_cast<size_t>(it.id)];
+            if (n.kind == NodeKind::Phi) {
+                const Block& blk = g_.blocks[static_cast<size_t>(n.block)];
+                if (n.uses.size() != blk.preds.size()) return kAny;
+                Range r;
+                for (size_t k = 0; k < n.uses.size(); k++) {
+                    if (g_.blocks[static_cast<size_t>(blk.preds[k])].order < 0) continue;
+                    const Range a = along(n.uses[k], blk.preds[k], n.block);
+                    if (a.none()) continue;
+                    r = r.none() ? a : Range{std::min(r.lo, a.lo), std::max(r.hi, a.hi)};
+                }
+                return r;
+            }
+            const int64_t k = n.step->ki;
+            const Does d = it.does;
+            bool fits;
+            if (d == Does::Constant) return Range{k, k};
+            if (d == Does::Size) return Range{0, whole ? kSizeAtMost : kMostInt};
+            if (d == Does::Item16) return Range{-32768, 32767};
+            if (d == Does::Item16u) return Range{0, 65535};
+            if (d == Does::Item32) return Range{INT32_MIN, INT32_MAX};
+            if (d == Does::Item32u) return Range{0, UINT32_MAX};
+            if (d == Does::Few) return Range{0, 64};
+            if (n.uses.empty()) return kAny;
+            if (d >= Does::AddK && d <= Does::Down) return n.uses.size() > 2 ? kAny : worked(n, d, it.pos, fits);
+            const Range a = read(n.uses[0], n.block, it.pos);
+            if (a.none()) return a;
+            if (d == Does::Copy) return a;
+            if (d == Does::Mask) return k >= 0 ? Range{0, a.lo >= 0 ? std::min(a.hi, k) : k} : kAny;
+            if (d == Does::UnsignedRight) return k <= 0 || k > 63 ? kAny : a.lo >= 0 ? Range{a.lo >> k, a.hi >> k} : Range{0, static_cast<int64_t>(~uint64_t{0} >> k)};
+            if (d == Does::Right) return k >= 0 && k < 64 ? Range{a.lo >> k, a.hi >> k} : kAny;
+            if (d == Does::Divide) return k > 0 ? Range{a.lo < 0 ? (a.lo + 1) / k - 1 : a.lo / k, a.hi / k} : kAny;  // (however it rounds)
+            if (d == Does::Rest) return k > 0 ? Range{a.lo >= 0 ? 0 : 1 - k, a.lo >= 0 ? std::min(k - 1, a.hi) : k - 1} : kAny;
+            if (n.uses.size() != 2) return kAny;
+            const Range c = read(n.uses[1], n.block, it.pos);
+            if (c.none()) return c;
+            return d == Does::Least ? Range{std::min(a.lo, c.lo), std::min(a.hi, c.hi)} : Range{std::max(a.lo, c.lo), std::max(a.hi, c.hi)};
+        };
+        // Until it holds: a bound that still moves after a few times round is any; then twice more, each made less where it is.
+        std::vector<uint8_t> moved(whole ? g_.values.size() : 0, 0);
+        // (A loop's phi that only counts: where it starts, and as far as it can have come. The rest of what comes to it, once all is settled.)
+        std::map<int, Counts> counted;
+        if (whole)
+            for (const Item& it : items)
+                if (Counts by; g_.nodes[static_cast<size_t>(it.id)].kind == NodeKind::Phi && countsBy(it.id, by)) counted[it.id] = by;
+        auto come = [&](int id, const Counts& by) -> Range {
+            const Node& n = g_.nodes[static_cast<size_t>(id)];
+            const Block& blk = g_.blocks[static_cast<size_t>(n.block)];
+            Range r;
+            for (size_t k = 0; k < n.uses.size(); k++) {
+                if (g_.blocks[static_cast<size_t>(blk.preds[k])].order < 0 || dominates(g_, n.block, blk.preds[k])) continue;
+                const Range a = along(n.uses[k], blk.preds[k], n.block);
+                if (!a.none()) r = r.none() ? a : Range{std::min(r.lo, a.lo), std::max(r.hi, a.hi)};
+            }
+            if (r.none()) return r;
+            const Wide lo = r.lo + static_cast<Wide>(by.lo) * kRoundsAtMost, hi = r.hi + static_cast<Wide>(by.hi) * kRoundsAtMost;
+            // (Where no step of it wraps, one that would not fit leaves, so that what it cannot come to one way says nothing of the other.)
+            return by.wraps ? fitting(lo, hi) : Range{within(lo), within(hi)};
+        };
+        bool settled = false;
+        for (int round = 0; round < 40 && !settled; round++) {
+            settled = true;
+            for (const Item& it : items) {
+                const Node& n = g_.nodes[static_cast<size_t>(it.id)];
+                const size_t v = static_cast<size_t>(n.defs[0]);
+                const auto counts = counted.find(it.id);
+                Range r = counts != counted.end() ? come(it.id, counts->second) : give(it);
+                Range& was = range[v];
+                if (r.none()) continue;
+                if (!was.none()) r = Range{std::min(r.lo, was.lo), std::max(r.hi, was.hi)};
+                if (r == was) continue;
+                if (n.kind == NodeKind::Phi && counts == counted.end() && ++moved[v] > 3) {
+                    if (!was.none() && r.lo < was.lo) r.lo = kLeast;
+                    if (!was.none() && r.hi > was.hi) r.hi = kMostInt;
+                }
+                if (r == was) continue;
+                was = r;
+                settled = false;
+            }
+            if (!whole) break;
+        }
+        if (whole) {
+            if (!settled) return 0;
+            for (int round = 0; round < 2; round++)
+                for (const Item& it : items) {
+                    Range& was = range[static_cast<size_t>(g_.nodes[static_cast<size_t>(it.id)].defs[0])];
+                    const Range r = give(it);
+                    if (!r.none()) was = Range{std::max(r.lo, was.lo), std::min(r.hi, was.hi)};
+                }
+        }
+        int unchecked = 0;
+        for (const Item& it : items) {
+            Node& n = g_.nodes[static_cast<size_t>(it.id)];
+            const Does d = it.does;
+            if (n.kind != NodeKind::Step || n.exitState < 0 || !(d == Does::AddK || d == Does::SubK || d == Does::MulK || (d >= Does::Add && d <= Does::Up))) continue;
+            bool fits = false;
+            if (worked(n, d, it.pos, fits); !fits) continue;
+            Step w = *n.step;
+            if (d == Does::Up) {  // (in place, one register named: two, as the others)
+                if (w.defs.size() != 1) continue;
+                const Reg from = ownReg();
+                w.stem = "waddik";
+                w.ki = 1;
+                w.named = {w.defs[0], from};
+                w.uses = {from};
+            } else {
+                if (w.stem[0] == 'w' || w.stem == "addwi" || w.named.size() != (d >= Does::Add ? 3u : 2u)) continue;
+                if (d >= Does::Add) w.proven = true;  // (the wrapping ones of two values work in place; these name three registers)
+                else w.stem = "w" + w.stem;
+            }
+            w.exit = -1;
+            g_.ownSteps.push_back(std::move(w));
+            n.step = &g_.ownSteps.back();
+            dropState(n);
+            unchecked++;
+        }
+        int ends = 0;
+        if (whole)
+            for (const int b : g_.rpo) {
+                std::vector<int>& nodes = g_.blocks[static_cast<size_t>(b)].nodes;
+                std::vector<size_t> out;
+                for (size_t k = 0; k < nodes.size(); k++) {
+                    Node& n = g_.nodes[static_cast<size_t>(nodes[k])];
+                    if (!twin(nodes, k)) continue;
+                    const Range r = read(n.uses[0], b, k);
+                    if (!r.none() && static_cast<Wide>(r.lo) + n.step->ki >= 0) out.push_back(k);
+                }
+                for (size_t k = out.size(); k-- > 0;) {  // (from the last on; the facts' places are not asked for again)
+                    Node& n = g_.nodes[static_cast<size_t>(nodes[out[k]])];
+                    if (n.exitState >= 0) dropState(n);
+                    n.uses.clear();
+                    nodes.erase(nodes.begin() + static_cast<std::ptrdiff_t>(out[k]));
+                    ends++;
+                }
+            }
+        unchecked += ends;
+        if (unchecked > 0) g_.copiesPropagated = true;  // (an own register read for a value, as the rows')
         static const bool traced = std::getenv("WW_TRACE_CLEAN") != nullptr;
-        if (traced && unchecked > 0) std::fprintf(stderr, "clean %s: %d overflow checks left out where the result fits\n", r_.name.c_str(), unchecked);
+        if (traced) std::fprintf(stderr, "clean %s: %d of %d overflow checks left out where the result fits, %d of rows' low ends among them\n", r_.name.c_str(), unchecked, toWin, ends);
         return unchecked;
+    }
+    // Whether a phi of a loop's head changes, each time round, by a constant alone, or one of a few: the least (0 at most) and the most (0 at
+    // least) it changes by.
+    struct Counts {
+        int64_t lo = 0, hi = 0;
+        bool wraps = false;  // (one of a program's own wrapping adds among its steps; a `for`'s, addwik, never comes past its last)
+    };
+    bool countsBy(int id, Counts& by) const {
+        const Node& n = g_.nodes[static_cast<size_t>(id)];
+        const Block& blk = g_.blocks[static_cast<size_t>(n.block)];
+        if (n.uses.size() != blk.preds.size()) return false;
+        by = Counts{};
+        bool any = false;
+        for (size_t k = 0; k < n.uses.size(); k++) {
+            const int p = blk.preds[k];
+            if (g_.blocks[static_cast<size_t>(p)].order < 0 || !dominates(g_, n.block, p)) continue;
+            any = true;
+            if (!changesBy(n.uses[k], n.defs[0], Range{0, 0}, by, 0)) return false;
+        }
+        return any && by.lo >= -(1 << 20) && by.hi <= (1 << 20);
+    }
+    bool changesBy(int v, int from, Range so, Counts& by, int depth) const {
+        if (v == from) {
+            by.lo = std::min(by.lo, so.lo), by.hi = std::max(by.hi, so.hi);
+            return true;
+        }
+        if (depth > 12 || v < 0) return false;
+        const Node* const d = defOf(v);
+        if (d == nullptr || d->uses.empty()) return false;
+        if (d->kind == NodeKind::Phi) {
+            if (d->uses.size() > 4) return false;
+            for (const int u : d->uses)
+                if (!changesBy(u, from, so, by, depth + 4)) return false;
+            return true;
+        }
+        if (d->kind != NodeKind::Step || d->step == nullptr || d->defs.size() != 1) return false;
+        const Does does = doesOf(d->step->stem);
+        if ((does == Does::AddK || does == Does::SubK) && (d->step->ki < -(1 << 20) || d->step->ki > (1 << 20))) return false;
+        const int64_t k = does == Does::AddK ? d->step->ki : does == Does::SubK ? -d->step->ki : does == Does::Up ? 1 : does == Does::Down ? -1 : 0;
+        if (k == 0 && does != Does::Copy) return false;
+        by.wraps = by.wraps || d->step->stem[0] == 'w';
+        return changesBy(d->uses[0], from, Range{so.lo + k, so.hi + k}, by, depth + 1);
+    }
+    // What the jump at the end of block `p` says of values, on its way to block `b`.
+    void saidBetween(int p, int b, std::vector<std::pair<int, Fact>>& said) const {
+        const Block& from = g_.blocks[static_cast<size_t>(p)];
+        if (from.nodes.empty() || from.jumpTo == from.fallTo || from.succs.size() != 2) return;
+        const Node& n = g_.nodes[static_cast<size_t>(from.nodes.back())];
+        if (n.kind != NodeKind::Step || n.step == nullptr || n.step->jumpTo < 0 || (b != from.jumpTo && b != from.fallTo)) return;
+        says(n, b == from.jumpTo, said);
+    }
+    static void says(const Node& n, bool jumps, std::vector<std::pair<int, Fact>>& said) {
+        bool constant = false;
+        char c = saysOf(n.step->stem, constant);
+        if (c == 0 || n.uses.size() != (constant ? 1u : 2u)) return;
+        if (!jumps) c = otherwiseOf(c);
+        if (c == '!') return;
+        // (A constant at the very end of what fits: nothing said of it, one less or more than which does not fit.)
+        const int64_t k = n.step->ki;
+        if (constant && (k == kLeast || k == kMostInt)) return;
+        auto put = [&](int v, char is, int other, int64_t by) { said.push_back({v, Fact{-1, 0, is, other, by}}); };
+        const int a = n.uses[0], o = constant ? -1 : n.uses[1];
+        if (a < 0 || (!constant && o < 0)) return;
+        const int64_t at = constant ? k : 0;
+        if (c == '=') {
+            put(a, '=', o, at);
+            if (!constant) put(o, '=', a, 0);
+        } else if (c == '<' || c == 'l') {
+            put(a, '<', o, at - (c == '<' ? 1 : 0));
+            if (!constant) put(o, '>', a, c == '<' ? 1 : 0);
+        } else {
+            put(a, '>', o, at + (c == '>' ? 1 : 0));
+            if (!constant) put(o, '<', a, c == '>' ? -1 : 0);
+        }
+    }
+    // A fact put down, and what it says of the value that one is made of: where `i * 3 + 1` has been found within a list, i is not below 0, nor
+    // more than a third of the longest there can be, so that `i * 12` fits too.
+    void know(std::vector<std::vector<Fact>>& facts, int v, Fact f) const {
+        facts[static_cast<size_t>(v)].push_back(f);
+        if (f.other >= 0) return;
+        for (const char is : {'<', '>'}) {
+            if (f.is != '=' && f.is != is) continue;
+            int64_t k = f.k;
+            int x = v;
+            for (int depth = 0; depth < 8; depth++) {
+                const Node* const d = defOf(x);
+                if (d == nullptr || d->kind != NodeKind::Step || d->step == nullptr || d->uses.size() != 1 || d->uses[0] < 0) break;
+                const Does does = doesOf(d->step->stem);
+                const int64_t by = d->step->ki;
+                // (Not of one that wraps, whose answer may be another's.)
+                if (does != Does::Copy && d->exitState < 0) break;
+                if (does == Does::AddK || does == Does::SubK || does == Does::Up || does == Does::Down) {
+                    const Wide to = does == Does::AddK ? static_cast<Wide>(k) - by : does == Does::SubK ? static_cast<Wide>(k) + by : does == Does::Up ? static_cast<Wide>(k) - 1 : static_cast<Wide>(k) + 1;
+                    if (to < kLeast || to > kMostInt) break;
+                    k = static_cast<int64_t>(to);
+                } else if (does == Does::MulK && by > 0) {
+                    const int64_t down = k / by - (k % by < 0 ? 1 : 0);  // (rounded down; up for what it is at least)
+                    k = is == '<' || k % by == 0 ? down : down + 1;
+                } else if (does != Does::Copy) {
+                    break;
+                }
+                x = d->uses[0];
+                facts[static_cast<size_t>(x)].push_back(Fact{f.block, f.pos, is, -1, k});
+            }
+        }
+    }
+    // What is known of a value from a place on: by a comparison that a block's only way in passed, or that leaves the region otherwise, and by an
+    // index checked to be within a list.
+    void factsOnTheWay(std::vector<std::vector<Fact>>& facts) const {
+        std::vector<std::pair<int, Fact>> said;
+        for (const int b : g_.rpo) {
+            const Block& blk = g_.blocks[static_cast<size_t>(b)];
+            if (blk.preds.size() == 1 && g_.blocks[static_cast<size_t>(blk.preds[0])].order >= 0) {
+                said.clear();
+                saidBetween(blk.preds[0], b, said);
+                for (auto& [v, f] : said) {
+                    f.block = b;
+                    know(facts, v, f);
+                }
+            }
+            for (size_t k = 0; k < blk.nodes.size(); k++) {
+                const Node& n = g_.nodes[static_cast<size_t>(blk.nodes[k])];
+                if (n.kind != NodeKind::Step || n.step == nullptr || n.step->jumpTo >= 0) continue;
+                const Step& s = *n.step;
+                if (s.jumpExit >= 0 && n.jumpState >= 0) {
+                    said.clear();
+                    says(n, false, said);
+                    for (auto& [v, f] : said) {
+                        f.block = b;
+                        f.pos = k + 1;
+                        know(facts, v, f);
+                    }
+                } else if (s.stem == "chkgek" && n.uses.size() == 1) {  // (before a loop whose items it proves within their list, proveBounds)
+                    know(facts, n.uses[0], Fact{b, k + 1, '>', -1, s.ki});
+                } else if (s.stem == "chkle" && n.uses.size() == 2) {
+                    know(facts, n.uses[0], Fact{b, k + 1, '<', n.uses[1], 0});
+                } else if (n.exitState >= 0 && !s.proven) {
+                    // (Those with a constant added to the index, and those of the index alone.)
+                    static const std::set<std::string_view> added = {"hchkat", "hidxof", "hidxow", "hidxos", "hidxo32", "hidxv4", "hidxv2", "hsetv4", "hsetv2"};
+                    static const std::set<std::string_view> alone = {"hidxf", "hidxw", "hidxn32s", "hidxn32u", "hidxn16s", "hidxn16u", "hidxn32f", "hsetf", "hsetn32f"};
+                    const bool plus = added.count(s.stem) != 0;
+                    if (!plus && alone.count(s.stem) == 0) continue;
+                    const Reg index = s.stem == "hchkat" ? s.named[0] : s.named[1];
+                    const int64_t at = plus ? s.ki : 0;
+                    for (size_t u = 0; u < s.uses.size() && u < n.uses.size(); u++) {
+                        if (!(s.uses[u] == index) || n.uses[u] < 0) continue;
+                        // (Both added as they wrap: with a small constant the value itself lies there.)
+                        if (at < -(int64_t{1} << 40) || at > (int64_t{1} << 40)) break;
+                        know(facts, n.uses[u], Fact{b, k + 1, '>', -1, -at});
+                        know(facts, n.uses[u], Fact{b, k + 1, '<', -1, kSizeAtMost - at});
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- A list asked to be no bytes once (0.10.00002) ----
+
+    // Slots no step of the region writes, asked again whether they hold bytes (chklist, each read of whole numbers) where every way there
+    // asked it: not asked again. WW_ASKED_AGAIN=1: as before.
+    int dropAsked() {
+        static const bool off = std::getenv("WW_ASKED_AGAIN") != nullptr;
+        if (off) return 0;
+        std::set<int> written;
+        for (const int b : g_.rpo)
+            for (const int id : g_.blocks[static_cast<size_t>(b)].nodes) {
+                const Node& n = g_.nodes[static_cast<size_t>(id)];
+                if (n.kind != NodeKind::Step || n.step == nullptr) continue;
+                std::vector<int> reads, writes;
+                if (!slotsOf(*n.step, reads, writes)) return 0;
+                written.insert(writes.begin(), writes.end());
+            }
+        std::map<int, std::vector<int>> asked;  // slot -> the blocks it was asked in
+        int left = 0;
+        for (const int b : g_.rpo) {
+            std::vector<int>& nodes = g_.blocks[static_cast<size_t>(b)].nodes;
+            std::erase_if(nodes, [&](int id) {
+                Node& n = g_.nodes[static_cast<size_t>(id)];
+                if (n.kind != NodeKind::Step || n.step == nullptr || n.step->stem != "chklist" || written.count(static_cast<int>(n.step->slot)) != 0) return false;
+                std::vector<int>& before = asked[static_cast<int>(n.step->slot)];
+                for (const int x : before)
+                    if (x == b || dominates(g_, x, b)) {
+                        dropState(n);
+                        left++;
+                        return true;
+                    }
+                before.push_back(b);
+                return false;
+            });
+        }
+        return left;
     }
 
     // ---- A row of items checked once (0.9.50382) ----
@@ -703,6 +1154,18 @@ private:
         };
         std::map<std::pair<int64_t, int>, std::vector<Item>> rows;  // (list, the value) -> its items, in order
         std::set<int64_t> anew;  // lists looked at anew in the middle of the region
+        static const bool float32s = std::getenv("WW_ROWS_FLOAT32_ALONE") == nullptr;  // (=1: each of a List<float32>'s checked by itself, as before)
+        // Lists of 32-bit whole numbers, looked at as nothing else (lookns).
+        std::set<int64_t> int32s, others;
+        for (const int b : g_.rpo)
+            for (const int id : g_.blocks[static_cast<size_t>(b)].nodes) {
+                const Node& n = g_.nodes[static_cast<size_t>(id)];
+                if (n.kind != NodeKind::Step || n.step == nullptr || n.step->stem.rfind("look", 0) != 0 || n.step->stem.rfind("lookp", 0) == 0) continue;
+                const Step& s = *n.step;
+                if (s.stem == "lookns" || s.stem == "looknsh") int32s.insert(s.ki);
+                else others.insert(s.stem == "looki" || s.stem == "lookih" || s.stem == "lookit" ? s.slot2 & 0xFF : s.ki);
+            }
+        for (const int64_t k : others) int32s.erase(k);
         std::map<int64_t, bool> four;  // whether a list is one of float32s, read four at a time
         std::map<int, size_t> place;
         for (const int b : g_.rpo) {
@@ -715,14 +1178,17 @@ private:
                 const Step& s = *n.step;
                 // (A list of values' look has the list's number in slot2's low byte, the others in ki; lookp a field.)
                 if (s.stem.rfind("look", 0) == 0 && s.stem.rfind("lookp", 0) != 0 && !blk.preds.empty())
-                    anew.insert(s.stem.rfind("looki", 0) == 0 ? s.slot2 & 0xFF : s.ki);
-                const bool wide = s.stem == "hidxv4" || s.stem == "hidxv2" || s.stem == "hsetv4" || s.stem == "hsetv2";  // (several items from one on, 0.9.50408)
-                const bool write = s.stem == "hsetf" || s.stem == "hsetv4" || s.stem == "hsetv2";
-                if (s.proven || n.exitState < 0 || (!write && !wide && s.stem != "hidxf" && s.stem != "hidxw") || s.named.size() != 2) continue;
+                    anew.insert(s.stem == "looki" || s.stem == "lookih" || s.stem == "lookit" ? s.slot2 & 0xFF : s.ki);
+                const bool wide = s.stem == "hidxv4" || s.stem == "hidxv2" || s.stem == "hsetv4" || s.stem == "hsetv2";  // (several items from one on, 0.10.00002)
+                const bool single = float32s && (s.stem == "hidxn32f" || s.stem == "hsetn32f");  // (of a List<float32>, 0.10.00002)
+                const bool thin = (s.stem == "hidxn32s" || s.stem == "hsetni32s") && int32s.count(s.slot) != 0;  // (of a List<int32>, 0.10.00002)
+                const bool ints = s.stem == "hsetwi" && s.slot2 == native::kIntsAlone;  // (its index its only way out)
+                const bool write = s.stem == "hsetf" || ints || s.stem == "hsetv4" || s.stem == "hsetv2" || (single && s.stem == "hsetn32f") || (thin && s.stem == "hsetni32s");
+                if (s.proven || n.exitState < 0 || (!write && !wide && !single && !thin && s.stem != "hidxf" && s.stem != "hidxw") || s.named.size() != 2) continue;
                 Item it;
                 it.id = id, it.block = b, it.pos = k, it.write = write;
                 if (wide) it.c = s.ki, it.more = s.stem == "hidxv4" || s.stem == "hsetv4" ? 3 : 1;
-                four[s.slot] = four[s.slot] || it.more == 3;
+                four[s.slot] = four[s.slot] || it.more == 3 || single || thin;
                 bool found = false;
                 for (size_t u = 0; u < s.uses.size() && u < n.uses.size(); u++)
                     if (s.uses[u] == s.named[1]) it.use = u, found = true;
@@ -746,6 +1212,32 @@ private:
         // Checks to put in: before which node of which block.
         std::map<int, std::vector<int>> before;
         int checked = 0, folded = 0;
+        auto putCheck = [&](const char* stem, const std::vector<int>& values, int64_t c, int64_t list, int64_t word, int d, int at, FrameState fs) {
+            std::vector<Reg> regs;
+            for (size_t k = 0; k < values.size(); k++) regs.push_back(ownReg());
+            g_.ownSteps.push_back(made(stem, regs, regs, {}, c, list, word));
+            Node n;
+            n.kind = NodeKind::Step;
+            n.block = d;
+            n.step = &g_.ownSteps.back();
+            n.uses = values;
+            const int id = static_cast<int>(g_.nodes.size());
+            fs.node = id;
+            g_.states.push_back(std::move(fs));
+            n.exitState = static_cast<int>(g_.states.size()) - 1;
+            g_.nodes.push_back(std::move(n));
+            before[at].push_back(id);
+            checked++;
+        };
+        // Rows from their value itself on, each to be checked at both its ends: four of one list's in one block at once, by the four values or-ed
+        // together (0.10.00002, step hchkall): Frostfang's solver reads eight bodies' numbers in each round. WW_ROWS_APART=1: each by itself.
+        struct Both {
+            int value, at;
+            int64_t hi;
+            FrameState state;
+        };
+        std::map<std::tuple<int, int64_t, int64_t>, std::vector<Both>> both;  // (block, list, word)
+        static const bool apart = std::getenv("WW_ROWS_APART") != nullptr;
         for (auto& [key, items] : rows) {
             const bool alone = anew.count(key.first) != 0;
             for (size_t first = 0; first < items.size(); first++) {
@@ -757,7 +1249,7 @@ private:
                     if (x.done) continue;
                     if (x.block == d ? !alone || k == first : !alone && dominates(g_, d, x.block) && alwaysComesTo(d, x.block)) row.push_back(&x);
                 }
-                if (row.size() == 1 && row[0]->c == 0 && row[0]->more == 0) {
+                if (row.size() == 1 && row[0]->c == 0 && row[0]->more == 0 && int32s.count(key.first) == 0) {
                     row[0]->done = true;
                     continue;
                 }
@@ -775,23 +1267,23 @@ private:
                             if (const Node& add = g_.nodes[static_cast<size_t>(a)]; add.exitState >= 0 && add.block == d && place.at(a) < place.at(at)) at = a;  // (another list's row may have it checked)
                     }
                     const FrameState state = g_.states[static_cast<size_t>(g_.nodes[static_cast<size_t>(at)].exitState)];
-                    for (const int64_t c : {lo, hi}) {
-                        const Reg r = ownReg();
-                        g_.ownSteps.push_back(made("hchkat", {r}, {r}, {}, c, key.first, (writes ? 2 : 1) + (four[key.first] ? 2 : 0)));
-                        Node n;
-                        n.kind = NodeKind::Step;
-                        n.block = d;
-                        n.step = &g_.ownSteps.back();
-                        n.uses = {key.second};
-                        const int id = static_cast<int>(g_.nodes.size());
-                        FrameState fs = state;
-                        fs.node = id;
-                        g_.states.push_back(std::move(fs));
-                        n.exitState = static_cast<int>(g_.states.size()) - 1;
-                        g_.nodes.push_back(std::move(n));
-                        before[at].push_back(id);
-                        checked++;
-                        if (lo == hi) break;
+                    // (Four of a List<float32>'s: where the first may be, one comparison.)
+                    const bool fours = four[key.first] && hi - lo == 3;
+                    // (A row that starts at a whole multiple of m, its last item less than m past that: where it starts below 0, at -m at most, its
+                    // last is below 0 too, so the last's check finds it. `placing[body * 24 + 5]`. WW_ROWS_BOTH_ENDS=1: both checked.)
+                    static const bool bothEnds = std::getenv("WW_ROWS_BOTH_ENDS") != nullptr;
+                    const Node* const start = defOf(key.second);
+                    const bool multiple = !bothEnds && lo >= 0 && start != nullptr && start->kind == NodeKind::Step && start->step != nullptr &&
+                                          start->step->stem == "mulik" && start->step->ki > hi;
+                    const int64_t word = (writes ? 2 : 1) + (fours ? 4 : four[key.first] ? 2 : 0);
+                    if (!apart && !fours && !multiple && lo == 0 && hi > 0) {
+                        both[{d, key.first, word}].push_back({key.second, at, hi, state});
+                    } else {
+                        for (const int64_t c : {lo, hi}) {
+                            if (multiple && !fours && c != hi) continue;
+                            putCheck("hchkat", {key.second}, c, key.first, word, d, at, state);
+                            if (lo == hi || fours) break;
+                        }
                     }
                     for (const Item* x : row)
                         for (const int a : x->adds) {
@@ -816,20 +1308,45 @@ private:
                     Node& n = g_.nodes[static_cast<size_t>(x->id)];
                     Step s = *n.step;
                     const Reg r = ownReg();
-                    if (x->more == 0) s.stem = s.stem == "hidxf" ? "hidxof" : s.stem == "hidxw" ? "hidxow" : "hsetof";
+                    if (x->more == 0) s.stem = s.stem == "hidxf" ? "hidxof" : s.stem == "hidxw" ? "hidxow" : s.stem == "hidxn32f" ? "hidxos" : s.stem == "hsetn32f" ? "hsetos" : s.stem == "hidxn32s" ? "hidxo32" : s.stem == "hsetni32s" ? "hseto32" : s.stem == "hsetwi" ? "hsetow" : "hsetof";
                     s.ki = x->c;
                     s.named[1] = r;
                     s.uses[x->use] = r;
                     n.uses[x->use] = key.second;
                     if (once) {
                         s.proven = true;
-                        s.exit = -1;
-                        dropState(n);
+                        if (s.stem != "hseto32") {  // (which leaves where what is set does not fit)
+                            s.exit = -1;
+                            dropState(n);
+                        }
                     }
                     g_.ownSteps.push_back(std::move(s));
                     n.step = &g_.ownSteps.back();
                     folded++;
                 }
+            }
+        }
+        for (auto& [where, list] : both) {
+            const auto& [d, which, word] = where;
+            std::stable_sort(list.begin(), list.end(), [&](const Both& x, const Both& y) { return place.at(x.at) < place.at(y.at); });
+            for (size_t k = 0; k < list.size();) {
+                // (Where the first of them is asked for the other three have to be there.)
+                bool four = k + 4 <= list.size();
+                int64_t hi = 0;
+                for (size_t j = k; four && j < k + 4; j++) {
+                    hi = std::max(hi, list[j].hi);
+                    const int def = g_.values[static_cast<size_t>(list[j].value)].def;
+                    if (def < 0 || g_.nodes[static_cast<size_t>(def)].block != d) continue;  // (come into the block with it, or a round's own)
+                    const auto p = place.find(def);
+                    if (p == place.end() || p->second >= place.at(list[k].at)) four = false;
+                }
+                if (four) {
+                    putCheck("hchkall", {list[k].value, list[k + 1].value, list[k + 2].value, list[k + 3].value}, hi, which, word, d, list[k].at, list[k].state);
+                    k += 4;
+                    continue;
+                }
+                for (const int64_t c : {int64_t{0}, list[k].hi}) putCheck("hchkat", {list[k].value}, c, which, word, d, list[k].at, list[k].state);
+                k++;
             }
         }
         if (folded == 0) return 0;
@@ -1056,7 +1573,7 @@ private:
                 Step s = *n.step;
                 s.proven = true;
                 // (Its index its only check, but where it writes an int into bytes, hsetwi: then no way out.)
-                const bool more = s.stem == "hsetwi";
+                const bool more = s.stem == "hsetwi" && s.slot2 != native::kIntsAlone;
                 if (!more) s.exit = -1;
                 g_.ownSteps.push_back(std::move(s));
                 n.step = &g_.ownSteps.back();
@@ -1104,7 +1621,8 @@ private:
     }
     int hoistFrom(int head, int entry, const std::vector<int>& latches, const std::vector<char>& in) {
         // What the loop does: the slots it writes in memory; whether it may write a field or change a list (or call).
-        std::set<int> written;
+        std::set<int> written, otherwise;  // (otherwise: read by a step that is no read of a Float4, a Float2 or a mask whole)
+        static const bool wholeOnce = std::getenv("WW_WHOLE_READ_EACH") == nullptr;  // (=1: one read on some ways round only stays there, as before)
         bool fieldsChange = false;
         std::vector<int> body;  // its nodes, in order
         for (const int b : g_.rpo) {
@@ -1121,6 +1639,7 @@ private:
                 }
                 if (!writesNoField(*n.step)) fieldsChange = true;
                 written.insert(writes.begin(), writes.end());
+                if (!wholeRead(*n.step)) otherwise.insert(reads.begin(), reads.end());
             }
         }
         // The values made in the loop (but those moved out).
@@ -1128,6 +1647,8 @@ private:
         for (const int id : body)
             for (const int v : g_.nodes[static_cast<size_t>(id)].defs) inside[static_cast<size_t>(v)] = 1;
         std::vector<int> moving;
+        std::map<std::tuple<std::string, int64_t, int64_t, int64_t>, int> wholes;  // a Float4, a Float2 or a mask read whole -> its value
+        std::map<int, int> same;  // read again -> the value it is
         for (const int id : body) {
             Node& n = g_.nodes[static_cast<size_t>(id)];
             if (n.kind != NodeKind::Step || n.step == nullptr || n.defs.size() != 1 || n.jumpState >= 0) continue;
@@ -1165,12 +1686,34 @@ private:
             if (leaves) {
                 bool everyRound = true;
                 for (const int l : latches) everyRound = everyRound && dominates(g_, n.block, l);
+                // (A Float4's slot nothing in the loop asks about, `is` or against null, holds one on every way: read before it, once.)
+                if (wholeOnce && wholeRead(s) && otherwise.count(static_cast<int>(s.slot)) == 0) everyRound = true;
                 if (!everyRound) continue;
             }
-            moving.push_back(id);
             inside[static_cast<size_t>(n.defs[0])] = 0;
+            if (wholeOnce && wholeRead(s)) {
+                const auto [at, first] = wholes.insert({{s.stem, s.slot, s.ki, s.slot2}, n.defs[0]});
+                if (!first) {
+                    same[n.defs[0]] = at->second;
+                    dropState(n);
+                    std::erase(g_.blocks[static_cast<size_t>(n.block)].nodes, id);
+                    continue;
+                }
+            }
+            moving.push_back(id);
         }
         if (moving.empty()) return 0;
+        if (!same.empty()) {
+            auto is = [&](int& u) {
+                if (const auto it = same.find(u); it != same.end()) u = it->second;
+            };
+            for (Node& n : g_.nodes)
+                for (int& u : n.uses) is(u);
+            for (FrameState& fs : g_.states)
+                for (auto& list : fs.uses)
+                    for (int& u : list) is(u);
+            g_.copiesPropagated = true;
+        }
         const Entry& way = r_.entries[static_cast<size_t>(g_.blocks[static_cast<size_t>(entry)].entry)];
         const Exit* back = nullptr;
         for (const int id : moving) {
@@ -1318,6 +1861,58 @@ private:
         return left;
     }
 
+    // A jump on a comparison's answer, of its own block and read by nothing else, turned round or not (`a != b`): one jump on the comparison
+    // (0.10.00002; the first tier joins those of two instructions in a row alone, and none of floats turned round). How many.
+    int jumpOnComparisons() {
+        static const bool off = std::getenv("WW_JUMPS_APART") != nullptr;
+        if (off) return 0;
+        std::vector<int> reads(g_.values.size(), 0);
+        for (const Block& blk : g_.blocks)
+            for (const int id : blk.nodes)
+                for (const int u : g_.nodes[static_cast<size_t>(id)].uses) reads[static_cast<size_t>(u)]++;
+        for (const FrameState& fs : g_.states)
+            for (const auto& list : fs.uses)
+                for (const int u : list) reads[static_cast<size_t>(u)]++;
+        static const std::set<std::string> compares = {"ltii", "leii", "gtii", "geii", "eqii", "ltik", "leik", "gtik", "geik", "eqik",
+                                                       "ltff", "leff", "gtff", "geff", "eqff", "ltfk", "lefk", "gtfk", "gefk", "eqfk"};
+        static const std::map<std::string, std::string> otherwise = {{"lt", "jnge"}, {"le", "jngt"}, {"gt", "jnle"}, {"ge", "jnlt"}, {"eq", "jeq"}};
+        int joined = 0;
+        for (Block& blk : g_.blocks) {
+            if (blk.order < 0) continue;
+            for (const int id : blk.nodes) {
+                Node& jump = g_.nodes[static_cast<size_t>(id)];
+                if (jump.kind != NodeKind::Step || jump.step == nullptr || jump.uses.size() != 1 || (jump.step->stem != "jfalse" && jump.step->stem != "jtrue")) continue;
+                bool holds = jump.step->stem == "jtrue";
+                int v = jump.uses[0];
+                const Node* from = nullptr;
+                while (reads[static_cast<size_t>(v)] == 1 && g_.values[static_cast<size_t>(v)].def >= 0) {
+                    const Node& d = g_.nodes[static_cast<size_t>(g_.values[static_cast<size_t>(v)].def)];
+                    if (d.block != jump.block || !plain(d)) break;
+                    if (d.step->stem == "notflag" && d.uses.size() == 1) {
+                        holds = !holds;
+                        v = d.uses[0];
+                        continue;
+                    }
+                    if (compares.count(d.step->stem) != 0) from = &d;
+                    break;
+                }
+                if (from == nullptr) continue;
+                const Step& c = *from->step;
+                const std::string what = c.stem.substr(0, 2), of = c.stem.substr(2);
+                Step s = *jump.step;
+                s.stem = (!holds ? "jn" + what : of[0] == 'f' ? "j" + what : otherwise.at(what)) + of;
+                s.named = c.named;
+                s.uses = c.uses;
+                s.ki = c.ki;
+                s.kf = c.kf;
+                jump.uses = from->uses;
+                g_.ownSteps.push_back(std::move(s));
+                jump.step = &g_.ownSteps.back();
+                joined++;
+            }
+        }
+        return joined + (joined > 0 ? dropUnread() : 0);
+    }
     // Steps of registers alone, and class checks, whose value nothing reads: left out, until none is.
     int dropUnread() {
         int left = 0;
@@ -1334,7 +1929,7 @@ private:
                 const size_t before = blk.nodes.size();
                 std::erase_if(blk.nodes, [&](int id) {
                     const Node& n = g_.nodes[static_cast<size_t>(id)];
-                    if (!plain(n) || (!registersAlone(n.step->stem) && n.step->stem != "clsflag")) return false;
+                    if (!plain(n) || (!registersAlone(n.step->stem) && n.step->stem != "clsflag" && n.step->stem != "notflag" && !(n.step->proven && doesOf(n.step->stem) >= Does::Add))) return false;
                     return reads[static_cast<size_t>(n.defs[0])] == 0;
                 });
                 if (blk.nodes.size() != before) {

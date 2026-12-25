@@ -1,0 +1,108 @@
+import Frostfang.Physics.*
+
+// Worlds made by dice, with what a program may do to one between its steps: bodies added, taken away, moved, pushed, held
+// still, made of another kind or of other shapes, joints made and parted, contacts passed through; and what it may ask it.
+// A line for each, everything's place and speed mixed into it to the last bit: native code and the interpreter, and every
+// machine, must say the same. Where the physics itself is changed on purpose these numbers change with it.
+// Quick (WW_TEST_QUICK=1, under GC stress): two of them.
+class Dice(var r : int) {
+  fun next(n : int) : int { r = r * 48271 % 2147483647; return r / 7 % n }
+  fun some(a : float, b : float) : float => a + (b - a) * next(100000) / 100000.0
+}
+fun outline(d : Dice) : Convex2D {
+  val n = d.next(7)
+  if (n < 2) { return Convex2D.circle(d.some(0.1, 0.8)) }
+  if (n < 5) { return Convex2D.box(d.some(0.1, 2.0), d.some(0.1, 1.2), x = d.some(-0.3, 0.3), y = d.some(-0.3, 0.3)) }
+  if (n == 5) { return Convex2D.box(d.some(0.02, 0.1), d.some(0.5, 2.0)) }
+  return Convex2D.box(d.some(2.0, 6.0), d.some(0.1, 0.4))
+}
+fun play(seed : int) : string {
+  val d = Dice(seed * 7919 + 13)
+  for (i in 0..<5) { d.next(3) }
+  val w = World2D(gravityY = d.next(4) == 0 ? 0.0 : 9.8)
+  w.resting = d.next(2) == 0
+  w.hitSpeed = d.some(0.2, 4.0)
+  if (d.next(4) == 0) { w.passes = { a, b -> (a.category + b.category) % 5 != 0 } }
+  val g = w.body(BodyKind.fixed)
+  g.add(Convex2D.box(40.0, 1.0, x = 0, y = 8), friction = d.some(0.0, 1.0))
+  g.add(Convex2D.box(1.0, 20.0, x = -12, y = 0))
+  g.add(Convex2D.box(1.0, 20.0, x = 12, y = 0), bounce = 0.8)
+  val bs : List<Body2D> = [g]
+  val js : List<Joint2D> = []
+  fun more() {
+    val kind = d.next(12) == 0 ? BodyKind.driven : d.next(15) == 0 ? BodyKind.fixed : BodyKind.free
+    val b = w.body(kind, x = d.some(-10.0, 10.0), y = d.some(-8.0, 6.0), angle = d.some(-3.0, 3.0))
+    for (i in 0..<1 + d.next(9) / 6) {
+      val s = b.add(outline(d), density = d.some(0.5, 3.0), friction = d.some(0.0, 1.0), bounce = d.next(5) == 0 ? d.some(0.1, 0.9) : 0.0, solid = d.next(12) != 0)
+      s.filter(category = 1 + d.next(4))
+      if (d.next(9) == 0) { s.asks = true }
+    }
+    if (d.next(5) == 0) { b.turns = false }
+    if (d.next(6) == 0) { b.drag = d.some(0.0, 2.0); b.turnDrag = d.some(0.0, 2.0); b.gravity = d.some(-0.2, 1.0) }
+    if (d.next(3) == 0 or kind == BodyKind.driven) { b.vx = d.some(-6.0, 6.0); b.vy = d.some(-6.0, 6.0); b.spin = d.some(-5.0, 5.0) }
+    if (d.next(40) == 0) { b.vx = d.some(-150.0, 150.0) }
+    bs.add(b)
+  }
+  for (i in 0..<5 + d.next(70)) { more() }
+  var h = 0.0
+  var met = 0
+  for (step in 0..<160) {
+    val b = bs[d.next(bs.size)]
+    when (d.next(60)) {
+      0 -> { more() }
+      1 -> { if (b != g) { bs.remove(b); js.removeAll { it.a == b or it.b == b }; w.remove(b) } }
+      2 -> { val o = bs[d.next(bs.size)]; if (o != b) { js.add(w.join(b, o, (b.x + o.x) / 2, (b.y + o.y) / 2, turning = d.next(2) == 0, collide = d.next(2) == 0)) } }
+      3 -> { if (js.size > 0) { val j = js.removeAt(d.next(js.size)); w.part(j) } }
+      4 -> { if (b != g) { b.become(d.next(3) == 0 ? BodyKind.driven : d.next(3) == 0 ? BodyKind.fixed : BodyKind.free) } }
+      5 -> { b.place(b.x + d.some(-1.0, 1.0), b.y - d.some(0.0, 2.0), d.next(2) == 0 ? null : d.some(-3.0, 3.0)) }
+      6 -> { b.force(d.some(-200.0, 200.0), d.some(-200.0, 200.0), b.x + d.some(-0.5, 0.5), b.y) }
+      7 -> { b.impulse(d.some(-5.0, 5.0), d.some(-5.0, 5.0)) }
+      8 -> { b.wake() }
+      9 -> { b.enable(d.next(3) != 0) }
+      10 -> { w.hitSpeed = d.some(0.1, 5.0) }
+      11 -> { if (b.outlines.size > 1) { b.remove(b.outlines[0]) } }
+      12 -> { b.add(outline(d)) }
+      13 -> { b.setMass(d.some(0.5, 5.0), d.some(0.1, 3.0)) }
+      14 -> { b.rests = d.next(2) == 0 }
+      15 -> { if (b.outlines.size > 0) { val s = b.outlines[0]; s.friction = d.some(0.0, 1.0); s.bounce = d.some(0.0, 0.5); s.filter(mask = d.next(2) == 0 ? -1 : 6) } }
+      else -> { }
+    }
+    if (d.next(6) == 0) {
+      val c = w.ray(d.some(-9.0, 9.0), d.some(-8.0, 4.0), d.some(-9.0, 9.0), d.some(-9.0, 9.0))
+      if (c != null) { h = h * 0.99 + c.fraction }
+      h += w.inBox(-3, -3, 3, 5).size + w.overlapping(Convex2D.box(2.0, 2.0), d.some(-8.0, 8.0), d.some(-4.0, 7.0), 0.4).size
+    }
+    w.step(d.next(30) == 0 ? 1.0 / 30 : 1.0 / 60, parts = seed % 3 == 0 ? 1 + d.next(6) : 4)
+    met = (met * 31 + w.begun.size * 3 + w.ended.size * 5 + w.hits.size * 7) % 1000003
+    for (hit in w.hits) { h = h * 0.999 + hit.speed + hit.x }
+    if (step % 40 == 39) { for (o in w.bodies) { h = h * 0.999 + o.x + 3 * o.y + 7 * o.angle + o.vx + (o.awake ? 1 : 0); for (c in o.contacts) { h = h * 0.9999 + (c.touching ? c.push + c.x0 : 0.5) } } }
+  }
+  return "$h $met ${w.bodies.size}"
+}
+val known = [
+  "1 13065.217297858671 908983 69",
+  "2 552.9771266746862 0 4",
+  "3 -370.85317256444637 187319 10",
+  "4 160.9654433051809 397347 11",
+  "5 -2834.156086718255 826141 11",
+  "6 3198.9809795043993 657280 18",
+  "7 6675.704190016406 919479 38",
+  "9 9174.113102884648 774781 50",
+  "10 13176.611393595449 762344 50",
+  "11 2899.6563639491133 448373 52",
+  "12 1784.3697839242038 569396 53",
+  "13 3878.664426098085 718677 54",
+  "14 6123.470741431172 627990 55",
+  "15 -245.09330504561797 232787 6",
+  "16 296.9462323572013 778897 14",
+  "18 460.43249281199905 229147 17"
+]
+val quick = Program.environment["WW_TEST_QUICK"] == "1"
+var wrong = 0
+for (line in quick ? known[1 ..< 3] : known) {
+  val seed = line.split(" ")[0].toInt()
+  val said = "$seed ${play(seed)}"
+  if (said != line) { wrong += 1; println("$said, not $line") }
+}
+println("wrong: $wrong")
+// expect: wrong: 0

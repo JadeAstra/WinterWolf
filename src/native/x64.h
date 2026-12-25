@@ -15,6 +15,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -120,10 +121,42 @@ public:
     int label() { return nextLabel_++; }
     void bind(int label);
     int labels() const { return nextLabel_; }
+    // Whether an instruction written names r10 (or xmm10, as numbers go), or calls anything.
+    bool namesScratch() const { return namesScratch_; }
     // What follows is seldom run (an overflow undone, say), laid out of the way after the region's
     // code: reached only by jumps, each of its pieces ending in a jump of its own. The code before
     // it ends in a jump too (to next(): nothing, where the next step follows).
     void cold();
+    // Code to be written cold once the step's own is (from what is written before the step's end; each piece ends in a jump).
+    void later(std::function<void()> write) { later_.push_back(std::move(write)); }
+    // The step's own written: that code now, after a jump to the next step where the step goes on to it (`through`). Whether there was any.
+    bool laid(bool through) {
+        if (later_.empty()) return false;
+        if (through) jump(next());
+        if (!cold_) cold();
+        for (size_t i = 0; i < later_.size(); i++) later_[i]();
+        later_.clear();
+        return true;
+    }
+    // Where a jump to the next step goes instead, a label of the step's own (-1: to the next step).
+    int nextIs = -1;
+    // The next instruction, d = d op s, reads `a` in d's place and leaves it as it is: AVX's form of three registers, where the
+    // processor has it (false where not: nothing is said). A copy of `a` to d right before such an instruction is taken back and
+    // the two written as this one by themselves (three, x64.cpp); this is for where s is d.
+    bool first(Xmm a);
+    // The last thing written, where it loads a float register from memory: the register, the place, how many bytes, and where the
+    // load is written (0.10.00002). Given to the next step's encoder where nothing after that step's instruction reads the register,
+    // d = a op s with s that register, AVX's form reads the memory itself; the load is then taken back (native.cpp, finish).
+    struct Loaded {
+        int n = -1;
+        Mem from;
+        int bytes = 0;
+        size_t piece = 0, start = 0, end = 0;
+    };
+    const Loaded* loadedLast() const { return loaded_.n >= 0 && loaded_.piece == pieces_.size() && loaded_.end == pieces_.back().code.size() ? &loaded_ : nullptr; }
+    void give(const Loaded& l) { given_ = l; }
+    bool given(Xmm x) const { return given_.n == x.n; }
+    bool took() const { return took_; }  // (the memory read in place of the register)
 
     // ---- Moves ----
     void mov(Reg d, Reg s);                    // mov r64, r64
@@ -163,6 +196,7 @@ public:
     void aluImm(Alu op, Reg d, int32_t v);       // op r64, imm8 / imm32
     void aluLoad(Alu op, Reg d, const Mem& m);   // op r64, [m]
     void aluStore(Alu op, const Mem& m, Reg s);  // op [m], r64
+    void cmp32MemImm(const Mem& m, int32_t v);         // cmp dword [m], imm32
     void aluMemImm(Alu op, const Mem& m, int32_t v);  // op qword [m], imm8 / imm32
     void cmpByteImm(const Mem& m, uint8_t v);    // cmp byte [m], imm8
     void test(Reg a, Reg b);                     // test r64, r64
@@ -179,6 +213,8 @@ public:
     void incMem(const Mem& m);                   // inc qword [m]
     void cqo();
     void idiv(Reg s);
+    void imulWide(Reg s);                        // imul r64: rdx:rax = rax * s
+    void div32(Reg s);                           // div r32: eax = edx:eax / s, edx what is left (the upper halves cleared)
     void div(Reg s);
     enum Shift : uint8_t { Rol = 0, Ror = 1, Shl = 4, Shr = 5, Sar = 7 };
     void shiftCl(Shift op, Reg d);               // op r64, cl
@@ -264,6 +300,7 @@ public:
     void jump(Cond c, const Target& t);               // jcc
     void ret();
     void callReg(Reg r);                              // call r64
+    void jumpReg(Reg r);                              // jmp r64
     void push(Reg r);
     void pop(Reg r);
     void nop(int bytes);                              // the fewest no-ops that fill `bytes`
@@ -276,8 +313,23 @@ public:
 
 private:
     std::vector<Piece> pieces_;
+    bool shares_ = true;  // (constants of the one table, x64.cpp's constantPlace)
     int nextLabel_ = 0;
+    bool namesScratch_ = false;
+    std::vector<std::function<void()>> later_;
     bool cold_ = false;  // what is written now is cold()
+    // The last copy of one float register to another (movapd): its registers, and where it is written.
+    struct Copied {
+        int d = -1, a = -1;
+        size_t piece = 0, from = 0, to = 0;
+    } copied_;
+    int first_ = -1;  // first()'s register
+    Loaded loaded_, given_;
+    bool took_ = false;
+    void loaded(Xmm d, const Mem& m, int bytes, size_t start) { loaded_ = Loaded{d.n, m, bytes, pieces_.size(), start, code().size()}; }
+    static bool threeForm(uint8_t opPrefix, bool w, std::initializer_list<uint8_t> op, bool memory);
+    int three(uint8_t opPrefix, bool w, std::initializer_list<uint8_t> op, uint8_t d, bool memory);
+    void vex(uint8_t opPrefix, uint8_t op, uint8_t reg, uint8_t index, uint8_t base, uint8_t a);
 
     std::vector<uint8_t>& code() { return pieces_.back().code; }
     void byte(uint8_t b) { code().push_back(b); }

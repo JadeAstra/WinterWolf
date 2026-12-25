@@ -1464,7 +1464,7 @@ void VM::extensionsChange(ObjClass* target, const ObjString* name) {
             for (const ObjClosure* form : forms) {
                 FunctionProto& p = *const_cast<FunctionProto*>(form->proto);
                 if (p.nativeCachedExtension == 0) continue;
-                std::atomic_ref<void*>(p.nativeCallCode).store(nullptr, std::memory_order_release);
+                std::atomic_ref<void*>(p.nativeCalled->code).store(nullptr, std::memory_order_release);
                 p.nativeCallDropped = 1;
             }
         }
@@ -1776,6 +1776,17 @@ bool VM::memberDeniedTo(const ObjClass* cls, const ObjString* name, const std::v
     if (mark == nullptr) return false;
     if (ids == nullptr) return halfCount(halfOf(*mark, false)) != 0 || (write && halfCount(halfOf(*mark, true)) != 0);
     return halfDenies(cls, halfOf(*mark, false), *ids) || (write && halfDenies(cls, halfOf(*mark, true), *ids));
+}
+
+// (WW_INTERNAL_CALLS_VM=1: only what is open to all, so that a call of an internal method, a protected one or another object's private one
+// is the VM's each time, looked up by its name, as before 0.10.00002.)
+bool openToCode(const FunctionProto& f, const ObjClass* cls, const ObjString* name, bool write) {
+    static const bool vm = std::getenv("WW_INTERNAL_CALLS_VM") != nullptr;
+    if ((name->restricted & (write ? 3 : 1)) == 0 || ((cls->accessBits >> (name->hash() & 63)) & 1) == 0) return true;
+    if (vm) return false;
+    const Value* const mark = cls->accessMarks.find(name);
+    if (mark == nullptr) return true;
+    return !halfDenies(cls, halfOf(*mark, false), f.classIds) && !(write && halfDenies(cls, halfOf(*mark, true), f.classIds));
 }
 
 bool VM::accessDenied(Value target, const ObjString* name, const FunctionProto* proto, bool write) const {
@@ -7917,10 +7928,9 @@ MakeWay makeWay() {
     }();
     return way;
 }
-// One region-making at a time, in place or the builder's (the executable memory and the
-// making's counters are shared); and, apart, the loops' states (nativeArrivals) and the
-// publishing of regions, held only briefly, so that a core handing a build on never waits for
-// one being made.
+// One region-making in place at a time (the builder's have their own rule: one of a function at a time, Builder::ready); and,
+// apart, the loops' states (nativeArrivals) and the publishing of regions, held only briefly, so that a core handing a build on
+// never waits for one being made.
 std::mutex nativeMaking;
 std::mutex nativeStates;
 
@@ -7972,10 +7982,39 @@ TailFn ownOf(const uint8_t* run, uint32_t at) { return TailTable::get()[static_c
 // The function's list of regions replaced (`publish`), and the regions of the old one not in the
 // new one (their ways in share `misses`) retired after: their code given back once no VM can be in
 // it (emitter plan part 2, native/code.cpp).
+// The function's ways out that a region has a way in at, straight into it (FunctionProto::NativeLink, 0.10.00002): each cell as the VM would
+// find its region in `now`. Before the code of one no longer there is retired. Under nativeStates; the cells themselves are the builder's to
+// add too, so under their own lock.
+std::mutex nativeLinksLock;
+void setLinks(FunctionProto& f, const FunctionProto::RegionList& now) {
+    std::lock_guard<std::mutex> hold(nativeLinksLock);
+    for (size_t k = 0; k < f.nativeLinkCells.size(); k++) {
+        FunctionProto::NativeLinkCell* const cell = f.nativeLinkCells[k].get();
+        const FunctionProto::NativeRegion* const r = now.find(f.nativeLinkAts[k], kNativeMissLimit);
+        const FunctionProto::NativeLink* const was = cell->to.load(std::memory_order_relaxed);
+        if (r == nullptr) {
+            cell->set(nullptr);
+        } else if (was == nullptr || was->code != r->code || was->rest()->misses != r->misses) {
+            auto rest = std::make_unique<native::NativeLinkRest>();
+            rest->misses = r->misses;
+            RegionCounts* const c = r->counts;
+            rest->entries = c != nullptr && r->first ? &c->entries : nullptr;
+            rest->entriesNext = c != nullptr ? &c->entriesNext : nullptr;
+            rest->asks = c != nullptr ? &c->runs[c->at.size() + 1] : nullptr;
+            rest->head = r->head;
+            auto link = std::make_unique<FunctionProto::NativeLink>(r->code, rest.release(), r->looks);
+            cell->set(link.get());
+            f.nativeLinks.push_back(std::move(link));
+        }
+    }
+}
 // Where a call from native code enters the function itself (emitter plan part 6): its whole region
 // the SSA tier made, its start's code, where its prologue is no more than a caller proves
 // (FunctionProto::nativeCallable) and it looks at nothing once; none where that is not in `now`
 // (dropped, its code to be given back).
+// How often a function's code has come into its slot, any function's; and a whole region's planning begun, noted by it (VM::outOfDate).
+std::atomic<uint32_t> nativeCodeTold{0};
+void planBegins(FunctionProto& f) { std::atomic_ref<uint32_t>(f.nativePlannedAt).store(nativeCodeTold.load(std::memory_order_acquire), std::memory_order_relaxed); }
 void publishCallCode(FunctionProto& f, const std::vector<FunctionProto::NativeRegion>& now) {
     void* code = nullptr;
     uint32_t* misses = nullptr;
@@ -7991,7 +8030,36 @@ void publishCallCode(FunctionProto& f, const std::vector<FunctionProto::NativeRe
         for (const FunctionProto::NativeRegion& r : now) std::fprintf(stderr, " [head %u ssa %d first %d looks %d]", r.head, r.ssa ? 1 : 0, r.first ? 1 : 0, r.looks ? 1 : 0);
         std::fprintf(stderr, "\n");
     }
-    std::atomic_ref<void*>(f.nativeCallCode).store(code, std::memory_order_release);
+    const bool anew = code != nullptr && std::atomic_ref<void*>(f.nativeCalled->code).load(std::memory_order_relaxed) == nullptr;
+    std::atomic_ref<void*>(f.nativeCalled->code).store(code, std::memory_order_release);
+    // (After it is there to be seen: a caller planned in between and finding none is then the older, not the later.)
+    if (anew) std::atomic_ref<uint32_t>(f.nativeCodeSince).store(nativeCodeTold.fetch_add(1, std::memory_order_acq_rel) + 1, std::memory_order_relaxed);
+}
+}  // namespace
+bool nativeLinksOn() {
+    static const bool on = [] {
+        const char* const tiers = std::getenv("WW_SSA");
+        return std::getenv("WW_LINKS_VM") == nullptr && (tiers == nullptr || std::string(tiers) != "compare");
+    }();
+    return on;
+}
+const void* nativeLinkCell(FunctionProto& f, uint32_t at) {
+    if (!nativeLinksOn()) return nullptr;
+    std::lock_guard<std::mutex> hold(nativeLinksLock);
+    for (size_t k = 0; k < f.nativeLinkCells.size(); k++)
+        if (f.nativeLinkAts[k] == at) return f.nativeLinkCells[k].get();
+    f.nativeLinkCells.push_back(std::make_unique<FunctionProto::NativeLinkCell>());
+    f.nativeLinkAts.push_back(at);
+    return f.nativeLinkCells.back().get();
+}
+namespace {
+// The link a context's word is of (RegionContext::linked), the one made last where another's code was at that address before; null for 0.
+const FunctionProto::NativeLink* linkOf(const FunctionProto& f, uint64_t word) {
+    if (word == 0) return nullptr;
+    std::lock_guard<std::mutex> hold(nativeLinksLock);
+    for (size_t k = f.nativeLinks.size(); k-- > 0;)
+        if (f.nativeLinks[k]->word() == word) return f.nativeLinks[k].get();
+    return nullptr;
 }
 template <class Publish>
 void retireDropped(const std::vector<FunctionProto::NativeRegion>* old, const std::vector<FunctionProto::NativeRegion>& now, Publish publish) {
@@ -8012,7 +8080,7 @@ void publishLoop(VM* by, const VM* asker, FunctionProto& f, size_t which, const 
     list->insert(list->end(), made.begin(), made.end());
     list->index();
     publishCallCode(f, *list);
-    retireDropped(f.regionsNow.load(std::memory_order_relaxed), *list, [&] { f.regionsNow.store(list.get(), std::memory_order_release); });
+    retireDropped(f.regionsNow.load(std::memory_order_relaxed), *list, [&] { f.regionsNow.store(list.get(), std::memory_order_release); setLinks(f, *list); });
     f.regionLists.push_back(std::move(list));
     const uint32_t head = f.nativeHeads[which];
     writeRunWord(by, asker, f, head, ownOf(f.run.data(), head));
@@ -8024,6 +8092,7 @@ void publishLoop(VM* by, const VM* asker, FunctionProto& f, size_t which, const 
 // A whole function's region published (its returns already their own instructions again).
 void wakeBodyWaiters(VM* by, const VM* asker, FunctionProto& f);
 void publishFunction(VM* by, const VM* asker, FunctionProto& f, const std::vector<FunctionProto::NativeRegion>& made) {
+    f.nativeWholeAsked = false;
     // Not made, as a short loop it would keep in had not been counted yet (regions.cpp, 0.9.50277): its calls counted again from 32,
     // its head the counting way in again, so that it is made at a return after 32 more; its callers left waiting for it.
     if (f.nativeWholeWaiting) {
@@ -8055,7 +8124,7 @@ void publishFunction(VM* by, const VM* asker, FunctionProto& f, const std::vecto
     list->insert(list->end(), made.begin(), made.end());
     list->index();
     publishCallCode(f, *list);
-    retireDropped(f.regionsNow.load(std::memory_order_relaxed), *list, [&] { f.regionsNow.store(list.get(), std::memory_order_release); });
+    retireDropped(f.regionsNow.load(std::memory_order_relaxed), *list, [&] { f.regionsNow.store(list.get(), std::memory_order_release); setLinks(f, *list); });
     f.regionLists.push_back(std::move(list));
     const TailFn enter = TailTable::nativeEntry();
     for (const FunctionProto::NativeRegion& r : made) writeRunWord(by, asker, f, r.head, enter);
@@ -8072,6 +8141,65 @@ struct Build {
     bool done = false;
     RegionCounts* counted = nullptr;  // made again from these (the region made first's)
 };
+// Whether a loop's region that counted, made again from that, is kept to go back to (0.10.00002): the loop may yet be made again for a class or a
+// branch its rounds had not met (nativeClassRemakes). It is right still, only short of rounds: where the region made from it was dropped for one,
+// another that counts was made all over, the loop the VM's meanwhile, and then the next from as few rounds. (Frostfang's belt, whose first
+// thousand pairs of bodies all miss each other: Touch2D.edges made six times, 460 ms, two thirds of a second for all such, and the scene's first
+// second half as long again.) WW_COUNTING_MADE_AGAIN=1: not kept, as before.
+bool countingKept(const FunctionProto& f, const std::vector<FunctionProto::NativeRegion>& counting) {
+    static const bool madeAgain = std::getenv("WW_COUNTING_MADE_AGAIN") != nullptr;
+    if (madeAgain) return false;
+    for (const FunctionProto::NativeRegion& r : counting) {
+        if (!r.first || *r.misses >= kNativeMissLimit) continue;
+        for (size_t k = 0; k < f.nativeHeads.size() && k < f.nativeClassRemakes.size(); k++)
+            if (f.nativeHeads[k] == r.head) return f.nativeClassRemakes[k] < 3;
+    }
+    return false;
+}
+// Whether a region that has counted kCountedRounds more goes on counting (0.10.00002): one gone back to, for as many more as countAgain says.
+bool countsOn(RegionCounts& c) {
+    uint64_t* const rounds = &c.runs[c.at.size()];
+    if (c.more == 0) return false;
+    c.more--;
+    if (rounds[0] >= native::layout::kCountedRounds) c.before += rounds[0], rounds[0] = 0;
+    rounds[1] = 0;
+    return true;
+}
+// The loop at `head`'s region that counted gone back to (under nativeStates), where there is one: among the function's again, counting on for four
+// times as many rounds as before, what it counted before with them. False where none was kept.
+bool countAgain(VM* by, const VM* asker, FunctionProto& f, uint32_t head) {
+    RegionCounts* counted = nullptr;
+    for (const FunctionProto::NativeRegion& r : f.nativeCountingKept)
+        if (r.first && r.head == head && *r.misses < kNativeMissLimit) counted = r.counts;
+    if (counted == nullptr) return false;
+    auto list = std::make_unique<FunctionProto::RegionList>();
+    if (const auto* now = f.regionsNow.load(std::memory_order_acquire))
+        for (const FunctionProto::NativeRegion& r : *now)
+            if (*r.misses < kNativeMissLimit) list->push_back(r);
+    std::vector<uint32_t> heads;
+    std::erase_if(f.nativeCountingKept, [&](const FunctionProto::NativeRegion& r) {
+        if (r.counts != counted) return false;
+        heads.push_back(r.head);
+        list->push_back(r);
+        return true;
+    });
+    const size_t n = counted->at.size();
+    counted->before += counted->runs[n];
+    counted->runs[n] = 0;
+    counted->runs[n + 1] = 0;
+    counted->more = 3;
+    counted->entriesNext = counted->entries + native::layout::kCountedRounds;
+    counted->asked = false;
+    static const bool traceBuilds = std::getenv("WW_TRACE_BUILDS") != nullptr;
+    if (traceBuilds) std::fprintf(stderr, "counting again %s at %u, from %llu times round\n", f.name.c_str(), head, static_cast<unsigned long long>(counted->before));
+    list->index();
+    publishCallCode(f, *list);
+    retireDropped(f.regionsNow.load(std::memory_order_relaxed), *list, [&] { f.regionsNow.store(list.get(), std::memory_order_release); setLinks(f, *list); });
+    f.regionLists.push_back(std::move(list));
+    const TailFn enter = TailTable::nativeEntry();
+    for (const uint32_t at : heads) writeRunWord(by, asker, f, at, enter);
+    return true;
+}
 // A loop's regions made again from what its region made first counted, published (under
 // nativeStates): they take the place of that one's (those of its counts) in the function's
 // list; its ways in that are not theirs the VM's own instructions again, theirs the VM's way
@@ -8082,9 +8210,10 @@ void publishCounted(VM* by, const VM* asker, FunctionProto& f, RegionCounts* cou
     if (made.empty()) return;
     auto list = std::make_unique<FunctionProto::RegionList>();
     std::vector<uint32_t> old;
+    std::vector<FunctionProto::NativeRegion> counting;
     if (const auto* now = f.regionsNow.load(std::memory_order_acquire))
         for (const FunctionProto::NativeRegion& r : *now) {
-            if (r.counts == counted) old.push_back(r.head);
+            if (r.counts == counted) old.push_back(r.head), counting.push_back(r);
             else if (*r.misses < kNativeMissLimit) list->push_back(r);
         }
     list->insert(list->end(), made.begin(), made.end());
@@ -8098,7 +8227,13 @@ void publishCounted(VM* by, const VM* asker, FunctionProto& f, RegionCounts* cou
     }
     list->index();
     publishCallCode(f, *list);
-    retireDropped(f.regionsNow.load(std::memory_order_relaxed), *list, [&] { f.regionsNow.store(list.get(), std::memory_order_release); });
+    // (The one that counted kept, where it may be gone back to: countAgain.)
+    std::vector<FunctionProto::NativeRegion> still(list->begin(), list->end());
+    if (countingKept(f, counting)) {
+        f.nativeCountingKept.insert(f.nativeCountingKept.end(), counting.begin(), counting.end());
+        still.insert(still.end(), counting.begin(), counting.end());
+    }
+    retireDropped(f.regionsNow.load(std::memory_order_relaxed), still, [&] { f.regionsNow.store(list.get(), std::memory_order_release); setLinks(f, *list); });
     f.regionLists.push_back(std::move(list));
     for (uint32_t at : old) writeRunWord(by, asker, f, at, ownOf(f.run.data(), at));
     const TailFn enter = TailTable::nativeEntry();
@@ -8107,11 +8242,20 @@ void publishCounted(VM* by, const VM* asker, FunctionProto& f, RegionCounts* cou
     // to come by took for its own ask, and the rest counted on.)
     counted->runs[counted->at.size() + 1] = 3;
 }
+// Milliseconds since the first asking (WW_TRACE_BUILDS).
+double sinceStart() {
+    static const auto start = std::chrono::steady_clock::now();
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+}
 // A build's regions made (into the code batch open, the builder's), and published once they can run.
 std::vector<FunctionProto::NativeRegion> makeBuild(Build& b) {
     std::vector<FunctionProto::NativeRegion> made;
-    std::lock_guard<std::mutex> making(nativeMaking);
+    // (WW_TRACE_BUILDS: and how long each took, once made.)
+    static const bool trace = std::getenv("WW_TRACE_BUILDS") != nullptr;
+    const auto began = trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (b.which == kWholeFunction && b.counted == nullptr) planBegins(*b.f);
     if (makeNativeRegions != nullptr && native::enabled()) makeNativeRegions(*b.f, *b.seen, b.head, made);
+    if (trace) std::fprintf(stderr, "%.1f: built %s at %u in %.2f ms\n", sinceStart(), b.f->name.c_str(), b.head, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count());
     return made;
 }
 void publishBuild(Build& b, const std::vector<FunctionProto::NativeRegion>& made) {
@@ -8120,20 +8264,21 @@ void publishBuild(Build& b, const std::vector<FunctionProto::NativeRegion>& made
     else if (b.which == kWholeFunction) publishFunction(nullptr, b.asker, *b.f, made);
     else publishLoop(nullptr, b.asker, *b.f, b.which, made);
 }
-// The builder: one thread, started with the first build, taking them in turn. Never destroyed
-// (its thread is let go): as the program ends (stop) it finishes the build under way and drops
-// the rest.
+// The builder: a thread started with the first build, taking them in turn; and a second one, once builds wait while the first is at work
+// (0.10.00002), where the computer has four threads or more to give: a program's first second is mostly spent in the VM waiting for its code
+// (Frostfang's physics: a second of making, the program beside it on one core). WW_BUILDERS=n: at most n. Never destroyed (its threads
+// are let go): as the program ends (stop) they finish the builds under way and drop the rest.
 class Builder {
 public:
     void add(const std::shared_ptr<Build>& b) {
         std::lock_guard<std::mutex> hold(lock_);
         if (stopping_) return;
-        if (!started_) {
-            started_ = true;
-            std::thread([this] { work(); }).detach();
-            std::atexit([] { builder().stop(); });
-        }
         queue_.push_back(b);
+        if (threads_ == 0) std::atexit([] { builder().stop(); });
+        if (threads_ == 0 || (threads_ < most() && idle_ == 0 && queue_.size() > 1)) {
+            threads_++;
+            std::thread([this] { work(); }).detach();
+        }
         more_.notify_one();
     }
     void waitFor(const Build& b) {
@@ -8229,14 +8374,33 @@ private:
         static const bool asked = std::getenv("WW_BUILDS_IN_TURN") != nullptr;
         return asked;
     }
-    // The build to make next (under lock_): one of a function its program was in when last asked, the innermost first; where none is, the
-    // one waiting longest. Asking costs the program a safe point, so only where there is a choice. (Frostfang's first second: its contact
+    // How many threads at most.
+    static int most() {
+        static const int n = [] {
+            if (const char* const asked = std::getenv("WW_BUILDERS"); asked != nullptr) return std::max(1, std::atoi(asked));
+            return std::thread::hardware_concurrency() >= 4 ? 2 : 1;
+        }();
+        return n;
+    }
+    // Whether a build may start (under lock_): not while another of its function is under way by another
+    // thread (`mine`, this one's, made one after another), made or not yet published. Each reads and writes
+    // what the function keeps of its regions as its own.
+    using Builds = std::vector<std::shared_ptr<Build>>;
+    bool ready(const std::shared_ptr<Build>& b, const Builds& mine) const {
+        return std::none_of(current_.begin(), current_.end(), [&](const std::shared_ptr<Build>& c) { return c->f == b->f && std::find(mine.begin(), mine.end(), c) == mine.end(); });
+    }
+    bool anyReady(const Builds& mine) const {
+        return std::any_of(queue_.begin(), queue_.end(), [&](const std::shared_ptr<Build>& b) { return ready(b, mine); });
+    }
+    // The build to make next (under lock_), where there is one (anyReady): one of a function its program was in when last asked, the innermost
+    // first; where none is, the one waiting longest. Asking costs the program a safe point, so only where there is a choice. (Frostfang's first second: its contact
     // solver, two thirds of the time, waited behind a dozen functions asked for before it.)
-    std::shared_ptr<Build> next() {
-        auto pick = queue_.begin();
+    std::shared_ptr<Build> next(const Builds& mine) {
+        auto pick = std::find_if(queue_.begin(), queue_.end(), [&](const std::shared_ptr<Build>& b) { return ready(b, mine); });
         if (queue_.size() > 1 && !inTurn()) {
             int best = -1;
             for (auto it = queue_.begin(); it != queue_.end(); ++it) {
+                if (!ready(*it, mine)) continue;
                 const int in = (*it)->asker->whereIn((*it)->f);
                 if (in >= 0 && (best < 0 || in < best)) best = in, pick = it;
             }
@@ -8249,7 +8413,15 @@ private:
     void work() {
         std::unique_lock<std::mutex> hold(lock_);
         for (;;) {
-            more_.wait(hold, [&] { return !queue_.empty(); });
+            if (!anyReady({})) {  // (nothing more to make now: the memory it kept for making given back)
+                hold.unlock();
+                native::letBlocksGo();
+                hold.lock();
+            }
+            idle_++;
+            more_.wait(hold, [&] { return anyReady({}); });
+            idle_--;
+            std::vector<std::shared_ptr<Build>> mine;  // (this thread's of current_)
             std::vector<std::vector<FunctionProto::NativeRegion>> made;
             {
                 native::CodeBatch batch;
@@ -8259,10 +8431,11 @@ private:
                 // (Each taken as the one before it is made, 0.9.50408: next(). And the batch closed once it has taken kBatchTime, as none of it
                 // runs until then.)
                 const auto began = std::chrono::steady_clock::now();
-                while (!queue_.empty() && current_.size() < kBatch && !stopping_.load(std::memory_order_relaxed) &&
-                       (current_.empty() || inTurn() || std::chrono::steady_clock::now() - began < kBatchTime)) {
-                    current_.push_back(next());
-                    Build& b = *current_.back();
+                while (anyReady(mine) && mine.size() < kBatch && !stopping_.load(std::memory_order_relaxed) &&
+                       (mine.empty() || inTurn() || std::chrono::steady_clock::now() - began < kBatchTime)) {
+                    mine.push_back(next(mine));
+                    current_.push_back(mine.back());
+                    Build& b = *mine.back();
                     hold.unlock();
                     made.push_back(makeBuild(b));
                     hold.lock();
@@ -8270,21 +8443,22 @@ private:
                 hold.unlock();
             }
             if (!stopping_.load(std::memory_order_relaxed))
-                for (size_t k = 0; k < made.size(); k++) publishBuild(*current_[k], made[k]);
+                for (size_t k = 0; k < made.size(); k++) publishBuild(*mine[k], made[k]);
             hold.lock();
-            for (const auto& b : current_) {
+            for (const auto& b : mine) {
                 b->done = true;
                 b->seen.reset();
+                std::erase(current_, b);
             }
-            current_.clear();
             finished_.notify_all();
+            if (anyReady({})) more_.notify_all();  // (one may have waited for a function of these)
         }
     }
     std::mutex lock_;
     std::condition_variable more_, finished_;
     std::deque<std::shared_ptr<Build>> queue_;
-    std::vector<std::shared_ptr<Build>> current_;  // the builds under way, made in one batch
-    bool started_ = false;
+    std::vector<std::shared_ptr<Build>> current_;  // the builds under way: each thread's, made in one batch
+    int threads_ = 0, idle_ = 0;
     std::atomic<bool> stopping_{false};  // (read by the worker between builds, without the lock)
 };
 }  // namespace
@@ -8338,17 +8512,19 @@ void VM::makeRegionsFor(FunctionProto& f, uint32_t head, size_t which, std::uniq
     }
     b->seen = seenForRegions(f, base, top);
     if (b->seen != nullptr) b->seen->taken = f.nativeTaken;
+    if (b->seen != nullptr) b->seen->plain = std::find(f.nativePlain.begin(), f.nativePlain.end(), head) != f.nativePlain.end();
     // WW_TRACE_BUILDS: each build said as it is asked for (the function, its loop's head, or a
     // whole function's; how far the loop had got: 1 first, 3 made again; the core asking).
     static const bool trace = std::getenv("WW_TRACE_BUILDS") != nullptr;
     if (trace)
-        std::fprintf(stderr, "build %s %p at %u, %s %d, core %p\n", f.name.c_str(), static_cast<void*>(&f), head, which == kWholeFunction ? "whole" : "loop",
+        std::fprintf(stderr, "%.1f: build %s %p at %u, %s %d, core %p\n", sinceStart(), f.name.c_str(), static_cast<void*>(&f), head, which == kWholeFunction ? "whole" : "loop",
                      which == kWholeFunction ? 0 : static_cast<int>(f.nativeArrivals[which]), static_cast<const void*>(this));
     if (makeWay() == MakeWay::inPlace) {
         std::vector<FunctionProto::NativeRegion> made;
         {
             std::lock_guard<std::mutex> making(nativeMaking);
             native::CodeBatch batch;  // (its regions sharing pages, runnable before they are published)
+            if (which == kWholeFunction) planBegins(f);
             makeNativeRegions(f, *b->seen, head, made);
         }
         if (which == kWholeFunction) publishFunction(this, this, f, made);
@@ -8360,6 +8536,8 @@ void VM::makeRegionsFor(FunctionProto& f, uint32_t head, size_t which, std::uniq
     if (which != kWholeFunction) {
         writeRunWord(this, this, f, head, ownOf(f.run.data(), head));
         f.nativeArrivals[which] = f.nativeArrivals[which] == 3 ? 6 : 5;
+    } else {
+        f.nativeWholeAsked = true;
     }
     states.unlock();
     Builder::builder().add(b);
@@ -8381,11 +8559,14 @@ bool VM::remakeCounted(FunctionProto& f, const FunctionProto::NativeRegion& regi
     if (head == UINT32_MAX) return false;
     counted->asked = true;
     // (What it counted kept for the function's whole region, 0.9.50384: once.)
+    // (Or again, where it went back to counting, 0.10.00002: countAgain.)
+    const uint64_t round = counted->before + counted->runs[counted->at.size()];
+    if (counted->before != 0) std::erase_if(f.nativeLoopsCounted, [&](const auto& l) { return l.head == head; });
     if (std::none_of(f.nativeLoopsCounted.begin(), f.nativeLoopsCounted.end(), [&](const auto& l) { return l.head == head; })) {
         std::vector<std::pair<uint32_t, uint64_t>> ran;
         ran.reserve(counted->at.size());
-        for (size_t i = 0; i < counted->at.size(); i++) ran.emplace_back(counted->at[i], counted->runs[i]);
-        f.nativeLoopsCounted.push_back({head, counted->entries, counted->runs[counted->at.size()], std::move(ran)});
+        for (size_t i = 0; i < counted->at.size(); i++) ran.emplace_back(counted->at[i], counted->ran(i));
+        f.nativeLoopsCounted.push_back({head, counted->entries, round, std::move(ran)});
     }
     auto b = std::make_shared<Build>();
     b->asker = this;
@@ -8394,14 +8575,14 @@ bool VM::remakeCounted(FunctionProto& f, const FunctionProto::NativeRegion& regi
     b->which = 0;
     b->counted = counted;
     b->seen = seenForRegions(f, base, top);
-    b->seen->rounds = counted->runs[counted->at.size()];
+    b->seen->rounds = round;
     b->seen->taken = f.nativeTaken;
-    for (size_t i = 0; i < counted->at.size(); i++) b->seen->runs[counted->at[i]] = counted->runs[i];
+    for (size_t i = 0; i < counted->at.size(); i++) b->seen->runs[counted->at[i]] = counted->ran(i);
     static const bool trace = std::getenv("WW_TRACE_BUILDS") != nullptr;
-    if (trace) std::fprintf(stderr, "build %s %p at %u, made again from %llu times round, core %p\n", f.name.c_str(), static_cast<void*>(&f), head,
+    if (trace) std::fprintf(stderr, "%.1f: build %s %p at %u, made again from %llu times round, core %p\n", sinceStart(), f.name.c_str(), static_cast<void*>(&f), head,
                             static_cast<unsigned long long>(b->seen->rounds), static_cast<const void*>(this));
     if (trace) {  // (and what each instruction counted)
-        for (size_t i = 0; i < counted->at.size(); i++) std::fprintf(stderr, " %zu:%llu", i, static_cast<unsigned long long>(counted->runs[i]));
+        for (size_t i = 0; i < counted->at.size(); i++) std::fprintf(stderr, " %zu:%llu", i, static_cast<unsigned long long>(counted->ran(i)));
         std::fprintf(stderr, "\n");
     }
     if (makeWay() == MakeWay::inPlace) {
@@ -8969,13 +9150,27 @@ bool VM::callNativeForRegion(void* vm, const void* call, void* base) noexcept {
         // (Or one of Bytes' number readers, 0.9.50321: JadeProbe's `bytes.uint32(i)`, in a loop a parallel section's cores run. It makes no
         // object and runs no WinterWolf code, so on any core, as the VM's own call there is; where it throws, the VM's call throws again.)
         const bool bytesRead = c.bytesRead && receiver.isObjType(ObjType::Bytes);
+        // (A list's clear(), 0.10.00002: a list of no class of its own, its owner's to change.)
+        if (c.clears && receiver.isObjType(ObjType::List) && classOf(receiver) == nullptr && self.coreId_ == 0 && self.pendingEnums_ == 0 &&
+            self.pendingTypeArgs_ == nullptr && self.pendingDestination_.isNull()) {
+            try {
+                self.guardWrite(receiver.as.obj);
+            } catch (...) {
+                return false;
+            }
+            self.listClear(asList(receiver));
+            slots[c.result] = Value::null();
+            return true;
+        }
         if (!(receiver.isString() || receiver.isObjType(ObjType::List) || bytesRead) || (self.coreId_ != 0 && !bytesRead) || self.pendingEnums_ != 0 ||
             self.pendingTypeArgs_ != nullptr || !self.pendingDestination_.isNull())
             return false;
         // (A list's few, 0.9.50297: sort, sorted, reverse, reversed, contains, indexOf, lastIndexOf, which the region alone calls so: every
         // item a string, a number, a bool, a character or null, so that no compareTo or equals of WinterWolf's runs. Sorting moves items
         // only once it has compared them, and none of these throws on such items: done once.)
-        if (receiver.isObjType(ObjType::List)) {
+        // (Nor clear or removeLast, which look at no item: any list's.)
+        if (c.shortens && !receiver.isObjType(ObjType::List)) return false;
+        if (receiver.isObjType(ObjType::List) && !c.shortens) {
             const ObjList* const list = asList(receiver);
             const ListStore store = list->store();
             if (store == ListStore::Values) {
@@ -9097,6 +9292,7 @@ bool VM::tryEndForRegion(void* vm, const void* base) {
 uint64_t VM::fieldSeenForRegion(void* vm, const void* object, const void* name, void* cache) {
     const ObjString* const n = static_cast<const ObjString*>(name);
     const ObjInstance* const instance = static_cast<const ObjInstance*>(static_cast<const Obj*>(object));
+    native::seenAnother(cache, static_cast<std::atomic<uint64_t>*>(cache)->load(std::memory_order_relaxed), instance->shape);
     FieldWord& kept = static_cast<VM*>(vm)->fieldWord(false, instance->shape, n);
     if (kept.name == n && kept.shape == instance->shape && kept.hash == n->hash()) {
         static_cast<std::atomic<uint64_t>*>(cache)->store(kept.word, std::memory_order_relaxed);
@@ -9324,7 +9520,7 @@ void wakeBodyWaiters(VM* by, const VM* asker, FunctionProto& f) {
         static const bool wakeRefused = native::onUnlessZero("WW_WAKE_REFUSED");
         const bool refusedAgain = wakeRefused && !again && !revive && fp->nativeCallHead != UINT32_MAX && fp->nativeCalls == UINT32_MAX &&
                                   fp->nativeCallDropped == 0 && fp->nativeRefusedWakes < 4 && &f != fp &&
-                                  std::atomic_ref<void*>(fp->nativeCallCode).load(std::memory_order_acquire) == nullptr && fp->nativeBody == nullptr;
+                                  std::atomic_ref<void*>(fp->nativeCalled->code).load(std::memory_order_acquire) == nullptr && fp->nativeBody == nullptr;
         if (traceCalls)
             std::fprintf(stderr, "body of %s described: %s %s (made again before %d, calls %u, dropped %u)\n", f.name.c_str(), fp->name.c_str(),
                          again ? "made again" : revive ? "made again once more" : refusedAgain ? "made again, refused before" : "not made again",
@@ -9335,7 +9531,7 @@ void wakeBodyWaiters(VM* by, const VM* asker, FunctionProto& f) {
             fp->nativeDropRemade = 2;
             fp->nativeCallDropped = 0;
             fp->nativeCallsLeft = 0;
-            fp->nativeCallsMade = 0;
+            fp->nativeCalled->made = 0;
         }
         fp->nativeCallsAgain = true;
         fp->nativeCalls = kNativeCallsFirst;
@@ -9498,7 +9694,7 @@ int64_t VM::runRegions(const FunctionProto& f, const FunctionProto::NativeRegion
     }
     // (A callee's return marked in its way out, part 6, and a call's miss as another class's, part 7.3: the SSA tier's
     // marks alone, the first tier's code has none.)
-    const int64_t marked = (int64_t{1} << native::kOutReturns) | (int64_t{1} << native::kOutClassMiss);
+    const int64_t marked = (int64_t{1} << native::kOutReturns) | (int64_t{1} << native::kOutClassMiss) | (int64_t{1} << native::kOutAgain);
     if ((out & ~marked) != (first & ~marked)) {
         wrong = "the first tier left at " + std::to_string(static_cast<uint32_t>(first)) + " top " + std::to_string((static_cast<uint64_t>(first) >> 32) & 0xFFFF) +
                 ", the SSA tier at " + std::to_string(static_cast<uint32_t>(out)) + " top " + std::to_string((static_cast<uint64_t>(out) >> 32) & 0xFFFF);
@@ -9557,6 +9753,89 @@ static bool callAsBefore() {
     static const bool asBefore = std::getenv("WW_LEFT_CALL_AS_BEFORE") != nullptr;
     return asBefore;
 }
+const FunctionProto* VM::calledAt(const FunctionProto& f, const uint8_t* ip, const Value* base, const Value* sp, Op& op) {
+    const uint8_t* at = ip + kThreaded;
+    // (Past what a region leaves out before a call, where it left, 0.9.50277: Component.sizes's WITH_DESTINATION_AT before
+    // `content.sizes()`, its leavings while Label.sizes had no code yet counted, and it was dropped as a callee.
+    // WW_LEFT_PREFIX_AS_BEFORE=1: not.)
+    static const bool prefixAsBefore = std::getenv("WW_LEFT_PREFIX_AS_BEFORE") != nullptr;
+    for (int k = 0; k < 2 && !prefixAsBefore; k++) {
+        const Op prefix = opAt(at);
+        if (prefix != Op::WithDestinationAt && prefix != Op::WithRefResult && prefix != Op::WithPlace && prefix != Op::WithFrameDestination) break;
+        const char* name = nullptr;
+        at += runSize(f.run, static_cast<size_t>(at - f.run.data()), name) + kThreaded;
+    }
+    op = opAt(at);
+    const uint8_t* const o = at + kOpBytes;
+    const FunctionProto* callee = nullptr;
+    if (op == Op::RCall && base[o[1]].isObjType(ObjType::Closure)) {
+        callee = asClosure(base[o[1]])->proto;
+    } else if (op == Op::Call && !callAsBefore() && sp - o[0] - 1 >= base && sp[-o[0] - 1].isObjType(ObjType::Closure)) {
+        // (CALL argc: the callee below its arguments on the stack. 2026-12-06: toww's ArithRegOp.execute, left at its
+        // CALL of performArith before performArith had code, was dropped as a callee; executeOp's call of it through
+        // a table then missed on every ArithRegOp, and executeOp's SSA region was dropped. WW_LEFT_CALL_AS_BEFORE=1:
+        // as before, not looked at.)
+        callee = asClosure(sp[-o[0] - 1])->proto;
+    } else if ((op == Op::Invoke || op == Op::InvokeOwn) && !invokeLeftAsBefore() && sp - o[2] - 1 >= base) {
+        // (INVOKE name argc: the receiver below its arguments; a class's static (GridPane.distribute, called through its
+        // class) or an object's method. 0.9.50277: GridPane.distributeDeficit, left at its call of distribute while that had no
+        // code yet, was dropped as a callee, and GridPane.tracks then missed at its calls of it. WW_LEFT_INVOKE_AS_BEFORE=1.)
+        const Value& receiver = sp[-o[2] - 1];
+        const uint16_t name = static_cast<uint16_t>(o[0] | (o[1] << 8));
+        const ObjString* const key = name < f.constants.size() && f.constants[name].isObjType(ObjType::String) ? asString(f.constants[name]) : nullptr;
+        const Value* method = nullptr;
+        if (key != nullptr && receiver.isObjType(ObjType::Class)) method = asClass(receiver)->statics.find(key);
+        else if (key != nullptr && receiver.isObjType(ObjType::Instance)) method = asInstance(receiver)->cls->methods.find(key);
+        if (method != nullptr && method->isObjType(ObjType::Closure)) callee = asClosure(*method)->proto;
+    } else if (op == Op::RInvoke && base[o[1]].isObjType(ObjType::Instance)) {
+        const ObjClass* const cls = asInstance(base[o[1]])->cls;
+        const uint16_t name = static_cast<uint16_t>(o[10] | (o[11] << 8)), cache = static_cast<uint16_t>(o[12] | (o[13] << 8));
+        const Value* method = name < f.constants.size() && f.constants[name].isObjType(ObjType::String)
+                                  ? cls->methods.find(asString(f.constants[name]))
+                                  : nullptr;
+        if (method != nullptr && method->isObjType(ObjType::Closure)) {
+            callee = asClosure(*method)->proto;
+        } else if (f.caches != nullptr && cache < f.cacheCount && cls->callId != 0) {
+            const uint64_t word = f.caches[cache].load(std::memory_order_relaxed);  // (an extension function the place holds)
+            if ((word >> 48) == (0x8000u | cls->callId) && (word & 0xFFFFFFFFFFFFull) != 0)
+                callee = reinterpret_cast<const ObjClosure*>(word & 0xFFFFFFFFFFFFull)->proto;
+        }
+    }
+    return callee;
+}
+// `f`'s whole region left at a call of `callee`, which has code native code could go into: made before that was, it is out of date, and is made
+// again at its next return, from the frame there, its code kept meanwhile, and its leavings so far no fault of its own (0.10.00002). True where it
+// is, or will be once it has left so `most` times. Six times at most: a call may be the VM's for another reason. Frostfang's World2D.step, solve
+// and keep, Sweep2D.run and Touch2D.write each left at calls of functions made after them, were made again once, too early, and were then
+// dropped, or not, as the builder's thread came to them: a step of its physics went to the VM and back 8 to 15 times. WW_OUT_OF_DATE_KEPT=1: as before.
+bool VM::outOfDate(FunctionProto& f, const FunctionProto* callee, int most) {
+    static const bool kept = std::getenv("WW_OUT_OF_DATE_KEPT") != nullptr;
+    if (kept || coreId_ != 0 || f.nativeOutOfDate >= 6 || f.nativeCallHead == UINT32_MAX || callee == nullptr || callee == &f || !callee->nativeCallable ||
+        callee->nativeCallDropped != 0 || std::atomic_ref<void* const>(callee->nativeCalled->code).load(std::memory_order_acquire) == nullptr)
+        return false;
+    if (f.nativeCalls != UINT32_MAX || f.nativeWholeAsked) return true;  // (being made)
+    // (Only where the callee's code came after `f` was planned, 0.10.00002: a call left to the VM for another reason was left again each time, and
+    // most functions were made again six times for nothing: a Lykos script's start 1240 regions made for 840, and with the code made at once 2.7 s
+    // for 1.4. WW_OUT_OF_DATE_ANY=1: not asked, as before.)
+    static const bool any = std::getenv("WW_OUT_OF_DATE_ANY") != nullptr;
+    if (!any && std::atomic_ref<uint32_t>(const_cast<FunctionProto*>(callee)->nativeCodeSince).load(std::memory_order_relaxed) <=
+                    std::atomic_ref<uint32_t>(f.nativePlannedAt).load(std::memory_order_relaxed))
+        return false;
+    if (++f.nativeOldLeft < most) return true;
+    std::lock_guard<std::mutex> states(nativeStates);
+    if (f.nativeCalls != UINT32_MAX || f.nativeWholeAsked) return true;
+    f.nativeOldLeft = 0;
+    f.nativeOutOfDate++;
+    f.nativeCallDropped = 0;
+    f.nativeCallsLeft = 0;
+    f.nativeCalled->made = 0;
+    f.nativeCalls = kNativeCallsFirst;
+    const TailFn back = TailTable::nativeReturnEntry();
+    for (uint32_t at : f.nativeReturns) writeRunWord(this, this, f, at, back);
+    static const bool traced = std::getenv("WW_TRACE_CALLS") != nullptr;
+    if (traced) std::fprintf(stderr, "out of date: %s, left at a call of %s, made again at its next return (%d)\n", f.name.c_str(), callee->name.c_str(), f.nativeOutOfDate);
+    return true;
+}
 void VM::pushLeftFrames(CallFrame*& frame, Value*& base, const uint8_t*& code, const Value*& consts, std::atomic<uint64_t>*& caches, const uint8_t*& ip,
                         Value*& sp) {
     frame->ip = ip;
@@ -9568,6 +9847,7 @@ void VM::pushLeftFrames(CallFrame*& frame, Value*& base, const uint8_t*& code, c
                      count > 0 ? static_cast<const ObjClosure*>(left[0].closure)->proto->name.c_str() : "-",
                      count > 0 ? static_cast<unsigned>(left[0].out & 0xFFFFFFFFu) : 0u);
     Value* caller = base;
+    const FunctionProto::NativeLink* linked = nullptr;  // the region the innermost had gone on into (step link), where it had
     for (uint64_t k = count; k-- > 0;) {
         ObjClosure* const closure = static_cast<ObjClosure*>(const_cast<void*>(left[k].closure));
         const uint64_t out = left[k].out;
@@ -9587,6 +9867,7 @@ void VM::pushLeftFrames(CallFrame*& frame, Value*& base, const uint8_t*& code, c
             for (uint64_t t = 0; t < open; t++) tries[t] = c->tryAt[t];
             if (c->dest != nullptr) destination = *static_cast<const Value*>(c->dest);
             placesAt = c->places;
+            if (k == 0) linked = linkOf(*closure->proto, c->linked);
         }
         std::memmove(static_cast<void*>(at), left[k].base, ((out >> 32) & 0xFFFF) * sizeof(Value));
         CallFrame& next = frames_[static_cast<size_t>(frameCount_++)];
@@ -9617,72 +9898,62 @@ void VM::pushLeftFrames(CallFrame*& frame, Value*& base, const uint8_t*& code, c
     sp = base + ((in.out >> 32) & 0xFFFF);
     // (Left from a body put in place, emitter plan part 7: its code the caller's region's, which counts it.)
     if (((in.out >> native::kOutInlined) & 1) != 0) return;
-    if (((in.out >> 48) & 1) != 0 && proto->nativeCallMisses != nullptr && ++*proto->nativeCallMisses >= kNativeMissLimit) {
-        proto->nativeCallCode = nullptr;
+    // (Missed in a region it had gone on into: that one's, 0.10.00002. The last it may have not counted here, but out to the VM there from
+    // now on, which finds it so and does what is to be done.)
+    if (((in.out >> 48) & 1) != 0 && linked != nullptr) {
+        if (*linked->rest()->misses + 1 < kNativeMissLimit) {
+            ++*linked->rest()->misses;
+        } else {
+            std::lock_guard<std::mutex> hold(nativeLinksLock);
+            for (const auto& cell : proto->nativeLinkCells)
+                if (cell->to.load(std::memory_order_relaxed) == linked) cell->set(nullptr);
+        }
+    } else if (((in.out >> 48) & 1) != 0 && proto->nativeCallMisses != nullptr && ++*proto->nativeCallMisses >= kNativeMissLimit) {
+        proto->nativeCalled->code = nullptr;
         proto->nativeCallDropped = 1;
         if (std::getenv("WW_TRACE_CALLS") != nullptr) std::fprintf(stderr, "  dropped as a callee: %s, its misses at the limit\n", proto->name.c_str());
     }
-    // (Not where it left at a call of a function native code may call that has no code of its own yet: made from the VM's
-    // calls, which this leaving makes, after its first 64. Callers' regions are made before their callees', 2026-12-04:
+    // (Gone on into a region that counts, which has asked to be made again: made again, as nativeEnter would have it, and no fault of the
+    // function's, 0.10.00002. Never seen before that: Frostfang's World2D.sinking went on counting for good, and was dropped.)
+    if (uint64_t* const asks = linked != nullptr ? linked->rest()->asks : nullptr; asks != nullptr && *asks == 2) {
+        *asks = 1;
+        if (const auto* const now = proto->regionsNow.load(std::memory_order_acquire))
+            for (const FunctionProto::NativeRegion& r : *now)
+                if (r.counts != nullptr && r.first && &r.counts->runs[r.counts->at.size() + 1] == asks) {
+                    const FunctionProto::NativeRegion region = r;
+                    if (!region.counts->asked) remakeCounted(*proto, region, base, sp);
+                    break;
+                }
+        return;
+    }
+    // (Not where it left at a call of a function native code may call that has no code of its own yet, 0.10.00002 nor while that is being
+    // made: made from the VM's calls, which this leaving makes, after its first 64. Callers' regions are made before their callees', 2026-12-04:
     // toww's IncDecRegOp.execute, EFlags.updateZSP and EFlags.current, each dropped after 65 leavings as their callees'
     // code was being made.)
     {
-        const uint8_t* at = ip + kThreaded;
-        // (Past what a region leaves out before a call, where it left, 0.9.50277: Component.sizes's WITH_DESTINATION_AT before
-        // `content.sizes()`, its leavings while Label.sizes had no code yet counted, and it was dropped as a callee.
-        // WW_LEFT_PREFIX_AS_BEFORE=1: not.)
-        static const bool prefixAsBefore = std::getenv("WW_LEFT_PREFIX_AS_BEFORE") != nullptr;
-        for (int k = 0; k < 2 && !prefixAsBefore; k++) {
-            const Op prefix = opAt(at);
-            if (prefix != Op::WithDestinationAt && prefix != Op::WithRefResult && prefix != Op::WithPlace && prefix != Op::WithFrameDestination) break;
-            const char* name = nullptr;
-            at += runSize(proto->run, static_cast<size_t>(at - proto->run.data()), name) + kThreaded;
-        }
-        const Op op = opAt(at);
-        const uint8_t* const o = at + kOpBytes;
-        const FunctionProto* callee = nullptr;
-        if (op == Op::RCall && base[o[1]].isObjType(ObjType::Closure)) {
-            callee = asClosure(base[o[1]])->proto;
-        } else if (op == Op::Call && !callAsBefore() && sp - o[0] - 1 >= base && sp[-o[0] - 1].isObjType(ObjType::Closure)) {
-            // (CALL argc: the callee below its arguments on the stack. 2026-12-06: toww's ArithRegOp.execute, left at its
-            // CALL of performArith before performArith had code, was dropped as a callee; executeOp's call of it through
-            // a table then missed on every ArithRegOp, and executeOp's SSA region was dropped. WW_LEFT_CALL_AS_BEFORE=1:
-            // as before, not looked at.)
-            callee = asClosure(sp[-o[0] - 1])->proto;
-        } else if ((op == Op::Invoke || op == Op::InvokeOwn) && !invokeLeftAsBefore() && sp - o[2] - 1 >= base) {
-            // (INVOKE name argc: the receiver below its arguments; a class's static (GridPane.distribute, called through its
-            // class) or an object's method. 0.9.50277: GridPane.distributeDeficit, left at its call of distribute while that had no
-            // code yet, was dropped as a callee, and GridPane.tracks then missed at its calls of it. WW_LEFT_INVOKE_AS_BEFORE=1.)
-            const Value& receiver = sp[-o[2] - 1];
-            const uint16_t name = static_cast<uint16_t>(o[0] | (o[1] << 8));
-            const ObjString* const key = name < proto->constants.size() && proto->constants[name].isObjType(ObjType::String) ? asString(proto->constants[name]) : nullptr;
-            const Value* method = nullptr;
-            if (key != nullptr && receiver.isObjType(ObjType::Class)) method = asClass(receiver)->statics.find(key);
-            else if (key != nullptr && receiver.isObjType(ObjType::Instance)) method = asInstance(receiver)->cls->methods.find(key);
-            if (method != nullptr && method->isObjType(ObjType::Closure)) callee = asClosure(*method)->proto;
-        } else if (op == Op::RInvoke && base[o[1]].isObjType(ObjType::Instance)) {
-            const ObjClass* const cls = asInstance(base[o[1]])->cls;
-            const uint16_t name = static_cast<uint16_t>(o[10] | (o[11] << 8)), cache = static_cast<uint16_t>(o[12] | (o[13] << 8));
-            const Value* method = name < proto->constants.size() && proto->constants[name].isObjType(ObjType::String)
-                                      ? cls->methods.find(asString(proto->constants[name]))
-                                      : nullptr;
-            if (method != nullptr && method->isObjType(ObjType::Closure)) {
-                callee = asClosure(*method)->proto;
-            } else if (caches != nullptr && cache < proto->cacheCount && cls->callId != 0) {
-                const uint64_t word = caches[cache].load(std::memory_order_relaxed);  // (an extension function the place holds)
-                if ((word >> 48) == (0x8000u | cls->callId) && (word & 0xFFFFFFFFFFFFull) != 0)
-                    callee = reinterpret_cast<const ObjClosure*>(word & 0xFFFFFFFFFFFFull)->proto;
-            }
-        }
+        Op op = Op::Return;
+        const FunctionProto* const callee = calledAt(*proto, ip, base, sp, op);
         if (traced)
             std::fprintf(stderr, "  at %s: callee %s callable %d dropped %d calls %u code %d\n", opName(op), callee != nullptr ? callee->name.c_str() : "-",
                          callee != nullptr && callee->nativeCallable ? 1 : 0, callee != nullptr ? callee->nativeCallDropped : 0,
-                         callee != nullptr ? callee->nativeCalls : 0, callee != nullptr && callee->nativeCallCode != nullptr ? 1 : 0);
+                         callee != nullptr ? callee->nativeCalls : 0, callee != nullptr && callee->nativeCalled->code != nullptr ? 1 : 0);
         // (Its calls still counted for its region, nativeCalls: not yet made, nor refused, which would leave it so for good.)
-        if (callee != nullptr && callee->nativeCallable && callee->nativeCallDropped == 0 && callee->nativeCalls != UINT32_MAX &&
-            std::atomic_ref<void* const>(callee->nativeCallCode).load(std::memory_order_acquire) == nullptr)
+        // (Asked for and in the builder's hands, 0.10.00002: Frostfang's World2D.refitAll, made again and dropped as BoxTree.moveAll was
+        // being made, then its caller for it, up to World2D.step, whose calls were the VM's from then on. WW_ASKED_COUNTED=1: counted.)
+        static const bool askedCounted = std::getenv("WW_ASKED_COUNTED") != nullptr;
+        if (callee != nullptr && callee->nativeCallable && callee->nativeCallDropped == 0 &&
+            (callee->nativeCalls != UINT32_MAX || (callee->nativeWholeAsked && !askedCounted)) &&
+            std::atomic_ref<void* const>(callee->nativeCalled->code).load(std::memory_order_acquire) == nullptr)
             return;
+        if (((in.out >> 48) & 1) == 0 && outOfDate(*proto, callee, 16)) return;
     }
+    // (Nor where it left at a loop whose region is still to be made (0.10.00002): once made, gone on into from there, step link.)
+    if (nativeLinksOn() && ((in.out >> 48) & 1) == 0)
+        for (size_t k = 0; k < proto->nativeHeads.size(); k++)
+            if (proto->nativeHeads[k] == static_cast<uint32_t>(in.out)) {
+                if (proto->nativeArrivals[k] != 2 && proto->nativeArrivals[k] != 4) return;
+                break;
+            }
     // (Counted by core 0 alone, as native code counts the calls it makes there alone: 2026-12-07, a parallel stream's forEach,
     // its every core's call of `step` counted in one word, which they took from each other at each call, four times slower.)
     static const bool allCores = std::getenv("WW_COUNT_ALL_CORES") != nullptr;
@@ -9693,18 +9964,25 @@ void VM::pushLeftFrames(CallFrame*& frame, Value*& base, const uint8_t*& code, c
     // was dropped, and its callers minSize, prefSize and maxSize left at it from then on; one in four, 13% faster, the rest of
     // bench/*.ww as before. WW_LEFT_RATIO=n: one in n; 8 as before.)
     static const uint64_t leftRatio = std::getenv("WW_LEFT_RATIO") != nullptr ? std::max<uint64_t>(1, std::strtoull(std::getenv("WW_LEFT_RATIO"), nullptr, 10)) : 4;
-    if (++proto->nativeCallsLeft > 64 && proto->nativeCallsLeft * leftRatio > proto->nativeCallsMade) {
+    if (++proto->nativeCallsLeft > (uint64_t{64} << 2 * proto->nativeLoopRemade) && proto->nativeCallsLeft * leftRatio > proto->nativeCalled->made) {
         // The first time, not dropped: its whole region made again at its next return, from the counts as they are now, the
         // VM going on in this frame meanwhile (2026-12-04: made early, from counts that saw some of its ways seldom taken,
         // toww's IncDecRegOp.execute and EFlags.updateZSP left on them and were dropped; made again, they are not).
-        if (proto->nativeDropRemade == 0 && proto->nativeCallHead != UINT32_MAX) {
+        // (And again where it left at a loop of its own, 0.10.00002: made before that loop had counted, twice as it may be, it was dropped for good and its
+        // callers with it, in one run of a few; the physics' BoxTree.refit, and by it all of the tree. Each time after four times as many
+        // leavings. WW_LOOP_LEFT_DROPS=1: dropped, as before.)
+        static const bool loopDrops = std::getenv("WW_LOOP_LEFT_DROPS") != nullptr;
+        const bool atLoop = !loopDrops && proto->nativeLoopRemade < 3 && ((in.out >> 48) & 1) == 0 &&
+                            std::find(proto->nativeHeads.begin(), proto->nativeHeads.end(), static_cast<uint32_t>(in.out)) != proto->nativeHeads.end();
+        if ((proto->nativeDropRemade == 0 || atLoop) && proto->nativeCallHead != UINT32_MAX) {
             std::lock_guard<std::mutex> states(nativeStates);
-            if (proto->nativeDropRemade == 0 && proto->nativeCalls == UINT32_MAX) {
-                proto->nativeDropRemade = 1;
+            if ((proto->nativeDropRemade == 0 || atLoop) && proto->nativeCalls == UINT32_MAX) {
+                if (proto->nativeDropRemade == 0) proto->nativeDropRemade = 1;
+                else proto->nativeLoopRemade++;
                 proto->nativeCallsAgain = true;
                 proto->nativeCalls = kNativeCallsFirst;
                 proto->nativeCallsLeft = 0;
-                proto->nativeCallsMade = 0;
+                proto->nativeCalled->made = 0;
                 const TailFn back = TailTable::nativeReturnEntry();
                 for (uint32_t at : proto->nativeReturns) writeRunWord(this, this, *proto, at, back);
                 if (const auto* regions = proto->regionsNow.load(std::memory_order_acquire)) {
@@ -9714,15 +9992,15 @@ void VM::pushLeftFrames(CallFrame*& frame, Value*& base, const uint8_t*& code, c
                     for (const FunctionProto::NativeRegion& r : *regions)
                         if (misses != nullptr && r.misses == misses) writeRunWord(this, this, *proto, r.head, ownOf(code, r.head));
                 }
-                std::atomic_ref<void*>(proto->nativeCallCode).store(nullptr, std::memory_order_release);
+                std::atomic_ref<void*>(proto->nativeCalled->code).store(nullptr, std::memory_order_release);
                 if (traced) std::fprintf(stderr, "  left too often: %s made again at its next return\n", proto->name.c_str());
                 return;
             }
         }
-        proto->nativeCallCode = nullptr;
+        proto->nativeCalled->code = nullptr;
         proto->nativeCallDropped = 1;
         if (traced) std::fprintf(stderr, "  dropped as a callee: %s, left too often again (%llu left, %llu made)\n", proto->name.c_str(),
-                                 static_cast<unsigned long long>(proto->nativeCallsLeft), static_cast<unsigned long long>(proto->nativeCallsMade));
+                                 static_cast<unsigned long long>(proto->nativeCallsLeft), static_cast<unsigned long long>(proto->nativeCalled->made));
     }
 }
 
@@ -9736,7 +10014,8 @@ void VM::pushLeftFrames(CallFrame*& frame, Value*& base, const uint8_t*& code, c
     static const std::string callExits = std::getenv("WW_TRACE_CALL_EXITS") == nullptr ? "" : std::getenv("WW_TRACE_CALL_EXITS");
     if (callExits.empty() || callExits != f.name + ":" + std::to_string(static_cast<uint32_t>(out))) return;
     static long seen = 0;
-    if (seen < 5 || seen % 500000 == 0) {
+    static const long every = std::getenv("WW_TRACE_CALL_EVERY") == nullptr ? 500000 : std::max(std::atol(std::getenv("WW_TRACE_CALL_EVERY")), 1L);  // (then each so many)
+    if (seen < 5 || seen % every == 0) {
         const uint8_t* const o = code + static_cast<uint32_t>(out) + kThreaded + kOpBytes;
         const Value& receiver = base[o[1]];
         std::string what = "not an instance";
@@ -9751,7 +10030,7 @@ void VM::pushLeftFrames(CallFrame*& frame, Value*& base, const uint8_t*& code, c
                 const FunctionProto& p = *asClosure(*method)->proto;
                 std::snprintf(text, sizeof text, "%s (call id %u), core %u (this VM's %u), %s: code %p, callable %d, dropped %u, arity %d, argc %u, frames %d",
                               instance->cls->name->utf8().c_str(), static_cast<unsigned>(instance->cls->callId), static_cast<unsigned>(instance->core),
-                              static_cast<unsigned>(coreId_), p.name.c_str(), std::atomic_ref<void*>(const_cast<FunctionProto&>(p).nativeCallCode).load(),
+                              static_cast<unsigned>(coreId_), p.name.c_str(), std::atomic_ref<void*>(const_cast<FunctionProto&>(p).nativeCalled->code).load(),
                               p.nativeCallable ? 1 : 0, static_cast<unsigned>(p.nativeCallDropped), p.arity, static_cast<unsigned>(o[4]), frameCount_);
             } else {
                 std::snprintf(text, sizeof text, "%s, core %u: no such method", instance->cls->name->utf8().c_str(), static_cast<unsigned>(instance->core));
@@ -9766,6 +10045,18 @@ void VM::pushLeftFrames(CallFrame*& frame, Value*& base, const uint8_t*& code, c
 }
 
 namespace {
+[[gnu::noinline, gnu::cold]] void traceUnlinked(const FunctionProto& f, uint32_t at, uint32_t next, const FunctionProto::NativeRegion& from, const FunctionProto::NativeRegion& to) {
+    const FunctionProto::NativeLinkCell* cell = nullptr;
+    for (size_t k = 0; k < f.nativeLinkCells.size(); k++)
+        if (f.nativeLinkAts[k] == next) cell = f.nativeLinkCells[k].get();
+    const FunctionProto::NativeLink* const link = cell != nullptr ? cell->to.load() : nullptr;
+    std::fprintf(stderr, "unlinked %s: from %u (ssa %d, counts %d) to %u (ssa %d, counts %d, first %d, looks %d): cell %d, link %d, its code the same %d, entries %lld of %lld, asks %lld\n",
+                 f.name.c_str(), at, from.ssa ? 1 : 0, from.counts != nullptr ? 1 : 0, next, to.ssa ? 1 : 0, to.counts != nullptr ? 1 : 0, to.first ? 1 : 0, to.looks ? 1 : 0,
+                 cell != nullptr ? 1 : 0, link != nullptr ? 1 : 0, link != nullptr && link->code == to.code ? 1 : 0,
+                 link != nullptr && link->rest()->entries != nullptr ? static_cast<long long>(*link->rest()->entries) : -1,
+                 link != nullptr && link->rest()->entriesNext != nullptr ? static_cast<long long>(*link->rest()->entriesNext) : -1,
+                 link != nullptr && link->rest()->asks != nullptr ? static_cast<long long>(*link->rest()->asks) : -1);
+}
 void traceMiss(const FunctionProto& f, uint32_t at, const Value* base, const Value* top) {
     const uint8_t* const code = f.run.data() + at + kThreaded;
     const uint8_t* const o = code + kOpBytes;
@@ -9804,6 +10095,7 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
     // Inside native code from before the regions are looked up till the VM goes on: code retired
     // meanwhile is kept till this VM is out (native/code.cpp).
     codeReader_.enter();
+    bool leftUnder = false;  // left in a function it had called
     const FunctionProto::RegionList* regions = frame->closure->proto->regionsNow.load(std::memory_order_acquire);
     if (regions != nullptr) region = regions->find(head, kNativeMissLimit);  // (past its limit: its ways in are to be the VM's again)
     // The region's context is laid in the frame past the function's own slots (nativeContextSlot,
@@ -9829,8 +10121,15 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
                     if (counted->runs[i] != 0) return true;
                 return false;
             };
-            if (++counted->entries % native::layout::kCountedRounds == 0 && rounds[0] < counted->entries && rounds[1] == 0 && !counted->asked && countedMore()) {
-                rounds[0] = counted->entries;
+            bool due = ++counted->entries >= counted->entriesNext;
+            if (due) counted->entriesNext = counted->entries + native::layout::kCountedRounds;
+            if (due && rounds[1] == 0 && !counted->asked && countsOn(*counted)) due = false;
+            // (Whatever it went round, 0.10.00002: the loops in it count too (loopbackn), and its own end, which asks, may never be come to.
+            // Frostfang's Sweep2D.cores, a loop left in its first round after a loop of eight in it, counted on for good. WW_ROUNDS_ALONE=1: as
+            // before, not where it went round as often as it was gone into.)
+            static const bool roundsAlone = std::getenv("WW_ROUNDS_ALONE") != nullptr;
+            if (due && (rounds[0] < counted->entries || !roundsAlone) && rounds[1] == 0 && !counted->asked && countedMore()) {
+                rounds[0] = std::max(rounds[0], counted->entries);
                 rounds[1] = 1;  // (asked once: not again till it is made again, or that dropped)
                 if (remakeCounted(*const_cast<FunctionProto*>(frame->closure->proto), *region, base, sp)) {
                     regions = frame->closure->proto->regionsNow.load(std::memory_order_acquire);
@@ -9870,6 +10169,7 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
         native::RegionContext& context = native::contextAt(base, contextSlot);
         context.attention = reinterpret_cast<const volatile uint8_t*>(&attention_);
         context.core = coreId_;
+        context.ownList = static_cast<uint64_t>(ObjType::List) | static_cast<uint64_t>(coreId_) << 8;
         context.band = bandObject_;
         context.globals = globals_.data();
         context.upvalues = frame->closure->upvalues.data();
@@ -9934,6 +10234,7 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
         context.tries = 0;
         context.placesNext = nullptr;  // (found where a call needs it: plcnext)
         context.placesEnd = nullptr;
+        context.linked = 0;
         // Where its result is to be made, for mkdest and the callees it passes it on to (RegionContext::dest, 2026-12-08;
         // WW_DEST_VM=1: none, mkdest asks the VM at each value as before, and callees make theirs in a box).
         static const bool destVm = std::getenv("WW_DEST_VM") != nullptr;
@@ -9948,9 +10249,14 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
         if ((frame->closure->proto->typeArgs & kHasPlaces) != 0 && context_->places != nullptr && (framePlacesEnd(frame - frames_) & ~PlaceArena::kNone) != 0)
             if (ObjPlace* const first = placeOf(frame, 0)) context.places = reinterpret_cast<uint8_t*>(first);
         if (region->looks) {
-            if (region->first) {
-                std::memset(context.lists, 0, sizeof context.lists);
-                std::memset(context.held, 0, sizeof context.held);
+            // (Its lists' words and held fields as they are: each look, found or not, writes all of its own before anything reads them
+            // (steps.cpp's lookAt, lookv, lookAtItems, lookAtField), and only a region's first way in or one that looks again reads any.
+            // Till 0.10.00002 set to nothing first, a kilobyte each time a loop's region was gone into. WW_CONTEXT_JUNK=1: filled with
+            // what would show, for tests.)
+            static const bool junk = std::getenv("WW_CONTEXT_JUNK") != nullptr;
+            if (region->first && junk) {
+                std::memset(context.lists, 0x5D, sizeof context.lists);
+                std::memset(context.held, 0x5D, sizeof context.held);
             }
             std::memset(context.heldAt, 0, sizeof context.heldAt);
         }
@@ -9959,6 +10265,21 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
         where_.store(static_cast<uint8_t>(Where::Native), std::memory_order_relaxed);
         const int64_t out = runRegions(*frame->closure->proto, *region, *regions, at, base, contextSlot);
         where_.store(whereWas, std::memory_order_relaxed);
+        // Gone on from it into another of the function's, no VM between (step link, 0.10.00002): that one is what it left, its misses and
+        // counts that one's, and the regions as they are now.
+        bool linkGone = false;
+        if (const uint64_t link = context.linked; link != 0) {
+            const void* const into = FunctionProto::NativeLink::codeOf(link);  // (its code still held, so no other's)
+            regions = frame->closure->proto->regionsNow.load(std::memory_order_acquire);
+            linkGone = true;
+            for (const FunctionProto::NativeRegion& r : *regions)
+                if (r.code == into) {
+                    region = &r;
+                    at = r.head;
+                    linkGone = false;
+                    break;
+                }
+        }
         // A table call that met a class with no place of its own (RegionShared::tableMissed): given one, the code still held.
         if (tableMissed_[0] != 0) [[unlikely]] {
             if (fillNativeCallTable != nullptr) fillNativeCallTable(reinterpret_cast<const void*>(tableMissed_[0]), static_cast<uint16_t>(tableMissed_[1]));
@@ -10002,10 +10323,13 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
         // them pushed, and the VM goes on in the innermost, where it left.
         if (((static_cast<uint64_t>(out) >> native::kOutLeft) & 1) != 0) {
             // (A body put in place that missed, emitter plan part 7: the region's miss, as a guess of its own.)
-            if (((static_cast<uint64_t>(out) >> 48) & 1) != 0) ++*region->misses;
+            if (((static_cast<uint64_t>(out) >> 48) & 1) != 0 && !linkGone) ++*region->misses;
             pushLeftFrames(frame, base, code, consts, caches, ip, sp);
+            leftUnder = true;
             break;
         }
+        // (No longer among the function's, taken away as it ran: nothing to count.)
+        if (linkGone) break;
         // A quick way that could not: past a limit, the region's ways in are the VM's own
         // instructions again (as writeRunWord writes them).
         const bool missed = ((static_cast<uint64_t>(out) >> 48) & 1) != 0;
@@ -10047,7 +10371,12 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
             const uint32_t place = static_cast<uint32_t>(out);
             if (taken.size() < 256 && std::find(taken.begin(), taken.end(), place) == taken.end()) taken.push_back(place);
         }
-        if (missed && ++*region->misses == kNativeMissLimit && (!behind() || classesAgain())) {
+        const bool atLimit = missed && ++*region->misses == kNativeMissLimit;
+        if (atLimit) {
+            std::lock_guard<std::mutex> states(nativeStates);
+            setLinks(*const_cast<FunctionProto*>(frame->closure->proto), *frame->closure->proto->regionsNow.load(std::memory_order_acquire));
+        }
+        if (atLimit && (!behind() || classesAgain())) {
             std::lock_guard<std::mutex> states(nativeStates);
             FunctionProto& fp = *const_cast<FunctionProto*>(frame->closure->proto);
             const bool forClasses = ((static_cast<uint64_t>(out) >> native::kOutClassMiss) & 1) != 0;
@@ -10073,10 +10402,22 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
                 }
                 for (size_t k = 0; k < fp.nativeHeads.size(); k++) {
                     if (fp.nativeHeads[k] != r.head) continue;
-                    const bool again = fp.nativeArrivals[k] == 2 ||
-                                       (forClasses && fp.nativeArrivals[k] == 4 && k < fp.nativeClassRemakes.size() && fp.nativeClassRemakes[k] < 3);
+                    bool again = fp.nativeArrivals[k] == 2 ||
+                                 (forClasses && fp.nativeArrivals[k] == 4 && k < fp.nativeClassRemakes.size() && fp.nativeClassRemakes[k] < 3);
+                    // (The SSA tier's of a long loop, none of the first tier's behind it, dropped for good: the first tier's made now, 0.10.00002.)
+                    if (!again && fp.nativeArrivals[k] == 4 && region->ssa && std::find(fp.nativePlain.begin(), fp.nativePlain.end(), r.head) == fp.nativePlain.end()) {
+                        fp.nativePlain.push_back(r.head);
+                        if (std::getenv("WW_TRACE_BUILDS") != nullptr) std::fprintf(stderr, "%.1f: the plain one of %s at %u wanted\n", sinceStart(), fp.name.c_str(), r.head);
+                        again = true;
+                    } else if (again && forClasses && k < fp.nativeClassRemakes.size()) {
+                        fp.nativeClassRemakes[k]++;
+                        // (Back to the region that counted, where it is kept: it knows all but what its rounds had not met.)
+                        if (countAgain(this, this, fp, r.head)) {
+                            fp.nativeArrivals[k] = 4;
+                            continue;
+                        }
+                    }
                     if (!again) continue;
-                    if (forClasses && k < fp.nativeClassRemakes.size()) fp.nativeClassRemakes[k]++;
                     fp.nativeArrivals[k] = 3;
                     writeRunWord(this, this, fp, r.head, TailTable::nativeFirstEntry());
                 }
@@ -10085,8 +10426,9 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
         // Counted kCountedRounds times round (registers-plan.html part B): made again from its
         // counts. Made here, the VM goes on into the new one (not this one, chained).
         if (RegionCounts* const counted = region->counts; counted != nullptr && counted->runs[counted->at.size() + 1] == 2) {
-            counted->runs[counted->at.size() + 1] = 1;  // (left once: not again till it is made again, or that dropped)
-            if (!counted->asked && remakeCounted(*const_cast<FunctionProto*>(frame->closure->proto), *region, base, sp)) break;
+            uint64_t* const rounds = &counted->runs[counted->at.size()];
+            rounds[1] = 1;  // (left once: not again till it is made again, or that dropped)
+            if (!counted->asked && !countsOn(*counted) && remakeCounted(*const_cast<FunctionProto*>(frame->closure->proto), *region, base, sp)) break;
         }
         // Left at another region's way in (a loop's region where its function's goes on after
         // the loop, and the function's at the start of a loop left to its own, 2026-11-15):
@@ -10098,11 +10440,22 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
         if (std::memcmp(code + next, &enter, kThreaded) != 0) break;
         const FunctionProto::NativeRegion* const other = regions->find(next, kNativeMissLimit);
         if (other == nullptr || other->misses == region->misses) break;
+        // (WW_TRACE_LINKS=1: a way out gone on from here into another region that step link had not gone on into, and what its cell says.)
+        static const bool traceLinks = std::getenv("WW_TRACE_LINKS") != nullptr;
+        if (traceLinks) [[unlikely]] traceUnlinked(*frame->closure->proto, at, next, *region, *other);
         region = other;
         at = next;
     }
     codeReader_.leave();
     if (region == nullptr) ip = code + head;
+    // (A whole function's, left at a call of one that has code since: made again, outOfDate. One leaving in sixteen looked at.)
+    if (region != nullptr && !leftUnder) {
+        FunctionProto& f = *const_cast<FunctionProto*>(frame->closure->proto);
+        if ((++f.nativeLeavings & 15) == 0 && f.nativeOutOfDate < 6 && f.nativeCallHead != UINT32_MAX && f.nativeCalls == UINT32_MAX) {
+            Op op = Op::Return;
+            outOfDate(f, calledAt(f, ip, base, sp, op), 1);
+        }
+    }
     // Left at a return whose word asks for the whole function's region made (again) there (nativeReturn): made, as
     // the word would, since the VM goes on with the instruction's own function below, not its word. (2026-12-06:
     // toww's executeOp, made again once its getter's body was described, is left to the VM only by its regions at
@@ -10112,6 +10465,19 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
     if (region != nullptr && !returnWordSkipped) {
         const TailFn back = TailTable::nativeReturnEntry();
         if (std::memcmp(ip, &back, kThreaded) == 0) [[unlikely]] wholeAtReturn(*const_cast<FunctionProto*>(frame->closure->proto), base, sp);
+    }
+    // Left at the start of a loop whose word asks for its regions made (again) there (nativeFirst, 0.10.00002): made, as the word would. Not
+    // where the region could not do what is there (the VM does it). Before, a loop come to only from another region's way out never had
+    // its word run: Frostfang's Sweep2D.cores, dropped to be made again with a jump that goes both ways, was the VM's from then on.
+    // WW_FIRST_WORD_SKIPPED=1: as before.
+    static const bool firstWordSkipped = std::getenv("WW_FIRST_WORD_SKIPPED") != nullptr;
+    if (region != nullptr && !firstWordSkipped && static_cast<uint32_t>(ip - code) != at) {
+        const TailFn first = TailTable::nativeFirstEntry();
+        if (std::memcmp(ip, &first, kThreaded) == 0) [[unlikely]] {
+            sp_ = sp;
+            frame->ip = ip += kThreaded + kOpBytes;
+            [[clang::musttail]] return nativeFirst(WW_TAIL_ARGS);
+        }
     }
     // The VM does the instruction the region left at: its own function, never this one again,
     // where the instruction is another way into the region.

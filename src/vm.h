@@ -1904,6 +1904,9 @@ private:
     native::RegionShared regionShared_{};
     // A table call's class with no place of its own, said by native code (RegionShared::tableMissed): its CallInfo and number.
     uint64_t tableMissed_[2] = {};
+    // The function called at `ip` (a run instruction, what a region leaves out before a call gone past), as the frame says; null where none is.
+    static const FunctionProto* calledAt(const FunctionProto& f, const uint8_t* ip, const Value* base, const Value* sp, Op& op);
+    bool outOfDate(FunctionProto& f, const FunctionProto* callee, int most);
     void pushLeftFrames(CallFrame*& frame, Value*& base, const uint8_t*& code, const Value*& consts, std::atomic<uint64_t>*& caches, const uint8_t*& ip, Value*& sp);
     void traceCallExit(const FunctionProto& f, int64_t out, const uint8_t* code, const Value* base, const Value* consts, uint32_t at,
                        const FunctionProto::NativeRegion& region, const Value* sp);

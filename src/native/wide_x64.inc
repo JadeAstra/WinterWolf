@@ -9,10 +9,12 @@ bool wideTwo(Encoder& e, const Step& st, bool swaps, Op op) {
     if (d.n == a.n) {
         op(d, b);
     } else if (d.n != b.n) {
-        e.movapd(d, a);
+        e.movapd(d, a);  // (one instruction with the next, where the processor has it: Encoder::three)
         op(d, b);
-    } else if (swaps) {
+    } else if (swaps && !e.given(b)) {
         op(d, a);
+    } else if (e.first(a)) {
+        op(d, b);
     } else {
         e.movapd(xmm(15), a);
         op(xmm(15), b);
@@ -188,13 +190,13 @@ bool wideField(Encoder& e, const Step& st, const EmitPlace& p, WideKind kind) {
     e.jump(NE, local(called));
     loadWide(e, kind, F(st, 0), at(kScratch, static_cast<int32_t>(Lay::kValueData + offset)));
     e.jump(next());
+    e.cold();
     e.bind(ref);
     e.aluMemImm(Enc::Cmp, slotAt(st.slot), Lay::kKindRef);
     e.jump(NE, local(called));
     e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypePlaces);
     e.jump(E, local(known));
-    e.bind(called);
-    callStep(e, st, p);
+    slowPart(e, called, st, p);
     return true;
 }
 STEP(valpq) { return wideField(e, st, p, WideKind::Q); }
@@ -231,15 +233,12 @@ STEP(dstn) { return wideMade(e, st, p, WideKind::N); }
 Mem wideItems(Encoder& e, const Step& st, const EmitPlace& p, bool four, bool change) {
     const Reg index = I(st, 1);
     const int64_t k = st.ki;
-    const int many = four ? 4 : 2;
     if (k < -(int64_t{1} << 27) || k > (int64_t{1} << 27)) throw std::runtime_error("native code: an item's constant past its address's reach");
-    if (!st.proven) {
-        if (four) {
-            heldFloat32s(e, st, p, change);
-        } else {
-            e.load(kScratch, heldWord(p, st, change ? 2 : 1));
-        }
-        e.aluImm(Enc::Sub, kScratch, many - 1);
+    if (four && !st.proven) {
+        checkSingles(e, st, p, index, change ? 3 : 2);
+    } else if (!st.proven) {
+        e.load(kScratch, heldWord(p, st, change ? 2 : 1));
+        e.aluImm(Enc::Sub, kScratch, 1);
         e.jump(LE, exit());
         if (k == 0) {
             e.alu(Enc::Cmp, index, kScratch);
@@ -249,7 +248,7 @@ Mem wideItems(Encoder& e, const Step& st, const EmitPlace& p, bool four, bool ch
         }
         e.jump(AE, exit());
     }
-    e.load(kScratch, heldWord(p, st, 0));
+    if (!st.based || (!four && !st.proven)) e.load(kScratch, heldWord(p, st, 0));
     const int width = four ? 4 : 8;
     return at(kScratch, index, static_cast<uint8_t>(width), static_cast<int32_t>(k * width));
 }
@@ -257,3 +256,46 @@ STEP(hidxv4) { const Mem m = wideItems(e, st, p, true, false); e.loadupd(F(st, 0
 STEP(hidxv2) { const Mem m = wideItems(e, st, p, false, false); e.loadupd(F(st, 0), m); return true; }
 STEP(hsetv4) { const Mem m = wideItems(e, st, p, true, true); e.storeupd(m, F(st, 0)); return true; }
 STEP(hsetv2) { const Mem m = wideItems(e, st, p, false, true); e.storeupd(m, F(st, 0)); return true; }
+
+// Four of a List<float32>'s items, or two of a List<float>'s, from item ib + ww_ki on, the list in slot ww_slot (0.10.00002; a call of the
+// C++ step for each before: Frostfang's World2D.drop moves a contact's row so, thirteen reads and writes): one its core's own, neither
+// frozen (to change) nor lent, none of its items null, and they in it; anything else by the C++ step.
+Mem wideOf(Encoder& e, const Step& st, const EmitPlace& p, bool four, bool change, int slow) {
+    const Reg index = I(st, 1);
+    if (st.ki < -(int64_t{1} << 27) || st.ki > (int64_t{1} << 27)) throw std::runtime_error("native code: an item's constant past its address's reach");
+    if (change) {
+        ownList(e, st, p, local(slow));
+        e.aluLoad(Enc::Cmp, kScratch, contextAt(p, offsetof(RegionContext, band)));
+        e.jump(E, local(slow));
+    } else {
+        readableList(e, st, p, local(slow), local(slow));
+    }
+    packOf(e, four ? Lay::kStoreNarrow : Lay::kStoreFloats, local(slow));
+    e.lea(kScratch2, at(index, static_cast<int32_t>(st.ki)));
+    e.aluLoad(Enc::Cmp, kScratch2, at(kScratch, Lay::kPackCount));
+    e.jump(AE, local(slow));
+    e.aluImm(Enc::Add, kScratch2, four ? 3 : 1);
+    e.aluLoad(Enc::Cmp, kScratch2, at(kScratch, Lay::kPackCount));
+    e.jump(AE, local(slow));
+    e.load(kScratch, at(kScratch, Lay::kPackBlock));
+    const int width = four ? 4 : 8;
+    return at(kScratch, index, static_cast<uint8_t>(width), static_cast<int32_t>(st.ki * width));
+}
+bool wideRead(Encoder& e, const Step& st, const EmitPlace& p, bool four) {
+    const int slow = e.label();
+    const Mem m = wideOf(e, st, p, four, false, slow);
+    e.loadupd(F(st, 0), m);
+    slowPart(e, slow, st, p);
+    return true;
+}
+bool wideSet(Encoder& e, const Step& st, const EmitPlace& p, bool four) {
+    const int slow = e.label();
+    const Mem m = wideOf(e, st, p, four, true, slow);
+    e.storeupd(m, F(st, 0));
+    slowPart(e, slow, st, p);
+    return true;
+}
+STEP(idxv4) { return wideRead(e, st, p, true); }
+STEP(idxv2) { return wideRead(e, st, p, false); }
+STEP(setv4) { return wideSet(e, st, p, true); }
+STEP(setv2) { return wideSet(e, st, p, false); }

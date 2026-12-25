@@ -3,13 +3,17 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <iosfwd>
+#include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <unordered_set>
 #include <vector>
 
+#include "native/layout.h"
 #include "value.h"
 
 namespace ww {
@@ -909,7 +913,7 @@ struct FunctionProto {
     // SSA tier's region's head, published once it is made (null where there is none, or it was
     // dropped), read by each ncall; that region's misses; and whether its prologue is no more than
     // checks of its parameters a caller can prove (each check's slot and type), every argument given.
-    void* nativeCallCode = nullptr;
+    native::NativeCalledWords nativeCalled;  // (its code, and how many calls native code made to it: see below)
     uint32_t* nativeCallMisses = nullptr;
     bool nativeCallable = false;
     std::vector<std::pair<uint16_t, uint8_t>> nativeParamChecks;
@@ -939,7 +943,7 @@ struct FunctionProto {
     // How many calls native code has made to it, and how many of those it left for the VM in (counted by the
     // ncall step and VM::pushLeftFrames): where it leaves on more than one in eight, its code is no callee's
     // (a call of it the VM's again, which costs less than leaving from under native code each time).
-    uint64_t nativeCallsMade = 0;
+    // (The calls made: nativeCalled->made.)
     uint64_t nativeCallsLeft = 0;
     // Whether a call of it was planned from native code before it had code or a body (0.9.50277): its whole region, made later,
     // code of its own then, never a body alone, which that caller's code, made already, cannot put in place.
@@ -953,6 +957,14 @@ struct FunctionProto {
     uint8_t nativeCachedExtension = 0;
     // Whether its whole region was made again once in place of being dropped for leaving too often (VM::pushLeftFrames).
     uint8_t nativeDropRemade = 0;
+    // And how many times more as it left at one of its own loops, which it was made without (0.10.00002): at most three.
+    uint8_t nativeLoopRemade = 0;
+    // How many times its whole region was made again as it left at a call of a function that had come to have code since (VM::outOfDate,
+    // 0.10.00002), and how often it has left so since the last; and its leavings looked at, one in sixteen.
+    uint8_t nativeOutOfDate = 0, nativeOldLeft = 0, nativeLeavings = 0;
+    // When its code came into its slot, last, and when its own whole region was last planned (0.10.00002): by a count that goes up as any
+    // function's comes into its slot (vm.cpp's nativeCodeTold), so that outOfDate can tell which of the two was first. By atomic_ref.
+    uint32_t nativeCodeSince = 0, nativePlannedAt = 0;
     // How many times its whole region, refused as callees it calls had no code yet, was made again as one of them came to
     // have code (WW_WAKE_REFUSED, 2026-12-07; wakeBodyWaiters): at most four.
     uint8_t nativeRefusedWakes = 0;
@@ -968,10 +980,16 @@ struct FunctionProto {
         std::vector<std::pair<uint32_t, uint64_t>> ran;  // how often each of its instructions ran, by where it starts
     };
     std::vector<LoopCounted> nativeLoopsCounted;
+    // The loops whose region is to be made by the first tier alone (0.10.00002, under nativeStates): the SSA tier's was dropped for good, and as a
+    // long loop's had none of the first tier's behind it.
+    std::vector<uint32_t> nativePlain;
     // The places its ENTER_PLACES gives its frame, where a call from native code may enter its whole region (0.9.50277): the caller
     // gives them (CallInfo::placeCount). 0 for none.
     uint8_t nativePlaceCount = 0;
     bool nativeWholeWaiting = false;
+    // Its whole region asked for and not yet made, the builder at it or at others before it (0.10.00002): a call that leaves as it has no
+    // code meanwhile is not its caller's fault (VM::pushLeftFrames). Under nativeStates.
+    bool nativeWholeAsked = false;
     // The classes each method call met (emitter plan part 7.1), by its cache's number (R_INVOKE's):
     // up to four classes' numbers (ObjClass::callId, 1 to 32767), 16 bits each from bit 0, bit 63 a
     // mark that a fifth came; and how often each was met where the cache missed, 16 bits each (at
@@ -1037,6 +1055,25 @@ struct FunctionProto {
         // Made by the SSA tier (part S): the only kind a call from native code enters (part 6).
         bool ssa = false;
     };
+    using NativeLink = native::NativeLink;
+    struct NativeLinkCell {
+        std::atomic<uint64_t> word{0};  // (NativeLink::word(); 0: out to the VM)
+        std::atomic<const NativeLink*> to{nullptr};  // (set before the word: another's than the word says is not gone by)
+        void set(const NativeLink* link) {
+            word.store(0, std::memory_order_release);
+            to.store(link, std::memory_order_release);
+            if (link != nullptr) word.store(link->word(), std::memory_order_release);
+        }
+        static void* operator new(size_t) { return native::takeWords(); }
+        static void operator delete(void* p) { native::giveWords(p); }
+    };
+    static_assert(sizeof(NativeLinkCell) == 16);
+    // The regions that count, of loops made again from what they counted (0.10.00002, under nativeStates): gone back to where the ones made
+    // again met what those rounds had not (VM::countAgain), rather than made anew.
+    std::vector<NativeRegion> nativeCountingKept;
+    std::vector<std::unique_ptr<NativeLinkCell>> nativeLinkCells;
+    std::vector<uint32_t> nativeLinkAts;  // (the place of each)
+    std::vector<std::unique_ptr<NativeLink>> nativeLinks;
     // The regions made so far as published: a list never changed once published, replaced whole
     // as a loop's regions are added (under VM::nativeFirst's lock), so that a core reading it as
     // another adds reads a whole one; every list kept for as long as the function is.
@@ -1207,9 +1244,9 @@ void loadBody(FunctionProto& f);
 // (ARM64's registers about a step done in C++ take 16 more: emitter plan part 5.)
 // (Each cell and each float register kept whole, sixteen bytes, since 0.9.50408: 40 and 48 more.)
 #if defined(__aarch64__) || defined(_M_ARM64)
-constexpr int kNativeContextSlots = 308;
+constexpr int kNativeContextSlots = 336;
 #else
-constexpr int kNativeContextSlots = 284;
+constexpr int kNativeContextSlots = 312;
 #endif
 
 struct StackSteps {
@@ -1248,19 +1285,50 @@ extern bool debugging;
 // nativeHeads), true where it has any. The first time one of them starts (VM::nativeFirst):
 // its regions.
 extern bool (*findNativeLoops)(FunctionProto& f);
+// The cell a way out at `at` reads (FunctionProto::NativeLink), made where there is none; null where WW_LINKS_VM=1, or the two tiers are
+// compared (WW_SSA=compare), whose ways out are then the VM's.
+const void* nativeLinkCell(FunctionProto& f, uint32_t at);
+// Whether `f`'s code may use the member `name` of an object of `cls` (or assign to it), as VM::accessDenied tells: for good, a class's marks
+// set as it is made (0.10.00002). Not what a range copied in from an inline function may besides (FunctionProto::rights).
+bool openToCode(const FunctionProto& f, const ObjClass* cls, const ObjString* name, bool write = false);
+bool nativeLinksOn();
 // What a region made first counted (FunctionProto::NativeRegion::counts): each instruction's place
 // in `run`, how often each ran (one more: the times round), whether it has been asked for again.
+// Instructions whose steps went into an earlier one's, or are passed by a jump that knows their answer, as a region's jumps on
+// comparisons are put together (0.10.00002): each run as often as the program would have, though its count says less. `a and b`'s `and`,
+// `a` false every time, counted 0 rounds, was taken for one never come to, and each such in a loop cost it one of its three remakings.
+struct FoldedRuns {
+    std::map<uint32_t, uint32_t> as;                 // (one done as part of another, by its place: as often as that)
+    std::set<std::pair<uint32_t, uint32_t>> passed;  // (one passed, and the jump that passed it: that jump's times less those it went on)
+};
 struct RegionCounts {
     std::vector<uint32_t> at;
     std::unique_ptr<uint64_t[]> runs;  // and runs[at.size()]: the times round; runs[at.size() + 1]: 2 where loopbackc left for the counts, 1 once asked
     bool asked = false;
     // The times the VM went in at its first way in, its loop's head (VM::nativeEnter, 2026-12-03).
     uint64_t entries = 0;
+    uint64_t entriesNext = 1000;  // (layout::kCountedRounds: when the VM next looks whether to make it again for them)
     // And at another way in, coming back after doing what the region left to it (a call it only weighed, 0.9.50277).
     uint64_t comebacks = 0;
     // Whether its times round are counted (loopbackc's or cntadd's): not where a template does the loop and counts none,
     // whose 0 says nothing (0.9.50371).
     bool rounds = true;
+    // Gone back to (VM::countAgain): the times round before, and how many more times it counts kCountedRounds before it is made again.
+    uint64_t before = 0;
+    uint32_t more = 0;
+    FoldedRuns folded;
+    // How many times instruction k was come to. WW_FOLDED_UNCOUNTED=1: what its own count says, as before.
+    uint64_t ran(size_t k) const {
+        static const bool asBefore = std::getenv("WW_FOLDED_UNCOUNTED") != nullptr;
+        if (asBefore) return runs[k];
+        const auto with = folded.as.find(static_cast<uint32_t>(k));
+        uint64_t n = with != folded.as.end() ? ran(with->second) : runs[k];
+        for (auto it = folded.passed.lower_bound({static_cast<uint32_t>(k), 0}); it != folded.passed.end() && it->first == k; ++it) {
+            const uint64_t all = ran(it->second), on = runs[it->second + 1];
+            n += all > on ? all - on : 0;
+        }
+        return n;
+    }
 };
 
 // What the running program held as a function's regions were asked for (2026-11-17,
@@ -1318,6 +1386,7 @@ struct NativeSeen {
     // For each string constant of the function, whether that bare name is no member of the
     // object in the frame's slot 0 (VM::noMemberForRegion), where it holds an object or a value.
     std::vector<std::pair<const ObjString*, bool>> noMember;
+    bool plain = false;  // by the first tier alone, counting nothing (FunctionProto::nativePlain)
     std::vector<FunctionProto::LoopCounted> loopsCounted;  // the function's nativeLoopsCounted as the build was asked for (0.9.50384)
     // Made again from what the region made first counted (registers-plan.html part B): how often
     // each instruction ran, by where it starts in `run`, over its times round; empty the first time.

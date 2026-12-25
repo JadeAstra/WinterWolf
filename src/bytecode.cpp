@@ -16,6 +16,42 @@
 
 namespace ww {
 
+// Sixteen bytes at a time (layout.h), cut from pages of 4 KB in order, those given back taken first.
+namespace native {
+namespace {
+struct Words {
+    void* next;  // of those given back
+    uint64_t more;
+};
+std::mutex wordsLock;
+Words* wordsBack = nullptr;
+Words *wordsAt = nullptr, *wordsEnd = nullptr;
+}  // namespace
+void* takeWords() {
+    std::lock_guard<std::mutex> hold(wordsLock);
+    if (wordsBack != nullptr) {
+        Words* const w = wordsBack;
+        wordsBack = static_cast<Words*>(w->next);
+        return w;
+    }
+    if (wordsAt == wordsEnd) {
+        constexpr size_t kPage = 65536;
+        wordsAt = static_cast<Words*>(lowMemory(kPage));  // (kept for good)
+        if (wordsAt == nullptr) wordsAt = static_cast<Words*>(::operator new(kPage, std::align_val_t{64}));
+        wordsEnd = wordsAt + kPage / sizeof(Words);
+    }
+    return wordsAt++;
+}
+void giveWords(void* words) {
+    if (words == nullptr) return;
+    std::lock_guard<std::mutex> hold(wordsLock);
+    Words* const w = static_cast<Words*>(words);
+    w->next = wordsBack;
+    wordsBack = w;
+}
+}  // namespace native
+
+
 namespace {
 
 enum class Operand : uint8_t { None, U8, U16, I32, U16U8, U16I32, U16U16, U8U8, U16U16U8, U8I32 };

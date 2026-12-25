@@ -43,6 +43,7 @@ class World2D {
   val ended : List<Contact2D> = []
   val hits : List<Hit2D>
     get() {
+      if (unsaid) { strike() }
       for (i in hitsMade.size..<struck.size) {
         val c = struck[i]
         hitsMade.add(Hit2D(c.a, c.b, blows[i * 5], blows[i * 5 + 1], blows[i * 5 + 2], blows[i * 5 + 3], blows[i * 5 + 4]))
@@ -69,7 +70,7 @@ class World2D {
   // Those whose neighbours are to be looked for again.
   private val moved : List<int> = []
   private val contacts : List<Contact2D> = []
-  internal val pairs : Map<int, Contact2D> = {:}
+  internal val pairs = Pairs2D()
   internal val joints : List<Joint2D> = []
   private val touch = Touch2D(this)
   private val nearest = Nearest2D()
@@ -80,37 +81,58 @@ class World2D {
   private var stepping = false
 
   // What a step works with, in numbers. Each body has a number of its own (Body2D.id), and by it 24 in `placing`:
-  //   0 its place, x and y, and angle   3 the angle's cosine and sine   5 its middle, x and y
-  //   7 1 over its mass and its inertia   9 how far its outline comes and how thin it is   11 the force on it, x, y
-  //   and turning   14 whether it moves in this step (2: and is touched or held)   15 how long it has been still
-  //   16 its middle from its place, unturned   18 where it was, as 0   21 its drag, the same turning, and how much
-  //   gravity it feels
+  //   (What is asked of it for every contact, in one line of the cache.) 0 its middle, x and y   2 its angle   3 how far its outline comes
+  //   4 how far it would go in this step if nothing met it, x and y   6 whether it moves in this step (2: and is touched or held)
+  //   7 `trips` as the step began, with that way
+  //   8 its place, x and y   10 the angle's cosine and sine   12 where it was: its place and angle as the step began   15 how thin it is
+  //   16 1 over its mass and its inertia   18 its middle from its place, unturned   20 its drag, the same turning, and how much
+  //   gravity it feels   23 how long it has been still
   // and 8 in `going`:
   //   0 its velocity, x, y and turning   3 how far it has come in this step, x and y (before it is solved: how far it
   //   would go if nothing met it)   5 the cosine and sine of how far it has turned   7 how far it has turned
   // `mode` says what it is: 0 nothing that moves, 1 driven, 2 free and awake, 3 free and at rest.
   internal val placing : List<float> = []
   internal val going : List<float> = []
-  private val mode : List<int> = []
+  private val mode : List<int32> = []
+  // And by it 3 in `pushes`, the force on it in the next step, x, y and turning: all 0 unless `pushed`.
+  internal val pushes : List<float> = []
+  internal var pushed = false
+  // How far each body has come in all its steps, the turning of its outline with it: no point of it has come farther. And for each
+  // contact of two that are apart how large the two's together may become before they can meet, below 0 where that is not known: until
+  // then nothing of it need be looked at.
+  private val trips : List<float> = []
+  private val apartTill : List<float> = []
   internal val byId : List<Body2D?> = []
+  // Each body's shapes, by their numbers: the first by the body's, and by a shape's the next (-1: none).
+  internal val firstOf : List<int32> = []
+  internal val nextOf : List<int32> = []
   private val unusedIds : List<int> = []
   // Each shape's outline's box (Convex2D.middleX and so on), radius and centre, 7 numbers. And 6 in `shapeOf`:
   //   0 its body's number   1 its box's place in the tree's, -4 while it is not in the world   2 whether Shape2D.corners
-  //   are where it is   3 whether it is among `moved`, and Touch2D.turn, in twos   4 where its corners are in
+  //   are where it is   3 whether it is among `moved`   4 where its corners are in
   //   `outlines`, and how many
   internal val spans : List<float> = []
-  internal val shapeOf : List<int> = []
+  internal val shapeOf : List<int32> = []
   // The corners of all shapes, x and y in turn, unturned, and beside them the ways out of their edges; and each shape's
   // friction, bounce and how thin it is (0: it is not solid).
   internal val outlines : List<float> = []
   internal val outWays : List<float> = []
+  // The same for four corners at once, 52 numbers each time, the last of a shape's repeated to make up four: the four ways
+  // out, x and y, the corners, x and y, how far out the edges lie, and then each corner by itself, its x four times and its
+  // y four times. (Those of the corners from 8 * i on in `outlines` begin at 52 * i.)
+  internal val fours : List<float32> = []
   internal val surface : List<float> = []
   // The numbers of the shapes that are in the world and may move, and of those found out of their boxes in the tree.
   private val loose : List<int> = []
   private val strayed : List<int> = []
+  // How many of `strayed` are those out of their boxes since the last step, for who asks between steps (boxed): -1 where that is not
+  // known. (The next step puts them right in any case, so that asking changes nothing in how the world goes on.)
+  private var wandered = 0
+  // The numbers of the bodies that moved in the last step and do not in this.
+  private val stopped : List<int> = []
   // Of refitAll() and pair(): their boxes' places in the tree's, and the new boxes.
   private val leaves : List<int> = []
-  private val fresh : List<float> = []
+  private val fresh : List<float32> = []
   // Each contact has 52 numbers in `rows`, which stay as they are from step to step while the two hardly move against
   // each other:
   //   0 the way from the first to the second   2 1 over the first's mass and inertia, then the second's
@@ -132,11 +154,18 @@ class World2D {
   // (Kept as Solver2D takes them, four contacts' rows turned at once.)
   internal val rows : List<float32> = []
   internal val lays : List<float> = []
-  internal val ends : List<int> = []
+  internal val ends : List<int32> = []
+  // What is asked of every contact in every step, close together: where its two bodies' numbers are (placing), and how many
+  // points it has, 4 more where it touches: 0 for most, which then have no part in the solving.
+  internal val heads : List<int32> = []
+  // The numbers of sixteen contacts more, nothing yet (meeting).
+  private val blankRows = List<float32>(52 * 16) { 0.0 }
+  private val blankLays = List<float>(8 * 16) { 0.0 }
+  private val blankEnds = List<int32>(12 * 16) { 0 }
   // What a contact has for its own once it is over, where it ended without a point.
-  private val nothing = List<float32>(52) { 0.0 }
-  private val nowhere = List<float>(8) { 0.0 }
-  private val none = List<int>(12) { 0 }
+  private val nothing = Rows2D(List<float32>(52) { 0.0 }, List<float>(8) { 0.0 }, List<int32>(12) { 0 })
+  // `rows`, `lays` and `ends`, as the contacts have them.
+  private val numbers = Rows2D(rows, lays, ends)
   // The step's own: the numbers of the bodies that move, and of those among them that anything touches or holds; of each
   // contact solved its row, its bodies' places in `going` and how many points it has (and 4 and 8 where they weigh anything), up to `solvedEnd`; and where those
   // that bounce are among these.
@@ -144,25 +173,47 @@ class World2D {
   private val busy : List<int> = []
   private val solved : List<int> = []
   private var solvedEnd = 0
+  // Whether those are not the ones there were, in their order, when the solver last put them in groups (Solver2D.gather).
+  private var solvedAnew = true
   private val held : List<Joint2D> = []
-  // The fast ones (rushing), and how far the others go at most.
+  // The contacts that have a point or touched in the last step, in numbers: those keep() may have something to say of.
+  private val spoken : List<int> = []
+  private var spokenEnd = 0
+  // Of coast(): the drag of the last body and how much it slows down, and what is left of a speed after all parts, the sum of
+  // what is left after each, and the sum of those sums; each of its way and of its turning.
+  private val drags : List<float> = [-1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+  // The bodies that go so far in this step that they might go through something (coast, Solver2D.giveBack), and how far the others go at most.
   private val rushers : List<int> = []
   private var slowest = 0.0
+  // Whether a contact that pushes is so deep that sinking() has to look.
+  private var sunk = false
+  // Whether anything driven moves in this step.
+  internal var drives = false
+    private set
   private val groups : List<int> = []
   private val stillest : List<float> = []
   // The last step's hits: the contacts, and of each 5 numbers in `blows`, where, the way and how fast; and what `hits`
   // has made of them.
   private cache var struck : List<Contact2D> = []
-  private val blows : List<float> = []
+  // Whether what struck in the last step is still to be gone through (strike): asked for by `hits`, or before a contact's numbers go to
+  // another; and how hard at least.
+  private cache var unsaid = false
+  private cache var those : List<Contact2D> = contacts  // (the contacts themselves, for a getter to put some of them in `struck`)
+  private var struckAt = 0.0
+  private cache var blows : List<float> = []
   private cache var hitsMade : List<Hit2D> = []
   // Of meet(): the contacts to be looked at closely, those of them that may go through each other, those that wake
   // what was still, those of shapes no longer near, and those whose points are as they were.
   private val todo : List<int> = []
   private val quick : List<int> = []
   private val stirred : List<int> = []
+  // The pairs found that have no contact yet (pair).
+  private val coming : List<int> = []
   private val gone : List<int> = []
   private val kept : List<int> = []
   private var keptEnd = 0
+  // Steps so far.
+  private var steps = 0
   private var stirs = 0
   // Where those of `todo` begin that are to be measured first.
   private var far = 0
@@ -203,7 +254,7 @@ class World2D {
     }
     b.index = -1
     mode[b.id] = 0
-    placing[b.at + 14] = 0.0
+    placing[b.at + 6] = 0.0
     byId[b.id] = null
     unusedIds.add(b.id)
     b.freed()
@@ -213,16 +264,29 @@ class World2D {
     if (!unusedIds.isEmpty()) {
       val id = unusedIds.removeLast()
       byId[id] = b
+      firstOf[id] = -1
       for (i in 0..<24) { placing[id * 24 + i] = 0.0 }
+      for (i in 0..<3) { pushes[id * 3 + i] = 0.0 }
       for (i in 0..<8) { going[id * 8 + i] = 0.0 }
       return id
     }
     byId.add(b)
+    firstOf.add(-1)
     mode.add(0)
     for (i in 0..<24) { placing.add(0.0) }
-    for (i in 0..<8) { going.add(0.0) }
+    for (i in 0..<3) { pushes.add(0.0) }
+    if (going.size < byId.size * 8) { for (i in 0..<going.size.coerceAtLeast(8)) { going.add(0.0) } }
+    trips.add(0.0)
     return byId.size - 1
   }
+  internal fun pushOn(id : int, x : float, y : float, turn : float) {
+    pushes[id * 3] += x
+    pushes[id * 3 + 1] += y
+    pushes[id * 3 + 2] += turn
+    pushed = true
+  }
+  // What it touches is not as it was: put elsewhere, or of another shape.
+  internal fun unsure(b : Body2D) { for (c in b.touching) { apartTill[c.index] = -1.0 } }
   internal fun mark(b : Body2D) {
     mode[b.id] = !b.enabled or b.kind == BodyKind.fixed ? 0 : b.kind == BodyKind.driven ? 1 : b.up ? 2 : 3
   }
@@ -274,6 +338,9 @@ class World2D {
     while (shapeOf.size < shapes.size * 6) { shapeOf.add(0) }
     while (spans.size < shapes.size * 7) { spans.add(0.0) }
     while (strayed.size < shapes.size) { strayed.add(0) }
+    while (nextOf.size < shapes.size) { nextOf.add(-1) }
+    nextOf[s.id] = firstOf[s.body.id]
+    firstOf[s.body.id] = s.id
     val o = s.outline
     val at = s.id * 6
     shapeOf[at] = s.body.id
@@ -281,15 +348,33 @@ class World2D {
     // (Where a shape with as many corners was before, or anew.)
     if (o.count > shapeOf[at + 5]) {
       shapeOf[at + 4] = outlines.size
-      for (i in 0..<o.count * 2) {
+      for (i in 0..<(o.count + 3) / 4 * 8) {
         outlines.add(0.0)
         outWays.add(0.0)
       }
+      for (i in 0..<(o.count + 3) / 4 * 52) { fours.add(0.0) }
+      touch.room(o.count)
     }
     shapeOf[at + 5] = o.count
     for (i in 0..<o.count * 2) {
       outlines[shapeOf[at + 4] + i] = o.points[i]
       if (o.count > 1) { outWays[shapeOf[at + 4] + i] = o.normals[i] }
+    }
+    // (A circle has a middle, and no ways out.)
+    for (i in 0..<(o.count + 3) / 4 * 4) {
+      val k = Math.min(i, o.count - 1) * 2
+      val to = shapeOf[at + 4] / 8 * 52 + i / 4 * 52
+      val by = to + 20 + i % 4 * 8
+      fours[to + 8 + i % 4] = o.points[k]
+      fours[to + 12 + i % 4] = o.points[k + 1]
+      for (j in 0..<4) {
+        fours[by + j] = o.points[k]
+        fours[by + 4 + j] = o.points[k + 1]
+      }
+      if (o.count == 1) { continue }
+      fours[to + i % 4] = o.normals[k]
+      fours[to + 4 + i % 4] = o.normals[k + 1]
+      fours[to + 16 + i % 4] = o.points[k] * o.normals[k] + o.points[k + 1] * o.normals[k + 1]
     }
     while (surface.size < shapes.size * 3) { surface.add(0.0) }
     surfaced(s)
@@ -311,13 +396,23 @@ class World2D {
   internal fun release(s : Shape2D) {
     leave(s)
     shapes[s.id] = null
+    if (firstOf[s.body.id] == s.id) {
+      firstOf[s.body.id] = nextOf[s.id]
+    } else {
+      var before = firstOf[s.body.id]
+      while (nextOf[before] != s.id) { before = nextOf[before] }
+      nextOf[before] = nextOf[s.id]
+    }
     unusedShapes.add(s.id)
     s.id = -1
   }
+  // The room round a body's shapes in the tree: for one that moves so much that its boxes are seldom made new; hardly any for one that
+  // stands still, or each that comes near would be a pair, looked at in every step, long before it is.
+  private fun roomOf(body : int) : float => (mode[body] == 0 ? 0.005 : 0.1) * unit
   // Puts a shape among those found, and takes it out.
   internal fun enter(s : Shape2D) {
     s.place()
-    val f = 0.1 * unit
+    val f = roomOf(s.body.id)
     s.leaf = tree.add(s.id, s.x0 - f, s.y0 - f, s.x1 + f, s.y1 + f)
     shapeOf[s.id * 6 + 1] = s.leaf * 4
     if (s.body.kind != BodyKind.fixed) { loose.add(s.id) }
@@ -337,6 +432,7 @@ class World2D {
       i -= 1
     }
     tree.remove(s.leaf)
+    if (wandered > 0) { wandered = -1 }
     s.leaf = -1
     shapeOf[s.id * 6 + 1] = -4
     loose.remove(s.id)
@@ -346,6 +442,16 @@ class World2D {
     if (shapeOf[s * 6 + 3] % 2 != 0) { return }
     shapeOf[s * 6 + 3] += 1
     moved.add(s)
+  }
+  // The same for each of `some`, by their numbers, whose bodies go as `ways` says (Sweep2D), and turn.
+  internal fun followAll(some : List<int>, ways : List<float>) {
+    val o = shapeOf
+    val d = placing
+    for (s in some) {
+      val b = o[s * 6]
+      val turning = Math.abs(ways[b * 8 + 2])
+      follow(s, ways[b * 8], ways[b * 8 + 1], (turning < 2.0 ? turning : 2.0) * d[b * 24 + 3])
+    }
   }
   // Which shapes of the bodies that move are not wholly within their boxes in the tree, with `ahead` 1 not on all the
   // way they would go in this step either: how many, the first so many of `strayed`. A shape's own box here is that of
@@ -361,29 +467,20 @@ class World2D {
     var n = 0
     for (i in 0..<list.size) {
       val s = list[i]
-      val b = o[s * 6] * 24
-      if (d[b + 14] == 0.0) { continue }
+      val id = o[s * 6]
+      val b = id * 24
+      if (d[b + 6] == 0.0) { continue }
       o[s * 6 + 2] = 0
-      val c = d[b + 3]
-      val e = d[b + 4]
-      val mx = u[s * 7]
-      val my = u[s * 7 + 1]
-      val hx = u[s * 7 + 2]
-      val hy = u[s * 7 + 3]
-      val x = d[b] + mx * c - my * e
-      val y = d[b + 1] + mx * e + my * c
-      val wide = Math.abs(c) * hx + Math.abs(e) * hy
-      val high = Math.abs(e) * hx + Math.abs(c) * hy
-      val dx = v[b / 3 + 3] * ahead
-      val dy = v[b / 3 + 4] * ahead
+      val turned = Float2.read(d, b + 10)
+      val across = Float2(-turned.y, turned.x)
+      val middle = Float2.read(d, b + 8) + turned * u[s * 7] + across * u[s * 7 + 1]
+      // (A little more for how the tree's are rounded.)
+      val half = turned.abs() * u[s * 7 + 2] + across.abs() * u[s * 7 + 3] + middle.abs() * 2.4e-7
+      val go = Float2.read(v, id * 8 + 3) * ahead
       val at = o[s * 6 + 1]
-      var left = x - wide
-      var right = x + wide
-      var up = y - high
-      var down = y + high
-      if (dx < 0.0) { left += dx } else { right += dx }
-      if (dy < 0.0) { up += dy } else { down += dy }
-      if (t[at] > left or t[at + 1] > up or t[at + 2] < right or t[at + 3] < down) {
+      val least = middle - half + Float2.min(go, Float2.zero)
+      val most = -(middle + half + Float2.max(go, Float2.zero))
+      if (Float2(t[at], t[at + 1]).above(least).either(Float2(t[at + 2], t[at + 3]).above(most)).any) {
         out[n] = s
         n += 1
       }
@@ -395,13 +492,13 @@ class World2D {
     val b = shapeOf[s * 6] * 24
     val d = placing
     val u = spans
-    val c = d[b + 3]
-    val e = d[b + 4]
+    val c = d[b + 10]
+    val e = d[b + 11]
     val mx = u[s * 7]
     val my = u[s * 7 + 1]
-    val x = d[b] + mx * c - my * e
-    val y = d[b + 1] + mx * e + my * c
-    val f = 0.1 * unit
+    val x = d[b + 8] + mx * c - my * e
+    val y = d[b + 9] + mx * e + my * c
+    val f = roomOf(shapeOf[s * 6])
     val wide = Math.abs(c) * u[s * 7 + 2] + Math.abs(e) * u[s * 7 + 3] + swing
     val high = Math.abs(e) * u[s * 7 + 2] + Math.abs(c) * u[s * 7 + 3] + swing
     // Room for some steps more the way it goes, up to its own size, so that this is seldom.
@@ -429,12 +526,12 @@ class World2D {
     while (k < some) {
       val s = list[k]
       val b = o[s * 6] * 24
-      val c = d[b + 3]
-      val e = d[b + 4]
+      val c = d[b + 10]
+      val e = d[b + 11]
       val mx = u[s * 7]
       val my = u[s * 7 + 1]
-      val x = d[b] + mx * c - my * e
-      val y = d[b + 1] + mx * e + my * c
+      val x = d[b + 8] + mx * c - my * e
+      val y = d[b + 9] + mx * e + my * c
       val wide = Math.abs(c) * u[s * 7 + 2] + Math.abs(e) * u[s * 7 + 3]
       val high = Math.abs(e) * u[s * 7 + 2] + Math.abs(c) * u[s * 7 + 3]
       var dx = v[b / 3 + 3] * ahead
@@ -445,8 +542,8 @@ class World2D {
       dy *= 1.0 + more
       g[k * 4] = x - wide - f + (dx < 0.0 ? dx : 0.0)
       g[k * 4 + 1] = y - high - f + (dy < 0.0 ? dy : 0.0)
-      g[k * 4 + 2] = x + wide + f + (dx > 0.0 ? dx : 0.0)
-      g[k * 4 + 3] = y + high + f + (dy > 0.0 ? dy : 0.0)
+      g[k * 4 + 2] = (dx > 0.0 ? -dx : 0.0) - x - wide - f
+      g[k * 4 + 3] = (dy > 0.0 ? -dy : 0.0) - y - high - f
       leaves[k] = o[s * 6 + 1]
       if (o[s * 6 + 3] % 2 == 0) {
         o[s * 6 + 3] += 1
@@ -457,21 +554,31 @@ class World2D {
     tree.moveAll(leaves, g, some)
   }
   // Sees to it that a shape is within its box in the tree wherever it goes in this step.
-  internal fun follow(s : Shape2D, dx : float, dy : float, swing : float = 0.0) {
-    val b = s.body
-    val o = s.outline
-    val x = b.x + o.middleX * b.cos - o.middleY * b.sin
-    val y = b.y + o.middleX * b.sin + o.middleY * b.cos
-    val wide = Math.abs(b.cos) * o.halfX + Math.abs(b.sin) * o.halfY + swing
-    val high = Math.abs(b.sin) * o.halfX + Math.abs(b.cos) * o.halfY + swing
-    if (!tree.covers(s.leaf, x - wide + Math.min(dx, 0.0), y - high + Math.min(dy, 0.0), x + wide + Math.max(dx, 0.0), y + high + Math.max(dy, 0.0))) { refit(s.id, dx, dy, swing) }
+  internal fun follow(s : int, dx : float, dy : float, swing : float) {
+    val o = shapeOf
+    val u = spans
+    val d = placing
+    val t = tree.boxes
+    val b = o[s * 6] * 24
+    val c = d[b + 10]
+    val e = d[b + 11]
+    val mx = u[s * 7]
+    val my = u[s * 7 + 1]
+    val x = d[b + 8] + mx * c - my * e
+    val y = d[b + 9] + mx * e + my * c
+    val wide = Math.abs(c) * u[s * 7 + 2] + Math.abs(e) * u[s * 7 + 3] + swing
+    val high = Math.abs(e) * u[s * 7 + 2] + Math.abs(c) * u[s * 7 + 3] + swing
+    val at = o[s * 6 + 1]
+    val round = (Math.abs(x) + Math.abs(y)) * 2.4e-7
+    if (t[at] > x - wide - round + (dx < 0.0 ? dx : 0.0) or t[at + 1] > y - high - round + (dy < 0.0 ? dy : 0.0) or -t[at + 2] < x + wide + round + (dx > 0.0 ? dx : 0.0) or -t[at + 3] < y + high + round + (dy > 0.0 ? dy : 0.0)) { refit(s, dx, dy, swing) }
   }
   // A body put elsewhere, or its shapes' filters changed.
   internal fun replaced(b : Body2D) {
     if (!b.enabled) { return }
+    unsure(b)
     for (s in b.shapes) {
       s.place()
-      follow(s, 0.0, 0.0)
+      follow(s.id, 0.0, 0.0, 0.0)
     }
     for (c in b.touching) { if (c.touching) { c.other(b).wake() } }
   }
@@ -490,56 +597,116 @@ class World2D {
   }
 
   private fun drop(c : Contact2D) {
-    if (c.touching) {
-      ends[c.end + 7] = 0
+    if (unsaid) { strike() }
+    val i = c.index
+    if (ends[i * 12 + 7] != 0) {
+      ends[i * 12 + 7] = 0
       ended.add(c)
     }
     pairs.remove(c.key)
-    if (ends[c.end + 2] > 0) { c.freed() } else { c.forgotten(nothing, nowhere, none) }
+    if (ends[i * 12 + 2] > 0) {
+      c.freed()
+    } else {
+      c.of = nothing
+      c.index = 0
+    }
     // The last one's numbers into its place.
     val last = contacts.removeLast()
-    if (last != c) {
-      contacts[c.index] = last
-      for (i in 0..<52) { rows[c.index * 52 + i] = rows[last.at + i] }
-      for (i in 0..<8) { lays[c.index * 8 + i] = lays[last.index * 8 + i] }
-      for (i in 0..<12) { ends[c.index * 12 + i] = ends[last.end + i] }
-      last.index = c.index
-      last.at = c.index * 52
-      last.lies = c.index * 8
-      last.end = c.index * 12
+    if (last !== c) {
+      contacts[i] = last
+      pairs.put(last.key, i)
+      val from = last.index
+      apartTill[i] = apartTill[from]
+      val r = rows
+      val y = lays
+      val n = ends
+      val e = i * 12
+      val g = from * 12
+      // (Its points, the third four of its numbers to the last but one, only where it has any.)
+      val some = n[g + 2] > 0 ? 12 : 3
+      for (k in 0..<some) { Float4.read(r, from * 52 + k * 4).write(r, i * 52 + k * 4) }
+      Float4.read(r, from * 52 + 48).write(r, i * 52 + 48)
+      for (k in 0..<4) { Float2.read(y, from * 8 + k * 2).write(y, i * 8 + k * 2) }
+      for (k in 0..<12) { n[e + k] = n[g + k] }
+      val m = heads
+      m[i * 3] = m[from * 3]
+      m[i * 3 + 1] = m[from * 3 + 1]
+      m[i * 3 + 2] = m[from * 3 + 2]
+      last.index = i
     }
-    c.a.body.touching.remove(c)
-    c.b.body.touching.remove(c)
+    unlink(c.a.body, c.inA)
+    unlink(c.b.body, c.inB)
+  }
+  // The contact at `at` of what a body touches out of it, the last in its place.
+  private fun unlink(b : Body2D, at : int) {
+    val list = b.touching
+    val end = list.size - 1
+    val last = list[end]
+    list.removeLast()
+    if (at == end) { return }
+    list[at] = last
+    if (last.a.body === b) { last.inA = at } else { last.inB = at }
   }
   // Two shapes come near each other: a contact for them, if they may meet.
   private fun meetFirst(a : int, b : int, key : int) {
     val first = shapes[a]!!
     val second = shapes[b]!!
-    if (first.meets(second) and !first.body.heldTo(second.body)) { meeting(first, second, key) }
+    if (first.meets(second) and (joints.isEmpty() or !first.body.heldTo(second.body))) { meeting(first, second, key) }
   }
   private fun meeting(first : Shape2D, second : Shape2D, key : int) {
-    val c = Contact2D(first, second, key)
-    c.index = contacts.size
+    val i = contacts.size
+    val c = Contact2D(first, second, key, i, numbers)
     contacts.add(c)
-    while (rows.size < contacts.size * 52) { rows.add(0.0) }
-    while (lays.size < contacts.size * 8) { lays.add(0.0) }
-    while (ends.size < contacts.size * 12) { ends.add(0) }
-    c.at = c.index * 52
-    c.lies = c.index * 8
-    c.end = c.index * 12
-    for (i in 0..<52) { rows[c.at + i] = 0.0 }
-    for (i in 0..<8) { lays[c.index * 8 + i] = 0.0 }
-    for (i in 0..<12) { ends[c.end + i] = 0 }
-    rows[c.at + 48] = first.thin
-    rows[c.at + 49] = second.thin
-    ends[c.end] = first.body.id
-    ends[c.end + 1] = second.body.id
-    ends[c.end + 3] = first.leaf * 4
-    ends[c.end + 4] = second.leaf * 4
-    ends[c.end + 6] = c.pushing ? 1 : 0
-    ends[c.end + 10] = first.id
-    ends[c.end + 11] = second.id
-    pairs[key] = c
+    // (Room for sixteen more at once.)
+    if (apartTill.size == i) {
+      rows.addAll(blankRows)
+      lays.addAll(blankLays)
+      ends.addAll(blankEnds)
+      for (k in 0..<16) {
+        apartTill.add(0.0)
+        heads.add(0)
+        heads.add(0)
+        heads.add(0)
+      }
+    }
+    apartTill[i] = -1.0
+    val r = rows
+    val at = i * 52
+    // (Nothing at first. Of its points only the pushes, which Contact2D.push gives: Touch2D writes the rest before anything reads it.)
+    Float4.zero.write(r, at)
+    Float4.zero.write(r, at + 4)
+    Float4.zero.write(r, at + 8)
+    Float4.zero.write(r, at + 20)
+    Float4.zero.write(r, at + 36)
+    Float4.zero.write(r, at + 48)
+    r[at + 48] = first.thin
+    r[at + 49] = second.thin
+    val y = lays
+    Float2.zero.write(y, i * 8)
+    Float2.zero.write(y, i * 8 + 2)
+    Float2.zero.write(y, i * 8 + 4)
+    Float2.zero.write(y, i * 8 + 6)
+    val n = ends
+    val e = i * 12
+    n[e + 2] = 0
+    n[e + 5] = 0
+    n[e + 7] = 0
+    n[e + 8] = 0
+    n[e + 9] = 0
+    n[e] = first.body.id
+    n[e + 1] = second.body.id
+    heads[i * 3] = first.body.id * 24
+    heads[i * 3 + 1] = second.body.id * 24
+    heads[i * 3 + 2] = 0
+    n[e + 3] = first.leaf * 4
+    n[e + 4] = second.leaf * 4
+    n[e + 6] = 0
+    if (first.solid and second.solid) { n[e + 6] = 1 }
+    n[e + 10] = first.id
+    n[e + 11] = second.id
+    pairs.put(key, i)
+    c.inA = first.body.touching.size
+    c.inB = second.body.touching.size
     first.body.touching.add(c)
     second.body.touching.add(c)
   }
@@ -555,6 +722,7 @@ class World2D {
     ended.clear()
     struck.clear()
     hitsMade.clear()
+    unsaid = false
     stepping = true
     try {
       soften(dt / parts)
@@ -585,36 +753,77 @@ class World2D {
   // The bodies that move in this step, and how far each would go.
   private fun gather(dt : float) {
     movers.clear()
+    drives = false
     val d = placing
     val v = going
-    for (id in 0..<mode.size) {
+    val off = stopped
+    val pushing = pushed
+    val pull = Float2(gravityX, gravityY)
+    off.clear()
+    wandered = 0
+    val far = trips
+    val kinds = mode
+    val list = movers
+    for (id in 0..<kinds.size) {
       val at = id * 24
-      d[at + 14] = 0.0
-      val m = mode[id]
-      if (m == 0) { continue }
+      val moved = d[at + 6]
+      d[at + 6] = 0.0
+      d[at + 7] = far[id]
+      val m = kinds[id]
+      if (m == 0) {
+        if (moved != 0.0) { off.add(id) }
+        continue
+      }
       val to = id * 8
-      d[at + 18] = d[at]
-      d[at + 19] = d[at + 1]
-      d[at + 20] = d[at + 2]
-      if (m == 3 or (m == 1 and v[to] == 0.0 and v[to + 1] == 0.0 and v[to + 2] == 0.0)) { continue }
-      movers.add(id)
-      d[at + 14] = 1.0
+      Float2.read(d, at + 8).write(d, at + 12)
+      d[at + 14] = d[at + 2]
+      if (m == 3 or (m == 1 and v[to] == 0.0 and v[to + 1] == 0.0 and v[to + 2] == 0.0)) {
+        if (moved != 0.0) { off.add(id) }
+        continue
+      }
+      list.add(id)
+      if (m == 1) { drives = true }
+      d[at + 6] = 1.0
       // (What is driven weighs nothing here, so that no force moves it, and feels no gravity.)
-      val pull = m == 2 ? d[at + 23] : 0.0
-      v[to + 3] = (v[to] + (gravityX * pull + d[at + 11] * d[at + 7]) * dt) * dt
-      v[to + 4] = (v[to + 1] + (gravityY * pull + d[at + 12] * d[at + 7]) * dt) * dt
+      var faster = pull * (m == 2 ? d[at + 22] : 0.0)
+      if (pushing) { faster = faster + Float2.read(pushes, id * 3) * d[at + 16] }
+      val way = (Float2.read(v, to) + faster * dt) * dt
+      way.write(v, to + 3)
+      way.write(d, at + 4)
+      d[at + 7] = far[id] + Math.sqrt((way * way).sum())
     }
+    if (off.size > 0) { stay() }
     val out = strays(1.0)
     refitAll(out, 1.0)
+  }
+  // Where bodies stopped, they may be out of their boxes yet.
+  private fun stay() {
+    val v = going
+    for (id in stopped) {
+      Float2.zero.write(v, id * 8 + 3)
+      Float2(1.0, 0.0).write(v, id * 8 + 5)
+      v[id * 8 + 7] = 0.0
+      var s = firstOf[id]
+      while (s >= 0) {
+        shapeOf[s * 6 + 2] = 0
+        if (shapeOf[s * 6 + 1] >= 0) { follow(s, 0.0, 0.0, 0.0) }
+        s = nextOf[s]
+      }
+    }
   }
   // One more that moves, in the midst of a step.
   private fun take(b : Body2D, dt : float) {
     movers.add(b.id)
     val d = placing
-    d[b.at + 14] = 1.0
-    going[b.to + 3] = (b.vx + (gravityX * b.gravity + d[b.at + 11] * d[b.at + 7]) * dt) * dt
-    going[b.to + 4] = (b.vy + (gravityY * b.gravity + d[b.at + 12] * d[b.at + 7]) * dt) * dt
-    for (s in b.shapes) { follow(s, going[b.to + 3], going[b.to + 4]) }
+    d[b.at + 6] = 1.0
+    val x = (b.vx + (gravityX * b.gravity + pushes[b.id * 3] * d[b.at + 16]) * dt) * dt
+    val y = (b.vy + (gravityY * b.gravity + pushes[b.id * 3 + 1] * d[b.at + 16]) * dt) * dt
+    going[b.to + 3] = x
+    going[b.to + 4] = y
+    d[b.at + 4] = x
+    d[b.at + 5] = y
+    d[b.at + 7] = trips[b.id] + Math.hypot(x, y)
+    for (s in b.shapes) { follow(s.id, going[b.to + 3], going[b.to + 4], 0.0) }
   }
 
   // The pairs of shapes that have come near each other.
@@ -633,6 +842,8 @@ class World2D {
     val some = tree.findAll(leaves, list.size)
     val near = tree.near
     val state = mode
+    val keys = pairs.keys
+    val most = keys.size - 1
     var k = 0
     while (k < some) {
       val s = list[near[k * 2]]
@@ -642,10 +853,18 @@ class World2D {
       val other = o[id * 6]
       if (one == other or (state[one] < 2 and state[other] < 2)) { continue }
       val key = s < id ? s * 4294967296 + id : id * 4294967296 + s
-      if (pairs[key] != null) { continue }
-      meetFirst(s < id ? s : id, s < id ? id : s, key)
+      // (Pairs2D.find, here for its speed.)
+      var at = pairs.home(key) & most
+      while (keys[at] >= 0 and keys[at] != key) { at = (at + 1) & most }
+      if (keys[at] == key) { continue }
+      coming.add(key)
     }
     moved.clear()
+    // (Made once all are found: no loop of the search calls anything. A pair found from both sides is there twice.)
+    if (coming.size > 0) {
+      for (key in coming) { if (pairs.find(key) < 0) { meetFirst(key / 4294967296, key % 4294967296, key) } }
+      coming.clear()
+    }
   }
 
   // Where each pair touches, or will within the step.
@@ -662,34 +881,38 @@ class World2D {
     val some = measure(sift())
     renew()
     if (some > 0) {
-      touch.next()
       val rushing = touch.look(closely, some, quick, 0.0, 0.0, false)
       for (k in 0..<rushing) { meetOnWay(quick[k]) }
       val n = ends
       val m = mode
+      val woken = stirred
+      var wakes = stirs
       for (k in 0..<some) {
         val e = closely[k] * 12
         if (n[e + 2] > 0 and n[e + 6] != 0 and (m[n[e]] == 3 or m[n[e + 1]] == 3)) {
-          stirred[stirs] = closely[k]
-          stirs += 1
+          woken[wakes] = closely[k]
+          wakes += 1
         }
       }
+      stirs = wakes
     }
     val all = contacts
     for (k in 0..<stirs) { stir(all[stirred[k]], dt) }
     // (From the last on, so that the numbers of those still to go stay as they are.)
-    for (k in gone) { drop(all[k]) }
-    for (j in joints) {
+    if (gone.size > 0) { for (k in gone) { drop(all[k]) } }
+    if (joints.size > 0) { for (j in joints) {
       if (!j.a.moves and j.b.moves) { rouse(j.a, dt) }
       if (!j.b.moves and j.a.moves) { rouse(j.b, dt) }
-    }
+    } }
   }
   // Which of the pairs passes() lets touch in this step.
   private fun ask() {
     for (c in contacts) {
       if ((!c.a.body.moves and !c.b.body.moves) or passing(c.a, c.b)) { continue }
       ends[c.end + 2] = 0
+      heads[c.index * 3 + 2] = ends[c.end + 7] * 4
       ends[c.end + 5] = 2
+      apartTill[c.index] = -1.0
       rows[c.at + 22] = 0.0
     }
   }
@@ -699,60 +922,80 @@ class World2D {
   private fun sift() : int {
     // What moved less than this against each other touch where they did.
     val little = 0.005 * unit
-    val t = tree.boxes
-    val y = lays
-    val f = rows
+    val m = heads
     val n = ends
-    val d = placing
-    val v = going
+    val t = tree.boxes
+    val o = placing
+    val f = rows
+    val y = lays
     val closely = todo
+    val same = kept
+    val away = gone
+    val till = apartTill
+    val come = trips
+    val asked = (steps & 7) != 0
+    steps += 1
     var some = 0
-    var same = 0
-    far = contacts.size
+    var kepts = 0
+    var end = contacts.size
     var i = contacts.size
     while (i > 0) {
       i -= 1
+      val p = m[i * 3]
+      val q = m[i * 3 + 1]
+      // (Apart, and neither has come far enough since to meet the other in this step. Most are so.)
+      if (o[p + 7] + o[q + 7] < till[i]) { continue }
       val e = i * 12
-      val p = n[e] * 24
-      val q = n[e + 1] * 24
-      if (d[p + 14] == 0.0 and d[q + 14] == 0.0) { continue }
-      val ta = n[e + 3]
-      val tb = n[e + 4]
-      if (t[ta] > t[tb + 2] or t[tb] > t[ta + 2] or t[ta + 1] > t[tb + 3] or t[tb + 1] > t[ta + 3]) {
-        gone.add(i)
+      val known = n[e + 5]
+      if (known == 1 and n[e + 2] == 0) {
+        // Apart, and still so when this step ends: they come together only as far as they move along the way that was between them,
+        // or turn. How they have moved against each other is counted from when they were last looked at.
+        val l = i * 8 + 4
+        val r = i * 52
+        val way = Float2(f[r], f[r + 1])
+        val moved = Float2.read(o, q) - Float2.read(o, p) - Float2.read(y, l)
+        val left = f[r + 11] + (moved * way).sum() - Math.abs(o[p + 2] - y[l + 2]) * o[p + 3] - Math.abs(o[q + 2] - y[l + 3]) * o[q + 3]
+        val nearer = ((Float2.read(o, q + 4) - Float2.read(o, p + 4)) * way).sum()
+        if (left + (nearer < 0.0 ? nearer : 0.0) > 0.0) {
+          till[i] = come[n[e]] + come[n[e + 1]] + left
+          // (Whether they are near at all yet is asked now and then, of all in the same step: what a parted pair takes is a lot of code,
+          // seldom come to.)
+          if (asked) { continue }
+        } else if (o[p + 6] != 0.0 or o[q + 6] != 0.0) {
+          end -= 1
+          closely[end] = i
+          continue
+        }
+      }
+      if (o[p + 6] == 0.0 and o[q + 6] == 0.0) { continue }
+      if (known == 1 and n[e + 2] != 0) {
+        // The same points as before, where neither has moved against the other: at most this far, at any point.
+        // (Their boxes, with more room than that round them, meet as they did.)
+        val l = i * 8 + 4
+        val gone = Float2.read(o, q) - Float2.read(o, p) - Float2.read(y, l)
+        val turned = Math.abs(o[p + 2] - y[l + 2]) * o[p + 3] + Math.abs(o[q + 2] - y[l + 3]) * o[q + 3]
+        if (turned < little and (gone * gone).sum() < (little - turned) * (little - turned)) {
+          same[kepts] = i
+          kepts += 1
+          continue
+        }
+      }
+      // Whether their boxes in the tree still meet: neither begins past the other's end.
+      val box = Float4.read(t, n[e + 4])
+      if ((Float4.read(t, n[e + 3]) + box.lasts(box).firsts(box.firsts(box))).above(Float4.zero).any) {
+        away.add(i)
         continue
       }
-      val known = n[e + 5]
       if (known == 2) {
         n[e + 5] = 0
         continue
       }
-      if (known == 1) {
-        // How they have moved against each other since they were last looked at: at most this far, at any point.
-        val r = i * 52
-        val mx = d[q + 5] - d[p + 5] - y[i * 8 + 4]
-        val my = d[q + 6] - d[p + 6] - y[i * 8 + 5]
-        val turned = Math.abs(d[p + 2] - y[i * 8 + 6]) * d[p + 9] + Math.abs(d[q + 2] - y[i * 8 + 7]) * d[q + 9]
-        if (n[e + 2] == 0) {
-          // Apart, and still so when this step ends: they come together only as far as they move along the way that
-          // was between them, or turn.
-          val nearer = (v[q / 3 + 3] - v[p / 3 + 3]) * f[r] + (v[q / 3 + 4] - v[p / 3 + 4]) * f[r + 1]
-          if (f[r + 11] + mx * f[r] + my * f[r + 1] + (nearer < 0.0 ? nearer : 0.0) <= turned) {
-            far -= 1
-            closely[far] = i
-          }
-          continue
-        }
-        if (turned < little and mx * mx + my * my < (little - turned) * (little - turned)) {
-          kept[same] = i
-          same += 1
-          continue
-        }
-      }
+      if (known == 1 and n[e + 2] == 0) { continue }
       closely[some] = i
       some += 1
     }
-    keptEnd = same
+    far = end
+    keptEnd = kepts
     return some
   }
   // Measures those that were apart along the way that was between them; where that no longer keeps them apart in this
@@ -763,50 +1006,62 @@ class World2D {
     val y = lays
     val n = ends
     val d = placing
-    val v = going
-    val o = shapeOf
-    val u = outlines
+    val s = shapeOf
+    val u = fours
     val w = spans
     val closely = todo
+    val till = apartTill
+    val come = trips
     var some = first
     for (k in far..<contacts.size) {
       val i = closely[k]
       val e = i * 12
       val r = i * 52
-      val p = n[e] * 24
-      val q = n[e + 1] * 24
+      val p = n[e]
+      val q = n[e + 1]
+      val a = n[e + 10]
+      val b = n[e + 11]
       val nx = f[r]
       val ny = f[r + 1]
-      var far = -1e300
-      var at = o[n[e + 10] * 6 + 4]
-      var end = at + o[n[e + 10] * 6 + 5] * 2
-      var lx = nx * d[p + 3] + ny * d[p + 4]
-      var ly = ny * d[p + 3] - nx * d[p + 4]
+      // The way as either lies, and how far each of its corners is along it: four at once, and four, and so on.
+      val px = d[p * 24 + 10]
+      val py = d[p * 24 + 11]
+      val qx = d[q * 24 + 10]
+      val qy = d[q * 24 + 11]
+      val ax = Float4.all(nx * px + ny * py)
+      val ay = Float4.all(ny * px - nx * py)
+      val bx = Float4.all(nx * qx + ny * qy)
+      val by = Float4.all(ny * qx - nx * qy)
+      var at = s[a * 6 + 4] / 8 * 52
+      var end = at + (s[a * 6 + 5] - 1) / 4 * 52
+      var most = Float4.read(u, at + 8) * ax + Float4.read(u, at + 12) * ay
       while (at < end) {
-        val along = u[at] * lx + u[at + 1] * ly
-        if (along > far) { far = along }
-        at += 2
+        at += 52
+        most = Float4.max(most, Float4.read(u, at + 8) * ax + Float4.read(u, at + 12) * ay)
       }
-      var least = 1e300
-      at = o[n[e + 11] * 6 + 4]
-      end = at + o[n[e + 11] * 6 + 5] * 2
-      lx = nx * d[q + 3] + ny * d[q + 4]
-      ly = ny * d[q + 3] - nx * d[q + 4]
+      most = Float4.max(most, most.lasts(most))
+      at = s[b * 6 + 4] / 8 * 52
+      end = at + (s[b * 6 + 5] - 1) / 4 * 52
+      var least = Float4.read(u, at + 8) * bx + Float4.read(u, at + 12) * by
       while (at < end) {
-        val along = u[at] * lx + u[at + 1] * ly
-        if (along < least) { least = along }
-        at += 2
+        at += 52
+        least = Float4.min(least, Float4.read(u, at + 8) * bx + Float4.read(u, at + 12) * by)
       }
-      val room = least - far + (d[q] - d[p]) * nx + (d[q + 1] - d[p + 1]) * ny - w[n[e + 10] * 7 + 4] - w[n[e + 11] * 7 + 4] - margin
-      val nearer = (v[q / 3 + 3] - v[p / 3 + 3]) * nx + (v[q / 3 + 4] - v[p / 3 + 4]) * ny
+      least = Float4.min(least, least.lasts(least))
+      val room = Math.min(least.x, least.y) - Math.max(most.x, most.y) + (d[q * 24 + 8] - d[p * 24 + 8]) * nx + (d[q * 24 + 9] - d[p * 24 + 9]) * ny - w[a * 7 + 4] - w[b * 7 + 4] - margin
+      val nearer = (d[q * 24 + 4] - d[p * 24 + 4]) * nx + (d[q * 24 + 5] - d[p * 24 + 5]) * ny
       if (room + (nearer < 0.0 ? nearer : 0.0) > 0.0) {
         f[r + 11] = room
-        y[i * 8 + 4] = d[q + 5] - d[p + 5]
-        y[i * 8 + 5] = d[q + 6] - d[p + 6]
-        y[i * 8 + 6] = d[p + 2]
-        y[i * 8 + 7] = d[q + 2]
+        till[i] = come[p] + come[q] + room
+        val l = i * 8 + 4
+        y[l] = d[q * 24] - d[p * 24]
+        y[l + 1] = d[q * 24 + 1] - d[p * 24 + 1]
+        y[l + 2] = d[p * 24 + 2]
+        y[l + 3] = d[q * 24 + 2]
         continue
       }
+      // (Not left out by how far they were, from now on: one held back by something else on its way has come less far than that.)
+      till[i] = -1.0
       closely[some] = i
       some += 1
     }
@@ -821,7 +1076,8 @@ class World2D {
     val v = going
     val list = kept
     val state = mode
-    stirs = 0
+    val woken = stirred
+    var wakes = 0
     for (m in 0..<keptEnd) {
       val e = list[m] * 12
       val r = list[m] * 52
@@ -831,8 +1087,8 @@ class World2D {
       val a = n[e] * 8
       val b = n[e + 1] * 8
       val count = n[e + 2]
-      val mx = d[q + 5] - d[p + 5] - y[l + 4]
-      val my = d[q + 6] - d[p + 6] - y[l + 5]
+      val mx = d[q] - d[p] - y[l + 4]
+      val my = d[q + 1] - d[p + 1] - y[l + 5]
       val wa = d[p + 2] - y[l + 6]
       val wb = d[q + 2] - y[l + 7]
       val nx = f[r]
@@ -852,14 +1108,15 @@ class World2D {
         f[c + 9] = vx * nx + vy * ny + ub * nb - ua * na
         f[c + 10] = 0.0
         f[c + 13] = apart
-        y[l + k * 2] = d[p + 5] + ta * nx + na * ny
-        y[l + 1 + k * 2] = d[p + 6] + ta * ny - na * nx
+        y[l + k * 2] = d[p] + ta * nx + na * ny
+        y[l + 1 + k * 2] = d[p + 1] + ta * ny - na * nx
       }
       if (n[e + 6] != 0 and (state[n[e]] == 3 or state[n[e + 1]] == 3)) {
-        stirred[stirs] = list[m]
-        stirs += 1
+        woken[wakes] = list[m]
+        wakes += 1
       }
     }
+    stirs = wakes
   }
   // What was still is moved by what touches it.
   private fun stir(c : Contact2D, dt : float) {
@@ -874,8 +1131,8 @@ class World2D {
     val q = e[i * 12 + 1] * 8
     val a = shapes[e[i * 12 + 10]]!!
     val b = shapes[e[i * 12 + 11]]!!
-    if (!a.placed) { a.place() }
-    if (!b.placed) { b.place() }
+    if (shapeOf[e[i * 12 + 10] * 6 + 2] == 0) { a.place() }
+    if (shapeOf[e[i * 12 + 11] * 6 + 2] == 0) { b.place() }
     val dx = v[q + 3] - v[p + 3]
     val dy = v[q + 4] - v[p + 4]
     nearest.cast(b.corners, b.outline.count, dx, dy, a.corners, a.outline.count, a.outline.radius + b.outline.radius, 0.002 * unit)
@@ -890,7 +1147,7 @@ class World2D {
       val o = waiting.removeLast()
       if (o.moves or o.kind != BodyKind.free or !o.enabled) { continue }
       o.up = true
-      o.d[o.at + 15] = 0.0
+      o.d[o.at + 23] = 0.0
       mark(o)
       take(o, dt)
       for (c in o.touching) {
@@ -908,27 +1165,33 @@ class World2D {
     }
   }
 
-  private fun solve(dt : float, parts : int) {
-    val h = dt / parts
-    fill()
-    held.clear()
+  // The joints that hold something that moves, and their bodies as solved with what touches.
+  private fun hold(h : float) {
     for (j in joints) {
       if ((j.a.moves or j.b.moves) and j.a.enabled and j.b.enabled) {
         j.prepare(h)
         held.add(j)
-        for (b in [j.a, j.b]) { if (b.moves) { placing[b.at + 14] = 2.0 } }
+        for (b in [j.a, j.b]) { if (b.moves) { placing[b.at + 6] = 2.0 } }
       }
     }
+  }
+  private fun solve(dt : float, parts : int) {
+    val h = dt / parts
+    fill()
+    held.clear()
+    if (joints.size > 0) { hold(h) }
     // What nothing touches goes all of its way at once, and the rest part by part.
     busy.clear()
     coast(h, parts)
     solver.set(this, busy, h)
-    solver.gather(this, solved, solvedEnd, contacts.size * 52)
+    solver.gather(this, solved, solvedEnd, contacts.size * 52, solvedAnew)
+    solvedAnew = false
+    // An eighth of a turn at most in each part: past that, where its corners go between is not known.
+    val fastest = 0.25 * Math.pi / h
     val pace = solver.pace
-    for (k in 0..<parts) {
-      // An eighth of a turn at most in each part: past that, where its corners go between is not known.
-      solver.speedUp(topSpeed, 0.25 * Math.pi / h)
-      solver.near()
+    if (held.isEmpty()) { solver.run(parts, h, topSpeed, fastest, unit, bounceSpeed) } else { for (k in 0..<parts) {
+      solver.speedUp(topSpeed, fastest)
+      solver.near(bounceSpeed)
       solver.warm()
       for (j in held) { j.warm(pace) }
       for (j in held) { j.solve(pace, 1) }
@@ -937,8 +1200,9 @@ class World2D {
       for (j in held) { j.solve(pace, 0) }
       solver.push(false, 1.0 / h, unit)
       solver.rebound(bounceSpeed)
-    }
-    solver.giveBack(this, dt)
+    } }
+    solver.giveBack(this, dt, rushers)
+    slowest = Math.sqrt(solver.goneMost) + solver.turnedMost
     keep()
   }
 
@@ -946,30 +1210,54 @@ class World2D {
   private fun fill() {
     val f = rows
     val v = going
-    for (id in movers) {
-      v[id * 8 + 3] = 0.0
-      v[id * 8 + 4] = 0.0
-    }
+    val m = heads
     val n = ends
     val d = placing
     val w = solved
     while (w.size < contacts.size * 4) { w.add(0) }
+    while (spoken.size < contacts.size) { spoken.add(0) }
+    val say = spoken
+    var said = 0
     var k = 0
+    var anew = false
+    var deep = false
     for (i in 0..<contacts.size) {
+      val has = m[i * 3 + 2]
+      if (has == 0) { continue }
+      say[said] = i
+      said += 1
       val e = i * 12
-      if (n[e + 2] == 0 or n[e + 6] == 0) { continue }
-      if (d[n[e] * 24 + 14] == 0.0 and d[n[e + 1] * 24 + 14] == 0.0) { continue }
+      val points = has & 3
+      if (points == 0) { continue }
+      if (n[e + 6] == 0) { continue }
+      val p = m[i * 3]
+      val q = m[i * 3 + 1]
+      val one = d[p + 6]
+      val other = d[q + 6]
+      if (one == 0.0 and other == 0.0) { continue }
       // (Not alone: coast.)
-      if (d[n[e] * 24 + 14] != 0.0) { d[n[e] * 24 + 14] = 2.0 }
-      if (d[n[e + 1] * 24 + 14] != 0.0) { d[n[e + 1] * 24 + 14] = 2.0 }
-      w[k] = i * 52
-      w[k + 1] = n[e] * 8
-      w[k + 2] = n[e + 1] * 8
+      if (one != 0.0) { d[p + 6] = 2.0 }
+      if (other != 0.0) { d[q + 6] = 2.0 }
+      val a = n[e] * 8
+      val b = n[e + 1] * 8
       val r = i * 52
-      w[k + 3] = n[e + 2] + (f[r + 2] != 0.0 or f[r + 3] != 0.0 ? 4 : 0) + (f[r + 4] != 0.0 or f[r + 5] != 0.0 ? 8 : 0)
+      val weighs = points + (f[r + 2] != 0.0 or f[r + 3] != 0.0 ? 4 : 0) + (f[r + 4] != 0.0 or f[r + 5] != 0.0 ? 8 : 0)
+      val thin = Math.min(f[r + 48], f[r + 49])
+      if (f[r + 25] * -4 > thin or (points == 2 and f[r + 39] * -4 > thin)) { deep = true }
+      // (Most steps have the contacts the last one had.)
+      if (w[k] != r or w[k + 1] != a or w[k + 2] != b or w[k + 3] != weighs) {
+        w[k] = r
+        w[k + 1] = a
+        w[k + 2] = b
+        w[k + 3] = weighs
+        anew = true
+      }
       k += 4
     }
+    if (anew or k != solvedEnd) { solvedAnew = true }
     solvedEnd = k
+    spokenEnd = said
+    sunk = deep
   }
 
   // The way of each body that nothing touches or holds, all parts at once: as speedUp() and go() would have it. The
@@ -980,88 +1268,105 @@ class World2D {
     val v = going
     val most = topSpeed
     val fastest = 0.25 * Math.pi / h
+    val pull = Float2(gravityX, gravityY)
+    var goes = 0.0
+    var turns = 0.0
+    // For a body no part of whose way comes near the top speeds, all parts are done at once (drags).
+    val slow = most * 0.5
+    val calm = fastest * 0.5
+    val s = drags
+    s[0] = -1.0
+    val others = busy
+    val pushing = pushed
+    val fast = rushers
+    fast.clear()
     for (i in 0..<list.size) {
       val at = list[i] * 24
       val to = list[i] * 8
-      if (d[at + 14] == 2.0) {
-        busy.add(list[i])
+      if (d[at + 6] == 2.0) {
+        others.add(list[i])
         continue
       }
-      var x = v[to]
-      var y = v[to + 1]
+      var way = Float2.read(v, to)
       var w = v[to + 2]
-      val weighs = d[at + 7] != 0.0
-      val slower = 1.0 / (1.0 + h * d[at + 21])
-      val calmer = 1.0 / (1.0 + h * d[at + 22])
-      val ax = h * (gravityX * d[at + 23] + d[at + 11] * d[at + 7])
-      val ay = h * (gravityY * d[at + 23] + d[at + 12] * d[at + 7])
-      val aw = h * d[at + 13] * d[at + 8]
-      var goX = 0.0
-      var goY = 0.0
-      var goTurn = 0.0
+      var gone = Float2.zero
+      var turned = 0.0
+      val own = d[at + 16]
       var k = 0
-      while (k < parts) {
-        k += 1
-        if (weighs) {
-          x = (x + ax) * slower
-          y = (y + ay) * slower
-          val square = x * x + y * y
-          if (square > most * most) {
-            val less = most / Math.sqrt(square)
-            x *= less
-            y *= less
+      if (own != 0.0) {
+        var more = pull * d[at + 22]
+        var turn = 0.0
+        if (pushing) {
+          more = more + Float2.read(pushes, list[i] * 3) * own
+          turn = h * pushes[list[i] * 3 + 2] * d[at + 17]
+        }
+        more = more * h
+        if (d[at + 20] != s[0] or d[at + 21] != s[1]) {
+          s[0] = d[at + 20]
+          s[1] = d[at + 21]
+          s[2] = 1.0 / (s[0] * h + 1.0)
+          s[3] = 1.0 / (s[1] * h + 1.0)
+          s[4] = 1.0
+          s[5] = 1.0
+          for (n in 6..<10) { s[n] = 0.0 }
+          for (n in 0..<parts) {
+            s[4] *= s[2]
+            s[5] *= s[3]
+            s[6] += s[4]
+            s[7] += s[5]
+            s[8] += s[6]
+            s[9] += s[7]
           }
-          w = (w + aw) * calmer
+        }
+        if (s[2] <= 1.0 and s[3] <= 1.0 and (way * way).sum() < slow * slow and (more * more).sum() * (parts * parts) < slow * slow and Math.abs(w) < calm and Math.abs(turn) * parts < calm) {
+          gone = (way * s[6] + more * s[8]) * h
+          turned = (w * s[7] + turn * s[9]) * h
+          way = way * s[4] + more * s[6]
+          w = w * s[5] + turn * s[7]
+          k = parts
+        }
+        val slower = Float2.all(s[2])
+        val calmer = s[3]
+        while (k < parts) {
+          k += 1
+          way = (way + more) * slower
+          val square = (way * way).sum()
+          if (square > most * most) { way = way * (most / Math.sqrt(square)) }
+          w = (w + turn) * calmer
           if (w > fastest) { w = fastest }
           if (w < -fastest) { w = -fastest }
+          gone = gone + way * h
+          turned += w * h
         }
-        goX += x * h
-        goY += y * h
-        goTurn += w * h
+        way.write(v, to)
+        v[to + 2] = w
+      } else {
+        while (k < parts) {
+          k += 1
+          gone = gone + way * h
+          turned += w * h
+        }
       }
-      v[to] = x
-      v[to + 1] = y
-      v[to + 2] = w
-      v[to + 3] = goX
-      v[to + 4] = goY
-      v[to + 7] = goTurn
+      gone.write(v, to + 3)
+      v[to + 7] = turned
+      val far = d[at + 15] * 0.5
+      val all = (gone * gone).sum()
+      val swing = Math.abs(turned) * d[at + 3]
+      if (all > far * far or swing > far) { fast.add(list[i]) } else {
+        if (all > goes) { goes = all }
+        if (swing > turns) { turns = swing }
+      }
     }
+    solver.goneMost = goes
+    solver.turnedMost = turns
   }
   internal fun passing(a : Shape2D, b : Shape2D) : bool {
     if (passes == null or !(a.asks or b.asks)) { return true }
     return a.id < b.id ? passes!!(a, b) : passes!!(b, a)
   }
 
-  // Which bodies go so far in this step that they might go through something: over half their own thinness. And how
-  // far the others go at most.
-  private fun rushing() {
-    val d = placing
-    val v = going
-    rushers.clear()
-    val list = movers
-    // (Squared, and of what only goes and of the turning each: together at least what any one goes.)
-    var most = 0.0
-    var turned = 0.0
-    for (i in 0..<list.size) {
-      val at = list[i] * 24
-      val to = list[i] * 8
-      val far = d[at + 10] * 0.5
-      val way = v[to + 3] * v[to + 3] + v[to + 4] * v[to + 4]
-      val swing = Math.abs(v[to + 7]) * d[at + 9]
-      if (way > far * far or swing > far) { rushers.add(list[i]) } else {
-        if (way > most) { most = way }
-        if (swing > turned) { turned = swing }
-      }
-    }
-    slowest = Math.sqrt(most) + turned
-  }
-  // Whether anything driven moves in this step.
   internal fun isFree(id : int) : bool => mode[id] >= 2
   internal fun nothingMoves(one : int, other : int) : bool => mode[one] < 2 and mode[other] < 2
-  internal fun drives() : bool {
-    for (id in movers) { if (mode[id] == 1) { return true } }
-    return false
-  }
   // One that goes no way for its own size may still go right through something thinner, where it is deep in it already.
   private fun sinking() {
     val d = placing
@@ -1078,7 +1383,7 @@ class World2D {
         val far = Math.min(f[r + 48], f[r + 49]) / 2
         for (i in 0..<2) {
           val to = solved[k + 1 + i]
-          if (deep > f[r + 48 + i] / 4 and d[to * 3 + 14] != 0.0 and Math.hypot(v[to + 3], v[to + 4]) + Math.abs(v[to + 7]) * d[to * 3 + 9] > far) { rushers.add(to / 8) }
+          if (deep > f[r + 48 + i] / 4 and d[to * 3 + 6] != 0.0 and Math.hypot(v[to + 3], v[to + 4]) + Math.abs(v[to + 7]) * d[to * 3 + 3] > far) { rushers.add(to / 8) }
         }
       }
       k += 4
@@ -1090,56 +1395,57 @@ class World2D {
     val d = placing
     val v = going
     val f = rows
-    rushing()
-    sinking()
+    if (sunk) { sinking() }
     if (!rushers.isEmpty()) { sweep.run(this, rushers, slowest) }
-    for (id in movers) {
-      val at = id * 24
-      val to = id * 8
-      val x = d[at + 5] + v[to + 3]
-      val y = d[at + 6] + v[to + 4]
+    val list = movers
+    val far = trips
+    for (i in 0..<list.size) {
+      val at = list[i] * 24
+      val to = list[i] * 8
+      val go = Float2.read(v, to + 3)
+      val middle = Float2.read(d, at) + go
       val by = v[to + 7]
-      d[at + 5] = x
-      d[at + 6] = y
+      // (Its outline's box turned with it too: its corners are at most so much farther out.)
+      far[list[i]] += Math.sqrt((go * go).sum()) + Math.abs(by) * d[at + 3] * 1.4143
+      middle.write(d, at)
       if (by != 0.0) {
         d[at + 2] += by
-        val c = d[at + 3]
-        val e = d[at + 4]
+        val c = d[at + 10]
+        val e = d[at + 11]
         val b = by * by
         if (b < 0.01) {
           // Turned on from where it was, by the first terms of the sine's and cosine's series: exact for so little.
-          val sine = by * (1.0 - b / 6 * (1.0 - b / 20 * (1.0 - b / 42 * (1.0 - b / 72))))
-          val cosine = 1.0 - b / 2 * (1.0 - b / 12 * (1.0 - b / 30 * (1.0 - b / 56 * (1.0 - b / 90))))
+          val sine = by * (1.0 - b * (1.0 / 6) * (1.0 - b * (1.0 / 20) * (1.0 - b * (1.0 / 42) * (1.0 - b * (1.0 / 72)))))
+          val cosine = 1.0 - b * 0.5 * (1.0 - b * (1.0 / 12) * (1.0 - b * (1.0 / 30) * (1.0 - b * (1.0 / 56) * (1.0 - b * (1.0 / 90)))))
           // (And kept 1 long.)
           val x = c * cosine - e * sine
           val y = e * cosine + c * sine
           val less = 1.5 - 0.5 * (x * x + y * y)
-          d[at + 3] = x * less
-          d[at + 4] = y * less
+          d[at + 10] = x * less
+          d[at + 11] = y * less
         } else {
-          d[at + 3] = Math.cos(d[at + 2])
-          d[at + 4] = Math.sin(d[at + 2])
+          d[at + 10] = Math.cos(d[at + 2])
+          d[at + 11] = Math.sin(d[at + 2])
         }
       }
-      d[at] = x - d[at + 16] * d[at + 3] + d[at + 17] * d[at + 4]
-      d[at + 1] = y - d[at + 16] * d[at + 4] - d[at + 17] * d[at + 3]
-      d[at + 11] = 0.0
-      d[at + 12] = 0.0
-      d[at + 13] = 0.0
-      v[to + 3] = 0.0
-      v[to + 4] = 0.0
-      v[to + 5] = 1.0
-      v[to + 6] = 0.0
-      v[to + 7] = 0.0
+      val c = d[at + 10]
+      val e = d[at + 11]
+      (middle - Float2(c, e) * d[at + 18] + Float2(e, -c) * d[at + 19]).write(d, at + 8)
     }
-    val out = strays(0.0)
-    refitAll(out, 0.0)
-    strike()
+    if (pushed) {
+      for (i in 0..<pushes.size) { pushes[i] = 0.0 }
+      pushed = false
+    }
+    wandered = -1
+    unsaid = true
+    struckAt = hitSpeed
     val slop = 0.005 * unit
     val n = ends
-    for (i in 0..<contacts.size) {
+    val say = spoken
+    for (k in 0..<spokenEnd) {
+      val i = say[k]
       val e = i * 12
-      if (d[n[e] * 24 + 14] == 0.0 and d[n[e + 1] * 24 + 14] == 0.0) { continue }
+      if ((d[n[e] * 24 + 6] == 0.0 and d[n[e + 1] * 24 + 6] == 0.0)) { continue }
       var now = 0
       if (n[e + 2] > 0) {
         val r = i * 52
@@ -1149,18 +1455,19 @@ class World2D {
       }
       if (now != n[e + 7]) {
         n[e + 7] = now
+        heads[i * 3 + 2] = n[e + 2] + now * 4
         if (now == 1) { begun.add(contacts[i]) } else { ended.add(contacts[i]) }
       }
     }
   }
-  // Says how hard two hit, by the faster of their points.
   // What came together at `hitSpeed` or more, at the point where it was fastest.
-  private fun strike() {
+  private view fun strike() {
     val f = rows
     val y = lays
     val w = solved
     val b = blows
-    val least = hitSpeed
+    val least = struckAt
+    unsaid = false
     var k = 0
     val end = solvedEnd
     while (k < end) {
@@ -1175,7 +1482,7 @@ class World2D {
       if (speed < least or speed <= 0.0) { continue }
       val to = struck.size * 5
       while (b.size < to + 5) { b.add(0.0) }
-      struck.add(contacts[r / 52])
+      struck.add(those[r / 52])
       b[to] = y[at]
       b[to + 1] = y[at + 1]
       b[to + 2] = f[r]
@@ -1194,8 +1501,8 @@ class World2D {
     for (id in movers) {
       val at = id * 24
       val to = id * 8
-      if (v[to] * v[to] + v[to + 1] * v[to + 1] > slow * slow or Math.abs(v[to + 2]) * d[at + 9] > slow) { d[at + 15] = 0.0 } else { d[at + 15] += dt }
-      if (d[at + 15] >= 0.5) { some = true }
+      if (v[to] * v[to] + v[to + 1] * v[to + 1] > slow * slow or Math.abs(v[to + 2]) * d[at + 3] > slow) { d[at + 23] = 0.0 } else { d[at + 23] += dt }
+      if (d[at + 23] >= 0.5) { some = true }
     }
     if (!some) { return }
     // By the bodies' numbers.
@@ -1205,20 +1512,20 @@ class World2D {
       groups.add(i)
       stillest.add(1e300)
     }
-    for (id in movers) { if (!byId[id]!!.rests) { d[id * 24 + 15] = 0.0 } }
+    for (id in movers) { if (!byId[id]!!.rests) { d[id * 24 + 23] = 0.0 } }
     for (k in 0..<solvedEnd / 4) {
       val p = solved[k * 4 + 1] / 8
       val q = solved[k * 4 + 2] / 8
       if (mode[p] == 2 and mode[q] == 2) { unite(p, q) } else {
         // On what is driven along, nothing rests.
-        if (mode[p] == 1 and d[p * 24 + 14] != 0.0) { d[q * 24 + 15] = 0.0 }
-        if (mode[q] == 1 and d[q * 24 + 14] != 0.0) { d[p * 24 + 15] = 0.0 }
+        if (mode[p] == 1 and d[p * 24 + 6] != 0.0) { d[q * 24 + 23] = 0.0 }
+        if (mode[q] == 1 and d[q * 24 + 6] != 0.0) { d[p * 24 + 23] = 0.0 }
       }
     }
     for (j in held) { if (j.a.moves and j.b.moves) { unite(j.a.id, j.b.id) } }
     for (id in movers) {
       val t = groupOf(id)
-      stillest[t] = Math.min(stillest[t], d[id * 24 + 15])
+      stillest[t] = Math.min(stillest[t], d[id * 24 + 23])
     }
     for (id in movers) { if (mode[id] == 2 and stillest[groupOf(id)] >= 0.5) { byId[id]!!.rest() } }
   }
@@ -1299,12 +1606,19 @@ class World2D {
     y0 += Math.min(dy, 0.0) - radius
     x1 += Math.max(dx, 0.0) + radius
     y1 += Math.max(dy, 0.0) + radius
+    if (wandered < 0) { wandered = strays(0.0) }
     val some = tree.find(x0, y0, x1, y1)
     val out : List<Shape2D> = []
     for (i in 0..<some) {
       val s = shapes[tree.out[i]]!!
       if (!s.placed) { s.place() }
       if (s.x0 <= x1 and s.x1 >= x0 and s.y0 <= y1 and s.y1 >= y0) { out.add(s) }
+    }
+    // (Those out of their boxes may be found by where they were, or not.)
+    for (i in 0..<wandered) {
+      val s = shapes[strayed[i]]!!
+      if (!s.placed) { s.place() }
+      if (s.x0 <= x1 and s.x1 >= x0 and s.y0 <= y1 and s.y1 >= y0 and !(s in out)) { out.add(s) }
     }
     return out
   }

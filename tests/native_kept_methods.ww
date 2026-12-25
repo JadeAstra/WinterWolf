@@ -1,0 +1,98 @@
+// Methods, getters and setters their class keeps from some code (private, protected, internal), called in hot loops from code that may
+// use them: by the place's cache and in native code as an open one's (0.10.00002, openToCode). A block written outside
+// the class finds the program's own functions by those names, not these, the object the same.
+class Cell {
+  private var held = 0
+  protected var level = 1
+  internal var marks = 0
+  private fun step(by : int) : int {
+    held = (held * 31 + by) & 0xFFFFF
+    held = held ^ (held >>> 3)
+    held = (held + by * 7) & 0xFFFFF
+    return held
+  }
+  protected fun raise(by : int) : int {
+    level = (level * 17 + by) & 0xFFFF
+    level = level ^ (level >>> 2)
+    return level
+  }
+  internal fun mark(by : int) : int {
+    marks = (marks * 13 + by) & 0xFFFF
+    marks = marks ^ (marks >>> 4)
+    return marks
+  }
+  internal var twice : int
+    get() => held * 2
+    set(value) { held = value / 2 + 1 }
+  // Another object's private method, internal getter and setter, from code of the class.
+  fun pull(other : Cell, rounds : int) : int {
+    var sum = 0
+    for (i in 0..<rounds) {
+      sum = (sum + other.step(i)) & 0xFFFFFF
+      if (i % 5 == 0) { other.twice = sum & 0xFFF }
+      sum = (sum + other.twice) & 0xFFFFFF
+    }
+    return sum
+  }
+  fun state() : string => "$held $level $marks"
+}
+
+// A subclass with members of the same names: Cell's code calls its own private ones, and what a subclass overrides of the others.
+class Louder : Cell {
+  fun step(by : int) : int => -by
+  protected override fun raise(by : int) : int => super.raise(by) + 1
+  internal override fun mark(by : int) : int => super.mark(by) + 2
+  fun raiseAll(rounds : int) : int {
+    var sum = 0
+    for (i in 0..<rounds) { sum = (sum + raise(i) + this.raise(1)) & 0xFFFFFF }
+    return sum
+  }
+}
+
+class Quiet : Cell {
+  fun raiseAll(rounds : int) : int {
+    var sum = 0
+    for (i in 0..<rounds) { sum = (sum + raise(i)) & 0xFFFFFF }
+    return sum
+  }
+}
+
+fun markAll(cells : List<Cell>, rounds : int) : int {
+  var sum = 0
+  for (i in 0..<rounds) { sum = (sum + cells[i % cells.size].mark(i)) & 0xFFFFFF }
+  return sum
+}
+
+val a = Cell()
+val b = Louder()
+val c = Quiet()
+for (round in 0..<4) { println(a.pull(b, 5000), b.pull(a, 5000), c.pull(c, 5000)) }
+for (round in 0..<3) { println(b.raiseAll(5000), c.raiseAll(5000)) }
+for (round in 0..<3) { println(markAll([a], 5000), markAll([a, b, c], 5000)) }
+println(a.state()); println(b.state()); println(c.state())
+println(b.step(3))
+
+// A block outside the class: the program's own `step` and `raise`.
+fun step(by : int) : int => by * 1000
+fun raise(by : int) : int => by * 2000
+fun outside(what : Cell, rounds : int) : int {
+  var sum = 0
+  for (i in 0..<rounds) { what.apply { sum = (sum + step(i) + raise(i) + mark(0) * 0) & 0xFFFFFF } }
+  return sum
+}
+println(outside(a, 3000), outside(c, 3000))
+// expect: 15196424 15196424 15196424
+// expect: 13387263 13387263 13387263
+// expect: 13977234 13977234 13977234
+// expect: 13252242 13252242 13252242
+// expect: 9400630 11879023
+// expect: 4981719 13152453
+// expect: 4990262 12318048
+// expect: 12403609 11641372
+// expect: 10132684 14505381
+// expect: 11510586 14201617
+// expect: 791494 1 51004
+// expect: 791494 29836 47780
+// expect: 791494 13632 15824
+// expect: -3
+// expect: 16595175 6618336

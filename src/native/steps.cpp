@@ -110,7 +110,7 @@ struct Ctx {  // native.h's RegionContext, its words typed as the steps read the
     const volatile uint8_t* attention;
     uint64_t core;
     const void* band;
-    uint64_t lists[24];
+    uint64_t lists[80];
     uint64_t t[256];
     const uint8_t* globals;
     uint64_t held[32];
@@ -131,6 +131,8 @@ struct Ctx {  // native.h's RegionContext, its words typed as the steps read the
     const void* dest;
     uint8_t* placesNext;
     const uint8_t* placesEnd;
+    const void* linked;
+    uint64_t ownList;
 };
 static_assert(sizeof(Ctx) == sizeof(RegionContext) && offsetof(Ctx, t) == offsetof(RegionContext, t) &&
                   offsetof(Ctx, globals) == offsetof(RegionContext, globals) && offsetof(Ctx, upvalues) == offsetof(RegionContext, upvalues) &&
@@ -406,6 +408,9 @@ I_A(TOINT_A, x)
 // Jumps on a float and a constant, where `fa op K` holds (as the build's check uses them).
 #define FJUMPK(a, ...)                                                          \
     STENCIL(jgtfk_##a) { if (f##a > ww_kf) JUMP; NEXT; }                      \
+    STENCIL(jltfk_##a) { if (f##a < ww_kf) JUMP; NEXT; }                      \
+    STENCIL(jgefk_##a) { if (f##a >= ww_kf) JUMP; NEXT; }                     \
+    STENCIL(jeqfk_##a) { if (f##a == ww_kf) JUMP; NEXT; }                     \
     STENCIL(jlefk_##a) { if (f##a <= ww_kf) JUMP; NEXT; }
 F_A(FJUMPK, x)
 
@@ -415,6 +420,11 @@ F_A(FJUMPK, x)
     STENCIL(jnleff_##a##_##b) { if (!(f##a <= f##b)) JUMP; NEXT; }              \
     STENCIL(jngtff_##a##_##b) { if (!(f##a > f##b)) JUMP; NEXT; }               \
     STENCIL(jngeff_##a##_##b) { if (!(f##a >= f##b)) JUMP; NEXT; }              \
+    STENCIL(jltff_##a##_##b) { if (f##a < f##b) JUMP; NEXT; }                 \
+    STENCIL(jleff_##a##_##b) { if (f##a <= f##b) JUMP; NEXT; }                \
+    STENCIL(jgtff_##a##_##b) { if (f##a > f##b) JUMP; NEXT; }                 \
+    STENCIL(jgeff_##a##_##b) { if (f##a >= f##b) JUMP; NEXT; }                \
+    STENCIL(jeqff_##a##_##b) { if (f##a == f##b) JUMP; NEXT; }                \
     STENCIL(jneqff_##a##_##b) { if (!(f##a == f##b)) JUMP; NEXT; }
 #define FJN_A(a, ...) F_B(FJN_B, a)
 F_A(FJN_A, x)
@@ -2246,18 +2256,30 @@ STENCIL(itemdone) {
     added(word<uint8_t*>((*slotAt(base)).p + kListPack));
     NEXT;
 }
+// An int (ia) added to a List<int>, or to a List<int32> where it fits one (0.10.00002; the VM says so where it does not). `full`: no room.
+INLINE bool intAdded(int64_t v, const Slot& s, Frame base, bool& full) {
+    uint8_t* pack;
+    uint8_t* at = roomMade(s, base, kStoreInts, pack, full);
+    if (at != nullptr) {
+        std::memcpy(at, &v, 8);
+    } else {
+        if (full || v < -2147483648LL || v > 2147483647) return false;
+        at = roomMade(s, base, kStoreNarrow, pack, full, kNarrowInt32);
+        if (at == nullptr) return false;
+        const int32_t w = static_cast<int32_t>(v);
+        std::memcpy(at, &w, 4);
+    }
+    added(pack);
+    return true;
+}
 // An int (ia) added to a List<int>.
 #define ADDLI(a, ...)                                                           \
     STENCIL(pushi_##a) {                                                        \
-        uint8_t* pack;                                                          \
         bool full = false;                                                      \
-        uint8_t* at = roomMade((*slotAt(base)), base, kStoreInts, pack, full); \
-        if (at == nullptr) {                                                    \
+        if (!intAdded(i##a, (*slotAt(base)), base, full)) {                     \
             if (full) JUMP; /* no room: the VM's add makes it (no miss) */      \
             EXIT;                                                               \
         }                                                                       \
-        std::memcpy(at, &i##a, 8);                                         \
-        added(pack);                                                            \
         storeSlot2At(base, kKindBool, 1);                                       \
         NEXT;                                                                   \
     }                                                                           \
@@ -2316,15 +2338,11 @@ F_A(ADDLF, x)
 // where the look found the list (steps_x64.cpp's pushPacked).
 #define HADDLI(a, ...)                                                          \
     STENCIL(hpushi_##a) {                                                       \
-        uint8_t* pack;                                                          \
         bool full = false;                                                      \
-        uint8_t* at = roomMade((*slotAt(base)), base, kStoreInts, pack, full); \
-        if (at == nullptr) {                                                    \
+        if (!intAdded(i##a, (*slotAt(base)), base, full)) {                     \
             if (full) JUMP;                                                     \
             EXIT;                                                               \
         }                                                                       \
-        std::memcpy(at, &i##a, 8);                                              \
-        added(pack);                                                            \
         storeSlot2At(base, kKindBool, 1);                                       \
         NEXT;                                                                   \
     }
@@ -3620,6 +3638,8 @@ STENCIL(setfalse) {
 INLINE void lookAt(const Slot& s, Frame base, int64_t k, bool floats) {
     uint64_t* h = ctx->lists + 4 * k;
     h[0] = h[1] = h[2] = h[3] = 0;
+    uint64_t* const singles = h + 4 * kRegionLists;  // (native.h: 32-bit floats' counts)
+    if (floats) singles[0] = singles[1] = singles[2] = singles[3] = 0;
     if (s.kind != kKindObj) return;
     const uint8_t* o = s.p;
     if (o[kObjType] == kTypeList) {
@@ -3645,7 +3665,10 @@ INLINE void lookAt(const Slot& s, Frame base, int64_t k, bool floats) {
             // (Floats: a List<float32>'s, 0.9.50381, as the narrow whole numbers above: hidxn32f and the others.)
             if (const uint8_t* const narrow = float32sPack(o); narrow != nullptr && mayRead(o, base)) {
                 h[0] = word<uint64_t>(narrow + kPackBlock);
-                h[3] = kHeldNarrow + kNarrowFloat32 | (o[kObjCore] == ctxCore(base) && o[kObjFrozen] == 0 ? 0x80 : 0) | word<uint64_t>(narrow + kPackCount) << 8;
+                const uint64_t count = word<uint64_t>(narrow + kPackCount), changed = o[kObjCore] == ctxCore(base) && o[kObjFrozen] == 0 ? count : 0;
+                h[3] = kHeldNarrow + kNarrowFloat32 | (o[kObjCore] == ctxCore(base) && o[kObjFrozen] == 0 ? 0x80 : 0) | count << 8;
+                singles[0] = count, singles[1] = changed;
+                singles[2] = count < 3 ? 0 : count - 3, singles[3] = changed < 3 ? 0 : changed - 3;
             }
             return;
         }
@@ -3693,8 +3716,50 @@ STENCIL(lookf) {
     lookAt((*slotAt(base)), base, ww_ki, true);
     NEXT;
 }
+// For the steps through 32-bit floats alone (0.10.00002): where they are and how many; nothing for any other list.
+INLINE void lookAtSingles(const Slot& s, Frame base, int64_t k) {
+    uint64_t* const h = ctx->lists + 4 * k;
+    uint64_t* const singles = h + 4 * kRegionLists;
+    h[0] = h[1] = h[2] = h[3] = singles[0] = singles[1] = singles[2] = singles[3] = 0;
+    if (s.kind != kKindObj || s.p[kObjType] != kTypeList) return;
+    const uint8_t* const narrow = float32sPack(s.p);
+    if (narrow == nullptr || !mayRead(s.p, base)) return;
+    const uint64_t count = word<uint64_t>(narrow + kPackCount), changed = s.p[kObjCore] == ctxCore(base) && s.p[kObjFrozen] == 0 ? count : 0;
+    h[0] = word<uint64_t>(narrow + kPackBlock);
+    singles[0] = count, singles[1] = changed;
+    singles[2] = count < 3 ? 0 : count - 3, singles[3] = changed < 3 ? 0 : changed - 3;
+}
+STENCIL(lookfs) {
+    lookAtSingles((*slotAt(base)), base, ww_ki);
+    NEXT;
+}
+// The same through 32-bit whole numbers alone (0.10.00002), a List<int32>'s: and word 3 as lookAt says it, for the steps that ask it.
+INLINE void lookAtInt32s(const Slot& s, Frame base, int64_t k) {
+    uint64_t* const h = ctx->lists + 4 * k;
+    uint64_t* const singles = h + 4 * kRegionLists;
+    h[0] = h[1] = h[2] = h[3] = singles[0] = singles[1] = singles[2] = singles[3] = 0;
+    if (s.kind != kKindObj || s.p[kObjType] != kTypeList) return;
+    const uint8_t* const narrow = packOf(s.p, kStoreNarrow);
+    if (narrow == nullptr || narrow[kPackNarrow] != kNarrowInt32 || !mayRead(s.p, base)) return;
+    const bool own = s.p[kObjCore] == ctxCore(base) && s.p[kObjFrozen] == 0;
+    const uint64_t count = word<uint64_t>(narrow + kPackCount), changed = own ? count : 0;
+    h[0] = word<uint64_t>(narrow + kPackBlock);
+    h[3] = kHeldNarrow + kNarrowInt32 | (own ? 0x80 : 0) | count << 8;
+    singles[0] = count, singles[1] = changed;
+    singles[2] = count < 3 ? 0 : count - 3, singles[3] = changed < 3 ? 0 : changed - 3;
+}
+STENCIL(lookns) {
+    lookAtInt32s((*slotAt(base)), base, ww_ki);
+    NEXT;
+}
 STENCIL(lookw) {
     lookAt((*slotAt(base)), base, ww_ki, false);
+    NEXT;
+}
+// A list looked at once (ww_ki) whose steps go through ints of eight bytes alone (0.10.00002): bytes are as no items.
+STENCIL(lookints) {
+    uint64_t* const h = ctx->lists + 4 * ww_ki;
+    if (h[3] == 3) h[1] = h[2] = 0;
     NEXT;
 }
 // A List<bool> looked at once (2026-11-15): its bytes, how many may be read and changed, 4.
@@ -3769,15 +3834,24 @@ F_W(HIDXOF_A, x)
     }
 #define HIDXOW_A(a, ...) I_B(HIDXOW_B, a)
 I_A(HIDXOW_A, x)
+#define HSETOW_B(c, a)                                                          \
+    STENCIL(hsetow_##a##_##c) {                                                 \
+        const uint64_t* h = heldList(base);                                     \
+        const uint64_t at = static_cast<uint64_t>(i##c) + static_cast<uint64_t>(ww_ki); \
+        if (at >= h[2]) EXIT;                                                   \
+        reinterpret_cast<int64_t*>(h[0])[at] = i##a;                            \
+        NEXT;                                                                   \
+    }
+#define HSETOW_A(a, ...) I_B(HSETOW_B, a)
+I_A(HSETOW_A, x)
 #define HCHKAT(a, ...)                                                          \
     STENCIL(hchkat_##a) {                                                       \
         const uint64_t* const h = heldList(base);                               \
         const uint64_t at = static_cast<uint64_t>(i##a) + static_cast<uint64_t>(ww_ki); \
         if (ww_slot2 <= 2) {                                                    \
             if (at >= h[ww_slot2]) EXIT;                                        \
-        } else {  /* a List<float32> (0.9.50408): 3 read, 4 changed */           \
-            if ((h[3] & (ww_slot2 == 4 ? 0xFF : 0x7F)) != (kHeldNarrow + kNarrowFloat32) + (ww_slot2 == 4 ? 0x80u : 0u)) EXIT; \
-            if (at >= h[3] >> 8) EXIT;                                          \
+        } else {  /* a List<float32> (0.10.00002): 3 read, 4 changed; 5 and 6: the first of four */ \
+            if (at >= h[4 * kRegionLists + ww_slot2 - 3]) EXIT;                 \
         }                                                                       \
         NEXT;                                                                   \
     }
@@ -3898,22 +3972,58 @@ I_A(HIDXNK, x)
 #define HIDXNF_B(c, a)                                                          \
     STENCIL(hidxn32f_##a##_##c) {                                               \
         const uint64_t* h = heldList(base);                                     \
-        if (!heldNarrow(h, static_cast<uint64_t>(i##c), kNarrowFloat32)) EXIT;  \
+        if (static_cast<uint64_t>(i##c) >= h[4 * kRegionLists]) EXIT;           \
         f##a = float32At(reinterpret_cast<const uint8_t*>(h[0]), static_cast<uint64_t>(i##c)); \
         NEXT;                                                                   \
     }                                                                           \
     STENCIL(hsetn32f_##a##_##c) {                                               \
         const uint64_t* h = heldList(base);                                     \
-        if (!heldNarrowToChange(h, static_cast<uint64_t>(i##c), kNarrowFloat32)) EXIT; \
+        if (static_cast<uint64_t>(i##c) >= h[4 * kRegionLists + 1]) EXIT;       \
         setFloat32(reinterpret_cast<uint8_t*>(h[0]), static_cast<uint64_t>(i##c), f##a); \
         NEXT;                                                                   \
     }
 #define HIDXNF_A(a, ...) I_B(HIDXNF_B, a)
 F_W(HIDXNF_A, x)
+// And at a register plus a constant, as hidxof and hsetof (0.10.00002).
+#define HIDXOS_B(c, a)                                                          \
+    STENCIL(hidxos_##a##_##c) {                                                 \
+        const uint64_t* h = heldList(base);                                     \
+        const uint64_t at = static_cast<uint64_t>(i##c) + static_cast<uint64_t>(ww_ki); \
+        if (at >= h[4 * kRegionLists]) EXIT;                                    \
+        f##a = float32At(reinterpret_cast<const uint8_t*>(h[0]), at);           \
+        NEXT;                                                                   \
+    }                                                                           \
+    STENCIL(hsetos_##a##_##c) {                                                 \
+        const uint64_t* h = heldList(base);                                     \
+        const uint64_t at = static_cast<uint64_t>(i##c) + static_cast<uint64_t>(ww_ki); \
+        if (at >= h[4 * kRegionLists + 1]) EXIT;                                \
+        setFloat32(reinterpret_cast<uint8_t*>(h[0]), at, f##a);                 \
+        NEXT;                                                                   \
+    }
+#define HIDXOS_A(a, ...) I_B(HIDXOS_B, a)
+F_W(HIDXOS_A, x)
+// And a List<int32>'s (0.10.00002), as hidxos and hsetos: one set to more than it holds is the VM's, which says so.
+#define HIDXO32_B(c, a)                                                         \
+    STENCIL(hidxo32_##a##_##c) {                                                \
+        const uint64_t* h = heldList(base);                                     \
+        const uint64_t at = static_cast<uint64_t>(i##c) + static_cast<uint64_t>(ww_ki); \
+        if (at >= h[4 * kRegionLists]) EXIT;                                    \
+        i##a = narrowRead(reinterpret_cast<const uint8_t*>(h[0]), kNarrowInt32, at); \
+        NEXT;                                                                   \
+    }                                                                           \
+    STENCIL(hseto32_##a##_##c) {                                                \
+        const uint64_t* h = heldList(base);                                     \
+        const uint64_t at = static_cast<uint64_t>(i##c) + static_cast<uint64_t>(ww_ki); \
+        if (at >= h[4 * kRegionLists + 1]) EXIT;                                \
+        if (!narrowWrite(reinterpret_cast<uint8_t*>(h[0]), kNarrowInt32, at, i##a)) EXIT; \
+        NEXT;                                                                   \
+    }
+#define HIDXO32_A(a, ...) I_B(HIDXO32_B, a)
+I_A(HIDXO32_A, x)
 #define HIDXNFK(a, ...)                                                         \
     STENCIL(hidxnk32f_##a) {                                                    \
         const uint64_t* h = heldList(base);                                     \
-        if (!heldNarrow(h, static_cast<uint64_t>(ww_ki), kNarrowFloat32)) EXIT; \
+        if (static_cast<uint64_t>(ww_ki) >= h[4 * kRegionLists]) EXIT;          \
         f##a = float32At(reinterpret_cast<const uint8_t*>(h[0]), static_cast<uint64_t>(ww_ki)); \
         NEXT;                                                                   \
     }
@@ -4070,6 +4180,16 @@ STENCIL(hgetpv) {
 STENCIL(lookfh) {
     const Slot from = heldSlot(base, ww_slot);
     lookAt(from, base, ww_ki, true);
+    NEXT;
+}
+STENCIL(lookfsh) {
+    const Slot from = heldSlot(base, ww_slot);
+    lookAtSingles(from, base, ww_ki);
+    NEXT;
+}
+STENCIL(looknsh) {
+    const Slot from = heldSlot(base, ww_slot);
+    lookAtInt32s(from, base, ww_ki);
     NEXT;
 }
 STENCIL(lookwh) {
@@ -4477,7 +4597,7 @@ INLINE int64_t wholeMap(Frame base, int64_t v, bool& fine) {
 
 INLINE Items itemsOf(Frame base, int which) {
     const int64_t k = static_cast<int64_t>(ctx->t[4 + which]);
-    return Items{k < 0 || k >= 6 ? nullptr : ctx->lists + 4 * k};
+    return Items{k < 0 || k >= kRegionLists ? nullptr : ctx->lists + 4 * k};
 }
 // Of the kind (0: a whole number's, ints or bytes), with `end` items to be read (changed).
 INLINE bool itemsFit(const Items& x, uint64_t kind, int64_t end, int count) {
@@ -5000,7 +5120,7 @@ INLINE void runLoop(Frame base) {
                 const uint64_t kind = (kinds >> (8 * lane)) & 0xFF;
                 if (kind < 0x80) continue;
                 const uint64_t k = (kind >> 3) & 0xF;
-                if (k >= 6 || (kind & 7) >= rw) return;
+                if (k >= kRegionLists || (kind & 7) >= rw) return;
                 const uint64_t* h = ctx->lists + 4 * k;
                 if (h[3] != 3 || h[1] < 256) return;
                 table[lane] = reinterpret_cast<const uint8_t*>(h[0]);
@@ -5485,7 +5605,7 @@ INLINE void runLoop(Frame base) {
             const Slot* g = reinterpret_cast<const Slot*>(ctx->globals) + t[97];
             if (g->kind != kKindObj || reinterpret_cast<uint64_t>(g->p) != t[98]) return;  // the class mksm checks
             const uint64_t tk = t[130];
-            if (tk >= 6) return;
+            if (tk >= kRegionLists) return;
             const uint64_t* ht = ctx->lists + 4 * tk;
             if (ht[3] != 2 || ht[1] < 256) return;
             const double* u = reinterpret_cast<const double*>(ht[0]);
@@ -5711,7 +5831,7 @@ INLINE void runLoop(Frame base) {
             // whose pixel is not in `a` stops it there, for the steps to throw.
             static_assert(kLoopWGatherPixels == 31, "regions.cpp's ah.shape 31");
             const uint64_t wk = t[129];
-            if (wk >= 6 || !out.ok() || out.kind() != 2 || !a.ok() || a.kind() <= 3 || !b.ok() || b.kind() != 1) return;
+            if (wk >= kRegionLists || !out.ok() || out.kind() != 2 || !a.ok() || a.kind() <= 3 || !b.ok() || b.kind() != 1) return;
             const uint64_t* hw = ctx->lists + 4 * wk;
             if (hw[3] != 2 || hw[0] == out.h[0]) return;
             int64_t ob = 0, ib = 0, from = 0;
@@ -5806,7 +5926,7 @@ INLINE void runLoop(Frame base) {
             // there, for the steps to throw.
             static_assert(kLoopFGather4 == 27, "regions.cpp's ah.shape 27");
             const uint64_t wk = t[129];
-            if (wk >= 6 || !out.ok() || out.kind() != 2 || !a.ok() || a.kind() != 2 || !b.ok() || b.kind() != 1) return;
+            if (wk >= kRegionLists || !out.ok() || out.kind() != 2 || !a.ok() || a.kind() != 2 || !b.ok() || b.kind() != 1) return;
             const uint64_t* hw = ctx->lists + 4 * wk;
             if (hw[3] != 2 || hw[0] == out.h[0] || a.h[0] == out.h[0]) return;
             int64_t ob = 0, ib = 0;

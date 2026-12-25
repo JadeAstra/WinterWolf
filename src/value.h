@@ -93,9 +93,8 @@ struct Obj {
     static void operator delete(void* p, size_t size) noexcept { objectMemory::give(p, size); }
 
     Obj* next = nullptr;  // intrusive list of all objects, owned by the VM
+    // (The four that say who may do what with it side by side, 0.10.00002: native code compares them at once.)
     const ObjType type;
-    bool marked = false;
-    bool immortal = false;  // never collected (interned strings)
     // In a parallel section: the core that owns the object, which alone may look into it and
     // change it. 0 for an object that is shared, which every core may read and none may change.
     // Outside a section every object is 0.
@@ -107,6 +106,8 @@ struct Obj {
     // Frozen data a worker was sent (D97): kept once outside every VM's heap, read in place by
     // each that holds it, and freed when the last lets go. No VM marks or sweeps it.
     bool outside = false;
+    bool marked = false;
+    bool immortal = false;  // never collected (interned strings)
     // A list lent to the views of a splitAt (or parallelSort) while its block runs: it is split
     // again only through those views, so that no two views of it overlap (D96).
     bool lent = false;
@@ -866,6 +867,8 @@ inline void zeroBlock(ItemBlock& block, size_t bytes) {
 struct PackedItems {
     ListStore store = ListStore::Values;
     bool nullable = false;          // with a bit per item for null (List<int?>, List<Point?>)
+    Narrow narrow = Narrow::None;   // ListStore::Narrow: what each item is
+    uint8_t headEnd = 0;            // (always 0: native code compares the four at once, 0.10.00002)
     uint32_t width = 0;             // the bytes an item takes
     // A list declared wider than its items' phantom type parameters can be (List<Id<any>>, G4):
     // where in each item the type it keeps is, 8 bytes after its value; 0 for none.
@@ -875,7 +878,6 @@ struct PackedItems {
     const ObjTypeInfo* itemType = nullptr;
     size_t count = 0;               // the items
     ObjClass* itemClass = nullptr;  // ListStore::Items: the value type
-    Narrow narrow = Narrow::None;   // ListStore::Narrow: what each item is
     ItemBlock block;                // `count` items of `width` bytes, one after another
     std::vector<uint64_t> nulls;    // nullable: a bit per item, set where the item is null
 };

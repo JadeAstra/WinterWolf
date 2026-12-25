@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <functional>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -52,14 +53,17 @@ using StepEmitter = bool (*)(Encoder&, const Step&, const EmitPlace&);
 // ---- Steps in C++ (emitter plan part 3: steps.cpp) ----
 
 // The registers a region gives out. x86-64 (emitter plan part 4): whole numbers i0 to i11, floats
-// f0 to f11, each float a whole XMM register of its own. ARM64 (part 5): i0 to i23, f0 to f27.
+// f0 to f12, each float a whole XMM register of its own. ARM64 (part 5): i0 to i23, f0 to f27.
 #if WW_ARM64
 constexpr int kIntRegisterCount = 24;
 constexpr int kFloatRegisterCount = 28;
 constexpr int kRegisterRoom = 32;
 #else
 constexpr int kIntRegisterCount = 12;
-constexpr int kFloatRegisterCount = 12;
+// x86-64: how many bytes past a frame's first slot the register of the frame is (0.10.00002): 128, so that its first sixteen slots, and not
+// eight, are a displacement of one byte away.
+inline constexpr int kBaseAhead = 128;
+constexpr int kFloatRegisterCount = 13;
 constexpr int kRegisterRoom = 16;
 #endif
 // A region's registers as the code before a step's call lays them in its context, and reads them
@@ -100,12 +104,16 @@ const CalledFamily* calledFamily(std::string_view family);  // null where no fam
 std::vector<std::string_view> calledFamilies();               // in name order
 std::string checkCalledFamilies();                            // every name made as the macros make them, none twice
 
+// ww_slot2 of a read or write of a list of whole numbers looked at once (hidxw, hidxwk, hidxow, hsetwi, hsetow), 0.10.00002: its items are ints of
+// eight bytes, `lookints` after its look having seen to it, so that no read asks whether they are bytes.
+constexpr int64_t kIntsAlone = int64_t{1} << 40;
+
 struct Step {
     StepEmitter emit = nullptr;  // where set, the step is written by it, not copied from `code`
     StepCall call = nullptr;     // its C++ function (steps.cpp): what an emitted step calls where it
                                  // does not do the step itself, or (callOnly) all it does
     bool callOnly = false;
-    uint8_t regs[3] = {};        // its registers, in the order its name gives them
+    uint8_t regs[4] = {};        // its registers, in the order its name gives them (the fourth: hchkall's)
     uint8_t levels[3] = {};      // and by level (A, B, C), as its C++ function takes them
     double kf = 0;
     int64_t ki = 0;
@@ -114,7 +122,30 @@ struct Step {
     int64_t ret = 0;
     int jump = -1;  // a label
     int exit = -1;  // the label of this step's own way out, or -1 for the region's
-    bool proven = false;  // a held list's index proven within it before the loop (part 10): not checked
+    bool proven = false;  // a held list's index proven within it before the loop (part 10), or an answer proven to fit (addi, subi, muli): not checked
+    // A read of a field (getpv, getpi, getpf), 0.10.00002: the cache's word as the region was written, its layout and place built into the
+    // code; `readable`: a read just before found that slot to hold an object this core may read.
+    uint64_t seen = 0;
+    bool readable = false;
+    // The items of the list looked at once as this step's slot are where the step before left them, in the step's own register (0.10.00002;
+    // x86-64's alone uses it: ssa_code.cpp).
+    bool based = false;
+    // What this step does with that address (0.10.00002): loses it, reads a list's items by it and leaves it there, leaves it as it was, or leaves it
+    // unless its own code names the register (Encoder::namesScratch, asked as the region is written). `based` of a Reads is set from it then.
+    enum class Base : uint8_t { Lost, Reads, Kept, Passed };
+    Base base = Base::Lost;
+    bool fresh = false;  // come to from elsewhere too: nothing is there
+    // The object in this step's slot is in the step's own register, a read of another of its fields just before (0.10.00002, x86-64's too).
+    bool held = false;
+    // The slot holds an object of a class for certain (a method's own object found one before a call), whoever may read it (0.10.00002).
+    bool one = false;
+    // That object is of the layout `seen` says for certain, a read before having found so (`pins`: this one makes sure of it, whichever way it
+    // does what it does, for those after it). An object's layout never changes. (0.10.00002, x86-64's; WW_SHAPE_EACH=1: each looks itself.)
+    bool shaped = false;
+    bool pins = false;
+    // The step before loads the last register this one's name gives, which nothing reads after it: read from that memory by the step's own
+    // instruction, where the processor has a form for it (0.10.00002, x86-64's: finish).
+    bool takes = false;
 };
 // The step named made an emitted one where steps_x64.cpp writes it, or a call of its C++ function
 // (steps.cpp) where it does not (its emitter, function and registers set in `st`); only the call
@@ -132,6 +163,9 @@ bool writesBeforeLeaving(std::string_view family);
 // Whether steps are emitted where they can be (WW_EMIT=0 says not: every step a call of its C++,
 // as the check takes them, which finds whether an emitted step is at fault).
 bool emitting();
+// Of the function whose regions are being made (on this thread): the cell a way out at an instruction reads, where another of its regions
+// may have a way in there, a loop's start or end; else null (regions.cpp, step link).
+inline thread_local std::function<const void*(uint32_t)> linkFor;
 
 class Assembler {
 public:
@@ -164,7 +198,7 @@ private:
     std::vector<size_t> starts_;
 };
 
-constexpr int kRegionLists = 6;
+constexpr int kRegionLists = 10;  // (6 before 0.10.00002)
 constexpr int kRegionFields = 16;
 
 // What a region is given besides the frame's slots: the VM's flag (a collection or another
@@ -250,7 +284,9 @@ struct RegionContext {
     const void* band;
     // The lists a region looks at once as it starts (steps.cpp, lookAt): for each,
     // its items' address, how many may be read, how many changed, and what they are.
-    uint64_t lists[kRegionLists * 4];
+    // And past those four of each (from kRegionLists * 4 on), four more of each looked at for floats (0.10.00002): how many 32-bit floats of
+    // a List<float32> may be read and how many changed, and each less three, where the first of four at a time may be; 0 for any other list.
+    uint64_t lists[kRegionLists * 8];
     // A loop template's words (steps.cpp, runLoop): its shape, counter, lists and parameters;
     // from 16, the guards it checks first and what it reads items at (2026-11-13); from 128, the
     // float mixes of kLoopWMixItems; from 192, guards past the sixth (2026-11-15).
@@ -309,6 +345,11 @@ struct RegionContext {
     // VM: found the first time a call of a callee with places needs them (plcnext, RegionShared::placesNext).
     uint8_t* placesNext;
     const uint8_t* placesEnd;
+    // The region last gone into from another of the function's, no VM between (step link, 0.10.00002: NativeLink::word()): a miss is
+    // that one's. Null as the VM or a call goes into one.
+    uint64_t linked;
+    // What the head of a list the core may change is (type, core, frozen, outside: Obj, layout.h), compared at once (0.10.00002).
+    uint64_t ownList;
 };
 // What every region of a VM reads through its context's `shared`, kept by the VM (VM::regionShared_), the pool set
 // for the thread it runs on as a region starts. Each byte's value over 255.0, a / 255.0 as a double (unitTable),
@@ -458,6 +499,8 @@ struct NativeStaticCall {
     // types it). cls and fn null.
     bool builtin = false;
     bool bytesRead = false;  // (one of Bytes' number readers, 0.9.50321, found as the region was made: no name compared at each call)
+    bool shortens = false;   // (a list's clear or removeLast, 0.10.00002: any list's, its items not looked at)
+    bool clears = false;     // (its clear: no name looked up)
     const void* type = nullptr;
     // Or text made as the VM makes it (0.9.50297, strings' build): 1 `x[0] + x[1]`, one of them a string (R_ADD's); 2 BUILD_STRING of the
     // argc parts; 3 and 4 a slice of the string in slot `receiver` by the ints x[0] and x[1], the end left out (3, `..<`) or in (4, `..`),
@@ -474,7 +517,7 @@ inline constexpr size_t kSharedContextWords[] = {
     offsetof(RegionContext, attention), offsetof(RegionContext, core),       offsetof(RegionContext, band),
     offsetof(RegionContext, globals),   offsetof(RegionContext, vm),         offsetof(RegionContext, stackEnd),
     offsetof(RegionContext, left),      offsetof(RegionContext, leftCount),  offsetof(RegionContext, shared),
-    offsetof(RegionContext, placesNext), offsetof(RegionContext, placesEnd)};
+    offsetof(RegionContext, placesNext), offsetof(RegionContext, placesEnd),  offsetof(RegionContext, ownList)};
 static_assert(offsetof(RegionContext, regs) % 16 == 0 && offsetof(StepRegisters, f) % 16 == 0 && offsetof(RegionContext, homes) % 16 == 0,
               "a register kept whole lies within a cache line");
 // An object a region makes itself (emitter plan part 8): of a class whose initializer only gives fields
@@ -528,15 +571,19 @@ struct ObjectPlan {
 constexpr int kNativeCallArgs = 8;
 // A call a region makes itself (emitter plan part 6): regions.cpp makes it at an RCall of a
 // function the region saw, steps_x64.cpp's ncall writes it. Kept as long as the region's code is.
-struct CallInfo {
+// (Its first 64 bytes read by the shared way into a call as it runs, Shared::Method: a line of their own.)
+struct alignas(64) CallInfo {
     const void* closure = nullptr;        // the function seen in slot `f` as the region was made
-    const void* proto = nullptr;          // its prototype (checked where `byProto`)
     const void* cls = nullptr;            // a method's: the class the object in slot `f` is to be of (null: a function's)
-    void* const* code = nullptr;          // its slot in the table (FunctionProto::nativeCallCode)
-    uint64_t* made = nullptr;             // and how many calls native code made of it (FunctionProto::nativeCallsMade)
+    void* const* code = nullptr;          // its slot in the table (FunctionProto::nativeCalled)
+    uint64_t* made = nullptr;             // and how many calls native code made of it (FunctionProto::nativeCalled)
+    const void* upvalues = nullptr;       // its captured variables' cells
+    // Bytes from the caller's first slot, said as the call's code is written: the slot `f`, where the callee's frame starts, the caller's
+    // context and the callee's (0.10.00002; all 0: not said yet).
+    mutable int32_t fAt = 0, toAt = 0, contextAt = 0, calleeContextAt = 0;
+    const void* proto = nullptr;          // its prototype (checked where `byProto`)
     const uint8_t* dropped = nullptr;     // and whether it was taken out of its slot for good (FunctionProto::nativeCallDropped)
     uint64_t missed = 0;                  // the call's way out where it found another function or class, or its callee dropped: a miss
-    const void* upvalues = nullptr;       // its captured variables' cells
     // The function seen in a variable of the caller's or one it captures (2026-12-04: a local function, made again each
     // time its maker runs): any function of its prototype called, its own captured cells given to the callee (not
     // `upvalues`); another prototype a miss, as another function is. A body put in place only of one that captures nothing.
@@ -645,8 +692,8 @@ inline constexpr uint8_t kKindNumber = 0xFE;
 struct CallTableEntry {
     uint64_t id = 0;               // the class's number; 0 for an empty place
     const void* closure = nullptr; // its method
-    void* const* code = nullptr;   // its code's slot (FunctionProto::nativeCallCode)
-    uint64_t* made = nullptr;      // FunctionProto::nativeCallsMade
+    void* const* code = nullptr;   // its code's slot (FunctionProto::nativeCalled)
+    uint64_t* made = nullptr;      // FunctionProto::nativeCalled
     const uint8_t* dropped = nullptr;
     const void* upvalues = nullptr;
     int64_t context = 0;           // the callee's context, in slots from its frame's first
@@ -654,6 +701,9 @@ struct CallTableEntry {
     uint8_t kinds[kNativeCallArgs] = {};  // each argument's kind its parameter's check takes, 0 for any
 };
 static_assert(sizeof(CallTableEntry) == 72, "a call's table's place: 72 bytes");
+// A way out's bit: the VM does the instruction it goes to, which a step here could not, so that it is never gone on from into another region
+// (step link), nor back into this one, which would leave there again, for good (tests/native_links_again.ww).
+constexpr int kOutAgain = 50;
 constexpr int kOutReturns = 51;  // a way out's bit: a callee's return, its result on top (part 6)
 constexpr int kOutLeft = 52;     // a way out's bit: left under callees, their frames in the VM's list
 constexpr int kOutCallSlot = 56; // and in a frame left (NativeLeft::out), from this bit, the slot S of the call it was called by
@@ -681,13 +731,32 @@ struct Guarded<F, failed> {
 const double* unitTable();
 
 // A region's machine code, run (code.cpp's way in: the platform's kept registers kept, the frame's
-// slots in r12, the region's registers all 0 as it starts). It gives back where the VM goes on:
+// slots in rbx, the region's registers all 0 as it starts). It gives back where the VM goes on:
 // the instruction, and the stack's top above it.
 int64_t runRegion(void* code, void* slots);
 // What a region calls a step's C++ through (code.cpp): the function in rax, the arguments as the
 // platform passes them; the room its call wants made there, not by the region. ARM64 has none (a
 // region calls a step's C++ itself, the stack as the call wants it already): null.
 const void* callThunk();
+// Whether an address in code is in the thunk a region calls a step's C++ through.
+bool inCallThunk(const void* pc);
+// What many steps do the same way, once for all of them, called from each (0.10.00002, x86-64): a list looked at, and the way from one region into another. Written out at each step they were a third of all the code
+// one step of Frostfang's physics runs through once, more than a core's second cache holds (256 KB on Skylake). Null where there is none
+// (ARM64, or WW_SHARED_STEPS=0): the step writes it out.
+// Method: all a call of a function or a method asks before its arguments, and its callee's context filled (what `ncall` wrote out at each,
+// 366 bytes of code a call, 56 calls a step of Frostfang's deck); Go: the callee's code run, its result found.
+enum class Shared { LookInts, LookFloats, LookSingles, LookInt32s, Link, Enter, Method, Go };
+const void* sharedStep(Shared which, int k = 0);
+// (Not the way into a step's C++: by one shared copy it took some 4 cycles more a call, 0.10.00002, and a step of the physics makes few.)
+// The code of each, as the emitter writes it (steps_x64.cpp).
+struct SharedCode {
+    const char* name;
+    std::vector<uint8_t> code;
+};
+std::vector<SharedCode> sharedCode();
+// How many slots a region's context takes (bytecode.h's kNativeContextSlots).
+int64_t contextSlots();
+constexpr size_t kSharedEntry = 8;  // a look's ways in, one a list: bytes apart, from a whole 128
 // ARM64 (emitter plan part 5): where the way in keeps the address a region's return goes back to,
 // in bytes above sp (a region never moves sp, and a call of C++ changes lr): ret loads it there.
 constexpr int32_t kWayBackAt = 160;
@@ -742,6 +811,8 @@ private:
 void retireCode(const void* region);
 // Blocks retired and waiting given back where no thread can be in them now.
 void reclaimCode();
+// The memory this thread keeps for making regions given back (KeptBlocks, ssa.h).
+void letBlocksGo() noexcept;
 struct CodeStats {
     size_t blocks;   // holding regions, or waiting
     size_t waiting;  // retired, a thread maybe in them yet
@@ -762,6 +833,7 @@ bool inCode(const void* pc);
 struct Processor {
     bool sse41 = false;  // roundsd: floor and ceil in one instruction
     bool popcnt = false, lzcnt = false, bmi1 = false;  // an int's bit counts in one instruction (part 11.3; tzcnt is BMI1's)
+    bool avx = false;  // float instructions of three registers (x64.cpp's three)
     bool operator==(const Processor&) const = default;
 };
 const Processor& processor();

@@ -13,6 +13,7 @@
 #pragma once
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -25,6 +26,76 @@
 #include <vector>
 
 namespace ww::native {
+
+// Memory of 512 bytes and more, which operator new leaves to the system's heap, kept to be used again (0.10.00002): the making of a long loop's region
+// takes and gives back some hundred thousand such blocks, a state or a list of steps each, an eighth of its time. By size, a power of two, up to
+// 64 KB; each thread its own, given back to the system as it ends or has no more to make (letBlocksGo). None under a sanitizer.
+class KeptBlocks {
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+    static constexpr bool kKeeps = false;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+    static constexpr bool kKeeps = false;
+#else
+    static constexpr bool kKeeps = true;
+#endif
+#else
+    static constexpr bool kKeeps = true;
+#endif
+    static constexpr int kFrom = 10, kTo = 16;  // (powers of two)
+    static constexpr size_t kMost = size_t{4} << 20;  // (of each size)
+    struct Block {
+        Block* next;
+    };
+    Block* free_[kTo + 1] = {};
+    size_t held_[kTo + 1] = {};
+    static int sizeOf(size_t bytes) { return std::max(kFrom, static_cast<int>(std::bit_width(bytes - 1))); }
+    static KeptBlocks& mine() {
+        thread_local KeptBlocks one;
+        return one;
+    }
+
+public:
+    ~KeptBlocks() { letGo(); }
+    void letGo() noexcept {
+        for (Block*& first : free_)
+            while (first != nullptr) ::operator delete(std::exchange(first, first->next));
+        std::fill(std::begin(held_), std::end(held_), size_t{0});
+    }
+    static void letMineGo() noexcept { mine().letGo(); }
+    static void* take(size_t bytes) {
+        if (!kKeeps || bytes <= 512 || bytes > size_t{1} << kTo) return ::operator new(bytes);
+        KeptBlocks& k = mine();
+        const int s = sizeOf(bytes);
+        Block* const b = k.free_[s];
+        if (b == nullptr) return ::operator new(size_t{1} << s);
+        k.free_[s] = b->next;
+        k.held_[s] -= size_t{1} << s;
+        return b;
+    }
+    static void give(void* p, size_t bytes) noexcept {
+        if (!kKeeps || bytes <= 512 || bytes > size_t{1} << kTo) return ::operator delete(p);
+        KeptBlocks& k = mine();
+        const int s = sizeOf(bytes);
+        if (k.held_[s] >= kMost) return ::operator delete(p);
+        auto* const b = static_cast<Block*>(p);
+        b->next = k.free_[s];
+        k.free_[s] = b;
+        k.held_[s] += size_t{1} << s;
+    }
+};
+template <class T>
+struct Kept {
+    using value_type = T;
+    Kept() = default;
+    template <class U>
+    Kept(const Kept<U>&) {}
+    T* allocate(size_t n) { return static_cast<T*>(KeptBlocks::take(n * sizeof(T))); }
+    void deallocate(T* p, size_t n) noexcept { KeptBlocks::give(p, n * sizeof(T)); }
+    bool operator==(const Kept&) const { return true; }
+};
+template <class T>
+using Many = std::vector<T, Kept<T>>;
 
 // A short list, the first four kept in it (0.9.50408): a step's registers, seldom more than three. Steps are copied by the
 // hundred thousand as a region is made, and as vectors each was three allocations a copy.
@@ -133,7 +204,7 @@ struct Step {
     int jumpExit = -1;
     int exit = -1;
     bool pastTest = false;
-    bool proven = false;  // a held list's index proven within it (emitter plan part 10)
+    bool proven = false;  // a held list's index proven within it (emitter plan part 10), or an addi's, subi's or muli's result to fit
     int making = 0;       // which value made here, where keepInRegisters numbered it (0 none)
 };
 
@@ -145,7 +216,7 @@ struct Exit {
     uint32_t at = 0;
     int top = 0;
     bool miss = false;
-    std::vector<Step> stores;
+    Many<Step> stores;
     int toEntry = -1;
     // A whole function's return the VM's quick RETURN could make, its result on top (and checked to be of
     // the type the function returns): a call from native code takes it as the callee's return (part 6).
@@ -155,6 +226,8 @@ struct Exit {
     const void* leaves = nullptr;
     // A miss where a method call met a class its region had not (part 7.3; native::kOutClassMiss).
     bool classMiss = false;
+    // Where one of its instruction's steps could not do its part, no miss (an addition past what an int holds): the VM does it (native::kOutAgain).
+    bool again = false;
     // Of a body put in place, coming back into its caller having written a field the caller holds: looked at again there, as at a way in.
     bool relook = false;
 };
@@ -165,8 +238,8 @@ struct Exit {
 struct Instruction {
     uint32_t at = 0;
     bool known = false;
-    std::vector<Step> steps;
-    std::vector<Exit> exits;
+    Many<Step> steps;
+    Many<Exit> exits;
     bool fallsThrough = true;
     int fallExit = -1;
     // A call the region makes itself where its first way out (what the VM reads written back) would
@@ -199,7 +272,7 @@ struct Entry {
     std::vector<Load> loads;
     // Then, where the VM comes in here, more registers loaded, each step leaving at once as a check does (0.9.50408: a Float4 variable
     // changed in the loop, `sum = sum + x`, kept in a register: keepInRegisters).
-    std::vector<Step> steps;
+    Many<Step> steps;
     bool way = true;  // one the VM goes in by (not only a way back in that a way out of the region takes)
     const void* leaves = nullptr;  // in a body put in place: as Exit::leaves, where a check leaves at once
 };
@@ -207,22 +280,25 @@ struct Entry {
 struct Region {
     std::string name;          // its function and where it starts (the listing's, the profilers')
     int64_t contextSlot = -1;  // where the frame keeps the region's context
-    std::vector<Instruction> ins;
+    Many<Instruction> ins;
     // The steps before anything else at the first way in, on slots alone (lists and fields looked
     // at once); at every other way in too where `relookAtWays`.
-    std::vector<Step> prologue;
+    Many<Step> prologue;
     bool relookAtWays = false;
     // Steps after the first way in's loads, before its first instruction (a loop template's).
-    std::vector<Step> headOps;
+    Many<Step> headOps;
     // The ways in: the first (instruction 0) first; and one for every instruction a way out comes
     // back in at (Exit::toEntry), whether the VM comes in there or not.
-    std::vector<Entry> entries;
+    Many<Entry> entries;
     // How often each instruction ran a time round, as the region made first counted; -1 not counted.
     std::vector<double> perRound;
     // The registers there are: whole numbers and floats; the flag's register, and the first tier's
     // register for the flag (its slot), whose values are always in that register.
     int intRegisters = 0, floatRegisters = 0;
     int flagRegister = 0, flagSlot = 0;
+    // Of a whole function's: each way to a return goes on into a loop left to its own region (0.10.00002): called by its callers, never put
+    // in place, as only a frame of its own can go on into that one (step link).
+    bool onIntoLoops = false;
 };
 
 // The graph made of a region (ssa.cpp), checked, and listed.
@@ -268,7 +344,7 @@ std::vector<std::pair<uint32_t, void*>> make(const Region& r, bool dumping, std:
 // that leaves does (`call`, native::CallInfo). `at`: the body's way in, which the call then goes into.
 // False, `r` as it was, where the body has a step whose slots it cannot rename ("why").
 bool putInPlace(Region& r, int callIns, int resumeIns, const Region& body, int64_t calleeAt, int s, int a, const void* call, int ownFrom, int& at,
-                std::string& why, const Exit* flowFrom = nullptr, std::vector<Step>* checks = nullptr);
+                std::string& why, const Exit* flowFrom = nullptr, Many<Step>* checks = nullptr);
 // Whether a body may be put in place as part of the caller's code itself (`flowFrom` above, emitter plan part
 // 7.2): the caller's values going on in its registers through the body and back, the call's way out (`callIns`'s
 // first, which writes back the caller's frame) written back only where the body leaves, which putInPlace

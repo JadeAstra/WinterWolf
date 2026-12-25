@@ -1,0 +1,139 @@
+// Steps written natively in 0.10.00002, each beside what the VM does: a list's clear(), a list added to looked at as a loop starts, a bool
+// written to a field, a value made in its place, a method's own object known past calls, slots set to nothing one after another.
+value Spot(val x : float, val y : float, val n : int)
+class Sink {
+  val ints : List<int> = []
+  val floats : List<float> = []
+  val halves : List<float32> = []
+  val texts : List<string> = []
+  val maybes : List<int?> = []
+  val spots : List<Spot> = []
+  val flags : List<bool> = []
+  val any : List<any> = []
+  var full = false
+  var said : any = 0
+  var maybe : bool? = null
+  var count = 0
+
+  fun fill(n : int) {
+    for (i in 0..<n) {
+      ints.add(i)
+      floats.add(i * 0.5)
+      halves.add(i * 0.25)
+      maybes.add(i % 3 == 0 ? null : i)
+      flags.add(i % 2 == 0)
+      spots.add(Spot(i * 1.0, i * 2.0, i))
+    }
+    for (i in 0..<n) { texts.add("t$i") }
+    for (i in 0..<n) { any.add(i % 2 == 0 ? i : "s$i") }
+  }
+  fun empty() : int {
+    val had = ints.size + floats.size + halves.size + texts.size + maybes.size + spots.size + flags.size + any.size
+    ints.clear()
+    floats.clear()
+    halves.clear()
+    texts.clear()
+    maybes.clear()
+    spots.clear()
+    flags.clear()
+    any.clear()
+    return had
+  }
+  fun left() : int => ints.size + floats.size + halves.size + texts.size + maybes.size + spots.size + flags.size + any.size
+  fun set(on : bool) {
+    full = on
+    said = on
+    maybe = on
+    if (!on) { maybe = null }
+  }
+  fun tell() : string => "$full $said $maybe"
+}
+var total = 0
+val sink = Sink()
+for (round in 0..<400) {
+  sink.fill(round % 7)
+  total += sink.empty()
+  if (sink.left() != 0) { println("left ${sink.left()}") }
+  sink.set(round % 3 == 0)
+  total += sink.full ? 1 : 0
+}
+println("$total ${sink.tell()}")
+// expect: 9710 true true true
+sink.fill(3)
+println("${sink.ints} ${sink.floats} ${sink.halves} ${sink.texts} ${sink.maybes} ${sink.spots.size} ${sink.flags} ${sink.any}")
+// expect: [0, 1, 2] [0.0, 0.5, 1.0] [0.0, 0.25, 0.5] ["t0", "t1", "t2"] [null, 1, 2] 3 [true, false, true] [0, "s1", 2]
+
+// One that may not be changed any more: refused at the same place, natively as in the VM.
+fun wipe(some : any) { (some as open List<int>).clear() }
+var refused = 0
+val plain = [1, 2, 3]
+for (k in 0..<300) {
+  plain.add(k)
+  wipe(plain)
+}
+val still : any = [4, 5, 6].frozen()
+for (k in 0..<50) { try { wipe(still) } catch (e : Exception) { refused += 1 } }
+println("${plain.size} $refused $still")
+// expect: 0 50 [4, 5, 6]
+
+// Added to while it is gone through, and cleared then: the loop's own look at it kept right.
+fun mixed(n : int) : float {
+  val some : List<float> = []
+  var sum = 0.0
+  for (i in 0..<n) {
+    some.add(i * 1.5)
+    if (some.size > 5) {
+      for (k in 0..<some.size) { sum += some[k] }
+      some.clear()
+    }
+  }
+  return sum + some.size
+}
+var all = 0.0
+for (k in 0..<200) { all += mixed(k) }
+println(all)
+// expect: 1898029.0
+
+// A method's own object after calls, of its class and of others that take the method from it.
+class Base(var a : int) {
+  var b = 1.5
+  var on = false
+  fun step(k : int) : int => k + 1
+  fun run(k : int) : int {
+    val one = a
+    val two = step(k)
+    on = !on
+    val three = a + (on ? 1 : 0)
+    a = (one + two + three) % 1000
+    val four = step(a)
+    b += four * 0.5
+    return a + four
+  }
+}
+class More(a : int) : Base(a) {
+  var c = "c"
+  override fun step(k : int) : int { c = "c$k"; return k + 2 }
+}
+class Other(a : int, val by : int) : Base(a) {
+  override fun step(k : int) : int { if (k % 50 == 0) { a += by }; return k + by }
+}
+val these : List<Base> = [Base(1), More(2), Other(3, 7), Base(4)]
+var ran = 0
+for (k in 0..<600) { ran = (ran + these[k % 4].run(k)) % 1000003 }
+println("$ran ${these[0].a} ${these[1].a} ${these[2].a} ${these[2].b} ${(these[1] as More).c}")
+// expect: 586271 221 91 253 38672.0 c91
+
+// Values made in their places, some on the way out of a loop only.
+fun spot(n : int) : Spot {
+  var best = Spot(0.0, 0.0, -1)
+  for (i in 0..<n) {
+    val s = Spot(i * 0.5, i * -0.25, i)
+    val t = Spot(s.y + best.x, s.x - best.y, s.n * 2)
+    if (t.n % 3 == 0) { best = t }
+  }
+  return best
+}
+var x = 0.0
+for (k in 0..<300) { val s = spot(k); x += s.x * 2 + s.y + s.n }
+println(x)
+// expect: -642820.0

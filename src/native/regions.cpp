@@ -290,8 +290,8 @@ K constantInt(int64_t v) {
 class Kinds {
 public:
     using Item = std::pair<int, K>;
-    using iterator = std::vector<Item>::iterator;
-    using const_iterator = std::vector<Item>::const_iterator;
+    using iterator = Many<Item>::iterator;
+    using const_iterator = Many<Item>::const_iterator;
     iterator begin() { return items_.begin(); }
     iterator end() { return items_.end(); }
     const_iterator begin() const { return items_.begin(); }
@@ -311,11 +311,11 @@ public:
         auto at = std::lower_bound(items_.begin(), items_.end(), slot, [](const Item& i, int s) { return i.first < s; });
         if (at != items_.end() && at->first == slot) items_.erase(at);
     }
-    std::vector<Item>& items() { return items_; }
-    const std::vector<Item>& items() const { return items_; }
+    Many<Item>& items() { return items_; }
+    const Many<Item>& items() const { return items_; }
 
 private:
-    std::vector<Item> items_;
+    Many<Item> items_;
 };
 
 struct State {
@@ -363,7 +363,7 @@ bool join(State& into, const State& from) {
     // The two in slot order, merged.
     const auto& as = into.kinds.items();
     const auto& bs = from.kinds.items();
-    std::vector<Kinds::Item> merged;
+    Many<Kinds::Item> merged;
     merged.reserve(as.size() + bs.size());
     size_t i = 0, k = 0;
     while (i < as.size() || k < bs.size()) {
@@ -585,7 +585,7 @@ struct LOp {
 struct ExitPoint {
     uint32_t at;
     State state;
-    std::vector<LOp> stores;
+    Many<LOp> stores;
     std::string bad;  // what cannot be written back, where something cannot
     bool miss = false;  // a quick way that could not (counted by the VM: past a limit it stops going in)
     // Or a way to an instruction the VM comes back in at, within the region: what leaving would
@@ -595,7 +595,7 @@ struct ExitPoint {
     // (part 7.3), or a branch the counted rounds never took (part 9).
     bool remakes = false;
     // Steps run after what is written back (0.9.50277: dstv's way out, the class put back in the callee's slot mkdest wrote).
-    std::vector<LOp> also;
+    Many<LOp> also;
 };
 
 // What an instruction does, from the state it starts in.
@@ -604,9 +604,9 @@ struct Edge {
     State state;
 };
 struct Result {
-    std::vector<Edge> edges;   // the instructions of the region it goes on to
-    std::vector<LOp> ops;
-    std::vector<ExitPoint> exits;
+    Many<Edge> edges;   // the instructions of the region it goes on to
+    Many<LOp> ops;
+    Many<ExitPoint> exits;
     bool island = false;       // the VM's: the region leaves for the VM here
     bool ends = false;         // one that ends the function (a return in the loop): the VM's, never back
     bool fallsThrough = true;  // whether its last step goes on to the next instruction
@@ -666,7 +666,7 @@ struct Region {
     // Slots a field holding a list is read into in the loop, and what that list holds where the
     // region is made (-2: fields of two kinds into one slot): a guess, checked as the frame's.
     mutable std::map<int, int> fieldLists;
-    std::vector<State> in;                     // the state each instruction starts in
+    Many<State> in;                     // the state each instruction starts in
     std::set<int> entries;                     // where the VM comes in
     std::set<int> resumed;                     // of them, those after an island: known only as memory holds them
     // Jumps to one of those, from where to where: a way out that writes the slots back and goes on at that way in, in
@@ -738,6 +738,7 @@ struct Region {
     // come back into where each loop ends (`seeds`, more ways in). Each loop keeps the region it
     // has (lists looked at once, fields held), which a region with other ways in cannot have.
     std::set<int> outside;
+    std::map<int, int> loopsOutside;  // of them, each loop's start, and where the function goes on after it: gone into and back from there (step link)
     std::set<int> seeds;
     bool function = false;  // a whole function's region
     bool constantsVm = false;  // its strings' and chars' constants the VM's, as before the strings round: the first look (makeRegionsTimed)
@@ -764,6 +765,7 @@ struct Region {
     // counts (NativeSeen::runs) chooses what to keep in memory by how often each value is used.
     bool counting = false;
     RegionCounts* counts = nullptr;
+    FoldedRuns folded;  // (what its counts do not say: for RegionCounts::ran)
     // What a value's uses are weighed against as one is chosen to be kept in memory (clashes over
     // this plus its uses): 1 where each use counts one; where each counts how often it runs a time
     // round, a thousandth, so that a value used a few times a round outside the hot loop weighs
@@ -798,7 +800,7 @@ struct Region {
             if (r.head != head || !r.first || r.counts == nullptr || r.counts->entries < 16) continue;
             const auto& at = r.counts->at;
             const auto it = std::find(at.begin(), at.end(), ins[i].at);
-            if (it != at.end()) return r.counts->runs[static_cast<size_t>(it - at.begin())] == 0;
+            if (it != at.end()) return r.counts->ran(static_cast<size_t>(it - at.begin())) == 0;
         }
         // (Made again since: as it had counted then, 0.9.50384. Not where a region made later went there after all (NativeSeen::taken,
         // 0.9.50382), which knows better than those counts. WW_COUNTED_TAKEN_VM=1: there too. WW_COUNTED_NEVER_VM=1: not by these counts.)
@@ -811,7 +813,7 @@ struct Region {
                     return std::any_of(was.ran.begin(), was.ran.end(), [&](const auto& r) { return r.first == ins[i].at && r.second == 0; });
         return false;
     }
-    std::vector<Result> results;              // each instruction's, in its state
+    Many<Result> results;              // each instruction's, in its state
 
     explicit Region(const FunctionProto& fn) : f(fn) {}
 
@@ -892,6 +894,9 @@ struct Region {
     static bool float32List(const NativeSeen::List* l) {
         static const bool off = std::getenv("WW_FLOAT32_VM") != nullptr;
         return !off && l != nullptr && l->packed && !l->nullable && l->store == ListStore::Narrow && l->narrow == Narrow::Float32;
+    }
+    static bool int32List(const NativeSeen::List* l) {
+        return l != nullptr && l->packed && !l->nullable && l->store == ListStore::Narrow && l->narrow == Narrow::Int32;
     }
     // What the list in a slot holds, in the call the region is made in: read by the region from a
     // field (fieldLists), what that field holds; otherwise the frame's slot.
@@ -1267,7 +1272,8 @@ struct Region {
         // (Or one no class met here restricts, whatever another does with the name, 0.9.50371: as the VM's openName.)
         if ((method->restricted & 1) != 0 && !ops.open) {
             static const bool closed = std::getenv("WW_NAMES_CLOSED") != nullptr;
-            const auto restricts = [&](const ObjClass* k) { return ((k->accessBits >> (method->hash() & 63)) & 1) != 0; };
+            // (Nor one it keeps from other code alone, 0.10.00002: an internal method called by its own library's.)
+            const auto restricts = [&](const ObjClass* k) { return !openToCode(f, k, method); };
             if (closed || std::any_of(classes.begin(), classes.end(), restricts)) return;
             if (many)
                 if (const auto all = seen->manyClassesMet.find(static_cast<uint16_t>(ops.cache));
@@ -1297,7 +1303,7 @@ struct Region {
                     }
                     why += " " + cls->name->utf8() + ":" + (p.nativeCallable ? "" : "notcallable,") + (p.arity == ops.argc ? "" : "arity,") +
                            (p.nativeContextSlot > 0 ? "" : "nocontext,") + (p.nativeCallDropped == 0 ? "" : "dropped,") +
-                           (std::atomic_ref<void*>(const_cast<FunctionProto&>(p).nativeCallCode).load(std::memory_order_acquire) != nullptr ? "code" : "nocode");
+                           (std::atomic_ref<void*>(const_cast<FunctionProto&>(p).nativeCalled->code).load(std::memory_order_acquire) != nullptr ? "code" : "nocode");
                 }
                 std::fprintf(stderr, "table at %s %u, %zu classes:%s\n", f.name.c_str(), x.at, all->second.size(), why.c_str());
             }
@@ -1375,7 +1381,10 @@ struct Region {
         // A call that met more than one class: each class's callee dropped the VM's call, not a miss (CallInfo::droppedNoMiss, 0.9.50277).
         // WW_DROPPED_MISS=1: a miss, as before.
         static const bool droppedMiss = std::getenv("WW_DROPPED_MISS") != nullptr;
-        if (!droppedMiss && met != nullptr && met->size() > 1 && !counting && calls.count(i) != 0) {
+        // Nor in a whole function's region (0.10.00002), which goes on making its other calls: Frostfang's World2D.step, left to the first tier's,
+        // which makes none, for its calls of World2D.solve alone. WW_FUNCTION_DROPPED_MISS=1: a miss, as before.
+        static const bool functionMiss = std::getenv("WW_FUNCTION_DROPPED_MISS") != nullptr;
+        if (!droppedMiss && ((function && !functionMiss) || (met != nullptr && met->size() > 1)) && !counting && calls.count(i) != 0) {
             calls.at(i)->droppedNoMiss = true;
             if (const auto chain = chains.find(i); chain != chains.end())
                 for (native::CallInfo* const other : chain->second) other->droppedNoMiss = true;
@@ -1434,7 +1443,7 @@ struct Region {
     // made here and never changed (CallInfo::table); a class not in it a miss, the region made again past the
     // limit with the classes met by then.
     // How many of the classes `met` have a method `method` native code could call now: callable, of the call's
-    // arguments, with code of its own published (FunctionProto::nativeCallCode).
+    // arguments, with code of its own published (FunctionProto::nativeCalled).
     // (`withCode` false: those that may have code of their own yet, callable and not taken out for good.)
     int tableCallees(int argc, const ObjString* method, const std::vector<const ObjClass*>& met, bool withCode = true) const {
         int n = 0;
@@ -1443,7 +1452,7 @@ struct Region {
             if (found == nullptr || !found->isObjType(ObjType::Closure)) continue;
             FunctionProto& p = *const_cast<FunctionProto*>(asClosure(*found)->proto);
             if (p.translated() && p.nativeCallable && p.arity == argc && p.nativeContextSlot > 0 && p.nativeCallDropped == 0 && p.nativePlaceCount == 0 &&
-                (!withCode || std::atomic_ref<void*>(p.nativeCallCode).load(std::memory_order_acquire) != nullptr))
+                (!withCode || std::atomic_ref<void*>(p.nativeCalled->code).load(std::memory_order_acquire) != nullptr))
                 n++;
         }
         return n;
@@ -1582,8 +1591,8 @@ struct Region {
             }
             e.id = cls->callId;
             e.closure = closure;
-            e.code = &p.nativeCallCode;
-            e.made = &p.nativeCallsMade;
+            e.code = &p.nativeCalled->code;
+            e.made = &p.nativeCalled->made;
             e.dropped = &p.nativeCallDropped;
             e.upvalues = closure->upvalues.data();
             e.context = p.nativeContextSlot;
@@ -1644,7 +1653,7 @@ struct Region {
     static void noteCalledEarly(FunctionProto& p) {
         static const bool vm = std::getenv("WW_CALLED_EARLY_VM") != nullptr;
         if (vm || p.nativeBody != nullptr ||
-            std::atomic_ref<void*>(p.nativeCallCode).load(std::memory_order_acquire) != nullptr)
+            std::atomic_ref<void*>(p.nativeCalled->code).load(std::memory_order_acquire) != nullptr)
             return;
         std::atomic_ref<uint8_t>(p.nativeCalledEarly).store(1, std::memory_order_relaxed);
     }
@@ -1779,8 +1788,8 @@ struct Region {
         call->smallId = call->valueClass ? cls->smallId : 0;
         call->byProto = plannedByProto;
         call->proto = closure->proto;
-        call->code = &p.nativeCallCode;
-        call->made = &p.nativeCallsMade;
+        call->code = &p.nativeCalled->code;
+        call->made = &p.nativeCalled->made;
         noteCalledEarly(p);
         call->dropped = &p.nativeCallDropped;
         call->missed = static_cast<uint64_t>(x.at) | (static_cast<uint64_t>(s.top) << 32) | (uint64_t{1} << 48) | (uint64_t{1} << native::kOutClassMiss);
@@ -1852,9 +1861,14 @@ struct Region {
         // call's check is then a miss; a body put in place would run on.)
         if (!bodiesOn() || (call->byProto && !p.upvalues.empty()) || p.nativeCachedExtension != 0) return;
         std::lock_guard<std::mutex> hold(bodyLock);
-        if (p.nativeBody != nullptr) {
+        // (Nor one that is always gone on in a loop left to its own region, 0.10.00002: put in place, it left for the VM at that loop on each
+        // call, its caller with it, having no frame to go on in. Frostfang's World2D.strike and sinking, in keep's code, a step of the physics
+        // four trips to the VM for each. WW_BODY_IN_LOOPS=1: put in place, as before.)
+        static const bool inLoops = std::getenv("WW_BODY_IN_LOOPS") != nullptr;
+        if (p.nativeBody != nullptr && p.nativeBody->onIntoLoops && !inLoops) {
+        } else if (p.nativeBody != nullptr) {
             bodies[call] = p.nativeBody;
-        } else if (function && &p != &f && std::atomic_ref<void*>(p.nativeCallCode).load(std::memory_order_acquire) == nullptr) {
+        } else if (function && &p != &f && std::atomic_ref<void*>(p.nativeCalled->code).load(std::memory_order_acquire) == nullptr) {
             FunctionProto* const self = const_cast<FunctionProto*>(&f);
             if (std::find(p.nativeBodyWaiters.begin(), p.nativeBodyWaiters.end(), self) == p.nativeBodyWaiters.end()) p.nativeBodyWaiters.push_back(self);
         }
@@ -1879,7 +1893,7 @@ struct Region {
         // (A name some class keeps from some code (restricted, `kind` private in another class): open here where the
         // class itself keeps nothing of a name hashed alike, as the VM's CHECK_ACCESS finds; the call made for this class
         // alone. Else the VM's, which may refuse.)
-        if ((name->restricted & 1) != 0 && ((cls->accessBits >> (name->hash() & 63)) & 1) != 0) return;
+        if (!openToCode(f, cls, name)) return;
         const Value* found = cls->getters.find(name);
         if (found == nullptr || !found->isObjType(ObjType::Closure)) return;
         ObjClosure* const closure = asClosure(*found);
@@ -1901,8 +1915,8 @@ struct Region {
         call->cls = cls;
         call->valueClass = cls->isValue;  // (a value's getter, 0.9.50371: `color.argb`)
         call->smallId = call->valueClass ? cls->smallId : 0;
-        call->code = &p.nativeCallCode;
-        call->made = &p.nativeCallsMade;
+        call->code = &p.nativeCalled->code;
+        call->made = &p.nativeCalled->made;
         noteCalledEarly(p);
         call->dropped = &p.nativeCallDropped;
         call->missed = static_cast<uint64_t>(x.at) | (static_cast<uint64_t>(s.top) << 32) | (uint64_t{1} << 48) | (uint64_t{1} << native::kOutClassMiss);
@@ -1940,7 +1954,7 @@ struct Region {
         }();
         const int a = u8(x, 0), value = u8(x, 2), t = u8(x, 3), at = u8(x, 4);
         if (!on || cls == nullptr || name == nullptr || f.nativeContextSlot <= 0 || x.op != Op::RSetPropSS || a < t || at < t) return;
-        if ((name->restricted & 1) != 0 && ((cls->accessBits >> (name->hash() & 63)) & 1) != 0) return;
+        if (!openToCode(f, cls, name, true)) return;
         const Value* found = cls->setters.find(name);
         static const bool traceCalls = std::getenv("WW_TRACE_CALLS") != nullptr;
         if (traceCalls)
@@ -1979,8 +1993,8 @@ struct Region {
         call->closure = closure;
         call->cls = cls;
         call->proto = closure->proto;
-        call->code = &p.nativeCallCode;
-        call->made = &p.nativeCallsMade;
+        call->code = &p.nativeCalled->code;
+        call->made = &p.nativeCalled->made;
         noteCalledEarly(p);
         call->dropped = &p.nativeCallDropped;
         call->missed = static_cast<uint64_t>(x.at) | (static_cast<uint64_t>(s.top) << 32) | (uint64_t{1} << 48) | (uint64_t{1} << native::kOutClassMiss);
@@ -2537,10 +2551,17 @@ struct Region {
         if (seen == nullptr) return nullptr;
         const uint32_t shape = static_cast<uint32_t>(cacheSeen(cache) >> 32);
         if (shape == 0) return nullptr;
-        for (const Value& g : seen->globals)
-            if (g.isObjType(ObjType::Class) && asClass(g)->isValue && asClass(g)->shape == shape) return asClass(g);
-        return nullptr;
+        // (Each shape looked for once a region, 0.10.00002: all the globals, some thousands, were gone through at every ask.)
+        const auto [at, first] = shapeClasses.try_emplace(shape, nullptr);
+        if (first)
+            for (const Value& g : seen->globals)
+                if (g.isObjType(ObjType::Class) && asClass(g)->isValue && asClass(g)->shape == shape) {
+                    at->second = asClass(g);
+                    break;
+                }
+        return at->second;
     }
+    mutable std::map<uint32_t, const ObjClass*> shapeClasses;
     // Whether the region reads a field of a value whose class only the place's cache says as the VM's (WW_SHAPE_VALUE_GUESS_VM=1).
     static bool shapeGuessVm() {
         static const bool vm = std::getenv("WW_SHAPE_VALUE_GUESS_VM") != nullptr;
@@ -3201,7 +3222,7 @@ struct Region {
     // Copies and whole numbers first, which read slots the others may write. With WW_CHECK_LIVE=1,
     // each slot left so is given a value no instruction takes instead (poisonslot): where the VM
     // reads one after all, the program fails.
-    std::vector<LOp> stores(const State& st, uint32_t at, std::string& bad) const {
+    Many<LOp> stores(const State& st, uint32_t at, std::string& bad) const {
         // What cannot be written back is noted, not refused at once: a way the analysis finds
         // on its first time round may be one it does not keep (Region::analyse).
         auto refuse = [&](const std::string& why) { if (bad.empty()) bad = why; };
@@ -3209,7 +3230,7 @@ struct Region {
             const char* asked = std::getenv("WW_CHECK_LIVE");
             return asked != nullptr && std::string(asked) == "1";
         }();
-        std::vector<LOp> first, rest, poisoned;
+        Many<LOp> first, rest, poisoned;
         if (poisoning)
             for (int slot = 1; slot < st.top; slot++)
                 if (!f.slotLiveAt(at, slot)) {
@@ -3326,9 +3347,9 @@ struct Region {
     // (a copy, an item of the list there) goes before any that writes it (2026-12-04: Snippy's `aug[r] = [...]`,
     // pySetItemQ's slow way, whose way out wrote slot 22 with v_r before slot 23 with the new row, a copy of what
     // 22 held: `aug[r]` an int). False where slots are copied from each other.
-    static bool inParallel(std::vector<LOp>& ops) {
+    static bool inParallel(Many<LOp>& ops) {
         auto reads = [](const LOp& l) { return l.stem == "copyslot" || l.stem == "storew" ? l.slot2 : int64_t{-1}; };
-        std::vector<LOp> done;
+        Many<LOp> done;
         done.reserve(ops.size());
         std::vector<bool> taken(ops.size(), false);
         while (done.size() < ops.size()) {
@@ -3360,6 +3381,13 @@ struct Region {
         // alone (the steps of its every time round were most of its time).
         bool lowering = true;
         LOp scratch;
+        // The instruction is the VM's, told by step() coming back (0.10.00002): as island() says it, without an exception, which took some
+        // microseconds each and an eighth of the time native code took to make, most of them from a few places in step() itself.
+        bool left = false;
+        void vms(std::source_location from = std::source_location::current()) {
+            islandLine = from.line();
+            left = true;
+        }
 
         // The region leaves for the VM at this instruction, where a step cannot do its part.
         int exitHere() { return exitTo(x.at, s); }
@@ -3373,6 +3401,12 @@ struct Region {
         void leaves(LOp& l) {
             l.exit = exitHere();
             if (lowering) out.exits.back().miss = true;
+        }
+        // A field's read: an object of another class than its place had met may come to it (Step::pins), and then often, the regions made
+        // again as for a class a call had not met (0.10.00002).
+        void leavesRead(LOp& l) {
+            leaves(l);
+            if (lowering) out.exits.back().remakes = true;
         }
         LOp& op(std::string_view stem, std::initializer_list<Reg> named = {}, std::initializer_list<Reg> uses = {},
                 std::initializer_list<Reg> defs = {}) {
@@ -3444,7 +3478,7 @@ struct Region {
             if (r.memorySlots.empty() || !r.jumpedTo(to)) return st;
             State t = st;
             // (Made as one move of them all, inParallel, as a way out's are; 2026-12-04.)
-            std::vector<LOp> writes;
+            Many<LOp> writes;
             std::set<int> written;
             auto add = [&](const char* stem, int slot, int64_t from, std::vector<Reg> regs) {
                 LOp l;
@@ -3825,6 +3859,9 @@ struct Region {
             if (returnsAtVm && i > 0 && (calls.count(i - 1) != 0 || likelyCalls.count(i - 1) != 0) && calls.count(i) == 0 && likelyCalls.count(i) == 0) island();
             step(c);
         } catch (const Island&) {
+            c.left = true;
+        }
+        if (c.left) {
             static const bool trace = std::getenv("WW_TRACE_ISLANDS") != nullptr;
             if (trace)
                 std::fprintf(stderr, "  island: %s at %u (%s), first slots %d:%d %d:%d %d:%d, regions.cpp:%u\n", opName(x.op), x.at, f.name.c_str(), x.o[0],
@@ -4058,6 +4095,10 @@ struct Region {
     template <typename Arg>
     void makeValue(Ctx& c, const ObjClass* boxed, int place, int a, int callee, int argc, Arg arg) {
         State& s = c.s;
+        // (A Float4 or a Float2 of its numbers for a variable, `val way = Float2(x, y)`: as its other ways of being made give one, 0.10.00002, which
+        // the SSA tier keeps in a register: made in the place, neither it nor any about as it was made was. WW_WIDE_IN_PLACE=1: as before.)
+        static const bool wideInPlace = std::getenv("WW_WIDE_IN_PLACE") != nullptr;
+        if (const uint8_t several = severalOf(boxed); !wideInPlace && (several == 1 || several == 3)) place = -1;
         const ValueLayout* const layout = boxed->layout.load(std::memory_order_acquire);
         struct Part {
             const ValueField* field;
@@ -4105,6 +4146,23 @@ struct Region {
                 }
             }
         }
+        // (A Float4 or a Float2, 0.10.00002: whole, as every step that reads one does; and put together before there is a box for it,
+        // 0.10.00002: the SSA tier, which keeps it in a register, looks for the box filled as it is made.)
+        Reg whole{};
+        bool isWhole = false;
+        if (const uint8_t several = severalOf(boxed); (several == 1 || several == 3) && parts.size() == (several == 1 ? 4u : 2u)) {
+            std::vector<Reg> given;
+            for (const Part& p : parts) {
+                Reg r = p.reg;
+                if (p.constant) {
+                    r = wideTemp(70 + static_cast<int>(given.size()));
+                    c.op("setfk", {r}, {}, {r}).kf = p.value.as.d;
+                }
+                given.push_back(r);
+            }
+            whole = wideOf(c, several, given, 60);
+            isWhole = true;
+        }
         if (place >= 0) madeInPlace[c.i] = MadeInPlace{place, boxed, a};
         // The callee's slot (where the value goes) as it was on the step's way out, where the
         // VM, making it again, reads the class.
@@ -4119,18 +4177,7 @@ struct Region {
         made.ret = toDest ? static_cast<int64_t>(layout->size) : place;
         c.leaves(made);
         c.write(a, K{kMem});
-        if (const uint8_t several = severalOf(boxed); (several == 1 || several == 3) && parts.size() == (several == 1 ? 4u : 2u)) {
-            // (A Float4 or a Float2, 0.9.50408: whole, as every step that reads one does.)
-            std::vector<Reg> given;
-            for (const Part& p : parts) {
-                Reg r = p.reg;
-                if (p.constant) {
-                    r = wideTemp(70 + static_cast<int>(given.size()));
-                    c.op("setfk", {r}, {}, {r}).kf = p.value.as.d;
-                }
-                given.push_back(r);
-            }
-            const Reg whole = wideOf(c, several, given, 60);
+        if (isWhole) {
             c.op(toDest ? "dstq" : "boxq", {whole}, {whole}).slot = a;
             noteValue(s, a, boxed);
             if (place < 0) wideMade.insert(c.i);
@@ -4541,7 +4588,7 @@ struct Region {
                     noteFact(s, to, [](Fact& f) { f.character = true; });
                 } else {
                     if (constantsVm && !textOpsVm() && (v.isString() || v.isChar())) constantsMet = true;
-                    island();
+                    return c.vms();
                 }
                 if (x.op == Op::Const) s.top++;
                 c.fall(s);
@@ -5346,7 +5393,7 @@ struct Region {
                         planCall(s, x, c.i);
                         planConstruct(s, x, c.i);  // (0.9.50277: an object made, its initializer called from native code)
                         afterCall(x, c.i);
-                        island();
+                        return c.vms();
                     }
                     makeValue(c, boxed, place, a, callee, argc, [&](int k) { return std::pair<int, bool>(u8(x, 6 + k), (flags & (1 << k)) != 0); });
                     s.top = u8(x, 2);
@@ -5431,13 +5478,19 @@ struct Region {
                     const bool onList = !onText && ((seenThere != nullptr && seenThere->isObjType(ObjType::List)) || (rf != nullptr && rf->list)) &&
                                         (called == "sort" || called == "sorted" || called == "reverse" || called == "reversed" || called == "contains" ||
                                          called == "indexOf" || called == "lastIndexOf");
+                    // (Or its clear() or removeLast(), 0.10.00002, in a whole function's region alone, which looks at no list once: another name of the
+                    // same list, looked at in a loop's, would go on with the items it had. The physics' `moved.clear()`, by which each part of a step
+                    // left for the VM at its start, and was then dropped as a callee. WW_LIST_CLEAR_VM=1: the VM's, as before.)
+                    static const bool clearVm = std::getenv("WW_LIST_CLEAR_VM") != nullptr;
+                    const bool shortens = !clearVm && function && argc == 0 && (called == "clear" || called == "removeLast") && !onText &&
+                                          ((seenThere != nullptr && seenThere->isObjType(ObjType::List)) || (rf != nullptr && rf->list));
                     // (Or one of Bytes' number readers, 0.9.50321: JadeProbe's `bytes.uint32(i)`, the VM's call each time round before, which kept its
                     // scan's loop out of native code; on any core, a parallel section's too. WW_BYTES_READERS_VM=1: as before.)
                     static const bool bytesReadersVm = std::getenv("WW_BYTES_READERS_VM") != nullptr;
                     const bool onBytes = !onText && !onList && !bytesReadersVm && seenThere != nullptr && seenThere->isObjType(ObjType::Bytes) &&
                                          native::bytesReader(called);
-                    if ((onText || onList || onBytes) && (rk.bits == kEntry || inMemory(rk)) && receiver < 256 && a < 256 &&
-                        native::builtinMethodNamed(onText ? native::kBuiltinString : onList ? native::kBuiltinList : native::kBuiltinBytes, called)) {
+                    if ((onText || onList || onBytes || shortens) && (rk.bits == kEntry || inMemory(rk)) && receiver < 256 && a < 256 &&
+                        native::builtinMethodNamed(onText ? native::kBuiltinString : onList || shortens ? native::kBuiltinList : native::kBuiltinBytes, called)) {
                         const size_t next = static_cast<size_t>(c.i) + 1;
                         uint64_t kept = 0;
                         if (next < ins.size() && ins[next].op == Op::TagCollection) {
@@ -5465,6 +5518,8 @@ struct Region {
                         auto* const call = new native::NativeStaticCall;
                         call->builtin = true;
                         call->bytesRead = onBytes;
+                        call->shortens = shortens;
+                        call->clears = shortens && called == "clear";
                         call->name = name.as.obj;
                         call->type = reinterpret_cast<const void*>(static_cast<uintptr_t>(kept));
                         call->receiver = receiver;
@@ -5667,7 +5722,7 @@ struct Region {
                 if (argc != 1 || !name.isObjType(ObjType::String) || asString(name)->utf8() != "add" || (addedTo != nullptr && addedTo->isObjType(ObjType::Instance))) {
                     planInvoke(s, registerCall(x, 22, 18, true), x, c.i, name);  // (a method the SSA tier may call itself: part 6)
                     afterCall(x, c.i);
-                    island();
+                    return c.vms();
                 }
                 // (A list the region made empty with no type, its items strings as far as it tells, 0.9.50297: strings' sorting's `words.add(w)` of a
                 // string, `words[0].size` after; anything else added, no longer. A guess: what reads its items checks them.)
@@ -5703,7 +5758,13 @@ struct Region {
                 // a packed list's add to the VM: a million ways out as toww starts. WW_PUSHV_NULLABLE_ONLY=1: as before.)
                 static const bool pushvNullableOnly = std::getenv("WW_PUSHV_NULLABLE_ONLY") != nullptr;
                 const int xk = u8(x, 6);
-                if (const uint16_t w = static_cast<uint16_t>(s.kind(xk).bits & ~kEntry);
+                // (A parameter as it came, of type int or float (0.10.00002): that number, checked, below. Frostfang's Sweep2D.begin, `near.add(id)`,
+                // taken for an object's add, which leaves at a list of ints, at each of its calls. WW_ADD_PARAM_VM=1: as before.)
+                static const bool addParamVm = std::getenv("WW_ADD_PARAM_VM") != nullptr;
+                const bool numberCame = !addParamVm && s.kind(xk).bits == kEntry && std::any_of(f.nativeParamChecks.begin(), f.nativeParamChecks.end(), [&](const auto& p) {
+                    return p.first == xk && (p.second == kTypeInt || p.second == kTypeFloat);
+                });
+                if (const uint16_t w = numberCame ? kInt : static_cast<uint16_t>(s.kind(xk).bits & ~kEntry);
                     !(flags & 1) && (frameNullable(list) || (!pushvNullableOnly && framePlainPacked(list))) && w != kInt && w != kFloat && w != kByte && w != kWhole && valueClass(s, xk) == nullptr) {
                     const int valueSlot = c.objectSlot(xk);
                     if (a > 0xFFFF || valueSlot > 0xFFFFFF) island();
@@ -5729,7 +5790,7 @@ struct Region {
                 // (Not a whole number read from a list (2026-12-04, __colorFlood's `found.add(jx)`, `jx` read from `found`
                 // itself: pusho to a list of ints left the region at each pixel found, three million times a floodOps run):
                 // a number, as below.)
-                if (const uint16_t w = static_cast<uint16_t>(s.kind(xk).bits & ~kEntry);
+                if (const uint16_t w = numberCame ? kInt : static_cast<uint16_t>(s.kind(xk).bits & ~kEntry);
                     !(flags & 1) && w != kInt && w != kFloat && w != kByte && w != kWhole && w != kBool && valueClass(s, xk) == nullptr) {
                     const int valueSlot = c.objectSlot(xk);
                     if (a > 0xFFFF || valueSlot > 0xFFFFFF) island();
@@ -6101,7 +6162,7 @@ struct Region {
                         l->ki = cacheAddress(u16(x, 2));
                         l->field = name.isObjType(ObjType::String) ? asString(name) : nullptr;
                         l->ret = static_cast<int64_t>(reinterpret_cast<intptr_t>(l->field));
-                        c.leaves(*l);
+                        c.leavesRead(*l);
                         c.write(top - 1, made);
                         if (cls < 0) noteFact(s, top - 1, [&](Fact& f) { f.from = c.i; });
                         // (A field declared a value type, 0.9.50277: its class a guess for what reads the value next, which checks it; layout_cached_values's
@@ -6597,7 +6658,7 @@ struct Region {
             }
             case Op::MakeType:
             case Op::CacheType:  // (CACHED_TYPE's first time, which native code never comes to)
-                island();
+                return c.vms();
             case Op::TryBegin:  // i32 its catch block
             case Op::TryEnd: {
                 // In a loop's region (2026-12-03, toww's runFast: `try { op.isCurrent(...) } catch`, which left its loop
@@ -7217,7 +7278,7 @@ struct Region {
                 // destination is written (it may be the object's slot).
                 Value field;
                 const bool seenField = cls < 0 && fieldValue(s, obj, u16(x, 4), i32(x, 6), field);
-                c.leaves(*l);
+                c.leavesRead(*l);
                 c.write(a, made);
                 if (cls < 0) {
                     noteFact(s, a, [&](Fact& f) { f.from = c.i; });
@@ -7610,10 +7671,11 @@ struct Region {
                     // each time.
                     if (seen != 0 && ((seen & 0x80) != 0 ? (seen & 3) == static_cast<uint64_t>(ValueKind::Bool)
                                                          : (seen & 3) == 0 && ((seen >> 8) & 0xFF) == kTypeBool)) {
-                        int from = u8(x, 2);
-                        K vk = s.kind(from);
-                        if ((vk.bits & kCopies) != 0 && (vk.bits & ~kCopies) == 0 && vk.src >= 0) from = vk.src, vk = s.kind(from);
-                        if (!(vk.bits == kEntry || inMemory(vk))) island();
+                        // (One just compared, in the flag, 0.10.00002: stored first. Frostfang's `corners = n == 1`, the VM's, so that
+                        // Nearest2D.find left there on each of its calls. WW_SET_FLAG_VM=1: the VM's, as before.)
+                        static const bool setFlagVm = std::getenv("WW_SET_FLAG_VM") != nullptr;
+                        if (const K held = s.kind(u8(x, 2)); setFlagVm && held.bits == kBool) island();
+                        const int from = memorySlot(c, u8(x, 2));
                         LOp& l = c.op("setpb");
                         l.slot = obj;
                         l.slot2 = from;
@@ -7859,7 +7921,7 @@ struct Region {
                 c.fall(s);
                 return;
             }
-            default: island();
+            default: return c.vms();
         }
     }
 
@@ -7978,6 +8040,13 @@ struct Region {
         c.write(to, moved);
     }
 
+    // Whether a class has a == of its own.
+    static bool saysEquals(const ObjClass* cls) {
+        const Table::Entry* const entries = cls->methods.entries();
+        for (uint32_t k = 0; entries != nullptr && k < cls->methods.capacity(); k++)
+            if (entries[k].key != nullptr && entries[k].key->utf8() == "==") return true;
+        return false;
+    }
     // Whether == of two values of the value type `cls` is their bytes' alone, and how many: no ==
     // of its own, and every field an int, a bool or a narrow whole number, together covering the
     // value byte for byte (no float, whose == is not its bits'; no padding, whose bytes say
@@ -8319,6 +8388,10 @@ struct Region {
                 };
                 auto anObject = [&](int slot) {
                     const Value* const v = knownValue(s, slot);
+                    // (An object of a class that says nothing of what == means is itself alone, which eqv tells: `contact.a.body == body`,
+                    // each a way out. An enum's entry has its own step, isent. WW_EQ_OBJECT_VM=1: the VM's, as before.)
+                    static const bool objectVm = std::getenv("WW_EQ_OBJECT_VM") != nullptr;
+                    if (!objectVm && v != nullptr && v->isObjType(ObjType::Instance) && !asInstance(*v)->cls->isEnum && !asInstance(*v)->cls->isData && !saysEquals(asInstance(*v)->cls)) return false;
                     return v != nullptr && v->kind == ValueKind::Obj && !v->isString();
                 };
                 const int from = inSlot(bOp), to = inSlot(cOp);
@@ -8480,6 +8553,7 @@ struct Region {
         Ctx d{*this, c.i + 1, read, c.s, std::move(c.out), c.lowering, {}};
         d.past = true;
         step(d);
+        c.left = d.left;
         c.out = std::move(d.out);
         c.s = d.s;
     }
@@ -8821,6 +8895,13 @@ struct Region {
                 const uint16_t others = copiesVm || boolsOnly ? static_cast<uint16_t>(kMem | kEntry) : static_cast<uint16_t>(kMem | kEntry | kCopies);
                 for (const auto& [slot, k] : in[static_cast<size_t>(i)].kinds.items())
                     if ((k.bits & kinds) != 0 && (k.bits & ~kinds & others) != 0 && !memorySlots.count(slot)) wantMemory.insert(slot);
+                // (And a whole number read from a list meeting itself as entered, 0.10.00002: `while (s >= 0) { all.add(s); s = next[s] }`, the add
+                // native while `s` is as entered, the VM's once it is maybe a byte, and so the way round to that gone, and back: the loop
+                // had no region, nor any function it is in. The list's items read as ints. WW_SETTLE_WHOLES_VM=1: not, as before.)
+                static const bool wholesVm = std::getenv("WW_SETTLE_WHOLES_VM") != nullptr;
+                if (!wholesVm)
+                    for (const auto& [slot, k] : in[static_cast<size_t>(i)].kinds.items())
+                        if ((k.bits & ~kEntry) == kWhole && (k.bits & kEntry) != 0 && k.src >= 0 && !intLists.count(k.src) && !bytesRead.count(k.src)) wantInts.insert(k.src);
             }
             work.pop_back();
             done[static_cast<size_t>(i)] = true;
@@ -9136,7 +9217,12 @@ struct Region {
                         std::fprintf(stderr, "== %s: the VM's %s at %u inside the loop at %u (run %.3f a round)\n", f.name.c_str(), opName(ins[k].op), ins[k].at,
                                      ins[static_cast<size_t>(t->second)].at, perRound(k));
                     wantMeets(k);
-                    vmLoop = {t->second, static_cast<int>(j)};
+                    // (To its last Loop: a `continue` is one too, to the same start. Left out only as far as that, the rest of the loop stayed
+                    // in the function's region, a way out at each end of it: BoxTree.refit's `continue`.)
+                    size_t end = j;
+                    for (size_t m = j + 1; m < ins.size(); m++)
+                        if (ins[m].op == Op::Loop && i32(ins[m], 0) == i32(ins[j], 0)) end = m;
+                    vmLoop = {t->second, static_cast<int>(end)};
                     refuse("the VM's work inside an inner loop, which has a region of its own: " + std::string(opName(ins[k].op)) + " at " + std::to_string(ins[k].at));
                 }
         }
@@ -9162,14 +9248,19 @@ struct Region {
             if (in[i].known) results[i] = transfer(static_cast<int>(i), in[i]);
         madeWhereMoved();
         bytesAtOnce();
-        // What each way out writes back.
+        // What each way out writes back. (Each looked at before the region is refused for one, 0.10.00002: every slot to be written where values
+        // meet found at once, not one each time the whole is done again. WW_WAYS_ONE=1: refused at the first, as before.)
+        static const bool waysOne = std::getenv("WW_WAYS_ONE") != nullptr;
+        const std::string* bad = nullptr;
         for (size_t i = 0; i < ins.size(); i++)
             if (in[i].known)
                 for (ExitPoint& e : results[i].exits) {
                     e.stores = stores(e.state, e.at, e.bad);
                     e.stores.insert(e.stores.end(), e.also.begin(), e.also.end());
-                    if (!e.bad.empty()) refuse(e.bad);
+                    if (!e.bad.empty() && bad == nullptr) bad = &e.bad;
+                    if (bad != nullptr && waysOne) refuse(*bad);
                 }
+        if (bad != nullptr) refuse(*bad);
     }
 
     // ---- Values made where they are moved to, and none written for nothing ----
@@ -9284,7 +9375,7 @@ struct Region {
         auto at = [&](size_t p) -> LOp& { return results[flat[p].first].ops[flat[p].second]; };
         auto byteRead = [&](const LOp& l) { return l.stem == "valpb" && l.named.size() == 1 && l.named[0].cls == CI; };
         std::set<std::pair<size_t, size_t>> gone;
-        std::map<std::pair<size_t, size_t>, std::vector<LOp>> instead;
+        std::map<std::pair<size_t, size_t>, Many<LOp>> instead;
         for (size_t p = 0; p < flat.size();) {
             if (!byteRead(at(p))) {
                 p++;
@@ -9336,7 +9427,7 @@ struct Region {
                 continue;
             }
             // Each run as reads of 8, 4, 2 or 1 bytes.
-            std::vector<LOp> made;
+            Many<LOp> made;
             bool firstRead = true;
             for (const ByteRun& run : runs) {
                 int64_t offset = run.offset, left = run.count, shift = run.shift;
@@ -9372,7 +9463,7 @@ struct Region {
         std::set<size_t> touched;
         for (const auto& g : gone) touched.insert(g.first);
         for (size_t k : touched) {
-            std::vector<LOp> kept;
+            Many<LOp> kept;
             for (size_t o = 0; o < results[k].ops.size(); o++) {
                 const std::pair<size_t, size_t> here{k, o};
                 if (auto put = instead.find(here); put != instead.end()) kept.insert(kept.end(), put->second.begin(), put->second.end());
@@ -9589,7 +9680,7 @@ struct Region {
         std::set<size_t> touched{flat[p].first};
         for (const auto& g : gone) touched.insert(g.first);
         for (size_t k : touched) {
-            std::vector<LOp> kept;
+            Many<LOp> kept;
             for (size_t o = 0; o < results[k].ops.size(); o++) {
                 const std::pair<size_t, size_t> here{k, o};
                 if (here == flat[p]) kept.push_back(two);
@@ -9609,7 +9700,7 @@ struct Region {
     // write then checks the index alone. A list as entered, never written in the region, its
     // slot's own or the one a copy of it is of, or one a field looked at once holds; at most
     // kRegionLists of them.
-    std::vector<LOp> prologue;
+    Many<LOp> prologue;
     // Looked at where the VM's only work is the way to a return or a throw, which leaves the
     // region for good: no loop made ahead then.
     bool lookedBeforeEnds = false;
@@ -9778,7 +9869,7 @@ struct Region {
                 const bool reads = l.stem == "getpi" || l.stem == "getpf" || l.stem == "getpv";
                 // (A Ref taken, 0.9.50277: lookp holds none. Of a field the loop writes, a number's, one of its reads as any other: held apart
                 // from it, the field had its new value put back only as the region is left, and `held = held * 31 + by; return held` in a loop
-                // gave the value of the round before, 0.9.50408.)
+                // gave the value of the round before, 0.10.00002.)
                 if (l.stem == "getpv" && l.kf != 0 && (l.field == nullptr || !writes(l.field))) continue;
                 if (!reads && l.stem != "setpi" && l.stem != "setpf") continue;
                 if (l.field == nullptr || among(writtenWhole, l.field)) continue;
@@ -9842,7 +9933,7 @@ struct Region {
     // once, which it is not, the region left there every time round).
     bool madeBefore(size_t i, const LOp* at) {
         int64_t slot = at->slot;
-        const std::vector<LOp>* ops = &results[i].ops;
+        const Many<LOp>* ops = &results[i].ops;
         size_t k = static_cast<size_t>(at - ops->data());
         for (int back = 0; back < 64; back++) {
             while (k-- > 0) {
@@ -9954,9 +10045,31 @@ struct Region {
             for (const LOp& l : results[i].ops)
                 if (l.stem.rfind("push", 0) == 0) addedTo.insert(rootOf(i, static_cast<int>(l.slot)));
         }
+        // A list of 32-bit floats as the region is made, which its steps go through as such (asked again below, as each is named).
+        static const bool narrowFieldsVm = std::getenv("WW_NARROW_FIELDS_VM") != nullptr;
+        auto seenAt = [&](int root) -> const NativeSeen::List* {
+            const auto held = fieldHolds.find(root);
+            return root >= 0 ? listOf(frameAt(root)) : !narrowFieldsVm && held != fieldHolds.end() ? held->second : nullptr;
+        };
+        auto float32sAt = [&](int root) { return float32List(seenAt(root)); };
+        std::set<int> notSingles;  // roots read or set by any other step too (a Float2's)
+        for (const auto& [l, root] : steps)
+            if (l->stem != "idxf" && l->stem != "idxfk" && l->stem != "setf" && l->stem != "idxv4" && l->stem != "setv4") notSingles.insert(root);
+        std::set<int> intsAlone, otherInts;  // roots whose items are known to be ints of eight bytes, and those with other steps than these
+        for (const auto& [l, root] : steps)
+            if (l->stem != "idxw" && l->stem != "idxwk" && l->stem != "setwi") otherInts.insert(root);
         // Never written in the region: as entered everywhere (a field's, as it is held).
         std::map<int, int> index;
-        for (const auto& [root, kind] : kindOf) {
+        // The first six in their order, and past them (0.10.00002: Frostfang's Touch2D.write goes through a dozen, its other reads each asking all
+        // of the list again) those with two steps through them or more, the most first. WW_LISTS_SIX=1: six, as before.
+        std::map<int, int> uses;
+        for (const auto& [l, root] : steps) uses[root]++;
+        std::vector<std::pair<int, int>> looked(kindOf.begin(), kindOf.end());
+        static const bool six = std::getenv("WW_LISTS_SIX") != nullptr;
+        if (!six && looked.size() > 6)
+            std::stable_sort(looked.begin(), looked.end(), [&](const auto& x, const auto& y) { return uses[x.first] > uses[y.first]; });
+        for (const auto& [root, kind] : looked) {
+            if (static_cast<int>(index.size()) >= 6 && (six || uses[root] < 2)) continue;
             if ((kind != 1 && kind != 2 && kind != 4 && kind != 8 && kind != 16 && kind != 32) || ((kind == 16 || kind == 32) && root < 0) ||
                 static_cast<int>(index.size()) == kRegionLists)
                 continue;
@@ -9974,6 +10087,18 @@ struct Region {
             index[root] = k;
             LOp look;
             look.stem = kind == 1 ? "lookf" : kind == 2 ? "lookw" : kind == 4 ? "looki" : kind == 16 ? "lookbool" : kind == 32 ? "lookv" : "lookit";
+            // (One of 32-bit floats, read and set through their steps alone, 0.10.00002. WW_LOOK_SINGLES=0: as any list of floats.)
+            static const bool singlesToo = [] {
+                const char* const asked = std::getenv("WW_LOOK_SINGLES");
+                return asked == nullptr || std::string(asked) != "0";
+            }();
+            if (kind == 1 && singlesToo && float32sAt(root) && notSingles.count(root) == 0) look.stem = "lookfs";
+            // (One of 32-bit whole numbers, read and set by index alone, 0.10.00002: its counts where the others' are, and each read then checked
+            // against them, or a row at once (ssa_clean.cpp's checkRows). WW_LOOK_INT32_EACH=1: as before.)
+            static const bool int32Each = std::getenv("WW_LOOK_INT32_EACH") != nullptr;
+            if (const NativeSeen::List* const seen = kind == 2 && !int32Each && otherInts.count(root) == 0 ? seenAt(root) : nullptr;
+                seen != nullptr && seen->packed && !seen->nullable && seen->store == ListStore::Narrow && seen->narrow == Narrow::Int32)
+                look.stem = "lookns";
             if (root < 0) look.stem += "h";  // from a field held as -2 - root
             look.slot = root >= 0 ? root : -2 - root;
             look.ki = k;
@@ -9982,6 +10107,19 @@ struct Region {
                 look.slot2 = static_cast<int64_t>(static_cast<uint64_t>(layout->size) << 32 | (plain.count(root) ? 0x100u : 0u) | static_cast<uint64_t>(k));
             }
             prologue.push_back(look);
+            // Ints of eight bytes as the region is made, read and set by index alone (0.10.00002): no read then asks whether they are bytes (Frostfang's
+            // physics spent a tenth of its instructions so). WW_INTS_EACH=1: as before.
+            static const bool intsEach = std::getenv("WW_INTS_EACH") != nullptr;
+            if (kind == 2 && !intsEach && otherInts.count(root) == 0) {
+                const NativeSeen::List* const seen = seenAt(root);
+                if (seen != nullptr && seen->packed && seen->store == ListStore::Ints) {
+                    LOp ints;
+                    ints.stem = "lookints";
+                    ints.ki = k;
+                    prologue.push_back(ints);
+                    intsAlone.insert(root);
+                }
+            }
         }
         // A list added to (pushi, pushf alone), in a slot as entered everywhere: looked at once too (lookadd, 2026-12-08), its
         // pack kept in the context's word 4k, and each add then checks its room alone (hpushi, hpushf), not the slot, the
@@ -10005,6 +10143,8 @@ struct Region {
             std::set<int> addNarrow;
             for (const auto& [root, kind] : addKind) {
                 if (root < 0 || kind.empty() || static_cast<int>(index.size() + addIndex.size()) >= kRegionLists || !untouched(root)) continue;
+                // (A List<int32>: each add looks, 0.10.00002; the look finds none.)
+                if (kind == "pushi" && int32List(listOf(frameAt(root)))) continue;
                 const int k = static_cast<int>(index.size() + addIndex.size());
                 addIndex[root] = k;
                 LOp look;
@@ -10039,15 +10179,14 @@ struct Region {
             if (isPlain(l->stem)) l->ki = static_cast<int64_t>(widthOf(root));  // the class checked as it was looked at
             l->stem = "h" + l->stem;
             l->slot = k->second;
+            if (intsAlone.count(root) != 0) l->slot2 = native::kIntsAlone;
             // A list of two- or four-byte whole numbers in the frame (2026-11-18): read and set through
             // steps of their own (stencils.cpp's hidxn), the ones above left as they were.
             // (A field's list too, 0.9.50381: looked at through the steps for eight-byte items before, each read of a List<int16> or
             // a List<float32> in a field leaving until the region was dropped: JadeGate's cube mesher's `falloff[at]`.
             // WW_NARROW_FIELDS_VM=1: as before.)
-            static const bool narrowFieldsVm = std::getenv("WW_NARROW_FIELDS_VM") != nullptr;
-            const auto held = fieldHolds.find(root);
-            if (root >= 0 || (!narrowFieldsVm && held != fieldHolds.end())) {
-                const NativeSeen::List* narrow = root >= 0 ? listOf(frameAt(root)) : held->second;
+            {
+                const NativeSeen::List* const narrow = seenAt(root);
                 if (narrow != nullptr && narrow->packed && narrow->store == ListStore::Narrow &&
                     (narrow->narrow == Narrow::Int16 || narrow->narrow == Narrow::Int32 || narrow->narrow == Narrow::Uint16 || narrow->narrow == Narrow::Uint32)) {
                     // Each kind's own (hidxn16u for a List<uint16>): a list of another leaves.
@@ -11439,7 +11578,7 @@ struct Region {
                 kind = 0x60 | ah.floatLanes.size();
                 ah.floatLanes.push_back(lane);
             } else if (const Expr* t = e->kind == Expr::ToByte ? e->a : e;
-                       t->kind == Expr::Load && t->cls == CI && t->b != nullptr && t->b->kind == Expr::Field && t->list >= 0 && t->list < 6) {
+                       t->kind == Expr::Load && t->cls == CI && t->b != nullptr && t->b->kind == Expr::Field && t->list >= 0 && t->list < kRegionLists) {
                 // A table's byte at a byte of the item (2026-11-13: mapChannels): 0x80, the table's
                 // list (as looked at once) times 8, plus the byte's offset. The template takes only
                 // a table of bytes, every item a byte, so a check that it is one holds.
@@ -12313,7 +12452,7 @@ struct Region {
 
     // An invariant float worked out before the loop: a constant, or a register (its steps added
     // to `ops`, scratch registers below -200).
-    bool workOut(const Expr* e, std::vector<LOp>& ops, bool& isConst, double& k, Reg& reg) {
+    bool workOut(const Expr* e, Many<LOp>& ops, bool& isConst, double& k, Reg& reg) {
         if (e->kind == Expr::KFloat) return isConst = true, k = e->kf, true;
         if (e->kind == Expr::Inv && e->cls == CF) return isConst = false, reg = e->reg, true;
         if (e->kind != Expr::Bin || e->cls != CF) return false;
@@ -12342,7 +12481,7 @@ struct Region {
 
     // The steps that run a recognised loop's template, before it: its words set, the template,
     // the counter and the total read back.
-    bool templateSteps(const Ahead& ah, const Reg& next, const Reg& left, std::vector<LOp>& ops) {
+    bool templateSteps(const Ahead& ah, const Reg& next, const Reg& left, Many<LOp>& ops) {
         auto word = [&](int at, int64_t v) {
             LOp l;
             l.stem = "ctxk", l.slot = at, l.ki = v;
@@ -12602,7 +12741,7 @@ struct Region {
     // whose body fits a template: its template's steps put where the loop is entered, before its
     // first instruction (headOps, for the region's own loop; the end of the instruction before,
     // for a loop inside it, entered by falling into it alone).
-    std::vector<LOp> headOps;
+    Many<LOp> headOps;
     int templates = 0;
 
     void makeAhead() {
@@ -12632,7 +12771,7 @@ struct Region {
             Ahead ah;
             Reg next{0, CI}, left{0, CI};
             if (!recognise(h, static_cast<int>(e), ah, next, left)) continue;
-            std::vector<LOp> ops;
+            Many<LOp> ops;
             if (!templateSteps(ah, next, left, ops)) continue;
             // (Counting, 0.9.50277: a range's times round added up as the template starts, cntadd, for a whole function's region to
             // weigh it by; its word given as the code is made. WW_TEMPLATE_ROUNDS=0: not.)
@@ -12756,6 +12895,7 @@ struct Region {
             compare.jumpTo = c.ops[0].jumpTo;
             b.ops.clear();
             c.ops.clear();
+            if (counting) folded.as[static_cast<uint32_t>(i + 1)] = folded.as[static_cast<uint32_t>(i + 2)] = static_cast<uint32_t>(i);
         }
     }
     // The comparisons of `a && b` and `a || b` (emitter plan part 4): a jump on the flag to an
@@ -12782,6 +12922,7 @@ struct Region {
                     if (next == nullptr) break;
                     const int to = (next->stem == "jtrue") == flag ? next->jumpTo : l.jumpTo + 1;
                     if (to == l.jumpTo || static_cast<size_t>(to) >= n || !in[static_cast<size_t>(to)].known) break;
+                    if (counting && l.jumpTo > static_cast<int>(i)) folded.passed.insert({static_cast<uint32_t>(l.jumpTo), static_cast<uint32_t>(i)});
                     l.jumpTo = to;
                 }
             }
@@ -12837,6 +12978,7 @@ struct Region {
             compare.jumpTo = jump.jumpTo;
             compare.defs.erase(std::remove(compare.defs.begin(), compare.defs.end(), flag), compare.defs.end());
             b.ops.clear();
+            if (counting) folded.as[static_cast<uint32_t>(i + 1)] = static_cast<uint32_t>(i);
             changed = true;
         }
         return changed;
@@ -13542,10 +13684,10 @@ struct Region {
                 return std::find(l.uses.begin(), l.uses.end(), r) != l.uses.end() || std::find(l.defs.begin(), l.defs.end(), r) != l.defs.end();
             };
             if (std::any_of(res.ops.begin(), res.ops.end(), has)) {
-            std::vector<LOp> out;
+            Many<LOp> out;
             out.reserve(res.ops.size() + 4);
             for (LOp& l : res.ops) {
-                std::vector<LOp> after;
+                Many<LOp> after;
                 const bool reads = std::find(l.uses.begin(), l.uses.end(), r) != l.uses.end();
                 const bool writes = std::find(l.defs.begin(), l.defs.end(), r) != l.defs.end();
                 if (reads || writes) {
@@ -13597,7 +13739,7 @@ struct Region {
     template <class OnSpill>
     bool allocate(OnSpill&& onSpill, bool split = true) {
         struct Saved {
-            std::vector<Result> results;
+            Many<Result> results;
             int temps, homes;
             std::set<Reg> spilled, housed, madeBySpill, splitValues;
         };
@@ -13779,8 +13921,8 @@ struct Region {
                 if (results[i].ops[static_cast<size_t>(p)].jumpTo >= 0) k++;
             return k;
         };
-        std::map<size_t, std::vector<LOp>> atStart;
-        std::map<std::pair<size_t, int>, std::vector<LOp>> onWay;
+        std::map<size_t, Many<LOp>> atStart;
+        std::map<std::pair<size_t, int>, Many<LOp>> onWay;
         std::set<size_t> startDone;
         for (const Way& w : ways) {
             if (memory[w.from] == memory[w.to] || !in[w.to].known || !liveIn(w.to).count(r)) continue;
@@ -13843,9 +13985,9 @@ struct Region {
         for (size_t i = 0; i < n; i++) {
             if (!memory[i]) continue;
             Result& res = results[i];
-            std::vector<LOp> out;
+            Many<LOp> out;
             for (LOp l : res.ops) {
-                std::vector<LOp> after;
+                Many<LOp> after;
                 const bool reads = std::find(l.uses.begin(), l.uses.end(), r) != l.uses.end();
                 const bool writes = std::find(l.defs.begin(), l.defs.end(), r) != l.defs.end();
                 if (reads || writes) {
@@ -13881,7 +14023,7 @@ struct Region {
         for (size_t i = 0; i < n; i++) {
             if (!in[i].known) continue;
             Result& res = results[i];
-            std::vector<LOp> out;
+            Many<LOp> out;
             if (auto s = atStart.find(i); s != atStart.end()) out.insert(out.end(), s->second.begin(), s->second.end());
             int k = 0;
             for (LOp& l : res.ops) {
@@ -13958,9 +14100,9 @@ struct Region {
         for (size_t i = 0; i < ins.size(); i++) {
             if (!in[i].known) continue;
             Result& res = results[i];
-            std::vector<LOp> out;
+            Many<LOp> out;
             for (LOp l : res.ops) {
-                std::vector<LOp> after;
+                Many<LOp> after;
                 const bool reads = std::find(l.uses.begin(), l.uses.end(), r) != l.uses.end();
                 const bool writes = std::find(l.defs.begin(), l.defs.end(), r) != l.defs.end();
                 if (reads || writes) {
@@ -13982,7 +14124,7 @@ struct Region {
             res.ops = std::move(out);
             // A way out writing it back: loaded from its cell first.
             for (ExitPoint& e : res.exits) {
-                std::vector<LOp> stores;
+                Many<LOp> stores;
                 for (LOp l : e.stores) {
                     if (std::find(l.uses.begin(), l.uses.end(), r) != l.uses.end()) {
                         const Reg t = spillTemp(r.cls);
@@ -14088,7 +14230,8 @@ struct Region {
     }
     // Whether the region can go from its first instruction to a return without leaving for the VM: past calls native
     // code makes itself (part 6), not past any other island.
-    bool returnsWithoutLeaving() const {
+    // (`pastLoops` false: nor into a loop left to its own region.)
+    bool returnsWithoutLeaving(bool pastLoops = true) const {
         std::vector<bool> seen(ins.size(), false);
         std::vector<int> next{0};
         while (!next.empty()) {
@@ -14096,6 +14239,10 @@ struct Region {
             next.pop_back();
             if (i < 0 || i >= static_cast<int>(ins.size()) || seen[static_cast<size_t>(i)]) continue;
             seen[static_cast<size_t>(i)] = true;
+            if (const auto l = loopsOutside.find(i); l != loopsOutside.end()) {
+                if (pastLoops) next.push_back(l->second);
+                continue;
+            }
             const Result& r = results[static_cast<size_t>(i)];
             // (WW_WORTH=2: each instruction the way meets, 2026-12-07.)
             if (static const char* const w = std::getenv("WW_WORTH"); w != nullptr && std::strcmp(w, "2") == 0)
@@ -14201,11 +14348,11 @@ struct Region {
             "loadi", "storei", "storeby", "storeb", "nullslot", "poisonslot", "copyslot", "chki", "chkf", "chkint", "chkbyk", "chklist", "fitot", "sumlist", "homesi", "homeli",
             "jump", "safepoint", "loopback", "ret", "addf", "subf", "mulf", "divf", "addfk", "subfk", "mulfk", "divfk", "addfkr", "subfkr", "mulfkr", "divfkr",
             "modf", "modfk", "modfkr", "mathf", "mathff", "movf", "negf", "absf", "sqrtf", "minf", "maxf", "setfk", "cvtif", "cvtfi", "floori", "ceili", "roundi", "ltff", "leff", "gtff", "geff", "eqff",
-            "ltfk", "lefk", "gtfk", "gefk", "eqfk", "jnltff", "jnleff", "jngtff", "jngeff", "jneqff", "jnltfk", "jnlefk", "jngtfk", "jngefk", "jneqfk", "jgtfk",
+            "ltfk", "lefk", "gtfk", "gefk", "eqfk", "jnltff", "jnleff", "jngtff", "jngeff", "jneqff", "jnltfk", "jnlefk", "jngtfk", "jngefk", "jneqfk", "jgtfk", "jltff", "jleff", "jgtff", "jgeff", "jeqff", "jltfk", "jgefk", "jeqfk",
             "hidxv4", "hidxv2", "idxv4", "idxv2", "vand", "vandn", "vor", "vnot", "vfirsts", "vlasts", "v4low", "v4high", "v4of", "m4bits", "m2bits", "v4add", "v4sub", "v4mul", "v4div", "v4min", "v4max", "v4neg", "v4abs", "v4sqrt", "v4lt", "v4le", "v4eq", "v4all", "v4lane", "v4sum", "v2add", "v2sub", "v2mul", "v2div", "v2min", "v2max", "v2neg", "v2abs", "v2sqrt", "v2lt", "v2le", "v2eq", "v2all", "v2lane", "v2sum",
             "jlefk", "loadf", "storef", "homesf", "homelf", "ctxsf", "ctxlf", "ctxsi", "ctxli", "numf", "hidxf", "hidxfk", "hidxw", "hidxwk", "hidxbool",
-            "hidxn16s", "hidxn16u", "hidxn32s", "hidxn32u", "hidxnk16s", "hidxnk16u", "hidxnk32s", "hidxnk32u", "hidxn32f", "hidxnk32f", "ctxk", "storew", "idxf", "idxfk", "idxw",
-            "idxwk", "sizew", "getpi", "getpf", "notnull", "getg", "clsflag", "hgetpi", "hgetpf", "lookw", "lookf", "lookv", "hidxv", "hidxpb", "hidxpi", "hidxpf", "hidxps",
+            "hidxn16s", "hidxn16u", "hidxn32s", "hidxn32u", "hidxnk16s", "hidxnk16u", "hidxnk32s", "hidxnk32u", "hidxn32f", "hidxnk32f", "hidxo32", "lookns", "ctxk", "storew", "idxf", "idxfk", "idxw",
+            "idxwk", "sizew", "getpi", "getpf", "notnull", "getg", "clsflag", "hgetpi", "hgetpf", "lookw", "lookints", "lookf", "lookfs", "lookv", "hidxv", "hidxpb", "hidxpi", "hidxpf", "hidxps",
             "hidxp2i", "hidxp2w", "hidxp2h", "setnull", "settrue", "setfalse", "setch", "setraw"};
         auto pure = [&](const LOp& l) { return reads.count(l.stem) != 0; };
         if (!calls.empty()) return false;  // (a call the SSA tier makes itself runs another function: part 6)
@@ -14312,6 +14459,7 @@ struct Region {
                     ex.classMiss = e.miss && e.remakes;
                     ex.toEntry = e.toEntry;
                     ex.returns = !e.miss && e.toEntry < 0 && returnsHere(e);
+                    ex.again = !e.miss && !ex.returns && e.toEntry < 0 && e.at == x.at;
                     for (const LOp& l : e.stores) ex.stores.push_back(ssaStep(l));
                     if (e.toEntry >= 0) ways.insert(e.toEntry);
                     x.exits.push_back(std::move(ex));
@@ -14370,7 +14518,7 @@ struct Region {
             // (Each call of the chain in turn, the first's then the others': 7.3.)
             std::vector<const void*> chain{out.ins[i].call};
             for (const auto& more : out.ins[i].more) chain.push_back(more.first);
-            // Whether a call's body writes a field this region holds (0.9.50408: `other.count = i`, its setter's body put in place in a loop that
+            // Whether a call's body writes a field this region holds (0.10.00002: `other.count = i`, its setter's body put in place in a loop that
             // counts in the same field: the loop read the count it held, and put it back over the setter's). Such a body comes back in as the VM
             // does, all looked at again. WW_BODY_FIELDS_KEPT=1: not, as before.
             static const bool fieldsKept = std::getenv("WW_BODY_FIELDS_KEPT") != nullptr;
@@ -14399,7 +14547,7 @@ struct Region {
             }
             const ssa::Exit written = out.ins[i].exits.empty() ? ssa::Exit{} : out.ins[i].exits[0];
             std::vector<int> starts(chain.size(), -1);
-            std::vector<ssa::Step> argChecks;
+            Many<ssa::Step> argChecks;
             for (size_t k = 0; k < chain.size(); k++) {
                 const void* const call = chain[k];
                 auto body = bodies.find(static_cast<const native::CallInfo*>(call));
@@ -14439,7 +14587,7 @@ struct Region {
             const bool methods = std::all_of(chain.begin(), chain.end(), [](const void* call) { return static_cast<const native::CallInfo*>(call)->cls != nullptr; });
             // (A method of a value type's, 0.9.50277: its receiver a value where it is kept, no instance; checked by jnval alone.)
             const bool values = std::any_of(chain.begin(), chain.end(), [](const void* call) { return static_cast<const native::CallInfo*>(call)->valueClass; });
-            std::vector<ssa::Instruction> more;
+            Many<ssa::Instruction> more;
             for (size_t k = 0; k < chain.size(); k++) {
                 ssa::Instruction made;
                 ssa::Instruction& x = k == 0 ? out.ins[i] : made;
@@ -14585,6 +14733,10 @@ void loads(Assembler& a, const Region& r, int entry, std::vector<std::string>* n
             if (!othersRefuse && (k.bits & kEntry) && ((l.stem == "loadi" && w == kFloat) || (l.stem == "loadf" && (w == kInt || w == kByte)))) continue;
             if (!seen.insert(l.slot).second) continue;
             if (w == 0 || !(k.bits & kEntry)) continue;
+            // (One read by nothing from here before it is written again, 0.10.00002: a way out to here wrote it null, so that the check failed each time
+            // the VM came back in after a call of its own, `v = v * 0.5 + t.move(x)`, and the loop dropped for good. WW_DEAD_CHECKED=1: as before.)
+            static const bool deadChecked = std::getenv("WW_DEAD_CHECKED") != nullptr;
+            if (!deadChecked && !r.f.slotLiveAt(r.ins[static_cast<size_t>(entry)].at, l.slot)) continue;
             // (A slot kept in memory, entered with whatever the VM left there (2026-12-03: an int after a
             // call's island, its kind given only by the typed instruction reading it): checked for that.)
             const char* check = l.stem == "loadf" ? (w == kFloat || w == kMem ? "chkf" : nullptr)
@@ -14726,6 +14878,7 @@ std::vector<std::pair<uint32_t, void*>> make(Region& r, std::vector<std::string>
     struct Out {
         int label;
         const ExitPoint* exit;
+        bool again;  // its instruction's own step could not do its part, no miss (native::kOutAgain)
     };
     std::vector<Out> outs;
     // A region made first counts (registers-plan.html part B): each instruction as it starts,
@@ -14733,6 +14886,7 @@ std::vector<std::pair<uint32_t, void*>> make(Region& r, std::vector<std::string>
     if (r.counting) {
         r.counts = new RegionCounts();  // kept as the region's code is, for as long as the program runs
         for (const Ins& x : r.ins) r.counts->at.push_back(x.at);
+        r.counts->folded = r.folded;
         r.counts->runs = std::make_unique<uint64_t[]>(r.ins.size() + 2);  // (+ the times round, and loopbackc's word)
         r.counts->rounds = r.headOps.empty() || std::any_of(r.headOps.begin(), r.headOps.end(), [](const LOp& l) { return l.stem == "cntadd"; });
     }
@@ -14780,7 +14934,7 @@ std::vector<std::pair<uint32_t, void*>> make(Region& r, std::vector<std::string>
         std::vector<int> exitLabels;
         for (size_t e = 0; e < res.exits.size(); e++) {
             exitLabels.push_back(a.label());
-            if (static_cast<int>(e) != res.fallExit) outs.push_back(Out{exitLabels.back(), &res.exits[e]});
+            if (static_cast<int>(e) != res.fallExit) outs.push_back(Out{exitLabels.back(), &res.exits[e], !res.exits[e].miss && res.exits[e].at == r.ins[i].at});
         }
         for (size_t k = 0; k < res.ops.size(); k++) {
             const LOp& l = res.ops[k];
@@ -14832,8 +14986,16 @@ std::vector<std::pair<uint32_t, void*>> make(Region& r, std::vector<std::string>
             add("jump").jump = labels[static_cast<size_t>(o.exit->toEntry)];
         } else {
             if (names != nullptr) names->push_back("[to " + std::to_string(o.exit->at) + " top " + std::to_string(o.exit->state.top) + "]");
+            // (Where another region of the function's has a way in there, on into that one: step link, 0.10.00002.)
+            // (Out to the VM where this region counts and has asked to be made again, which the VM looks at as it is left: ww_ret, its word.)
+            if (const void* const cell = !o.exit->miss && !o.again && native::linkFor ? native::linkFor(o.exit->at) : nullptr; cell != nullptr) {
+                Step& link = add("link");
+                link.ki = static_cast<int64_t>(reinterpret_cast<intptr_t>(cell));
+                link.ret = r.counts != nullptr ? static_cast<int64_t>(reinterpret_cast<intptr_t>(&r.counts->runs[r.ins.size() + 1])) : 0;
+            }
             add("ret").ret = static_cast<int64_t>(o.exit->at) | (static_cast<int64_t>(o.exit->state.top) << 32) |
-                             (o.exit->miss ? (int64_t{1} << 48) : 0) | (o.exit->miss && o.exit->remakes ? (int64_t{1} << native::kOutClassMiss) : 0);
+                             (o.exit->miss ? (int64_t{1} << 48) : 0) | (o.exit->miss && o.exit->remakes ? (int64_t{1} << native::kOutClassMiss) : 0) |
+                             (o.again ? (int64_t{1} << native::kOutAgain) : 0);
         }
     }
     // The other ways in: what each reads loaded, then on to its instruction.
@@ -15231,27 +15393,35 @@ int functionHeadOf(const FunctionProto& f, const std::vector<Ins>& all, const st
 }
 
 // How long making regions took, said as the program ends where WW_TIME_NATIVE is set.
-double phaseTimes[4] = {};  // each phase's time, for WW_TIME_NATIVE
+// (Added to by each thread that makes regions.)
+template <class T>
+struct Total {
+    std::atomic<T> all{0};
+    void operator+=(T more) { all.fetch_add(more, std::memory_order_relaxed); }
+    void operator++(int) { all.fetch_add(1, std::memory_order_relaxed); }
+    operator T() const { return all.load(std::memory_order_relaxed); }
+};
+Total<double> phaseTimes[4];  // each phase's time, for WW_TIME_NATIVE
 // Of the registers' phase: colouring, spilling, liveness found again; then the code made; and how
 // many spills (2026-11-17).
-double registerTimes[5] = {};  // (and the SSA tier's regions made, 4)
-long spillCount = 0;
-long refusals = 0;
-double seenTime = 0;  // taking what the program holds (takeSeen), on the core running it
-long seenObjects = 0;
-double setupTime = 0;
+Total<double> registerTimes[5];  // (and the SSA tier's regions made, 4)
+Total<long> spillCount;
+Total<long> refusals;
+Total<double> seenTime;  // taking what the program holds (takeSeen), on the core running it
+Total<long> seenObjects;
+Total<double> setupTime;
 struct NativeTimes {
-    double seconds = 0;
-    long functions = 0;
+    Total<double> seconds;
+    Total<long> functions;
     ~NativeTimes() {
         if (std::getenv("WW_TIME_NATIVE") != nullptr) {
-            std::fprintf(stderr, "  hints %.1f, analysis %.1f, liveness %.1f, registers %.1f ms; %ld refused; setup %.1f ms\n", phaseTimes[0] * 1000, phaseTimes[1] * 1000, phaseTimes[2] * 1000, phaseTimes[3] * 1000, refusals, setupTime * 1000);
+            std::fprintf(stderr, "  hints %.1f, analysis %.1f, liveness %.1f, registers %.1f ms; %ld refused; setup %.1f ms\n", phaseTimes[0] * 1000, phaseTimes[1] * 1000, phaseTimes[2] * 1000, phaseTimes[3] * 1000, refusals + 0L, setupTime * 1000);
             std::fprintf(stderr, "  of registers: colouring %.1f, spilling %.1f, liveness again %.1f ms (%ld spills); the code made %.1f ms\n", registerTimes[0] * 1000,
-                         registerTimes[1] * 1000, registerTimes[2] * 1000, spillCount, registerTimes[3] * 1000);
+                         registerTimes[1] * 1000, registerTimes[2] * 1000, spillCount + 0L, registerTimes[3] * 1000);
             if (registerTimes[4] > 0) std::fprintf(stderr, "  the SSA tier's regions made: %.1f ms\n", registerTimes[4] * 1000);
         }
-        if (std::getenv("WW_TIME_NATIVE") != nullptr) std::fprintf(stderr, "  what the program held, taken: %.2f ms, %ld objects\n", seenTime * 1000, seenObjects);
-        if (std::getenv("WW_TIME_NATIVE") != nullptr) std::fprintf(stderr, "native code: %ld functions, %.1f ms making regions; %zu blocks held, %zu KB (%zu given back)\n", functions, seconds * 1000, codeStats().blocks,
+        if (std::getenv("WW_TIME_NATIVE") != nullptr) std::fprintf(stderr, "  what the program held, taken: %.2f ms, %ld objects\n", seenTime * 1000, seenObjects + 0L);
+        if (std::getenv("WW_TIME_NATIVE") != nullptr) std::fprintf(stderr, "native code: %ld functions, %.1f ms making regions; %zu blocks held, %zu KB (%zu given back)\n", functions + 0L, seconds * 1000, codeStats().blocks,
                                                                        codeStats().bytes / 1024, codeStats().freed);
     }
 } nativeTimes;
@@ -15262,7 +15432,8 @@ void makeRegions(FunctionProto& f, const NativeSeen& seen, uint32_t head, std::v
     const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     nativeTimes.seconds += took;
     static const bool each = std::getenv("WW_TIME_NATIVE") != nullptr && std::string(std::getenv("WW_TIME_NATIVE")) == "each";
-    if (each && took > 0.0003) std::fprintf(stderr, "  %.1f ms %s (%zu bytes of run code)\n", took * 1000, f.name.c_str(), f.run.size());
+    if (each && took > 0.0003)
+        std::fprintf(stderr, "  %.1f ms %s at %u, %s, %zu regions (%zu bytes of run code)\n", took * 1000, f.name.c_str(), head, head == f.nativeCallHead ? "whole" : seen.runs.empty() ? "first" : "counted", out.size(), f.run.size());
     nativeTimes.functions++;
 }
 
@@ -15284,6 +15455,17 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
         if (head == index.end() || head->second > static_cast<int>(i)) continue;
         loops.push_back(Candidate{head->second, static_cast<int>(i)});
     }
+    // Where a way out may go on into another region of the function's: each loop's start, and the instruction after it.
+    std::set<uint32_t> linked;
+    for (const Candidate& l : loops) {
+        linked.insert(all[static_cast<size_t>(l.first)].at);
+        if (static_cast<size_t>(l.last) + 1 < all.size()) linked.insert(all[static_cast<size_t>(l.last) + 1].at);
+    }
+    struct Linking {
+        ~Linking() { native::linkFor = nullptr; }
+    } linking;
+    if (nativeLinksOn() && native::emitting())
+        native::linkFor = [&f, linked](uint32_t at) { return linked.count(at) != 0 ? nativeLinkCell(f, at) : nullptr; };
     // The outermost first: a loop inside one made into a region is in it already.
     std::sort(loops.begin(), loops.end(), [](const Candidate& x, const Candidate& y) { return x.last - x.first > y.last - y.first; });
     // A whole function's region (2026-11-15): from its head to the end of its own code, its
@@ -15305,7 +15487,7 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
         for (const Candidate& l : loops) {
             bool inner = false;
             for (const auto& [from, to] : leftOut) inner = inner || (l.first >= from && l.last <= to);
-            for (const auto& [from, to] : keptIn) inner = inner || (l.first > from && l.last < to);  // (inside one kept in: with it)
+            for (const auto& [from, to] : keptIn) inner = inner || (l.first >= from && l.last <= to);  // (inside one kept in, or a `continue` of it, a Loop to the same start: with it)
             if (inner || l.first <= h->second || l.last > last) continue;
             // (Longer than 40 instructions too, 0.9.50277, where it goes round few times each time it starts, as counted below: GridPane.tracks's
             // two loops over its cells, four times round each call, left out, so that the function had no return without leaving and every
@@ -15362,6 +15544,14 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
                 return asked == nullptr ? uint64_t{2048} : std::strtoull(asked, nullptr, 10);
             }();
             const uint64_t leftMost = leftWork == 0 ? leftRounds : std::min(leftRounds, std::max(uint64_t{8}, leftWork / static_cast<uint64_t>(l.last - l.first + 1)));
+            // (And of any loop, 0.10.00002, no more than so much done each time in: the function goes into a loop's own region without the
+            // VM (link), so that a long one left out costs little, and its lists are looked at once there. The physics' Solver2D.warm, 9
+            // times round 330 instructions with 32 lists' items read and written in each. WW_WHOLE_WORK: how much; 0: the rounds alone.)
+            static const uint64_t wholeWork = [] {
+                const char* asked = std::getenv("WW_WHOLE_WORK");
+                return asked == nullptr ? uint64_t{512} : std::strtoull(asked, nullptr, 10);
+            }();
+            const uint64_t shortMost = wholeWork == 0 ? 8 : std::min(uint64_t{8}, std::max(uint64_t{1}, wholeWork / static_cast<uint64_t>(l.last - l.first + 1)));
             if (keep) {
                 bool few = false, loopMade = false;
                 // (Not counted enough yet, 0.9.50277: none at its head, or its region made first entered fewer times than the rule asks.)
@@ -15372,7 +15562,7 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
                             young = false;  // (made again from its counts, or by another way: it has been counted)
                         } else if (r.head == all[static_cast<size_t>(l.first)].at) {
                             loopMade = true;
-                            const uint64_t entered = r.counts->entries, round = r.counts->runs[r.counts->at.size()];
+                            const uint64_t entered = r.counts->entries, round = r.counts->before + r.counts->runs[r.counts->at.size()];
                             bool counted = false;  // (more than its first instruction: a template's loop counts nothing past it)
                             for (size_t k = 1; k < r.counts->at.size() && !counted; k++) counted = r.counts->runs[k] != 0;
                             // (Or a template's, its rounds counted as it starts: cntadd, 0.9.50277; from its second time in, as its rounds are
@@ -15394,11 +15584,11 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
                             // (More of any loop where the function, called from native code, was made again as it left too often: each leaving
                             // costs its callers more than some rounds not looked at once do, 0.9.50384: JadeGate's pickBy, 6 to 9 times round
                             // a call as the state has it, dropped for good in one run of two. WW_WHOLE_LEFT_ROUNDS: how many; 8 as before.)
-                            const uint64_t most = first == Op::IterNext || first == Op::IterNextRef ? itemRounds : f.nativeDropRemade != 0 ? leftMost : 8;
+                            const uint64_t most = first == Op::IterNext || first == Op::IterNextRef ? itemRounds : f.nativeDropRemade != 0 ? leftMost : shortMost;
                             few = neverRound || ((counted ? entered >= 16 : byTemplate && entered >= 2) && round <= entered * most);
                             few = few && insideFew(entered, [&](uint32_t at) {
                                 const auto it = std::find(r.counts->at.begin(), r.counts->at.end(), at);
-                                return it == r.counts->at.end() ? UINT64_MAX : r.counts->runs[static_cast<size_t>(it - r.counts->at.begin())];
+                                return it == r.counts->at.end() ? UINT64_MAX : r.counts->ran(static_cast<size_t>(it - r.counts->at.begin()));
                             });
                             young = young && !few && entered < (byTemplate ? 2u : 16u);
                             if (const char* d = std::getenv("WW_DUMP_NATIVE"); d != nullptr && f.name == d)
@@ -15421,7 +15611,7 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
                             few = was.entered > 0 && insideFew(was.entered, [&](uint32_t at) {
                                       const auto it = std::find_if(was.ran.begin(), was.ran.end(), [&](const auto& r) { return r.first == at; });
                                       return it == was.ran.end() ? UINT64_MAX : it->second;
-                                  }) && was.rounds <= was.entered * (items ? uint64_t{1024} : f.nativeDropRemade != 0 || first == Op::IterNext || first == Op::IterNextRef ? leftMost : uint64_t{8});
+                                  }) && was.rounds <= was.entered * (items ? uint64_t{1024} : f.nativeDropRemade != 0 || first == Op::IterNext || first == Op::IterNextRef ? leftMost : shortMost);
                             // (WW_TRACE_KEPT: each such loop kept in, of any function.)
                             static const bool traceKept = std::getenv("WW_TRACE_KEPT") != nullptr;
                             if (const char* d = std::getenv("WW_DUMP_NATIVE"); (d != nullptr && f.name == d) || (traceKept && few))
@@ -15566,7 +15756,12 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
             }
         }
         int cut = -1;
-        if (c.last - c.first - (wholeHere ? 0 : lanes) > most && !(!wholeHere && !longLoopsVm && c.last - c.first - lanes - apart <= 2 * most)) {
+        // (Nor, of a whole function's, those in loops left to their own regions, gone on into and back from (step link, 0.10.00002): the
+        // physics' Solver2D.push, whose loop is all of it, was cut inside that loop, what comes after it the VM's.)
+        int loopsApart = 0;
+        if (wholeHere && nativeLinksOn())
+            for (const auto& [from, to] : leftOut) loopsApart += to - from + 1;
+        if (c.last - c.first - loopsApart - (wholeHere ? 0 : lanes) > most && !(!wholeHere && !longLoopsVm && c.last - c.first - lanes - apart <= 2 * most)) {
             // A whole function's: its first 600 instructions, the rest the VM's, where a jump or the way on goes past them
             // (2026-12-04, Snippy's pyGetItem: `xs[i]` of a list on its first lines, its many other kinds after, no code
             // at all; each caller's loop left for the VM at its call, each time round).
@@ -15602,10 +15797,11 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
             const char* asked = std::getenv("WW_NATIVE_COUNTS");
             return asked == nullptr || std::string(asked) != "0";
         }();
-        r.counting = counted && !r.function && seen.runs.empty();
+        r.counting = counted && !r.function && seen.runs.empty() && !seen.plain;
         for (const auto& [from, to] : leftOut) {
             for (int k = from; k <= to; k++) r.outside.insert(k - c.first);
             r.seeds.insert(to + 1 - c.first);
+            if (nativeLinksOn()) r.loopsOutside[from - c.first] = std::max(r.loopsOutside[from - c.first], to + 1 - c.first);  // (one with a `continue`, a Loop of its own to the same start: past the last)
         }
         if (cut >= 0) r.outside.insert(cut);
         // A range counted through, made just before the loop: its step, where none is given, is 1
@@ -15729,7 +15925,7 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
                 }
                 break;
             }
-            const bool bySsa = (ssa::mode() == ssa::Mode::On || ssa::mode() == ssa::Mode::Only || ssa::mode() == ssa::Mode::Compare) && !r.counting;
+            const bool bySsa = (ssa::mode() == ssa::Mode::On || ssa::mode() == ssa::Mode::Only || ssa::mode() == ssa::Mode::Compare) && !r.counting && !seen.plain;
             const bool writesFrameOnly = r.frameOnly();
             std::shared_ptr<ssa::Region> described;
             if (bySsa) {
@@ -15744,6 +15940,7 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
             // A whole function's region that part 6's calls enter: its description kept, for callers' regions
             // to put the body in place (emitter plan part 7); none of its own put in place in it.
             if (madeBySsa && f.nativeCallable && ways[0].first == f.nativeCallHead && r.prologue.empty() && r.bodies.empty() && f.nativePlaceCount == 0) {
+                described->onIntoLoops = !r.loopsOutside.empty() && !r.returnsWithoutLeaving(false);
                 std::lock_guard<std::mutex> hold(bodyLock);
                 f.nativeBody = described;
             }
@@ -15769,9 +15966,15 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
                 if (listed != nullptr) names.clear();
                 return part(3, [&] { return make(r, listed); });
             };
+            // (Behind a long loop's none, 0.10.00002: as long to make as all else about it and as much code again, for a region seldom gone into; made
+            // where the SSA tier's is dropped for good, FunctionProto::nativePlain. WW_BEHIND_MOST=n: behind those of up to n instructions.)
+            static const size_t behindMost = [] {
+                const char* const v = std::getenv("WW_BEHIND_MOST");
+                return v != nullptr ? static_cast<size_t>(std::strtoull(v, nullptr, 10)) : size_t{150};
+            }();
             if (ways.empty()) {
                 ways = firstTier();
-            } else if (ssa::mode() == ssa::Mode::On || ssa::mode() == ssa::Mode::Compare) {
+            } else if ((ssa::mode() == ssa::Mode::On && (r.function || r.ins.size() <= behindMost)) || ssa::mode() == ssa::Mode::Compare) {
                 try {
                     behind = firstTier();
                 } catch (const std::exception&) {  // (the first tier's refused: the SSA tier's alone)
@@ -16369,7 +16572,7 @@ std::vector<FunctionProto*> takeBodyWaiters(FunctionProto& f) {
     // (Or, unless WW_WAIT_CALLEES=0, code of its own: a callee with a loop, which has no body, RanCode.startCovering;
     // 2026-12-05 trial.)
     static const bool codeWakes = native::onUnlessZero("WW_WAIT_CALLEES");
-    if (f.nativeBody != nullptr || (codeWakes && std::atomic_ref<void*>(f.nativeCallCode).load(std::memory_order_acquire) != nullptr))
+    if (f.nativeBody != nullptr || (codeWakes && std::atomic_ref<void*>(f.nativeCalled->code).load(std::memory_order_acquire) != nullptr))
         waiting.swap(f.nativeBodyWaiters);
     return waiting;
 }
@@ -16427,8 +16630,8 @@ bool fillCallTable(const void* info, uint16_t callId) {
     CallTableEntry& place = const_cast<CallTableEntry&>(c.table[callId & c.tableMask]);
     if (std::atomic_ref<uint64_t>(place.id).load(std::memory_order_relaxed) != 0) return no("its place another class's");
     place.closure = closure;
-    place.code = &p.nativeCallCode;
-    place.made = &p.nativeCallsMade;
+    place.code = &p.nativeCalled->code;
+    place.made = &p.nativeCalled->made;
     place.dropped = &p.nativeCallDropped;
     place.upvalues = closure->upvalues.data();
     place.context = p.nativeContextSlot;
@@ -16445,5 +16648,7 @@ const bool hooked = (findNativeLoops = &findLoops, makeNativeRegions = &makeRegi
 #endif
 
 }  // namespace
+
+void letBlocksGo() noexcept { KeptBlocks::letMineGo(); }
 
 }  // namespace ww::native

@@ -22,6 +22,8 @@
 #include "arm64.h"
 #include "x64.h"
 
+#include <atomic>
+#include <random>
 #include <algorithm>
 #include <stdexcept>
 #include <cstdio>
@@ -47,6 +49,25 @@ extern "C" void __deregister_frame(void*);
 #endif
 
 namespace ww::native {
+
+void* lowMemory(size_t bytes) {
+#if defined(_WIN32) && defined(_M_X64)
+    // From a place not the same each time, on by sixteen megabytes until one is free.
+    static std::atomic<uint32_t> from{static_cast<uint32_t>(std::random_device{}() % 1024)};
+    const uint32_t first = from.fetch_add(1);
+    for (uint32_t k = 0; k < 96; k++) {
+        const uintptr_t at = 0x10000000u + ((first * 0x10000ull + k * 0x1000000ull) % 0x60000000ull);
+        if (void* const p = VirtualAlloc(reinterpret_cast<void*>(at), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE); p != nullptr) return p;
+    }
+    return nullptr;
+#elif defined(__linux__) && defined(__x86_64__)
+    void* const p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+    return p == MAP_FAILED ? nullptr : p;
+#else
+    (void)bytes;
+    return nullptr;
+#endif
+}
 
 namespace {
 
@@ -291,19 +312,29 @@ void deregisterUnwind(Block* b) {
 }
 
 // WW_PERF_MAP=1 (Linux): each region, as it can run, a line of /tmp/perf-<pid>.map, which perf
-// reads to name what it samples there.
-void tellPerf(const Block* b) {
-#if WW_NATIVE && !defined(_WIN32)
-    static const bool asked = [] {
-        const char* v = std::getenv("WW_PERF_MAP");
-        return v != nullptr && *v != 0 && std::string(v) != "0";
-    }();
-    if (!asked || b->placed.empty()) return;
-    static FILE* map = [] {
+// reads to name what it samples there. WW_PERF_MAP=<a file> (anywhere): written there, to see how many bytes each is.
+FILE* perfMap() {
+#if WW_NATIVE
+    static FILE* const map = [] {
+        const char* named = std::getenv("WW_PERF_MAP");
+        if (named == nullptr || *named == 0 || std::string(named) == "0") return static_cast<FILE*>(nullptr);
+        if (std::strlen(named) > 1) return std::fopen(named, "a");
+#if defined(_WIN32)
+        return static_cast<FILE*>(nullptr);
+#else
         char path[64];
         std::snprintf(path, sizeof path, "/tmp/perf-%d.map", static_cast<int>(getpid()));
         return std::fopen(path, "a");
+#endif
     }();
+    return map;
+#else
+    return nullptr;
+#endif
+}
+void tellPerf(const Block* b) {
+#if WW_NATIVE
+    FILE* const map = perfMap();
     if (map == nullptr) return;
     for (const Block::Placed& p : b->placed)
         std::fprintf(map, "%llx %llx ww %s\n", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(b->base + p.start)),
@@ -517,7 +548,7 @@ bool inCode(const void* pc) {
 // A region is run by a function of ww's own, written once by the encoder as native code starts:
 // a function as the platform's C++ calls one (no compiler's convention of its own), which keeps
 // the registers the platform's caller expects kept (Windows x64: rbx, rbp, rdi, rsi, r12 to r15,
-// xmm6 to xmm15; System V: rbx, rbp, r12 to r15), lays the frame's slots in r12, clears the
+// xmm6 to xmm15; System V: rbx, rbp, r12 to r15), lays the frame's slots in rbx, clears the
 // region's registers (i0 to i11, the floats' XMM registers) and calls the region's code, whose
 // return gives where the VM goes on. Its unwind information is its own: each push and the room it
 // takes.
@@ -672,8 +703,8 @@ Entry makeEntry() {
 #endif
     const size_t prolog = here();
     e.mov(r10, codeArg);
-    e.mov(r12, slotsArg);
-    for (const Reg r : {r13, r14, r15, rdi, rsi, rdx, rcx, r8, r9, r11, rax, rbx}) e.alu32(Encoder::Xor, r, r);
+    e.lea(rbx, at(slotsArg, kBaseAhead));
+    for (const Reg r : {r13, r14, r15, rdi, rsi, rdx, rcx, r8, r9, r11, rax, r12}) e.alu32(Encoder::Xor, r, r);
     for (int k = 0; k < kFloatRegisterCount; k++) e.pxor(xmm(k), xmm(k));
     e.callReg(r10);
 #if defined(_WIN32)
@@ -809,7 +840,88 @@ const Entry& entry() {
 }
 #endif
 
+#if WW_NATIVE && !WW_ARM64
+// The steps' shared code (native.h, Shared), on pages of its own, each on a whole 128. (Windows: with no unwind information, as a function
+// that moves nothing: none calls C++.)
+struct SharedPages {
+    const uint8_t* at[12] = {};
+    size_t bytes[12] = {};
+};
+SharedPages makeShared() {
+    SharedPages r;
+    if (const char* v = std::getenv("WW_SHARED_STEPS"); v != nullptr && std::string(v) == "0") return r;
+    const std::vector<SharedCode> all = sharedCode();
+    if (all.size() > std::size(r.at)) throw std::runtime_error("native code: more shared steps than there is room for");
+    constexpr size_t kFirst = 128;
+    size_t size = kFirst;
+    for (const SharedCode& s : all) size = (size + 127) / 128 * 128 + s.code.size();
+    size = (size + kPage - 1) & ~(kPage - 1);
+    uint8_t* const page = reserve(size);
+    if (page == nullptr || !commit(page, size)) return r;
+    std::memset(page, x64::kFillByte, size);
+    size_t next = kFirst;
+    for (size_t k = 0; k < all.size(); k++) {
+        const size_t at = (next + 127) / 128 * 128;
+        next = at + all[k].code.size();
+        std::memcpy(page + at, all[k].code.data(), all[k].code.size());
+        r.at[k] = page + at;
+        r.bytes[k] = all[k].code.size();
+    }
+    if (!runnable(page, size)) return {};
+#if !defined(_WIN32)
+    // One function throughout, its return on top of the stack (as a region's between its steps).
+    static std::vector<uint8_t> out;
+    out.assign(4, 0);
+    for (uint8_t x : {uint8_t{0}, uint8_t{0}, uint8_t{0}, uint8_t{0}, uint8_t{1}, uint8_t{'z'}, uint8_t{'R'}, uint8_t{0}}) out.push_back(x);
+    uleb(out, 1);
+    out.push_back(0x78);  // -8
+    uleb(out, 16);
+    uleb(out, 1);
+    out.push_back(0x00);
+    out.push_back(0x0C), out.push_back(7), out.push_back(8);
+    out.push_back(0x90), out.push_back(1);
+    while ((out.size() % 8) != 0) out.push_back(0);
+    word32(out, 0, static_cast<uint32_t>(out.size() - 4));
+    const size_t fde = out.size();
+    out.resize(fde + 8);
+    word32(out, fde + 4, static_cast<uint32_t>(fde + 4));
+    word64(out, reinterpret_cast<uint64_t>(page));
+    word64(out, size);
+    uleb(out, 0);
+    while ((out.size() % 8) != 0) out.push_back(0);
+    word32(out, fde, static_cast<uint32_t>(out.size() - fde - 4));
+    out.resize(out.size() + 4, 0);
+    __register_frame(out.data());
+#endif
+    if (FILE* const map = perfMap()) {
+        for (size_t k = 0; k < all.size(); k++)
+            std::fprintf(map, "%llx %llx ww %s\n", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(r.at[k])), static_cast<unsigned long long>(r.bytes[k]), all[k].name);
+        std::fflush(map);
+    }
+    return r;
+}
+const SharedPages& sharedPages() {
+    static const SharedPages made = makeShared();
+    return made;
+}
+#endif
+
 }  // namespace
+
+const void* sharedStep(Shared which, int k) {
+#if WW_NATIVE && !WW_ARM64
+    const uint8_t* const at = sharedPages().at[static_cast<size_t>(which)];
+    return at == nullptr ? nullptr : at + static_cast<size_t>(k) * kSharedEntry;
+#else
+    (void)which, (void)k;
+    return nullptr;
+#endif
+}
+bool inCallThunk(const void* pc) {
+    const uint8_t* const at = static_cast<const uint8_t*>(pc);
+    const uint8_t* const thunk = static_cast<const uint8_t*>(callThunk());
+    return thunk != nullptr && at > thunk && at <= thunk + 16;
+}
 
 const void* callThunk() {
 #if WW_NATIVE

@@ -15,9 +15,10 @@ internal class Sweep2D {
   // The numbers of the fast bodies, and of all whose ways are looked at. (The rest go as they were to.)
   private val fast : List<int> = []
   private val near : List<int> = []
-  // The fast ones' shapes, and the box each is somewhere in all through the step.
+  // The fast ones' shapes, all and the solid ones, and the box each of these is somewhere in all through the step.
+  private val chased : List<int> = []
   private val rushing : List<int> = []
-  private val boxes : List<float> = []
+  private val boxes : List<float32> = []
   // The pairs of shapes looked at, two numbers each; and of each 8: 0 when in the step (more than 1: not at all) the
   // core of one first comes to the other, and whether it is the first's (1)   2 where that core is then from the
   // middle of its own body, and from that of the other   6 the way there, and in `gaps` how far.
@@ -32,23 +33,20 @@ internal class Sweep2D {
   fun run(world : World2D, fastest : List<int>, slow : float) {
     fast.clear()
     near.clear()
+    chased.clear()
     rushing.clear()
     pairs.clear()
     while (met.size < world.byId.size * 2) { met.add(0) }
     while (ways.size < world.byId.size * 8) { ways.add(0.0) }
-    val d = world.placing
     for (id in fastest) {
       if (met[id * 2] == 0) { begin(world, id) }
       if (met[id * 2] == 2) { continue }
       met[id * 2] = 2
       fast.add(id)
-      // Where it may be found along all of its way, wherever that was thought to go.
-      val swing = Math.min(Math.abs(ways[id * 8 + 2]), 2.0) * d[id * 24 + 9]
-      for (s in world.byId[id]!!.shapes) {
-        world.follow(s, ways[id * 8], ways[id * 8 + 1], swing)
-        if (s.solid) { rushing.add(s.id) }
-      }
     }
+    chase(world)
+    // Where they may be found along all of their way, wherever that was thought to go.
+    world.followAll(chased, ways)
     reaches(world, slow)
     gather(world, world.tree.findBoxes(boxes, rushing.size))
     meet(world)
@@ -67,9 +65,25 @@ internal class Sweep2D {
     end(world)
   }
 
+  // The shapes of the fast.
+  private fun chase(world : World2D) {
+    val first = world.firstOf
+    val next = world.nextOf
+    val f = world.surface
+    val all = chased
+    val solid = rushing
+    for (id in fast) {
+      var s = first[id]
+      while (s >= 0) {
+        all.add(s)
+        if (f[s * 3 + 2] != 0.0) { solid.add(s) }
+        s = next[s]
+      }
+    }
+  }
   // Its way as the solver has it, the first time it is met.
   private fun begin(world : World2D, id : int) {
-    val moves = world.placing[id * 24 + 14] != 0.0
+    val moves = world.placing[id * 24 + 6] != 0.0
     val v = world.going
     val w = ways
     val at = id * 8
@@ -93,7 +107,7 @@ internal class Sweep2D {
     for (i in 0..<list.size) {
       val at = list[i] * 8
       m[list[i] * 2] = 0
-      if (d[at * 3 + 14] != 0.0) {
+      if (d[at * 3 + 6] != 0.0) {
         val rest = 1.0 - w[at + 3]
         v[at + 3] = w[at + 4] + w[at] * rest
         v[at + 4] = w[at + 5] + w[at + 1] * rest
@@ -116,34 +130,38 @@ internal class Sweep2D {
       val s = list[i] * 7
       val id = o[list[i] * 6]
       val at = id * 24
-      val c = d[at + 3]
-      val e = d[at + 4]
-      val x = d[at] + u[s] * c - u[s + 1] * e
-      val y = d[at + 1] + u[s] * e + u[s + 1] * c
+      val c = d[at + 10]
+      val e = d[at + 11]
+      val x = d[at + 8] + u[s] * c - u[s + 1] * e
+      val y = d[at + 9] + u[s] * e + u[s + 1] * c
       val turning = Math.abs(w[id * 8 + 2])
-      val swing = (turning < 2.0 ? turning : 2.0) * d[at + 9] + slow
+      val swing = (turning < 2.0 ? turning : 2.0) * d[at + 3] + slow + (Math.abs(x) + Math.abs(y)) * 2.4e-7
       val wide = Math.abs(c) * u[s + 2] + Math.abs(e) * u[s + 3] + swing
       val high = Math.abs(e) * u[s + 2] + Math.abs(c) * u[s + 3] + swing
       val dx = w[id * 8]
       val dy = w[id * 8 + 1]
-      b[i * 4] = x - wide + (dx < 0.0 ? dx : 0.0)
-      b[i * 4 + 1] = y - high + (dy < 0.0 ? dy : 0.0)
-      b[i * 4 + 2] = x + wide + (dx > 0.0 ? dx : 0.0)
-      b[i * 4 + 3] = y + high + (dy > 0.0 ? dy : 0.0)
+      // (As BoxTree.findBoxes has them.)
+      b[i * 4] = x + wide + (dx > 0.0 ? dx : 0.0)
+      b[i * 4 + 1] = y + high + (dy > 0.0 ? dy : 0.0)
+      b[i * 4 + 2] = wide - x - (dx < 0.0 ? dx : 0.0)
+      b[i * 4 + 3] = high - y - (dy < 0.0 ? dy : 0.0)
     }
   }
 
   // The pairs to be looked at, from the first `some` of what is near the fast ones.
   private fun gather(world : World2D, some : int) {
     // (What moves and nothing moves it takes along what it meets, any way: World2D.drives.)
-    val free = !world.drives()
+    val free = !world.drives
     val o = world.shapeOf
     val f = world.surface
     val found = world.tree.near
     val m = met
     val who = rushing
     val shapes = world.shapes
-    val contacts = world.pairs
+    val table = world.pairs
+    val keys = table.keys
+    val numbers = table.numbers
+    val most = keys.size - 1
     val list = pairs
     val asked = world.passes != null
     for (k in 0..<some) {
@@ -154,13 +172,18 @@ internal class Sweep2D {
       // (Not solid: f is 0 there. And a pair of fast ones is found from both.)
       if (one == other or f[t * 3 + 2] == 0.0 or (other < one and m[other * 2] == 2)) { continue }
       if (world.nothingMoves(one, other)) { continue }
-      val c = contacts[s < t ? s * 4294967296 + t : t * 4294967296 + s]
-      if (c == null) {
+      val key = s < t ? s * 4294967296 + t : t * 4294967296 + s
+      var at = table.home(key) & most
+      while (keys[at] >= 0 and keys[at] != key) { at = (at + 1) & most }
+      if (keys[at] < 0) {
         // No contact: may they meet at all?
         val a = shapes[s]!!
         val b = shapes[t]!!
-        if (!a.meets(b) or a.body.heldTo(b.body)) { continue }
-      } else if (free and apart(world, c!!.at, c!!.end)) { continue }
+        if (!a.meets(b) or (!world.joints.isEmpty() and a.body.heldTo(b.body))) { continue }
+      } else {
+        val i = numbers[at]
+        if (free and apart(world, i * 52, i * 12)) { continue }
+      }
       if (asked and !world.passing(shapes[s]!!, shapes[t]!!)) { continue }
       if (m[other * 2] == 0) { begin(world, other) }
       list.add(s)
@@ -183,15 +206,15 @@ internal class Sweep2D {
       if (n[e + 2] == 2 and f[r + 39] < far) { far = f[r + 39] }
     } else {
       if (n[e + 5] != 1) { return false }
-      far = f[r + 11] + (d[q + 5] - d[p + 5] - y[l + 4]) * f[r] + (d[q + 6] - d[p + 6] - y[l + 5]) * f[r + 1] - Math.abs(d[p + 2] - y[l + 6]) * d[p + 9] - Math.abs(d[q + 2] - y[l + 7]) * d[q + 9]
+      far = f[r + 11] + (d[q] - d[p] - y[l + 4]) * f[r] + (d[q + 1] - d[p + 1] - y[l + 5]) * f[r + 1] - Math.abs(d[p + 2] - y[l + 6]) * d[p + 3] - Math.abs(d[q + 2] - y[l + 7]) * d[q + 3]
     }
     val v = world.going
     val i = p / 3
     val j = q / 3
     val first = v[i + 3] * f[r] + v[i + 4] * f[r + 1]
     val second = v[j + 3] * f[r] + v[j + 4] * f[r + 1]
-    if (d[p + 14] != 0.0) { far -= (first > 0.0 ? first : 0.0) + Math.abs(v[i + 7]) * d[p + 9] }
-    if (d[q + 14] != 0.0) { far -= (second < 0.0 ? -second : 0.0) + Math.abs(v[j + 7]) * d[q + 9] }
+    if (d[p + 6] != 0.0) { far -= (first > 0.0 ? first : 0.0) + Math.abs(v[i + 7]) * d[p + 3] }
+    if (d[q + 6] != 0.0) { far -= (second < 0.0 ? -second : 0.0) + Math.abs(v[j + 7]) * d[q + 3] }
     return far > -0.2 * (f[r + 48] < f[r + 49] ? f[r + 48] : f[r + 49])
   }
 
@@ -248,6 +271,7 @@ internal class Sweep2D {
     val both = pairs
     val out = times
     val unit = world.unit
+    val c4 = world.fours
     for (i in 0..<list.size) {
       val k = list[i]
       out[k * 8] = 2.0
@@ -264,12 +288,38 @@ internal class Sweep2D {
         val round = u[b * 7 + 4]
         val thin = f[a * 3 + 2]
         // Its middle from its body's, as that lies.
-        val ax = d[p * 3] + u[a * 7 + 5] * d[p * 3 + 3] - u[a * 7 + 6] * d[p * 3 + 4] - d[p * 3 + 5]
-        val ay = d[p * 3 + 1] + u[a * 7 + 5] * d[p * 3 + 4] + u[a * 7 + 6] * d[p * 3 + 3] - d[p * 3 + 6]
+        val ax = d[p * 3 + 8] + u[a * 7 + 5] * d[p * 3 + 10] - u[a * 7 + 6] * d[p * 3 + 11] - d[p * 3]
+        val ay = d[p * 3 + 9] + u[a * 7 + 5] * d[p * 3 + 11] + u[a * 7 + 6] * d[p * 3 + 10] - d[p * 3 + 1]
         val swing = Math.abs(w[p + 2]) * Math.sqrt(ax * ax + ay * ay)
         val fastest = Math.sqrt(vx * vx + vy * vy) + swing
         val start = o[b * 6 + 4]
         val end = start + o[b * 6 + 5] * 2
+        if (from == 0.0) {
+          // Most never come near: along the way out of one edge of `b`, as it lies as the step begins, the core stays farther out
+          // than it is big, however far both go and turn. (Four edges at once.)
+          val far = Float2(ax + d[p * 3] - d[q * 3], ay + d[p * 3 + 1] - d[q * 3 + 1])
+          val c = d[q * 3 + 10]
+          val e = d[q * 3 + 11]
+          val x = Float4.all(far.x * c + far.y * e + d[q * 3 + 18])
+          val y = Float4.all(far.y * c - far.x * e + d[q * 3 + 19])
+          val gx = Float4.all(vx * c + vy * e)
+          val gy = Float4.all(vy * c - vx * e)
+          val reach = Math.sqrt((far * far).sum()) + fastest + thin
+          val most = Float4.all(round + 0.75 * thin + 0.001 * unit + swing + Math.abs(w[q + 2]) * (reach < d[q * 3 + 3] ? reach : d[q * 3 + 3]))
+          var n = start / 8 * 52
+          val last = n + (o[b * 6 + 5] - 1) / 4 * 52
+          var clear = 0
+          while (n <= last) {
+            val wayX = Float4.read(c4, n)
+            val wayY = Float4.read(c4, n + 4)
+            if ((wayX * x + wayY * y - Float4.read(c4, n + 16) + Float4.min(wayX * gx + wayY * gy, Float4.zero)).above(most).any) {
+              clear = 1
+              break
+            }
+            n += 52
+          }
+          if (clear == 1) { continue }
+        }
         var t = from
         var core = -1.0
         var tries = vx == 0.0 and vy == 0.0 and w[p + 2] == 0.0 and w[q + 2] == 0.0 ? 99 : 0
@@ -291,11 +341,11 @@ internal class Sweep2D {
             armX = ax * c - ay * s
             armY = ax * s + ay * c
           }
-          val besideX = armX + d[p * 3 + 5] + w[p + 4] + w[p] * (t - w[p + 3]) - d[q * 3 + 5] - w[q + 4] - w[q] * (t - w[q + 3])
-          val besideY = armY + d[p * 3 + 6] + w[p + 5] + w[p + 1] * (t - w[p + 3]) - d[q * 3 + 6] - w[q + 5] - w[q + 1] * (t - w[q + 3])
+          val besideX = armX + d[p * 3] + w[p + 4] + w[p] * (t - w[p + 3]) - d[q * 3] - w[q + 4] - w[q] * (t - w[q + 3])
+          val besideY = armY + d[p * 3 + 1] + w[p + 5] + w[p + 1] * (t - w[p + 3]) - d[q * 3 + 1] - w[q + 5] - w[q + 1] * (t - w[q + 3])
           // How far `b` is turned, in all.
-          var c = d[q * 3 + 3]
-          var e = d[q * 3 + 4]
+          var c = d[q * 3 + 10]
+          var e = d[q * 3 + 11]
           if (turnQ != 0.0) {
             val z = turnQ * turnQ
             var more = 1.0 - z * (1.0 / 2 - z * (1.0 / 24 - z * (1.0 / 720 - z * (1.0 / 40320 - z * (1.0 / 3628800 - z / 479001600)))))
@@ -308,8 +358,8 @@ internal class Sweep2D {
             e = e * more + c * s
             c = y
           }
-          val x = besideX * c + besideY * e + d[q * 3 + 16]
-          val y = besideY * c - besideX * e + d[q * 3 + 17]
+          val x = besideX * c + besideY * e + d[q * 3 + 18]
+          val y = besideY * c - besideX * e + d[q * 3 + 19]
           // From there to the outline of `b`, without its radius.
           var least = 1e300
           var toX = 0.0
@@ -367,7 +417,7 @@ internal class Sweep2D {
           // How fast it may come nearer at most, the way to it as it is now. Of what turns, no more can meet the core than
           // what is as near its centre as the core gets.
           val reach = Math.sqrt(besideX * besideX + besideY * besideY) + fastest * (1.0 - t) + thin
-          val closing = vx * wayX + vy * wayY + swing + Math.abs(w[q + 2]) * (reach < d[q * 3 + 9] ? reach : d[q * 3 + 9])
+          val closing = vx * wayX + vy * wayY + swing + Math.abs(w[q + 2]) * (reach < d[q * 3 + 3] ? reach : d[q * 3 + 3])
           if (closing <= 0.0) { break }
           t += (far - round - core) / closing
           if (t >= 1.0) { break }
@@ -419,10 +469,10 @@ internal class Sweep2D {
     if (nearing >= 0.0) { return }
     val a = f[k + 2] * wayY - f[k + 3] * wayX
     val b = f[k + 4] * wayY - f[k + 5] * wayX
-    val light = d[p * 24 + 7]
-    val swift = d[p * 24 + 8]
-    val otherLight = d[q * 24 + 7]
-    val otherSwift = d[q * 24 + 8]
+    val light = d[p * 24 + 16]
+    val swift = d[p * 24 + 17]
+    val otherLight = d[q * 24 + 16]
+    val otherSwift = d[q * 24 + 17]
     val whole = light + otherLight + swift * a * a + otherSwift * b * b
     if (whole <= 0.0) { return }
     val blow = -nearing / whole
@@ -437,8 +487,8 @@ internal class Sweep2D {
   private fun carry(world : World2D, at : int, by : int) {
     val d = world.placing
     val w = ways
-    w[at] = w[by] - w[by + 2] * (d[at * 3 + 6] + w[at + 5] - d[by * 3 + 6] - w[by + 5])
-    w[at + 1] = w[by + 1] + w[by + 2] * (d[at * 3 + 5] + w[at + 4] - d[by * 3 + 5] - w[by + 4])
+    w[at] = w[by] - w[by + 2] * (d[at * 3 + 1] + w[at + 5] - d[by * 3 + 1] - w[by + 5])
+    w[at + 1] = w[by + 1] + w[by + 2] * (d[at * 3] + w[at + 4] - d[by * 3] - w[by + 4])
   }
   private fun reachTime(at : int, t : float) {
     val w = ways

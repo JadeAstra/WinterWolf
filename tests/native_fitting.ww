@@ -1,0 +1,171 @@
+// Overflow checks left out of native code where a number's range says the result fits (0.10.00002): here right at the limits, where one left out
+// wrongly would give another number instead of an error. Each loop runs often enough to be made native code first, then meets the limit.
+// (Under WW_SSA=compare it stops in rows(): the second tier's one check of a whole row leaves before the row's end where the first tier's leaves at
+// the item past it. The VM goes on from either to the same exception.)
+val most = 9223372036854775807
+val least = -9223372036854775807 - 1
+
+fun caught(what : () -> any) : string {
+  try { return "${what()}" } catch (e : ArithmeticException) { return "overflow" } catch (e : IndexOutOfBoundsException) { return "outside" }
+}
+
+// A counter that starts just under the most there is, stepping past it.
+fun upFrom(start : int, rounds : int) : int {
+  var i = start
+  var n = 0
+  while (n < rounds) { i += 1; n += 1 }
+  return i
+}
+// A product of a counter, which fits for the small and not for the large.
+fun products(from : int, count : int, by : int) : int {
+  var total = 0
+  for (i in from..<from + count) { total = total ^ (i * 3) ^ (i * by) }
+  return total
+}
+// Down past the least.
+fun downFrom(start : int, rounds : int) : int {
+  var i = start
+  var n = rounds
+  while (n > 0) { i -= 3; n -= 1 }
+  return i
+}
+// An index found within a list says how large the number behind it is; not where the list was not reached.
+fun rows(v : List<int>, first : int, many : int) : int {
+  var total = 0
+  var i = first
+  var n = 0
+  while (n < many) {
+    val r = i * 4
+    if (n > 5 and i > 1000) { total += i * 2305843009213693952; n += 1; continue }
+    total += v[r + 1] + v[r + 3] + i * 12
+    i += 1
+    if (i * 4 >= v.size) { i = 0 }
+    n += 1
+  }
+  return total
+}
+// Numbers of a list of 32-bit ones: a sum of two fits, and a product; a product of three may not.
+fun narrow(v : List<int32>, count : int) : int {
+  var total = 0
+  for (i in 0..<count) {
+    val a = v[i % v.size]
+    val b = v[(i + 1) % v.size]
+    total = total ^ (a + b) ^ (a * b)
+  }
+  return total
+}
+fun cubes(v : List<int32>, count : int) : int {
+  var total = 0
+  for (i in 0..<count) { val a = v[i % v.size]; total = total ^ (a * a * a) }
+  return total
+}
+// After a comparison, a number is known on one side of it only.
+fun sides(v : List<int>, count : int) : int {
+  var total = 0
+  for (i in 0..<count) {
+    val x = v[i % v.size]
+    if (x < 1000 and x > -1000) { total += x * 9000000000000000 } else { total += x / 2 + x % 7 }
+    total = total % 1000003
+  }
+  return total
+}
+fun otherSide(v : List<int>, count : int) : int {
+  var total = 0
+  for (i in 0..<count) {
+    val x = v[i % v.size]
+    if (x < 1000 or x == 5000) { total = total ^ (x * 900000000000000) } else { total += 1 }
+  }
+  return total
+}
+// What is set in a list of 32-bit ones, known to fit or not.
+fun set(v : List<int32>, by : int, count : int) : int {
+  for (i in 0..<count) {
+    val a = v[i % v.size]
+    v[i % v.size] = a > 0 ? 0 : 1
+    v[(i + 1) % v.size] = (i % 100) * by
+  }
+  return v[0]
+}
+// Counters that go by more than one, whose loop is asked to stop now and then only.
+fun strides(count : int, by : int) : int {
+  var i = 0
+  var n = 0
+  while (i < count) { i += by; n += 1; if (n % 7 == 3) { continue }; n += 1 }
+  return n
+}
+
+for (round in 0..<30) { upFrom(round, 2000); downFrom(round, 2000); products(round, 2000, 5) }
+println("${upFrom(5, 3000)} ${upFrom(most - 3000, 3000)} ${caught { upFrom(most - 3000, 3001) }} ${caught { upFrom(most, 1) }}")
+println("${downFrom(5, 3000)} ${downFrom(least + 9000, 3000)} ${caught { downFrom(least + 9000, 3001) }} ${caught { downFrom(least + 2, 1) }}")
+println("${products(1, 2000, 7)} ${products(-3000, 2000, 7)} ${caught { products(most / 3 - 10, 11, 1) }} ${caught { products(most / 3 - 10, 12, 1) }} ${caught { products(least / 3, 3, 1) }} ${caught { products(least / 3 - 1, 3, 1) }}")
+println("${products(1000, 2000, most / 3000)} ${caught { products(1000, 2002, most / 3000) }}")
+val table = List<int>(400) { it }
+for (round in 0..<30) { rows(table, 0, 2000) }
+println("${rows(table, 3, 1000)} ${caught { rows(table, 5000, 10) }}")
+val small = List<int32>(7) { it * 1000 - 3000 }
+for (round in 0..<30) { narrow(small, 2000); cubes(small, 2000) }
+val edge : List<int32> = [2147483647, -2147483648, 2147483647, 1, -2147483648, -2147483648]
+println("${narrow(small, 1000)} ${narrow(edge, 1000)} ${cubes(small, 1000)} ${caught { cubes(edge, 1000) }}")
+val mixed = [1, -5, 999, 1000, 1001, -999, -1000, 123456789012, most, least]
+for (round in 0..<30) { sides(mixed, 2000); otherSide(small.map { it }, 2000) }
+println("${sides(mixed, 2000)} ${caught { otherSide([3, 5000, 7000], 2000) }} ${caught { otherSide(mixed, 2000) }}")
+for (round in 0..<30) { set(small, 21474836, 2000) }
+println("${set(small, 21474836, 2000)} ${try { "${set(small, 21700000, 2000)}" } catch (e : ClassCastException) { "does not fit" }}")
+for (round in 0..<30) { strides(2000, 1); strides(2000, 2); strides(2000, 16) }
+println("${strides(5000, 1)} ${strides(5000, 2)} ${strides(5000, 3)} ${strides(5000, 16)} ${strides(5000, 5000)}")
+// A row's items checked at its highest alone where its lowest is known not to be below the list's start; and where that is not known, at both.
+fun rowSums(v : List<float32>, w : List<int>, first : int, count : int) : float {
+  var total = Float4.zero
+  for (g in first..<first + count) {
+    val at = w[g]
+    val r = g + 40
+    total = total + Float4.read(v, r) * Float4.all(2.0) + Float4.read(v, r + 4) + Float4.read(v, r + 1) - Float4.read(v, r + 3)
+    val s = at
+    total = total + Float4.read(v, s) + Float4.read(v, s + 2) + Float4.read(v, s + 3) - Float4.read(v, s + 4) * Float4.all(0.5)
+  }
+  return total.sum()
+}
+fun rowsBy(v : List<float32>, first : int, count : int, by : int) : float {
+  var total = Float4.zero
+  var g = first
+  for (n in 0..<count) {
+    val r = g * 8
+    total = total + Float4.read(v, r) * Float4.all(0.25) + Float4.read(v, r + 2) - Float4.read(v, r + 1)
+    (Float4.read(v, r + 4) + total).write(v, r + 4)
+    g += by
+  }
+  return total.sum()
+}
+fun anew() : List<float32> { return List<float32>(800) { it * 0.5 } }
+val cells = anew()
+val which = List<int>(200) { it * 37 % 100 }
+for (round in 0..<100) { rowSums(cells, which, 0, 100); rowsBy(anew(), 0, 100, 1); rowsBy(anew(), 99, 100, -1) }
+which[50] = -1
+println("${rowSums(cells, which, 0, 50)} ${caught { rowSums(cells, which, 0, 51) }} ${caught { rowSums(cells, which, -1, 5) }}")
+println("${rowsBy(anew(), 99, 100, -1)} ${caught { rowsBy(anew(), 99, 101, -1) }} ${caught { rowsBy(anew(), 0, 101, 1) }} ${caught { rowsBy(anew(), -1, 100, 1) }}")
+// A `for` up to the most there is, and one down to the least: its counter comes past the end as it ends.
+fun toTheEnd(from : int, w : List<int>) : int {
+  var total = 0
+  for (i in from..most) { total = (total + i % 1000 + w[(i - from) % w.size] + (i / 2 + 1)) % 1000003 }
+  return total
+}
+fun downToTheEnd(from : int, w : List<int>) : int {
+  var total = 0
+  for (i in from downTo least) { total = (total - i % 1000 + w[(from - i) % w.size] + (i / 2 - 1)) % 1000003 }
+  return total
+}
+val few = [3, 1, 4, 1, 5, 9, 2, 6]
+for (round in 0..<20) { toTheEnd(most - 1000, few); downToTheEnd(least + 1000, few) }
+println("${toTheEnd(most - 1500, few)} ${downToTheEnd(least + 1500, few)} ${toTheEnd(most, few)}")
+// expect: 3005 9223372036854775807 overflow overflow
+// expect: -8995 -9223372036854775808 overflow overflow
+// expect: 4544 4576 6148914691236517214 overflow 6148914691236517206 overflow
+// expect: 5586306369132837552 overflow
+// expect: 994000 outside
+// expect: -16 4294967294 -27000001024 overflow
+// expect: -835134 4502088395038048922 overflow
+// expect: 0 does not fit
+// expect: 8750 4375 2917 548 2
+// expect: 32800.0 outside outside
+// expect: 20075.0 outside outside outside
+// expect: 566771 -998291 838484

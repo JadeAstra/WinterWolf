@@ -4,11 +4,11 @@
 // one of them.
 internal class Touch2D {
   private val world : World2D
-  // Each shape's corners and ways out as they lie in the world, where World2D.outlines has them unturned; when they
-  // were last laid out, by `turn`, is in World2D.shapeOf.
-  private val laid : List<float> = []
-  private val ways : List<float> = []
-  private var turn = 0
+  // Of a pair with corners, one's as the other sees them, x and y, and how far each edge of that has all of them outside
+  // it: as many as a shape has, and up to three more.
+  private val hereX : List<float32> = []
+  private val hereY : List<float32> = []
+  private val outs : List<float32> = []
   // What is found of each contact looked at, by its place in the list: in `found` the way out, x and y, the first
   // point, x and y, and how far apart they are there, the second's, how far apart the two are along the way out where
   // there is no point, and how far each has the other outside its best edge; in `which` how many points, what each is
@@ -18,12 +18,12 @@ internal class Touch2D {
 
   internal fun init(world : World2D) { this.world = world }
 
-  // A new step: the shapes are elsewhere.
-  fun next() {
-    turn += 1
-    while (laid.size < world.outlines.size) {
-      laid.add(0.0)
-      ways.add(0.0)
+  // Room for a shape of so many corners, of World2D.fours.
+  fun room(corners : int) {
+    while (outs.size < corners + 3) {
+      hereX.add(0.0)
+      hereY.add(0.0)
+      outs.add(0.0)
     }
   }
 
@@ -33,54 +33,17 @@ internal class Touch2D {
   // it would touch the first on its way, and what is found there is written as it is now.
   // (In passes, one kind of work each: native code holds all a short loop works with in registers.)
   fun look(list : List<int>, some : int, fast : List<int>, ox : float, oy : float, moved : bool) : int {
-    while (which.size < some * 6) {
+    // (Its own first, so that native code has a place to start it at before the loop.)
+    val places = which
+    while (places.size < some * 6) {
       for (i in 0..<6) { which.add(0) }
       for (i in 0..<12) { found.add(0.0) }
     }
-    lay(list, some)
     if (rounds(list, some, ox, oy) < some) {
-      edges(list, some, ox, oy)
-      facing(list, some)
+      if (edges(list, some, ox, oy) > 0) { edgesOfMany(list, some, ox, oy) }
       cut(list, some, ox, oy)
     }
     return write(list, some, fast, ox, oy, moved)
-  }
-
-  // Lays out the shapes that are not yet.
-  private fun lay(list : List<int>, some : int) {
-    val n = world.ends
-    val d = world.placing
-    val o = world.shapeOf
-    val corners = world.outlines
-    val outs = world.outWays
-    val l = laid
-    val w = ways
-    val now = turn
-    for (i in 0..<some) {
-      val e = list[i] * 12
-      var side = 0
-      while (side < 2) {
-        val s = n[e + 10 + side] * 6
-        if (o[s + 3] / 2 != now) {
-          o[s + 3] = now * 2 + o[s + 3] % 2
-          val at = n[e + side] * 24
-          val x = d[at]
-          val y = d[at + 1]
-          val c = d[at + 3]
-          val t = d[at + 4]
-          var k = o[s + 4]
-          val end = k + o[s + 5] * 2
-          while (k < end) {
-            l[k] = x + corners[k] * c - corners[k + 1] * t
-            l[k + 1] = y + corners[k] * t + corners[k + 1] * c
-            w[k] = outs[k] * c - outs[k + 1] * t
-            w[k + 1] = outs[k] * t + outs[k + 1] * c
-            k += 2
-          }
-        }
-        side += 1
-      }
-    }
   }
 
   // The contacts of what is round, looked at whole: how many. The others are marked for edges() and cut().
@@ -88,8 +51,9 @@ internal class Touch2D {
     val n = world.ends
     val o = world.shapeOf
     val u = world.spans
-    val l = laid
-    val w = ways
+    val d = world.placing
+    val l = world.outlines
+    val w = world.outWays
     val g = found
     val q = which
     val margin = 0.02 * world.unit
@@ -105,6 +69,8 @@ internal class Touch2D {
       done += 1
       val pa = o[n[e + 10] * 6 + 4]
       val pb = o[n[e + 11] * 6 + 4]
+      val a = n[e] * 24
+      val b = n[e + 1] * 24
       val ra = u[n[e + 10] * 7 + 4]
       val rb = u[n[e + 11] * 7 + 4]
       val reach = ra + rb + margin
@@ -116,8 +82,10 @@ internal class Touch2D {
       var apart0 = 0.0
       var clear = 0.0
       if (ca == 2 and cb == 2) {
-        val dx = l[pb] + ox - l[pa]
-        val dy = l[pb + 1] + oy - l[pa + 1]
+        val ax = d[a + 8] + l[pa] * d[a + 10] - l[pa + 1] * d[a + 11]
+        val ay = d[a + 9] + l[pa] * d[a + 11] + l[pa + 1] * d[a + 10]
+        val dx = d[b + 8] + l[pb] * d[b + 10] - l[pb + 1] * d[b + 11] + ox - ax
+        val dy = d[b + 9] + l[pb] * d[b + 11] + l[pb + 1] * d[b + 10] + oy - ay
         val far = Math.sqrt(dx * dx + dy * dy)
         if (far > 1e-12) {
           nx = dx / far
@@ -126,18 +94,25 @@ internal class Touch2D {
         clear = far - ra - rb
         if (far <= reach) {
           count = 1
-          x0 = l[pa] + nx * (far + ra - rb) * 0.5
-          y0 = l[pa + 1] + ny * (far + ra - rb) * 0.5
+          x0 = ax + nx * (far + ra - rb) * 0.5
+          y0 = ay + ny * (far + ra - rb) * 0.5
           apart0 = clear
         }
       } else {
-        // A circle and what has corners: the way out is the latter's.
+        // A circle and what has corners, looked at as that lies: the way out is the latter's.
         val s = cb == 2 ? pa : pb
         val size = cb == 2 ? ca : cb
         val rp = cb == 2 ? ra : rb
         val rc = cb == 2 ? rb : ra
-        val x = cb == 2 ? l[pb] + ox : l[pa] - ox
-        val y = cb == 2 ? l[pb + 1] + oy : l[pa + 1] - oy
+        val m = cb == 2 ? pb : pa
+        val round = cb == 2 ? b : a
+        val body = cb == 2 ? a : b
+        val wholeX = d[round + 8] + l[m] * d[round + 10] - l[m + 1] * d[round + 11] + (cb == 2 ? ox : -ox)
+        val wholeY = d[round + 9] + l[m] * d[round + 11] + l[m + 1] * d[round + 10] + (cb == 2 ? oy : -oy)
+        val c = d[body + 10]
+        val t = d[body + 11]
+        val x = (wholeX - d[body + 8]) * c + (wholeY - d[body + 9]) * t
+        val y = (wholeY - d[body + 9]) * c - (wholeX - d[body + 8]) * t
         var most = -1e300
         var at = 0
         var k = 0
@@ -149,8 +124,8 @@ internal class Touch2D {
           }
           k += 2
         }
-        nx = w[s + at]
-        ny = w[s + at + 1]
+        var mx = w[s + at]
+        var my = w[s + at + 1]
         var far = most
         if (most <= reach and (most > 1e-9 or size == 4)) {
           // Past an end of the edge, the corner there is the nearest.
@@ -168,17 +143,19 @@ internal class Touch2D {
             }
             far = Math.sqrt(px * px + py * py)
             if (far > 1e-12) {
-              nx = px / far
-              ny = py / far
+              mx = px / far
+              my = py / far
             }
           }
         }
+        nx = mx * c - my * t
+        ny = mx * t + my * c
         clear = far - rp - rc
         if (far <= reach) {
           count = 1
           val back = (far - rp + rc) * 0.5
-          x0 = x - nx * back
-          y0 = y - ny * back
+          x0 = wholeX - nx * back
+          y0 = wholeY - ny * back
           apart0 = clear
         }
         if (ca == 2) {
@@ -203,129 +180,290 @@ internal class Touch2D {
   }
 
   // Of two with corners, the edge of each that has all of the other furthest outside it, and how far; where that is
-  // further than they may be apart to touch, there is no more to do. (An edge is done with as soon as a corner is no
-  // further out than all of them were from another.)
-  private fun edges(list : List<int>, some : int, ox : float, oy : float) {
+  // further than they may be apart to touch, there is no more to do. And of the one that has not the better edge, the edge
+  // that faces it: in `which`, at 0. How many have too many corners for this is given back.
+  // (Four edges at once against each corner of the other, eight and eight, as the other lies: World2D.fours. Written out,
+  // as loops so short cost more than what they do.)
+  private fun edges(list : List<int>, some : int, ox : float, oy : float) : int {
     val n = world.ends
     val o = world.shapeOf
     val u = world.spans
-    val l = laid
-    val w = ways
+    val d = world.placing
+    val l = world.fours
     val g = found
     val h = which
     val margin = 0.02 * world.unit
+    var many = 0
     for (i in 0..<some) {
       if (h[i * 6 + 5] == 0) { continue }
       val e = list[i] * 12
-      val pa = o[n[e + 10] * 6 + 4]
-      val pb = o[n[e + 11] * 6 + 4]
-      val ca = o[n[e + 10] * 6 + 5] * 2
-      val cb = o[n[e + 11] * 6 + 5] * 2
+      val p = n[e] * 24
+      val q = n[e + 1] * 24
+      val ca = o[n[e + 10] * 6 + 5]
+      val cb = o[n[e + 11] * 6 + 5]
+      if (ca > 8 or cb > 8) {
+        h[i * 6 + 5] = 2
+        many += 1
+        continue
+      }
+      val pa = o[n[e + 10] * 6 + 4] / 8 * 52
+      val pb = o[n[e + 11] * 6 + 4] / 8 * 52
+      // (The second four of one with no more than that are the first again.)
+      val qa = ca > 4 ? pa + 52 : pa
+      val qb = cb > 4 ? pb + 52 : pb
       val both = u[n[e + 10] * 7 + 4] + u[n[e + 11] * 7 + 4]
       val reach = both + margin
-      var outA = -1e300
-      var edgeA = 0
-      var k = 0
-      while (k < ca) {
-        val wx = w[pa + k]
-        val wy = w[pa + k + 1]
-        val base = (l[pa + k] - ox) * wx + (l[pa + k + 1] - oy) * wy
-        val floor = outA + base
-        var least = 1e300
-        var j = pb
-        while (j < pb + cb) {
-          val x = l[j] * wx + l[j + 1] * wy
-          if (x < least) {
-            least = x
-            if (x <= floor) { break }
-          }
-          j += 2
-        }
-        if (least > floor) {
-          outA = least - base
-          edgeA = k
-        }
-        k += 2
-      }
-      var outB = -1e300
-      var edgeB = 0
-      if (outA <= reach) {
-        k = 0
-        while (k < cb) {
-          val wx = w[pb + k]
-          val wy = w[pb + k + 1]
-          val base = (l[pb + k] + ox) * wx + (l[pb + k + 1] + oy) * wy
-          val floor = outB + base
-          var least = 1e300
-          var j = pa
-          while (j < pa + ca) {
-            val x = l[j] * wx + l[j + 1] * wy
-            if (x < least) {
-              least = x
-              if (x <= floor) { break }
-            }
-            j += 2
-          }
-          if (least > floor) {
-            outB = least - base
-            edgeB = k
-          }
-          k += 2
-        }
-      }
-      val s = i * 12
+      // How the second is turned against the first, and where the first sees it.
+      val turnC = d[p + 10] * d[q + 10] + d[p + 11] * d[q + 11]
+      val turnS = d[p + 10] * d[q + 11] - d[p + 11] * d[q + 10]
+      val dx = d[q + 8] + ox - d[p + 8]
+      val dy = d[q + 9] + oy - d[p + 9]
+      val awayX = dx * d[p + 10] + dy * d[p + 11]
+      val awayY = dy * d[p + 10] - dx * d[p + 11]
+      val c = Float4.all(turnC)
+      val s = Float4.all(turnS)
+      val tx = Float4.all(awayX)
+      val ty = Float4.all(awayY)
+      // The first's ways out, as the second lies, and its corners along them: the nearest of them, from the edge.
+      val ax = Float4.read(l, pa)
+      val ay = Float4.read(l, pa + 4)
+      val bx = Float4.read(l, qa)
+      val by = Float4.read(l, qa + 4)
+      val ex = ax * c + ay * s
+      val ey = ay * c - ax * s
+      val fx = bx * c + by * s
+      val fy = by * c - bx * s
+      val e0 = Float4.min(ex * Float4.read(l, pb + 20) + ey * Float4.read(l, pb + 24), ex * Float4.read(l, pb + 28) + ey * Float4.read(l, pb + 32))
+      val e1 = Float4.min(ex * Float4.read(l, pb + 36) + ey * Float4.read(l, pb + 40), ex * Float4.read(l, pb + 44) + ey * Float4.read(l, pb + 48))
+      val e2 = Float4.min(ex * Float4.read(l, qb + 20) + ey * Float4.read(l, qb + 24), ex * Float4.read(l, qb + 28) + ey * Float4.read(l, qb + 32))
+      val e3 = Float4.min(ex * Float4.read(l, qb + 36) + ey * Float4.read(l, qb + 40), ex * Float4.read(l, qb + 44) + ey * Float4.read(l, qb + 48))
+      val f0 = Float4.min(fx * Float4.read(l, pb + 20) + fy * Float4.read(l, pb + 24), fx * Float4.read(l, pb + 28) + fy * Float4.read(l, pb + 32))
+      val f1 = Float4.min(fx * Float4.read(l, pb + 36) + fy * Float4.read(l, pb + 40), fx * Float4.read(l, pb + 44) + fy * Float4.read(l, pb + 48))
+      val f2 = Float4.min(fx * Float4.read(l, qb + 20) + fy * Float4.read(l, qb + 24), fx * Float4.read(l, qb + 28) + fy * Float4.read(l, qb + 32))
+      val f3 = Float4.min(fx * Float4.read(l, qb + 36) + fy * Float4.read(l, qb + 40), fx * Float4.read(l, qb + 44) + fy * Float4.read(l, qb + 48))
+      val outE = Float4.min(Float4.min(e0, e1), Float4.min(e2, e3)) + ax * tx + ay * ty - Float4.read(l, pa + 16)
+      val outF = Float4.min(Float4.min(f0, f1), Float4.min(f2, f3)) + bx * tx + by * ty - Float4.read(l, qa + 16)
+      val topA = Float4.max(outE, outF)
+      val moreA = Float4.max(topA, topA.lasts(topA))
+      val outA = Math.max(moreA.x, moreA.y)
+      val edgeA = outE.x == outA ? 0 : outE.y == outA ? 1 : outE.z == outA ? 2 : outE.w == outA ? 3 :
+        outF.x == outA ? 4 : outF.y == outA ? 5 : outF.z == outA ? 6 : 7
+      val k = i * 12
       if (outA > reach) {
-        g[s] = w[pa + edgeA]
-        g[s + 1] = w[pa + edgeA + 1]
-        g[s + 8] = outA - both
+        val nx = l[pa + edgeA / 4 * 52 + edgeA % 4]
+        val ny = l[pa + edgeA / 4 * 52 + edgeA % 4 + 4]
+        g[k] = nx * d[p + 10] - ny * d[p + 11]
+        g[k + 1] = nx * d[p + 11] + ny * d[p + 10]
+        g[k + 8] = outA - both
         h[i * 6] = 0
         h[i * 6 + 5] = 0
-      } else if (outB > reach) {
-        g[s] = -w[pb + edgeB]
-        g[s + 1] = -w[pb + edgeB + 1]
-        g[s + 8] = outB - both
-        h[i * 6] = 0
-        h[i * 6 + 5] = 0
-      } else {
-        g[s + 9] = outA
-        g[s + 10] = outB
-        h[i * 6 + 3] = edgeA
-        h[i * 6 + 4] = edgeB
+        continue
       }
+      // And the other way about.
+      val cx = Float4.read(l, pb)
+      val cy = Float4.read(l, pb + 4)
+      val dx4 = Float4.read(l, qb)
+      val dy4 = Float4.read(l, qb + 4)
+      val gx = cx * c - cy * s
+      val gy = cx * s + cy * c
+      val hx = dx4 * c - dy4 * s
+      val hy = dx4 * s + dy4 * c
+      val g0 = Float4.min(gx * Float4.read(l, pa + 20) + gy * Float4.read(l, pa + 24), gx * Float4.read(l, pa + 28) + gy * Float4.read(l, pa + 32))
+      val g1 = Float4.min(gx * Float4.read(l, pa + 36) + gy * Float4.read(l, pa + 40), gx * Float4.read(l, pa + 44) + gy * Float4.read(l, pa + 48))
+      val g2 = Float4.min(gx * Float4.read(l, qa + 20) + gy * Float4.read(l, qa + 24), gx * Float4.read(l, qa + 28) + gy * Float4.read(l, qa + 32))
+      val g3 = Float4.min(gx * Float4.read(l, qa + 36) + gy * Float4.read(l, qa + 40), gx * Float4.read(l, qa + 44) + gy * Float4.read(l, qa + 48))
+      val h0 = Float4.min(hx * Float4.read(l, pa + 20) + hy * Float4.read(l, pa + 24), hx * Float4.read(l, pa + 28) + hy * Float4.read(l, pa + 32))
+      val h1 = Float4.min(hx * Float4.read(l, pa + 36) + hy * Float4.read(l, pa + 40), hx * Float4.read(l, pa + 44) + hy * Float4.read(l, pa + 48))
+      val h2 = Float4.min(hx * Float4.read(l, qa + 20) + hy * Float4.read(l, qa + 24), hx * Float4.read(l, qa + 28) + hy * Float4.read(l, qa + 32))
+      val h3 = Float4.min(hx * Float4.read(l, qa + 36) + hy * Float4.read(l, qa + 40), hx * Float4.read(l, qa + 44) + hy * Float4.read(l, qa + 48))
+      val outG = Float4.min(Float4.min(g0, g1), Float4.min(g2, g3)) - gx * tx - gy * ty - Float4.read(l, pb + 16)
+      val outH = Float4.min(Float4.min(h0, h1), Float4.min(h2, h3)) - hx * tx - hy * ty - Float4.read(l, qb + 16)
+      val topB = Float4.max(outG, outH)
+      val moreB = Float4.max(topB, topB.lasts(topB))
+      val outB = Math.max(moreB.x, moreB.y)
+      val edgeB = outG.x == outB ? 0 : outG.y == outB ? 1 : outG.z == outB ? 2 : outG.w == outB ? 3 :
+        outH.x == outB ? 4 : outH.y == outB ? 5 : outH.z == outB ? 6 : 7
+      if (outB > reach) {
+        val nx = l[pb + edgeB / 4 * 52 + edgeB % 4]
+        val ny = l[pb + edgeB / 4 * 52 + edgeB % 4 + 4]
+        g[k] = ny * d[q + 11] - nx * d[q + 10]
+        g[k + 1] = -(nx * d[q + 11] + ny * d[q + 10])
+        g[k + 8] = outB - both
+        h[i * 6] = 0
+        h[i * 6 + 5] = 0
+        continue
+      }
+      g[k + 9] = outA
+      g[k + 10] = outB
+      h[i * 6 + 3] = edgeA * 2
+      h[i * 6 + 4] = edgeB * 2
+      // The better edge's way out as the other lies, and which of that one's goes most against it.
+      val swapped = outB > outA + 0.03 * margin
+      val at = swapped ? pb + edgeB / 4 * 52 + edgeB % 4 : pa + edgeA / 4 * 52 + edgeA % 4
+      val across = swapped ? -turnS : turnS
+      val wx = l[at] * turnC + l[at + 4] * across
+      val wy = l[at + 4] * turnC - l[at] * across
+      val r = swapped ? pa : pb
+      val t = swapped ? qa : qb
+      val first = Float4.read(l, r) * wx + Float4.read(l, r + 4) * wy
+      val second = Float4.read(l, t) * wx + Float4.read(l, t + 4) * wy
+      val low = Float4.min(first, second)
+      val lower = Float4.min(low, low.lasts(low))
+      val most = Math.min(lower.x, lower.y)
+      h[i * 6] = first.x == most ? 0 : first.y == most ? 2 : first.z == most ? 4 : first.w == most ? 6 :
+        second.x == most ? 8 : second.y == most ? 10 : second.z == most ? 12 : 14
     }
+    return many
   }
 
-  // Of two with corners and near enough, the edge of the one that faces the other's best edge: in `which`, at 0.
-  private fun facing(list : List<int>, some : int) {
+  // The same for those of more than eight corners, however many (marked 2).
+  private fun edgesOfMany(list : List<int>, some : int, ox : float, oy : float) {
     val n = world.ends
     val o = world.shapeOf
-    val w = ways
+    val u = world.spans
+    val d = world.placing
+    val l = world.fours
     val g = found
-    val which = this.which
+    val h = which
+    val xs = hereX
+    val ys = hereY
+    val far = outs
     val margin = 0.02 * world.unit
     for (i in 0..<some) {
-      if (which[i * 6 + 5] == 0) { continue }
+      if (h[i * 6 + 5] != 2) { continue }
       val e = list[i] * 12
-      val swapped = g[i * 12 + 10] > g[i * 12 + 9] + 0.03 * margin
-      val a = n[e + 10] * 6
-      val b = n[e + 11] * 6
-      val at = o[(swapped ? b : a) + 4] + which[i * 6 + (swapped ? 4 : 3)]
-      val t = o[(swapped ? a : b) + 4]
-      val others = o[(swapped ? a : b) + 5] * 2
-      val wx = w[at]
-      val wy = w[at + 1]
-      var least = 1e300
-      var facing = 0
-      var k = 0
-      while (k < others) {
-        val x = w[t + k] * wx + w[t + k + 1] * wy
-        if (x < least) {
-          least = x
-          facing = k
-        }
-        k += 2
+      val p = n[e] * 24
+      val q = n[e + 1] * 24
+      val pa = o[n[e + 10] * 6 + 4] / 8 * 52
+      val pb = o[n[e + 11] * 6 + 4] / 8 * 52
+      val ca = o[n[e + 10] * 6 + 5]
+      val cb = o[n[e + 11] * 6 + 5]
+      val endA = pa + (ca + 3) / 4 * 52
+      val endB = pb + (cb + 3) / 4 * 52
+      val both = u[n[e + 10] * 7 + 4] + u[n[e + 11] * 7 + 4]
+      val reach = both + margin
+      // How the second is turned against the first, and where the first sees it.
+      val turnC = d[p + 10] * d[q + 10] + d[p + 11] * d[q + 11]
+      val turnS = d[p + 10] * d[q + 11] - d[p + 11] * d[q + 10]
+      val dx = d[q + 8] + ox - d[p + 8]
+      val dy = d[q + 9] + oy - d[p + 9]
+      val awayX = dx * d[p + 10] + dy * d[p + 11]
+      val awayY = dy * d[p + 10] - dx * d[p + 11]
+      val c = Float4.all(turnC)
+      val s = Float4.all(turnS)
+      val tx = Float4.all(awayX)
+      val ty = Float4.all(awayY)
+      var k = pb
+      var m = 0
+      while (k < endB) {
+        val x = Float4.read(l, k + 8)
+        val y = Float4.read(l, k + 12)
+        (x * c - y * s + tx).write(xs, m)
+        (x * s + y * c + ty).write(ys, m)
+        k += 52
+        m += 4
       }
-      which[i * 6] = facing
+      var top = Float4.all(-1e30)
+      k = pa
+      m = 0
+      while (k < endA) {
+        val nx = Float4.read(l, k)
+        val ny = Float4.read(l, k + 4)
+        var least = Float4.all(1e30)
+        var j = 0
+        while (j < cb) {
+          least = Float4.min(least, nx * xs[j] + ny * ys[j])
+          j += 1
+        }
+        val out = least - Float4.read(l, k + 16)
+        out.write(far, m)
+        top = Float4.max(top, out)
+        k += 52
+        m += 4
+      }
+      top = Float4.max(top, top.lasts(top))
+      val outA = Math.max(top.x, top.y)
+      var edgeA = 0
+      while (far[edgeA] != outA) { edgeA += 1 }
+      val f = i * 12
+      if (outA > reach) {
+        val nx = l[pa + edgeA / 4 * 52 + edgeA % 4]
+        val ny = l[pa + edgeA / 4 * 52 + edgeA % 4 + 4]
+        g[f] = nx * d[p + 10] - ny * d[p + 11]
+        g[f + 1] = nx * d[p + 11] + ny * d[p + 10]
+        g[f + 8] = outA - both
+        h[i * 6] = 0
+        h[i * 6 + 5] = 0
+        continue
+      }
+      k = pa
+      m = 0
+      while (k < endA) {
+        val x = Float4.read(l, k + 8) - tx
+        val y = Float4.read(l, k + 12) - ty
+        (x * c + y * s).write(xs, m)
+        (y * c - x * s).write(ys, m)
+        k += 52
+        m += 4
+      }
+      top = Float4.all(-1e30)
+      k = pb
+      m = 0
+      while (k < endB) {
+        val nx = Float4.read(l, k)
+        val ny = Float4.read(l, k + 4)
+        var least = Float4.all(1e30)
+        var j = 0
+        while (j < ca) {
+          least = Float4.min(least, nx * xs[j] + ny * ys[j])
+          j += 1
+        }
+        val out = least - Float4.read(l, k + 16)
+        out.write(far, m)
+        top = Float4.max(top, out)
+        k += 52
+        m += 4
+      }
+      top = Float4.max(top, top.lasts(top))
+      val outB = Math.max(top.x, top.y)
+      var edgeB = 0
+      while (far[edgeB] != outB) { edgeB += 1 }
+      if (outB > reach) {
+        val nx = l[pb + edgeB / 4 * 52 + edgeB % 4]
+        val ny = l[pb + edgeB / 4 * 52 + edgeB % 4 + 4]
+        g[f] = ny * d[q + 11] - nx * d[q + 10]
+        g[f + 1] = -(nx * d[q + 11] + ny * d[q + 10])
+        g[f + 8] = outB - both
+        h[i * 6] = 0
+        h[i * 6 + 5] = 0
+        continue
+      }
+      g[f + 9] = outA
+      g[f + 10] = outB
+      h[i * 6 + 3] = edgeA * 2
+      h[i * 6 + 4] = edgeB * 2
+      // The better edge's way out as the other lies, and which of that one's goes most against it.
+      val swapped = outB > outA + 0.03 * margin
+      val at = swapped ? pb + edgeB / 4 * 52 + edgeB % 4 : pa + edgeA / 4 * 52 + edgeA % 4
+      val across = swapped ? -turnS : turnS
+      val wx = l[at] * turnC + l[at + 4] * across
+      val wy = l[at + 4] * turnC - l[at] * across
+      var least = Float4.all(1e30)
+      k = swapped ? pa : pb
+      val end = swapped ? endA : endB
+      m = 0
+      while (k < end) {
+        val along = Float4.read(l, k) * wx + Float4.read(l, k + 4) * wy
+        along.write(far, m)
+        least = Float4.min(least, along)
+        k += 52
+        m += 4
+      }
+      least = Float4.min(least, least.lasts(least))
+      val most = Math.min(least.x, least.y)
+      var facing = 0
+      while (far[facing] != most) { facing += 1 }
+      h[i * 6] = facing * 2
     }
   }
 
@@ -335,8 +473,9 @@ internal class Touch2D {
     val n = world.ends
     val o = world.shapeOf
     val u = world.spans
-    val l = laid
-    val w = ways
+    val d = world.placing
+    val l = world.outlines
+    val w = world.outWays
     val g = found
     val which = this.which
     val margin = 0.02 * world.unit
@@ -378,26 +517,33 @@ internal class Touch2D {
       val rt = swapped ? ra : rb
       val sx = swapped ? -ox : ox
       val sy = swapped ? -oy : oy
-      val wx = w[s + at]
-      val wy = w[s + at + 1]
+      // Where each lies: its body's place, and how it is turned.
+      val ps = n[e + (swapped ? 1 : 0)] * 24
+      val pt = n[e + (swapped ? 0 : 1)] * 24
+      val cs = d[ps + 10]
+      val es = d[ps + 11]
+      val ct = d[pt + 10]
+      val et = d[pt + 11]
+      val wx = w[s + at] * cs - w[s + at + 1] * es
+      val wy = w[s + at] * es + w[s + at + 1] * cs
       val facing = which[i * 6]  // (The other's edge that faces it.)
       val next = at + 2 < size ? at + 2 : 0
       val after = facing + 2 < others ? facing + 2 : 0
-      val rx = l[s + at]
-      val ry = l[s + at + 1]
+      val rx = d[ps + 8] + l[s + at] * cs - l[s + at + 1] * es
+      val ry = d[ps + 9] + l[s + at] * es + l[s + at + 1] * cs
+      val ex = (l[s + next] - l[s + at]) * cs - (l[s + next + 1] - l[s + at + 1]) * es
+      val ey = (l[s + next] - l[s + at]) * es + (l[s + next + 1] - l[s + at + 1]) * cs
       // The other edge's ends, from this one's first.
-      val ax = l[t + facing] + sx - rx
-      val ay = l[t + facing + 1] + sy - ry
-      val bx = l[t + after] + sx - rx
-      val by = l[t + after + 1] + sy - ry
+      val ax = d[pt + 8] + l[t + facing] * ct - l[t + facing + 1] * et + sx - rx
+      val ay = d[pt + 9] + l[t + facing] * et + l[t + facing + 1] * ct + sy - ry
+      val bx = d[pt + 8] + l[t + after] * ct - l[t + after + 1] * et + sx - rx
+      val by = d[pt + 9] + l[t + after] * et + l[t + after + 1] * ct + sy - ry
       nx = wx
       ny = wy
       var edges = true
-      if (outA > 1e-6 * margin or outB > 1e-6 * margin) {
+      if (outA > 1e-4 * margin or outB > 1e-4 * margin) {
         // Apart without their radii: where a corner of each is the nearest to the other, the way is between those. The
         // nearest places of the two edges, how far along each (0 to 1):
-        val ex = l[s + next] - rx
-        val ey = l[s + next + 1] - ry
         val gx = bx - ax
         val gy = by - ay
         val ee = ex * ex + ey * ey
@@ -428,7 +574,7 @@ internal class Touch2D {
           ny = py / far
         } else if (far > 0.0 and (h == 0.0 or h == 1.0) and (m == 0.0 or m == 1.0)) {
           val best = swapped ? edgeA : edgeB
-          if ((px * wx + py * wy) < 0.9999 * far and -(px * w[t + best] + py * w[t + best + 1]) < 0.9999 * far) {
+          if ((px * wx + py * wy) < 0.9999 * far and -(px * (w[t + best] * ct - w[t + best + 1] * et) + py * (w[t + best] * et + w[t + best + 1] * ct)) < 0.9999 * far) {
             edges = false
             nx = px / far
             ny = py / far
@@ -444,7 +590,7 @@ internal class Touch2D {
         // The facing edge cut to this one's length: its two ends, where near enough.
         val tx = -wy
         val ty = wx
-        val length = (l[s + next] - rx) * tx + (l[s + next + 1] - ry) * ty
+        val length = ex * tx + ey * ty
         val sa = ax * tx + ay * ty
         val sb = bx * tx + by * ty
         val da = ax * wx + ay * wy
@@ -495,6 +641,8 @@ internal class Touch2D {
             count += 1
           }
         }
+        // (Near, and yet no point is: how far apart they are is not known.)
+        if (count == 0) { clear = -1e300 }
       }
       if (swapped) {
         nx = -nx
@@ -525,6 +673,7 @@ internal class Touch2D {
     val f = world.rows
     val l = world.lays
     val n = world.ends
+    val m = world.heads
     val d = world.placing
     val v = world.going
     val surface = world.surface
@@ -533,6 +682,7 @@ internal class Touch2D {
     val h = which
     val margin = 0.02 * world.unit
     var rushing = 0
+    val none = Float4.zero
     for (i in 0..<some) {
       val r = list[i] * 52
       val e = list[i] * 12
@@ -543,12 +693,12 @@ internal class Touch2D {
       val ny = g[i * 12 + 1]
       n[e + 5] = moved ? 0 : 1
       val y = list[i] * 8
-      l[y + 4] = d[q + 5] - d[p + 5]
-      l[y + 5] = d[q + 6] - d[p + 6]
+      (Float2.read(d, q) - Float2.read(d, p)).write(l, y + 4)
       l[y + 6] = d[p + 2]
       l[y + 7] = d[q + 2]
       val had = n[e + 2]
       n[e + 2] = count
+      m[list[i] * 3 + 2] = count + n[e + 7] * 4
       f[r] = nx
       f[r + 1] = ny
       f[r + 22] = 0.0
@@ -561,8 +711,9 @@ internal class Touch2D {
           val dx = v[b + 3] - v[a + 3]
           val dy = v[b + 4] - v[a + 4]
           val thin = 0.25 * Math.min(f[r + 48], f[r + 49])
-          val way = dx * dx + dy * dy
-          if (way > thin * thin and (clear < margin or way > (clear - margin) * (clear - margin))) {
+          // (Where they come nearer that way by less than there is between them, they do not meet, whatever they do besides. A
+          // little more, as World2D.meetOnWay takes what is that near for touching.)
+          if (dx * dx + dy * dy > thin * thin and clear + dx * nx + dy * ny < 0.125 * margin) {
             fast[rushing] = list[i]
             rushing += 1
           }
@@ -579,19 +730,15 @@ internal class Touch2D {
       val t1 = f[r + 34]
       n[e + 8] = h[i * 6 + 1]
       n[e + 9] = h[i * 6 + 2]
-      val ma = d[p + 7]
-      val ia = d[p + 8]
-      val mb = d[q + 7]
-      val ib = d[q + 8]
-      f[r + 2] = ma
-      f[r + 3] = ia
-      f[r + 4] = mb
-      f[r + 5] = ib
-      f[r + 6] = Math.sqrt(surface[n[e + 10] * 3] * surface[n[e + 11] * 3])
-      f[r + 7] = Math.max(surface[n[e + 10] * 3 + 1], surface[n[e + 11] * 3 + 1])
+      val ma = d[p + 16]
+      val ia = d[p + 17]
+      val mb = d[q + 16]
+      val ib = d[q + 17]
+      Float4(ma, ia, mb, ib).write(f, r + 2)
+      val sa = n[e + 10] * 3
+      val sb = n[e + 11] * 3
       val firm = ma == 0.0 or mb == 0.0 ? 3 : 0
-      f[r + 8] = soft[firm]
-      f[r + 9] = soft[firm + 1]
+      Float4(Math.sqrt(surface[sa] * surface[sb]), Math.max(surface[sa + 1], surface[sb + 1]), soft[firm], soft[firm + 1]).write(f, r + 6)
       f[r + 10] = soft[firm + 2]
       val vx = v[b] - v[a]
       val vy = v[b + 1] - v[a + 1]
@@ -605,23 +752,17 @@ internal class Touch2D {
         val id = h[i * 6 + 1 + k]
         l[y + k * 2] = x
         l[y + 1 + k * 2] = z
-        val rax = x - d[p + 5]
-        val ray = z - d[p + 6]
-        val rbx = x - ox - d[q + 5]
-        val rby = z - oy - d[q + 6]
+        val rax = x - d[p]
+        val ray = z - d[p + 1]
+        val rbx = x - ox - d[q]
+        val rby = z - oy - d[q + 1]
         val na = rax * ny - ray * nx
         val nb = rbx * ny - rby * nx
         // The way along the surface is (ny, -nx).
         val ta = rax * nx + ray * ny
         val tb = rbx * nx + rby * ny
         val s = r + 12 + k * 14
-        f[s] = na
-        f[s + 1] = nb
-        f[s + 2] = ta
-        f[s + 3] = tb
-        f[s + 4] = apart - tb + ta
-        f[s + 5] = 1.0 / (ma + mb + ia * na * na + ib * nb * nb)
-        f[s + 6] = 1.0 / (ma + mb + ia * ta * ta + ib * tb * tb)
+        Float4(na, nb, ta, tb).write(f, s)
         var given = 0.0
         var along = 0.0
         if (had > 0 and had0 == id) {
@@ -631,7 +772,8 @@ internal class Touch2D {
           given = n1
           along = t1
         }
-        f[s + 7] = given
+        val whole = ma + mb
+        Float4(apart - tb + ta, 1.0 / (whole + ia * na * na + ib * nb * nb), 1.0 / (whole + ia * ta * ta + ib * tb * tb), given).write(f, s + 4)
         f[s + 8] = along
         f[s + 9] = vx * nx + vy * ny + ub * nb - ua * na
         f[s + 10] = 0.0
@@ -639,7 +781,12 @@ internal class Touch2D {
         f[s + 13] = apart
         k += 1
       }
-      if (count == 1) { for (j in r + 26..<r + 40) { f[j] = 0.0 } }
+      if (count == 1) {
+        none.write(f, r + 26)
+        none.write(f, r + 30)
+        none.write(f, r + 34)
+        none.write(f, r + 36)
+      }
     }
     return rushing
   }

@@ -3,6 +3,7 @@
 // made without (D161), the table being 150 KB.
 
 #include "x64.h"
+#include "native.h"
 
 #include <cstdio>
 #include <cstring>
@@ -13,6 +14,64 @@
 #include "x64_forms.h"
 
 namespace ww::native::x64 {
+
+// An instruction of three registers by its place in forms.ww's lists, its first left to the encoder.
+static void three(Encoder& e, const forms::Row& row, const Mem& m) {
+    using E = Encoder;
+    const Xmm d = xmm(row.a), s = xmm(row.b);
+    if (row.form == forms::Form::ThreeLoad) {
+        constexpr E::Sse kLoads[] = {E::AddF, E::SubF, E::MulF, E::DivF, E::MinF, E::MaxF, E::Sqrt};
+        if (row.op < 7) e.sdLoad(kLoads[row.op], d, m);
+        else if (row.op == 7) e.andpdLoad(d, m);
+        else if (row.op == 8) e.xorpdLoad(d, m);
+        else if (row.op == 9) e.movlpdLoad(d, m);
+        else e.movhpdLoad(d, m);
+        return;
+    }
+    switch (row.op) {
+        case 0: e.ps(E::AddF, d, s); break;
+        case 1: e.ps(E::SubF, d, s); break;
+        case 2: e.ps(E::MulF, d, s); break;
+        case 3: e.ps(E::DivF, d, s); break;
+        case 4: e.ps(E::MinF, d, s); break;
+        case 5: e.ps(E::MaxF, d, s); break;
+        case 6: e.pd(E::AddF, d, s); break;
+        case 7: e.pd(E::SubF, d, s); break;
+        case 8: e.pd(E::MulF, d, s); break;
+        case 9: e.pd(E::DivF, d, s); break;
+        case 10: e.sd(E::AddF, d, s); break;
+        case 11: e.sd(E::SubF, d, s); break;
+        case 12: e.sd(E::MulF, d, s); break;
+        case 13: e.sd(E::DivF, d, s); break;
+        case 14: e.sd(E::MinF, d, s); break;
+        case 15: e.sd(E::MaxF, d, s); break;
+        case 16: e.sd(E::Sqrt, d, s); break;
+        case 17: e.xorpd(d, s); break;
+        case 18: e.andpd(d, s); break;
+        case 19: e.unpcklps(d, s); break;
+        case 20: e.unpckhps(d, s); break;
+        case 21: e.unpcklpd(d, s); break;
+        case 22: e.unpckhpd(d, s); break;
+        case 23: e.movhlps(d, s); break;
+        case 24: e.movlhps(d, s); break;
+        case 25: e.punpcklqdq(d, s); break;
+        case 26: e.punpckldq(d, s); break;
+        case 27: e.punpcklwd(d, s); break;
+        case 28: e.punpcklbw(d, s); break;
+        case 29: e.packssdw(d, s); break;
+        case 30: e.packsswb(d, s); break;
+        case 31: e.pcmpgtd(d, s); break;
+        case 32: e.pand(d, s); break;
+        case 33: e.pandn(d, s); break;
+        case 34: e.por(d, s); break;
+        case 35: e.movsd(d, s); break;
+        case 36: e.shufps(d, s, 1); break;
+        case 37: e.shufpd(d, s, 1); break;
+        case 38: e.cmpps(d, s, 1); break;
+        case 39: e.cmppd(d, s, 1); break;
+        default: e.cmpsd(d, s, 1); break;
+    }
+}
 
 std::string checkForms() {
     using forms::Form;
@@ -51,6 +110,8 @@ std::string checkForms() {
             case Form::Inc: e.inc(a); break;
             case Form::Dec: e.dec(a); break;
             case Form::Idiv: e.idiv(a); break;
+            case Form::ImulWide: e.imulWide(a); break;
+            case Form::Div32: e.div32(a); break;
             case Form::Div: e.div(a); break;
             case Form::Bswap: e.bswap(a); break;
             case Form::CallReg: e.callReg(a); break;
@@ -138,6 +199,18 @@ std::string checkForms() {
             case Form::Ret: e.ret(); break;
             case Form::Ud2: e.ud2(); break;
             case Form::Nop: e.nop(static_cast<int>(row.imm)); break;
+            case Form::Three: case Form::ThreeLoad: {  // (told its register; and as a copy taken back, below)
+                const ProcessorAs as([] { Processor p; p.avx = true; return p; }());
+                const Xmm from = xmm(static_cast<int>(row.imm));
+                (void)e.first(from);
+                three(e, row, m);
+                if (row.form == Form::Three && (row.b == row.a) != (row.imm == row.a)) break;
+                Encoder copied;
+                copied.movapd(xa, from);
+                three(copied, row, m);
+                if (copied.flat() != e.flat()) e.ud2();  // (which the bytes below then are not)
+                break;
+            }
         }
         const std::vector<uint8_t> made = e.flat();
         if (made.size() == row.size && std::memcmp(made.data(), row.bytes, row.size) == 0) continue;

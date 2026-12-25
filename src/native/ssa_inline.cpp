@@ -43,7 +43,7 @@ const std::set<std::string, std::less<>>& noSlots() {
         "geik",   "eqik",   "addf",   "subf",   "mulf",   "divf",   "addfk",  "subfk",  "mulfk",  "divfk",  "addfkr", "subfkr", "mulfkr",
         "divfkr", "modf", "modfk", "modfkr", "mathf", "mathff", "negf",   "absf",   "minf",   "maxf",   "floori", "ceili",  "ltff",   "leff",   "gtff",   "geff",   "eqff",   "ltfk",
         "lefk",   "gtfk",   "gefk",   "eqfk",   "jnltff", "jnleff", "jngtff", "jngeff", "jneqff", "jnltfk", "jnlefk", "jngtfk", "jngefk",
-        "jneqfk", "jgtfk",  "jlefk",
+        "jneqfk", "jgtfk",  "jlefk", "jltff", "jleff", "jgtff", "jgeff", "jeqff", "jltfk", "jgefk", "jeqfk",
         "vand", "vandn", "vor", "vnot", "vfirsts", "vlasts", "v4low", "v4high", "v4of", "m4bits", "m2bits", "v4add", "v4sub", "v4mul", "v4div", "v4min", "v4max", "v4neg", "v4abs", "v4sqrt", "v4lt", "v4le", "v4eq", "v4all", "v4lane", "v4sum", "v2add", "v2sub", "v2mul", "v2div", "v2min", "v2max", "v2neg", "v2abs", "v2sqrt", "v2lt", "v2le", "v2eq", "v2all", "v2lane", "v2sum"};
     return stems;
 }
@@ -356,7 +356,7 @@ bool canFlow(const Region& r, int callIns, const Region& body, const void* call)
 }
 
 bool putInPlace(Region& r, int callIns, int resumeIns, const Region& body, int64_t calleeAt, int s, int a, const void* call, int ownFrom, int& at, std::string& why,
-                const Exit* flowFrom, std::vector<Step>* checks) {
+                const Exit* flowFrom, Many<Step>* checks) {
     if (callIns < 0 || static_cast<size_t>(callIns) >= r.ins.size() || resumeIns < 0 || static_cast<size_t>(resumeIns) >= r.ins.size()) {
         why = "no call there";
         return false;
@@ -402,7 +402,7 @@ bool putInPlace(Region& r, int callIns, int resumeIns, const Region& body, int64
         for (size_t k = 0; k < rn.regParams.size(); k++)
             if (written[k] != "storei" && written[k] != "storef" && written[k] != "storeby") rn.regParams[k] = -1;
     const int offset = static_cast<int>(r.ins.size());
-    std::vector<Instruction> added;
+    Many<Instruction> added;
     added.reserve(body.ins.size());
     for (const Instruction& x0 : body.ins) {
         Instruction x = x0;
@@ -433,7 +433,7 @@ bool putInPlace(Region& r, int callIns, int resumeIns, const Region& body, int64
         for (const Entry& en : r.entries)
             if (en.ins == resumeIns) resumed = &en;
         if (flowFrom != nullptr && resumed != nullptr) {
-            std::vector<Step> steps;
+            Many<Step> steps;
             for (const Step& st : x.steps) {
                 if (st.jumpExit < 0 || !isReturn(x0.exits[static_cast<size_t>(st.jumpExit)])) {
                     steps.push_back(st);
@@ -521,7 +521,7 @@ bool putInPlace(Region& r, int callIns, int resumeIns, const Region& body, int64
                 // (An item read as the list held it too, storew, 0.9.50408: `m = up(m)`, the lambda's body `ring[it]` put in place, whose item
                 // is read into its list's own slot; not known here, the slot was taken to hold the result, and the list was given. And a
                 // result written back by a step not known here is no longer taken for one in memory: not put in place.)
-                std::vector<Step> stores;
+                Many<Step> stores;
                 for (const Step& st : e.stores) {
                     if (st.slot != result) continue;
                     if (st.stem != "storew" && frameSlots().count(st.stem) == 0) {
@@ -570,7 +570,7 @@ bool putInPlace(Region& r, int callIns, int resumeIns, const Region& body, int64
         // As the caller's code itself: each constant argument's register set where the body starts (its way
         // in, which would have loaded it, gone; canFlow takes only ints and floats the body reads so).
         if (flowFrom != nullptr && added.size() == static_cast<size_t>(body.entries[0].ins)) {
-            std::vector<Step> set;
+            Many<Step> set;
             // (The receiver's or an argument's slot that the call's way out copies from another first, canFlow: copied here.)
             for (const Step& w : flowFrom->stores)
                 if (w.stem == "copyslot" && std::find(rn.params.begin(), rn.params.end(), static_cast<int>(w.slot)) != rn.params.end()) set.push_back(w);
@@ -609,7 +609,7 @@ bool putInPlace(Region& r, int callIns, int resumeIns, const Region& body, int64
         }
         added.push_back(std::move(x));
     }
-    std::vector<Entry> entries;
+    Many<Entry> entries;
     for (const Entry& en0 : body.entries) {
         if (flowFrom != nullptr && &en0 == &body.entries[0]) continue;  // (gone into by a jump, the caller's values in its registers)
         Entry en = en0;

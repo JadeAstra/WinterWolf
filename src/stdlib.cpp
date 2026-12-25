@@ -1186,6 +1186,21 @@ void registerListMethods(VM& vm) {
                 throw outOfRange(vm, "addAll", args[0], list->size());
             at = static_cast<size_t>(args[0].as.i);
         }
+        // Numbers kept as the list keeps its own (0.10.00002): their bytes, not each made a value, checked and written, 13 ns an item before.
+        if (const Value from = args[argc - 1]; from.isObjType(ObjType::List) && list->packed() && asList(from) != list && asList(from)->packed()) {
+            vm.guardRead(from);
+            const PackedItems& other = *asList(from)->pack;
+            PackedItems& pack = *list->pack;
+            if (other.store == pack.store && other.narrow == pack.narrow && pack.store != ListStore::Items && !other.nullable && !pack.nullable) {
+                const size_t width = pack.width, old = pack.count, n = other.count, before = pack.block.capacity();
+                if (n == 0) return Value::boolean(false);
+                // (Put in, not made room for first: a resize sets each new byte to nothing.)
+                pack.block.insert(pack.block.begin() + static_cast<std::ptrdiff_t>(at * width), other.block.data(), other.block.data() + n * width);
+                pack.count = old + n;
+                if (pack.block.capacity() > before) vm.account(pack.block.capacity() - before);
+                return Value::boolean(true);
+            }
+        }
         std::vector<Value> added;
         vm.collect(args[argc - 1], added);
         at = std::min(at, list->size());  // an iterator() may have changed the list

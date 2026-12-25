@@ -1058,9 +1058,9 @@ private:
         return m;
     }
     // Moves done as if at once.
-    void sequence(std::vector<PMove> moves, std::vector<MOp>& out, Code& code) {
+    void sequence(std::vector<PMove> moves, Many<MOp>& out, Code& code) {
         std::erase_if(moves, [](const PMove& m) { return m.src == m.dst && m.value == m.asValue; });
-        std::vector<MOp> renames;
+        Many<MOp> renames;
         for (auto it = moves.begin(); it != moves.end();) {
             if (it->src != it->dst) {
                 ++it;
@@ -1099,7 +1099,7 @@ private:
     std::vector<int> blockLabel_;
     std::map<int, int> exitLabel_;  // by frame state
     std::map<int, int> leaveLabel_; // by way in
-    std::vector<Piece> outOfLine_;
+    Many<Piece> outOfLine_;
 
     int exitPiece(int st, int at, Code& code) {
         if (auto f = exitLabel_.find(st); f != exitLabel_.end()) return f->second;
@@ -1151,7 +1151,7 @@ private:
         MOp ret;
         ret.kind = MOp::Kind::Ret;
         ret.ret = static_cast<int64_t>(e.at) | (static_cast<int64_t>(e.top) << 32) | (e.miss ? (int64_t{1} << 48) : 0) |
-                  (e.returns ? (int64_t{1} << native::kOutReturns) : 0) | (e.classMiss ? (int64_t{1} << native::kOutClassMiss) : 0);
+                  (e.returns ? (int64_t{1} << native::kOutReturns) : 0) | (e.classMiss ? (int64_t{1} << native::kOutClassMiss) : 0) | (e.again ? (int64_t{1} << native::kOutAgain) : 0);
         if (e.leaves != nullptr) leaving(e.leaves, ret.ret, pc);
         pc.ops.push_back(ret);
         outOfLine_.push_back(std::move(pc));
@@ -1186,7 +1186,7 @@ private:
     }
     // A way out's stores, each value where it is at place p (one in a cell loaded first into a
     // register no later store of the way reads).
-    void frameStores(int st, int p, std::vector<MOp>& out) {
+    void frameStores(int st, int p, Many<MOp>& out) {
         const FrameState& fs = g_.states[static_cast<size_t>(st)];
         for (size_t k = 0; k < fs.exit->stores.size(); k++) {
             const Step& s = fs.exit->stores[k];

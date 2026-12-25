@@ -2,8 +2,16 @@
 
 #include "x64.h"
 
+#include "layout.h"
+#include "native.h"
+#include <array>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <mutex>
 #include <stdexcept>
+#include <utility>
 
 namespace ww::native::x64 {
 
@@ -95,11 +103,76 @@ std::vector<uint8_t> Encoder::flat() const {
 // ---- Encoding ----
 
 void Encoder::rex(bool w, uint8_t reg, uint8_t index, uint8_t base, bool byteReg) {
+    if (reg == r10 || index == r10 || base == r10) namesScratch_ = true;
     const uint8_t r = static_cast<uint8_t>(0x40 | (w ? 8 : 0) | ((reg >> 3) & 1) << 2 | ((index >> 3) & 1) << 1 | ((base >> 3) & 1));
     if (r != 0x40 || byteReg) byte(r);
 }
 
+// Float instructions change their first register, d = d op s, so that a value still needed is copied first. AVX's forms name
+// another register the result goes to, d = a op s, and neither copy nor reading it costs anything then. So where the last thing
+// written is a copy of a to d and such an instruction on d follows, both are one. (Its 128-bit forms clear a register above its 16
+// bytes, where SSE's keep what is there; nothing of ours or, by the calling conventions, of a C++ function's is there.)
+// The register to read in d's place, or -1: the instruction is written as it always was.
+bool Encoder::threeForm(uint8_t opPrefix, bool w, std::initializer_list<uint8_t> op, bool memory) {
+    const uint8_t which = op.size() == 2 && op.begin()[0] == 0x0F && !w ? op.begin()[1] : 0;
+    const bool whole = opPrefix == 0 || opPrefix == 0x66;
+    switch (which) {
+        case 0x58: case 0x59: case 0x5C: case 0x5D: case 0x5E: case 0x5F: case 0xC2: return true;
+        case 0x51: return !whole;                // (a whole register's root reads only s)
+        case 0x10: return opPrefix == 0xF2 && !memory;
+        case 0x12: case 0x16: case 0x14: case 0x15: case 0x54: case 0x55: case 0x56: case 0x57: case 0xC6: return whole;
+        case 0x60: case 0x61: case 0x62: case 0x63: case 0x66: case 0x6B: case 0x6C: case 0xDB: case 0xDF: case 0xEB: return opPrefix == 0x66;
+        default: return false;
+    }
+}
+int Encoder::three(uint8_t opPrefix, bool w, std::initializer_list<uint8_t> op, uint8_t d, bool memory) {
+    const bool has = threeForm(opPrefix, w, op, memory);
+    if (first_ >= 0) {
+        if (!has) throw std::runtime_error("x64: first() before an instruction with no form of three registers");
+        return std::exchange(first_, -1);
+    }
+    const Copied c = copied_;
+    if (!has || c.d != d || c.piece != pieces_.size() || c.to != code().size() || !processor().avx) return -1;
+    code().resize(c.from);
+    copied_.d = -1;
+    return c.a;
+}
+bool Encoder::first(Xmm a) {
+    if (!processor().avx) return false;
+    first_ = a.n;
+    return true;
+}
+// AVX's prefix (128 bits, W 0) and the operation: of two bytes where it can be, or three.
+void Encoder::vex(uint8_t opPrefix, uint8_t op, uint8_t reg, uint8_t index, uint8_t base, uint8_t a) {
+    if (index == r10 || base == r10) namesScratch_ = true;
+    const uint8_t pp = opPrefix == 0 ? 0 : opPrefix == 0x66 ? 1 : opPrefix == 0xF3 ? 2 : 3;
+    const uint8_t low = static_cast<uint8_t>((~a & 15) << 3 | pp), r = reg < 8 ? 0x80 : 0;
+    if (index < 8 && base < 8) {
+        byte(0xC5), byte(static_cast<uint8_t>(r | low));
+    } else {
+        byte(0xC4), byte(static_cast<uint8_t>(r | (index < 8 ? 0x40 : 0) | (base < 8 ? 0x20 : 0) | 1)), byte(low);
+    }
+    byte(op);
+}
+
 void Encoder::rr(uint8_t opPrefix, bool w, std::initializer_list<uint8_t> op, uint8_t reg, uint8_t rmReg, bool byteRegs) {
+    const bool own = first_ >= 0;
+    if (given_.n == rmReg && given_.n >= 0 && (own || rmReg != reg) && threeForm(opPrefix, w, op, false) && op.begin()[1] != 0x10 && op.begin()[1] != 0x12 &&
+        op.begin()[1] != 0x16 && given_.bytes >= (opPrefix == 0xF2 ? 8 : opPrefix == 0xF3 ? 4 : 16) && processor().avx) {
+        const int a = three(opPrefix, w, op, reg, false);
+        const Mem m = given_.from;
+        vex(opPrefix, op.begin()[1], reg, m.index == noReg ? 0 : m.index, m.base, a >= 0 ? static_cast<uint8_t>(a) : reg);
+        modrmMem(reg, m);
+        given_.n = -1;
+        took_ = true;
+        return;
+    }
+    if (const int a = three(opPrefix, w, op, reg, false); a >= 0) {
+        const uint8_t s = !own && rmReg == reg ? static_cast<uint8_t>(a) : rmReg;  // (d op d, d a copy of a)
+        vex(opPrefix, op.begin()[1], reg, 0, s, static_cast<uint8_t>(a));
+        byte(static_cast<uint8_t>(0xC0 | (reg & 7) << 3 | (s & 7)));
+        return;
+    }
     if (opPrefix != 0) byte(opPrefix);
     rex(w, reg, 0, rmReg, byteRegs && (byteNeedsRex(reg) || byteNeedsRex(rmReg)));
     for (uint8_t b : op) byte(b);
@@ -126,16 +199,62 @@ void Encoder::modrmMem(uint8_t reg, const Mem& m) {
 }
 
 void Encoder::rm(uint8_t opPrefix, bool w, std::initializer_list<uint8_t> op, uint8_t reg, const Mem& m, uint8_t, bool byteReg) {
+    if (const int a = three(opPrefix, w, op, reg, true); a >= 0) {
+        vex(opPrefix, op.begin()[1], reg, m.index == noReg ? 0 : m.index, m.base, static_cast<uint8_t>(a));
+        modrmMem(reg, m);
+        return;
+    }
     if (opPrefix != 0) byte(opPrefix);
     rex(w, reg, m.index == noReg ? 0 : m.index, m.base, byteReg && byteNeedsRex(reg));
     for (uint8_t b : op) byte(b);
     modrmMem(reg, m);
 }
 
+// The constants of sixteen bytes every region reads, one of each (0.10.00002): a table in the first two gigabytes, where an instruction can name
+// a place by itself. In each region's own code before: a value's kind, laid beside its number as a slot is written, was in the cache once for
+// every region that writes one, each time a line of 64 bytes for sixteen. 0: no such memory to be had, or the table full, and the region
+// keeps the constant. WW_CONSTANTS_EACH=1: each its own, as before.
+static uint32_t constantPlace(const uint8_t* data) {
+    struct Table {
+        std::mutex lock;
+        uint8_t* base = nullptr;
+        size_t used = 0;
+        std::map<std::array<uint8_t, 16>, uint32_t> at;
+    };
+    static constexpr size_t kBytes = 65536;
+    static Table* const table = [] {
+        auto* const t = new Table();
+        if (std::getenv("WW_CONSTANTS_EACH") == nullptr) t->base = static_cast<uint8_t*>(lowMemory(kBytes));
+        return t;
+    }();
+    if (table->base == nullptr) return 0;
+    std::array<uint8_t, 16> key;
+    std::memcpy(key.data(), data, 16);
+    std::lock_guard<std::mutex> hold(table->lock);
+    if (const auto found = table->at.find(key); found != table->at.end()) return found->second;
+    if (table->used + 16 > kBytes) return 0;
+    uint8_t* const place = table->base + table->used;
+    table->used += 16;
+    std::memcpy(place, data, 16);
+    const uint32_t address = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(place));
+    table->at.emplace(key, address);
+    return address;
+}
+
 void Encoder::ripConstant(uint8_t opPrefix, bool w, std::initializer_list<uint8_t> op, uint8_t reg, const uint8_t* data, uint8_t immBytes) {
-    if (opPrefix != 0) byte(opPrefix);
-    rex(w, reg, 0, 0);
-    for (uint8_t b : op) byte(b);
+    if (const int a = three(opPrefix, w, op, reg, true); a >= 0) {
+        vex(opPrefix, op.begin()[1], reg, 0, 0, static_cast<uint8_t>(a));
+    } else {
+        if (opPrefix != 0) byte(opPrefix);
+        rex(w, reg, 0, 0);
+        for (uint8_t b : op) byte(b);
+    }
+    if (const uint32_t place = shares_ ? constantPlace(data) : 0; place != 0) {  // ([an address of 32 bits]: a SIB byte with no base)
+        byte(static_cast<uint8_t>((reg & 7) << 3 | 4));
+        byte(0x25);
+        dword(place);
+        return;
+    }
     byte(static_cast<uint8_t>((reg & 7) << 3 | 5));
     Piece::Constant k{static_cast<uint32_t>(code().size()), immBytes, std::vector<uint8_t>(data, data + 16)};
     pieces_.back().constants.push_back(k);
@@ -168,6 +287,10 @@ void Encoder::movImm64(Reg d, int64_t v) {
     qword(static_cast<uint64_t>(v));
 }
 void Encoder::movRef(Reg d, const Ref& r) {
+    if (r.value != 0 && r.value <= 0xFFFFFFFFull) {  // (known already, and in the first four gigabytes: layout.h's lowMemory)
+        movImmU32(d, static_cast<uint32_t>(r.value));
+        return;
+    }
     rex(true, 0, 0, d);
     byte(static_cast<uint8_t>(0xB8 | (d & 7)));
     pieces_.back().refs.push_back(Piece::Use{static_cast<uint32_t>(code().size()), r});
@@ -238,6 +361,15 @@ void Encoder::aluMemImm(Alu op, const Mem& m, int32_t v) {
         dword(static_cast<uint32_t>(v));
     }
 }
+void Encoder::cmp32MemImm(const Mem& m, int32_t v) {
+    if (fits8(v)) {
+        rm(0, false, {0x83}, 7, m);
+        byte(static_cast<uint8_t>(static_cast<int8_t>(v)));
+    } else {
+        rm(0, false, {0x81}, 7, m);
+        dword(static_cast<uint32_t>(v));
+    }
+}
 void Encoder::cmpByteImm(const Mem& m, uint8_t v) {
     rm(0, false, {0x80}, 7, m);
     byte(v);
@@ -275,6 +407,8 @@ void Encoder::dec(Reg d) { rr(0, true, {0xFF}, 1, d); }
 void Encoder::incMem(const Mem& m) { rm(0, true, {0xFF}, 0, m); }
 void Encoder::cqo() { byte(0x48), byte(0x99); }
 void Encoder::idiv(Reg s) { rr(0, true, {0xF7}, 7, s); }
+void Encoder::imulWide(Reg s) { rr(0, true, {0xF7}, 5, s); }
+void Encoder::div32(Reg s) { rr(0, false, {0xF7}, 6, s); }
 void Encoder::div(Reg s) { rr(0, true, {0xF7}, 6, s); }
 void Encoder::shiftCl(Shift op, Reg d) { rr(0, true, {0xD3}, op, d); }
 void Encoder::shiftImm(Shift op, Reg d, uint8_t n) {
@@ -296,17 +430,29 @@ void Encoder::tzcnt(Reg d, Reg s) { rr(0xF3, true, {0x0F, 0xBC}, d, s); }
 // ---- Floats ----
 
 void Encoder::movsd(Xmm d, Xmm s) { rr(0xF2, false, {0x0F, 0x10}, d.n, s.n); }
-void Encoder::movapd(Xmm d, Xmm s) { rr(0x66, false, {0x0F, 0x28}, d.n, s.n); }
-void Encoder::loadsd(Xmm d, const Mem& m) { rm(0xF2, false, {0x0F, 0x10}, d.n, m); }
+void Encoder::movapd(Xmm d, Xmm s) {
+    const size_t from = code().size();
+    rr(0, false, {0x0F, 0x28}, d.n, s.n);
+    copied_ = Copied{d.n, s.n, pieces_.size(), from, code().size()};
+}
+void Encoder::loadsd(Xmm d, const Mem& m) {
+    const size_t start = code().size();
+    rm(0xF2, false, {0x0F, 0x10}, d.n, m);
+    loaded(d, m, 8, start);
+}
 void Encoder::storesd(const Mem& m, Xmm s) { rm(0xF2, false, {0x0F, 0x11}, s.n, m); }
 void Encoder::loadss(Xmm d, const Mem& m) { rm(0xF3, false, {0x0F, 0x10}, d.n, m); }
 void Encoder::storess(const Mem& m, Xmm s) { rm(0xF3, false, {0x0F, 0x11}, s.n, m); }
 void Encoder::movlpdLoad(Xmm d, const Mem& m) { rm(0x66, false, {0x0F, 0x12}, d.n, m); }
 void Encoder::movhpdLoad(Xmm d, const Mem& m) { rm(0x66, false, {0x0F, 0x16}, d.n, m); }
 void Encoder::movhpdStore(const Mem& m, Xmm s) { rm(0x66, false, {0x0F, 0x17}, s.n, m); }
-void Encoder::loadupd(Xmm d, const Mem& m) { rm(0xF3, false, {0x0F, 0x6F}, d.n, m); }
-void Encoder::storeupd(const Mem& m, Xmm s) { rm(0xF3, false, {0x0F, 0x7F}, s.n, m); }
-void Encoder::loadapd(Xmm d, const Mem& m) { rm(0x66, false, {0x0F, 0x6F}, d.n, m); }
+void Encoder::loadupd(Xmm d, const Mem& m) {
+    const size_t start = code().size();
+    rm(0, false, {0x0F, 0x10}, d.n, m);
+    loaded(d, m, 16, start);
+}
+void Encoder::storeupd(const Mem& m, Xmm s) { rm(0, false, {0x0F, 0x11}, s.n, m); }
+void Encoder::loadapd(Xmm d, const Mem& m) { rm(0, false, {0x0F, 0x28}, d.n, m); }
 void Encoder::movqToXmm(Xmm d, Reg s) { rr(0x66, true, {0x0F, 0x6E}, d.n, s); }
 void Encoder::movqFromXmm(Reg d, Xmm s) { rr(0x66, true, {0x0F, 0x7E}, s.n, d); }
 void Encoder::sd(Sse op, Xmm d, Xmm s) { rr(0xF2, false, {0x0F, op}, d.n, s.n); }
@@ -318,12 +464,12 @@ void Encoder::cvtsi2sd(Xmm d, Reg s) { rr(0xF2, true, {0x0F, 0x2A}, d.n, s); }
 void Encoder::cvttsd2si(Reg d, Xmm s) { rr(0xF2, true, {0x0F, 0x2C}, d, s.n); }
 void Encoder::cvtsd2ss(Xmm d, Xmm s) { rr(0xF2, false, {0x0F, 0x5A}, d.n, s.n); }
 void Encoder::cvtss2sd(Xmm d, Xmm s) { rr(0xF3, false, {0x0F, 0x5A}, d.n, s.n); }
-void Encoder::xorpd(Xmm d, Xmm s) { rr(0x66, false, {0x0F, 0x57}, d.n, s.n); }
+void Encoder::xorpd(Xmm d, Xmm s) { rr(0, false, {0x0F, 0x57}, d.n, s.n); }
 void Encoder::andpd(Xmm d, Xmm s) { rr(0x66, false, {0x0F, 0x54}, d.n, s.n); }
 void Encoder::andpdLoad(Xmm d, const Mem& m) { rm(0x66, false, {0x0F, 0x54}, d.n, m); }
-void Encoder::xorpdLoad(Xmm d, const Mem& m) { rm(0x66, false, {0x0F, 0x57}, d.n, m); }
+void Encoder::xorpdLoad(Xmm d, const Mem& m) { rm(0, false, {0x0F, 0x57}, d.n, m); }
 void Encoder::andpdK(Xmm d, const uint8_t (&data)[16]) { ripConstant(0x66, false, {0x0F, 0x54}, d.n, data); }
-void Encoder::xorpdK(Xmm d, const uint8_t (&data)[16]) { ripConstant(0x66, false, {0x0F, 0x57}, d.n, data); }
+void Encoder::xorpdK(Xmm d, const uint8_t (&data)[16]) { ripConstant(0, false, {0x0F, 0x57}, d.n, data); }
 void Encoder::unpcklpd(Xmm d, Xmm s) { rr(0x66, false, {0x0F, 0x14}, d.n, s.n); }
 void Encoder::unpckhpd(Xmm d, Xmm s) { rr(0x66, false, {0x0F, 0x15}, d.n, s.n); }
 void Encoder::punpcklqdq(Xmm d, Xmm s) { rr(0x66, false, {0x0F, 0x6C}, d.n, s.n); }
@@ -333,7 +479,7 @@ void Encoder::shufpd(Xmm d, Xmm s, uint8_t imm) {
     rr(0x66, false, {0x0F, 0xC6}, d.n, s.n);
     byte(imm);
 }
-void Encoder::pxor(Xmm d, Xmm s) { rr(0x66, false, {0x0F, 0xEF}, d.n, s.n); }
+void Encoder::pxor(Xmm d, Xmm s) { rr(0, false, {0x0F, 0x57}, d.n, s.n); }
 void Encoder::cmpsd(Xmm d, Xmm s, uint8_t pred) {
     rr(0xF2, false, {0x0F, 0xC2}, d.n, s.n);
     byte(pred);
@@ -376,8 +522,8 @@ void Encoder::movmskpd(Reg d, Xmm s) { rr(0x66, false, {0x0F, 0x50}, d, s.n); }
 
 // ---- Constants ----
 
-void Encoder::loadupdK(Xmm d, const uint8_t (&data)[16]) { ripConstant(0xF3, false, {0x0F, 0x6F}, d.n, data); }
-void Encoder::loadapdK(Xmm d, const uint8_t (&data)[16]) { ripConstant(0x66, false, {0x0F, 0x6F}, d.n, data); }
+void Encoder::loadupdK(Xmm d, const uint8_t (&data)[16]) { ripConstant(0, false, {0x0F, 0x10}, d.n, data); }
+void Encoder::loadapdK(Xmm d, const uint8_t (&data)[16]) { ripConstant(0, false, {0x0F, 0x28}, d.n, data); }
 namespace {
 void doubleBytes(uint8_t (&k)[16], double v) {
     std::memset(k, 0, 16);
@@ -407,7 +553,9 @@ void Encoder::loadK(Reg d, int64_t v) {
 void Encoder::leaK(Reg d, const void* data, size_t bytes) {
     if (bytes == 0 || bytes % 16 != 0) throw std::runtime_error("x64: a constant not a multiple of 16 bytes");
     const uint8_t zero[16] = {};
+    const bool shared = std::exchange(shares_, false);
     ripConstant(0, true, {0x8D}, d, zero);
+    shares_ = shared;
     const uint8_t* const from = static_cast<const uint8_t*>(data);
     pieces_.back().constants.back().data.assign(from, from + bytes);
 }
@@ -419,12 +567,13 @@ void Encoder::jump(Cond c, const Target& t) {
     Piece& p = pieces_.back();
     p.jumps = true;
     p.cond = c;
-    p.target = t;
+    p.target = t.kind == Target::Next && nextIs >= 0 ? local(nextIs) : t;
     pieces_.emplace_back();
     pieces_.back().cold = cold_;
 }
 void Encoder::ret() { byte(0xC3); }
-void Encoder::callReg(Reg r) { rr(0, false, {0xFF}, 2, r); }
+void Encoder::callReg(Reg r) { namesScratch_ = true, rr(0, false, {0xFF}, 2, r); }
+void Encoder::jumpReg(Reg r) { namesScratch_ = true, rr(0, false, {0xFF}, 4, r); }
 void Encoder::push(Reg r) {
     rex(false, 0, 0, r);
     byte(static_cast<uint8_t>(0x50 | (r & 7)));

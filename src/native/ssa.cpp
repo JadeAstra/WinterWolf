@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -165,7 +166,7 @@ private:
         g_->blocks[static_cast<size_t>(b)].entry = e;
         const int wb = newNode(b, NodeKind::WriteBack);
         g_->nodes[static_cast<size_t>(wb)].jumpState = state(ins, exit, wb);
-        // (Its caller's fields, held since before the body wrote one of them, 0.9.50408: read as they were before the call.)
+        // (Its caller's fields, held since before the body wrote one of them, 0.10.00002: read as they were before the call.)
         if (r_.relookAtWays && r_.ins[static_cast<size_t>(ins)].exits[static_cast<size_t>(exit)].relook)
             for (const Step& s : r_.prologue) stepNode(b, s, -1, -1);
         loads(b, e);
@@ -634,6 +635,7 @@ private:
                             break;
                         }
                         case NodeKind::WriteBack: readState(nd.jumpState); break;
+                        case NodeKind::Copy: break;  // (made later)
                         case NodeKind::Step: {
                             const Step& s = *nd.step;
                             nd.uses.clear();
@@ -929,6 +931,12 @@ struct Tally {
         if (toFile) std::fclose(out);
     }
 } tally;
+std::mutex tallyLock;  // (each thread making regions adds to it)
+template <class Add>
+void added(Add add) {
+    std::lock_guard<std::mutex> hold(tallyLock);
+    add();
+}
 }  // namespace
 
 namespace {
@@ -941,6 +949,7 @@ void counted(const std::string& why) {
     std::string kind = why;
     for (char& c : kind)
         if (c >= '0' && c <= '9') c = '#';
+    std::lock_guard<std::mutex> hold(tallyLock);
     tally.why[kind]++;
 }
 // The region's graph made and checked, and (`registers`) its registers given and its code laid out
@@ -949,21 +958,23 @@ bool prepare(const Region& r, bool show, bool registers, bool checking, GraphPtr
     std::string why;
     g = build(r, why);
     if (g == nullptr) {
-        tally.refused++;
+        added([&] { tally.refused++; });
         counted(why);
         if (show) std::fprintf(stderr, "ssa %s: no graph: %s\n", r.name.c_str(), why.c_str());
         return false;
     }
-    tally.made++;
     const Size s = sizeOf(*g);
-    tally.size.blocks += s.blocks;
-    tally.size.values += s.values;
-    tally.size.phis += s.phis;
-    tally.size.states += s.states;
+    added([&] {
+        tally.made++;
+        tally.size.blocks += s.blocks;
+        tally.size.values += s.values;
+        tally.size.phis += s.phis;
+        tally.size.states += s.states;
+    });
     if (checking) {
         const std::string wrong = check(*g);
         if (!wrong.empty()) {
-            tally.wrong++;
+            added([&] { tally.wrong++; });
             std::fprintf(stderr, "ssa %s: the graph is wrong: %s\n%s", r.name.c_str(), wrong.c_str(), list(*g).c_str());
             return false;
         }
@@ -971,7 +982,7 @@ bool prepare(const Region& r, bool show, bool registers, bool checking, GraphPtr
     if (cleanGraph(*g) > 0 && checking) {
         const std::string wrong = check(*g);
         if (!wrong.empty()) {
-            tally.wrong++;
+            added([&] { tally.wrong++; });
             std::fprintf(stderr, "ssa %s: the graph cleaned up is wrong: %s\n%s", r.name.c_str(), wrong.c_str(), list(*g).c_str());
             return false;
         }
@@ -980,19 +991,17 @@ bool prepare(const Region& r, bool show, bool registers, bool checking, GraphPtr
     if (!registers) return true;
     const std::string not_ = giveRegisters(*g, code, checking);
     if (!not_.empty()) {
-        tally.unallocated++;
+        added([&] { tally.unallocated++; });
         counted("registers: " + not_);
         if (show) std::fprintf(stderr, "ssa %s: no registers: %s\n", r.name.c_str(), not_.c_str());
         return false;
     }
-    tally.allocated++;
-    tally.spilled += code.spilled;
-    tally.moves += code.moves;
+    added([&] { tally.allocated++, tally.spilled += code.spilled, tally.moves += code.moves; });
     if (checking) {
         std::string bad = check(*g);
         if (bad.empty()) bad = verify(*g, code);
         if (!bad.empty()) {
-            tally.wrongCode++;
+            added([&] { tally.wrongCode++; });
             std::fprintf(stderr, "ssa %s: its code is wrong: %s\n%s%s", r.name.c_str(), bad.c_str(), list(*g).c_str(), listCode(*g, code).c_str());
             return false;
         }
@@ -1030,12 +1039,12 @@ std::vector<std::pair<uint32_t, void*>> make(const Region& r, bool dumping, std:
         std::fprintf(stderr, "\n");
     }
     if (!ways.empty()) {
-        tally.emitted++;
+        added([&] { tally.emitted++; });
     } else {
         // (Its code not written: a step no encoder knows by the name it was given, or no code memory. The first tier's
         // then runs, slower and with nothing said: part 10's first try named a step's registers wrong, three
         // regions three times slower. Said where the code is checked.)
-        tally.unwritten++;
+        added([&] { tally.unwritten++; });
         if (checking || show) std::fprintf(stderr, "ssa %s: its code could not be written\n", r.name.c_str());
     }
     return ways;

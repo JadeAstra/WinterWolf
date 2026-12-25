@@ -261,11 +261,11 @@ STENCIL(setv2_RFA_RIB) {
     putQ(last - 8, base);
     NEXT;
 }
-// (How many may be read, or changed: a List<float32>'s in its word 3, a List<float>'s in words 1 and 2.)
+// (How many may be read, or changed: a List<float32>'s in its words of 32-bit floats, native.h, a List<float>'s in words 1 and 2.)
 STENCIL(hidxv4_RWA_RIB) {
     const uint64_t* const h = heldList(base);
     const uint64_t at = static_cast<uint64_t>(iRIB) + static_cast<uint64_t>(ww_ki);
-    if ((h[3] & 0x7F) != kHeldNarrow + kNarrowFloat32 || (h[3] >> 8) < 4 || at > (h[3] >> 8) - 4) EXIT;
+    if (at >= h[4 * kRegionLists + 2]) EXIT;
     Bits2 a;
     std::memcpy(&a, reinterpret_cast<const uint8_t*>(h[0]) + at * 4, 16);
     wholeOut(base, a);
@@ -274,7 +274,7 @@ STENCIL(hidxv4_RWA_RIB) {
 STENCIL(hsetv4_RFA_RIB) {
     const uint64_t* const h = heldList(base);
     const uint64_t at = static_cast<uint64_t>(iRIB) + static_cast<uint64_t>(ww_ki);
-    if ((h[3] & 0xFF) != ((kHeldNarrow + kNarrowFloat32) | 0x80) || (h[3] >> 8) < 4 || at > (h[3] >> 8) - 4) EXIT;
+    if (at >= h[4 * kRegionLists + 3]) EXIT;
     putQ(reinterpret_cast<uint8_t*>(h[0]) + at * 4, base);
     NEXT;
 }

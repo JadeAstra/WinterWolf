@@ -2,23 +2,27 @@
 // below, so that what is near a box is found without looking at the rest. A leaf's box is larger than its shape,
 // so that a shape moving a little stays in it and the tree is as it was.
 internal class BoxTree {
-  // Each node's box: left, top, right and bottom in turn.
-  internal val boxes : List<float> = []
-  private val above : List<int> = []
+  // Each node's box, four numbers to be compared at once: its left and its top, then its right and its bottom the other
+  // way about (below 0 where they are above it), so that of each the less is the further out. Float32s: who asks of a box
+  // worked out in floats makes it a little larger first, by `rounding` of how far from 0 it is.
+  internal val boxes : List<float32> = []
+  private val above : List<int32> = []
   // A branch's two below; a leaf's are -1.
-  private val left : List<int> = []
-  private val right : List<int> = []
+  private val left : List<int32> = []
+  private val right : List<int32> = []
   // How many levels are below it.
-  private val height : List<int> = []
+  private val height : List<int32> = []
   // What a leaf stands for.
-  private val item : List<int> = []
+  private val item : List<int32> = []
   // How often a leaf's box was made another since it was put where it is.
-  private val moves : List<int> = []
+  private val moves : List<int32> = []
   private val unused : List<int> = []
   private var root = -1
   // Of find(): the branches still to be looked at, and what was found.
   private val waiting : List<int> = []
   internal val out : List<int> = []
+  // Of how far from 0 a box is, so much makes up for its being kept in float32s.
+  private val rounding = 2.4e-7
 
   private fun node() : int {
     if (!unused.isEmpty()) { return unused.removeLast() }
@@ -37,8 +41,8 @@ internal class BoxTree {
     val at = n * 4
     boxes[at] = x0
     boxes[at + 1] = y0
-    boxes[at + 2] = x1
-    boxes[at + 3] = y1
+    boxes[at + 2] = -x1
+    boxes[at + 3] = -y1
   }
 
   // A leaf for `what` with this box: its number, for move() and remove().
@@ -57,17 +61,6 @@ internal class BoxTree {
     detach(n)
     unused.add(n)
   }
-  // Whether the box is within leaf `n`'s.
-  fun covers(n : int, x0 : float, y0 : float, x1 : float, y1 : float) : bool {
-    val at = n * 4
-    return boxes[at] <= x0 and boxes[at + 1] <= y0 and boxes[at + 2] >= x1 and boxes[at + 3] >= y1
-  }
-  // Whether leaves `n`'s and `m`'s boxes meet.
-  fun meet(n : int, m : int) : bool {
-    val a = n * 4
-    val b = m * 4
-    return boxes[a] <= boxes[b + 2] and boxes[b] <= boxes[a + 2] and boxes[a + 1] <= boxes[b + 3] and boxes[b + 1] <= boxes[a + 3]
-  }
   // Another box for a leaf. It mostly stays where it is in the tree, those above it fitted anew: what was near it is
   // so still. Every eighth time it is taken out and put where it belongs by then.
   fun move(n : int, x0 : float, y0 : float, x1 : float, y1 : float) {
@@ -80,26 +73,27 @@ internal class BoxTree {
     }
     moves[n] += 1
     put(n, x0, y0, x1, y1)
+    fitted(n)
+  }
+  // The boxes above `n` fitted anew, as far as they change.
+  private fun fitted(n : int) {
     val t = boxes
-    var m = above[n]
+    val l = left
+    val r = right
+    val up = above
+    var m = up[n]
     while (m >= 0) {
-      val a = left[m] * 4
-      val b = right[m] * 4
-      val at = m * 4
-      val u0 = Math.min(t[a], t[b])
-      val v0 = Math.min(t[a + 1], t[b + 1])
-      val u1 = Math.max(t[a + 2], t[b + 2])
-      val v1 = Math.max(t[a + 3], t[b + 3])
-      if (u0 == t[at] and v0 == t[at + 1] and u1 == t[at + 2] and v1 == t[at + 3]) { return }
-      t[at] = u0
-      t[at + 1] = v0
-      t[at + 2] = u1
-      t[at + 3] = v1
-      m = above[m]
+      val now = Float4.min(Float4.read(t, l[m] * 4), Float4.read(t, r[m] * 4))
+      if (now.same(Float4.read(t, m * 4)).all) {
+        m = -1
+      } else {
+        now.write(t, m * 4)
+        m = up[m]
+      }
     }
   }
-  // The same for the first `some` of `leaves` (each four times its number), with their boxes one after another.
-  fun moveAll(leaves : List<int>, others : List<float>, some : int) {
+  // The same for the first `some` of `leaves` (each four times its number), with their boxes, as `boxes` has them, one after another.
+  fun moveAll(leaves : List<int>, others : List<float32>, some : int) {
     val t = boxes
     val l = left
     val r = right
@@ -110,10 +104,7 @@ internal class BoxTree {
     while (k < some) {
       val leaf = leaves[k]
       val n = leaf / 4
-      t[leaf] = others[k * 4]
-      t[leaf + 1] = others[k * 4 + 1]
-      t[leaf + 2] = others[k * 4 + 2]
-      t[leaf + 3] = others[k * 4 + 3]
+      Float4.read(others, k * 4).write(t, leaf)
       k += 1
       often[n] += 1
       if (often[n] > 7) {
@@ -122,20 +113,11 @@ internal class BoxTree {
       }
       var m = up[n]
       while (m >= 0) {
-        val a = l[m] * 4
-        val b = r[m] * 4
-        val at = m * 4
-        val u0 = t[a] < t[b] ? t[a] : t[b]
-        val v0 = t[a + 1] < t[b + 1] ? t[a + 1] : t[b + 1]
-        val u1 = t[a + 2] > t[b + 2] ? t[a + 2] : t[b + 2]
-        val v1 = t[a + 3] > t[b + 3] ? t[a + 3] : t[b + 3]
-        if (u0 == t[at] and v0 == t[at + 1] and u1 == t[at + 2] and v1 == t[at + 3]) {
+        val now = Float4.min(Float4.read(t, l[m] * 4), Float4.read(t, r[m] * 4))
+        if (now.same(Float4.read(t, m * 4)).all) {
           m = -1
         } else {
-          t[at] = u0
-          t[at + 1] = v0
-          t[at + 2] = u1
-          t[at + 3] = v1
+          now.write(t, m * 4)
           m = up[m]
         }
       }
@@ -157,22 +139,18 @@ internal class BoxTree {
     val t = boxes
     val l = left
     val r = right
-    val x0 = t[n * 4]
-    val y0 = t[n * 4 + 1]
-    val x1 = t[n * 4 + 2]
-    val y1 = t[n * 4 + 3]
+    val own = Float4.read(t, n * 4)
     // Down to where a new branch makes the boxes grow least: by half the way round each, `whole` that round m's and n's.
     var m = root
-    var whole = (t[m * 4 + 2] > x1 ? t[m * 4 + 2] : x1) - (t[m * 4] < x0 ? t[m * 4] : x0) + (t[m * 4 + 3] > y1 ? t[m * 4 + 3] : y1) - (t[m * 4 + 1] < y0 ? t[m * 4 + 1] : y0)
+    var whole = -Float4.min(Float4.read(t, m * 4), own).sum()
     while (l[m] >= 0) {
-      val at = m * 4
-      val a = l[m] * 4
-      val b = r[m] * 4
-      val passed = 2 * (whole - (t[at + 2] - t[at] + t[at + 3] - t[at + 1]))
-      val one = (t[a + 2] > x1 ? t[a + 2] : x1) - (t[a] < x0 ? t[a] : x0) + (t[a + 3] > y1 ? t[a + 3] : y1) - (t[a + 1] < y0 ? t[a + 1] : y0)
-      val other = (t[b + 2] > x1 ? t[b + 2] : x1) - (t[b] < x0 ? t[b] : x0) + (t[b + 3] > y1 ? t[b + 3] : y1) - (t[b + 1] < y0 ? t[b + 1] : y0)
-      val byLeft = passed + one - (l[l[m]] >= 0 ? t[a + 2] - t[a] + t[a + 3] - t[a + 1] : 0.0)
-      val byRight = passed + other - (l[r[m]] >= 0 ? t[b + 2] - t[b] + t[b + 3] - t[b + 1] : 0.0)
+      val a = Float4.read(t, l[m] * 4)
+      val b = Float4.read(t, r[m] * 4)
+      val passed = 2 * (whole + Float4.read(t, m * 4).sum())
+      val one = -Float4.min(a, own).sum()
+      val other = -Float4.min(b, own).sum()
+      val byLeft = passed + one + (l[l[m]] >= 0 ? a.sum() : 0.0)
+      val byRight = passed + other + (l[r[m]] >= 0 ? b.sum() : 0.0)
       if (2 * whole < byLeft and 2 * whole < byRight) { break }
       if (byLeft < byRight) {
         m = l[m]
@@ -224,20 +202,11 @@ internal class BoxTree {
         m = up[m]
         continue
       }
-      val a = l[m] * 4
-      val b = r[m] * 4
-      val at = m * 4
       val high = 1 + (one > other ? one : other)
-      val x0 = t[a] < t[b] ? t[a] : t[b]
-      val y0 = t[a + 1] < t[b + 1] ? t[a + 1] : t[b + 1]
-      val x1 = t[a + 2] > t[b + 2] ? t[a + 2] : t[b + 2]
-      val y1 = t[a + 3] > t[b + 3] ? t[a + 3] : t[b + 3]
-      if (h[m] == high and t[at] == x0 and t[at + 1] == y0 and t[at + 2] == x1 and t[at + 3] == y1) { return }
+      val now = Float4.min(Float4.read(t, l[m] * 4), Float4.read(t, r[m] * 4))
+      if (h[m] == high and now.same(Float4.read(t, m * 4)).all) { break }
       h[m] = high
-      t[at] = x0
-      t[at + 1] = y0
-      t[at + 2] = x1
-      t[at + 3] = y1
+      now.write(t, m * 4)
       m = up[m]
     }
   }
@@ -245,13 +214,7 @@ internal class BoxTree {
     val l = left[m]
     val r = right[m]
     height[m] = 1 + Math.max(height[l], height[r])
-    val a = l * 4
-    val b = r * 4
-    val at = m * 4
-    boxes[at] = Math.min(boxes[a], boxes[b])
-    boxes[at + 1] = Math.min(boxes[a + 1], boxes[b + 1])
-    boxes[at + 2] = Math.max(boxes[a + 2], boxes[b + 2])
-    boxes[at + 3] = Math.max(boxes[a + 3], boxes[b + 3])
+    Float4.min(Float4.read(boxes, l * 4), Float4.read(boxes, r * 4)).write(boxes, m * 4)
   }
   // The deeper side of `m` raised to its place where it is two levels deeper: what is now there.
   private fun evened(m : int) : int {
@@ -287,25 +250,41 @@ internal class BoxTree {
     val w = waiting
     val o = out
     val what = item
+    val more = (Math.abs(x0) + Math.abs(y0) + Math.abs(x1) + Math.abs(y1)) * rounding
+    val most = Float4.of(x1 + more, y1 + more, more - x0, more - y0)
     var found = 0
+    if (l[root] < 0) {
+      if (Float4.read(b, root * 4).atMost(most).all) {
+        o[0] = what[root]
+        found = 1
+      }
+      return found
+    }
     var top = 1
     w[0] = root
+    // (Both below a branch are asked before either is gone to: only branches wait.)
     while (top > 0) {
       top -= 1
       val n = w[top]
-      val at = n * 4
-      if (b[at] > x1) { continue }
-      if (b[at + 2] < x0) { continue }
-      if (b[at + 1] > y1) { continue }
-      if (b[at + 3] < y0) { continue }
-      val first = l[n]
-      if (first < 0) {
-        o[found] = what[n]
-        found += 1
-      } else {
-        w[top] = first
-        w[top + 1] = r[n]
-        top += 2
+      val one = l[n]
+      val other = r[n]
+      if (Float4.read(b, one * 4).atMost(most).all) {
+        if (l[one] < 0) {
+          o[found] = what[one]
+          found += 1
+        } else {
+          w[top] = one
+          top += 1
+        }
+      }
+      if (Float4.read(b, other * 4).atMost(most).all) {
+        if (l[other] < 0) {
+          o[found] = what[other]
+          found += 1
+        } else {
+          w[top] = other
+          top += 1
+        }
       }
     }
     return found
@@ -314,8 +293,9 @@ internal class BoxTree {
   // For each of the first `some` leaves of `leaves` (four times its number, below 0: none), what each leaf stands for
   // whose box meets its own: in `near`, two numbers each, the place in `leaves` and what was found. How many.
   internal val near : List<int> = []
+  // (None where there is no more than one leaf.)
   fun findAll(leaves : List<int>, some : int) : int {
-    if (root < 0) { return 0 }
+    if (root < 0 or left[root] < 0) { return 0 }
     val b = boxes
     val l = left
     val r = right
@@ -331,26 +311,34 @@ internal class BoxTree {
         continue
       }
       while (o.size < found * 2 + what.size * 2) { o.add(0) }
-      val x0 = b[own]
-      val y0 = b[own + 1]
-      val x1 = b[own + 2]
-      val y1 = b[own + 3]
+      // (What meets it begins, each way, where it ends at most.)
+      val most = Float4.of(-b[own + 2], -b[own + 3], -b[own], -b[own + 1])
       var top = 1
       w[0] = root
+      // (Both below a branch are asked before either is gone to: only branches wait.)
       while (top > 0) {
         top -= 1
         val n = w[top]
-        val at = n * 4
-        if (b[at] <= x1 and b[at + 2] >= x0 and b[at + 1] <= y1 and b[at + 3] >= y0) {
-          val first = l[n]
-          if (first < 0) {
+        val one = l[n]
+        val other = r[n]
+        if (Float4.read(b, one * 4).atMost(most).all) {
+          if (l[one] < 0) {
             o[found * 2] = k
-            o[found * 2 + 1] = what[n]
+            o[found * 2 + 1] = what[one]
             found += 1
           } else {
-            w[top] = first
-            w[top + 1] = r[n]
-            top += 2
+            w[top] = one
+            top += 1
+          }
+        }
+        if (Float4.read(b, other * 4).atMost(most).all) {
+          if (l[other] < 0) {
+            o[found * 2] = k
+            o[found * 2 + 1] = what[other]
+            found += 1
+          } else {
+            w[top] = other
+            top += 1
           }
         }
       }
@@ -358,9 +346,10 @@ internal class BoxTree {
     }
     return found
   }
-  // The same for `some` boxes, four numbers each.
-  fun findBoxes(others : List<float>, some : int) : int {
-    if (root < 0) { return 0 }
+  // The same for `some` boxes, each as `boxes` has them but the other way round: how far each number of one that meets it is
+  // at most.
+  fun findBoxes(others : List<float32>, some : int) : int {
+    if (root < 0 or left[root] < 0) { return 0 }
     val b = boxes
     val l = left
     val r = right
@@ -371,31 +360,105 @@ internal class BoxTree {
     var k = 0
     while (k < some) {
       while (o.size < found * 2 + what.size * 2) { o.add(0) }
-      val x0 = others[k * 4]
-      val y0 = others[k * 4 + 1]
-      val x1 = others[k * 4 + 2]
-      val y1 = others[k * 4 + 3]
+      val most = Float4.read(others, k * 4)
       var top = 1
       w[0] = root
+      // (Both below a branch are asked before either is gone to: only branches wait.)
       while (top > 0) {
         top -= 1
         val n = w[top]
-        val at = n * 4
-        if (b[at] <= x1 and b[at + 2] >= x0 and b[at + 1] <= y1 and b[at + 3] >= y0) {
-          val first = l[n]
-          if (first < 0) {
+        val one = l[n]
+        val other = r[n]
+        if (Float4.read(b, one * 4).atMost(most).all) {
+          if (l[one] < 0) {
             o[found * 2] = k
-            o[found * 2 + 1] = what[n]
+            o[found * 2 + 1] = what[one]
             found += 1
           } else {
-            w[top] = first
-            w[top + 1] = r[n]
-            top += 2
+            w[top] = one
+            top += 1
+          }
+        }
+        if (Float4.read(b, other * 4).atMost(most).all) {
+          if (l[other] < 0) {
+            o[found * 2] = k
+            o[found * 2 + 1] = what[other]
+            found += 1
+          } else {
+            w[top] = other
+            top += 1
           }
         }
       }
       k += 1
     }
     return found
+  }
+}
+
+// Which contact there is of each two shapes: by their key (World2D.pair), its number. An open table: a key's place is
+// the first free one from its home on, `keys` -1 where there is none, and what stands there beside it in `numbers`.
+internal class Pairs2D {
+  internal val keys : List<int> = List<int>(64) { -1 }
+  internal val numbers : List<int> = List<int>(64) { 0 }
+  private var count = 0
+
+  // Where a key is looked for first, to be taken by the table's size.
+  internal fun home(key : int) : int {
+    val h = (key >> 32) * 2654435761 + (key & 4294967295) * 1640531527
+    return h ^ (h >> 19)
+  }
+  // Its number, -1 where there is none.
+  fun find(key : int) : int {
+    val k = keys
+    val most = k.size - 1
+    var i = home(key) & most
+    while (k[i] >= 0) {
+      if (k[i] == key) { return numbers[i] }
+      i = (i + 1) & most
+    }
+    return -1
+  }
+  fun put(key : int, number : int) {
+    val k = keys
+    val most = k.size - 1
+    var i = home(key) & most
+    while (k[i] >= 0 and k[i] != key) { i = (i + 1) & most }
+    numbers[i] = number
+    if (k[i] == key) { return }
+    k[i] = key
+    count += 1
+    if (count * 2 > most) { grow() }
+  }
+  private fun grow() {
+    val were = keys.toList()
+    val had = numbers.toList()
+    for (i in 0..<were.size) { keys[i] = -1 }
+    for (i in 0..<were.size) {
+      keys.add(-1)
+      numbers.add(0)
+    }
+    count = 0
+    for (i in 0..<were.size) { if (were[i] >= 0) { put(were[i], had[i]) } }
+  }
+  fun remove(key : int) {
+    val k = keys
+    val n = numbers
+    val most = k.size - 1
+    var hole = home(key) & most
+    while (k[hole] >= 0 and k[hole] != key) { hole = (hole + 1) & most }
+    if (k[hole] < 0) { return }
+    count -= 1
+    // Those after it moved up, but for one whose home is past the hole.
+    var i = (hole + 1) & most
+    while (k[i] >= 0) {
+      if (((i - home(k[i])) & most) >= ((i - hole) & most)) {
+        k[hole] = k[i]
+        n[hole] = n[i]
+        hole = i
+      }
+      i = (i + 1) & most
+    }
+    k[hole] = -1
   }
 }
