@@ -968,7 +968,12 @@ class DocView : Content, Container, FocusTarget, FocusAware, FocusHolder, TabAwa
 
   // ---- The strip left of a block, and what is in the margin ----
 
-  private fun inGutter(it : DocItem, x : int) : bool => x < it.place.x and x >= it.place.x - docPad
+  private fun inGutter(it : DocItem, x : int, y : int) : bool => x < it.place.x and x >= it.place.x - docPad and !isOverSource(it, x, y)
+  // A line's source, shown while Ctrl is held, lies over the strip and over the blocks beside it: what is done
+  // there is for the block whose line it is.
+  private fun isOverSource(it : DocItem, x : int, y : int) : bool =>
+    it.prose?.sourceRect?.contains(x - offsetX(it), y - offsetY(it)) == true
+  private fun itemAt(x : int, y : int) : DocItem? => list.firstOrNull { it.shown and isOverSource(it, x, y) } ?: layout.itemAt(x, y)
 
   // The number of the item that something put in at the plus would come before; -1 where none shows.
   private var plusAt = -1
@@ -1092,9 +1097,9 @@ class DocView : Content, Container, FocusTarget, FocusAware, FocusHolder, TabAwa
       sizeNow = sizeWas
       return
     }
-    val it = layout.itemAt(x, y)
+    val it = itemAt(x, y)
     val i = it == null ? -1 : numberOf(it!!)
-    if (event.shift and i >= 0 and i != active and !blockSelected and !inGutter(it!!, x) and stretch(i, x, y)) { return }
+    if (event.shift and i >= 0 and i != active and !blockSelected and !inGutter(it!!, x, y) and stretch(i, x, y)) { return }
     clearSpan()
     if (it == null) {
       pressBelow(y)
@@ -1105,7 +1110,7 @@ class DocView : Content, Container, FocusTarget, FocusAware, FocusHolder, TabAwa
       taken = true
       return
     }
-    if (inGutter(it!!, x)) {
+    if (inGutter(it!!, x, y)) {
       activate(i, true)
       if (!readOnly) {
         dragged = it
@@ -1192,7 +1197,7 @@ class DocView : Content, Container, FocusTarget, FocusAware, FocusHolder, TabAwa
       owner?.invalidate()
     }
     layout.page.onEvent(event)                // the links and :hover rules of the page
-    val it = event.x < 0 ? null : layout.itemAt(event.x, event.y)
+    val it = event.x < 0 ? null : itemAt(event.x, event.y)
     if (hoverItem != null and hoverItem !== it) { give(hoverItem!!, Event.Hover(-1, -1)) }
     hoverItem = it
     if (it != null) { give(it!!, event.copy(x = event.x - offsetX(it!!), y = event.y - offsetY(it!!))) }
@@ -1200,7 +1205,7 @@ class DocView : Content, Container, FocusTarget, FocusAware, FocusHolder, TabAwa
 
   // The block under the pointer turns the wheel into something of its own while it can, and then the page scrolls.
   override fun takeWheel(event : Event.Wheel) : bool {
-    val it = layout.itemAt(event.x, event.y)
+    val it = itemAt(event.x, event.y)
     if (it == null or it!!.prose != null) { return false }
     return it!!.component.dispatchWheel(event.copy(x = event.x - offsetX(it!!), y = event.y - offsetY(it!!)))
   }
@@ -1209,15 +1214,15 @@ class DocView : Content, Container, FocusTarget, FocusAware, FocusHolder, TabAwa
     if (sizing or gripBox()?.contains(x, y) == true) { return CursorKind.resizeH }
     if (dragged != null) { return CursorKind.move }
     if (plusBox(plusAt)?.contains(x, y) == true) { return CursorKind.hand }
-    val it = layout.itemAt(x, y)
+    val it = itemAt(x, y)
     if (it == null) { return CursorKind.default }
-    if (inGutter(it!!, x)) { return readOnly ? CursorKind.default : CursorKind.move }
+    if (inGutter(it!!, x, y)) { return readOnly ? CursorKind.default : CursorKind.move }
     return it!!.component.cursorAt(x - offsetX(it!!), y - offsetY(it!!))
   }
   // The component under the pointer in a block, and where the point is in it.
   private fun leafAt(x : int, y : int) : CapturedTarget? {
-    val it = layout.itemAt(x, y)
-    if (it == null or it!!.prose != null or inGutter(it!!, x)) { return null }
+    val it = itemAt(x, y)
+    if (it == null or it!!.prose != null or inGutter(it!!, x, y)) { return null }
     val at = it!!.component.componentPathAt(x - offsetX(it!!), y - offsetY(it!!))
     return at == null ? null : CapturedTarget(at!!.component, at!!.offsetX + offsetX(it!!), at!!.offsetY + offsetY(it!!))
   }
@@ -1258,11 +1263,11 @@ class DocView : Content, Container, FocusTarget, FocusAware, FocusHolder, TabAwa
   // ---- The menu ----
 
   private fun openMenu(event : view Event.Context) {
-    val it = layout.itemAt(event.x, event.y)
+    val it = itemAt(event.x, event.y)
     menuOf = it
     if (it == null) { return }
     val i = numberOf(it!!)
-    if (inGutter(it!!, event.x)) {
+    if (inGutter(it!!, event.x, event.y)) {
       clearSpan()
       activate(i, true)
       menuOf = null
