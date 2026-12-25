@@ -220,8 +220,6 @@
 {"__num.flood", SandboxClass::Harmless, ""},
 {"__num.histogram", SandboxClass::Harmless, ""},
 {"__num.mapColors", SandboxClass::Harmless, ""},
-{"__num.maskCells", SandboxClass::Harmless, ""},
-{"__num.paintCells", SandboxClass::Harmless, ""},
 {"__num.places", SandboxClass::Harmless, ""},
 {"__num.regions", SandboxClass::Harmless, ""},
 {"__num.resample", SandboxClass::Harmless, ""},

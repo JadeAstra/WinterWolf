@@ -112,10 +112,13 @@ fun __gradientTable(fractions : view List<Number>, colors : view List<Color>) : 
   return table
 }
 
+// What `t` is past the whole number at or below it; 0 where it is no number, or too far out to have a part (from 2 to the 53rd every float is whole).
+inline fun __wholeLeft(t : float) : float => Math.abs(t) < 9007199254740992.0 ? t - Math.floor(t) : 0.0
+
 // A place along a gradient, t, as an index into its table, by its cycle.
 fun __cycled(t : float, cycle : CycleMethod) : int {
   var u = t
-  if (cycle == CycleMethod.repeat) { u = u - Math.floor(u) }
+  if (cycle == CycleMethod.repeat) { u = __wholeLeft(u) }
   else if (cycle == CycleMethod.reflect) {
     u = Math.abs(u) % 2.0
     if (u > 1.0) { u = 2.0 - u }
@@ -175,15 +178,145 @@ fun __paintCells(cells : List<Color>, width : int, height : int, paint : view Pa
   }
   val qx = f0 - c0
   val qy = f1 - c1
-  // Each pixel in C++ (the user, 2026-11-10: 856 ms a 3840 by 2160 fill in WinterWolf).
-  __num.paintCells(cells, width, height, table, cycle.ordinal, linear, gx, gy, ox, oy, f0, f1, qx, qy, qx * qx + qy * qy - rr,
-                   toUser.scaleX, toUser.shearX, toUser.translateX, toUser.shearY, toUser.scaleY, toUser.translateY)
+  val qq = qx * qx + qy * qy - rr
+  // Row by row, the place along the gradient a step further with each pixel.
+  val step = gx * toUser.scaleX + gy * toUser.shearY
+  for (row in 0 ..< height) {
+    val ux = toUser.shearX * row + toUser.translateX
+    val uy = toUser.scaleY * row + toUser.translateY
+    val t = (ux - ox) * gx + (uy - oy) * gy
+    val at = row * width
+    if (!linear) { __paintRowRadial(cells, at, width, table, cycle.ordinal, ux, uy, toUser.scaleX, toUser.shearY, f0, f1, qx, qy, qq) }
+    else if (cycle == CycleMethod.pad) { __paintRow(cells, at, width, table, t, step) }
+    else if (cycle == CycleMethod.repeat) { __paintRowRepeated(cells, at, width, table, t, step) }
+    else { __paintRowReflected(cells, at, width, table, t, step) }
+  }
 }
 
+// `a` parts of 255 of `b`.
+inline fun __shared(a : int, b : int) : byte => ((a * b + 127) / 255).toByte()
+
+// `width` pixels of a layer from `at` given a linear gradient's colours, by how it goes on past its ends: `from` the first one's
+// place along it, `step` the way to the next. (A solid pixel takes the colour as it is.)
+fun __paintRow(cells : List<Color>, at : int, width : int, table : view List<Color>, from : float, step : float) {
+  var t = from
+  for (i in at ..< at + width) {
+    val a = cells[i].alpha.toInt()
+    if (a != 0) {
+      val c = table[!(t > 0.0) ? 0 : (t >= 1.0 ? 255 : (t * 255.0 + 0.5).toInt())]
+      if (a == 255) { cells[i] = c } else { cells[i] = Color(c.red, c.green, c.blue, __shared(a, c.alpha.toInt())) }
+    }
+    t += step
+  }
+}
+
+// A place along a gradient that goes on past its ends, as an index: `repeats`, else back and forth.
+inline fun __along(t : float, repeats : bool) : int {
+  var u = t
+  if (repeats) { u = __wholeLeft(u) }
+  else {
+    u = Math.abs(u) % 2.0
+    if (u > 1.0) { u = 2.0 - u }
+  }
+  return !(u > 0.0) ? 0 : (u >= 1.0 ? 255 : (u * 255.0 + 0.5).toInt())
+}
+
+fun __paintRowRepeated(cells : List<Color>, at : int, width : int, table : view List<Color>, from : float, step : float) {
+  var t = from
+  for (i in at ..< at + width) {
+    val a = cells[i].alpha.toInt()
+    if (a != 0) {
+      val u = __wholeLeft(t)
+      val c = table[!(u > 0.0) ? 0 : (u >= 1.0 ? 255 : (u * 255.0 + 0.5).toInt())]
+      if (a == 255) { cells[i] = c } else { cells[i] = Color(c.red, c.green, c.blue, __shared(a, c.alpha.toInt())) }
+    }
+    t += step
+  }
+}
+
+fun __paintRowReflected(cells : List<Color>, at : int, width : int, table : view List<Color>, from : float, step : float) {
+  var t = from
+  var base = 0.0   // the even number at or below |t|, worked out again where t leaves its two: |t| % 2.0 is what is past it
+  for (i in at ..< at + width) {
+    val a = cells[i].alpha.toInt()
+    if (a != 0) {
+      val far = Math.abs(t)
+      var u = far - base
+      if (!(u >= 0.0 and u < 2.0)) {
+        u = far % 2.0
+        base = far - u
+      }
+      if (u > 1.0) { u = 2.0 - u }
+      val c = table[!(u > 0.0) ? 0 : (u >= 1.0 ? 255 : (u * 255.0 + 0.5).toInt())]
+      if (a == 255) { cells[i] = c } else { cells[i] = Color(c.red, c.green, c.blue, __shared(a, c.alpha.toInt())) }
+    }
+    t += step
+  }
+}
+
+// The same of a radial one: `fromX`, `fromY` the first pixel's place, the focus (`f0`, `f1`), q the focus less the centre, `qq` its length
+// squared less the radius squared; `cycle` a CycleMethod's ordinal (a number is quicker to compare than an enum, once a pixel).
+fun __paintRowRadial(cells : List<Color>, at : int, width : int, table : view List<Color>, cycle : int, fromX : float, fromY : float, stepX : float, stepY : float,
+                     f0 : float, f1 : float, qx : float, qy : float, qq : float) {
+  var ux = fromX
+  var uy = fromY
+  for (i in at ..< at + width) {
+    val a = cells[i].alpha.toInt()
+    if (a != 0) {
+      val dx = ux - f0
+      val dy = uy - f1
+      val aa = dx * dx + dy * dy
+      var u = 0.0
+      if (aa != 0.0) {
+        val bb = 2.0 * (qx * dx + qy * dy)
+        val s = (-bb + Math.sqrt(Math.max(0.0, bb * bb - 4.0 * aa * qq))) / (2.0 * aa)
+        u = s <= 0.0 ? 1.0 : 1.0 / s
+      }
+      val c = table[cycle == 0 ? (!(u > 0.0) ? 0 : (u >= 1.0 ? 255 : (u * 255.0 + 0.5).toInt())) : __along(u, cycle == 2)]
+      if (a == 255) { cells[i] = c } else { cells[i] = Color(c.red, c.green, c.blue, __shared(a, c.alpha.toInt())) }
+    }
+    ux += stepX
+    uy += stepY
+  }
+}
 // A layer's alpha made a share of a mask's: the mask's pixel under each, the layer at
 // (`left`, `top`) and the mask at (`maskLeft`, `maskTop`), in the same pixels.
 fun __maskCells(cells : List<Color>, width : int, height : int, left : int, top : int, mask : view Image, maskLeft : int, maskTop : int) {
-  __num.maskCells(cells, width, height, left, top, mask.cells.cells, mask.width, mask.height, maskLeft, maskTop)
+  val under : view List<Color> = mask.cells.cells
+  // Which of a row's pixels have a pixel of the mask under them: the same in every row.
+  val x0 = Math.min(width, Math.max(0, maskLeft - left))
+  val x1 = Math.max(x0, Math.min(width, maskLeft + mask.width - left))
+  for (row in 0 ..< height) {
+    val y = top + row - maskTop
+    val at = row * width
+    if (y < 0 or y >= mask.height) { __maskNone(cells, at, width) }
+    else {
+      __maskNone(cells, at, x0)
+      __maskRow(cells, at + x0, x1 - x0, under, y * mask.width + left + x0 - maskLeft)
+      __maskNone(cells, at + x1, width - x1)
+    }
+  }
+}
+
+// `n` pixels' alphas from `at` made a share of the mask's from `from`; __maskNone: of nothing.
+fun __maskRow(cells : List<Color>, at : int, n : int, mask : view List<Color>, from : int) {
+  for (k in 0 ..< n) {
+    val a = cells[at + k].alpha.toInt()
+    if (a != 0) {
+      val s = mask[from + k].alpha.toInt()
+      if (s != 255) {
+        val c = cells[at + k]
+        cells[at + k] = Color(c.red, c.green, c.blue, __shared(a, s))
+      }
+    }
+  }
+}
+
+fun __maskNone(cells : List<Color>, at : int, n : int) {
+  for (i in at ..< at + n) {
+    val c = cells[i]
+    if (c.alpha.toInt() != 0) { cells[i] = Color(c.red, c.green, c.blue, 0.toByte()) }
+  }
 }
 
 // A part of a picture, (sx, sy) `sw` by `sh` of its pixels, drawn into a layer of `width` by

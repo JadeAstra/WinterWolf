@@ -341,8 +341,6 @@
 {"__num.flood", "7"},
 {"__num.histogram", ""},
 {"__num.mapColors", "2"},
-{"__num.maskCells", "0"},
-{"__num.paintCells", "0"},
 {"__num.regions", "5"},
 {"__num.resample", "0"},
 {"__num.running", "1"},
