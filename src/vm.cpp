@@ -5113,9 +5113,21 @@ bool VM::fieldsFromPlan(ObjInstance* instance, const FunctionProto* fn, const st
         if (planned.cache >= fn->cacheCount || planned.checkedType != 0) return false;  // (a checked argument: the function checks it, 0.9.50277)
     // Every value first: one that does not fit as its SET_OWN's cache says (no cache yet, an
     // object of another layout, a value of another kind, a type not this one, a Ref or a value
-    // kept in the value itself) and the function gives them all instead.
-    for (const ObjClass::PlannedField& planned : plan) {
-        const uint64_t seen = caches[planned.cache].load(std::memory_order_relaxed);
+    // kept in the value itself) and the function gives them all instead. Each cache read once, and
+    // written by as it was checked: another core making an object of another class with the same
+    // function changes it meanwhile (0.10.00013: asked for again to write by, an object's `speed`
+    // went where the other class keeps it, into this one's `hits`).
+    constexpr size_t kFew = 32;
+    uint64_t few[kFew];
+    std::vector<uint64_t> many;
+    uint64_t* words = few;
+    if (plan.size() > kFew) {
+        many.resize(plan.size());
+        words = many.data();
+    }
+    for (size_t i = 0; i < plan.size(); i++) {
+        const ObjClass::PlannedField& planned = plan[i];
+        const uint64_t seen = words[i] = caches[planned.cache].load(std::memory_order_relaxed);
         const Value& value = planned.argument > 0 ? args[planned.argument - 1] : planned.constant;
         if (seen == 0 || static_cast<uint32_t>(seen >> 32) != instance->shape || value.kind == ValueKind::Ref ||
             value.kind == ValueKind::Small || value.kind == ValueKind::Undefined)
@@ -5136,8 +5148,9 @@ bool VM::fieldsFromPlan(ObjInstance* instance, const FunctionProto* fn, const st
     }
     // Then each written as SET_OWN's quick way writes it: a new object's vals have no value yet.
     uint8_t* const data = instance->payloadData();
-    for (const ObjClass::PlannedField& planned : plan) {
-        const uint64_t seen = caches[planned.cache].load(std::memory_order_relaxed);
+    for (size_t i = 0; i < plan.size(); i++) {
+        const ObjClass::PlannedField& planned = plan[i];
+        const uint64_t seen = words[i];
         const Value& value = planned.argument > 0 ? args[planned.argument - 1] : planned.constant;
         uint8_t* const field = reinterpret_cast<uint8_t*>(instance) + ((seen >> 16) & 0xFFFF);
         if ((seen & 0x80) != 0) {

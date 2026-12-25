@@ -1,0 +1,50 @@
+// Objects of a class and of one below it made on several cores at once (0.10.00013). Both are given their fields by the same initializer, whose
+// places remember where the class last made keeps them; a val of the class below moves them along. A core that asked twice for such a place,
+// once to check it and once to write there, could write where another core's object of the other class keeps the field: `speed` into `hits`.
+class Thing(var kind : int, var speed : float) {
+  var hits = 0
+}
+class Heavy(kind : int, speed : float, val weight : float) : Thing(kind, speed)
+fun wrong(core : int, times : int) : int {
+  var bad = 0
+  for (i in 0..<times) {
+    val t = Thing(i, 1.5)
+    if (t.kind != i or t.speed != 1.5 or t.hits != 0) { bad++ }
+    if ((i + core) % 3 != 0) {
+      val h = Heavy(i, 2.5, 3.5)
+      if (h.kind != i or h.speed != 2.5 or h.hits != 0 or h.weight != 3.5) { bad++ }
+    }
+  }
+  return bad
+}
+val times = Program.environment["WW_TEST_QUICK"] == "1" ? 3000 : 60000
+val each = (0..<8).toList().parallelStream().map { wrong(it, times) }.toList()
+println("wrong ${each.sum()}")   // expect: wrong 0
+// And the rest that such a place remembers, for three classes at once: fields set, a value kept inside, ones that may be null, methods.
+value Pt(val x : float, val y : float)
+class A(var kind : int, var name : string?, var at : Pt) { var hits = 0; var more : List<int>? = null
+  fun poke(k : int) { hits = hits + k; kind = kind + 1; name = "p"; at = Pt(at.x + 1.0, at.y) }
+  fun own() : int => hits + kind
+  fun who() : string => "A" }
+class B(kind : int, name : string?, at : Pt, val w : float, val on : bool) : A(kind, name, at) { override fun who() : string => "B"
+
+  var last = 7 }
+class C(kind : int, name : string?, at : Pt, val w : string) : A(kind, name, at) { var z = 0.5
+  override fun own() : int => hits * 2 + kind }
+fun others(core : int, n : int) : int {
+  var bad = 0
+  for (i in 0..<n) {
+    val t = (i + core) % 3
+    val o : A = t == 0 ? A(i, "a", Pt(1.0, 2.0)) : t == 1 ? B(i, null, Pt(3.0, 4.0), 5.5, true) : C(i, "c", Pt(5.0, 6.0), "w")
+    o.poke(3); o.poke(4)
+    if (o.kind != i + 2 or o.hits != 7 or o.name != "p" or o.more != null) { bad++ }
+    if (o.at.x != (t == 0 ? 3.0 : t == 1 ? 5.0 : 7.0) or o.at.y != t * 2 + 2.0) { bad++ }
+    if (o.own() != (t == 2 ? 14 : 7) + i + 2) { bad++ }
+    if (o is B and (o.w != 5.5 or !o.on or o.last != 7)) { bad++ }
+    if (o is C and (o.w != "w" or o.z != 0.5)) { bad++ }
+    o.hits += 1; o.more = [i]; if (o.hits != 8 or o.more!![0] != i) { bad++ }
+  }
+  return bad
+}
+val rounds = Program.environment["WW_TEST_QUICK"] == "1" ? 2000 : 20000
+println("wrong ${(0..<8).toList().parallelStream().map { others(it, rounds) }.toList().sum()}")   // expect: wrong 0
