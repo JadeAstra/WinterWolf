@@ -63,7 +63,7 @@ message is a lambda, so it is only worked out when the check fails, and may be l
 | `n.toUnsignedString(radix?)`, `a.compareUnsigned(b)`, `a.divideUnsigned(b)`, `a.remainderUnsigned(b)`, `s.parseUnsigned(radix?)` | an int's 64 bits as unsigned; `a >>> n` shifts zeros in |
 | `n.toInt32Wrapped()`, `n.rotateLeft32(k)`, `n.rotateRight32(k)` | for 32-bit work ported from Kotlin: the low 32 bits as a signed number, and their rotations |
 | `x.isNaN()`, `x.isInfinite()`, `x.isFinite()` | |
-| `compareValues(a, b)`, `maxOf(a, b, ...)`, `minOf(a, b, ...)` | order numbers or strings; `null` comes first |
+| `compareValues(a, b)`, `maxOf(a, b, ...)`, `minOf(a, b, ...)` | order numbers, strings, or objects by their own `compareTo`; `null` comes first |
 
 WinterWolf has one type for whole numbers (64 bits) and one for fractions, so Kotlin's `toLong`,
 `roundToLong` and `toDouble` are errors naming `toInt`, `roundToInt` and `toFloat`. Their limits

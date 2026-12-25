@@ -12,7 +12,8 @@
 
 Around each test run the functions written `@BeforeTest` and `@AfterTest`, and around all of a
 file's tests those written `@BeforeAll` and `@AfterAll`. A test may be a method of a class, made
-anew for each of its tests. The checks are Kotlin's: `assertEquals`, `assertNotEquals`,
+anew for each of its tests, as `@BeforeTest` and `@AfterTest` may; a class's own `@BeforeAll` and
+`@AfterAll` are static, as they run where there is no object of it. The checks are Kotlin's: `assertEquals`, `assertNotEquals`,
 `assertTrue`, `assertFalse`, `assertNull`, `assertNotNull`, `assertSame`, `assertContains`,
 `assertFails`, `assertFailsWith<T>` and `fail`, each throwing an `AssertionError`. Each file is
 run as a program of its own; `ww test` says which tests failed, with what they threw and

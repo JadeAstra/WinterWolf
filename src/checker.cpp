@@ -5827,6 +5827,7 @@ struct Checker::Impl {
         const auto& n = static_cast<const NameExpr&>(e);
         if (plain.cls->statics.count(n.name) == 0 || !meansGlobal(n) || findGlobal(*unit, n.name) != nullptr) return false;
         entry = plain;
+        if (silent == 0) entryUses[&e] = plain;
         // A function using one is not put in place by itself: its body copied into another
         // file's code would not find the entry there (2026-11-13).
         for (FnCtx* c = ctx; c != nullptr; c = c->parent)
@@ -5836,6 +5837,7 @@ struct Checker::Impl {
             }
         return true;
     }
+    std::unordered_map<const Expr*, Type> entryUses;  // an enum's entry by its bare name, and the enum (see Checker::bareEntry)
     std::unordered_set<const FuncInfo*> usesBareEntries;
     std::unordered_set<const FuncInfo*> usesRestricted;
     bool accessOnThis = false;  // the member being checked is asked of `this` (checkAccess)
@@ -6569,7 +6571,10 @@ struct Checker::Impl {
 
     // A bare enum entry in a when over that enum (`when (way) { up -> ... }`).
     Type enumEntry(const Type& subject, const std::string& entryName, const Expr& at) {
-        if (findLocal(entryName) == nullptr && subject.cls->statics.count(entryName)) return withNull(subject, false);
+        if (findLocal(entryName) == nullptr && subject.cls->statics.count(entryName)) {
+            if (silent == 0) entryUses[&at] = withNull(subject, false);
+            return withNull(subject, false);
+        }
         return expr(at);
     }
 
@@ -13387,8 +13392,24 @@ struct Checker::Impl {
         for (const auto& field : c.fields) checkAnnotations(field->annotations, AnnotationPlace::Field);
         // Reflection lists static fields with their annotations (G44, 8.6h).
         for (const auto& field : c.staticFields) checkAnnotations(field->annotations, AnnotationPlace::Field);
-        for (const auto& method : c.methods) annotationsOfFunction(*method);
+        for (const auto& method : c.methods) {
+            annotationsOfFunction(*method);
+            for (const Annotation& a : method->annotations) testMethod(a, *method);
+        }
         for (const auto& nested : c.nested) annotationsOfClass(*nested);
+    }
+
+    // Which of a class's methods `ww test` calls on the object made for a test, and which on the
+    // class, for all of its tests.
+    void testMethod(const Annotation& a, const FunctionDecl& method) {
+        ClassInfo* k = annotationClass(a);
+        if (k == nullptr || k->unit == nullptr || !k->unit->prelude) return;
+        const bool ofAll = k->name == "BeforeAll" || k->name == "AfterAll";
+        const bool ofOne = k->name == "Test" || k->name == "BeforeTest" || k->name == "AfterTest";
+        if (ofAll && !method.isStatic)
+            report(a, "@" + k->name + " goes on a static method of a class, or a function outside it: there is no object of the class " +
+                          (k->name == "BeforeAll" ? "before" : "after") + " its tests (D153)");
+        if (ofOne && method.isStatic) report(a, "@" + k->name + " goes on a method that is not static: each test has an object of its class (D153)");
     }
 
     void annotationsOfFunction(const FunctionDecl& fn) {
@@ -15193,6 +15214,13 @@ bool Checker::bodyChecked(const FunctionDecl& fn) const {
 const std::vector<WhereCheck>* Checker::whereChecks(const TypeAnnotation& use) const {
     auto found = impl_->whereUses.find(&use);
     return found == impl_->whereUses.end() ? nullptr : &found->second;
+}
+
+bool Checker::bareEntry(const Expr& name, RuntimeType& of) const {
+    auto found = impl_->entryUses.find(&name);
+    if (found == impl_->entryUses.end()) return false;
+    of = runtimeTypeOf(found->second);
+    return of.kind == RuntimeType::Class;
 }
 
 const std::string* Checker::kindName(const Node& at) const {

@@ -269,6 +269,18 @@ ObjList* newList(VM& vm, std::vector<Value> items) {
     return list;
 }
 
+// An object whose class says how it compares, with compareTo (Kotlin's Comparable): a Duration.
+bool comparedByClass(VM& vm, const Value& a, const Value& b, int64_t& order) {
+    const ObjClass* cls = classOf(a);
+    if (cls == nullptr || cls->methods.find(vm.names.compareTo) == nullptr) return false;
+    const Value method = vm.memberGet(a, vm.names.compareTo);
+    TempRoot keep(vm, method);
+    const Value given = vm.call(method, 1, &b);
+    if (!given.isInt()) return false;
+    order = given.as.i;
+    return true;
+}
+
 // Ordering used by sort() when no comparator is given.
 bool defaultLess(VM& vm, const Value& a, const Value& b) {
     if (a.isInt() && b.isInt()) return a.as.i < b.as.i;
@@ -279,13 +291,7 @@ bool defaultLess(VM& vm, const Value& a, const Value& b) {
     if ((a.isByte() || a.isInt()) && (b.isByte() || b.isInt())) return a.as.i < b.as.i;
     if ((a.isByte() || a.isNumber()) && (b.isByte() || b.isNumber()))
         return (a.isFloat() ? a.as.d : static_cast<double>(a.as.i)) < (b.isFloat() ? b.as.d : static_cast<double>(b.as.i));
-    // An object whose class says how it compares, with compareTo (Kotlin's Comparable): a Duration.
-    if (const ObjClass* cls = classOf(a); cls != nullptr && cls->methods.find(vm.names.compareTo) != nullptr) {
-        const Value method = vm.memberGet(a, vm.names.compareTo);
-        TempRoot keep(vm, method);
-        const Value order = vm.call(method, 1, &b);
-        if (order.isInt()) return order.as.i < 0;
-    }
+    if (int64_t order = 0; comparedByClass(vm, a, b, order)) return order < 0;
     throw vm.runtimeError(Thrown::ClassCastException, "cannot compare " + vm.typeName(a) + " and " + vm.typeName(b) + " while sorting");
 }
 

@@ -212,6 +212,11 @@ public:
     // `is Click`. For such a name or type, the class's full name (`Event.Click`); null otherwise.
     const std::string* kindName(const Node& at) const;
 
+    // Whether a bare name was found to be an entry of an enum, and of which: `DAY` in a when of a
+    // variable whose type its value gives, `scale == DAY` (0.10.00009). False for an enum declared
+    // inside a function, which goes by its own name there.
+    bool bareEntry(const Expr& name, RuntimeType& of) const;
+
     // A type written with a name `type` gave it (D41): the type it names, written out, for the
     // checks made when the program runs; null for any other.
     const TypeAnnotation* aliasExpansion(const TypeAnnotation& use) const;

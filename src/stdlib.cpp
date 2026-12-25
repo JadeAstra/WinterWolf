@@ -106,8 +106,9 @@ int compareNumbers(Value a, Value b) {
     return (x > y) - (x < y);
 }
 
-// How two values are ordered: numbers by size, strings by their characters, and null before
-// everything else. Negative, zero or positive, as a comparator gives.
+// How two values are ordered: numbers by size, strings by their characters, null before
+// everything else, and objects as their class's own compareTo says, as sort() has them
+// (0.10.00009). Negative, zero or positive, as a comparator gives.
 int compareValues(VM& vm, Value a, Value b) {
     if (a.isNull() || b.isNull()) return (b.isNull() ? 1 : 0) - (a.isNull() ? 1 : 0);
     if (a.isNumber() && b.isNumber()) return compareNumbers(a, b);
@@ -120,6 +121,7 @@ int compareValues(VM& vm, Value a, Value b) {
     if (a.isByte()) a = Value::integer(a.as.i);
     if (b.isByte()) b = Value::integer(b.as.i);
     if (a.isNumber() && b.isNumber()) return compareNumbers(a, b);
+    if (int64_t order = 0; comparedByClass(vm, a, b, order)) return order < 0 ? -1 : order > 0 ? 1 : 0;
     throw vm.runtimeError(Thrown::ClassCastException, "cannot compare " + vm.typeName(a) + " and " + vm.typeName(b));
 }
 
@@ -1107,6 +1109,8 @@ Value sortByKeyList(VM& vm, ObjList* list, const std::vector<Value>& keys, bool 
             return descending ? compareValues(vm, keys[b], keys[a]) < 0 : compareValues(vm, keys[a], keys[b]) < 0;
         });
     }
+    // (A key's own compareTo is WinterWolf code, and may have changed the list.)
+    if (list->size() != n) throw vm.runtimeError(Thrown::ConcurrentModificationException, "the list was changed while it was sorted");
     vm.listArrange(list, order);
     return Value::null();
 }

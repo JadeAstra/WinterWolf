@@ -74,6 +74,8 @@ ObjList* newList(VM& vm, std::vector<Value> items = {});
 
 // Ordering used by sort() when no comparator is given.
 bool defaultLess(VM& vm, const Value& a, const Value& b);
+// What an object's own compareTo gives for it and `b`, in `order`; false where its class has none.
+bool comparedByClass(VM& vm, const Value& a, const Value& b, int64_t& order);
 
 // The part of the standard library added for the Kotlin names: stdlib.cpp.
 void registerStdlib(VM& vm);

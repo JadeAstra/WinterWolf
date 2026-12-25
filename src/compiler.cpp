@@ -3212,16 +3212,55 @@ private:
             if (mayBeMemberHere()) return compileExpr(expr);
             throw error(expr, "'" + name + "' is not an entry of enum " + type.className + ", nor a variable");
         }
-        line_ = expr.line;
+        emitEntry(name, expr, [&] { emitTypeName(type.className, expr); });
+    }
+
+    // An enum's entry by its bare name, or a member of that name found only as the program runs;
+    // `enumClass` pushes the enum.
+    template <class F>
+    void emitEntry(const std::string& name, const Expr& at, F enumClass) {
+        line_ = at.line;
         int toEnd = -1;
         if (mayBeMemberHere()) {
             emitImplicitOp(Op::TryImplicit, stringConstant(name));
             toEnd = here();
             emitI32(0);
         }
-        emitTypeName(type.className, expr);
+        enumClass();
         emit(Op::GetProp, stringConstant(name));
         if (toEnd >= 0) patchJump(toEnd);
+    }
+
+    // A bare name the checker found to be an entry of an enum where no written type says which (a
+    // variable whose type its value gives); false, and nothing emitted, for any other.
+    bool compileFoundEntry(const NameExpr& n) {
+        RuntimeType of;
+        if (session_.checker == nullptr || !session_.checker->bareEntry(n, of) || isKnownName(n.name)) return false;
+        // `Outer.Scale` for one declared inside a class: from Outer's global.
+        const size_t dot = of.global.find('.');
+        const GlobalName* global = globalOf(of, of.global.substr(0, dot));
+        if (global == nullptr) return false;
+        emitEntry(n.name, n, [&] {
+            emit(Op::GetGlobal, global->slot);
+            for (size_t at = dot; at != std::string::npos;) {
+                const size_t next = of.global.find('.', at + 1);
+                emit(Op::GetProp, stringConstant(of.global.substr(at + 1, next == std::string::npos ? next : next - at - 1)));
+                at = next;
+            }
+        });
+        return true;
+    }
+
+    // The global called `name` where the class `t` is declared, or null for none with a slot.
+    const GlobalName* globalOf(const RuntimeType& t, const std::string& name) {
+        const GlobalName* global = nullptr;
+        if (!t.privateFile.empty()) {
+            auto& file = session_.privates_[t.privateFile];
+            if (auto found = file.find(name); found != file.end()) global = &found->second;
+        } else if (t.ns != nullptr) {
+            if (auto found = t.ns->names.find(name); found != t.ns->names.end()) global = &found->second;
+        }
+        return global != nullptr && global->slot >= 0 ? global : nullptr;
     }
 
     // Compiles an argument of a call. A bare name that means nothing here is passed on as a
@@ -3735,14 +3774,8 @@ private:
                 shape += 'M';
                 return t.args.size() == 2 && shapeOf(t.args[0], shape, operands) && shapeOf(t.args[1], shape, operands);
             case RuntimeType::Class: {
-                const GlobalName* global = nullptr;
-                if (!t.privateFile.empty()) {
-                    auto& file = session_.privates_[t.privateFile];
-                    if (auto found = file.find(t.global); found != file.end()) global = &found->second;
-                } else if (t.ns != nullptr) {
-                    if (auto found = t.ns->names.find(t.global); found != t.ns->names.end()) global = &found->second;
-                }
-                if (global == nullptr || global->slot < 0 || t.args.size() > 9) return false;
+                const GlobalName* const global = globalOf(t, t.global);
+                if (global == nullptr || t.args.size() > 9) return false;
                 operands.push_back(TypeOperand{global->slot, {}});
                 shape += 'C';
                 shape += static_cast<char>('0' + t.args.size());
@@ -7871,7 +7904,7 @@ private:
             case ExprKind::Name:
                 // A kind of an enum class by its bare name (D39): by its full name.
                 if (const std::string* kind = kindName(expr)) emitTypeName(*kind, expr);
-                else emitGet(static_cast<const NameExpr&>(expr).name, expr);
+                else if (!compileFoundEntry(static_cast<const NameExpr&>(expr))) emitGet(static_cast<const NameExpr&>(expr).name, expr);
                 break;
 
             case ExprKind::This: {
