@@ -202,9 +202,12 @@ internal class HtmlBox(val style : HtmlStyle, var x : int, var y : int, val w : 
   var wordClip : Rect? = null
   // Those of them whose corners are rounded, the outermost first.
   var rounds : List<HtmlRound>? = null
-  // Of a box that hides what is past its edge: how many of the boxes after it are in it, and its borders.
+  // Of a box that hides what is past its edge: how many boxes it is with those in it, and its borders.
   var hides = -1
   var frame : HtmlFrame? = null
+  // Of one that scrolls what is in it (overflow: auto, scroll): how far it can, and is.
+  var most = 0
+  var rolled = 0
   // It stays in the window as the page is scrolled (position: fixed).
   var fixed = false
   // How many boxes it is with those in it, which follow it.
@@ -233,6 +236,8 @@ internal class HtmlBox(val style : HtmlStyle, var x : int, var y : int, val w : 
     b.rounds = rounds
     b.hides = hides
     b.frame = frame
+    b.most = most
+    b.rolled = rolled
     b.fixed = fixed
     b.count = count
     b.place = place
@@ -250,6 +255,10 @@ internal class HtmlBox(val style : HtmlStyle, var x : int, var y : int, val w : 
 
 // A box whose rounded corners what is in it must not be drawn past.
 internal value HtmlRound(val x : int, val y : int, val w : int, val h : int, val radius : int)
+
+// A box that hides what is past its edge: where the boxes in it end, and what is seen of them and the rounded corners
+// round them, both where they are in the page as it is seen.
+internal class HtmlHiding(val end : int, val seen : Rect, val rounds : List<HtmlRound>)
 
 // An element to be laid out as a box by what it is in: a flex row's, a grid's, a line's.
 internal class HtmlItem(val el : HtmlElement, val ce : CssElement, val st : HtmlStyle)
@@ -948,37 +957,53 @@ internal class HtmlLayout {
   private var hiding = false
   private var hid = false
 
-  // Gives each box what the boxes it is in leave to be seen of it.
-  private fun hide(out : List<HtmlBox>) {
+  // How far each element is scrolled that scrolls what is in it.
+  val rolledTo : Map<HtmlElement, int> = {:}
+  fun rolls(st : HtmlStyle) : bool {
+    val said = CssValues.words((st["overflow-y"] ?: st["overflow"] ?: "").lower())
+    return said.isNotEmpty() and said.last() in rolling
+  }
+  // How far what is in box `i` reaches past the bottom of `inside`, what is seen of it.
+  private fun beyond(out : view List<HtmlBox>, i : int, inside : Rect) : int {
+    val b = out[i]
+    var most = b.natural - b.h
+    var k = i + 1
+    while (k < i + b.hides) {
+      most = Math.max(most, out[k].y + out[k].h - inside.y - inside.height)
+      k += Math.max(1, out[k].hides)
+    }
+    return Math.max(0, most)
+  }
+
+  // Gives each box what the boxes it is in leave to be seen of it, from the box as it was laid out, where the scrolling has
+  // moved each by `shifts`; and says how far each that scrolls is. Done again when anything is scrolled.
+  fun hide(out : List<HtmlBox>, shifts : view List<int>? = null) {
     if (!hiding and !hid) { return }
     hid = false
-    val round : List<Pair<int, HtmlBox>> = []                // the boxes round this one that hide, and where each ends
+    val round : List<HtmlHiding> = []                        // the boxes round this one that hide, the outermost first
     for (i in 0 ..< out.size) {
       val b = out[i]
-      while (round.isNotEmpty() and round.last().first <= i) { round.removeLast() }
-      b.clip = null
+      while (round.isNotEmpty() and round.last().end <= i) { round.removeLast() }
+      val by = round.isEmpty() ? null : round.last()
+      val shift = shifts == null ? 0 : shifts!![i]
+      b.clip = by == null ? null : down(by!!.seen, -shift)
       b.wordClip = null
-      b.rounds = null
-      if (round.isNotEmpty()) {
-        val by = round.last().second
-        b.clip = by.wordClip
-        b.rounds = by.rounds
-        val u = units(by.style)
-        val fr = by.frame!!
-        val radius = radiusOf(by.style, u, by.w, by.h) - Math.max(fr.borderLeft, fr.borderTop)
-        if (radius > 0) {
-          b.rounds = (by.rounds ?: []) + HtmlRound(by.x + fr.borderLeft, by.y + fr.borderTop, by.w - fr.borderLeft - fr.borderRight, by.h - fr.borderTop - fr.borderBottom, radius)
-        }
-      }
+      b.rounds = by == null or by!!.rounds.isEmpty() ? null : shift == 0 ? by!!.rounds : by!!.rounds.map { it.copy(y = it.y - shift) }
       if (b.hides < 0) { continue }
       hid = true
       val f = b.frame!!
       val inside = Rect(b.x + f.borderLeft, b.y + f.borderTop, b.w - f.borderLeft - f.borderRight, b.h - f.borderTop - f.borderBottom)
-      b.wordClip = b.clip == null ? inside : b.clip!!.intersection(inside)
-      round.add(i + b.hides to b)
+      b.most = b.element != null and rolls(b.style) ? beyond(out, i, inside) : 0
+      b.rolled = b.most == 0 ? 0 : Math.min(rolledTo[b.element!!] ?: 0, b.most)
+      val seen = b.clip == null ? inside : b.clip!!.intersection(inside)
+      b.wordClip = down(seen, b.rolled)
+      val radius = radiusOf(b.style, units(b.style), b.w, b.h) - Math.max(f.borderLeft, f.borderTop)
+      val rounds = by == null ? [] : by!!.rounds
+      round.add(HtmlHiding(i + b.hides, down(seen, shift), radius <= 0 ? rounds : rounds + HtmlRound(inside.x, inside.y + shift, inside.width, inside.height, radius)))
     }
     hiding = hid
   }
+  private fun down(r : Rect, by : int) : Rect => by == 0 ? r : Rect(r.x, r.y + by, r.width, r.height)
 
   // A <body> root: styled as the page's, with a browser's 8px margin unless the page sets one, and
   // its margins laid out, collapsed with its first and last children's.
@@ -1256,7 +1281,7 @@ internal class HtmlLayout {
     for (side in sideNames) { if ((st["$name-$side"] ?: "").contains("%")) { return true } }
     return false
   }
-  // Whether what is in it and past its edge is hidden (scrolled, in a browser: here only hidden).
+  // Whether what is in it and past its edge is hidden, or scrolled.
   fun clips(st : HtmlStyle) : bool {
     for (name in ["overflow", "overflow-x", "overflow-y"]) {
       val v = st[name]
@@ -3059,6 +3084,7 @@ private val replaced = setOf("img", "input", "textarea", "select", "canvas", "vi
 private val atomic = setOf("inline-block", "inline-flex", "inline-grid", "inline-table", "inline-flow-root")
 private val positions = setOf("relative", "absolute", "fixed", "sticky")
 private val clippings = setOf("hidden", "clip", "auto", "scroll")
+private val rolling = setOf("auto", "scroll")
 internal val unseen = setOf("hidden", "collapse")
 private val listTypes = setOf("disc", "circle", "square", "decimal", "decimal-leading-zero", "lower-alpha", "upper-alpha",
   "lower-latin", "upper-latin", "lower-roman", "upper-roman")

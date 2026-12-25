@@ -20,7 +20,7 @@
 // the next. `onEdit` is told the page's HTML after each change; a link is still followed when clicked.
 
 class HtmlView : Content, HeightForWidth, CursorProvider, TextEditable, TextComposer, TypesInPlace, EdgeEscape, OverlayContent, ContextMenuProvider,
-                 ScrollAware {
+                 ScrollAware, WheelTarget {
   override var owner : Component? = null
   // Told the href of a link clicked: the host goes to an #anchor or opens the page.
   var onLinkClick : (string) -> unit = { href -> }
@@ -72,7 +72,7 @@ class HtmlView : Content, HeightForWidth, CursorProvider, TextEditable, TextComp
     set(value) {
       if (value == field) { return }
       field = value
-      painter.shifts = shiftsOf(boxes)
+      shift()
       if (!quiet) { owner?.invalidate() }
     }
   // The same as it is painted, by a host that has no need to be told to paint it.
@@ -157,14 +157,18 @@ class HtmlView : Content, HeightForWidth, CursorProvider, TextEditable, TextComp
   // Brings the caret into view: the scroll round it takes it at the next layout.
   internal fun reveal() {
     revealing = true
+    rollLate = true
     Jade.requestLayout()
   }
   private var revealing = false
+  // With no scroll round it, those in it are scrolled to the caret as it is next drawn.
+  private var rollLate = false
   override fun viewedHeight(px : int) {}
   override fun viewedWidth(px : int) {}
   override fun consumeReveal() : Range? {
     if (!revealing) { return null }
     revealing = false
+    rollToCaret()
     val at = editable ? editing.words.caretAt(model.caret) : null
     return at == null ? null : at!!.y .. at!!.y + at!!.height
   }
@@ -179,6 +183,8 @@ class HtmlView : Content, HeightForWidth, CursorProvider, TextEditable, TextComp
   private var spareFrom = 0
   private fun run(width : int, out : List<HtmlBox>, shown : bool) : int {
     freshen?.invoke()
+    if (fitted === boxes) { boxes[0].h = tall }
+    fitted = null
     val busy : List<int> = []
     if (shown and laidWidth > 0) { busy.add(shownFrom) }
     if (spareWidth > 0 and (!shown or width == prefWidth)) { busy.add(spareFrom) }
@@ -204,6 +210,7 @@ class HtmlView : Content, HeightForWidth, CursorProvider, TextEditable, TextComp
     if (width == laidWidth) { return laidHeight }
     if (width == spareWidth) {
       boxes = spareBoxes
+      if (engine.rolledTo.isNotEmpty()) { engine.hide(boxes) }          // scrolled since
       shownFrom = spareFrom
       laidHeight = measured[width]!!
       spareWidth = -1
@@ -216,7 +223,7 @@ class HtmlView : Content, HeightForWidth, CursorProvider, TextEditable, TextComp
     laidWidth = width
     editing.words.moved()
     whenLaid?.invoke()
-    painter.shifts = shiftsOf(boxes)
+    shift()
     return laidHeight
   }
   private var lastWidth = -1                 // the width it was last laid out at, by which it is asked of between two layouts
@@ -338,6 +345,12 @@ class HtmlView : Content, HeightForWidth, CursorProvider, TextEditable, TextComp
     shown?.hide()
   }
 
+  // Moves the boxes as far as the scrolling does, and what the ones that hide leave to be seen of them.
+  private fun shift() {
+    val had = painter.shifts
+    painter.shifts = shiftsOf(boxes)
+    if (had != null or painter.shifts != null) { engine.hide(boxes, painter.shifts) }
+  }
   // How far each box is moved down by the scrolling, null where none is.
   private fun shiftsOf(boxes : List<HtmlBox>) : List<int>? {
     if (movingOf !== boxes) {
@@ -363,17 +376,125 @@ class HtmlView : Content, HeightForWidth, CursorProvider, TextEditable, TextComp
       if (j >= 0) {
         val c = boxes[j]
         val f = engine.frameOf(c.style, engine.units(c.style), c.w)
-        room = Math.max(0, c.y + c.h - (c.plain ? 0 : f.bottom) - (b.y + b.h))
+        room = Math.max(0, c.y + c.h + c.most - (c.plain ? 0 : f.bottom) - (b.y + b.h))
       }
-      val by = Math.min(room, Math.max(0, scrollTop + px(top) - (b.y + out!![i])))
+      // In one that scrolls what is in it, it stays where that is seen.
+      while (j >= 0 and !(boxes[j].most > 0 and j + boxes[j].hides > i)) { j -= 1 }
+      val seen = j < 0 ? scrollTop : boxes[j].y + boxes[j].frame!!.borderTop + boxes[j].rolled + out!![j]
+      val by = Math.min(room, Math.max(0, seen + px(top) - (b.y + out!![i])))
       if (by != 0) { for (k in i ..< i + b.count) { out!![k] += by } }
+    }
+    for (i in 0 ..< boxes.size) {
+      val up = boxes[i].rolled
+      if (up == 0) { continue }
+      out = out ?: List<int>(boxes.size) { 0 }
+      for (k in i + 1 ..< i + boxes[i].hides) { out!![k] -= up }
     }
     return out
   }
+
+  // ---- Boxes that scroll what is in them (overflow: auto, scroll) ----
+
+  // Whether they do: on a page that its host lays its own things out on they do not.
+  internal var rolls = true
+    set(value) {
+      field = value
+      painter.bars = value
+    }
+  // Its outermost box, given less height by its host than it needs: it is as low as that where it scrolls what is in it.
+  private fun fit(height : int) {
+    if (!rolls or boxes.isEmpty() or boxes[0].element !== engine.root or !engine.rolls(boxes[0].style)) { return }
+    val b = boxes[0]
+    if (fitted !== boxes) {
+      fitted = boxes
+      tall = b.h
+    }
+    val h = Math.min(tall, Math.max(0, height - b.y))
+    if (h == b.h) { return }
+    b.h = h
+    engine.hide(boxes)
+    shift()
+  }
+  // Which boxes that was done to, and how tall the outermost was.
+  private var fitted : List<HtmlBox>? = null
+  private var tall = 0
+  // The bar's thumb that is held: whose, and how far down it.
+  private var heldBar : HtmlElement? = null
+  private var heldAt = 0
+
+  // How far the element is scrolled, and scrolls it so that `y` of what is in it is at its top.
+  fun scrollOf(element : HtmlElement) : int => engine.rolledTo[element] ?: 0
+  fun scrollTo(element : HtmlElement, y : int) {
+    laid()
+    val b = boxes.firstOrNull { it.element === element }
+    if (b != null) { roll(b!!, y) }
+  }
+  private fun roll(b : HtmlBox, to : int) {
+    val y = to.coerceIn(0, b.most)
+    if (y == b.rolled) { return }
+    engine.rolledTo[b.element!!] = y
+    b.rolled = y
+    shift()
+    owner?.invalidate()
+  }
+  // The innermost at (x, y) that can go further by `by`, or, for 0, that has its bar there; null for none.
+  private fun rollingAt(x : int, y : int, by : int) : HtmlBox? {
+    if (!rolls) { return null }
+    for (i in (0 ..< boxes.size).reversed()) {
+      val b = boxes[i]
+      if (b.most == 0 or !b.contains(x, y - shiftOf(i))) { continue }
+      if (by == 0 ? HtmlBar(b).track.contains(x, y - shiftOf(i)) : by < 0 ? b.rolled > 0 : b.rolled < b.most) { return b }
+    }
+    return null
+  }
+  override fun wheel(event : view Event.Wheel) : bool {
+    laid()
+    val b = rollingAt(event.x, event.y, event.deltaY)
+    if (b != null) { roll(b!!, b!!.rolled + event.deltaY) }
+    return b != null
+  }
+  // A press on a bar takes its thumb there, and a drag takes it along.
+  private fun bar(event : Event) : bool {
+    if (event is Event.Click) {
+      val b = rollingAt(event.x, event.y, 0)
+      heldBar = b?.element
+      if (b == null) { return false }
+      val y = event.y - shiftOf(boxes.indexOf(b!!))
+      val on = HtmlBar(b!!)
+      heldAt = on.thumb.contains(on.thumb.x, y) ? y - on.thumb.y : on.thumb.height / 2
+      roll(b!!, on.at(y, heldAt))
+      return true
+    }
+    if (heldBar == null) { return false }
+    if (event is Event.Drag) {
+      val i = boxes.indexOfFirst { it.element === heldBar }
+      if (i >= 0) { roll(boxes[i], HtmlBar(boxes[i]).at(event.y - shiftOf(i), heldAt)) }
+      return true
+    }
+    if (event is Event.Release) { heldBar = null }
+    return false
+  }
+  // Scrolls those the caret is in so that it shows.
+  private fun rollToCaret() {
+    val row = editable ? editing.words.boxAt(model.caret) : -1
+    if (!rolls or row < 0) { return }
+    for (i in (0 .. row).reversed()) {
+      val b = boxes[i]
+      if (b.most == 0 or i + b.hides <= row) { continue }
+      val at = editing.words.caretAt(model.caret)!!
+      val f = b.frame!!
+      val top = b.y + f.borderTop + shiftOf(i)
+      val end = b.y + b.h - f.borderBottom + shiftOf(i)
+      roll(b, b.rolled + (at.y < top ? at.y - top : Math.max(0, at.y + at.height - end)))
+    }
+  }
+
   // Of which boxes `moving` are those the scrolling may move.
   private var movingOf : List<HtmlBox>? = null
   private var moving : List<int> = []
   internal fun movingBoxes() : view List<int> => moving
+  // How far its words are: where it scrolls what is in it, those too.
+  internal fun shiftOfWords(i : int) : int => shiftOf(i) - boxes[i].rolled
   private fun shiftOf(i : int) : int => painter.shifts == null ? 0 : painter.shifts!![i]
 
   // ---- Drawing ----
@@ -381,6 +502,11 @@ class HtmlView : Content, HeightForWidth, CursorProvider, TextEditable, TextComp
   override fun paint(canvas : Canvas) {
     if (canvas.width <= 0) { return }
     layout(canvas.width)
+    fit(canvas.height)
+    if (rollLate) {
+      rollLate = false
+      rollToCaret()
+    }
     painter.hoveredGroups = groupsAt(painter.hoverX, painter.hoverY)
     painter.paint(canvas, boxes)
     if (!showCoordinates) { return }
@@ -408,8 +534,8 @@ class HtmlView : Content, HeightForWidth, CursorProvider, TextEditable, TextComp
   // The word of box `i` shown at (x, y).
   private fun wordAt(i : int, x : int, y : int) : HtmlRun? {
     val b = boxes[i]
-    val by = y - shiftOf(i)
-    if ((b.clip != null and !b.clip!!.contains(x, by)) or (b.wordClip != null and !b.wordClip!!.contains(x, by))) { return null }
+    val by = y - shiftOfWords(i)
+    if ((b.clip != null and !b.clip!!.contains(x, y - shiftOf(i))) or (b.wordClip != null and !b.wordClip!!.contains(x, by))) { return null }
     var found : HtmlRun? = null
     for (line in b.lines) {
       if (by < line.y or by >= line.y + line.height) { continue }
@@ -442,10 +568,11 @@ class HtmlView : Content, HeightForWidth, CursorProvider, TextEditable, TextComp
     return null
   }
 
-  override fun cursorAt(x : int, y : int) : CursorKind => linkAt(x, y) != null ? CursorKind.hand : editable ? CursorKind.text : CursorKind.default
+  override fun cursorAt(x : int, y : int) : CursorKind => rollingAt(x, y, 0) != null ? CursorKind.default : linkAt(x, y) != null ? CursorKind.hand : editable ? CursorKind.text : CursorKind.default
 
   override fun onEvent(event : Event) {
     if (event is Event.Hover) { hoverSource(event) } else if (source != null and source!!.takes(event) { closeSource() }) { return }
+    if (bar(event)) { return }
     if (event is Event.Hover) {
       painter.hoverX = event.x
       painter.hoverY = event.y
