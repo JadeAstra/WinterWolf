@@ -120,6 +120,10 @@ class ProseDoc {
     // Inline elements kept as written, though the model does not know them.
     private val keptInline = setOf("abbr", "bdi", "bdo", "big", "cite", "data", "del", "dfn", "ins", "mark", "q", "s", "small", "strike",
                                    "sub", "sup", "time", "var")
+    // Elements that stand on lines of their own: a paragraph ends where one begins, and where it ends.
+    private val ownLines = setOf("address", "article", "aside", "blockquote", "center", "dd", "details", "dialog", "div", "dl", "dt", "fieldset",
+                                 "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "li", "main",
+                                 "nav", "ol", "p", "pre", "section", "summary", "table", "tr", "ul")
 
     // The name of one wrapper of a ParaStyle.wrapper: blockquote for 3␞blockquote class="note".
     fun wrapperTag(part : string) : string {
@@ -462,8 +466,8 @@ class ProseDoc {
       add("\n", InlineStyle(), h == 0 ? para() : ParaStyle(h, paraId, paraCls, wrapper = wrapper, align = paraAlign, style = paraInline))
     }
     fun ended() : bool => last == '\u{0}' or last == '\n'
-    fun lineBreakHere() {
-      // The space before a <br> ends a line, where HTML does not show it.
+    // The space that ends a line, which HTML does not show.
+    fun dropSpace() {
       if (last == ' ') {
         val p = parts[parts.size - 1]
         if (p.size == 1) { parts.removeAt(parts.size - 1) } else { parts[parts.size - 1] = p[0 ..< p.size - 1] }
@@ -471,6 +475,14 @@ class ProseDoc {
         paras.removeRange(paras.size - 1, paras.size)
         last = parts.isEmpty() ? '\u{0}' : parts[parts.size - 1][parts[parts.size - 1].size - 1]
       }
+    }
+    // Where an element begins or ends that stands on lines of its own: words beside it are a paragraph.
+    fun endLine() {
+      dropSpace()
+      if (!ended()) { breakPara(0) }
+    }
+    fun lineBreakHere() {
+      dropSpace()
       add(lineBreak.toString(), style(), para())
     }
     fun written(e : HtmlElement) : string => e.start >= 0 and e.openEnd > e.start ? html[e.start ..< e.openEnd] : "<${e.tag}>"
@@ -482,6 +494,7 @@ class ProseDoc {
 
     fun open(e : HtmlElement) {
       val name = e.tag
+      if (name in ownLines) { endLine() }
       if (name == "b") { bold += 1 }
       else if (name == "strong") { bold += 1; strong += 1 }
       else if (name == "i") { italic += 1 }
@@ -510,7 +523,6 @@ class ProseDoc {
         // A <p> in a list item is another paragraph of the item: it ends the item's text before it, and
         // goes on with the item unless it is the item's first text.
         if (liBullet != null) {
-          if (!ended()) { breakPara(0) }
           liContinues = liStarted
           paraTag = "p"
         }
@@ -521,13 +533,11 @@ class ProseDoc {
         readParaAttrs(e)
       }
       else if (name == "dt" or name == "dd") {
-        if (!ended()) { breakPara(0) }
         paraTag = name
         readParaAttrs(e)
       }
       else if (name == "figure" or name == "blockquote" or name == "dl") {
         // Round a run of paragraphs, not one: recorded on each paragraph inside, written again round the run.
-        if (!ended()) { breakPara(0) }
         var inside = written(e)
         inside = inside[1 ..< (inside.endsWith(">") ? inside.size - 1 : inside.size)].trim()
         if (inside.endsWith("/")) { inside = inside[0 ..< inside.size - 1].trim() }
@@ -539,7 +549,6 @@ class ProseDoc {
         // A list in an item is under it: the item's own text ends here, and its state is kept for what
         // may follow the list in the item.
         if (liBullet != null) {
-          if (!ended()) { breakPara(0) }
           parentItems.add(ParaStyle(bullet = liBullet, indent = liIndent, ordered = liOrdered))
         } else {
           parentItems.add(null)
@@ -632,6 +641,7 @@ class ProseDoc {
         liContinues = false
         clearParaAttrs()
       }
+      else if (name in ownLines) { endLine() }
     }
 
     fun walk(n : HtmlNode) {

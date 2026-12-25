@@ -781,7 +781,8 @@ A program does the same over the selection with `toggleBold()`, `toggleItalic()`
 and `setAlign(align)`. `insertText` and `insertObject(tag)` put in at the caret; `caretParaStyle()` tells what the
 caret's paragraph is. `edit { prose -> ... }` makes any changes to the document as one step to undo. The document is
 `view.prose`, a `ProseDoc`, and may be changed by itself too: the view shows it. One view shows a document at a time,
-as it takes the document's `onEdit` for itself.
+as it takes the document's `onEdit` for itself. An element that stands on lines of its own in a page, a `<div>`, a
+`<section>`, a table's row, begins a paragraph and ends one, and words beside it are a paragraph.
 
 - **Its look** is a style sheet, `ProseView(html, css)`: rules are laid out as `HtmlView` lays them out. Without one it
   is `proseCss()`, which can be made for another font and for a dark page, `proseCss(font, ProsePalette.dark)`.
