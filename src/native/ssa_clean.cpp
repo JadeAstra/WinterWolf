@@ -549,7 +549,8 @@ private:
     // A value of eight bytes or fewer copied out of a list (hidxsm) or made (mksm) into a slot, then read a part at a time or set in a list: its
     // slot written for nothing but the ways out. Here it is a register of the pass's own, or, copied out of an item nothing changes before the
     // last read of it, that item: its index checked once, each part read where it is. A way out where the VM would see a slot holding it puts it
-    // there first (putsm, which never leaves). Followed from where it is made through every slot it is copied to; any step not known that reads
+    // there first (putsm, which never leaves). A Ref to an item (hiref) whose parts are read is no slot either: its index alone, while the list
+    // itself is as it was, the item read as it is then. Followed from where it is made through every slot it is copied to; any step not known that reads
     // one, or a place it is come to from elsewhere too, and it is as it was. WW_SMALL_IN_SLOTS=1: all as before; WW_TRACE_CLEAN: why.
     struct Small {
         std::vector<std::pair<int, int>> copies, reads, sets;
@@ -557,7 +558,7 @@ private:
         bool whole = true;                                 // the item as it was at each of them
     };
     // Every use of value `v`, put in slot `d` by step k of instruction i: false where one is not known.
-    bool followSmall(int i, int k, int d, int v, bool place, Small& found) {
+    bool followSmall(int i, int k, int d, int v, bool place, bool ref, Small& found) {
         std::set<std::tuple<int, int, int>> seen;
         std::vector<std::tuple<int, int, int>> work{{i, k + 1, d}};
         const auto why = [&](int j, int line, const std::string& step = "") {
@@ -573,7 +574,7 @@ private:
             if (!x.known || before_[static_cast<size_t>(j)].empty() || x.call != nullptr) return why(j, __LINE__);
             const Facts& st = before_[static_cast<size_t>(j)][std::min(static_cast<size_t>(m), x.steps.size())];
             const auto h = st.holds.find(e);
-            const bool has = h != st.holds.end() && h->second == v, asItWas = st.unset.count(v) != 0;
+            const bool has = h != st.holds.end() && h->second == v, asItWas = ref ? st.items.count(v) != 0 : st.unset.count(v) != 0;
             // A way out: whether what it writes back, the VM or the way back in may read the slot.
             const auto out = [&](int step, int which, int number, bool writing) {
                 const Exit& ex = x.exits[static_cast<size_t>(number)];
@@ -592,7 +593,7 @@ private:
                     }
                 }
                 if (!wanted) return true;
-                if (!has || writing) return why(j, __LINE__);
+                if (!has || writing || (ref && !asItWas)) return why(j, __LINE__);
                 found.whole = found.whole && asItWas;
                 found.outs.push_back({j, step, which, e});
                 return true;
@@ -614,6 +615,10 @@ private:
                 if (t.stem == "copyslot" && t.slot2 == e && t.slot != e && t.exit < 0 && t.jumpExit < 0) {
                     found.copies.push_back({j, m});
                     work.push_back({j, m + 1, static_cast<int>(t.slot)});
+                } else if (ref) {
+                    static const std::set<std::string_view> parts{"hvalpb", "hvalpi", "hvalpf", "hvalps"};
+                    if (parts.count(t.stem) == 0 || !t.sure || t.slot != e || t.ki != at(i).steps[static_cast<size_t>(k)].slot || !asItWas) return why(j, __LINE__, t.stem);
+                    found.reads.push_back({j, m});
                 } else if (readsSmall(t) && t.sure && t.slot == e && (t.stem == "valpb" || t.stem == "valpi" || t.stem == "valpf" || t.stem == "valps")) {
                     found.reads.push_back({j, m});
                 } else if (t.stem == "hsetsm" && t.sure && registerSize((t.slot2 >> 24) & 0xFF) && t.ki <= INT32_MAX) {
@@ -645,7 +650,7 @@ private:
         if (off) return 0;
         bool any = false;
         for (const Instruction& x : r_.ins)
-            for (const Step& s : x.steps) any = any || (x.known && (s.stem == "hidxsm" || s.stem == "mksm"));
+            for (const Step& s : x.steps) any = any || (x.known && (s.stem == "hidxsm" || s.stem == "mksm" || s.stem == "hiref"));
         if (!any) return 0;
         knownBefore();
         std::map<std::pair<int, int>, std::vector<Step>> instead;            // a step -> those in its place
@@ -655,8 +660,8 @@ private:
             if (!at(i).known || before_[static_cast<size_t>(i)].empty()) continue;
             for (int k = 0; k < static_cast<int>(at(i).steps.size()); k++) {
                 const Step s = at(i).steps[static_cast<size_t>(k)];
-                const bool copied = s.stem == "hidxsm", made = s.stem == "mksm", place = s.stem == "hplacei";
-                if ((!copied && !made && !place) || s.named.size() != 1 || s.jumpTo >= 0 || s.jumpExit >= 0) continue;
+                const bool copied = s.stem == "hidxsm", made = s.stem == "mksm", place = s.stem == "hplacei", ref = s.stem == "hiref";
+                if ((!copied && !made && !place && !ref) || s.named.size() != 1 || s.jumpTo >= 0 || s.jumpExit >= 0) continue;
                 if (copied && (!registerSize(s.slot2 & 0xFF) || s.ki < 1 || s.ki > INT32_MAX)) continue;
                 std::vector<int> reads, writes;
                 if (!slotsOf(s, reads, writes) || writes.size() != 1) continue;
@@ -664,13 +669,13 @@ private:
                 const auto h = after.holds.find(writes[0]);
                 if (h == after.holds.end()) continue;
                 Small found;
-                if (!followSmall(i, k, writes[0], h->second, place, found)) continue;
+                if (!followSmall(i, k, writes[0], h->second, place, ref, found) || (ref && found.reads.empty())) continue;
                 kept++;
                 const Reg own{nextOwn_--, Int};  // the value, or the index of its item
                 const auto putBefore = [&](const Step& put, int where) {
                     for (const auto& [j, m, which, e] : found.outs) {
                         Step p = put;
-                        if (place) p.slot2 = e;
+                        if (place || ref) p.slot2 = e;
                         else p.slot2 = where < 0 ? static_cast<int64_t>(static_cast<uint64_t>(put.slot2) | static_cast<uint64_t>(e)) : put.slot2 | static_cast<int64_t>(e) << 8;
                         before[{j, m, which}].push_back(p);
                     }
@@ -684,6 +689,25 @@ private:
                     here.push_back(check);
                     here.push_back(move(own, s.named[0]));
                     Step put = step("hplacei", {own}, {own}, {}, s.ki, s.slot, 0);
+                    put.proven = true;
+                    putBefore(put, -1);
+                    continue;
+                }
+                if (ref) {
+                    Step check = step("hchkat", {s.named[0]}, {s.named[0]}, {}, 0, s.slot, 1);
+                    check.exit = s.exit;
+                    here.push_back(check);
+                    here.push_back(move(own, s.named[0]));
+                    for (const auto& [j, m] : found.copies) instead[{j, m}];
+                    for (const auto& [j, m] : found.reads) {
+                        const Step& t = at(j).steps[static_cast<size_t>(m)];
+                        const uint64_t what = static_cast<uint64_t>(t.slot2);
+                        Step part = step(t.stem == "hvalpb" ? "hidxpb" : t.stem == "hvalpi" ? "hidxpi" : t.stem == "hvalpf" ? "hidxpf" : "hidxps", {t.named[0], own}, {own}, {t.named[0]}, 0, s.slot,
+                                         static_cast<int64_t>((what >> 16 & 0xFFFF) << 32 | (what & 0xFFFF)));
+                        part.proven = true;
+                        instead[{j, m}].push_back(part);
+                    }
+                    Step put = step("hiref", {own}, {own}, {}, s.ki, s.slot, 0);
                     put.proven = true;
                     putBefore(put, -1);
                     continue;

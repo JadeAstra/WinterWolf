@@ -4702,7 +4702,7 @@ STEP(hidxp2h) { return heldTwoItems<Width::B2u>(e, st, p); }
 STEP(hiref) {
     const Reg c = I(st, 0);
     e.lea(kScratch, heldWord(p, st, 0));
-    indexUnder(e, at(kScratch, 8), byReg(c));
+    if (!st.proven) indexUnder(e, at(kScratch, 8), byReg(c));
     e.mov(kScratch2, c);
     e.shiftImm(Enc::Shl, kScratch2, 32);
     e.aluImm(Enc::Or, kScratch2, Lay::kKindRef);
@@ -4737,7 +4737,7 @@ STEP(hidxsm) {
         return true;
     }
     const Reg c = I(st, 0);
-    indexUnder(e, heldWord(p, st, 1), byReg(c));
+    if (!st.proven) indexUnder(e, heldWord(p, st, 1), byReg(c));
     if (smallSize(static_cast<uint64_t>(st.ki))) {
         e.load(kScratch, heldWord(p, st, 0));
         const Mem m = at(kScratch, c, static_cast<uint8_t>(st.ki));

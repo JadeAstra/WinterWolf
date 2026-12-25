@@ -798,7 +798,7 @@ void* stepRegion(Assembler& a, const std::string& name, Assembler::Make make, in
     s.slot2 = slot2;
     s.seen = seen;
     s.sure = sure;
-    s.proven = sure && (name.rfind("divik", 0) == 0 || name.rfind("modik", 0) == 0 || name.rfind("hidxp", 0) == 0 || name.rfind("hldsm", 0) == 0 || name.rfind("hstsm", 0) == 0 || name.rfind("hplacei", 0) == 0);  // (a number from 0 to 2^31 - 1)
+    s.proven = sure && (name.rfind("divik", 0) == 0 || name.rfind("modik", 0) == 0 || name.rfind("hidxp", 0) == 0 || name.rfind("hldsm", 0) == 0 || name.rfind("hstsm", 0) == 0 || name.rfind("hplacei", 0) == 0 || name.rfind("hiref", 0) == 0 || name.rfind("hidxsm", 0) == 0);  // (a number from 0 to 2^31 - 1)
     s.jump = jumped;
     s.exit = left;
     s.ret = ret;
@@ -1187,7 +1187,7 @@ std::string checkEmittedSteps(size_t* compared) {
                         const bool alone = seenToo && (family == "hidxw" || family == "hidxwk" || family == "hidxow" || family == "hsetwi");
                         // (And a value's field, or an item set, of a slot known to hold one kept in itself, Step::sure.)
                         const bool divided = (family == "divik" || family == "modik") && k >= 1 && k <= INT32_MAX;
-                        const bool inRange = family == "hidxpb" || family == "hidxpi" || family == "hidxpf" || family == "hidxps" || inItem || family == "hplacei";  // (Step::proven)
+                        const bool inRange = family == "hidxpb" || family == "hidxpi" || family == "hidxpf" || family == "hidxps" || inItem || family == "hplacei" || family == "hiref" || family == "hidxsm";  // (Step::proven)
                         const bool known = seenToo && (divided || inRange || family == "hsetsm" || family == "valpb" || family == "valph" || family == "valpw" || family == "valpi" || family == "valpf" || family == "valps" || family.rfind("hvalp", 0) == 0);
                         if (seenToo && !alone && !known && !(family == "getpi" || family == "getpf" || family == "getpv" || family == "lookp" || family == "setpi" || family == "setpf" || family == "setpb")) continue;
                         // homesi and homeli take their cell from ww_slot (the constant here), the counting
@@ -1250,8 +1250,8 @@ std::string checkEmittedSteps(size_t* compared) {
                         Value& d = frame[static_cast<size_t>(kIntIn + regs[1])];
                         if (d.as.i == 0 || d.as.i == -1) d = Value::integer(7);
                     }
-                    if (c.known && (family.rfind("hidxp", 0) == 0 || family == "hldsm" || family == "hstsm" || family == "hplacei"))  // (an index within the list, to change as to read)
-                        frame[static_cast<size_t>(kIntIn + regs[family == "hplacei" ? 0 : 1])] = Value::integer((input + combo) % 4);
+                    if (c.known && (family.rfind("hidxp", 0) == 0 || family == "hldsm" || family == "hstsm" || family == "hplacei" || family == "hiref" || family == "hidxsm"))  // (an index within the list, to change as to read)
+                        frame[static_cast<size_t>(kIntIn + regs[family == "hplacei" || family == "hiref" || family == "hidxsm" ? 0 : 1])] = Value::integer((input + combo) % 4);
                     if (c.known && (family == "divik" || family == "modik")) {  // (0 to 2^31 - 1, Step::proven: its ends, and beside the last multiple)
                         const int64_t last = INT32_MAX / k * k;
                         const int64_t beside[] = {0, INT32_MAX, k - 1, k, last - 1, last, 65152, 0x55555555 % k + (INT32_MAX / k / 2) * k};
@@ -1296,7 +1296,7 @@ std::string checkEmittedSteps(size_t* compared) {
                         wordsE[0] = wordsC[0] = 999;
                         wordsE[1] = wordsC[1] = static_cast<uint64_t>(input % 3 == 2 ? 3 : input & 1);  // (3: made again, 0.9.50321)
                         heldShape = input + combo;
-                    if (c.known && (family.rfind("hidxp", 0) == 0 || family == "hldsm" || family == "hstsm")) heldShape %= 4;  // (a list with items there)
+                    if (c.known && (family.rfind("hidxp", 0) == 0 || family == "hldsm" || family == "hstsm" || family == "hiref" || family == "hidxsm")) heldShape %= 4;  // (a list with items there)
                         if (c.alone && heldShape % 9 == 2) heldShape++;
                         wideInput = wideFamily(family) ? input + combo % 5 : -1;
                         wideKind = family.rfind("v4", 0) == 0 ? 4 : family.rfind("v2", 0) == 0 ? 2 : family == "boxm" || family == "m4bits" ? 1 : 0;

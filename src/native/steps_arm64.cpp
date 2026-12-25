@@ -3512,7 +3512,7 @@ STEP(hidxp2h) { return heldTwoItems<Width::B2u>(e, st, p); }
 // word, the list (the fourth word) in its second: each a store of its own, as the VM reads them.
 STEP(hiref) {
     const Reg c = I(st, 0);
-    indexUnder(e, heldWord(e, p, st, 1), byReg(c));
+    if (!st.proven) indexUnder(e, heldWord(e, p, st, 1), byReg(c));
     e.shiftImm(Enc::Lsl, kScratch2, c, 32);
     e.logicImm(Enc::Orr, kScratch2, kScratch2, Lay::kKindRef);
     e.store(slotAt(e, st.slot2, 0, 8), kScratch2);
@@ -3548,7 +3548,7 @@ STEP(hidxsm) {
         return true;
     }
     const Reg c = I(st, 0);
-    indexUnder(e, heldWord(e, p, st, 1), byReg(c));
+    if (!st.proven) indexUnder(e, heldWord(e, p, st, 1), byReg(c));
     smallItemAt(e, st, p, c);
     if (size == 8) e.load(kScratch, at(kScratch));
     else if (size == 4) e.load32(kScratch, at(kScratch));
