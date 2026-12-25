@@ -1124,6 +1124,24 @@ struct NativeMethod {
 
 struct ObjClass;
 
+// A class one thread finds and writes and others look at with no lock (0.10.00008): what a look finds, it finds whole, the class as it was
+// when it was written here.
+class SharedClass {
+public:
+    SharedClass() = default;
+    SharedClass(const SharedClass& other) : v_(static_cast<ObjClass*>(other)) {}
+    SharedClass& operator=(const SharedClass& other) { return *this = static_cast<ObjClass*>(other); }
+    SharedClass& operator=(ObjClass* cls) {
+        v_.store(cls, std::memory_order_release);
+        return *this;
+    }
+    operator ObjClass*() const { return v_.load(std::memory_order_acquire); }
+    ObjClass* operator->() const { return *this; }
+
+private:
+    std::atomic<ObjClass*> v_{nullptr};
+};
+
 // A field declared in a class body (`val x : int`).
 struct FieldDecl {
     ObjString* name = nullptr;
@@ -1142,7 +1160,7 @@ struct FieldDecl {
     // For a class-typed field: the class is looked up on first use, by calling `typeThunk`,
     // so that a field may name a class that is declared later in the program.
     ObjClosure* typeThunk = nullptr;
-    ObjClass* typeClass = nullptr;
+    SharedClass typeClass;
 
     // A field of a value type kept inside its object (M6.6 part 5): where its bytes are in the
     // object's inline part; -1 for any other field.

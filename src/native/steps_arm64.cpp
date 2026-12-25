@@ -940,7 +940,7 @@ STEP(ncall) {
         e.jump(NE, local(other));
     }
     e.movImm(x9, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.code)));
-    e.load(x9, at(x9));
+    e.loadAcquire(x9, x9);  // (as the VM reads it: the code and its constants, written before the address by the thread that made them, seen whole)
     e.cbz(x9, local(none));
     // Each argument in a slot of the kind its parameter's check takes; for an int, a byte too, made an int in the
     // callee's frame below (as steps_x64.cpp's ncall, 2026-12-07).
@@ -1171,7 +1171,7 @@ STEP(ncallv) {
     e.cmp(x8, x3);
     e.jump(NE, local(tableClassMisses() ? missed : other));
     e.load(x9, place(offsetof(CallTableEntry, code)));
-    e.load(x9, at(x9));
+    e.loadAcquire(x9, x9);  // (as ncall's)
     e.cbz(x9, local(none));
     for (int k = 0; k < c.argc; k++) {
         if ((c.flags & (1 << k)) != 0) continue;

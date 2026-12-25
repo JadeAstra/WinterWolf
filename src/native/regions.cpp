@@ -7832,7 +7832,7 @@ struct Region {
                         auto found = this->seen->instances.find(known->as.obj);
                         if (index == nullptr || found == this->seen->instances.end()) island();
                         const FieldDecl& decl = cls->declared[static_cast<size_t>(index->as.i)];
-                        const ObjClass* const type = std::atomic_ref<ObjClass* const>(decl.typeClass).load(std::memory_order_acquire);
+                        const ObjClass* const type = decl.typeClass;
                         if (valueFact != nullptr && valueFact->value != nullptr && valueFact->value != type) island();
                         if (type != nullptr && type->isValue && (valueSetVm || type->smallId == 0)) island();  // (a bigger one is kept inside the object: setinl)
                         const NativeSeen::Instance& inst = found->second;
