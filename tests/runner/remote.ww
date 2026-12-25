@@ -395,9 +395,13 @@ fun runFiles(ww : FilePath, root : FilePath) : List<RunFile> {
   return found
 }
 
-// What a build of a checkout reads: CMakeLists.txt and the folders it names (cmake, src, lib).
+// What a build of a checkout reads: CMakeLists.txt, the licences and notices beside it, which are built in
+// (ww --licenses), and the folders it names (cmake, src, lib).
 fun buildFiles(root : FilePath) : List<RunFile> {
   val found : List<RunFile> = [RunFile("CMakeLists.txt", FilePath(root, "CMakeLists.txt"))]
+  for (f in root.list().sortedBy { it.name }) {
+    if (f.isFile() and (f.name.startsWith("LICENSE") or f.name == "NOTICE")) { found.add(RunFile(f.name, f)) }
+  }
   for (folder in ["cmake", "src", "lib"]) { addListed(found, FilePath(root, folder), folder + "/") }
   return found
 }
@@ -465,7 +469,8 @@ suspend fun updateIfOld(server : RemoteServer, keys : Keys, build : ServerBuild,
       // kept, its code sent alone (2026-12-22: the ARM64 server, sent only ARM64 builds, was
       // otherwise never brought up to date).
       val tested = programSystem(build.tested)
-      val codeAlone = tested == "linux-arm64" and hello!!["system"] == "linux"
+      // So too a Windows ww's: a Linux build asked for from Windows, which has none for it yet.
+      val codeAlone = tested in ["linux-arm64", "windows"] and hello!!["system"] == "linux"
       if (tested != hello!!["system"] and !codeAlone) { return false }
       val files = [FilePath(build.root, "tests/runner/server.ww"), FilePath(build.root, "tests/runner/remote.ww")]
       if (!codeAlone) { files.add(build.tested) }
@@ -809,7 +814,8 @@ fun offerFiles(wire : Wire, files : List<RunFile>, request : Map<string, any?>, 
   request[key] = manifest
   wire.sendJson(request)
   val need = wire.receiveJson()
-  if (need == null or need!!["need"] == null) { throw IOException("the server did not say what it needs: ${need?.get("failed") ?: need}") }
+  if (need?.get("failed") != null) { throw IOException("the server refused: ${need!!["failed"]}") }
+  if (need == null or need!!["need"] == null) { throw IOException("the server did not say what it needs: $need") }
   var filesSent = 0
   var bytesSent = 0
   for (h in need!!["need"] as List<any?>) {
@@ -892,15 +898,21 @@ fun remoteRun(server : RemoteServer, keys : Keys, files : List<RunFile>, argumen
 // (where it built), how many files and bytes went there, and how long it took there.
 data BuildResult(val exitCode : int, val filesSent : int, val bytesSent : int, val seconds : float, val report : string)
 
+// Where the ff of a build goes, its ww going to `out`: beside it, by the same name with ff for ww.
+fun besideBuilt(out : FilePath) : FilePath =>
+  FilePath(out.absolute.parent!!, out.name.startsWith("ww") ? "ff" + out.name.drop(2) : "ff-" + out.name)
+
 // Builds the checkout's `files` (buildFiles) on `server`, sending only those it has not got; its
 // ww.exe written to `out`, whole (moved into place) and only where the build went well. Each line
 // of the build given to `heard` ({"live": line}, {"queued": n}) as it goes; `stop` as remoteRun's.
+// `kind`: which build ("release"; a Linux server's "arm64", "address", "thread"). The ff made with it
+// is written beside `out` (besideBuilt), where the server sends one.
 fun remoteBuild(server : RemoteServer, keys : Keys, files : List<RunFile>, out : FilePath, heard : (view Map<string, any?>) -> unit,
-                stop : () -> bool = { -> false }) : BuildResult throws IOException {
+                stop : () -> bool = { -> false }, kind : string = "release") : BuildResult throws IOException {
   val tls = connectTo(server, keys)
   val wire = Wire(tls)
   try {
-    val sent = offerFiles(wire, files, {"build": null}, "build")
+    val sent = offerFiles(wire, files, {"build": null, "kind": kind, "also": ["ff"]}, "build")
     val stopping = Atomic(false)
     thread(daemon = true) {
       while (!stopping.get()) {
@@ -935,14 +947,15 @@ fun remoteBuild(server : RemoteServer, keys : Keys, files : List<RunFile>, out :
           // Its bytes, a piece at a time, checked against its hash, then moved into place.
           val hash = m!!["built"] as string
           val size = m!!["size"] as int
-          val part = FilePath(out.absolute.parent!!, out.name + ".part")
+          val to = m!!["name"] == "ff" ? besideBuilt(out) : out
+          val part = FilePath(to.absolute.parent!!, to.name + ".part")
           val sum = Sha256()
           RandomAccessFile(part, "rw").use { w ->
             w.setSize(0)
             var got = 0
             while (got < size) {
               val piece = wire.receive()
-              if (piece == null) { throw IOException("the connection ended within the ww.exe built") }
+              if (piece == null) { throw IOException("the connection ended within the ${to.name} built") }
               w.writeAt(got, piece!!)
               sum.update(piece!!)
               got += piece!!.size
@@ -950,9 +963,10 @@ fun remoteBuild(server : RemoteServer, keys : Keys, files : List<RunFile>, out :
           }
           if (sum.digest().toHex() != hash) {
             part.deleteIfExists()
-            throw IOException("the ww.exe built came with bytes that are not its hash")
+            throw IOException("the ${to.name} built came with bytes that are not its hash")
           }
-          part.moveTo(out, overwrite = true)
+          if (FilePath.separator == "/") { part.setPermissions(0o755) }
+          part.moveTo(to, overwrite = true)
           continue
         }
         heard(m!!)

@@ -1,0 +1,80 @@
+// Builds on a Linux test server (run.ww --build --remote <a Linux one>; the user, 2026-12-25: "yes, build it into the
+// hub"), both on this computer: a small checkout built there with Clang, its ww and ff brought back and run; built
+// again nothing travels; with the address sanitizer in a folder of its own; a kind it does not make refused, saying so;
+// a build it lacks the programs for says which. Windows' are remote_build.ww's.
+// linux only: Windows' builds are remote_build.ww's
+// needs folder: /usr/lib/clang
+// from source only: it starts tests/runner/server.ww, next to this file
+import "runner/remote".*
+
+val ww = Process.currentCommand()[0]
+val tests = FilePath(Process.currentCommand()[1]).absolute.parent!!
+val dir = FilePath.createTempDirectory("ww-build")
+
+// The server, its state in a folder of its own, on ports any.
+val server = Process([ww, FilePath(tests, "runner/server.ww").text, "--state", FilePath(dir, "server").text, "--port", "0", "--pair-port", "0", "--console", "--local",
+                      "--heartbeat", "1"],
+                     directory = dir, limits = ProcessLimits(processes = 256))   // ended with this test, however it ends
+fun after(line : string, mark : string, until : string) : string {
+  val from = line.indexOf(mark) + mark.size
+  val to = line.indexOf(until, from)
+  return line[from..<(to < 0 ? line.size : to)]
+}
+var port = 0
+var pairPort = 0
+var code = ""
+while (code == "") {
+  val line = server.output.readLine()
+  if (line == null) { break }
+  if (line!!.contains("listening on port ")) { port = after(line!!, "listening on port ", " ").toInt() }
+  if (line!!.contains("pairing code: ")) {
+    code = after(line!!, "pairing code: ", " ")
+    pairPort = after(line!!, "(on port ", ",").toInt()
+  }
+}
+thread(daemon = true) {
+  while (server.output.readLine() != null) { }
+}
+if (code == "") { println(server.error.readText()) }
+val clientState = FilePath(dir, "client")
+val keys = Keys(FilePath(clientState, "key"), "ww test runner")
+pair(code, "127.0.0.1", pairPort, port, "here", keys, clientState)
+val there = pairedServers(clientState)["here"]!!
+
+val repo = FilePath(dir, "repo")
+FilePath(repo, "src").mkdir()
+FilePath(repo, "CMakeLists.txt").writeText("cmake_minimum_required(VERSION 3.20)\nproject(Tiny CXX)\nadd_executable(ww src/main.cpp)\nadd_executable(ff src/main.cpp)\n")
+FilePath(repo, "src/main.cpp").writeText("#include <cstdio>\n#if defined(__has_feature)\n#if __has_feature(address_sanitizer)\n#define KIND \"with address\"\n#endif\n#endif\n" +
+  "#ifndef KIND\n#define KIND \"plain\"\n#endif\nint main() { std::puts(KIND); return 0; }\n")
+
+val got = FilePath(dir, "got")
+got.mkdir()
+val heard : List<string> = []
+fun buildOf(out : string, kind : string) : BuildResult {
+  heard.clear()
+  return remoteBuild(there, keys, buildFiles(repo), FilePath(got, out), { m -> if (m["live"] != null) { heard.add(m["live"] as string) } }, kind = kind)
+}
+fun runOf(name : string) : string => Process.run([FilePath(got, name).text]).output.trim()
+
+val first = buildOf("ww", "release")
+if (first.exitCode != 0) { println(heard.join("\n")) }
+println(first.exitCode, first.filesSent, runOf("ww"), runOf("ff"))            // expect: 0 2 plain plain
+println(heard[0].contains("clang version"), heard[0].endsWith("of 2 files, 2 changed and 0 taken away"))   // expect: true true
+val second = buildOf("ww", "release")
+println(second.exitCode, second.filesSent, heard.any { it.contains("no work to do") })   // expect: 0 0 true
+val checked = buildOf("ww-address", "address")
+println(checked.exitCode, checked.filesSent, runOf("ww-address"), runOf("ff-address"), runOf("ww"))   // expect: 0 0 with address with address plain
+
+// A build that fails says why, and brings nothing back.
+FilePath(repo, "src/main.cpp").writeText("int main() { return nope; }\n")
+println(buildOf("ww-broken", "release").exitCode != 0, heard.any { it.contains("nope") }, FilePath(got, "ww-broken").exists())   // expect: true true false
+
+try {
+  buildOf("ww-other", "windows")
+} catch (e : IOException) {
+  println(e.message)   // expect: the server refused: no build of the kind 'windows' is made here: release, arm64, address, thread
+}
+
+server.kill()
+server.waitFor()
+dir.deleteRecursively()

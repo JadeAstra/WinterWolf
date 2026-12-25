@@ -1359,11 +1359,47 @@ fun buildScript(t : Toolchain, src : FilePath, out : FilePath) : string {
     "cmake --build \"${out.text}\" || exit /b 93\r\n"
 }
 
+// What a build can be ({"kind": ...}, run.ww --build-kind): the release; on Linux too one for ARM64 (built with
+// the ARM64 libraries, its standard library attached under QEMU) and those with a sanitizer. Each kind has its
+// build folder of its own, so that one is not made anew for another.
+val buildKinds = onWindows ? ["release"] : ["release", "arm64", "address", "thread"]
+
+// Linux's: Clang, with CMake and Ninja; or what is missing for `kind`, and how it is had.
+fun linuxToolchain(kind : string) : Toolchain | string {
+  fun has(program : string) : bool => (Program.environment["PATH"] ?: "").split(":").any { it != "" and FilePath(it, program).exists() }
+  val wanted = {"cmake": "cmake", "ninja": "ninja-build", "clang++": "clang"}
+  if (kind == "arm64") {
+    wanted["aarch64-linux-gnu-g++"] = "g++-aarch64-linux-gnu"
+    wanted["qemu-aarch64"] = "qemu-user"
+  }
+  val missing = wanted.keys.filter { !has(it) }
+  if (missing.isNotEmpty()) {
+    return "not here, and needed for this build: ${missing.join(", ")} (Ubuntu: sudo apt install ${missing.map { wanted[it]!! }.join(" ")})"
+  }
+  val clang = Process.run(["clang++", "--version"]).output.lines().firstOrNull() ?: "clang++"
+  return Toolchain("/usr", "", clang.trim())
+}
+
+// Linux's script (steps.sh): the release's build, or another kind's.
+fun linuxScript(kind : string, src : FilePath, out : FilePath) : string {
+  val with = when (kind) {
+    "arm64" -> "'-DCMAKE_TOOLCHAIN_FILE=${src.text}/cmake/aarch64-linux.cmake'"
+    "address", "thread" -> "-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ '-DCMAKE_CXX_FLAGS=-fsanitize=$kind -gline-tables-only'"
+    else -> "-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++"
+  }
+  return "exec 2>&1\n" +
+    (kind == "arm64" ? "export QEMU_LD_PREFIX=/usr/aarch64-linux-gnu\n" : "") +
+    "[ -f '${out.text}/CMakeCache.txt' ] || cmake -S '${src.text}' -B '${out.text}' -G Ninja -DCMAKE_BUILD_TYPE=Release $with -DWW_ATTACH_PRELUDE=ON || exit 92\n" +
+    "cmake -S '${src.text}' -B '${out.text}' -DWW_BUILD_JOBS=0 >/dev/null || exit 92\n" +
+    "cmake --build '${out.text}' || exit 93\n"
+}
+
 // A build of the checkout sent ({"build": its files, as a run's}): its files that changed since the
 // client's last build written into its src (given the time now, so that Ninja makes them again,
 // whatever time the store's copy has), those it no longer has taken away; then built, each line
 // of the build sent as {"live": line}; then the ww.exe made sent back ({"built": hash, "size": n},
-// then its bytes) and kept in the store, so that a run of it sends nothing; then {"done": true,
+// then its bytes) and kept in the store, so that a run of it sends nothing, and after it each program
+// asked for by name ({"also": ["ff"]}) that the build made ({"built": ..., "name": "ff"}); then {"done": true,
 // "exit": code}. A build with another toolchain than the last starts its folder afresh.
 suspend fun build(wire : Wire, who : string, asked : view Map<string, any?>) throws IOException | ExecutionException | TimeoutException {
   val entries = asked["build"] as List<any?>
@@ -1374,11 +1410,13 @@ suspend fun build(wire : Wire, who : string, asked : view Map<string, any?>) thr
       return
     }
   }
-  if (!onWindows) {
-    wire.sendJson({"failed": "this server makes no builds: it builds on Windows only"})
+  val kind = (asked["kind"] as? string) ?: "release"
+  if (kind !in buildKinds) {
+    wire.sendJson({"failed": "no build of the kind '$kind' is made here: ${buildKinds.join(", ")}"})
     return
   }
-  val found = toolchain()
+  val also = ((asked["also"] as? List<any?>) ?: []).map { it as string }.filter { it == "ff" }
+  val found : any = onWindows ? toolchain() : linuxToolchain(kind)
   if (found is string) {
     wire.sendJson({"failed": found as string})
     return
@@ -1386,7 +1424,7 @@ suspend fun build(wire : Wire, who : string, asked : view Map<string, any?>) thr
   val tools = found as Toolchain
   val home = FilePath(builds, folderName(who))
   val src = FilePath(home, "src")
-  val out = FilePath(home, "out")
+  val out = FilePath(home, kind == "release" ? "out" : "out-$kind")
   val listed = FilePath(home, "files.json")
   val had : Map<string, string> = {:}
   if (listed.exists()) {
@@ -1397,9 +1435,9 @@ suspend fun build(wire : Wire, who : string, asked : view Map<string, any?>) thr
   // What the src has already is not asked for, whatever the store has let go of.
   val inSrc = had.values.toSet()
   val missing = takeFiles(wire, entries) { h -> h in inSrc or FilePath(store, h).exists() }
-  say("$who: a build of ${entries.size} files, $missing new")
+  say("$who: a build${kind == "release" ? "" : " ($kind)"} of ${entries.size} files, $missing new")
   onStatus?.invoke("Building for $who")
-  val record = startRecord(who, ["--build"], entries.size, missing)
+  val record = startRecord(who, kind == "release" ? ["--build"] : ["--build", kind], entries.size, missing)
 
   waitForTurn(wire, record)
   // The beats ended under their lock: none comes after, between the pieces of the ww.exe sent.
@@ -1451,7 +1489,7 @@ suspend fun build(wire : Wire, who : string, asked : view Map<string, any?>) thr
     }
     listed.writeText(Json.write(now))
     // Another toolchain than the last build's: its folder afresh.
-    val madeWith = FilePath(home, "toolchain.txt")
+    val madeWith = FilePath(home, kind == "release" ? "toolchain.txt" : "toolchain-$kind.txt")
     val toolsText = "${tools.root} ${tools.msvc} ${tools.clang}"
     if (madeWith.exists() and madeWith.readText() != toolsText) {
       say("$who: another toolchain than the last build's, its folder started afresh")
@@ -1463,9 +1501,13 @@ suspend fun build(wire : Wire, who : string, asked : view Map<string, any?>) thr
     // "build.bat 2>&1" given as one word as a program's name. Named .\build.bat when started: where
     // NoDefaultCurrentDirectoryInExePath is set (Claude Code sets it), cmd does not look for a bare
     // name in its folder.
-    FilePath(home, "steps.bat").writeText(buildScript(tools, src.absolute, out.absolute))
-    FilePath(home, "build.bat").writeText("@echo off\r\ncall \"%~dp0steps.bat\" 2>&1\r\nexit /b %errorlevel%\r\n")
-    wire.sendJson({"live": "building with ${tools.clang}, MSVC ${tools.msvc} (${tools.root}): of ${entries.size} files, $changed changed and $removed taken away"})
+    if (onWindows) {
+      FilePath(home, "steps.bat").writeText(buildScript(tools, src.absolute, out.absolute))
+      FilePath(home, "build.bat").writeText("@echo off\r\ncall \"%~dp0steps.bat\" 2>&1\r\nexit /b %errorlevel%\r\n")
+    } else {
+      FilePath(home, "steps.sh").writeText(linuxScript(kind, src.absolute, out.absolute))
+    }
+    wire.sendJson({"live": "building with ${tools.clang}${onWindows ? ", MSVC ${tools.msvc} (${tools.root})" : kind == "release" ? "" : ", $kind"}: of ${entries.size} files, $changed changed and $removed taken away"})
 
     val environment : Map<string, string?> = {:}
     for (k in Program.environment.names) {
@@ -1476,7 +1518,7 @@ suspend fun build(wire : Wire, who : string, asked : view Map<string, any?>) thr
     temporary.mkdir()
     for (k in ["TMP", "TEMP"]) { environment[k] = temporary.absolute.text }
     val start = clock()
-    val process = Process(["cmd.exe", "/d", "/c", ".\\build.bat"], directory = home, environment = environment,
+    val process = Process(onWindows ? ["cmd.exe", "/d", "/c", ".\\build.bat"] : ["sh", "steps.sh"], directory = home, environment = environment,
                           input = Stream.discard, limits = ProcessLimits(processes = 2000))
     val stopped = Atomic(false)
     thread(daemon = true) {
@@ -1515,26 +1557,31 @@ suspend fun build(wire : Wire, who : string, asked : view Map<string, any?>) thr
     record.set("stopped", wasStopped)
     record.keep("report.txt", log.toString())
     onStatus?.invoke("Last build, for $who: exit code $code, ${Instant.now().toString()[11..<16]} UTC")
-    val made = FilePath(out, "ww.exe")
+    val ending = onWindows ? ".exe" : ""
+    val made = FilePath(out, "ww$ending")
     if (code == 0 and !wasStopped) {
       if (!made.exists()) {
         stopBeating()
         wire.sendJson({"done": true, "exit": 94, "seconds": seconds, "report": "the build ended well, and made no ${made.text}"})
         return
       }
-      // Kept in the store first, under its hash, so that a run of it sends nothing.
-      val data = made.readBytes()
-      val hash = Sha256.hash(data).toHex()
-      val part = FilePath(store, "$hash.part")
-      part.writeBytes(data)
-      part.moveTo(FilePath(store, hash), overwrite = true)
       stopBeating()
-      wire.sendJson({"built": hash, "size": data.size})
-      var at = 0
-      while (at < data.size) {
-        val n = Math.min(filePiece, data.size - at)
-        wire.send(data[at..<at + n])
-        at += n
+      for (name in ["ww"] + also) {
+        val program = FilePath(out, name + ending)
+        if (!program.exists()) { continue }   // (an older checkout makes no ff)
+        // Kept in the store first, under its hash, so that a run of it sends nothing.
+        val data = program.readBytes()
+        val hash = Sha256.hash(data).toHex()
+        val part = FilePath(store, "$hash.part")
+        part.writeBytes(data)
+        part.moveTo(FilePath(store, hash), overwrite = true)
+        wire.sendJson({"built": hash, "size": data.size, "name": name})
+        var at = 0
+        while (at < data.size) {
+          val n = Math.min(filePiece, data.size - at)
+          wire.send(data[at..<at + n])
+          at += n
+        }
       }
     }
     stopBeating()
