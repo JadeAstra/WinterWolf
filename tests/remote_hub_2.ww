@@ -36,8 +36,12 @@ val environment : Map<string, string?> = {"LOCALAPPDATA": dir.text, "WW_TEST_HUB
 for (k in Program.environment.names) {
   if (k.upper().startsWith("WW_") and k !in environment.keys) { environment[k] = null }
 }
+// Under GC stress the server takes the run's 13 files, ww.exe one of them, in a minute alone and in five
+// beside others (2026-12-24, the AMD computer, one core busy all the while).
+val stressed = Program.environment["WW_GC_STRESS"] != null
+val patience = stressed ? 900.seconds : 180.seconds
 fun run(arguments : List<string>) : ProcessResult =>
-  Process.run([ww, runner] + arguments, directory = dir, environment = environment, timeout = 180.seconds)
+  Process.run([ww, runner] + arguments, directory = dir, environment = environment, timeout = patience)
 fun start(arguments : List<string>) : Process =>
   Process([ww, runner] + arguments, directory = dir, environment = environment, limits = ProcessLimits(processes = 64))
 fun status() : string => run(["--hub"]).output
@@ -80,12 +84,12 @@ println(run(["--pair", code, "--address", "127.0.0.1:$serverPort", "--pair-port"
 val spareFree = waitFor { status().contains("test servers free: spare") }
 println(spareFree)   // expect: true
 if (!spareFree) { println(status(), FilePath(dir, "WinterWolf/test-hub/hub.log").readText()) }   // why, where it was not
-// It holds this computer until the test lets it go (at most 90 s): a time of its own raced the runs
+// It holds this computer until the test lets it go (at most 90 s, 1,000 under GC stress): a time of its own raced the runs
 // below, and under a suite's load on intel it had ended before the run that was to wait behind it began.
 val release = FilePath(dir, "release")
 val releaseText = release.absolute.text.replace("\\", "/")
-FilePath(repo, "tests/slower.ww").writeText("val until = clock() + 90.0\nwhile (clock() < until and !FilePath(\"$releaseText\").exists()) { Thread.sleep(50.milliseconds) }\nprintln(\"slower\")   ${expects}slower\n")
-val busyHere = start(["--console", "--only", "slower.ww", "--ways", "script"])
+FilePath(repo, "tests/slower.ww").writeText("val until = clock() + ${stressed ? 1000.0 : 90.0}\nwhile (clock() < until and !FilePath(\"$releaseText\").exists()) { Thread.sleep(50.milliseconds) }\nprintln(\"slower\")   ${expects}slower\n")
+val busyHere = start(["--console", "--only", "slower.ww", "--ways", "script"] + (stressed ? ["--time-limit", "1100"] : []))
 println(waitFor { status().contains("this computer: run 1") })   // expect: true
 val moved = run(["--console", "--only", "hello.ww", "--ways", "script"])
 println(moved.exitCode, moved.output.trim().lines().last(), moved.error.contains("the run goes to spare"))   // expect: 0 1 passed, 0 failed true
