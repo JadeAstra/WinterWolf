@@ -10,7 +10,10 @@ DIR="$HOME/pebble"
 mkdir -p "$DIR/dl"
 cd "$DIR/dl"
 if [ ! -f pebble-linux-amd64.tar.gz ]; then
-  curl -sSfL -o pebble-linux-amd64.tar.gz "https://github.com/letsencrypt/pebble/releases/download/$VERSION/pebble-linux-amd64.tar.gz"
+  FROM="https://github.com/letsencrypt/pebble/releases/download/$VERSION/pebble-linux-amd64.tar.gz"
+  # (A new Ubuntu has wget and no curl.)
+  if command -v curl >/dev/null; then curl -sSfL -o pebble-linux-amd64.tar.gz "$FROM"
+  else wget -q -O pebble-linux-amd64.tar.gz "$FROM" || { echo "could not download $FROM"; rm -f pebble-linux-amd64.tar.gz; exit 1; }; fi
 fi
 echo "$SHA256  pebble-linux-amd64.tar.gz" | sha256sum -c - >/dev/null || { echo "the archive's SHA-256 is not $VERSION's: removed"; rm -f pebble-linux-amd64.tar.gz; exit 1; }
 tar -xzf pebble-linux-amd64.tar.gz -C "$DIR"
