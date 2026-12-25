@@ -5597,6 +5597,29 @@ struct Region {
                     static const bool bytesReadersVm = std::getenv("WW_BYTES_READERS_VM") != nullptr;
                     const bool onBytes = !onText && !onList && !bytesReadersVm && seenThere != nullptr && seenThere->isObjType(ObjType::Bytes) &&
                                          native::bytesReader(called);
+                    // (Or a whole-number writer of theirs with its two arguments, 0.10.00014: written in place, wrbw. What it gives is the bytes.
+                    // WW_BYTES_WRITERS_VM=1: the VM's call, as before.)
+                    static const bool bytesWritersVm = std::getenv("WW_BYTES_WRITERS_VM") != nullptr;
+                    const int writes = !onText && !onList && !bytesWritersVm && seenThere != nullptr && seenThere->isObjType(ObjType::Bytes) ? native::bytesWriter(called) : 0;
+                    if (writes != 0 && argc == 2 && (flags & 3) == 0 && (rk.bits == kEntry || inMemory(rk)) && receiver < 256 && a < 256 && native::builtinMethodNamed(native::kBuiltinBytes, called) &&
+                        !(static_cast<size_t>(c.i) + 1 < ins.size() && ins[static_cast<size_t>(c.i) + 1].op == Op::TagCollection)) {
+                        const Reg index = c.read(u8(x, 6), CI, true);
+                        const Reg value = c.read(u8(x, 7), CI, true);
+                        LOp& l = c.op("wrbw", {value, index}, {value, index});
+                        l.slot = receiver;
+                        l.ki = writes;
+                        c.leaves(l);
+                        if (a != receiver) {
+                            c.writeMemoryLater(a);
+                            LOp& given = c.op("copyslot");
+                            given.slot = a;
+                            given.slot2 = receiver;
+                            c.write(a, K{kMem});
+                        }
+                        s.top = u8(x, 2);
+                        c.fall(s);
+                        return;
+                    }
                     if ((onText || onList || onBytes || shortens) && (rk.bits == kEntry || inMemory(rk)) && receiver < 256 && a < 256 &&
                         native::builtinMethodNamed(onText ? native::kBuiltinString : onList || shortens ? native::kBuiltinList : native::kBuiltinBytes, called)) {
                         const size_t next = static_cast<size_t>(c.i) + 1;

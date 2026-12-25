@@ -1293,6 +1293,35 @@ INLINE bool bytesWhole(const Slot& s, int64_t index, int64_t how, int64_t& out) 
     }
 #define RDBW_A(a, ...) I_B(RDBW_B, a)
 I_A(RDBW_A, x)
+// One of Bytes' whole-number writers in place (0.10.00014, GIF's strings eight bytes at a time): the ww_ki & 15 bytes (2, 4 or 8) at ic = ia,
+// least significant first, a signed number's where ww_ki & 16, as the VM's writeNumber writes them. Anything but bytes of its core's own, a
+// position they do not hold so many bytes at, or a number that does not fit: the VM's call.
+INLINE bool bytesPut(const Slot& s, int64_t index, int64_t how, int64_t v, Frame base) {
+    if (s.kind != kKindObj || s.p[kObjType] != kTypeBytes || s.p[kObjCore] != ctxCore(base)) return false;
+    uint8_t* const first = word<uint8_t*>(s.p + kBytesData);
+    const int64_t size = word<const uint8_t*>(s.p + kBytesData + 8) - first;
+    const int64_t width = how & 15;
+    if (index < 0 || index > size - width) return false;
+    uint8_t* const at = first + index;
+    const bool sign = (how & 16) != 0;
+    if (width == 2) {
+        if (sign ? v != static_cast<int16_t>(v) : v != static_cast<uint16_t>(v)) return false;
+        std::memcpy(at, &v, 2);
+    } else if (width == 4) {
+        if (sign ? v != static_cast<int32_t>(v) : v != static_cast<int64_t>(static_cast<uint32_t>(v))) return false;
+        std::memcpy(at, &v, 4);
+    } else if (width == 8) {
+        std::memcpy(at, &v, 8);
+    } else return false;
+    return true;
+}
+#define WRBW_B(c, a)                                                            \
+    STENCIL(wrbw_##a##_##c) {                                                   \
+        if (!bytesPut((*slotAt(base)), i##c, ww_ki, i##a, base)) EXIT;          \
+        NEXT;                                                                   \
+    }
+#define WRBW_A(a, ...) I_B(WRBW_B, a)
+I_A(WRBW_A, x)
 #define IDXWK(a, ...)                                                           \
     STENCIL(idxwk_##a) {                                                        \
         int64_t v;                                                              \
@@ -1670,6 +1699,19 @@ I_A(PACKB_A, x)
         NEXT;                                                                   \
     }
 I_A(MKSM, x)
+// Its two halves (0.10.00014): whether slot ww_slot holds the class ww_ki, and a value kept in itself put in a slot, which never leaves.
+STENCIL(chkcl) {
+    const Slot& f = (*slotAt(base));
+    if (f.kind != kKindObj || reinterpret_cast<int64_t>(f.p) != ww_ki) EXIT;
+    NEXT;
+}
+#define PUTSM(a, ...)                                                           \
+    STENCIL(putsm_##a) {                                                        \
+        const uint64_t what = static_cast<uint64_t>(ww_slot2);                  \
+        putValue(&base[what & 0xFFFFFFFF], kKindSmall | (what >> 32) << 32, static_cast<uint64_t>(i##a)); \
+        NEXT;                                                                   \
+    }
+I_A(PUTSM, x)
 // Making a value of a value type in a box (2026-11-15: `Rect(x, y, w, h)`, its fields ints,
 // floats or bytes, made from its header alone): where slot ww_slot holds the class ww_ki (what is
 // called), the box made by the VM (ctx->shared->makeBox, its bytes zero; null where a collection is due,
@@ -4548,6 +4590,27 @@ I_A(SETITEM, x)
         NEXT;                                                                   \
     }
 I_A(HIDXSM, x)
+// A small value in a register (0.10.00014, ssa_clean.cpp's keepSmall): ia = the ww_slot2 bytes of item ic of a list looked at once, its items
+// ww_ki bytes wide (hldsm); that item = the bytes of ia (hstsm).
+#define HLDSM_B(c, a)                                                           \
+    STENCIL(hldsm_##a##_##c) {                                                  \
+        const uint64_t* h = heldList(base);                                     \
+        if (static_cast<uint64_t>(i##c) >= h[1]) EXIT;                          \
+        const uint8_t* from = reinterpret_cast<const uint8_t*>(h[0]) + i##c * ww_ki; \
+        uint64_t bits = 0;                                                      \
+        for (uint32_t k = 0; k < static_cast<uint32_t>(ww_slot2); k++) bits |= static_cast<uint64_t>(from[k]) << (8 * k); \
+        i##a = static_cast<int64_t>(bits);                                      \
+        NEXT;                                                                   \
+    }                                                                           \
+    STENCIL(hstsm_##a##_##c) {                                                  \
+        const uint64_t* h = heldList(base);                                     \
+        if (static_cast<uint64_t>(i##c) >= h[2]) EXIT;                          \
+        uint8_t* to = reinterpret_cast<uint8_t*>(h[0]) + i##c * ww_ki;          \
+        for (uint32_t k = 0; k < static_cast<uint32_t>(ww_slot2); k++) to[k] = static_cast<uint8_t>(static_cast<uint64_t>(i##a) >> (8 * k)); \
+        NEXT;                                                                   \
+    }
+#define HLDSM_A(a, ...) I_B(HLDSM_B, a)
+I_A(HLDSM_A, x)
 // ia (or fa) = a field of the value in slot ww_slot, as valp: a Small value of the type numbered
 // (ww_slot2 >> 32), or a Ref, none deep, to an item of the list looked at once as k (ww_ki);
 // the field (ww_slot2 & 0xFFFF) bytes into an item ((ww_slot2 >> 16) & 0xFFFF) bytes wide.

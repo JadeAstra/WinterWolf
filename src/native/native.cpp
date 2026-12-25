@@ -775,7 +775,7 @@ void wideCell(int k, uint64_t (&cell)[2]) {
 }
 
 void* stepRegion(Assembler& a, const std::string& name, Assembler::Make make, int64_t ki, int64_t ret, int64_t slot, size_t* bytes, double kf = 0,
-                 int64_t slot2 = kStepSlot2, uint64_t seen = 0) {
+                 int64_t slot2 = kStepSlot2, uint64_t seen = 0, bool sure = false) {
     using M = Assembler::Make;
     a.contextSlot = kStepContextSlot;
     const int jumped = a.label(), left = a.label();
@@ -797,6 +797,8 @@ void* stepRegion(Assembler& a, const std::string& name, Assembler::Make make, in
     s.slot = slot;
     s.slot2 = slot2;
     s.seen = seen;
+    s.sure = sure;
+    s.proven = sure && (name.rfind("divik", 0) == 0 || name.rfind("modik", 0) == 0 || name.rfind("hidxp", 0) == 0 || name.rfind("hldsm", 0) == 0 || name.rfind("hstsm", 0) == 0 || name.rfind("hplacei", 0) == 0);  // (a number from 0 to 2^31 - 1)
     s.jump = jumped;
     s.exit = left;
     s.ret = ret;
@@ -812,7 +814,7 @@ void* stepRegion(Assembler& a, const std::string& name, Assembler::Make make, in
 // counting step counts in.
 struct StepOutcome {
     int64_t gave = 0;
-    std::vector<std::pair<uint8_t, uint64_t>> slots;
+    std::vector<std::pair<uint64_t, uint64_t>> slots;
     uint64_t homes[kRegionHomes][2] = {};
     uint64_t words[2] = {};
     uint8_t held[64] = {};
@@ -825,6 +827,8 @@ struct StepOutcome {
 // heldItems, set afresh for each run.
 alignas(16) uint8_t heldItems[64] = {};
 int heldShape = 0;
+// (The list looked at, where a step reads its fourth word as one: hsetsm, hplacei. Null: the shape's mark.)
+const void* heldObject = nullptr;
 // Objects the check's steps read and change, set afresh for each run: a list of eight floats, one
 // of eight ints, one of eight ints that may be null, a list kept as values, eight bytes, and
 // iterators over the first two.
@@ -970,6 +974,7 @@ void lookedAt(RegionContext& c) {
                                           {0, 0, (layout::kHeldNarrow + layout::kNarrowFloat32) | 0x80 | 8 << 8}};
     const uint64_t* const shape = shapes[heldShape % 9];
     h[1] = shape[0], h[2] = shape[1], h[3] = shape[2];
+    if (heldObject != nullptr) h[1] = 8, h[2] = heldShape % 3 == 0 ? 4 : 8, h[3] = reinterpret_cast<uint64_t>(heldObject);
     uint64_t* const singles = c.lists + kRegionLists * 4 + 4 * 2;
     singles[0] = singles[1] = heldShape % 9 == 8 || heldShape % 9 == 6 ? 8 : 0;
     singles[2] = singles[3] = heldShape % 9 == 8 || heldShape % 9 == 6 ? 5 : 0;
@@ -1003,6 +1008,13 @@ const void* const* checkUpvalues() {
 
 // The field a look through one held reads (lookwh, lookfh: as the step's slot is), and the one a look holds (lookp).
 constexpr int64_t kStepField = 5, kStepField2 = 6;
+// A slot's first word: whole for a value kept in itself and a Ref (the type's number, the item's index), the kind alone for the rest.
+uint64_t headOf(const Value& v) {
+    uint64_t head;
+    std::memcpy(&head, &v, 8);
+    const uint64_t kind = head & 0xFF;
+    return kind == layout::kKindSmall || kind == layout::kKindRef ? head : kind;
+}
 StepOutcome runStep(void* code, const std::vector<Value>& frame, uint64_t* words, bool flag) {
     std::vector<Value> slots = frame;
     RegionContext& c = contextAt(slots.data(), kStepContextSlot);
@@ -1038,7 +1050,7 @@ StepOutcome runStep(void* code, const std::vector<Value>& frame, uint64_t* words
     StepOutcome out;
     out.gave = runRegion(code, slots.data());
     stepFlag = 0;
-    for (int64_t s = 0; s < kStepSlots; s++) out.slots.emplace_back(static_cast<uint8_t>(slots[static_cast<size_t>(s)].kind), static_cast<uint64_t>(slots[static_cast<size_t>(s)].as.i));
+    for (int64_t s = 0; s < kStepSlots; s++) out.slots.emplace_back(headOf(slots[static_cast<size_t>(s)]), static_cast<uint64_t>(slots[static_cast<size_t>(s)].as.i));
     std::memcpy(out.homes, contextAt(slots.data(), kStepContextSlot).homes, sizeof out.homes);
     std::memcpy(out.lists, contextAt(slots.data(), kStepContextSlot).lists, sizeof out.lists);
     for (int k = 0; k < kRegionFields; k++) {
@@ -1068,7 +1080,7 @@ std::string checkEmittedSteps(size_t* compared) {
     static const int64_t constants[] = {0, 1, -1, 5, 127, 128, -129, 0x7FFFFFFF, -0x80000000ll, 0x80000000ll, 0x100000000ll, INT64_MAX, INT64_MIN, 1000};
     static const int64_t divisors[] = {3, -5, 1, 7, 0x100000000ll, INT64_MIN, 2, 4, 6, 8, 9, 10, 24, 52, 60, 641, 1000, 4096, 1000000007, 0x7FFFFFFF, 0x80000000ll, int64_t{1} << 62, 0x7FFFFFFFFFFFFFFFll, -8};
     static const int64_t shifts[] = {0, 1, 31, 32, 63};
-    static const double floatKs[] = {2.5, -0.0, 1e300, std::numeric_limits<double>::quiet_NaN(), 9.2e18, -0.5, 4.0, 0.0};
+    static const double floatKs[] = {2.5, -0.0, 1e300, std::numeric_limits<double>::quiet_NaN(), 9.2e18, -0.5, 4.0, 0.0, 2.0, -8.0, 0x1p700};
     static const double floatEdges[] = {std::numeric_limits<double>::quiet_NaN(), -0.0, 0.0, std::numeric_limits<double>::infinity(),
                                         -std::numeric_limits<double>::infinity(), 9.2e18, -9.2e18, 9.3e18, 2.5, -2.5, 0.49999999999999994,
                                         -1.5, 1e-310, 3.0, -3.7, 1e18, 4.0, -0.5, 0.5, 9.199999999999999e18, -9223372036854775808.0, 9223372036854774784.0};
@@ -1103,19 +1115,26 @@ std::string checkEmittedSteps(size_t* compared) {
             for (const char* k : withK) usesK = usesK || family == k;
             const bool divides = family == "divi" || family == "modi";
             const bool counts = family == "count" || family == "loopbackc" || family == "loopbackn";
+            const bool smallItems = family == "hidxsm" || family == "hsetsm" || family == "mksm" || family == "hplacei" || family == "hldsm" || family == "hstsm" || family == "putsm" || family == "chkcl";
+            // The items' width and the value's bytes (three bytes: by the C++).
+            const bool inItem = family == "hldsm" || family == "hstsm";  // (of no size but those a register is moved by: ssa_clean.cpp asks)
+            static const int64_t smallKinds[6][2] = {{4, 4}, {8, 8}, {1, 1}, {2, 2}, {3, 3}, {6, 4}};
             std::vector<int64_t> ks{0};
             if (family == "getuv") ks = {0, 1, 2, 3};  // (checkUpvalues' four)
-            else if (family == "rdbw") ks = {2, 4, 8, 2 | 16, 4 | 16};  // (each reader: its width, and signed)
+            else if (family == "rdbw" || family == "wrbw") ks = {2, 4, 8, 2 | 16, 4 | 16};  // (each reader: its width, and signed)
             else if (family == "divik" || family == "modik") ks.assign(std::begin(divisors), std::end(divisors));
             else if (family == "shlik" || family == "shrik" || family == "ushrik") ks.assign(std::begin(shifts), std::end(shifts));
             else if (family.rfind("home", 0) == 0) ks = {0, 5, 31};
             else if (usesK) ks.assign(std::begin(constants), std::end(constants));
+            else if (family == "modfk") ks = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
             else if (floatK) ks = {0, 1, 2, 3, 4, 5, 6, 7};
             else if (family == "hidxof" || family == "hidxow" || family == "hsetof" || family == "hidxos" || family == "hsetos" || family == "hidxo32" || family == "hseto32" || family == "hsetow" || family == "hchkat") ks = {0, 3, 4, 5, 7, 8, -1, -2, 1 << 20};
             else if (family == "hidxv4" || family == "hidxv2" || family == "hsetv4" || family == "hsetv2" || family == "idxv4" || family == "idxv2" || family == "setv4" || family == "setv2") ks = {0, 3, 4, -1, 1 << 20};
             else if (family == "v4lane" || family == "v2lane") ks = {0, 1, 2, 3};
             else if (family == "hidxwk" || family.rfind("hidxnk", 0) == 0) ks = {0, 3, 7, 8, -1, 0x100000000ll};
             else if (fieldFamily(family) || family.rfind("valp", 0) == 0 || family.rfind("hvalp", 0) == 0 || family.rfind("hidxp", 0) == 0) ks = {0, 1, 2, 3, 4};
+            else if (inItem) ks = {0, 1, 2, 3, 5};
+            else if (smallItems) ks = {0, 1, 2, 3, 4, 5};  // (smallKinds)
             int combos = 1;
             for (int r = 0; r < nRegs; r++) combos *= range(r);
             // Every choice of registers where there are few (x86-64's twelve: 1,728 at most). Where
@@ -1146,6 +1165,7 @@ std::string checkEmittedSteps(size_t* compared) {
                 void* copied;
                 std::unique_ptr<uint64_t[]> words;  // the counting steps': two each way
                 bool alone = false;
+                bool known = false;
             };
             std::vector<Case> made;
             {
@@ -1165,32 +1185,44 @@ std::string checkEmittedSteps(size_t* compared) {
                         const uint64_t seen = seenToo ? cacheWords[static_cast<size_t>(k) % 5] : 0;
                         // (And a list's of ints of eight bytes alone, kIntsAlone: not beside a list of bytes, which `lookints` leaves none.)
                         const bool alone = seenToo && (family == "hidxw" || family == "hidxwk" || family == "hidxow" || family == "hsetwi");
-                        if (seenToo && !alone && !(family == "getpi" || family == "getpf" || family == "getpv" || family == "lookp" || family == "setpi" || family == "setpf" || family == "setpb")) continue;
+                        // (And a value's field, or an item set, of a slot known to hold one kept in itself, Step::sure.)
+                        const bool divided = (family == "divik" || family == "modik") && k >= 1 && k <= INT32_MAX;
+                        const bool inRange = family == "hidxpb" || family == "hidxpi" || family == "hidxpf" || family == "hidxps" || inItem || family == "hplacei";  // (Step::proven)
+                        const bool known = seenToo && (divided || inRange || family == "hsetsm" || family == "valpb" || family == "valph" || family == "valpw" || family == "valpi" || family == "valpf" || family == "valps" || family.rfind("hvalp", 0) == 0);
+                        if (seenToo && !alone && !known && !(family == "getpi" || family == "getpf" || family == "getpv" || family == "lookp" || family == "setpi" || family == "setpf" || family == "setpb")) continue;
                         // homesi and homeli take their cell from ww_slot (the constant here), the counting
                         // steps their words' address from ww_ki.
                         Case c{name, combo, {regs[0], regs[1], regs[2]}, k, nullptr, nullptr, std::make_unique<uint64_t[]>(4)};
                         const bool homes = family.rfind("home", 0) == 0;
                         const double kf = floatKs[static_cast<size_t>(k) % std::size(floatKs)];
-                        const int64_t kiE = counts ? static_cast<int64_t>(reinterpret_cast<intptr_t>(&c.words[0])) : k;
-                        const int64_t kiC = counts ? static_cast<int64_t>(reinterpret_cast<intptr_t>(&c.words[2])) : k;
+                        const int64_t* const kept = smallKinds[static_cast<size_t>(k) % 6];
+                        const int64_t kiSmall = family == "mksm" || family == "chkcl" ? static_cast<int64_t>(reinterpret_cast<intptr_t>(k % 3 == 2 ? static_cast<const void*>(&checkObjects().ints) : fakeObject)) : kept[0];
+                        const int64_t kiE = counts ? static_cast<int64_t>(reinterpret_cast<intptr_t>(&c.words[0])) : smallItems ? kiSmall : known && family.rfind("hvalp", 0) == 0 ? 2 : k;
+                        const int64_t kiC = counts ? static_cast<int64_t>(reinterpret_cast<intptr_t>(&c.words[2])) : smallItems ? kiSmall : known && family.rfind("hvalp", 0) == 0 ? 2 : k;
                         Assembler emitted, copied;
-                        const bool held = family.rfind("hidx", 0) == 0 || family.rfind("hset", 0) == 0 || family.rfind("hgetp", 0) == 0 || family == "hiref" || family == "hsizew" || family == "hchkat";
+                        const bool held = family.rfind("hidx", 0) == 0 || family.rfind("hset", 0) == 0 || family.rfind("hgetp", 0) == 0 || family == "hiref" || family == "hplacei" || inItem || family == "hsizew" || family == "hchkat";
                         const bool heldField = family == "lookwh" || family == "lookfh" || family == "lookfsh" || family == "looknsh";
                         const int64_t slot = homes ? k : held ? 2 : heldField ? kStepField : kStepSlot;
                         const bool field = fieldFamily(family);
                         const int64_t kiField = static_cast<int64_t>(reinterpret_cast<intptr_t>(&cacheWords[static_cast<size_t>(k) % 5]));
-                        const int64_t slot2 = family.rfind("valp", 0) == 0 || family.rfind("hvalp", 0) == 0 ? (int64_t{7} << 32 | (k % 4) * 2)
+                        const int64_t slot2 = known && family.rfind("hvalp", 0) == 0 ? (int64_t{7} << 32 | (k % 2 == 0 ? 4 : 5) << 16 | k % 4)
+                                              : family.rfind("valp", 0) == 0 || family.rfind("hvalp", 0) == 0 ? (int64_t{7} << 32 | (k % 4) * 2)
                                               : family.rfind("hidxp", 0) == 0               ? (int64_t{6} << 32 | (k % 4) * 2)
                                               : family == "lookp" || family == "lookpw"      ? kStepField2
                                               : family == "homecopy"                        ? (k + 7) % kRegionHomes
                                               : family == "hchkat"                          ? 1 + (std::abs(k) + combo) % 6
+                                              : family == "hidxsm"                          ? (int64_t{40 + k} << 32 | kStepSlot2 << 8 | kept[1])
+                                              : family == "hsetsm"                          ? (int64_t{7} << 32 | kept[1] << 24 | kStepSlot)
+                                              : inItem                                      ? kept[1]
+                                              : family == "mksm" || family == "putsm"                            ? (int64_t{40 + k} << 32 | kStepSlot2)
                                               : alone                                       ? kIntsAlone
                                               : family == "hsizew"                          ? 1 + k % 2  // (how many may be read, or changed)
                                                                                              : kStepSlot2;
-                        c.emitted = stepRegion(emitted, name, Assembler::Make::Emitted, field ? kiField : kiE, 7, slot, nullptr, kf, slot2, seen);
+                        c.emitted = stepRegion(emitted, name, Assembler::Make::Emitted, field ? kiField : kiE, 7, slot, nullptr, kf, slot2, seen, known);
                         c.copied = stepRegion(copied, name, Assembler::Make::Called, field ? kiField : kiC, 7, slot, nullptr, kf, slot2);
                         if (c.emitted == nullptr || c.copied == nullptr) return "no code memory";
                         c.alone = alone;
+                        c.known = known;
                         made.push_back(std::move(c));
                     }
                 }
@@ -1218,6 +1250,13 @@ std::string checkEmittedSteps(size_t* compared) {
                         Value& d = frame[static_cast<size_t>(kIntIn + regs[1])];
                         if (d.as.i == 0 || d.as.i == -1) d = Value::integer(7);
                     }
+                    if (c.known && (family.rfind("hidxp", 0) == 0 || family == "hldsm" || family == "hstsm" || family == "hplacei"))  // (an index within the list, to change as to read)
+                        frame[static_cast<size_t>(kIntIn + regs[family == "hplacei" ? 0 : 1])] = Value::integer((input + combo) % 4);
+                    if (c.known && (family == "divik" || family == "modik")) {  // (0 to 2^31 - 1, Step::proven: its ends, and beside the last multiple)
+                        const int64_t last = INT32_MAX / k * k;
+                        const int64_t beside[] = {0, INT32_MAX, k - 1, k, last - 1, last, 65152, 0x55555555 % k + (INT32_MAX / k / 2) * k};
+                        frame[static_cast<size_t>(kIntIn + regs[1])] = Value::integer(beside[static_cast<size_t>(input) % 8]);
+                    }
                     for (int f = 0; f < kFloatRegisterCount; f++)
                         frame[static_cast<size_t>(kFloatIn + f)] =
                             Value::number(input >= 4 ? floatEdges[(static_cast<size_t>(input - 4) * 16 + static_cast<size_t>(f) + static_cast<size_t>(combo)) % std::size(floatEdges)]
@@ -1233,11 +1272,31 @@ std::string checkEmittedSteps(size_t* compared) {
                         frame[kStepSlot].kind = ValueKind::Obj;
                         frame[kStepSlot].as.obj = reinterpret_cast<Obj*>(zeroBox);
                     }
+                    // A value to be set in a list's item: of its type, of another, the item itself, another item, another list's.
+                    heldObject = family == "hsetsm" || family == "hplacei" || (c.known && family.rfind("hvalp", 0) == 0) ? &checkObjects().ints : nullptr;
+                    if (c.known && family.rfind("hvalp", 0) == 0) {
+                        const uint64_t head = layout::kKindRef | static_cast<uint64_t>(input % 8) << 32;
+                        std::memcpy(&frame[kStepSlot], &head, 8);
+                        frame[kStepSlot].as.obj = &checkObjects().ints;
+                    } else if (c.known) {
+                        frame[kStepSlot] = smallValue(0x1122334455667788ull * static_cast<uint64_t>(input + 1));
+                    } else if (family == "hsetsm" && input % 6 != 5) {
+                        Value& v = frame[kStepSlot];
+                        const uint64_t index = static_cast<uint64_t>(frame[static_cast<size_t>(kIntIn + regs[0])].as.i) & 0xFF;
+                        v = smallValue(0x1122334455667788ull * static_cast<uint64_t>(input + 1));
+                        if (input % 6 != 0) {
+                            const uint64_t head = input % 6 == 1 ? layout::kKindSmall | uint64_t{9} << 32 : layout::kKindRef | (index + (input % 6 == 3 ? 1 : 0)) << 32;
+                            const void* const of = input % 6 == 4 ? &checkObjects().floats : &checkObjects().ints;
+                            std::memcpy(&v, &head, 8);
+                            if (input % 6 != 1) std::memcpy(reinterpret_cast<uint8_t*>(&v) + 8, &of, 8);
+                        }
+                    }
                     for (const bool flag : {false, true}) {
                         if (flag && input != 0) continue;
                         wordsE[0] = wordsC[0] = 999;
                         wordsE[1] = wordsC[1] = static_cast<uint64_t>(input % 3 == 2 ? 3 : input & 1);  // (3: made again, 0.9.50321)
                         heldShape = input + combo;
+                    if (c.known && (family.rfind("hidxp", 0) == 0 || family == "hldsm" || family == "hstsm")) heldShape %= 4;  // (a list with items there)
                         if (c.alone && heldShape % 9 == 2) heldShape++;
                         wideInput = wideFamily(family) ? input + combo % 5 : -1;
                         wideKind = family.rfind("v4", 0) == 0 ? 4 : family.rfind("v2", 0) == 0 ? 2 : family == "boxm" || family == "m4bits" ? 1 : 0;

@@ -1,0 +1,271 @@
+// Values of eight bytes or fewer in lists, read, made and set by native code (0.10.00014): one of each size, a field read of one just
+// copied out or made, one made in its place in the list, and what each way out leaves to the VM.
+value One(val a : byte)
+value Two(val a : byte, val b : byte)
+value Three(val a : byte, val b : byte, val c : byte)
+value Four(val a : byte, val b : byte, val c : byte, val d : byte)
+value Eight(val n : int)
+
+fun ones(xs : List<One>, table : view List<One>) : int {
+  var sum = 0
+  for (i in 0 ..< xs.size) {
+    val t = table[i & 3]
+    sum += t.a.toInt()
+    xs[i] = i % 3 == 0 ? t : One((t.a.toInt() + i & 255).toByte())
+  }
+  return sum
+}
+fun twos(xs : List<Two>, table : view List<Two>) : int {
+  var sum = 0
+  for (i in 0 ..< xs.size) {
+    val t = table[i & 3]
+    sum += t.a.toInt() * 2 + t.b.toInt()
+    xs[i] = i % 3 == 0 ? t : Two(t.b, (i & 255).toByte())
+  }
+  return sum
+}
+fun threes(xs : List<Three>, table : view List<Three>) : int {
+  var sum = 0
+  for (i in 0 ..< xs.size) {
+    val t = table[i & 3]
+    sum += t.a.toInt() + t.c.toInt()
+    if (i % 3 == 0) { xs[i] = t } else { xs[i] = Three(t.c, t.b, (i & 127).toByte()) }
+  }
+  return sum
+}
+fun fours(xs : List<Four>, table : view List<Four>) : int {
+  var sum = 0
+  for (i in 0 ..< xs.size) {
+    val before = xs[i].d.toInt()
+    val t = table[i & 3]
+    if (before == 255 and t.d.toInt() == 255) { xs[i] = t } else { xs[i] = Four(t.a, t.b, t.c, ((before * t.d.toInt() + 127) / 255).toByte()) }
+    sum += xs[i].d.toInt()
+  }
+  return sum
+}
+fun eights(xs : List<Eight>, table : view List<Eight>) : int {
+  var sum = 0
+  for (i in 0 ..< xs.size) {
+    val t = table[i & 3]
+    sum = (sum + t.n) & 0xffffffff
+    xs[i] = i % 3 == 0 ? t : Eight(t.n * 3 - i)
+  }
+  return sum
+}
+fun b(n : int) : byte => n.toByte()
+
+val o = List<One>(size = 1000) { One(b(it & 255)) }
+val o4 = [One(b(5)), One(b(250)), One(b(0)), One(b(77))]
+val w = List<Two>(size = 1000) { Two(b(1), b(2)) }
+val w4 = [Two(b(5), b(6)), Two(b(250), b(1)), Two(b(0), b(255)), Two(b(77), b(3))]
+val h = List<Three>(size = 1000) { Three(b(1), b(2), b(3)) }
+val h4 = [Three(b(5), b(6), b(7)), Three(b(250), b(1), b(2)), Three(b(0), b(255), b(9)), Three(b(77), b(3), b(100))]
+val f = List<Four>(size = 1000) { Four(b(1), b(2), b(3), b(it % 5 == 0 ? 100 : 255)) }
+val f4 = [Four(b(5), b(6), b(7), b(255)), Four(b(250), b(1), b(2), b(128)), Four(b(0), b(255), b(9), b(255)), Four(b(77), b(3), b(100), b(0))]
+val e = List<Eight>(size = 1000) { Eight(it) }
+val e4 = [Eight(5), Eight(-7), Eight(1 << 40), Eight(-(1 << 50))]
+var sums = [0, 0, 0, 0, 0]
+for (round in 0 ..< 30) {
+  sums = [ones(o, o4), twos(w, w4), threes(h, h4), fours(f, f4), eights(e, e4)]
+}
+println(sums)                                                          // expect: [83000, 232250, 112500, 112250, 4294966796]
+fun shown(k : int) : string => "${o[k].a} ${w[k].a},${w[k].b} ${h[k].a},${h[k].b},${h[k].c} ${f[k].a},${f[k].b},${f[k].c},${f[k].d} ${e[k].n}"
+println(shown(3))                                                      // expect: 77 77,3 77,3,100 77,3,100,0 -1125899906842624
+println(shown(700))                                                    // expect: 193 6,188 7,6,60 5,6,7,100 -685
+println(shown(998))                                                    // expect: 230 255,230 9,255,102 0,255,9,255 3298534882330
+
+// Past the list's end, in the middle of a loop: what was set before stays, and the VM says where.
+fun fill(xs : List<Four>, n : int, c : Four) { for (i in 0 ..< n) { xs[i] = i % 2 == 0 ? c : Four(c.d, c.c, c.b, c.a) } }
+fun copied(xs : List<Four>, from : view List<Four>, n : int) : int {
+  var sum = 0
+  for (i in 0 ..< n) {
+    val c = from[i]
+    sum += c.b.toInt()
+    xs[i] = c
+  }
+  return sum
+}
+val short = List<Four>(size = 200) { f4[0] }
+for (round in 0 ..< 20) { fill(short, 200, f4[1]) }
+try { fill(short, 201, f4[2]) } catch (x : IndexOutOfBoundsException) { println("past the end, ${short[198].b} ${short[199].b}") }   // expect: past the end, 255 9
+for (round in 0 ..< 20) { copied(short, f, 200) }
+try { copied(short, f4, 5) } catch (x : IndexOutOfBoundsException) { println("past the end, ${short[3].a} ${short[4].a}") }            // expect: past the end, 77 5
+
+// A copy is its own: the list's item set after it was read out.
+fun swapped(xs : List<Four>) {
+  var i = 0
+  while (i + 1 < xs.size) {
+    val a = xs[i]
+    val c = xs[i + 1]
+    xs[i] = c
+    xs[i + 1] = Four(a.a, a.b, c.c, a.d)
+    i += 2
+  }
+}
+val pairs = List<Four>(size = 400) { Four(b(it & 127), b(it % 7), b(it % 11), b(it % 13)) }
+for (round in 0 ..< 21) { swapped(pairs) }
+println(pairs[10].a, pairs[10].c, pairs[11].a, pairs[11].c, pairs[399].b)   // expect: 11 0 10 0 6
+
+// One list or another, of the same type, and one that may hold null.
+fun blended(to : List<Four>, a : view List<Four>, c : view List<Four>) {
+  for (i in 0 ..< to.size) { to[i] = (i & 1) == 0 ? a[i] : c[i] }
+}
+val mixed = List<Four>(size = 400) { f4[3] }
+for (round in 0 ..< 20) { blended(mixed, pairs, f) }
+println(mixed[10].a == pairs[10].a, mixed[11].a == f[11].a)            // expect: true true
+val some = List<Four?>(size = 300) { it % 4 == 0 ? null : f4[it % 4] }
+fun counted(xs : view List<Four?>) : int {
+  var n = 0
+  for (i in 0 ..< xs.size) {
+    val c = xs[i]
+    if (c != null) { n += c.a.toInt() }
+  }
+  return n
+}
+var n = 0
+for (round in 0 ..< 30) { n = counted(some) }
+println(n)                                                             // expect: 24525
+
+// In parallel, each core making values in the part of the list lent to it.
+val wide = List<Four>(size = 40000) { f4[0] }
+wide.parallelStream().replaceAll { Four(it.b, it.c, it.a, b(200)) }
+println(wide.count { it.a.toInt() == 6 and it.d.toInt() == 200 })      // expect: 40000
+
+// What is left of a power of 2, the sign of nothing kept as fmod's.
+fun left(x : float) : float => x % 2.0
+fun left8(x : float) : float => x % -8.0
+fun left7(x : float) : float => x % 7.0
+val xs = [5.5, -5.5, 0.0, -0.0, 4.0, -4.0, 1e300, -1e300, 1e-320, 1e15 + 0.5, -3.999999999999999]
+var said = ""
+for (round in 0 ..< 200) {
+  said = ""
+  for (x in xs) { said = said + "${left(x)} ${left8(x)} ${left7(x)}; " }
+}
+println(said)                                                          // expect: 1.5 5.5 5.5; -1.5 -5.5 -5.5; 0.0 0.0 0.0; -0.0 -0.0 -0.0; 0.0 4.0 4.0; -0.0 -4.0 -4.0; 0.0 0.0 1.0; -0.0 -0.0 -1.0; 1e-320 1e-320 1e-320; 0.5 0.5 6.5; -1.9999999999999991 -3.999999999999999 -3.999999999999999;
+var bad = 0
+for (round in 0 ..< 100) { if (!left(1.0 / 0.0).isNaN or !left(0.0 / 0.0).isNaN) { bad += 1 } }
+println(bad)                                                           // expect: 0
+
+// `and`, `or` and both, their answers jumped on at once, or kept.
+fun chosen(a : int, c : int, d : int) : int {
+  var r = 0
+  if (a == 1 and c == 2) { r += 1 }
+  if (a == 1 or c == 2) { r += 2 }
+  if ((a == 1 and c == 2) or d == 3) { r += 4 }
+  if ((a == 1 or c == 2) and d == 3) { r += 8 }
+  if (!(a == 1 and c == 2 and d == 3)) { r += 16 }
+  val both = a == 1 and d != 3
+  if (both or c == 5) { r += 32 }
+  if (both) { r += 64 }
+  return r
+}
+var tally = List<int>(size = 128) { 0 }
+for (round in 0 ..< 300) { for (k in 0 ..< 64) { tally[chosen(k & 3, k >> 2 & 3, k >> 4)] += 1 } }
+println((0 ..< 128).filter { tally[it] != 0 }.map { "$it:${tally[it] / 300}" }.join(" "))   // expect: 15:1 16:27 18:9 20:9 30:6 114:9 119:3
+
+// A copy read a part at a time: where it is while the item stays as it was, and kept where the item, or one that may be it, is set between.
+fun setBetween(xs : List<Four>, step : int) : int {
+  var sum = 0
+  for (i in 0 ..< xs.size) {
+    val c = xs[i]
+    sum += c.a.toInt()
+    xs[(i + step) % xs.size] = Four(c.b, c.c, c.d, c.a)
+    sum += c.b.toInt() * 3 + c.c.toInt() * 5
+    xs[i] = Four(c.a, b(i * 5 & 255), c.c, c.d)
+  }
+  return sum
+}
+// One that lives on past its round, and past the loop.
+fun lastOf(xs : view List<Four>) : string {
+  var last = xs[0]
+  var sum = 0
+  for (i in 1 ..< xs.size) {
+    sum += last.d.toInt() * 2
+    last = xs[i]
+    sum += last.a.toInt()
+  }
+  return "$sum ${last.a} ${last.b} ${last.c} ${last.d}"
+}
+// One of two, from either list or made.
+fun either(xs : view List<Four>, ys : view List<Four>) : int {
+  var sum = 0
+  for (i in 0 ..< xs.size) {
+    val c = i % 3 == 0 ? xs[i] : i % 3 == 1 ? ys[i] : Four(b(i & 255), b(1), b(2), b(3))
+    sum += c.a.toInt() + c.b.toInt() * 2 + c.d.toInt()
+  }
+  return sum
+}
+// One over a call that sets the item.
+fun setAt(xs : List<Four>, i : int, n : int) : int {
+  if (n > 0) { return setAt(xs, i, n - 1) }
+  xs[i] = Four(b(9), b(9), b(9), b(9))
+  return 1
+}
+fun overCall(xs : List<Four>) : int {
+  var sum = 0
+  for (i in 0 ..< xs.size) {
+    val c = xs[i]
+    sum += c.a.toInt() + setAt(xs, i, 2)
+    sum += c.b.toInt() + xs[i].c.toInt()
+    xs[i] = c
+  }
+  return sum
+}
+val quads = List<Four>(size = 300) { Four(b(it + 3 & 255), b(it * 7 & 255), b(it * 13 & 255), b(it * 31 & 255)) }
+var heard = [0, 0, 0, 0]
+for (round in 0 ..< 40) { heard = [setBetween(quads, 0), setBetween(quads, 1), setBetween(quads, 299), either(quads, f) + overCall(quads)] }
+println(heard, lastOf(quads))   // expect: [43790, 6750, 115980, 98385] 38645 0 215 0 5
+for (round in 0 ..< 40) { lastOf(quads) }
+println(lastOf(quads), quads[7].a, quads[299].d)   // expect: 38645 0 215 0 5 40 5
+
+// The parts of others: an int, a float, two float32s, read of a copy and of one made.
+value Real(val x : float)
+value Pair(val x : float32, val y : float32)
+fun reals(xs : List<Real>, ps : List<Pair>, es : List<Eight>) : string {
+  var sum = 0.0
+  var n = 0
+  for (i in 0 ..< xs.size) {
+    val r = xs[i]
+    val p = ps[i]
+    val k = es[i]
+    sum += r.x + p.x - p.y
+    n = (n + k.n) & 0xffffffffffff
+    xs[i] = Real(r.x * 0.5 + 1.0)
+    ps[i] = Pair(p.y, p.x)
+    es[i] = Eight(k.n ^ i)
+    val made = Eight(k.n + 1)
+    n = (n + made.n) & 0xffffffffffff
+  }
+  return "$sum $n"
+}
+val rs = List<Real>(size = 200) { Real(it * 0.25) }
+val ps = List<Pair>(size = 200) { Pair(it * 0.5, it * 0.125) }
+val es = List<Eight>(size = 200) { Eight(it * 1000003) }
+var told = ""
+for (round in 0 ..< 41) { told = reals(rs, ps, es) }
+println(told, rs[199].x, ps[8].x, es[199].n)   // expect: 7862.500000004151 39800119600 2.000000000021714 1.0 199000786
+
+// Ints of eight, four and two bytes put in Bytes: at each place to the last, and past it.
+fun puts(to : Bytes, from : int, until : int, v : int) : string {
+  try {
+    for (i in from ..< until) {
+      to.putInt64(i, v + i)
+      to.putInt32(i, (v + i) % 2000000000)
+      to.putInt16(i + 1, (v + i) % 32000)
+      to.putUint32(i + 4, (v + i) % 4000000000)
+      to.putUint16(i + 2, (v + i) % 65000)
+    }
+  } catch (x : IndexOutOfBoundsException) { return "out" }
+  return "in"
+}
+val room = Bytes(260)
+fun held(xs : Bytes) : int { var h = 7; for (i in 0 ..< xs.size) { h = (h * 31 + xs[i].toInt()) & 0xffffffff }; return h }
+for (round in 0 ..< 60) { puts(room, 0, 253, 123456789012345 * (round + 1)) }
+println(held(room), puts(room, 0, 253, 77), held(room), puts(room, 200, 254, 78), held(room), puts(room, -1, 3, 79), held(room))   // expect: 3490421550 in 2467493781 out 3859335155 out 3859335155
+fun putBad(to : Bytes, i : int, v : int) : string {
+  try { to.putInt16(i, v) } catch (x : Exception) { return "refused" }
+  return "put"
+}
+var bads = ""
+for (round in 0 ..< 100) { bads = putBad(room, 5, 32767) + putBad(room, 5, 32768) + putBad(room, 5, -32769) + putBad(room, 258, 1) + putBad(room, 259, 1) }
+println(bads, held(room))   // expect: putrefusedrefusedputrefused 2926624595

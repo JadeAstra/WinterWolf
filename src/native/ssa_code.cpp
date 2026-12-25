@@ -296,6 +296,7 @@ std::vector<std::pair<uint32_t, void*>> emit(const Graph& g, const Code& c, std:
         st.slot2 = s.slot2;
         st.ret = s.ret;
         st.proven = s.proven;
+        st.sure = s.sure;
     };
     // (Which slots hold an object this core may read: Readable. WW_FIELDS_UNSEEN=1: none known.)
     static const bool unseen = std::getenv("WW_FIELDS_UNSEEN") != nullptr;
@@ -341,7 +342,8 @@ std::vector<std::pair<uint32_t, void*>> emit(const Graph& g, const Code& c, std:
             holds = here && !(stem == "getpv" && st->slot2 == st->slot) ? st->slot : -1;
             return;
         }
-        static const std::set<std::string_view> through{"hidxv4", "hidxv2", "hsetv4", "hsetv2", "hidxof", "hsetof", "hidxos", "hsetos", "hidxo32", "hseto32", "hidxow", "hsetow", "hidxw", "hidxf", "hsetf"};
+        static const std::set<std::string_view> through{"hidxv4", "hidxv2", "hsetv4", "hsetv2", "hidxof", "hsetof", "hidxos", "hsetos", "hidxo32", "hseto32", "hidxow", "hsetow", "hidxw", "hidxf", "hsetf",
+                                                        "hidxpb", "hidxpi", "hidxpf", "hidxps", "hldsm", "hstsm"};
         static const std::set<std::string_view> leaves{"homesf", "homelf", "homesi", "homeli", "movi", "movf", "v4low", "v4high", "vfirsts", "vlasts", "vand", "vandn", "vor",
                                                        "v4add", "v4sub", "v4mul", "v4min", "v4max", "v4lt", "v4le", "v4neg", "v2add", "v2sub", "v2mul", "v2min", "v2max"};
         using Base = native::Step::Base;

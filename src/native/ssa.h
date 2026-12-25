@@ -205,6 +205,7 @@ struct Step {
     int exit = -1;
     bool pastTest = false;
     bool proven = false;  // a held list's index proven within it (emitter plan part 10), or an addi's, subi's or muli's result to fit
+    bool sure = false;    // the slot read holds what the step asks (a value kept in itself, of its type; an item of its list): nothing to check
     int making = 0;       // which value made here, where keepInRegisters numbered it (0 none)
 };
 

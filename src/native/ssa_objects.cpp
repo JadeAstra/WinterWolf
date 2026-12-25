@@ -167,6 +167,11 @@ Touch touches(const Step& s) {
         all.put("getg", 26);
         all.put("mkobj", 27);
         all.put("mkbox", 27);
+        all.put("mksm", 27);
+        all.put("putsm", 27);  // (slot -1: it reads none)
+        all.put("chkcl", 2);
+        all.put("hldsm", 1);
+        all.put("hstsm", 1);
         all.put("setitem", 28);
         all.put("hiref", 29);
         all.put("hplacei", 29);

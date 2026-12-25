@@ -123,6 +123,9 @@ struct Step {
     int jump = -1;  // a label
     int exit = -1;  // the label of this step's own way out, or -1 for the region's
     bool proven = false;  // a held list's index proven within it before the loop (part 10), or an answer proven to fit (addi, subi, muli): not checked
+    // The slot read holds what the step asks, known as the region was made, so not checked: valpb and its like, and hsetsm, a value kept in
+    // itself of the step's type; hvalpb and its like, a Ref to an item of the list looked at.
+    bool sure = false;
     // A read of a field (getpv, getpi, getpf), 0.10.00002: the cache's word as the region was written, its layout and place built into the
     // code; `readable`: a read just before found that slot to hold an object this core may read.
     uint64_t seen = 0;
@@ -693,6 +696,10 @@ inline constexpr int kBuiltinString = 0, kBuiltinList = 1, kBuiltinBytes = 4;  /
 // WinterWolf code run, an int or a float given, and so callable from native code on any core.
 inline bool bytesReader(std::string_view name) {
     return name == "int16" || name == "uint16" || name == "int32" || name == "uint32" || name == "float32" || name == "int64" || name == "float64";
+}
+// The bytes one of Bytes' whole-number writers writes (putInt16 and its like, 0.10.00014), and 16 for a signed number's; 0 for any other name.
+inline int bytesWriter(std::string_view name) {
+    return name == "putInt64" ? 8 | 16 : name == "putInt32" ? 4 | 16 : name == "putUint32" ? 4 : name == "putInt16" ? 2 | 16 : name == "putUint16" ? 2 : 0;
 }
 // CallInfo::kinds of a parameter of type Number (0.9.50277: Font.width's and Font.engineAt's `scale`): an int or a float, no ValueKind.
 inline constexpr uint8_t kKindNumber = 0xFE;

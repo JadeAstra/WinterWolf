@@ -1,3 +1,4 @@
+#include <cmath>
 #include <array>
 // The steps native code writes itself on ARM64 (emitter plan part 5): each a function writing a
 // step's instructions, or its commonest case and a call of the step's C++ (steps.cpp) for the
@@ -1692,6 +1693,37 @@ STEP(tof32) {  // (fa = fb as a float32 keeps it, 0.9.50381)
     return true;
 }
 STEP(sqrtf) { (void)p; e.funary(Enc::Fsqrt, F(st, 0), F(st, 1)); return true; }
+// fa = fb % k, as fmod gives it. Where k is a power of 2, of 1 or more, by the quotient cut toward 0, all of it exact (0 with fb's sign);
+// else, or where fb is past what an int holds, the C++.
+STEP(modfk) {
+    int power = 0;
+    const double k = std::fabs(st.kf);
+    if (!(k >= 1.0 && k <= 0x1p1000) || std::frexp(k, &power) != 0.5) {
+        callStep(e, st, p);
+        return true;
+    }
+    const int slow = e.label();
+    const VReg b = F(st, 1);
+    e.funary(Enc::Fabs, kF1, b);
+    loadFK(e, kF2, 9.2e18);
+    e.fcmp(kF1, kF2);
+    e.jump(PL, local(slow));
+    loadFK(e, kF2, 1.0 / k);
+    e.fop(Enc::Fmul, kF1, b, kF2);
+    e.funary(Enc::Frintz, kF1, kF1);
+    loadFK(e, kF2, k);
+    e.fop(Enc::Fmul, kF1, kF1, kF2);
+    e.fop(Enc::Fsub, kF1, b, kF1);
+    e.funary(Enc::Fabs, kF1, kF1);
+    e.fmovToX(kScratch, b);
+    e.shiftImm(Enc::Lsr, kScratch, kScratch, 63);
+    e.shiftImm(Enc::Lsl, kScratch, kScratch, 63);
+    e.fmovToX(kScratch2, kF1);
+    e.alu(Enc::Orr, kScratch, kScratch, kScratch2);
+    e.fmovFromX(F(st, 0), kScratch);
+    slowPart(e, slow, st, p);
+    return true;
+}
 // fa = fb where fb is less (more) than fa, else fa (equal, or either NaN: fa kept).
 STEP(minf) {
     (void)p;
@@ -2633,6 +2665,38 @@ STEP(rdbw) {
     else e.load(a, m);
     return true;
 }
+// ic's place in the bytes of slot st.slot = ia, one of Bytes' whole-number writers (as steps.cpp's wrbw): bytes its core's own, holding st.ki & 15
+// more from there, and the number one that fits, or out.
+STEP(wrbw) {
+    const int64_t width = st.ki & 15;
+    if (width != 2 && width != 4 && width != 8) {
+        callStep(e, st, p);
+        return true;
+    }
+    const Reg v = I(st, 0), ix = I(st, 1);
+    const bool sign = (st.ki & 16) != 0;
+    if (width != 8) {
+        if (width == 4) sign ? e.sxtw(kScratch, v) : e.mov32(kScratch, v);
+        else sign ? e.sxth(kScratch, v) : e.uxth(kScratch, v);
+        e.cmp(kScratch, v);
+        e.jump(NE, exit());
+    }
+    objectOf(e, st, Lay::kTypeBytes, exit());
+    mayChange(e, p, exit(), false);
+    e.load(kScratch2, at(kScratch, Lay::kBytesData + 8));
+    e.load(kScratch, at(kScratch, Lay::kBytesData));
+    e.alu(Enc::Sub, kScratch2, kScratch2, kScratch);
+    e.addImm(Enc::Subs, zr, ix, 0);
+    e.jump(LT, exit());
+    e.addImm(Enc::Sub, kScratch2, kScratch2, width);
+    e.cmp(ix, kScratch2);
+    e.jump(GT, exit());
+    const Mem m = at(kScratch, ix, 0);
+    if (width == 2) e.store16(m, v);
+    else if (width == 4) e.store32(m, v);
+    else e.store(m, v);
+    return true;
+}
 STEP(idxw) { return listWhole(e, st, p, byReg(I(st, 1))); }
 STEP(idxwk) { return listWhole(e, st, p, byK(st.ki)); }
 STEP(setwi) {
@@ -3187,6 +3251,10 @@ template <Width w, bool isFloat>
 bool valueField(Encoder& e, const Step& st, const EmitPlace& p) {
     const int slow = e.label();
     const uint64_t offset = static_cast<uint32_t>(st.slot2);
+    if (st.sure && offset + static_cast<uint64_t>(widthBytes(w)) <= 8) {
+        loadAt(e, st.regs[0], w, isFloat, slotAt(e, st.slot, 8 + static_cast<int>(offset), widthBytes(w)));
+        return true;
+    }
     if (offset + static_cast<uint64_t>(widthBytes(w)) > 8) {
         callStep(e, st, p);
         return true;
@@ -3409,7 +3477,7 @@ bool heldItemField(Encoder& e, const Step& st, const EmitPlace& p) {
     const int64_t width = static_cast<int64_t>(static_cast<uint64_t>(st.slot2) >> 32);
     const int64_t offset = static_cast<uint32_t>(st.slot2);
     if (width > INT32_MAX || offset > INT32_MAX) throw std::runtime_error("native code: an item too wide for an instruction to reach");
-    indexUnder(e, heldWord(e, p, st, 1), byReg(c));
+    if (!st.proven) indexUnder(e, heldWord(e, p, st, 1), byReg(c));
     e.movImm(kScratch2, width);
     e.mul(kScratch2, c, kScratch2);
     e.load(kScratch, heldWord(e, p, st, 0));
@@ -3452,6 +3520,154 @@ STEP(hiref) {
     e.store(slotAt(e, st.slot2, 8, 8), kScratch2);
     return true;
 }
+// A value of a value type kept in the value itself, of the type numbered `id`, its bytes `payload` (not x17): written whole.
+void storeSmall(Encoder& e, int64_t slot, uint64_t id, Reg payload) {
+    e.movImm(kScratch2, static_cast<int64_t>(Lay::kKindSmall | id << 32));
+    e.storePair(pairAt(e, kBase, slotOffset(slot)), kScratch2, payload);
+}
+bool smallSize(uint64_t size) { return size == 1 || size == 2 || size == 4 || size == 8; }
+// kScratch = where item c is, of a list looked at once (k in ww_slot) whose items are ww_ki bytes wide.
+void smallItemAt(Encoder& e, const Step& st, const EmitPlace& p, Reg c) {
+    if (smallSize(static_cast<uint64_t>(st.ki))) {
+        e.load(kScratch, heldWord(e, p, st, 0));
+        e.alu(Enc::Add, kScratch, kScratch, c, 0, st.ki == 8 ? 3 : st.ki == 4 ? 2 : st.ki == 2 ? 1 : 0);
+        return;
+    }
+    e.movImm(kScratch2, st.ki);
+    e.mul(kScratch2, c, kScratch2);
+    e.load(kScratch, heldWord(e, p, st, 0));
+    e.alu(Enc::Add, kScratch, kScratch, kScratch2);
+}
+// Items of a value type kept in the value itself (a Color) through a list looked at once: copied out into a slot
+// (hidxsm), set from one (hsetsm) and made a place for one to be made in (hplacei), and one made of its bytes (mksm):
+// calls of C++ before, four to a pixel painted.
+STEP(hidxsm) {
+    const uint64_t what = static_cast<uint64_t>(st.slot2), size = what & 0xFF;
+    if (!smallSize(size)) {
+        callStep(e, st, p);
+        return true;
+    }
+    const Reg c = I(st, 0);
+    indexUnder(e, heldWord(e, p, st, 1), byReg(c));
+    smallItemAt(e, st, p, c);
+    if (size == 8) e.load(kScratch, at(kScratch));
+    else if (size == 4) e.load32(kScratch, at(kScratch));
+    else if (size == 2) e.loadHalf(kScratch, at(kScratch));
+    else e.loadByte(kScratch, at(kScratch));
+    storeSmall(e, static_cast<int64_t>((what >> 8) & 0xFFFFFF), what >> 32, kScratch);
+    return true;
+}
+STEP(hsetsm) {
+    const uint64_t what = static_cast<uint64_t>(st.slot2), size = (what >> 24) & 0xFF;
+    if (!smallSize(size)) {
+        callStep(e, st, p);
+        return true;
+    }
+    const int64_t v = static_cast<int64_t>(what & 0xFFFFFF);
+    const int other = e.label(), slow = e.label();
+    const Reg c = I(st, 0);
+    indexUnder(e, heldWord(e, p, st, 2), byReg(c));
+    if (!st.sure) {
+        kindOf(e, kScratch, v);
+        e.addImm(Enc::Subs, zr, kScratch, Lay::kKindSmall);
+        e.jump(NE, local(other));
+        e.load(kScratch, slotAt(e, v, 0, 8));
+        e.shiftImm(Enc::Lsr, kScratch, kScratch, 32);
+        cmpK(e, kScratch, static_cast<int64_t>(what >> 32));
+        e.jump(NE, local(slow));
+    }
+    smallItemAt(e, st, p, c);
+    e.load(kScratch2, slotAt(e, v, 8, 8));
+    if (size == 8) e.store(at(kScratch), kScratch2);
+    else if (size == 4) e.store32(at(kScratch), kScratch2);
+    else if (size == 2) e.store16(at(kScratch), kScratch2);
+    else e.storeByte(at(kScratch), kScratch2);
+    if (st.sure) return true;
+    e.jump(next());
+    // (The item itself: made where it is, hplacei.)
+    e.bind(other);
+    e.load32(kScratch, slotAt(e, v, 0, 4));
+    e.addImm(Enc::Subs, zr, kScratch, Lay::kKindRef);
+    e.jump(NE, local(slow));
+    e.load(kScratch, slotAt(e, v, 8, 8));
+    e.load(kScratch2, heldWord(e, p, st, 3));
+    e.cmp(kScratch, kScratch2);
+    e.jump(NE, local(slow));
+    e.load(kScratch, slotAt(e, v, 0, 8));
+    e.shiftImm(Enc::Lsr, kScratch, kScratch, 32);
+    e.cmp(kScratch, c);
+    e.jump(NE, local(slow));
+    slowPart(e, slow, st, p);
+    return true;
+}
+// A small value in a register: read from an item, stored in one, put in a slot (as steps.cpp's hldsm, hstsm and putsm), and the class of one
+// about to be made (chkcl).
+template <bool set>
+bool smallInRegister(Encoder& e, const Step& st, const EmitPlace& p) {
+    const Reg v = I(st, 0), c = I(st, 1);
+    if (!smallSize(static_cast<uint64_t>(st.slot2))) throw std::runtime_error("native code: a small value of a size no register is moved by");
+    if (!st.proven) indexUnder(e, heldWord(e, p, st, set ? 2 : 1), byReg(c));
+    smallItemAt(e, st, p, c);
+    const Mem m = at(kScratch);
+    if (set) {
+        if (st.slot2 == 8) e.store(m, v);
+        else if (st.slot2 == 4) e.store32(m, v);
+        else if (st.slot2 == 2) e.store16(m, v);
+        else e.storeByte(m, v);
+    } else if (st.slot2 == 8) e.load(v, m);
+    else if (st.slot2 == 4) e.load32(v, m);
+    else if (st.slot2 == 2) e.loadHalf(v, m);
+    else e.loadByte(v, m);
+    return true;
+}
+STEP(hldsm) { return smallInRegister<false>(e, st, p); }
+STEP(hstsm) { return smallInRegister<true>(e, st, p); }
+STEP(putsm) {
+    (void)p;
+    const uint64_t what = static_cast<uint64_t>(st.slot2);
+    storeSmall(e, static_cast<int64_t>(what & 0xFFFFFFFF), what >> 32, I(st, 0));
+    return true;
+}
+STEP(chkcl) {
+    (void)p;
+    kindOf(e, kScratch, st.slot);
+    e.addImm(Enc::Subs, zr, kScratch, Lay::kKindObj);
+    e.jump(NE, exit());
+    e.load(kScratch, slotAt(e, st.slot, 8, 8));
+    e.movImm(kScratch2, st.ki);
+    e.cmp(kScratch, kScratch2);
+    e.jump(NE, exit());
+    return true;
+}
+STEP(hplacei) {
+    const int slow = e.label();
+    const Reg c = I(st, 0);
+    if (!st.proven) {
+        e.load(kScratch2, heldWord(e, p, st, 2));
+        e.cmp(c, kScratch2);
+        e.jump(HS, local(slow));
+    }
+    e.shiftImm(Enc::Lsl, kScratch2, c, 32);
+    e.logicImm(Enc::Orr, kScratch2, kScratch2, Lay::kKindRef);
+    e.store(slotAt(e, st.slot2, 0, 8), kScratch2);
+    e.load(kScratch2, heldWord(e, p, st, 3));
+    e.store(slotAt(e, st.slot2, 8, 8), kScratch2);
+    if (!st.proven) slowPart(e, slow, st, p);
+    return true;
+}
+STEP(mksm) {
+    (void)p;
+    const uint64_t what = static_cast<uint64_t>(st.slot2);
+    kindOf(e, kScratch, st.slot);
+    e.addImm(Enc::Subs, zr, kScratch, Lay::kKindObj);
+    e.jump(NE, exit());
+    e.load(kScratch, slotAt(e, st.slot, 8, 8));
+    e.movImm(kScratch2, st.ki);
+    e.cmp(kScratch, kScratch2);
+    e.jump(NE, exit());
+    storeSmall(e, static_cast<int64_t>(what & 0xFFFFFFFF), what >> 32, I(st, 0));
+    return true;
+}
 // ia (fa) = a field of the value in slot ww_slot: kept in the value itself (a Small value of the
 // type numbered ww_slot2 >> 32), or a Ref, none deep, to an item of the list looked at once as k
 // (ww_ki); the field (ww_slot2 & 0xFFFF) bytes into an item ((ww_slot2 >> 16) & 0xFFFF) bytes wide.
@@ -3465,6 +3681,15 @@ bool lookedField(Encoder& e, const Step& st, const EmitPlace& p) {
     }
     if (st.ki < 0 || st.ki >= kRegionLists) throw std::runtime_error("native code: a list looked at past those a region has");
     auto h = [&](int k) { return ctxAt(e, p, offsetof(RegionContext, lists) + static_cast<size_t>(st.ki * 4 + k) * 8); };
+    if (st.sure) {
+        e.load32(kScratch, slotAt(e, st.slot, 4, 4));
+        e.movImm(kScratch2, itemWidth);
+        e.mul(kScratch, kScratch, kScratch2);
+        e.load(kAddr, h(0));
+        e.alu(Enc::Add, kScratch, kScratch, kAddr);
+        loadAt(e, st.regs[0], w, false, placeAt(e, kScratch, offset, widthBytes(w)));
+        return true;
+    }
     const int small = e.label(), done = e.label();
     kindOf(e, kScratch, st.slot);
     e.addImm(Enc::Subs, zr, kScratch, Lay::kKindSmall);
@@ -3680,7 +3905,7 @@ constexpr Family kFamilies[] = {
     {"absf", absf}, {"absi", absi}, {"addf", addf}, {"addfk", addfk}, {"addfkr", addfkr}, {"addi", addi}, {"addik", addik}, {"addikr", addikr},
     {"addwi", addwi}, {"addwik", addwik}, {"andi", andi}, {"andik", andik}, {"boxb", boxb}, {"boxc", boxc}, {"boxf", boxf}, {"boxi", boxi},
     {"boxm", boxm}, {"boxn", boxn}, {"boxq", boxq}, {"boxs", boxs}, {"ceili", ceili}, {"cellc", cellc}, {"cellk", cellk}, {"cellv", cellv},
-    {"chkbyk", chkbyk}, {"chkbyte", chkbyte}, {"chkdivi", chkdivi}, {"chkf", chkf}, {"chkgek", chkgek}, {"chki", chki}, {"chkint", chkint},
+    {"chkbyk", chkbyk}, {"chkbyte", chkbyte}, {"chkcl", chkcl}, {"chkdivi", chkdivi}, {"chkf", chkf}, {"chkgek", chkgek}, {"chki", chki}, {"chkint", chkint},
     {"chkle", chkle}, {"chklist", chklist}, {"chkshift", chkshift}, {"clsflag", clsflag}, {"clsis", clsis}, {"cmpstr", cmpstr}, {"cmpstrk", cmpstrk},
     {"copyslot", copyslot}, {"count", count}, {"ctxk", ctxk}, {"ctxlf", ctxlf}, {"ctxli", ctxli}, {"ctxsf", ctxsf}, {"ctxsi", ctxsi},
     {"cvtfi", cvtfi}, {"cvtif", cvtif}, {"deci", deci}, {"divf", divf}, {"divfk", divfk}, {"divfkr", divfkr}, {"divi", divi}, {"divik", divik},
@@ -3691,11 +3916,11 @@ constexpr Family kFamilies[] = {
     {"hidxn16s", hidxn16s}, {"hidxn16u", hidxn16u}, {"hidxn32f", hidxn32f}, {"hidxn32s", hidxn32s}, {"hidxn32u", hidxn32u}, {"hidxnk16s", hidxnk16s},
     {"hidxnk16u", hidxnk16u}, {"hidxnk32f", hidxnk32f}, {"hidxnk32s", hidxnk32s}, {"hidxnk32u", hidxnk32u}, {"hidxo32", hidxo32}, {"hidxof", hidxof}, {"hidxos", hidxos}, {"hidxow", hidxow},
     {"hidxp2h", hidxp2h}, {"hidxp2i", hidxp2i}, {"hidxp2w", hidxp2w}, {"hidxpb", hidxpb}, {"hidxpf", hidxpf}, {"hidxpi", hidxpi}, {"hidxps", hidxps},
-    {"hidxv", hidxv}, {"hidxv2", hidxv2}, {"hidxv4", hidxv4}, {"hidxw", hidxw}, {"hidxwk", hidxwk}, {"hiref", hiref}, {"homecopy", homecopy},
-    {"homelf", homelf}, {"homeli", homeli}, {"homesf", homesf}, {"homesi", homesi}, {"hpushf", hpushf}, {"hpushi", hpushi}, {"hpushn32f", hpushn32f},
+    {"hidxsm", hidxsm}, {"hidxv", hidxv}, {"hidxv2", hidxv2}, {"hidxv4", hidxv4}, {"hidxw", hidxw}, {"hidxwk", hidxwk}, {"hiref", hiref}, {"hldsm", hldsm}, {"homecopy", homecopy},
+    {"homelf", homelf}, {"homeli", homeli}, {"homesf", homesf}, {"homesi", homesi}, {"hplacei", hplacei}, {"hpushf", hpushf}, {"hpushi", hpushi}, {"hpushn32f", hpushn32f},
     {"hsetbool", hsetbool}, {"hsetf", hsetf}, {"hsetn32f", hsetn32f}, {"hsetnb16s", hsetnb16s}, {"hsetnb16u", hsetnb16u}, {"hsetnb32s", hsetnb32s},
     {"hsetnb32u", hsetnb32u}, {"hsetni16s", hsetni16s}, {"hsetni16u", hsetni16u}, {"hsetni32s", hsetni32s}, {"hsetni32u", hsetni32u},
-    {"hseto32", hseto32}, {"hsetof", hsetof}, {"hsetos", hsetos}, {"hsetow", hsetow}, {"hsetv2", hsetv2}, {"hsetv4", hsetv4}, {"hsetwb", hsetwb}, {"hsetwi", hsetwi}, {"hsizew", hsizew}, {"hvalpb", hvalpb},
+    {"hseto32", hseto32}, {"hsetof", hsetof}, {"hsetos", hsetos}, {"hsetow", hsetow}, {"hsetsm", hsetsm}, {"hsetv2", hsetv2}, {"hsetv4", hsetv4}, {"hsetwb", hsetwb}, {"hsetwi", hsetwi}, {"hsizew", hsizew}, {"hstsm", hstsm}, {"hvalpb", hvalpb},
     {"hvalpf", hvalpf}, {"hvalph", hvalph}, {"hvalpi", hvalpi}, {"hvalps", hvalps}, {"hvalpw", hvalpw}, {"idxf", idxf}, {"idxfk", idxfk},
     {"idxv2", idxv2}, {"idxv4", idxv4}, {"idxw", idxw}, {"idxwk", idxwk}, {"inci", inci}, {"inl", inl}, {"inroom", inroom}, {"isent", isent}, {"isnull", isnull}, {"iterf", iterf},
     {"iteri", iteri}, {"iterv", iterv}, {"jeqff", jeqff}, {"jeqfk", jeqfk}, {"jeqii", jeqii}, {"jeqik", jeqik}, {"jfalse", jfalse}, {"jgeff", jgeff}, {"jgefk", jgefk}, {"jgeii", jgeii}, {"jgtff", jgtff}, {"jgtfk", jgtfk}, {"jleff", jleff}, {"jlefk", jlefk}, {"jltff", jltff}, {"jltfk", jltfk},
@@ -3708,11 +3933,11 @@ constexpr Family kFamilies[] = {
     {"loopeqik", loopeqik}, {"loopgeii", loopgeii}, {"loopgeik", loopgeik}, {"loopgtii", loopgtii}, {"loopgtik", loopgtik}, {"loopleii", loopleii},
     {"loopleik", loopleik}, {"loopltii", loopltii}, {"loopltik", loopltik}, {"loopneii", loopneii}, {"loopneik", loopneik}, {"ltff", ltff},
     {"ltfk", ltfk}, {"ltii", ltii}, {"ltik", ltik}, {"lzcnti", lzcnti}, {"m2bits", m2bits}, {"m4bits", m4bits}, {"maxf", maxf}, {"maxi", maxi},
-    {"minf", minf}, {"mini", mini}, {"mkobjq", mkobjq}, {"modi", modi}, {"modik", modik}, {"movf", movf}, {"movi", movi}, {"mulf", mulf},
+    {"minf", minf}, {"mini", mini}, {"mkobjq", mkobjq}, {"mksm", mksm}, {"modfk", modfk}, {"modi", modi}, {"modik", modik}, {"movf", movf}, {"movi", movi}, {"mulf", mulf},
     {"mulfk", mulfk}, {"mulfkr", mulfkr}, {"muli", muli}, {"mulik", mulik}, {"mulikr", mulikr}, {"ncall", ncall}, {"ncallv", ncallv}, {"negf", negf},
     {"negi", negi}, {"nleft", nleft}, {"noflag", noflag}, {"notflag", notflag}, {"notnull", notnull}, {"nullslot", nullslot}, {"numf", numf},
     {"objcls", objcls}, {"ori", ori}, {"orik", orik}, {"packb", packb}, {"poisonslot", poisonslot}, {"popcnti", popcnti}, {"pushf", pushf},
-    {"pushi", pushi}, {"pusho", pusho}, {"rcntae", rcntae}, {"rcntai", rcntai}, {"rcntde", rcntde}, {"rcntdi", rcntdi}, {"rdbw", rdbw}, {"ret", ret},
+    {"pushi", pushi}, {"pusho", pusho}, {"putsm", putsm}, {"rcntae", rcntae}, {"rcntai", rcntai}, {"rcntde", rcntde}, {"rcntdi", rcntdi}, {"rdbw", rdbw}, {"ret", ret},
     {"roundi", roundi}, {"safepoint", safepoint}, {"sameobj", sameobj}, {"setf", setf}, {"setfalse", setfalse}, {"setfk", setfk}, {"setik", setik},
     {"setnull", setnull}, {"setobj", setobj}, {"setpf", setpf}, {"setpi", setpi}, {"setraw", setraw}, {"settrue", settrue}, {"setv2", setv2},
     {"setv4", setv4}, {"setwb", setwb}, {"setwi", setwi}, {"shli", shli}, {"shlik", shlik}, {"shri", shri}, {"shrik", shrik}, {"sizew", sizew}, {"slotk", slotk}, {"sqrtf", sqrtf},
@@ -3724,7 +3949,7 @@ constexpr Family kFamilies[] = {
     {"v4le", v4le}, {"v4low", v4low}, {"v4lt", v4lt}, {"v4max", v4max}, {"v4min", v4min}, {"v4mul", v4mul}, {"v4neg", v4neg}, {"v4of", v4of},
     {"v4sqrt", v4sqrt}, {"v4sub", v4sub}, {"v4sum", v4sum}, {"valpb", valpb}, {"valpf", valpf}, {"valph", valph}, {"valpi", valpi}, {"valpm", valpm},
     {"valpn", valpn}, {"valpq", valpq}, {"valps", valps}, {"valpw", valpw}, {"vand", vand}, {"vandn", vandn}, {"vcell", vcell}, {"vfirsts", vfirsts},
-    {"vlasts", vlasts}, {"vnot", vnot}, {"vor", vor}, {"waddi", waddi}, {"waddik", waddik}, {"wmuli", wmuli}, {"wmulik", wmulik}, {"wsubi", wsubi},
+    {"vlasts", vlasts}, {"vnot", vnot}, {"vor", vor}, {"waddi", waddi}, {"waddik", waddik}, {"wmuli", wmuli}, {"wmulik", wmulik}, {"wrbw", wrbw}, {"wsubi", wsubi},
     {"wsubik", wsubik}, {"xori", xori}, {"xorik", xorik},
 };
 
