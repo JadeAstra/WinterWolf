@@ -3618,7 +3618,7 @@ Value VM::getProperty(Value obj, ObjString* name) {
                     for (ObjClass* k = cls; k != nullptr; k = k->super)
                         if (k->statics.find(name) != nullptr)
                             // In a parallel section the class, every core's, keeps its marker.
-                            return forceLazy(*member, coreId_ == 0 ? std::function<void(Value)>([&](Value v) { k->statics.set(name, v); }) : std::function<void(Value)>(),
+                            return forceLazy(*member, coreId_ == 0 ? std::function<void(Value)>([&](Value v) { k->setStatic(name, v); }) : std::function<void(Value)>(),
                                              [&] { return cls->name->utf8() + "." + name->utf8(); });
                 }
                 for (const ObjClass* k = cls; k != nullptr; k = k->super) {
@@ -5365,14 +5365,22 @@ void VM::assignStatic(ObjClass* cls, ObjString* name, Value value) {
     }
     // A static function assigned over (or a static holding one): native code's calls of statics through their class the VM's from
     // now on, as it checks the class alone (native::CallInfo::staticOf, 0.9.50277).
-    if (const Value* held = cls->findStatic(name); held != nullptr && !held->isLazy() && held->isObjType(ObjType::Closure))
-        std::atomic_ref<uint8_t>(native::staticFunReplaced).store(1, std::memory_order_release);
+    if (const Value* held = cls->findStatic(name); held != nullptr && !held->isLazy() && held->isObjType(ObjType::Closure)) {
+        // (Until one wait is over, every thread that comes here waits for the build under way before the old function may be collected,
+        // 0.10.00003: it may have it in hand. Builds begun after the store ask no class for a static function.)
+        static std::atomic<bool> settled{false};
+        std::atomic_ref<uint8_t>(native::staticFunReplaced).store(1, std::memory_order_seq_cst);
+        if (!settled.load(std::memory_order_acquire)) {
+            waitForNativeBuild();
+            settled.store(true, std::memory_order_release);
+        }
+    }
     for (ObjClass* k = cls; k != nullptr; k = k->super) {
         if (const Value* index = k->staticIndex.find(name)) {
             FieldDecl& field = k->staticDeclared[static_cast<size_t>(index->as.i)];
             if (field.isVal) throw runtimeError(Thrown::UnsupportedOperationException, "cannot assign to static val '" + name->utf8() + "' of " + k->name->utf8());
             checkStaticType(k, field, value);
-            k->statics.set(name, value);
+            k->changeStatic(field, value);
             return;
         }
         if (const Value* setter = k->staticSetters.find(name)) {
@@ -5383,7 +5391,7 @@ void VM::assignStatic(ObjClass* cls, ObjString* name, Value value) {
             throw runtimeError(Thrown::IllegalStateException, "static property '" + name->utf8() + "' of " + k->name->utf8() +
                                " cannot be assigned: it has no setter");
     }
-    cls->statics.set(name, value);
+    cls->setStatic(name, value);
 }
 
 void VM::setProperty(Value obj, ObjString* name, Value value) {
@@ -8285,6 +8293,12 @@ public:
         std::unique_lock<std::mutex> hold(lock_);
         finished_.wait(hold, [&] { return b.done || stopping_; });
     }
+    // Until the builds under way now, whoever asked, are done; those that wait are not waited for.
+    void waitForCurrent() {
+        std::unique_lock<std::mutex> hold(lock_);
+        const auto now = current_;
+        finished_.wait(hold, [&] { return stopping_ || std::all_of(now.begin(), now.end(), [](const std::shared_ptr<Build>& b) { return b == nullptr || b->done; }); });
+    }
     // Until no build `asker` asked for waits or is under way.
     void waitForAll(const VM* asker) {
         std::unique_lock<std::mutex> hold(lock_);
@@ -8494,6 +8508,7 @@ void VM::markWaitingBuilds() {
 }
 
 void VM::waitForBuilds() { Builder::builder().waitForAll(this); }
+void waitForNativeBuild() { Builder::builder().waitForCurrent(); }
 
 void stopNativeBuilds() { Builder::builder().stop(); }
 
@@ -10511,6 +10526,7 @@ Value VM::fieldDestinationOf(const Value& obj, const ObjString* name) noexcept {
 #if !WW_TAIL_CALLS
 void VM::markWaitingBuilds() {}
 void VM::waitForBuilds() {}
+void waitForNativeBuild() {}
 void VM::dropWaitingBuilds() {}
 void VM::writeWaitingWords() {}
 void stopNativeBuilds() {}

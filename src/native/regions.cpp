@@ -1230,8 +1230,8 @@ struct Region {
         static const bool staticCallsVm = std::getenv("WW_STATIC_CALLS_VM") != nullptr;
         if (const Value* v = valueSeen(s, ops.f); v != nullptr && v->isObjType(ObjType::Class)) {
             const ObjClass* const k = asClass(*v);
-            const Value* const member = k->findStatic(method);
-            if (staticCallsVm || native::staticFunReplaced != 0 || k->staticInit != nullptr || (k->super != nullptr && k->super->staticInit != nullptr) ||
+            const Value* const member = functionSeen(v, name, ObjType::Closure);
+            if (staticCallsVm || std::atomic_ref<uint8_t>(native::staticFunReplaced).load(std::memory_order_acquire) != 0 || k->staticInit != nullptr || (k->super != nullptr && k->super->staticInit != nullptr) ||
                 member == nullptr || member->isLazy() || !member->isObjType(ObjType::Closure) || ((method->restricted & 1) != 0 && !ops.open))
                 return;
             staticPlanned = k;
@@ -2656,16 +2656,22 @@ struct Region {
     }
     // The entry `name` of the enum `cls`, all of whose entries are made: an object its class keeps as long as the
     // program runs, never another (declared a `val`, as an entry is, not a `static var`); else null.
-    static const Value* enumEntry(const ObjClass* cls, const ObjString* name) {
+    const Value* enumEntry(const ObjClass* cls, const ObjString* name) const {
         if (!cls->isEnum || !cls->enumSealed) return nullptr;
-        if (const Value* const at = cls->staticIndex.find(name)) {
-            if (!at->isInt() || at->as.i < 0 || static_cast<size_t>(at->as.i) >= cls->staticDeclared.size() ||
-                !cls->staticDeclared[static_cast<size_t>(at->as.i)].isVal)
-                return nullptr;
-        }
-        const Value* const v = cls->statics.find(name);
-        if (v == nullptr || v->isLazy() || !v->isObjType(ObjType::Instance) || !asInstance(*v)->cls->isSubclassOf(cls)) return nullptr;
-        return v;
+        const Value v = cls->lastingStaticNow(name);
+        return v.isObjType(ObjType::Instance) && asInstance(v)->cls->isSubclassOf(cls) ? staticKept(v) : nullptr;
+    }
+    // A static read off its class as the region is made (ObjClass::functionNow, lastingStaticNow: a copy, as the class's tables may move while
+    // the program runs on), kept while the region is.
+    mutable std::deque<Value> staticsKept;
+    const Value* staticKept(const Value& v) const {
+        staticsKept.push_back(v);
+        return &staticsKept.back();
+    }
+    const Value* functionSeen(const Value* cls, const Value& name, ObjType type) const {
+        if (cls == nullptr || !cls->isObjType(ObjType::Class)) return nullptr;
+        const Value v = asClass(*cls)->functionNow(asString(name), type);
+        return v.kind == ValueKind::Undefined ? nullptr : staticKept(v);
     }
 
     // A class nested in a class (`Tracks` in GridPane's `Tracks(nc, nr)`: R_GET_GLOBAL GridPane, GET_OWN Tracks), as the class holds it:
@@ -2675,15 +2681,9 @@ struct Region {
         static const bool on = std::getenv("WW_NESTED_CLASS_VM") != nullptr;
         return on;
     }
-    static const Value* nestedClass(const ObjClass* cls, const ObjString* name) {
-        if (const Value* const at = cls->staticIndex.find(name)) {
-            if (!at->isInt() || at->as.i < 0 || static_cast<size_t>(at->as.i) >= cls->staticDeclared.size() ||
-                !cls->staticDeclared[static_cast<size_t>(at->as.i)].isVal)
-                return nullptr;
-        }
-        const Value* const v = cls->statics.find(name);
-        if (v == nullptr || v->isLazy() || !v->isObjType(ObjType::Class)) return nullptr;
-        return v;
+    const Value* nestedClass(const ObjClass* cls, const ObjString* name) const {
+        const Value v = cls->lastingStaticNow(name);
+        return v.isObjType(ObjType::Class) ? staticKept(v) : nullptr;
     }
 
     // A static val of the class `cls` as it was (NativeSeen::statics, 0.9.50371: `KeyCode.entries`, `Math.pi`, `Color.black`, read as a
@@ -5595,7 +5595,7 @@ struct Region {
                 if (!nativeStaticsVm() && argc <= 4 && name.isObjType(ObjType::String)) {
                     const int receiver = c.objectSlot(u8(x, 1));
                     const Value* const seenThere = valueSeen(s, receiver);
-                    const Value* const member = seenThere != nullptr && seenThere->isObjType(ObjType::Class) ? asClass(*seenThere)->findStatic(asString(name)) : nullptr;
+                    const Value* const member = functionSeen(seenThere, name, ObjType::Native);
                     const K rk = s.kind(receiver);
                     if (member != nullptr && member->isObjType(ObjType::Native) && (asNative(*member)->leaf || (asNative(*member)->leafPlain && !leafMathVm())) &&
                         (rk.bits == kEntry || inMemory(rk))) {
@@ -7766,8 +7766,7 @@ struct Region {
                                                                      constant(u16(x, 0)).isObjType(ObjType::String)) {
                     const int receiver = c.objectSlot(at);
                     const Value* const seenThere = valueSeen(s, receiver);
-                    const Value* const member =
-                        seenThere != nullptr && seenThere->isObjType(ObjType::Class) ? asClass(*seenThere)->findStatic(asString(constant(u16(x, 0)))) : nullptr;
+                    const Value* const member = functionSeen(seenThere, constant(u16(x, 0)), ObjType::Native);
                     if (member != nullptr && member->isObjType(ObjType::Native) && (asNative(*member)->leaf || asNative(*member)->leafPlain)) {
                         for (int k = 0; k <= many; k++) inOwnSlot(c, at + k);
                         auto* const call = new native::NativeStaticCall;

@@ -31,6 +31,8 @@ namespace ww {
 
 // Ends the native-code builder (no more builds; the one under way finished), as ww ends.
 void stopNativeBuilds();
+// Waits for the build of native code under way, if any (the ones queued after it not).
+void waitForNativeBuild();
 
 // A value thrown by a WinterWolf program (or a runtime error) travelling up the host stack.
 struct WwThrow {

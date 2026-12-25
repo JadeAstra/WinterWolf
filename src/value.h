@@ -1122,6 +1122,7 @@ struct FieldDecl {
     // A static that is a class or an object declared inside the class (kFieldNested): reached
     // through an object's instance too, `Store.Box` (o-m8-nested).
     bool nested = false;
+    bool holdsFunction = false;  // a static var's value is a function now: only then does the thread that makes native code read it (ObjClass::functionNow)
 
     // For a class-typed field: the class is looked up on first use, by calling `typeThunk`,
     // so that a field may name a class that is declared later in the program.
@@ -1400,6 +1401,17 @@ struct ObjClass final : Obj {
             if (const Value* v = k->statics.find(key)) return v;
         return nullptr;
     }
+    // The same for the thread that makes native code, while the program may be declaring or assigning statics: a copy, taken under
+    // staticsLock (0.10.00003), as the tables grow and move, of a function of `type` (Closure or Native). Undefined: none.
+    Value functionNow(const ObjString* key, ObjType type) const;
+    // And one this class holds itself and never another there: not a static it declares a var. Undefined: none.
+    Value lastingStaticNow(const ObjString* key) const;
+    // A static set or declared, as every other thread may be reading (under staticsLock).
+    void setStatic(ObjString* key, const Value& value);
+    void declareStatic(const FieldDecl& field, const Value& value);
+    // A static this class declares given another value. Under the lock only where a function comes or goes (FieldDecl::holdsFunction), so that a
+    // count kept in a static costs no lock.
+    void changeStatic(FieldDecl& field, const Value& value);
 
     // Fields given their values with no frame (objects plan part 4, VM::planFields): an initializer
     // that only gives fields its arguments and constants, and a fields' function (fieldInits[0])

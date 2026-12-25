@@ -1833,7 +1833,7 @@ CASE(StaticForms) {
     if (!sp_[-count - 1].isObjType(ObjType::Class)) throw runtimeError(Thrown::InternalError, "invalid class declaration");
     ObjClass* cls = asClass(sp_[-count - 1]);
     ObjForms* set = alloc<ObjForms>(chooser);
-    cls->statics.set(intern(chooser->name), Value::object(set));
+    cls->setStatic(intern(chooser->name), Value::object(set));
     for (int i = count; i > 0; i--) {
         const Value* method = cls->statics.find(asString(sp_[-i]));
         if (method == nullptr || !method->isObjType(ObjType::Closure)) throw runtimeError(Thrown::InternalError, "invalid class declaration");
@@ -2685,16 +2685,14 @@ CASES(EnumEntry, EnumSeal) {
         FieldDecl field;
         field.name = member;
         field.isVal = true;
-        cls->staticIndex.set(member, Value::integer(static_cast<int64_t>(cls->staticDeclared.size())));
-        cls->staticDeclared.push_back(field);
-        cls->statics.set(member, value);
+        cls->declareStatic(field, value);
     };
     // The list is kept under a name of its own, and is what `entries` gives
     // unless the enum has a property of that name in its place.
     const Value* list = cls->statics.find(names.enumEntries);
     if (list == nullptr) {
         Value fresh = Value::object(alloc<ObjList>());
-        cls->statics.set(names.enumEntries, fresh);
+        cls->setStatic(names.enumEntries, fresh);
         if (cls->staticGetters.find(names.entries) == nullptr) declare(names.entries, fresh);
         list = cls->statics.find(names.enumEntries);
     }
@@ -2746,9 +2744,7 @@ CASE(StaticField) {
     ObjClass* cls = asClass(target);
     SAVE_IP();
     checkStaticType(cls, field, value);
-    cls->staticIndex.set(name, Value::integer(static_cast<int64_t>(cls->staticDeclared.size())));
-    cls->staticDeclared.push_back(field);
-    cls->statics.set(name, value);
+    cls->declareStatic(field, value);
     sp_ -= classTyped ? 2 : 1;
     DONE();
 }
@@ -2817,7 +2813,7 @@ CASES(Method, StaticMethod) {
     if (!cls.isObjType(ObjType::Class) || !method.isObjType(ObjType::Closure))
         throw runtimeError(Thrown::InternalError, "invalid class declaration");
     if (isStatic) {
-        asClass(cls)->statics.set(name, method);
+        asClass(cls)->setStatic(name, method);
     } else {
         asClass(cls)->methods.set(name, method);
         if (name == names.init) asClass(cls)->init = asClosure(method);

@@ -564,6 +564,61 @@ void Table::set(ObjString* key, Value value) {
     }
 }
 
+// A class's statics as the thread that makes native code reads them (Region::nestedClass and its like), while the program may be
+// declaring them (a class worked out as it is first used calls code meanwhile) or assigning one: `statics`, `staticIndex` and
+// `staticDeclared` grow and move, and a look without this could read memory given back (0.10.00003, the thread sanitizer's). One for
+// every class: it is held for one look or one store.
+namespace {
+std::mutex staticsLock;
+}
+
+static bool isFunction(const Value& v) { return v.isObjType(ObjType::Closure) || v.isObjType(ObjType::Native); }
+
+Value ObjClass::functionNow(const ObjString* key, ObjType type) const {
+    std::lock_guard<std::mutex> hold(staticsLock);
+    for (const ObjClass* k = this; k != nullptr; k = k->super) {
+        const Value* const v = k->statics.find(key);
+        if (v == nullptr) continue;
+        // (A var that holds no function is not looked at: the program stores to it with no lock, changeStatic.)
+        if (const Value* const at = k->staticIndex.find(key)) {
+            const FieldDecl& field = k->staticDeclared[static_cast<size_t>(at->as.i)];
+            if (!field.isVal && !field.holdsFunction) return Value::undefined();
+        }
+        return v->isObjType(type) ? *v : Value::undefined();  // (looked at here, while the class holds it)
+    }
+    return Value::undefined();
+}
+Value ObjClass::lastingStaticNow(const ObjString* key) const {
+    std::lock_guard<std::mutex> hold(staticsLock);
+    if (const Value* const at = staticIndex.find(key))
+        if (!at->isInt() || at->as.i < 0 || static_cast<size_t>(at->as.i) >= staticDeclared.size() || !staticDeclared[static_cast<size_t>(at->as.i)].isVal) return Value::undefined();
+    const Value* const v = statics.find(key);
+    return v != nullptr && v->kind != ValueKind::Undefined ? *v : Value::undefined();
+}
+void ObjClass::setStatic(ObjString* key, const Value& value) {
+    std::lock_guard<std::mutex> hold(staticsLock);
+    statics.set(key, value);
+}
+void ObjClass::declareStatic(const FieldDecl& field, const Value& value) {
+    std::lock_guard<std::mutex> hold(staticsLock);
+    staticIndex.set(field.name, Value::integer(static_cast<int64_t>(staticDeclared.size())));
+    staticDeclared.push_back(field);
+    staticDeclared.back().holdsFunction = isFunction(value);
+    statics.set(field.name, value);
+}
+void ObjClass::changeStatic(FieldDecl& field, const Value& value) {
+    const bool function = isFunction(value);
+    // (Into its place, which it has since it was declared: Table::set makes room before it looks, and so might move the table.)
+    if (!function && !field.holdsFunction)
+        if (Value* const at = const_cast<Value*>(statics.find(field.name))) {
+            *at = value;
+            return;
+        }
+    std::lock_guard<std::mutex> hold(staticsLock);
+    field.holdsFunction = function;
+    statics.set(field.name, value);
+}
+
 bool Table::remove(const ObjString* key) {
     if (count_ == 0) return false;
     const uint32_t mask = capacity_ - 1;
