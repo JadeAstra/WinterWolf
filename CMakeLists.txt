@@ -5,7 +5,7 @@ cmake_minimum_required(VERSION 3.20)
 # M9 and M10 together (plans/M10-plan.html) are 0.10.0.
 # Between milestones each minor build counts up after it (the user, 2026-11-17): 0.9.5001, 0.9.5002... and after 0.10.0:
 # 0.10.00001, 0.10.00002...
-project(WinterWolf VERSION 0.10.00033 LANGUAGES CXX)
+project(WinterWolf VERSION 0.10.00034 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -458,7 +458,7 @@ foreach(part ${WW_PARTS})
 endforeach()
 if(WIN32)
   foreach(linked ww ff ww_proof ww_proof_plain)
-    target_link_libraries(${linked} PRIVATE opengl32 ws2_32 bcrypt crypt32 shell32 ole32 iphlpapi imm32)
+    target_link_libraries(${linked} PRIVATE opengl32 ws2_32 bcrypt crypt32 shell32 ole32 iphlpapi imm32 ntdll)
   endforeach()
   # __HrLoadAllImportsForDll, which the native layer calls whether or not the program
   # delay-loads OpenGL (only ww does, below).

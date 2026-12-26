@@ -1,0 +1,94 @@
+// A program that ends while its other threads are making objects ends, at whatever moment it does. The system ends those
+// threads wherever they are, on Windows before what this thread leaves is put away: one of them in the middle of taking
+// memory the threads share held its lock for ever, and the program hung, a core busy.
+//
+// Safe whatever goes wrong: the programs it starts are this one with WW_EXIT_CHILD set and one it writes, each ends by itself at
+// once, is held to limits, and is ended here after a minute.
+import Jade.*
+
+class Two(val a : int, val b : int) { }
+class Five(val a : int, val b : int, val c : int, val d : int, val e : int) { }
+class Nine(val a : int, val b : int, val c : int, val d : int, val e : int, val f : int, val g : int, val h : int, val i : int) { }
+class Row(val each : List<any>) { }
+
+// Objects of every size made and let go, so that memory goes from thread to thread; until `ends`, or without end.
+fun make(n : int, ends : int?) {
+  val kept : List<any> = List<any>(4000) { it }
+  var i = n
+  while (true) {
+    i += 1
+    val at = i * 7919 % 4000
+    kept[at] = when (i % 5) {
+      0 -> Two(i, n)
+      1 -> Five(i, n, i, n, i)
+      2 -> Nine(i, n, i, n, i, n, i, n, i)
+      3 -> Row(List<any>(i % 12) { it })
+      else -> "$i of $n and what makes it longer ${i * 31}"
+    }
+    if (ends != null and i % 20 == 0 and Native.nanoTime() > ends!!) { return }
+  }
+}
+
+if (Program.environment["WW_EXIT_CHILD"] != null) {
+  for (n in 0..<6) {
+    val t = Thread { make(n, null) }
+    t.isDaemon = true
+    t.start()
+  }
+  // (This thread too: as it ends it hands on what it has of each size, for which it needs the lock of that size.)
+  make(7, Native.nanoTime() + Program.arguments[0].toInt() * 1000000)
+  exit(3)
+}
+
+val command = Process.currentCommand()
+val marked = Program.environment.toMap() + {"WW_EXIT_CHILD": "1"}
+val limits = ProcessLimits(memory = 1024 * 1024 * 1024, processes = 4)
+// (Few where a collection comes at every safe point: each takes some seconds then.)
+val runs = Program.environment["WW_TEST_QUICK"] != null ? 8 : (Program.environment["WW_EXIT_RUNS"] ?: "48").toInt()
+var (hung, other) = [0, 0]
+val waves = (runs + 7) / 8
+for (wave in 0..<waves) {
+  val all = List(8) { Process(command + ["${30 + (wave * 8 + it) * 37 % 90}"], environment = marked, limits = limits) }
+  for (p in all) {
+    val code = p.waitFor(60.seconds)
+    if (code == null) {
+      hung += 1
+      p.kill()
+    } else if (code != 3) { other += 1 }
+  }
+}
+println("$hung hung, $other ended otherwise")
+
+// The same as its threads come to code they have not run, native code being made for it meanwhile: of these, one in twenty hung. (A
+// built program has no ww to ask: it says what ww says.)
+if (command.size > 1) {
+  val dir = FilePath.createTempDirectory("exit-making")
+  val lines : List<string> = ["class P(var x : int, var y : int) { fun sum() : int => x + y }", "val ps = [P(1, 2), P(3, 4)]", "val xs = [1, 2, 3, 4, 5, 6, 7, 8]"]
+  for (k in 0..<40) {
+    lines.add("fun f$k(n : int, p : P) : int {\n  var a = n\n  var b = $k\n" +
+      (0..<25).map { "  a = (a * ${it + 3} + b) & 0xFFFF\n  if (a % ${it + 2} == 0) { b += p.sum() } else { p.x = (p.x + xs[a & 7]) & 0xFF }\n" }.join("") + "  return a ^ b\n}")
+  }
+  for (k in 0..<400) { lines.add("fun g$k(n : int) : int { var a = n; for (i in 0..<3) { a = (a * ${k + 3} + i) & 0xFFFF }; return a }") }
+  lines.add("fun late(n : int) : int {\n  var a = n\n" + (0..<400).map { "  a = g$it(a)\n" }.join("") + "  return a\n}")
+  lines.add("fun all(n : int) : int { var t = 0; for (i in 0..<n) { t = (t + " + (0..<40).map { "f$it(i, ps[i & 1])" }.join(" + ") + ") & 0xFFFFFF }; return t }")
+  lines.add("all(Program.arguments[0].toInt())\nfor (k in 0..<4) { Thread { late(k) }.start() }\nexit(3)")
+  val program = FilePath(dir, "many.ww")
+  program.writeText(lines.join("\n") + "\n")
+  val own = marked + {"WW_CACHE": FilePath(dir, "cache").text, "WW_FUNCTION_CALLS": "64"}
+  hung = 0
+  other = 0
+  for (wave in 0..<runs / 2) {
+    val all = List(4) { Process([command[0], program.text, "${64 + (wave * 4 + it) % 10 * 12}"], environment = own, limits = limits) }
+    for (p in all) {
+      val code = p.waitFor(60.seconds)
+      if (code == null) {
+        hung += 1
+        p.kill()
+      } else if (code != 3) { other += 1 }
+    }
+  }
+  dir.deleteRecursively()
+}
+println("$hung hung, $other ended otherwise")
+// expect: 0 hung, 0 ended otherwise
+// expect: 0 hung, 0 ended otherwise

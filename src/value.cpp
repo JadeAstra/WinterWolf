@@ -13,6 +13,11 @@
 #include <cstring>
 #include <functional>
 
+#ifdef _WIN32
+// Whether the process is being taken down: ntdll's, in no header of the SDK (its library has it).
+extern "C" __declspec(dllimport) unsigned char __stdcall RtlDllShutdownInProgress(void);
+#endif
+
 namespace ww {
 
 std::atomic<ObjClass*> smallClasses[kMaxSmallClasses];
@@ -1130,11 +1135,31 @@ struct Store {
 };
 constinit Store stores[kClasses];
 
-struct StoreHeld {
-    explicit StoreHeld(Store& s) : store(s) {
-        while (store.lock.test_and_set(std::memory_order_acquire)) {
-        }
+// Whether the process is being taken down. Windows ends every other thread first, wherever each is, and only then runs what is left
+// to do on the one that asked (this file's PoolRelease, for one): a lock held then is a dead thread's, and nobody gives it back.
+// A program with a daemon thread or a worker hung at its end so, a core busy: one in twenty, where four threads came to code not run before as
+// the main one called exit().
+// Asked of the system, not told by whoever ends the program: Ctrl-C may end it, or code that is not ours. Linked, not looked up when
+// it is needed: that would be in the middle of any `new`, or while the loader takes the process down. (On Linux none of that is run
+// once the threads are ended.)
+inline bool processEnds() noexcept {
+#ifdef _WIN32
+    return RtlDllShutdownInProgress() != 0;
+#else
+    return false;
+#endif
+}
+
+// Waits for `lock`; goes on without it where its holder is no more (processEnds): what it guards is a list whose head is one write,
+// right before it and after, and this is the only thread there is.
+inline void lockWaiting(std::atomic_flag& lock) noexcept {
+    while (lock.test_and_set(std::memory_order_acquire)) {
+        if (processEnds()) return;
     }
+}
+
+struct StoreHeld {
+    explicit StoreHeld(Store& s) : store(s) { lockWaiting(store.lock); }
     ~StoreHeld() { store.lock.clear(std::memory_order_release); }
     Store& store;
 };
@@ -1210,10 +1235,7 @@ std::atomic_flag orphansLock = ATOMIC_FLAG_INIT;
 Pool* orphans = nullptr;
 
 struct OrphansHeld {
-    OrphansHeld() {
-        while (orphansLock.test_and_set(std::memory_order_acquire)) {
-        }
-    }
+    OrphansHeld() { lockWaiting(orphansLock); }
     ~OrphansHeld() { orphansLock.clear(std::memory_order_release); }
 };
 
