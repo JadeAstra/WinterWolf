@@ -599,6 +599,8 @@ const HelpEntry kHelp[] = {
      "                               %LOCALAPPDATA%\\WinterWolf\\cache on Windows, ~/.cache/ww elsewhere)\n"
      "  WW_NATIVE=0                  no native code, as ww --interpret\n"
      "  WW_NATIVE_BACKGROUND=0       native code made on the program's own thread, not on another core\n"
+     "  WW_LOOP_ROUNDS=<n>           how often a loop goes round before native code is made for it (100)\n"
+     "  WW_FUNCTION_CALLS=<n>        how many times a function is called before native code is made for it (1000)\n"
      "  WW_CORES=<n>                 how many cores a parallel section uses\n"
      "  WW_TIMES=1                   how long the program took to be ready to run, and its parts, on standard error\n"
      "  WW_PROFILE=<file>            where the program spends its time, written to the file, as ww --profile=<file>\n"
@@ -1259,6 +1261,7 @@ int runFile(const std::string& path, std::vector<std::string> scriptArgs) {
     }
     setSelfCommand({executablePath().string(), std::filesystem::absolute(path).string()});
     const int code = runProgram(vm, *program, program->entry);
+    stopNativeBuilds();  // (now, before anything waits for one: ~VM does)
     finishKeeping();
     // The process ends as this returns: the program, the compiler's session and the VM's objects
     // are left to it rather than freed a piece at a time, which took 3 to 5 ms of every run (the

@@ -1,0 +1,44 @@
+// A program that ends while native code is being made for it does not wait for that code (0.10.00032: one of a tenth of a second waited as
+// long again for a region nothing would run). It ends as it would have, its output whole and its exit code its own, however far the making
+// had got: each run here ends some way into the making of a long loop's region and of forty functions', by its last line, exit(), an error, or
+// exit() while four threads of its own still come to functions they have not run, whose code is read then as a region's is.
+// Run by ww itself; a built program, started alone, has no ww to ask, and says what ww says.
+//
+// The program it starts carries WW_GIVEN_UP_CHILD, and this test, finding it, starts nothing.
+
+val command = Process.currentCommand()
+if (Program.environment["WW_GIVEN_UP_CHILD"] != null) {
+  println("started by itself: nothing done")
+} else if (command.size < 2 or FilePath(command[0]).nameWithoutExtension != "ww") {
+  println("40 runs, 40 as they should be")
+} else {
+  val dir = FilePath.createTempDirectory("given-up")
+  val lines : List<string> = ["class P(var x : int, var y : int) { fun sum() : int => x + y }", "val ps = [P(1, 2), P(3, 4)]", "val xs = [1, 2, 3, 4, 5, 6, 7, 8]"]
+  for (k in 0 ..< 40) {
+    lines.add("fun f$k(n : int, p : P) : int {\n  var a = n\n  var b = $k\n" +
+      (0 ..< 25).map { "  a = (a * ${it + 3} + b) & 0xFFFF\n  if (a % ${it + 2} == 0) { b += p.sum() } else { p.x = (p.x + xs[a & 7]) & 0xFF }\n" }.join("") + "  return a ^ b\n}")
+  }
+  for (k in 0 ..< 400) { lines.add("fun g$k(n : int) : int { var a = n; for (i in 0 ..< 3) { a = (a * ${k + 3} + i) & 0xFFFF }; return a }") }
+  lines.add("fun late(n : int) : int {\n  var a = n\n" + (0 ..< 400).map { "  a = g$it(a)\n" }.join("") + "  return a\n}")
+  lines.add("fun all(n : int) : int { var t = 0; for (i in 0 ..< n) { t = (t + " + (0 ..< 40).map { "f$it(i, ps[i & 1])" }.join(" + ") + ") & 0xFFFFFF }; return t }")
+  lines.add("val rounds = Program.arguments[0].toInt()\nval end = Program.arguments[1]\nprintln(all(rounds))")
+  lines.add("if (end == \"threads\") { for (k in 0 ..< 4) { Thread { late(k) } }; exit(7) }")
+  lines.add("if (end == \"exit\") { exit(7) }\nif (end == \"error\") { throw IllegalStateException(\"ended so\") }")
+  val program = FilePath(dir, "many.ww")
+  program.writeText(lines.join("\n") + "\n")
+  val cache = FilePath(dir, "cache").text
+  fun run(rounds : int, end : string, native : string?) : ProcessResult => Process.run([command[0], program.text, "$rounds", end],
+    environment = {"WW_CACHE": cache, "WW_GIVEN_UP_CHILD": "1", "WW_NATIVE_BACKGROUND": null, "WW_NATIVE": native, "WW_FUNCTION_CALLS": "64"})
+  var right = 0
+  for (k in 0 ..< 10) {
+    val rounds = 64 + k * 12
+    val told = run(rounds, "end", "0").output
+    for ((end, code) in {"end": 0, "exit": 7, "threads": 7, "error": 70}) {
+      val ran = run(rounds, end, null)
+      if (ran.output == told and ran.exitCode == code) { right += 1 } else { println(rounds, end, ran.exitCode, ran.output, ran.error) }
+    }
+  }
+  println("40 runs, $right as they should be")
+  dir.deleteRecursively()
+}
+// expect: 40 runs, 40 as they should be

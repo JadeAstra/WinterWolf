@@ -7985,6 +7985,17 @@ MakeWay makeWay() {
 // never waits for one being made.
 std::mutex nativeMaking;
 std::mutex nativeStates;
+// How often a loop's head is come to, and how many times a function is called (since 2026-11-15), before native code is asked for. Making it
+// costs about what the VM takes to run the same code some hundreds of times, and the program itself 0.05 ms or more for each asking: asked for
+// at a loop's second time round and a function's 64th call, as before 0.10.00032, sixteen Snippy programs of a tenth of a second took half as
+// long again as with none (tests/snippy_programs, intel: 5.7 s for 3.7). However late, no more is lost than those times in the VM. Where the code
+// is made in place (WW_NATIVE_BACKGROUND=0, the tests'), as before, so that a short test runs it. WW_LOOP_ROUNDS=n, WW_FUNCTION_CALLS=n.
+uint32_t askedAfter(const char* setting, uint32_t soon, uint32_t late) {
+    const char* const asked = std::getenv(setting);
+    return asked != nullptr ? static_cast<uint32_t>(std::max(1, std::atoi(asked))) : makeWay() == MakeWay::background ? late : soon;
+}
+const uint32_t kNativeRoundsFirst = std::min(askedAfter("WW_LOOP_ROUNDS", 1, 100), uint32_t{65535});
+const uint32_t kNativeCallsFirst = std::max(askedAfter("WW_FUNCTION_CALLS", 64, 1000), uint32_t{32});
 
 // ---- Run code's words, written while no other thread runs them (2026-11-18) ----
 // Each instruction's word (its function's address, kThreaded bytes) starts where the instruction
@@ -8151,7 +8162,7 @@ void publishFunction(VM* by, const VM* asker, FunctionProto& f, const std::vecto
         f.nativeWholeWaiting = false;
         f.nativeWholeWaits++;
         if (f.nativeCallHead != UINT32_MAX) {
-            f.nativeCalls = 32;
+            f.nativeCalls = kNativeCallsFirst - 32;
             writeRunWord(by, asker, f, f.nativeCallHead, TailTable::nativeCallEntry());
         }
         if (std::getenv("WW_TRACE_CALLS") != nullptr) std::fprintf(stderr, "whole %s made later: a short loop not counted yet\n", f.name.c_str());
@@ -8357,8 +8368,10 @@ public:
     void roots(const VM* asker, Mark mark) {
         std::lock_guard<std::mutex> hold(lock_);
         auto each = [&](const std::shared_ptr<Build>& b) {
-            if (b != nullptr && b->asker == asker && b->seen != nullptr)
-                for (const Value& v : b->seen->roots) mark(v);
+            if (b == nullptr || b->asker != asker || b->seen == nullptr) return;
+            for (const Value& v : b->seen->roots) mark(v);
+            for (const Value& v : b->seen->globals)
+                if (v.kind == ValueKind::Obj && v.as.obj != nullptr) mark(v);
         };
         for (const auto& b : queue_) each(b);
         for (const auto& b : current_) each(b);
@@ -8412,6 +8425,10 @@ public:
     void stop() {
         std::unique_lock<std::mutex> hold(lock_);
         stopping_ = true;
+        // (Those under way given up, 0.10.00032: a program of a tenth of a second waited as long again for a region of 180 ms that nothing
+        // would run. WW_BUILDS_FINISHED=1: waited for, as before.)
+        static const bool finished = std::getenv("WW_BUILDS_FINISHED") != nullptr;
+        if (!finished) native::givingUp.store(true, std::memory_order_relaxed);
         queue_.clear();
         finished_.notify_all();
         finished_.wait(hold, [&] { return current_.empty(); });
@@ -8697,8 +8714,9 @@ WW_TAIL_FN int VM::nativeFirst(WW_TAIL_PARAMS) {
     const uint32_t head = static_cast<uint32_t>(ip - code) - static_cast<uint32_t>(kThreaded + kOpBytes);
     size_t which = 0;
     while (which < f.nativeHeads.size() && f.nativeHeads[which] != head) which++;
-    if (which < f.nativeHeads.size() && f.nativeArrivals[which] < 1) {
+    if (which < f.nativeHeads.size() && (f.nativeArrivals[which] < 1 || (f.nativeArrivals[which] == 1 && f.nativeWaits[which] < kNativeRoundsFirst))) {
         f.nativeArrivals[which] = 1;  // racing cores may each set it: as well
+        f.nativeWaits[which]++;
         ip -= kThreaded + kOpBytes;
         const TailFn own = TailTable::get()[static_cast<size_t>(opAt(ip + kThreaded))];
         sp_ = sp;
@@ -9696,11 +9714,6 @@ int VM::setForRegion(void* vm, const void* table, const void* key, const void* v
     self.account(64);
     return 1;
 }
-
-// How many times a function is called before its whole region is made (2026-11-15): enough that
-// a function called a few times, as most are, costs nothing to make; few enough that one called
-// in a loop is made at once.
-constexpr uint32_t kNativeCallsFirst = 64;
 
 namespace {
 // Where `f`'s body is now described (a function too small for a region of its own, kept for its callers' regions to

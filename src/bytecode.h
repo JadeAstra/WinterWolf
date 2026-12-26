@@ -936,6 +936,8 @@ struct FunctionProto {
     }
     std::vector<uint32_t> nativeHeads;
     std::vector<uint8_t> nativeArrivals;
+    // How often each loop's head was come to before its region was asked for (0.10.00032, VM::nativeFirst).
+    std::vector<uint16_t> nativeWaits;
     // How often each loop's regions were made again because its method calls met classes they had not
     // (emitter plan part 7.3): at most three times.
     std::vector<uint8_t> nativeClassRemakes;

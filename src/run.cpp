@@ -296,6 +296,7 @@ int runBundled(const std::filesystem::path& exe, std::vector<std::string> script
     vm.load(program);
     setSelfCommand({exe.string()});
     const int code = runProgram(vm, program, program.entry);
+    stopNativeBuilds();
     // What it compiled as it ran (Script, Snippy's exec) is being written to the cache from the
     // compiled code itself, so before that goes, as the other ways of running do (2026-12-01: a
     // built program could crash here, after all its output).

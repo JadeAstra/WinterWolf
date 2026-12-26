@@ -828,6 +828,14 @@ void retireCode(const void* region);
 void reclaimCode();
 // The memory this thread keeps for making regions given back (KeptBlocks, ssa.h).
 void letBlocksGo() noexcept;
+// The program ending, the builds under way given up (0.10.00032): makeRegions asks as it goes, and makes none.
+extern std::atomic<bool> givingUp;
+struct GivenUp {};
+// (Only a thread making regions: code read on another as the program ends, one still translating a function, has nobody to catch it.)
+inline thread_local bool makingRegions = false;
+inline void mayGiveUp() {
+    if (givingUp.load(std::memory_order_relaxed) && makingRegions) [[unlikely]] throw GivenUp{};
+}
 struct CodeStats {
     size_t blocks;   // holding regions, or waiting
     size_t waiting;  // retired, a thread maybe in them yet

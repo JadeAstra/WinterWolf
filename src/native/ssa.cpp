@@ -17,6 +17,7 @@
 //      state is the value each of its stores reads where it leaves: before the step's writes, for
 //      a step that leaves where it cannot do its part (as the first tier's liveness has it); after
 //      them, for a jump to a way out.
+#include "native.h"
 #include "ssa.h"
 #include "ssa_graph.h"
 
@@ -963,6 +964,7 @@ bool prepare(const Region& r, bool show, bool registers, bool checking, GraphPtr
         if (show) std::fprintf(stderr, "ssa %s: no graph: %s\n", r.name.c_str(), why.c_str());
         return false;
     }
+    mayGiveUp();
     const Size s = sizeOf(*g);
     added([&] {
         tally.made++;
@@ -989,6 +991,7 @@ bool prepare(const Region& r, bool show, bool registers, bool checking, GraphPtr
     }
     if (show) std::fprintf(stderr, "%s", list(*g).c_str());
     if (!registers) return true;
+    mayGiveUp();
     const std::string not_ = giveRegisters(*g, code, checking);
     if (!not_.empty()) {
         added([&] { tally.unallocated++; });
@@ -1030,6 +1033,7 @@ std::vector<std::pair<uint32_t, void*>> make(const Region& r, bool dumping, std:
     Code code;
     const bool show = showing(r, dumping);
     if (!prepare(r, show, true, checking, g, code)) return {};
+    mayGiveUp();
     std::vector<std::string> steps;
     auto ways = emit(*g, code, show || names != nullptr ? &steps : nullptr);
     if (names != nullptr) *names = steps;

@@ -619,7 +619,27 @@ struct Result {
     State after;               // the state it leaves, going on to the next instruction
 };
 
-std::vector<Ins> readRun(const FunctionProto& f, std::unordered_map<uint32_t, int>* index);
+// Where a function's instructions start, each found with its place among them (0.10.00032): in order as they are read, so looked for by
+// halves. A hash map of them took most of what finding a function's loops did, 11 to 33 ms of a Snippy program's start.
+class RunIndex {
+public:
+    struct Found {
+        int second = -1;
+        const Found* operator->() const { return this; }
+        bool operator==(const Found& o) const { return second == o.second; }
+    };
+    void add(uint32_t at) { at_.push_back(at); }
+    void reserve(size_t n) { at_.reserve(n); }
+    Found end() const { return Found{}; }
+    Found find(uint32_t at) const {
+        const auto it = std::lower_bound(at_.begin(), at_.end(), at);
+        return it == at_.end() || *it != at ? Found{} : Found{static_cast<int>(it - at_.begin())};
+    }
+
+private:
+    std::vector<uint32_t> at_;
+};
+std::vector<Ins> readRun(const FunctionProto& f, RunIndex* index);
 // The global holding the value type every return of `p` is checked to be (CHECK_RETURN of a class type that takes no null, its
 // class from R_GET_GLOBAL, the same global at each), from its code; UINT16_MAX for none (0.9.50277). Worked out where a caller is
 // planned before `p` is marked callable (FunctionProto::nativeReturnGlobal), so that the caller knows the value type of what
@@ -9302,6 +9322,7 @@ struct Region {
             const long limit = 40 * static_cast<long>(n) + 2000;
             if (steps > limit + 4 * static_cast<long>(n)) refuse("the analysis takes too long");
             const int i = work.back();
+            mayGiveUp();
             if (steps > limit) {
                 // A bool meeting a value in memory or as entered, which the steps after it take now one way, now another,
                 // so that what reaches the loop's head never settles (2026-12-04, Snippy's typed loops: `if (!w_s and
@@ -13733,6 +13754,7 @@ struct Region {
     }
 
     void findLive() {
+        mayGiveUp();
         numberValues();
         const size_t n = ins.size(), words = denseWords;
         auto bit = [&](std::vector<uint64_t>& bits, const Reg& r, bool on) {
@@ -15717,9 +15739,12 @@ int functionHead(int count, MayDo mayDoAt, Ends endsAt, TargetOf targetOf, const
 void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, std::vector<FunctionProto::NativeRegion>& made);
 
 // A function's run code read as instructions, with where each starts -> its place.
-std::vector<Ins> readRun(const FunctionProto& f, std::unordered_map<uint32_t, int>* index) {
+std::vector<Ins> readRun(const FunctionProto& f, RunIndex* index) {
     std::vector<Ins> all;
+    all.reserve(f.run.size() / 12);
+    if (index != nullptr) index->reserve(f.run.size() / 12);
     for (size_t at = 0; at < f.run.size();) {
+        if ((all.size() & 1023) == 0) mayGiveUp();
         const char* name = nullptr;
         const size_t size = runSize(f.run, at + kThreaded, name);
         Ins x;
@@ -15727,7 +15752,7 @@ std::vector<Ins> readRun(const FunctionProto& f, std::unordered_map<uint32_t, in
         x.op = opAt(f.run.data() + at + kThreaded);
         x.o = f.run.data() + at + kThreaded + kOpBytes;
         x.next = static_cast<uint32_t>(at + kThreaded + size);
-        if (index != nullptr) (*index)[x.at] = static_cast<int>(all.size());
+        if (index != nullptr) index->add(x.at);
         all.push_back(x);
         at += kThreaded + size;
     }
@@ -15735,17 +15760,19 @@ std::vector<Ins> readRun(const FunctionProto& f, std::unordered_map<uint32_t, in
 }
 // The last instruction of the function's own code, before the R instructions' slow ways: the
 // last the translator gave a top (FunctionProto::runTops); -1 where none has one.
-int lastOwn(const FunctionProto& f, const std::unordered_map<uint32_t, int>& index) {
+int lastOwn(const FunctionProto& f, const RunIndex& index) {
     int last = -1;
-    for (const auto& [at, top] : f.runTops)
-        if (auto i = index.find(at); i != index.end()) last = std::max(last, i->second);
+    uint32_t lastAt = 0;  // (from the end, where the last most often is: any before one found is none)
+    for (auto t = f.runTops.rbegin(); t != f.runTops.rend(); ++t)
+        if (last < 0 || t->first > lastAt)
+            if (auto i = index.find(t->first); i != index.end()) last = i->second, lastAt = t->first;
     return last;
 }
 // So too a RETURN just after it, which the translator gave no top: its own, as no slow way is a RETURN (2026-12-04,
 // toww's setter EFlags.aux, `set(v) { setBit(AF, v) }`; and a function ending `return -1` after a loop, RanCode's
 // startCovering, or an init's `GET_LOCAL 0, RETURN`: as the head was found with it, the region made without it, a way
 // past its end, refused).
-int lastOwnWithReturn(const FunctionProto& f, const std::vector<Ins>& all, const std::unordered_map<uint32_t, int>& index) {
+int lastOwnWithReturn(const FunctionProto& f, const std::vector<Ins>& all, const RunIndex& index) {
     int last = lastOwn(f, index);
     while (last >= 0 && static_cast<size_t>(last) + 1 < all.size() &&
            (all[static_cast<size_t>(last) + 1].op == Op::Return || all[static_cast<size_t>(last) + 1].op == Op::ReturnInit))
@@ -15753,7 +15780,7 @@ int lastOwnWithReturn(const FunctionProto& f, const std::vector<Ins>& all, const
     return last;
 }
 // Its whole region's start (functionHead), as an index into `all`, or -1.
-int functionHeadOf(const FunctionProto& f, const std::vector<Ins>& all, const std::unordered_map<uint32_t, int>& index) {
+int functionHeadOf(const FunctionProto& f, const std::vector<Ins>& all, const RunIndex& index) {
     std::vector<int> loopHeads;
     for (size_t i = 0; i < all.size(); i++)
         if (all[i].op == Op::Loop)
@@ -15883,6 +15910,8 @@ struct Total {
     void operator++(int) { all.fetch_add(1, std::memory_order_relaxed); }
     operator T() const { return all.load(std::memory_order_relaxed); }
 };
+Total<double> findTime;  // finding each function's loops and head, as it is translated, and how many
+Total<long> findCount;
 Total<double> phaseTimes[4];  // each phase's time, for WW_TIME_NATIVE
 // Of the registers' phase: colouring, spilling, liveness found again; then the code made; and how
 // many spills (2026-11-17).
@@ -15902,6 +15931,7 @@ struct NativeTimes {
                          registerTimes[1] * 1000, registerTimes[2] * 1000, spillCount + 0L, registerTimes[3] * 1000);
             if (registerTimes[4] > 0) std::fprintf(stderr, "  the SSA tier's regions made: %.1f ms\n", registerTimes[4] * 1000);
         }
+        if (std::getenv("WW_TIME_NATIVE") != nullptr) std::fprintf(stderr, "  loops and heads found: %.2f ms, %ld functions\n", findTime * 1000, findCount + 0L);
         if (std::getenv("WW_TIME_NATIVE") != nullptr) std::fprintf(stderr, "  what the program held, taken: %.2f ms, %ld objects\n", seenTime * 1000, seenObjects + 0L);
         if (std::getenv("WW_TIME_NATIVE") != nullptr) std::fprintf(stderr, "native code: %ld functions, %.1f ms making regions; %zu blocks held, %zu KB (%zu given back)\n", functions + 0L, seconds * 1000, codeStats().blocks,
                                                                        codeStats().bytes / 1024, codeStats().freed);
@@ -15910,7 +15940,15 @@ struct NativeTimes {
 
 void makeRegions(FunctionProto& f, const NativeSeen& seen, uint32_t head, std::vector<FunctionProto::NativeRegion>& out) {
     const auto start = std::chrono::steady_clock::now();
-    makeRegionsTimed(f, seen, head, out);
+    const struct Making {
+        Making() { makingRegions = true; }
+        ~Making() { makingRegions = false; }
+    } making;
+    try {
+        makeRegionsTimed(f, seen, head, out);
+    } catch (const GivenUp&) {
+        out.clear();
+    }
     const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     nativeTimes.seconds += took;
     static const bool each = std::getenv("WW_TIME_NATIVE") != nullptr && std::string(std::getenv("WW_TIME_NATIVE")) == "each";
@@ -15922,14 +15960,19 @@ void makeRegions(FunctionProto& f, const NativeSeen& seen, uint32_t head, std::v
 void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, std::vector<FunctionProto::NativeRegion>& out) {
     if (!enabled()) return;
     const auto setupStart = std::chrono::steady_clock::now();
-    std::unordered_map<uint32_t, int> index;
+    RunIndex index;
     const std::vector<Ins> all = readRun(f, &index);
-    // The VM's top where each run instruction starts; where two places say two, not known.
-    std::unordered_map<uint32_t, int> tops;
-    for (const auto& [at, top] : f.runTops) {
-        auto [it, added] = tops.emplace(at, top);
-        if (!added && it->second != top) it->second = -1;
-    }
+    // The VM's top where each run instruction from `from` to `to` starts; where two places say two, not known. (Only those of the loop made,
+    // 0.10.00032: a module's top level may be a hundred thousand instructions, read for each of its loops.)
+    const auto topsBetween = [&](uint32_t from, uint32_t to) {
+        std::unordered_map<uint32_t, int> tops;
+        for (const auto& [at, top] : f.runTops) {
+            if (at < from || at > to) continue;
+            auto [it, added] = tops.emplace(at, top);
+            if (!added && it->second != top) it->second = -1;
+        }
+        return tops;
+    };
     std::vector<Candidate> loops;
     for (size_t i = 0; i < all.size(); i++) {
         if (all[i].op != Op::Loop) continue;
@@ -16149,6 +16192,7 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
         for (const Candidate& m : made) inside = inside || (c.first <= m.last && c.last >= m.first);
         if (inside) continue;
         if (all[static_cast<size_t>(c.first)].at != head) continue;  // another loop's: made as it starts
+        const std::unordered_map<uint32_t, int> tops = topsBetween(all[static_cast<size_t>(c.first)].at, all[static_cast<size_t>(c.last)].at);
         auto headTop = tops.find(all[static_cast<size_t>(c.first)].at);
         if (headTop == tops.end() || headTop->second < 0) {
             if (dumping) std::fprintf(stderr, "== %s: no region for the loop at %u: the stack's top there not known\n", f.name.c_str(), head);
@@ -16315,6 +16359,7 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
         try {
             auto t0 = std::chrono::steady_clock::now();
             auto lap = [&](int k) {
+                mayGiveUp();
                 const auto t1 = std::chrono::steady_clock::now();
                 phaseTimes[k] += std::chrono::duration<double>(t1 - t0).count();
                 t0 = t1;
@@ -16569,8 +16614,16 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
 
 // Where a function's loops start, found as its run code is finished: their regions are made the
 // first time one of them starts (VM::nativeFirst).
+bool findLoopsTimed(FunctionProto& f);
 bool findLoops(FunctionProto& f) {
     if (!enabled()) return false;
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool any = findLoopsTimed(f);
+    findTime += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    findCount += 1;
+    return any;
+}
+bool findLoopsTimed(FunctionProto& f) {
     {
         static const bool wholeFunctions = [] {
             const char* asked = std::getenv("WW_NATIVE_FUNCTIONS");
@@ -16583,7 +16636,7 @@ bool findLoops(FunctionProto& f) {
             return asked == nullptr ? std::string() : "," + std::string(asked) + ",";
         }();
         const bool chosen = only.empty() || only.find("," + f.name + ",") != std::string::npos;
-        std::unordered_map<uint32_t, int> index;
+        RunIndex index;
         const std::vector<Ins> all = readRun(f, &index);
         int fh = wholeFunctions && chosen ? functionHeadOf(f, all, index) : -1;
         // Not at a parameter's MOVE_S back after its CHECK_PARAM (GET_LOCAL p, R_GET_GLOBAL, CHECK_PARAM, MOVE_S p),
@@ -16823,6 +16876,7 @@ bool findLoops(FunctionProto& f) {
         at += kThreaded + size;
     }
     f.nativeArrivals.assign(f.nativeHeads.size(), 0);
+    f.nativeWaits.assign(f.nativeHeads.size(), 0);
     f.nativeClassRemakes.assign(f.nativeHeads.size(), 0);
     return !f.nativeHeads.empty() || f.nativeCallHead != UINT32_MAX;
 }
@@ -17018,10 +17072,7 @@ std::unique_ptr<NativeSeen> takeSeen(const FunctionProto& f, const Value* frame,
     // Each kept while the build holds them (0.9.50297): the program goes on as the regions are made, a global changed and what it
     // held collected, and shapeValueClass (any global) and globalSeen (a callee's too) read them (the builder's use-after-free under
     // ASan, Snippy's glob_cases: about 1 run in 25 a crash, since 0.9.50275 or before).
-    for (size_t k = 0; k < globalCount; k++) {
-        const Value& v = globals[k];
-        if (v.kind == ValueKind::Obj && v.as.obj != nullptr) s.roots.push_back(v);
-    }
+    // (Marked from the copy itself, Builder::roots, 0.10.00032: a list of the thousands of them besides cost each asking as much again.)
     for (const int k : read)
         if (static_cast<size_t>(k) < globalCount) follow(globals[k], 0);
     // The static vals of the classes among those, by the names the function reads (0.9.50371: staticVal): set for good, no lazy one still
@@ -17160,6 +17211,7 @@ const bool hooked = (findNativeLoops = &findLoops, makeNativeRegions = &makeRegi
 
 }  // namespace
 
+std::atomic<bool> givingUp{false};
 void letBlocksGo() noexcept { KeptBlocks::letMineGo(); }
 
 }  // namespace ww::native

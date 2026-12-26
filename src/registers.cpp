@@ -1320,6 +1320,7 @@ void threadCode(FunctionProto& f, size_t opBytes) {
     f.regionsNow.store(nullptr, std::memory_order_release);
     f.nativeHeads.clear();
     f.nativeArrivals.clear();
+    f.nativeWaits.clear();
     f.nativeCallHead = UINT32_MAX;
     f.nativeCalls = 0;
     f.nativeCallsAgain = false;
