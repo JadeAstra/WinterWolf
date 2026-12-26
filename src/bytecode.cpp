@@ -1333,6 +1333,7 @@ void translateNow(FunctionProto& f) {
     if (f.untranslated == nullptr) return;
     loadBody(f);
     // A file's or a folder's top-level code runs once, as it is imported: the standard library's,
+    // where the compiler makes none of the joined sums and comparisons (ModuleCompiler::runAsItIs),
     // and any other that can (runsAsItIs), as a folder's code set up ahead (its imports, functions
     // and classes) can. Its stack code is run as it is, threaded, which takes a third of the
     // time of translating it into R instructions that would pay for themselves only in a loop

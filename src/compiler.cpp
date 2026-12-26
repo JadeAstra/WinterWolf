@@ -2152,6 +2152,12 @@ private:
         emitByte(static_cast<int>(op));
     }
 
+    // Whether the VM runs the code being made as it is: the standard library's own top-level code, run
+    // once as a program starts (translateNow). Only the translator carries out the sums and comparisons
+    // joined with their second operand, so none is made there: `== "1"` in a top-level value of the
+    // library ended every program with "invalid instruction" (0.10.00030).
+    bool runAsItIs() const { return fs_->kind == FunctionKind::Script && fs_->proto->source == "<std>"; }
+
     // Two instructions in one (M6.5 part 4): `op` with the instruction just emitted, where that
     // pushed the local or the constant `op` takes as its second operand, or `op` pops what that
     // stored. Never across a place code jumps to.
@@ -2177,7 +2183,7 @@ private:
                 default: break;
             }
         }
-        if (both == Op::Count_) return false;
+        if (both == Op::Count_ || (both != Op::StoreLocal && runAsItIs())) return false;
         code()[static_cast<size_t>(fs_->lastOp)] = static_cast<uint8_t>(both);
         joinedAgain(both);
         return true;
