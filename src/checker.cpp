@@ -6898,9 +6898,7 @@ struct Checker::Impl {
         FieldInfo* f = propertyAssigned(target);
         if (f == nullptr && target.kind == ExprKind::Member) {
             const auto& m = static_cast<const MemberExpr&>(target);
-            if (m.object->kind == ExprKind::Name)
-                if (ClassInfo* k = findLocal(static_cast<const NameExpr&>(*m.object).name) == nullptr ? classNamed(static_cast<const NameExpr&>(*m.object).name) : nullptr)
-                    f = staticNamed(k, m.name, false);
+            if (ClassInfo* k = classWritten(*m.object)) f = staticNamed(k, m.name, false);
         }
         if (f == nullptr && target.kind == ExprKind::Name) {
             const auto& n = static_cast<const NameExpr&>(target);
@@ -8547,14 +8545,6 @@ struct Checker::Impl {
     // The member an assignment is to. Every field is declared (R24), so assigning one a class does
     // not have is said in those words.
     Type assignedMember(const MemberExpr& m) {
-        // A class reached through another or an import's name; one named by itself is staticMember's.
-        if (m.object->kind == ExprKind::Member)
-            for (ClassInfo* k = classWritten(*m.object); k != nullptr && k->statics.count(m.name) == 0; k = k->superclass) {
-                resolveSupers(k);
-                if (k->staticMethods.count(m.name) == 0) continue;
-                staticFunctionAssigned(k, m.name, m);
-                return unknownType();
-            }
         if (m.object->kind == ExprKind::This || m.object->kind == ExprKind::Name) {
             silent++;
             Type obj = expr(*m.object);
@@ -8661,6 +8651,9 @@ struct Checker::Impl {
                 }
             }
         }
+        // Through another class or an import's name (`Outer.Inner.size`, `ui.Color.red`), as through its own (0.10.00031: of no known type).
+        if (m.object->kind == ExprKind::Member)
+            if (ClassInfo* k = classWritten(*m.object)) return staticMember(k, m);
         Type obj = expr(*m.object);
         noteAskedOf(m, obj);
         // `Store.Inner.size`: an object nested in an object, reached through the object's name, as
@@ -8874,26 +8867,44 @@ struct Checker::Impl {
         }
         return nullptr;
     }
-    // The class a name leads to: `Counter`, `Outer.Inner`, `ui.Button` after `import jade as ui`. Null for any other expression.
-    ClassInfo* classWritten(const Expr& e) {
+    // The class or object a name leads to, however it is written: `Counter`, `Outer.Inner`, `ui.Button` after `import jade as ui`. Null for
+    // any other expression.
+    ClassInfo* classPath(const Expr& e) {
         if (e.kind == ExprKind::Name) {
             const std::string& name = static_cast<const NameExpr&>(e).name;
-            return findLocal(name) != nullptr || nameIsMember(name) ? nullptr : classNamed(name);
+            if (findLocal(name) != nullptr || nameIsMember(name)) return nullptr;
+            if (ClassInfo* k = localClass(name)) return k;
+            for (ClassInfo* c = classAround(); c != nullptr; c = c->outer) {
+                if (c->decl->name == name) return c;
+                if (auto n = c->nested.find(name); n != c->nested.end()) return n->second;
+            }
+            const GlobalSym* g = findGlobal(*unit, name);
+            return g != nullptr && g->var == nullptr && g->funcs.empty() ? g->cls : nullptr;
         }
         if (e.kind != ExprKind::Member) return nullptr;
         const auto& m = static_cast<const MemberExpr&>(e);
+        if (m.safe) return nullptr;
         if (m.object->kind == ExprKind::Name) {
             const std::string& base = static_cast<const NameExpr&>(*m.object).name;
             if (findLocal(base) == nullptr && !nameIsMember(base))
-                if (Namespace* ns = findAlias(*unit, base)) {
+                if (Namespace* ns = findAlias(*unit, base, m.name)) {
                     const GlobalSym* g = findIn(ns, m.name);
-                    return g != nullptr ? g->cls : nullptr;
+                    return g != nullptr && g->var == nullptr && g->funcs.empty() ? g->cls : nullptr;
                 }
         }
-        ClassInfo* const outer = classWritten(*m.object);
+        ClassInfo* const outer = classPath(*m.object);
         if (outer == nullptr) return nullptr;
-        auto inner = outer->nested.find(m.name);
-        return inner != outer->nested.end() ? inner->second : nullptr;
+        if (outer->isObject) return nestedInObject(classType(outer), m.name);
+        for (ClassInfo* c = outer; c != nullptr; c = c->superclass) {
+            resolveSupers(c);
+            if (auto inner = c->nested.find(m.name); inner != c->nested.end()) return inner->second;
+        }
+        return nullptr;
+    }
+    // The class whose static members are named through `e`; an object is a value, and has none.
+    ClassInfo* classWritten(const Expr& e) {
+        ClassInfo* const k = classPath(e);
+        return k != nullptr && !k->isObject ? k : nullptr;
     }
     // A class's static function given another value (0.10.00021; the user, 2026-12-25: "yes, make it a compile error"), as a plain
     // function's name never is: a call of it by its class may be its body, put in place. VM::assignStatic refuses it as the program runs.
@@ -9000,10 +9011,7 @@ struct Checker::Impl {
     void noteStaticAssigned(const Expr& target) {
         if (target.kind != ExprKind::Member) return;
         const auto& m = static_cast<const MemberExpr&>(target);
-        if (m.object->kind != ExprKind::Name) return;
-        const std::string& base = static_cast<const NameExpr&>(*m.object).name;
-        if (findLocal(base) != nullptr || nameIsMember(base)) return;
-        if (ClassInfo* k = classNamed(base)) assignedStatics.insert({k, m.name});
+        if (ClassInfo* k = classWritten(*m.object)) assignedStatics.insert({k, m.name});
     }
 
     void judgeStatics() {
@@ -11041,13 +11049,18 @@ struct Checker::Impl {
         // place keeps its class's rights (CompilerSession's noteRights), as its own method has
         // them; one that uses `super` stays a call (copyableBody).
         if (owner == nullptr || owner->decl == nullptr || owner->isInterface || owner->isObject || owner->isEnum || owner->isEnumClass ||
-            !owner->typeParams.empty() || owner->unknownSuper || !owner->nested.empty() || owner->name.find('.') != std::string::npos)
+            owner->unknownSuper)
             return false;
+        // A static one reads nothing of an object, nor of its class's type parameters, and finds its class's statics and those of the classes
+        // around it by the globals they are kept in (0.10.00031: `Outer.Inner.step(i)` and `Typed.step(i)`, 45 ns a call in a loop).
+        if (!f->isStatic && (!owner->typeParams.empty() || !owner->nested.empty() || owner->outer != nullptr)) return false;
         const FunctionDecl& d = *f->decl;
         // A static method too (0.10.00021: `Counts.step(i)`, 40 ns a call in a loop and 2 where step was a plain function): a bare name in
         // its body is found among its class's statics wherever the body is put (the compiler's classSide). WW_STATICS_CALLED=1: called, as before.
         static const bool staticsCalled = std::getenv("WW_STATICS_CALLED") != nullptr;
-        if ((f->isStatic && (staticsCalled || !owner->global)) || d.accessor != FunctionDecl::Accessor::None || f->name == "init") return false;
+        const ClassInfo* outermost = owner;
+        while (outermost->outer != nullptr) outermost = outermost->outer;
+        if ((f->isStatic && (staticsCalled || !outermost->global)) || d.accessor != FunctionDecl::Accessor::None || f->name == "init") return false;
         if (!owner->isValue && !owner->global) return false;
         return true;
     }
@@ -11111,9 +11124,11 @@ struct Checker::Impl {
                         const auto& m = static_cast<const MemberExpr&>(*call.callee);
                         if (value != nullptr && m.object->kind == ExprKind::This) ok = false;
                         if (m.name == d.name && m.object->kind == ExprKind::This) ok = false;
-                        if (f->isStatic && m.name == d.name && m.object->kind == ExprKind::Name && f->owner != nullptr &&
-                            static_cast<const NameExpr&>(*m.object).name == f->owner->name)
-                            ok = false;
+                        if (f->isStatic && m.name == d.name && f->owner != nullptr && f->owner->decl != nullptr &&
+                            (m.object->kind == ExprKind::Name     ? static_cast<const NameExpr&>(*m.object).name
+                             : m.object->kind == ExprKind::Member ? static_cast<const MemberExpr&>(*m.object).name
+                                                                  : std::string()) == f->owner->decl->name)
+                            ok = false;  // (`Inner.step` and `Outer.Inner.step` alike)
                         inExpr(*m.object);
                     } else {
                         inExpr(*call.callee);
@@ -12895,29 +12910,12 @@ struct Checker::Impl {
                         for (const ExprPtr& a : c.args) expr(*a);
                         return unknownType();
                     }
-                    if (ClassInfo* k = classNamed(base)) {
-                        // The class's own, or a class above it's, reached through it (G57).
-                        for (ClassInfo* above = k; above != nullptr; above = above->superclass) {
-                            resolveSupers(above);
-                            auto sm = above->staticMethods.find(m.name);
-                            if (sm != above->staticMethods.end()) {
-                                Member found;
-                                found.methods = sm->second;
-                                checkMemberAccess(found, m.name, false, m);
-                                return callFunctions(sm->second, c, above->name + "." + m.name, {}, nullptr);
-                            }
-                            auto nested = above->nested.find(m.name);
-                            if (nested != above->nested.end() && !nested->second->isObject) {
-                                Args args{c.args, c.names, c.trailingLambda, c.hasSpread, &c.spread};
-                                return constructorCall(nested->second, args, c.typeArgs, c);
-                            }
-                        }
-                        for (const ExprPtr& a : c.args) expr(*a);
-                        missingStatic(k, m.name, m, "static function");
-                        return unknownType();
-                    }
+                    if (ClassInfo* k = classNamed(base)) return callOfClass(k, c, m);
                 }
             }
+            // `Outer.Inner.step(1)`, `ui.Color.gray(3)`: as through the class's own name (0.10.00031: neither checked nor of a known type).
+            if (m.object->kind == ExprKind::Member)
+                if (ClassInfo* k = classWritten(*m.object)) return callOfClass(k, c, m);
             Type obj = expr(*m.object);
             noteAskedOf(m, obj);
             if (m.name == "frozen" && c.args.empty()) noteFrozen(c, obj, m.safe);
@@ -13045,6 +13043,29 @@ struct Checker::Impl {
         return callValue(callee, c, "");
     }
 
+    // `Counter.step(1)`: a static function called through its class, or an object made of a class declared in it.
+    Type callOfClass(ClassInfo* k, const CallExpr& c, const MemberExpr& m) {
+        // The class's own, or a class above it's, reached through it (G57).
+        for (ClassInfo* above = k; above != nullptr; above = above->superclass) {
+            resolveSupers(above);
+            auto sm = above->staticMethods.find(m.name);
+            if (sm != above->staticMethods.end()) {
+                Member found;
+                found.methods = sm->second;
+                checkMemberAccess(found, m.name, false, m);
+                return callFunctions(sm->second, c, above->name + "." + m.name, {}, nullptr);
+            }
+            auto nested = above->nested.find(m.name);
+            if (nested != above->nested.end() && !nested->second->isObject) {
+                Args args{c.args, c.names, c.trailingLambda, c.hasSpread, &c.spread};
+                return constructorCall(nested->second, args, c.typeArgs, c);
+            }
+        }
+        for (const ExprPtr& a : c.args) expr(*a);
+        missingStatic(k, m.name, m, "static function");
+        return unknownType();
+    }
+
     // Whether it is a class held as a value (`val c = Box#`), which is called to make one of it. No
     // other object can be called.
     static bool classValue(const Type& t) {
@@ -13128,6 +13149,26 @@ struct Checker::Impl {
 
     // ---- The whole program ----
 
+    // A kept file's small functions called from a file checked now, and those they call: their bodies are checked too, being put in place of
+    // the calls (noteSmallCallOf), which what they give decides (smallCallEnds). Left out, each was a call again once only the calling file
+    // had changed, 0.6 ns a call in a loop becoming 2 and a static's 46 (0.10.00031). The standard library's stay calls: they are native code's.
+    std::unordered_set<const FuncInfo*> smallKeptChecked;
+    void checkSmallKept() {
+        static const bool off = std::getenv("WW_SMALL_KEPT_CALLED") != nullptr;
+        for (bool more = !off; more;) {
+            std::vector<FuncInfo*> found;
+            for (const auto& [at, small] : pendingSmall) {
+                FuncInfo* const f = small.fact.fn;
+                if (f->unit != nullptr && f->unit->skipBodies && !f->unit->prelude && smallKeptChecked.insert(f).second) found.push_back(f);
+            }
+            std::sort(found.begin(), found.end(), [](const FuncInfo* a, const FuncInfo* b) {
+                return std::tie(a->unit->fileKey, a->decl->line, a->decl->col) < std::tie(b->unit->fileKey, b->decl->line, b->decl->col);
+            });
+            for (FuncInfo* f : found) checkFunctionBody(f, nullptr);
+            more = !found.empty();
+        }
+    }
+
     // Checks the files added since the last time: the standard library on its own first, then
     // a program and what it imports, then any worker's script the program names.
     size_t checkedUnits = 0;
@@ -13152,6 +13193,7 @@ struct Checker::Impl {
                 if (known != funcOf.end()) checkFunctionBody(known->second, nullptr);
             });
         }
+        checkSmallKept();
         ctx = nullptr;
         judgedEverything = judgedExtends != extendsDeclared.size() || first == 0;
         judgedExtends = extendsDeclared.size();
@@ -14788,6 +14830,8 @@ bool Checker::inlineCall(const Node& call, InlineCall& out) const {
     out.ns = f->unit->ns;
     out.owner = f->owner != nullptr ? f->owner->decl : nullptr;
     out.ownerName = f->owner != nullptr ? f->owner->name : std::string();
+    out.outers.clear();
+    for (const ClassInfo* o = f->owner != nullptr ? f->owner->outer : nullptr; o != nullptr; o = o->outer) out.outers.push_back(o->decl);
     out.extension = f->isExtension;
     out.prelude = f->unit->prelude;
     out.automatic = found->second.automatic;

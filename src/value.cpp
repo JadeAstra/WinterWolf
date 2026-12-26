@@ -588,6 +588,12 @@ Value ObjClass::functionNow(const ObjString* key, ObjType type) const {
     }
     return Value::undefined();
 }
+bool ObjClass::namesStaticFunction(const ObjString* key) const {
+    std::lock_guard<std::mutex> hold(staticsLock);
+    for (const ObjClass* k = this; k != nullptr; k = k->super)
+        if (k->statics.find(key) != nullptr) return k->staticIndex.find(key) == nullptr;
+    return false;
+}
 Value ObjClass::lastingStaticNow(const ObjString* key) const {
     std::lock_guard<std::mutex> hold(staticsLock);
     if (const Value* const at = staticIndex.find(key))

@@ -1241,6 +1241,7 @@ private:
         FinallyState* finallyAtEntry = nullptr;
         int tryDepth = 0;
         std::unique_ptr<ClassState> cls;                       // a member's class, as its body sees it
+        std::vector<std::unique_ptr<ClassState>> outers;       // and the classes that one is declared in
         // The call's type arguments, by the function's type parameters, where the checker worked
         // them out: `x is R` in the body tests against the type the call means (sumOf on an
         // empty list gives a float zero for a selector that gives floats).
@@ -1648,7 +1649,18 @@ private:
         frame.tryDepth = fs_->tryDepth;
         for (size_t p = 0; p < n; p++)
             if (bound[p]) frame.lambdas[fn.params[p]] = *bound[p];
-        if (info.owner != nullptr) frame.cls = classScopeOf(*info.owner, info.ownerName, info.fileKey);
+        if (info.owner != nullptr) {
+            frame.cls = classScopeOf(*info.owner, info.ownerName, info.fileKey);
+            // `Outer.Inner`'s body finds what Outer declares by its bare name, private or not, as where it is written.
+            ClassState* inner = frame.cls.get();
+            std::string name = info.ownerName;
+            for (const ClassStmt* outer : info.outers) {
+                name.resize(name.rfind('.'));
+                frame.outers.push_back(classScopeOf(*outer, name, info.fileKey));
+                inner->outer = inner->enclosing = frame.outers.back().get();
+                inner = frame.outers.back().get();
+            }
+        }
         CodeScope body;
         body.fileKey = info.fileKey;
         body.ns = info.prelude ? session_.builtins_ : info.ns != nullptr ? info.ns : ns_;
@@ -1672,7 +1684,8 @@ private:
             // standard library's, which a test's report leaves out).
             auto named = session_.fileNames_.find(info.fileKey);
             const std::string source = info.prelude ? "<std>" : named != session_.fileNames_.end() ? named->second : file_;
-            inlinedBodies_.push_back(InlinedBody{info.ownerName.empty() ? fn.name : info.ownerName + "." + fn.name, source, callLine, {}});
+            // (A class by its own name, as a call of it has it: `Inner.step`.)
+            inlinedBodies_.push_back(InlinedBody{info.owner == nullptr ? fn.name : info.owner->name + "." + fn.name, source, callLine, {}});
             smallInlined_.push_back(&fn);
         } else {
             body.lineFixed = callLine;
@@ -3378,6 +3391,30 @@ private:
         return true;
     }
 
+    // And given a value, looked for in the same order (0.10.00031: `count += 1` in a class nested in the one with `static { var count }`
+    // found no variable of the name, where reading it did). A member the object turns out to have comes first.
+    bool setOuterStatic(const std::string& name, const Node& at) {
+        const ClassState* owner = outerStaticOwner(name);
+        if (owner == nullptr) return false;
+        int member = -1;
+        if (mayBeMemberHere() && !staticPastReceiver(at)) {
+            emitImplicitOp(Op::TryImplicit, stringConstant(name));
+            member = here();
+            emitI32(0);
+        }
+        emitGet(owner->storage, at);
+        emit(Op::Swap);
+        emit(Op::SetOwn, stringConstant(name));
+        if (member >= 0) {
+            const int end = emitJump(Op::Jump);
+            patchJump(member);
+            emit(Op::Pop);
+            emitImplicit(Op::SetImplicit, name);
+            patchJump(end);
+        }
+        return true;
+    }
+
     // A type as written: a name, or `Outer.Inner` for a class declared inside another.
     void emitTypeName(const std::string& name, const Node& at) {
         // A class by its global's slot, as the compiler names one it makes a class of (D28).
@@ -3612,10 +3649,13 @@ private:
                 emit(Op::SetOwn, stringConstant(name));
                 return;
             }
+            if (setOuterStatic(name, at)) return;
             if (mayBeMember(side)) {
                 emitImplicit(Op::SetImplicit, name);
                 return;
             }
+        } else if (setOuterStatic(name, at)) {
+            return;
         }
 
         if (namesFromReceiver() && !globalPastReceiver(at)) {

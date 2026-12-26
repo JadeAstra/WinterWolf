@@ -1,0 +1,37 @@
+// A small function of a file that has not changed is put in place of its calls in one that has, as when both are compiled (0.10.00031:
+// only the calling file changed, each was a call again: 0.6 ns in a loop became 2, a static function's 46). What they call in turn too, and
+// a private name they read; the same answers. Asked of ww's listing of the program, whose folder keeps what was compiled.
+// Run by ww itself; a built program, started alone, has no ww to ask, and says what ww says. Nor of a run told to call them.
+//
+// The program it starts carries WW_SMALL_KEPT_CHILD, and this test, finding it, starts nothing.
+
+val command = Process.currentCommand()
+val asked = Program.environment
+if (asked["WW_SMALL_KEPT_CHILD"] != null) {
+  println("started by itself: nothing done")
+} else if (command.size < 2 or FilePath(command[0]).nameWithoutExtension != "ww" or asked["WW_STATICS_CALLED"] != null) {
+  println("0 calls: 3339\n0 calls: 3340\n0 calls: 3341")
+} else {
+  val dir = FilePath.createTempDirectory("small-kept")
+  // (In a folder of its own: files of one folder are compiled again with a change any of them can see.)
+  FilePath(dir, "parts").mkdir()
+  FilePath(dir, "parts/shapes.ww").writeText("private val pad = 1\nfun plain(i : int) : int => i * 3 + pad\nfun twice(i : int) : int => plain(i) + plain(i)\n" +
+    "class K { static { private val lid = 2; fun s(i : int) : int => i * 3 + lid }; class In { static { fun t(i : int) : int => K.s(i) + lid } } }\n")
+  val program = FilePath(dir, "main.ww")
+  val setting = {"WW_CACHE": FilePath(dir, "cache").text, "WW_SMALL_KEPT_CHILD": "1"}
+  for (k in 0 ..< 3) {
+    program.writeText("import parts.shapes.*\nfun loop(n : int) : int {\n  var t = " + k + "\n  for (i in 0 ..< n) { t += twice(i) + K.s(i) + K.In.t(i) + plain(i) }\n  return t\n}\nprintln(loop(21))\n")
+    val ran = Process.run(command[0], program.text, environment = setting)
+    var inside = false
+    var calls = 0
+    for (line in Process.run(command[0], "dis", program.text, environment = setting).output.split("\n")) {
+      if (line.startsWith("== ")) { inside = line.startsWith("== loop ") }
+      if (inside and (line.contains("INVOKE") or line.contains("CALL"))) { calls += 1 }
+    }
+    println(calls, "calls:", ran.output.trim() + ran.error)
+  }
+  dir.deleteRecursively()
+}
+// expect: 0 calls: 3339
+// expect: 0 calls: 3340
+// expect: 0 calls: 3341

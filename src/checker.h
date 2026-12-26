@@ -420,6 +420,7 @@ public:
         Namespace* ns = nullptr;
         const ClassStmt* owner = nullptr;  // a member's class
         std::string ownerName;             // as the program names it: `Outer.Inner`
+        std::vector<const ClassStmt*> outers;  // the classes that one is declared in, the nearest first
         bool extension = false;
         bool prelude = false;              // the standard library's
         // Not written `inline`: a small function the checker chose to put in place of the call

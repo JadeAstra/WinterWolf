@@ -1443,6 +1443,9 @@ struct ObjClass final : Obj {
     // The same for the thread that makes native code, while the program may be declaring or assigning statics: a copy, taken under
     // staticsLock (0.10.00003), as the tables grow and move, of a function of `type` (Closure or Native). Undefined: none.
     Value functionNow(const ObjString* key, ObjType type) const;
+    // Whether `key` names a static function of this class or the nearest above that has the name, and no static var or val, which may hold
+    // another by and by (0.10.00031, native code's: a function's name is never given another value). Under the same lock.
+    bool namesStaticFunction(const ObjString* key) const;
     // And one this class holds itself and never another there: not a static it declares a var. Undefined: none.
     Value lastingStaticNow(const ObjString* key) const;
     // A static set or declared, as every other thread may be reading (under staticsLock).

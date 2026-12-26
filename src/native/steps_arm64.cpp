@@ -1343,7 +1343,7 @@ STEP(inl) {
         e.cmp(x1, x3);
         e.jump(NE, local(other));
     } else if (c.cls == nullptr) {
-        e.movImm(x1, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.closure)));
+        e.movImm(x1, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.staticOf != nullptr ? c.staticOf : c.closure)));  // (a static's class: 0.10.00031)
         e.cmp(x1, x2);
         e.jump(NE, local(other));
     } else {
@@ -1391,6 +1391,10 @@ STEP(inl) {
     if (!c.paramsInPlace) {
         e.loadQ(kF2, slotAt(e, c.f, 0, 16));
         e.storeQ(slotAt(e, to, 0, 16), kF2);
+        if (c.staticOf != nullptr) {  // (a static's: the function itself, not its class, as ncall's)
+            e.movImm(x3, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.closure)));
+            e.store(slotAt(e, to, 8, 8), x3);
+        }
     }
     for (int k = 1; k <= c.argc; k++) {
         const int xk = c.x[k - 1];
@@ -1422,6 +1426,10 @@ STEP(nleft) {
     if (c.paramsInPlace) {
         e.loadQ(kF2, slotAt(e, c.f, 0, 16));
         e.storeQ(slotAt(e, c.calleeAt, 0, 16), kF2);
+        if (c.staticOf != nullptr) {
+            e.movImm(x3, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.closure)));
+            e.store(slotAt(e, c.calleeAt, 8, 8), x3);
+        }
         for (int k = 1; k <= c.argc; k++)
             if ((c.flags & (1 << (k - 1))) == 0) {
                 e.loadQ(kF2, slotAt(e, c.x[k - 1], 0, 16));
@@ -1570,7 +1578,7 @@ STEP(jnseen) {
         return true;
     }
     if (c.cls == nullptr) {
-        e.movImm(kScratch2, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.closure)));
+        e.movImm(kScratch2, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.staticOf != nullptr ? c.staticOf : c.closure)));
         e.cmp(kScratch, kScratch2);
         e.jump(NE, region(st.jump));
         return true;

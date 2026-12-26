@@ -1169,6 +1169,7 @@ struct Region {
     }
     bool plannedByProto = false;  // the call planCall plans is checked by its function's prototype (CallInfo::byProto)
     const ObjClass* staticPlanned = nullptr;  // the class planInvoke's call of a static is made through (CallInfo::staticOf)
+    bool staticNamed = false;                 // that the call's name is a static function's, not a var's or val's holding one
     const ObjClass* constructPlanned = nullptr;  // the class planConstruct's call makes an object of (CallInfo::makes)
     // An R_CALL of a class whose object the region cannot make itself (objectMade: its initializer works something out, no plan of
     // fields; 0.9.50277: GridPane.tracks's `Tracks(nc, nr)`, its lists made by its initializer): the object made as VM::construct makes
@@ -1244,6 +1245,7 @@ struct Region {
                 member == nullptr || member->isLazy() || !member->isObjType(ObjType::Closure) || ((method->restricted & 1) != 0 && !ops.open))
                 return;
             staticPlanned = k;
+            staticNamed = k->namesStaticFunction(method);
             planFor(s, ops, x, i, asClosure(*member), nullptr);
             staticPlanned = nullptr;
             return;
@@ -1883,10 +1885,14 @@ struct Region {
         else calls[i] = call;
         // Its body put in place (emitter plan part 7), where the callee's whole region was taken by the
         // SSA tier: the call's check, then the body, in place of the call.
-        // (Not a static's, whose check inl does not make: 0.9.50277.)
+        // (A static's too, checked by its class, 0.10.00031: one so small that it has a body alone, and no code of its own to call, was the
+        // VM's at each call, 48 ns where an object's took 2. Only one called by its own name, which is never given another
+        // value: a static var holding one may be. WW_STATIC_BODIES_VM=1: as before.)
+        static const bool staticBodiesVm = std::getenv("WW_STATIC_BODIES_VM") != nullptr;
+        const bool staticBody = staticPlanned != nullptr && staticNamed && !staticBodiesVm;
         // (Nor one that makes an object, 0.9.50277: inl makes none.)
         // (Nor where a byte is given to an int, 0.9.50371: the call's frame holds it widened, the caller's slot does not.)
-        if (staticPlanned == nullptr && constructPlanned == nullptr && !byteGiven) bodyOf(p, call);
+        if ((staticPlanned == nullptr || staticBody) && constructPlanned == nullptr && !byteGiven) bodyOf(p, call);
     }
     // A callee's body, kept for the call (emitter plan part 7); where it has neither that nor code of its own yet (its
     // build asked for after this one's, 2026-12-03, toww's executeOp and its getter `isFallthroughBlocked`, a body

@@ -1752,7 +1752,7 @@ STEP(inl) {
         e.aluLoad(Enc::Cmp, rcx, at(r9, Lay::kClosureProto));
         e.jump(NE, local(other));
     } else if (c.cls == nullptr) {
-        e.movImm64(rcx, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.closure)));
+        e.movImm64(rcx, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.staticOf != nullptr ? c.staticOf : c.closure)));  // (a static's class: 0.10.00031)
         e.aluLoad(Enc::Cmp, rcx, slotAt(c.f, 8));
         e.jump(NE, local(other));
     } else {
@@ -1796,6 +1796,10 @@ STEP(inl) {
     if (!c.paramsInPlace) {
         e.loadupd(xmm(14), slotAt(c.f));
         e.storeupd(slotAt(to), xmm(14));
+        if (c.staticOf != nullptr) {  // (a static's: the function itself, not its class, as ncall's)
+            e.movImm64(r9, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.closure)));
+            e.store(slotAt(to, 8), r9);
+        }
     }
     for (int k = 1; k <= c.argc; k++) {
         const int xk = c.x[k - 1];
@@ -1830,6 +1834,10 @@ STEP(nleft) {
     if (c.paramsInPlace) {
         e.loadupd(xmm(14), slotAt(c.f));
         e.storeupd(slotAt(c.calleeAt), xmm(14));
+        if (c.staticOf != nullptr) {
+            e.movImm64(r9, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.closure)));
+            e.store(slotAt(c.calleeAt, 8), r9);
+        }
         for (int k = 1; k <= c.argc; k++)
             if ((c.flags & (1 << (k - 1))) == 0) {
                 e.loadupd(xmm(14), slotAt(c.x[k - 1]));
@@ -1963,7 +1971,7 @@ STEP(jnseen) {
         return true;
     }
     if (c.cls == nullptr) {
-        e.movImm64(kScratch2, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.closure)));
+        e.movImm64(kScratch2, static_cast<int64_t>(reinterpret_cast<intptr_t>(c.staticOf != nullptr ? c.staticOf : c.closure)));
         e.alu(Enc::Cmp, kScratch2, kScratch);
         e.jump(NE, region(st.jump));
         return true;
