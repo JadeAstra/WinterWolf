@@ -574,8 +574,12 @@ namespace {
 struct CarriedSources {
     std::unordered_map<std::string, std::string> files;              // key -> text
     std::unordered_map<std::string, std::set<std::string>> folders;  // folder -> the names in it
+    std::unordered_set<std::string> whole;                           // the folders it has every file of: those imported
 };
 const CarriedSources* carried = nullptr;
+// Whether what is compiled is new to the program (Compiler.compile, exec): it may import what the program has not, which
+// the disk is asked for. Not where the program itself is made again, to which the disk may have changed.
+bool carriedAndDisk = false;
 std::mutex sourcesLock;
 
 const std::string* carriedFile(const std::string& path) {
@@ -9665,7 +9669,7 @@ static int pathKind(const fs::path& path) {
     if (const Listing* listing = listingFor(path)) {
         auto entry = listing->entries.find(foldedName(path.filename().native()));
         if (entry != listing->entries.end() && entry->second.second != 0) kind = entry->second.second;
-        else if (entry == listing->entries.end() && plainName(path.filename().native())) kind = 0;
+        else if (entry == listing->entries.end() && plainName(path.filename().native()) && !(carriedAndDisk && carriedFolder(path.parent_path().string()))) kind = 0;
     }
     if (kind < 0) {
         std::error_code ec;
@@ -9754,6 +9758,15 @@ static std::vector<fs::path> folderFiles(const std::string& folder) {
     } else {
         for (const fs::directory_entry& entry : fs::directory_iterator(where, ec))
             if (entry.is_regular_file(ec) && (entry.path().extension() == ".ww" || isTemplatePath(entry.path().string()))) paths.push_back(entry.path());
+    }
+    // Of a folder the program carries some files of (one was imported by its name), the others are the disk's.
+    if (carriedAndDisk && carriedFolder(folder) && carried->whole.count(where.lexically_normal().string()) == 0) {
+        const std::unordered_set<std::string> known(carried->folders.at(where.lexically_normal().string()).begin(),
+                                                    carried->folders.at(where.lexically_normal().string()).end());
+        for (const fs::directory_entry& entry : fs::directory_iterator(where, ec))
+            if (known.count(entry.path().filename().string()) == 0 && entry.is_regular_file(ec) &&
+                (entry.path().extension() == ".ww" || isTemplatePath(entry.path().string())))
+                paths.push_back(entry.path());
     }
     std::sort(paths.begin(), paths.end());
     pathFacts().folders.emplace(folder, paths);
@@ -9898,15 +9911,18 @@ void CompilerSession::keepSourcesIn(Program& into) const {
 namespace {
 struct UsingCarried {
     std::unique_lock<std::mutex> one;
-    explicit UsingCarried(const std::shared_ptr<void>& sources) {
+    // `anew`: the program itself is made again.
+    explicit UsingCarried(const std::shared_ptr<void>& sources, bool anew = false) {
         if (sources == nullptr) return;
         one = std::unique_lock<std::mutex>(sourcesLock);
         carried = static_cast<const CarriedSources*>(sources.get());
+        carriedAndDisk = !anew;
         forgetPaths();
     }
     ~UsingCarried() {
         if (!one.owns_lock()) return;
         carried = nullptr;
+        carriedAndDisk = false;
         forgetPaths();
     }
 };
@@ -9945,8 +9961,9 @@ void CompilerSession::compileAgain(const Program& from, const std::function<void
             break;
         }
     if (translatorsLoaded) translatorsLoaded();
-    UsingCarried using_(carried_);
+    UsingCarried using_(carried_, true);
     compileFile(from.compiledMain);
+    for (const auto& [folder, files] : foldersGathered_) sources.whole.insert(fs::path(folder).lexically_normal().string());
 }
 
 int CompilerSession::compileFile(const std::string& path) {
@@ -10922,7 +10939,17 @@ static void namedIn(const fs::path& place, const std::vector<fs::path::string_ty
         for (const auto& [folder, shown] : folders) {
             const Listing* listing = listingOf(folder);
             if (listing == nullptr || !listing->read) continue;
-            for (const auto& [folded, entry] : listing->entries) {
+            std::unordered_map<fs::path::string_type, std::pair<fs::path::string_type, int>> asked;
+            const auto* entries = &listing->entries;
+            // What the program does not carry of a folder is asked for by its name as written.
+            if (carriedAndDisk && carriedFolder(folder.string())) {
+                asked = listing->entries;
+                for (const auto& named : {parts[i], withExtension})
+                    if (asked.count(foldedName(named)) == 0)
+                        if (const int kind = pathKind(folder / named); kind != 0) asked.emplace(foldedName(named), std::make_pair(named, kind));
+                entries = &asked;
+            }
+            for (const auto& [folded, entry] : *entries) {
                 const fs::path at = folder / entry.first;
                 const int kind = entry.second != 0 ? entry.second : pathKind(at);
                 const std::string name = shown + fs::path(entry.first).string();
