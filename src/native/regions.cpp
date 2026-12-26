@@ -4484,6 +4484,10 @@ struct Region {
         LOp& l = c.op("iskind");
         l.slot = c.objectSlot(slot);
         l.ki = type;
+        // (A type past number, string and bool is asked of C++, which leaves a value kept in its box or in a place, a Color given on as any?, to the VM: no
+        // miss, as istyp's. Until 2026-12-26 it was given no way out, and went on past the end of the region's code: Program3D's `[]=`, whose `value is List`
+        // met lists and numbers as it was made and then a Color.)
+        if (t > kTypeBool) l.exit = c.exitHere();
         s.flag = -1;
         c.write(slot, K{kBool});
     }

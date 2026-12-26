@@ -3705,6 +3705,7 @@ STEP(getuv) {
 STEP(iskind) {
     const int64_t type = st.ki & 0x7F;
     if (type < 1 || type > 5) {
+        if (st.exit < 0) throw std::runtime_error("native code: iskind of a type C++ is asked for, and no way out");
         callStep(e, st, p);
         return true;
     }
