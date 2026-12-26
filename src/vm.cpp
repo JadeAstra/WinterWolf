@@ -1031,9 +1031,9 @@ ObjString* VM::privateName(std::string_view owner, std::string_view text) {
     ObjString* str = root.alloc<ObjString>(std::string(text));
     str->immortal = true;
     root.unaccount(sizeof(ObjString));  // as intern
-    str->restricted |= 8;
+    str->addRestricted(8);
     // The text, interned, is marked too: a name some class has a private one of (privateLike).
-    root.intern(text)->restricted |= 16;
+    root.intern(text)->addRestricted(16);
     root.privateNames_.emplace(std::move(key), str);
     std::lock_guard<std::mutex> owners(privateOwnersMutex);
     privateOwners[str] = std::string(owner);
@@ -1041,7 +1041,7 @@ ObjString* VM::privateName(std::string_view owner, std::string_view text) {
 }
 
 const std::string* VM::privateOwner(const ObjString* name) {
-    if ((name->restricted & 8) == 0) return nullptr;
+    if (!name->isPrivateName()) return nullptr;
     std::lock_guard<std::mutex> hold(privateOwnersMutex);
     auto it = privateOwners.find(name);
     return it != privateOwners.end() ? &it->second : nullptr;
@@ -1707,7 +1707,7 @@ void VM::setAccess(ObjClass* cls, Table& marks, ObjString* name, bool write, con
         half = static_cast<uint32_t>(run.size()) | static_cast<uint32_t>(kind) << 8 |
                static_cast<uint32_t>(cls->accessIds.size()) << 12;
         cls->accessIds.insert(cls->accessIds.end(), run.begin(), run.end());
-        name->restricted |= (write ? 2 : 1) | (kind == kAccessPrivate ? 4 : 0);
+        name->addRestricted(static_cast<uint8_t>((write ? 2 : 1) | (kind == kAccessPrivate ? 4 : 0)));
         if (&marks == &cls->accessMarks) cls->accessBits |= 1ull << (name->hash() & 63);
     }
     const Value* before = marks.find(name);

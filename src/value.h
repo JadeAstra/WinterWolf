@@ -439,6 +439,12 @@ struct ObjString final : Obj {
     // private name (VM::privateName), not the interned one of its text.
     uint8_t restricted = 0;
 
+    // Sets some of its marks. Another thread may be looking at the others meanwhile (the one that
+    // writes the program's cache asks for 8), and no mark may be lost to one set at the same time.
+    void addRestricted(uint8_t marks) { std::atomic_ref<uint8_t>(restricted).fetch_or(marks, std::memory_order_relaxed); }
+    // Whether it is a class's private name, asked by a thread that may not be the program's.
+    bool isPrivateName() const { return (std::atomic_ref<uint8_t>(const_cast<uint8_t&>(restricted)).load(std::memory_order_relaxed) & 8) != 0; }
+
     const uint8_t width;  // 1, 2 or 4 bytes a character
     const bool ascii;     // every character below 128: the characters are their own UTF-8
     const size_t length;  // in characters
