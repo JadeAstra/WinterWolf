@@ -278,11 +278,14 @@ fun domClick(node : DomNode, event : JsEvent) : bool {
   }
   return true
 }
-// A link to a place in the page goes there; one with a script of its own runs it; any other is the view's to follow.
+// A link to a place in the page goes there; one with a script of its own runs it soon after; any other is the view's to follow.
 private fun follow(link : DomElement, href : string) {
-  if (domLower(href).startsWith("javascript:")) {
-    val js = jsToString(jsCall(jsRealm.global.getProp("decodeURIComponent", jsRealm.global), jsUndefined, [href[11 ..]]))
-    jsCall(jsRealm.global.getProp("eval", jsRealm.global), jsUndefined, [js])
+  val its = addressOf(link, href)
+  if (its?.scheme == "javascript") {
+    // Soon after the press, as any other link is followed.
+    val code = jsUrlPercentDecode(its!!.href()[11 ..])
+    val js = jsWebUtf8Text(jsWebBytesOf(code), 0, code.size)
+    EventLoop.post { try { jsCall(jsRealm.global.getProp("eval", jsRealm.global), jsUndefined, [js]) } catch (x : Throwable) { jsReportListenerError(jsCaught(x)) } }
   } else if (href.startsWith("#") and link.root() === domChanges.of) { jsSet(jsGet(jsRealm.global, "location"), "hash", href, true)
   } else if (link.root() === domChanges.of) { domTell("follow") { domChanges.numbered(link) }
   } else { jsPageNavigate(jsPageResolve(href, "click"), false) }
@@ -381,6 +384,16 @@ fun domInstallHtml(base : JsObject, define : (string, JsObject?) -> JsObject) {
   places(base, p)
 }
 
+// An address written in an element, read against its document's; null for one that is none.
+private fun addressOf(e : DomElement, v : string) : JsUrlRecord? => jsUrlParse(jsWebUsv(v), domBaseUrl(e.owner!!), null, -1)
+// A link's address as a script's URL object.
+private fun urlOf(e : DomElement) : any? {
+  val v = e.attribute("href")
+  val its = v === null ? null : addressOf(e, v!!)
+  if (its === null) { return null }
+  val of = jsRealm.global.getProp("URL", jsRealm.global) as JsFunc
+  return jsConstruct(of, [its!!.href()], of)
+}
 private fun named(one : string) : Pair<string, string> => one.contains("=") ? Pair(one.substringBefore("="), one.substringAfter("=")) : Pair(one, domLower(one))
 private fun shown() {
   for ((of, names) in texts) {
@@ -394,7 +407,7 @@ private fun shown() {
       val (name, attribute) = named(one)
       jsWebGetter(domProto(of), name, { t, a, n ->
         val v = element(t).attribute(attribute)
-        v === null ? "" : jsUrlParse(v!!, jsUrlParse(domBase(element(t).owner!!), null, null, -1), null, -1)?.href() ?: v
+        v === null ? "" : addressOf(element(t), v!!)?.href() ?: v
       }, domSet { t, v -> element(t).setAttribute(attribute, jsToString(v)) })
     }
   }
@@ -418,13 +431,19 @@ private fun shown() {
       }, domSet { t, v -> element(t).setAttribute(domLower(name), "${jsToInt32(v)}") })
     }
   }
-  // The parts of a link's address.
+  // The parts of a link's address: one written goes into its `href`, whole, where the address is one and takes it.
   for (of in ["HTMLAnchorElement", "HTMLAreaElement"]) {
     val p = domProto(of)
     for (part in ["hash", "host", "hostname", "origin", "pathname", "port", "protocol", "search", "username", "password"]) {
       jsWebGetter(p, part, { t, a, n ->
-        val url = jsGet(t, "href")
-        url == "" ? (part == "protocol" ? ":" : "") : jsGet(jsConstruct(jsRealm.global.getProp("URL", jsRealm.global) as JsFunc, [url], jsRealm.global.getProp("URL", jsRealm.global) as JsFunc), part)
+        val url = urlOf(element(t))
+        url === null ? (part == "protocol" ? ":" : "") : jsGet(url!!, part)
+      }, part == "origin" ? null : domSet { t, v ->
+        val url = urlOf(element(t))
+        if (url !== null) {
+          jsSet(url!!, part, jsToString(v), true)
+          element(t).setAttribute("href", jsToString(jsGet(url!!, "href")))
+        }
       })
     }
     jsWebMethod(p, "toString", 0, { t, a, n -> jsGet(t, "href") })

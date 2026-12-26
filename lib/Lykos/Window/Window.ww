@@ -49,10 +49,10 @@ fun jsPageSetUrl(u : JsUrlRecord) {
   jsFetchBase = u
 }
 
-// A URL the page gave, read against where it is; a SyntaxError DOMException where it is none.
+// A URL the page gave, read against where it is, or its document's <base>; a SyntaxError DOMException where it is none.
 fun jsPageResolve(v : any?, what : string) : JsUrlRecord {
   val text = jsWebUsv(v)
-  val u = jsUrlParse(text, jsPageUrl, null, -1)
+  val u = jsUrlParse(text, jsBaseUrl?.invoke() ?: jsPageUrl, null, -1)
   if (u === null) { jsThrowDom("Failed to execute '" + what + "': '" + text + "' is not a valid URL.", "SyntaxError") }
   return u!!
 }
@@ -163,12 +163,15 @@ fun jsPageGiven(given : view Map<string, any?>) {
 // Where an error was thrown, from its stack's first place: [file, line]; the page itself where it says none.
 fun jsPageErrorPlace(v : any?) : view List<any?> {
   val page = { -> [jsPageUrl.href(), 0] as List<any?> }
-  if (!(v is JsErrorObject)) { return page() }
   var s = ""
-  try {
-    val st = (v as JsObject).getProp("stack", v)
-    if (st is string) { s = st as string }
-  } catch (u : Throwable) {}
+  if (v is JsErrorObject) {
+    try {
+      val st = (v as JsObject).getProp("stack", v)
+      if (st is string) { s = st as string }
+    } catch (u : Throwable) {}
+  } else if (jsLastBare !== null and jsLastBare!!.value === v) {
+    s = jsStackTextOf(jsRealm.errorProto, __lykosTraceText(jsLastBare!!.at!!.raw) as List<any?>)
+  }
   for line in s.split("\n") {
     val t = line.trim()
     if (!t.startsWith("at ")) { continue }
@@ -316,6 +319,13 @@ class JsPopStateEvent(proto : JsObject?) : JsEvent(proto) {
   override view fun className() : string => "PopStateEvent"
 }
 
+// What a media query is told of itself: its text, and whether it holds now.
+class JsMediaQueryListEvent(proto : JsObject?) : JsEvent(proto) {
+  var media = ""
+  var matches = false
+  override view fun className() : string => "MediaQueryListEvent"
+}
+
 class JsMessageEvent(proto : JsObject?) : JsEvent(proto) {
   var data : any? = null
   var origin = ""
@@ -328,6 +338,7 @@ class JsMessageEvent(proto : JsObject?) : JsEvent(proto) {
 var jsErrorEventProto : JsObject? = null
 var jsRejectionEventProto : JsObject? = null
 var jsProgressEventProto : JsObject? = null
+var jsMediaQueryListEventProto : JsObject? = null
 var jsHashChangeEventProto : JsObject? = null
 var jsPopStateEventProto : JsObject? = null
 var jsMessageEventProto : JsObject? = null
@@ -404,6 +415,11 @@ fun jsInstallWindowEvents(r : JsRealm) {
     val s = o.getProp("state", o)
     (e as JsPopStateEvent).state = s === jsUndefined ? null : s
   }, {"state": { e -> (e as JsPopStateEvent).state }})
+  jsMediaQueryListEventProto = jsEventClass(r, "MediaQueryListEvent", { p -> JsMediaQueryListEvent(p) }, { e, o ->
+    val x = e as JsMediaQueryListEvent
+    x.media = jsInitString(o, "media", "")
+    x.matches = jsTruthy(o.getProp("matches", o))
+  }, {"media": { e -> (e as JsMediaQueryListEvent).media }, "matches": { e -> (e as JsMediaQueryListEvent).matches }})
   jsMessageEventProto = jsEventClass(r, "MessageEvent", { p -> JsMessageEvent(p) }, { e, o ->
     val x = e as JsMessageEvent
     val d = o.getProp("data", o)
@@ -800,6 +816,11 @@ fun jsPageFetch(request : JsRequest, settle : (bool, any?) -> unit) {
 
 // ---- XMLHttpRequest ----
 
+// Reads a response's words as a document of that type, null where they are none: the page's document library gives it (Jade.Web).
+var jsDocumentReader : ((string, string, string) -> any?)? = null
+// The words and the type of a document that a request sends; null for what is no document.
+var jsDocumentWriter : ((any?) -> List<string>?)? = null
+
 class JsXhr(proto : JsObject?, val upload : JsEventTarget) : JsEventTarget(proto) {
   var state = 0
   var method = "GET"
@@ -819,8 +840,9 @@ class JsXhr(proto : JsObject?, val upload : JsEventTarget) : JsEventTarget(proto
   var generation = 0
   // A body being sent whose upload has not ended: an abort fires the upload's events first.
   var uploading = false
-  var jsonDone = false
-  var json : any? = null
+  // The response as JSON, a document or a buffer: made once, where it is first asked for.
+  var isMade = false
+  var made : any? = null
 
   override view fun className() : string => "XMLHttpRequest"
 
@@ -840,8 +862,8 @@ class JsXhr(proto : JsObject?, val upload : JsEventTarget) : JsEventTarget(proto
     responseUrl = ""
     responseHeaders = []
     body = null
-    jsonDone = false
-    json = null
+    isMade = false
+    made = null
   }
 
   // The request ended without a response: a network error, a timeout or an abort.
@@ -902,6 +924,27 @@ class JsXhr(proto : JsObject?, val upload : JsEventTarget) : JsEventTarget(proto
       i += 2
     }
     return found
+  }
+
+  fun once(make : () -> any?) : any? {
+    if (!isMade) {
+      isMade = true
+      made = make()
+    }
+    return made
+  }
+
+  // The body as a document: XML, and HTML where that was asked for.
+  fun document() : any? {
+    val reader = jsDocumentReader
+    if (reader === null or state != 4 or body === null or body!!.size == 0) { return null }
+    return once {
+      // (What names no type at all is taken for XML, as the Standard has it.)
+      val said = (mimeOverride ?: header("content-type") ?: "").substringBefore(";").trim().lower()
+      val type = said.contains("/") ? said : "text/xml"
+      val isXml = type == "text/xml" or type == "application/xml" or type.endsWith("+xml")
+      isXml or (type == "text/html" and responseType == "document") ? reader!!(text(), type, responseUrl) : null
+    }
   }
 
   // The body as text: in the charset its MIME type (or overrideMimeType's) names, else UTF-8.
@@ -976,6 +1019,7 @@ fun jsInstallXhr(r : JsRealm) {
     val x = me(t)
     val v = jsToString(jsArg(a, 0))
     if (v in ["", "text", "json", "arraybuffer", "blob", "document"]) {
+      if (x.state != 0 and !x.async) { jsThrowDom("Failed to set the 'responseType' property on 'XMLHttpRequest': The response type cannot be changed for synchronous requests made from a document.", "InvalidAccessError") }
       if (x.state >= 3) { jsThrowDom("Failed to set the 'responseType' property on 'XMLHttpRequest': The response type cannot be set if the object's state is LOADING or DONE.", "InvalidStateError") }
       x.responseType = v
     }
@@ -995,28 +1039,27 @@ fun jsInstallXhr(r : JsRealm) {
     } else if (x.state != 4 or x.body === null) {
       null
     } else if (x.responseType == "json") {
-      if (!x.jsonDone) {
-        x.jsonDone = true
-        try {
-          x.json = jsParseJson(x.text()).value
-        } catch (e : Throwable) {
-          x.json = null
-        }
-      }
-      x.json
+      x.once { try { jsParseJson(x.text()).value } catch (e : Throwable) { null } }
     } else if (x.responseType == "arraybuffer") {
-      val b = x.body!!
-      val copy = Bytes(b.size)
-      for i in 0..<b.size { copy[i] = b[i] }
-      JsArrayBuffer(jsRealm.arrayBufferProto, copy, -1, false)
+      x.once {
+        val b = x.body!!
+        val copy = Bytes(b.size)
+        for i in 0..<b.size { copy[i] = b[i] }
+        JsArrayBuffer(jsRealm.arrayBufferProto, copy, -1, false)
+      }
+    } else if (x.responseType == "document") {
+      x.document()
     } else {
-      // (No Blob or document in Lykos yet.)
+      // (No Blob in Lykos yet.)
       null
     }
   })
   jsWebGetter(xp, "responseXML", { t, a, n ->
-    me(t)
-    null
+    val x = me(t)
+    if (x.responseType != "" and x.responseType != "document") {
+      jsThrowDom("Failed to read the 'responseXML' property from 'XMLHttpRequest': The value is only accessible if the object's 'responseType' is '' or 'document' (was '" + x.responseType + "').", "InvalidStateError")
+    }
+    x.document()
   })
   jsWebMethod(xp, "open", 2, { t, a, n ->
     val x = me(t)
@@ -1031,6 +1074,16 @@ fun jsInstallXhr(r : JsRealm) {
     if (upper in jsForbiddenMethods) { jsThrowDom("Failed to execute 'open' on 'XMLHttpRequest': '" + m + "' HTTP method is unsupported.", "SecurityError") }
     val u = jsPageResolve(jsArg(a, 1), "open' on 'XMLHttpRequest")
     val async = a.size < 3 or jsTruthy(jsArg(a, 2))
+    // A name and a password, where they are given.
+    val said = { i : int -> a.size <= i or a[i] === null or a[i] === jsUndefined ? null : jsUrlEncode(jsWebUsv(a[i]), jsUrlSetUserinfo) }
+    val (user, password) = [said(3), said(4)]
+    if (!u.cannotHaveCredentials()) {
+      if (user !== null) { u.username = user!! }
+      if (password !== null) { u.password = password!! }
+    }
+    if (!async and (x.responseType != "" or x.timeout != 0)) {
+      jsThrowDom("Failed to execute 'open' on 'XMLHttpRequest': Synchronous requests from a document must not set a response type or a timeout.", "InvalidAccessError")
+    }
     x.generation += 1
     x.method = upper in ["DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH"] ? upper : m
     x.url = u.href()
@@ -1045,7 +1098,11 @@ fun jsInstallXhr(r : JsRealm) {
     val x = me(t)
     if (a.size < 2) { jsThrowType("Failed to execute 'setRequestHeader' on 'XMLHttpRequest': 2 arguments required, but only " + a.size.toString() + " present.") }
     if (x.state != 1 or x.sent) { jsXhrState("setRequestHeader") }
-    val name = jsHeaderName(jsByteString(jsArg(a, 0)), "XMLHttpRequest.setRequestHeader")
+    val (asName, asValue) = [jsByteString(jsArg(a, 0)), jsByteString(jsArg(a, 1)).trim { it in " \t\r\n" }]
+    if (asName == "" or asName.any { it.code <= 0xFF and !jsTokenChar(it) } or asValue.any { it in "\u{0}\r\n" }) {
+      jsThrowDom("Failed to execute 'setRequestHeader' on 'XMLHttpRequest': '" + asName + ": " + asValue + "' is not a valid HTTP header.", "SyntaxError")
+    }
+    val name = jsHeaderName(asName, "XMLHttpRequest.setRequestHeader")
     val value = jsHeaderValue(jsByteString(jsArg(a, 1)), "XMLHttpRequest.setRequestHeader")
     val low = name.lower()
     if (jsForbiddenRequestHeader(low, value)) { return@jsWebMethod jsUndefined }
@@ -1073,13 +1130,14 @@ fun jsInstallXhr(r : JsRealm) {
       if (!(k in names) and k != "set-cookie" and k != "set-cookie2") { names.add(k) }
       i += 2
     }
-    names.sort()
+    names.sortBy { it.upper() }                              // as the Standard orders them: "_" is after the letters
     val sb = StringBuilder()
     for k in names { sb.append(k).append(": ").append(x.header(k)!!).append("\r\n") }
     sb.toString()
   })
   jsWebMethod(xp, "overrideMimeType", 1, { t, a, n ->
     val x = me(t)
+    if (a.isEmpty()) { jsWebMissing("mime") }
     if (x.state >= 3) { jsThrowDom("Failed to execute 'overrideMimeType' on 'XMLHttpRequest': MimeType cannot be overridden when the state is LOADING or DONE.", "InvalidStateError") }
     x.mimeOverride = jsToString(jsArg(a, 0))
     jsUndefined
@@ -1090,7 +1148,8 @@ fun jsInstallXhr(r : JsRealm) {
     var body : Bytes? = null
     val given = jsArg(a, 0)
     if (x.method != "GET" and x.method != "HEAD" and given !== jsUndefined and given !== null) {
-      val b = jsExtractBody(given)
+      val words = jsDocumentWriter?.invoke(given)
+      val b = words === null ? jsExtractBody(given) : JsBodyInit(jsWebBytesOf(jsWebUtf8(words!![0])), words!![1] + ";charset=UTF-8")
       body = b.bytes
       if (b.type !== null and !x.requestHeaders.any { it.name.lower() == "content-type" }) {
         x.requestHeaders.add(JsHeaderPair("Content-Type", given is string ? "text/plain;charset=UTF-8" : b.type!!))
@@ -1121,7 +1180,7 @@ fun jsInstallXhr(r : JsRealm) {
       return@jsWebMethod jsUndefined
     }
     jsDispatch(x, jsProgress("loadstart", 0.0, 0.0, false))
-    if (hadUpload) { jsDispatch(x.upload, jsProgress("loadstart", 0.0, 0.0, false)) }
+    if (hadUpload) { jsDispatch(x.upload, jsProgress("loadstart", 0.0, body!!.size.toFloat(), body!!.size > 0)) }
     if (x.timeout > 0) {
       EventLoop.after(x.timeout.milliseconds) {
         if (x.sent and x.generation == generation) {
@@ -1200,8 +1259,12 @@ fun jsPageMediaChanged() {
     val now = jsMediaMatches(m.media)
     if (now != m.matches) {
       m.matches = now
-      val e = jsNewEvent("change")
-      e.handlerArgs = null
+      val e = JsMediaQueryListEvent(jsMediaQueryListEventProto)
+      e.type = "change"
+      e.isTrusted = true
+      e.timeStamp = jsPerformanceNow()
+      e.media = m.media
+      e.matches = now
       jsDispatch(m, e)
     }
   }

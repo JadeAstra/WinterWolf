@@ -2,6 +2,7 @@
 // Standards give them. What they do is the nodes' own (Nodes.ww).
 
 import Lykos.Runtime.*
+import Lykos.Fetch.*
 import Lykos.Web.*
 import Lykos.Window.*
 import Jade.Html.*
@@ -293,10 +294,14 @@ private fun prefixFor(e : DomElement?, space : string?) : string? {
 }
 private fun put(a : DomAttribute, value : string) { if (a.element === null) { a.value = value } else { a.element!!.setValue(a, value) } }
 // What relative addresses in the document are read against: its <base>, else where it is.
-fun domBase(d : DomDocument) : string {
+fun domBase(d : DomDocument) : string => domBaseUrl(d).href()
+// Whether any <base> was ever made: most pages have none, and need not be searched for one.
+var domHasBase = false
+fun domBaseUrl(d : DomDocument) : JsUrlRecord {
+  val its = d.address === null ? jsPageUrl : jsUrlParse(d.address!!, null, null, -1) ?: jsPageUrl
+  if (!domHasBase) { return its }
   val base = d.elements { it.isHtml and it.local == "base" and it.attribute("href") !== null }.firstOrNull()
-  if (base === null) { return d.address ?: jsPageUrl.href() }
-  return jsUrlParse(base!!.attribute("href")!!, jsPageUrl, null, -1)?.href() ?: jsPageUrl.href()
+  return base === null ? its : jsUrlParse(jsWebUsv(base!!.attribute("href")), its, null, -1) ?: its
 }
 
 private fun installWords() {
@@ -832,6 +837,14 @@ private fun installTheRest() {
 fun domBegin(r : JsRealm) : DomDocument {
   val d = DomDocument(domProto("HTMLDocument"))
   pageNow = d
+  jsBaseUrl = { -> domBaseUrl(domPage()) }
+  jsDocumentWriter = { v -> v is DomDocument ? [(v as DomDocument).isHtml ? domWriteInside(v as DomDocument) : domWriteXml(v as DomDocument), (v as DomDocument).isHtml ? "text/html" : "application/xml"] : null }
+  jsDocumentReader = { text, type, from ->
+    val its = type == "text/html" ? domDocumentOf(text) : domReadXml(text, type)
+    its.address = from
+    // What is no XML is no document here; a DOMParser gives one that says what is wrong.
+    (its.kids().firstOrNull { it is DomElement } as DomElement?)?.local == "parsererror" ? null : its
+  }
   d.isShown = true
   d.state = "loading"
   domChanges.of = d

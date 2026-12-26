@@ -84,6 +84,8 @@ internal interface HtmlPlaced {
   // How narrow it can be, and how wide it would like to be, where the page asks its content.
   fun widths() : Pair<int, int>
   fun heightAt(width : int) : int
+  // The margins of what is in it that pass through its element's edges, above and below, at a width of the element's.
+  fun passed(width : int) : Pair<int, int> => 0 to 0
   // Whether it draws the element's background, borders and padding itself, and is given the room of those too.
   val drawsFrame : bool
 }
@@ -939,6 +941,7 @@ internal class HtmlLayout {
       val left = filled ? -px(marginsOf(st, width).left) : 0
       val r = layoutBox(root, ce, st, left, 0, width, out, rootParentStyle, flow, true, null, filled ? width : null)
       bottom = r.y + r.height
+      under = lastEscaped
     }
     for (f in flow.floats) { bottom = Math.max(bottom, f.y + f.h) }          // the page holds its floats
     // What is placed in no box of the page is placed in the window, where it is a page of its own.
@@ -1147,6 +1150,7 @@ internal class HtmlLayout {
     var bottom = contentTop
     if (placed != null) {
       if (specH == null) { bottom = contentTop + (placed!!.drawsFrame ? placed!!.heightAt(w) - vFrame : placed!!.heightAt(contentW)) }
+      escaped = placed!!.passed(w).second
       // What is in it is laid out by the program, and counts here: the heading after it has the next number.
       val plan = plans.getOrPut(el) { CssCounters.inside(el, ce, sheet) }
       if (plan.steps.isNotEmpty()) {
@@ -1333,7 +1337,12 @@ internal class HtmlLayout {
 
   // The margin above a block: its own, or its first child's where that passes through it, the larger.
   private fun topMargin(el : HtmlElement, ce : CssElement, st : HtmlStyle, cbW : int, depth : int = 0) : int {
-    var mt = px(marginsOf(st, cbW).top)
+    val placed = pictures == null ? null : placedOf(el)
+    return collapsed(px(marginsOf(st, cbW).top), placed == null ? passing(el, ce, st, cbW, depth) : placed!!.passed(cbW).first)
+  }
+  // The margins of its children that pass through its upper edge.
+  private fun passing(el : HtmlElement, ce : CssElement, st : HtmlStyle, cbW : int, depth : int) : int {
+    var mt = 0
     if (depth > 32 or !marginsPass(el, st, 0)) { return mt }
     val all = kidsOf(el, ce, st)
     val kids = elementsOf(all)
@@ -1873,6 +1882,13 @@ internal class HtmlLayout {
     val f = frameOf(st, units(st), 0)
     return Math.max(0, least - f.left - f.right) to Math.max(0, most - f.left - f.right)
   }
+  // The margins of what is in the page's root that pass through its edges, as last laid out `width` wide.
+  fun passed(width : int) : Pair<int, int> {
+    if (root.tag == "body" or root.tag == Html.fragment) { return 0 to 0 }
+    val ce = elemOfRoot()
+    return passing(root, ce, styleOf(root, ce, rootParentStyle), width, 0) to under
+  }
+  private var under = 0
   // How narrow the page's root can be, and how wide it would like to be, without its margins; null for a whole page,
   // which is as wide as the window.
   fun rootWidths() : Pair<int, int>? {

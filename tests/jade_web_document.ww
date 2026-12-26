@@ -16,6 +16,12 @@ class Pretended(val boxes : Map<string, List<float>> = {:}) : PageHost {
   override fun output(line : string) { said.add(line) }
   override fun error(text : string) { said.add("error: " + text) }
   override fun navigate(url : string, replace : bool) { went.add(url) }
+  // What was sent, answered with "ok" to a page from anywhere.
+  val sent : List<string> = []
+  override fun fetch(request : PageRequest) : PageResponse {
+    if (request.method != "OPTIONS") { sent.add(request.method + " " + request.url + " " + request.header("content-type") + " " + (request.body?.decodeToString() ?: "")) }
+    return PageResponse(200, request.url, [Pair("Access-Control-Allow-Origin", "*"), Pair("Access-Control-Allow-Headers", "content-type"), Pair("Content-Type", "")], "<ok/>".toBytes())
+  }
   override fun moved(url : string) { went.add(url) }
   override fun received(kind : string, data : any?) { if (kind == "changed") { took(data) } }
   fun took(changes : any?) { for ((n, how) in tree!!.take(changes as List<any?>)) { changed.add(Pair(n, how)) } }
@@ -200,6 +206,72 @@ task {
   p.page.send("watch")
   same("nothing crossed", p.ask("seen.length"), 4)
   same("its margins", p.ask("io.rootMargin"), "\"-12% 0px -80% 0px\"")
+}
+// What is told soon after, once for all that was done: a list opened, and a script put in that names no file.
+{
+  val p = Try("<body><details id=\"d\"><summary>s</summary></details></body>")
+  p.run("""
+    var told = []
+    const d = document.getElementById('d'), s = document.createElement('script')
+    d.ontoggle = e => told.push(e.oldState + ' ' + e.newState)
+    d.open = true; d.open = false; d.open = true
+    s.setAttribute('src', ''); s.onerror = e => told.push('error ' + (e.target === s) + ' ' + e.bubbles); document.body.append(s)
+    told.push('first')
+  """)
+  p.settle()
+  same("told soon after", p.ask("told"), "[\"first\",\"closed open\",\"error true false\"]")
+}
+// A link's address by its parts: read, and written into its `href`; and one that is a script.
+{
+  val p = Try("<body><a id=\"a\" href=\"http://page.test/b/c?d=1#e\">x</a><a id=\"none\">y</a><a id=\"bad\" href=\"http://f:b/c\">z</a></body>")
+  p.run("const a = document.getElementById('a'), none = document.getElementById('none'), bad = document.getElementById('bad'); const parts = l => [l.href, l.protocol, l.host, l.pathname, l.search, l.hash, l.port]")
+  same("read", p.ask("parts(a)"), "[\"http://page.test/b/c?d=1#e\",\"http:\",\"page.test\",\"/b/c\",\"?d=1\",\"#e\",\"\"]")
+  same("a link to nowhere, and to what is no address", p.ask("[parts(none).join('|'), parts(bad).join('|')]"), "[\"|:|||||\",\"http://f:b/c|:|||||\"]")
+  p.run("a.host = 'other.test:81'; a.protocol = 'https'; a.pathname = 'q r'; a.search = ''; a.hash = 'top'; a.origin = 'x'; none.host = 'other.test'; bad.host = 'other.test'")
+  same("written", p.ask("[a.getAttribute('href'), none.getAttribute('href'), bad.getAttribute('href')]"), "[\"https://other.test:81/q%20r#top\",null,\"http://f:b/c\"]")
+  p.run("""
+    var ran = [], wrong = []
+    onerror = m => { wrong.push(m); return true }
+    const press = h => { a.setAttribute('href', h); a.click() }
+    press(" java\tscript:ran.push('%C3%A9 1')"); press("javascript://f:b/%0aran.push('never')"); press("javascript:nothing()"); press("javascript:ran.push('100%')")
+    ran.push('at once')
+  """)
+  p.settle()
+  same("a script's link", p.ask("[ran, wrong]"), "[[\"at once\",\"é 1\",\"100%\"],[\"Uncaught ReferenceError: nothing is not defined\"]]")
+}
+// What a request brings, as a document; and addresses read against the page's <base>.
+{
+  val p = Try("<body><a href=\"q\">x</a></body>")
+  p.run("""
+    const ask = (body, type, as, mime) => {
+      const x = new XMLHttpRequest(); x.open('GET', 'data:' + type + ',' + encodeURIComponent(body)); if (as) x.responseType = as; if (mime) x.overrideMimeType(mime)
+      x.onload = () => told.push([x.responseXML && x.responseXML.documentElement.localName, x.responseXML === x.responseXML, as ? x.response === x.responseXML : typeof x.response]); x.send()
+    }
+    var told = []
+    ask('<a:b xmlns:a="u"><c/></a:b>', 'text/xml'); ask('<p>one', 'text/html'); ask('<p>one', 'text/html', 'document'); ask('<a><b></a>', 'image/svg+xml', 'document'); ask('<k/>', 'text/plain', '', 'application/xml'); ask('', 'text/xml')
+    const s = new XMLHttpRequest(), name = f => { try { f(); return 'fine' } catch (e) { return e.name } }
+    s.open('GET', 'data:,x', false)
+    told.push(name(() => { s.responseType = 'json' })); s.open('GET', 'data:,x'); s.responseType = 'json'
+    told.push(name(() => s.open('GET', 'data:,x', false)), name(() => s.responseXML), name(() => s.overrideMimeType()))
+  """)
+  p.settle()
+  same("refused at once", p.ask("told.splice(0, 4)"), "[\"InvalidAccessError\",\"InvalidAccessError\",\"InvalidStateError\",\"TypeError\"]")
+  same("as documents", p.ask("told"), "[[\"b\",true,\"string\"],[null,true,\"string\"],[\"html\",true,true],[null,true,true],[\"k\",true,\"string\"],[null,true,\"string\"]]")
+  p.run("""
+    const post = (body, as) => { const x = new XMLHttpRequest(); x.open('POST', 'http://site.test/' + as); x.upload.onloadstart = e => told.push(as + ' ' + e.total); x.onload = () => told.push(as + ' ' + x.responseXML.documentElement.localName); x.send(body) }
+    told = []
+    post(new DOMParser().parseFromString('<a>é<b/></a>', 'text/xml'), 'xml'); post(new DOMParser().parseFromString('<!doctype html><p>one', 'text/html'), 'html')
+    const h = new XMLHttpRequest(); h.open('GET', 'data:,x')
+    for (const [k, v] of [['x y', '1'], ['', '1'], ['x', 'a\nb'], ['x', 'あ'], ['x', ' fine\t ']]) told.push(name(() => h.setRequestHeader(k, v)))
+  """)
+  p.settle()
+  while (p.host.sent.size < 2) { delay(1.milliseconds) }
+  p.settle()
+  same("a document sent", p.host.sent.sorted(), ["POST http://site.test/html text/html;charset=UTF-8 <!DOCTYPE html><html><head></head><body><p>one</p></body></html>", "POST http://site.test/xml application/xml;charset=UTF-8 <a>é<b/></a>"])
+  same("told of it, and of what is no header", p.ask("told.sort()"), "[\"SyntaxError\",\"SyntaxError\",\"SyntaxError\",\"TypeError\",\"fine\",\"html 64\",\"html ok\",\"xml 13\",\"xml ok\"]")
+  p.run("const l = document.querySelector('a'), b = document.createElement('base'); b.href = 'http://other.test/x/y'; const before = [l.href, new Request('r').url, document.baseURI]; document.head.append(b)")
+  same("against the page", p.ask("before.map(u => u.startsWith('file:///') && !u.includes('other.test'))"), "[true,true,true]")
+  same("against its base", p.ask("[l.href, Response.redirect('s').headers.get('location'), new Request('r').url, document.baseURI]"), "[\"http://other.test/x/q\",\"http://other.test/x/s\",\"http://other.test/x/r\",\"http://other.test/x/y\"]")
 }
 // The script a design document marks its table of contents with, as it stands there.
 {
@@ -387,5 +459,5 @@ task {
   same("told of what was asked for, and no more", p.ask("told"), "[\"near attributes a\",\"deep attributes b\",\"deep attributes b\",\"other childList 1\"]")
   same("what may not be kept from scrolling", p.ask("prevented"), "[false,false,false,true,true]")
 }
-println(tests, "looked at")   // expect: 92 looked at
+println(tests, "looked at")   // expect: 103 looked at
 }

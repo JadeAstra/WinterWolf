@@ -160,7 +160,9 @@ page.stop()
   by CORS, asked first with a preflight where a browser asks. What a browser keeps a page's
   request from saying (`Origin`, `Cookie`, `Host`, a `Sec-` or `Proxy-` name and the rest) never
   reaches the host, and a `no-cors` request carries only the four headers any origin may be sent.
-  An XMLHttpRequest's `data:` URL, like fetch's, is read in the page.
+  An XMLHttpRequest's `data:` URL, like fetch's, is read in the page. In a `WebView`, which has a
+  document, `responseXML` and `responseType = 'document'` give the response as one, `send` takes
+  one, and addresses are read against the page's `<base>`.
 - **Storage.** `localStorage` starts as `PageHost.stored` gives it and goes to `PageHost.store`
   after each task that changed it, up to 5,000,000 characters. `sessionStorage` lasts as long as
   the Page. A page makes `StorageEvent`s of its own; none is fired, as a page is the only one of

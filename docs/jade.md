@@ -917,7 +917,8 @@ view.page = DocPage(body, Css.parse("body { display: grid; grid-template-columns
 
 A block is laid out in its element's box; prose has its paragraphs in the place of its element. What else is in the page is
 shown as `HtmlView` shows it. `view.changed(node)` says that the page has changed, as `HtmlView.changed` does, and
-`ownsBox` leaves the drawing of an element's background and border to the block.
+`ownsBox` leaves the drawing of an element's background and border to the block. An `HtmlView` there is one box with its
+element: the margins of its first and last children go through it to the page, as `<div><p>` has them in a browser.
 
 - **A program with a model of its own** is asked in place of the view: `onRequestDelete`, `onRequestMove`,
   `onRequestMoveInto`, `onRequestDuplicate`, `onRequestMergeBack`, `onRequestDeleteSpan`, `onUndo` and `onRedo`. It changes
