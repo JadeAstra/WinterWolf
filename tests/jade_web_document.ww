@@ -47,11 +47,15 @@ class Pretended(val boxes : Map<string, List<float>> = {:}) : PageHost {
   }
 }
 
+// One page at a time: each holds a hundred megabytes and more.
+var before : Page? = null
 fun opened(host : Pretended, tree : PageTree) : Page {
+  before?.stop()
   host.tree = tree
   val page = Page("file:///C:/pages/a.html", host = host, limits = Limits(time = 300.seconds, memory = 512 * 1024 * 1024), view = PageView(width = 1000.0, height = 800.0),
                   dom = {"dom.ww": "import Jade.Web.Document.*\nfun install() { domInstall() }"})
   page.send("page", tree.told())
+  before = page
   return page
 }
 class Try(html : string, val host : Pretended = Pretended()) {
@@ -459,5 +463,136 @@ task {
   same("told of what was asked for, and no more", p.ask("told"), "[\"near attributes a\",\"deep attributes b\",\"deep attributes b\",\"other childList 1\"]")
   same("what may not be kept from scrolling", p.ask("prevented"), "[false,false,false,true,true]")
 }
-println(tests, "looked at")   // expect: 103 looked at
+// ---- A third look ----
+{
+  val p = Try(sample)
+  p.run("""
+    const d = document.createElement('div')
+    const x = f => { try { return f() } catch (e) { return e.name } }
+    const filled = h => { d.innerHTML = h; return d }
+  """)
+  for ((what, js, want) in [
+    ["doctypes alike", "(() => { const t = (...a) => document.implementation.createDocumentType(...a), one = t('html', 'p', 's'); return [t('html', 'p', 's'), t('htm', 'p', 's'), t('html', 'q', 's'), t('html', 'p', 'r')].map(o => one.isEqualNode(o)) })()",
+     "[true,false,false,false]"],
+    ["the focus goes with what has it", "(() => { document.body.append(filled('<input id=f1><b><input id=f2></b>')); const [a, b] = d.querySelectorAll('input'); a.focus(); b.remove(); const one = document.activeElement.id; a.remove(); const two = document.activeElement.tagName; d.append(a); const three = document.activeElement.tagName; a.focus(); d.remove(); return [one, two, three, document.activeElement.tagName] })()",
+     "[\"f1\",\"BODY\",\"BODY\",\"BODY\"]"],
+    ["a class turned on and off", "(c => [c.toggle('n', false), c.toggle('n', true), c.toggle('n', true), c.toggle('n', undefined), c.toggle('n'), c.value])(document.createElement('i').classList)",
+     "[false,true,true,false,true,\"n\"]"],
+    ["a class for another", "(c => { c.value = 'a b c a'; return [x(() => c.replace('a b', '')), x(() => c.replace('', 'a b')), x(() => c.replace('a b', 'c')), c.replace('z', 'y'), c.value, c.replace('b', 'c'), c.value] })(document.createElement('i').classList)",
+     "[\"SyntaxError\",\"SyntaxError\",\"InvalidCharacterError\",false,\"a b c a\",true,\"a c\"]"],
+    ["whose labels", "(() => { document.body.append(filled('<label id=l1 for=q></label><label id=l2><input type=hidden><input id=q><input id=r></label><label id=l3 for=z></label><label for id=l4><input id=s></label><label id=l5 for=n></label><i id=n></i>')); const f = [...d.querySelectorAll('input[id]')].map(e => [...e.labels].map(l => l.id)), l = [...d.querySelectorAll('label')].map(l => l.control && l.control.id); d.remove(); return [f, l] })()",
+     "[[[\"l1\",\"l2\"],[],[]],[\"q\",\"q\",null,null,null]]"],
+    ["what is empty", "(() => { filled('<i id=a></i><i id=b><!--c--></i><i id=c>x</i><i id=e><b id=f></b></i><i id=g> </i>'); return [...d.querySelectorAll(':empty')].map(e => e.id) })()",
+     "[\"a\",\"b\",\"f\"]"],
+    ["names in dataset", "(() => { filled('<i data-a-b=1 data-x- data-y-1 data-z-{ data--q=2 data-A=3></i>'); const s = d.firstChild.dataset; return [Object.keys(s), 'aB' in s, 'ab' in s, s.hasOwnProperty('a'), s.hasOwnProperty('b'), 'toString' in s, x(() => { s['a b'] = 1 }), x(() => { s['a-b'] = 1 }), s['a-1'] = 'ok', d.firstChild.getAttribute('data-a-1')] })()",
+     "[[\"aB\",\"x-\",\"y-1\",\"z-{\",\"Q\",\"a\"],true,false,true,false,true,\"InvalidCharacterError\",\"SyntaxError\",\"ok\",\"ok\"]"],
+    ["capitals in dataset", "(e => { e.dataset.aAzZ = 1; e.dataset['b[@'] = 2; return e.getAttributeNames() })(document.createElement('i'))",
+     "[\"data-a-az-z\",\"data-b[@\"]"],
+    ["texts made one", "(() => { filled('<b>x</b>'); const b = d.firstChild; b.append('a', '', 'b', document.createElement('i'), '', 'c'); b.lastChild.before(document.createElement('u')); b.querySelector('i').append('p', 'q'); b.normalize(); return [...b.childNodes].map(n => n.data ?? n.localName + n.childNodes.length) })()",
+     "[\"xab\",\"i1\",\"u0\",\"c\"]"],
+    ["what may be written in", "(() => { filled('<input id=a><input id=b readonly><input id=c disabled><input id=e type=checkbox><textarea id=f></textarea><textarea id=g readonly></textarea><p id=h></p><p id=i contenteditable></p><fieldset disabled><input id=j></fieldset>'); const g = s => [...d.querySelectorAll(s)].map(e => e.id).join(''); return [g(':read-write'), g(':read-only[id]')] })()",
+     "[\"afi\",\"bceghj\"]"],
+    ["what is so by default", "(() => { filled('<input id=a type=checkbox checked><input id=b type=checkbox><select><option id=c><option id=e selected></select>'); d.querySelector('#b').checked = true; d.querySelector('#a').checked = false; return [...d.querySelectorAll(':default')].map(e => e.id) })()",
+     "[\"a\",\"e\"]"],
+    ["a press on words in a link", "(() => { document.body.append(filled('<a href=\"#q1\"><b>go</b></a><a><i>no</i></a><p>words</p>')); location.hash = ''; d.querySelector('p').click(); d.querySelector('i').click(); const a = location.hash; d.querySelector('b').click(); d.remove(); return [a, location.hash] })()",
+     "[\"\",\"#q1\"]"],
+    ["what an event says where nobody says", "[MouseEvent, WheelEvent, PointerEvent, KeyboardEvent, InputEvent, SubmitEvent, ToggleEvent, TransitionEvent].map(K => { const e = new K('x'); return Object.getOwnPropertyNames(K.prototype).filter(n => !/^[A-Z]|constructor|[pP]age|offset|layer|^[xy]\$/.test(n) && typeof e[n] != 'function').sort().map(n => n + ' ' + e[n]).join() })",
+     "[\"altKey false,button 0,buttons 0,clientX 0,clientY 0,ctrlKey false,metaKey false,movementX 0,movementY 0,relatedTarget null,screenX 0,screenY 0,shiftKey false\",\"deltaMode 0,deltaX 0,deltaY 0,deltaZ 0\",\"height 1,isPrimary false,pointerId 0,pointerType ,pressure 0,tiltX 0,tiltY 0,width 1\",\"altKey false,charCode 0,code ,ctrlKey false,isComposing false,key ,keyCode 0,location 0,metaKey false,repeat false,shiftKey false\",\"data null,inputType ,isComposing false\",\"submitter null\",\"newState ,oldState \",\"elapsedTime 0,propertyName ,pseudoElement \"]"],
+    ["a picture's sides", "[new Image(5), new Image(5, 6), new Image(undefined, 3), new Image()].map(e => e.outerHTML).concat((e => { e.setAttribute('width', ' 12 '); return [e.width, e.height] })(new Image()))",
+     "[\"<img width=\\\"5\\\">\",\"<img width=\\\"5\\\" height=\\\"6\\\">\",\"<img height=\\\"3\\\">\",\"<img>\",12,0]"],
+    ["whose form", "(() => { document.body.append(filled('<p><input id=a></p><form id=f1><p><input id=b></p><input id=c form=f2><input id=e form=n1></form><form id=f2></form><i id=n1></i><input id=g form=f1>')); const r = [...d.querySelectorAll('input')].map(e => e.form && e.form.id); const l = [...d.querySelector('#f1').elements].map(e => e.id); d.remove(); return [r, l] })()",
+     "[[null,\"f1\",\"f2\",null,\"f1\"],[\"b\",\"g\"]]"],
+    ["the base of a page", "(t => new DOMParser().parseFromString(t, 'text/html').querySelector('p').baseURI)('<base target=x><svg><base href=\"http://a.test/\"/></svg><base href=\"http://b.test/c/d\"><base href=\"http://e.test/\"><p>a')",
+     "\"http://b.test/c/d\""],
+    ["a table's bodies", "(() => { filled('<table><tfoot></tfoot></table><table><tbody id=a></tbody><tfoot></tfoot></table><table></table><table><tbody></tbody></table>'); const [t, u, v, w] = d.querySelectorAll('table'); t.createTBody(); u.createTBody(); v.insertRow(); w.insertRow(-1); return [t, u, v, w].map(e => e.innerHTML) })()",
+     "[\"<tfoot></tfoot><tbody></tbody>\",\"<tbody id=\\\"a\\\"></tbody><tbody></tbody><tfoot></tfoot>\",\"<tbody><tr></tr></tbody>\",\"<tbody><tr></tr></tbody>\"]"],
+    ["names with a space of their own", "(() => { const X = 'http://www.w3.org/XML/1998/namespace', M = 'http://www.w3.org/2000/xmlns/'; return [['u', 'xml:a'], [X, 'xml:a'], [X, 'b:a'], [M, 'xmlns:a'], [M, 'xmlns'], [M, 'a'], [M, 'p:a'], ['u', 'xmlns'], ['u', 'xmlns:a'], [null, 'p:a'], ['', 'p:a'], ['u', 'p:a'], ['u', ':a'], ['u', 'a:'], ['u', 'a b:c']].map(([s, n]) => x(() => { document.createElement('i').setAttributeNS(s, n, 1); return 'ok' })) })()",
+     "[\"NamespaceError\",\"ok\",\"ok\",\"ok\",\"ok\",\"NamespaceError\",\"NamespaceError\",\"NamespaceError\",\"NamespaceError\",\"NamespaceError\",\"NamespaceError\",\"ok\",\"InvalidCharacterError\",\"InvalidCharacterError\",\"InvalidCharacterError\"]"],
+    ["names of elements", "['', 'a b', '1a', '-a', ':a', '_a', 'a<', '\\u00e9', '_a<', 'a/', '_a-1.b', ':a b', '_\\u00e9:', 'a=b'].map(n => x(() => document.createElement(n).localName))",
+     "[\"InvalidCharacterError\",\"InvalidCharacterError\",\"InvalidCharacterError\",\"InvalidCharacterError\",\":a\",\"_a\",\"a<\",\"é\",\"InvalidCharacterError\",\"InvalidCharacterError\",\"_a-1.b\",\"InvalidCharacterError\",\"_é:\",\"a=b\"]"],
+    ["a document made", "[['u', '1a'], ['u', 'p:a=b'], [null, ''], [null, null], ['u', 'p:q']].map(([s, n]) => x(() => { const e = document.implementation.createDocument(s, n).documentElement; return e && [e.prefix, e.localName, e.namespaceURI] }))",
+     "[\"InvalidCharacterError\",[\"p\",\"a=b\",\"u\"],null,null,[\"p\",\"q\",\"u\"]]"],
+    ["walked past what is skipped", "(() => { filled('<p><i id=a></i><i id=b></i></p><u><p><i id=c></i><i id=e></i></p></u>'); const w = () => document.createTreeWalker(d, 1, n => n.localName == 'i' ? 1 : n.localName == 'u' ? 2 : 3); return [w().firstChild().id, w().lastChild().id] })()",
+     "[\"a\",\"b\"]"],
+    ["choices in no list", "(() => { filled('<datalist><option id=a>1<option id=b>2</datalist><select><optgroup><option id=c>3</optgroup><option id=e>4</select>'); return [...d.querySelectorAll('option')].map(o => o.selected) })()",
+     "[false,false,true,false]"],
+    ["what a watcher asks", "(() => { const o = t => x(() => { new IntersectionObserver(() => 0, t); return 'ok' }), m = t => x(() => { new MutationObserver(() => 0).observe(d, t); return 'ok' }); return [o({ threshold: [0, 2] }), o({ threshold: [0, 1] }), o({ threshold: -1 }), m({ characterDataOldValue: true }), m({ characterDataOldValue: true, characterData: false }), m({ attributeFilter: ['a'] }), m({ attributes: false, attributeFilter: ['a'], childList: true }), m({ attributes: false, childList: true }), m({}), m({ subtree: true })] })()",
+     "[\"RangeError\",\"ok\",\"RangeError\",\"ok\",\"TypeError\",\"ok\",\"TypeError\",\"ok\",\"TypeError\",\"TypeError\"]"],
+    ["forms sent and begun again", "(() => { const told = [], h = '<form><p><input name=t value=a><button id=s></button><input type=submit id=i><input type=image id=m><button type=reset id=r></button><button type=button id=b></button><button id=o disabled></button></p></form>'; const go = () => { const f = d.firstChild; f.onsubmit = e => { told.push('submit ' + e.submitter.id); e.preventDefault() }; f.onreset = () => told.push('reset'); f.t.value = 'z'; for (const id of 'simrbo') { told.push(id); d.querySelector('#' + id).click() } told.push(f.t.value) }; filled(h); go(); document.body.append(filled(h)); go(); d.remove(); return told })()",
+     "[\"s\",\"i\",\"m\",\"r\",\"reset\",\"b\",\"o\",\"a\",\"s\",\"submit s\",\"i\",\"submit i\",\"m\",\"submit m\",\"r\",\"reset\",\"b\",\"o\",\"a\"]"],
+    ["turned off by what they are in", "(() => { filled('<fieldset disabled><p><legend><input id=n></legend></p><legend><input id=a></legend><legend><input id=b></legend><input id=c><fieldset><button id=e></button></fieldset></fieldset><fieldset><input id=f></fieldset><select><optgroup disabled><option id=g></optgroup><option id=h></select>'); return [...d.querySelectorAll(':disabled')].map(e => e.id || e.localName) })()",
+     "[\"fieldset\",\"n\",\"b\",\"c\",\"fieldset\",\"e\",\"optgroup\",\"g\"]"],
+    ["whose handler", "(() => { filled('<b onblur=\"1\" onload=\"2\"></b>'); const b = d.firstChild, a = [typeof b.onblur, typeof b.onload, window.onblur]; document.body.setAttribute('onblur', '3'); a.push(typeof window.onblur); document.body.removeAttribute('onblur'); return [...a, window.onblur] })()",
+     "[\"function\",\"function\",null,\"function\",null]"],
+    ["attributes in spaces", "(e => { e.setAttributeNS('u', 'p:a', 1); e.setAttributeNS('u', 'q:a', 2); const one = [e.attributes.length, e.attributes[0].name, e.hasAttributeNS('u', 'a'), e.hasAttributeNS('v', 'a'), e.hasAttributeNS('u', 'p:a')]; e.setAttribute('p:a', 3); e.setAttributeNS('w', 'c', 4); e.setAttribute('c', 5); const two = [e.attributes.length, e.getAttributeNS('u', 'a'), e.getAttributeNS('w', 'c'), e.outerHTML]; return [one, two, x(() => e.attributes.removeNamedItemNS('v', 'a')), e.attributes.removeNamedItemNS('u', 'a').value, e.attributes.length] })(document.createElement('i'))",
+     "[[1,\"p:a\",true,false,false],[2,\"3\",\"5\",\"<i p:a=\\\"3\\\" c=\\\"5\\\"></i>\"],\"NotFoundError\",\"3\",1]"],
+    ["an attribute turned on and off", "(e => [e.toggleAttribute('a'), e.toggleAttribute('a', true), e.hasAttribute('a'), e.toggleAttribute('a', false), e.toggleAttribute('a', false), e.hasAttribute('a'), e.toggleAttribute('a', true), e.toggleAttribute('a', undefined), e.hasAttribute('a')])(document.createElement('i'))",
+     "[true,true,true,false,false,false,true,false,false]"],
+    ["found in a fragment", "(f => { f.append(filled('<i id=a></i><b id></b>')); return [f.getElementById('a').localName, f.getElementById(''), f.getElementById('z')] })(document.createDocumentFragment())",
+     "[\"i\",null,null]"],
+    ["capitals of names", "(() => { const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg'), o = document.implementation.createDocument('http://www.w3.org/1999/xhtml', 'p').documentElement, h = document.createElement('i'); return [s, o, h].map(e => { e.setAttribute('viewBox', 1); return [e.getAttributeNames()[0], e.hasAttribute('VIEWBOX')] }) })()",
+     "[[\"viewBox\",false],[\"viewBox\",false],[\"viewbox\",true]]"],
+    ["taken from another document", "(() => { const o = new DOMParser().parseFromString('<template><i></i></template><p id=a><b></b></p>', 'text/html'), t = o.querySelector('template'), p = o.querySelector('p'), f = o.createDocumentFragment(); f.append(o.createElement('u')); const c = t.content; document.adoptNode(c); const one = c.ownerDocument === document; document.adoptNode(f); document.adoptNode(p); const was = c.firstChild.ownerDocument; document.adoptNode(t); return [one, f.ownerDocument === document, f.firstChild.ownerDocument === document, p.parentNode, p.firstChild.ownerDocument === document, o.getElementById('a'), t.content === c, c.firstChild.ownerDocument === c.ownerDocument, c.ownerDocument === o] })()",
+     "[false,true,true,null,true,null,true,true,false]"],
+    ["the spaces of XML", "(() => { const e = new DOMParser().parseFromString('<a xmlns=\"u\" b=\"1\" xmlns:p=\"v\" p:c=\"2\" xml:lang=\"en\"/>', 'text/xml').documentElement; return [e.namespaceURI, [...e.attributes].map(a => a.name + ' ' + a.namespaceURI)] })()",
+     "[\"u\",[\"xmlns http://www.w3.org/2000/xmlns/\",\"b null\",\"xmlns:p http://www.w3.org/2000/xmlns/\",\"p:c v\",\"xml:lang http://www.w3.org/XML/1998/namespace\"]]"],
+    ["XML that is wrong", "(e => [e.localName, e.textContent.length > 5])(new DOMParser().parseFromString('<a><b></a>', 'text/xml').documentElement)",
+     "[\"parsererror\",true]"],
+    ["one of a list chosen", "(() => { filled('<select><option>a<option>b<option>c</select>'); const s = d.firstChild; s.selectedIndex = 1; const r = [s.value, s.selectedIndex]; s.selectedIndex = 9; return [...r, s.value, s.selectedIndex, s.options[1].selected] })()",
+     "[\"b\",1,\"\",-1,false]"],
+    ["a press on a choice that is refused", "(() => { document.body.append(filled('<input type=radio name=n id=a checked><input type=radio name=n id=b><input type=checkbox id=c>')); const g = () => [...d.querySelectorAll('input')].map(e => e.checked), r = []; const stop = e => { r.push(g()); e.preventDefault() }; d.addEventListener('click', stop); for (const id of 'bc') d.querySelector('#' + id).click(); r.push(g()); d.removeEventListener('click', stop); for (const id of 'bc') d.querySelector('#' + id).click(); d.remove(); return [...r, g()] })()",
+     "[[false,true,false],[true,false,true],[true,false,false],[false,true,true]]"],
+    ["written to the page", "(() => { document.writeln('<i>q</i>'); const a = document.body.lastChild.data; document.body.lastChild.remove(); document.write('<u>', 'v</u>'); const b = document.body.lastChild.outerHTML; document.body.lastChild.remove(); document.body.lastChild.remove(); return [a, b] })()",
+     "[\"\\n\",\"<u>v</u>\"]"],
+    ["words changed at a place", "(t => [x(() => t.insertData(3, 'c')), x(() => t.insertData(9, 'x')), x(() => t.deleteData(5, 1)), x(() => t.replaceData(-1, 1, 'x')), t.deleteData(1, 99), t.data, t.insertData(1, 'z'), t.data])(document.createTextNode('abc'))",
+     "[null,\"IndexSizeError\",\"IndexSizeError\",\"IndexSizeError\",null,\"a\",null,\"az\"]"],
+    ["the first and the last", "(() => { filled('a<b></b><!--c-->'); return [d.firstChild.data, d.lastChild.data, d.replaceChild(document.createElement('u'), d.firstChild).data, d.innerHTML] })()",
+     "[\"a\",\"c\",\"a\",\"<u></u><b></b><!--c-->\"]"],
+    ["one element at most", "(t => { const o = new DOMParser().parseFromString(t, 'text/html'); return [x(() => o.appendChild(o.createElement('i'))), x(() => o.append(o.createComment('c'))), x(() => o.replaceChild(o.createElement('i'), o.documentElement).localName), o.documentElement.localName] })('<!doctype html><p>')",
+     "[\"HierarchyRequestError\",null,\"html\",\"i\"]"],
+    ["what a style has", "(s => ['color' in s, 'zzz' in s, 'cssText' in s])(document.createElement('i').style)",
+     "[true,false,true]"],
+    ["names in XML", "['a-b', 'a b', '1a', '', ':a', '\\u00e9\\u00b7'].map(n => x(() => document.createProcessingInstruction(n, 'x').target))",
+     "[\"a-b\",\"InvalidCharacterError\",\"InvalidCharacterError\",\"InvalidCharacterError\",\":a\",\"é·\"]"],
+    ["by name and space", "(() => { filled('<b></b><svg><g></g><a></a></svg>'); d.querySelector('svg').append(document.createElementNS('u', 'b')); const S = 'http://www.w3.org/2000/svg', g = (s, n) => d.getElementsByTagNameNS(s, n).length; return [g('*', 'b'), g('u', '*'), g('u', 'b'), g('u', 'a'), g(S, '*'), g(null, 'b'), g('*', '*')] })()",
+     "[2,1,1,0,3,0,5]"],
+    ["a form's fields by name", "(() => { filled('<form><input name=t id=q value=a><input type=radio name=r value=1><input type=radio name=r checked><p><select name=action></select></p><input type=image name=m><b id=u></b></form><form></form>'); const [f, o] = d.children, e = f.elements; const a = [f.t === f[0], f.q === f.t, f.r.length, f.r.value, f.r instanceof RadioNodeList, f.action.localName, f.m, f.u, f[9], f.length, 'r' in f, 'nope' in f, Object.keys(f).join(), e === f.elements, e.r === f.r, e.namedItem('t') === f.t, e.constructor.name, f.method]; f.r.value = '1'; f.t = 5; f.own = 6; const b = [f.r[0].checked, f.r[1].checked, f.r.value, f.t === f[0], f.own]; f[0].name = 'was'; f.r[1].checked = false; o.append(f[1]); return [a, b, [f.t, f.was === f[0], f.r.localName, o.r.value, o.length]] })()",
+     "[[true,true,2,\"on\",true,\"select\",null,null,null,4,true,false,\"0,1,2,3\",true,true,true,\"HTMLFormControlsCollection\",\"get\"],[true,false,\"1\",true,6],[null,true,\"input\",\"1\",1]]"],
+  ]) { same(what, p.ask(js), want) }
+}
+{
+  val p = Try("<!doctype html><html><body><div id=one class=a title=b>one<b id=in>in</b></div><img id=pic width=7><details id=list><summary>s</summary></details><dialog id=ask></dialog></body></html>",
+              Pretended({"one": [2.0, 1.0, 50.0, 60.0], "pic": [0.0, 0.0, 41.6, 30.0]}))
+  p.run("""
+    const told = [], by = id => document.getElementById(id), one = by('one'), list = by('list'), ask = by('ask')
+    one.addEventListener('click', e => told.push(['click', e.offsetX, e.offsetY, e.composed, e.view === window, e.isTrusted].join()))
+  """)
+  p.click(p.find("one")!!)
+  same("a press, from its corner", p.ask("told.splice(0)"), "[\"click,1,3,true,true,true\"]")
+  same("a picture as it is shown", p.ask("[by('pic').width, by('pic').height]"), "[42,30]")
+  p.run("one.removeAttribute('title'); one.classList.add('c')")
+  p.settle()
+  same("the view has the attributes there are", p.find("one")!!.attributes, "{\"id\": \"one\", \"class\": \"a c\"}")
+  // A list that opens says so once, and one already open says nothing.
+  p.run("list.addEventListener('toggle', e => told.push(e.oldState + ' ' + e.newState)); list.open = true")
+  p.settle()
+  p.run("list.setAttribute('open', 'x'); list.title = 't'")
+  p.settle()
+  p.run("list.open = false")
+  p.settle()
+  same("a list opened and closed", p.ask("told.splice(0)"), "[\"closed open\",\"open closed\"]")
+  p.run("""ask.addEventListener('close', () => told.push('close ' + ask.open + ' ' + ask.returnValue)); ask.close('no'); ask.showModal(); ask.close('yes')""")
+  p.settle()
+  same("a dialog closed", p.ask("told.splice(0)"), "[\"close false yes\"]")
+  // One that is taken out is watched, all that is in it, until its watcher is told.
+  p.run("""
+    const watcher = new MutationObserver(l => told.push(...l.map(r => r.type + ' ' + (r.attributeName || r.removedNodes.length))))
+    watcher.observe(document.body, { subtree: true, childList: true, attributes: true })
+    const inner = by('in'); one.remove(); one.title = 'x'; inner.title = 'y'
+    Promise.resolve().then(() => { inner.title = 'z' })
+  """)
+  p.settle()
+  same("watched as it goes", p.ask("told.splice(0)"), "[\"childList 1\",\"attributes title\",\"attributes title\"]")
+}
+println(tests, "looked at")   // expect: 152 looked at
 }

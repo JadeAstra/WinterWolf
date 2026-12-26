@@ -787,7 +787,8 @@ view.start()
   `MutationObserver`, `IntersectionObserver` and `ResizeObserver`, `getBoundingClientRect`, `getComputedStyle`, scrolling
   and the rest. `getComputedStyle` gives colors as `rgb(1, 2, 3)`, and `display`, `position`, `visibility`, `opacity`, `color`,
   `background-color`, `float` and `z-index` also where no rule sets them. What a script changes is drawn with the next frame, a thousand changes with one layout, and only what they
-  touch is laid out again.
+  touch is laid out again. A form has its fields by name and by number (`form.address`, `form.elements[0]`), and a name that
+  several radio buttons share gives the group, whose `value` is that of the one chosen.
 - **The window never waits for a script.** Calls into the page are made one after another on a thread beside it. A press
   goes to the page's listeners first, and the link is followed or the box ticked once none of them has prevented it. While
   a script is busy the pointer's moves are made one, but never past a press: each event finds `:hover` and `:active` as they

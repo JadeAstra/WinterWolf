@@ -222,7 +222,7 @@ fun domForm(e : DomElement) : DomElement? {
   while (p !== null and !(p!!.isHtml and p!!.local == "form")) { p = p!!.parentElement() }
   return p
 }
-private fun fieldsOf(form : DomElement) : List<DomElement> =>
+fun domFieldsOf(form : DomElement) : List<DomElement> =>
   form.root().elements { it.isHtml and it.local in ["button", "fieldset", "input", "object", "output", "select", "textarea"] and it.inputType() != "image" and domForm(it) === form }
 
 // ---- A click ----
@@ -266,8 +266,7 @@ fun domClick(node : DomNode, event : JsEvent) : bool {
     val list = e.parentElement()
     if (list !== null) { if (list!!.attribute("open") === null) { list!!.setAttribute("open", "") } else { list!!.removeAttribute(list!!.find("open")!!) } }
   } else if (e.local == "label") {
-    val named = e.attribute("for")
-    val field = named === null ? e.elements { it.isHtml and it.local in ["input", "select", "textarea", "button"] }.firstOrNull() : e.owner!!.byId(named!!)
+    val field = labelled(e)
     if (field !== null and !field!!.holds(node) and !field!!.isDisabled()) { domClick(field!!, domMouse("click", event)) }
   } else {
     val does = e.local == "button" ? domLower(e.attribute("type") ?: "submit") : type
@@ -277,6 +276,13 @@ fun domClick(node : DomNode, event : JsEvent) : bool {
     }
   }
   return true
+}
+// The field that a label is of: the one it names, else the first there is in it.
+private fun labelled(label : DomElement) : DomElement? {
+  val fields = { it : DomElement -> it.isHtml and it.inputType() != "hidden" and it.local in ["input", "select", "textarea", "button"] }
+  val named = label.attribute("for")
+  if (named === null) { return label.elements(fields).firstOrNull() }
+  return named == "" ? null : label.root().elements { it.id == named }.firstOrNull()?.let { fields(it) ? it : null }
 }
 // A link to a place in the page goes there; one with a script of its own runs it soon after; any other is the view's to follow.
 private fun follow(link : DomElement, href : string) {
@@ -298,7 +304,7 @@ fun domSubmit(form : DomElement, by : DomElement?) {
 }
 fun domReset(form : DomElement) {
   if (!jsDispatch(form, jsNewEvent("reset", true, true))) { return }
-  for (f in fieldsOf(form)) {
+  for (f in domFieldsOf(form)) {
     f.typed = null
     f.ticked = null
     for (o in options(f)) { o.ticked = null }
@@ -612,13 +618,11 @@ private fun fields() {
   for (of in ["HTMLInputElement", "HTMLButtonElement", "HTMLSelectElement", "HTMLTextAreaElement"]) {
     jsWebGetter(domProto(of), "labels", { t, a, n ->
       val e = element(t)
-      domList(e.root().elements { it.isHtml and it.local == "label" and (it.attribute("for") === null ? it.holds(e) : e.id != "" and it.attribute("for") == e.id) })
+      domList(e.root().elements { it.isHtml and it.local == "label" and labelled(it) === e })
     })
   }
   jsWebGetter(domProto("HTMLLabelElement"), "control", { t, a, n ->
-    val e = element(t)
-    val named = e.attribute("for")
-    named === null ? e.elements { it.isHtml and it.local in ["input", "select", "textarea", "button"] }.firstOrNull() : e.owner!!.byId(named!!)
+    labelled(element(t))
   })
   val sp = domProto("HTMLSelectElement")
   jsWebGetter(sp, "type", { t, a, n -> element(t).attribute("multiple") === null ? "select-one" : "select-multiple" })
@@ -680,11 +684,8 @@ private fun fields() {
     e
   })
   val fp = domProto("HTMLFormElement")
-  jsWebGetter(fp, "elements", { t, a, n ->
-    val e = element(t)
-    domLive(e.root(), { fieldsOf(e) })
-  })
-  jsWebGetter(fp, "length", { t, a, n -> fieldsOf(element(t)).size })
+  jsWebGetter(fp, "elements", { t, a, n -> t is DomForm ? (t as DomForm).controls() : jsWebIllegal("HTMLFormElement") })
+  jsWebGetter(fp, "length", { t, a, n -> domFieldsOf(element(t)).size })
   jsWebGetter(fp, "method", { t, a, n -> domLower(element(t).attribute("method") ?: "get") == "post" ? "post" : domLower(element(t).attribute("method") ?: "") == "dialog" ? "dialog" : "get" },
               domSet { t, v -> element(t).setAttribute("method", jsToString(v)) })
   domMethod(fp, "HTMLFormElement", "submit", 0, { t, a, n ->

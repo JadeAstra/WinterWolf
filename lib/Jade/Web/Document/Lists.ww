@@ -73,6 +73,66 @@ class DomList(proto : JsObject?, private val within : DomNode?, private val foun
 }
 fun domList(nodes : view List<DomNode>) : DomList => DomList(domProto("NodeList"), null, { nodes })
 fun domLive(within : DomNode, found : () -> view List<DomNode>) : DomList => DomList(domProto("HTMLCollection"), within, found, true)
+// The fields of a form. A name that several have, as a group of radio buttons does, gives a list of them.
+class DomControls(proto : JsObject?, private val root : DomNode, found : () -> view List<DomNode>) : DomList(proto, root, found, true) {
+  override view fun className() : string => "HTMLFormControlsCollection"
+  private fun of(name : string) : List<DomNode> => nodes().filter { val e = it as DomElement
+    e.attribute("id") == name or e.attribute("name") == name }.toList()
+  override fun named(name : string) : any? {
+    val its = name == "" ? [] : of(name)
+    return its.size < 2 ? its.firstOrNull() : root.keep("fields ${serial} $name") { DomList(domProto("RadioNodeList"), root, { of(name) }) }
+  }
+  private val serial = made()
+  static {
+    private var count = 0
+    private fun made() : int {
+      count += 1
+      return count
+    }
+  }
+}
+// A form has its fields as properties of its own, by their number and by their name, which goes before any other of that name.
+class DomForm(proto : JsObject?, owner : DomDocument?) : DomElement(proto, owner, "form") {
+  init {
+    plainOwn = false
+    plainNamed = false
+  }
+  private var its : DomControls? = null
+  private var within : DomNode? = null
+  fun controls() : DomControls {
+    val r = root()
+    if (its === null or within !== r) {
+      within = r
+      its = DomControls(domProto("HTMLFormControlsCollection"), r, { domFieldsOf(this) })
+    }
+    return its!!
+  }
+  private fun at(key : any) : any? {
+    val i = jsArrayIndex(key)
+    if (i < 0) { return key is string ? controls().named(key as string) ?: jsUndefined : jsUndefined }
+    val all = controls().nodes()
+    return i < all.size ? all[i] : jsUndefined
+  }
+  override fun getOwn(key : any) : JsDesc? {
+    val v = at(key)
+    return v === jsUndefined ? super.getOwn(key) : jsDataDesc(v, jsArrayIndex(key) >= 0 ? jsEnumerable | jsConfigurable : jsConfigurable)
+  }
+  override fun getProp(key : any, receiver : any?) : any? {
+    val v = at(key)
+    return v === jsUndefined ? super.getProp(key, receiver) : v
+  }
+  override fun hasOwn(key : any) : bool => at(key) !== jsUndefined or super.hasOwn(key)
+  override fun setProp(key : any, value : any?, receiver : any?) : bool => receiver === this and at(key) !== jsUndefined ? false : super.setProp(key, value, receiver)
+  override fun defineOwn(key : any, d : JsDesc) : bool => at(key) !== jsUndefined ? false : super.defineOwn(key, d)
+  override fun deleteOwn(key : any) : bool => at(key) !== jsUndefined ? false : super.deleteOwn(key)
+  override fun ownKeys() : List<any> {
+    val keys : List<any> = []
+    for (i in controls().nodes().indices) { keys.add("$i") }
+    for (n in controls().names()) { keys.add(n) }
+    for (k in super.ownKeys()) { keys.add(k) }
+    return keys
+  }
+}
 
 class DomAttributes(proto : JsObject?, val of : DomElement) : DomIndexed(proto) {
   override view fun className() : string => "NamedNodeMap"
@@ -133,6 +193,17 @@ fun domInstallLists(r : JsRealm) {
   jsWebMethod(hp, "namedItem", 1, { t, a, n -> (t is DomList ? t as DomList : jsWebIllegal("HTMLCollection")).named(jsToString(jsArg(a, 0))) })
   iterable(r, np, true)
   iterable(r, hp, false)
+  domIllegal(r, "HTMLFormControlsCollection", JsObject(hp))
+  val rp = JsObject(np)
+  domIllegal(r, "RadioNodeList", rp)
+  // The value of the one that is chosen.
+  val radios = { t : any? -> (t is DomList ? t as DomList : jsWebIllegal("RadioNodeList")).nodes().map { it as DomElement }.filter { it.inputType() == "radio" } }
+  jsWebGetter(rp, "value", { t, a, n -> radios(t).firstOrNull { domIsTicked(it) }?.let { it.attribute("value") ?: "on" } ?: "" }, { t, a, n ->
+    val wanted = jsToString(jsArg(a, 0))
+    val one = radios(t).firstOrNull { (it.attribute("value") ?: "on") == wanted }
+    if (one !== null) { domTick(one!!, true) }
+    jsUndefined
+  })
 
   val ap = JsObject(r.objectProto)
   domIllegal(r, "NamedNodeMap", ap)
