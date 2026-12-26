@@ -358,6 +358,11 @@ fun findLocalNames() {
 }
 findLocalNames()
 fun isPaused(place : string) : bool => pausedLock.useKey { place in pausedNames or ("here" in pausedNames and place in localNames) }
+// The other servers on this computer, where `place` is one: WSL's and ARM64's are one Linux, which
+// runs one test run at a time, whichever name it was asked for by (2026-12-25: a run on wsl begun
+// while one on arm went was refused there, its six checks told as failed).
+fun besideOnThisComputer(place : string) : List<string> =>
+  pausedLock.useKey { place in localNames ? localNames.filter { it != place } : [] }
 // Pauses or resumes a machine; what was done, for a person.
 fun setPaused(place : string, on : bool) : string {
   findLocalNames()
@@ -414,6 +419,7 @@ fun pump() {
     for (e in entries) {
       if (e.active) {
         busy.add(e.where)
+        busy.addAll(besideOnThisComputer(e.where))
         if (e.movingTo != null) { busy.add(e.movingTo!!) }
       }
     }
@@ -491,6 +497,7 @@ fun pump() {
         }
       }
       e.state = e.quiet ? "holding" : "running"
+      busy.addAll(besideOnThisComputer(e.where))
       if (e.where == "here" and !e.quiet) { hereChanged() }
       e.started = Instant.now()
       e.startedClock = clock()
@@ -524,8 +531,10 @@ fun pump() {
       if (e.state == "queued" and !needsServer(e)) {
         val n = ahead[e.where] ?: 0
         val holder = activeAt(e.where)
+        val beside = holder != null ? null : besideOnThisComputer(e.where).map { activeAt(it) }.firstOrNull { it != null }
         val why = e.why.startsWith("waiting for") or e.why.endsWith("is paused") ? e.why :
                   holder != null and holder!!.quiet ? "waiting: ${e.where == "here" ? "this computer" : e.where} is held quiet (${holder!!.reason}) until ${clockText(holder!!.until)}" :
+                  beside != null and n == 0 ? "waiting: run ${beside!!.id} goes on ${beside!!.where}, on this computer too, where one goes at a time" :
                   "waiting: $n before it on ${e.where == "here" ? "this computer" : e.where}"
         if (e.why != why) {
           e.why = why
@@ -1166,6 +1175,7 @@ thread(daemon = true) {
     val down : Set<string> = setOf()
     var servers : Map<string, RemoteServer> = {:}
     try { servers = pairedServers(clientState) } catch (e : IOException) { tell("(all)", "those paired with not read: ${e.message}") }
+    findLocalNames()
     for (name in servers.keys.sorted()) {
       try {
         val s = serverStatus(servers[name]!!, clientKeys, 10.seconds)

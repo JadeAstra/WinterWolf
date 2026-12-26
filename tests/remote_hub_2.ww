@@ -130,6 +130,32 @@ println(ordered.exitCode, ordered.error.contains("the run goes to spare, free an
 if (!ordered.error.contains("before this computer")) { println("the hub said:\n${ordered.error}\n${status()}") }   // why, where it was not
 if (ordered.exitCode != 0) { println("the ordered run said:\n${ordered.output}\n${ordered.error}") }   // why, where it failed
 println(run(["--hub", "order", "off"]).exitCode, status().contains("first free of: this computer"))   // expect: 0 true
+
+// Two servers on this computer are one machine, which runs one test run at a time, as WSL's and ARM64's are: a run for the
+// second waits for the one on the first (2026-12-25: it was begun, and refused there). Here the same server by two names.
+val pairedFile = dir.walk().first { it.name == "servers.json" and it.readText().contains("\"spare\"") }
+val paired = (Json.read(pairedFile.readText()) as Map<string, any?>).toMap()
+paired["twin"] = paired["spare"]
+pairedFile.writeText(Json.write(paired, indent = 2))
+println(waitFor { status().contains("test servers free: spare, twin") })   // expect: true
+release.deleteIfExists()
+val first = start(["--console", "--only", "slower.ww", "--ways", "script", "--remote", "spare"] + (stressed ? ["--time-limit", "1100"] : []))
+println(waitFor { status().contains("spare: run ") })   // expect: true
+val second = start(["--console", "--only", "hello.ww", "--ways", "script", "--remote", "twin"])
+val secondOutput = StringBuilder()
+val readingSecond = thread { secondOutput.append(second.output.readText()) }
+var toldWhy = false
+while (true) {
+  val line = second.error.readLine() ?: break
+  if (line!!.contains("goes on spare, on this computer too, where one goes at a time")) {
+    toldWhy = true
+    release.writeText("")
+  }
+}
+release.writeText("")
+println(second.waitFor(), toldWhy, first.waitFor())   // expect: 0 true 0
+readingSecond.get()
+if (!toldWhy) { println("the second run said:\n$secondOutput") }   // why, where it was not
 server.kill()
 
 // Turned off: it ends.
