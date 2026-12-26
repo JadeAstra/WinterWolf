@@ -26,9 +26,16 @@ fun GroundBase.formShares(c : Climate) : List<FormShare> {
   // weights.
   val count = Math.min(biomes.size, 64)
   val far = List(count) { 0 }
+  val heat = c.heat
+  val wet = c.wet
+  val land = c.land
   var nearest = int.maxValue
   for (i in 0..<count) {
-    val d = root(biomes[i].apart(c.heat, c.wet, c.land))
+    val b = biomes[i]
+    val dh = b.hot < 0 ? 0 : heat - b.hot
+    val dw = b.wet < 0 ? 0 : wet - b.wet
+    val dl = b.land < 0 ? 0 : land - b.land
+    val d = root(dh * dh + dw * dw + dl * dl)
     far[i] = d
     nearest = Math.min(nearest, d)
   }
@@ -148,7 +155,7 @@ fun GroundBase.smallCraters(q : Point, height : int) : int {
 
 // Landforms are set out by a grid of cells, `size` across, over the whole world: at most one to a cell, its middle on
 // the sphere, asked for wherever one is near enough to reach, the same from everywhere (no seams).
-value Spot(val at : Point, val hash : int, val away : int)
+value Spot(val at : Point, val hash : int, val away : int, val of : Middle)
 private val noSpots : List<Spot> = []
 
 fun GroundBase.spotsNear(q : Point, size : int, salt : int, reach : int, chance : int) : List<Spot> {
@@ -160,26 +167,47 @@ fun GroundBase.spotsNear(q : Point, size : int, salt : int, reach : int, chance 
   val bx = floorDiv(q.x - half, S)
   val by = floorDiv(q.y - half, S)
   val bz = floorDiv(q.z - half, S)
-  val start = mix(salt ^ (recipe.seed << 20))
+  val slot = (bx * 7 + by * 31 + bz * 113 + salt * 5) & 255
+  var about = keeping ? middles[slot] : null
+  if (about == null or about.x != bx or about.y != by or about.z != bz or about.salt != salt or about.size != S or about.chance != chance) {
+    about = Middles(S, salt, chance, bx, by, bz)
+    middlesOf(about!!)
+    if (keeping) { middles[slot] = about }
+  }
+  val all = about!!.all
+  if (all.isEmpty()) { return noSpots }
+  val qx = q.x
+  val qy = q.y
+  val qz = q.z
   var found = noSpots
-  for (k in 0..<8) {
-    val ix = bx + (k & 1)
-    val iy = by + ((k >> 1) & 1)
-    val iz = bz + ((k >> 2) & 1)
-    val h = mix(mix(mix(start ^ ix) ^ iy) ^ iz)
-    if ((h & 0xffff) >= chance) { continue }
-    val p = Point(ix * S + ((h >> 16) & 0xffff) * S / 65536, iy * S + ((h >> 32) & 0xffff) * S / 65536, iz * S + ((h >> 48) & 0xffff) * S / 65536)
-    if (Math.abs(p.x - q.x) > reach + shell or Math.abs(p.y - q.y) > reach + shell or Math.abs(p.z - q.z) > reach + shell) { continue }
-    val r = distance(p.x, p.y, p.z)
-    if (r == 0 or Math.abs(r - R) > shell) { continue }
-    val c = onSphere(p, r)
-    val d = distance(q.x - c.x, q.y - c.y, q.z - c.z)
+  for (m in all) {
+    val p = m.from
+    if (Math.abs(p.x - qx) > reach + shell or Math.abs(p.y - qy) > reach + shell or Math.abs(p.z - qz) > reach + shell) { continue }
+    val c = m.at
+    val d = distance(qx - c.x, qy - c.y, qz - c.z)
     if (d < reach) {
       if (found.isEmpty()) { found = [] }
-      found.add(Spot(c, mix(h ^ salt), d))
+      found.add(Spot(c, m.hash, d, m))
     }
   }
   return found
+}
+private fun GroundBase.middlesOf(about : Middles) {
+  val S = about.size
+  val shell = S * 3 / 10
+  val salt = about.salt
+  val start = mix(salt ^ (recipe.seed << 20))
+  for (k in 0..<8) {
+    val ix = about.x + (k & 1)
+    val iy = about.y + ((k >> 1) & 1)
+    val iz = about.z + ((k >> 2) & 1)
+    val h = mix(mix(mix(start ^ ix) ^ iy) ^ iz)
+    if ((h & 0xffff) >= about.chance) { continue }
+    val p = Point(ix * S + ((h >> 16) & 0xffff) * S / 65536, iy * S + ((h >> 32) & 0xffff) * S / 65536, iz * S + ((h >> 48) & 0xffff) * S / 65536)
+    val r = distance(p.x, p.y, p.z)
+    if (r == 0 or Math.abs(r - R) > shell) { continue }
+    about.all.add(Middle(p, onSphere(p, r), mix(h ^ salt)))
+  }
 }
 
 // How high the dunes are, and how deep in a sea of sand it is (out of one).
@@ -433,6 +461,22 @@ private fun volcanoHeight(d : int, r : int, H : int, shield : bool) : int {
   return side(mouth) - depth * (one - x * one / mouth * x / mouth) / one
 }
 
+// The hot spots' that may reach so near a place.
+private val hotSide = 32000 * metre
+private fun GroundBase.hotSpotsNear(q : Point, extra : int) : List<Volcano> {
+  if (!keeping or extra > hotSide or hotSpots.isEmpty()) { return hotSpots }
+  val x = floorDiv(q.x, hotSide)
+  val y = floorDiv(q.y, hotSide)
+  val z = floorDiv(q.z, hotSide)
+  val slot = (x * 7 + y * 31 + z * 13) & 63
+  val had = hotNear[slot]
+  if (had != null and had.x == x and had.y == y and had.z == z) { return had.all }
+  fun off(at : int, k : int) : int { return Math.abs(at - k * hotSide - hotSide / 2) - hotSide / 2 }
+  val near = hotSpots.filter { v -> Math.max(off(v.at.x, x), Math.max(off(v.at.y, y), off(v.at.z, z))) <= v.radius + hotSide }
+  hotNear[slot] = HotNear(x, y, z, near)
+  return near
+}
+
 // Each volcano that reaches so near a place.
 fun GroundBase.volcanoesNear(q : Point, extra : int) : List<VolcanoNear> {
   var out = noVolcanoes
@@ -447,31 +491,42 @@ fun GroundBase.volcanoesNear(q : Point, extra : int) : List<VolcanoNear> {
     val S = Math.min(b.formSize, R / 8)
     val shield = b.form == formShields
     for (spot in spotsNear(q, S, volcanoSalt + bi, Math.min(S * 4 / 10, S * 35 / 100 + extra), b.formShare)) {
+      val m = spot.of
       val c = spot.at
       val h = spot.hash
       val d = spot.away
-           val r = S * (shield ? 13107 + (h & 0xffff) * 9830 / 65536 : 9830 + (h & 0xffff) * 13107 / 65536) / 65536
-      if (d >= r + extra or nearestBiome(coverAt(c)) != b.id) { continue }
-      found(Volcano(c, r, b.formHeight * (one / 2 + ((h >> 16) & 0xffff) / 2) / one, shield, ((h >> 40) & 0xff) < (lavaWorld ? 128 : 26)), d)
+      val r = S * (shield ? 13107 + (h & 0xffff) * 9830 / 65536 : 9830 + (h & 0xffff) * 13107 / 65536) / 65536
+      if (d >= r + extra) { continue }
+      if (!m.asked) {
+        m.asked = true
+        m.fits = nearestBiome(coverAt(c)) == b.id
+        m.volcano = Volcano(c, r, b.formHeight * (one / 2 + ((h >> 16) & 0xffff) / 2) / one, shield, ((h >> 40) & 0xff) < (lavaWorld ? 128 : 26))
+      }
+      if (m.fits) { found(m.volcano!!, d) }
     }
   }
   // On a world with plates, behind its trenches: the Andes' volcanoes, Japan's; one in seven alive.
   if (!plates.isEmpty()) {
     val S = Math.min(50000 * metre, R / 8)
     for (spot in spotsNear(q, S, arcSalt, Math.min(S * 4 / 10, S * 2 / 10 + extra), one * 85 / 100)) {
+      val m = spot.of
       val c = spot.at
       val h = spot.hash
       val d = spot.away
       val r = S * (6554 + (h & 0xffff) * 6554 / 65536) / 65536 // (0.1 to 0.2 of a cell)
       if (d >= r + extra) { continue }
-      val t = tectonics(c)
-      if (t.volcanic < one * 5 / 100) { continue }
-      val tall = (metres(1000.0) + metres(2000.0) * Math.min(one, t.volcanic * 3) / one) * heightScale / one * (one * 6 / 10 + ((h >> 16) & 0xffff) * 4 / 10) / one
-      found(Volcano(c, r, tall, false, ((h >> 40) & 0xff) < 37), d)
+      if (!m.asked) {
+        m.asked = true
+        val t = tectonics(c)
+        m.fits = t.volcanic >= one * 5 / 100
+        val tall = (metres(1000.0) + metres(2000.0) * Math.min(one, t.volcanic * 3) / one) * heightScale / one * (one * 6 / 10 + ((h >> 16) & 0xffff) * 4 / 10) / one
+        m.volcano = Volcano(c, r, tall, false, ((h >> 40) & 0xff) < 37)
+      }
+      if (m.fits) { found(m.volcano!!, d) }
     }
   }
   // Its hot spots'.
-  for (v in hotSpots) {
+  for (v in hotSpotsNear(q, extra)) {
     val far = v.radius + extra
     if (Math.abs(q.x - v.at.x) > far or Math.abs(q.y - v.at.y) > far or Math.abs(q.z - v.at.z) > far) { continue }
     val d = distance(q.x - v.at.x, q.y - v.at.y, q.z - v.at.z)
@@ -732,9 +787,15 @@ fun GroundBase.poolsAt(q : Point, cover : Climate, duneShare : int, s : Surface,
       val d = spot.away
       val r = (120 + (h & 0xff) * 230 / 256) * metre
       if (d >= 3 * r) { continue }
-      val at = coverAt(c)
-      if (at.heat <= one * 55 / 100 or at.wet >= one / 5) { continue }
-      val level = surfaceOn(c, pools = false).height - metre * 3 / 2
+      val m = spot.of
+      if (!m.asked) {
+        m.asked = true
+        val at = coverAt(c)
+        m.fits = !(at.heat <= one * 55 / 100 or at.wet >= one / 5)
+        if (m.fits) { m.height = surfaceOn(c, pools = false).height }
+      }
+      if (!m.fits) { continue }
+      val level = m.height - metre * 3 / 2
       val from = ragged(c, d, r, h)
       pool(from, r, level, 4 * metre)
       val x = from * one / r
@@ -751,13 +812,17 @@ fun GroundBase.poolsAt(q : Point, cover : Climate, duneShare : int, s : Surface,
       val d = spot.away
       val r = S * (8 + (h & 0xff) * 12 / 256) / 100
       if (d >= 2 * r) { continue }
-      if (coverAt(c).wet < one * 15 / 100) { continue }
-      val f = Landforms()
-      val hc = surfaceOn(c, f, false).height
-      if ((f.dunes <= 0 and hc > 0) or f.karst != 0 or f.isles != 0) {
-        continue // (no dunes there)
+      val m = spot.of
+      if (!m.asked) {
+        m.asked = true
+        if (coverAt(c).wet >= one * 15 / 100) {
+          val f = Landforms()
+          val hc = surfaceOn(c, f, false).height
+          m.fits = !((f.dunes <= 0 and hc > 0) or f.karst != 0 or f.isles != 0)   // (else no dunes there)
+          m.height = hc - f.dunes - metre
+        }
       }
-      pool(ragged(c, d, r, h), r, hc - f.dunes - metre, 3 * metre)
+      if (m.fits) { pool(ragged(c, d, r, h), r, m.height, 3 * metre) }
     }
   }
   if (snowLine > 0 and heatAt(cover, s.height) < one / 5 and s.height > 600 * metre * heightScale / one) {
@@ -768,20 +833,21 @@ fun GroundBase.poolsAt(q : Point, cover : Climate, duneShare : int, s : Surface,
       val d = spot.away
       val r = (60 + (h & 0xff) * 190 / 256) * metre
       if (d >= 2 * r) { continue }
-      val at = surfaceOn(c, pools = false)
-      if (heatAt(at.climate, at.height) >= one * 12 / 100 or heatAt(at.climate, at.height) < one * 4 / 100 or at.height <= 800 * metre * heightScale / one) { continue }
-      // (Only in a hollow: not on a top that falls away about it.)
-      var holds = true
-      for (k in 0..<6) {
-        val step = (k & 1) != 0 ? r : -r
-        val by = Point(c.x + (k / 2 == 0 ? step : 0), c.y + (k / 2 == 1 ? step : 0), c.z + (k / 2 == 2 ? step : 0))
-        if (surfaceOn(onSphere(by), pools = false).height < at.height - 12 * metre) {
-          holds = false
-          break
+      val m = spot.of
+      if (!m.asked) {
+        m.asked = true
+        val at = surfaceOn(c, pools = false)
+        m.height = at.height - 2 * metre
+        m.fits = !(heatAt(at.climate, at.height) >= one * 12 / 100 or heatAt(at.climate, at.height) < one * 4 / 100 or at.height <= 800 * metre * heightScale / one)
+        // (Only in a hollow: not on a top that falls away about it.)
+        for (k in 0..<6) {
+          if (!m.fits) { break }
+          val step = (k & 1) != 0 ? r : -r
+          val by = Point(c.x + (k / 2 == 0 ? step : 0), c.y + (k / 2 == 1 ? step : 0), c.z + (k / 2 == 2 ? step : 0))
+          m.fits = surfaceOn(onSphere(by), pools = false).height >= at.height - 12 * metre
         }
       }
-      if (!holds) { continue }
-      pool(ragged(c, d, r, h), r, at.height - 2 * metre, 20 * metre)
+      if (m.fits) { pool(ragged(c, d, r, h), r, m.height, 20 * metre) }
     }
   }
   if (made != null) { made.pools += s.height - before }

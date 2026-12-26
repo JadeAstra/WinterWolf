@@ -25,7 +25,12 @@ class Look(val at : Place, val detail : float = 2.5, val way : Place = Place(0.0
   }
 }
 
-private value Heights(val low : float, val high : float)
+// How low and high a patch is, of the places asked so far: none yet, 3 by 3 of them, 5 by 5, 9 by 9.
+private class Heights {
+  var low = 1e30
+  var high = -1e30
+  var pass = 0
+}
 private value Patch(val level : int, val face : int, val i : int, val j : int)
 
 // How low and high the ground (and its water) is, patch by patch, each asked for once and kept: so the chunks of air over it
@@ -33,30 +38,41 @@ private value Patch(val level : int, val face : int, val i : int, val j : int)
 class HeightRanges(val g : Ground) {
   private val known : Map<Patch, Heights> = {:}
   private val R = g.R / 256.0
+  var asked = 0        // (how many places)
 
   // A patch: a square of a cube's face (out from the middle; past its edges it goes on), about two chunks of its level wide,
-  // asked at 9 by 9 places.
-  private fun ask(p : Patch) : Heights {
-    val had = known[p]
-    if (had != null) { return had }
+  // asked at 9 by 9 places, or at every other or every fourth of them where that is enough to know.
+  private fun ask(p : Patch, pass : int) : Heights {
+    val found = known.getOrPut(p) { Heights() }
+    while (found.pass < pass) {
+      found.pass += 1
+      askMore(p, found)
+    }
+    return found
+  }
+  private fun askMore(p : Patch, found : Heights) {
     val wide = 64.0 * (1 << p.level) / R
     val out = (p.face & 1) != 0 ? -1.0 : 1.0
-    var low = 1e30
-    var high = -1e30
-    for (v in 0..8) {
-      for (u in 0..8) {
+    var low = found.low
+    var high = found.high
+    val step = 8 >> found.pass
+    for (v in 0..8 step step) {
+      for (u in 0..8 step step) {
+        if (found.pass > 1 and u % (step * 2) == 0 and v % (step * 2) == 0) { continue }   // (asked before)
         val a = (p.i + u / 8.0) * wide
         val b = (p.j + v / 8.0) * wide
         val d = p.face / 2 == 0 ? Place(out, a, b) : (p.face / 2 == 1 ? Place(b, out, a) : Place(a, b, out))
-        val s = g.surface((d * (1.0 / d.far()) * R).point(), (1 << p.level) * metre)
+        // (As a grid four times as coarse would have it: what that leaves out, landforms under 32 cells across and the streams of
+        // nets under 96, is lower than the room left below, and finding out where they all are took most of the time.)
+        val s = g.surface((d * (1.0 / d.far()) * R).point(), (4 << p.level) * metre)
+        asked += 1
         low = Math.min(low, s.height / 256.0)
         high = Math.max(high, (s.water != noWater ? Math.max(s.water, s.height) : s.height) / 256.0)
       }
     }
     if (g.seaRadius > 0) { high = Math.max(high, g.seaTop / 256.0) }
-    val found = Heights(low, high)
-    known[p] = found
-    return found
+    found.low = low
+    found.high = high
   }
 
   // Whether a chunk may hold ground, water or what is a little under it.
@@ -87,20 +103,28 @@ class HeightRanges(val g : Ground) {
       v1 = Math.max(v1, v)
     }
     val face = 2 * a + ((a == 0 ? m.x : (a == 1 ? m.y : m.z)) < 0.0 ? 1 : 0)
-    var low = 1e30
-    var high = -1e30
-    for (j in Math.floor(v0 / wide).toInt()..Math.floor(v1 / wide).toInt()) {
-      for (i in Math.floor(u0 / wide).toInt()..Math.floor(u1 / wide).toInt()) {
-        val r = ask(Patch(k.level, face, i, j))
-        low = Math.min(low, r.low)
-        high = Math.max(high, r.high)
-      }
-    }
-    // (Between the places asked, a quarter of a chunk apart, it is no more than three quarters of a chunk higher or lower.
-    // Caves' mouths are drawn to 48 m under the ground.)
-    val room = size * 0.75 + 16.0
     val hi = lo + Place(size, size, size)
-    return nearestOf(lo, hi) <= R + high + room and farthestOf(lo, hi) >= R + low - room - 48.0
+    val nearest = nearestOf(lo, hi) - R
+    val farthest = farthestOf(lo, hi) - R
+    for (pass in 1..3) {
+      var low = 1e30
+      var high = -1e30
+      for (j in Math.floor(v0 / wide).toInt()..Math.floor(v1 / wide).toInt()) {
+        for (i in Math.floor(u0 / wide).toInt()..Math.floor(u1 / wide).toInt()) {
+          val r = ask(Patch(k.level, face, i, j), pass)
+          low = Math.min(low, r.low)
+          high = Math.max(high, r.high)
+        }
+      }
+      // (Between the places asked, a quarter of a chunk apart in the end, it is no more than three quarters of a chunk higher or
+      // lower. Caves' mouths are drawn to 48 m under the ground.)
+      val room = size * 0.75 + 16.0
+      if (nearest <= high + room and farthest >= low - room - 48.0) { return true }
+      // (Twice as far apart, no more than twice that.)
+      val most = size * 0.75 * (8 >> pass) + 16.0
+      if (nearest > high + most or farthest < low - most - 48.0) { return false }
+    }
+    return false
   }
 }
 

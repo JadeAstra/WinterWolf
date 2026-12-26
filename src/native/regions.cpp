@@ -961,9 +961,13 @@ struct Region {
     // bench/colors_classes.ww's `pixels[i] = pixels[i].blend(...)`, its list a global read before the VM's call).
     const Value* pushedGlobal(int i, int slot, int back = 32) const {
         for (int j = i - 1; j >= 0 && j >= i - back; j--) {
-            const int t = topAt(j);
-            if (t < 0 || t > slot) continue;
             const Ins& x = ins[static_cast<size_t>(j)];
+            // (It says itself which slot it writes, where no top is known at it, 0.10.00036: the noise of JadeGate's ground,
+            // `climb(cornerHash(...), ...)`, whose climb was known by what the frame happened to hold and else left to the VM.
+            // WW_PUSHED_BY_TOP=1: by the top alone, as before.)
+            static const bool byTop = std::getenv("WW_PUSHED_BY_TOP") != nullptr;
+            const int t = !byTop && x.op == Op::RGetGlobal && u8(x, 0) == slot ? slot : topAt(j);
+            if (t < 0 || t > slot) continue;
             return t == slot && x.op == Op::RGetGlobal && u8(x, 0) == slot ? globalSeen(u16(x, 3)) : nullptr;
         }
         return nullptr;
@@ -8165,12 +8169,17 @@ struct Region {
                     }
                 }
                 if (stackCall(s, x, ops)) {
-                    if (planning(c.i))
-                        if (const Value* v = valueSeen(s, ops.f); v != nullptr && v->isObjType(ObjType::Closure)) {
+                    if (planning(c.i)) {
+                        // (Or the global pushed there, as planCall's, 0.10.00036: `octaves3(seed, x, y, z, octaves)`, five arguments, in Field.at.)
+                        const Value* v = valueSeen(s, ops.f);
+                        if ((v == nullptr || !v->isObjType(ObjType::Closure)) && factOf(s, ops.f) == nullptr)
+                            if (const Value* const g = pushedGlobal(c.i, ops.f, 128); g != nullptr && g->isObjType(ObjType::Closure)) v = g;
+                        if (v != nullptr && v->isObjType(ObjType::Closure)) {
                             plannedByProto = true;  // (as planCall says)
                             planFor(s, ops, x, c.i, asClosure(*v), nullptr);
                             plannedByProto = false;
                         }
+                    }
                     if (!topsAfterCalls.count(c.i + 1)) topsAfterCalls[c.i + 1] = ops.t;
                 }
                 island();

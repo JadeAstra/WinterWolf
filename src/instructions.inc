@@ -4076,8 +4076,10 @@ CASE(RGetPath) {
 COLD(RGetPath) {
     {
     const Value obj = base[ip[1]];
+    // (A value on its own, in its box, 0.10.00036: by the cache where it can be, readPathForRegion's way. Here, not in the quick part, whose
+    // place in the VM's loop moves the time of all the others.)
     Value read;
-    if (resolvePath(obj, ip, consts, caches, read)) {
+    if (readPathForRegion(this, &obj, &caches[FAST_U16(4)], &read) || resolvePath(obj, ip, consts, caches, read)) {
         base[ip[0]] = read;
         sp = base + ip[2];
         ip += 17;

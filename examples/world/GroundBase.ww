@@ -174,6 +174,21 @@ value Volcano(val at : Point, val radius : int, val tall : int, val shield : boo
   fun mouth() : int { return radius * (shield ? 12 : 8) / 100 }
 }
 
+// Where one of a grid's cells has its landform (`spotsNear`): its place in the cell, on the sphere, its number; and what
+// has been worked out there, as each is asked about from thousands of places near it.
+class Middle(val from : Point, val at : Point, val hash : int) {
+  var asked = false
+  var fits = false             // whether there is one there after all
+  var height = 0
+  var volcano : Volcano? = null
+}
+// Those of eight cells side by side.
+class Middles(val size : int, val salt : int, val chance : int, val x : int, val y : int, val z : int) {
+  val all : List<Middle> = []
+}
+// The hot spots' volcanoes near a cube of the world, 32 km across.
+class HotNear(val x : int, val y : int, val z : int, val all : List<Volcano>)
+
 // What the plates make at a place: how much land (out of fineOne), the height their edges add, and where volcanoes
 // rise, behind a trench (out of one).
 value Tectonics(val land : int, val height : int = 0, val volcanic : int = 0)
@@ -312,6 +327,10 @@ abstract class GroundBase(val tables : Tables, val recipe : Recipe) {
   var plateSpacing = one           // a plate's distance from its nearest, on average
   // Lone giants and chains of volcanoes over plumes from deep down.
   val hotSpots : List<Volcano> = []
+  // What was worked out of late, once it is all made (`keeping`: making it, several cores ask at once).
+  var keeping = false
+  val middles = List<Middles?>(256) { null }
+  val hotNear = List<HotNear?>(64) { null }
   // Its coarse map (null: no water to run, or too small), its land rising inland in broad swells where it has one.
   val hasMap = (kind.sea == "water" or kind.sea == "methane") and R >= 500000 * metre and !isDry
 
@@ -623,6 +642,9 @@ abstract class GroundBase(val tables : Tables, val recipe : Recipe) {
   fun relief(q : Point, c : ClimateRead, hills : bool) : Relief {
     val count = Math.min(biomes.size, 64)
     val far = List(count) { 0 }
+    val heat = c.heat
+    val wet = c.wet
+    val land = c.land
     var nearest = int.maxValue
     var biome = -1
     var bed = -1
@@ -631,9 +653,9 @@ abstract class GroundBase(val tables : Tables, val recipe : Recipe) {
     var nextBed = int.maxValue
     for (i in 0..<count) {
       val b = biomes[i]
-      val dh = b.hot < 0 ? 0 : c.heat - b.hot * fineUp
-      val dw = b.wet < 0 ? 0 : c.wet - b.wet * fineUp
-      val dl = b.land < 0 ? 0 : c.land - b.land * fineUp
+      val dh = b.hot < 0 ? 0 : heat - b.hot * fineUp
+      val dw = b.wet < 0 ? 0 : wet - b.wet * fineUp
+      val dl = b.land < 0 ? 0 : land - b.land * fineUp
       val d = root(dh * dh + dw * dw + dl * dl)
       far[i] = d
       if (d < nearest) {
@@ -691,15 +713,20 @@ abstract class GroundBase(val tables : Tables, val recipe : Recipe) {
     return Relief(outline, height, rises, ridges, weights, swamp, biome, bed, bed2, bed2Share)
   }
 
+  private val choices = List(4) { k -> biomes.filter { !((k & 1) != 0 and it.height < 0 and it.hot < 0 and it.wet < 0) and !((k & 2) == 0 and it.ridged) } }
   // The biome whose climate is nearest. (dry: not a sea's floor's, whatever raised it; peaks: its ground is ridged,
   // so may be mountains.)
   fun nearestBiome(c : Climate, dry : bool = false, peaks : bool = true) : int {
+    val heat = c.heat
+    val wet = c.wet
+    val land = c.land
     var nearest = int.maxValue
     var best = -1
-    for (b in biomes) {
-      if (dry and b.height < 0 and b.hot < 0 and b.wet < 0) { continue }
-      if (!peaks and b.ridged) { continue }
-      val d = b.apart(c.heat, c.wet, c.land)
+    for (b in choices[(dry ? 1 : 0) + (peaks ? 2 : 0)]) {
+      val dh = b.hot < 0 ? 0 : heat - b.hot
+      val dw = b.wet < 0 ? 0 : wet - b.wet
+      val dl = b.land < 0 ? 0 : land - b.land
+      val d = dh * dh + dw * dw + dl * dl
       if (d < nearest) {
         nearest = d
         best = b.id

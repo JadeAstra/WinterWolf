@@ -533,7 +533,12 @@ void write() {
 #else
         out << "(the thread asked for each, by a signal), of the program's first thread alone\n";
 #endif
-        for (int k = 0; k < kWhereKinds; k++) out << "  " << percent(s.where[k], s.placed) << "  " << padded(s.where[k], 8) << "  " << kWhereNames[k] << "\n";
+        // Shares of what was run: a program's threads may wait nearly all the time, and every share of all of it be 0.
+        const uint64_t ran = std::max<uint64_t>(1, s.placed - s.where[kWaiting]);
+        for (int k = 0; k < kWhereKinds; k++) {
+            if (k != kWaiting) out << "  " << percent(s.where[k], ran) << "  " << padded(s.where[k], 8) << "  " << kWhereNames[k] << "\n";
+        }
+        out << "          " << padded(s.where[kWaiting], 8) << "  " << kWhereNames[kWaiting] << " (in none of the shares)\n";
         if (nameAt(reinterpret_cast<const void*>(&ticks)).empty())
 #ifdef _WIN32
             out << "(ww's PDB not found beside it: the VM's instructions counted with the C++ they call)\n";
@@ -543,8 +548,16 @@ void write() {
         const auto list = [&](const char* title, const char* what, const std::unordered_map<std::string, uint64_t>& counts, size_t most) {
             if (counts.empty()) return;
             out << "\n" << title << "\n    share  samples  " << what << "\n";
-            for (const auto& [at, n] : top(counts, most)) out << "  " << percent(n, s.placed) << "  " << padded(n, 7) << "  " << at << "\n";
+            for (const auto& [at, n] : top(counts, most)) out << "  " << percent(n, ran) << "  " << padded(n, 7) << "  " << at << "\n";
         };
+        // (A place is "file:line  function  INSTRUCTION".)
+        std::unordered_map<std::string, uint64_t> vmFunctions;
+        for (const auto& [at, n] : s.vmAt) {
+            const size_t from = at.find("  ");
+            const size_t to = from == std::string::npos ? from : at.find("  ", from + 2);
+            vmFunctions[to == std::string::npos ? at : at.substr(from + 2, to - from - 2) + "  (" + at.substr(0, at.rfind(':', from)) + ")"] += n;
+        }
+        list("The VM's instructions, by function", "function", vmFunctions, 60);
         list("The VM's instructions, by place and instruction", "place", s.vmAt, 60);
         list("C++ the VM's instructions called, by function", "function", s.vmCpp, 40);
         list("C++ the VM's instructions called, by the place and instruction that called it", "place", s.vmCppAt, 40);

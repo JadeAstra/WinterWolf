@@ -34,10 +34,14 @@ private value Closed(val low : Place, val high : Place)
 private val nowhere = -1.0e30
 private val blockBits = 3
 private val blockSide = 1 << blockBits
-private val blocksMost = 300      // (kept of each level, and as many of those before: a block is about 20 KB)
+private val blocksMost = 300      // (kept of each level, and as many of those before: a block with all its points is about 20 KB)
 
 // The surface at a point of a level's grid.
 class Node {
+  // What its grass, its things from far off and its year are worked out from, until something of it is coloured (`dress`): of
+  // four points asked for a piece one is.
+  var raw : Surface? = null
+  var way = Point(0, 0, 0)
   var height : float32 = 0.0       // metres over the radius
   var pit : float32 = 0.0          // how much of that is its small craters'
   var heat : float32 = 0.0         // 0 to 1
@@ -70,6 +74,11 @@ class Node {
   var swing : float32 = 0.0        // its seasons' swing, how wet its climate, how much of its year is dry
   var damp : float32 = 0.0
   var dry : float32 = 0.0
+}
+
+// A square of a grid's points, those asked for so far.
+private class Block(val key : int) {
+  val nodes = List<Node?>(blockSide * blockSide) { null }
 }
 
 // Each biome's colours and soils, worked out once for a ground.
@@ -156,24 +165,34 @@ class Drawn(val look : GroundPaints, val level : int) {
   private val lavaBiome = g.lavaAt >= 0 ? g.biomes[g.lavaAt].id : -1
 
   // ── The grid's points ──────────────────────────────────────────────
-  private var known : Map<int, List<Node>> = {:}
-  private var before : Map<int, List<Node>> = {:}
+  // Each worked out when it is first asked for, kept in blocks.
+  private var known : Map<int, Block> = {:}
+  private var before : Map<int, Block> = {:}
   // (The blocks last asked for, by where they are: those side by side never share a place here.)
-  private val nearKeys = List(256) { -1 }
-  private val near : List<List<Node>> = List(256) { [] }
+  private val near = List(256) { Block(-1) }
 
   fun node(face : int, i : int, j : int) : Node {
     val bi = i >> blockBits
     val bj = j >> blockBits
     val key = (face << 48) | (bi << 24) | bj
     val at = ((bj & 15) << 4) | (bi & 15)
-    if (nearKeys[at] != key) {
-      near[at] = block(key, face, bi, bj)
-      nearKeys[at] = key
+    var b = near[at]
+    if (b.key != key) {
+      b = block(key)
+      near[at] = b
     }
-    return near[at][((j & (blockSide - 1)) << blockBits) | (i & (blockSide - 1))]
+    val k = ((j & (blockSide - 1)) << blockBits) | (i & (blockSide - 1))
+    val had = b.nodes[k]
+    if (had != null) { return had }
+    val n = Node()
+    b.nodes[k] = n
+    if (i <= across and j <= across) {
+      workOut(n, face, i, j)
+      if (boundKeys[at] == key) { checked(n, at) }
+    }
+    return n
   }
-  private fun block(key : int, face : int, bi : int, bj : int) : List<Node> {
+  private fun block(key : int) : Block {
     val had = known[key]
     if (had != null) { return had }
     val older = before[key]
@@ -181,19 +200,87 @@ class Drawn(val look : GroundPaints, val level : int) {
       keep(key, older)
       return older
     }
-    val made = List(blockSide * blockSide) { Node() }
-    for (j in 0..<blockSide) {
-      for (i in 0..<blockSide) {
-        val gi = bi * blockSide + i
-        val gj = bj * blockSide + j
-        if (gi <= across and gj <= across) { workOut(made[j * blockSide + i], face, gi, gj) }
-      }
-    }
+    val made = Block(key)
     keep(key, made)
     return made
   }
 
-  private fun keep(key : int, block : List<Node>) {
+  // ── Which of them a piece needs ─────────────────────────────────────
+  // How low and high the ground and its water may be in a block of the grid, from the same block of a coarser one's (its cells
+  // four times as big, so a sixteenth as many points): a piece asks no finer points of a block that it says the piece's
+  // corners are all well over or well under. `missed`: a point asked was found lower or higher than that allowed.
+  private var by : Drawn? = null
+  private var sure = 0.0
+  var missed = false
+  private val boundKeys = List(256) { -1 }
+  private val lows = List(256) { 0.0 }
+  private val highs = List(256) { 0.0 }
+  private var perCell = 0.25
+  // From now on by `coarser`'s, with so many metres to spare.
+  fun boundBy(coarser : Drawn, spare : float) {
+    if (by == null) {
+      by = coarser
+      perCell = coarser.across.toFloat() / across
+    }
+    sure = spare
+    missed = false
+  }
+  private fun bound(at : int, key : int, face : int, bi : int, bj : int) {
+    val from = by!!
+    val side = blockSide * perCell
+    var low = 1.0e300
+    var high = sea > 0.0 ? sea - radius : -1.0e300
+    for (j in Math.max(0, Math.floor(bj * side).toInt() - 1)..Math.min(from.across, Math.ceil((bj + 1) * side).toInt() + 1)) {
+      for (i in Math.max(0, Math.floor(bi * side).toInt() - 1)..Math.min(from.across, Math.ceil((bi + 1) * side).toInt() + 1)) {
+        val n = from.node(face, i, j)
+        low = Math.min(low, n.height.toFloat())
+        high = Math.max(high, n.wet ? Math.max(n.height.toFloat(), n.water.toFloat()) : n.height.toFloat())
+      }
+    }
+    boundKeys[at] = key
+    lows[at] = low
+    highs[at] = high
+    // (Where its points are known already.)
+    val had = known[key] ?: before[key]
+    if (had != null) {
+      for (n in had!!.nodes) { if (n != null) { checked(n, at) } }
+    }
+  }
+  private fun checked(n : Node, at : int) {
+    if (n.height < lows[at] - sure or n.height > highs[at] + sure or (n.wet and n.water > highs[at] + sure)) { missed = true }
+  }
+  // Whether a place `r` from the middle is surely in the air (-1), surely in the rock (1), or to be asked (0).
+  fun surely(p : Place, r : float) : int {
+    val x = Math.abs(p.x)
+    val y = Math.abs(p.y)
+    val z = Math.abs(p.z)
+    var on = 0
+    var u = 0.0
+    var v = 0.0
+    if (z > x and z > y) {
+      on = p.z < 0.0 ? 5 : 4
+      u = p.x / z
+      v = p.y / z
+    } else if (y > x) {
+      on = p.y < 0.0 ? 3 : 2
+      u = p.z / y
+      v = p.x / y
+    } else {
+      if (x <= 0.0) { return 0 }
+      on = p.x < 0.0 ? 1 : 0
+      u = p.y / x
+      v = p.z / x
+    }
+    val bi = clamp(Math.floor((u + 1.0) * 0.5 * across).toInt(), 0, across - 1) >> blockBits
+    val bj = clamp(Math.floor((v + 1.0) * 0.5 * across).toInt(), 0, across - 1) >> blockBits
+    val key = (on << 48) | (bi << 24) | bj
+    val at = ((bj & 15) << 4) | (bi & 15)
+    if (boundKeys[at] != key) { bound(at, key, on, bi, bj) }
+    if (r > radius + highs[at] + sure) { return -1 }
+    return r < radius + lows[at] - sure - (caves ? caveDepth : 0.0) ? 1 : 0
+  }
+
+  private fun keep(key : int, block : Block) {
     if (known.size >= blocksMost) {
       before = known
       known = {:}
@@ -233,6 +320,22 @@ class Drawn(val look : GroundPaints, val level : int) {
     n.lookShare = s.lookShare / 255.0
     n.sand = s.sand / 255.0
     n.hard = s.look == lookRock ? n.lookShare : -Math.max(n.sand, s.look == lookIce ? n.lookShare : 0.0)
+    n.swing = s.climate.swing / 65536.0
+    n.damp = s.climate.wet / 65536.0
+    n.raw = s
+    n.way = at
+  }
+  // The rest of what the points about the place found look like.
+  private fun dressed() {
+    if (a.raw != null) { dress(a) }
+    if (b.raw != null) { dress(b) }
+    if (c.raw != null) { dress(c) }
+    if (d.raw != null) { dress(d) }
+  }
+  private fun dress(n : Node) {
+    val s = n.raw!!
+    val at = n.way
+    n.raw = null
     val blades = of.grass(at, s)
     n.grass = blades.height / 256.0
     n.cover = blades.cover / 255.0
@@ -254,8 +357,6 @@ class Drawn(val look : GroundPaints, val level : int) {
     n.big = farColor(far.big, rock)
     n.smallBare = byte(far.small.bare * (1.0 - far.small.stone))
     n.bigBare = byte(far.big.bare * (1.0 - far.big.stone))
-    n.swing = s.climate.swing / 65536.0
-    n.damp = s.climate.wet / 65536.0
     n.dry = of.year(s).dry / 65536.0
   }
   private fun blend(a : Cover, b : Cover, share : float) {
@@ -287,6 +388,9 @@ class Drawn(val look : GroundPaints, val level : int) {
   private var kc = 0.0
   private var kd = 0.0
   private var face = 0
+  private var cellFace = -1
+  private var cellI = 0
+  private var cellJ = 0
   private var gridI = 0.0
   private var gridJ = 0.0
   private var foundX = 0.0
@@ -300,7 +404,9 @@ class Drawn(val look : GroundPaints, val level : int) {
     foundX = p.x
     foundY = p.y
     foundZ = p.z
-    val (x, y, z) = Triple(Math.abs(p.x), Math.abs(p.y), Math.abs(p.z))
+    val x = Math.abs(p.x)
+    val y = Math.abs(p.y)
+    val z = Math.abs(p.z)
     var u = 0.0
     var v = 0.0
     if (z > x and z > y) {
@@ -325,10 +431,15 @@ class Drawn(val look : GroundPaints, val level : int) {
     val j = clamp(Math.floor(gridJ).toInt(), 0, across - 1)
     s = kept(gridI - i)
     t = kept(gridJ - j)
-    a = node(face, i, j)
-    b = node(face, i + 1, j)
-    c = node(face, i, j + 1)
-    d = node(face, i + 1, j + 1)
+    if (i != cellI or j != cellJ or face != cellFace) {   // (most often the same four as the last time)
+      cellI = i
+      cellJ = j
+      cellFace = face
+      a = node(face, i, j)
+      b = node(face, i + 1, j)
+      c = node(face, i, j + 1)
+      d = node(face, i + 1, j + 1)
+    }
     ka = (1.0 - s) * (1.0 - t)
     kb = s * (1.0 - t)
     kc = (1.0 - s) * t
@@ -594,10 +705,13 @@ class Drawn(val look : GroundPaints, val level : int) {
     for (k in 0..<soilParts) { soil[k] = 0.0 }
     soil[soilWinter] = 10.0   // (no snow: water's ice is its own)
     density(p)
-    val (wet, molten, top) = Triple(wetHere, lavaHere, topHere)
+    val wet = wetHere
+    val molten = lavaHere
+    val top = topHere
     val h = height(p)
     val r = p.far()
     val river = middle ? nowhere : riverTop()
+    dressed()
     val heat = mixed(a.heat, b.heat, c.heat, d.heat)
     val dryLand = landColor(p)
     var land = dryLand

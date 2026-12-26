@@ -201,8 +201,23 @@ class Mesher(val look : GroundPaints) {
     val farthest = farthestOf(low, high)
     val under = of.level <= 1 ? 48.0 : 0.0   // (where caves are drawn, a little under the ground too, so a cave's mouth doesn't show the sky through it)
     // First a sixteenth as many places asked: if the ground is a whole chunk's size off what is found, nothing is here.
-    if (!everywhere and rangeOver(field(of.level + 2), low, high)) {
+    val rough = field(of.level + 2)
+    var bounded = false
+    if (!everywhere and rangeOver(rough, low, high)) {
       if (nearest > Math.max(f.radius + highest, f.sea) + size or farthest < f.radius + lowest - under - size) { return out }
+      // (A chunk so far under the lowest of all its points is left out; where a few cells more or less decide that, they are all
+      // asked.)
+      if (askingLess and rough.level == of.level + 2) {
+        if (farthest < f.radius + lowest - under - spareCells * c) { return out }
+        bounded = under == 0.0 or farthest >= f.radius + lowest - under + spareCells * c
+      }
+    }
+    if (bounded) {
+      // Then only of those parts of the ground that may come near one of its corners.
+      f.boundBy(rough, spareCells * c)
+      val made = meshed(of, around, f, Math.max(f.radius + highest, f.sea) + spareCells * c, f.caves ? -1.0e300 : f.radius + lowest - spareCells * c, true)
+      if (!f.missed) { return made }
+      // (Some of it lower or higher than that allowed: all of it asked, as where nothing is known.)
     }
     if (rangeOver(f, low, high)) {
       val top = Math.max(f.radius + highest, f.sea)
@@ -212,9 +227,22 @@ class Mesher(val look : GroundPaints) {
       airFrom = top + 2.0 * c
       if (!f.caves) { rockTo = f.radius + lowest - 2.0 * c }
     }
+    return meshed(of, around, f, airFrom, rockTo, false)
+  }
+  // How far over or under what a coarser grid tells of the ground a corner is surely in the air or in the rock (in cells); and
+  // whether that is gone by at all.
+  private val spareCells = 4.0
+  var askingLess = true
 
-    if (clear) { Sheets(g, f, out, around).lay() }
+  // The mesh itself: all over `airFrom` is air, all under `rockTo` rock, and where `bounded` the field says which corners it
+  // needs to be asked at.
+  private fun meshed(of : Chunk, around : view List<int>, f : Drawn, airFrom : float, rockTo : float, bounded : bool) : ChunkMesh {
+    val out = ChunkMesh(of)
+    val c = of.cell()
+    val base = of.low()
+    if (clear and !bounded) { Sheets(g, f, out, around).lay() }
 
+    var asked = false
     var anyRock = false
     var anyAir = false
     for (k in 0..<span) {
@@ -222,12 +250,21 @@ class Mesher(val look : GroundPaints) {
         for (i in 0..<span) {
           val p = Place(base.x + i * c, base.y + j * c, base.z + k * c)
           val r = p.far()
-          val d = r > airFrom ? airFrom - r - c : (r < rockTo ? rockTo - r + c : f.density(p))
+          var d = 0.0
+          if (r > airFrom) { d = airFrom - r - c } else if (r < rockTo) { d = rockTo - r + c } else {
+            if (bounded) { d = f.surely(p, r) * c }
+            if (d == 0.0) {
+              d = f.density(p)
+              asked = true
+            }
+          }
           grid[(k * span + j) * span + i] = d
           if (d > 0.0) { anyRock = true } else { anyAir = true }
         }
       }
     }
+    // (Where every corner is surely in the air or in the rock no water is near either.)
+    if (clear and bounded and asked) { Sheets(g, f, out, around, true).lay() }
     if (!anyRock or !anyAir) { return out }
 
     vertices.fill(-1)

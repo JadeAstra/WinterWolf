@@ -1,0 +1,82 @@
+// Fields read through a value that is on its own, in its box (`this.east.x` in a value's method), through one kept in an object, where another
+// class keeps a field of that name to itself, and calls of the program's own functions with five arguments, one's result the other's: the same
+// from the VM and from native code (0.10.00036).
+value Spot(val x : int, val y : int, val z : int)
+value Frame(val east : Spot, val north : Spot, val up : Spot) {
+  fun along(p : Spot) : int { return p.x * east.x + p.y * east.y + p.z * east.z }
+  fun flat(p : Spot) : Spot { return Spot(along(p), p.x * north.x + p.y * north.y + p.z * north.z, p.x * up.x + p.y * up.y + p.z * up.z) }
+}
+// (The names other classes read freely, its own here.)
+class Shy(private val at : Spot, private val x : int) {
+  fun much() : int { return at.x * 10 + at.y + x }
+  fun same(o : Shy) : bool { return at.x == o.at.x and x == o.x }
+}
+class Plate(val at : Spot, val size : int)
+class Under(val plate : Plate, val frame : Frame)
+
+fun mixed(h : int) : int {
+  var v = (h ^ (h >>> 31)) &* 0x2545f4914f6cdd1d
+  v = v ^ (v >>> 29)
+  return v
+}
+fun corner(seed : int, x : int, y : int, z : int) : int { return mixed(mixed(mixed(seed ^ x) ^ y) ^ z) & 1023 }
+fun climb(a : int, b : int, t : int) : int { return a + (b - a) * t / 64 }
+fun rough(seed : int, x : int, y : int, z : int, octaves : int) : int {
+  var sum = 0
+  for (o in 0..<octaves) {
+    val s = 6 - o
+    val a = climb(corner(seed + o, x >> s, y >> s, z), corner(seed + o, (x >> s) + 1, y >> s, z), (x & ((1 << s) - 1)) << o)
+    val b = climb(corner(seed + o, x >> s, (y >> s) + 1, z), corner(seed + o, (x >> s) + 1, (y >> s) + 1, z), (x & ((1 << s) - 1)) << o)
+    sum += climb(a, b, (y & ((1 << s) - 1)) << o) >> o
+  }
+  return sum
+}
+class Field(val seed : int, val octaves : int) {
+  fun at(p : Spot) : int { return rough(seed, p.x, p.y, p.z, octaves) }
+}
+
+fun turned(k : int) : Frame { return Frame(Spot(1, k & 3, 2), Spot(-1, 2, k & 7), Spot(3, 0, 1)) }
+
+fun sums(rounds : int) : List<int> {
+  val shy = [Shy(Spot(1, 2, 3), 4), Shy(Spot(5, 6, 7), 8)]
+  val under = List(8) { Under(Plate(Spot(it, it * 2, it * 3), it), turned(it)) }
+  val field = Field(77, 4)
+  var a = 0
+  var b = 0
+  var c = 0
+  var d = 0
+  for (n in 0..<rounds) {
+    val f = turned(n)
+    val p = f.flat(Spot(n & 15, n & 31, n & 7))
+    a += p.x + p.y * 2 + p.z * 3 + f.east.y
+    val u = under[n & 7]
+    b += u.plate.at.x + u.plate.at.z + u.frame.up.x + u.frame.east.y + u.frame.along(u.plate.at)
+    c += shy[n & 1].much() + (shy[n & 1].same(shy[0]) ? 1 : 0)
+    d += field.at(Spot(n, n * 7, n & 3))
+  }
+  return [a, b, c, d]
+}
+println(sums(3))
+println(sums(5000))
+println(sums(5000))
+// expect: [69, 55, 98, 2722]
+// expect: [1001716, 280000, 202500, 4855042]
+// expect: [1001716, 280000, 202500, 4855042]
+
+// A class that keeps `at` to itself, and one made from it with an open `at` of its own: each read finds its own, whichever was read first. (That
+// other code cannot read a private one, or a value's own private field, is told before the program runs: error_private_path.ww, error_private_path_value.ww.)
+class Kept(private val at : Spot) { fun far(o : Kept) : int { return o.at.x + o.at.y * 100 } }
+class Shown(val a : Spot) : Kept(a) { val at = Spot(a.x + 1, a.y + 1, 0) }
+class Plain(val a : Spot) : Kept(a)
+value Hidden(private val x : int, val y : int) { fun same(o : Inner) : int { return o.at.x + o.at.y * 100 } }
+class Inner(val at : Hidden)
+fun open(o : Shown) : int { return o.at.x + o.at.y * 100 }
+fun mixes(rounds : int, openFirst : bool) : int {
+  val shown = Shown(Spot(3, 4, 0))
+  val all : List<Kept> = openFirst ? [shown, Kept(Spot(5, 6, 0)), Plain(Spot(7, 8, 0))] : [Plain(Spot(7, 8, 0)), Kept(Spot(5, 6, 0)), shown]
+  var sum = 0
+  for (n in 0..<rounds) { sum += open(shown) + 3 * all[n % 3].far(all[(n + 1) % 3]) + 5 * Hidden(1, 2).same(Inner(Hidden(3, 4))) }
+  return sum
+}
+println(mixes(3, true), mixes(3, false))   // expect: 13002 13002
+println(mixes(6000, false), mixes(6000, true))   // expect: 26004000 26004000

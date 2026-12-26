@@ -1,0 +1,81 @@
+// Making pieces of the ground of examples/land.ww, on one core: eight about each of some places by the cliff, fine and coarse, one
+// after another as a maker does; how long, and a number that is the same as long as the pieces are.
+//
+//   ww bench/ground.ww [how many pieces] [how many times]
+//   ww bench/ground.ww <a list>         the pieces of a list, each line a piece's level and place and the levels about it:
+//                                       ground_pieces.txt has 64 of those land.ww asks for, most of them empty, as they are there
+//   ww bench/ground.ww <a list> whole   the same, asking every point of the ground (Mesher.askingLess)
+import Jade.*
+import Crypto.*
+import "../examples/world/WorldMath.ww".*
+import "../examples/world/Tables.ww".*
+import "../examples/world/GroundBase.ww".*
+import "../examples/world/Ground.ww".*
+import "../examples/world/Things.ww".*
+import "../examples/world/Drawn.ww".*
+import "../examples/world/Chunk.ww".*
+import "../examples/world/Colours.ww".*
+import "../examples/world/Mesher.ww".*
+import "../examples/world/Packed.ww".*
+
+val asked = Program.arguments.size > 0 ? Program.arguments[0] : "60"
+val listed = asked.endsWith(".txt") ? FilePath(asked).readText().trim().split("\n").map { line -> line.trim().split(" ").map { it.toInt() } } : null
+val whole = Program.arguments.size > 1 and Program.arguments[1] == "whole"
+val many = listed?.size ?: asked.toInt()
+val times = Program.arguments.size > 1 and !whole ? Program.arguments[1].toInt() : 1
+val here = FilePath(Process.currentCommand().first { it.endsWith("ground.ww") }).parent ?: FilePath(".")
+val tables = tablesIn(here.resolve("../examples/resources/world").text)
+fun ms(from : int) : float => Math.round((Native.nanoTime() - from) / 1e5) / 10.0
+val (lat, lon) = Pair(49.699497 * Math.pi / 180, -85.243814 * Math.pi / 180)
+val on = localAt(Place(Math.cos(lat) * Math.cos(lon), Math.cos(lat) * Math.sin(lon), Math.sin(lat)), 6371000.0)
+
+for (time in 0..<times) {
+  var began = Native.nanoTime()
+  val g = Ground(tables, Recipe(19088743, 6371000 * metre, tables.ground("temperate"), 17067), null)
+  val things = Things(g)
+  println("the world ${ms(began)} ms")
+  val surface = g.surface(g.onSphere(Point((on.at.x * 256).toInt(), (on.at.y * 256).toInt(), (on.at.z * 256).toInt()))).height / 256.0
+  // Runs of eight, as a maker makes them: near one another.
+  val mesher = Mesher(GroundPaints(things))
+  mesher.grassTo = 6
+  mesher.askingLess = !whole
+  val runs = Math.max(1, many / 8)
+  val levels = [0, 1, 1, 2, 3, 4, 6, 8]
+  var sum = Bytes(0)
+  val byLevel : Map<int, float> = {:}
+  var corners = 0
+  val each : List<string> = []
+  var empty = 0
+  fun make(c : Chunk, around : List<int>) {
+    val from = Native.nanoTime()
+    val m = mesher.mesh(c, around)
+    val packed = packedCorners(m, on)
+    val t = packedTriangles(m.indices, m.surfaceIndices, packed, cornerBytes, true, 64)
+    val took = (Native.nanoTime() - from) / 1e6
+    byLevel[c.level] = (byLevel[c.level] ?: 0.0) + took
+    corners += m.cracks.size
+    if (m.empty) { empty += 1 }
+    val its = Sha256.hash(packed + t.triangles + t.slots)
+    each.add("$c ${Math.round(took)} ms, ${m.cracks.size} corners, ${its.toHex()[0..<16]}")
+    sum = Sha256.hash(sum + packed + t.triangles + t.slots)
+  }
+  began = Native.nanoTime()
+  if (listed != null) {
+    for (l in listed!!) { make(Chunk(l[0], l[1], l[2], l[3]), l[4..<31]) }
+  } else { for (r in 0..<runs) {
+    // A place, and the eight pieces of a level about its ground.
+    val level = levels[r % levels.size]
+    val east = 1500.0 + (r * 733 % 2000)
+    val south = 2700.0 + (r * 977 % 3000)
+    val way = on.out(Place(east, surface, south)).unit()
+    val high = g.surface((way * 6371000.0).point(), metre).height / 256.0
+    val at = way * (6371000.0 + high)
+    val side = 32.0 * (1 << level)
+    for (k in 0..<8) {
+      make(Chunk(level, Math.floor(at.x / side).toInt() + (k & 1), Math.floor(at.y / side).toInt() + (k >> 1 & 1), Math.floor(at.z / side).toInt() + (k >> 2)), List(27) { level })
+    }
+  } }
+  if (listed != null) { println(each.join("\n")) }
+  println("${each.size} pieces, $empty of them empty, ${ms(began)} ms, $corners corners, ${sum.toHex()[0..<16]}")
+  println(byLevel.toList().map { "level ${it.first}: ${Math.round(it.second)}" }.join(", "))
+}

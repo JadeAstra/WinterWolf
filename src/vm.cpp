@@ -3876,8 +3876,9 @@ bool VM::resolvePath(const Value& obj, const uint8_t* ip, const Value* consts, s
     const int hops = ip[6];
     auto u16At = [&](int at) { return static_cast<size_t>(ip[at] | ip[at + 1] << 8); };
     auto nameAt = [&](int k) { return asString(consts[u16At(7 + 2 * k)]); };
-    for (int k = 0; k < hops; k++)
-        if ((nameAt(k)->restricted & 1) != 0) return false;  // a name with rules on who reads it: the stack code's way
+    // A field with rules on who reads it: the stack code's way. (The field's own class asked, 0.10.00036: before, any class of the program
+    // with a private field of the name, the libraries' too, sent every `p.at.x` that way each time, some 30 ns more and native code left.)
+    const auto ruled = [&](const ObjClass* of, const ObjString* name) { return !openName(name, of); };
     ObjClass* cls = nullptr;
     const uint8_t* bytes = nullptr;
     uint32_t offset = 0, slotOffset = 0, shape = 0;
@@ -3885,7 +3886,7 @@ bool VM::resolvePath(const Value& obj, const uint8_t* ip, const Value* consts, s
     int k = 0;
     if (obj.isObjType(ObjType::Instance)) {
         ObjInstance* instance = asInstance(obj);
-        if (instance->core != 0 && instance->core != coreId_) return false;
+        if ((instance->core != 0 && instance->core != coreId_) || ruled(instance->cls, nameAt(0))) return false;
         const FieldDecl* decl = instance->declOf(nameAt(0));
         if (decl == nullptr || decl->inlineOffset < 0 || decl->payload != FieldDecl::NoPayload || decl->slot < 0) return false;
         const Value& slot = instance->fields()[decl->slot];
@@ -3903,10 +3904,17 @@ bool VM::resolvePath(const Value& obj, const uint8_t* ip, const Value* consts, s
         bytes = refQuickly(obj, false);
         if (bytes == nullptr) return false;
         shape = cls->shape;
+    } else if (obj.isObjType(ObjType::Value)) {
+        // (A value on its own, in its box, 0.10.00036: `this.east.x` in a method of JadeGate's Frame, the stack code's each time, six at each call.)
+        const ObjValue* const box = asValue(obj);
+        cls = box->cls;
+        bytes = box->data();
+        shape = cls->shape;
     } else {
         return false;
     }
     for (; k < hops; k++) {
+        if (ruled(cls, nameAt(k))) return false;
         const Value* index = cls->declaredIndex.find(nameAt(k));
         if (index == nullptr) return false;
         const ValueField& field = layoutOf(cls).fields[static_cast<size_t>(index->as.i)];
@@ -8917,6 +8925,12 @@ bool VM::readPathForRegion(void* vm, const void* obj, const void* cache, void* o
         const uint8_t* const at = self.refQuickly(o, false);
         if (at == nullptr) return false;
         readPathField(at + ((seen >> 16) & 0xFFFF), seen, to);
+        return true;
+    }
+    if (o.isObjType(ObjType::Value) && (seen & 1) == 0) {
+        const ObjValue* const box = asValue(o);
+        if (static_cast<uint32_t>(seen >> 32) != box->cls->shape) return false;
+        readPathField(box->data() + ((seen >> 16) & 0xFFFF), seen, to);
         return true;
     }
     return false;
