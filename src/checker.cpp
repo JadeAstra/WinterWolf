@@ -9240,9 +9240,10 @@ struct Checker::Impl {
                 report(at, "a string has no code: the code of its first character is s[0].code, and a character's 'A'.code (G21)");
             else if (builtinDeclared(plain) && !classAdvice("x", name).empty())
                 report(at, classAdvice("x", name));
-            else if ((obj.kind == Type::List || obj.kind == Type::String || obj.kind == Type::Map || obj.kind == Type::Bytes) &&
-                     (name == "size" || name == "lastIndex"))
-                result = Type::of(Type::Int);
+            // Neither a property nor a method taken as a value: `"a".zebra` failed only as it ran.
+            else if (builtinDeclared(plain) && !anyExtension(name) && !builtinMember(name) && findExtensions(plain, name).empty() &&
+                     fitMethods(plain, name).empty())
+                report(at, describe(plain) + " has no member '" + name + "'");
         }
         return safe ? withNull(result) : result;
     }

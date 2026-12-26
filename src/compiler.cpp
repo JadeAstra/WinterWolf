@@ -8942,9 +8942,11 @@ private:
 
     // In a class whose fields are all known (it declares some and has no superclass), assigning
     // through `this` to a name that is neither a field nor a property with a setter is a mistake
-    // that can be reported straight away.
+    // that can be reported straight away. In a block `this` can be another object, the one it runs
+    // on (`c.run { this.color = 2 }`), and `this@Name` always names one: what the checker finds there.
     void requireDeclaredField(const MemberExpr& target) {
         if (target.object->kind != ExprKind::This || class_ == nullptr || class_->closed == nullptr) return;
+        if (!directThis() || !static_cast<const ThisExpr&>(*target.object).label.empty()) return;
         const ClassStmt& owner = *class_->closed;
         bool declared = false;
         for (const auto& field : owner.fields) declared = declared || field->name == target.name;
