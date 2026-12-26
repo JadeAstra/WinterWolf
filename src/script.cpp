@@ -308,6 +308,25 @@ void forgetHandles(VM& vm, const ScriptRun* run) {
     vm.scriptHandleIds.erase(run);
 }
 
+// Those of every run that is gone, whose program let go of it without a stop; and, given `host`, all
+// that were handed to the scripts of that VM and the function for their print, once it is stopped.
+void forgetEnded(VM& vm, const ScriptHost* host = nullptr) {
+    for (auto it = vm.scriptHandles.begin(); it != vm.scriptHandles.end();) {
+        const VM::ScriptHandle& h = it->second;
+        if ((host != nullptr && h.host == host) || h.alive.expired()) {
+            vm.scriptHandleIds.erase(h.run);
+            it = vm.scriptHandles.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+// Those of a VM stopped, once what its scripts had asked before that (a line printed) is served: each
+// of those waits on the program's event loop, and this after them.
+void forgetStopped(VM& vm, const std::shared_ptr<ScriptHost>& host) {
+    vm.postNative([host](VM& own) { forgetEnded(own, host.get()); });
+}
+
 // ---- Handles ----
 
 // What one side's messages do with objects and functions (worker.cpp's HandleWays), in a run.
@@ -371,7 +390,7 @@ struct Ways final : HandleWays {
         } else {
             id = vm.nextScriptHandle++;
             ids[v.as.obj] = id;
-            vm.scriptHandles[id] = VM::ScriptHandle{v, run.get()};
+            vm.scriptHandles[id] = VM::ScriptHandle{v, run.get(), run->host.get(), run};
         }
         return true;
     }
@@ -1088,12 +1107,12 @@ void prepare(VM& vm, const std::shared_ptr<ScriptHost>& host, bool safe) {
                                                : VM::Absent{Thrown::IllegalStateException, "a script reads no game controllers, as a worker reads none: the program does"};
 }
 
-// The program's function for a script's print, kept from the collector for as long as the
-// program is (in its handles, under the host).
-int64_t keepOutput(VM& vm, Value function, const ScriptHost* host) {
+// The program's function for a script's print, kept from the collector until that VM is stopped, or
+// gone (in its handles, under the host).
+int64_t keepOutput(VM& vm, Value function, const std::shared_ptr<ScriptHost>& host) {
     if (function.isNull()) return -1;
     const int64_t id = vm.nextScriptHandle++;
-    vm.scriptHandles[id] = VM::ScriptHandle{function, host};
+    vm.scriptHandles[id] = VM::ScriptHandle{function, host.get(), host.get(), host};
     return id;
 }
 
@@ -1176,6 +1195,13 @@ void hostEnded(ScriptHost& host, const std::string& failure) {
     host.changed.notify_all();
 }
 
+// Where its scripts printed to, let go of once its VM is taken apart: what sends the lines on holds
+// the host, which holds it, so that neither would ever go.
+void endOutput(ScriptHost& host) {
+    host.outputStream.reset();
+    host.outputBuffer.reset();
+}
+
 // The thread of a script with a VM of its own, made from its compile's image. `parent` counts
 // this thread among its own until the very end: while it does, the program ends its process at
 // once rather than taking itself apart under the thread (run.cpp, runProgram).
@@ -1223,6 +1249,7 @@ void ownMain(std::shared_ptr<ScriptHost> host, std::shared_ptr<ScriptRun> run, s
     if (!vm->threadsAlive()) {
         delete vm;
         delete program;
+        endOutput(*host);
     }
     parent->scriptEnded();
 }
@@ -1287,7 +1314,10 @@ void sharedMain(std::shared_ptr<ScriptHost> host, std::shared_ptr<Host> files, V
         std::lock_guard<std::mutex> hold(runsMutex);
         starting().erase(vm);
     }
-    if (!vm->threadsAlive()) delete vm;
+    if (!vm->threadsAlive()) {
+        delete vm;
+        endOutput(*host);
+    }
     parent->scriptEnded();
 }
 
@@ -1552,7 +1582,8 @@ void registerScriptsHere(VM& vm) {
         host->safe = args[0].truthy();
         host->compiles = args[3].truthy();
         host->limits = limitsOf(vm, args[2]);
-        host->output = keepOutput(vm, args[1], host.get());
+        forgetEnded(vm);
+        host->output = keepOutput(vm, args[1], host);
         host->sides[kProgram] = &vm;
         host->programHost = vm.currentHostShared();
         vm.scriptStarted();
@@ -1666,7 +1697,8 @@ void registerScriptsHere(VM& vm) {
             host->limits = limitsOf(vm, args[3]);
             host->sides[kProgram] = &vm;
             host->programHost = vm.currentHostShared();
-            host->output = keepOutput(vm, args[2], host.get());
+            forgetEnded(vm);
+            host->output = keepOutput(vm, args[2], host);
             run->host = host;
             if (!args[1].isNull()) run->api = write(vm, run, kProgram, args[1]);
             if (!args[4].isNull()) run->modules = write(vm, run, kProgram, args[4]);
@@ -1776,9 +1808,12 @@ void registerScriptsHere(VM& vm) {
             host->changed.notify_all();
         } else {
             stopHost(*host);
-            LockReleased released(vm);
-            std::unique_lock<std::mutex> hold(host->mutex);
-            host->changed.wait(hold, [&] { return host->ended; });
+            {
+                LockReleased released(vm);
+                std::unique_lock<std::mutex> hold(host->mutex);
+                host->changed.wait(hold, [&] { return host->ended; });
+            }
+            forgetStopped(vm, host);
         }
         forgetHandles(vm, run.get());
         return Value::null();
@@ -1794,9 +1829,12 @@ void registerScriptsHere(VM& vm) {
     def("stopVm", 1, 1, [](VM& vm, int, Value* args) -> Value {
         std::shared_ptr<ScriptHost> host = hostOf(vm, args[0]);
         stopHost(*host);
-        LockReleased released(vm);
-        std::unique_lock<std::mutex> hold(host->mutex);
-        host->changed.wait(hold, [&] { return host->ended; });
+        {
+            LockReleased released(vm);
+            std::unique_lock<std::mutex> hold(host->mutex);
+            host->changed.wait(hold, [&] { return host->ended; });
+        }
+        forgetStopped(vm, host);
         return Value::null();
     });
 

@@ -1468,10 +1468,14 @@ public:
     // This VM's objects and functions handed to the other side of a script as handles
     // (script.cpp, the scripting plan's part 2): by id, each with the run it was handed over in,
     // and kept from the collector until that run ends; and the id each object has, by run, so
-    // that the same object goes as the same handle.
+    // that the same object goes as the same handle. `host` is the VM that run is in, which lets go
+    // of all of its runs' as it is stopped; `alive` tells whether the run still is, and keeps
+    // another from being made at its address while a handle of it is held.
     struct ScriptHandle {
         Value value;
         const void* run;
+        const void* host;
+        std::weak_ptr<const void> alive;
     };
     std::unordered_map<int64_t, ScriptHandle> scriptHandles;
     std::unordered_map<const void*, std::unordered_map<const Obj*, int64_t>> scriptHandleIds;

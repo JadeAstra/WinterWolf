@@ -1,0 +1,98 @@
+// What the program hands to a script (its api, functions, the function for its prints) is kept only as long as the script
+// may call it: once its VM is stopped nothing of it is held any more, though it holds the VM itself, as a page does
+// (Lykos.Page). What was printed before the stop still comes.
+import Lykos.Page.*
+import scripts.let_go_contract.*
+
+
+class Holder(val name : string) : LetGoApi {
+  var vm : ScriptVM? = null
+  var running : RunningScript? = null
+  val lines : List<string> = []
+  override fun give(what : (int) -> int) : int => what(20)
+  fun say(line : string) { lines.add(line) }
+}
+
+val watched : List<Pair<string, WeakReference<any>>> = []
+val lines : List<List<string>> = []
+fun watch(h : Holder) {
+  watched.add(Pair(h.name, WeakReference<any>(h)))
+  lines.add(h.lines)
+}
+val source = "println(\"one\")\nprintln(\"\${api.give({ it + 1 })}\")\nfun twice(n : int) : int => n * 2"
+
+// Two scripts in a VM of the program's, which is stopped with both in it.
+fun inVm() {
+  val h = Holder("in a ScriptVM")
+  h.vm = ScriptVM(output = { h.say(it) })
+  for (n in 0 ..< 2) { h.running = h.vm!!.compile(source, name = "a$n.ww", api = LetGoApi#).start(api = h) }
+  h.say("${h.running!!.call("twice", [4])}")
+  h.vm!!.stop()
+  watch(h)
+}
+// One with a VM of its own.
+fun alone(stops : bool) {
+  val h = Holder(stops ? "on its own" : "on its own, not stopped")
+  val s = Script.compile(source, name = "b.ww", api = LetGoApi#).start(api = h, output = { h.say(it) })
+  if (stops) {
+    h.running = s
+    s.stop()
+  }
+  watch(h)
+}
+// A VM of the program's dropped without a stop: let go of as the next is made.
+fun dropped() {
+  val h = Holder("in a ScriptVM dropped")
+  ScriptVM(output = { h.say(it) }).compile(source, name = "d.ww", api = LetGoApi#).start(api = h)
+  watch(h)
+}
+class Host(val name : string) : PageHost { var page : Page? = null }
+fun ofPage() {
+  val h = Host("a page's host")
+  h.page = Page("http://a.test/", host = h, limits = Limits(time = 5.minutes))   // (long, for GC stress)
+  h.page!!.run("var x = 1", "a.js")
+  h.page!!.end()
+  watched.add(Pair(h.name, WeakReference<any>(h)))
+}
+// A VM that goes on keeps what its scripts may still call, and calls it.
+val stays = Holder("stays")
+val going = ScriptVM(output = { stays.say(it) })
+fun inOther() : RunningScript {
+  val h = Holder("in one that goes on")
+  watched.add(Pair(h.name, WeakReference<any>(h)))
+  return going.compile("fun ask() : int => api.give({ it + 5 })", name = "c.ww", api = LetGoApi#).start(api = h)
+}
+val asks = inOther()
+
+task {
+  inVm()
+  alone(true)
+  alone(false)
+  ofPage()
+  for (n in 0 ..< 100) {
+    task { delay(10.milliseconds) }.get()
+    Program.collectGarbage()
+    if (n > 5 and watched.count { it.second.get() != null } <= 1) { break }
+  }
+  // (One that was not stopped is let go of as the next is started.)
+  inVm()
+  for (n in 0 ..< 100) {
+    task { delay(10.milliseconds) }.get()
+    Program.collectGarbage()
+    if (watched.count { it.second.get() != null } <= 1) { break }
+  }
+  dropped()
+  for (n in 0 ..< 100) {
+    task { delay(10.milliseconds) }.get()
+    Program.collectGarbage()
+    ScriptVM()
+    if (watched.count { it.second.get() != null } <= 1) { break }
+  }
+  println("still held: ${watched.filter { it.second.get() != null }.map { it.first }}")
+  println("${asks.call("ask")}")
+  println("${lines}")
+}.get()
+going.stop()
+// expect: still held: ["in one that goes on"]
+// expect: 25
+// expect: [["one", "21", "one", "21", "8"], ["one", "21"], ["one", "21"], ["one", "21", "one", "21", "8"], ["one", "21"]]
