@@ -1,0 +1,222 @@
+// The lists a document gives: of nodes, as they were asked for or as they are now; of an element's attributes; and of the
+// words of an attribute (classList).
+
+import Lykos.Runtime.*
+import Lykos.Web.*
+import Jade.Html.*
+
+// The prototypes, by their interface's name.
+val domProtos : Map<string, JsObject> = {:}
+fun domProto(name : string) : JsObject => domProtos[name]!!
+
+// What has items by number, and maybe by name, as properties of its own that nobody can set.
+abstract class DomIndexed(proto : JsObject?) : JsObject(proto) {
+  init {
+    plainOwn = false
+    plainNamed = false
+  }
+  abstract fun items() : view List<any?>
+  fun named(name : string) : any? => null
+  fun names() : List<string> => []
+  private fun at(key : any) : any? {
+    val i = jsArrayIndex(key)
+    if (i >= 0) {
+      val all = items()
+      return i < all.size ? all[i] : jsUndefined
+    }
+    if (!(key is string) or (proto !== null and proto!!.hasProp(key))) { return jsUndefined }
+    return named(key as string) ?: jsUndefined
+  }
+  override fun getOwn(key : any) : JsDesc? {
+    val v = at(key)
+    return v === jsUndefined ? super.getOwn(key) : jsDataDesc(v, jsArrayIndex(key) >= 0 ? jsEnumerable | jsConfigurable : jsConfigurable)
+  }
+  override fun getProp(key : any, receiver : any?) : any? {
+    val v = at(key)
+    return v === jsUndefined ? super.getProp(key, receiver) : v
+  }
+  override fun hasOwn(key : any) : bool => at(key) !== jsUndefined or super.hasOwn(key)
+  override fun setProp(key : any, value : any?, receiver : any?) : bool {
+    if (receiver === this and (jsArrayIndex(key) >= 0 or at(key) !== jsUndefined)) { return false }
+    return super.setProp(key, value, receiver)
+  }
+  override fun defineOwn(key : any, d : JsDesc) : bool => jsArrayIndex(key) >= 0 or at(key) !== jsUndefined ? false : super.defineOwn(key, d)
+  override fun deleteOwn(key : any) : bool => at(key) !== jsUndefined ? false : super.deleteOwn(key)
+  override fun ownKeys() : List<any> {
+    val keys : List<any> = []
+    for (i in items().indices) { keys.add("$i") }
+    for (n in names()) { keys.add(n) }
+    for (k in super.ownKeys()) { keys.add(k) }
+    return keys
+  }
+}
+
+// Nodes: those given, or those `found` finds, again whenever `within` has changed.
+class DomList(proto : JsObject?, private val within : DomNode?, private val found : () -> view List<DomNode>, val isNamed : bool = false) : DomIndexed(proto) {
+  private var now : view List<DomNode> = []
+  private var version = -1
+  override view fun className() : string => isNamed ? "HTMLCollection" : "NodeList"
+  override fun items() : view List<any?> => nodes()
+  fun nodes() : view List<DomNode> {
+    if (within === null ? version < 0 : version != within!!.version) {
+      now = found()
+      version = within === null ? 0 : within!!.version
+    }
+    return now
+  }
+  override fun named(name : string) : any? =>
+    !isNamed or name == "" ? null : nodes().firstOrNull { val e = it as DomElement
+      e.attribute("id") == name or e.isHtml and e.attribute("name") == name }
+  override fun names() : List<string> =>
+    !isNamed ? [] : nodes().flatMap { val e = it as DomElement
+      [e.attribute("id") ?: "", e.isHtml ? e.attribute("name") ?: "" : ""] }.filter { it != "" }.distinct()
+}
+fun domList(nodes : view List<DomNode>) : DomList => DomList(domProto("NodeList"), null, { nodes })
+fun domLive(within : DomNode, found : () -> view List<DomNode>) : DomList => DomList(domProto("HTMLCollection"), within, found, true)
+
+class DomAttributes(proto : JsObject?, val of : DomElement) : DomIndexed(proto) {
+  override view fun className() : string => "NamedNodeMap"
+  override fun items() : view List<any?> => of.attributes
+  override fun named(name : string) : any? => of.isHtml and name != domLower(name) ? null : of.find(name)
+  override fun names() : List<string> => of.attributes.map { it.name }.filter { !of.isHtml or it == domLower(it) }.toList()
+}
+
+// The words of an attribute, each once: what is changed here is changed there.
+class DomTokens(proto : JsObject?, val of : DomElement, val name : string) : DomIndexed(proto) {
+  override view fun className() : string => "DOMTokenList"
+  override fun items() : view List<any?> => words()
+  fun words() : List<string> => domWords(of.attribute(name) ?: "")
+  fun put(words : List<string>) {
+    if (words.isEmpty() and of.find(name) === null) { return }
+    of.setAttribute(name, words.join(" "))
+  }
+}
+
+private fun token(v : string, does : string) : string {
+  if (v == "") { jsThrowDom("Failed to execute '$does' on 'DOMTokenList': The token provided must not be empty.", "SyntaxError") }
+  if (v.any { it in " \t\n\r\u{c}" }) {
+    jsThrowDom("Failed to execute '$does' on 'DOMTokenList': The token provided ('$v') contains HTML space characters, which are not valid in tokens.", "InvalidCharacterError")
+  }
+  return v
+}
+
+// for (const node of list) and list.forEach, by the array's own.
+private fun iterable(r : JsRealm, p : JsObject, hasMore : bool) {
+  val values = r.arrayProto.getProp("values", r.arrayProto)
+  p.defineOwn(jsSymIterator, jsDataDesc(values, jsWritable | jsConfigurable))
+  if (!hasMore) { return }
+  for (name in ["entries", "forEach", "keys", "values"]) {
+    p.defineOwn(name, jsDataDesc(r.arrayProto.getProp(name, r.arrayProto), jsWritable | jsEnumerable | jsConfigurable))
+  }
+}
+fun domIllegal(r : JsRealm, name : string, proto : JsObject) : JsFunc {
+  domProtos[name] = proto
+  proto.defineOwn(jsSymToStringTag, jsDataDesc(name, jsConfigurable))
+  return jsWebConstructor(r, name, 0, proto, { t, a, n -> jsThrowType("Illegal constructor") })
+}
+
+fun domInstallLists(r : JsRealm) {
+  val np = JsObject(r.objectProto)
+  domIllegal(r, "NodeList", np)
+  val hp = JsObject(r.objectProto)
+  domIllegal(r, "HTMLCollection", hp)
+  for ((p, name) in [Pair(np, "NodeList"), Pair(hp, "HTMLCollection")]) {
+    val me = { t : any? -> t is DomList ? t as DomList : jsWebIllegal(name) }
+    jsWebGetter(p, "length", { t, a, n -> me(t).nodes().size })
+    jsWebMethod(p, "item", 1, { t, a, n ->
+      val all = me(t).nodes()
+      if (a.isEmpty()) { domFew("item", name, 1, 0) }
+      val i = jsToUint32(a[0])
+      i >= 0 and i < all.size ? all[i] : null
+    })
+  }
+  jsWebMethod(hp, "namedItem", 1, { t, a, n -> (t is DomList ? t as DomList : jsWebIllegal("HTMLCollection")).named(jsToString(jsArg(a, 0))) })
+  iterable(r, np, true)
+  iterable(r, hp, false)
+
+  val ap = JsObject(r.objectProto)
+  domIllegal(r, "NamedNodeMap", ap)
+  val map = { t : any? -> t is DomAttributes ? t as DomAttributes : jsWebIllegal("NamedNodeMap") }
+  jsWebGetter(ap, "length", { t, a, n -> map(t).of.attributes.size })
+  jsWebMethod(ap, "item", 1, { t, a, n ->
+    val i = jsToUint32(jsArg(a, 0))
+    val all = map(t).of.attributes
+    i >= 0 and i < all.size ? all[i] : null
+  })
+  jsWebMethod(ap, "getNamedItem", 1, { t, a, n -> map(t).of.find(map(t).of.spelled(jsToString(jsArg(a, 0)))) })
+  jsWebMethod(ap, "getNamedItemNS", 2, { t, a, n -> map(t).of.findIn(domSpace(jsArg(a, 0)), jsToString(jsArg(a, 1))) })
+  for (name in ["setNamedItem", "setNamedItemNS"]) { jsWebMethod(ap, name, 1, { t, a, n -> domPutAttribute(map(t).of, jsArg(a, 0)) }) }
+  jsWebMethod(ap, "removeNamedItem", 1, { t, a, n ->
+    val of = map(t).of
+    val had = of.find(of.spelled(jsToString(jsArg(a, 0))))
+    if (had === null) { DomNode.missing("Failed to execute 'removeNamedItem' on 'NamedNodeMap': No item with name '${jsToString(jsArg(a, 0))}' was found.") }
+    of.removeAttribute(had!!)
+    had
+  })
+  jsWebMethod(ap, "removeNamedItemNS", 2, { t, a, n ->
+    val of = map(t).of
+    val had = of.findIn(domSpace(jsArg(a, 0)), jsToString(jsArg(a, 1)))
+    if (had === null) { DomNode.missing("Failed to execute 'removeNamedItemNS' on 'NamedNodeMap': No item with that name was found.") }
+    of.removeAttribute(had!!)
+    had
+  })
+  iterable(r, ap, false)
+
+  val tp = JsObject(r.objectProto)
+  domIllegal(r, "DOMTokenList", tp)
+  val me = { t : any? -> t is DomTokens ? t as DomTokens : jsWebIllegal("DOMTokenList") }
+  jsWebGetter(tp, "length", { t, a, n -> me(t).words().size })
+  jsWebGetter(tp, "value", { t, a, n -> me(t).of.attribute(me(t).name) ?: "" }, { t, a, n ->
+    me(t).of.setAttribute(me(t).name, jsToString(jsArg(a, 0)))
+    jsUndefined
+  })
+  jsWebMethod(tp, "item", 1, { t, a, n ->
+    val i = jsToUint32(jsArg(a, 0))
+    val all = me(t).words()
+    i >= 0 and i < all.size ? all[i] : null
+  })
+  jsWebMethod(tp, "contains", 1, { t, a, n -> jsToString(jsArg(a, 0)) in me(t).words() })
+  jsWebMethod(tp, "add", 0, { t, a, n ->
+    val given = a.map { jsToString(it) }.toList()
+    for (v in given) { token(v, "add") }
+    me(t).put((me(t).words() + given).distinct())
+    jsUndefined
+  })
+  jsWebMethod(tp, "remove", 0, { t, a, n ->
+    val given = a.map { jsToString(it) }.toList()
+    for (v in given) { token(v, "remove") }
+    me(t).put(me(t).words().filter { !(it in given) })
+    jsUndefined
+  })
+  jsWebMethod(tp, "toggle", 1, { t, a, n ->
+    val v = token(jsToString(jsArg(a, 0)), "toggle")
+    val all = me(t).words()
+    val force = jsArg(a, 1)
+    if (v in all) {
+      if (force === jsUndefined or !jsTruthy(force)) {
+        me(t).put(all.filter { it != v })
+        return@jsWebMethod false
+      }
+      return@jsWebMethod true
+    }
+    if (force !== jsUndefined and !jsTruthy(force)) { return@jsWebMethod false }
+    me(t).put(all + [v])
+    true
+  })
+  jsWebMethod(tp, "replace", 2, { t, a, n ->
+    val (old, new) = [jsToString(jsArg(a, 0)), jsToString(jsArg(a, 1))]
+    for (v in [old, new]) { if (v == "") { token(v, "replace") } }
+    for (v in [old, new]) { token(v, "replace") }
+    val all = me(t).words()
+    if (!(old in all)) { return@jsWebMethod false }
+    me(t).put(all.map { it == old ? new : it }.distinct())
+    true
+  })
+  // Which words mean something is told for a link's rel only.
+  jsWebMethod(tp, "supports", 1, { t, a, n ->
+    if (me(t).name != "rel") { jsThrowType("Failed to execute 'supports' on 'DOMTokenList': DOMTokenList has no supported tokens.") }
+    domLower(jsToString(jsArg(a, 0))) in ["stylesheet", "icon", "noopener", "noreferrer"]
+  })
+  jsWebMethod(tp, "toString", 0, { t, a, n -> me(t).of.attribute(me(t).name) ?: "" })
+  iterable(r, tp, true)
+}

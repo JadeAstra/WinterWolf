@@ -1,0 +1,369 @@
+// WebView: a page whose scripts run, drawn. What a script changes is drawn as a page read anew would be, once a frame and
+// not once a change; the pointer and the keys reach its listeners; it has its own files and no network but a sandbox's;
+// and one that never ends is ended, the window going on meanwhile.
+
+import Jade.*
+import Jade.Web.*
+import Lykos.Page.*
+
+class Told : PageProgram {
+  val said : List<string> = []
+  val errors : List<string> = []
+  val went : List<string> = []
+  override fun output(line : string) { said.add(line) }
+  override fun error(text : string) { errors.add(text) }
+  override fun navigate(url : string) { went.add("to " + url) }
+  override fun open(url : string, target : string) { went.add("open " + url) }
+  override fun moved(fragment : string) { went.add("#" + fragment) }
+}
+val longest = Program.environment["WW_TEST_LONGEST"]?.toFloat() ?: 120.0   // seconds: a busy computer's
+val generous = Limits(time = 300.seconds, memory = 512 * 1024 * 1024)
+class Shown(html : string, css : string = "", files : ((string) -> Bytes?)? = null, val told : Told = Told(), limits : Limits = generous, val width : int = 400) {
+  val view = WebView(html, css, PageNetwork(files), viewportWidth = width, program = told, limits = limits)
+  val component = Component(view)
+  init { view.window(width, 300) }
+  fun paint() : Image {
+    val image = Image(width, view.heightForWidth(width).coerceIn(1, 4000), Color.white)
+    view.paint(image.canvas())
+    return image
+  }
+  suspend fun until(what : string, done : () -> bool) {
+    val from = clock()
+    while (!done()) {
+      delay(1.milliseconds)
+      if (clock() - from > longest) {
+        println("waited too long for $what; said ${told.said}, errors ${told.errors}")
+        exit(1)
+      }
+    }
+  }
+  suspend fun begin() : Shown {
+    var isReady = false
+    view.onReady = { isReady = true }
+    view.start()
+    until("the page to be ready") { isReady }
+    return this
+  }
+  // JavaScript run in it, and what that set going.
+  suspend fun run(js : string) {
+    var isDone = false
+    view.page.run(js + "\n;setTimeout(() => console.log('settled'), 1)") { isDone = true }
+    until("a script") { isDone and "settled" in told.said }
+    told.said.remove("settled")
+  }
+  suspend fun idle() { run("") }
+  fun find(id : string) : HtmlElement => view.page.tree.page.elements().first { it.id == id }
+  fun press(id : string, clicks : int = 1) {
+    val r = view.seenAt(find(id), width)!!
+    view.onEvent(Event.Click(r.x + 2, r.y + r.height / 2, clicks))
+    view.onEvent(Event.Release(r.x + 2, r.y + r.height / 2))
+  }
+}
+var tests = 0
+fun same(what : string, got : any?, want : any?) {
+  tests += 1
+  if ("$got" != "$want") { println("$what: $got, not $want") }
+}
+fun differences(a : Image, b : Image) : int {
+  if (a.width != b.width or a.height != b.height) { return -1 }
+  var n = 0
+  for (y in 0 ..< a.height) { for (x in 0 ..< a.width) { if (a[x, y] != b[x, y]) { n += 1 } } }
+  return n
+}
+
+// The same tree, as if it had just been read.
+fun copy(e : HtmlElement) : HtmlElement {
+  val to = HtmlElement(e.tag)
+  for ((k, v) in e.attributes) { to.attributes[k] = v }
+  for (c in e.children) { to.children.add(c is HtmlElement ? copy(c as HtmlElement) as HtmlNode : c is HtmlText ? HtmlText((c as HtmlText).text) as HtmlNode : HtmlComment("")) }
+  return to
+}
+
+task {
+  // ---- What a script changes is what a page read anew shows ----
+  val css = "body { margin: 8px; font: 14px serif } .a { color: #b03 } .b { background: #dfe; padding: 4px } .c { font-size: 20px } li:nth-child(2) { color: #06c } " +
+            "p + p { margin-top: 3px } .box > b { color: green } .f { float: right; width: 60px; border: 1px solid #999 } .x { display: flex; gap: 6px } .x > * { flex: 1 } " +
+            "[data-k='2'] { text-decoration: underline } h2:first-child { letter-spacing: 1px }"
+  val start = "<html><head></head><body><div id=\"root\"><h2>Title</h2><p>Some words of a page.</p><ul><li>one</li><li>two</li><li>three</li></ul></div></body></html>"
+  val changing = """
+    var seed = SEED;
+    function next(n) { seed = (seed * 1103515245 + 12345) % 2147483648; return Math.floor(seed / 65536) % n }
+    const root = document.getElementById('root')
+    const words = ['a word', 'some more words that make a line longer', 'x', '', 'two\nlines', 'end']
+    const tags = ['p', 'div', 'b', 'ul', 'li', 'span', 'h2', 'i', 'section', 'table']
+    const looks = ['a', 'b', 'c', 'box', 'f', 'x', '']
+    function pick() { const all = root.querySelectorAll('*'); return all.length ? all[next(all.length)] : root }
+    function make() { const e = document.createElement(tags[next(tags.length)]); e.className = looks[next(looks.length)]; e.textContent = words[next(words.length)]; return e }
+    function change(n) {
+      for (let i = 0; i < n; i++) {
+        const e = pick(), k = next(12)
+        if (k == 0) e.textContent = words[next(words.length)]
+        else if (k == 1) e.className = looks[next(looks.length)]
+        else if (k == 2) e.appendChild(make())
+        else if (k == 3) e.before(make())
+        else if (k == 4) { if (root.querySelectorAll('*').length > 6) e.remove() }
+        else if (k == 5) { const to = pick(); if (!e.contains(to)) to.append(e) }
+        else if (k == 6) e.style.color = ['red', 'navy', ''][next(3)]
+        else if (k == 7) e.innerHTML = '<b>bold</b> and <i class=a>more</i>'
+        else if (k == 8) e.dataset.k = next(3)
+        else if (k == 9) e.append(document.createTextNode(words[next(words.length)]))
+        else if (k == 10) { const f = document.createDocumentFragment(); f.append(make(), make()); e.after(f) }
+        else e.style.marginLeft = next(20) + 'px'
+      }
+    }
+  """
+  var wrong = 0
+  for (seed in 1 .. 6) {
+    val s = Shown(start, css).begin()
+    s.paint()
+    s.run(changing.replace("SEED", "$seed"))
+    for (round in 1 .. 8) {
+      s.run("change(${1 + round * 2})")
+      val shown = s.paint()
+      // The page's own words of itself, read by a view of nothing but that.
+      s.run("console.log(JSON.stringify(document.body.innerHTML))")
+      val anew = HtmlView(copy(s.view.page.tree.page.elements("body")[0]), css, false, 400)
+      anew.viewportHeight = 300
+      val image = Image(400, Math.max(1, anew.heightForWidth(400)), Color.white)
+      anew.paint(image.canvas())
+      val n = differences(shown, image)
+      if (n != 0) {
+        wrong += 1
+        if (wrong <= 3) { println("seed $seed, round $round: $n pixels are others") }
+      }
+      val (js, view) = [Json.read(s.told.said.removeAt(0)) as string, Html.writeInside(s.view.page.tree.page.elements("body")[0])]
+      if (js != view) {
+        var i = 0
+        while (i < js.size and i < view.size and js[i] == view[i]) { i += 1 }
+        println("seed $seed, round $round: the two trees are not the same: ${js[Math.max(0, i - 30) ..< Math.min(js.size, i + 40)]} | ${view[Math.max(0, i - 30) ..< Math.min(view.size, i + 40)]}")
+      }
+    }
+    same("seed $seed's errors", s.told.errors, "[]")
+    s.view.stop()
+  }
+  same("pages drawn as they would be anew", wrong, 0)
+
+  // ---- A thousand changes are one layout, and a page asked of between them is laid out anew ----
+  {
+    val s = Shown("<body><p id=a>one</p><p id=b>two</p></body>").begin()
+    s.paint()
+    val from = s.view.layouts
+    s.run("for (let i = 0; i < 1000; i++) { const e = document.createElement('p'); e.textContent = i; document.body.append(e) }")
+    s.paint()
+    same("layouts for a thousand changes", s.view.layouts - from <= 2, true)
+    s.run("const top0 = document.getElementById('b').getBoundingClientRect().top; document.getElementById('a').style.height = '100px'; console.log(document.getElementById('b').getBoundingClientRect().top - top0 > 50)")
+    same("where it is, once changed", s.told.said, "[\"true\"]")
+    s.view.stop()
+  }
+
+  // ---- Its sheets ----
+  {
+    val s = Shown("<html><head><style>p { color: red }</style><link rel=stylesheet href=more.css></head><body class=x><p id=a>one</p></body></html>", "p { font-size: 20px }",
+                  { name -> name == "more.css" ? "p { margin-left: 7px } .dark p { color: blue } @media (max-width: 300px) { p { color: green } }".toBytes() : null }).begin()
+    fun color() : string? => s.view.styleOf(s.find("a"))?.get("color")
+    s.paint()
+    same("the page's own, over the program's", [color(), s.view.styleOf(s.find("a"))!!["font-size"]], "[\"red\", \"20.0px\"]")
+    s.until("the sheet") { s.view.styleOf(s.find("a"))?.get("margin-left") == "7px" }
+    s.run("document.documentElement.className = 'dark'")
+    same("<html>'s class", color(), "blue")
+    s.run("document.documentElement.className = ''; document.querySelector('style').textContent = 'p { color: navy }'")
+    same("a <style>'s words", color(), "navy")
+    s.run("const st = document.createElement('style'); st.textContent = '#a { color: teal }'; document.head.append(st)")
+    same("another <style>", color(), "teal")
+    s.run("st.remove(); document.querySelector('style').remove()")
+    same("taken out", color() in ["navy", "teal"], false)
+    // Sheets in its body, taken out with what they are in, moved and put back; what is beside them is laid out in part.
+    s.run("document.body.insertAdjacentHTML('beforeend', '<div id=d1><style>#a { color: teal }</style></div><div id=d2><i><style>#a { color: navy }</style></i></div><p id=o>o</p>')")
+    same("sheets in the body", color(), "navy")
+    s.run("d2.after(d1)")
+    same("the other last", color(), "teal")
+    val before = s.view.layouts
+    s.run("o.textContent = 'other'")
+    s.paint()
+    s.run("document.body.append(document.createElement('hr'))")
+    s.paint()
+    same("a change beside them", s.view.layouts - before, 2)
+    s.run("window.d = d1; d1.remove()")
+    same("one gone with its box", color(), "navy")
+    s.run("d2.innerHTML = ''; document.getElementById('o').append(d)")
+    same("and put into another", color(), "teal")
+    s.run("d.remove()")
+    s.run("console.log(matchMedia('(max-width: 300px)').matches, getComputedStyle(document.getElementById('a')).fontSize)")
+    s.view.window(280, 300)
+    same("a narrower window", color(), "green")
+    s.run("console.log(matchMedia('(max-width: 300px)').matches, innerWidth)")
+    same("asked of", s.told.said, "[\"false 20.0px\", \"true 280\"]")
+    s.view.stop()
+  }
+
+  // ---- The pointer and the keys ----
+  {
+    val s = Shown("<body><p id=p tabindex=0>words</p><a id=l href='other.html#x'>go</a> <a id=k href='kept.html'>kept</a> <a id=h href='#p'>up</a><br><label id=t><input id=c type=checkbox>tick</label></body>").begin()
+    val followed : List<string> = []
+    s.view.onLinkClick = { followed.add(it) }
+    s.paint()
+    s.run("""
+      const log = []
+      for (const type of ['mousedown', 'mouseup', 'click', 'dblclick', 'keydown', 'focus', 'blur', 'mouseenter', 'mouseleave', 'contextmenu'])
+        document.getElementById('p').addEventListener(type, e => log.push(e.type + (e.key ? ' ' + e.key : '') + (e.detail ? ' ' + e.detail : '')))
+      document.getElementById('k').onclick = e => e.preventDefault()
+      document.addEventListener('mouseover', e => log.push('over ' + e.target.id))
+    """)
+    val at = s.view.seenAt(s.find("p"), 400)!!
+    s.view.onEvent(Event.Hover(at.x + 3, at.y + 3))
+    s.press("p")
+    s.press("p", 2)
+    s.view.onEvent(Event.KeyPress(Key.down))
+    s.view.onEvent(Event.KeyType("a"))
+    s.view.onEvent(Event.Context(at.x + 3, at.y + 3))
+    s.view.onEvent(Event.Hover(-1, -1))
+    s.press("l")
+    s.press("k")
+    s.press("h")
+    s.press("t")
+    s.idle()
+    s.run("console.log(log.join(', ')); console.log(document.getElementById('c').checked, location.hash, document.querySelector(':target') === document.getElementById('p'))")
+    same("heard", s.told.said[0], "over p, mouseenter, mousedown 1, focus, mouseup 1, click 1, mousedown 2, mouseup 2, click 2, dblclick 2, keydown ArrowDown, keydown a, contextmenu, mouseleave, blur")
+    same("ticked by its label, and where the link went", s.told.said[1], "true #p true")
+    same("followed", followed, "[\"other.html#x\"]")
+    same("the program told", s.told.went, "[\"#p\"]")
+    s.view.stop()
+  }
+  // What a rule or a script finds under the pointer and pressed, as it is then; and a press let go elsewhere is a click of
+  // what holds both places, or of nothing where it had left the page.
+  {
+    val s = Shown("<body><div id=d><p id=p>words</p><p id=q>others</p></div></body>").begin()
+    s.paint()
+    s.run("""
+      const log = [], ids = s => [...document.querySelectorAll('[id]' + s)].map(e => e.id).join('')
+      const tell = e => log.push(e.type + ' ' + e.target.id + ' ' + ids(':hover') + ' ' + ids(':active'))
+      for (const type of ['mousedown', 'mouseup', 'click', 'mouseover', 'mousemove']) document.addEventListener(type, tell)
+    """)
+    val (p, q) = [s.view.seenAt(s.find("p"), 400)!!, s.view.seenAt(s.find("q"), 400)!!]
+    s.view.onEvent(Event.Hover(p.x + 3, p.y + 3))
+    s.view.onEvent(Event.Click(p.x + 3, p.y + 3, 1))
+    s.view.onEvent(Event.Release(p.x + 3, p.y + 3))
+    s.view.onEvent(Event.Click(p.x + 3, p.y + 3, 1))
+    s.view.onEvent(Event.Release(q.x + 3, q.y + 3))
+    s.view.onEvent(Event.Hover(-1, -1))
+    s.idle()
+    s.run("console.log(log.join(', ')); console.log(ids(':hover') + '.' + ids(':active'))")
+    same("what the pointer is over and holds", s.told.said, "[\"mouseover p dp , mousemove p dp , mousedown p dp dp, mouseup p dp , click p dp , mousedown p dp dp, mouseup q dp , click d dp \", \".\"]")
+    s.view.stop()
+  }
+
+  // ---- Scrolling, frames, and what is in sight ----
+  {
+    val s = Shown("<body style='margin: 0'><div id=a style='height: 500px'>a</div><div id=b style='height: 500px'>b</div><div id=box style='height: 40px; overflow: auto'><p id=in style='height: 200px'>in</p></div></body>").begin()
+    s.paint()
+    s.run("""
+      const log = []
+      new IntersectionObserver(all => all.forEach(e => log.push(e.target.id + ' ' + e.isIntersecting))).observe(document.getElementById('b'))
+      addEventListener('scroll', () => log.push('scrolled ' + scrollY))
+    """)
+    s.paint()
+    s.idle()
+    s.run("scrollTo(0, 300); console.log(scrollY, document.getElementById('b').getBoundingClientRect().top, document.elementFromPoint(5, 250).id, document.documentElement.scrollHeight)")
+    s.paint()
+    s.idle()
+    s.run("document.getElementById('box').scrollTop = 30; console.log(document.getElementById('box').scrollTop, document.getElementById('box').scrollHeight >= 200, document.getElementById('in').getBoundingClientRect().top < 740)")
+    s.run("document.getElementById('a').scrollIntoView(); console.log(scrollY); document.getElementById('b').scrollIntoView({ block: 'end' }); console.log(scrollY)")
+    same("where", s.told.said, "[\"300 200 b 1040\", \"30 true true\", \"0\", \"700\"]")
+    s.told.said.clear()
+    s.run("console.log(log.join(', '))")
+    same("watched", s.told.said[0].startsWith("b false, scrolled 300, b true"), true)
+    s.told.said.clear()
+    s.run("let n = 0; requestAnimationFrame(function f(t) { n++; if (n < 3) requestAnimationFrame(f) })")
+    for (i in 1 .. 6) {
+      s.paint()
+      s.idle()
+    }
+    s.run("console.log(n)")
+    same("frames, for each that was asked", s.told.said, "[\"3\"]")
+    s.view.stop()
+  }
+
+  // ---- Its own files, and no network but the sandbox's ----
+  {
+    val heard : List<string> = []
+    val server = ServerSocket(0)                           // on this computer: it must hear nothing
+    val real = "http://localhost:${server.localPort}"
+    thread(daemon = true) {
+      try { while (true) { server.accept().use { heard.add("a connection") } } } catch (e : IOException) { }
+    }
+    val asked : List<string> = []
+    val square = Image(3, 2, Color.red).encode(ImageFormat.png)
+    val s = Shown("<html><head><link rel=stylesheet href='$real/s.css'></head><body><script src='app.js'></script><script src='gone.js'></script><script src='$real/x.js'></script>" +
+                  "<img id=i src='pictures/a.png'><img id=j src='$real/p.png'></body></html>", "",
+                  { name ->
+                    asked.add(name)
+                    name == "app.js" ? "console.log('from its file'); const app = 1".toBytes() : name == "data.json" ? "{\"n\": 4}".toBytes() : name == "pictures/a.png" ? square : null
+                  }).begin()
+    s.paint()
+    same("a script of its own", s.told.said, "[\"from its file\"]")
+    same("those that are not there", s.told.errors, "[\"http://page.test/gone.js could not be loaded\", \"$real/x.js could not be loaded\"]")
+    s.told.said.clear()
+    s.until("the picture") { s.view.seenAt(s.find("i"), 400)?.width == 3 }
+    s.run("""
+      (async () => {
+        console.log((await (await fetch('data.json')).json()).n, (await fetch('gone.json')).status, document.getElementById('i').naturalWidth)
+        for (const url of ['$real/', 'http://example.com/', '../secret.txt', '..%5Csecret.txt', 'http://page.test/C:/secret.txt'])
+          console.log(await fetch(url).then(r => r.status, e => e.name))
+        const x = new XMLHttpRequest(); try { x.open('GET', '$real/x', false); x.send(); console.log(x.status) } catch (e) { console.log(e.name) }
+        const s = document.createElement('script'); s.src = '$real/y.js'; s.onerror = () => console.log('no script'); document.body.append(s)
+        const p = document.createElement('img'); p.src = '$real/q.png'; document.body.append(p)
+        location.href = '$real/z'; open('$real/w'); location.href = 'next.html?a=1'
+      })()
+    """)
+    s.until("the last of them") { "no script" in s.told.said }
+    s.paint()
+    s.idle()
+    same("what it has", s.told.said, "[\"4 404 3\", \"TypeError\", \"TypeError\", \"404\", \"404\", \"404\", \"NetworkError\", \"no script\"]")
+    same("where it would go is told, and not gone to", s.told.went, "[\"to $real/z\", \"open $real/w\", \"to next.html?a=1\"]")
+    same("asked for once each, and only its own", asked.toSet().size == asked.size and asked.none { it.contains("secret") and it.contains("..") }, true)
+    same("this computer heard", heard, "[]")
+    server.close()
+    s.view.stop()
+  }
+  // A folder's files: what is below it, and nothing beside it.
+  {
+    val top = FilePath.createTempDirectory("webview")
+    FilePath(top, "page/sub").mkdir()
+    FilePath(top, "secret.txt").writeText("secret")
+    FilePath(top, "page/sub/a b.txt").writeText("inside")
+    val files = PageNetwork.folder(FilePath(top, "page"))
+    val network = PageNetwork(files)
+    same("a file of its folder", network.bytes("http://page.test/sub/a%20b.txt")?.decodeToString(), "inside")
+    same("and not beside it", ["../secret.txt", "sub/../../secret.txt", "sub", "none"].map { files(it) }.toList(), "[null, null, null, null]")
+    FilePath(top, "page/sub/a b.txt").writeText("changed")
+    same("a copy, made once", network.bytes("http://page.test/sub/a%20b.txt")?.decodeToString(), "inside")
+    top.deleteRecursively()
+  }
+
+  // ---- One that never ends ----
+  {
+    val s = Shown("<body><p id=a>words</p><script>console.log('one')</script><script>while (true) {}</script><script>console.log('after')</script></body>", limits = Limits(time = 1.seconds, memory = 512 * 1024 * 1024))
+    var isReady = false
+    s.view.onReady = { isReady = true }
+    s.view.start()
+    var painted = 0
+    val from = clock()
+    while (!isReady and clock() - from < 30) {
+      s.paint()
+      s.view.scrollTop = painted % 3
+      painted += 1
+      delay(1.milliseconds)
+    }
+    same("the window went on", painted > 20, true)
+    same("the others ran", s.told.said, "[\"one\", \"after\"]")
+    same("the program is told", [s.told.errors.size, s.told.errors.any { it.contains("time") }], "[1, true]")
+    s.view.stop()
+    // Stopped while it runs: at once.
+    val t = Shown("<body><script>while (true) {}</script></body>")
+    t.view.start()
+    delay(1.seconds)
+    t.view.stop()
+    same("stopped", [t.view.page.isStopped, t.told.errors], "[true, []]")
+  }
+  println(tests, "looked at")   // expect: 42 looked at
+}

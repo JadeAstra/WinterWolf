@@ -1,0 +1,988 @@
+// What HTML's elements have beyond the DOM's own: the attributes they show as members, their style and data, their fields'
+// values, where they are in the view, and what a click on them does.
+
+import Lykos.Runtime.*
+import Lykos.Web.*
+import Lykos.Window.*
+import Jade.Css.*
+import Jade.CssColors.*
+
+// ---- style ----
+
+// The declarations of an element's style attribute, or those worked out for it (getComputedStyle), which nobody changes.
+class DomStyle(proto : JsObject?, val of : DomElement?, private val worked : (() -> Map<string, string>)? = null) : DomIndexed(proto) {
+  val isFixed = worked !== null
+  override view fun className() : string => "CSSStyleDeclaration"
+  fun all() : Map<string, string> => worked === null ? Css.declared(of!!.attribute("style") ?: "").first : worked!!()
+  fun important() : Set<string> => worked === null ? Css.declared(of!!.attribute("style") ?: "").second : setOf()
+  override fun items() : view List<any?> => all().keys.toList()
+  fun text() : string {
+    val heavy = important()
+    return all().entries.map { "${it.key}: ${it.value}${it.key in heavy ? " !important" : ""};" }.join(" ")
+  }
+  // A property as its four sides or its parts say it, where it was kept as those.
+  fun value(name : string) : string => Css.valueOf(all(), name) ?: ""
+  fun put(name : string, value : string, isHeavy : bool = false) {
+    if (isFixed) { jsThrowDom("Failed to set the '$name' property on 'CSSStyleDeclaration': These styles are computed, and therefore the '$name' property is read-only.", "NoModificationAllowedError") }
+    val v = value.trim()
+    // What would end the declaration is none.
+    if (v != "" and (Css.declared("$name: $v").first.isEmpty() or v.contains("!"))) { return }
+    val (now, heavy) = Css.declared(of!!.attribute("style") ?: "")
+    val was = text()
+    for (one in Css.declared("$name: ${v == "" ? "0" : v}").first.keys) { 
+      now.remove(one)
+      heavy.remove(one)
+    }
+    now.remove(name)
+    if (v != "") {
+      for ((k, x) in Css.declared("$name: $v").first) {
+        now[k] = x
+        if (isHeavy) { heavy.add(k) }
+      }
+    }
+    val to = now.entries.map { "${it.key}: ${it.value}${it.key in heavy ? " !important" : ""};" }.join(" ")
+    if (to != was) { of!!.setAttribute("style", to) }
+  }
+  // fontSize, font-size and cssFloat; null for what names no property.
+  private fun property(key : any) : string? {
+    if (!(key is string) or jsArrayIndex(key) >= 0 or (proto !== null and proto!!.hasProp(key))) { return null }
+    val k = key as string
+    if (k == "cssFloat") { return "float" }
+    val dashed = k.startsWith("--") ? k : k.map { it >= 'A' and it <= 'Z' ? "-" + (it + 32) : it.toString() }.join("")
+    val name = dashed.startsWith("webkit-") ? "-" + dashed : dashed
+    return name.startsWith("--") or name.startsWith("-webkit-") or name in properties ? name : null
+  }
+  override fun getProp(key : any, receiver : any?) : any? {
+    val name = property(key)
+    return name === null ? super.getProp(key, receiver) : value(name!!)
+  }
+  override fun hasOwn(key : any) : bool => property(key) !== null or super.hasOwn(key)
+  override fun getOwn(key : any) : JsDesc? {
+    val name = property(key)
+    return name === null ? super.getOwn(key) : jsDataDesc(value(name!!), jsWritable | jsEnumerable | jsConfigurable)
+  }
+  override fun setProp(key : any, value : any?, receiver : any?) : bool {
+    val name = property(key)
+    if (name === null) { return super.setProp(key, value, receiver) }
+    put(name!!, value === null ? "" : jsToString(value))
+    return true
+  }
+}
+
+// The properties a style has as members, whether the view heeds them or not: a page asks whether there is one.
+private val properties = ("accent-color align-content align-items align-self all animation animation-delay animation-direction animation-duration animation-fill-mode animation-iteration-count " +
+  "animation-name animation-play-state animation-timing-function appearance aspect-ratio backdrop-filter backface-visibility background background-attachment background-blend-mode " +
+  "background-clip background-color background-image background-origin background-position background-position-x background-position-y background-repeat background-size block-size border " +
+  "border-block border-block-color border-block-end border-block-start border-bottom border-bottom-color border-bottom-left-radius border-bottom-right-radius border-bottom-style " +
+  "border-bottom-width border-collapse border-color border-image border-inline border-inline-end border-inline-start border-left border-left-color border-left-style border-left-width " +
+  "border-radius border-right border-right-color border-right-style border-right-width border-spacing border-style border-top border-top-color border-top-left-radius border-top-right-radius " +
+  "border-top-style border-top-width border-width bottom box-shadow box-sizing break-after break-before break-inside caption-side caret-color clear clip clip-path color color-scheme " +
+  "column-count column-fill column-gap column-rule column-rule-color column-rule-style column-rule-width column-span column-width columns contain content content-visibility counter-increment " +
+  "counter-reset counter-set cursor direction display empty-cells fill fill-opacity fill-rule filter flex flex-basis flex-direction flex-flow flex-grow flex-shrink flex-wrap float font " +
+  "font-family font-feature-settings font-kerning font-optical-sizing font-size font-size-adjust font-stretch font-style font-synthesis font-variant font-variant-caps font-variant-ligatures " +
+  "font-variant-numeric font-variation-settings font-weight gap grid grid-area grid-auto-columns grid-auto-flow grid-auto-rows grid-column grid-column-end grid-column-gap grid-column-start " +
+  "grid-gap grid-row grid-row-end grid-row-gap grid-row-start grid-template grid-template-areas grid-template-columns grid-template-rows height hyphens image-orientation image-rendering " +
+  "inline-size inset inset-block inset-block-end inset-block-start inset-inline inset-inline-end inset-inline-start isolation justify-content justify-items justify-self left letter-spacing " +
+  "line-break line-height list-style list-style-image list-style-position list-style-type margin margin-block margin-block-end margin-block-start margin-bottom margin-inline margin-inline-end " +
+  "margin-inline-start margin-left margin-right margin-top marker marker-end marker-mid marker-start mask mask-image mask-position mask-repeat mask-size max-block-size max-height " +
+  "max-inline-size max-width min-block-size min-height min-inline-size min-width mix-blend-mode object-fit object-position offset opacity order orphans outline outline-color outline-offset " +
+  "outline-style outline-width overflow overflow-anchor overflow-wrap overflow-x overflow-y overscroll-behavior overscroll-behavior-x overscroll-behavior-y padding padding-block " +
+  "padding-block-end padding-block-start padding-bottom padding-inline padding-inline-end padding-inline-start padding-left padding-right padding-top page-break-after page-break-before " +
+  "page-break-inside perspective perspective-origin place-content place-items place-self pointer-events position quotes resize right rotate row-gap ruby-position scale scroll-behavior " +
+  "scroll-margin scroll-margin-bottom scroll-margin-left scroll-margin-right scroll-margin-top scroll-padding scroll-padding-top scroll-snap-align scroll-snap-type scrollbar-color " +
+  "scrollbar-gutter scrollbar-width stroke stroke-dasharray stroke-dashoffset stroke-linecap stroke-linejoin stroke-miterlimit stroke-opacity stroke-width tab-size table-layout text-align " +
+  "text-align-last text-anchor text-decoration text-decoration-color text-decoration-line text-decoration-style text-decoration-thickness text-emphasis text-emphasis-color " +
+  "text-emphasis-style text-indent text-justify text-overflow text-rendering text-shadow text-transform text-underline-offset text-wrap top touch-action transform transform-origin " +
+  "transform-style transition transition-delay transition-duration transition-property transition-timing-function translate unicode-bidi user-select vertical-align visibility white-space " +
+  "widows width will-change word-break word-spacing word-wrap writing-mode z-index zoom").split(" ").toSet()
+
+// data-some-name as dataset.someName.
+class DomData(proto : JsObject?, val of : DomElement) : JsObject(proto) {
+  init {
+    plainOwn = false
+    plainNamed = false
+  }
+  override view fun className() : string => "DOMStringMap"
+  private fun attribute(key : string) : string => "data-" + key.map { it >= 'A' and it <= 'Z' ? "-" + (it + 32) : it.toString() }.join("")
+  private fun key(attribute : string) : string? {
+    if (!attribute.startsWith("data-") or attribute.any { it >= 'A' and it <= 'Z' }) { return null }
+    val out = StringBuilder()
+    val s = attribute[5 ..]
+    var i = 0
+    while (i < s.size) {
+      if (s[i] == '-' and i + 1 < s.size and s[i + 1] >= 'a' and s[i + 1] <= 'z') {
+        out.append(s[i + 1] - 32)
+        i += 2
+      } else {
+        out.append(s[i])
+        i += 1
+      }
+    }
+    return out.toString()
+  }
+  private fun at(key : any) : string? => key is string and !hasDash(key as string) ? of.attribute(attribute(key as string)) : null
+  private fun hasDash(k : string) : bool => (0 ..< k.size - 1).any { k[it] == '-' and k[it + 1] >= 'a' and k[it + 1] <= 'z' }
+  override fun getOwn(key : any) : JsDesc? {
+    val v = at(key)
+    return v === null ? super.getOwn(key) : jsDataDesc(v, jsWritable | jsEnumerable | jsConfigurable)
+  }
+  override fun getProp(key : any, receiver : any?) : any? {
+    val v = at(key)
+    return v === null ? super.getProp(key, receiver) : v
+  }
+  override fun hasOwn(key : any) : bool => at(key) !== null or super.hasOwn(key)
+  override fun setProp(key : any, value : any?, receiver : any?) : bool {
+    if (!(key is string)) { return super.setProp(key, value, receiver) }
+    put(key as string, jsToString(value))
+    return true
+  }
+  private fun put(key : string, value : string) {
+    if (hasDash(key)) { jsThrowDom("Failed to set a named property on 'DOMStringMap': '$key' is not a valid property name.", "SyntaxError") }
+    if (key.any { it in " \t\n\r\u{c}/>=" }) { jsThrowDom("Failed to set a named property on 'DOMStringMap': '$key' is not a valid attribute name.", "InvalidCharacterError") }
+    of.setAttribute(attribute(key), value)
+  }
+  override fun defineOwn(key : any, d : JsDesc) : bool {
+    if (!(key is string)) { return super.defineOwn(key, d) }
+    put(key as string, jsToString(d.value))
+    return true
+  }
+  override fun deleteOwn(key : any) : bool {
+    if (at(key) === null) { return super.deleteOwn(key) }
+    of.removeAttribute(of.find(attribute(key as string))!!)
+    return true
+  }
+  override fun ownKeys() : List<any> {
+    val out : List<any> = []
+    for (a in of.attributes) {
+      val k = key(a.name)
+      if (k !== null) { out.add(k!!) }
+    }
+    return out
+  }
+}
+
+// ---- Fields ----
+
+fun domValue(e : DomElement) : string {
+  if (e.local == "textarea") { return (e.typed ?: domOwnText(e)).replace("\r\n", "\n") }
+  if (e.local == "select") {
+    val one = domChosen(e)
+    return one === null ? "" : domValue(one!!)
+  }
+  if (e.local == "option") { return e.attribute("value") ?: domOwnText(e).split(domSpaces).filter { it != "" }.join(" ") }
+  if (e.local == "input" and e.inputType() in ["checkbox", "radio"]) { return e.attribute("value") ?: "on" }
+  return e.typed ?: e.attribute("value") ?: ""
+}
+fun domOwnText(e : DomElement) : string => e.kids().filter { it is DomText }.map { (it as DomText).data }.join("")
+fun domIsTicked(e : DomElement) : bool => e.ticked ?: (e.attribute("checked") !== null)
+private fun options(e : DomElement) : List<DomElement> => e.elements { it.isHtml and it.local == "option" }
+private fun selectOf(e : DomElement) : DomElement? {
+  var p = e.parentElement()
+  if (p !== null and p!!.local == "optgroup") { p = p!!.parentElement() }
+  return p !== null and p!!.local == "select" ? p : null
+}
+// The one of a list's options that shows: the last that says it is chosen, else the first there is to choose.
+private fun domChosen(e : DomElement) : DomElement? {
+  val all = options(e)
+  val said = all.filter { it.ticked ?: (it.attribute("selected") !== null) }.toList()
+  if (said.isNotEmpty()) { return e.attribute("multiple") !== null ? said.first() : said.last() }
+  val isList = e.attribute("multiple") !== null or (e.attribute("size")?.toIntOrNull() ?: 0) > 1
+  return isList or all.any { it.ticked == false } and all.all { it.ticked !== null } ? null : all.firstOrNull { !it.isDisabled() }
+}
+fun domIsSelected(e : DomElement) : bool {
+  val list = selectOf(e)
+  if (list === null) { return e.ticked ?: (e.attribute("selected") !== null) }
+  return list!!.attribute("multiple") !== null ? e.ticked ?: (e.attribute("selected") !== null) : domChosen(list!!) === e
+}
+private fun choose(e : DomElement, is_ : bool) {
+  val list = selectOf(e)
+  if (list !== null and is_ and list!!.attribute("multiple") === null) { for (o in options(list!!)) { o.ticked = false } }
+  e.ticked = is_
+  if (list !== null) { domChanges.field(list!!) }
+}
+fun domTick(e : DomElement, is_ : bool) {
+  if (is_ and e.inputType() == "radio") { for (o in alike(e)) { o.ticked = false } }
+  e.ticked = is_
+  domChanges.field(e)
+}
+// The radio buttons of its group.
+private fun alike(e : DomElement) : List<DomElement> {
+  val name = e.attribute("name") ?: ""
+  if (name == "") { return [e] }
+  val form = domForm(e)
+  return e.root().elements { it.isHtml and it.inputType() == "radio" and it.attribute("name") == name and domForm(it) === form }
+}
+fun domForm(e : DomElement) : DomElement? {
+  val named = e.attribute("form")
+  if (named !== null and e.isConnected()) {
+    val f = e.owner!!.byId(named!!)
+    return f !== null and f!!.local == "form" ? f : null
+  }
+  var p = e.parentElement()
+  while (p !== null and !(p!!.isHtml and p!!.local == "form")) { p = p!!.parentElement() }
+  return p
+}
+private fun fieldsOf(form : DomElement) : List<DomElement> =>
+  form.root().elements { it.isHtml and it.local in ["button", "fieldset", "input", "object", "output", "select", "textarea"] and it.inputType() != "image" and domForm(it) === form }
+
+// ---- A click ----
+
+// What a click does something by itself on: a link, a field, a button, a label, the summary of a list that opens.
+private fun isActive(e : DomElement) : bool {
+  if (!e.isHtml) { return false }
+  if (e.local in ["input", "button", "label"]) { return true }
+  if (e.local in ["a", "area"]) { return e.attribute("href") !== null }
+  return e.local == "summary" and e.parentElement()?.local == "details"
+}
+// The event at the node, then what a click on it does if no listener said otherwise: a box ticked, a list opened, a link
+// followed. Of the elements it is in, and of itself, the innermost that does anything; of itself alone where the event
+// does not go up.
+fun domClick(node : DomNode, event : JsEvent) : bool {
+  var on : DomNode? = node
+  while (on !== null and !(on is DomElement and isActive(on as DomElement))) { on = event.bubbles ? on!!.parent : null }
+  if (on === null) { return jsDispatch(node, event) }
+  val e = on as DomElement
+  val type = e.inputType()
+  val hadTicks : Map<DomElement, bool?> = {:}
+  val wasUnknown = e.isIndeterminate
+  if (type == "checkbox" or type == "radio") {
+    for (one in type == "radio" ? alike(e) + [e] : [e]) { hadTicks[one] = one.ticked }
+    e.isIndeterminate = false
+    val had = domIsTicked(e)
+    domTick(e, type == "radio" ? true : !had)
+  }
+  if (!jsDispatch(node, event)) {
+    for ((one, had) in hadTicks) { one.ticked = had }
+    if (hadTicks.isNotEmpty()) {
+      e.isIndeterminate = wasUnknown
+      domChanges.field(e)
+    }
+    return false
+  }
+  if (hadTicks.isNotEmpty() and e.isConnected()) { for (name in ["input", "change"]) { jsDispatch(e, jsNewEvent(name, true)) } }
+  if (e.local in ["a", "area"]) {
+    if (e.attribute("href") !== null) { follow(e, e.attribute("href")!!.trim()) }
+  } else if (e.local == "summary") {
+    val list = e.parentElement()
+    if (list !== null) { if (list!!.attribute("open") === null) { list!!.setAttribute("open", "") } else { list!!.removeAttribute(list!!.find("open")!!) } }
+  } else if (e.local == "label") {
+    val named = e.attribute("for")
+    val field = named === null ? e.elements { it.isHtml and it.local in ["input", "select", "textarea", "button"] }.firstOrNull() : e.owner!!.byId(named!!)
+    if (field !== null and !field!!.holds(node) and !field!!.isDisabled()) { domClick(field!!, domMouse("click", event)) }
+  } else {
+    val does = e.local == "button" ? domLower(e.attribute("type") ?: "submit") : type
+    val form = domForm(e)
+    if (form !== null and !e.isDisabled()) {
+      if (does == "submit" or does == "image") { if (form!!.isConnected()) { domSubmit(form!!, e) } } else if (does == "reset") { domReset(form!!) }
+    }
+  }
+  return true
+}
+// A link to a place in the page goes there; one with a script of its own runs it; any other is the view's to follow.
+private fun follow(link : DomElement, href : string) {
+  if (domLower(href).startsWith("javascript:")) {
+    val js = jsToString(jsCall(jsRealm.global.getProp("decodeURIComponent", jsRealm.global), jsUndefined, [href[11 ..]]))
+    jsCall(jsRealm.global.getProp("eval", jsRealm.global), jsUndefined, [js])
+  } else if (href.startsWith("#") and link.root() === domChanges.of) { jsSet(jsGet(jsRealm.global, "location"), "hash", href, true)
+  } else if (link.root() === domChanges.of) { domTell("follow") { domChanges.numbered(link) }
+  } else { jsPageNavigate(jsPageResolve(href, "click"), false) }
+}
+// A form goes nowhere by itself: its page's scripts hear of it, and the program.
+fun domSubmit(form : DomElement, by : DomElement?) {
+  val e = domEvent("SubmitEvent", "submit", true, true)
+  e.given["submitter"] = by
+  if (jsDispatch(form, e)) { domTell("submit") { domChanges.numbered(form) } }
+}
+fun domReset(form : DomElement) {
+  if (!jsDispatch(form, jsNewEvent("reset", true, true))) { return }
+  for (f in fieldsOf(form)) {
+    f.typed = null
+    f.ticked = null
+    for (o in options(f)) { o.ticked = null }
+    domChanges.field(f)
+  }
+}
+fun domFocus(e : DomElement?) {
+  val d = domPage()
+  val had = d.focused
+  if (had === e) { return }
+  fun tell(at : DomElement, type : string, bubbles : bool, other : DomElement?) {
+    val made = domEvent("FocusEvent", type, bubbles, false)
+    made.given["relatedTarget"] = other
+    jsDispatch(at, made)
+  }
+  d.focused = e
+  if (had !== null) {
+    tell(had!!, "blur", false, e)
+    tell(had!!, "focusout", true, e)
+  }
+  if (e !== null and d.focused === e) {
+    tell(e!!, "focus", false, had)
+    tell(e!!, "focusin", true, had)
+  }
+  domTell("focus") { d.focused === null ? 0 : domChanges.numbered(d.focused!!) }
+}
+private fun isFocusable(e : DomElement) : bool => e.isConnected() and !e.isDisabled() and
+  (e.attribute("tabindex") !== null or e.attribute("contenteditable") !== null or
+   (e.isHtml and (e.local in ["button", "input", "select", "textarea", "iframe", "summary"] or (e.local in ["a", "area"] and e.attribute("href") !== null))))
+
+// ---- Installed ----
+
+private fun element(t : any?) : DomElement => t is DomElement ? t as DomElement : jsWebIllegal("HTMLElement")
+
+// Attributes shown as members of the same meaning, by the class that has them: texts, addresses, those that are there or
+// not, and whole numbers with what they are without.
+private val texts : Map<string, string> = {
+  "HTMLElement": "title lang dir accessKey", "HTMLAnchorElement": "target download rel hreflang type name rev charset coords shape", "HTMLAreaElement": "alt coords shape target download rel",
+  "HTMLImageElement": "alt srcset sizes useMap name align", "HTMLInputElement": "accept alt autocomplete dirName max min name pattern placeholder step align useMap",
+  "HTMLButtonElement": "name", "HTMLFormElement": "name target acceptCharset=accept-charset autocomplete", "HTMLLabelElement": "htmlFor=for", "HTMLLinkElement": "rel media hreflang type as",
+  "HTMLMetaElement": "name httpEquiv=http-equiv content media scheme", "HTMLScriptElement": "type charset event htmlFor=for", "HTMLSelectElement": "name autocomplete",
+  "HTMLTextAreaElement": "name placeholder autocomplete dirName", "HTMLOptGroupElement": "label", "HTMLStyleElement": "media type", "HTMLTableCellElement": "headers abbr scope align axis bgColor vAlign",
+  "HTMLTableElement": "align border bgColor frame rules summary width cellPadding cellSpacing", "HTMLTableRowElement": "align bgColor vAlign", "HTMLTableSectionElement": "align vAlign",
+  "HTMLTableColElement": "align width vAlign", "HTMLIFrameElement": "name allow srcdoc width height", "HTMLTimeElement": "dateTime", "HTMLModElement": "dateTime", "HTMLOListElement": "type",
+  "HTMLUListElement": "type", "HTMLLIElement": "type", "HTMLBodyElement": "text link vLink aLink bgColor background", "HTMLFontElement": "color face size", "HTMLHRElement": "align color size width",
+  "HTMLDivElement": "align", "HTMLParagraphElement": "align", "HTMLHeadingElement": "align", "HTMLBRElement": "clear", "HTMLTableCaptionElement": "align", "HTMLMapElement": "name",
+  "HTMLSourceElement": "type srcset sizes media", "HTMLDetailsElement": "name", "HTMLOutputElement": "name", "HTMLFieldSetElement": "name", "HTMLObjectElement": "type name useMap width height",
+  "HTMLEmbedElement": "type width height name", "HTMLSlotElement": "name", "HTMLHtmlElement": "version", "HTMLParamElement": "name value type valueType", "HTMLTrackElement": "srclang label",
+  "HTMLVideoElement": "", "HTMLDataElement": "value", "HTMLBaseElement": "target", "HTMLLegendElement": "align",
+}
+private val addresses : Map<string, string> = {
+  "HTMLAnchorElement": "href", "HTMLAreaElement": "href", "HTMLImageElement": "src", "HTMLScriptElement": "src", "HTMLLinkElement": "href", "HTMLIFrameElement": "src", "HTMLSourceElement": "src",
+  "HTMLInputElement": "src formAction", "HTMLButtonElement": "formAction", "HTMLFormElement": "action", "HTMLBaseElement": "href", "HTMLObjectElement": "data", "HTMLEmbedElement": "src",
+  "HTMLAudioElement": "src", "HTMLVideoElement": "src poster", "HTMLTrackElement": "src", "HTMLQuoteElement": "cite", "HTMLModElement": "cite",
+}
+private val flags : Map<string, string> = {
+  "HTMLElement": "hidden autofocus inert", "HTMLInputElement": "disabled required readOnly multiple defaultChecked=checked formNoValidate", "HTMLButtonElement": "disabled formNoValidate",
+  "HTMLSelectElement": "disabled required multiple", "HTMLTextAreaElement": "disabled required readOnly", "HTMLOptionElement": "disabled defaultSelected=selected", "HTMLOptGroupElement": "disabled",
+  "HTMLFieldSetElement": "disabled", "HTMLDetailsElement": "open", "HTMLDialogElement": "open", "HTMLOListElement": "reversed compact", "HTMLUListElement": "compact", "HTMLScriptElement": "defer noModule",
+  "HTMLImageElement": "isMap", "HTMLFormElement": "noValidate", "HTMLTableCellElement": "noWrap", "HTMLHRElement": "noShade", "HTMLIFrameElement": "allowFullscreen", "HTMLLinkElement": "disabled",
+  "HTMLAudioElement": "autoplay loop controls defaultMuted=muted", "HTMLVideoElement": "autoplay loop controls playsInline defaultMuted=muted", "HTMLTrackElement": "default",
+}
+private val numbers : Map<string, string> = {
+  "HTMLTableCellElement": "colSpan:1 rowSpan:1", "HTMLOListElement": "start:1", "HTMLLIElement": "value:0", "HTMLTextAreaElement": "rows:2 cols:20 maxLength:-1 minLength:-1",
+  "HTMLInputElement": "maxLength:-1 minLength:-1 size:20", "HTMLSelectElement": "size:0", "HTMLTableColElement": "span:1",
+}
+
+fun domInstallHtml(base : JsObject, define : (string, JsObject?) -> JsObject) {
+  val p = define("HTMLElement", base)
+  define("SVGElement", base)
+  define("SVGSVGElement", domProto("SVGElement"))
+  define("MathMLElement", base)
+  define("HTMLMediaElement", p)
+  for (name in ("Anchor Area Audio Base Quote Body BR Button Canvas TableCaption TableCol Data DataList Mod Details Dialog Directory Div DList Embed FieldSet Font Form Frame " +
+                "FrameSet Heading Head HR Html IFrame Image Input Label Legend LI Link Map Marquee Menu Meta Meter Object OList OptGroup Option Output Paragraph Param Picture " +
+                "Pre Progress Script Select Slot Source Span Style Table TableSection TableCell Template TextArea Time Title TableRow Track UList Unknown Video").split(" ")) {
+    define("HTML${name}Element", name == "Audio" or name == "Video" ? domProto("HTMLMediaElement") : p)
+  }
+  shown()
+  everywhere(base, p)
+  fields()
+  tables()
+  places(base, p)
+}
+
+private fun named(one : string) : Pair<string, string> => one.contains("=") ? Pair(one.substringBefore("="), one.substringAfter("=")) : Pair(one, domLower(one))
+private fun shown() {
+  for ((of, names) in texts) {
+    for (one in names.split(" ").filter { it != "" }) {
+      val (name, attribute) = named(one)
+      jsWebGetter(domProto(of), name, { t, a, n -> element(t).attribute(attribute) ?: "" }, domSet { t, v -> element(t).setAttribute(attribute, jsToString(v)) })
+    }
+  }
+  for ((of, names) in addresses) {
+    for (one in names.split(" ")) {
+      val (name, attribute) = named(one)
+      jsWebGetter(domProto(of), name, { t, a, n ->
+        val v = element(t).attribute(attribute)
+        v === null ? "" : jsUrlParse(v!!, jsUrlParse(domBase(element(t).owner!!), null, null, -1), null, -1)?.href() ?: v
+      }, domSet { t, v -> element(t).setAttribute(attribute, jsToString(v)) })
+    }
+  }
+  for ((of, names) in flags) {
+    for (one in names.split(" ")) {
+      val (name, attribute) = named(one)
+      jsWebGetter(domProto(of), name, { t, a, n -> element(t).attribute(attribute) !== null }, domSet { t, v ->
+        val e = element(t)
+        val had = e.find(attribute)
+        if (jsTruthy(v)) { e.setAttribute(attribute, "") } else if (had !== null) { e.removeAttribute(had!!) }
+      })
+    }
+  }
+  for ((of, names) in numbers) {
+    for (one in names.split(" ")) {
+      val name = one.substringBefore(":")
+      val otherwise = one.substringAfter(":").toInt()
+      jsWebGetter(domProto(of), name, { t, a, n ->
+        val v = (element(t).attribute(domLower(name)) ?: "").trim().toIntOrNull()
+        v === null or (v!! <= 0 and otherwise != 0 and name != "start") ? otherwise : v
+      }, domSet { t, v -> element(t).setAttribute(domLower(name), "${jsToInt32(v)}") })
+    }
+  }
+  // The parts of a link's address.
+  for (of in ["HTMLAnchorElement", "HTMLAreaElement"]) {
+    val p = domProto(of)
+    for (part in ["hash", "host", "hostname", "origin", "pathname", "port", "protocol", "search", "username", "password"]) {
+      jsWebGetter(p, part, { t, a, n ->
+        val url = jsGet(t, "href")
+        url == "" ? (part == "protocol" ? ":" : "") : jsGet(jsConstruct(jsRealm.global.getProp("URL", jsRealm.global) as JsFunc, [url], jsRealm.global.getProp("URL", jsRealm.global) as JsFunc), part)
+      })
+    }
+    jsWebMethod(p, "toString", 0, { t, a, n -> jsGet(t, "href") })
+    jsWebGetter(p, "text", { t, a, n -> element(t).text() }, domSet { t, v -> element(t).replaceAll(DomText(domProto("Text"), element(t).owner, jsToString(v))) })
+  }
+}
+
+private fun everywhere(base : JsObject, p : JsObject) {
+  define("DOMStringMap")
+  val sp = define("CSSStyleDeclaration")
+  for (of in [p, domProto("SVGElement"), domProto("MathMLElement")]) {
+    jsWebGetter(of, "dataset", { t, a, n ->
+      val e = element(t)
+      e.keep("dataset") { DomData(domProto("DOMStringMap"), e) }
+    })
+    jsWebGetter(of, "style", { t, a, n ->
+      val e = element(t)
+      e.keep("style") { DomStyle(sp, e) }
+    }, domSet { t, v -> element(t).setAttribute("style", jsToString(v)) })
+    jsWebGetter(of, "tabIndex", { t, a, n ->
+      val e = element(t)
+      e.attribute("tabindex")?.trim()?.toIntOrNull() ?: (isFocusable(e) ? 0 : -1)
+    }, domSet { t, v -> element(t).setAttribute("tabindex", "${jsToInt32(v)}") })
+    domMethod(of, "HTMLElement", "focus", 0, { t, a, n ->
+      if (isFocusable(element(t))) { domFocus(element(t)) }
+      jsUndefined
+    })
+    domMethod(of, "HTMLElement", "blur", 0, { t, a, n ->
+      if (domPage().focused === t) { domFocus(null) }
+      jsUndefined
+    })
+    for (type in domHandled) { jsEventHandlerAttribute(of, "on" + type, type, { t -> t is DomElement ? speaks(t as DomElement, type) : jsWebIllegal("HTMLElement") }) }
+  }
+  for (type in domHandled) { jsEventHandlerAttribute(domProto("Document"), "on" + type, type, { t -> t is DomDocument ? t as DomDocument : jsWebIllegal("Document") }) }
+  jsEventHandlerAttribute(domProto("Document"), "onreadystatechange", "readystatechange", { t -> t is DomDocument ? t as DomDocument : jsWebIllegal("Document") })
+  domMethod(p, "HTMLElement", "click", 0, { t, a, n ->
+    val e = element(t)
+    if (!e.isDisabled() and !e.isClicked) {
+      e.isClicked = true
+      try { domClick(e, domMouse("click", null)) } finally { e.isClicked = false }
+    }
+    jsUndefined
+  })
+  jsWebGetter(p, "innerText", { t, a, n -> domAsk("text", element(t)) ?: element(t).text() }, domSet { t, v ->
+    val e = element(t)
+    val f = DomFragment(domProto("DocumentFragment"), e.owner)
+    val lines = jsToString(v).replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    for (i in lines.indices) {
+      if (i > 0) { f.join(domMakeElement(e.owner!!, "br")) }
+      if (lines[i] != "") { f.join(DomText(domProto("Text"), e.owner, lines[i])) }
+    }
+    e.replaceAll(f)
+  })
+  jsWebGetter(p, "outerText", { t, a, n -> domAsk("text", element(t)) ?: element(t).text() })
+  jsWebGetter(p, "contentEditable", { t, a, n ->
+    val v = domLower(element(t).attribute("contenteditable") ?: "inherit")
+    v == "" ? "true" : v in ["true", "false", "plaintext-only"] ? v : "inherit"
+  }, domSet { t, v -> element(t).setAttribute("contenteditable", jsToString(v)) })
+  jsWebGetter(p, "isContentEditable", { t, a, n ->
+    var e : DomElement? = element(t)
+    while (e !== null and e!!.attribute("contenteditable") === null) { e = e!!.parentElement() }
+    e !== null and domLower(e!!.attribute("contenteditable")!!) != "false"
+  })
+  jsWebGetter(p, "draggable", { t, a, n -> element(t).attribute("draggable") == "true" }, domSet { t, v -> element(t).setAttribute("draggable", jsTruthy(v) ? "true" : "false") })
+  jsWebGetter(p, "spellcheck", { t, a, n -> element(t).attribute("spellcheck") != "false" }, domSet { t, v -> element(t).setAttribute("spellcheck", jsTruthy(v) ? "true" : "false") })
+  jsWebGetter(base, "role", { t, a, n -> element(t).attribute("role") }, domSet { t, v ->
+    if (v === null) { if (element(t).find("role") !== null) { element(t).removeAttribute(element(t).find("role")!!) } } else { element(t).setAttribute("role", jsToString(v)) }
+  })
+
+  val style = { t : any? -> t is DomStyle ? t as DomStyle : jsWebIllegal("CSSStyleDeclaration") }
+  jsWebGetter(sp, "cssText", { t, a, n -> style(t).isFixed ? "" : style(t).text() }, domSet { t, v ->
+    val s = style(t)
+    if (s.isFixed) { jsThrowDom("These styles are computed, and therefore read-only.", "NoModificationAllowedError") }
+    val (all, heavy) = Css.declared(jsToString(v))
+    s.of!!.setAttribute("style", all.entries.map { "${it.key}: ${it.value}${it.key in heavy ? " !important" : ""};" }.join(" "))
+  })
+  jsWebGetter(sp, "length", { t, a, n -> style(t).all().size })
+  jsWebGetter(sp, "parentRule", { t, a, n -> null })
+  domMethod(sp, "CSSStyleDeclaration", "item", 1, { t, a, n ->
+    val i = jsToUint32(a[0])
+    val all = style(t).items()
+    i >= 0 and i < all.size ? all[i] : ""
+  })
+  fun property(v : any?) : string {
+    val s = jsToString(v).trim()
+    return s.startsWith("--") ? s : domLower(s)
+  }
+  domMethod(sp, "CSSStyleDeclaration", "getPropertyValue", 1, { t, a, n -> style(t).value(property(a[0])) })
+  domMethod(sp, "CSSStyleDeclaration", "getPropertyPriority", 1, { t, a, n -> property(a[0]) in style(t).important() ? "important" : "" })
+  domMethod(sp, "CSSStyleDeclaration", "setProperty", 2, { t, a, n ->
+    val how = jsArg(a, 2) === jsUndefined or a[2] === null ? "" : domLower(jsToString(a[2]))
+    if (how == "" or how == "important") { style(t).put(property(a[0]), a[1] === null ? "" : jsToString(a[1]), how == "important") }
+    jsUndefined
+  })
+  domMethod(sp, "CSSStyleDeclaration", "removeProperty", 1, { t, a, n ->
+    val had = style(t).value(property(a[0]))
+    style(t).put(property(a[0]), "")
+    had
+  })
+}
+private fun define(name : string) : JsObject {
+  val p = JsObject(jsRealm.objectProto)
+  domIllegal(jsRealm, name, p)
+  return p
+}
+private fun speaks(e : DomElement, type : string) : JsEventTarget => e.isHtml and e.local in ["body", "frameset"] and type in domBodySpeaks and jsGlobalTarget !== null ? jsGlobalTarget!! : e
+
+private fun fields() {
+  val ip = domProto("HTMLInputElement")
+  for (of in ["HTMLInputElement", "HTMLTextAreaElement"]) {
+    val p = domProto(of)
+    jsWebGetter(p, "value", { t, a, n -> domValue(element(t)) }, domSet { t, v ->
+      val e = element(t)
+      val s = v === null ? "" : jsToString(v)
+      if (e.inputType() in ["checkbox", "radio", "hidden", "submit", "button", "reset", "image"]) { e.setAttribute("value", s) } else {
+        e.typed = of == "HTMLInputElement" ? s.replace("\r", "").replace("\n", "") : s
+        e.selected = Pair(domValue(e).size, domValue(e).size)
+        domChanges.field(e)
+      }
+    })
+    jsWebGetter(p, "defaultValue", { t, a, n -> of == "HTMLInputElement" ? element(t).attribute("value") ?: "" : domOwnText(element(t)) }, domSet { t, v ->
+      if (of == "HTMLInputElement") { element(t).setAttribute("value", jsToString(v)) } else { element(t).replaceAll(DomText(domProto("Text"), element(t).owner, jsToString(v))) }
+    })
+    for ((name, isStart) in [Pair("selectionStart", true), Pair("selectionEnd", false)]) {
+      jsWebGetter(p, name, { t, a, n -> isStart ? element(t).selected.first : element(t).selected.second }, domSet { t, v ->
+        val e = element(t)
+        val at = Math.min(Math.max(0, jsToInt32(v)), domValue(e).size)
+        e.selected = isStart ? Pair(at, Math.max(at, e.selected.second)) : Pair(Math.min(at, e.selected.first), at)
+        domChanges.field(e)
+      })
+    }
+    jsWebGetter(p, "selectionDirection", { t, a, n -> "none" }, domSet { t, v -> })
+    domMethod(p, of, "setSelectionRange", 2, { t, a, n ->
+      val e = element(t)
+      val size = domValue(e).size
+      val end = Math.min(Math.max(0, jsToInt32(a[1])), size)
+      e.selected = Pair(Math.min(Math.max(0, jsToInt32(a[0])), end), end)
+      domChanges.field(e)
+      jsUndefined
+    })
+    domMethod(p, of, "select", 0, { t, a, n ->
+      element(t).selected = Pair(0, domValue(element(t)).size)
+      domChanges.field(element(t))
+      jsUndefined
+    })
+  }
+  jsWebGetter(domProto("HTMLTextAreaElement"), "textLength", { t, a, n -> domValue(element(t)).size })
+  jsWebGetter(domProto("HTMLTextAreaElement"), "type", { t, a, n -> "textarea" })
+  val types = setOf("hidden", "text", "search", "tel", "url", "email", "password", "date", "month", "week", "time", "datetime-local", "number", "range", "color", "checkbox", "radio",
+                    "file", "submit", "image", "reset", "button")
+  jsWebGetter(ip, "type", { t, a, n -> element(t).inputType() in types ? element(t).inputType() : "text" }, domSet { t, v -> element(t).setAttribute("type", jsToString(v)) })
+  jsWebGetter(domProto("HTMLButtonElement"), "type", { t, a, n ->
+    val v = domLower(element(t).attribute("type") ?: "submit")
+    v in ["reset", "button"] ? v : "submit"
+  }, domSet { t, v -> element(t).setAttribute("type", jsToString(v)) })
+  jsWebGetter(domProto("HTMLButtonElement"), "value", { t, a, n -> element(t).attribute("value") ?: "" }, domSet { t, v -> element(t).setAttribute("value", jsToString(v)) })
+  jsWebGetter(ip, "checked", { t, a, n -> domIsTicked(element(t)) }, domSet { t, v -> domTick(element(t), jsTruthy(v)) })
+  jsWebGetter(ip, "indeterminate", { t, a, n -> element(t).isIndeterminate }, domSet { t, v ->
+    element(t).isIndeterminate = jsTruthy(v)
+    domChanges.field(element(t))
+  })
+  jsWebGetter(ip, "valueAsNumber", { t, a, n -> jsNum(domValue(element(t)).trim().toFloatOrNull() ?: float.nan) }, domSet { t, v -> jsSet(t, "value", jsToString(jsToNumber(v)), true) })
+  for (of in ["HTMLInputElement", "HTMLButtonElement", "HTMLSelectElement", "HTMLTextAreaElement", "HTMLOptionElement", "HTMLFieldSetElement", "HTMLOutputElement", "HTMLLabelElement", "HTMLObjectElement"]) {
+    jsWebGetter(domProto(of), "form", { t, a, n -> domForm(element(t)) })
+  }
+  for (of in ["HTMLInputElement", "HTMLButtonElement", "HTMLSelectElement", "HTMLTextAreaElement"]) {
+    jsWebGetter(domProto(of), "labels", { t, a, n ->
+      val e = element(t)
+      domList(e.root().elements { it.isHtml and it.local == "label" and (it.attribute("for") === null ? it.holds(e) : e.id != "" and it.attribute("for") == e.id) })
+    })
+  }
+  jsWebGetter(domProto("HTMLLabelElement"), "control", { t, a, n ->
+    val e = element(t)
+    val named = e.attribute("for")
+    named === null ? e.elements { it.isHtml and it.local in ["input", "select", "textarea", "button"] }.firstOrNull() : e.owner!!.byId(named!!)
+  })
+  val sp = domProto("HTMLSelectElement")
+  jsWebGetter(sp, "type", { t, a, n -> element(t).attribute("multiple") === null ? "select-one" : "select-multiple" })
+  jsWebGetter(sp, "options", { t, a, n ->
+    val e = element(t)
+    e.keep("options") { domLive(e, { options(e) }) }
+  })
+  jsWebGetter(sp, "selectedOptions", { t, a, n -> domList(options(element(t)).filter { domIsSelected(it) }.map { it as DomNode }.toList()) })
+  jsWebGetter(sp, "length", { t, a, n -> options(element(t)).size })
+  jsWebGetter(sp, "selectedIndex", { t, a, n -> options(element(t)).indexOfFirst { domIsSelected(it) } }, domSet { t, v ->
+    val all = options(element(t))
+    val i = jsToInt32(v)
+    for (o in all) { o.ticked = false }
+    if (i >= 0 and i < all.size) { all[i].ticked = true }
+    domChanges.field(element(t))
+  })
+  jsWebGetter(sp, "value", { t, a, n -> domValue(element(t)) }, domSet { t, v ->
+    val all = options(element(t))
+    val want = jsToString(v)
+    for (o in all) { o.ticked = false }
+    val one = all.firstOrNull { domValue(it) == want }
+    if (one !== null) { one!!.ticked = true }
+    domChanges.field(element(t))
+  })
+  domMethod(sp, "HTMLSelectElement", "add", 1, { t, a, n ->
+    val before = jsArg(a, 1)
+    element(t).insert(domArg(a, 0, "add", "HTMLSelectElement"), before is DomNode ? before as DomNode : before is int ? options(element(t)).elementAtOrNull(before as int) as DomNode? : null)
+    jsUndefined
+  })
+  val op = domProto("HTMLOptionElement")
+  jsWebGetter(op, "value", { t, a, n -> domValue(element(t)) }, domSet { t, v -> element(t).setAttribute("value", jsToString(v)) })
+  jsWebGetter(op, "text", { t, a, n -> domOwnText(element(t)).split(domSpaces).filter { it != "" }.join(" ") }, domSet { t, v -> element(t).replaceAll(DomText(domProto("Text"), element(t).owner, jsToString(v))) })
+  jsWebGetter(op, "label", { t, a, n -> element(t).attribute("label") ?: jsGet(t, "text") }, domSet { t, v -> element(t).setAttribute("label", jsToString(v)) })
+  jsWebGetter(op, "selected", { t, a, n -> domIsSelected(element(t)) }, domSet { t, v -> choose(element(t), jsTruthy(v)) })
+  jsWebGetter(op, "index", { t, a, n ->
+    val list = selectOf(element(t))
+    list === null ? 0 : Math.max(0, options(list!!).indexOfFirst { it === t })
+  })
+  // new Image(w, h) and new Option(text, value, isDefault, isSelected).
+  fun maker(name : string, of : string, make : (List<any?>) -> DomElement) {
+    val f = jsWebConstructor(jsRealm, name, 0, domProto(of), { t, a, n ->
+      if (n === jsUndefined) { jsThrowType("Failed to construct '$name': Please use the 'new' operator.") }
+      make(a)
+    })
+    domProto(of).defineOwn("constructor", jsDataDesc(jsRealm.global.getProp(of, jsRealm.global), jsWritable | jsConfigurable))
+  }
+  maker("Image", "HTMLImageElement", { a ->
+    val e = domMakeElement(domPage(), "img")
+    if (a.size > 0 and a[0] !== jsUndefined) { e.setAttribute("width", "${jsToUint32(a[0])}") }
+    if (a.size > 1 and a[1] !== jsUndefined) { e.setAttribute("height", "${jsToUint32(a[1])}") }
+    e
+  })
+  maker("Option", "HTMLOptionElement", { a ->
+    val e = domMakeElement(domPage(), "option")
+    if (a.size > 0 and jsToString(a[0]) != "") { e.join(DomText(domProto("Text"), domPage(), jsToString(a[0]))) }
+    if (a.size > 1 and a[1] !== jsUndefined) { e.setAttribute("value", jsToString(a[1])) }
+    if (jsTruthy(jsArg(a, 2))) { e.setAttribute("selected", "") }
+    if (a.size > 3) { e.ticked = jsTruthy(a[3]) }
+    e
+  })
+  val fp = domProto("HTMLFormElement")
+  jsWebGetter(fp, "elements", { t, a, n ->
+    val e = element(t)
+    domLive(e.root(), { fieldsOf(e) })
+  })
+  jsWebGetter(fp, "length", { t, a, n -> fieldsOf(element(t)).size })
+  jsWebGetter(fp, "method", { t, a, n -> domLower(element(t).attribute("method") ?: "get") == "post" ? "post" : domLower(element(t).attribute("method") ?: "") == "dialog" ? "dialog" : "get" },
+              domSet { t, v -> element(t).setAttribute("method", jsToString(v)) })
+  domMethod(fp, "HTMLFormElement", "submit", 0, { t, a, n ->
+    domTell("submit") { domChanges.numbered(element(t)) }
+    jsUndefined
+  })
+  domMethod(fp, "HTMLFormElement", "requestSubmit", 0, { t, a, n ->
+    domSubmit(element(t), jsArg(a, 0) is DomElement ? a[0] as DomElement : null)
+    jsUndefined
+  })
+  domMethod(fp, "HTMLFormElement", "reset", 0, { t, a, n ->
+    domReset(element(t))
+    jsUndefined
+  })
+  for (of in ["HTMLFormElement", "HTMLInputElement", "HTMLSelectElement", "HTMLTextAreaElement", "HTMLButtonElement"]) {
+    for (name in ["checkValidity", "reportValidity"]) { domMethod(domProto(of), of, name, 0, { t, a, n -> true }) }
+    if (of != "HTMLFormElement") {
+      domMethod(domProto(of), of, "setCustomValidity", 1, { t, a, n -> jsUndefined })
+      jsWebGetter(domProto(of), "willValidate", { t, a, n -> !element(t).isDisabled() })
+    }
+  }
+  jsWebGetter(domProto("HTMLTemplateElement"), "content", { t, a, n -> domContent(element(t)) })
+  jsWebGetter(domProto("HTMLScriptElement"), "text", { t, a, n -> domOwnText(element(t)) }, domSet { t, v -> element(t).replaceAll(DomText(domProto("Text"), element(t).owner, jsToString(v))) })
+  jsWebGetter(domProto("HTMLScriptElement"), "async", { t, a, n -> element(t).attribute("async") !== null }, domSet { t, v ->
+    val had = element(t).find("async")
+    if (jsTruthy(v)) { element(t).setAttribute("async", "") } else if (had !== null) { element(t).removeAttribute(had!!) }
+  })
+  jsWebGetter(domProto("HTMLTitleElement"), "text", { t, a, n -> domOwnText(element(t)) }, domSet { t, v -> element(t).replaceAll(DomText(domProto("Text"), element(t).owner, jsToString(v))) })
+  jsWebGetter(domProto("HTMLAnchorElement"), "relList", { t, a, n ->
+    val e = element(t)
+    e.keep("relList") { DomTokens(domProto("DOMTokenList"), e, "rel") }
+  })
+  jsWebGetter(domProto("HTMLLinkElement"), "relList", { t, a, n ->
+    val e = element(t)
+    e.keep("relList") { DomTokens(domProto("DOMTokenList"), e, "rel") }
+  })
+  // A picture's own size and whether it is there are the view's to know.
+  val mp = domProto("HTMLImageElement")
+  jsWebGetter(mp, "complete", { t, a, n -> element(t).attribute("src") === null or domAsk("picture", element(t)) !== null })
+  for ((name, i) in [Pair("naturalWidth", 0), Pair("naturalHeight", 1)]) { jsWebGetter(mp, name, { t, a, n -> (domAsk("picture", element(t)) as List<any?>?)?.get(i) ?: 0 }) }
+  for ((name, i) in [Pair("width", 2), Pair("height", 3)]) {
+    jsWebGetter(mp, name, { t, a, n ->
+      val r = domRect(element(t))
+      r === null ? (element(t).attribute(name) ?: "").trim().toIntOrNull() ?: 0 : jsNum(Math.round(r!![i]).toFloat())
+    }, domSet { t, v -> element(t).setAttribute(name, "${jsToUint32(v)}") })
+  }
+  val dp = domProto("HTMLDialogElement")
+  for (name in ["show", "showModal"]) {
+    domMethod(dp, "HTMLDialogElement", name, 0, { t, a, n ->
+      element(t).setAttribute("open", "")
+      jsUndefined
+    })
+  }
+  domMethod(dp, "HTMLDialogElement", "close", 0, { t, a, n ->
+    val e = element(t)
+    if (e.find("open") !== null) {
+      e.removeAttribute(e.find("open")!!)
+      if (a.isNotEmpty()) { e.addOwn("returnValue", jsToString(a[0]), jsWritable | jsEnumerable | jsConfigurable) }
+      EventLoop.post { jsDispatch(e, jsNewEvent("close")) }
+    }
+    jsUndefined
+  })
+}
+
+private fun tables() {
+  fun rowsIn(e : DomElement) : List<DomElement> => e.kids().filter { it is DomElement and (it as DomElement).isHtml and (it as DomElement).local == "tr" }.map { it as DomElement }.toList()
+  fun partsOf(e : DomElement, name : string) : List<DomElement> => e.kids().filter { it is DomElement and (it as DomElement).isHtml and (it as DomElement).local == name }.map { it as DomElement }.toList()
+  // As HTML counts them: the head's, the bodies' and the foot's.
+  fun allRows(e : DomElement) : List<DomElement> => partsOf(e, "thead").flatMap { rowsIn(it) } +
+    e.kids().flatMap { it is DomElement and (it as DomElement).local == "tr" ? [it as DomElement] : it is DomElement and (it as DomElement).local == "tbody" ? rowsIn(it as DomElement) : [] } +
+    partsOf(e, "tfoot").flatMap { rowsIn(it) }
+  fun cellsOf(e : DomElement) : List<DomElement> => e.kids().filter { it is DomElement and (it as DomElement).local in ["td", "th"] }.map { it as DomElement }.toList()
+  fun index(v : any?, size : int, most : int) : int {
+    val i = v === jsUndefined ? -1 : jsToInt32(v)
+    if (i < -1 or i > most) { jsThrowDom("The index provided ($i) is outside the range [-1, $size].", "IndexSizeError") }
+    return i
+  }
+  val tp = domProto("HTMLTableElement")
+  jsWebGetter(tp, "rows", { t, a, n ->
+    val e = element(t)
+    e.keep("rows") { domLive(e, { allRows(e) }) }
+  })
+  jsWebGetter(tp, "tBodies", { t, a, n ->
+    val e = element(t)
+    e.keep("tBodies") { domLive(e, { partsOf(e, "tbody") }) }
+  })
+  for ((member, name) in {"tHead": "thead", "tFoot": "tfoot", "caption": "caption"}) {
+    fun place(e : DomElement, v : DomElement) =>
+      e.insert(v, name == "caption" ? e.first : name == "tfoot" ? null : e.kids().firstOrNull { it is DomElement and !((it as DomElement).local in ["caption", "colgroup"]) })
+    jsWebGetter(tp, member, { t, a, n -> partsOf(element(t), name).firstOrNull() }, domSet { t, v ->
+      for (old in partsOf(element(t), name).take(1)) { element(t).remove(old) }
+      if (v is DomElement) { place(element(t), v as DomElement) }
+    })
+    val title = name == "caption" ? "Caption" : "THead".take(1) + (name == "thead" ? "Head" : "Foot")
+    domMethod(tp, "HTMLTableElement", "create" + title, 0, { t, a, n ->
+      val had = partsOf(element(t), name).firstOrNull()
+      if (had !== null) { return@domMethod had }
+      val made = domMakeElement(element(t).owner!!, name)
+      place(element(t), made)
+      made
+    })
+    domMethod(tp, "HTMLTableElement", "delete" + title, 0, { t, a, n ->
+      for (old in partsOf(element(t), name).take(1)) { element(t).remove(old) }
+      jsUndefined
+    })
+  }
+  domMethod(tp, "HTMLTableElement", "createTBody", 0, { t, a, n ->
+    val made = domMakeElement(element(t).owner!!, "tbody")
+    element(t).insert(made, partsOf(element(t), "tbody").lastOrNull()?.next)
+    made
+  })
+  domMethod(tp, "HTMLTableElement", "insertRow", 0, { t, a, n ->
+    val e = element(t)
+    val all = allRows(e)
+    val i = index(jsArg(a, 0), all.size, all.size)
+    val made = domMakeElement(e.owner!!, "tr")
+    if (all.isEmpty()) {
+      var body = partsOf(e, "tbody").lastOrNull()
+      if (body === null) {
+        body = domMakeElement(e.owner!!, "tbody")
+        e.insert(body!!, null)
+      }
+      body!!.insert(made, null)
+    } else if (i < 0 or i == all.size) { all.last().parent!!.insert(made, null) } else { all[i].parent!!.insert(made, all[i]) }
+    made
+  })
+  domMethod(tp, "HTMLTableElement", "deleteRow", 1, { t, a, n ->
+    val all = allRows(element(t))
+    val i = index(a[0], all.size - 1, all.size - 1)
+    if (all.isNotEmpty()) {
+      val row = i < 0 ? all.last() : all[i]
+      row.parent!!.remove(row)
+    }
+    jsUndefined
+  })
+  val bp = domProto("HTMLTableSectionElement")
+  jsWebGetter(bp, "rows", { t, a, n ->
+    val e = element(t)
+    e.keep("rows") { domLive(e, { rowsIn(e) }) }
+  })
+  val rp = domProto("HTMLTableRowElement")
+  jsWebGetter(rp, "cells", { t, a, n ->
+    val e = element(t)
+    e.keep("cells") { domLive(e, { cellsOf(e) }) }
+  })
+  for ((p, make, drop, name, of) in [["Section", "insertRow", "deleteRow", "tr", rowsIn], ["Row", "insertCell", "deleteCell", "td", cellsOf]]) {
+    val all = of as (DomElement) -> List<DomElement>
+    val proto = domProto("HTMLTable${p}Element")
+    domMethod(proto, "HTMLTable${p}Element", make as string, 0, { t, a, n ->
+      val e = element(t)
+      val now = all(e)
+      val i = index(jsArg(a, 0), now.size, now.size)
+      val made = domMakeElement(e.owner!!, name as string)
+      e.insert(made, i < 0 or i == now.size ? null : now[i])
+      made
+    })
+    domMethod(proto, "HTMLTable${p}Element", drop as string, 1, { t, a, n ->
+      val now = all(element(t))
+      val i = index(a[0], now.size - 1, now.size - 1)
+      if (now.isNotEmpty()) { element(t).remove(i < 0 ? now.last() : now[i]) }
+      jsUndefined
+    })
+  }
+  fun tableOf(e : DomElement) : DomElement? {
+    var p = e.parentElement()
+    while (p !== null and !(p!!.isHtml and p!!.local == "table")) { p = p!!.parentElement() }
+    return p
+  }
+  jsWebGetter(rp, "rowIndex", { t, a, n ->
+    val table = tableOf(element(t))
+    table === null ? -1 : allRows(table!!).indexOfFirst { it === t }
+  })
+  jsWebGetter(rp, "sectionRowIndex", { t, a, n -> element(t).parentElement() === null ? -1 : rowsIn(element(t).parentElement()!!).indexOfFirst { it === t } })
+  jsWebGetter(domProto("HTMLTableCellElement"), "cellIndex", { t, a, n -> element(t).parentElement()?.local == "tr" ? cellsOf(element(t).parentElement()!!).indexOfFirst { it === t } : -1 })
+}
+
+// ---- Where they are ----
+
+// What the view answers of an element, told first of what has changed: null where it has none, or does not know.
+fun domAsk(kind : string, of : DomElement?, more : any? = null) : any? {
+  if (of !== null and of!!.root() !== domChanges.of) { return null }
+  return jsPageAsk(kind, [domChanges.take(), of === null ? 0 : domChanges.numbered(of!!), more])
+}
+// Its rectangle in the window: left, top, width and height.
+fun domRect(e : DomElement) : view List<float>? => domAsk("rect", e) as List<float>?
+fun domMakeRect(r : view List<float>?) : JsObject {
+  val v = r ?: [0.0, 0.0, 0.0, 0.0]
+  val o = JsObject(domProto("DOMRect"))
+  for ((k, x) in {"x": v[0], "y": v[1], "width": v[2], "height": v[3]}) { o.addOwn(k, jsNum(x), jsWritable | jsEnumerable | jsConfigurable) }
+  return o
+}
+
+private fun places(base : JsObject, p : JsObject) {
+  val rp = JsObject(jsRealm.objectProto)
+  domProtos["DOMRect"] = rp
+  jsWebConstructor(jsRealm, "DOMRect", 0, rp, { t, a, n -> domMakeRect((0 .. 3).map { i -> i < a.size ? jsToFloat(jsToNumber(a[i])) : 0.0 }.toList()) })
+  rp.defineOwn(jsSymToStringTag, jsDataDesc("DOMRect", jsConfigurable))
+  fun side(name : string, at : string, size : string, isEnd : bool) {
+    jsWebGetter(rp, name, { t, a, n ->
+      val (from, long) = [jsToFloat(jsToNumber(jsGet(t, at))), jsToFloat(jsToNumber(jsGet(t, size)))]
+      jsNum(isEnd ? Math.max(from, from + long) : Math.min(from, from + long))
+    })
+  }
+  side("left", "x", "width", false)
+  side("right", "x", "width", true)
+  side("top", "y", "height", false)
+  side("bottom", "y", "height", true)
+  jsWebMethod(rp, "toJSON", 0, { t, a, n ->
+    val o = jsNewObject()
+    for (k in ["x", "y", "width", "height", "top", "right", "bottom", "left"]) { o.addOwn(k, jsGet(t, k), jsWritable | jsEnumerable | jsConfigurable) }
+    o
+  })
+  domMethod(base, "Element", "getBoundingClientRect", 0, { t, a, n -> domMakeRect(domRect(element(t))) })
+  // One for each line a run of words is on.
+  domMethod(base, "Element", "getClientRects", 0, { t, a, n -> jsNewArray(((domAsk("rects", element(t)) ?: []) as List<any?>).map { domMakeRect(it as List<float>) as any? }.toList()) })
+  // [offsetLeft, offsetTop, offsetWidth, offsetHeight, offsetParent, clientLeft, clientTop, clientWidth, clientHeight,
+  // scrollLeft, scrollTop, scrollWidth, scrollHeight]
+  fun box(t : any?, i : int) : any? {
+    val all = domAsk("box", element(t)) as List<any?>?
+    return all === null ? 0 : all!![i]
+  }
+  for ((name, i) in {"offsetLeft": 0, "offsetTop": 1, "offsetWidth": 2, "offsetHeight": 3}) { jsWebGetter(p, name, { t, a, n -> jsNum(Math.round(jsToFloat(box(t, i))).toFloat()) }) }
+  jsWebGetter(p, "offsetParent", { t, a, n ->
+    val v = box(t, 4)
+    v === null or v == 0 ? null : domChanges.node(v as int)
+  })
+  for ((name, i) in {"clientLeft": 5, "clientTop": 6, "clientWidth": 7, "clientHeight": 8, "scrollWidth": 11, "scrollHeight": 12}) {
+    jsWebGetter(base, name, { t, a, n -> jsNum(Math.round(jsToFloat(box(t, i))).toFloat()) })
+  }
+  for ((name, i) in {"scrollLeft": 9, "scrollTop": 10}) {
+    jsWebGetter(base, name, { t, a, n -> jsNum(jsToFloat(box(t, i))) }, domSet { t, v ->
+      val to = jsToFloat(jsToNumber(v))
+      domAsk("scroll", element(t), i == 9 ? [to.isFinite() ? to : 0.0, null, false] : [null, to.isFinite() ? to : 0.0, false])
+    })
+  }
+  for (name in ["scroll", "scrollTo", "scrollBy"]) {
+    domMethod(base, "Element", name, 0, { t, a, n ->
+      domAsk("scroll", element(t), domScrollArgs(a, name == "scrollBy"))
+      jsUndefined
+    })
+    jsWebMethod(jsRealm.global.proto!!, name, 0, { t, a, n ->
+      domAsk("scroll", null, domScrollArgs(a, name == "scrollBy"))
+      jsUndefined
+    })
+  }
+  for ((name, i) in {"scrollX": 0, "scrollY": 1, "pageXOffset": 0, "pageYOffset": 1}) {
+    jsWebGetter(jsRealm.global.proto!!, name, { t, a, n -> jsNum((domAsk("scrolled", null) as List<float>?)?.get(i) ?: 0.0) })
+  }
+  domMethod(base, "Element", "scrollIntoView", 0, { t, a, n ->
+    val how = jsArg(a, 0)
+    val block = how is JsObject ? jsGet(how, "block") : how === jsUndefined or jsTruthy(how) ? "start" : "end"
+    domAsk("show", element(t), block === jsUndefined ? "start" : jsToString(block))
+    jsUndefined
+  })
+  for (name in ["elementFromPoint", "elementsFromPoint"]) {
+    domMethod(domProto("Document"), "Document", name, 2, { t, a, n ->
+      val at = domAsk("at", null, [jsToFloat(jsToNumber(a[0])), jsToFloat(jsToNumber(a[1]))])
+      var e = at === null ? null : domChanges.node(at as int) as DomElement?
+      if (name == "elementFromPoint") { return@domMethod e }
+      val out : List<any?> = []
+      while (e !== null) {
+        out.add(e)
+        e = e!!.parentElement()
+      }
+      jsNewArray(out)
+    })
+  }
+  jsWebMethod(jsRealm.global.proto!!, "getComputedStyle", 1, { t, a, n ->
+    if (!(jsArg(a, 0) is DomElement)) { jsThrowType("Failed to execute 'getComputedStyle' on 'Window': parameter 1 is not of type 'Element'.") }
+    val e = a[0] as DomElement
+    val pseudo = jsArg(a, 1) === jsUndefined or a[1] === null ? null : jsToString(a[1]).replace(":", "")
+    DomStyle(domProto("CSSStyleDeclaration"), null, {
+      val out : Map<string, string> = {:}
+      val all = domAsk("style", e, pseudo == "" ? null : pseudo) as List<any?>?
+      if (all === null) { return@DomStyle out }
+      for (i in 0 ..< all!!.size / 2) {
+        val (name, value) = [all!![2 * i] as string, all!![2 * i + 1] as string]
+        out[name] = name == "color" or name.endsWith("-color") ? domColor(value) : value
+      }
+      // What scripts ask for though no rule says it.
+      if (!("display" in out.keys)) { out["display"] = domShownAs(e) }
+      for ((name, value) in usual) { if (!(name in out.keys)) { out[name] = value } }
+      out
+    })
+  })
+}
+private val usual = {"position": "static", "visibility": "visible", "opacity": "1", "color": "rgb(0, 0, 0)", "background-color": "rgba(0, 0, 0, 0)", "float": "none", "z-index": "auto"}
+// A colour as a computed style has it: rgb(1, 2, 3), or rgba(1, 2, 3, 0.5) where it can be seen through.
+private fun domColor(text : string) : string {
+  val c = CssColors.color(text)
+  if (c == null) { return domLower(text.trim()) == "transparent" ? "rgba(0, 0, 0, 0)" : text }
+  val alpha = Math.round(c!!.alpha / 255.0 * 1000.0) / 1000.0
+  return c!!.alpha == 255 ? "rgb(${c!!.red}, ${c!!.green}, ${c!!.blue})" : "rgba(${c!!.red}, ${c!!.green}, ${c!!.blue}, ${jsToString(jsNum(alpha))})"
+}
+// How a browser shows an element of which no rule says it.
+private fun domShownAs(e : DomElement) : string {
+  if (!e.isHtml) { return "inline" }
+  if (e.attribute("hidden") !== null) { return "none" }
+  for ((how, tags) in shownAs) { if (e.local in tags) { return how } }
+  return "inline"
+}
+private val shownAs = {
+  "block": setOf("html", "body", "address", "article", "aside", "blockquote", "center", "dd", "details", "dialog", "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form", "h1",
+                 "h2", "h3", "h4", "h5", "h6", "header", "hr", "legend", "main", "menu", "nav", "ol", "p", "pre", "section", "summary", "ul"),
+  "none": setOf("head", "link", "meta", "script", "style", "template", "title", "noscript", "area", "base", "datalist", "param"),
+  "inline-block": setOf("button", "input", "meter", "progress", "select", "textarea"),
+  "list-item": setOf("li"), "table": setOf("table"), "table-row": setOf("tr"), "table-cell": setOf("td", "th"), "table-row-group": setOf("tbody"), "table-header-group": setOf("thead"),
+  "table-footer-group": setOf("tfoot"), "table-caption": setOf("caption")
+}
+// scrollTo(x, y) and scrollTo({ left, top }): [x, y, whether they are added].
+fun domScrollArgs(a : List<any?>, isMore : bool) : List<any?> {
+  fun number(v : any?) : float? {
+    if (v === jsUndefined) { return null }
+    val f = jsToFloat(jsToNumber(v))
+    return f.isFinite() ? f : 0.0
+  }
+  if (jsArg(a, 0) is JsObject) { return [number(jsGet(a[0], "left")), number(jsGet(a[0], "top")), isMore] }
+  if (a.size == 1) { jsThrowType("Failed to execute 'scroll': The provided value is not of type 'ScrollToOptions'.") }
+  return [number(jsArg(a, 0)), number(jsArg(a, 1)), isMore]
+}

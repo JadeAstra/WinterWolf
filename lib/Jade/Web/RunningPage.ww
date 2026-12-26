@@ -1,0 +1,364 @@
+// A page whose scripts run, apart from what shows it. The page's document is in a safe VM of its own (Document/); here is
+// the tree a view draws (PageTree), and what goes between the two. The window never waits for a script: every call into
+// the page is made on a thread beside it, one after another, and what a script asks is answered on the window's thread.
+//
+//   val page = RunningPage(html, stage)       // the stage: what shows it (a WebView, or a view of a program's own)
+//   page.start()
+//   page.event(link, "PointerEvent", "click", {"clientX": 3}) { goesOn -> if (goesOn) { follow(link) } }
+//   page.stop()
+
+import Jade.*
+import Jade.Web.PageNetwork.*
+import Jade.Web.PageTree.*
+import Lykos.Page.*
+import Web.*
+
+// What shows a page that runs. All of it is called on the window's thread.
+interface PageStage {
+  // The page's tree is no longer as it was shown: each node once, and how it changed.
+  fun changed(nodes : List<Pair<HtmlNode, HtmlChange>>)
+  // A question of a script's, answered at once, of an element or (null) of the window: "rect", "rects", "box", "inside",
+  // "scroll", "scrolled", "show", "at", "style", "text" and "picture" (Document/Members.ww says what each is answered with).
+  fun answer(kind : string, of : HtmlElement?, more : any?) : any?
+  // A script asked for a frame (requestAnimationFrame): RunningPage.frame() is to be called before the next is drawn.
+  fun frameWanted() {}
+  // What a script put in a field, the element it gave the focus to (null: none), and a form it submitted.
+  fun field(of : HtmlElement, value : string?, ticked : bool?, start : int, end : int) {}
+  fun focus(on : HtmlElement?) {}
+  fun submit(form : HtmlElement) {}
+  // A link to be followed, that no listener stopped; and a place in the page, by its id ("" its top), gone to.
+  fun follow(link : HtmlElement) {}
+  fun go(to : string) {}
+}
+
+// What a page's scripts reach of the program, for it to override: none of it opens or loads anything by itself. An address
+// of the page's own files is given as it stands beside the page ("other.html#part"), any other whole.
+class PageProgram {
+  fun output(line : string) {}
+  fun error(text : string) { output(text) }
+  // Each line of its scripts' consoles, and each error none of them caught, with the <script> it is of where one can be
+  // told; unless this is overridden, the text alone goes to `output` or `error`.
+  fun said(message : PageMessage, script : HtmlElement?) { if (message.isUncaught) { error(message.text) } else { output(message.text) } }
+  // What a module script (<script type="module">) of these words can import.
+  fun imports(words : string) : PageImports => PageImports()
+  // Where a script goes (location.href = ...), and where it would open a window.
+  fun navigate(url : string) {}
+  fun open(url : string, target : string) {}
+  // The page's own address changed where it is: its fragment ("part", "" for none).
+  fun moved(fragment : string) {}
+  fun history(delta : int) {}
+  fun alert(message : string) {}
+  fun confirm(message : string) : bool => false
+  fun prompt(message : string, value : string) : string? => null
+  fun print() {}
+  fun close() {}
+  // Whether a media query holds: null to have it worked out by the window's width and `dark`.
+  fun matches(media : string) : bool? => null
+}
+
+// Of a module script: files by their names ("geo.mjs": what they say), and modules of the program's own functions and
+// objects. Both are for that one script, run anew for the next that is given them.
+class PageImports(val sources : view Map<string, string> = {:}, val modules : view Map<string, any?> = {:})
+
+class RunningPage {
+  val stage : PageStage
+  val program : PageProgram
+  val network : PageNetwork
+  // Its address, on its network's own host.
+  val url : string
+  val tree : PageTree
+  // How long one call into the page may take, and what it may hold; then it is ended, and the program told.
+  val limits : Limits
+  var view : PageView
+    private set
+  var dark : bool
+    private set
+  private var page : Page? = null
+  // The calls to be made, in order, and whether some are being made.
+  private val waiting : List<PageCall> = []
+  private var isBusy = false
+  private var isEnded = false
+  // What the last event's listeners said: whether what the view does by itself is to be done.
+  private var goesOn = true
+  private val kept : Map<string, string>
+  private val given : view Map<string, any?>
+  // Its scripts as they have come to run, and the one whose words are being run.
+  private val ran : List<PageScript> = []
+  private var running : PageScript? = null
+
+  // `file` is the page's own name in its folder, whose files `network` gives; `kept` its localStorage, from the last time.
+  // `given` is what its scripts may call of the program's, by name (Lykos.Page's Page).
+  fun init(html : string, stage : PageStage, program : PageProgram = PageProgram(), network : PageNetwork = PageNetwork(), file : string = "index.html",
+           view : PageView = PageView(), dark : bool = false, limits : Limits = Limits(time = 10.seconds, memory = 512 * 1024 * 1024), kept : Map<string, string> = {:}, given : view Map<string, any?> = {:}) {
+    this.given = given
+    this.stage = stage
+    this.program = program
+    this.network = network
+    this.view = view
+    this.dark = dark
+    this.limits = limits
+    this.kept = kept
+    url = PageNetwork.urlOf(file)
+    tree = PageTree(html)
+  }
+
+  // The page made, and its scripts run in their order; then DOMContentLoaded and load, and then `ready`.
+  fun start(ready : () -> unit = { }) {
+    val told = tree.told()
+    val scripts = scriptsOf()
+    val host = Reach(this)
+    val (at, size, most) = Triple(url, view, limits)
+    val own = given
+    waiting.add(0, PageCall("start", { none ->
+      val made = Page(at, host = host, limits = most, view = size, dom = {"dom.ww": "import Jade.Web.Document.*\nfun install() { domInstall() }"}, given = own)
+      page = made
+      made.send("page", told)
+    }, { if (page == null) { stop() } }))
+    for (s in scripts) { call({ p -> runScript(p, s) }) }
+    call({ p -> p.send("loaded") }, null, ready)
+  }
+
+  // ---- What the view tells it ----
+
+  // Something happened to `on` (null: the document): an event of the class `of`, which goes down to it and up again.
+  // `then` is told whether no listener said preventDefault().
+  fun event(on : HtmlNode?, of : string, type : string, more : Map<string, any?> = {:}, bubbles : bool = true, cancelable : bool = true, then : (bool) -> unit = { }) {
+    val data : List<any?> = [on == null ? 0 : tree.number(on!!), of, type, bubbles, cancelable, more]
+    call({ p -> p.send("event", data) }, type == "mousemove" or type == "pointermove" or type == "scroll" ? type : null) {
+      val yes = goesOn
+      goesOn = true
+      then(yes)
+    }
+  }
+  fun field(of : HtmlElement, value : string?, ticked : bool?, start : int, end : int) {
+    val data : List<any?> = [tree.number(of), value, ticked, start, end]
+    call({ p -> p.send("field", data) })
+  }
+  fun focus(on : HtmlElement?) {
+    val n = on == null ? 0 : tree.number(on!!)
+    call({ p -> p.send("focus", n) })
+  }
+  // What the pointer is over and holds pressed, and the id that :target is for.
+  fun state(hovered : HtmlElement?, pressed : HtmlElement?, target : string) {
+    val data : List<any?> = [hovered == null ? 0 : tree.number(hovered!!), pressed == null ? 0 : tree.number(pressed!!), target]
+    call({ p -> p.send("state", data) }, "state")
+  }
+  // Before a frame is drawn, where frameWanted was told; and once one was, for the scripts that watch what is in sight.
+  fun frame() { call({ p -> p.frame() }, "frame") }
+  fun drawn() { call({ p -> p.send("watch") }, "watch") }
+  fun resize(to : PageView) {
+    if (to == view) { return }
+    view = to
+    call({ p -> p.resize(to) }, "resize")
+  }
+  fun darkness(isDark : bool) {
+    if (isDark == dark) { return }
+    dark = isDark
+    call({ p -> p.mediaChanged() }, "dark")
+  }
+  // JavaScript run in the page as a script of its own named `name`: a console's line.
+  fun run(js : string, name : string = "console", then : () -> unit = { }) { call({ p -> p.run(js, name) }, null, then) }
+
+  // It ends at once, whatever its scripts are doing.
+  fun stop() {
+    if (isEnded) { return }
+    isEnded = true
+    waiting.clear()
+    val p = page
+    page = null
+    if (p != null) { thread(daemon = true) { p!!.end() } }
+  }
+  val isStopped : bool
+    get() => isEnded
+  // Whether there is nothing left to do of what was asked.
+  val isIdle : bool
+    get() => !isBusy and waiting.isEmpty()
+
+  // ---- One call after another ----
+
+  // `does` made on the thread beside the window's, after those before it; then `after` on the window's. One of the same
+  // `kind` that still waits is made once, as the later says; but for what the pointer did (`moves`), only where nothing else
+  // has happened since: a press is told where the pointer was and what it was over at the time.
+  private fun call(does : (Page) -> unit throws Exception, kind : string? = null, after : () -> unit = { }) {
+    if (isEnded) { return }
+    val made : (Page?) -> unit throws Exception = { p -> does(p!!) }
+    var same : PageCall? = null
+    if (kind != null) {
+      for (i in waiting.size - 1 downTo 0) {
+        val one = waiting[i]
+        if (one.kind == kind) {
+          same = one
+          break
+        }
+        if (one.kind == null and kind!! in moves) { break }
+      }
+    }
+    if (same != null) {
+      same!!.does = made
+      same!!.after = after
+      return
+    }
+    waiting.add(PageCall(kind, made, after))
+    next()
+  }
+  private fun next() {
+    // (Before it is started, what is asked waits for that.)
+    if (isBusy or isEnded or waiting.isEmpty() or (page == null and waiting[0].kind != "start")) { return }
+    isBusy = true
+    val one = waiting.removeAt(0)
+    val p = page
+    val does = one.does
+    thread(daemon = true) {
+      var wrong : string? = null
+      try { does(p) } catch (e : Exception) { wrong = e.message ?: "$e" }
+      wrong
+    }.then { wrong ->
+      isBusy = false
+      if (isEnded) { return@then }
+      if (wrong != null) { said(PageMessage("uncaught", wrong!!, url, 0)) }
+      one.after()
+      next()
+    }
+  }
+
+  // ---- Its scripts ----
+
+  // The page's <script>s, in the order they run: those that wait for the page (defer, and every module) after the others.
+  private fun scriptsOf() : List<PageScript> {
+    val now : List<PageScript> = []
+    val later : List<PageScript> = []
+    for (e in tree.page.elements("script")) {
+      val type = (e.attributes["type"] ?: "").trim().lower()
+      val isModule = type == "module"
+      if (!isModule and !(type in scriptTypes)) { continue }
+      val src = e.attributes["src"]
+      val words = src == null ? e.children.filter { it is HtmlText }.map { (it as HtmlText).text }.join("") : ""
+      val s = PageScript(e, tree.number(e), src, words, src == null ? tree.line(e) : 1, isModule ? program.imports(words) : null)
+      (isModule or src != null and "defer" in e.attributes.keys ? later : now).add(s)
+    }
+    return now + later
+  }
+  // One run, on the thread beside the window's.
+  private fun runScript(p : Page, s : PageScript) {
+    ran.add(s)
+    running = s
+    try { runNow(p, s) } finally { running = null }
+  }
+  private fun runNow(p : Page, s : PageScript) {
+    var words = s.words
+    var name = url
+    if (s.src != null) {
+      name = addressOf(s.src!!)
+      val got = network.bytes(name)
+      if (got == null) {
+        p.host.said(PageMessage("uncaught", "$name could not be loaded", name, 0))
+        p.send("ran", [s.number, false])
+        return
+      }
+      words = got!!.decodeToString().removePrefix("\u{FEFF}")
+    }
+    p.send("script", s.number)
+    val from = s.imports
+    if (from == null) { p.run(words, name, s.line) } else { p.runModule(words, name, s.line, from!!.sources, from!!.modules) }
+    p.send("script", 0)
+    if (s.src != null) { p.send("ran", [s.number, true]) }
+  }
+  // Told of the script it is of: the one whose words those are at that place, and of several there, or of none, the one that
+  // is being run.
+  internal fun said(message : PageMessage) {
+    val now = running
+    val there = ran.filter { s ->
+      s.src != null ? addressOf(s.src!!) == message.url : message.url == url and message.line >= s.line and message.line <= s.line + s.words.count { it == '\n' } }
+    val of = now != null and (there.isEmpty() or there.any { it === now!! }) ? now : there.lastOrNull()
+    program.said(message, of?.element)
+  }
+  // An address as it is written in the page, whole; as it stands where it is none.
+  fun addressOf(reference : string) : string {
+    try { return Url.parse(url).resolve(reference).toString() } catch (e : IllegalArgumentException) { return reference }
+  }
+  // One of its own files' as it stands beside the page, any other whole.
+  internal fun shown(address : string) : string {
+    val file = PageNetwork.nameOf(address)
+    if (file == null) { return address }
+    val u = Url.parse(address)
+    val same = u.withFragment(null).toString() == url
+    return (same ? "" : file!!) + (u.query == null ? "" : "?" + u.query!!) + (u.fragment == null ? "" : "#" + u.fragment!!)
+  }
+
+  // ---- What its scripts tell and ask, on the window's thread ----
+
+  internal fun received(kind : string, data : any?) {
+    if (isEnded) { return }
+    if (kind == "done") {
+      goesOn = (data as List<any?>)[1] == true
+    } else if (kind == "changed") { took(data as List<any?>)
+    } else if (kind == "frame") { stage.frameWanted()
+    } else if (kind == "arrived") {
+      val e = tree.element((data as List<any?>)[0] as int)
+      val src = e == null ? null : e!!.attributes["src"]
+      if (src != null) {
+        val s = PageScript(e!!, tree.number(e!!), src, "", 1, null)
+        call({ p -> runScript(p, s) })
+      }
+    } else if (kind == "field") {
+      val (number, value, ticked, start, end) = data as List<any?>
+      val e = tree.element(number as int)
+      if (e != null) { stage.field(e!!, value as string?, ticked as bool?, start as int, end as int) }
+    } else if (kind == "focus") { stage.focus(tree.element(data as int))
+    } else if (kind == "follow") {
+      val e = tree.element(data as int)
+      if (e != null) { stage.follow(e!!) }
+    } else if (kind == "submit") {
+      val e = tree.element(data as int)
+      if (e != null) { stage.submit(e!!) }
+    }
+  }
+  private fun took(changes : view List<any?>) {
+    if (changes.isEmpty()) { return }
+    val nodes = tree.take(changes)
+    if (nodes.isNotEmpty()) { stage.changed(nodes) }
+  }
+  internal fun asked(kind : string, data : any?) : any? {
+    if (isEnded) { return null }
+    val (changes, number, more) = data as List<any?>
+    took(changes as List<any?>)
+    return stage.answer(kind, tree.element(number as int), more)
+  }
+  internal fun moved(fragment : string) {
+    stage.go(fragment)
+    program.moved(fragment)
+  }
+  internal fun holds(media : string) : bool => program.matches(media) ?: Css.holds(media, dark, view.width)
+  internal fun stored() : Map<string, string> => kept.toMap()
+  internal fun store(items : view Map<string, string>) {
+    kept.clear()
+    for ((k, v) in items) { kept[k] = v }
+  }
+}
+
+private val scriptTypes = setOf("", "text/javascript", "application/javascript", "application/ecmascript", "text/ecmascript")
+// `imports` is what a module has; null for one that is none.
+private class PageScript(val element : HtmlElement, val number : int, val src : string?, val words : string, val line : int, val imports : PageImports?)
+// What the pointer did, of which only the last is told where nothing came between.
+private val moves = setOf("state", "mousemove", "pointermove", "scroll")
+private class PageCall(val kind : string?, var does : (Page?) -> unit throws Exception, var after : () -> unit)
+
+// What the page's VM reaches: its network, and what its program lets it.
+private class Reach(private val of : RunningPage) : PageHost {
+  override fun fetch(request : PageRequest) : PageResponse throws IOException => of.network.fetch(request)
+  override fun navigate(url : string, replace : bool) { of.program.navigate(of.shown(url)) }
+  override fun moved(url : string) { of.moved(url.contains("#") ? UrlEncoding.decode(url.substringAfter("#")) : "") }
+  override fun history(delta : int) { of.program.history(delta) }
+  override fun alert(message : string) { of.program.alert(message) }
+  override fun confirm(message : string) : bool => of.program.confirm(message)
+  override fun prompt(message : string, value : string) : string? => of.program.prompt(message, value)
+  override fun print() { of.program.print() }
+  override fun open(url : string, target : string) { of.program.open(of.shown(url), target) }
+  override fun close() { of.program.close() }
+  override fun matches(media : string) : bool => of.holds(media)
+  override fun stored(origin : string) : Map<string, string> => of.stored()
+  override fun store(origin : string, items : view Map<string, string>) { of.store(items) }
+  override fun received(kind : string, data : any?) { of.received(kind, data) }
+  override fun asked(kind : string, data : any?) : any? => of.asked(kind, data)
+  override fun said(message : PageMessage) { of.said(message) }
+}

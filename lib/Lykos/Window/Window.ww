@@ -25,6 +25,13 @@ fun jsPageSend(kind : string, data : any?) {
   if (f !== null) { (f as (string, any?) -> unit)(kind, data) }
 }
 
+// The page's own code's question to the host, answered at once: where something is in the view, say. Null
+// where the host has no answer.
+fun jsPageAsk(kind : string, data : any?) : any? {
+  val f = jsHostFn("ask")
+  return f === null ? null : (f as (string, any?) -> any?)(kind, data)
+}
+
 var jsPageReceiver : ((string, any?) -> unit)? = null
 
 fun jsPageReceived(kind : string, data : any?) {
@@ -50,10 +57,43 @@ fun jsPageResolve(v : any?, what : string) : JsUrlRecord {
   return u!!
 }
 
+// Another place of the page itself is gone to where it is; for anything else the host is asked.
 fun jsPageNavigate(u : JsUrlRecord, replace : bool) {
+  if (u.fragment !== null and u.href(true) == jsPageUrl.href(true)) {
+    jsPageToPlace(u, replace or u.fragment == jsPageUrl.fragment)
+  } else {
+    jsPageLeave(u, replace)
+  }
+}
+fun jsPageLeave(u : JsUrlRecord, replace : bool) {
   val f = jsHostFn("navigate")
   if (f !== null) { (f as (string, bool) -> unit)(u.href(), replace) }
 }
+
+// A new entry of the page's history, or one in place of this one, then a hashchange event.
+fun jsPageToPlace(u : JsUrlRecord, replace : bool) {
+  val history = jsPageHistory!!
+  val old = jsPageUrl.href()
+  if (replace) {
+    history.entries[history.index] = JsHistoryEntry(u, null)
+  } else {
+    while (history.entries.size > history.index + 1) { history.entries.removeAt(history.entries.size - 1) }
+    history.entries.add(JsHistoryEntry(u, null))
+    history.index += 1
+  }
+  val isOther = u.fragment != jsPageUrl.fragment
+  jsPageMoved(u)
+  val now = u.href()
+  if (!isOther) { return }
+  EventLoop.post {
+    try {
+      jsFireHashChange(old, now)
+    } catch (x : Throwable) {
+      jsPageReportError(jsCaught(x))
+    }
+  }
+}
+var jsPageHistory : JsHistory? = null
 
 // The page's URL changed where it is (a fragment, history.pushState): the host told.
 fun jsPageMoved(u : JsUrlRecord) {
@@ -78,14 +118,52 @@ fun jsPageErrorText(v : any?) : string {
   }
 }
 
-fun jsPageHostError(text : string) {
-  val f = jsHostFn("error")
-  if (f !== null) { (f as (string) -> unit)(text) } else { printError(text) }
+fun jsPageHostSaid(level : string, text : string, place : view List<any?>) {
+  val f = jsHostFn("said")
+  if (f !== null) { (f as (string, string, string, int) -> unit)(level, jsOutputText(text), place[0] as string, place[1] as int) } else { printError(text) }
 }
 
-// Where an error was thrown, from its stack's first place: [file, line].
-fun jsPageErrorPlace(v : any?) : List<any?> {
-  if (!(v is JsErrorObject)) { return ["", 0] }
+// The page's console: each line told with where in the page's scripts it was said.
+fun jsPageConsole(r : JsRealm) {
+  val c = r.global.getProp("console", r.global) as JsObject
+  for level in ["log", "info", "debug", "warn", "error", "trace"] {
+    jsMethod(c, level, 0, { t : any?, a : List<any?>, n : any? ->
+      jsPageHostSaid(level, jsFormatLog(a), jsPageErrorPlace(jsMakeError(jsRealm.errorProto, "")))
+      jsUndefined
+    })
+  }
+}
+
+// "IllegalArgumentException: no such cell", as an exception of the program's arrives, without its class.
+private fun jsProgramSaid(text : string) : string => Regex("^(?:[A-Z]\\w*Exception: )+").replace(text, "")
+
+// What the program lets the page's scripts call (Page's `given`): "book.price" the function price of an object, book.
+fun jsPageGiven(given : view Map<string, any?>) {
+  for (name, what) in given {
+    var on : JsObject = jsRealm.global
+    val parts = name.split(".")
+    for part in parts[..<(parts.size - 1)] {
+      var inner = on.getProp(part, on)
+      if (!(inner is JsObject)) {
+        inner = jsNewObject()
+        on.defineOwn(part, jsDataDesc(inner, jsWritable | jsEnumerable | jsConfigurable))
+      }
+      on = inner as JsObject
+    }
+    val own = parts[parts.size - 1]
+    val value = jsWwValue(own, what)
+    // What the program throws is an Error to the script that called.
+    val told = !jsIsCallable(value) ? value : jsBuiltin(own, 0, { t, a, n ->
+      try { jsCall(value, jsUndefined, a) } catch (e : IllegalStateException) { throw JsThrown(jsMakeError(jsRealm.errorProto, jsProgramSaid(e.message ?: name).replace("<lambda>()", name + "()"))) }
+    })
+    on.defineOwn(own, jsDataDesc(told, jsWritable | jsEnumerable | jsConfigurable))
+  }
+}
+
+// Where an error was thrown, from its stack's first place: [file, line]; the page itself where it says none.
+fun jsPageErrorPlace(v : any?) : view List<any?> {
+  val page = { -> [jsPageUrl.href(), 0] as List<any?> }
+  if (!(v is JsErrorObject)) { return page() }
   var s = ""
   try {
     val st = (v as JsObject).getProp("stack", v)
@@ -104,7 +182,7 @@ fun jsPageErrorPlace(v : any?) : List<any?> {
     }
     return [place, 0]
   }
-  return ["", 0]
+  return page()
 }
 
 // An error no code caught: the window's error event (window.onerror taking the message, source,
@@ -112,8 +190,9 @@ fun jsPageErrorPlace(v : any?) : List<any?> {
 // `at`: where it was, [file, line, column], where its stack does not say (a script's SyntaxError).
 fun jsPageReportError(v : any?, at : view List<any?>? = null) {
   val text = "Uncaught " + jsPageErrorText(v)
+  val place = at ?: jsPageErrorPlace(v)
   if (jsPageInError or jsGlobalTarget === null) {
-    jsPageHostError(text)
+    jsPageHostSaid("uncaught", text, place)
     return
   }
   jsPageInError = true
@@ -124,7 +203,6 @@ fun jsPageReportError(v : any?, at : view List<any?>? = null) {
     } else {
       message = "Uncaught " + jsPageShortText(v)
     }
-    val place = at ?: jsPageErrorPlace(v)
     val e = JsErrorEvent(jsErrorEventProto)
     e.type = "error"
     e.cancelable = true
@@ -137,9 +215,9 @@ fun jsPageReportError(v : any?, at : view List<any?>? = null) {
     e.error = v
     e.handlerArgs = [message, e.filename, e.lineno, e.colno, v]
     e.cancelOnTrue = true
-    if (jsDispatch(jsGlobalTarget!!, e)) { jsPageHostError(text) }
+    if (jsDispatch(jsGlobalTarget!!, e)) { jsPageHostSaid("uncaught", text, place) }
   } catch (t : Throwable) {
-    jsPageHostError(text)
+    jsPageHostSaid("uncaught", text, place)
   }
   jsPageInError = false
 }
@@ -155,9 +233,10 @@ fun jsPageShortText(v : any?) : string {
 // A rejection no handler took: the window's unhandledrejection event, then the host's.
 fun jsPageReportRejection(p : JsPromise) {
   val text = "Uncaught (in promise) " + jsPageErrorText(p.result)
+  val place = jsPageErrorPlace(p.result)
   val target = jsGlobalTarget
   if (target === null) {
-    jsPageHostError(text)
+    jsPageHostSaid("uncaught", text, place)
     return
   }
   try {
@@ -171,9 +250,9 @@ fun jsPageReportRejection(p : JsPromise) {
     val notHandled = jsDispatch(target!!, e)
     // Still unhandled after its event (no listener took it): a handler added later fires rejectionhandled.
     if (!p.isHandled) { jsPageReported.add(p) }
-    if (notHandled) { jsPageHostError(text) }
+    if (notHandled) { jsPageHostSaid("uncaught", text, place) }
   } catch (t : Throwable) {
-    jsPageHostError(text)
+    jsPageHostSaid("uncaught", text, place)
   }
 }
 
@@ -242,6 +321,7 @@ class JsMessageEvent(proto : JsObject?) : JsEvent(proto) {
   var origin = ""
   var lastEventId = ""
   var source : any? = null
+  var ports : List<any?> = []
   override view fun className() : string => "MessageEvent"
 }
 
@@ -332,9 +412,11 @@ fun jsInstallWindowEvents(r : JsRealm) {
     x.lastEventId = jsInitString(o, "lastEventId", "")
     val s = o.getProp("source", o)
     x.source = s === jsUndefined ? null : s
+    val given = o.getProp("ports", o)
+    if (given !== jsUndefined) { x.ports = jsListFromArrayLike(given) }
   }, {"data": { e -> (e as JsMessageEvent).data }, "origin": { e -> (e as JsMessageEvent).origin },
       "lastEventId": { e -> (e as JsMessageEvent).lastEventId }, "source": { e -> (e as JsMessageEvent).source },
-      "ports": { e -> jsNewArray([]) }})
+      "ports": { e -> jsNewArray((e as JsMessageEvent).ports.toList()) }})
 }
 
 fun jsProgress(type : string, loaded : float, total : float, computable : bool) : JsProgressEvent {
@@ -1193,11 +1275,18 @@ fun jsInstallHistory(r : JsRealm) : JsHistory {
     change(me(t), a, false, "replaceState")
     jsUndefined
   })
+  // (Where it goes is worked out when it goes: several asked for at once go one after another.)
   val go = { h : JsHistory, by : int ->
-    val to = h.index + by
-    if (by != 0 and to >= 0 and to < h.entries.size) {
+    if (by == 0) { jsPageLeave(jsPageUrl, true) }
+    if (by != 0) {
       EventLoop.post {
         try {
+          val to = h.index + by
+          if (to < 0 or to >= h.entries.size) {
+            val f = jsHostFn("history")
+            if (f !== null) { (f as (int) -> unit)(to < 0 ? to : to - h.entries.size + 1) }
+            return@post
+          }
           val from = h.entries[h.index].url
           h.index = to
           val entry = h.entries[to]
@@ -1214,9 +1303,6 @@ fun jsInstallHistory(r : JsRealm) : JsHistory {
           jsPageReportError(jsCaught(x))
         }
       }
-    } else if (by != 0) {
-      val f = jsHostFn("history")
-      if (f !== null) { (f as (int) -> unit)(to < 0 ? to : to - h.entries.size + 1) }
     }
   }
   jsWebMethod(hp, "go", 0, { t, a, n ->
@@ -1257,7 +1343,24 @@ class JsLocation(proto : JsObject?) : JsObject(proto) {
   override fun preventExtensions() : bool => false
 }
 
-fun jsInstallLocation(r : JsRealm, history : JsHistory) : JsLocation {
+// `location` of a window, and of a document: one put there is an address gone to.
+fun jsPutLocation(o : JsObject, location : JsLocation) {
+  val d = JsDesc()
+  d.getter = jsBuiltin("get location", 0, { t, a, n -> location })
+  d.setter = jsBuiltin("set location", 1, { t, a, n ->
+    jsSet(location, "href", jsArg(a, 0), true)
+    jsUndefined
+  })
+  d.hasGet = true
+  d.hasSet = true
+  d.enumerable = true
+  d.hasEnumerable = true
+  d.configurable = false
+  d.hasConfigurable = true
+  o.defineOwn("location", d)
+}
+
+fun jsInstallLocation(r : JsRealm) : JsLocation {
   val lp = JsObject(r.objectProto)
   jsWebConstructor(r, "Location", 0, lp, { t, a, n -> jsWebThrow(jsRealm.typeErrorProto, "Illegal constructor", "ERR_ILLEGAL_CONSTRUCTOR") })
   val me = { t : any? -> t is JsLocation ? t as JsLocation : jsWebIllegal("Location") }
@@ -1286,7 +1389,9 @@ fun jsInstallLocation(r : JsRealm, history : JsHistory) : JsLocation {
     me(t)
     jsPageUrl.origin()
   })
-  part("protocol", { u -> u.scheme + ":" }, { u, v -> jsUrlParse(v + ":", null, u, jsUrlSchemeStart) })
+  part("protocol", { u -> u.scheme + ":" }, { u, v ->
+    if (jsUrlParse(v + ":", null, u, jsUrlSchemeStart) === null) { jsThrowDom("Failed to set the 'protocol' property on 'Location': '" + v + "' is an invalid protocol.", "SyntaxError") }
+  })
   part("host", { u -> jsUrlHostText(u) }, { u, v -> jsUrlParse(v, null, u, jsUrlHost) })
   part("hostname", { u -> u.host ?: "" }, { u, v -> jsUrlParse(v, null, u, jsUrlHostname) })
   part("port", { u -> u.port === null ? "" : u.port!!.toString() }, { u, v -> if (v == "") { u.port = null } else { jsUrlParse(v, null, u, jsUrlPort) } })
@@ -1313,21 +1418,7 @@ fun jsInstallLocation(r : JsRealm, history : JsHistory) : JsLocation {
     val f = v.startsWith("#") ? v[1..] : v
     u.fragment = ""
     jsUrlParse(f, null, u, jsUrlFragment)
-    if (u.fragment != jsPageUrl.fragment) {
-      val old = jsPageUrl.href()
-      while (history.entries.size > history.index + 1) { history.entries.removeAt(history.entries.size - 1) }
-      history.entries.add(JsHistoryEntry(u, null))
-      history.index += 1
-      jsPageMoved(u)
-      val now = u.href()
-      EventLoop.post {
-        try {
-          jsFireHashChange(old, now)
-        } catch (x : Throwable) {
-          jsPageReportError(jsCaught(x))
-        }
-      }
-    }
+    if (u.fragment != jsPageUrl.fragment) { jsPageToPlace(u, false) }
     jsUndefined
   })
   jsWebMethod(lp, "assign", 1, { t, a, n ->
@@ -1342,7 +1433,7 @@ fun jsInstallLocation(r : JsRealm, history : JsHistory) : JsLocation {
   })
   jsWebMethod(lp, "reload", 0, { t, a, n ->
     me(t)
-    jsPageNavigate(jsPageUrl, true)
+    jsPageLeave(jsPageUrl, true)
     jsUndefined
   })
   jsWebMethod(lp, "toString", 0, { t, a, n ->
@@ -1357,6 +1448,7 @@ fun jsInstallLocation(r : JsRealm, history : JsHistory) : JsLocation {
     if (k == "constructor" or k === jsSymToStringTag) { continue }
     val d = lp.getOwn(k!!)!!
     d.configurable = false
+    if (!d.hasGet) { d.writable = false }
     location.defineOwn(k!!, d)
     lp.deleteOwn(k!!)
   }
@@ -1393,10 +1485,12 @@ fun jsWindowStart(url : string, local : view List<string>, session : view List<s
 
   // As a browser's: timers' numbers, no Node's setImmediate; errors reported, the page going on.
   jsTimerNumbers = true
+  jsTimerPlace = { jsPageUrl.href() }
   g.deleteOwn("setImmediate")
   g.deleteOwn("clearImmediate")
   jsUncaughtHook = { v -> jsPageReportError(v) }
-  jsUnhandledHook = { p -> jsPageReportRejection(p) }
+  // (A task later: one that is under way already may still handle it.)
+  jsUnhandledHook = { p -> EventLoop.post { if (!p.isHandled) { jsPageReportRejection(p) } } }
   jsHandledLaterHook = { p -> jsPageRejectionHandled(p) }
   jsListenerError = { v -> jsPageReportError(v) }
 
@@ -1461,10 +1555,13 @@ fun jsWindowStart(url : string, local : view List<string>, session : view List<s
   jsWebGetter(np, "maxTouchPoints", { t, a, n -> 0 })
 
   jsInstallWindowEvents(r)
+  jsInstallChannels(r)
+  jsPageConsole(r)
   val history = jsInstallHistory(r)
   g.defineOwn("history", jsDataDesc(history, jsEnumerable | jsConfigurable))
-  val location = jsInstallLocation(r, history)
-  g.defineOwn("location", jsDataDesc(location, jsEnumerable))
+  jsPageHistory = history
+  val location = jsInstallLocation(r)
+  jsPutLocation(g, location)
   jsInstallStorage(r, local, session)
   jsInstallXhr(r)
 
@@ -1474,6 +1571,7 @@ fun jsWindowStart(url : string, local : view List<string>, session : view List<s
     if (!jsIsCallable(cb)) { jsThrowType("Failed to execute 'requestAnimationFrame' on 'Window': The callback provided as parameter 1 is not a function.") }
     jsFrameCount += 1
     jsFrameCallbacks.add(JsFrameCallback(jsFrameCount, cb))
+    if (jsFrameCallbacks.size == 1) { jsPageSend("frame", null) }
     jsFrameCount
   })
   jsWebMethod(wp, "cancelAnimationFrame", 1, { t, a, n ->
@@ -1533,14 +1631,19 @@ fun jsWindowStart(url : string, local : view List<string>, session : view List<s
   // postMessage to itself, and reportError
   jsWebMethod(wp, "postMessage", 1, { t, a, n ->
     if (a.isEmpty()) { jsThrowType("Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present.") }
-    val data = jsClone(jsArg(a, 0), {:})
+    // (message, origin, ports) or (message, {targetOrigin, transfer}); a window here is told only what is for it.
+    val second = jsArg(a, 1)
+    val options = second is JsObject ? second as JsObject : null
+    val said = options === null ? second : options!!.getProp("targetOrigin", options)
+    val to = said === jsUndefined ? "/" : jsToString(said)
+    val e = jsMessageOf(jsArg(a, 0), jsPortsGiven(options === null ? jsArg(a, 2) : options!!.getProp("transfer", options), "Window"))
+    if (to != "*" and to != "/") {
+      val at = jsUrlParse(to, null, null, -1)
+      if (at === null) { jsThrowDom("Failed to execute 'postMessage' on 'Window': Invalid target origin '" + to + "' in a call to 'postMessage'.", "SyntaxError") }
+      if (at!!.origin() != jsPageOrigin) { return@jsWebMethod jsUndefined }
+    }
     EventLoop.post {
       try {
-        val e = JsMessageEvent(jsMessageEventProto)
-        e.type = "message"
-        e.isTrusted = true
-        e.timeStamp = jsPerformanceNow()
-        e.data = data
         e.origin = jsPageOrigin
         e.source = jsRealm.global
         jsDispatch(jsGlobalTarget!!, e)

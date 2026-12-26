@@ -1,0 +1,840 @@
+// The document's classes as scripts have them: Node, Element, Document and the rest, with the members the DOM and HTML
+// Standards give them. What they do is the nodes' own (Nodes.ww).
+
+import Lykos.Runtime.*
+import Lykos.Web.*
+import Lykos.Window.*
+import Jade.Html.*
+
+// ---- For all of them ----
+
+fun domFew(name : string, of : string, needed : int, given : int) : nothing =>
+  jsThrowType("Failed to execute '$name' on '$of': $needed argument${needed == 1 ? "" : "s"} required, but only $given present.")
+
+// A method that takes `needed` arguments at least.
+fun domMethod(p : JsObject, of : string, name : string, needed : int, code : JsCode) {
+  jsWebMethod(p, name, needed, { t, a, n ->
+    if (a.size < needed) { domFew(name, of, needed, a.size) }
+    code(t, a, n)
+  })
+}
+fun domArg(a : List<any?>, i : int, does : string, of : string) : DomNode {
+  val v = jsArg(a, i)
+  if (v is DomNode) { return v as DomNode }
+  jsThrowType("Failed to execute '$does' on '$of': parameter ${i + 1} is not of type 'Node'.")
+}
+fun domArgOrNull(a : List<any?>, i : int, does : string, of : string) : DomNode? => jsArg(a, i) === null or jsArg(a, i) === jsUndefined ? null : domArg(a, i, does, of)
+// A name's space as a script gives it: none for null and for nothing.
+fun domSpace(v : any?) : string? {
+  if (v === null or v === jsUndefined) { return null }
+  val s = jsToString(v)
+  return s == "" ? null : s
+}
+fun domSet(set : (any?, any?) -> unit) : JsCode => { t, a, n ->
+  set(t, jsArg(a, 0))
+  jsUndefined
+}
+private fun orNull(v : any?) : string => v === null ? "" : jsToString(v)
+
+// ---- Elements made ----
+
+// The classes HTML's elements have, but for the plain HTMLElement.
+private val interfaces : Map<string, string> = {
+  "a": "Anchor", "area": "Area", "audio": "Audio", "base": "Base", "blockquote": "Quote", "body": "Body", "br": "BR", "button": "Button", "canvas": "Canvas",
+  "caption": "TableCaption", "col": "TableCol", "colgroup": "TableCol", "data": "Data", "datalist": "DataList", "del": "Mod", "details": "Details",
+  "dialog": "Dialog", "dir": "Directory", "div": "Div", "dl": "DList", "embed": "Embed", "fieldset": "FieldSet", "font": "Font", "form": "Form",
+  "frame": "Frame", "frameset": "FrameSet", "h1": "Heading", "h2": "Heading", "h3": "Heading", "h4": "Heading", "h5": "Heading", "h6": "Heading",
+  "head": "Head", "hr": "HR", "html": "Html", "iframe": "IFrame", "img": "Image", "input": "Input", "ins": "Mod", "label": "Label", "legend": "Legend",
+  "li": "LI", "link": "Link", "listing": "Pre", "map": "Map", "marquee": "Marquee", "menu": "Menu", "meta": "Meta", "meter": "Meter", "object": "Object",
+  "ol": "OList", "optgroup": "OptGroup", "option": "Option", "output": "Output", "p": "Paragraph", "param": "Param", "picture": "Picture", "pre": "Pre",
+  "progress": "Progress", "q": "Quote", "script": "Script", "select": "Select", "slot": "Slot", "source": "Source", "span": "Span", "style": "Style",
+  "table": "Table", "tbody": "TableSection", "td": "TableCell", "template": "Template", "textarea": "TextArea", "tfoot": "TableSection",
+  "th": "TableCell", "thead": "TableSection", "time": "Time", "title": "Title", "tr": "TableRow", "track": "Track", "ul": "UList", "video": "Video", "xmp": "Pre",
+}
+private val plain = setOf("abbr", "acronym", "address", "article", "aside", "b", "basefont", "bdi", "bdo", "big", "center", "cite", "code", "dd", "dfn", "dt", "em",
+  "figcaption", "figure", "footer", "header", "hgroup", "i", "kbd", "main", "mark", "nav", "nobr", "noembed", "noframes", "noscript", "plaintext", "rb", "rp",
+  "rt", "rtc", "ruby", "s", "samp", "search", "section", "small", "strike", "strong", "sub", "summary", "sup", "tt", "u", "var", "wbr")
+fun domInterface(e : DomElement) : string {
+  if (e.space == svgSpace) { return e.local == "svg" ? "SVGSVGElement" : "SVGElement" }
+  if (e.space == mathSpace) { return "MathMLElement" }
+  if (e.space != htmlSpace) { return "Element" }
+  if (e.local in interfaces.keys) { return "HTML${interfaces[e.local]}Element" }
+  return e.local in plain or e.local.contains("-") ? "HTMLElement" : "HTMLUnknownElement"
+}
+fun domMakeElement(to : DomDocument, local : string, space : string? = htmlSpace, prefix : string? = null) : DomElement {
+  val made = DomElement(null, to, local, space, prefix)
+  made.proto = domProto(domInterface(made))
+  return made
+}
+fun domContent(e : DomElement) : DomFragment {
+  if (e.content === null) {
+    e.content = DomFragment(domProto("DocumentFragment"), e.owner)
+    e.content!!.host = e
+  }
+  return e.content!!
+}
+// A name an element or an attribute may have: what HTML's reader would take for one.
+private fun isName(s : string) : bool => s != "" and (s[0].isLetter() ? s.none { it in " \t\n\r\u{c}\u{0}/>" } :
+  (s[0] == ':' or s[0] == '_' or s[0].code >= 0x80) and s[1 ..].all { it == '-' or it == '.' or it == ':' or it == '_' or it.isLetterOrDigit() or it.code >= 0x80 })
+private fun isAttributeName(s : string) : bool => s != "" and s.none { it in " \t\n\r\u{c}\u{0}/=>" }
+private fun badName(name : string) : nothing => jsThrowDom("'$name' is not a valid name.", "InvalidCharacterError")
+// A name with its prefix, in the space given: [space, prefix, local].
+fun domQualified(space : string?, name : string, isElement : bool) : List<string?> {
+  val at = name.indexOf(':')
+  val prefix = at < 0 ? null : name[..< at]
+  val local = at < 0 ? name : name[at + 1 ..]
+  if (prefix !== null and (prefix == "" or prefix!!.any { it in " \t\n\r\u{c}\u{0}/>" })) { badName(name) }
+  if (isElement ? !isName(local) : !isAttributeName(local)) { badName(name) }
+  if ((prefix !== null and space === null) or (prefix == "xml" and space != xmlSpace) or ((name == "xmlns" or prefix == "xmlns") != (space == xmlnsSpace))) {
+    jsThrowDom("'$name' cannot be a name in the space '${space ?: ""}'.", "NamespaceError")
+  }
+  return [space, prefix, local]
+}
+
+fun domPutAttribute(e : DomElement, v : any?) : any? {
+  if (!(v is DomAttribute)) { jsThrowType("Failed to execute 'setAttributeNode' on 'Element': parameter 1 is not of type 'Attr'.") }
+  val a = v as DomAttribute
+  if (a.element === e) { return a }
+  if (a.element !== null) { jsThrowDom("The node provided is an attribute node that is already an attribute of another Element; attribute nodes must be explicitly cloned.", "InUseAttributeError") }
+  val had = e.findIn(a.space, a.local)
+  a.owner = e.owner
+  if (had === null) {
+    e.add(a)
+    return null
+  }
+  e.swapAttribute(had!!, a)
+  return had
+}
+
+// Where `b` stands as `a` sees it: the bits of compareDocumentPosition.
+fun domPosition(a : DomNode, b : DomNode) : int {
+  if (a === b) { return 0 }
+  val (x, y) = [a is DomAttribute ? (a as DomAttribute).element as DomNode? : a, b is DomAttribute ? (b as DomAttribute).element as DomNode? : b]
+  if (x !== null and x === y and a is DomAttribute and b is DomAttribute) {
+    for (one in (a as DomAttribute).element!!.attributes) {
+      if (one === a) { return 32 + 4 }
+      if (one === b) { return 32 + 2 }
+    }
+  }
+  if (x === null or y === null or x!!.root() !== y!!.root()) { return 1 + 32 + (a.serial < b.serial ? 4 : 2) }
+  if (x !== y and y!!.holds(x) or (x === y and a is DomAttribute)) { return a is DomAttribute and x === y ? 8 + 2 : 8 + 2 }
+  if (x!!.holds(y)) { return 16 + 4 }
+  val (up, down) = [ways(x!!), ways(y!!)]
+  var i = 0
+  while (up[i] === down[i]) { i += 1 }
+  var n = up[i].next
+  while (n !== null) {
+    if (n === down[i]) { return 4 }
+    n = n!!.next
+  }
+  return 2
+}
+private fun ways(n : DomNode) : List<DomNode> {
+  val out : List<DomNode> = []
+  var at : DomNode? = n
+  while (at !== null) {
+    out.add(at!!)
+    at = at!!.parent
+  }
+  return out.reversed()
+}
+
+// What append, before and their kind are given: nodes, and strings for texts.
+private fun together(a : List<any?>, to : DomDocument) : DomNode {
+  val all = a.map { it is DomNode ? it as DomNode : DomText(domProto("Text"), to, jsToString(it)) as DomNode }.toList()
+  if (all.size == 1) { return all[0] }
+  val f = DomFragment(domProto("DocumentFragment"), to)
+  for (n in all) { f.insert(n, null) }
+  return f
+}
+// The next of its siblings that is none of those given.
+private fun beyond(n : DomNode?, a : List<any?>, isForward : bool) : DomNode? {
+  var at = n
+  while (at !== null and a.any { it === at }) { at = isForward ? at!!.next : at!!.previous }
+  return at
+}
+
+// ---- Installed ----
+
+private var realm : JsRealm? = null
+private fun define(name : string, under : JsObject?, make : JsCode? = null, length : int = 0) : JsObject {
+  val r = realm!!
+  val p = JsObject(under ?: r.objectProto)
+  val ctor = domIllegal(r, name, p)
+  if (make !== null) {
+    val real = jsWebConstructor(r, name, length, p, { t, a, n ->
+      if (n === jsUndefined) { jsThrowType("Failed to construct '$name': Please use the 'new' operator, this DOM object constructor cannot be called as a function.") }
+      val made = make!!(t, a, n)
+      if (made is JsObject and n is JsFunc) { (made as JsObject).proto = jsProtoFrom(n, p) }
+      made
+    })
+    if (under !== null) { real.setProto(under!!.getProp("constructor", under) as JsObject) }
+  } else if (under !== null) { ctor.setProto(under!!.getProp("constructor", under) as JsObject) }
+  return p
+}
+private fun constants(p : JsObject, all : Map<string, int>) {
+  val ctor = p.getProp("constructor", p) as JsObject
+  for ((k, v) in all) { for (o in [p, ctor]) { o.defineOwn(k, jsDataDesc(v, jsEnumerable)) } }
+}
+private fun node(t : any?) : DomNode => t is DomNode ? t as DomNode : jsWebIllegal("Node")
+private fun element(t : any?) : DomElement => t is DomElement ? t as DomElement : jsWebIllegal("Element")
+private fun page(t : any?) : DomDocument => t is DomDocument ? t as DomDocument : jsWebIllegal("Document")
+
+fun domInstallInterfaces(r : JsRealm) {
+  realm = r
+  installNode()
+  installWords()
+  installParents()
+  installElement()
+  installDocument()
+  // (Once there is a Document: some of theirs are its too.)
+  domInstallHtml(domProto("Element"), { name, under -> define(name, under) })
+  installTheRest()
+}
+
+private fun installNode() {
+  val p = define("Node", jsEventTargetProto)
+  constants(p, {"ELEMENT_NODE": 1, "ATTRIBUTE_NODE": 2, "TEXT_NODE": 3, "CDATA_SECTION_NODE": 4, "ENTITY_REFERENCE_NODE": 5, "ENTITY_NODE": 6,
+                "PROCESSING_INSTRUCTION_NODE": 7, "COMMENT_NODE": 8, "DOCUMENT_NODE": 9, "DOCUMENT_TYPE_NODE": 10, "DOCUMENT_FRAGMENT_NODE": 11, "NOTATION_NODE": 12,
+                "DOCUMENT_POSITION_DISCONNECTED": 1, "DOCUMENT_POSITION_PRECEDING": 2, "DOCUMENT_POSITION_FOLLOWING": 4, "DOCUMENT_POSITION_CONTAINS": 8,
+                "DOCUMENT_POSITION_CONTAINED_BY": 16, "DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC": 32})
+  jsWebGetter(p, "nodeType", { t, a, n -> node(t).nodeType() })
+  jsWebGetter(p, "nodeName", { t, a, n -> node(t).nodeName() })
+  jsWebGetter(p, "baseURI", { t, a, n -> domBase(node(t).document()) })
+  jsWebGetter(p, "isConnected", { t, a, n -> node(t).isConnected() })
+  jsWebGetter(p, "ownerDocument", { t, a, n -> node(t).owner })
+  jsWebGetter(p, "parentNode", { t, a, n -> node(t).parent })
+  jsWebGetter(p, "parentElement", { t, a, n -> node(t).parentElement() })
+  jsWebGetter(p, "firstChild", { t, a, n -> node(t).first })
+  jsWebGetter(p, "lastChild", { t, a, n -> node(t).last })
+  jsWebGetter(p, "previousSibling", { t, a, n -> node(t).previous })
+  jsWebGetter(p, "nextSibling", { t, a, n -> node(t).next })
+  jsWebGetter(p, "childNodes", { t, a, n ->
+    val me = node(t)
+    me.keep("childNodes") { DomList(domProto("NodeList"), me, { me.kids() }) }
+  })
+  domMethod(p, "Node", "hasChildNodes", 0, { t, a, n -> node(t).first !== null })
+  domMethod(p, "Node", "getRootNode", 0, { t, a, n -> node(t).root() })
+  domMethod(p, "Node", "contains", 1, { t, a, n -> node(t).holds(domArgOrNull(a, 0, "contains", "Node")) })
+  jsWebGetter(p, "nodeValue", { t, a, n ->
+    val me = node(t)
+    me is DomWords ? (me as DomWords).data : me is DomAttribute ? (me as DomAttribute).value : null
+  }, domSet { t, v ->
+    val me = node(t)
+    if (me is DomWords) { (me as DomWords).change(orNull(v)) } else if (me is DomAttribute) { put(me as DomAttribute, orNull(v)) }
+  })
+  jsWebGetter(p, "textContent", { t, a, n ->
+    val me = node(t)
+    me is DomWords ? (me as DomWords).data : me is DomAttribute ? (me as DomAttribute).value : me is DomDocument or me is DomDoctype ? null : me.text()
+  }, domSet { t, v ->
+    val me = node(t)
+    val s = orNull(v)
+    if (me is DomWords) { (me as DomWords).change(s) } else if (me is DomAttribute) { put(me as DomAttribute, s) }
+    else if (me is DomElement or me is DomFragment) { me.replaceAll(s == "" ? null : DomText(domProto("Text"), me.owner, s)) }
+  })
+  domMethod(p, "Node", "normalize", 0, { t, a, n ->
+    node(t).normalize()
+    jsUndefined
+  })
+  domMethod(p, "Node", "cloneNode", 0, { t, a, n -> node(t).clone(jsTruthy(jsArg(a, 0))) })
+  domMethod(p, "Node", "isEqualNode", 1, { t, a, n -> node(t).isEqual(domArgOrNull(a, 0, "isEqualNode", "Node")) })
+  domMethod(p, "Node", "isSameNode", 1, { t, a, n -> t === domArgOrNull(a, 0, "isSameNode", "Node") })
+  domMethod(p, "Node", "compareDocumentPosition", 1, { t, a, n -> domPosition(node(t), domArg(a, 0, "compareDocumentPosition", "Node")) })
+  domMethod(p, "Node", "insertBefore", 2, { t, a, n ->
+    val made = domArg(a, 0, "insertBefore", "Node")
+    node(t).insert(made, domArgOrNull(a, 1, "insertBefore", "Node"))
+    made
+  })
+  domMethod(p, "Node", "appendChild", 1, { t, a, n ->
+    val made = domArg(a, 0, "appendChild", "Node")
+    node(t).insert(made, null)
+    made
+  })
+  domMethod(p, "Node", "replaceChild", 2, { t, a, n ->
+    val (made, old) = [domArg(a, 0, "replaceChild", "Node"), domArg(a, 1, "replaceChild", "Node")]
+    node(t).replace(made, old)
+    old
+  })
+  domMethod(p, "Node", "removeChild", 1, { t, a, n ->
+    val old = domArg(a, 0, "removeChild", "Node")
+    if (old.parent !== t) { DomNode.missing("Failed to execute 'removeChild' on 'Node': The node to be removed is not a child of this node.") }
+    node(t).remove(old)
+    old
+  })
+  domMethod(p, "Node", "lookupPrefix", 1, { t, a, n -> prefixFor(speaker(node(t)), domSpace(jsArg(a, 0))) })
+  domMethod(p, "Node", "lookupNamespaceURI", 1, { t, a, n -> spaceFor(speaker(node(t)), domSpace(jsArg(a, 0))) })
+  domMethod(p, "Node", "isDefaultNamespace", 1, { t, a, n -> spaceFor(speaker(node(t)), null) == domSpace(jsArg(a, 0)) })
+}
+// Whose names count for a node: an element's own, else those of what it is in.
+private fun speaker(n : DomNode) : DomElement? => n is DomElement ? n as DomElement : n is DomDocument ? (n as DomDocument).element() : n is DomAttribute ? (n as DomAttribute).element :
+  n is DomDoctype or n is DomFragment ? null : n.parentElement()
+private fun spaceFor(e : DomElement?, prefix : string?) : string? {
+  var at = e
+  if (at !== null and prefix == "xml") { return xmlSpace }
+  if (at !== null and prefix == "xmlns") { return xmlnsSpace }
+  while (at !== null) {
+    if (at!!.space !== null and at!!.prefix == prefix) { return at!!.space }
+    val a = prefix === null ? at!!.findIn(xmlnsSpace, "xmlns") : at!!.attributes.firstOrNull { it.space == xmlnsSpace and it.prefix == "xmlns" and it.local == prefix }
+    if (a !== null) { return a!!.value == "" ? null : a!!.value }
+    at = at!!.parentElement()
+  }
+  return null
+}
+private fun prefixFor(e : DomElement?, space : string?) : string? {
+  if (space === null) { return null }
+  var at = e
+  while (at !== null) {
+    if (at!!.space == space and at!!.prefix !== null) { return at!!.prefix }
+    val a = at!!.attributes.firstOrNull { it.prefix == "xmlns" and it.value == space }
+    if (a !== null) { return a!!.local }
+    at = at!!.parentElement()
+  }
+  return null
+}
+private fun put(a : DomAttribute, value : string) { if (a.element === null) { a.value = value } else { a.element!!.setValue(a, value) } }
+// What relative addresses in the document are read against: its <base>, else where it is.
+fun domBase(d : DomDocument) : string {
+  val base = d.elements { it.isHtml and it.local == "base" and it.attribute("href") !== null }.firstOrNull()
+  if (base === null) { return d.address ?: jsPageUrl.href() }
+  return jsUrlParse(base!!.attribute("href")!!, jsPageUrl, null, -1)?.href() ?: jsPageUrl.href()
+}
+
+private fun installWords() {
+  val p = define("CharacterData", domProto("Node"))
+  val me = { t : any? -> t is DomWords ? t as DomWords : jsWebIllegal("CharacterData") }
+  jsWebGetter(p, "data", { t, a, n -> me(t).data }, domSet { t, v -> me(t).change(orNull(v)) })
+  jsWebGetter(p, "length", { t, a, n -> me(t).data.size })
+  fun at(v : any?) : int {
+    val n = jsToUint32(v)
+    return n < 0 ? 2147483647 : n
+  }
+  domMethod(p, "CharacterData", "substringData", 2, { t, a, n ->
+    val s = me(t).data
+    val (from, count) = [at(a[0]), at(a[1])]
+    if (from > s.size) { jsThrowDom("The offset $from is larger than the node's length (${s.size}).", "IndexSizeError") }
+    s[from ..< Math.min(s.size, count > s.size ? s.size : from + count)]
+  })
+  domMethod(p, "CharacterData", "appendData", 1, { t, a, n ->
+    me(t).change(me(t).data + jsToString(a[0]))
+    jsUndefined
+  })
+  domMethod(p, "CharacterData", "insertData", 2, { t, a, n ->
+    me(t).swap(at(a[0]), 0, jsToString(a[1]))
+    jsUndefined
+  })
+  domMethod(p, "CharacterData", "deleteData", 2, { t, a, n ->
+    me(t).swap(at(a[0]), at(a[1]), "")
+    jsUndefined
+  })
+  domMethod(p, "CharacterData", "replaceData", 3, { t, a, n ->
+    me(t).swap(at(a[0]), at(a[1]), jsToString(a[2]))
+    jsUndefined
+  })
+  val tp = define("Text", p, { t, a, n -> DomText(null, domPage(), a.isEmpty() or a[0] === jsUndefined ? "" : jsToString(a[0])) })
+  domMethod(tp, "Text", "splitText", 1, { t, a, n ->
+    if (!(t is DomText)) { jsWebIllegal("Text") }
+    val m = t as DomText
+    val from = at(a[0])
+    if (from > m.data.size) { jsThrowDom("The offset $from is larger than the Text node's length.", "IndexSizeError") }
+    val made = DomText(domProto("Text"), m.owner, m.data[from ..])
+    if (m.parent !== null) { m.parent!!.insert(made, m.next) }
+    m.swap(from, m.data.size - from, "")
+    made
+  })
+  jsWebGetter(tp, "wholeText", { t, a, n ->
+    if (!(t is DomText)) { jsWebIllegal("Text") }
+    var from = t as DomNode
+    while (from.previous is DomText) { from = from.previous!! }
+    val out = StringBuilder()
+    var one : DomNode? = from
+    while (one is DomText) {
+      out.append((one as DomText).data)
+      one = one!!.next
+    }
+    out.toString()
+  })
+  define("CDATASection", tp)
+  define("Comment", p, { t, a, n -> DomComment(null, domPage(), a.isEmpty() or a[0] === jsUndefined ? "" : jsToString(a[0])) })
+  val ip = define("ProcessingInstruction", p)
+  jsWebGetter(ip, "target", { t, a, n -> t is DomInstruction ? (t as DomInstruction).target : jsWebIllegal("ProcessingInstruction") })
+  // Those of a text and an element alike.
+  val dp = define("DocumentType", domProto("Node"))
+  val type = { t : any? -> t is DomDoctype ? t as DomDoctype : jsWebIllegal("DocumentType") }
+  jsWebGetter(dp, "name", { t, a, n -> type(t).name })
+  jsWebGetter(dp, "publicId", { t, a, n -> type(t).publicId })
+  jsWebGetter(dp, "systemId", { t, a, n -> type(t).systemId })
+  for (to in [p, dp]) { child(to) }
+}
+// ChildNode: before, after, replaceWith and remove.
+private fun child(p : JsObject) {
+  domMethod(p, "ChildNode", "remove", 0, { t, a, n ->
+    val me = node(t)
+    me.parent?.remove(me)
+    jsUndefined
+  })
+  domMethod(p, "ChildNode", "before", 0, { t, a, n ->
+    val me = node(t)
+    val into = me.parent
+    if (into !== null) {
+      val at = beyond(me.previous, a, false)
+      val made = together(a, me.owner!!)
+      into!!.insert(made, at === null ? into!!.first : at!!.next)
+    }
+    jsUndefined
+  })
+  domMethod(p, "ChildNode", "after", 0, { t, a, n ->
+    val me = node(t)
+    val into = me.parent
+    if (into !== null) {
+      val at = beyond(me.next, a, true)
+      into!!.insert(together(a, me.owner!!), at)
+    }
+    jsUndefined
+  })
+  domMethod(p, "ChildNode", "replaceWith", 0, { t, a, n ->
+    val me = node(t)
+    val into = me.parent
+    if (into !== null) {
+      val at = beyond(me.next, a, true)
+      val made = together(a, me.owner!!)
+      if (me.parent === into) { into!!.replace(made, me) } else { into!!.insert(made, at) }
+    }
+    jsUndefined
+  })
+  val hidden = jsNewObject()
+  hidden.proto = null
+  for (name in ["remove", "before", "after", "replaceWith"]) { hidden.defineOwn(name, jsDataDesc(true, jsWritable | jsEnumerable | jsConfigurable)) }
+  p.defineOwn(jsSymUnscopables, jsDataDesc(hidden, jsConfigurable))
+}
+
+// ParentNode, on Element, Document and DocumentFragment.
+private fun parentIn(p : JsObject, of : string) {
+  jsWebGetter(p, "children", { t, a, n ->
+    val me = node(t)
+    me.keep("children") { domLive(me, { me.kids().filter { it is DomElement } }) }
+  })
+  jsWebGetter(p, "firstElementChild", { t, a, n -> node(t).firstElement() })
+  jsWebGetter(p, "lastElementChild", { t, a, n -> node(t).lastElement() })
+  jsWebGetter(p, "childElementCount", { t, a, n -> node(t).kids().count { it is DomElement } })
+  domMethod(p, of, "append", 0, { t, a, n ->
+    node(t).insert(together(a, node(t).document()), null)
+    jsUndefined
+  })
+  domMethod(p, of, "prepend", 0, { t, a, n ->
+    val made = together(a, node(t).document())
+    node(t).insert(made, node(t).first)
+    jsUndefined
+  })
+  domMethod(p, of, "replaceChildren", 0, { t, a, n ->
+    val made = together(a, node(t).document())
+    node(t).allow(made, null)
+    node(t).replaceAll(made)
+    jsUndefined
+  })
+  domMethod(p, of, "querySelector", 1, { t, a, n -> domSelect(node(t), jsToString(a[0]), true).firstOrNull() })
+  domMethod(p, of, "querySelectorAll", 1, { t, a, n -> domList(domSelect(node(t), jsToString(a[0]), false)) })
+}
+// getElementsByTagName and its kind, on Element and Document.
+private fun finders(p : JsObject, of : string) {
+  domMethod(p, of, "getElementsByTagName", 1, { t, a, n ->
+    val me = node(t)
+    val name = jsToString(a[0])
+    val small = domLower(name)
+    val isHtml = me.document().isHtml
+    me.keep("tag " + name) { domLive(me, { me.elements { name == "*" or it.qualified == (isHtml and it.isHtml ? small : name) } }) }
+  })
+  domMethod(p, of, "getElementsByTagNameNS", 2, { t, a, n ->
+    val me = node(t)
+    val space = domSpace(a[0])
+    val local = jsToString(a[1])
+    val isAny = space == "*"
+    me.keep("tag " + (space ?: "") + " " + local) { domLive(me, { me.elements { (isAny or it.space == space) and (local == "*" or it.local == local) } }) }
+  })
+  domMethod(p, of, "getElementsByClassName", 1, { t, a, n ->
+    val me = node(t)
+    val names = jsToString(a[0])
+    val wanted = domWords(names)
+    me.keep("class " + names) { domLive(me, { wanted.isEmpty() ? [] : me.elements { e -> val own = e.classes()
+      wanted.all { it in own } } }) }
+  })
+}
+private fun installParents() {
+  val p = define("DocumentFragment", domProto("Node"), { t, a, n -> DomFragment(null, domPage()) })
+  parentIn(p, "DocumentFragment")
+  domMethod(p, "DocumentFragment", "getElementById", 1, { t, a, n ->
+    val id = jsToString(a[0])
+    id == "" ? null : node(t).elements { it.id == id }.firstOrNull()
+  })
+}
+
+private fun installElement() {
+  val p = define("Element", domProto("Node"))
+  child(p)
+  parentIn(p, "Element")
+  finders(p, "Element")
+  for (to in [p, domProto("CharacterData")]) {
+    jsWebGetter(to, "nextElementSibling", { t, a, n -> node(t).nextElement() })
+    jsWebGetter(to, "previousElementSibling", { t, a, n -> node(t).previousElement() })
+  }
+  jsWebGetter(p, "namespaceURI", { t, a, n -> element(t).space })
+  jsWebGetter(p, "prefix", { t, a, n -> element(t).prefix })
+  jsWebGetter(p, "localName", { t, a, n -> element(t).local })
+  jsWebGetter(p, "tagName", { t, a, n -> element(t).nodeName() })
+  for ((name, attribute) in {"id": "id", "className": "class", "slot": "slot"}) {
+    jsWebGetter(p, name, { t, a, n -> element(t).attribute(attribute) ?: "" }, domSet { t, v -> element(t).setAttribute(attribute, jsToString(v)) })
+  }
+  jsWebGetter(p, "classList", { t, a, n ->
+    val e = element(t)
+    e.keep("classList") { DomTokens(domProto("DOMTokenList"), e, "class") }
+  }, domSet { t, v -> element(t).setAttribute("class", jsToString(v)) })
+  jsWebGetter(p, "attributes", { t, a, n ->
+    val e = element(t)
+    e.keep("attributes") { DomAttributes(domProto("NamedNodeMap"), e) }
+  })
+  domMethod(p, "Element", "hasAttributes", 0, { t, a, n -> element(t).attributes.isNotEmpty() })
+  domMethod(p, "Element", "getAttributeNames", 0, { t, a, n -> jsNewArray(element(t).attributes.map { it.name as any? }.toList()) })
+  domMethod(p, "Element", "getAttribute", 1, { t, a, n -> element(t).attribute(element(t).spelled(jsToString(a[0]))) })
+  domMethod(p, "Element", "getAttributeNS", 2, { t, a, n -> element(t).findIn(domSpace(a[0]), jsToString(a[1]))?.value })
+  domMethod(p, "Element", "getAttributeNode", 1, { t, a, n -> element(t).find(element(t).spelled(jsToString(a[0]))) })
+  domMethod(p, "Element", "getAttributeNodeNS", 2, { t, a, n -> element(t).findIn(domSpace(a[0]), jsToString(a[1])) })
+  domMethod(p, "Element", "hasAttribute", 1, { t, a, n -> element(t).find(element(t).spelled(jsToString(a[0]))) !== null })
+  domMethod(p, "Element", "hasAttributeNS", 2, { t, a, n -> element(t).findIn(domSpace(a[0]), jsToString(a[1])) !== null })
+  domMethod(p, "Element", "setAttribute", 2, { t, a, n ->
+    val name = jsToString(a[0])
+    val value = jsToString(a[1])
+    if (!isAttributeName(name)) { badName(name) }
+    element(t).setAttribute(element(t).spelled(name), value)
+    jsUndefined
+  })
+  domMethod(p, "Element", "setAttributeNS", 3, { t, a, n ->
+    val name = jsToString(a[1])
+    val space = domSpace(a[0])
+    val value = jsToString(a[2])
+    val local = domQualified(space, name, false)[2]!!
+    val had = element(t).findIn(space, local)
+    if (had !== null) { element(t).setValue(had!!, value) } else { element(t).add(DomAttribute(domProto("Attr"), element(t).owner, name, value, space)) }
+    jsUndefined
+  })
+  domMethod(p, "Element", "removeAttribute", 1, { t, a, n ->
+    val had = element(t).find(element(t).spelled(jsToString(a[0])))
+    if (had !== null) { element(t).removeAttribute(had!!) }
+    jsUndefined
+  })
+  domMethod(p, "Element", "removeAttributeNS", 2, { t, a, n ->
+    val had = element(t).findIn(domSpace(a[0]), jsToString(a[1]))
+    if (had !== null) { element(t).removeAttribute(had!!) }
+    jsUndefined
+  })
+  for (name in ["setAttributeNode", "setAttributeNodeNS"]) { domMethod(p, "Element", name, 1, { t, a, n -> domPutAttribute(element(t), a[0]) }) }
+  domMethod(p, "Element", "removeAttributeNode", 1, { t, a, n ->
+    if (!(a[0] is DomAttribute)) { jsThrowType("Failed to execute 'removeAttributeNode' on 'Element': parameter 1 is not of type 'Attr'.") }
+    val had = a[0] as DomAttribute
+    if (had.element !== t) { DomNode.missing("The node provided is owned by another element.") }
+    element(t).removeAttribute(had)
+    had
+  })
+  domMethod(p, "Element", "toggleAttribute", 1, { t, a, n ->
+    val e = element(t)
+    val name = jsToString(a[0])
+    if (!isAttributeName(name)) { badName(name) }
+    val force = jsArg(a, 1)
+    val had = e.find(e.spelled(name))
+    if (had === null) {
+      if (force !== jsUndefined and !jsTruthy(force)) { return@domMethod false }
+      e.setAttribute(e.spelled(name), "")
+      return@domMethod true
+    }
+    if (force !== jsUndefined and jsTruthy(force)) { return@domMethod true }
+    e.removeAttribute(had!!)
+    false
+  })
+  domMethod(p, "Element", "closest", 1, { t, a, n -> domClosest(element(t), jsToString(a[0])) })
+  for (name in ["matches", "webkitMatchesSelector"]) { domMethod(p, "Element", name, 1, { t, a, n -> domMatchesNow(element(t), jsToString(a[0]), name) }) }
+  jsWebGetter(p, "innerHTML", { t, a, n -> element(t).owner!!.isHtml ? domWriteInside(element(t)) : element(t).kids().map { domWriteXml(it) }.join("") }, domSet { t, v ->
+    val e = element(t)
+    val into : DomNode = e.isHtml and e.local == "template" ? domContent(e) : e
+    into.replaceAll(readIn(e, orNull(v)))
+  })
+  jsWebGetter(p, "outerHTML", { t, a, n -> element(t).owner!!.isHtml ? domWrite(element(t)) : domWriteXml(element(t)) }, domSet { t, v ->
+    val e = element(t)
+    val into = e.parent
+    if (into === null) { return@domSet }
+    if (into is DomDocument) { jsThrowDom("This element's parent is of type '#document', which is not an element node.", "NoModificationAllowedError") }
+    into!!.replace(readIn(into is DomElement ? into as DomElement : e, orNull(v)), e)
+  })
+  // Where a word says: its parent and what it goes in before.
+  fun spot(e : DomElement, where_ : any?, of : string) : Pair<DomNode?, DomNode?> {
+    val w = domLower(jsToString(where_))
+    if (w == "beforebegin") { return Pair(e.parent, e) }
+    if (w == "afterbegin") { return Pair(e, e.first) }
+    if (w == "beforeend") { return Pair(e, null) }
+    if (w == "afterend") { return Pair(e.parent, e.next) }
+    jsThrowDom("Failed to execute '$of' on 'Element': The value provided ('$w') is not one of 'beforeBegin', 'afterBegin', 'beforeEnd', or 'afterEnd'.", "SyntaxError")
+  }
+  domMethod(p, "Element", "insertAdjacentHTML", 2, { t, a, n ->
+    val (into, before) = spot(element(t), a[0], "insertAdjacentHTML")
+    if (into === null or into is DomDocument) { jsThrowDom("The element has no parent.", "NoModificationAllowedError") }
+    into!!.insert(readIn(into is DomElement ? into as DomElement : element(t), jsToString(a[1])), before)
+    jsUndefined
+  })
+  domMethod(p, "Element", "insertAdjacentElement", 2, { t, a, n ->
+    if (!(a[1] is DomElement)) { jsThrowType("Failed to execute 'insertAdjacentElement' on 'Element': parameter 2 is not of type 'Element'.") }
+    val (into, before) = spot(element(t), a[0], "insertAdjacentElement")
+    if (into === null) { return@domMethod null }
+    into!!.insert(a[1] as DomNode, before)
+    a[1]
+  })
+  domMethod(p, "Element", "insertAdjacentText", 2, { t, a, n ->
+    val (into, before) = spot(element(t), a[0], "insertAdjacentText")
+    if (into !== null) { into!!.insert(DomText(domProto("Text"), element(t).owner, jsToString(a[1])), before) }
+    jsUndefined
+  })
+  val ap = define("Attr", domProto("Node"))
+  val at = { t : any? -> t is DomAttribute ? t as DomAttribute : jsWebIllegal("Attr") }
+  jsWebGetter(ap, "namespaceURI", { t, a, n -> at(t).space })
+  jsWebGetter(ap, "prefix", { t, a, n -> at(t).prefix })
+  jsWebGetter(ap, "localName", { t, a, n -> at(t).local })
+  jsWebGetter(ap, "name", { t, a, n -> at(t).name })
+  jsWebGetter(ap, "value", { t, a, n -> at(t).value }, domSet { t, v -> put(at(t), jsToString(v)) })
+  jsWebGetter(ap, "ownerElement", { t, a, n -> at(t).element })
+  jsWebGetter(ap, "specified", { t, a, n -> true })
+}
+private fun readIn(e : DomElement, html : string) : DomFragment {
+  val f = DomFragment(domProto("DocumentFragment"), e.owner)
+  // What is only text in the element is no markup.
+  if (e.isHtml and Html.isOnlyText(e.local)) {
+    if (html != "") { f.join(DomText(domProto("Text"), e.owner, html)) }
+  } else { for (n in domRead(html, e.owner!!)) { f.join(n) } }
+  return f
+}
+
+private var pageNow : DomDocument? = null
+// The page's own document: what scripts make belongs to it.
+fun domPage() : DomDocument => pageNow!!
+
+private fun installDocument() {
+  val p = define("Document", domProto("Node"), { t, a, n -> DomDocument(null, false, "application/xml") })
+  parentIn(p, "Document")
+  finders(p, "Document")
+  define("HTMLDocument", p)
+  define("XMLDocument", p)
+  domMethod(p, "Document", "getElementById", 1, { t, a, n -> page(t).byId(jsToString(a[0])) })
+  domMethod(p, "Document", "getElementsByName", 1, { t, a, n ->
+    val d = page(t)
+    val name = jsToString(a[0])
+    d.keep("name " + name) { DomList(domProto("NodeList"), d, { d.elements { it.isHtml and it.attribute("name") == name } }) }
+  })
+  jsWebGetter(p, "documentElement", { t, a, n -> page(t).element() })
+  jsWebGetter(p, "head", { t, a, n -> page(t).head() })
+  jsWebGetter(p, "body", { t, a, n -> page(t).body() }, domSet { t, v ->
+    val d = page(t)
+    if (!(v is DomElement) or !((v as DomElement).local in ["body", "frameset"])) { jsThrowDom("The new body element is of type '${v is DomElement ? (v as DomElement).nodeName() : "null"}'. It must be either a 'BODY' or 'FRAMESET' element.", "HierarchyRequestError") }
+    if (d.body() === v) { return@domSet }
+    if (d.body() !== null) { d.body()!!.parent!!.replace(v as DomNode, d.body()!!) } else if (d.element() !== null) { d.element()!!.insert(v as DomNode, null) } else { DomNode.refused("No document element exists.") }
+  })
+  jsWebGetter(p, "doctype", { t, a, n -> page(t).kids().firstOrNull { it is DomDoctype } })
+  jsWebGetter(p, "contentType", { t, a, n -> page(t).type })
+  jsWebGetter(p, "compatMode", { t, a, n -> "CSS1Compat" })
+  for (name in ["characterSet", "charset", "inputEncoding"]) { jsWebGetter(p, name, { t, a, n -> "UTF-8" }) }
+  for (name in ["URL", "documentURI"]) { jsWebGetter(p, name, { t, a, n -> page(t).isShown ? jsPageUrl.href() : page(t).address ?: "about:blank" }) }
+  jsWebGetter(p, "domain", { t, a, n -> jsPageUrl.host ?: "" })
+  jsWebGetter(p, "location", { t, a, n -> page(t).isShown ? jsGet(jsRealm.global, "location") : null }, domSet { t, v ->
+    page(t)
+    jsSet(jsRealm.global, "location", v, true)
+  })
+  jsWebGetter(p, "referrer", { t, a, n -> "" })
+  jsWebGetter(p, "lastModified", { t, a, n -> "01/01/1970 00:00:00" })
+  // A page kept in a file has no cookies.
+  jsWebGetter(p, "cookie", { t, a, n -> "" }, domSet { t, v -> })
+  jsWebGetter(p, "readyState", { t, a, n -> page(t).state })
+  jsWebGetter(p, "hidden", { t, a, n -> !page(t).isShown })
+  jsWebGetter(p, "visibilityState", { t, a, n -> page(t).isShown ? "visible" : "hidden" })
+  jsWebGetter(p, "defaultView", { t, a, n -> page(t).isShown ? jsRealm.global : null })
+  jsWebGetter(p, "currentScript", { t, a, n -> page(t).script })
+  jsWebGetter(p, "designMode", { t, a, n -> "off" }, domSet { t, v -> })
+  jsWebGetter(p, "dir", { t, a, n -> page(t).element()?.attribute("dir") ?: "" }, domSet { t, v -> page(t).element()?.setAttribute("dir", jsToString(v)) })
+  jsWebGetter(p, "activeElement", { t, a, n -> page(t).focused ?: page(t).body() ?: page(t).element() })
+  jsWebGetter(p, "scrollingElement", { t, a, n -> page(t).element() })
+  domMethod(p, "Document", "hasFocus", 0, { t, a, n -> page(t).isShown })
+  jsWebGetter(p, "title", { t, a, n -> titleOf(page(t)) }, domSet { t, v ->
+    val d = page(t)
+    val e = titleElement(d)
+    if (e !== null) { e!!.replaceAll(jsToString(v) == "" ? null : DomText(domProto("Text"), d, jsToString(v))) } else if (d.head() !== null) {
+      val made = domMakeElement(d, "title")
+      made.join(DomText(domProto("Text"), d, jsToString(v)))
+      d.head()!!.insert(made, null)
+    }
+  })
+  for ((name, which) in {"forms": ["form"], "images": ["img"], "scripts": ["script"], "embeds": ["embed"], "plugins": ["embed"]}) {
+    jsWebGetter(p, name, { t, a, n ->
+      val d = page(t)
+      d.keep(name) { domLive(d, { d.elements { it.isHtml and it.local in which } }) }
+    })
+  }
+  jsWebGetter(p, "links", { t, a, n ->
+    val d = page(t)
+    d.keep("links") { domLive(d, { d.elements { it.isHtml and it.local in ["a", "area"] and it.attribute("href") !== null } }) }
+  })
+  domMethod(p, "Document", "createElement", 1, { t, a, n ->
+    val name = jsToString(a[0])
+    if (!isName(name)) { badName(name) }
+    val d = page(t)
+    domMakeElement(d, d.isHtml ? domLower(name) : name, d.isHtml or d.type == "application/xhtml+xml" ? htmlSpace : null)
+  })
+  domMethod(p, "Document", "createElementNS", 2, { t, a, n ->
+    val got = domQualified(domSpace(a[0]), jsToString(a[1]), true)
+    domMakeElement(page(t), got[2]!!, got[0], got[1])
+  })
+  domMethod(p, "Document", "createTextNode", 1, { t, a, n -> DomText(domProto("Text"), page(t), jsToString(a[0])) })
+  domMethod(p, "Document", "createComment", 1, { t, a, n -> DomComment(domProto("Comment"), page(t), jsToString(a[0])) })
+  domMethod(p, "Document", "createCDATASection", 1, { t, a, n ->
+    if (page(t).isHtml) { jsThrowDom("This operation is not supported for HTML documents.", "NotSupportedError") }
+    if (jsToString(a[0]).contains("]]>")) { jsThrowDom("String cannot contain ']]>' since that is the end delimiter of a CData section.", "InvalidCharacterError") }
+    DomCdata(domProto("CDATASection"), page(t), jsToString(a[0]))
+  })
+  domMethod(p, "Document", "createProcessingInstruction", 2, { t, a, n ->
+    if (!isXmlName(jsToString(a[0])) or jsToString(a[1]).contains("?>")) { badName(jsToString(a[0])) }
+    DomInstruction(domProto("ProcessingInstruction"), page(t), jsToString(a[0]), jsToString(a[1]))
+  })
+  domMethod(p, "Document", "createDocumentFragment", 0, { t, a, n -> DomFragment(domProto("DocumentFragment"), page(t)) })
+  domMethod(p, "Document", "createAttribute", 1, { t, a, n ->
+    val name = jsToString(a[0])
+    if (!isAttributeName(name)) { badName(name) }
+    DomAttribute(domProto("Attr"), page(t), page(t).isHtml ? domLower(name) : name, "")
+  })
+  domMethod(p, "Document", "createAttributeNS", 2, { t, a, n ->
+    val name = jsToString(a[1])
+    domQualified(domSpace(a[0]), name, false)
+    DomAttribute(domProto("Attr"), page(t), name, "", domSpace(a[0]))
+  })
+  domMethod(p, "Document", "importNode", 1, { t, a, n ->
+    val from = domArg(a, 0, "importNode", "Document")
+    if (from is DomDocument) { jsThrowDom("The node provided is a document, which may not be imported.", "NotSupportedError") }
+    from.clone(jsTruthy(jsArg(a, 1)), page(t))
+  })
+  domMethod(p, "Document", "adoptNode", 1, { t, a, n ->
+    val from = domArg(a, 0, "adoptNode", "Document")
+    if (from is DomDocument) { jsThrowDom("The node provided is of type '#document', which may not be adopted.", "NotSupportedError") }
+    if (from is DomFragment and (from as DomFragment).host !== null) { return@domMethod from }
+    if (from is DomAttribute) { (from as DomAttribute).element?.removeAttribute(from as DomAttribute) }
+    from.parent?.remove(from)
+    from.adopt(page(t))
+    from
+  })
+  domMethod(p, "Document", "createEvent", 1, { t, a, n -> domCreateEvent(jsToString(a[0])) })
+  // Written at the end of what is there: a page is all read before its scripts run.
+  for (name in ["write", "writeln"]) {
+    domMethod(p, "Document", name, 0, { t, a, n ->
+      val d = page(t)
+      val into = d.script !== null and d.script!!.parent !== null ? d.script!!.parent!! : (d.body() ?: d.element()) as DomNode?
+      if (into !== null) {
+        val f = DomFragment(domProto("DocumentFragment"), d)
+        for (n in domRead(a.map { jsToString(it) }.join("") + (name == "writeln" ? "\n" : ""), d, false)) { f.join(n) }
+        into!!.insert(f, d.script !== null and d.script!!.parent === into ? d.script!!.next : null)
+      }
+      jsUndefined
+    })
+  }
+  for (name in ["open", "close"]) { domMethod(p, "Document", name, 0, { t, a, n -> name == "open" ? t : jsUndefined }) }
+  domMethod(p, "Document", "execCommand", 1, { t, a, n -> false })
+
+  val ip = define("DOMImplementation", null)
+  val dp = p
+  jsWebGetter(dp, "implementation", { t, a, n ->
+    val d = page(t)
+    d.keep("implementation") { DomMaker(ip, d) }
+  })
+  val maker = { t : any? -> t is DomMaker ? (t as DomMaker).of : jsWebIllegal("DOMImplementation") }
+  domMethod(ip, "DOMImplementation", "hasFeature", 0, { t, a, n -> true })
+  domMethod(ip, "DOMImplementation", "createDocumentType", 3, { t, a, n ->
+    val name = jsToString(a[0])
+    if (name.any { it in " \t\n\r\u{c}\u{0}>" }) { badName(name) }
+    DomDoctype(domProto("DocumentType"), maker(t), name, jsToString(a[1]), jsToString(a[2]))
+  })
+  domMethod(ip, "DOMImplementation", "createDocument", 2, { t, a, n ->
+    maker(t)
+    val space = domSpace(a[0])
+    val d = DomDocument(domProto("XMLDocument"), false, space == htmlSpace ? "application/xhtml+xml" : space == svgSpace ? "image/svg+xml" : "application/xml")
+    val name = orNull(a[1])
+    val type = jsArg(a, 2)
+    val e = name == "" ? null : { val got = domQualified(space, name, true)
+      domMakeElement(d, got[2]!!, got[0], got[1]) }()
+    if (type is DomDoctype) { d.insert(type as DomDoctype, null) }
+    if (e !== null) { d.insert(e!!, null) }
+    d
+  })
+  domMethod(ip, "DOMImplementation", "createHTMLDocument", 0, { t, a, n ->
+    maker(t)
+    val d = domDocumentOf("")
+    d.insert(DomDoctype(domProto("DocumentType"), d, "html"), d.first)
+    if (a.isNotEmpty() and a[0] !== jsUndefined) {
+      val title = domMakeElement(d, "title")
+      title.join(DomText(domProto("Text"), d, jsToString(a[0])))
+      d.head()!!.insert(title, null)
+    }
+    d
+  })
+}
+private fun isXmlName(s : string) : bool => s != "" and (s[0].isLetter() or s[0] in ":_" or s[0].code >= 0xC0) and
+  s.all { it.isLetterOrDigit() or it in "-.:_\u{B7}" or it.code >= 0xC0 }
+private class DomMaker(proto : JsObject?, val of : DomDocument) : JsObject(proto) {
+  override view fun className() : string => "DOMImplementation"
+}
+private fun titleElement(d : DomDocument) : DomElement? {
+  if (d.element()?.space == svgSpace) { return d.element()!!.kids().firstOrNull { it is DomElement and (it as DomElement).local == "title" } as DomElement? }
+  return d.elements { it.isHtml and it.local == "title" }.firstOrNull()
+}
+private fun titleOf(d : DomDocument) : string {
+  val e = titleElement(d)
+  return e === null ? "" : e!!.kids().filter { it is DomText }.map { (it as DomText).data }.join("").split(domSpaces).filter { it != "" }.join(" ")
+}
+
+// A document of HTML's: what is read, put in <html>, <head> and <body> where it leaves them out.
+fun domDocumentOf(html : string) : DomDocument {
+  val d = DomDocument(domProto("HTMLDocument"))
+  val type = Regex("(?i)^\\s*<!doctype\\s+([^\\s>]+)[^>]*>").find(html)
+  if (type != null) { d.join(DomDoctype(domProto("DocumentType"), d, domLower(type!!.groups[1]!!.value))) }
+  for (n in Html.page(html)) { d.join(domMade(n, d)) }
+  for (n in d.kids()) { n.arrived() }
+  return d
+}
+
+private fun installTheRest() {
+  val p = define("DOMParser", null, { t, a, n -> JsObject(domProto("DOMParser")) })
+  domMethod(p, "DOMParser", "parseFromString", 2, { t, a, n ->
+    val (text, type) = [jsToString(a[0]), jsToString(a[1])]
+    if (type == "text/html") {
+      val d = domDocumentOf(text)
+      d.address = jsPageUrl.href()
+      return@domMethod d
+    }
+    if (!(type in ["text/xml", "application/xml", "application/xhtml+xml", "image/svg+xml"])) {
+      jsThrowType("Failed to execute 'parseFromString' on 'DOMParser': The provided value '$type' is not a valid enum value of type SupportedType.")
+    }
+    val d = domReadXml(text, type)
+    d.address = jsPageUrl.href()
+    d
+  })
+  val sp = define("XMLSerializer", null, { t, a, n -> JsObject(domProto("XMLSerializer")) })
+  domMethod(sp, "XMLSerializer", "serializeToString", 1, { t, a, n -> domWriteXml(domArg(a, 0, "serializeToString", "XMLSerializer")) })
+
+  // Walked through: TreeWalker, NodeIterator and what they pass over.
+  val fp = define("NodeFilter", null)
+  constants(fp, {"FILTER_ACCEPT": 1, "FILTER_REJECT": 2, "FILTER_SKIP": 3, "SHOW_ELEMENT": 1, "SHOW_ATTRIBUTE": 2, "SHOW_TEXT": 4, "SHOW_CDATA_SECTION": 8,
+                 "SHOW_ENTITY_REFERENCE": 16, "SHOW_ENTITY": 32, "SHOW_PROCESSING_INSTRUCTION": 64, "SHOW_COMMENT": 128, "SHOW_DOCUMENT": 256, "SHOW_DOCUMENT_TYPE": 512,
+                 "SHOW_DOCUMENT_FRAGMENT": 1024, "SHOW_NOTATION": 2048})
+  val all = jsNum(4294967295.0)
+  for (o in [fp, fp.getProp("constructor", fp) as JsObject]) { o.defineOwn("SHOW_ALL", jsDataDesc(all, jsEnumerable)) }
+  domInstallWalkers(domProto("Document"), { name -> define(name, null) })
+}
+
+// The page's document begun: what `document` is.
+fun domBegin(r : JsRealm) : DomDocument {
+  val d = DomDocument(domProto("HTMLDocument"))
+  pageNow = d
+  d.isShown = true
+  d.state = "loading"
+  domChanges.of = d
+  r.global.defineOwn("document", jsDataDesc(d, jsEnumerable))
+  return d
+}

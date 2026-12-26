@@ -1,0 +1,112 @@
+// The view's own copy of a page whose scripts run: Jade's elements, each with the number the page's document knows it by
+// (Document/Document.ww says what the two tell each other). What a script changed is laid on it here.
+
+import Jade.*
+
+class PageTree(private val html : string) {
+  // The page (Html.page): its <html>, and the comments before it.
+  val top : List<HtmlNode> = Html.page(html)
+  val page : HtmlElement
+    get() => top.last { it is HtmlElement } as HtmlElement
+  private val nodes : Map<int, HtmlNode> = {:}
+  private val numbers : Map<HtmlNode, int> = {:}
+  private var last = 0
+
+  // The page's own nodes have numbers from 1; what a script makes has one of the document's, below 0.
+  view fun node(number : int) : view HtmlNode? => nodes[number]
+  fun at(number : int) : HtmlNode? => nodes[number]
+  fun element(number : int) : HtmlElement? => nodes[number] as? HtmlElement
+  fun number(of : HtmlNode) : int => numbers[of] ?: known(of, last + 1)
+  private fun known(node : HtmlNode, number : int) : int {
+    nodes[number] = node
+    numbers[node] = number
+    last = Math.max(last, number)
+    return number
+  }
+
+  // From its <html> down to an element, that one last; none where it is not in the page.
+  fun path(to : HtmlElement) : List<HtmlElement> {
+    val out : List<HtmlElement> = []
+    fun walk(e : HtmlElement) : bool {
+      out.add(e)
+      if (e === to) { return true }
+      for (c in e.children) { if (c is HtmlElement and walk(c as HtmlElement)) { return true } }
+      out.removeAt(out.size - 1)
+      return false
+    }
+    walk(page)
+    return out
+  }
+
+  // The line of the page's text, from 1, that what is in an element of its own begins on.
+  view fun line(of : view HtmlElement) : int {
+    var line = 1
+    var at = html.indexOf('\n')
+    while (at >= 0 and at < of.openEnd) {
+      line += 1
+      at = html.indexOf('\n', at + 1)
+    }
+    return line
+  }
+
+  // The whole of it, as the document is told of it.
+  fun told() : List<any?> => top.map { tell(it) }.toList()
+  private fun tell(node : HtmlNode) : any? {
+    val n = number(node)
+    if (node is HtmlText) { return ["text", n, node.text] }
+    if (node is HtmlComment) { return ["comment", n, node.text] }
+    val e = node as HtmlElement
+    return ["element", n, e.tag, e.attributes.entries.flatMap { [it.key, it.value] }.toList(), e.children.map { tell(it) }.toList()]
+  }
+
+  // What the document says has changed, laid on the tree: the nodes that are other than they were, and how.
+  fun take(changes : view List<any?>) : List<Pair<HtmlNode, HtmlChange>> {
+    val out : List<Pair<HtmlNode, HtmlChange>> = []
+    for (one in changes) {
+      val (kind, number, what) = one as List<any?>
+      val node = nodes[number as int]
+      if (number == 0) {
+        top.clear()
+        top.addAll(children(what as List<any?>))
+      } else if (kind == "words") {
+        if (node is HtmlText) {
+          node.text = what as string
+          out.add(Pair(node, HtmlChange.words))
+        } else if (node is HtmlComment) { node.text = what as string }
+      } else if (node is HtmlElement) {
+        if (kind == "attributes") {
+          node.attributes.clear()
+          give(node, what as List<any?>)
+          out.add(Pair(node, HtmlChange.all))
+        } else {
+          val now = children(what as List<any?>)
+          node.children.clear()
+          node.children.addAll(now)
+          out.add(Pair(node, HtmlChange.children))
+        }
+      }
+    }
+    return out
+  }
+  private fun give(e : HtmlElement, pairs : view List<any?>) {
+    var i = 0
+    while (i + 1 < pairs.size) {
+      e.attributes[pairs[i] as string] = pairs[i + 1] as string
+      i += 2
+    }
+  }
+  private fun children(list : view List<any?>) : List<HtmlNode> => list.map { it is int ? nodes[it as int]!! : made(it as List<any?>) }.toList()
+  private fun made(from : view List<any?>) : HtmlNode {
+    val number = from[1] as int
+    if (from[0] != "element") {
+      val words = from[0] == "text" ? HtmlText(from[2] as string) as HtmlNode : HtmlComment(from[2] as string)
+      known(words, number)
+      return words
+    }
+    val e = HtmlElement(from[2] as string)
+    known(e, number)
+    give(e, from[3] as List<any?>)
+    e.children.addAll(children(from[4] as List<any?>))
+    return e
+  }
+}

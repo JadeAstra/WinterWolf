@@ -1,0 +1,166 @@
+// HTML read into the document's nodes (innerHTML, insertAdjacentHTML, DOMParser) and written from them, by Jade's own
+// reader, the one the view reads its pages with.
+
+import Lykos.Runtime.*
+import Lykos.Web.*
+import Jade.Html.*
+import Jade.HtmlEntities.*
+
+// The nodes of `html`, new ones of `to`. Their scripts never run, as those innerHTML puts in do not.
+fun domRead(html : string, to : DomDocument, isInert : bool = true) : List<DomNode> => Html.parseAll(html, true).map { made(it, to, htmlSpace, isInert) }.toList()
+
+// A node Jade read, as one of the document's.
+fun domMade(node : HtmlNode, to : DomDocument) : DomNode => made(node, to, htmlSpace, true)
+private fun made(node : HtmlNode, to : DomDocument, space : string, isInert : bool) : DomNode {
+  if (node is HtmlText) { return DomText(domProto("Text"), to, (node as HtmlText).text) }
+  if (node is HtmlComment) { return DomComment(domProto("Comment"), to, (node as HtmlComment).text) }
+  val from = node as HtmlElement
+  val own = from.tag == "svg" ? svgSpace : from.tag == "math" ? mathSpace : space
+  val e = domMakeElement(to, from.tag, own)
+  domGive(e, from.attributes.entries.flatMap { [it.key, it.value] }.toList())
+  if (isInert and from.tag == "script") { e.hasRun = true }
+  // What is in a drawing's foreignObject, and in its title, is HTML again.
+  val inside = own == svgSpace and from.tag in ["foreignObject", "desc", "title"] ? htmlSpace : own
+  val into = own == htmlSpace and from.tag == "template" ? domContent(e) as DomNode : e
+  for (child in from.children) { into.join(made(child, to, inside, isInert)) }
+  return e
+}
+// Attributes as they are read: a drawing's xlink:href is in the space it names.
+fun domGive(e : DomElement, pairs : view List<any?>) {
+  var i = 0
+  while (i + 1 < pairs.size) {
+    val name = pairs[i] as string
+    val space = e.isHtml ? null : name.startsWith("xlink:") ? xlinkSpace : name.startsWith("xml:") ? xmlSpace : name == "xmlns" or name.startsWith("xmlns:") ? xmlnsSpace : null
+    val a = DomAttribute(domProto("Attr"), e.owner, name, pairs[i + 1] as string, space)
+    a.element = e
+    e.attributes.add(a)
+    if (name.startsWith("on")) { e.heed(name, a.value) }
+    i += 2
+  }
+}
+
+private val voids = setOf("area", "base", "basefont", "bgsound", "br", "col", "embed", "frame", "hr", "img", "input", "keygen", "link", "meta", "param", "source", "track", "wbr")
+private val raw = setOf("style", "script", "xmp", "iframe", "noembed", "noframes", "plaintext")
+
+fun domWrite(n : DomNode) : string {
+  val out = StringBuilder()
+  write(n, out)
+  return out.toString()
+}
+fun domWriteInside(n : DomNode) : string {
+  val out = StringBuilder()
+  writeInside(n, out)
+  return out.toString()
+}
+private fun writeInside(n : DomNode, out : StringBuilder) {
+  if (n is DomElement and (n as DomElement).isHtml and (n as DomElement).local in voids) { return }
+  val from = n is DomElement and (n as DomElement).content !== null ? (n as DomElement).content!! as DomNode : n
+  for (c in from.kids()) { write(c, out) }
+}
+private fun write(n : DomNode, out : StringBuilder) {
+  if (n is DomElement) {
+    val e = n as DomElement
+    val name = e.isHtml or e.space == svgSpace or e.space == mathSpace ? e.local : e.qualified
+    out.append("<").append(name)
+    for (a in e.attributes) {
+      val as_ = a.space === null ? a.name : a.space == xmlSpace ? "xml:" + a.local : a.space == xlinkSpace ? "xlink:" + a.local :
+                a.space == xmlnsSpace and a.local != "xmlns" ? "xmlns:" + a.local : a.name
+      out.append(" ").append(as_).append("=\"").append(HtmlEntities.escapeAttribute(a.value)).append("\"")
+    }
+    out.append(">")
+    if (e.isHtml and e.local in voids) { return }
+    writeInside(e, out)
+    out.append("</").append(name).append(">")
+  } else if (n is DomText) {
+    val p = n.parentElement()
+    out.append(p !== null and p!!.isHtml and p!!.local in raw ? (n as DomText).data : HtmlEntities.escapeText((n as DomText).data))
+  } else if (n is DomComment) { out.append("<!--").append((n as DomComment).data).append("-->")
+  } else if (n is DomInstruction) { out.append("<?").append((n as DomInstruction).target).append(" ").append((n as DomInstruction).data).append(">")
+  } else if (n is DomDoctype) { out.append("<!DOCTYPE ").append((n as DomDoctype).name).append(">")
+  } else { writeInside(n, out) }
+}
+
+// As XML writes it (XMLSerializer): what has nothing in it is closed at once, and a name's space is said where it changes.
+fun domWriteXml(n : DomNode) : string {
+  val out = StringBuilder()
+  writeXml(n, out, null)
+  return out.toString()
+}
+private fun xmlText(s : string) : string => s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+private fun writeXml(n : DomNode, out : StringBuilder, space : string?) {
+  if (n is DomElement) {
+    val e = n as DomElement
+    out.append("<").append(e.qualified)
+    if (e.space != space and e.prefix === null and e.findIn(xmlnsSpace, "xmlns") === null) { out.append(" xmlns=\"").append(e.space ?: "").append("\"") }
+    if (e.prefix !== null and e.findIn(xmlnsSpace, e.prefix!!) === null and e.parentElement()?.prefix != e.prefix) {
+      out.append(" xmlns:").append(e.prefix!!).append("=\"").append(e.space ?: "").append("\"")
+    }
+    for (a in e.attributes) { out.append(" ").append(a.name).append("=\"").append(xmlText(a.value).replace("\"", "&quot;")).append("\"") }
+    val kids = (e.content !== null ? e.content!! as DomNode : e).kids()
+    if (kids.isEmpty() and !(e.isHtml and !(e.local in voids))) {
+      out.append(e.isHtml ? " />" : "/>")
+      return
+    }
+    out.append(">")
+    for (c in kids) { writeXml(c, out, e.prefix === null ? e.space : space) }
+    out.append("</").append(e.qualified).append(">")
+  } else if (n is DomCdata) { out.append("<![CDATA[").append((n as DomCdata).data).append("]]>")
+  } else if (n is DomText) { out.append(xmlText((n as DomText).data))
+  } else if (n is DomComment) { out.append("<!--").append((n as DomComment).data).append("-->")
+  } else if (n is DomInstruction) { out.append("<?").append((n as DomInstruction).target).append(" ").append((n as DomInstruction).data).append("?>")
+  } else if (n is DomDoctype) {
+    val d = n as DomDoctype
+    out.append("<!DOCTYPE ").append(d.name)
+    if (d.publicId != "") { out.append(" PUBLIC \"").append(d.publicId).append("\"") } else if (d.systemId != "") { out.append(" SYSTEM") }
+    if (d.systemId != "") { out.append(" \"").append(d.systemId).append("\"") }
+    out.append(">")
+  } else { for (c in n.kids()) { writeXml(c, out, space) } }
+}
+
+// ---- XML ----
+
+// A document of XML; one that is not well made is a page that says so, as browsers give it.
+fun domReadXml(text : string, type : string) : DomDocument {
+  val d = DomDocument(domProto("XMLDocument"), false, type)
+  try {
+    for (n in Xml.parse(text).children) {
+      val made = fromXml(n, d, {:})
+      if (made !== null) { d.join(made!!) }
+    }
+  } catch (e : XmlException) {
+    for (n in d.kids()) { d.parentless(n) }
+    val problem = domMakeElement(d, "parsererror", "http://www.mozilla.org/newlayout/xml/parsererror.xml")
+    problem.join(DomText(domProto("Text"), d, e.message ?: ""))
+    d.join(problem)
+  }
+  for (n in d.kids()) { n.arrived() }
+  return d
+}
+// `spaces`: what each prefix stands for where the node is, "" for a name without one.
+private fun fromXml(n : XmlNode, d : DomDocument, spaces : Map<string, string>) : DomNode? {
+  if (n is XmlCData) { return DomCdata(domProto("CDATASection"), d, (n as XmlCData).text) }
+  if (n is XmlText) { return DomText(domProto("Text"), d, (n as XmlText).text) }
+  if (n is XmlComment) { return DomComment(domProto("Comment"), d, (n as XmlComment).text) }
+  if (n is XmlInstruction) { return DomInstruction(domProto("ProcessingInstruction"), d, (n as XmlInstruction).target, (n as XmlInstruction).data) }
+  if (n is XmlDoctype) { return DomDoctype(domProto("DocumentType"), d, (n as XmlDoctype).name, (n as XmlDoctype).publicId ?: "", (n as XmlDoctype).systemId ?: "") }
+  if (!(n is XmlElement)) { return null }
+  val from = n as XmlElement
+  val now = spaces.toMap()
+  for ((k, v) in from.attributes) { if (k == "xmlns") { now[""] = v } else if (k.startsWith("xmlns:")) { now[k[6 ..]] = v } }
+  fun spaceOf(name : string, isElement : bool) : string? {
+    if (!name.contains(":")) { return isElement and (now[""] ?: "") != "" ? now[""] : null }
+    val prefix = name.substringBefore(":")
+    return prefix == "xml" ? xmlSpace : prefix == "xmlns" ? xmlnsSpace : now[prefix]
+  }
+  val e = domMakeElement(d, from.name.contains(":") ? from.name.substringAfter(":") : from.name, spaceOf(from.name, true), from.name.contains(":") ? from.name.substringBefore(":") : null)
+  for ((k, v) in from.attributes) {
+    val a = DomAttribute(domProto("Attr"), d, k, v, k == "xmlns" ? xmlnsSpace : spaceOf(k, false))
+    a.element = e
+    e.attributes.add(a)
+  }
+  for (c in from.children) {
+    val made = fromXml(c, d, now)
+    if (made !== null) { e.join(made!!) }
+  }
+  return e
+}

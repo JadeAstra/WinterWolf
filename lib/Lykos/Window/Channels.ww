@@ -1,0 +1,115 @@
+// MessageChannel and MessagePort (the HTML Standard's channel messaging): two ports, what is posted to one an event of the
+// other's. Both ends are in the page here, so a port given away with a message is the port itself.
+
+import Lykos.Runtime.*
+import Lykos.Web.*
+
+class JsMessagePort(proto : JsObject?) : JsEventTarget(proto) {
+  var other : JsMessagePort? = null
+  // Nothing comes before it is started: by start(), or by its onmessage being set.
+  private var isStarted = false
+  private val waiting : List<JsMessageEvent> = []
+  override view fun className() : string => "MessagePort"
+
+  fun take(e : JsMessageEvent) {
+    if (!isStarted) {
+      waiting.add(e)
+      return
+    }
+    EventLoop.post {
+      try { jsDispatch(this, e) }
+      catch (x : Throwable) { jsPageReportError(jsCaught(x)) }
+    }
+  }
+  fun start() {
+    if (isStarted) { return }
+    isStarted = true
+    val those = waiting.toList()
+    waiting.clear()
+    for (e in those) { take(e) }
+  }
+  // The two are apart; what was posted before still comes.
+  fun close() {
+    other?.other = null
+    other = null
+  }
+  override fun setHandler(type : string, v : any?) {
+    super.setHandler(type, v)
+    if (type == "message") { start() }
+  }
+}
+
+var jsMessagePortProto : JsObject? = null
+
+// The ports of postMessage's transfer list, which go with the message; what else is in it is copied with the rest.
+fun jsPortsGiven(list : any?, what : string) : List<JsMessagePort> {
+  val ports : List<JsMessagePort> = []
+  if (list === jsUndefined or list === null) { return ports }
+  for (v in jsSpreadList(list)) {
+    if (v is JsMessagePort) {
+      if (ports.any { it === v }) { jsThrowDom("Failed to execute 'postMessage' on '" + what + "': Message port at index " + ports.size + " is a duplicate of an earlier port.", "DataCloneError") }
+      ports.add(v as JsMessagePort)
+    }
+  }
+  return ports
+}
+
+// The event of a message: its data a copy, but for the ports that go with it.
+fun jsMessageOf(data : any?, ports : view List<JsMessagePort>) : JsMessageEvent {
+  val memory : Map<any, any?> = {:}
+  for (p in ports) { memory[p] = p }
+  val e = JsMessageEvent(jsMessageEventProto)
+  e.type = "message"
+  e.isTrusted = true
+  e.timeStamp = jsPerformanceNow()
+  e.data = jsClone(data, memory)
+  e.ports = ports.map { it as any? }.toList()
+  return e
+}
+
+fun jsInstallChannels(r : JsRealm) {
+  val p = JsObject(jsEventTargetProto)
+  jsMessagePortProto = p
+  val made = jsWebConstructor(r, "MessagePort", 0, p, { t, a, n -> jsWebThrow(jsRealm.typeErrorProto, "Illegal constructor", "ERR_ILLEGAL_CONSTRUCTOR") })
+  made.setProto(r.global.getProp("EventTarget", r.global) as JsObject)
+  val port = { t : any? -> t is JsMessagePort ? t as JsMessagePort : jsWebIllegal("MessagePort") }
+  jsWebMethod(p, "postMessage", 1, { t, a, n ->
+    val from = port(t)
+    if (a.isEmpty()) { jsThrowType("Failed to execute 'postMessage' on 'MessagePort': 1 argument required, but only 0 present.") }
+    val second = jsArg(a, 1)
+    val isList = second is JsObject and (second as JsObject).getProp(jsSymIterator, second) !== jsUndefined
+    val ports = jsPortsGiven(isList ? second : second is JsObject ? (second as JsObject).getProp("transfer", second) : jsUndefined, "MessagePort")
+    if (ports.any { it === from }) { jsThrowDom("Failed to execute 'postMessage' on 'MessagePort': Port at index " + ports.indexOfFirst { it === from } + " contains the source port.", "DataCloneError") }
+    val e = jsMessageOf(jsArg(a, 0), ports)
+    from.other?.take(e)
+    jsUndefined
+  })
+  jsWebMethod(p, "start", 0, { t, a, n ->
+    port(t).start()
+    jsUndefined
+  })
+  jsWebMethod(p, "close", 0, { t, a, n ->
+    port(t).close()
+    jsUndefined
+  })
+  for (type in ["message", "messageerror", "close"]) { jsEventHandlerAttribute(p, "on" + type, type, { t -> port(t) }) }
+  p.defineOwn(jsSymToStringTag, jsDataDesc("MessagePort", jsConfigurable))
+
+  val c = JsObject(r.objectProto)
+  jsWebConstructor(r, "MessageChannel", 0, c, { t, a, n ->
+    if (n === jsUndefined) { jsThrowType("Failed to construct 'MessageChannel': Please use the 'new' operator, this DOM object constructor cannot be called as a function.") }
+    val one = JsMessagePort(jsMessagePortProto)
+    val two = JsMessagePort(jsMessagePortProto)
+    one.other = two
+    two.other = one
+    JsMessageChannel(jsProtoFrom(n, c), one, two)
+  })
+  val channel = { t : any? -> t is JsMessageChannel ? t as JsMessageChannel : jsWebIllegal("MessageChannel") }
+  jsWebGetter(c, "port1", { t, a, n -> channel(t).one })
+  jsWebGetter(c, "port2", { t, a, n -> channel(t).two })
+  c.defineOwn(jsSymToStringTag, jsDataDesc("MessageChannel", jsConfigurable))
+}
+
+class JsMessageChannel(proto : JsObject?, val one : JsMessagePort, val two : JsMessagePort) : JsObject(proto) {
+  override view fun className() : string => "MessageChannel"
+}

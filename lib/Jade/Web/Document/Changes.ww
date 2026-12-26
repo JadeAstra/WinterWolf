@@ -1,0 +1,247 @@
+// What a page's document was changed in: gathered for the view, which is told of it once before each frame it draws and
+// before each question that depends on where things are; and for the page's own MutationObservers.
+
+import Lykos.Runtime.*
+import Lykos.Web.*
+import Lykos.Window.*
+
+class DomChanges {
+  // The page's own document: what is changed elsewhere is nobody's to draw.
+  var of : DomDocument? = null
+  // The nodes whose words, attributes or children are to be told, each once, in the order they were first changed.
+  private val changed : List<DomNode> = []
+  private val told : Map<DomNode, int> = {:}      // 1 its words or attributes, 2 its children
+  // What a script or the user is told of: a script that arrived, a frame that is asked for.
+  var onArrived : (DomElement) -> unit = { }
+  var onNoted : () -> unit = { }
+
+  private fun note(node : DomNode, what : int) {
+    if (of === null or node.root() !== of) { return }
+    val had = node in told.keys ? told[node] : 0
+    if (had == 0) {
+      changed.add(node)
+      if (changed.size == 1) { onNoted() }
+    }
+    told[node] = had!! | what
+  }
+  fun words(node : DomWords, was : string) {
+    note(node, 1)
+    domObserved("characterData", node, null, null, was)
+  }
+  fun attribute(node : DomElement, attribute : DomAttribute, was : string?) {
+    note(node, 1)
+    domObserved("attributes", node, attribute.local, attribute.space, was)
+  }
+  fun children(node : DomNode, added : List<DomNode>, removed : List<DomNode>, before : DomNode?, after : DomNode?) {
+    note(node, 2)
+    domObservedChildren(node, added, removed, before, after)
+  }
+  // What a field holds: ["field", number, value, ticked, start, end].
+  fun field(node : DomElement) {
+    if (of !== null and node.root() === of) {
+      domTell("field") { [numbered(node), domValue(node), node.local == "input" and node.inputType() in ["checkbox", "radio"] ? domIsTicked(node) : null, node.selected.first, node.selected.second] }
+    }
+  }
+  fun leaving(node : DomNode) {
+    val d = of
+    if (d !== null and d!!.focused !== null and node.holds(d!!.focused)) { d!!.focused = null }
+    domObserversFollow(node)
+  }
+  fun arrived(node : DomElement) { if (of !== null and node.root() === of) { onArrived(node) } }
+
+  val isEmpty : bool
+    get() => changed.isEmpty()
+  // All of it, as the view is told: a list for each node, what it is in the last place it had. A node new to the view goes
+  // with its parent, whole; one that is gone from the page is not told of.
+  //   ["words", number, text]   ["attributes", number, [name, value, ...]]   ["children", number, [child, ...]]
+  // where a child is a number the view knows, or ["text", number, words], ["comment", number, words] or
+  // ["element", number, tag, [name, value, ...], [child, ...]].
+  fun take() : List<any?> {
+    val out : List<any?> = []
+    val now = changed.toList()
+    changed.clear()
+    val what = told.toMap()
+    told.clear()
+    // First those the view knows, so that a node that moved into a new one is known by its number there.
+    for (n in now) {
+      if (n.root() !== of or (n.number <= 0 and n !== of and !(n in sent.keys))) { continue }
+      if ((what[n]!! & 1) != 0) {
+        if (n is DomWords) { out.add(["words", n.number, (n as DomWords).data]) }
+        else if (n is DomElement) { out.add(["attributes", n.number, pairs(n as DomElement)]) }
+      }
+      if ((what[n]!! & 2) != 0) { out.add(["children", n.number, n.kids().filter { !(it is DomDoctype) }.map { child(it) }]) }
+    }
+    return out
+  }
+  private var numbers = 0
+  // The view's own number for it.
+  fun known(node : DomNode, number : int) : DomNode {
+    node.number = number
+    byNumber[number] = node
+    return node
+  }
+  // The number the view is to call it, given it as it is told of: below 0, for those above are the view's to give. What it
+  // was not told of yet has its number here all the same.
+  fun numbered(node : DomNode) : int {
+    if (node === of) { return 0 }
+    if (node.number == 0) {
+      numbers -= 1
+      node.number = numbers
+      byNumber[numbers] = node
+    }
+    return node.number
+  }
+  private val sent : Map<DomNode, bool> = {:}
+  private val byNumber : Map<int, DomNode> = {:}
+  fun node(number : int) : DomNode? => number == 0 ? of : number in byNumber.keys ? byNumber[number] : null
+  private fun pairs(e : DomElement) : List<string> => e.attributes.flatMap { [it.name, it.value] }
+  private fun child(n : DomNode) : any? {
+    if (n.number > 0 or n in sent.keys) { return n.number }
+    val number = numbered(n)
+    sent[n] = true
+    if (n is DomElement) {
+      val e = n as DomElement
+      return ["element", number, e.qualified, pairs(e), e.kids().map { child(it) }]
+    }
+    return [n is DomText ? "text" : "comment", number, n is DomWords ? (n as DomWords).data : ""]
+  }
+}
+val domChanges = DomChanges()
+
+// ---- MutationObserver ----
+
+// What an observer wants of one node.
+class DomWish(val node : DomNode, val children : bool, val attributes : bool, val words : bool, val subtree : bool,
+              val oldAttributes : bool, val oldWords : bool, val only : List<string>?)
+
+class DomObserver(proto : JsObject?, val callback : any?) : JsObject(proto) {
+  var wishes : List<DomWish> = []
+  // Those for what was taken out of a node it watches with all in it, until it is next told.
+  var passing : List<DomWish> = []
+  var records : List<any?> = []
+  override view fun className() : string => "MutationObserver"
+}
+class DomRecord(proto : JsObject?, val type : string, val target : DomNode, val added : JsObject, val removed : JsObject, val before : DomNode?,
+                val after : DomNode?, val name : string?, val space : string?, val was : string?) : JsObject(proto) {
+  override view fun className() : string => "MutationRecord"
+}
+var domObservers : List<DomObserver> = []
+private var isTelling = false
+
+private fun wanting(type : string, node : DomNode, name : string?, space : string?) : List<Pair<DomObserver, bool>> {
+  val out : List<Pair<DomObserver, bool>> = []
+  if (domObservers.isEmpty()) { return out }
+  for (o in domObservers) {
+    var isWanted = false
+    var isOld = false
+    for (w in o.wishes + o.passing) {
+      if (w.node !== node and !(w.subtree and w.node.holds(node))) { continue }
+      if (type == "childList" ? !w.children : type == "attributes" ? !w.attributes : !w.words) { continue }
+      if (type == "attributes" and w.only !== null and (space !== null or !(name!! in w.only!!))) { continue }
+      isWanted = true
+      if (type == "attributes" ? w.oldAttributes : w.oldWords) { isOld = true }
+    }
+    if (isWanted) { out.add(Pair(o, isOld)) }
+  }
+  return out
+}
+fun domObserved(type : string, node : DomNode, name : string?, space : string?, was : string?) {
+  for ((o, isOld) in wanting(type, node, name, space)) {
+    o.records.add(DomRecord(domProto("MutationRecord"), type, node, domList([]), domList([]), null, null, name, space, isOld ? was : null))
+    tell()
+  }
+}
+fun domObservedChildren(node : DomNode, added : List<DomNode>, removed : List<DomNode>, before : DomNode?, after : DomNode?) {
+  for ((o, _) in wanting("childList", node, null, null)) {
+    o.records.add(DomRecord(domProto("MutationRecord"), "childList", node, domList(added), domList(removed), before, after, null, null, null))
+    tell()
+  }
+}
+// One that is taken out is watched still, until its observers are told.
+fun domObserversFollow(node : DomNode) {
+  for (o in domObservers) {
+    for (w in o.wishes) {
+      if (w.subtree and w.node !== node and w.node.holds(node)) {
+        o.passing.add(DomWish(node, w.children, w.attributes, w.words, true, w.oldAttributes, w.oldWords, w.only))
+      }
+    }
+  }
+}
+private fun tell() {
+  if (isTelling) { return }
+  isTelling = true
+  EventLoop.microtask {
+    isTelling = false
+    for (o in domObservers.toList()) {
+      val now = o.records
+      o.records = []
+      o.passing = []
+      if (now.isEmpty()) { continue }
+      try { jsCall(o.callback, o, [jsNewArray(now), o]) } catch (problem : Throwable) { jsReportListenerError(jsCaught(problem)) }
+    }
+  }
+}
+fun domInstallObservers(r : JsRealm) {
+  val p = JsObject(r.objectProto)
+  domProtos["MutationObserver"] = p
+  jsWebConstructor(r, "MutationObserver", 1, p, { t, a, n ->
+    if (n === jsUndefined) { jsThrowType("Failed to construct 'MutationObserver': Please use the 'new' operator, this DOM object constructor cannot be called as a function.") }
+    if (!jsIsCallable(jsArg(a, 0))) { jsThrowType("Failed to construct 'MutationObserver': parameter 1 is not of type 'Function'.") }
+    DomObserver(jsProtoFrom(n, p), jsArg(a, 0))
+  })
+  val me = { t : any? -> t is DomObserver ? t as DomObserver : jsWebIllegal("MutationObserver") }
+  jsWebMethod(p, "observe", 1, { t, a, n ->
+    val o = me(t)
+    val node = domArg(a, 0, "observe", "MutationObserver")
+    val given = jsArg(a, 1)
+    fun has(name : string) : any? => given is JsObject ? (given as JsObject).getProp(name, given) : jsUndefined
+    val (children, subtree) = [jsTruthy(has("childList")), jsTruthy(has("subtree"))]
+    val (attributes, words, oldAttributes, oldWords, filter) = [has("attributes"), has("characterData"), has("attributeOldValue"), has("characterDataOldValue"), has("attributeFilter")]
+    val isAttributes = attributes === jsUndefined ? oldAttributes !== jsUndefined or filter !== jsUndefined : jsTruthy(attributes)
+    val isWords = words === jsUndefined ? oldWords !== jsUndefined : jsTruthy(words)
+    fun wrong(why : string) : nothing => jsThrowType("Failed to execute 'observe' on 'MutationObserver': $why")
+    if (!children and !isAttributes and !isWords) { wrong("The options object must set at least one of 'attributes', 'characterData', or 'childList' to true.") }
+    if (jsTruthy(oldAttributes) and !isAttributes) { wrong("The options object may only set 'attributeOldValue' to true when 'attributes' is true or not present.") }
+    if (filter !== jsUndefined and !isAttributes) { wrong("The options object may only set 'attributeFilter' when 'attributes' is true or not present.") }
+    if (jsTruthy(oldWords) and !isWords) { wrong("The options object may only set 'characterDataOldValue' to true when 'characterData' is true or not present.") }
+    val only = filter === jsUndefined ? null : jsSpreadList(filter).map { jsToString(it) }.toList()
+    o.wishes.removeIf { it.node === node }
+    o.wishes.add(DomWish(node, children, isAttributes, isWords, subtree, jsTruthy(oldAttributes), jsTruthy(oldWords), only))
+    if (domObservers.none { it === o }) { domObservers.add(o) }
+    jsUndefined
+  })
+  jsWebMethod(p, "disconnect", 0, { t, a, n ->
+    val o = me(t)
+    o.wishes = []
+    o.passing = []
+    o.records = []
+    domObservers.removeIf { it === o }
+    jsUndefined
+  })
+  jsWebMethod(p, "takeRecords", 0, { t, a, n ->
+    val o = me(t)
+    val now = o.records
+    o.records = []
+    jsNewArray(now)
+  })
+  p.defineOwn(jsSymToStringTag, jsDataDesc("MutationObserver", jsConfigurable))
+  val rp = JsObject(r.objectProto)
+  domProtos["MutationRecord"] = rp
+  jsWebConstructor(r, "MutationRecord", 0, rp, { t, a, n -> jsThrowType("Illegal constructor") })
+  val rec = { t : any? -> t is DomRecord ? t as DomRecord : jsWebIllegal("MutationRecord") }
+  jsWebGetter(rp, "type", { t, a, n -> rec(t).type })
+  jsWebGetter(rp, "target", { t, a, n -> rec(t).target })
+  jsWebGetter(rp, "addedNodes", { t, a, n -> rec(t).added })
+  jsWebGetter(rp, "removedNodes", { t, a, n -> rec(t).removed })
+  jsWebGetter(rp, "previousSibling", { t, a, n -> rec(t).before })
+  jsWebGetter(rp, "nextSibling", { t, a, n -> rec(t).after })
+  jsWebGetter(rp, "attributeName", { t, a, n -> rec(t).name })
+  jsWebGetter(rp, "attributeNamespace", { t, a, n -> rec(t).space })
+  jsWebGetter(rp, "oldValue", { t, a, n -> rec(t).was })
+  rp.defineOwn(jsSymToStringTag, jsDataDesc("MutationRecord", jsConfigurable))
+}
+// The view told something of an element, once it was told of what changed: it may be one that is new to it.
+fun domTell(kind : string, data : () -> any?) {
+  if (!domChanges.isEmpty) { jsPageSend("changed", domChanges.take()) }
+  jsPageSend(kind, data())
+}

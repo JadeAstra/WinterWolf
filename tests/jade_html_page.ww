@@ -1,0 +1,156 @@
+// What a page whose scripts run asks of Jade's HTML and CSS, apart from its scripts (Jade.Web has those): a page read whole
+// as a browser has it (Html.page), selectors asked of live elements, media queries, what declarations say of a side, and
+// an HtmlView given another tree or sheet, which says where its elements are seen.
+import Jade.*
+
+val failed = []
+var checks = 0
+fun same(what : string, got : any?, want : any?) {
+  checks += 1
+  if (!(got == want)) { failed.add("$what: got $got, wanted $want") }
+}
+
+// ---- A page read whole ----
+{
+  fun page(html : string) : string => Html.page(html).map { Html.write(it) }.join("|")
+  same("nothing", page(""), "<html><head></head><body></body></html>")
+  same("a part of one", page("<p>a</p>b"), "<html><head></head><body><p>a</p>b</body></html>")
+  same("a whole one", page("<!DOCTYPE html>\n<html lang=\"en\">\n<head><title>t</title></head>\n<body class=\"x\"><p>a</p></body>\n</html>"),
+       "<html lang=\"en\"><head><title>t</title></head><body class=\"x\"><p>a</p></body></html>")
+  same("what a head has goes there", page("<title>t</title> <style>p{}</style><p>a</p><style>q{}</style>"),
+       "<html><head><title>t</title><style>p{}</style></head><body><p>a</p><style>q{}</style></body></html>")
+  same("a body alone", page("<meta charset=\"x\"><body><p>a</p></body>after"), "<html><head><meta charset=\"x\"></head><body><p>a</p>after</body></html>")
+  same("comments before", page("<!--one--><html><body>a</body></html>"), "<!--one-->|<html><head></head><body>a</body></html>")
+  same("a frameset", page("<html><frameset><frame></frameset></html>").contains("<body"), false)
+  same("read again is the same", page(page("<title>t</title><p>a</p>")), page("<title>t</title><p>a</p>"))
+  same("only text", ["script", "style", "textarea", "title", "p", "div"].map { Html.isOnlyText(it) }, [true, true, true, true, false, false])
+}
+
+// ---- What brings a page's scripts, and what does not ----
+{
+  fun built(uses : string) : bool {
+    try {
+      Compiler.compile(uses + "\nval v : WebView? = null", name = "uses.ww")
+      return true
+    } catch (e : Exception) { return false }
+  }
+  same("Jade.Web", [built("import Jade.*"), built("import Jade.*\nimport Jade.Web.*")], [false, true])
+}
+
+// ---- Selectors asked of live elements ----
+// One that looks when it is asked, as a page's document does; its states are those of `now`.
+class Live(val e : HtmlElement, val parent : Live?, val now : string = "") : CssSubject {
+  val kids : List<Live> = []
+  init { for (k in e.children) { if (k is HtmlElement) { kids.add(Live(k as HtmlElement, this, (k as HtmlElement).attributes["now"] ?: "")) } } }
+  private fun beside() : List<Live> => parent?.kids ?: [this]
+  override fun getTag() : string => e.tag
+  override fun getId() : string? => e.id
+  override fun getClasses() : view List<string> => e.classes()
+  override fun getParent() : CssSubject? => parent
+  override fun getPrevious() : CssSubject? {
+    val i = beside().indexOf(this)
+    return i > 0 ? beside()[i - 1] : null
+  }
+  override fun getIndex() : int => beside().indexOf(this) + 1
+  override fun getSiblings() : int => beside().size
+  override fun kindSiblings() : int => beside().count { it.e.tag == e.tag }
+  override fun attribute(name : string) : string? => e.attributes[name]
+  override fun isNow(name : string) : bool => name in now.split(" ")
+  override fun inside() : List<CssSubject> => all().filter { it !== this }.map { it as CssSubject }.toList()
+  override fun after() : List<CssSubject> => beside().drop(beside().indexOf(this) + 1).map { it as CssSubject }.toList()
+  fun all() : List<Live> {
+    val out : List<Live> = [this]
+    for (k in kids) { out.addAll(k.all()) }
+    return out
+  }
+}
+{
+  val top = Live(Html.parseAll("<div id=\"top\"><h2 id=\"h\">t</h2><p id=\"a\" class=\"x\">a<b id=\"b\"></b></p><p id=\"c\" class=\"x y\" now=\"hover\"><i id=\"i\" now=\"checked empty\"></i></p>" +
+                               "<ul id=\"u\"><li id=\"l1\"></li><li id=\"l2\" class=\"x\"></li><li id=\"l3\"></li></ul></div>").first { it is HtmlElement } as HtmlElement, null)
+  fun found(selector : string) : string {
+    try {
+      val list = Css.selectors(selector)
+      return top.all().filter { e -> list.any { it.matches(e) } }.map { it.e.id ?: "?" }.join(" ")
+    } catch (e : IllegalArgumentException) { return "refused" }
+  }
+  val wanted : Map<string, string> = {
+    "p": "a c", "p, li": "a c l1 l2 l3", ":is(h2, p.x)": "h a c", ":is(h2, li) + li": "l2 l3", ":where(p.y)": "c", ":is(:nope(), p)": "a c",
+    ":not(:is(p, li, div))": "h b i u", ":not(:where(.x))": "top h b i u l1 l3",
+    "p:first-of-type": "a", "p:last-of-type": "c", "p:nth-of-type(2)": "c", "li:nth-last-of-type(3)": "l1", "ul:only-of-type": "u", "p:only-of-type": "",
+    "p:has(b)": "a", "p:has(> i)": "c", "div:has(> b)": "", "h2:has(+ p)": "h", "h2:has(+ ul)": "", "h2:has(~ ul)": "h", "h2:has(~ ul li)": "h", "div:has(ul > .x)": "top",
+    ":checked": "i", ":empty": "i", "p:hover": "c", "p:has(:checked)": "c", "p:not(:has(b))": "c",
+    ":nope": "refused", "p:has()": "refused", "p >": "refused", "": "refused"}
+  for ((selector, want) in wanted) { same("selector $selector", found(selector), want) }
+  // What weighs more, as a sheet's rules are chosen between: :where() nothing, :is() as its heaviest.
+  fun chosen(css : string) : string? => Css.parse(css).computed(CssElement("p", "a", ["x"]))["color"]
+  same("weights", [chosen(":where(#a) { color: one } p { color: two }"), chosen(":is(#a, q) { color: one } p.x { color: two }"), chosen(":is(p) { color: one } p { color: two }"),
+                   chosen("p { color: two } :where(.x) { color: one }")], ["two", "one", "two", "two"])
+  // A sheet's rules for what only a live element knows are left out, not drawn for all.
+  same("rules left out", Css.parse(":is(p, a) { color: red } p:has(b) { color: blue } :empty { color: green } p:last-of-type { color: grey }").rules.size, 1)
+}
+
+// ---- Media queries ----
+{
+  fun holds(q : string, dark : bool = false, width : int? = 800) : bool => Css.holds(q, dark, width)
+  same("media", [holds("screen"), holds("print"), holds("all and (min-width: 600px)"), holds("(min-width: 900px)"), holds("(max-width: 900px)"), holds("(prefers-color-scheme: dark)"),
+                 holds("(prefers-color-scheme: dark)", true), holds("(prefers-color-scheme: light)"), holds("print, (min-width: 600px)"), holds("not print")],
+       [true, false, true, false, true, false, true, true, true, true])
+}
+
+// ---- What declarations say ----
+{
+  fun value(css : string, name : string) : string? => Css.valueOf(Css.declared(css).first, name)
+  same("sides", [value("margin: 1px 2px 3px 4px", "margin-top"), value("margin: 1px 2px 3px 4px", "margin-left"), value("margin: 1px 2px", "margin-left"), value("margin: 5px", "margin-bottom")],
+       ["1px", "4px", "2px", "5px"])
+  same("the four of them", [value("margin-top: 1px; margin-right: 2px; margin-bottom: 1px; margin-left: 2px", "margin"),
+                            value("padding-top: 1px; padding-right: 1px; padding-bottom: 1px; padding-left: 1px", "padding"),
+                            value("margin-top: 1px; margin-right: 2px; margin-bottom: 3px; margin-left: 2px", "margin"),
+                            value("margin-top: 1px; margin-right: 2px; margin-bottom: 3px; margin-left: 4px", "margin"), value("margin-top: 1px", "margin")],
+       ["1px 2px", "1px", "1px 2px 3px", "1px 2px 3px 4px", null])
+  same("nothing of it", [value("color: red", "margin"), value("color: red", "color"), value("", "color")], [null, "red", null])
+  same("important", Css.declared("color: red !important; margin: 0").second.toList(), ["color"])
+}
+
+// ---- A view given another tree or sheet ----
+class Marks(var width : int) : InlineObjects {
+  override fun size(tag : string) : Size? => tag.contains("known") ? Size(width, 20) : null
+  override fun paint(canvas : Canvas, tag : string, x : int, y : int, w : int, h : int) {
+    canvas.color = Color(0xFF0000)
+    canvas.fillRect(x, y, w, h)
+  }
+}
+{
+  val css = "body { margin: 0 } p { margin: 0; height: 30px } .far { height: 500px } .box { height: 60px; overflow: auto; border: 2px solid; padding: 3px 5px } .s { position: sticky; top: 0; height: 10px }"
+  val html = "<p id=\"a\">one</p><div class=\"box\" id=\"b\"><p id=\"in\">x</p><p class=\"far\">y</p></div><p id=\"z\" style=\"width: 50px\">end</p>"
+  val first = Html.parse(html)
+  val v = HtmlView(first, css)
+  val shown = Component(v)
+  shown.record(200, 300)
+  fun at(id : string, of : HtmlElement) : HtmlElement => of.elements().first { it.id == id }
+  fun top(id : string, of : HtmlElement = first) : int => v.seenAt(at(id, of), 200)!!.y
+  val began = v.layouts
+  same("where they are", [top("a"), top("b"), top("in"), top("z")], [0, 30, 35, 100])
+  same("room", v.roomIn(at("b", first), 200), [2, 2, 196, 66, 5, 3, 5, 3, 0, 470])
+  same("no box", v.roomIn(at("b", first).elements("p")[0], 200)?.size ?: 0, 10)
+  same("asked, not laid out again", v.layouts, began)
+  // Scrolled inside, what is in it is seen higher; another sheet keeps how far.
+  v.scrollTo(at("b", first), 25)
+  same("scrolled inside", [top("in"), v.roomIn(at("b", first), 200)!![8]], [10, 25])
+  same("styles", [v.styleOf(at("z", first))?.get("width"), v.styleOf(at("a", first))?.get("height")], ["50px", "30px"])
+  v.show(first, css + " #a { height: 50px }")
+  shown.record(200, 300)
+  same("another sheet", [top("b"), top("in"), v.roomIn(at("b", first), 200)!![8]], [50, 30, 25])
+  // Another tree, drawn as a view made of it is.
+  val second = Html.parse("<p id=\"n\">new</p><img src=\"known.png\"><img src=\"other.png\"><p id=\"m\">m</p>")
+  v.show(second, css, dark = true)
+  same("another tree", Component(v).record(200, 300), Component(HtmlView(second, css, dark = true)).record(200, 300))
+  // Pictures the program knows by their tags.
+  val marks = Marks(40)
+  v.inlineObjects = marks
+  same("its picture", [v.rectOf(second.elements("img")[0], 200)!!.width, v.seenAt(at("m", second), 200)!!.y >= 50], [40, true])
+  same("drawn", Component(v).record(200, 300).any { it is DrawOp.Rect and (it as DrawOp.Rect).color == Color(0xFF0000) and (it as DrawOp.Rect).w == 40 }, true)
+  v.inlineObjects = null
+  same("without", Component(v).record(200, 300).any { it is DrawOp.Rect and (it as DrawOp.Rect).color == Color(0xFF0000) }, false)
+}
+
+println("html page: $checks checks,", failed)   // expect: html page: 59 checks, []

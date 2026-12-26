@@ -5,6 +5,11 @@
 //   for (item in page.elements("li")) { println(item.text) }
 //   println(Html.write(page))                  // <ul><li>One</li><li>Two</li></ul>
 
+// It and what it needs stand without the rest of Jade: a page's scripts read what they put in the page
+// with this same file, in a VM of their own, so the files it needs are named.
+
+import "HtmlEntities.ww".*
+
 // A piece of a page: text, an element or a comment, and where in the source it was read from: up to
 // `end`, just after it. Both are -1 for one a program made.
 abstract class HtmlNode(var start : int = -1, var end : int = -1)
@@ -13,8 +18,9 @@ abstract class HtmlNode(var start : int = -1, var end : int = -1)
 class HtmlText(var text : string) : HtmlNode() {
   // Whether it is a text a caret goes in (a prose view's): one of spaces alone, or empty, still has its line.
   internal var typed = false
-  // Its words as the layout measured them last.
-  internal var measured : HtmlMeasured? = null
+  // Its words as the layout measured them last: an HtmlMeasured, which this file does not name, for it is read without
+  // the layout too.
+  internal var measured : any? = null
 }
 
 class HtmlComment(var text : string) : HtmlNode()
@@ -135,6 +141,50 @@ object Html {
   // begins no tag is text, as is a tag the text ends in the middle of.
   fun parseAll(html : string, comments : bool = false) : List<HtmlNode> => HtmlReader(html, comments).read()
 
+  // A whole page as a browser has it: one <html> with a <head> and a <body>, those the page leaves out made, and what it
+  // has outside them put where it belongs. Comments before the <html> stand before it.
+  fun page(html : string) : List<HtmlNode> {
+    val nodes = parseAll(html, true)
+    fun named(list : view List<HtmlNode>, names : view List<string>) : HtmlElement? {
+      for (n in list) { if (n is HtmlElement and n.tag in names) { return n } }
+      return null
+    }
+    val top = named(nodes, ["html"]) ?: HtmlElement("html")
+    val at = nodes.indexOf(top)
+    val before = at < 0 ? [] : nodes[..< at].filter { it is HtmlComment }.toList()
+    val all = top.children + nodes.filter { n -> n !== top and before.none { it === n } }
+    val givenHead = named(all, ["head"])
+    val givenBody = named(all, ["body", "frameset"])
+    val (head, body) = [givenHead ?: HtmlElement("head"), givenBody ?: HtmlElement("body")]
+    val headed = body.children.toList()
+    // What stands before the body is the head's as long as it is of the kind a head has.
+    val first : List<HtmlNode> = []
+    val last : List<HtmlNode> = []
+    var isPast = givenHead != null
+    var isBodyPast = false
+    for (n in all) {
+      if (n === head) { continue }
+      if (n === body) {
+        isBodyPast = true
+        isPast = true
+        continue
+      }
+      if (n is HtmlText and n.text.isBlank() and (!isPast or givenBody != null or last.isEmpty())) { continue }
+      if (!isPast and (n is HtmlComment or (n is HtmlElement and n.tag in heads))) {
+        head.children.add(n)
+        continue
+      }
+      isPast = true
+      (isBodyPast ? last : first).add(n)
+    }
+    body.children.clear()
+    body.children.addAll(first + headed + last)
+    top.children.clear()
+    top.children.addAll([head, body])
+    return before + [top]
+  }
+  private val heads = setOf("title", "meta", "link", "style", "script", "base", "template", "noscript")
+
   // The attributes of the tag at the start of `tag`, with or without its <: each one's first value.
   fun attributes(tag : string) : Map<string, string> {
     val at = tag.startsWith("<") ? tag : "<$tag"
@@ -172,6 +222,9 @@ object Html {
       if (!bare) { out.append("</").append(node.tag).append(">") }
     }
   }
+
+  // Whether what is in it is text alone, whatever it says: a script's, a style's.
+  fun isOnlyText(tag : string) : bool => tag in raw or tag in rawText
 
   internal fun isVoid(tag : string) : bool => tag in voids
   // 2 for text that is only text, 1 for text with references, 0 for markup.

@@ -1,0 +1,372 @@
+// A page of HTML whose scripts run, as a browser shows one: an HtmlView of what the page's document is, the scripts in a
+// sandbox beside it (RunningPage). The page's own <style>s and style sheets style it, over what the program gives. What
+// the pointer and the keys do goes to the page's listeners first, and a link is followed (onLinkClick) only where none of
+// them said preventDefault(). Whatever a script does, the window goes on: a call into the page that takes longer than its
+// limit is ended.
+//
+//   val view = WebView(file.readText(), network = PageNetwork(PageNetwork.folder(file.parent!!)), file = file.name)
+//   view.program = object : PageProgram { override fun output(line : string) { console.add(line) } }
+//   val shown = Component(view)
+//   view.start()
+//   view.stop()              // when it is no longer shown
+
+import Jade.*
+import Jade.Web.PageNetwork.*
+import Jade.Web.PagePointer.*
+import Jade.Web.PageTree.*
+import Jade.Web.RunningPage.*
+import Lykos.Page.*
+
+class WebView : HtmlView, PageStage {
+  val page : RunningPage
+  // How the program's page shows how far its host scrolled it where a script asks to go elsewhere: told the new
+  // scrollTop, which the host is then to give.
+  var onScroll : (int) -> unit = { y -> scrollTop = y }
+  // A form a script or the user submitted: its element.
+  var onSubmit : (HtmlElement) -> unit = { }
+  // Told once the page's scripts have run and it was told that it is loaded.
+  var onReady : (() -> unit)? = null
+
+  private val css : string
+  private val network : PageNetwork
+  private var dark : bool
+  private var windowWidth : int?
+  private var target = ""
+  // The sheets of the page as they were read, by address, null for one that is not there; and those being read.
+  private val sheets : Map<string, string?> = {:}
+  private val pictures : PagePictures
+  // The page's <html> and <body>, as they were last shown.
+  private var html : HtmlElement
+  private var body : HtmlElement
+  private var sheet : StyleSheet
+  private var isLate = false                 // its sheet is to be made again before it is next laid out
+  private var isMoved = true                 // something is elsewhere than when the page was last told that a frame was drawn
+  private var wantsFrame = false
+
+  // `css` styles it before the page's own sheets do; `file` is its name in its folder, whose files `network` gives.
+  fun init(html : string, css : string = "", network : PageNetwork = PageNetwork(), file : string = "index.html", dark : bool = false, viewportWidth : int? = null,
+           program : PageProgram = PageProgram(), limits : Limits = Limits(time = 10.seconds, memory = 512 * 1024 * 1024), kept : Map<string, string> = {:}) {
+    val size = PageView(width = (viewportWidth ?: 800).toFloat(), height = 600.0)
+    page = RunningPage(html, this, program, network, file, size, dark, limits, kept)
+    pointer = PagePointer(page)
+    this.css = css
+    this.network = network
+    this.dark = dark
+    windowWidth = viewportWidth
+    this.html = page.tree.page
+    body = bodyOf(page.tree.page)
+    sheet = Css.parse(css, dark, {:}, viewportWidth)
+    pictures = PagePictures(page, network)
+    super.init(body, sheet, dark, viewportWidth, null, [CssElement("html", this.html.id, this.html.classes(), null, this.html.attributes)])
+    pictures.onRead = { e -> changed(e, HtmlChange.all) }
+    inlineObjects = pictures
+    restyle()
+  }
+
+  // Runs the page's scripts.
+  fun start() { page.start { onReady?.invoke() } }
+  fun stop() { page.stop() }
+
+  // The window it is in: its size, which @media, vw and vh ask of, whether the desktop is dark, and how many of the
+  // screen's pixels make one of the page's.
+  fun window(width : int, height : int, dark : bool = this.dark, scale : Number = 1) {
+    val isOther = width != windowWidth or dark != this.dark
+    windowWidth = width
+    this.dark = dark
+    viewportHeight = height
+    if (isOther) { restyle() }
+    page.resize(PageView(width = width.toFloat(), height = height.toFloat(), scale = scale.toFloat()))
+    page.darkness(dark)
+    isMoved = true
+  }
+  // A link to #id went to the element of that id: :target is for it, and it is scrolled to.
+  override fun go(to : string) {
+    if (to != target) {
+      target = to
+      restyle()
+      pointer.target = to
+    }
+    val e = to == "" ? body : html.elements().firstOrNull { it.id == to }
+    val r = e == null ? null : seenAt(e!!, wide)
+    if (r != null) { scrollPage(to == "" ? 0 : r!!.y) }
+  }
+  override fun follow(link : HtmlElement) { onLinkClick(link.attributes["href"] ?: "") }
+
+  // ---- Its styles ----
+
+  private fun bodyOf(page : HtmlElement) : HtmlElement {
+    for (c in page.children) { if (c is HtmlElement and c.tag in ["body", "frameset"]) { return c } }
+    return HtmlElement("body")
+  }
+  // The page's sheets put together, in the order it has them: a <link>'s once it has been read.
+  private fun written() : string {
+    val out = StringBuilder(css)
+    fun walk(e : HtmlElement) {
+      for (c in e.children) {
+        if (!(c is HtmlElement)) { continue }
+        val media = c.attributes["media"]
+        var text : string? = null
+        if (c.tag == "style") {
+          text = c.children.filter { it is HtmlText }.map { (it as HtmlText).text }.join("")
+        } else if (c.tag == "link" and "stylesheet" in (c.attributes["rel"] ?: "").lower().split(" ") and !("disabled" in c.attributes.keys) and c.attributes["href"] != null) {
+          text = read(page.addressOf(c.attributes["href"]!!))
+        }
+        if (text != null) { out.append("\n").append(media == null or media!!.isBlank() ? text!! : "@media $media {$text}") }
+        walk(c)
+      }
+    }
+    walk(html)
+    return out.toString()
+  }
+  private fun read(address : string) : string? {
+    if (address in sheets.keys) { return sheets.get(address) }
+    sheets[address] = null
+    val from = network
+    thread(daemon = true) { from.bytes(address) }.then { bytes ->
+      if (bytes != null) {
+        sheets[address] = bytes!!.decodeToString().removePrefix("\u{FEFF}")
+        restyle()
+      }
+    }
+    return null
+  }
+  private fun restyle() {
+    html = page.tree.page
+    body = bodyOf(html)
+    noteSheets()
+    sheet = Css.parse(written(), dark, {:}, windowWidth)
+    isLate = false
+    isMoved = true
+    show(body, sheet, dark, windowWidth, target == "" ? null : target, [CssElement("html", html.id, html.classes(), null, html.attributes)])
+  }
+  private fun styles(e : HtmlElement) : bool => e.tag == "style" or e.tag == "link"
+  private fun hasStyles(e : HtmlElement) : bool => styles(e) or e.children.any { it is HtmlElement and hasStyles(it as HtmlElement) }
+
+  // ---- What the page changed ----
+
+  override fun changed(nodes : List<Pair<HtmlNode, HtmlChange>>) {
+    // Its head, its sheets, <html> itself or another <body>: all of it is styled anew.
+    val isStyled = nodes.any { (n, how) ->
+      n === html or (n is HtmlElement and (styles(n as HtmlElement) or (n as HtmlElement).tag == "head")) or (n is HtmlText and isInStyle(n as HtmlText)) or
+      (how == HtmlChange.children and (n in roundSheets or hasStyles(n as HtmlElement)) and hasOtherSheets())
+    }
+    isMoved = true
+    if (isStyled) {
+      restyle()
+      return
+    }
+    for ((n, how) in nodes) { changed(n, how) }
+  }
+  // Its <style>s and <link>s as it was last styled by them, in their order, and every element one of them is in: only a
+  // change of what is in one of those, or of what has one now, can have taken one out, put one in or moved it.
+  private val sheetTags : List<HtmlElement> = []
+  private val roundSheets : Set<HtmlNode> = setOf()
+  private fun noteSheets() {
+    sheetTags.clear()
+    roundSheets.clear()
+    fun walk(e : HtmlElement) : bool {
+      var has = false
+      for (c in e.children) {
+        if (!(c is HtmlElement)) { continue }
+        val it = c as HtmlElement
+        if (styles(it)) {
+          sheetTags.add(it)
+          has = true
+        } else if (walk(it)) { has = true }
+      }
+      if (has) { roundSheets.add(e) }
+      return has
+    }
+    walk(html)
+  }
+  private fun hasOtherSheets() : bool {
+    val were = sheetTags.toList()
+    noteSheets()
+    return were.size != sheetTags.size or were.indices.any { were[it] !== sheetTags[it] }
+  }
+  private fun isInStyle(text : HtmlText) : bool => sheetTags.any { s -> s.children.any { it === text } }
+
+  override fun frameWanted() {
+    wantsFrame = true
+    owner?.invalidate()
+  }
+  override fun paint(canvas : Canvas) {
+    super.paint(canvas)
+    if (wantsFrame) {
+      wantsFrame = false
+      page.frame()
+    }
+    if (isMoved) {
+      isMoved = false
+      page.drawn()
+    }
+    width = canvas.width
+  }
+  private var width = 0
+  override var scrollTop : int
+    get() => super.scrollTop
+    set(value) {
+      if (value == super.scrollTop) { return }
+      super.scrollTop = value
+      isMoved = true
+      owner?.invalidate()
+      page.event(null, "Event", "scroll", {:}, true, false)
+    }
+
+  // ---- What its scripts ask ----
+
+  override fun answer(kind : string, of : HtmlElement?, more : any?) : any? {
+    if (kind == "scrolled") { return [0.0, scrollTop.toFloat()] }
+    if (kind == "at") {
+      val (x, y) = more as List<float>
+      if (x < 0 or y < 0 or x >= wide or y >= tall) { return null }
+      val e = elementAt(x.toInt(), y.toInt() + scrollTop)
+      return page.tree.number(e ?: body)
+    }
+    if (kind == "scroll" and (of == null or of === html or of === body)) {
+      val (_, y, isMore) = more as List<any?>
+      if (y != null) { scrollPage((isMore == true ? scrollTop : 0) + (y as Number).toInt()) }
+      return null
+    }
+    if (of == null) { return null }
+    val e = of!!
+    if (kind == "style") {
+      val style = styleOf(e)
+      return style == null ? null : style!!.entries.flatMap { [it.key, it.value] }.toList()
+    }
+    if (kind == "picture") {
+      val s = pictures.size(Html.write(e))
+      return s == null ? null : [s!!.width, s!!.height]
+    }
+    if (kind == "text") { return e.texts().map { it.text }.join("") }
+    if (e === html) {
+      val h = heightForWidth(wide)
+      if (kind == "rect") { return [0.0, -scrollTop.toFloat(), wide.toFloat(), h.toFloat()] }
+      if (kind == "box") { return [0, 0, wide, h, 0, 0, 0, wide, tall, 0, scrollTop, wide, Math.max(h, tall)] }
+      return null
+    }
+    val r = seenAt(e, wide)
+    if (r == null) { return null }
+    if (kind == "rect") { return rectangle(r!!) }
+    if (kind == "rects") { return [rectangle(r!!)] }
+    if (kind == "show") {
+      bringIn(r!!, more as string)
+      return null
+    }
+    val room = roomIn(e, wide)
+    if (kind == "scroll") {
+      val (_, y, isMore) = more as List<any?>
+      if (y != null and room != null) { scrollTo(e, (isMore == true ? room!![8] : 0) + (y as Number).toInt()) }
+      return null
+    }
+    if (kind == "inside") {
+      if (room == null) { return null }
+      val (left, top, w, h, pl, pt, pr, pb) = room!!
+      return [pl.toFloat(), pt.toFloat(), (w - pl - pr).toFloat(), (h - pt - pb).toFloat()]
+    }
+    if (kind == "box") {
+      // From the corner of the box it is placed in, that of the nearest that is positioned.
+      val own = rectOf(e, wide)!!
+      var from = parentOf(e)
+      while (from != null and from !== body and !((styleOf(from!!)?.get("position") ?: "static") in ["relative", "absolute", "fixed", "sticky"])) { from = parentOf(from!!) }
+      val base = from == null or from === body ? null : rectOf(from!!, wide)
+      val into = from == null or from === body ? null : roomIn(from!!, wide)
+      val left = own.x - (base == null ? 0 : base!!.x + (into?.get(0) ?: 0))
+      val top = own.y - (base == null ? 0 : base!!.y + (into?.get(1) ?: 0))
+      val parent = e === body or from == null ? null : page.tree.number(from!!)
+      if (room == null) { return [left, top, own.width, own.height, parent, 0, 0, 0, 0, 0, 0, 0, 0] }
+      val (bl, bt, w, h) = room!![0 .. 3]
+      return [left, top, own.width, own.height, parent, bl, bt, w, h, 0, room!![8], w, h + room!![9]]
+    }
+    return null
+  }
+  private val wide : int
+    get() => width > 0 ? width : windowWidth ?: prefWidth
+  private val tall : int
+    get() => viewportHeight ?: 600
+  private fun rectangle(r : Rect) : List<float> => [r.x.toFloat(), (r.y - scrollTop).toFloat(), r.width.toFloat(), r.height.toFloat()]
+  private fun parentOf(e : HtmlElement) : HtmlElement? {
+    val path = page.tree.path(e)
+    return path.size < 2 ? null : path[path.size - 2]
+  }
+  private fun scrollPage(y : int) {
+    val to = y.coerceIn(0, Math.max(0, heightForWidth(wide) - tall))
+    if (to != scrollTop) { onScroll(to) }
+  }
+  // scrollIntoView: its top at the window's, its end at the window's, in the middle, or as near as shows it.
+  private fun bringIn(r : Rect, how : string) {
+    val end = r.y + r.height
+    if (how == "center") { scrollPage(r.y - (tall - r.height) / 2)
+    } else if (how == "end") { scrollPage(end - tall)
+    } else if (how == "nearest") {
+      if (r.y < scrollTop and end <= scrollTop + tall) { scrollPage(r.height > tall ? end - tall : r.y) }
+      else if (end > scrollTop + tall and r.y >= scrollTop) { scrollPage(r.height > tall ? r.y : end - tall) }
+    } else { scrollPage(r.y) }
+  }
+
+  // ---- What the pointer and the keys do ----
+
+  private val pointer : PagePointer
+  override fun onEvent(event : Event) {
+    if (event is Event.Hover) {
+      super.onEvent(event)
+      pointer.move(event.x < 0 ? null : elementAt(event.x, event.y), event.x, event.y - scrollTop)
+    } else if (event is Event.Drag) {
+      super.onEvent(event)
+      pointer.move(event.x < 0 ? null : elementAt(event.x, event.y), event.x, event.y - scrollTop, true)
+    } else if (event is Event.Click) {
+      if (barAt(event.x, event.y)) {
+        super.onEvent(event)
+        return
+      }
+      pointer.press(elementAt(event.x, event.y), event.x, event.y - scrollTop, event.clicks, event.shift, event.ctrl)
+    } else if (event is Event.Release) {
+      super.onEvent(event)
+      pointer.release(elementAt(event.x, event.y), event.x, event.y - scrollTop, event.shift)
+    } else if (event is Event.Context) {
+      if (!event.drag) { pointer.menu(elementAt(event.x, event.y), event.x, event.y - scrollTop) }
+    } else if (event is Event.KeyPress or event is Event.KeyType) { pointer.key(event) }
+  }
+  override fun focus(on : HtmlElement?) { pointer.focused = on }
+  override fun submit(form : HtmlElement) { onSubmit(form) }
+}
+
+// The page's pictures: its own files' and those it holds itself (data:), read from its network beside the window.
+private class PagePictures(private val page : RunningPage, private val network : PageNetwork) : InlineObjects {
+  var onRead : (HtmlElement) -> unit = { }
+  private val read : Map<string, Image?> = {:}
+  private fun of(tag : string) : Image? {
+    val src = Html.attributes(tag)["src"]
+    if (src == null or src!!.isBlank()) { return null }
+    val at = src!!.startsWith("data:") ? src!! : page.addressOf(src!!)
+    if (at in read.keys) { return read.get(at) }
+    read[at] = null
+    val from = network
+    thread(daemon = true) { pictureOf(at, from) }.then { got ->
+      if (got == null or page.isStopped) { return@then }
+      read[at] = got
+      for (e in page.tree.page.elements("img")) {
+        val its = e.attributes["src"]
+        if (its != null and (its == at or page.addressOf(its!!) == at)) {
+          onRead(e)
+          page.event(e, "Event", "load", {:}, false, false)
+        }
+      }
+    }
+    return null
+  }
+  override fun size(tag : string) : Size? {
+    val d = of(tag)
+    return d == null ? null : Size(d!!.width, d!!.height)
+  }
+  override fun paint(canvas : Canvas, tag : string, x : int, y : int, w : int, h : int) {
+    val d = of(tag)
+    if (d != null) { canvas.draw(d!!, x, y, w, h) }
+  }
+}
+private fun pictureOf(address : string, network : PageNetwork) : Image? {
+  try {
+    val bytes = network.bytes(address)
+    return bytes == null ? null : Image.load(bytes!!)
+  } catch (e : Exception) { return null }
+}

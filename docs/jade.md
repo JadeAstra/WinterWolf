@@ -660,10 +660,14 @@ println(sheet.computed(CssElement("li", classes = ["note"]))["color"])      // t
 ```
 
 `Html` reads as a browser does what is left open, crossed or half written, and knows where in the
-source each piece was. `Css` gives an element's style: selectors by weight, `!important`, `@media`,
+source each piece was. `Html.page` reads a whole page as a browser has it, its `<html>`, `<head>` and `<body>` made
+where they are left out. `Css` gives an element's style: selectors by weight, `!important`, `@media`,
 `var()`, what is handed down. `CssValues` reads what a style says: lengths and `calc()`, margins,
 borders, gradients, shadows, the tracks of a grid. `CssCounters` numbers sections as `counter-increment`
-asks. `DocTheme.color` reads a colour as CSS writes it. `computed` takes, besides, what a browser gives an
+asks. `Css.selectors` reads a selector to ask elements of a program's own (`CssSubject`: what an element is, what it is in
+and beside), `:is()`, `:where()`, `:has()` and states such as `:checked` among them; in a style sheet the rules that only a
+live page can answer (`:has()`, `:empty`, `:checked` and the like) are left out. `Css.holds` says whether a media query holds.
+`DocTheme.color` reads a colour as CSS writes it. `computed` takes, besides, what a browser gives an
 element before any rule (`defaults`), over what it takes from its parent and under every rule.
 
 A page shown, styled by nothing but its CSS, as a browser shows it:
@@ -689,7 +693,10 @@ holds for; `ancestors` the elements round the view in its page, which its root m
 through. A view can be given a tree already read and a sheet already read, `HtmlView(tree, sheet)`, as the
 views of one page share theirs, and a tree whose root is an `Html.fragment` lays its children out as if
 in what is round it. `topOf(id, width)` is where an element begins, and `rectOf(element, width)` where
-its box is.
+its box is; `seenAt(element, width)` is where it is seen, with what is round it scrolled, `roomIn` the room within its
+borders, `styleOf` what it is styled as. `inlineObjects` gives the page its pictures, each known by its `<img>` tag (see
+"Pictures among words"); without them an `<img>` is an empty box. `show(tree, sheet)` shows another page, or the same one
+styled otherwise, in the view's place, how far its boxes are scrolled kept.
 
 Its boxes are laid out as a browser lays them out, the sums of flex, grid and tables among them:
 
@@ -743,10 +750,64 @@ item, a cell) as its HTML, in a box over it. With `onSourceEdit` set as well a c
 editor: Enter or a click elsewhere hands the element and its new HTML to `onSourceEdit`, for the program to put in
 its page, and Escape does not. `elementAt(x, y)` is the element at a point.
 
-Not as a browser: there are no scrollbars (what overflows a box that scrolls is cut off), a flex column does
+A box with `overflow: auto` or `scroll` that is lower than what is in it scrolls up and down, by the wheel and by a bar of its
+own; `scrollTo(element, y)` scrolls it and `scrollOf(element)` says how far it is.
+
+Not as a browser: nothing scrolls sideways (what is too wide for a box that scrolls is cut off), a flex column does
 not wrap, `columns`, `display: contents`, `transform` and `position: sticky` by anything but `top` are passed
 over, an absolutely placed box is not dimmed by the opacity of an element it is not placed in, and sizes are
 in whole pixels, so that words in a column of a third of a page can wrap a word earlier or later.
+
+**Pages whose scripts run.** `HtmlView` never runs a script. `WebView`, in the library `Jade.Web`, is an `HtmlView` that does,
+with Lykos (docs/lykos.md), a JavaScript-like language. `import Jade.*` alone brings neither.
+
+```ww
+import Jade.*
+import Jade.Web.*
+
+class Program : PageProgram() {
+  override fun output(line : string) { println("console: " + line) }
+  override fun navigate(url : string) { println("it would go to " + url) }
+}
+val file = FilePath("pages/index.html")
+val view = WebView(file.readText(), network = PageNetwork(PageNetwork.folder(file.parent!!)), file = file.name, program = Program())
+view.onLinkClick = { href -> println("go to " + href) }
+Window(Component(view), "A page", 640, 480).show()
+view.start()
+```
+
+- **Always in a sandbox.** The scripts run in a safe VM of the page's own, and the only network they have is a sandbox's
+  simulated one, `PageNetwork`; so do the page's own pictures, style sheets and scripts. Nothing of the computer is reached,
+  and there is no way to ask for more. A program gives that network hosts of its own with
+  `network.sandbox.network.host(name, port) { peer -> ... }`.
+- **The page's own files** are at `http://page.test/`. `PageNetwork.folder(path)` gives those of a folder and below it:
+  each is copied into the sandbox when it is first asked for by name (64 MB at most, 256 MB in all). What is not there is a
+  404. A script changes no file.
+- **Its document** has nodes, `innerHTML`, `querySelector`, `classList`, `style`, `dataset`, events in their three phases,
+  `MutationObserver`, `IntersectionObserver` and `ResizeObserver`, `getBoundingClientRect`, `getComputedStyle`, scrolling
+  and the rest. `getComputedStyle` gives colors as `rgb(1, 2, 3)`, and `display`, `position`, `visibility`, `opacity`, `color`,
+  `background-color`, `float` and `z-index` also where no rule sets them. What a script changes is drawn with the next frame, a thousand changes with one layout, and only what they
+  touch is laid out again.
+- **The window never waits for a script.** Calls into the page are made one after another on a thread beside it. A press
+  goes to the page's listeners first, and the link is followed or the box ticked once none of them has prevented it. While
+  a script is busy the pointer's moves are made one, but never past a press: each event finds `:hover` and `:active` as they
+  were when it happened. A call
+  that takes longer than its `limits` allow (10 seconds) is ended, the program told by `PageProgram.error`, and so is one
+  that takes too much memory. `stop()` ends the page at once.
+- **Consoles.** `PageProgram.said(message, script)` is told each console line and each uncaught error, with its level and
+  line, and the `<script>` it is of. Unless it is overridden, the text goes to `output` or `error`.
+- **Module scripts** run after the others, in order. What one may import is what `PageProgram.imports(words)` gives for it: a
+  `PageImports` of files' texts and of the program's own functions. They import nothing from the network.
+- **What a page can do to the program** is what `PageProgram` has: `navigate`, `open`, `alert`, `confirm`, `prompt`, `print`,
+  its console. Each does nothing until it is overridden: a page opens nothing by itself.
+- The whole page is read before its first script runs. There are no `<iframe>`s, shadow trees or
+  `<canvas>`, and form fields other than `<button>` are not drawn as such. A table's rows are where the page has them: no
+  `<tbody>` is put round those that have none.
+
+`RunningPage` is the same without the view: a page's scripts and its tree (`PageTree`), for a program that shows the page its
+own way. It tells its `PageStage` what changed and asks it where things are. Its `given` are functions of the program's that
+the page's scripts may call. A `PagePointer` tells it what the pointer and the keys do, as a browser would: `move`, `press`,
+`release`, `key`, each with the element there.
 
 Markdown is shown as the page it stands for:
 

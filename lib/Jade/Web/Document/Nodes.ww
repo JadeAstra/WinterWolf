@@ -1,0 +1,679 @@
+// The document a page's scripts see and change, in the page's own VM beside them (plans/webview-plan.html): nodes, as the
+// DOM Standard (dom.spec.whatwg.org) has them. A node is itself the object a script holds, so it is always the same one.
+// What it is changed in is noted (Changes.ww) and told to the view, which has a tree of its own.
+
+import Lykos.Runtime.*
+import Lykos.Web.*
+import Lykos.Window.*
+import Jade.Html.*
+
+// The text of HTML's: names in it are in small letters, and what is made by createElement too.
+val htmlSpace = "http://www.w3.org/1999/xhtml"
+val svgSpace = "http://www.w3.org/2000/svg"
+val mathSpace = "http://www.w3.org/1998/Math/MathML"
+val xlinkSpace = "http://www.w3.org/1999/xlink"
+val xmlSpace = "http://www.w3.org/XML/1998/namespace"
+val xmlnsSpace = "http://www.w3.org/2000/xmlns/"
+
+private var nodesMade = 0
+fun domCount() : int {
+  nodesMade += 1
+  return nodesMade
+}
+
+abstract class DomNode(proto : JsObject?, var owner : DomDocument?) : JsEventTarget(proto) {
+  var parent : DomNode? = null
+  var previous : DomNode? = null
+  var next : DomNode? = null
+  override fun send(e : JsEvent) : bool => e.type == "click" and e is DomEvent and (e as DomEvent).kind in ["MouseEvent", "PointerEvent"] ? domClick(this, e) : jsDispatch(this, e)
+  var first : DomNode? = null
+  var last : DomNode? = null
+  // Its place among all that were made: how two apart from one another are told in order.
+  val serial = domCount()
+  // What a script took from it and keeps: its childNodes are the same list each time.
+  private var kept : Map<string, JsObject>? = null
+  fun keep(name : string, make : () -> JsObject) : JsObject {
+    if (kept === null) { kept = {:} }
+    return kept!!.getOrPut(name, make)
+  }
+  // What the view calls it; 0 for one it has not been told of.
+  var number = 0
+  // Counts up with each change to what is in it, at any depth: a live list is found again where it has.
+  var version = 0
+  // The version its elements were last numbered at.
+  var placed = -1
+
+  abstract fun nodeType() : int
+  abstract fun nodeName() : string
+  override view fun className() : string => "Node"
+  // (A form a script put into another: its submit and reset stay below the outer one, as browsers have it.)
+  override fun eventParent(e : JsEvent) : JsEventTarget? {
+    val p = parent
+    if (e.type in ["submit", "reset"] and p is DomElement and (p as DomElement).isHtml and (p as DomElement).local == "form") { return null }
+    return p
+  }
+
+  // ---- Where it is ----
+
+  fun root() : DomNode {
+    var n : DomNode = this
+    while (n.parent !== null) { n = n.parent!! }
+    return n
+  }
+  fun isConnected() : bool => root() is DomDocument
+  // Itself or in it.
+  fun holds(other : DomNode?) : bool {
+    var n = other
+    while (n !== null) {
+      if (n === this) { return true }
+      n = n!!.parent
+    }
+    return false
+  }
+  fun kids() : List<DomNode> {
+    val out : List<DomNode> = []
+    var n = first
+    while (n !== null) {
+      out.add(n!!)
+      n = n!!.next
+    }
+    return out
+  }
+  fun count() : int {
+    var c = 0
+    var n = first
+    while (n !== null) {
+      c += 1
+      n = n!!.next
+    }
+    return c
+  }
+  fun index() : int {
+    var c = 0
+    var n = previous
+    while (n !== null) {
+      c += 1
+      n = n!!.previous
+    }
+    return c
+  }
+  // The one after it in the order they stand, no further than `within`.
+  fun following(within : DomNode) : DomNode? => first !== null ? first : followingAfter(within)
+  // That, passing over what is in it.
+  fun followingAfter(within : DomNode) : DomNode? {
+    var n : DomNode? = this
+    while (n !== null and n !== within) {
+      if (n!!.next !== null) { return n!!.next }
+      n = n!!.parent
+    }
+    return null
+  }
+  // The elements in it, at any depth, in the order they stand.
+  fun elements(which : (DomElement) -> bool = { true }) : List<DomElement> {
+    val out : List<DomElement> = []
+    var n = following(this)
+    while (n !== null) {
+      if (n is DomElement and which(n as DomElement)) { out.add(n as DomElement) }
+      n = n!!.following(this)
+    }
+    return out
+  }
+  fun parentElement() : DomElement? => parent is DomElement ? parent as DomElement : null
+  fun nextElement() : DomElement? {
+    var n = next
+    while (n !== null and !(n is DomElement)) { n = n!!.next }
+    return n as DomElement?
+  }
+  fun previousElement() : DomElement? {
+    var n = previous
+    while (n !== null and !(n is DomElement)) { n = n!!.previous }
+    return n as DomElement?
+  }
+  fun firstElement() : DomElement? => first is DomElement ? first as DomElement : first?.nextElement()
+  fun lastElement() : DomElement? => last is DomElement ? last as DomElement : last?.previousElement()
+
+  // The text in it, of every depth.
+  fun text() : string {
+    val out = StringBuilder()
+    var n = following(this)
+    while (n !== null) {
+      if (n is DomText) { out.append((n as DomText).data) }
+      n = n!!.following(this)
+    }
+    return out.toString()
+  }
+
+  // ---- Changed ----
+
+  fun touched() {
+    var n : DomNode? = this
+    while (n !== null) {
+      n!!.version += 1
+      n = n!!.parent
+    }
+  }
+
+  // Put in at the end with nobody told: of a tree that is being read.
+  fun join(node : DomNode) {
+    node.link(this, null)
+    version += 1
+  }
+
+  // Taken out with nobody told.
+  fun parentless(node : DomNode) { node.unlink() }
+
+  // Why `node` cannot go in before `child`, thrown: "ensure pre-insertion validity".
+  fun allow(node : DomNode, child : DomNode?) {
+    if (!(this is DomDocument or this is DomFragment or this is DomElement)) { refused("The node cannot have children.") }
+    if (node.holds(this)) { refused("The new child element contains the parent.") }
+    if (child !== null and child!!.parent !== this) { missing("The node before which the new node is to be inserted is not a child of this node.") }
+    if (node is DomDocument) { refused("Nodes of type '#document' may not be inserted inside nodes of type '${nodeName()}'.") }
+    if (this is DomDocument) {
+      if (node is DomText) { refused("Nodes of type '#text' may not be inserted inside nodes of type '#document'.") }
+      allowInDocument(node, child, null)
+    } else if (node is DomDoctype) { refused("Nodes of type '${node.nodeName()}' may not be inserted inside nodes of type '${nodeName()}'.") }
+  }
+  // A document has one element at most, and its doctype before that. `gone` is on its way out of it.
+  fun allowInDocument(node : DomNode, child : DomNode?, gone : DomNode?) {
+    fun has(test : (DomNode) -> bool) : bool => kids().any { it !== gone and test(it) }
+    // What is at `child` or after it.
+    fun after(test : (DomNode) -> bool) : bool {
+      var n = child
+      while (n !== null) {
+        if (n !== gone and test(n!!)) { return true }
+        n = n!!.next
+      }
+      return false
+    }
+    if (node is DomFragment) {
+      val within = node.kids()
+      val elements = within.count { it is DomElement }
+      if (elements > 1 or within.any { it is DomText }) { refused("Only one element on document allowed.") }
+      if (elements == 0) { return }
+    }
+    if (node is DomElement or node is DomFragment) {
+      if (has { it is DomElement }) { refused("Only one element on document allowed.") }
+      if (after { it is DomDoctype }) { refused("Cannot insert an element before the doctype.") }
+    } else if (node is DomDoctype) {
+      if (has { it is DomDoctype }) { refused("Only one doctype on document allowed.") }
+      var n = first
+      while (n !== null and n !== child) {
+        if (n !== gone and n is DomElement) { refused("Cannot insert a doctype after the document's element.") }
+        n = n!!.next
+      }
+      if (child === null and has { it is DomElement }) { refused("Cannot insert a doctype after the document's element.") }
+    }
+  }
+
+  // Put in before `child`, at the end where that is null; a fragment's children in its place.
+  fun insert(node : DomNode, child : DomNode?) {
+    allow(node, child)
+    place(node, child === node ? node.next : child)
+  }
+  fun place(node : DomNode, child : DomNode?) {
+    val all = node is DomFragment ? node.kids() : [node]
+    if (node is DomFragment) {
+      if (all.isEmpty()) { return }
+      for (n in all) { n.unlink() }
+      node.touched()
+      domChanges.children(node, [], all, null, null)
+    } else if (node.parent !== null) { node.parent!!.remove(node) }
+    val before = child === null ? last : child!!.previous
+    for (n in all) {
+      if (n.owner !== document()) { n.adopt(document()) }
+      n.link(this, child)
+    }
+    touched()
+    domChanges.children(this, all, [], before, child)
+    for (n in all) { if (n.isConnected()) { n.arrived() } }
+  }
+  fun remove(node : DomNode) {
+    val (before, after) = [node.previous, node.next]
+    val top = root()
+    domChanges.leaving(node)
+    domIteratorsFollow(node)
+    node.unlink()
+    if (top is DomDocument) { node.left(top as DomDocument) }
+    touched()
+    domChanges.children(this, [], [node], before, after)
+  }
+  fun replace(node : DomNode, old : DomNode) {
+    if (!(this is DomDocument or this is DomFragment or this is DomElement)) { refused("The node cannot have children.") }
+    if (node.holds(this)) { refused("The new child element contains the parent.") }
+    if (old.parent !== this) { missing("The node to be replaced is not a child of this node.") }
+    if (node is DomDocument) { refused("Nodes of type '#document' may not be inserted inside nodes of type '${nodeName()}'.") }
+    if (this is DomDocument) {
+      if (node is DomText) { refused("Nodes of type '#text' may not be inserted inside nodes of type '#document'.") }
+      allowInDocument(node, old, old)
+    } else if (node is DomDoctype) { refused("Nodes of type '${node.nodeName()}' may not be inserted inside nodes of type '${nodeName()}'.") }
+    var after = old.next
+    if (after === node) { after = node.next }
+    if (old.parent === this) { remove(old) }
+    place(node, after)
+  }
+  fun replaceAll(node : DomNode?) {
+    for (n in kids()) { remove(n) }
+    if (node !== null) { place(node!!, null) }
+  }
+  private fun link(to : DomNode, child : DomNode?) {
+    parent = to
+    next = child
+    previous = child === null ? to.last : child!!.previous
+    if (previous === null) { to.first = this } else { previous!!.next = this }
+    if (child === null) { to.last = this } else { child!!.previous = this }
+  }
+  private fun unlink() {
+    val from = parent!!
+    if (previous === null) { from.first = next } else { previous!!.next = next }
+    if (next === null) { from.last = previous } else { next!!.previous = previous }
+    parent = null
+    previous = null
+    next = null
+  }
+  fun document() : DomDocument => this is DomDocument ? this as DomDocument : owner!!
+  fun adopt(to : DomDocument) {
+    owner = to
+    for (n in kids()) { n.adopt(to) }
+  }
+  // It is in the document now, and all that is in it: a script made here runs, a picture is fetched.
+  fun arrived() { for (n in kids()) { n.arrived() } }
+  fun left(from : DomDocument) { for (n in kids()) { n.left(from) } }
+
+  // ---- Copied, compared ----
+
+  abstract fun copy(to : DomDocument) : DomNode
+  fun clone(deep : bool, to : DomDocument = document()) : DomNode {
+    val made = copy(to)
+    if (deep) { for (n in kids()) { made.place(n.clone(true, made.document()), null) } }
+    return made
+  }
+  // The same but for what is in it.
+  abstract fun isLike(other : DomNode) : bool
+  fun isEqual(other : DomNode?) : bool {
+    if (other === null or other!!.nodeType() != nodeType() or !isLike(other!!)) { return false }
+    val (mine, its) = [kids(), other!!.kids()]
+    return mine.size == its.size and mine.indices.all { mine[it].isEqual(its[it]) }
+  }
+  // Texts beside one another made one, and empty ones taken out.
+  fun normalize() {
+    var n = first
+    while (n !== null) {
+      val after = n!!.next
+      if (n is DomText and !(n is DomCdata)) {
+        val t = n as DomText
+        if (t.data == "") { remove(t) } else {
+          while (t.next is DomText and !(t.next is DomCdata)) {
+            t.change(t.data + (t.next as DomText).data)
+            remove(t.next!!)
+          }
+          n = t.next
+          continue
+        }
+      } else { n!!.normalize() }
+      n = after
+    }
+  }
+
+  static {
+    fun refused(why : string) : nothing => jsThrowDom(why, "HierarchyRequestError")
+    fun missing(why : string) : nothing => jsThrowDom(why, "NotFoundError")
+  }
+}
+
+// ---- What is only words ----
+
+abstract class DomWords(proto : JsObject?, owner : DomDocument?, var data : string) : DomNode(proto, owner) {
+  fun change(to : string) {
+    val was = data
+    data = to
+    parent?.touched()
+    domChanges.words(this, was)
+  }
+  // Code units from `at`, as many as `count` or as there are, for others.
+  fun swap(at : int, count : int, text : string) {
+    if (at < 0 or at > data.size) { jsThrowDom("The offset $at is larger than the node's length (${data.size}).", "IndexSizeError") }
+    change(data[..< at] + text + data[Math.min(data.size, at + count) ..])
+  }
+  override fun isLike(other : DomNode) : bool => data == (other as DomWords).data
+}
+
+class DomText(proto : JsObject?, owner : DomDocument?, data : string) : DomWords(proto, owner, data) {
+  override fun nodeType() : int => 3
+  override fun nodeName() : string => "#text"
+  override view fun className() : string => "Text"
+  override fun copy(to : DomDocument) : DomNode => DomText(domProto("Text"), to, data)
+}
+class DomCdata(proto : JsObject?, owner : DomDocument?, data : string) : DomText(proto, owner, data) {
+  override fun nodeType() : int => 4
+  override fun nodeName() : string => "#cdata-section"
+  override view fun className() : string => "CDATASection"
+  override fun copy(to : DomDocument) : DomNode => DomCdata(domProto("CDATASection"), to, data)
+}
+class DomComment(proto : JsObject?, owner : DomDocument?, data : string) : DomWords(proto, owner, data) {
+  override fun nodeType() : int => 8
+  override fun nodeName() : string => "#comment"
+  override view fun className() : string => "Comment"
+  override fun copy(to : DomDocument) : DomNode => DomComment(domProto("Comment"), to, data)
+}
+class DomInstruction(proto : JsObject?, owner : DomDocument?, val target : string, data : string) : DomWords(proto, owner, data) {
+  override fun nodeType() : int => 7
+  override fun nodeName() : string => target
+  override view fun className() : string => "ProcessingInstruction"
+  override fun copy(to : DomDocument) : DomNode => DomInstruction(domProto("ProcessingInstruction"), to, target, data)
+  override fun isLike(other : DomNode) : bool => super.isLike(other) and target == (other as DomInstruction).target
+}
+class DomDoctype(proto : JsObject?, owner : DomDocument?, val name : string, val publicId : string = "", val systemId : string = "") : DomNode(proto, owner) {
+  override fun nodeType() : int => 10
+  override fun nodeName() : string => name
+  override view fun className() : string => "DocumentType"
+  override fun copy(to : DomDocument) : DomNode => DomDoctype(domProto("DocumentType"), to, name, publicId, systemId)
+  override fun isLike(other : DomNode) : bool {
+    val o = other as DomDoctype
+    return name == o.name and publicId == o.publicId and systemId == o.systemId
+  }
+}
+class DomFragment(proto : JsObject?, owner : DomDocument?) : DomNode(proto, owner) {
+  // The <template> whose content it is.
+  var host : DomElement? = null
+  override fun nodeType() : int => 11
+  override fun nodeName() : string => "#document-fragment"
+  override view fun className() : string => "DocumentFragment"
+  override fun copy(to : DomDocument) : DomNode => DomFragment(domProto("DocumentFragment"), to)
+  override fun isLike(other : DomNode) : bool => true
+}
+
+// ---- Elements ----
+
+class DomAttribute(proto : JsObject?, owner : DomDocument?, val name : string, var value : string, val space : string? = null) : DomNode(proto, owner) {
+  var element : DomElement? = null
+  val prefix : string?
+    get() => name.contains(":") and space !== null ? name.substringBefore(":") : null
+  val local : string
+    get() => prefix === null ? name : name.substringAfter(":")
+  override fun nodeType() : int => 2
+  override fun nodeName() : string => name
+  override view fun className() : string => "Attr"
+  override fun eventParent(e : JsEvent) : JsEventTarget? => null
+  override fun copy(to : DomDocument) : DomNode => DomAttribute(domProto("Attr"), to, name, value, space)
+  override fun isLike(other : DomNode) : bool {
+    val o = other as DomAttribute
+    return space == o.space and local == o.local and value == o.value
+  }
+}
+
+class DomElement(proto : JsObject?, owner : DomDocument?, val local : string, val space : string? = htmlSpace, val prefix : string? = null) : DomNode(proto, owner) {
+  val attributes : List<DomAttribute> = []
+  val isHtml = space == htmlSpace
+  // A <template>'s own.
+  var content : DomFragment? = null
+  // What a script or the user put in a field, apart from the value its attribute begins it with.
+  var typed : string? = null
+  var ticked : bool? = null
+  var scrollX = 0.0
+  var scrollY = 0.0
+  // A <script> that has run, or that innerHTML made, which never does.
+  var hasRun = false
+  var isIndeterminate = false
+  var isClicked = false
+  // Where its field's selection begins and ends.
+  var selected : Pair<int, int> = Pair(0, 0)
+
+  // As selectors ask of it.
+  private var asked : DomSubject? = null
+  fun subject() : DomSubject {
+    if (asked === null) { asked = DomSubject(this) }
+    return asked!!
+  }
+  // Its place among its parent's elements and how many they are, and among those of its own tag: worked out for all of
+  // them at once, again when what is in the parent has changed.
+  var placeOf = 1
+  var placesOf = 1
+  var kindOf = 1
+  var kindsOf = 1
+  private var placedAt = -1
+  fun place() {
+    val p = parent
+    if (p === null) {
+      placeOf = 1
+      placesOf = 1
+      kindOf = 1
+      kindsOf = 1
+      placedAt = -1
+      return
+    }
+    if (p!!.placed == p!!.version and placedAt == p!!.version) { return }
+    val all = p!!.kids().filter { it is DomElement }.map { it as DomElement }.toList()
+    val kinds : Map<string, int> = {:}
+    for (i in all.indices) {
+      val e = all[i]
+      kinds[e.qualified] = (kinds[e.qualified] ?: 0) + 1
+      e.placeOf = i + 1
+      e.placesOf = all.size
+      e.kindOf = kinds[e.qualified]!!
+      e.placedAt = p!!.version
+    }
+    for (e in all) { e.kindsOf = kinds[e.qualified]!! }
+    p!!.placed = p!!.version
+  }
+
+  fun inputType() : string => local == "input" ? domLower(attribute("type") ?: "text") : ""
+  // Its own, or that of the <fieldset> it is in, but for what is in that one's first <legend>.
+  fun isDisabled() : bool {
+    if (attribute("disabled") !== null) { return true }
+    if (local == "option") { return parentElement()?.local == "optgroup" and parentElement()!!.attribute("disabled") !== null }
+    if (local == "optgroup") { return false }
+    var from : DomElement = this
+    var p = parentElement()
+    while (p !== null) {
+      if (p!!.isHtml and p!!.local == "fieldset" and p!!.attribute("disabled") !== null and
+          !(from.local == "legend" and p!!.elements { it.local == "legend" and it.parent === p }.firstOrNull() === from)) { return true }
+      from = p!!
+      p = p!!.parentElement()
+    }
+    return false
+  }
+
+  // A list opened or closed says so soon after, once for all that was done to it.
+  private var wasOpen : bool? = null
+  private fun toggled(isFrom : bool) {
+    if (wasOpen !== null) { return }
+    wasOpen = isFrom
+    val me : DomElement = this
+    EventLoop.post {
+      val e = domEvent("ToggleEvent", "toggle", false, false)
+      e.given["oldState"] = me.wasOpen == true ? "open" : "closed"
+      e.given["newState"] = me.attribute("open") !== null ? "open" : "closed"
+      me.wasOpen = null
+      jsDispatch(me, e)
+    }
+  }
+
+  // onclick="...": a handler whose code is read when it is first wanted.
+  fun heed(name : string, code : string?) {
+    val type = name[2 ..]
+    if (!domIsHandled(type)) { return }
+    // A page's body speaks for its window.
+    val to : JsEventTarget = isHtml and local in ["body", "frameset"] and type in domBodySpeaks and jsGlobalTarget !== null ? jsGlobalTarget!! : this
+    if (code === null) {
+      to.setHandler(type, null)
+      return
+    }
+    val me : DomElement = this
+    to.setHandler(type, jsBuiltin(name, 1, { t, a, n ->
+      val f = me.compiled(name, code!!)
+      to.setHandler(type, f)
+      f === null ? jsUndefined : jsCall(f, t, a)
+    }))
+    if (to === this) { unread[type] = code!! }
+  }
+  private val unread : Map<string, string> = {:}
+  private fun compiled(name : string, code : string) : any? {
+    unread.remove(name[2 ..])
+    var names : List<any?> = ["event", code]
+    if (name == "onerror" and isHtml and local == "body") { names = ["event", "source", "lineno", "colno", "error", code] }
+    try { return jsCodeOf(owner!!.isShown ? jsPageUrl.href() : null, { jsMakeFunction(names, 3) }) }
+    catch (e : Throwable) {
+      val wrong = jsCaught(e)
+      if (wrong is JsErrorObject and owner!!.isShown) { jsSet(wrong, "stack", jsErrorText(wrong as JsObject) + "\n    at " + jsPageUrl.href(), false) }
+      jsReportListenerError(wrong)
+      return null
+    }
+  }
+  override fun handlerValue(type : string) : any? {
+    if (type in unread.keys) { setHandler(type, compiled("on" + type, unread[type]!!)) }
+    return super.handlerValue(type)
+  }
+  override fun setHandler(type : string, v : any?) {
+    unread.remove(type)
+    super.setHandler(type, v)
+  }
+
+  override fun nodeType() : int => 1
+  val qualified : string
+    get() => prefix === null ? local : prefix!! + ":" + local
+  override fun nodeName() : string => isHtml and owner!!.isHtml ? qualified.upper() : qualified
+  override view fun className() : string => domInterface(this)
+
+  fun find(name : string) : DomAttribute? => attributes.firstOrNull { it.name == name }
+  fun findIn(space : string?, local : string) : DomAttribute? => attributes.firstOrNull { it.space == space and it.local == local }
+  // As a script names it: in an HTML page's own elements, whatever its capitals.
+  fun spelled(name : string) : string => isHtml and owner!!.isHtml ? domLower(name) : name
+  fun attribute(name : string) : string? => find(name)?.value
+  fun setAttribute(name : string, value : string, space : string? = null) {
+    val had = space === null ? find(name) : findIn(space, name.substringAfter(":"))
+    if (had !== null) {
+      setValue(had!!, value)
+      return
+    }
+    add(DomAttribute(domProto("Attr"), owner, name, value, space))
+  }
+  fun setValue(of : DomAttribute, value : string) {
+    val was = of.value
+    of.value = value
+    if (of.element !== null) { changed(of, was) }
+  }
+  fun add(made : DomAttribute) {
+    made.element = this
+    attributes.add(made)
+    changed(made, null)
+  }
+  fun swapAttribute(old : DomAttribute, new : DomAttribute) {
+    val was = old.value
+    attributes[attributes.indexOf(old)] = new
+    old.element = null
+    new.element = this
+    changed(new, was)
+  }
+  fun removeAttribute(of : DomAttribute) {
+    attributes.remove(of)
+    of.element = null
+    changed(of, of.value)
+  }
+  private fun changed(of : DomAttribute, was : string?) {
+    // What a name or a class finds is another.
+    touched()
+    if (of.space === null and of.name.startsWith("on")) { heed(of.name, of.element === null ? null : of.value) }
+    if (isHtml and local == "details" and of.name == "open" and (was === null or of.element === null)) { toggled(was !== null) }
+    if (of.space === null and of.name == "id" and isConnected()) {
+      if (was !== null and was != "") { owner!!.forget(was!!, this) }
+      if (of.element !== null and of.value != "") { owner!!.know(of.value, this) }
+    }
+    domChanges.attribute(this, of, was)
+  }
+  val id : string
+    get() => attributes.firstOrNull { it.name == "id" }?.value ?: ""
+  // Its classes, in order, each once.
+  fun classes() : List<string> => domWords(attribute("class") ?: "")
+
+  override fun arrived() {
+    if (id != "") { owner!!.know(id, this) }
+    super.arrived()
+    domChanges.arrived(this)
+  }
+  override fun left(from : DomDocument) {
+    if (id != "") { from.forget(id, this) }
+    super.left(from)
+  }
+  override fun adopt(to : DomDocument) {
+    super.adopt(to)
+    for (a in attributes) { a.owner = to }
+    content?.adopt(to)
+  }
+  override fun copy(to : DomDocument) : DomNode {
+    val made = domMakeElement(to, local, space, prefix)
+    for (a in attributes) { made.add(a.copy(to) as DomAttribute) }
+    made.typed = typed
+    made.ticked = ticked
+    made.hasRun = hasRun
+    return made
+  }
+  override fun clone(deep : bool, to : DomDocument) : DomNode {
+    val made = super.clone(deep, to) as DomElement
+    if (deep and content !== null) { for (n in content!!.kids()) { domContent(made).place(n.clone(true, to), null) } }
+    return made
+  }
+  override fun isLike(other : DomNode) : bool {
+    val o = other as DomElement
+    return local == o.local and space == o.space and prefix == o.prefix and attributes.size == o.attributes.size
+      and attributes.all { a -> o.findIn(a.space, a.local)?.value == a.value }
+  }
+}
+
+// ---- The document ----
+
+class DomDocument(proto : JsObject?, val isHtml : bool = true, val type : string = "text/html") : DomNode(proto, null) {
+  // Whether its events reach the window: the page's own document's do.
+  var isShown = false
+  var state = "complete"
+  // Where it was read from, if it is not the page; and the script that runs.
+  var address : string? = null
+  var script : DomElement? = null
+  // The one the keyboard goes to, and the one its address names.
+  var focused : DomElement? = null
+  var target = ""
+  override fun nodeType() : int => 9
+  override fun nodeName() : string => "#document"
+  override view fun className() : string => isHtml ? "HTMLDocument" : "XMLDocument"
+  override fun eventParent(e : JsEvent) : JsEventTarget? => isShown and e.type != "load" ? jsGlobalTarget : null
+  override fun copy(to : DomDocument) : DomNode => DomDocument(proto, isHtml, type)
+  override fun isLike(other : DomNode) : bool => true
+
+  fun element() : DomElement? => firstElement()
+  private fun part(name : string) : DomElement? {
+    val e = element()
+    if (e === null or e!!.local != "html") { return null }
+    var n = e!!.firstElement()
+    while (n !== null and n!!.local != name and !(name == "body" and n!!.local == "frameset")) { n = n!!.nextElement() }
+    return n
+  }
+  fun head() : DomElement? => part("head")
+  fun body() : DomElement? => part("body")
+
+  var hovered : DomElement? = null
+  var pressed : DomElement? = null
+  // The elements of each id: kept as they come and go, so that asking for one is no walk through the page.
+  private val ids : Map<string, List<DomElement>> = {:}
+  fun know(id : string, e : DomElement) {
+    val all = ids.getOrPut(id) { [] }
+    if (all.none { it === e }) { all.add(e) }
+  }
+  fun forget(id : string, e : DomElement) {
+    if (!(id in ids.keys)) { return }
+    ids[id]!!.removeIf { it === e }
+    if (ids[id]!!.isEmpty()) { ids.remove(id) }
+  }
+  fun byId(id : string) : DomElement? {
+    if (!(id in ids.keys)) { return null }
+    val all = ids[id]!!
+    // The first in the page, where there are more.
+    return all.size == 1 ? all[0] : all.reduce { a, b -> domPosition(a, b) & 2 != 0 ? b : a }
+  }
+}
+
+// ---- Words ----
+
+// ASCII's capitals made small, and no other's.
+fun domLower(text : string) : string => text.any { it >= 'A' and it <= 'Z' } ? text.map { it >= 'A' and it <= 'Z' ? it + 32 : it }.join("") : text
+// Words between HTML's five spaces, each once.
+fun domWords(text : string) : List<string> => text.split(domSpaces).filter { it != "" }.distinct()
+val domSpaces = Regex("[ \\t\\n\\r\\f]+")

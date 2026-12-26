@@ -8418,7 +8418,13 @@ private:
     // jsFrameName reads it); elsewhere its name as before (Snippy's tracebacks name theirs).
     std::string lambdaName(const FunctionDecl& fn) const {
         if (!fn.isLambda || fn.label.empty()) return fn.name;
-        return isLykosPath(file_) || file_.rfind("eval at ", 0) == 0 ? fn.label : fn.name;
+        if (isLykosPath(file_) || file_.rfind("eval at ", 0) == 0) return fn.label;
+        // (A page's script has the page's name; what it was translated to is known by its own names, "f12_add".)
+        size_t digits = 1;
+        while (digits < fn.label.size() && fn.label[digits] >= '0' && fn.label[digits] <= '9') digits++;
+        const bool isNumbered = digits > 1 && fn.label[0] == 'f' && digits < fn.label.size() && fn.label[digits] == '_';
+        const bool isWinterWolf = file_.size() >= 3 && file_.compare(file_.size() - 3, 3, ".ww") == 0;
+        return !isWinterWolf && (isNumbered || fn.label == "jsMain" || fn.label == "jsCode") ? fn.label : fn.name;
     }
 
     // An anonymous object: the class is made the first time and kept in a global of the file's

@@ -29,9 +29,11 @@ class HtmlView : Content, HeightForWidth, CursorProvider, TextEditable, TextComp
   var onElementClick : ((HtmlElement) -> bool)? = null
   // The width it asks to be, where nothing says otherwise.
   var prefWidth = 360
-  internal val engine : HtmlLayout
-  internal val painter : HtmlPainter
-  private val editing : HtmlEditing
+  internal var engine : HtmlLayout
+    private set
+  internal var painter : HtmlPainter
+    private set
+  private var editing : HtmlEditing
   private var boxes : List<HtmlBox> = []
   private var laidWidth = -1
   private var laidHeight = 0
@@ -55,6 +57,38 @@ class HtmlView : Content, HeightForWidth, CursorProvider, TextEditable, TextComp
     painter = HtmlPainter(engine)
     editing = HtmlEditing(this, engine)
   }
+
+  // Shows `root` styled by `css` from now on, in this view's place: another tree or the same, another sheet, or the same
+  // one where the elements round the view, the window's width or the target are others. How far its boxes are scrolled stays.
+  fun show(root : HtmlElement, css : string | StyleSheet, dark : bool = false, viewportWidth : int? = null, targetId : string? = null,
+           ancestors : view List<CssElement> = [], counterStart : view Map<string, int> = {:}) {
+    val was = engine
+    val sheet = css is string ? Css.parse(css as string, dark, {:}, viewportWidth) : css as StyleSheet
+    engine = HtmlLayout(root, sheet, viewportWidth, targetId, ancestors, counterStart)
+    engine.viewportHeight = was.viewportHeight
+    engine.pictures = was.pictures
+    for ((e, y) in was.rolledTo) { engine.rolledTo[e] = y }
+    val by = painter
+    painter = HtmlPainter(engine)
+    painter.hoverX = by.hoverX
+    painter.hoverY = by.hoverY
+    painter.bars = by.bars
+    editing = HtmlEditing(this, engine)
+    boxes = []
+    relayout()
+  }
+
+  // How many times it was laid out since it was made, or was last given another tree or sheet.
+  val layouts : int
+    get() => engine.layouts
+
+  // The size and the drawing of its pictures, each known by its <img> tag; without, an <img> is an empty box.
+  var inlineObjects : InlineObjects? = null
+    set(value) {
+      field = value
+      engine.pictures = value == null ? null : ViewPictures(value!!)
+      relayout()
+    }
 
   // The height of the window, what a body's height: 100vh is of.
   var viewportHeight : int?
@@ -281,6 +315,37 @@ class HtmlView : Content, HeightForWidth, CursorProvider, TextEditable, TextComp
     return r
   }
 
+  // Where `element` is seen: rectOf's, moved with what it stays in the window with (position: sticky and fixed) and with
+  // the boxes round it that are scrolled.
+  fun seenAt(element : HtmlElement, width : int) : Rect? {
+    val r = rectOf(element, width)
+    if (r == null) { return null }
+    var i = boxes.indexOfFirst { it.element === element }
+    var round : HtmlElement? = element
+    val isBox = i >= 0
+    while (i < 0 and round != null) {
+      round = engine.around(round!!)
+      i = boxes.indexOfFirst { it.element === round }
+    }
+    return i < 0 ? r : Rect(r!!.x, r!!.y + (isBox ? shiftOf(i) : shiftOfWords(i)), r!!.width, r!!.height)
+  }
+  // The room in a box of its own, as clientLeft and the rest have it: [the left border, the top one, the width and the
+  // height within the borders, the padding's left, top, right and bottom, how far it is scrolled, how far it can be]. Null
+  // for an element that has no box.
+  fun roomIn(element : HtmlElement, width : int) : List<int>? {
+    if (width > 0) { layout(width) } else { laid() }
+    val b = boxes.firstOrNull { it.element === element }
+    if (b == null) { return null }
+    val f = b!!.frame ?: engine.frameOf(b!!.style, engine.units(b!!.style), width)
+    return [f.borderLeft, f.borderTop, b!!.w - f.borderLeft - f.borderRight, b!!.h - f.borderTop - f.borderBottom, f.left - f.borderLeft, f.top - f.borderTop,
+            f.right - f.borderRight, f.bottom - f.borderBottom, b!!.rolled, b!!.most]
+  }
+  // What `element` is styled as, each property that something says of it; null for one that is not shown.
+  fun styleOf(element : HtmlElement) : view Map<string, string>? {
+    laid()
+    return engine.knownStyle(element)?.props
+  }
+
   // The element at (x, y): the innermost whose words or box are seen there; null where there is none.
   fun elementAt(x : int, y : int) : HtmlElement? {
     laid()
@@ -447,6 +512,11 @@ class HtmlView : Content, HeightForWidth, CursorProvider, TextEditable, TextComp
     }
     return null
   }
+  // Whether the bar of a box that scrolls is at (x, y).
+  fun barAt(x : int, y : int) : bool {
+    laid()
+    return rollingAt(x, y, 0) != null
+  }
   override fun wheel(event : view Event.Wheel) : bool {
     laid()
     val b = rollingAt(event.x, event.y, event.deltaY)
@@ -602,6 +672,13 @@ class HtmlView : Content, HeightForWidth, CursorProvider, TextEditable, TextComp
       editing.shortcut(event.command)
     } else if (event is Event.Context) { editing.context(event) }
   }
+}
+
+// The pictures of a view whose program knows them by their tags.
+private class ViewPictures(private val objects : InlineObjects) : HtmlPictures {
+  private val sizes = ObjectBoxes()
+  override fun sizeOf(el : HtmlElement) : Size? => el.tag == "img" ? sizes.of(Html.write(el), objects) : null
+  override fun paint(canvas : Canvas, el : HtmlElement, x : int, y : int, w : int, h : int) { objects.paint(canvas, Html.write(el), x, y, w, h) }
 }
 
 // The elements whose source is shown whole: the block the pointer is in.

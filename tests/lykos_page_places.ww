@@ -1,0 +1,114 @@
+// Where things are in a web page's scripts (Lykos.Page): the place an error is said to be at, for scripts whose file is
+// the page itself and that begin somewhere in it, and for code a page's timers and evals make; and the places of the page
+// its address goes to (location, history), which ask the host for nothing.
+import Lykos.Page.*
+
+val log : List<string> = []
+fun show(label : string) {
+  println(label, log.join(" / "))
+  log.clear()
+}
+
+class Program : PageHost() {
+  override fun output(line : string) { log.add(line) }
+  override fun error(text : string) { log.add("error " + text.replace("\n    at ", " at ")) }
+  override fun navigate(url : string, replace : bool) { log.add("navigate " + url + (replace ? " replacing" : "")) }
+  override fun moved(url : string) { log.add("moved " + url.substringAfter("page.html")) }
+  override fun history(by : int) { log.add("history $by") }
+  override fun received(kind : string, data : any?) { log.add("received $kind $data") }
+  override fun asked(kind : string, data : any?) : any? => kind == "sum" ? (data as List<any?>).sumOf { it as int } : null
+}
+
+val address = "https://site.test/page.html"
+
+// Waits until the log has a line that holds `text`, ten seconds at most.
+suspend fun until(text : string) {
+  var waited = 0
+  while (!log.any { it.contains(text) } and waited < 10000) {
+    delay(5.milliseconds)
+    waited += 5
+  }
+}
+
+task {
+  val dom = {"dom.ww": "import Lykos.Window.*\nimport Lykos.Runtime.*\nfun install() { jsPageReceiver = { kind, data -> jsPageSend(\"answered\", jsPageAsk(kind, data)) } }"}
+  val page = Page(address, host = Program(), dom = dom)
+
+  // An error's place: the page's own name (no .js), the line counted from where the script begins in it.
+  page.run("onerror = (m, file, line) => { console.log('onerror', file.slice(-9), line); }")
+  page.run("var a = 1;\nnothing;", address, 20)
+  page.run("function f() {\n  nothing;\n}\nf();", address, 30)
+  page.run("a;\nthis is wrong", address, 40)
+  page.run("throw 'a word';", address, 50)
+  page.run("a = 2;\nnothing;", "https://site.test/other#x")
+  show("places")
+  page.run("onerror = null; console.log(new Error('here').stack.split('\\n').slice(1).map(l => l.trim()).join(' < '));", address, 60)
+  page.run("function g() { return eval('new Error()').stack.split('\\n').slice(1).map(l => l.trim()).join(' < '); }\nconsole.log(g());", address, 70)
+  show("stacks")
+
+  // A timer's text is a script of the page's; its errors are the page's.
+  page.run("onerror = (m, file, line) => { console.log('onerror', m, file.slice(-9), line); return true; };\nvar n = 5;\n" +
+           "setTimeout('n += 1; console.log(\"text\", n)', 1); setTimeout('\\nnothing', 5); setTimeout('{', 10); setTimeout(() => console.log('timers done'), 30);")
+  until("timers done")
+  show("timers")
+
+  // A rejection handled in what was already waiting to run is none.
+  page.run("addEventListener('unhandledrejection', e => { console.log('unhandled', e.reason); e.preventDefault(); });\n" +
+           "const c = new MessageChannel(); let p; c.port1.onmessage = () => { p.catch(() => console.log('caught')); c.port1.close(); };\n" +
+           "c.port2.postMessage(1); p = Promise.reject('in time'); Promise.reject('for good'); setTimeout(() => console.log('rejections done'), 30);")
+  until("rejections done")
+  show("rejections")
+
+  // A channel's two ends: what is posted waits until the other is started, ports go with a message, a window is told
+  // what is for its origin.
+  page.run("const { port1, port2 } = new MessageChannel(); port2.postMessage('early'); port2.postMessage({ a: [1] });\n" +
+           "port1.addEventListener('message', e => console.log('one', JSON.stringify(e.data), e.origin === '', e.ports.length)); console.log('not yet');\n" +
+           "setTimeout(() => port1.start(), 5);\n" +
+           "const far = new MessageChannel(); far.port2.onmessage = e => { console.log('far', e.data, e.target === far.port2); far.port2.close(); far.port1.postMessage('lost'); };\n" +
+           "addEventListener('message', e => { console.log('window', e.data, e.ports.length); if (e.ports[0]) { e.ports[0].postMessage('back'); } });\n" +
+           "postMessage('given', '*', [far.port1]); postMessage('mine', location.origin); postMessage('theirs', 'https://other.test'); postMessage('own', { targetOrigin: '/' });\n" +
+           "for (const f of [() => port1.postMessage(1, [port1]), () => port1.postMessage(1, [port2, port2]), () => postMessage(1, 'nowhere'), () => port1.postMessage(() => 1), () => MessageChannel(), () => new MessagePort()]) {\n" +
+           "  try { f(); console.log('no error'); } catch (e) { console.log(e.name); } }\n" +
+           "console.log(String(port1), port1 instanceof EventTarget, new MessageEvent('x', { ports: [port1] }).ports[0] === port1); setTimeout(() => console.log('channels done'), 40);")
+  until("channels done")
+  show("channels")
+
+  // A place of the page itself is gone to where it is, by every way of naming one; anything else is the host's.
+  page.run("onhashchange = e => console.log('hash', e.oldURL.split('html')[1] || '-', e.newURL.split('html')[1]);\n" +
+           "location = '#a'; location.href = '#b'; location.assign('#c'); location.replace('#d'); location.hash = 'e'; location.assign('#e');\n" +
+           "console.log(history.length, location.hash); setTimeout(() => console.log('moves done'), 20);")
+  until("moves done")
+  show("moves")
+  page.run("onhashchange = null; onpopstate = e => console.log('pop', location.hash);\n" +
+           "history.go(-1); history.go(-2); history.back(); history.back(); setTimeout(() => console.log('steps done'), 20);")
+  until("steps done")
+  show("steps")
+  page.run("location = 'other.html'; location.reload(); location.assign('page.html');")
+  page.run("try { location.protocol = '1:' } catch (e) { console.log(e.name) }\n" +
+           "location.toString = 1; console.log(typeof location.toString, Object.getOwnPropertyDescriptor(window, 'location').configurable);")
+  show("leaving")
+
+  // What the page's own code asks its host, and is told.
+  page.send("sum", [1, 2, 3])
+  page.send("nothing", null)
+  show("asked")
+
+  // Ended while its script runs: at once.
+  val at = Instant.now()
+  thread { Thread.sleep(200.milliseconds); page.end() }
+  page.run("while (true) { }")
+  val took = Instant.now() - at
+  log.add(took < 5.seconds ? "soon" : "late: $took")
+  show("ended")
+}
+
+// expect: places onerror page.html 21 / error Uncaught ReferenceError: nothing is not defined at https://site.test/page.html:21 / onerror page.html 31 / error Uncaught ReferenceError: nothing is not defined at f (https://site.test/page.html:31) at https://site.test/page.html:33 / onerror page.html 41 / error Uncaught SyntaxError: Unexpected identifier 'is' / onerror page.html 0 / error Uncaught 'a word' / onerror t/other#x 2 / error Uncaught ReferenceError: nothing is not defined at https://site.test/other#x:2
+// expect: stacks at https://site.test/page.html:60 / at eval (eval at g (https://site.test/page.html:70), <anonymous>:1) < at g (https://site.test/page.html:70) < at https://site.test/page.html:71
+// expect: timers text 6 / onerror Uncaught ReferenceError: nothing is not defined page.html 2 / onerror Uncaught SyntaxError: Unexpected end of input page.html 0 / timers done
+// expect: rejections caught / unhandled for good / rejections done
+// expect: channels not yet / DataCloneError / DataCloneError / SyntaxError / DataCloneError / TypeError / TypeError / [object MessagePort] true true / window given 1 / window mine 0 / window own 0 / far back true / one "early" true 0 / one {"a":[1]} true 0 / channels done
+// expect: moves moved #a / moved #b / moved #c / moved #d / moved #e / moved #e / 5 #e / hash - #a / hash #a #b / hash #b #c / hash #c #d / hash #d #e / moves done
+// expect: steps moved #d / pop #d / moved #a / pop #a / moved  / pop  / history -1 / steps done
+// expect: leaving navigate https://site.test/other.html / navigate https://site.test/page.html replacing / navigate https://site.test/page.html / SyntaxError / function false
+// expect: asked received answered 6 / received answered null
+// expect: ended error https://site.test/page.html: the script ended before its top level had run / soon

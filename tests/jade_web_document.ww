@@ -1,0 +1,391 @@
+// The document of a page whose scripts run (Jade.Web's Document): what a script finds, changes and hears, and what the
+// view is told of it. The view here is a pretended one: its elements are where a map says, and it scrolls. (JadeUI had
+// these of Snips' own: JsDomTest.kt.)
+
+import Jade.*
+import Jade.Web.PageTree.*
+import Lykos.Page.*
+
+class Pretended(val boxes : Map<string, List<float>> = {:}) : PageHost {
+  val said : List<string> = []
+  var tree : PageTree? = null
+  var scrollY = 0.0
+  val went : List<string> = []
+  val shown : List<string> = []
+  var changed : List<Pair<HtmlNode, any>> = []
+  override fun output(line : string) { said.add(line) }
+  override fun error(text : string) { said.add("error: " + text) }
+  override fun navigate(url : string, replace : bool) { went.add(url) }
+  override fun moved(url : string) { went.add(url) }
+  override fun received(kind : string, data : any?) { if (kind == "changed") { took(data) } }
+  fun took(changes : any?) { for ((n, how) in tree!!.take(changes as List<any?>)) { changed.add(Pair(n, how)) } }
+  override fun asked(kind : string, data : any?) : any? {
+    val (changes, number, more) = data as List<any?>
+    took(changes)
+    val e = tree!!.element(number as int)
+    val at = e == null ? null : boxes[e!!.id ?: ""]
+    if (kind == "rect" and at != null) { return [at!![0], at!![1] - scrollY, at!![2], at!![3]] }
+    if (kind == "box" and at != null) { return [at!![0], at!![1], at!![2], at!![3], 0, 0, 0, at!![2], at!![3], 0, 0, at!![2], at!![3]] }
+    if (kind == "box" and e != null and e!!.tag == "html") { return [0, 0, 1000, 3000, 0, 0, 0, 1000, 800, 0, scrollY, 1000, 3000] }
+    if (kind == "scroll") {
+      val (_, y, isMore) = more as List<any?>
+      if (y != null) { scrollY = (isMore as bool ? scrollY : 0.0) + (y as float) }
+    }
+    if (kind == "scrolled") { return [0.0, scrollY] }
+    if (kind == "at") { return tree!!.number(tree!!.page.elements().first { it.id == "one" }) }
+    if (kind == "show") { shown.add((e!!.id ?: e!!.tag) + " " + more) }
+    // Its own style is all there is of a style sheet here.
+    if (kind == "style" and e!!.attributes["style"] != null) { return Css.declared(e!!.attributes["style"]!!).first.entries.flatMap { [it.key, it.value] }.toList() }
+    if (kind == "style") { return ["color", "rgb(1, 2, 3)", "display", "block"] }
+    return null
+  }
+}
+
+fun opened(host : Pretended, tree : PageTree) : Page {
+  host.tree = tree
+  val page = Page("file:///C:/pages/a.html", host = host, limits = Limits(time = 300.seconds, memory = 512 * 1024 * 1024), view = PageView(width = 1000.0, height = 800.0),
+                  dom = {"dom.ww": "import Jade.Web.Document.*\nfun install() { domInstall() }"})
+  page.send("page", tree.told())
+  return page
+}
+class Try(html : string, val host : Pretended = Pretended()) {
+  val tree = PageTree(html)
+  val page = opened(host, tree)
+  fun run(js : string) { page.run(js, "a.js") }
+  // What an expression gives, as JSON; the error's name where it throws.
+  fun ask(js : string) : string {
+    val from = host.said.size
+    page.run("try { console.log(JSON.stringify((" + js + "))) } catch (e) { console.log(e.name + ': ' + e.message) }", "ask.js")
+    return host.said.size > from ? host.said.removeAt(host.said.size - 1) : "nothing was said"
+  }
+  fun find(id : string) : HtmlElement? => tree.page.elements().firstOrNull { it.id == id }
+  fun click(e : HtmlElement) { page.send("event", [tree.number(e), "PointerEvent", "click", true, true, {"clientX": 3, "clientY": 4}]) }
+  // Once what was posted has run, and what that posted, and the view was told.
+  suspend fun settle() {
+    page.run("setTimeout(() => setTimeout(() => console.log('settled'), 1), 1)", "settle.js")
+    var waited = 0
+    while (!("settled" in host.said) and waited < 20000) {
+      delay(1.milliseconds)
+      waited += 1
+    }
+    host.said.remove("settled")
+  }
+}
+var tests = 0
+fun same(what : string, got : any?, want : any?) {
+  tests += 1
+  if ("$got" != "$want") { println("$what: $got, not $want") }
+}
+
+val sample = """
+<html><head><title>T</title></head><body>
+<nav class="toc"><ol><li><a href="#one">One</a></li><li><a class="gm" href="#two">Two</a></li><li><a href="http://x">Out</a></li></ol></nav>
+<main><section id="one"><h2>One</h2><p data-kind="intro" style="color: red">first</p></section><section id="two"><h2>Two</h2></section></main>
+</body></html>
+"""
+
+// (In a task, for a page's timers run while it waits.)
+task {
+// ---- Found ----
+{
+  val p = Try(sample)
+  same("their attributes", p.ask("[].map.call(document.querySelectorAll('nav.toc a[href^=\"#\"]'), a => a.getAttribute('href'))"), "[\"#one\",\"#two\"]")
+  same("inside one", p.ask("document.getElementById('one').querySelector('h2').textContent"), "\"One\"")
+  same("by tag", p.ask("[...document.getElementsByTagName('section')].map(s => s.tagName)"), "[\"SECTION\",\"SECTION\"]")
+  same("closest", p.ask("document.querySelector('.gm').closest('ol').children.length"), 3)
+  same("matches", p.ask("document.querySelector('li + li > a').matches('a.gm')"), true)
+  same("the title", p.ask("document.title"), "\"T\"")
+  same("the parts", p.ask("[document.documentElement.contains(document.body), window === globalThis, document.body.nodeName]"), "[true,true,\"BODY\"]")
+  same("no selector", p.ask("document.querySelector('a[')").substringBefore(":"), "SyntaxError")
+  same("none", p.ask("document.getElementById('nope')"), "null")
+}
+
+// ---- Changed ----
+{
+  val p = Try(sample)
+  val link = p.tree.page.elements("a")[1]
+  p.run("""
+    const a = document.querySelector('.gm')
+    a.classList.add('active', 'x'); a.classList.remove('gm'); a.classList.toggle('x')
+    const intro = document.querySelector('p')
+    intro.style.fontWeight = 'bold'; intro.dataset.seen = 'yes'
+    document.getElementById('two').insertAdjacentHTML('beforeend', '<p class="new">made <b>here</b></p>')
+  """)
+  p.settle()
+  same("the view's class", link.attributes["class"], "active")
+  val intro = p.tree.page.elements("p")[0]
+  same("the view's style", intro.attributes["style"], "color: red; font-weight: bold;")
+  same("the view's data", intro.attributes["data-seen"], "yes")
+  same("read again", p.ask("[intro.dataset.kind, intro.dataset.seen, intro.style.fontWeight, intro.style.getPropertyValue('color')]"), "[\"intro\",\"yes\",\"bold\",\"red\"]")
+  same("the view's section", Html.write(p.find("two")!!), "<section id=\"two\"><h2>Two</h2><p class=\"new\">made <b>here</b></p></section>")
+  same("the page's", p.ask("document.getElementById('two').outerHTML"), "\"<section id=\\\"two\\\"><h2>Two</h2><p class=\\\"new\\\">made <b>here</b></p></section>\"")
+  same("what was told of", p.host.changed.map { it.first is HtmlElement ? (it.first as HtmlElement).tag : "?" }.toList(), "[\"a\", \"p\", \"section\"]")
+  same("taken out", p.ask("(() => { const n = document.querySelector('.new'); n.remove(); return [n.tagName, document.querySelectorAll('.new').length, n.textContent] })()"), "[\"P\",0,\"made here\"]")
+  p.settle()
+  same("the view's too", Html.write(p.find("two")!!), "<section id=\"two\"><h2>Two</h2></section>")
+  same("its class", p.ask("Object.prototype.toString.call(document.querySelector('a'))"), "\"[object HTMLAnchorElement]\"")
+}
+
+// ---- Heard ----
+{
+  val p = Try(sample)
+  p.run("""
+    var log = []
+    window.addEventListener('click', e => log.push('window capture'), true)
+    document.addEventListener('click', e => log.push('document ' + e.eventPhase))
+    const li = document.querySelector('li')
+    li.addEventListener('click', function (e) { log.push('li ' + (this === li) + ' ' + e.target.tagName + ' ' + e.clientX) })
+    li.addEventListener('click', { handleEvent(e) { log.push('object') } }, { once: true })
+    document.querySelector('a').onclick = e => { log.push('handler'); return false }
+  """)
+  val one = p.tree.page.elements("a")[0]
+  p.click(one)
+  same("a cancelled link goes nowhere", p.host.went, "[]")
+  p.click(p.find("two")!!)
+  same("down, there and up", p.ask("log"), "[\"window capture\",\"handler\",\"li true A 3\",\"object\",\"document 3\",\"window capture\",\"document 3\"]")
+  p.click(one)
+  same("once is once", p.ask("[log.filter(x => x === 'object').length, log.filter(x => x === 'handler').length]"), "[1,2]")
+  p.run("""
+    log.length = 0
+    document.body.addEventListener('ping', e => log.push('body'))
+    document.querySelector('main').addEventListener('ping', e => { log.push('main'); e.stopPropagation() })
+    const sec = document.getElementById('one')
+    sec.addEventListener('ping', e => { log.push('first'); e.stopImmediatePropagation() })
+    sec.addEventListener('ping', e => log.push('never'))
+    sec.dispatchEvent(new CustomEvent('ping', { bubbles: true, detail: 7 }))
+    const two = document.getElementById('two')
+    two.addEventListener('ping', e => log.push('two ' + e.detail))
+    two.dispatchEvent(new CustomEvent('ping', { bubbles: true, detail: 7 }))
+    two.addEventListener('boom', () => { throw new Error('in a listener') })
+    two.addEventListener('boom', () => log.push('still ran'))
+    two.dispatchEvent(new Event('boom'))
+  """)
+  same("stopped", p.ask("log"), "[\"first\",\"two 7\",\"main\",\"still ran\"]")
+  same("a listener's error", p.host.said.map { it.substringBefore("\n") }.toList(), "[\"error: Uncaught Error: in a listener\"]")
+}
+{
+  val p = Try("<html><body><button id=\"b\" onclick=\"window.hits = (window.hits || 0) + 1; return event.type === 'nope'\">x</button></body></html>")
+  p.click(p.find("b")!!)
+  p.click(p.find("b")!!)
+  same("onclick=\"\"", p.ask("hits"), 2)
+}
+{
+  val p = Try(sample)
+  p.run("""
+    var seen = [document.readyState]
+    document.addEventListener('DOMContentLoaded', () => seen.push('dcl ' + document.readyState))
+    window.addEventListener('DOMContentLoaded', () => seen.push('window dcl'))
+    window.onload = () => seen.push('load ' + document.readyState)
+  """)
+  p.page.send("loaded")
+  same("loaded", p.ask("seen"), "[\"loading\",\"dcl interactive\",\"window dcl\",\"load complete\"]")
+}
+
+// ---- Watched ----
+{
+  val h = Pretended({"one": [0.0, 100.0, 800.0, 600.0], "two": [0.0, 700.0, 800.0, 900.0]})
+  val p = Try(sample, h)
+  p.run("""
+    var seen = []
+    const io = new IntersectionObserver(entries => entries.forEach(e => seen.push(e.target.id + ' ' + e.isIntersecting)), { rootMargin: '-12% 0px -80% 0px' })
+    io.observe(document.getElementById('one')); io.observe(document.getElementById('two'))
+  """)
+  p.settle()
+  // The window less 12 of a hundred at the top and 80 at the bottom: 96 to 160 of 800.
+  same("the first look tells of each", p.ask("seen"), "[\"one true\",\"two false\"]")
+  h.scrollY = 650.0
+  p.page.send("watch")
+  same("scrolled", p.ask("seen"), "[\"one true\",\"two false\",\"one false\",\"two true\"]")
+  h.scrollY = 660.0
+  p.page.send("watch")
+  same("nothing crossed", p.ask("seen.length"), 4)
+  same("its margins", p.ask("io.rootMargin"), "\"-12% 0px -80% 0px\"")
+}
+// The script a design document marks its table of contents with, as it stands there.
+{
+  val spy = """
+    (function () {
+      var links = Array.prototype.slice.call(document.querySelectorAll('nav.toc a[href^="#"]'));
+      var byEl = new Map(), targets = [];
+      links.forEach(function (a) {
+        var el = document.getElementById(decodeURIComponent(a.getAttribute('href').slice(1)));
+        if (el) { byEl.set(el, a); targets.push(el); }
+      });
+      if (!targets.length) return;
+      var visible = new Set();
+      function highlight() {
+        var best = null, bestTop = Infinity;
+        visible.forEach(function (el) {
+          var top = el.getBoundingClientRect().top;
+          if (top < bestTop) { bestTop = top; best = el; }
+        });
+        if (!best) return;
+        links.forEach(function (l) { l.classList.remove('active'); });
+        var a = byEl.get(best);
+        if (a) {
+          a.classList.add('active');
+          if (a.scrollIntoView) a.scrollIntoView({ block: 'nearest' });
+        }
+      }
+      var obs = new IntersectionObserver(function (entries) {
+        entries.forEach(function (e) {
+          if (e.isIntersecting) visible.add(e.target); else visible.delete(e.target);
+        });
+        highlight();
+      }, { rootMargin: '-12% 0px -80% 0px', threshold: 0 });
+      targets.forEach(function (t) { obs.observe(t); });
+    })();
+  """
+  val h = Pretended({"one": [0.0, 100.0, 800.0, 600.0], "two": [0.0, 700.0, 800.0, 900.0]})
+  val p = Try(sample, h)
+  fun active() : List<string?> => p.tree.page.elements("a").filter { "active" in it.classes() }.map { it.attributes["href"] }.toList()
+  suspend fun to(y : float) {
+    h.scrollY = y
+    p.page.send("watch")
+    p.settle()
+  }
+  p.run(spy)
+  p.page.send("loaded")
+  p.settle()
+  same("the first section's link", active(), "[\"#one\"]")
+  to(650.0)
+  same("the second's", active(), "[\"#two\"]")
+  same("kept in sight", h.shown, "[\"a nearest\", \"a nearest\"]")
+  to(0.0)
+  same("and back", active(), "[\"#one\"]")
+  same("with nothing said", h.said, "[]")
+}
+
+// ---- Where things are ----
+{
+  val h = Pretended({"one": [10.0, 100.0, 800.0, 50.0]})
+  val p = Try(sample, h)
+  same("a rectangle, and the window", p.ask("(r => [r.top, r.right, innerWidth, innerHeight])(document.getElementById('one').getBoundingClientRect())"), "[100,810,1000,800]")
+  p.run("window.scrollTo(0, 40)")
+  same("scrolled", p.ask("[scrollY, document.getElementById('one').getBoundingClientRect().y, document.getElementById('one').offsetTop]"), "[40,60,100]")
+  p.run("scrollBy(0, 5); location.hash = 'two'; document.querySelector('a').click()")
+  same("by more", h.scrollY, 45.0)
+  same("followed", h.went, "[\"file:///C:/pages/a.html#two\", \"file:///C:/pages/a.html#one\"]")
+  p.page.send("state", [0, 0, "two"])
+  same(":target", p.ask("document.querySelector(':target') === document.getElementById('two')"), true)
+  same("kept while it is open", p.ask("(localStorage.setItem('k', 'v'), [localStorage.getItem('k'), sessionStorage.getItem('k')])"), "[\"v\",null]")
+  same("the window's own size", p.ask("[document.documentElement.clientWidth, document.documentElement.clientHeight]"), "[1000,800]")
+  same("a class turned on and off", p.ask("(c => [c.toggle('on'), c.value, c.toggle('on'), c.value, c.toggle('on', true), c.toggle('on', true), c.value])(document.body.classList)"), "[true,\"on\",false,\"\",true,true,\"on\"]")
+  same("a style worked out", p.ask("(s => [s.color, s.getPropertyValue('display')])(getComputedStyle(document.body))"), "[\"rgb(1, 2, 3)\",\"block\"]")
+}
+
+// ---- One case of each kind that planted faults were not told of ----
+{
+  val p = Try(sample)
+  p.run("""
+    const seen = []
+    new MutationObserver(l => l.forEach(r => seen.push([r.type, r.oldValue]))).observe(document.body, { attributes: true, characterData: true, subtree: true, characterDataOldValue: true })
+    document.getElementById('one').title = 'x'
+    document.querySelector('p').firstChild.data = 'other'
+  """)
+  p.settle()
+  same("an old value where it was asked for", p.ask("seen"), "[[\"attributes\",null],[\"characterData\",\"first\"]]")
+  same("a walker's children", p.ask("(w => [w.firstChild().tagName, w.parentNode().tagName, w.lastChild().tagName])(document.createTreeWalker(document.getElementById('one'), 1))"), "[\"H2\",\"SECTION\",\"P\"]")
+  same("no prefix before a colon", p.ask("document.createElementNS('u', ':a')").substringBefore(":"), "InvalidCharacterError")
+  same("a prefix with a space", p.ask("document.createElementNS('u', 'a b:c')").substringBefore(":"), "InvalidCharacterError")
+  same("named by id or by name", p.ask("(d => { d.innerHTML = '<a name=n>1</a><a id=i>2</a><a name=\"\">3</a>'; const all = d.getElementsByTagName('a'); return [all.namedItem('n').textContent, all.namedItem('i').textContent, all.namedItem(''), all.namedItem('z'), all.n.textContent, d.childNodes.n === undefined] })(document.createElement('div'))"),
+       "[\"1\",\"2\",null,null,\"1\",true]")
+  p.run("""
+    var log = []
+    const box = document.createElement('div')
+    box.innerHTML = '<button id=b>b</button><button id=off disabled>o</button><div id=tab tabindex=0></div><div id=typed contenteditable></div><div id=plain></div><a id=bare>x</a><a id=link href=#one>y</a>'
+    document.body.append(box)
+    for (const t of ['focus', 'focusin']) box.addEventListener(t, e => log.push(t + ' ' + e.target.id))
+    const focused = ['b', 'off', 'tab', 'plain', 'typed', 'bare', 'link'].map(id => { document.activeElement.blur(); document.getElementById(id).focus(); return document.activeElement.id })
+    const apart = document.createElement('button'); apart.focus()
+  """)
+  same("what takes the focus", p.ask("focused"), "[\"b\",\"\",\"tab\",\"\",\"typed\",\"\",\"link\"]")
+  same("one that is in no page does not", p.ask("document.activeElement === apart"), false)
+  same("focus goes up no further, focusin does", p.ask("log"), "[\"focusin b\",\"focusin tab\",\"focusin typed\",\"focusin link\"]")
+  same("numbers below one", p.ask("(d => { d.innerHTML = '<textarea rows=0 cols=-1></textarea><textarea rows=5></textarea><ol start=0></ol><ol start=-3></ol>'; return [d.children[0].rows, d.children[0].cols, d.children[1].rows, d.children[2].start, d.children[3].start] })(document.createElement('div'))"), "[2,20,5,0,-3]")
+  same("a style's names", p.ask("(s => [s[0], s.length, s[1]])(document.querySelector('p').style)"), "[\"color\",1,null]")
+  same("options", p.ask("[new Option('a').getAttribute('value'), new Option('a', undefined).getAttribute('value'), new Option('a', 'v').getAttribute('value')]"), "[null,null,\"v\"]")
+  same("all at a place", p.ask("document.elementsFromPoint(5, 5).map(e => e.tagName)"), "[\"SECTION\",\"MAIN\",\"BODY\",\"HTML\"]")
+  same("alike", p.ask("(m => [m('u', 'a:x', 1).isEqualNode(m('u', 'a:x', 1)), m('u', 'a:x', 1).isEqualNode(m('u', 'b:x', 1)), m('u', 'a:x', 1).isEqualNode(m('v', 'a:x', 1)), m('u', 'a:x', 1).isEqualNode(m('u', 'a:y', 1)), m('u', 'a:x', 1).isEqualNode(m('u', 'a:x', 2)), m('u', 'a:x', 2).isEqualNode(m('u', 'a:x', 1))])((s, n, k) => { const e = document.createElementNS(s, n); for (let i = 0; i < k; i++) e.setAttribute('q' + i, 'v'); return e })"),
+       "[true,false,false,false,false,false]")
+  same("words that can be edited", p.ask("(d => { d.innerHTML = '<div contenteditable><p>a</p><p contenteditable=false><b>c</b></p></div><p>d</p>'; return [d.querySelector('p').isContentEditable, d.querySelector('b').isContentEditable, d.lastChild.isContentEditable] })(document.createElement('div'))"), "[true,false,false]")
+  same("what an element is in", p.tree.path(p.tree.page.elements("h2")[1]).map { it.id ?: it.tag }.join(" "), "html body main two h2")
+}
+// Seen by a part, then by more of it than was asked for.
+{
+  val h = Pretended({"one": [0.0, 700.0, 100.0, 400.0]})
+  val p = Try(sample, h)
+  p.run("const seen = []; new IntersectionObserver(l => l.forEach(e => seen.push(e.intersectionRatio)), { threshold: 0.5 }).observe(document.getElementById('one'))")
+  for (y in [0.0, 100.0, 200.0, 300.0]) {
+    h.scrollY = y
+    p.page.send("watch")
+    p.settle()
+  }
+  same("told once it passes what was asked", p.ask("seen"), "[0.25,0.5]")
+}
+// ---- A second look at what planted faults were not told of ----
+{
+  val p = Try(sample)
+  // Each: what it is, an expression, what it gives. `d` is a <div> of its own, in no page; `x` runs a function and names what it throws.
+  p.run("""
+    const d = document.createElement('div')
+    const x = f => { try { return f() } catch (e) { return e.name } }
+    const filled = h => { d.innerHTML = h; return d }
+  """)
+  for ((what, js, want) in [
+    ["an event's window", "[x(() => new UIEvent('a', { view: 3 })), x(() => new UIEvent('a', { view: window }).view === window), x(() => new UIEvent('a', { view: null }).view)]", "[\"TypeError\",true,null]"],
+    ["an event made the old way", "(e => { e.initMouseEvent('m', true, true, window, 2, 3, 4, 5, 6, true, false, true, false, 1, document.body); return [e.view === window, e.detail, e.clientX, e.ctrlKey, e.altKey, e.shiftKey, e.button, e.relatedTarget === document.body] })(document.createEvent('MouseEvent'))",
+     "[true,2,5,true,false,true,1,true]"],
+    ["a walker's filter", "[x(() => document.createTreeWalker(d, 1, 3)), x(() => document.createTreeWalker(d, 1, undefined).filter), x(() => document.createTreeWalker(d, 1, null).filter)]", "[\"TypeError\",null,null]"],
+    ["a walker stays in its root", "(w => [w.nextSibling(), w.previousSibling(), w.parentNode()])(document.createTreeWalker(document.getElementById('one')))", "[null,null,null]"],
+    ["a walker goes back into what is before it", "(w => { filled('<p>a<b>b</b></p><i>c</i>'); const t = document.createTreeWalker(d, 1); t.currentNode = d.lastChild; return [t.previousNode().tagName, t.previousNode().tagName, t.previousNode().tagName, t.previousNode()] })()", "[\"B\",\"P\",\"DIV\",null]"],
+    ["where one attribute stands to another", "(e => { e.setAttribute('a', 1); e.setAttribute('b', 2); const [a, b] = e.attributes; return [a.compareDocumentPosition(b), b.compareDocumentPosition(a), a.compareDocumentPosition(e), e.compareDocumentPosition(a), a.compareDocumentPosition(a)] })(document.createElement('p'))", "[36,34,10,20,0]"],
+    ["put in before another", "(b => { const n = document.createElement('i'); const same = d.insertBefore(n, b) === n; return [same, d.innerHTML] })(filled('<b></b>').firstChild)", "[true,\"<i></i><b></b>\"]"],
+    ["a space's prefix", "(e => [e.lookupPrefix('u'), e.lookupPrefix('v'), e.lookupPrefix(null), e.firstChild.lookupPrefix('u')])((e => { e.append(document.createElement('b')); return e })(document.createElementNS('u', 'p:e')))", "[\"p\",null,null,\"p\"]"],
+    ["part of a text", "(t => [t.substringData(3, 2), x(() => t.substringData(4, 1)), t.substringData(1, 9)])(document.createTextNode('abc'))", "[\"\",\"IndexSizeError\",\"bc\"]"],
+    ["words added to a text", "(t => { t.appendData('d'); return [t.data, t.length] })(document.createTextNode('abc'))", "[\"abcd\",4]"],
+    ["the page's links", "[document.links.length, [...document.links].map(a => a.textContent)]", "[3,[\"One\",\"Two\",\"Out\"]]"],
+    ["an attribute's name", "[x(() => document.createAttributeNS('u', 'a b').name), x(() => document.createAttributeNS(null, 'p:a').name), x(() => document.createAttributeNS('u', 'p:a').name)]", "[\"InvalidCharacterError\",\"NamespaceError\",\"p:a\"]"],
+    ["a list is only read", "(l => { l[0] = 1; l.more = 2; return [l[0].tagName, l.more, x(() => { 'use strict'; l[0] = 1 })] })(document.getElementsByTagName('h2'))", "[\"H2\",2,\"TypeError\"]"],
+    ["a class by its number", "(c => [c.item(0), c.item(1), c.item(2), c.item(-1)])(filled('<i class=\"a b\"></i>').firstChild.classList)", "[\"a\",\"b\",null,null]"],
+    ["data of two words", "(e => { e.dataset.oneTwo = 'x'; return [e.outerHTML, e.dataset.oneTwo, Object.keys(e.dataset)] })(document.createElement('i'))", "[\"<i data-one-two=\\\"x\\\"></i>\",\"x\",[\"oneTwo\"]]"],
+    ["one of several is ticked", "(() => { filled('<form><input type=radio name=n id=a checked><input type=radio name=n id=b><input type=radio name=m id=c checked></form><form><input type=radio name=n id=e checked></form>'); const all = [...d.querySelectorAll('input')]; all[1].checked = true; return all.map(i => i.checked) })()", "[false,true,true,true]"],
+    ["whether its words can be edited", "(() => { filled('<div contenteditable><p>a</p></div><div contenteditable=false><p>b</p></div><p>c</p>'); return [...d.querySelectorAll('p')].map(p => p.isContentEditable) })()", "[true,false,false]"],
+    ["a style's property set and taken out", "(e => { e.style.setProperty('color', 'red', 'important'); const a = e.style.cssText; e.style.setProperty('color', 'blue', 'none'); const b = e.style.color; e.style.setProperty('color', null); return [a, b, e.style.cssText] })(document.createElement('i'))", "[\"color: red !important;\",\"red\",\"\"]"],
+    ["what kind of a choice", "[...filled('<select></select><select multiple></select><textarea></textarea>').children].map(e => e.type)", "[\"select-one\",\"select-multiple\",\"textarea\"]"],
+    ["a table's rows", "(t => { const all = () => [...t.rows].map(r => r.id || 'new'); const a = all(); t.insertRow(1); t.insertRow(-1); const b = all(); t.insertRow(t.rows.length); return [a, b, all(), x(() => t.insertRow(99)), t.rows[1].parentNode.tagName] })(filled('<table><tfoot><tr id=f></tr></tfoot><tbody><tr id=a></tr><tr id=b></tr></tbody><thead><tr id=h></tr></thead></table>').firstChild)",
+     "[[\"h\",\"a\",\"b\",\"f\"],[\"h\",\"new\",\"a\",\"b\",\"f\",\"new\"],[\"h\",\"new\",\"a\",\"b\",\"f\",\"new\",\"new\"],\"IndexSizeError\",\"TBODY\"]"],
+    ["a style asked for with and without a part", "[getComputedStyle(document.body, null).color, getComputedStyle(document.body, undefined).color]", "[\"rgb(1, 2, 3)\",\"rgb(1, 2, 3)\"]"],
+    ["colors computed", "(document.body.append(d), ['#f00', 'rgba(1,2,3,.5)', 'TEAL', 'inherit', 'transparent'].map(c => { d.style.cssText = 'color:' + c; return getComputedStyle(d).color }))", "[\"rgb(255, 0, 0)\",\"rgba(1, 2, 3, 0.502)\",\"rgb(0, 128, 128)\",\"inherit\",\"rgba(0, 0, 0, 0)\"]"],
+    ["what no rule says", "(d.style.cssText = 'z-index: 3', filled('<b>a</b><li>b</li><input><table><tbody><tr><td>c</td></tr></tbody></table><i hidden></i><script></script><svg></svg>'), (s => [s.color, s.backgroundColor, s.position, s.visibility, s.opacity, s.float, s.zIndex, s.display])(getComputedStyle(d)).concat([...d.querySelectorAll('*')].map(e => (e.setAttribute('style', 'top:0'), getComputedStyle(e).display))))",
+     "[\"rgb(0, 0, 0)\",\"rgba(0, 0, 0, 0)\",\"static\",\"visible\",\"1\",\"none\",\"3\",\"block\",\"inline\",\"list-item\",\"inline-block\",\"table\",\"table-row-group\",\"table-row\",\"table-cell\",\"none\",\"none\",\"inline\"]"],
+    ["what may be in a document", "[x(() => document.appendChild(document.createElement('p'))), x(() => document.appendChild(document.createTextNode('a'))), x(() => document.insertBefore(document.createComment('c'), document.documentElement).data), x(() => d.appendChild(d)), x(() => document.body.appendChild(document.documentElement))]", "[\"HierarchyRequestError\",\"HierarchyRequestError\",\"c\",\"HierarchyRequestError\",\"HierarchyRequestError\"]"],
+    ["fragments and attributes alike", "(() => { const f = h => { const t = document.createElement('template'); t.innerHTML = h; return t.content }; const a = (n, v) => { const o = document.createAttribute(n); o.value = v; return o }; return [f('<b>a</b>').isEqualNode(f('<b>a</b>')), f('<b>a</b>').isEqualNode(f('<b>c</b>')), a('n', 1).isEqualNode(a('n', 1)), a('n', 1).isEqualNode(a('n', 2)), a('n', 1).isEqualNode(a('m', 1))] })()", "[true,false,true,false,false]"],
+    ["a handler written in the page", "(() => { filled('<b onclick=\"window.told = 1\"></b>'); const b = d.firstChild; b.click(); const a = window.told; window.told = 0; b.removeAttribute('onclick'); b.click(); return [a, window.told, b.onclick] })()", "[1,0,null]"],
+    ["an id that is another", "(() => { const e = document.createElement('i'); document.body.append(e); e.id = 'n1'; const a = document.getElementById('n1') === e; e.id = 'n2'; const b = [document.getElementById('n1'), document.getElementById('n2') === e]; e.removeAttribute('id'); const c = document.getElementById('n2'); e.id = ''; const n = document.getElementById(''); e.remove(); return [a, b, c, n] })()", "[true,[null,true],null,null]"],
+    ["written out as XML", "(() => { const e = document.createElementNS('u', 'p:a'); e.append(document.createElementNS('u', 'p:b'), document.createElementNS('v', 'c')); return new XMLSerializer().serializeToString(e) })()", "\"<p:a xmlns:p=\\\"u\\\"><p:b/><c xmlns=\\\"v\\\"/></p:a>\""],
+    ["counted", "(() => { filled('<i>1</i><b>2</b><i>3</i><i>4</i>'); const g = s => [...d.querySelectorAll(s)].map(e => e.textContent).join(''); return [g('i:nth-child(3)'), g('i:nth-of-type(2)'), g(':last-of-type'), g('i:nth-last-child(2)')] })()", "[\"3\",\"3\",\"24\",\"3\"]"],
+    ["ticked and chosen", "(() => { filled('<input type=checkbox checked id=a><input type=text checked id=b><select><option id=c>1<option id=d selected>2</select><b checked id=e></b>'); return [...d.querySelectorAll(':checked')].map(e => e.id) })()", "[\"a\",\"d\"]"],
+  ]) { same(what, p.ask(js), want) }
+  p.run("""
+    const told = []
+    const box = document.createElement('div'); box.innerHTML = '<p a=1 b=1><i></i></p>'
+    const by = (name, node, how) => new MutationObserver(l => l.forEach(r => told.push(name + ' ' + r.type + ' ' + (r.attributeName || r.addedNodes.length)))).observe(node, how)
+    by('near', box, { attributes: true })
+    by('deep', box, { attributes: true, subtree: true, attributeFilter: ['b'] })
+    by('other', document.body, { attributes: true, childList: true })
+    const inner = box.firstChild
+    inner.setAttribute('a', 2); inner.setAttribute('b', 2); inner.firstChild.setAttribute('b', 3); box.setAttribute('a', 4)
+    document.body.append(box)
+    let prevented = []
+    for (const [on, name] of [[window, 'touchstart'], [document, 'touchmove'], [document.body, 'wheel'], [box, 'wheel'], [document, 'click']]) {
+      on.addEventListener(name, e => e.preventDefault())
+      const e = new Event(name, { cancelable: true }); on.dispatchEvent(e); prevented.push(e.defaultPrevented)
+    }
+  """)
+  p.settle()
+  same("told of what was asked for, and no more", p.ask("told"), "[\"near attributes a\",\"deep attributes b\",\"deep attributes b\",\"other childList 1\"]")
+  same("what may not be kept from scrolling", p.ask("prevented"), "[false,false,false,true,true]")
+}
+println(tests, "looked at")   // expect: 92 looked at
+}

@@ -11,15 +11,49 @@
 // one in another (a space), a child (>), the next one (+), a later one (~), and ::before and
 // ::after. A rule with any other is passed over, as is an @ rule other than @media.
 
-// An element as selectors see it. `previous` is the element just before it in what it is in.
-class CssElement {
+import "Html.ww".*
+import "CssValues.ww".*
+
+// What a selector is asked of: an element as selectors see it. A CssElement keeps what it is told; a page's live document
+// has one of its own, which looks when it is asked.
+abstract class CssSubject {
+  abstract fun getTag() : string
+  abstract fun getId() : string?
+  abstract fun getClasses() : view List<string>
+  abstract fun getParent() : CssSubject?
+  // The element just before it in what it is in.
+  abstract fun getPrevious() : CssSubject?
+  // Its place among its parent's elements (1 for the first) and how many they are, for
+  // :first-child and the like; 0 where that is not known, and then none of them holds.
+  abstract fun getIndex() : int
+  abstract fun getSiblings() : int
+  abstract fun attribute(name : string) : string?
+  // Whether it is as :name says: "hover", "target", and for a page's live element "checked", "empty", "scope" and the rest.
+  abstract fun isNow(name : string) : bool
+  // Its place among those beside it of its own tag, and how many they are: 0 where that is not known.
+  fun kindIndex() : int {
+    if (getIndex() <= 0) { return 0 }
+    var n = 1
+    var e = getPrevious()
+    while (e != null) {
+      if (e!!.getTag() == getTag()) { n += 1 }
+      e = e!!.getPrevious()
+    }
+    return n
+  }
+  fun kindSiblings() : int => 0
+  // The elements in it, at any depth, and those after it: for :has, which only a live element answers.
+  fun inside() : List<CssSubject> => []
+  fun after() : List<CssSubject> => []
+}
+
+// An element told of: what it is, what it is in and what is before it.
+class CssElement : CssSubject {
   val tag : string
   val id : string?
   val classes : view List<string>
   val parent : CssElement?
   val previous : CssElement?
-  // Its place among its parent's elements (1 for the first) and how many they are, for
-  // :first-child and the like; 0 where that is not known, and then none of them holds.
   val index : int
   val siblings : int
   val attributes : view Map<string, string>
@@ -44,7 +78,15 @@ class CssElement {
       CssElement(element.tag, element.id, element.classes(), parent, element.attributes, index, siblings, previous)
   }
 
-  view fun attribute(name : string) : string? {
+  override view fun getTag() : string => tag
+  override view fun getId() : string? => id
+  override view fun getClasses() : view List<string> => classes
+  override fun getParent() : CssSubject? => parent
+  override fun getPrevious() : CssSubject? => previous
+  override view fun getIndex() : int => index
+  override view fun getSiblings() : int => siblings
+  override view fun isNow(name : string) : bool => name == "hover" ? hovered : name == "target" and target
+  override view fun attribute(name : string) : string? {
     val own = attributes[name]
     if (own != null) { return own }
     if (name == "id") { return id }
@@ -56,7 +98,7 @@ class CssElement {
 
 // [name], or [name op value] with op one of = ~ | ^ $ *.
 private class CssAttribute(val name : string, val op : char?, val value : string, val anyCase : bool) {
-  view fun matches(e : CssElement) : bool {
+  view fun matches(e : CssSubject) : bool {
     val has = e.attribute(name)
     if (has == null) { return false }
     val v = anyCase ? value.lower() : value
@@ -73,11 +115,13 @@ private class CssAttribute(val name : string, val op : char?, val value : string
 }
 
 // The element is number a*n + b among its parent's, for some n from 0; counted from the last if
-// `fromEnd`.
-private class CssPlace(val a : int, val b : int, val fromEnd : bool = false) {
-  view fun matches(e : CssElement) : bool {
-    if (e.index <= 0) { return false }
-    val i = (fromEnd ? e.siblings - e.index + 1 : e.index) - b
+// `fromEnd`, and only those of its own tag if `ofKind`.
+private class CssPlace(val a : int, val b : int, val fromEnd : bool = false, val ofKind : bool = false) {
+  view fun matches(e : CssSubject) : bool {
+    val index = ofKind ? e.kindIndex() : e.getIndex()
+    val count = !fromEnd ? 0 : ofKind ? e.kindSiblings() : e.getSiblings()
+    if (index <= 0 or (fromEnd and count <= 0)) { return false }
+    val i = (fromEnd ? count - index + 1 : index) - b
     return a == 0 ? i == 0 : i % a == 0 and i / a >= 0
   }
 }
@@ -91,25 +135,41 @@ private class CssPart(val joined : char) {
   val attributes : List<CssAttribute> = []
   val places : List<CssPlace> = []
   val not : List<CssSelector> = []
+  // :is() and :where(), each a list of which one must hold, and :has(), one of which something in it must be.
+  val any : List<List<CssSelector>> = []
+  val has : List<List<CssSelector>> = []
+  // What :where() holds adds nothing to the weight.
+  var extra = 0
+  // Its other :states, "checked" and the like.
+  val states : List<string> = []
   var hover = false
   var target = false
   var root = false
 
-  view fun matches(e : CssElement) : bool {
-    if (tag != null and tag != e.tag and tag != e.tag.lower()) { return false }
-    if (id != null and id != e.id) { return false }
-    if ((hover and !e.hovered) or (target and !e.target) or (root and e.parent != null)) { return false }
-    for (c in classes) { if (!(c in e.classes)) { return false } }
+  view fun matches(e : CssSubject) : bool {
+    if (tag != null) {
+      val its = e.getTag()
+      if (tag != its and tag != its.lower()) { return false }
+    }
+    if (id != null and id != e.getId()) { return false }
+    if ((hover and !e.isNow("hover")) or (target and !e.isNow("target")) or (root and e.getParent() != null)) { return false }
+    if (classes.isNotEmpty()) {
+      val its = e.getClasses()
+      for (c in classes) { if (!(c in its)) { return false } }
+    }
     for (a in attributes) { if (!a.matches(e)) { return false } }
     for (p in places) { if (!p.matches(e)) { return false } }
     for (n in not) { if (n.matches(e)) { return false } }
+    for (s in states) { if (!e.isNow(s)) { return false } }
+    for (list in any) { if (list.none { it.matches(e) }) { return false } }
+    for (list in has) { if (list.none { it.isRound(e) }) { return false } }
     return true
   }
   view fun weight() : int {
     var most = 0
     for (n in not) { most = Math.max(most, n.weight) }
-    val conditions = classes.size + attributes.size + places.size + (hover ? 1 : 0) + (target ? 1 : 0) + (root ? 1 : 0)
-    return (id != null ? 1000000 : 0) + conditions * 1000 + (tag != null ? 1 : 0) + most
+    val conditions = classes.size + attributes.size + places.size + states.size + (hover ? 1 : 0) + (target ? 1 : 0) + (root ? 1 : 0)
+    return (id != null ? 1000000 : 0) + conditions * 1000 + (tag != null ? 1 : 0) + most + extra
   }
 }
 
@@ -126,18 +186,35 @@ class CssSelector {
     this.weight = parts.sumOf { it.weight() }
   }
   // Whether it asks where an element stands among its siblings: :first-child and its kind, + and ~.
-  internal view fun heedsPlace() : bool => parts.any { p -> p.places.isNotEmpty() or p.joined == '+' or p.joined == '~' or p.not.any { it.heedsPlace() } }
-  view fun matches(element : CssElement) : bool => holds(parts.size - 1, element)
-  private view fun holds(i : int, element : CssElement) : bool {
+  internal view fun heedsPlace() : bool => parts.any { p -> p.places.isNotEmpty() or p.joined == '+' or p.joined == '~' or p.not.any { it.heedsPlace() } or
+                                                            p.any.any { list -> list.any { it.heedsPlace() } } }
+  view fun matches(element : CssSubject) : bool => holds(parts.size - 1, element, null)
+  // :has: whether something in `anchor`, or after it if it begins with + or ~, is what it says.
+  internal view fun isRound(anchor : CssSubject) : bool {
+    val lead = parts[0].joined
+    if (lead == ' ' or lead == '>') { return anchor.inside().any { holds(parts.size - 1, it, anchor) } }
+    return anchor.after().any { a -> holds(parts.size - 1, a, anchor) or a.inside().any { holds(parts.size - 1, it, anchor) } }
+  }
+  private view fun holds(i : int, element : CssSubject, anchor : CssSubject?) : bool {
     val part = parts[i]
     if (!part.matches(element)) { return false }
-    if (i == 0) { return true }
+    if (i == 0) { return anchor == null or follows(element, part.joined, anchor!!) }
     val beside = part.joined == '+' or part.joined == '~'
-    var other = beside ? element.previous : element.parent
+    var other = beside ? element.getPrevious() : element.getParent()
     while (other != null) {
-      if (holds(i - 1, other!!)) { return true }
+      if (holds(i - 1, other!!, anchor)) { return true }
       if (part.joined == '>' or part.joined == '+') { return false }
-      other = beside ? other!!.previous : other!!.parent
+      other = beside ? other!!.getPrevious() : other!!.getParent()
+    }
+    return false
+  }
+  private view fun follows(element : CssSubject, joined : char, anchor : CssSubject) : bool {
+    val beside = joined == '+' or joined == '~'
+    var other = beside ? element.getPrevious() : element.getParent()
+    while (other != null) {
+      if (other === anchor) { return true }
+      if (joined == '>' or joined == '+') { return false }
+      other = beside ? other!!.getPrevious() : other!!.getParent()
     }
     return false
   }
@@ -327,13 +404,48 @@ object Css {
     return StyleSheet(reader.rules, variables, reader.widths)
   }
 
+  // Whether a media query holds: what @media (...) asks, of a window `width` px wide.
+  fun holds(query : string, dark : bool = false, width : Number? = null) : bool => CssReader(dark, width?.toFloat()).holds(query)
+
   // The declarations of a style="" or of a rule: "color: red; margin: 0". A property that others
   // are part of takes them out if it is written after them (margin after margin-top).
   fun declarations(text : string) : Map<string, string> => read(bare(text)).style
+  // The same, and the names of those that say !important.
+  fun declared(text : string) : Pair<Map<string, string>, Set<string>> {
+    val all = read(bare(text))
+    return Pair(all.style, all.important)
+  }
+
+  // What declarations say of a property that they may hold in another's: margin-top of "margin: 0 1em", and margin where
+  // its four sides were given each by itself. Null where they say nothing of it.
+  fun valueOf(style : view Map<string, string>, name : string) : string? {
+    val own = style[name]
+    if (own != null) { return own }
+    val real = logical[name]
+    if (real != null) { return joined(real.map { valueOf(style, it) }.toList()) }
+    for ((all, its) in whole) {
+      val i = its.indexOf(name)
+      val value = i < 0 or !(all in style.keys) ? null : style[all]
+      if (value != null and its.size == 4 and all != "outline") { return CssValues.ofSide(CssValues.words(value), i) }
+    }
+    val its = whole[name]
+    return its != null and its.size == 4 and name != "outline" and name != "text-decoration" ? joined(its.map { style[it] }.toList()) : null
+  }
+  // As short as four sides can be said, or two.
+  private fun joined(sides : List<string?>) : string? {
+    if (sides.any { it == null }) { return null }
+    val v = sides.map { it!! }.toList()
+    if (v.all { it == v[0] }) { return v[0] }
+    if (v.size < 4) { return v.join(" ") }
+    return v[1] != v[3] ? v.join(" ") : v[0] != v[2] ? v[..< 3].join(" ") : v[..< 2].join(" ")
+  }
 
   // A list of selectors, as querySelector takes it. IllegalArgumentException says what in it is
   // none; a sheet's rule with such a one is passed over.
   fun selectors(text : string) : List<CssSelector> => split(text, ',').map { CssSelectorReader(it.trim(), true).read()!! }
+  // The :states of an element that only a page's live document knows, and that a style sheet's rules are left out for.
+  internal val states = setOf("empty", "checked", "disabled", "enabled", "scope", "focus", "focus-within", "focus-visible", "active", "indeterminate",
+                              "required", "optional", "read-only", "read-write", "default", "placeholder-shown", "defined", "visited")
 
   // Whether what is in an element takes this property from it.
   fun isInherited(name : string) : bool => name in inherited or name.startsWith("--")
@@ -582,7 +694,7 @@ private class CssReader(val dark : bool, val width : float?) {
 
   // Whether a screen meets one of the queries: `not` or `only`, a kind (all and screen are met) and
   // (features), with `and` between them. One that is not known is not met.
-  private fun holds(queries : string) : bool {
+  fun holds(queries : string) : bool {
     if (queries.isBlank()) { return true }
     var any = false
     for (query in Css.split(queries.lower(), ',')) {
@@ -647,9 +759,15 @@ private class CssSelectorReader(val s : string, val strict : bool, val depth : i
     return out.toString()
   }
 
-  fun read() : CssSelector? {
+  // `relative`: as :has() takes one, which may begin with what joins it to the element: "> a".
+  fun read(relative : bool = false) : CssSelector? {
     val parts : List<CssPart> = []
     var joined = ' '
+    if (relative and more() and (s[i] == '>' or s[i] == '+' or s[i] == '~')) {
+      joined = s[i]
+      i += 1
+      skip()
+    }
     while (true) {
       val part = CssPart(joined)
       val from = i
@@ -744,6 +862,10 @@ private class CssSelectorReader(val s : string, val strict : bool, val depth : i
       else if (what == "first-child") { part.places.add(CssPlace(0, 1)) }
       else if (what == "last-child") { part.places.add(CssPlace(0, 1, true)) }
       else if (what == "only-child") { part.places.addAll([CssPlace(0, 1), CssPlace(0, 1, true)]) }
+      else if (what == "first-of-type") { part.places.add(CssPlace(0, 1, false, true)) }
+      else if (strict and what == "last-of-type") { part.places.add(CssPlace(0, 1, true, true)) }
+      else if (strict and what == "only-of-type") { part.places.addAll([CssPlace(0, 1, false, true), CssPlace(0, 1, true, true)]) }
+      else if (strict and what in Css.states) { part.states.add(what) }
       else if (what == "link" or what == "any-link") { part.attributes.add(CssAttribute("href", null, "", false)) }
       else { return bad(":$what is not known here") }
       return true
@@ -752,31 +874,40 @@ private class CssSelectorReader(val s : string, val strict : bool, val depth : i
     if (end >= s.size) { return bad("'(' is not closed") }
     val inside = s[i + 1 ..< end].trim()
     i = end + 1
-    if (what == "nth-child" or what == "nth-last-child") {
-      val made = place(inside, what == "nth-last-child")
+    val isOfKind = what == "nth-of-type" or (strict and what == "nth-last-of-type")
+    if (what == "nth-child" or what == "nth-last-child" or isOfKind) {
+      val made = place(inside, what.startsWith("nth-last"), isOfKind)
       if (made == null) { return bad(":$what($inside)") }
       part.places.add(made)
       return true
     }
-    if (what != "not" or depth > 20) { return bad(":$what() is not known here") }
+    val isAny = what == "is" or what == "where"
+    if (!(what == "not" or isAny or (strict and what == "has")) or depth > 20) { return bad(":$what() is not known here") }
+    // What :is() and :where() do not know they pass over.
+    val list : List<CssSelector> = []
     for (one in Css.split(inside, ',')) {
-      val made = CssSelectorReader(one.trim(), strict, depth + 1).read()
-      if (made == null) { return false }
-      part.not.add(made)
+      val made = CssSelectorReader(one.trim(), strict and !isAny, depth + 1).read(what == "has")
+      if (made == null) {
+        if (!isAny) { return false }
+      } else { list.add(made!!) }
+    }
+    if (what == "not") { part.not.addAll(list) } else {
+      (isAny ? part.any : part.has).add(list)
+      if (what != "where") { part.extra += list.maxOfOrNull { it.weight } ?: 0 }
     }
     return true
   }
   // odd, even, 3, 2n, 2n+1, -n + 3.
-  private fun place(text : string, fromEnd : bool) : CssPlace? {
+  private fun place(text : string, fromEnd : bool, ofKind : bool) : CssPlace? {
     val v = text.lower().replace(" ", "")
-    if (v == "odd") { return CssPlace(2, 1, fromEnd) }
-    if (v == "even") { return CssPlace(2, 0, fromEnd) }
+    if (v == "odd") { return CssPlace(2, 1, fromEnd, ofKind) }
+    if (v == "even") { return CssPlace(2, 0, fromEnd, ofKind) }
     val n = v.indexOf('n')
     val a = n < 0 ? "0" : v[..< n]
     val b = n < 0 ? v : (n + 1 == v.size ? "0" : v[n + 1 ..])
     if (n >= 0 and n + 1 < v.size and b[0] != '+' and b[0] != '-') { return null }
     val times = a == "" or a == "+" ? 1 : (a == "-" ? -1 : a.toIntOrNull())
     val plus = b.toIntOrNull()
-    return times == null or plus == null ? null : CssPlace(times!!, plus!!, fromEnd)
+    return times == null or plus == null ? null : CssPlace(times!!, plus!!, fromEnd, ofKind)
   }
 }

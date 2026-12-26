@@ -1,12 +1,49 @@
-// A wait of less than a millisecond, but more than none, waits a millisecond, as Kotlin's delay
-// counts it (8.7m), where it used to be counted as no wait at all.
-val start = clock()
-Thread.sleep(0.5.milliseconds)
-println(clock() - start >= 0.0005)                              // expect: true
-val job = task {
-  val began = clock()
-  delay(300.microseconds)
-  clock() - began >= 0.0003
+// Waits of a millisecond take about that: on Windows, whose clock ticks every 15.6 ms unless it is asked for a finer one,
+// each took 15 ms or more. A program's delays, a thread's sleep, a job waited for with a limit, and the timers of a script's
+// VM and of a page. (The best of several rounds: a busy computer makes any one of them longer.)
+import Lykos.Page.*
+
+val count = 20
+fun ms(seconds : float) : int => (seconds * 1000).toInt()
+fun told(what : string, best : int) { println(what, best < 200 ? "short" : "long: $best ms for $count") }
+
+class Host : PageHost() {
+  val said : List<string> = []
+  override fun output(line : string) { said.add(line) }
 }
-println(0.5.milliseconds.inWholeMilliseconds, 0.seconds.inWholeMilliseconds)   // expect: 0 0
-job.then { println(it) }                                        // expect: true
+
+{
+  var best = 1000000
+  for (round in 1 .. 6) {
+    val from = clock()
+    for (i in 1 .. count) { Thread.sleep(1.milliseconds) }
+    best = Math.min(best, ms(clock() - from))
+  }
+  told("a thread's sleep", best)                     // expect: a thread's sleep short
+}
+task {
+  var best = 1000000
+  for (round in 1 .. 6) {
+    val from = clock()
+    for (i in 1 .. count) { delay(1.milliseconds) }
+    best = Math.min(best, ms(clock() - from))
+  }
+  told("a delay", best)                              // expect: a delay short
+
+  // Each timer set by the one before.
+  val host = Host()
+  val page = Page("https://site.test/", host = host)
+  page.run("function round(left) { const from = performance.now(); let n = 0; const next = () => { if (++n < $count) setTimeout(next, 0); " +
+           "else { console.log(performance.now() - from); if (left) round(left - 1); else console.log('end'); } }; setTimeout(next, 0); } round(5);")
+  var waited = 0
+  while (!("end" in host.said) and waited < 3000) {
+    delay(10.milliseconds)
+    waited += 1
+  }
+  told("a page's timers", host.said.filter { it != "end" }.minOf { it.toFloat() }.toInt())   // expect: a page's timers short
+  page.stop()
+  // A long wait is as long as it was asked to be.
+  val from = clock()
+  delay(120.milliseconds)
+  println("not less than asked", ms(clock() - from) >= 119)                                  // expect: not less than asked true
+}

@@ -1,0 +1,123 @@
+// The network a page's scripts have: a Sandbox's, never this computer's. It has the hosts the program gives it and one of
+// its own, http://page.test/, which gives out the page's own files: copies of them, in the sandbox's memory, each made
+// when it is first asked for by name. What is not there is a 404, and a request to any other host fails as one to a host
+// that is not there.
+//
+//   val network = PageNetwork(PageNetwork.folder(file.parent!!))
+//   network.sandbox.network.host("api.example.com", 80) { peer -> peer.send("HTTP/1.1 200 OK\r\n\r\n{}") }
+
+import Jade.*
+import Web.*
+import Lykos.Page.*
+
+class PageNetwork {
+  // The one it is of: to give it more hosts.
+  val sandbox : Sandbox
+  // The bytes of the page's file of a name ("app.js", "pictures/a.png"), null where there is none; asked for once.
+  private val read : ((string) -> Bytes?)?
+  private val lock = Lock()
+  private val asked : Set<string> = setOf()
+
+  fun init(files : ((string) -> Bytes?)? = null) {
+    read = files
+    sandbox = Sandbox.run(diskSize = mostKept, hostName = "page") { this }
+    sandbox.network.host(name, 80) { peer -> serve(peer) }
+  }
+
+  // What a request is answered with, by the network's own host or another of its. Called on a thread that may wait.
+  fun fetch(request : PageRequest) : PageResponse throws IOException {
+    val at = PageNetwork.nameOf(request.url)
+    if (at != null) { copy(at!!) }
+    return sandbox.inside {
+      val headers = Headers()
+      for (p in request.headers) { headers.add(p.first, p.second) }
+      val got = HttpClient().send(HttpRequest(request.method, request.url, headers, request.body == null ? null : HttpBody(request.body!!, null)))
+      PageResponse(got.status, got.url == null ? request.url : got.url!!.toString(), got.headers.pairs, got.body, got.reason)
+    }
+  }
+  // The bytes at an address, of a script, a style sheet or a picture; null where it is not answered with any.
+  fun bytes(url : string) : Bytes? {
+    try {
+      if (url.startsWith("data:")) { return PictureSource.dataOf(url).second }
+      val got = fetch(PageRequest("GET", url, [], null, "null"))
+      return got.status == 200 ? got.body : null
+    } catch (e : Exception) { return null }
+  }
+
+  // The page's file put in the sandbox, unless it was asked for before.
+  private fun copy(file : string) {
+    val from = read
+    if (from == null) { return }
+    lock.useKey {
+      if (file in asked) { return@useKey }
+      asked.add(file)
+      val bytes = from!!(file)
+      if (bytes != null and bytes!!.size <= mostOfOne) {
+        sandbox.inside {
+          try {
+            val to = FilePath("/page/" + file)
+            to.parent!!.mkdir()
+            to.writeBytes(bytes!!)
+          } catch (e : IOException) { }                     // full: as if it were not there
+        }
+      }
+    }
+  }
+
+  // The page's own host: a request's file, read from the sandbox's.
+  private fun serve(peer : Peer) {
+    val first = peer.reader.readLine()
+    if (first == null) { return }
+    while (true) {
+      val line = peer.reader.readLine()
+      if (line == null or line!!.trim() == "") { break }
+    }
+    val words = first!!.split(" ")
+    val method = words[0]
+    val file = words.size > 1 ? PageNetwork.nameOf("http://" + name + words[1]) : null
+    val path = file == null ? null : FilePath("/page/" + file!!)
+    val isThere = path != null and path!!.isFile()
+    val isRead = method == "GET" or method == "HEAD"
+    val status = !isRead ? "405 Method Not Allowed" : isThere ? "200 OK" : "404 Not Found"
+    val body = isRead and isThere ? path!!.readBytes() : "$status\n".toBytes()
+    val type = isRead and isThere ? PageNetwork.typeOf(file!!) : "text/plain;charset=utf-8"
+    peer.send("HTTP/1.1 $status\r\nContent-Type: $type\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n")
+    if (method != "HEAD") { peer.writer.write(body) }
+  }
+
+  static {
+    // The page's own host, and the most its files may hold together, and one of them.
+    const name = "page.test"
+    private const mostKept = 256 * 1024 * 1024
+    private const mostOfOne = 64 * 1024 * 1024
+    private val types = {"html": "text/html;charset=utf-8", "htm": "text/html;charset=utf-8", "js": "text/javascript;charset=utf-8", "mjs": "text/javascript;charset=utf-8",
+                         "css": "text/css;charset=utf-8", "json": "application/json", "txt": "text/plain;charset=utf-8", "md": "text/plain;charset=utf-8",
+                         "csv": "text/csv;charset=utf-8", "xml": "application/xml", "svg": "image/svg+xml", "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
+                         "gif": "image/gif", "webp": "image/webp", "bmp": "image/bmp", "ico": "image/x-icon", "woff2": "font/woff2", "wasm": "application/wasm"}
+    fun typeOf(file : string) : string => types.get(file.substringAfterLast(".", "").lower()) ?: "application/octet-stream"
+
+    // The address a page of this name has, and the file an address of the page's own host names, from its folder; null for
+    // one of any other host, and one that would lead out of the folder.
+    fun urlOf(file : string) : string => "http://" + name + "/" + UrlEncoding.encodePath(file)
+    fun nameOf(url : string) : string? {
+      val u = Url.parseOrNull(url)
+      if (u == null or u!!.scheme != "http" or u!!.host.lower() != name or u!!.effectivePort != 80) { return null }
+      val parts = UrlEncoding.decode(u!!.path).split("/").filter { it != "" and it != "." }.toList()
+      if (parts.isEmpty() or parts.any { it == ".." or it.contains("\\") or it.contains(":") or it.any { c -> c.code < 0x20 } }) { return null }
+      return parts.join("/")
+    }
+
+    // The files of a folder and those below it, as `files`: none that a link leads out of there to.
+    fun folder(of : FilePath) : (string) -> Bytes? {
+      return { file ->
+        try {
+          val top = of.canonical()
+          val path = FilePath(top, file).canonical()
+          var up = path.parent
+          while (up != null and up != top) { up = up!!.parent }
+          up == null or !path.isFile() ? null : path.readBytes()
+        } catch (e : IOException) { null }
+      }
+    }
+  }
+}

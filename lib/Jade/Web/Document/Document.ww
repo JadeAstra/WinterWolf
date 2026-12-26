@@ -1,0 +1,148 @@
+// The document put in place in a page's VM (Lykos.Page's `dom`), and what the view and it tell each other. The view sends:
+//
+//   "page"     [child, ...]                          the page (Html.page), each node with a number of the view's
+//   "loaded"                                         all of it is there: DOMContentLoaded, then load
+//   "event"    [number, class, type, bubbles, cancelable, {name: value}]
+//   "field"    [number, value, ticked, start, end]   what the user put in a field
+//   "script"   number                                the script that runs now, 0 after it
+//   "state"    [hovered, pressed, focused, target]
+//   "watch"                                          a frame was drawn: what is in sight, and of what size
+//
+// and it sends "changed", with what Changes.take() gives; "arrived", a script that was put in; "field", "focus", "submit"; and "follow",
+// a link that was clicked.
+
+import Lykos.Runtime.*
+import Lykos.Web.*
+import Lykos.Window.*
+
+fun domInstall() {
+  val r = jsRealm
+  domProtos["EventTarget"] = jsEventTargetProto!!
+  domInstallLists(r)
+  domInstallObservers(r)
+  domInstallEvents(r)
+  domInstallInterfaces(r)
+  domInstallWatchers(r)
+  val d = domBegin(r)
+  // What the page's elements are named by is found as the window's too, after all it has itself.
+  val names = DomWindowNames(jsEventTargetProto, d)
+  r.global.proto!!.setProto(names)
+  jsPassiveUnsaid = { on, type -> type in ["touchstart", "touchmove", "wheel", "mousewheel"] and (on === jsGlobalTarget or on === d or on === d.element() or on === d.body()) }
+  for (n in domDocumentOf("").kids()) {
+    n.parent!!.parentless(n)
+    n.adopt(d)
+    d.join(n)
+  }
+  // What was noted is sent once the script that made it, or the event's listeners, have run.
+  domChanges.onNoted = { EventLoop.post { if (!domChanges.isEmpty) { jsPageSend("changed", domChanges.take()) } } }
+  domChanges.onArrived = { e ->
+    if (e.isHtml and e.local == "script" and !e.hasRun) {
+      val type = domLower(e.attribute("type") ?: "").trim()
+      if (e.attribute("src") !== null or domOwnText(e) != "") {
+        e.hasRun = true
+        if (type == "" or type in ["text/javascript", "application/javascript", "module"]) { run(e, type) }
+      }
+    }
+  }
+  jsPageReceiver = { kind, data -> received(d, kind, data) }
+}
+
+// The elements of the page as members of its window: by id, and those of some kinds by name.
+class DomWindowNames(proto : JsObject?, private val of : DomDocument) : JsObject(proto) {
+  override view fun className() : string => "WindowProperties"
+  private fun at(key : any) : any? {
+    if (!(key is string) or key == "" or proto!!.hasProp(key)) { return jsUndefined }
+    val name = key as string
+    return of.byId(name) ?: of.elements { it.isHtml and it.local in ["embed", "form", "img", "object"] and it.attribute("name") == name }.firstOrNull() ?: jsUndefined
+  }
+  override fun getOwn(key : any) : JsDesc? {
+    val v = at(key)
+    return v === jsUndefined ? super.getOwn(key) : jsDataDesc(v, jsWritable | jsConfigurable)
+  }
+  override fun hasOwn(key : any) : bool => at(key) !== jsUndefined or super.hasOwn(key)
+  override fun getProp(key : any, receiver : any?) : any? {
+    val v = at(key)
+    return v === jsUndefined ? super.getProp(key, receiver) : v
+  }
+}
+
+// A script the page put in: one of its own words runs at once, one from elsewhere when the view has fetched it.
+private fun run(e : DomElement, type : string) {
+  val d = domPage()
+  if (e.attribute("src") !== null or type == "module") {
+    domTell("arrived") { [domChanges.numbered(e), type] }
+    return
+  }
+  val outer = d.script
+  d.script = e
+  try { jsCall(jsRealm.global.getProp("eval", jsRealm.global), jsUndefined, [domOwnText(e)]) } catch (x : Throwable) { jsReportListenerError(jsCaught(x)) }
+  d.script = outer
+}
+
+private fun received(d : DomDocument, kind : string, data : any?) {
+  if (kind == "page") {
+    for (n in d.kids()) {
+      n.left(d)
+      d.parentless(n)
+    }
+    for (one in data as List<any?>) { d.join(child(d, one as List<any?>, htmlSpace)) }
+    for (n in d.kids()) { n.arrived() }
+    // The view has all of it.
+    domChanges.take()
+  } else if (kind == "loaded") {
+    d.state = "interactive"
+    jsDispatch(d, jsNewEvent("readystatechange"))
+    jsDispatch(d, jsNewEvent("DOMContentLoaded", true))
+    d.state = "complete"
+    jsDispatch(d, jsNewEvent("readystatechange"))
+    jsFireWindow("load")
+    jsFireWindow("pageshow")
+  } else if (kind == "event") {
+    val (number, of, type, bubbles, cancelable, more) = data as List<any?>
+    val on = number == 0 ? d : domChanges.node(number as int)
+    if (on === null) { return }
+    val e = domEvent(of as string, type as string, bubbles as bool, cancelable as bool)
+    for ((k, v) in more as Map<string, any?>) { e.given[k] = k == "relatedTarget" and v is int ? domChanges.node(v as int) : v }
+    val isDone = type == "click" ? domClick(on!!, e) : jsDispatch(on!!, e)
+    jsPageSend("done", [type, isDone])
+  } else if (kind == "field") {
+    val (number, value, ticked, start, end) = data as List<any?>
+    val on = domChanges.node(number as int)
+    if (on is DomElement) {
+      if (value !== null) { (on as DomElement).typed = value as string }
+      if (ticked !== null) { (on as DomElement).ticked = ticked as bool }
+      (on as DomElement).selected = Pair(start as int, end as int)
+    }
+  } else if (kind == "script") {
+    val e = data == 0 ? null : domChanges.node(data as int)
+    d.script = e as DomElement?
+    if (e !== null) { d.script!!.hasRun = true }
+  } else if (kind == "ran") {
+    // One that was fetched, or was not: [number, whether].
+    val e = domChanges.node((data as List<any?>)[0] as int)
+    if (e !== null) { jsDispatch(e!!, jsNewEvent((data as List<any?>)[1] == true ? "load" : "error")) }
+  } else if (kind == "state") {
+    val (hovered, pressed, target) = data as List<any?>
+    d.hovered = domChanges.node(hovered as int) as? DomElement
+    d.pressed = domChanges.node(pressed as int) as? DomElement
+    d.target = target as string
+  } else if (kind == "focus") {
+    val e = data == 0 ? null : domChanges.node(data as int)
+    domFocus(e as DomElement?)
+  } else if (kind == "watch") { domWatch() }
+}
+// A node as the view tells of it.
+private fun child(d : DomDocument, from : view List<any?>, space : string) : DomNode {
+  val number = from[1] as int
+  if (from[0] == "text") { return domChanges.known(DomText(domProto("Text"), d, from[2] as string), number) }
+  if (from[0] == "comment") { return domChanges.known(DomComment(domProto("Comment"), d, from[2] as string), number) }
+  val tag = from[2] as string
+  val own = tag == "svg" ? svgSpace : tag == "math" ? mathSpace : space
+  val e = domMakeElement(d, tag, own)
+  domGive(e, from[3] as List<any?>)
+  // Those of the page as it was read are the view's to run, in their order.
+  if (tag == "script") { e.hasRun = true }
+  val inside = own == svgSpace and tag in ["foreignObject", "desc", "title"] ? htmlSpace : own
+  for (one in from[4] as List<any?>) { (own == htmlSpace and tag == "template" ? domContent(e) as DomNode : e).join(child(d, one as List<any?>, inside)) }
+  return domChanges.known(e, number)
+}

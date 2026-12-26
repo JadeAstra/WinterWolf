@@ -69,6 +69,53 @@ void unreserve(void* at, size_t bytes) {
 #endif
 }
 
+// Around a wait of so many milliseconds (below 0: no end to it). Windows ends a wait only at a tick of
+// its clock, every 15.6 ms, so that a delay of 1 ms took as long, and a page's timers with it: while a
+// short wait lasts the tick is 1 ms, for this process alone (Windows 10 2004 and later). To ask for it
+// and let it go takes 1.4 us.
+class ShortWait {
+public:
+    explicit ShortWait(int64_t millis) {
+#ifdef _WIN32
+        if (millis <= 0 || millis > 40) return;
+        const Ticks& ticks = theTicks();
+        if (ticks.begin == nullptr || ticks.end == nullptr) return;
+        isFine_ = ticks.begin(1) == 0;
+#else
+        (void)millis;
+#endif
+    }
+    ~ShortWait() {
+#ifdef _WIN32
+        if (isFine_) theTicks().end(1);
+#endif
+    }
+    ShortWait(const ShortWait&) = delete;
+    ShortWait& operator=(const ShortWait&) = delete;
+
+private:
+#ifdef _WIN32
+    using Period = UINT(WINAPI*)(UINT);
+    struct Ticks {
+        Period begin = nullptr;
+        Period end = nullptr;
+    };
+    static const Ticks& theTicks() {
+        static const Ticks ticks = [] {
+            Ticks t;
+            // (kernel32 has them itself, so that winmm.dll need not be loaded for them.)
+            if (const HMODULE kernel = GetModuleHandleW(L"kernel32.dll"); kernel != nullptr) {
+                t.begin = reinterpret_cast<Period>(reinterpret_cast<void*>(GetProcAddress(kernel, "timeBeginPeriod")));
+                t.end = reinterpret_cast<Period>(reinterpret_cast<void*>(GetProcAddress(kernel, "timeEndPeriod")));
+            }
+            return t;
+        }();
+        return ticks;
+    }
+    bool isFine_ = false;
+#endif
+};
+
 const size_t kFrameBytes = sizeof(CallFrame) + sizeof(const ObjTypeInfo*) + sizeof(Value) + sizeof(uint32_t);
 // What a generator's stack is counted as toward the next collection, while it holds one.
 const size_t kGeneratorStackBytes = 4 * 1024;
@@ -425,7 +472,10 @@ void VM::park(int64_t timeoutMs) {
         std::unique_lock<std::mutex> hold(me->parkMutex);
         auto ready = [&] { return me->parkToken; };
         if (timeoutMs < 0) me->parkCv.wait(hold, ready);
-        else me->parkCv.wait_for(hold, std::chrono::milliseconds(timeoutMs), ready);
+        else if (!ready()) {
+            const ShortWait fine(timeoutMs);
+            me->parkCv.wait_for(hold, std::chrono::milliseconds(timeoutMs), ready);
+        }
         me->parkToken = false;
     }
     acquireLock(me);
@@ -1015,7 +1065,10 @@ void VM::runEventLoop(bool wait, int64_t budgetMs, Value until) {
             }
             if (waiting) {
                 releaseLock();
-                loopWait(millis);
+                {
+                    const ShortWait fine(millis);
+                    loopWait(millis);
+                }
                 acquireLock(me);
             }
             continue;
@@ -1024,8 +1077,10 @@ void VM::runEventLoop(bool wait, int64_t budgetMs, Value until) {
         {
             std::unique_lock<std::mutex> hold(loopMutex_);
             auto woken = [&] { return loopWake_; };
-            if (waitsForTime) loopCv_.wait_until(hold, wake, woken);
-            else loopCv_.wait(hold, woken);
+            if (waitsForTime && !loopWake_) {
+                const ShortWait fine(std::chrono::duration_cast<std::chrono::milliseconds>(wake - Clock::now()).count() + 1);
+                loopCv_.wait_until(hold, wake, woken);
+            } else if (!waitsForTime) loopCv_.wait(hold, woken);
             loopWake_ = false;
         }
         acquireLock(me);

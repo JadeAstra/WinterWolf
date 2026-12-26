@@ -1,0 +1,130 @@
+// An element of the document as Jade's selectors ask of it: it looks when it is asked, so nothing is made anew when the
+// page changes. querySelector, matches and closest.
+
+import Lykos.Runtime.*
+import Lykos.Web.*
+import Jade.Css.*
+
+class DomSubject(val of : DomElement) : CssSubject {
+  override fun getTag() : string => of.isHtml ? of.local : of.qualified
+  override fun getId() : string? => of.attribute("id")
+  override fun getClasses() : view List<string> => of.classes()
+  override fun getParent() : CssSubject? => of.parentElement()?.subject()
+  override fun getPrevious() : CssSubject? => of.previousElement()?.subject()
+  override fun getIndex() : int {
+    of.place()
+    return of.placeOf
+  }
+  override fun getSiblings() : int {
+    of.place()
+    return of.placesOf
+  }
+  override fun kindIndex() : int {
+    of.place()
+    return of.kindOf
+  }
+  override fun kindSiblings() : int {
+    of.place()
+    return of.kindsOf
+  }
+  override fun attribute(name : string) : string? {
+    val small = of.isHtml ? domLower(name) : name
+    return of.attribute(small) ?: (small.contains(":") ? null : of.attributes.firstOrNull { it.space !== null and it.local == name }?.value)
+  }
+  override fun inside() : List<CssSubject> => of.elements().map { it.subject() as CssSubject }.toList()
+  override fun after() : List<CssSubject> {
+    val out : List<CssSubject> = []
+    var n = of.nextElement()
+    while (n !== null) {
+      out.add(n!!.subject())
+      n = n!!.nextElement()
+    }
+    return out
+  }
+  override fun isNow(name : string) : bool {
+    val d = of.owner!!
+    if (name == "scope") { return of === scope or (scope === null and of === d.element()) }
+    if (name == "target") { return d.target != "" and of.id == d.target }
+    if (name == "empty") { return of.kids().none { it is DomElement or (it is DomText and (it as DomText).data != "") } }
+    if (name == "focus" or name == "focus-visible") { return d.focused === of }
+    if (name == "focus-within") { return of.holds(d.focused) and d.focused !== null }
+    if (name == "hover") { return of.holds(d.hovered) and d.hovered !== null }
+    if (name == "active") { return of.holds(d.pressed) and d.pressed !== null }
+    val isField = of.isHtml and of.local in fields
+    if (name == "disabled") { return isField and of.isDisabled() }
+    if (name == "enabled") { return isField and !of.isDisabled() }
+    if (name == "checked") { return of.isHtml and (of.local == "option" ? domIsSelected(of) : of.local == "input" and domIsTicked(of) and of.inputType() in ["checkbox", "radio"]) }
+    if (name == "indeterminate") { return of.isIndeterminate }
+    if (name == "required") { return isField and of.attribute("required") !== null }
+    if (name == "optional") { return of.isHtml and of.local in ["input", "select", "textarea"] and of.attribute("required") === null }
+    if (name == "read-write") { return isWritten() }
+    if (name == "read-only") { return !isWritten() }
+    if (name == "placeholder-shown") { return of.attribute("placeholder") !== null and domValue(of) == "" }
+    if (name == "default") { return of.attribute("checked") !== null or of.attribute("selected") !== null }
+    // Whether a link was followed is nobody's to know.
+    return name == "defined"
+  }
+  private fun isWritten() : bool {
+    if (of.isHtml and of.local in ["input", "textarea"]) {
+      return of.attribute("readonly") === null and !of.isDisabled() and !(of.inputType() in ["checkbox", "radio", "button", "submit", "reset", "image", "file", "hidden", "range", "color"])
+    }
+    var e : DomElement? = of
+    while (e !== null) {
+      val v = e!!.attribute("contenteditable")
+      if (v !== null) { return domLower(v!!) != "false" }
+      e = e!!.parentElement()
+    }
+    return false
+  }
+  static {
+    // What :scope is while something is looked for.
+    var scope : DomElement? = null
+    val fields = setOf("button", "input", "select", "textarea", "option", "optgroup", "fieldset")
+  }
+}
+
+// Selectors read lately, by their text.
+private val read : Map<string, List<CssSelector>> = {:}
+fun domSelectors(text : string, does : string) : List<CssSelector> {
+  if (text in read.keys) { return read[text]!! }
+  val made = try { Css.selectors(text) } catch (e : IllegalArgumentException) {
+    jsThrowDom("Failed to execute '$does': '$text' is not a valid selector.", "SyntaxError")
+  }
+  if (read.size > 500) { read.clear() }
+  read[text] = made
+  return made
+}
+fun domSelect(within : DomNode, text : string, onlyFirst : bool) : List<DomElement> {
+  val wanted = domSelectors(text, onlyFirst ? "querySelector" : "querySelectorAll")
+  val out : List<DomElement> = []
+  val outer = DomSubject.scope
+  DomSubject.scope = within is DomElement ? within as DomElement : null
+  var n = within.following(within)
+  while (n !== null) {
+    if (n is DomElement and domMatches(n as DomElement, wanted)) {
+      out.add(n as DomElement)
+      if (onlyFirst) { break }
+    }
+    n = n!!.following(within)
+  }
+  DomSubject.scope = outer
+  return out
+}
+fun domMatches(e : DomElement, wanted : List<CssSelector>) : bool => wanted.any { it.pseudo == null and it.matches(e.subject()) }
+fun domMatchesNow(e : DomElement, text : string, does : string) : bool {
+  val wanted = domSelectors(text, does)
+  val outer = DomSubject.scope
+  DomSubject.scope = e
+  val is_ = domMatches(e, wanted)
+  DomSubject.scope = outer
+  return is_
+}
+fun domClosest(e : DomElement, text : string) : DomElement? {
+  val wanted = domSelectors(text, "closest")
+  val outer = DomSubject.scope
+  DomSubject.scope = e
+  var at : DomElement? = e
+  while (at !== null and !domMatches(at!!, wanted)) { at = at!!.parentElement() }
+  DomSubject.scope = outer
+  return at
+}

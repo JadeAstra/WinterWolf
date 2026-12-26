@@ -1,0 +1,80 @@
+// What a page's scripts say and are given (Jade.Web's RunningPage, Lykos.Page): each line of a console and each error with
+// the <script> it is of, functions of the program's called by name, and module scripts with what they import.
+import Jade.*
+import Jade.Web.*
+import Jade.Web.PageNetwork.*
+import Jade.Web.RunningPage.*
+import Lykos.Page.*
+
+class Stage : PageStage {
+  override fun changed(nodes : List<Pair<HtmlNode, HtmlChange>>) {}
+  override fun answer(kind : string, of : HtmlElement?, more : any?) : any? => null
+}
+class Program : PageProgram {
+  val lines : List<string> = []
+  override fun said(message : PageMessage, script : HtmlElement?) {
+    val text = message.text.split("\n")[0]
+    lines.add("${script?.id ?: "none"} ${message.level} ${message.url.substringAfterLast("/")}:${message.line} $text")
+  }
+  override fun imports(words : string) : PageImports =>
+    PageImports({"J1.mjs": "let n = 0; export const twice = x => { console.log('J1 says', ++n); return x * 2 }"}, {"book": {"cell": { at : string -> at == "A1" ? 21 : null }}})
+}
+val html = """<!DOCTYPE html><html><head>
+<script id="a">
+setTimeout(() => { null.boom }, 0)
+console.log('one', { a: 1 }); function shared() { console.info('shared') }
+</script></head><body>
+<script id="m" type="module">
+import { twice } from 'J1'
+import { cell } from 'book'
+console.log(twice(cell('A1')), document.readyState, typeof late)
+throw new RangeError('of a module')
+</script>
+<script id="b">console.warn('two'); shared(); throw new TypeError('stopped here')</script><script id="c">console.debug('same line'); var late = 1</script>
+<script id="d" src="lib.js"></script>
+<script id="e" src="none.js"></script>
+<script id="data" type="application/json">{"not": "run"}</script>
+<script id="f">let x = ;</script>
+<script id="g">
+console.log(notebook.value('A1') + 1, notebook.value('Z9'), twice(4), typeof notebook)
+try { notebook.value('bad') } catch (e) { console.log(e instanceof Error, e.message) }
+</script>
+<script id="h" type="module">import { gone } from 'J1'</script>
+<script id="i" type="module">import { twice } from 'J1'; twice(1); console.trace('last')</script>
+</body></html>"""
+val program = Program()
+val network = PageNetwork({ file -> file == "lib.js" ? "\nconsole.error('from a file')".toBytes() : null })
+val page = RunningPage(html, Stage(), program, network, given = {
+  "notebook.value": { at : string ->
+    if (at == "bad") { throw IllegalArgumentException("no such cell: $at") }
+    at == "A1" ? 21 : null
+  }, "twice": { n : int -> 2 * n }})
+task {
+  var isReady = false
+  page.start { isReady = true }
+  var waited = 0
+  while ((!isReady or program.lines.none { it.contains("boom") }) and waited < 5000) {
+    delay(10.milliseconds)
+    waited += 1
+  }
+  for (l in program.lines.filter { !it.contains("boom") }) { println(l) }
+  println(program.lines.filter { it.contains("boom") })
+  page.stop()
+}
+// expect: a log index.html:4 one { a: 1 }
+// expect: b warn index.html:12 two
+// expect: a info index.html:4 shared
+// expect: b uncaught index.html:12 Uncaught TypeError: stopped here
+// expect: c debug index.html:12 same line
+// expect: d error lib.js:2 from a file
+// expect: e uncaught none.js:0 http://page.test/none.js could not be loaded
+// expect: f uncaught index.html:16 Uncaught SyntaxError: Unexpected token ';'
+// expect: g log index.html:18 22 null 8 object
+// expect: g log index.html:19 true no such cell: bad
+// expect: m log J1.mjs:1 J1 says 1
+// expect: m log index.html:9 42 loading number
+// expect: m uncaught index.html:10 Uncaught RangeError: of a module
+// expect: h uncaught index.html:0 Uncaught SyntaxError: The requested module 'J1' does not provide an export named 'gone'
+// expect: i log J1.mjs:1 J1 says 1
+// expect: i trace index.html:22 last
+// expect: ["a uncaught index.html:3 Uncaught TypeError: Cannot read properties of null (reading 'boom')"]

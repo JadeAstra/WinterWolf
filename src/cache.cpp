@@ -35,22 +35,34 @@ constexpr const char* kMagic = "WW-PROGRAM-CACHE 4";
 constexpr const char* kUnitMagic = "WW-UNIT-CACHE 3";
 constexpr uintmax_t kMostBytes = 500ull * 1024 * 1024;
 
-// The entries to be written, and the thread that writes them, one after another; made the
-// first time it is needed (M6.5 part 5: nothing of the compiler runs as a built program starts).
-// One still writing as the process ends is waited for: a thread left joinable ends the process
-// with 0xC0000409 (a built Snippy program that compiled itself again for exec, its translator
-// compiled into a fresh cache, 2026-11-26).
+// The thread that writes the entries, one after another; made the first time it is needed (M6.5
+// part 5: nothing of the compiler runs as a built program starts). One still writing as the
+// process ends is waited for: a thread left joinable ends the process with 0xC0000409 (a built
+// Snippy program that compiled itself again for exec, its translator compiled into a fresh cache,
+// 2026-11-26). It is one for all the VMs of the process, and a ScriptVM ends on a thread of its
+// own: two that ended at once both joined it, which ended the process with the same code
+// (0.10.00022). So it is used under `lock`, held while it is waited for; its own work never takes it.
 struct Writing {
+    std::recursive_mutex lock;
     std::thread writer;
-    std::vector<std::function<void()>> jobs;
-    // Something was written since the cache was last trimmed: only then can it have grown.
-    bool wrote = false;
     ~Writing() {
         if (writer.joinable()) writer.join();
     }
 };
 Writing& writing() {
     static Writing made;
+    return made;
+}
+
+// The entries to be written, of the compiles made on this thread: each is made from its session's
+// code, which must not change meanwhile, so only the thread that compiled it sets it going.
+struct Waiting {
+    std::vector<std::function<void()>> jobs;
+    // Something was written since the cache was last trimmed: only then can it have grown.
+    bool wrote = false;
+};
+Waiting& waiting() {
+    static thread_local Waiting made;
     return made;
 }
 
@@ -232,7 +244,7 @@ void startKeeping() {
         if (!used().entries.empty()) {
             // An entry marked within the hour is not marked again: looking at its time is much
             // quicker than setting it (the Snippy speed plan, part 1).
-            writing().jobs.push_back([entries = std::move(used().entries)] {
+            waiting().jobs.push_back([entries = std::move(used().entries)] {
                 std::error_code ec;
                 const auto now = fs::file_time_type::clock::now();
                 for (const fs::path& e : entries) {
@@ -243,14 +255,15 @@ void startKeeping() {
             used().entries.clear();
         }
     }
-    if (writing().jobs.empty()) return;
+    if (waiting().jobs.empty()) return;
+    std::lock_guard<std::recursive_mutex> hold(writing().lock);
     if (writing().writer.joinable()) writing().writer.join();
     waitForCacheWriter = &waitForKeeping;
     // Trimmed only after something was written, as nothing else makes the cache bigger: looking at
     // each of its files took a millisecond or two of every run (the Snippy speed plan, part 1).
-    const bool trimming = writing().wrote;
-    writing().wrote = false;
-    writing().writer = std::thread([todo = std::move(writing().jobs), trimming] {
+    const bool trimming = waiting().wrote;
+    waiting().wrote = false;
+    writing().writer = std::thread([todo = std::move(waiting().jobs), trimming] {
         // An error here (no memory, a folder that cannot be read) is that entry not kept, never the program's end: gone out
         // of the thread it was std::terminate, signal 6, after all the program's output. WW_TRACE_KEEPING=1 says it.
         // (WW_FAIL_KEEPING=1, for tests/cache_writer_errors.ww: each fails.)
@@ -271,7 +284,7 @@ void startKeeping() {
                 if (!dir.empty()) trim(dir);
             });
     });
-    writing().jobs.clear();
+    waiting().jobs.clear();
 }
 
 }  // namespace
@@ -547,7 +560,7 @@ void keepProgram(const std::string& path, std::vector<SourceRead> files, std::ve
                  std::function<std::string()> bytecode, const std::string& libraries) {
     const fs::path entry = entryFor(path);
     if (entry.empty()) return;
-    writing().jobs.push_back([entry, files = std::move(files), folders = std::move(folders), bytecode = std::move(bytecode), libraries] {
+    waiting().jobs.push_back([entry, files = std::move(files), folders = std::move(folders), bytecode = std::move(bytecode), libraries] {
         std::string text = std::string(kMagic) + "\nexe " + executableStamp() + "\nlibraries " + libraries + "\n";
         for (const SourceRead& f : files)
             text += "file " + std::to_string(f.size) + " " + std::to_string(f.time) + " " + (racy(f.time) ? "1 " : "0 ") + hex(f.hash) +
@@ -559,16 +572,18 @@ void keepProgram(const std::string& path, std::vector<SourceRead> files, std::ve
         text += bytes;
         write(entry, std::move(text));
     });
-    writing().wrote = true;
+    waiting().wrote = true;
     startKeeping();
 }
 
 void finishKeeping() {
+    std::lock_guard<std::recursive_mutex> hold(writing().lock);
     startKeeping();
     if (writing().writer.joinable()) writing().writer.join();
 }
 
 void waitForKeeping() {
+    std::lock_guard<std::recursive_mutex> hold(writing().lock);
     if (writing().writer.joinable()) writing().writer.join();
 }
 
@@ -614,7 +629,7 @@ bool keptUnit(const std::string& unit, KeptUnit& out) {
 void keepUnit(const std::string& unit, KeptUnit kept, std::function<std::string()> image) {
     const fs::path entry = unitEntryFor(unit);
     if (entry.empty()) return;
-    writing().jobs.push_back([entry, unit, kept = std::move(kept), image = std::move(image)] {
+    waiting().jobs.push_back([entry, unit, kept = std::move(kept), image = std::move(image)] {
         std::string text = std::string(kUnitMagic) + "\nexe " + executableStamp() + "\nunit " + unit + "\n";
         for (const KeptFile& f : kept.own) text += "own " + hex(f.text) + " " + hex(f.summary) + " " + f.path + "\n";
         for (const KeptFile& f : kept.uses) text += "uses " + hex(f.summary) + " " + f.path + "\n";
@@ -623,7 +638,7 @@ void keepUnit(const std::string& unit, KeptUnit kept, std::function<std::string(
         text += bytes;
         write(entry, std::move(text));
     });
-    writing().wrote = true;
+    waiting().wrote = true;
 }
 
 }  // namespace ww

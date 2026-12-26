@@ -1,0 +1,397 @@
+// The events of the pointer, the keys and the rest as scripts have them, and the walks through a tree: NodeIterator and
+// TreeWalker.
+
+import Lykos.Runtime.*
+import Lykos.Web.*
+import Lykos.Window.*
+
+// The events an on... attribute or member hears.
+val domHandled : List<string> = ("abort animationend animationiteration animationstart auxclick beforeinput blur cancel canplay change click close contextmenu copy cut dblclick drag dragend " +
+  "dragenter dragleave dragover dragstart drop durationchange ended error focus formdata gotpointercapture input invalid keydown keypress keyup load loadeddata loadedmetadata loadstart " +
+  "lostpointercapture mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove " +
+  "pointerout pointerover pointerup progress ratechange reset resize scroll scrollend select selectionchange selectstart submit timeupdate toggle touchcancel touchend touchmove touchstart " +
+  "transitionend volumechange waiting wheel").split(" ")
+private val handled = domHandled.toSet()
+// Those a page's <body> hears for its window.
+val domBodySpeaks = setOf("blur", "error", "focus", "load", "resize", "scroll", "afterprint", "beforeprint", "beforeunload", "hashchange", "languagechange", "message", "messageerror",
+                          "offline", "online", "pagehide", "pageshow", "popstate", "rejectionhandled", "storage", "unhandledrejection", "unload")
+fun domIsHandled(type : string) : bool => type in handled or type in domBodySpeaks
+
+// An event with more to say than its type: what it was given, by name.
+class DomEvent(proto : JsObject?, val kind : string) : JsEvent(proto) {
+  val given : Map<string, any?> = {:}
+  override view fun className() : string => kind
+}
+
+// Each class: what it is under, its members and what they are where nobody says.
+private class Kind(val name : string, val under : string, val members : Map<string, any?>)
+private val kinds : List<Kind> = [
+  Kind("UIEvent", "Event", {"view": null, "detail": 0, "which": 0}),
+  Kind("FocusEvent", "UIEvent", {"relatedTarget": null}),
+  Kind("MouseEvent", "UIEvent", {"screenX": 0, "screenY": 0, "clientX": 0, "clientY": 0, "ctrlKey": false, "shiftKey": false, "altKey": false, "metaKey": false, "button": 0, "buttons": 0,
+                                 "relatedTarget": null, "movementX": 0, "movementY": 0}),
+  Kind("WheelEvent", "MouseEvent", {"deltaX": 0, "deltaY": 0, "deltaZ": 0, "deltaMode": 0}),
+  Kind("PointerEvent", "MouseEvent", {"pointerId": 0, "width": 1, "height": 1, "pressure": 0, "tiltX": 0, "tiltY": 0, "pointerType": "", "isPrimary": false}),
+  Kind("DragEvent", "MouseEvent", {"dataTransfer": null}),
+  Kind("KeyboardEvent", "UIEvent", {"key": "", "code": "", "location": 0, "ctrlKey": false, "shiftKey": false, "altKey": false, "metaKey": false, "repeat": false, "isComposing": false,
+                                    "charCode": 0, "keyCode": 0}),
+  Kind("InputEvent", "UIEvent", {"data": null, "isComposing": false, "inputType": ""}),
+  Kind("CompositionEvent", "UIEvent", {"data": ""}),
+  Kind("SubmitEvent", "Event", {"submitter": null}),
+  Kind("ToggleEvent", "Event", {"oldState": "", "newState": ""}),
+  Kind("ClipboardEvent", "Event", {"clipboardData": null}),
+  Kind("AnimationEvent", "Event", {"animationName": "", "elapsedTime": 0, "pseudoElement": ""}),
+  Kind("TransitionEvent", "Event", {"propertyName": "", "elapsedTime": 0, "pseudoElement": ""}),
+]
+fun domEvent(kind : string, type : string, bubbles : bool, cancelable : bool) : DomEvent {
+  val e = DomEvent(domProto(kind), kind)
+  e.type = type
+  e.bubbles = bubbles
+  e.cancelable = cancelable
+  e.isTrusted = true
+  e.timeStamp = jsPerformanceNow()
+  if (kind != "SubmitEvent") {
+    e.given["view"] = jsRealm.global
+    e.composed = true
+  }
+  return e
+}
+// A click, where another's was, if it was by one.
+fun domMouse(type : string, of : JsEvent?) : DomEvent {
+  val e = domEvent("PointerEvent", type, true, true)
+  if (of is DomEvent) { for ((k, v) in (of as DomEvent).given) { e.given[k] = v } } else { e.isTrusted = false }
+  return e
+}
+
+private fun like(v : any?, otherwise : any?) : any? {
+  if (otherwise is bool) { return jsTruthy(v) }
+  if (otherwise is string) { return jsToString(v) }
+  if (otherwise is int) {
+    val f = jsToFloat(jsToNumber(v))
+    return f.isFinite() ? jsNum(f) : 0
+  }
+  return v === jsUndefined ? null : v
+}
+fun domInstallEvents(r : JsRealm) {
+  domProtos["Event"] = jsEventProto!!
+  for (k in kinds) {
+    val under = domProto(k.under)
+    val p = JsObject(under)
+    domProtos[k.name] = p
+    // Its members and those of what it is under.
+    val all : Map<string, any?> = {:}
+    var at : Kind? = k
+    while (at !== null) {
+      for ((name, v) in at!!.members) { if (!(name in all.keys)) { all[name] = v } }
+      at = kinds.firstOrNull { it.name == at!!.under }
+    }
+    val ctor = jsWebConstructor(r, k.name, 1, p, { t, a, n ->
+      if (n === jsUndefined) { jsThrowType("Failed to construct '${k.name}': Please use the 'new' operator, this DOM object constructor cannot be called as a function.") }
+      if (a.isEmpty()) { jsThrowType("Failed to construct '${k.name}': 1 argument required, but only 0 present.") }
+      val e = DomEvent(jsProtoFrom(n, p), k.name)
+      jsInitEvent(e, a)
+      val init = jsArg(a, 1)
+      if (init is JsObject) {
+        for ((name, otherwise) in all) {
+          val v = jsGet(init, name)
+          if (v !== jsUndefined) {
+            if (name == "view" and v !== null and v !== r.global) { jsThrowType("Failed to construct '${k.name}': Failed to convert value to 'Window'.") }
+            e.given[name] = like(v, otherwise)
+          }
+        }
+      }
+      e
+    })
+    ctor.setProto(under.getProp("constructor", under) as JsObject)
+    p.defineOwn(jsSymToStringTag, jsDataDesc(k.name, jsConfigurable))
+    for ((name, otherwise) in k.members) {
+      jsWebGetter(p, name, { t, a, n ->
+        if (!(t is DomEvent)) { jsWebIllegal(k.name) }
+        val given = (t as DomEvent).given
+        name in given.keys ? given[name] : name == "which" and "keyCode" in given.keys ? given["keyCode"] : name == "which" and "button" in given.keys ? (given["button"] as int) + 1 : otherwise
+      })
+    }
+  }
+  val mp = domProto("MouseEvent")
+  for ((name, of, more) in [["x", "clientX", null], ["y", "clientY", null], ["pageX", "clientX", "scrollX"], ["pageY", "clientY", "scrollY"]]) {
+    jsWebGetter(mp, name as string, { t, a, n ->
+      val v = jsToFloat(jsGet(t, of))
+      jsNum(more === null ? v : v + jsToFloat(jsGet(r.global, more)))
+    })
+  }
+  for ((name, isX) in [Pair("offsetX", true), Pair("offsetY", false)]) {
+    jsWebGetter(mp, name, { t, a, n ->
+      val at = jsToFloat(jsGet(t, isX ? "clientX" : "clientY"))
+      val on = (t as JsEvent).target
+      val box = on is DomElement ? domRect(on as DomElement) : null
+      jsNum(box === null ? at : at - box!![isX ? 0 : 1])
+    })
+  }
+  for (p in [mp, domProto("KeyboardEvent")]) {
+    jsWebMethod(p, "getModifierState", 1, { t, a, n ->
+      val name = {"Control": "ctrlKey", "Shift": "shiftKey", "Alt": "altKey", "Meta": "metaKey"}.get(jsToString(jsArg(a, 0)))
+      name !== null and jsTruthy(jsGet(t, name!!))
+    })
+  }
+  for ((p, n) in {"WheelEvent": ["DOM_DELTA_PIXEL", "DOM_DELTA_LINE", "DOM_DELTA_PAGE"], "KeyboardEvent": ["DOM_KEY_LOCATION_STANDARD", "DOM_KEY_LOCATION_LEFT", "DOM_KEY_LOCATION_RIGHT", "DOM_KEY_LOCATION_NUMPAD"]}) {
+    for (i in n.indices) { for (o in [domProto(p), domProto(p).getProp("constructor", domProto(p)) as JsObject]) { o.defineOwn(n[i], jsDataDesc(i, jsEnumerable)) } }
+  }
+  // initUIEvent, initMouseEvent and initKeyboardEvent, as older pages begin theirs.
+  fun begin(of : string, name : string, members : List<string>) {
+    jsWebMethod(domProto(of), name, 1, { t, a, n ->
+      if (!(t is DomEvent)) { jsWebIllegal(of) }
+      val e = t as DomEvent
+      if (a.isEmpty()) { domFew(name, of, 1, 0) }
+      if (!e.dispatching) {
+        jsCall(jsEventProto!!.getProp("initEvent", jsEventProto!!), t, a)
+        for (i in members.indices) { if (i + 3 < a.size) { e.given[members[i]] = members[i] in ["view", "relatedTarget"] ? a[i + 3] : members[i] == "key" or members[i] == "data" ? jsToString(a[i + 3]) :
+          members[i].endsWith("Key") ? jsTruthy(a[i + 3]) : like(a[i + 3], 0) } }
+      }
+      jsUndefined
+    })
+  }
+  begin("UIEvent", "initUIEvent", ["view", "detail"])
+  begin("MouseEvent", "initMouseEvent", ["view", "detail", "screenX", "screenY", "clientX", "clientY", "ctrlKey", "altKey", "shiftKey", "metaKey", "button", "relatedTarget"])
+  begin("KeyboardEvent", "initKeyboardEvent", ["view", "key", "location", "ctrlKey", "altKey", "shiftKey", "metaKey"])
+  begin("CompositionEvent", "initCompositionEvent", ["view", "data"])
+}
+// document.createEvent: by its older names, begun by its init method.
+fun domCreateEvent(name : string) : any? {
+  val of = {"customevent": "CustomEvent", "event": "Event", "events": "Event", "htmlevents": "Event", "svgevents": "Event", "focusevent": "FocusEvent", "hashchangeevent": "HashChangeEvent",
+            "keyboardevent": "KeyboardEvent", "messageevent": "MessageEvent", "mouseevent": "MouseEvent", "mouseevents": "MouseEvent", "storageevent": "StorageEvent", "dragevent": "DragEvent",
+            "compositionevent": "CompositionEvent", "textevent": "CompositionEvent", "uievent": "UIEvent", "uievents": "UIEvent"}.get(domLower(name))
+  if (of === null) { jsThrowDom("Failed to execute 'createEvent' on 'Document': The provided event type ('$name') is invalid.", "NotSupportedError") }
+  val f = jsRealm.global.getProp(of!!, jsRealm.global) as JsFunc
+  val e = jsConstruct(f, [""], f) as JsEvent
+  e.isBegun = false
+  return e
+}
+
+// ---- Walks ----
+
+private class Walk(proto : JsObject?, val name : string, val root : DomNode, val shows : int, val filter : any?) : JsObject(proto) {
+  var at : DomNode = root
+  var isBefore = true
+  private var isAsking = false
+  override view fun className() : string => name
+  // 1 to have it, 2 to have neither it nor what is in it, 3 to pass over it alone.
+  fun accepts(n : DomNode) : int {
+    if (isAsking) { jsThrowDom("The filter is already being asked.", "InvalidStateError") }
+    if (shows != -1 and (shows & (1 << (n.nodeType() - 1))) == 0) { return 3 }
+    if (filter === null) { return 1 }
+    isAsking = true
+    try {
+      if (jsIsCallable(filter)) { return jsToInt32(jsCall(filter, jsUndefined, [n])) }
+      val f = jsGet(filter, "acceptNode")
+      if (!jsIsCallable(f)) { jsThrowType("Failed to execute 'acceptNode' on 'NodeFilter': The provided callback is not callable.") }
+      return jsToInt32(jsCall(f, filter, [n]))
+    } finally { isAsking = false }
+  }
+}
+private val iterators : List<Walk> = []
+// An iterator stands beside what is taken out from under it.
+fun domIteratorsFollow(node : DomNode) {
+  for (w in iterators) {
+    if (!node.holds(w.at) or node.holds(w.root)) { continue }
+    if (w.isBefore) {
+      var n = node.followingAfter(w.root)
+      if (n !== null) {
+        w.at = n!!
+        continue
+      }
+      w.isBefore = false
+    }
+    var to = node.previous ?: node.parent!!
+    if (to === node.previous) { while (to.last !== null) { to = to.last!! } }
+    w.at = to
+  }
+}
+fun domInstallWalkers(document : JsObject, define : (string) -> JsObject) {
+  fun made(a : List<any?>, name : string, p : JsObject) : Walk {
+    val root = domArg(a, 0, "create" + name, "Document")
+    val shows = jsArg(a, 1) === jsUndefined ? -1 : jsToInt32(a[1])
+    val f = jsArg(a, 2)
+    if (f !== jsUndefined and f !== null and !(f is JsObject)) { jsThrowType("Failed to execute 'create$name' on 'Document': parameter 3 is not of type 'NodeFilter'.") }
+    return Walk(p, name, root, shows, f === jsUndefined ? null : f)
+  }
+  val ip = define("NodeIterator")
+  val tp = define("TreeWalker")
+  domMethod(document, "Document", "createNodeIterator", 1, { t, a, n ->
+    val w = made(a, "NodeIterator", ip)
+    iterators.add(w)
+    // Those long left are let go.
+    if (iterators.size > 200) { iterators.removeAt(0) }
+    w
+  })
+  domMethod(document, "Document", "createTreeWalker", 1, { t, a, n -> made(a, "TreeWalker", tp) })
+  for ((p, name) in [Pair(ip, "NodeIterator"), Pair(tp, "TreeWalker")]) {
+    val me = { t : any? -> t is Walk and (t as Walk).name == name ? t as Walk : jsWebIllegal(name) }
+    jsWebGetter(p, "root", { t, a, n -> me(t).root })
+    jsWebGetter(p, "whatToShow", { t, a, n -> me(t).shows == -1 ? jsNum(4294967295.0) : jsNum(me(t).shows < 0 ? me(t).shows.toFloat() + 4294967296.0 : me(t).shows.toFloat()) })
+    jsWebGetter(p, "filter", { t, a, n -> me(t).filter })
+  }
+  val it_ = { t : any? -> t is Walk ? t as Walk : jsWebIllegal("NodeIterator") }
+  jsWebGetter(ip, "referenceNode", { t, a, n -> it_(t).at })
+  jsWebGetter(ip, "pointerBeforeReferenceNode", { t, a, n -> it_(t).isBefore })
+  jsWebMethod(ip, "detach", 0, { t, a, n -> jsUndefined })
+  jsWebMethod(ip, "nextNode", 0, { t, a, n ->
+    val w = it_(t)
+    var at = w.at
+    var before = w.isBefore
+    while (true) {
+      if (before) { before = false } else {
+        val to = at.following(w.root)
+        if (to === null) { return@jsWebMethod null }
+        at = to!!
+      }
+      if (w.accepts(at) == 1) {
+        w.at = at
+        w.isBefore = before
+        return@jsWebMethod at
+      }
+    }
+    null
+  })
+  jsWebMethod(ip, "previousNode", 0, { t, a, n ->
+    val w = it_(t)
+    var at = w.at
+    var before = w.isBefore
+    while (true) {
+      if (!before) { before = true } else {
+        if (at === w.root) { return@jsWebMethod null }
+        var to = at.previous ?: at.parent!!
+        if (to === at.previous) { while (to.last !== null) { to = to.last!! } }
+        at = to
+      }
+      if (w.accepts(at) == 1) {
+        w.at = at
+        w.isBefore = before
+        return@jsWebMethod at
+      }
+    }
+    null
+  })
+
+  val me = { t : any? -> t is Walk ? t as Walk : jsWebIllegal("TreeWalker") }
+  jsWebGetter(tp, "currentNode", { t, a, n -> me(t).at }, domSet { t, v ->
+    if (!(v is DomNode)) { jsThrowType("Failed to set the 'currentNode' property on 'TreeWalker': Failed to convert value to 'Node'.") }
+    me(t).at = v as DomNode
+  })
+  fun up(w : Walk) : any? {
+    var n : DomNode? = w.at
+    while (n !== null and n !== w.root) {
+      n = n!!.parent
+      if (n !== null and w.accepts(n!!) == 1) {
+        w.at = n!!
+        return n
+      }
+    }
+    return null
+  }
+  fun child(w : Walk, isFirst : bool) : any? {
+    var n = isFirst ? w.at.first : w.at.last
+    while (n !== null) {
+      val is_ = w.accepts(n!!)
+      if (is_ == 1) {
+        w.at = n!!
+        return n
+      }
+      if (is_ == 3) {
+        val in_ = isFirst ? n!!.first : n!!.last
+        if (in_ !== null) {
+          n = in_
+          continue
+        }
+      }
+      while (n !== null) {
+        val beside = isFirst ? n!!.next : n!!.previous
+        if (beside !== null) {
+          n = beside
+          break
+        }
+        val p = n!!.parent
+        if (p === null or p === w.root or p === w.at) { return null }
+        n = p
+      }
+    }
+    return null
+  }
+  fun sibling(w : Walk, isNext : bool) : any? {
+    var n = w.at
+    if (n === w.root) { return null }
+    while (true) {
+      var s = isNext ? n.next : n.previous
+      while (s !== null) {
+        n = s!!
+        val is_ = w.accepts(n)
+        if (is_ == 1) {
+          w.at = n
+          return n
+        }
+        s = isNext ? n.first : n.last
+        if (is_ == 2 or s === null) { s = isNext ? n.next : n.previous }
+      }
+      val p = n.parent
+      if (p === null or p === w.root) { return null }
+      n = p!!
+      if (w.accepts(n) == 1) { return null }
+    }
+    return null
+  }
+  jsWebMethod(tp, "parentNode", 0, { t, a, n -> up(me(t)) })
+  jsWebMethod(tp, "firstChild", 0, { t, a, n -> child(me(t), true) })
+  jsWebMethod(tp, "lastChild", 0, { t, a, n -> child(me(t), false) })
+  jsWebMethod(tp, "previousSibling", 0, { t, a, n -> sibling(me(t), false) })
+  jsWebMethod(tp, "nextSibling", 0, { t, a, n -> sibling(me(t), true) })
+  jsWebMethod(tp, "previousNode", 0, { t, a, n ->
+    val w = me(t)
+    var at = w.at
+    while (at !== w.root) {
+      var s = at.previous
+      while (s !== null) {
+        at = s!!
+        var is_ = w.accepts(at)
+        while (is_ != 2 and at.last !== null) {
+          at = at.last!!
+          is_ = w.accepts(at)
+        }
+        if (is_ == 1) {
+          w.at = at
+          return@jsWebMethod at
+        }
+        s = at.previous
+      }
+      if (at === w.root or at.parent === null) { return@jsWebMethod null }
+      at = at.parent!!
+      if (w.accepts(at) == 1) {
+        w.at = at
+        return@jsWebMethod at
+      }
+    }
+    null
+  })
+  jsWebMethod(tp, "nextNode", 0, { t, a, n ->
+    val w = me(t)
+    var at = w.at
+    var is_ = 1
+    while (true) {
+      while (is_ != 2 and at.first !== null) {
+        at = at.first!!
+        is_ = w.accepts(at)
+        if (is_ == 1) {
+          w.at = at
+          return@jsWebMethod at
+        }
+      }
+      val to = at.followingAfter(w.root)
+      if (to === null) { return@jsWebMethod null }
+      at = to!!
+      is_ = w.accepts(at)
+      if (is_ == 1) {
+        w.at = at
+        return@jsWebMethod at
+      }
+    }
+    null
+  })
+}

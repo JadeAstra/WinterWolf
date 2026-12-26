@@ -2054,6 +2054,13 @@ struct Checker::Impl {
         return nullptr;
     }
 
+    // The same for `ui.name`. An import may be named as a class or an object in reach (Held.ww, which declares Held): what
+    // the import has no name for is then a member of that, as the compiler finds it (its importedMember).
+    Namespace* findAlias(Unit& u, const std::string& name, const std::string& member) {
+        Namespace* ns = findAlias(u, name);
+        return ns != nullptr && findIn(ns, member) == nullptr && findGlobal(u, name) != nullptr ? nullptr : ns;
+    }
+
     const GlobalSym* findIn(Namespace* ns, const std::string& name) {
         auto found = byNamespace.find(ns);
         if (found == byNamespace.end()) return nullptr;
@@ -8636,7 +8643,7 @@ struct Checker::Impl {
                 }
             }
             if (findLocal(base) == nullptr && !nameIsMember(base)) {
-                if (Namespace* ns = findAlias(*unit, base)) {
+                if (Namespace* ns = findAlias(*unit, base, m.name)) {
                     if (const GlobalSym* g = findIn(ns, m.name)) {
                         if (g->var) return fieldType(noteConst(m, g->var));
                         if (g->cls) return g->cls->isObject ? classType(g->cls) : unknownType();
@@ -12872,7 +12879,7 @@ struct Checker::Impl {
             if (m.object->kind == ExprKind::Name) {
                 const std::string& base = static_cast<const NameExpr&>(*m.object).name;
                 if (findLocal(base) == nullptr && !nameIsMember(base)) {
-                    if (Namespace* ns = findAlias(*unit, base)) {
+                    if (Namespace* ns = findAlias(*unit, base, m.name)) {
                         if (const GlobalSym* g = findIn(ns, m.name)) {
                             if (g->cls != nullptr && !g->cls->isObject) {
                                 Args args{c.args, c.names, c.trailingLambda, c.hasSpread, &c.spread};

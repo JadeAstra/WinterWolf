@@ -1,0 +1,173 @@
+// IntersectionObserver and ResizeObserver: looked at again with each frame, once the view has drawn it.
+
+import Lykos.Runtime.*
+import Lykos.Web.*
+
+class DomWatched(val of : DomElement) {
+  var at = -1
+  var isIn = false
+  var width = -1.0
+  var height = -1.0
+}
+class DomWatcher(proto : JsObject?, val callback : any?, val isSize : bool) : JsObject(proto) {
+  var root : DomNode? = null
+  // Top, right, bottom and left, each with whether it is of a hundred.
+  var margins : List<Pair<float, bool>> = [Pair(0.0, false), Pair(0.0, false), Pair(0.0, false), Pair(0.0, false)]
+  var thresholds : List<float> = [0.0]
+  var watched : List<DomWatched> = []
+  var records : List<any?> = []
+  override view fun className() : string => isSize ? "ResizeObserver" : "IntersectionObserver"
+}
+private val watchers : List<DomWatcher> = []
+private var isWaiting = false
+
+private fun margins(text : string) : List<Pair<float, bool>> {
+  val all = text.split(domSpaces).filter { it != "" }.map { p ->
+    val m = Regex("^(-?[0-9]*\\.?[0-9]+)(px|%)?$").find(p)
+    if (m == null or (m!!.groups[2] == null and m!!.groups[1]!!.value.toFloat() != 0.0)) {
+      jsThrowDom("Failed to construct 'IntersectionObserver': rootMargin must be specified in pixels or percent.", "SyntaxError")
+    }
+    Pair(m!!.groups[1]!!.value.toFloat(), m!!.groups[2]?.value == "%")
+  }.toList()
+  if (all.size > 4) { jsThrowDom("Failed to construct 'IntersectionObserver': Extra text found at the end of rootMargin.", "SyntaxError") }
+  if (all.isEmpty()) { return List(4) { Pair(0.0, false) } }
+  return [all[0], all[all.size > 1 ? 1 : 0], all[all.size > 2 ? 2 : 0], all[all.size > 3 ? 3 : all.size > 1 ? 1 : 0]]
+}
+
+// Looks at all of them, and tells those for which something came in, went out, or is of another size. `window` is the
+// size of what shows the page.
+fun domWatch() {
+  if (watchers.none { it.watched.isNotEmpty() }) { return }
+  val told : List<DomWatcher> = []
+  val rects : Map<DomNode, view List<float>?> = {:}
+  fun rect(e : DomElement) : view List<float>? {
+    if (!(e in rects.keys)) { rects[e] = domRect(e) }
+    return rects[e]
+  }
+  for (w in watchers.toList()) {
+    if (w.isSize) {
+      for (one in w.watched) {
+        val box = domAsk("inside", one.of) as List<float>?
+        val (wide, high) = [box === null ? 0.0 : box!![2], box === null ? 0.0 : box!![3]]
+        if (one.width == wide and one.height == high) { continue }
+        one.width = wide
+        one.height = high
+        val e = JsObject(domProto("ResizeObserverEntry"))
+        fun put(k : string, v : any?) { e.addOwn(k, v, jsWritable | jsEnumerable | jsConfigurable) }
+        val r = rect(one.of)
+        put("target", one.of)
+        put("contentRect", domMakeRect(box))
+        fun size(a : float, b : float) : any? {
+          val o = JsObject(jsRealm.objectProto)
+          o.addOwn("inlineSize", jsNum(a), jsWritable | jsEnumerable | jsConfigurable)
+          o.addOwn("blockSize", jsNum(b), jsWritable | jsEnumerable | jsConfigurable)
+          return jsNewArray([o])
+        }
+        put("contentBoxSize", size(wide, high))
+        put("borderBoxSize", size(r === null ? 0.0 : r!![2], r === null ? 0.0 : r!![3]))
+        w.records.add(e)
+      }
+    } else {
+      val base = w.root is DomElement ? rect(w.root as DomElement) : [0.0, 0.0, jsToFloat(jsGet(jsRealm.global, "innerWidth")), jsToFloat(jsGet(jsRealm.global, "innerHeight"))]
+      if (base === null) { continue }
+      val b = base!!
+      fun m(i : int, of : float) : float => w.margins[i].second ? of * w.margins[i].first / 100.0 : w.margins[i].first
+      val (x0, y0, x1, y1) = [b[0] - m(3, b[2]), b[1] - m(0, b[3]), b[0] + b[2] + m(1, b[2]), b[1] + b[3] + m(2, b[3])]
+      for (one in w.watched) {
+        val r = rect(one.of)
+        val (left, top) = [Math.max(r === null ? 0.0 : r!![0], x0), Math.max(r === null ? 0.0 : r!![1], y0)]
+        val (right, bottom) = [Math.min(r === null ? 0.0 : r!![0] + r!![2], x1), Math.min(r === null ? 0.0 : r!![1] + r!![3], y1)]
+        val isIn = r !== null and left <= right and top <= bottom
+        val area = r === null ? 0.0 : r!![2] * r!![3]
+        val part = isIn ? [left, top, right - left, bottom - top] : [0.0, 0.0, 0.0, 0.0]
+        val ratio = !isIn ? 0.0 : area > 0.0 ? part[2] * part[3] / area : 1.0
+        val past = w.thresholds.indexOfFirst { it > ratio }
+        val at = past < 0 ? w.thresholds.size : past
+        if (at == one.at and isIn == one.isIn) { continue }
+        one.at = at
+        one.isIn = isIn
+        val e = JsObject(domProto("IntersectionObserverEntry"))
+        for ((k, v) in {"time": jsNum(jsPerformanceNow()), "target": one.of as any?, "isIntersecting": isIn, "intersectionRatio": jsNum(ratio), "boundingClientRect": domMakeRect(r),
+                        "intersectionRect": domMakeRect(part), "rootBounds": domMakeRect([x0, y0, x1 - x0, y1 - y0])}) { e.addOwn(k, v, jsWritable | jsEnumerable | jsConfigurable) }
+        w.records.add(e)
+      }
+    }
+    if (w.records.isNotEmpty()) { told.add(w) }
+  }
+  for (w in told) {
+    val now = w.records
+    w.records = []
+    try { jsCall(w.callback, w, [jsNewArray(now), w]) } catch (e : Throwable) { jsReportListenerError(jsCaught(e)) }
+  }
+}
+// Soon, and once for all that ask: the first look after observe().
+private fun lookSoon() {
+  if (isWaiting) { return }
+  isWaiting = true
+  EventLoop.post {
+    isWaiting = false
+    domWatch()
+  }
+}
+
+fun domInstallWatchers(r : JsRealm) {
+  for (isSize in [false, true]) {
+    val name = isSize ? "ResizeObserver" : "IntersectionObserver"
+    val p = JsObject(r.objectProto)
+    domIllegal(r, name + "Entry", JsObject(r.objectProto))
+    domProtos[name] = p
+    jsWebConstructor(r, name, 1, p, { t, a, n ->
+      if (n === jsUndefined) { jsThrowType("Failed to construct '$name': Please use the 'new' operator, this DOM object constructor cannot be called as a function.") }
+      if (!jsIsCallable(jsArg(a, 0))) { jsThrowType("Failed to construct '$name': parameter 1 is not of type 'Function'.") }
+      val w = DomWatcher(jsProtoFrom(n, p), a[0], isSize)
+      val how = jsArg(a, 1)
+      if (!isSize and how is JsObject) {
+        val root = jsGet(how, "root")
+        w.root = root is DomNode ? root as DomNode : null
+        val m = jsGet(how, "rootMargin")
+        if (m !== jsUndefined) { w.margins = margins(jsToString(m)) }
+        val at = jsGet(how, "threshold")
+        if (at !== jsUndefined) { w.thresholds = (at is JsObject ? jsSpreadList(at) : [at]).map { jsToFloat(jsToNumber(it)) }.toList() }
+        if (w.thresholds.any { it.isNaN() or it < 0.0 or it > 1.0 }) { jsThrow(jsMakeError(r.rangeErrorProto, "Failed to construct 'IntersectionObserver': Threshold values must be numbers between 0 and 1")) }
+        w.thresholds.sort()
+        if (w.thresholds.isEmpty()) { w.thresholds.add(0.0) }
+      }
+      w
+    })
+    p.defineOwn(jsSymToStringTag, jsDataDesc(name, jsConfigurable))
+    val me = { t : any? -> t is DomWatcher ? t as DomWatcher : jsWebIllegal(name) }
+    fun target(a : List<any?>, does : string) : DomElement {
+      if (jsArg(a, 0) is DomElement) { return a[0] as DomElement }
+      jsThrowType("Failed to execute '$does' on '$name': parameter 1 is not of type 'Element'.")
+    }
+    jsWebMethod(p, "observe", 1, { t, a, n ->
+      val e = target(a, "observe")
+      if (me(t).watched.none { it.of === e }) {
+        me(t).watched.add(DomWatched(e))
+        if (watchers.none { it === t }) { watchers.add(me(t)) }
+        lookSoon()
+      }
+      jsUndefined
+    })
+    jsWebMethod(p, "unobserve", 1, { t, a, n ->
+      val e = target(a, "unobserve")
+      me(t).watched.removeIf { it.of === e }
+      jsUndefined
+    })
+    jsWebMethod(p, "disconnect", 0, { t, a, n ->
+      me(t).watched = []
+      watchers.removeIf { it === t }
+      jsUndefined
+    })
+    if (!isSize) {
+      jsWebMethod(p, "takeRecords", 0, { t, a, n ->
+        val now = me(t).records
+        me(t).records = []
+        jsNewArray(now)
+      })
+      jsWebGetter(p, "root", { t, a, n -> me(t).root })
+      jsWebGetter(p, "rootMargin", { t, a, n -> me(t).margins.map { (v, isPart) -> "${jsToString(jsNum(v))}${isPart ? "%" : "px"}" }.join(" ") })
+      jsWebGetter(p, "thresholds", { t, a, n -> jsNewArray(me(t).thresholds.map { jsNum(it) as any? }.toList()) })
+    }
+  }
+}

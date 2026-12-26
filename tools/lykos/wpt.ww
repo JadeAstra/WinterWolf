@@ -3,9 +3,9 @@
 // as a browser runs it, its subtests' results counted by folder.
 //
 // A test is a script for a window (`.any.js`, `.window.js`) or a page (`.html`, `.htm`) that runs
-// testharness.js. A page here has no document (that is the host's, J7), so an .html test is run as
-// its scripts, in order, without the rest of the page; one that reaches for a document fails, and
-// is counted apart ("needs a document"), as is one whose requests need WPT's own server (its
+// testharness.js. A page here has the document WebView gives its pages (Jade.Web), all of it read
+// before the first script runs, and no layout: its elements are nowhere. A test that reaches for a
+// document is counted apart ("needs a document"), as is one whose requests need WPT's own server (its
 // Python handlers, which this does not have: their requests are answered 404). The files are
 // served as WPT's server serves them: a file's `.headers` beside it, an `.asis` file as the whole
 // response, the `{{...}}` of a `.sub.` file filled in.
@@ -13,10 +13,13 @@
 //   ww tools/lykos/wpt.ww                    every test, counted by folder
 //   ww tools/lykos/wpt.ww --only <text>      only tests whose path holds the text
 //   ww tools/lykos/wpt.ww --list <n>         also the first n subtests that fail, and why
+//   ww tools/lykos/wpt.ww --documents        with --list, those that need a document, not the others
 //   ww tools/lykos/wpt.ww --show <test>      one test: each subtest, and what the page printed
 //   ww tools/lykos/wpt.ww --jobs <n>         n pages at a time (else 4)
 //
 // The tests are in tests/remote/wpt (fetched by tools/tests/fetch.ww; tools/tests/README.md).
+import Jade.*
+import Jade.Web.PageTree.*
 import Lykos.Page.*
 
 val args = Program.arguments
@@ -27,6 +30,7 @@ fun argAfter(name : string) : string? {
 val only = argAfter("--only")
 val listCount = (argAfter("--list") ?: "0").toInt()
 val showOne = argAfter("--show")
+val documents = "--documents" in args
 val jobs = (argAfter("--jobs") ?: "4").toInt()
 
 val root = FilePath(Process.currentCommand()[1]).absolute.parent!!.parent!!.parent!!
@@ -219,6 +223,8 @@ class WptHost(val served : Served) : PageHost() {
   val printed : List<string> = []
   val errors : List<string> = []
   var report : string? = null
+  // The page as the view would have it, kept as the document says it is.
+  var tree : PageTree? = null
   val stored : Map<string, string> = {:}
 
   override fun fetch(request : PageRequest) : PageResponse throws IOException {
@@ -297,6 +303,11 @@ class WptHost(val served : Served) : PageHost() {
     }
   }
   override fun error(text : string) { errors.add(text.split("\n")[0]) }
+  override fun received(kind : string, data : any?) { if (kind == "changed") { tree!!.take(data as List<any?>) } }
+  override fun asked(kind : string, data : any?) : any? {
+    tree!!.take((data as List<any?>)[0] as List<any?>)
+    return null
+  }
   override fun stored(origin : string) : Map<string, string> => stored
   override fun store(origin : string, items : view Map<string, string>) {
     stored.clear()
@@ -307,8 +318,9 @@ class WptHost(val served : Served) : PageHost() {
 // ---- The tests ----
 
 // A test: its path, the page's URL, and its scripts in order, each a URL to fetch or a text.
-data Script(val url : string?, val text : string?)
-data Test(val path : string, val url : string, val scripts : List<Script>, val long : bool, val usesDocument : bool)
+// (`at`: which of the page's <script>s it is, -1 for one of this runner's), and its page's HTML.
+data Script(val url : string?, val text : string?, val at : int = -1)
+data Test(val path : string, val url : string, val scripts : List<Script>, val long : bool, val usesDocument : bool, val html : string)
 
 // What reports the results: testharness.js's completion callback, a line the host knows.
 val reporter = """
@@ -335,7 +347,7 @@ val globalsForWindow = "self.GLOBAL = {isWindow: function () { return true; }, i
 
 // The URL a script is at, from where it is named.
 fun resolve(base : string, ref : string) : string {
-  if (ref.startsWith("http://") or ref.startsWith("https://")) { return ref }
+  if (ref.startsWith("http://") or ref.startsWith("https://") or ref.startsWith("data:")) { return ref }
   if (ref.startsWith("//")) { return "http:" + ref }
   if (ref.startsWith("/")) { return site + ref }
   val dir = base[..(base.lastIndexOf('/'))]
@@ -415,7 +427,7 @@ fun scriptTests(path : string) : List<Test> {
     val scripts : List<Script> = [Script(null, globalsForWindow), Script(site + "/resources/testharness.js", null), Script(null, reporter)]
     for s in metaScripts { scripts.add(Script(resolve(url, s), null)) }
     scripts.add(Script(site + "/" + path, null))
-    made.add(Test(path + v, url, scripts, long, uses))
+    made.add(Test(path + v, url, scripts, long, uses, "<div id=log></div>"))
   }
   return made
 }
@@ -455,6 +467,7 @@ fun pageTests(path : string) : List<Test> {
   val scripts : List<Script> = []
   val lower = text.lower()
   var at = 0
+  var nth = -1
   var long = text.contains("name=\"timeout\" content=\"long\"") or text.contains("name=timeout content=long")
   while (true) {
     val open = lower.indexOf("<script", at)
@@ -465,15 +478,16 @@ fun pageTests(path : string) : List<Test> {
     val close = lower.indexOf("</script", tagEnd)
     val body = close < 0 ? "" : text[(tagEnd + 1)..<close]
     at = close < 0 ? tagEnd + 1 : close + 8
+    nth += 1
     val type = (attribute(tag, "type") ?: "").lower()
     if (type != "" and !(type in ["text/javascript", "application/javascript", "application/ecmascript", "text/ecmascript"])) { continue }
     val src = attribute(tag, "src")
     if (src == null) {
-      scripts.add(Script(null, body))
+      scripts.add(Script(null, body, nth))
     } else if (src!!.endsWith("/resources/testharnessreport.js")) {
-      scripts.add(Script(null, reporter))
+      scripts.add(Script(null, reporter, nth))
     } else {
-      scripts.add(Script(resolve(url, src!!), null))
+      scripts.add(Script(resolve(url, src!!), null, nth))
     }
   }
   // Whether it reaches for a document: an element of the page's beside its scripts, or a script
@@ -487,7 +501,7 @@ fun pageTests(path : string) : List<Test> {
       if (file.exists() and mentionsDocument(file.readText())) { uses = true }
     }
   }
-  return [Test(path, url, scripts, long, uses)]
+  return [Test(path, url, scripts, long, uses, text)]
 }
 
 // Every test, in the order of their paths.
@@ -521,13 +535,22 @@ suspend fun runOne(t : Test) : Outcome {
   val served = Served([], [])
   val h = WptHost(served)
   val page = try {
-    Page(t.url, host = h)
+    Page(t.url, host = h, dom = {"dom.ww": "import Jade.Web.Document.*\nfun install() { domInstall() }"})
   } catch (e : Exception) {
     return Outcome(t, 1, "the page was not made: ${e.message}", [], [], [], 0)
   }
+  val tree = PageTree(t.html)
+  h.tree = tree
+  page.send("page", tree.told())
+  val elements = tree.page.elements("script")
   for s in t.scripts {
+    page.send("script", s.at >= 0 and s.at < elements.size ? tree.number(elements[s.at]) : 0)
     if (s.text != null) {
-      page.run(s.text!!, t.url)
+      page.run(s.text!!, t.url, s.at >= 0 and s.at < elements.size ? tree.line(elements[s.at]) : 1)
+      continue
+    }
+    if (s.url!!.startsWith("data:")) {
+      page.run(PictureSource.dataOf(s.url!!).second.decodeToString(), s.url!!)
       continue
     }
     val r = h.fetch(PageRequest("GET", s.url!!, [], null, site))
@@ -537,7 +560,8 @@ suspend fun runOne(t : Test) : Outcome {
     }
     page.run(r.body.decodeToString(), s.url!!)
   }
-  page.loaded()
+  page.send("script", 0)
+  page.send("loaded")
   page.run("if (!__wptOwnDone) { done(); }", t.url)
   // A window's testharness.js times out at 10 s (60 s for a long test); a shell's does not, so
   // here: its timeout() at that time, which ends the tests still running as timed out.
@@ -725,7 +749,7 @@ task {
       }
       if (out.harness != 0) { k.harness++ }
     }
-    if (document or out.handlers > 0) { continue }
+    if (document != documents or out.handlers > 0) { continue }
     for s in out.subtests {
       if (s.status != 0 and failing.size < listCount) {
         failing.add("${out.test.path}: ${s.name}: ${statusNames[s.status]}${s.message == null ? "" : " — " + s.message!!.split("\n")[0]}")

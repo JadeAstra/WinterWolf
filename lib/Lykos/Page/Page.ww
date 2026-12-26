@@ -72,11 +72,25 @@ class PageHost {
   // The origin's localStorage as the page starts, and as it changes.
   fun stored(origin : string) : Map<string, string> => {:}
   fun store(origin : string, items : view Map<string, string>) {}
-  // A message from the page's own code (its document's, as the host's code there sends it).
+  // A message from the page's own code (its document's, as the host's code there sends it); and "frame", the first time
+  // since the last frame that a script asks for one (requestAnimationFrame): Page.frame() is then to be called.
   fun received(kind : string, data : any?) {}
-  // A line the page's console printed, and an error no code of the page's caught.
+  // A question of the page's own code, answered at once (jsPageAsk there): text, numbers, and lists and maps of them.
+  fun asked(kind : string, data : any?) : any? => null
+  // Each line the page's console printed and each error no code of the page's caught, with where in its scripts it was;
+  // unless this is overridden, the text alone is given to `error` for such an error and to `output` for the rest.
+  fun said(message : PageMessage) { if (message.isUncaught) { error(message.text) } else { output(message.text) } }
   fun output(line : string) { println(line) }
   fun error(text : string) { printError(text) }
+}
+
+// What a page's console was told ("log", "info", "debug", "warn", "error" and "trace"), or an error that no code of the
+// page's caught ("uncaught"): the address of the script it came from, and the line there, 0 where that is not known.
+value PageMessage(val level : string, val text : string, val url : string, val line : int) {
+  val isUncaught : bool
+    get() => level == "uncaught"
+  val isError : bool
+    get() => level == "error" or level == "uncaught"
 }
 
 // The size of a page's view, and of the screen: in CSS pixels, and device pixels to one.
@@ -122,9 +136,11 @@ class Page {
   // WinterWolf, run in the page's VM before its scripts: files by name, as Script.compile's
   // `sources`, whose "dom.ww" declares `fun install()`, which puts the document in place with
   // Lykos's runtime (Lykos.Runtime, Lykos.Web: JsEventTarget, jsWebConstructor and the rest).
+  // `given`: what the program lets the page's scripts call beside what a browser has, by name:
+  // {"twice": { n : int -> 2 * n }} is twice(4) there, {"book.price": { of : string -> 3 }} book.price("tea").
   fun init(url : string, host : PageHost = PageHost(), limits : Limits? = Limits(time = 10.seconds, memory = 512 * 1024 * 1024),
            view : PageView = PageView(), userAgent : string = "Mozilla/5.0 (compatible; Lykos)", languages : view List<string> = ["en-US"],
-           dom : view Map<string, string>? = null) throws ScriptError {
+           dom : view Map<string, string>? = null, given : view Map<string, any?> = {:}) throws ScriptError {
     this.url = url
     this.host = host
     this.origin = __pageOrigin(url)
@@ -135,10 +151,11 @@ class Page {
     val sources : Map<string, string> = {:}
     if (dom != null) { for (k, v) in dom!! { sources[k] = v } }
     val hasDom = dom != null and "dom.ww" in dom!!.keys
-    val boot = "import Lykos.Runtime.*\nimport Lykos.Web.*\nimport Lykos.Window.*\nimport pagehost\n" +
+    val boot = "import Lykos.Runtime.*\nimport Lykos.Web.*\nimport Lykos.Window.*\nimport pagehost\nimport pagegiven\n" +
                (hasDom ? "import \"dom.ww\".*\n" : "") +
                "fun start(url : string, local : List<string>, session : List<string>, view : List<float>, userAgent : string, languages : List<string>) {\n" +
                "  jsWindowStart(url, local, session, view, userAgent, languages, pagehost as Map<string, any?>)\n" +
+               "  jsPageGiven(pagegiven as Map<string, any?>)\n" +
                (hasDom ? "  install()\n" : "") + "}\n" +
                "fun delivered(id : int, answer : List<any?>) { jsPageDelivered(id, answer) }\n" +
                "fun frame(time : float) { jsPageFrame(time < 0.0 ? jsPerformanceNow() : time) }\n" +
@@ -147,7 +164,7 @@ class Page {
                "fun mediaChanged() { jsPageMediaChanged() }\n" +
                "fun received(kind : string, data : any?) { jsPageReceived(kind, data) }\n" +
                "fun syntaxError(message : string, file : string, line : int, column : int) { jsPageReportError(jsMakeError(jsRealm.syntaxErrorProto, message), [file, line, column]) }\n"
-    this.window = vm.compile(boot, name = "<window>", sources = sources, modules = {"pagehost": bridge}).start()
+    this.window = vm.compile(boot, name = "<window>", sources = sources, modules = {"pagehost": bridge, "pagegiven": given.toMap()}).start()
     val local : List<string> = []
     for (k, v) in host.stored(origin) {
       local.add(k)
@@ -158,23 +175,36 @@ class Page {
 
   // A classic script of the page's, run as its <script> is: its top level now, then what it set
   // going (timers, promises) as the page's VM goes on. What goes wrong is the page's error (its
-  // error event, then PageHost.error), a SyntaxError among them; the page goes on.
-  fun run(source : string, name : string = url) {
+  // error event, then PageHost.error), a SyntaxError among them; the page goes on. `line`: the
+  // line of its file it begins on, for the places its errors name (a <script> in a page).
+  fun run(source : string, name : string = url, line : int = 1) { start(source, name, line, null, null) }
+
+  // A module script (<script type="module">): its top level its own. It imports the files of `sources` by their names, and
+  // the objects and functions of the program's in `modules`; both are this script's alone, run anew for the next that is
+  // given them.
+  fun runModule(source : string, name : string = url, line : int = 1, sources : view Map<string, string> = {:}, modules : view Map<string, any?> = {:}) {
+    // (Read as a module though it may import nothing.)
+    start(source + "\nexport {};", name, line, sources, modules)
+  }
+
+  private fun start(source : string, name : string, line : int, sources : view Map<string, string>?, modules : view Map<string, any?>?) {
     var script : Script? = null
     try {
-      script = vm.compile(source, name = name, language = Language.lykos)
+      script = vm.compile(line > 1 ? "\n".repeat(line - 1) + source : source, name = name, language = Language.lykos,
+                          sources = sources, modules = modules)
     } catch (e : ScriptError) {
       val p = e.problems.isEmpty() ? null : e.problems[0]
       // Where it is, as a browser says it: the script's URL, and its line and column (from 1).
-      window.call("syntaxError", [p == null ? e.message ?: "SyntaxError" : p!!.message.removePrefix("SyntaxError: "), name, p?.line ?: 0, p?.column ?: 0])
+      window.call("syntaxError", [p == null ? e.message ?: "SyntaxError" : p!!.message.removePrefix("SyntaxError: "),
+                                 p != null and sources != null and p!!.file in sources!!.keys ? p!!.file : name, p?.line ?: 0, p?.column ?: 0])
       return
     }
     try {
       script!!.start()
     } catch (e : ScriptLimitException) {
-      host.error("$name: " + (e.message ?: "a limit was passed"))
+      host.said(PageMessage("uncaught", "$name: " + (e.message ?: "a limit was passed"), name, 0))
     } catch (e : ScriptException) {
-      host.error(e.message ?: e.toString())
+      host.said(PageMessage("uncaught", e.message ?: e.toString(), name, 0))
     }
   }
 
@@ -210,6 +240,9 @@ class Page {
     vm.stop()
   }
 
+  // The page gone at once, whatever its scripts are doing: no unload events.
+  fun end() { vm.stop() }
+
   // ---- What the page's VM calls ----
 
   internal fun __bridge() : Map<string, any?> {
@@ -229,7 +262,8 @@ class Page {
       "matches": { q : string -> h.matches(q) },
       "store": { kind : string, items : List<string> -> me.__store(kind, items) },
       "send": { kind : string, data : any? -> h.received(kind, data) },
-      "error": { text : string -> h.error(text) }
+      "ask": { kind : string, data : any? -> h.asked(kind, data) },
+      "said": { level : string, text : string, url : string, line : int -> h.said(PageMessage(level, text, url, line)) }
     }
   }
 

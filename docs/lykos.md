@@ -150,9 +150,10 @@ page.stop()
   (pushState and replaceState, hashchange and popstate), `localStorage` and `sessionStorage`,
   `XMLHttpRequest`, `requestAnimationFrame` and `requestIdleCallback`, `matchMedia`, `screen`,
   `innerWidth` and `devicePixelRatio`, `alert`, `confirm`, `prompt` and `open`, `postMessage`,
-  and `reportError`; `event` is the event a listener runs for. Timers give numbers, as a browser's
+  `MessageChannel` and `reportError`; `event` is the event a listener runs for. Timers give numbers, as a browser's
   do, and there is no `process`. `location` is as the HTML Standard makes it: its members its own
-  and fixed, its prototype not to be changed.
+  and fixed, its prototype not to be changed. An address of the page itself with another `#place` is gone to where
+  it is, with a `hashchange` event; any other is `PageHost.navigate`'s. A timer's text is run as a script of the page's.
 - **The network.** `fetch` and `XMLHttpRequest` go through `PageHost.fetch`, which by default is
   the program's own HTTP client. Before a request reaches it, the page's rules of origin are
   kept as a browser keeps them: its own origin freely, another's only where that one allows it
@@ -165,9 +166,19 @@ page.stop()
   the Page. A page makes `StorageEvent`s of its own; none is fired, as a page is the only one of
   its origin.
 - **Errors.** What no code of the page catches is the window's `error` event (`onerror`
-  returning true cancels it), with the script's URL and line, a SyntaxError's too. Then it goes
-  to `PageHost.error`, and the page goes on. A rejection no code handles is an
+  returning true cancels it), with the script's URL and line, a SyntaxError's too. A `<script>` with its words in the
+  page has the page's URL, and `page.run(text, url, line)` counts its lines from where it begins in it. Then the host is
+  told, and the page goes on. A rejection no code handles is an
   `unhandledrejection` event first, and one handled after that a `rejectionhandled` event.
+- **What the host is told.** `PageHost.said` gets a `PageMessage` for each console line and each error: its `level` (`log`,
+  `info`, `debug`, `warn`, `error`, `trace`, or `uncaught` for an error nothing caught), its text, and the address and line
+  it came from. A host that does not override it is given the text alone, by `error` for what is `uncaught` and by `output`
+  for the rest.
+- **Functions of the program's.** `Page(..., given = {"notebook.value": { at : string -> 3 }})` lets the page's scripts call
+  `notebook.value("A1")`. An exception thrown in one is an `Error` there, with its message.
+- **Module scripts.** `page.runModule(text, url, line, sources, modules)` runs a `<script type="module">`. It can import the
+  files of `sources` (`{"geo.mjs": "export const pi = 3"}`, as `import { pi } from "geo"`) and the program's own `modules`.
+  Each module script has its own instance of what it imports.
 - **eval.** A page's scripts have `eval` and `new Function`, as pages count on them. Their code is
   as safe as the rest: it reaches no files. A ScriptVM of the program's own does this when made
   with `compiles = true`.
@@ -177,13 +188,19 @@ page.stop()
   events bubble. tests/lykos_page.ww has a small one, in which a click bubbles from a button
   through the document to the window. `page.send(kind, data)` hands that code something of the
   host's (a click it saw), and its `jsPageSend` hands the host something back (`PageHost.received`).
+  `jsPageAsk` asks the host something and waits for the answer (`PageHost.asked`). Jade.Web has a whole document and a
+  view to show it (docs/jade.md, "Pages whose scripts run").
+- **Ending it.** `page.stop()` is the page left: its unload events, then its VM ended. `page.end()` ends it at once, from
+  any thread, whatever its scripts are doing.
+- **Frames.** The first `requestAnimationFrame` since the last frame is told of as `PageHost.received("frame", null)`.
 
 ### The web platform's tests
 
 `tools/lykos/wpt.ww` runs the web platform's tests for what pages give (tests/remote/wpt, fetched
 by `tools/tests/fetch.ww`), each test in a page of its own, in a sandbox, as every test of
-downloaded code is run here. A page here has no document (that is the host's), so a test that
-reaches for one is counted apart, as is one that needs WPT's own server (its Python handlers).
+downloaded code is run here. The document is Jade.Web's, without a view: nothing has a size or a place. A test that reaches
+for a document is counted apart, as is one that needs WPT's own server (its Python handlers); `--documents` lists the
+failures of the first.
 
 ```
 ww tools/lykos/wpt.ww                    every test, counted by folder

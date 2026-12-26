@@ -2247,6 +2247,14 @@ Value VM::rawTrace(int top) {
     return Value::object(list);
 }
 
+// Whether a trace's file is a Lykos script's. (Code made at run time: "eval at f (app.js:3), <anonymous>",
+// as V8 names it.) A script of a page has the page's name, whatever that is: WinterWolf's own code beside
+// it is in .ww files and in what a program names <so>, and what is left of that is told apart by its
+// functions' names (Lykos' jsFrameName).
+static bool isLykosScript(const std::string& source) {
+    return !source.empty() && source[0] != '<' && (source.size() < 3 || source.compare(source.size() - 3, 3, ".ww") != 0);
+}
+
 // The text of a trace rawTrace kept: every call as an uncaught error shows it, "at f (main.ww:3)",
 // a deep stack's ten innermost and two outermost with how many were left out between
 // (captureTraceFrom's lines); or, where `snippy`, the calls in Snippy files only, every one, with
@@ -2263,7 +2271,7 @@ Value VM::traceText(Value raw, int scripts) {
             const size_t k = std::strlen(tail);
             return source.size() >= k && source.compare(source.size() - k, k, tail) == 0;
         };
-        if (scripts == 2) return ends(".js") || ends(".mjs") || ends(".cjs") || ends(".lykos") || source.rfind("eval at ", 0) == 0;
+        if (scripts == 2) return isLykosScript(source);
         return ends(".py") || ends(".snippy");
     };
     for (size_t k = 0; k < n; k++) {
@@ -2306,14 +2314,7 @@ Value VM::snippyFrames() {
 }
 
 Value VM::lykosFrames() {
-    return scriptFrames([](const std::string& source) {
-        auto ends = [&](const char* tail) {
-            const size_t n = std::strlen(tail);
-            return source.size() >= n && source.compare(source.size() - n, n, tail) == 0;
-        };
-        // (Code made at run time: "eval at f (app.js:3), <anonymous>", as V8 names it.)
-        return ends(".js") || ends(".mjs") || ends(".cjs") || ends(".lykos") || source.rfind("eval at ", 0) == 0;
-    });
+    return scriptFrames(isLykosScript);
 }
 
 // The calls under way in the files `ofScript` says are a script's, innermost first.

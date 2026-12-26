@@ -220,6 +220,9 @@ worker.join(timeout = 500.milliseconds)
 Thread.sleep(250.milliseconds)
 ```
 
+A wait ends at its time or a little after. One of 40 milliseconds or less is true to about a millisecond on every
+system: on Windows, whose own clock ticks 64 times a second, a finer one is asked for while such a wait lasts.
+
 An error nobody catches ends the thread it happens on, and the program goes on. A `Thread`
 reports it there and then; `thread { }` gives it to its job, as `task { }` does, and a job's
 error is reported only if nothing asks for it (by `get`, `then`, `onError` and the like), once

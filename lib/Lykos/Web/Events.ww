@@ -24,6 +24,8 @@ class JsEvent(proto : JsObject?) : JsObject(proto) {
   var stoppedNow = false
   var inPassive = false
   var dispatching = false
+  // One document.createEvent made is no event until its init method has begun it.
+  var isBegun = true
   var path : List<JsEventTarget> = []
   // What an event handler attribute is called with where not the event alone (window.onerror's
   // message, source, line, column and error), and whether its giving true cancels the event.
@@ -72,6 +74,9 @@ class JsEventTarget(proto : JsObject?) : JsObject(proto) {
     return null
   }
 
+  // An event dispatchEvent was given for it: a page's element does then what a click on it does.
+  fun send(e : JsEvent) : bool => jsDispatch(this, e)
+
   fun removeListener(l : JsListener) {
     l.removed = true
     listeners.remove(l)
@@ -119,6 +124,9 @@ fun jsTargetOf(t : any?) : JsEventTarget {
 
 fun jsFaceOf(t : JsEventTarget) : any? => t.face === null ? t : t.face
 
+// Whether a listener that says nothing of `passive` is: a page's window and its like have some that are.
+var jsPassiveUnsaid : ((JsEventTarget, string) -> bool)? = null
+
 // What a listener's error does: Node reports it as uncaught once the dispatch's code has run;
 // what shows a page sets this to report it as the page's error and go on.
 var jsListenerError : ((any?) -> unit)? = null
@@ -150,6 +158,10 @@ fun jsNewEvent(type : string, bubbles : bool = false, cancelable : bool = false)
 // The dispatch: its path from the target up, the capture phase down it, the target, and back up
 // for an event that bubbles. Whether it was not canceled.
 fun jsDispatch(target : JsEventTarget, e : JsEvent) : bool {
+  // (A page's, as the DOM Standard has it; Node says it its own way.)
+  if (jsGlobalTarget !== null and (e.dispatching or !e.isBegun)) {
+    jsThrowDom("Failed to execute 'dispatchEvent' on 'EventTarget': The event " + (e.dispatching ? "is already being dispatched." : "provided is uninitialized."), "InvalidStateError")
+  }
   if (e.dispatching) {
     val err = jsMakeError(jsRealm.errorProto, "The event \"" + e.type + "\" is already being dispatched")
     err.defineOwn("code", jsDataDesc("ERR_EVENT_RECURSION", jsWritable | jsEnumerable | jsConfigurable))
@@ -239,14 +251,15 @@ fun jsListenerOptions(v : any?) : List<any?> {
     val o = v as JsObject
     val once = jsTruthy(o.getProp("once", o))
     val capture = jsTruthy(o.getProp("capture", o))
-    val passive = jsTruthy(o.getProp("passive", o))
+    val said = o.getProp("passive", o)
+    val passive : any? = said === jsUndefined ? null : jsTruthy(said)
     val signal = o.getProp("signal", o)
     if (signal !== jsUndefined and !(signal is JsAbortSignal)) {
       jsWebThrow(jsRealm.typeErrorProto, "The \"options.signal\" property must be an instance of AbortSignal. Received " + jsReceivedText(signal), "ERR_INVALID_ARG_TYPE")
     }
     return [capture, once, passive, signal === jsUndefined ? null : signal]
   }
-  return [jsTruthy(v), false, false, null]
+  return [jsTruthy(v), false, null, null]
 }
 
 fun jsInstallEvents(r : JsRealm) {
@@ -302,6 +315,7 @@ fun jsInstallEvents(r : JsRealm) {
     val e = me(t)
     if (a.isEmpty()) { jsWebMissing("type") }
     if (!e.dispatching) {
+      e.isBegun = true
       e.type = jsToString(jsArg(a, 0))
       e.bubbles = jsTruthy(jsArg(a, 1))
       e.cancelable = jsTruthy(jsArg(a, 2))
@@ -359,7 +373,7 @@ fun jsInstallEvents(r : JsRealm) {
     val signal = o[3]
     if (signal is JsAbortSignal and (signal as JsAbortSignal).aborted) { return@jsWebMethod jsUndefined }
     if (et.findListener(type, cb, capture) !== null) { return@jsWebMethod jsUndefined }
-    val l = JsListener(type, cb, capture, o[1] as bool, o[2] as bool)
+    val l = JsListener(type, cb, capture, o[1] as bool, (o[2] ?: jsPassiveUnsaid?.invoke(et, type) ?: false) as bool)
     et.listeners.add(l)
     if (signal is JsAbortSignal) {
       (signal as JsAbortSignal).algorithms.add { if (!l.removed) { et.removeListener(l) } }
@@ -381,8 +395,9 @@ fun jsInstallEvents(r : JsRealm) {
     if (a.isEmpty()) { jsWebMissing("event") }
     val e = jsArg(a, 0)
     if (!(e is JsEvent)) { jsWebArgType("event", "an instance of Event", e) }
-    (e as JsEvent).isTrusted = false
-    jsDispatch(et, e as JsEvent)
+    val given = e as JsEvent
+    if (!given.dispatching) { given.isTrusted = false }
+    et.send(given)
   })
   tp.defineOwn(jsSymToStringTag, jsDataDesc("EventTarget", jsConfigurable))
 

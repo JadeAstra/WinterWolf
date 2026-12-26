@@ -1,0 +1,117 @@
+// What the pointer and the keys do, told to a page whose scripts run as a browser tells it: which elements the pointer
+// went over, into and out of, a press, a release and the click they make, a key pressed where the focus is. Whoever shows
+// the page says which of its elements is at a place; places are from the window's top left corner.
+
+import Jade.*
+import Jade.Web.RunningPage.*
+
+class PagePointer(private val page : RunningPage) {
+  // What the pointer is over, what it holds pressed and what has the focus, each null for none.
+  var over : HtmlElement? = null
+    private set
+  var held : HtmlElement? = null
+    private set
+  var focused : HtmlElement? = null
+  // The id that :target is for.
+  var target = ""
+    set(value) {
+      field = value
+      tellState()
+    }
+  private var clicks = 1
+
+  private val html : HtmlElement
+    get() => page.tree.page
+  private val body : HtmlElement
+    get() => html.children.firstOrNull { it is HtmlElement and it.tag in ["body", "frameset"] } as HtmlElement? ?: html
+  // An element and all it is in, itself first.
+  private fun round(e : HtmlElement?) : List<HtmlElement> => e == null ? [] : page.tree.path(e!!).reversed()
+  private fun tellState() { page.state(over, held, target) }
+
+  private fun at(x : int, y : int, buttons : int, more : view Map<string, any?> = {:}) : Map<string, any?> {
+    val told : Map<string, any?> = {"clientX": x, "clientY": y, "screenX": x, "screenY": y, "button": 0, "buttons": buttons, "view": null}
+    for ((k, v) in more) { told[k] = v }
+    return told
+  }
+  private fun pointer(on : HtmlElement, name : string, more : view Map<string, any?>, bubbles : bool = true) {
+    val whole = more.toMap()
+    for ((k, v) in {"pointerId": 1, "pointerType": "mouse", "isPrimary": true} as Map<string, any?>) { whole[k] = v }
+    page.event(on, "PointerEvent", "pointer" + name, whole, bubbles)
+    page.event(on, "MouseEvent", "mouse" + name, more.toMap(), bubbles)
+  }
+
+  // It went to a place where `now` is, null for none and where it left the page; `held` whether it holds something pressed.
+  fun move(now : HtmlElement?, x : int, y : int, isHeld : bool = false) {
+    val buttons = isHeld ? 1 : 0
+    val was = over
+    if (now !== was) {
+      over = now
+      // First, so that what is told of it finds :hover as it is now.
+      tellState()
+      if (was != null) { pointer(was!!, "out", at(x, y, buttons, {"relatedTarget": now == null ? null : page.tree.number(now!!)})) }
+      if (now != null) { pointer(now!!, "over", at(x, y, buttons, {"relatedTarget": was == null ? null : page.tree.number(was!!)})) }
+      // Those left and entered, each by itself: neither goes up.
+      val (before, after) = [round(was), round(now)]
+      for (e in before) { if (after.none { it === e }) { pointer(e, "leave", at(x, y, buttons), false) } }
+      for (e in after.reversed()) { if (before.none { it === e }) { pointer(e, "enter", at(x, y, buttons), false) } }
+    }
+    if (now != null) { pointer(now!!, "move", at(x, y, buttons)) }
+  }
+  fun press(on : HtmlElement?, x : int, y : int, clicks : int = 1, shift : bool = false, ctrl : bool = false) {
+    val e = on ?: body
+    held = e
+    this.clicks = clicks
+    tellState()
+    pointer(e, "down", at(x, y, 1, {"detail": clicks, "shiftKey": shift, "ctrlKey": ctrl}))
+    focus(round(e).firstOrNull { PagePointer.takesFocus(it) })
+  }
+  // `then` is told of the click whether no listener said preventDefault(); it is not called where there was none.
+  fun release(on : HtmlElement?, x : int, y : int, shift : bool = false, then : (HtmlElement, bool) -> unit = { a, b -> }) {
+    val from = held
+    if (from == null) { return }
+    held = null
+    tellState()
+    val more = at(x, y, 0, {"detail": clicks, "shiftKey": shift})
+    val up = on ?: body
+    pointer(up, "up", more)
+    // A click is of what holds both the place it was pressed at and the one it was let go at.
+    val to = round(up)
+    val both = round(from).firstOrNull { e -> to.any { it === e } }
+    if (both == null) { return }
+    page.event(both, "PointerEvent", "click", more) { goesOn -> then(both!!, goesOn) }
+    if (clicks == 2) { page.event(both, "MouseEvent", "dblclick", more) }
+  }
+  fun menu(on : HtmlElement?, x : int, y : int) { page.event(on ?: body, "PointerEvent", "contextmenu", at(x, y, 2, {"button": 2})) }
+
+  fun focus(e : HtmlElement?) {
+    if (e === focused) { return }
+    focused = e
+    page.focus(e)
+  }
+  fun key(event : Event) {
+    if (event is Event.KeyPress) {
+      val name = keyNames[event.key.name] ?: event.key.name
+      key(name, name, event.shift, event.ctrl)
+    } else if (event is Event.KeyType) {
+      for (c in event.text) { key("$c", c.isLetter() ? "Key" + "$c".upper() : c.isDigit() ? "Digit$c" : "", "$c" != "$c".lower(), false) }
+    }
+  }
+  private fun key(name : string, code : string, shift : bool, ctrl : bool) {
+    val more : Map<string, any?> = {"key": name, "code": code, "shiftKey": shift, "ctrlKey": ctrl, "keyCode": name.size == 1 ? name.upper()[0].code : keyCodes.get(name) ?: 0}
+    val on = focused ?: body
+    page.event(on, "KeyboardEvent", "keydown", more) { goesOn ->
+      if (goesOn and (name == "Enter" or name == " ") and focused != null) { page.event(focused, "PointerEvent", "click", {"detail": 0}) }
+    }
+    page.event(on, "KeyboardEvent", "keyup", more)
+  }
+
+  static {
+    fun takesFocus(e : HtmlElement) : bool =>
+      (e.tag == "a" and e.attributes["href"] != null) or e.tag in ["button", "input", "select", "textarea", "summary"] or e.attributes["tabindex"] != null
+    private val keyNames = {"left": "ArrowLeft", "right": "ArrowRight", "up": "ArrowUp", "down": "ArrowDown", "pageUp": "PageUp", "pageDown": "PageDown", "home": "Home",
+                            "end": "End", "backspace": "Backspace", "delete": "Delete", "enter": "Enter", "escape": "Escape", "tab": "Tab", "f2": "F2", "f5": "F5", "f10": "F10",
+                            "f11": "F11"}
+    private val keyCodes = {"ArrowLeft": 37, "ArrowUp": 38, "ArrowRight": 39, "ArrowDown": 40, "PageUp": 33, "PageDown": 34, "Home": 36, "End": 35, "Backspace": 8,
+                            "Delete": 46, "Enter": 13, "Escape": 27, "Tab": 9, "F2": 113, "F5": 116, "F10": 121, "F11": 122}
+  }
+}
