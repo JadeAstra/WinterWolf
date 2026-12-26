@@ -1002,6 +1002,8 @@ struct FunctionProto {
     // caller's region in place of the call (a later extension of the name may come before it for that class, which
     // drops it: VM::extensionsChange).
     uint8_t nativeCachedExtension = 0;
+    // A class's static function, as the class is declared (Op::StaticMethod): its name is never given another value (VM::assignStatic).
+    mutable uint8_t staticFunction = 0;  // (read and written as one atomic byte, several cores declaring and assigning)
     // Whether its whole region was made again once in place of being dropped for leaving too often (VM::pushLeftFrames).
     uint8_t nativeDropRemade = 0;
     // And how many times more as it left at one of its own loops, which it was made without (0.10.00002): at most three.

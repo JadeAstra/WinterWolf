@@ -1843,6 +1843,7 @@ CASE(StaticForms) {
     if (!sp_[-count - 1].isObjType(ObjType::Class)) throw runtimeError(Thrown::InternalError, "invalid class declaration");
     ObjClass* cls = asClass(sp_[-count - 1]);
     ObjForms* set = alloc<ObjForms>(chooser);
+    std::atomic_ref<uint8_t>(chooser->staticFunction).store(1, std::memory_order_relaxed);
     cls->setStatic(intern(chooser->name), Value::object(set));
     for (int i = count; i > 0; i--) {
         const Value* method = cls->statics.find(asString(sp_[-i]));
@@ -2823,6 +2824,7 @@ CASES(Method, StaticMethod) {
     if (!cls.isObjType(ObjType::Class) || !method.isObjType(ObjType::Closure))
         throw runtimeError(Thrown::InternalError, "invalid class declaration");
     if (isStatic) {
+        std::atomic_ref<uint8_t>(asClosure(method)->proto->staticFunction).store(1, std::memory_order_relaxed);
         asClass(cls)->setStatic(name, method);
     } else {
         asClass(cls)->methods.set(name, method);

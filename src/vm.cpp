@@ -5413,6 +5413,11 @@ void VM::assignStatic(ObjClass* cls, ObjString* name, Value value) {
             call(*setter, 1, &value);
             return;
         }
+        // A static function (0.10.00021): never given another value, as the compiler says where it can see it (Checker's staticFunctionAssigned).
+        if (const Value* held = k->statics.find(name); held != nullptr && !held->isLazy() &&
+            (held->isObjType(ObjType::Native) || (held->isObjType(ObjType::Closure) && std::atomic_ref<uint8_t>(asClosure(*held)->proto->staticFunction).load(std::memory_order_relaxed) != 0)))
+            throw runtimeError(Thrown::UnsupportedOperationException, "'" + name->utf8() + "' is a function of " + k->name->utf8() +
+                               ", and the name of a function is never given another value; to change what is called, keep it in a static var of a function type");
         if (k->staticGetters.find(name) != nullptr)
             throw runtimeError(Thrown::IllegalStateException, "static property '" + name->utf8() + "' of " + k->name->utf8() +
                                " cannot be assigned: it has no setter");

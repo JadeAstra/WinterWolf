@@ -1,0 +1,163 @@
+// Static functions called by their class, put in place of their calls as plain functions are (0.10.00021): a call in a loop took 45 ns
+// and takes 1. The same answers, errors and stack traces as calls: a bare name in such a body is its class's static, whatever the code
+// calling it has by that name. Each loop runs three times (its region is made the second time it starts).
+import smallcalls.statics.*
+
+fun thrice(block : () -> any?) : any? {
+  block()
+  block()
+  return block()
+}
+
+val rate = 100
+var made = 50
+fun twice(k : int) : int => k * 1000
+class Bank(private val held : int) {
+  static {
+    private val rate = 3
+    var made = 0
+    val table = [5, 6, 7]
+    private fun twice(k : int) : int => k * 2
+    fun step(k : int) : int => k % 7
+    fun rated(k : int) : int => k * rate + twice(k)
+    fun note(k : int) : int { made += k; return made }
+    fun at(i : int) : int => table[i]
+    fun at(s : string) : int => s.size
+    fun both(i : int) : int => at(i) + at("abcd")
+    fun peek(b : Bank) : int => b.held
+    fun of(k : int) : Bank => Bank(k)
+    fun shadowed(rate : int) : int => rate + 1
+    fun down(k : int) : int => k <= 0 ? 0 : 1 + Bank.down(k - 1)
+    fun below(k : int) : int => k <= 0 ? 0 : 1 + below(k - 1)
+    fun checked(k : int) : int {
+      if (k > 90) { throw IllegalArgumentException("$k is too much") }
+      return k
+    }
+  }
+  fun mine(k : int) : int => step(k) + rated(k) + held
+}
+
+// A caller whose own names are the class's: a parameter, a local, a global.
+fun loop(n : int, table : int) : int {
+  var t = 0
+  val rate = 1000000
+  for (i in 0 ..< n) { t += Bank.step(i) + Bank.rated(i) + Bank.at(i % 3) + Bank.both(1) + Bank.shadowed(i) + table }
+  return t + (rate - rate)
+}
+println(thrice { loop(30, 0) }, twice(1), rate)   // expect: 3205 1000 100
+println(thrice { Bank.note(4) }, Bank.made, made)   // expect: 12 12 50
+println(Bank.at("xy"), Bank.peek(Bank.of(11)), Bank.down(5), Bank.below(6), Bank(1).mine(8))   // expect: 2 11 5 6 42
+
+// A class's object that has fields by the statics' names calls them; a lambda run on such an object does.
+class Shop(var made : int, var table : int) {
+  fun total(n : int) : int {
+    var t = 0
+    for (i in 0 ..< n) { t += Bank.at(i % 3) + Bank.shadowed(made) + table }
+    return t
+  }
+}
+val shop = Shop(9, 2)
+println(thrice { shop.total(6) }, thrice { shop.run { Bank.both(made - 9) + table } })   // expect: 108 11
+
+// A value type's, and one that gives a value.
+value Dot(val x : int, val y : int) {
+  static {
+    val unit = 10
+    fun along(x : int) : Dot => Dot(x * unit, 1)
+    fun sum(a : Dot, b : Dot) : int => a.x + b.x + a.y + b.y
+  }
+}
+fun dots(n : int) : int {
+  var t = 0
+  for (i in 0 ..< n) { t += Dot.sum(Dot.along(i), Dot.along(1)) }
+  return t
+}
+println(thrice { dots(10) })   // expect: 570
+
+// A class above and below, each with a static of the name.
+class Above {
+  static {
+    val word = "above"
+    fun say() : string => word
+  }
+}
+class Below : Above() {
+  static {
+    val word = "below"
+    fun say() : string => "$word, " + Above.say()
+  }
+}
+println(Above.say(), Below.say())   // expect: above below, above
+
+// Its own statics worked out with one of its functions.
+class Early {
+  static {
+    val base = 6
+    fun by(k : int) : int => k * base
+    val seven = by(7)
+  }
+}
+println(Early.seven, Early.by(2))   // expect: 42 12
+
+// Another file's.
+fun far(n : int) : int {
+  var t = 0
+  for (i in 0 ..< n) { t += Far.near(i) + Far.past(i) }
+  return t
+}
+println(thrice { far(10) }, Far.name(1), Far.ask(), Far.ask())   // expect: 10175 b 1 2
+
+// An error's trace names the class, as a call's does; a method's put in place too.
+class Till(val most : int) {
+  fun take(k : int) : int {
+    if (k > most) { throw IllegalStateException("$k") }
+    return k
+  }
+}
+fun taking(t : Till, n : int) : int {
+  var s = 0
+  for (i in 0 ..< n) { s += t.take(i) + Bank.checked(i) }
+  return s
+}
+val till = Till(200)
+println(thrice { taking(till, 50) })   // expect: 2450
+try { taking(till, 95) } catch (e : Exception) { println(e.message, e.stackTrace[0].startsWith("at Bank.checked ("), e.stackTrace[1].startsWith("at taking (")) }   // expect: 91 is too much true true
+try { taking(Till(3), 95) } catch (e : Exception) { println(e.message, e.stackTrace[0].startsWith("at Till.take ("), e.stackTrace[1].startsWith("at taking (")) }   // expect: 4 true true
+
+// A static function as a value, and in a block run on an object, whose `this` sets its members (0.10.00020); a body put in place that reads
+// a property of a built-in value.
+class Gauge(var level : int) {
+  static {
+    var asked = 0
+    fun apart(a : int, b : int) : int => (a - b).absoluteValue
+    fun way(a : int, b : int) : int => (a - b).sign
+    fun lastOf(s : string) : int => s.lastIndex
+    fun count(k : int) : int { asked += k; return asked }
+  }
+  fun lift(by : int) { level += Gauge.apart(level, by) }
+}
+fun gauging(n : int) : int {
+  var t = 0
+  val g = Gauge(1)
+  for (i in 0 ..< n) {
+    g.run { this.level = Gauge.apart(i, 7) + Gauge.way(i, 3); lift(2) }
+    t += g.level + Gauge.lastOf("four")
+  }
+  return t
+}
+val taken = Gauge.apart
+val counted : (int) -> int = Gauge.count
+println(thrice { gauging(12) }, taken(3, 10), [4, 9].map { Gauge.way(it, 6) }, counted(5), Gauge.count(2), Gauge.asked)   // expect: 100 7 [-1, 1] 5 7 7
+
+// That they are put in place, not called: the loop of `loop` calls nothing by name. (Asked of ww's listing, where it is run by ww: one built,
+// or on another machine's emulator, has the answers alone; and not of a run told to call them.)
+val command = Process.currentCommand()
+var called = ""
+if (Program.environment["WW_STATICS_CALLED"] == null and command.size > 1 and FilePath(command[0]).nameWithoutExtension == "ww") {
+  var inside = false
+  for (line in Process.run([command[0], "dis", command[1]]).output.split("\n")) {
+    if (line.startsWith("== ")) { inside = line.startsWith("== loop ") }
+    if (inside and line.contains("INVOKE") and !line.contains("; down") and !line.contains("; below")) { called += line }
+  }
+}
+println(called == "" ? "none called" : called)   // expect: none called

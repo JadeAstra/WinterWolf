@@ -1668,7 +1668,7 @@ private:
             // standard library's, which a test's report leaves out).
             auto named = session_.fileNames_.find(info.fileKey);
             const std::string source = info.prelude ? "<std>" : named != session_.fileNames_.end() ? named->second : file_;
-            inlinedBodies_.push_back(InlinedBody{fn.name, source, callLine, {}});
+            inlinedBodies_.push_back(InlinedBody{info.ownerName.empty() ? fn.name : info.ownerName + "." + fn.name, source, callLine, {}});
             smallInlined_.push_back(&fn);
         } else {
             body.lineFixed = callLine;
@@ -3328,6 +3328,7 @@ private:
     ClassSide classSide() const {
         if (class_ == nullptr) return ClassSide::None;
         if (thisSlot_ >= 0) return ClassSide::Instance;  // an inline member's body (D59)
+        if (frame_ != nullptr && frame_->cls.get() == class_) return ClassSide::Static;  // a static one's body put in place, wherever that is
         for (const FunctionState* state = fs_; state != nullptr; state = state->enclosing) {
             if (kindHasThis(state->kind)) return ClassSide::Instance;
             if (state->kind == FunctionKind::StaticMethod) return ClassSide::Static;
