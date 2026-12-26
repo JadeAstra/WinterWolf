@@ -27,17 +27,30 @@ class Maker(tables : Tables, recipe : Recipe, val on : Local, map : view List<in
   private var mesher : Mesher? = null
   private var ranges : HeightRanges? = null
 
-  // The pieces about a place (metres in the local frame), as fine as `detail` says: four numbers each and the 27 levels about it.
-  fun plan(x : float, y : float, z : float, detail : float, farthest : float) : Bytes {
+  // The pieces about a place (metres in the local frame), as fine as `detail` says in the picture and coarser out of it: four
+  // numbers each and the 27 levels about it. `sees`: the way looked, across it, and how far it reaches sideways and up. Those in
+  // the picture come first, each lot the nearest first.
+  // (The pieces drawn as finer ones last time stay so when one looks away, unless they are very many.)
+  private var finer : Set<int> = Set()
+  fun plan(x : float, y : float, z : float, sees : view List<float>, detail : float, farthest : float) : Bytes {
     if (ranges == null) { ranges = HeightRanges(g) }
     val eye = on.out(Place(x, y, z))
-    val list = chunksAbout(g, Look(eye, detail), null, ranges)
+    fun way(at : int) : Place => on.out(Place(sees[at], sees[at + 1], sees[at + 2])) - on.at
+    val look = Look(eye, detail, way(0), way(3), sees[6], sees[7])
+    val list = chunksAbout(g, look, finer, ranges)
+    finer = Set()
+    for (c in list.size > 2500 ? [] : list) {
+      var up = Chunk(c.level + 1, c.x >> 1, c.y >> 1, c.z >> 1)
+      while (up.level < coarsestLevel and finer.add(up.key())) { up = Chunk(up.level + 1, up.x >> 1, up.y >> 1, up.z >> 1) }
+    }
     val all = list.map { it.key() }.toSet()
     fun off(c : Chunk) : float {
       val low = c.low() - eye
       return nearestOf(low, low + Place(c.size(), c.size(), c.size()))
     }
-    val near = list.filter { off(it) < farthest }.sortedBy { off(it) }
+    fun seen(c : Chunk) : bool => look.outside(c.low() + Place(c.size(), c.size(), c.size()) * 0.5, c.size() * 0.8660254037844386) <= 0.0
+    // (The nearest are to be there whatever way one looks: they are what one stands on.)
+    val near = list.filter { off(it) < farthest }.sortedBy { off(it) + (seen(it) or off(it) < 30.0 ? 0.0 : 1e7) }
     val out = Bytes(near.size * 31 * 4)
     for ((n, c) in near.withIndex()) {
       val at = n * 31 * 4
@@ -99,7 +112,7 @@ Worker.parent!!.onMessage = { said ->
     }
   } else if (what == "plan") {
     val at = m["at"] as List<float>
-    Worker.parent!!.post(maker!!.plan(at[0], at[1], at[2], m["detail"] as float, m["farthest"] as float), handOver = true)
+    Worker.parent!!.post(maker!!.plan(at[0], at[1], at[2], m["sees"] as List<float>, m["detail"] as float, m["farthest"] as float), handOver = true)
   } else if (what == "shapes") {
     Worker.parent!!.post(maker!!.shapes(), handOver = true)
   } else if (what == "tiles") {

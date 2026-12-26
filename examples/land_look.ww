@@ -119,6 +119,7 @@ fun landShade(common : string, triangles : int) : string => common + spaceNoise 
   varying vec4 rest;            // bare in winter (small, big), its grass's dryness, how much is water about it
   varying vec2 winter;
   flat varying float side;
+  flat varying float hangs;     // 1 on a skirt
 
   vec4 corner() {
     uint slot = seen[listAt + instance];
@@ -132,7 +133,7 @@ fun landShade(common : string, triangles : int) : string => common + spaceNoise 
     from = p.low + at - scene.eye.xyz;
     // Where a piece takes a coarser one's place it is drawn as that was, and becomes itself as the eye nears.
     float off = length(from) / (2.0 * detail * p.side);
-    float coarse = max(smoothstep((detail + 1.9) / (2.0 * detail), 0.99, off), 1.0 - smoothstep(0.0, 0.6, scene.eye.w - p.born));
+    float coarse = max(detail < 2.0 ? 0.0 : smoothstep((detail + 1.9) / (2.0 * detail), 0.99, off), 1.0 - smoothstep(0.0, 0.6, scene.eye.w - p.born));
     from.y += c.rise * coarse;
     upward = mix(up, wayFrom(c.coarseUp), coarse);
     place = mod(p.low, 1024.0) + at;
@@ -146,6 +147,7 @@ fun landShade(common : string, triangles : int) : string => common + spaceNoise 
     rest = vec4(b.xy, g.x, g.w);
     winter = vec2(c.margin, c.swing);
     side = p.side;
+    hangs = float(s.skirt);
     return scene.view * vec4(from, 1);
   }
 
@@ -155,6 +157,15 @@ fun landShade(common : string, triangles : int) : string => common + spaceNoise 
     vec3 way = from / far;
     vec3 n = normalize(upward);
     vec3 dx = dFdx(from), dy = dFdy(from);
+    // Lit as the side that is seen: a coarse triangle may lie across a sharp edge. A skirt is there to fill a gap in what one
+    // looks at, and is lit as that is, facing the eye.
+    vec3 seen = cross(dy, dx);
+    float across = dot(seen, seen);
+    if (across > 1e-20) {
+      seen *= (dot(seen, way) > 0.0 ? -1.0 : 1.0) / sqrt(across);
+      n -= 2.0 * min(dot(n, seen), 0.0) * seen;
+    }
+    n = normalize(mix(n, normalize(vec3(-way.x, 0.35, -way.z)), 0.85 * hangs));
     float px = max(length(dx), length(dy));
     vec3 albedo = linear(color.rgb);
     vec4 kinds = kindsHere, other = clamp(otherHere, 0.0, 1.0);
@@ -304,7 +315,9 @@ fun landShade(common : string, triangles : int) : string => common + spaceNoise 
     // (Wet where waves run up.)
     float washed = land ? smoothstep(0.3, 0.05, kinds.w) * (1.0 - smoothstep(0.4, 1.2, px)) : 0.0;
     albedo *= 1.0 - 0.42 * washed;
-    vec3 light = albedo * (sunlight * 0.72 * toward + sky * (0.6 + 0.4 * n.y));
+    // (What the sunlit ground about it gives back, green as that is: what hangs over has little else.)
+    vec3 back = vec3(0.30, 0.31, 0.17) * (0.35 + 0.65 * lit) * (1.0 - n.y);
+    vec3 light = albedo * (sunlight * 0.72 * toward + sky * (0.6 + 0.4 * n.y) + back);
     if (grass * (1.0 - snowed) > 0.004) {
       // Its grass: seen from above, near, what is between the blades; farther off the grass as a whole.
       vec3 low = soilColor * (sunlight * 0.3 * toward + sky * 0.42);
