@@ -48,6 +48,7 @@ FF_VK_HANDLE(VkDescriptorPool)
 FF_VK_HANDLE(VkDescriptorSet)
 FF_VK_HANDLE(VkSampler)
 FF_VK_HANDLE(VkBufferView)
+FF_VK_HANDLE(VkQueryPool)
 #undef FF_VK_HANDLE
 static_assert(sizeof(VkImage) == 8, "a 64-bit machine");
 
@@ -66,12 +67,13 @@ const uint32_t VK_QUEUE_FAMILY_IGNORED = ~0u, VK_QUEUE_FAMILY_EXTERNAL = ~1u;
 
 const VkStructureType VK_STRUCTURE_TYPE_APPLICATION_INFO = 0, VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO = 1, VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO = 2,
                       VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO = 3, VK_STRUCTURE_TYPE_SUBMIT_INFO = 4, VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO = 5,
-                      VK_STRUCTURE_TYPE_FENCE_CREATE_INFO = 8, VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO = 9, VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO = 12,
+                      VK_STRUCTURE_TYPE_FENCE_CREATE_INFO = 8, VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO = 9, VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO = 11,
+                      VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO = 12,
                       VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO = 14, VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO = 15, VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO = 16,
                       VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO = 18, VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO = 19,
                       VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO = 20, VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO = 22,
                       VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO = 23, VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO = 24,
-                      VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO = 26, VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO = 27,
+                      VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO = 25, VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO = 26, VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO = 27,
                       VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO = 28, VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO = 29,
                       VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO = 30, VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO = 32,
                       VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO = 33, VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO = 34, VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET = 35,
@@ -93,23 +95,28 @@ const uint32_t VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU = 1, VK_PHYSICAL_DEVICE_TY
 const VkFlags VK_QUEUE_GRAPHICS_BIT = 1, VK_QUEUE_COMPUTE_BIT = 2;
 const VkFlags VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT = 1, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT = 2, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT = 4,
               VK_MEMORY_PROPERTY_HOST_CACHED_BIT = 8;
-const uint32_t VK_FORMAT_UNDEFINED = 0, VK_FORMAT_R8G8B8A8_UNORM = 37;
+const uint32_t VK_FORMAT_UNDEFINED = 0, VK_FORMAT_R8G8B8A8_UNORM = 37, VK_FORMAT_D32_SFLOAT = 126;
 const uint32_t VK_IMAGE_TYPE_2D = 1, VK_IMAGE_VIEW_TYPE_2D = 1, VK_IMAGE_TILING_OPTIMAL = 0, VK_SHARING_MODE_EXCLUSIVE = 0;
 const VkFlags VK_IMAGE_USAGE_TRANSFER_SRC_BIT = 1, VK_IMAGE_USAGE_TRANSFER_DST_BIT = 2, VK_IMAGE_USAGE_SAMPLED_BIT = 4,
-              VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT = 0x10;
+              VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT = 0x10, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT = 0x20;
 const uint32_t VK_IMAGE_LAYOUT_UNDEFINED = 0, VK_IMAGE_LAYOUT_GENERAL = 1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL = 2,
-               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL = 6;
-const VkFlags VK_IMAGE_ASPECT_COLOR_BIT = 1, VK_SAMPLE_COUNT_1_BIT = 1;
-const VkFlags VK_BUFFER_USAGE_TRANSFER_SRC_BIT = 1, VK_BUFFER_USAGE_TRANSFER_DST_BIT = 2, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT = 0x20;
+               VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL = 3, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL = 6;
+const VkFlags VK_IMAGE_ASPECT_COLOR_BIT = 1, VK_IMAGE_ASPECT_DEPTH_BIT = 2, VK_SAMPLE_COUNT_1_BIT = 1;
+const VkFlags VK_RESOLVE_MODE_SAMPLE_ZERO_BIT = 1, VK_RESOLVE_MODE_AVERAGE_BIT = 2;
+const VkFlags VK_BUFFER_USAGE_TRANSFER_SRC_BIT = 1, VK_BUFFER_USAGE_TRANSFER_DST_BIT = 2, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT = 0x20, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT = 0x100;
 const uint32_t VK_DESCRIPTOR_TYPE_STORAGE_BUFFER = 7;
 const VkFlags VK_SHADER_STAGE_VERTEX_BIT = 1, VK_SHADER_STAGE_FRAGMENT_BIT = 0x10, VK_SHADER_STAGE_COMPUTE_BIT = 0x20;
 const uint32_t VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST = 3, VK_DYNAMIC_STATE_VIEWPORT = 0, VK_DYNAMIC_STATE_SCISSOR = 1;
 const uint32_t VK_BLEND_FACTOR_ONE = 1, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA = 7;
-const uint32_t VK_ATTACHMENT_LOAD_OP_CLEAR = 1, VK_ATTACHMENT_STORE_OP_STORE = 0;
+const uint32_t VK_ATTACHMENT_LOAD_OP_LOAD = 0, VK_ATTACHMENT_LOAD_OP_CLEAR = 1, VK_ATTACHMENT_STORE_OP_STORE = 0, VK_ATTACHMENT_STORE_OP_DONT_CARE = 1;
+const uint32_t VK_COMPARE_OP_GREATER_OR_EQUAL = 6, VK_QUERY_TYPE_TIMESTAMP = 2;
+const VkFlags VK_QUERY_RESULT_64_BIT = 1;
 const uint32_t VK_PIPELINE_BIND_POINT_GRAPHICS = 0, VK_PIPELINE_BIND_POINT_COMPUTE = 1, VK_COMMAND_BUFFER_LEVEL_PRIMARY = 0;
 const VkFlags VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT = 2, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT = 1, VK_FENCE_CREATE_SIGNALED_BIT = 1;
-const VkFlags VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT = 1, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT = 0x400, VK_PIPELINE_STAGE_TRANSFER_BIT = 0x1000,
+const VkFlags VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT = 1, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT = 0x100, VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT = 0x200,
+              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT = 0x400, VK_PIPELINE_STAGE_TRANSFER_BIT = 0x1000,
               VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT = 0x2000, VK_PIPELINE_STAGE_HOST_BIT = 0x4000, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT = 0x10000;
+const VkFlags VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT = 0x200, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT = 0x400;
 const VkFlags VK_ACCESS_COLOR_ATTACHMENT_READ_BIT = 0x80, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT = 0x100, VK_ACCESS_TRANSFER_READ_BIT = 0x800,
               VK_ACCESS_TRANSFER_WRITE_BIT = 0x1000, VK_ACCESS_HOST_READ_BIT = 0x2000, VK_ACCESS_MEMORY_READ_BIT = 0x8000, VK_ACCESS_MEMORY_WRITE_BIT = 0x10000;
 #ifdef _WIN32
@@ -162,7 +169,7 @@ struct VkInstanceCreateInfo {
     uint32_t enabledExtensionCount;
     const char* const* ppEnabledExtensionNames;
 };
-// VkPhysicalDeviceLimits, of which what is not read here goes by its size: up to maxComputeWorkGroupSize.
+// VkPhysicalDeviceLimits, of which what is not read here goes by its size: up to timestampPeriod.
 struct VkPhysicalDeviceLimits {
     uint32_t images[7];
     uint32_t maxStorageBufferRange;
@@ -171,7 +178,12 @@ struct VkPhysicalDeviceLimits {
     uint32_t maxComputeWorkGroupCount[3];
     uint32_t maxComputeWorkGroupInvocations;
     uint32_t maxComputeWorkGroupSize[3];
+    uint32_t precisions[32];
+    VkFlags framebufferColorSampleCounts, framebufferDepthSampleCounts;
+    uint32_t samples[10];
+    float timestampPeriod;  // nanoseconds
 };
+static_assert(offsetof(VkPhysicalDeviceLimits, framebufferColorSampleCounts) == 376 && offsetof(VkPhysicalDeviceLimits, timestampPeriod) == 424, "as Vulkan has it");
 static_assert(offsetof(VkPhysicalDeviceLimits, maxComputeSharedMemorySize) == 216, "as Vulkan has it");
 // VkPhysicalDeviceProperties, of which only the beginning is read: its limits and what follows them
 // are room (the whole is 824 bytes, which the driver writes).
@@ -474,6 +486,27 @@ struct VkPipelineMultisampleStateCreateInfo {
     const uint32_t* pSampleMask;
     VkBool32 alphaToCoverageEnable, alphaToOneEnable;
 };
+struct VkStencilOpState {
+    uint32_t failOp, passOp, depthFailOp, compareOp, compareMask, writeMask, reference;
+};
+struct VkPipelineDepthStencilStateCreateInfo {
+    VkStructureType sType;
+    const void* pNext;
+    VkFlags flags;
+    VkBool32 depthTestEnable, depthWriteEnable;
+    uint32_t depthCompareOp;
+    VkBool32 depthBoundsTestEnable, stencilTestEnable;
+    VkStencilOpState front, back;
+    float minDepthBounds, maxDepthBounds;
+};
+struct VkQueryPoolCreateInfo {
+    VkStructureType sType;
+    const void* pNext;
+    VkFlags flags;
+    uint32_t queryType;
+    uint32_t queryCount;
+    VkFlags pipelineStatistics;
+};
 struct VkPipelineColorBlendAttachmentState {
     VkBool32 blendEnable;
     uint32_t srcColorBlendFactor, dstColorBlendFactor, colorBlendOp, srcAlphaBlendFactor, dstAlphaBlendFactor, alphaBlendOp;
@@ -516,7 +549,7 @@ struct VkGraphicsPipelineCreateInfo {
     const VkPipelineViewportStateCreateInfo* pViewportState;
     const VkPipelineRasterizationStateCreateInfo* pRasterizationState;
     const VkPipelineMultisampleStateCreateInfo* pMultisampleState;
-    const void* pDepthStencilState;
+    const VkPipelineDepthStencilStateCreateInfo* pDepthStencilState;
     const VkPipelineColorBlendStateCreateInfo* pColorBlendState;
     const VkPipelineDynamicStateCreateInfo* pDynamicState;
     VkPipelineLayout layout;
@@ -573,6 +606,7 @@ struct VkMemoryBarrier {
     const void* pNext;
     VkFlags srcAccessMask, dstAccessMask;
 };
+// A colour, or, first, how near.
 struct VkClearValue {
     float color[4];
 };
@@ -682,6 +716,12 @@ using Allocator = const void*;  // always null: the driver's own
     F(CmdBindPipeline, void, (VkCommandBuffer, uint32_t, VkPipeline))                                                                                \
     F(CmdPushConstants, void, (VkCommandBuffer, VkPipelineLayout, VkFlags, uint32_t, uint32_t, const void*))                                         \
     F(CmdDraw, void, (VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t))                                                                      \
+    F(CmdDrawIndirect, void, (VkCommandBuffer, VkBuffer, VkDeviceSize, uint32_t, uint32_t))                                                              \
+    F(CmdDispatchIndirect, void, (VkCommandBuffer, VkBuffer, VkDeviceSize))                                                                              \
+    F(CreateQueryPool, VkResult, (VkDevice, const VkQueryPoolCreateInfo*, Allocator, VkQueryPool*))                                                      \
+    F(CmdResetQueryPool, void, (VkCommandBuffer, VkQueryPool, uint32_t, uint32_t))                                                                       \
+    F(CmdWriteTimestamp, void, (VkCommandBuffer, VkFlags, VkQueryPool, uint32_t))                                                                        \
+    F(GetQueryPoolResults, VkResult, (VkDevice, VkQueryPool, uint32_t, uint32_t, size_t, void*, VkDeviceSize, VkFlags))                                  \
     F(CmdCopyImageToBuffer, void, (VkCommandBuffer, VkImage, uint32_t, VkBuffer, uint32_t, const VkBufferImageCopy*))
 #ifdef _WIN32
 #define FF_VK_SHARING(F)                                                                              \

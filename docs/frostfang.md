@@ -233,14 +233,39 @@ view.draw(Color(0x18222E)) { frame -> frame.triangles(program, 3) }
 canvas.draw(view, 0, 0)                                 // among the canvas's own calls, in the order drawn
 ```
 
-**`View3D(width, height, scale)`** is a `Surface`: a canvas draws it, a sprite or a shader is made of
+**`View3D(width, height, scale, samples)`** is a `Surface`: a canvas draws it, a sprite or a shader is made of
 it, `toImage()` reads it. `draw(background) { frame -> ... }` draws it anew, one at a time, and what a
 canvas drew from it before keeps what it showed then. `View3D.fitting(canvas, old)` gives one of a
-canvas's size, the old one while that has not changed.
+canvas's size, the old one while that has not changed. With `samples` (1, 2, 4 or 8; `view.samples` is how
+many the card gave) each pixel is asked in so many places what covers it: edges are smooth, and what is
+thinner than a pixel is seen.
 
 **`frame.triangles(program, corners, instances)`** draws triangles of so many corners, three each, all
 of it so many times over, with a program that says where the corners are and what colour the pixels
-are ([below](#programs-for-the-graphics-card)).
+are ([below](#programs-for-the-graphics-card)). What is nearer hides what is farther off, whichever is drawn first.
+For what is seen through, `Program3D(source, hides = false)` is itself hidden but hides nothing: drawn
+after all else, the farthest first.
+
+**`Camera3D(x, y, z)`** is where a picture is seen from: a place, `yaw` and `pitch` in radians,
+`fieldOfView` from top to bottom, `near`, or `lookAt(x, y, z)`. `x` is to the right, `y` up and `z` toward
+who looks. `camera.matrix(view.aspect)` is the `mat4` a `corner()` multiplies its places by; with
+`fromEye = true` the places are told from the eye, which keeps them exact far from the world's middle.
+
+**What the card works out itself.** Within `draw`, programs may work and buffers be written between
+triangles, in the order told; only `read` may not. `frame.depth(buffer)` puts how near each pixel is in a buffer,
+a float each. `frame.trianglesFrom(program, counts, at)` and `compute.runFrom(counts, at)` take how many
+corners and times, or groups, from a buffer: so the card finds what is to be seen, leaves out what is behind
+something, and draws the rest, and the program never hears how many there were.
+`trianglesFrom` reads four uints: the corners, the times, and two that must be 0. What they say is not checked, as
+only the card knows it: a last two that are not 0, or a count far too large, may stop the card and not only the
+program. So hold each count to what the buffer drawn from has room for, as `examples/meadow_field.ww` does.
+
+`GraphicsCard3D.timed("grass") { ... }` has the card time what it is told in it; `GraphicsCard3D.times` gives
+the milliseconds of each name, and of whole pictures as `"all"`, some frames on. It stays empty on a card
+whose clock has fewer than 64 bits, as many of those built into Intel's processors.
+
+`examples/meadow.ww` is a meadow to walk and fly in, a blade for every blade of grass, from the feet to
+the horizon; `bench/meadow.ww` times it.
 
 Vulkan and OpenGL share the picture on the card and wait for one another there, so that nothing is
 copied. Where the card's driver cannot do that, each picture goes through memory:
@@ -283,8 +308,8 @@ view.draw(Color.black) { it.triangles(blades, 3, instances = 10000) }
 ```
 
 Where a corner is, is told as Vulkan has it: `x` from -1 at the left to 1 at the right, `y` from -1 at
-the top to 1 at the bottom, `z` from 0 near to 1 far, all divided by `w`. (Nothing is hidden behind
-anything yet: what is drawn later lies over it.) A **`varying`** hands a value on from the corners to
+the top to 1 at the bottom, and `z` how near it is: 1 at the nearest that is seen, and less and less to 0 for what
+is endlessly far, all divided by `w` (`Camera3D.matrix` sees to it). A **`varying`** hands a value on from the corners to
 the pixels between them, each a mix of its triangle's three by how near they are; `flat varying` hands
 on its first corner's as it is, and whole numbers must.
 
@@ -309,7 +334,7 @@ What each is given:
 | `vertex` | `corner()` | an `int`: which corner, from 0 |
 | `instance` | `corner()` | an `int`: which time over, from 0 |
 | `pixel` | `shade()` | a `vec2`: the pixel's middle, from the picture's top left corner |
-| `depth` | `shade()` | a `float`: how far it is, 0 to 1 |
+| `depth` | `shade()` | a `float`: how near it is, 0 to 1, as `corner()` gave it |
 | `front` | `shade()` | a `bool`: whether its triangle's corners go round counter-clockwise as seen |
 | `item` | `work()` | a `uvec3`: which item, of all of them |
 | `group` | `work()` | a `uvec3`: which group |

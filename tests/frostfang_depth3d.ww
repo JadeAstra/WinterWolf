@@ -1,0 +1,192 @@
+// needs windows: it draws on the graphics card, into pictures off the screen
+// What a picture in 3D is made of beside its colours (docs/frostfang.md, "In three dimensions"): how
+// near each pixel is, which hides what is farther off, and is given to work(); work done and buffers
+// written while it is drawn; as much drawn, and as much work done, as the card itself has worked out;
+// more samples than one to the pixel; the card's own clock; and Camera3D, which needs no card.
+import Jade.*
+import Frostfang.*
+
+val wrong : List<string> = []
+fun same(what : string, got : any?, right : any?) { if ("$got" != "$right") { wrong.add("$what: $got, not $right") } }
+fun near(what : string, got : float, right : float) { if (Math.abs(got - right) > 0.0001) { wrong.add("$what: $got, not $right") } }
+fun tried(f : () -> unit) : string {
+  try { f() } catch (e : Exception) { return e.message ?: "" }
+  return "no error"
+}
+
+// ---- The camera ----
+
+// Where a camera has a place: across and down from the middle of the picture, how near, and how far ahead.
+fun seen(m : List<float>, x : float, y : float, z : float) : List<float> {
+  val c = (0..3).map { m[it] * x + m[4 + it] * y + m[8 + it] * z + m[12 + it] }.toList()
+  return [c[0] / c[3], c[1] / c[3], c[2] / c[3], c[3]]
+}
+fun camera() {
+  val c = Camera3D(3, 2, 5)
+  c.fieldOfView = Math.pi / 2
+  c.near = 0.5
+  val all = [seen(c.matrix(2), 3.0, 2.0, 1.0), seen(c.matrix(2), 7.0, 2.0, 1.0), seen(c.matrix(2), 3.0, 6.0, 1.0), seen(c.matrix(2), 3.0, 2.0, 4.5)]
+  val right = [[0.0, 0.0, 0.125, 4.0], [0.5, 0.0, 0.125, 4.0], [0.0, -1.0, 0.125, 4.0], [0.0, 0.0, 1.0, 0.5]]
+  for (n in 0..3) { for (k in 0..3) { near("the camera, place $n, $k", all[n][k], right[n][k]) } }
+  // Turned to look at a place, wherever it is: it is in the middle, and what is above it above.
+  for (to in [[10.0, 4.0, -3.0], [-6.0, -9.0, 11.0], [3.0, 2.0, 50.0], [-20.0, 30.0, 5.1]]) {
+    c.lookAt(to[0], to[1], to[2])
+    val m = c.matrix(1.5)
+    val s = seen(m, to[0], to[1], to[2])
+    near("looking at $to, across", s[0], 0.0)
+    near("looking at $to, down", s[1], 0.0)
+    same("above it", seen(m, to[0], to[1] + 0.5, to[2])[1] < 0, true)
+    near("its right", c.right[0] * c.forward[0] + c.right[1] * c.forward[1] + c.right[2] * c.forward[2], 0.0)
+    val e = seen(c.matrix(1.5, fromEye = true), to[0] - 3.0, to[1] - 2.0, to[2] - 5.0)
+    for (k in 0..3) { near("from the eye, $k", e[k], s[k]) }
+  }
+}
+
+// ---- On the card ----
+
+// Squares over the left half, the right half or all of a picture, at a nearness, in a colour.
+val flat3 = """
+  uniform vec4 color; uniform float near; uniform vec2 from;
+  vec4 corner() {
+    vec2 at = vec2[](vec2(0, 0), vec2(1, 0), vec2(0, 1), vec2(0, 1), vec2(1, 0), vec2(1, 1))[vertex];
+    return vec4(mix(from.x, from.y, at.x), at.y * 2.0 - 1.0, near, 1);
+  }
+  vec4 shade() { return color; }
+"""
+val (red, green, blue) = Triple(Color(255, 0, 0), Color(0, 255, 0), Color(0, 0, 255))
+fun drawing(samples : int) {
+  val solid = Program3D(flat3)
+  val through = Program3D(flat3, hides = false)
+  val v = View3D(16, 16, samples = samples)
+  same("samples", v.samples <= samples and v.samples >= 1, true)
+  fun square(frame : Frame3D, p : Program3D, color : Color, near : float, from : float = -1.0, to : float = 1.0) {
+    p["color"] = color
+    p["near"] = near
+    p["from"] = [from, to]
+    frame.triangles(p, 6)
+  }
+  fun at(x : int) : Color => v.toImage()[x, 5]
+  // The nearer over the farther, whichever is drawn first; of two as near, the later.
+  v.draw(Color.black) {
+    square(it, solid, red, 0.5)
+    square(it, solid, green, 0.25)
+    square(it, solid, blue, 0.75, 0.0, 1.0)
+  }
+  same("nearer", [at(3), at(12)], [red, blue])
+  v.draw(Color.black) {
+    square(it, solid, red, 0.5)
+    square(it, solid, green, 0.5, 0.0, 1.0)
+  }
+  same("as near", [at(3), at(12)], [red, green])
+  // Seen through: hidden by what is nearer, and hiding nothing.
+  v.draw(Color.black) {
+    square(it, solid, red, 0.5, -1.0, 0.0)
+    square(it, through, blue, 0.4)
+    square(it, solid, green, 0.3)
+  }
+  same("through", [at(3), at(12)], [red, green])
+  // Each picture begins with nothing near.
+  v.draw(Color.black) { square(it, solid, green, 0.0) }
+  same("anew", at(3), green)
+
+  // How near each pixel is, told to a buffer in between; and gone on with.
+  val depths = Buffer3D(16 * 16 * 4)
+  val later = Buffer3D(16 * 16 * 4)
+  v.draw(Color.black) {
+    square(it, solid, red, 0.5, -1.0, 0.0)
+    it.depth(depths)
+    square(it, solid, blue, 0.25)
+    it.depth(later)
+  }
+  val (d, l) = Pair(depths.read(), later.read())
+  same("depths", [d.float32(0), d.float32(4 * 12), d.float32(4 * (16 * 9 + 3)), l.float32(0), l.float32(4 * 12)], [0.5, 0.0, 0.5, 0.5, 0.25])
+  same("gone on with", [at(3), at(12)], [red, blue])
+
+  // Work and writing while it is drawn, in the order told.
+  val tint = Buffer3D(16)
+  val change = Compute3D("buffer vec4 tint; uniform vec4 to; void work() { tint = to; }")
+  change["tint"] = tint
+  val tinted = Program3D(flat3.replace("uniform vec4 color;", "readonly buffer vec4 color;"))
+  tinted["color"] = tint
+  tinted["near"] = 0.5
+  v.draw(Color.black) { frame ->
+    for (n in 0..3) {
+      if (n % 2 == 0) {
+        change["to"] = [n == 0 ? 1 : 0, 0, n == 0 ? 0 : 1, 1]
+        change.run(1)
+      }
+      else { tint.write(0, Bytes(16).putFloat32(4, n == 1 ? 1.0 : 0.5).putFloat32(12, 1.0)) }
+      tinted["from"] = [n * 0.5 - 1.0, n * 0.5 - 0.5]
+      frame.triangles(tinted, 6)
+    }
+  }
+  val p = v.toImage()
+  same("in its order", [p[2, 2], p[6, 2], p[10, 2], p[14, 2].green in 127..128], [red, green, blue, true])
+
+  // As many squares, and groups of work, as the card itself says.
+  val counts = Buffer3D(64)
+  val say = Compute3D("buffer uint counts[]; uniform uint many; void work() { counts[2] = 6u; counts[3] = many; counts[8] = many; counts[9] = 2u; counts[10] = 1u; }")
+  say["counts"] = counts
+  val rows = Program3D("""
+    vec4 corner() {
+      vec2 at = vec2[](vec2(0, 0), vec2(1, 0), vec2(0, 1), vec2(0, 1), vec2(1, 0), vec2(1, 1))[vertex];
+      return vec4((vec2(at.x, (at.y + float(instance)) / 8.0)) * 2.0 - 1.0, 0.5, 1);
+    }
+    vec4 shade() { return vec4(1, 1, 1, 1); }
+  """)
+  val sum = Buffer3D(4)
+  val one = Compute3D("layout(local_size_x = 8) in; buffer uint sum; void work() { atomicAdd(sum, 1u); }")
+  one["sum"] = sum
+  for (many in [0, 3, 8]) {
+    sum.write(0, Bytes(4))
+    say["many"] = many
+    v.draw(Color.black) { frame ->
+      say.run(1)
+      frame.trianglesFrom(rows, counts, 8)
+      one.runFrom(counts, 32)
+    }
+    val made = v.toImage()
+    same("$many rows", (0..<8).count { made[4, it * 2 + 1] == Color.white }, many)
+    same("$many groups", sum.read().int32(0), many * 2 * 8)
+  }
+
+  same("counts outside", tried { v.draw { it.trianglesFrom(rows, counts, 52) } }, "4 uints from byte 52 are not in a buffer of 64")
+  same("groups outside", tried { one.runFrom(counts, 2) }, "3 uints from byte 2 are not in a buffer of 64")
+  one["sum"] = counts
+  same("its own counts", tried { one.runFrom(counts) }, "the work writes in the buffer that says how much there is of it")
+  same("too small", tried { v.draw { it.depth(counts) } }, "how near 16 by 16 pixels are takes 1024 bytes, and the buffer has 64")
+  same("read while drawing", tried { v.draw { counts.read() } }, "a picture is being drawn in 3D: a buffer is read before or after it")
+  same("made while drawing", tried { v.draw { View3D(4, 4) } }, "a picture is being drawn in 3D: another is made before or after it")
+  // All as before after them.
+  v.draw(Color.black) { square(it, solid, red, 0.5) }
+  same("after", at(3), red)
+
+  // An edge through the middle of pixels: part of each of them, where there are samples; and what is
+  // thinner than a pixel is not lost.
+  v.draw(Color.black) { square(it, solid, Color.white, 0.5, -1.0, 1.0 / 16.0) }
+  val edge = at(8).red
+  same("an edge, ${v.samples} samples", v.samples == 1 ? edge in [0, 255] : edge > 90 and edge < 165, true)
+  v.draw(Color.black) { square(it, solid, Color.white, 0.5, 0.0, 0.7 / 16.0) }
+  if (v.samples >= 4) { same("thin", at(8).red > 20 and at(8).red < 200, true) }
+  same("fitting", View3D.fitting(Surface(16, 16).canvas(), v, samples) == v, true)
+
+  // The card's clock: of what it is told between.
+  v.draw(Color.black) { frame -> GraphicsCard3D.timed("squares $samples") { for (n in 0..<200) { square(frame, solid, red, 0.5) } } }
+  GraphicsCard3D.timed("across the end") { v.draw(Color.black) }
+  sum.read()
+  sum.read()
+  val times = GraphicsCard3D.times
+  if (!times.isEmpty()) {
+    same("timed", [(times["squares $samples"] ?: -1.0) > 0, (times["all"] ?: -1.0) > 0, times["across the end"]], [true, true, null])
+  }
+}
+
+camera()
+if (GraphicsCard3D.missing == null) {
+  drawing(1)
+  drawing(4)
+  same("many asked for", View3D(4, 4, samples = 1000).samples in [1, 2, 4, 8, 16, 32, 64], true)
+}
+for (one in wrong) { println(one) }
+println("wrong: ${wrong.size}")
+// expect: wrong: 0

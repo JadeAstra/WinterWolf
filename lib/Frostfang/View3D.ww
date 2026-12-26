@@ -14,18 +14,26 @@ import Jade.*
 
 class View3D : Surface {
   // A picture `width` by `height` units, with `scale` pixels to the unit, clear.
-  fun init(width : int, height : int, scale : Number = 1) {
+  // `samples` is in how many places each pixel is asked what covers it, 1, 2, 4 or 8, so that edges are
+  // smooth and what is thinner than a pixel is seen: the most the card has, up to those asked for.
+  fun init(width : int, height : int, scale : Number = 1, samples : int = 1) {
     if (width < 1 or height < 1) { throw IllegalArgumentException("a View3D is at least 1 unit each way, not $width by $height") }
-    super.init(width, height, scale, __frostfang.spaceMake(Surface.pixels(width, scale), Surface.pixels(height, scale)))
+    val made = __frostfang.spaceMake(Surface.pixels(width, scale), Surface.pixels(height, scale), samples)
+    super.init(width, height, scale, made[0])
+    this.samples = made[1] as int
+    asked = samples
   }
+  // How many places in each pixel are asked what covers them.
+  val samples : int
+  private val asked : int
 
   static {
     // One of the size a canvas is, pixel for pixel: `old` where it is that already, and else another,
     // the old one let go of. For what is drawn anew each frame in a window that changes size.
-    fun fitting(canvas : Canvas, old : View3D?) : View3D {
-      if (old != null and old.width == canvas.width and old.height == canvas.height and old.scale == canvas.deviceScaleX) { return old }
+    fun fitting(canvas : Canvas, old : View3D?, samples : int = 1) : View3D {
+      if (old != null and old.asked == samples and old.width == canvas.width and old.height == canvas.height and old.scale == canvas.deviceScaleX) { return old }
       old?.dispose()
-      return View3D(canvas.width, canvas.height, canvas.deviceScaleX)
+      return View3D(canvas.width, canvas.height, canvas.deviceScaleX, samples)
     }
   }
 
@@ -33,7 +41,8 @@ class View3D : Surface {
   val aspect : float
     get() => deviceWidth.toFloat() / deviceHeight
 
-  // Draws it anew: filled with a colour, then what `what` draws, in that order. One at a time.
+  // Draws it anew: filled with a colour, then what `what` draws, in that order, what is nearer over what
+  // is farther off. Work may be done and buffers written in between. One at a time.
   fun draw(background : Color = Color.clear, what : (Frame3D) -> unit = {}) {
     __frostfang.spaceBegin(handle, background.red / 255.0, background.green / 255.0, background.blue / 255.0, background.alpha / 255.0)
     val frame = Frame3D()
@@ -55,6 +64,20 @@ class Frame3D {
   fun triangles(program : Program3D, corners : int, instances : int = 1) {
     if (over) { throw IllegalStateException("what was being drawn in 3D is done") }
     __frostfang.spaceDraw(program.nativeHandle, corners, instances, program.toldNumbers, program.givenBuffers())
+  }
+
+  // The same, of as many corners and instances as four uints of a buffer say, from the byte `at` on: how many
+  // corners, how many times over, and two that are nought. For what the card has worked out itself.
+  fun trianglesFrom(program : Program3D, counts : Buffer3D, at : int = 0) {
+    if (over) { throw IllegalStateException("what was being drawn in 3D is done") }
+    __frostfang.spaceDrawFrom(program.nativeHandle, counts.nativeHandle, at, program.toldNumbers, program.givenBuffers())
+  }
+
+  // Puts how near each pixel is, by all that is drawn so far, in a buffer: a float each, row by row from
+  // the top, 0 where nothing is and more the nearer (z / w, as corner() gave them).
+  fun depth(into : Buffer3D) {
+    if (over) { throw IllegalStateException("what was being drawn in 3D is done") }
+    __frostfang.spaceDepth(into.nativeHandle)
   }
 }
 
@@ -79,5 +102,26 @@ class GraphicsCard3D {
     // Why each picture is copied through memory to be shown; null where the card shares them.
     val copiedBecause : string?
       get() => __frostfang.spaceCard()[2] as string?
+
+    // Does `what`, and has the card time what it is told in it, as `name`: its milliseconds are among `times`
+    // once the card has come to them, some frames on. Not across the end of a picture, which sends all to
+    // the card: within draw(), or of work before it.
+    fun timed(name : string, what : () -> unit) {
+      val from = __frostfang.spaceClock()
+      try {
+        what()
+      } finally {
+        __frostfang.spaceClocked(name, from)
+      }
+    }
+    // How many milliseconds the card took over each, the last it is done with; "all" is a whole picture, with
+    // what was told before it. Empty where the card has no clock.
+    val times : Map<string, float>
+      get() {
+        val given = __frostfang.spaceTimes() as List<any>
+        val map : Map<string, float> = {:}
+        for (n in 0..<given.size / 2) { map[given[n * 2] as string] = given[n * 2 + 1] as float }
+        return map
+      }
   }
 }

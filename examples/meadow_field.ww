@@ -1,0 +1,611 @@
+// A meadow from the feet to the horizon, every blade of it a blade, in wind: what examples/meadow.ww walks
+// and flies in, and what is timed and tested (bench/meadow.ww, tests/frostfang_meadow.ww).
+//
+// The graphics card works all of it out anew for each picture, and the program tells it only where the
+// eye is and what time it is:
+//
+//   1. the ground is drawn, squares about the eye that are larger the farther off;
+//   2. `choose` finds the patches of grass that may be seen, small ones near and large ones far;
+//   3. `grow` grows each patch's 256 blades: where each stands, how tall, how the wind bends it, and leaves
+//      out those out of the picture or behind a rise;
+//   4. they are drawn, near ones as bent leaves and those far off as triangles, as many as `grow` counted.
+//
+// Nothing comes or goes at once. The farther off, the fewer blades there are and the wider, so that as much
+// is covered; which one goes next is settled for each blade by chance, once and for all, and it thins to
+// nothing before it goes.
+import Jade.*
+import Frostfang.*
+
+// What every program here shares: the scene, chance, the ground's height, light and haze. Places are
+// told from the eye, but for the ground's own, which are the world's.
+val common = """
+  struct Scene {
+    mat4 view;          // from the eye
+    vec4 eye;           // the world's x, y and z, and seconds
+    ivec4 cell;         // which of the finest cells the eye is in (x and z); how many blades each way in a patch; how many levels
+    vec4 within;        // where in that cell (metres), a cell's side, how high the eye is over the ground
+    vec4 lens;          // how much wide and high are made larger, what is one pixel at a metre, how near anything is seen
+    vec4 thin;          // from how far blades are widened, from how far they are fewer besides, the farthest, how high grass is
+    vec4 sun;           // toward it
+    vec4 wind;          // its way (x, z), how hard, how gusty
+    vec4 size;          // the picture's pixels, how wide a blade is, and whether what is not seen is grown as well
+    vec4 trod[16];      // where the grass was trodden: x and z from the eye, how far about, how much
+  };
+  readonly buffer Scene scene;
+
+  uint mixed(uint n) { n ^= n >> 16; n *= 0x7feb352du; n ^= n >> 15; n *= 0x846ca68bu; return n ^ (n >> 16); }
+  uint two(uint a, uint b) { return mixed(a * 0x9e3779b9u + mixed(b + 0x3c6ef372u)); }
+  float part(uint n) { return float(n >> 8) / 16777216.0; }
+
+  // Smooth, from 0 to 1, a lattice's chance numbers between.
+  float lattice(ivec2 at, uint seed) { return part(two(uint(at.x) + seed * 7919u, uint(at.y))); }
+  float smoothed(vec2 p, uint seed) {
+    vec2 f = floor(p);
+    ivec2 i = ivec2(f);
+    vec2 t = p - f;
+    t = t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+    return mix(mix(lattice(i, seed), lattice(i + ivec2(1, 0), seed), t.x), mix(lattice(i + ivec2(0, 1), seed), lattice(i + ivec2(1, 1), seed), t.x), t.y);
+  }
+  float ground(vec2 p) {
+    vec2 q = vec2(p.x * 0.8 + p.y * 0.6, p.y * 0.8 - p.x * 0.6);
+    float broad = smoothed(p / 1400.0, 1u);
+    return (broad * broad * 260.0 + smoothed(q / 420.0, 2u) * 46.0 + smoothed(p / 150.0, 3u) * 11.0 + smoothed(q / 52.0, 4u) * 2.2);
+  }
+  vec3 upOf(vec2 p, float e) {
+    return normalize(vec3(ground(p - vec2(e, 0)) - ground(p + vec2(e, 0)), 2.0 * e, ground(p - vec2(0, e)) - ground(p + vec2(0, e))));
+  }
+  // How tall the grass is, as a share of its most, and its colour: patches of other grasses and of dry ones.
+  float tallAt(vec2 p) { return 0.45 + 0.55 * smoothed(p / 31.0, 5u) * (0.55 + 0.45 * smoothed(p / 7.0, 6u)); }
+  vec3 tintAt(vec2 p) {
+    float dry = smoothed(p / 83.0, 7u) * 0.6 + smoothed(p / 17.0, 8u) * 0.4;
+    float cool = smoothed(p / 240.0, 9u);
+    vec3 green = mix(vec3(0.115, 0.205, 0.032), vec3(0.075, 0.175, 0.045), cool);
+    return mix(green, vec3(0.30, 0.265, 0.085), smoothstep(0.45, 0.85, dry) * 0.75);
+  }
+  // Gusts that run over the field: how hard, there and now.
+  float gustAt(vec2 p) {
+    vec2 q = p - scene.wind.xy * scene.eye.w * 7.0;
+    float across = dot(q, vec2(-scene.wind.y, scene.wind.x));
+    float along = dot(q, scene.wind.xy);
+    return smoothed(vec2(along / 19.0, across / 34.0), 10u) * 0.65 + smoothed(vec2(along / 6.5, across / 9.0) + 3.7, 11u) * 0.35;
+  }
+
+  vec3 skyAt(vec3 way) {
+    float up = max(way.y, 0.0);
+    vec3 blue = mix(vec3(0.46, 0.63, 0.88), vec3(0.075, 0.20, 0.56), pow(up, 0.45));
+    float sun = max(dot(way, scene.sun.xyz), 0.0);
+    return blue + vec3(1.0, 0.75, 0.45) * (0.16 * pow(sun, 6.0) + 0.35 * pow(sun, 90.0));
+  }
+  vec3 hazed(vec3 color, vec3 from) {
+    float far = length(from);
+    vec3 way = from / max(far, 0.001);
+    return mix(skyAt(normalize(vec3(way.x, 0.03, way.z))), color, exp(-far / 7500.0));
+  }
+  vec4 shown(vec3 light) {
+    vec3 c = light * 0.92;
+    c = c * (2.51 * c + 0.03) / (c * (2.43 * c + 0.59) + 0.14);
+    return vec4(pow(clamp(c, 0.0, 1.0), vec3(1.0 / 2.2)), 1.0);
+  }
+  // What the clouds leave of the sun on the field: their shadows, which go over it with the wind.
+  float sunny(vec2 p) {
+    vec2 q = p - scene.wind.xy * scene.eye.w * 9.0;
+    float f = smoothed(q / 330.0, 30u) * 0.62 + smoothed(q / 120.0, 31u) * 0.27 + smoothed(q / 47.0, 32u) * 0.11;
+    return 1.0 - 0.62 * smoothstep(0.50, 0.66, f);
+  }
+  // A chance number of the ground as large as is seen from there, no larger and no smaller: two sizes, one going over into the other.
+  float speckled(vec2 world, float far, uint seed) {
+    float s = log2(max(0.05, far * 0.0035));
+    float k = floor(s);
+    return mix(smoothed(world / exp2(k), seed), smoothed(world / exp2(k + 1.0), seed), s - k);
+  }
+  // The light the grass as a whole gives back, seen from `way` toward it; `deep` is how far down in it.
+  vec3 sward(vec3 tint, vec3 up, vec3 way, float gust, float lit) {
+    float toward = max(dot(up, scene.sun.xyz), 0.0);
+    float through = pow(max(dot(way, scene.sun.xyz), 0.0), 3.0);
+    vec3 sunlight = vec3(1.0, 0.92, 0.76) * 3.4 * lit;
+    vec3 sky = vec3(0.42, 0.55, 0.78) * 0.75;
+    return tint * (sunlight * (0.72 * toward + 0.55 * through * vec3(1.0, 1.1, 0.5)) + sky) * (0.9 + 0.35 * gust);
+  }
+"""
+
+// Of every grass there is. A blade lives in one of the finest cells; of each four cells a level up
+// keeps one, by chance, and so on, so that a patch of level n has as many cells as one of level 0
+// and is of blades the lower levels have too, the same ones. How many levels are given up at a distance
+// is a number that grows evenly with it, and a blade thins to nothing before its turn comes: nothing
+// comes or goes at once, and what is left is wider, so that as much is covered.
+val grass = common + """
+  struct Blade { vec3 at; float high; vec2 lean; float wide; uint tint; };
+
+  float given(float d) {
+    float n = min(1.0, scene.thin.x / d) * min(1.0, scene.thin.y / d);
+    return max(0.0, -log2(n) * 0.5);
+  }
+  float farOf(vec2 from) { return sqrt(dot(from, from) + scene.within.w * scene.within.w); }
+"""
+
+val chooseWork = grass + """
+  layout(local_size_x = 64) in;
+  struct Patch { ivec2 at; int level; int nothing; };
+  writeonly buffer Patch patches[];
+  buffer uint counts[];
+  const int across = 160;
+
+  // Told from the eye, the nearest a patch comes.
+  float nearestOf(ivec2 at, int level) {
+    float side = scene.within.z * float(scene.cell.z << level);
+    vec2 low = vec2((at * (scene.cell.z << level)) - scene.cell.xy) * scene.within.z - scene.within.xy;
+    vec2 off = max(max(low, -(low + side)), 0.0);
+    return farOf(off);
+  }
+  void work() {
+    int n = int(item.x);
+    int level = n / (across * across);
+    if (level >= scene.cell.w) return;
+    n -= level * across * across;
+    int wide = scene.cell.z << level;
+    ivec2 at = (scene.cell.xy >> (level + 4)) + ivec2(n % across, n / across) - across / 2;
+    float nearest = nearestOf(at, level);
+    if (nearest > scene.thin.z) return;
+    // Those of the coarsest level that loses no blade it should show.
+    if (level > 0 && given(nearest) < float(level)) return;
+    if (level < scene.cell.w - 1 && given(nearestOf(at >> 1, level + 1)) >= float(level + 1)) return;
+
+    float side = scene.within.z * float(wide);
+    vec2 low = vec2(at * wide - scene.cell.xy) * scene.within.z - scene.within.xy;
+    vec2 mid = low + side * 0.5;
+    vec2 world = scene.eye.xz;
+    float h = ground(world + mid);
+    float a = ground(world + low), b = ground(world + low + side), c = ground(world + low + vec2(side, 0)), d = ground(world + low + vec2(0, side));
+    float least = min(h, min(min(a, b), min(c, d))), most = max(h, max(max(a, b), max(c, d)));
+    float slack = (most - least) * 0.25 + 0.05;
+    vec3 middle = vec3(mid.x, (least + most) * 0.5 - scene.eye.y + 0.3, mid.y);
+    float r = length(vec2(side * 0.7072, (most - least) * 0.5 + slack + scene.thin.w)) + 0.3;
+    vec4 seen = scene.view * vec4(middle, 1);
+    if (scene.size.w == 0.0) {
+      if (seen.w < -r) return;
+      if (abs(seen.x) - seen.w > r * sqrt(scene.lens.x * scene.lens.x + 1.0)) return;
+      if (abs(seen.y) - seen.w > r * sqrt(scene.lens.y * scene.lens.y + 1.0)) return;
+    }
+    uint to = atomicAdd(counts[3], 1u);
+    if (to >= patches.length()) return;
+    patches[to] = Patch(at, level, 0);
+    atomicMax(counts[0], min(to + 1u, 65535u));
+  }
+"""
+
+val growWork = grass + """
+  layout(local_size_x = 256) in;
+  struct Patch { ivec2 at; int level; int nothing; };
+  readonly buffer Patch patches[];
+  readonly buffer float depths[];
+  writeonly buffer Blade close[];
+  writeonly buffer Blade nearby[];
+  writeonly buffer Blade away[];
+  buffer uint drawn[];
+
+  bool hidden(vec4 at) {
+    vec2 on = (at.xy / at.w * 0.5 + 0.5) * scene.size.xy;
+    ivec2 pixel = ivec2(on) - ivec2(0, 2);
+    if (pixel.x < 0 || pixel.y < 0 || pixel.x >= int(scene.size.x) || pixel.y >= int(scene.size.y)) return false;
+    return depths[pixel.y * int(scene.size.x) + pixel.x] > scene.lens.w / at.w * 1.02;
+  }
+  void work() {
+    Patch of = patches[item.x / 256u];
+    int n = int(item.x % 256u);
+    ivec2 at = of.at * 16 + ivec2(n % 16, n / 16);
+    int level = of.level;
+
+    // Down to the finest cell that is kept of these.
+    ivec2 cell = at;
+    for (int k = level; k > 0; k--) {
+      uint which = two(uint(cell.x) + uint(k) * 65537u, uint(cell.y));
+      cell = cell * 2 + ivec2(which & 1u, (which >> 1) & 1u);
+    }
+    // And how far up it is kept.
+    float until = float(level);
+    ivec2 up = at;
+    for (int k = level + 1; k < 13; k++) {
+      ivec2 over = up >> 1;
+      uint which = two(uint(over.x) + uint(k) * 65537u, uint(over.y));
+      ivec2 kept = over * 2 + ivec2(which & 1u, (which >> 1) & 1u);
+      if (kept.x == up.x && kept.y == up.y) { up = over; until += 1.0; continue; }
+      uint self = uint(up.x & 1) + 2u * uint(up.y & 1), won = (which & 3u);
+      float order = (float((self - won - 1u) & 3u) + part(mixed(which + self))) / 3.0;
+      until += -0.5 * log2(1.0 - 0.75 * min(order, 0.999));
+      break;
+    }
+
+    uint own = two(uint(cell.x), uint(cell.y) ^ 0x5bd1e995u);
+    vec2 jitter = vec2(part(own), part(mixed(own + 1u))) * 0.99 + 0.005;
+    vec2 from = (vec2(cell - scene.cell.xy) + jitter) * scene.within.z - scene.within.xy;
+    float far = farOf(from);
+    if (far > scene.thin.z) return;
+    float gone = given(far);
+    float grown = smoothstep(0.0, 0.3, until - gone);
+    if (grown <= 0.0) return;
+    // (Where it is a small part of a pixel high it goes into the ground's colour.)
+    grown *= 1.0 - smoothstep(0.75, 1.0, far / scene.thin.z);
+
+    vec2 world = scene.eye.xz + from;
+    float chance = part(mixed(own + 2u)), other = part(mixed(own + 3u));
+    // Tufts: those that stand together are of a height and lean one way.
+    vec2 tuft = world / 0.34;
+    float stands = smoothed(tuft, 14u);
+    vec2 leans = vec2(smoothed(world / 0.55, 15u), smoothed(world / 0.55, 16u)) - 0.5;
+    float tall = scene.thin.w * tallAt(world) * (0.42 + 0.42 * chance + 0.42 * stands);
+    bool seeds = part(mixed(own + 6u)) < 0.025 && chance > 0.4;
+    if (seeds) tall *= 1.3;
+    vec3 root = vec3(from.x, ground(world) - scene.eye.y, from.y);
+
+    vec4 foot = scene.view * vec4(root, 1);
+    vec4 tip = scene.view * vec4(root + vec3(0, tall, 0), 1);
+    float r = tall * 1.2;
+    if (scene.size.w == 0.0) {
+    if (tip.w < -r) return;
+    if (abs(tip.x) - max(tip.w, 0.0) > r * sqrt(scene.lens.x * scene.lens.x + 1.0)) return;
+    if (tip.y - tip.w > r * scene.lens.y && foot.y - foot.w > r * scene.lens.y && tip.w > r) return;
+    if (tip.y + tip.w < -r * scene.lens.y && foot.y + foot.w < -r * scene.lens.y) return;
+    }
+
+    // As wide as makes up for those given up, and never much thinner than a pixel.
+    float wide = scene.size.z * (0.65 + 0.7 * other) * (seeds ? 0.6 : 1.0) * max(1.0, far / scene.thin.x) * grown;
+    float gust = gustAt(world);
+    float turn = part(mixed(own + 4u)) * 6.2831853;
+    float sway = sin(scene.eye.w * (2.1 + 1.6 * chance) + turn + dot(world, vec2(0.7, 0.4)));
+    vec2 lean = vec2(cos(turn), sin(turn)) * (0.12 + 0.36 * other * other) + leans * 0.9;
+    lean += scene.wind.xy * scene.wind.z * (0.12 + 1.15 * gust * gust * scene.wind.w + 0.10 * sway * (0.3 + gust));
+    float shade = part(mixed(own + 5u));
+    // (One that stands for many is nearer to what they all are: as the mean of so many is.)
+    float itself = exp2(-gone);
+    // Trodden: pressed down and away from where the foot was.
+    if (far < 40.0) {
+      for (int k = 0; k < 16; k++) {
+        vec4 foot = scene.trod[k];
+        if (foot.w <= 0.0) continue;
+        vec2 off = from - foot.xy;
+        float near = 1.0 - smoothstep(foot.z * 0.35, foot.z, length(off));
+        lean += (normalize(off + vec2(0.001, 0)) * 1.3 + scene.wind.xy * 0.2) * near * foot.w;
+      }
+    }
+    // Behind a rise of the ground, which is drawn already: its tip, and where it would be upright.
+    if (scene.size.w == 0.0 && tip.w > 2.0) {
+      vec4 bent = scene.view * vec4(root + vec3(lean.x, 1.0, lean.y) * tall, 1);
+      if (hidden(tip) && hidden(bent)) return;
+    }
+    vec3 tint = tintAt(world) * mix(1.0, 0.72 + 0.56 * shade, itself) * mix(vec3(1), vec3(1.25, 1.02, 0.75), mix(0.3, part(mixed(own + 7u)) * 0.6, itself)) * mix(1.0, 0.82 + 0.36 * stands, itself);
+    if (seeds) tint = mix(tint, vec3(0.34, 0.27, 0.13), 0.75 * itself);
+    tint = min(tint, vec3(1));
+    Blade b = Blade(root, tall, lean * tall, wide, packUnorm4x8(vec4(sqrt(tint), gust)));
+    if (far < 7.0) {
+      uint to = atomicAdd(drawn[5], 1u);
+      if (to < close.length()) { close[to] = b; atomicAdd(drawn[0], 33u); }
+    } else if (far < 26.0) {
+      uint to = atomicAdd(drawn[11], 1u);
+      if (to < nearby.length()) { nearby[to] = b; atomicAdd(drawn[6], 15u); }
+    } else {
+      uint to = atomicAdd(drawn[17], 1u);
+      if (to < away.length()) { away[to] = b; atomicAdd(drawn[12], 3u); }
+    }
+  }
+"""
+
+// A blade's corners: how far up, and which side. It bends over as it leans, its length kept. Three ways to draw one: the
+// closest with six parts up it, those farther with three, and a triangle; each as it is given over to the next has the next's shape.
+val closest = 0
+val nearer = 1
+val farther = 2
+fun bladeLook(corners : string, count : int, which : int) : string {
+  val away = which == farther
+  val over = away ? "flat varying" : "varying"
+  return grass + """
+  readonly buffer Blade blades[];
+  $over vec3 place;
+  $over vec3 face;
+  flat varying vec3 tint;
+  flat varying vec4 felt;       // how gusty, how sunny, how far, and how much itself: less as it stands for more
+  varying float upward;
+  $corners
+  vec3 bentAt(vec3 tip, float high, float t) { return vec3(tip.x * t * t, high * t - (high - tip.y) * t * t, tip.z * t * t); }
+  float wideAt(float t) { return t < 0.4 ? 1.0 - 0.1 * t : t < 0.75 ? mix(0.96, 0.74, (t - 0.4) / 0.35) : mix(0.74, 0.0, (t - 0.75) * 4.0); }
+  vec4 corner() {
+    Blade b = blades[vertex / $count];
+    vec2 c = shape[vertex % $count];
+    float t = c.x;
+    vec4 of = unpackUnorm4x8(b.tint);
+    float far = length(b.at);
+    float even = ${away ? "1.0" : which == nearer ? "smoothstep(14.0, 25.0, far)" : "0.0"};
+    float over = length(b.lean) / b.high;
+    float drop = over * over / (1.0 + over * over) * 0.6;
+    vec3 tip = vec3(b.lean.x, b.high * (1.0 - drop), b.lean.y) / sqrt(1.0 + 0.35 * over * over);
+    vec3 bent = bentAt(tip, b.high, t);
+    float broad = wideAt(t);
+    ${which == closest ? """
+    // (Toward the three straight parts of those farther off.)
+    float from = t < 0.4 ? 0.0 : t < 0.75 ? 0.4 : 0.75, to = t < 0.4 ? 0.4 : t < 0.75 ? 0.75 : 1.0;
+    float straight = smoothstep(4.0, 6.8, far);
+    bent = mix(bent, mix(bentAt(tip, b.high, from), bentAt(tip, b.high, to), (t - from) / (to - from)), straight);
+    // Pointed as a leaf is, and not as a triangle.
+    float leaf = t > 0.75 ? 0.74 * sqrt(max(1.0 - (t - 0.75) * 4.0, 0.0)) : broad;
+    broad = mix(leaf, broad, straight);
+    """ : ""}
+    vec3 p = mix(bent, tip * t, even);
+    vec3 grows = normalize(mix(vec3(tip.x * 2.0 * t, b.high - (b.high - tip.y) * 2.0 * t, tip.z * 2.0 * t), tip, even));
+    // Its flat side, turned some way toward the eye so that none is seen on its edge.
+    vec2 way = normalize(vec2(b.lean.y, -b.lean.x) + vec2(0.0001, 0));
+    vec3 toEye = normalize(b.at);
+    vec2 across = normalize(vec2(-toEye.z, toEye.x));
+    float turned = dot(way, across) < 0.0 ? -1.0 : 1.0;
+    vec3 side = vec3(normalize(mix(way * turned, across, mix(0.45, 0.8, even))), 0).xzy;
+    float halved = b.wide * 0.5 * mix(broad, (1.0 - t) * 1.35, even);
+    vec3 flatly = normalize(cross(side, grows));
+    face = flatly * (flatly.y < 0.0 ? -1.0 : 1.0) + side * c.y * 0.6 * (1.0 - even);
+    vec3 at = b.at + p + side * c.y * halved;
+    place = ${away ? "b.at + tip * 0.5" : "at"};
+    tint = of.rgb * of.rgb;
+    felt = vec4(of.a, sunny(scene.eye.xz + b.at.xz), far, exp2(-given(farOf(b.at.xz))));
+    upward = t;
+    return scene.view * vec4(at, 1);
+  }
+  vec4 shade() {
+    vec3 way = normalize(place);
+    // (Kept to the blade: where a pixel's middle is beside it, what is handed on is gone past its ends.)
+    float t = clamp(upward, 0.0, 1.0);
+    // Darker down in the grass, light through the blade against the sun; and with distance as the ground is
+    // lit there, the grass as a whole.
+    float deep = mix(0.16, 1.0, smoothstep(0.0, 0.8, t));
+    vec3 n = normalize(face);
+    float sun = max(dot(vec3(0, 1, 0), scene.sun.xyz), 0.0);
+    float toward = abs(dot(n, scene.sun.xyz)) * 0.6 + sun * 0.4;
+    float through = pow(max(dot(way, scene.sun.xyz), 0.0), 3.0);
+    vec3 halfway = normalize(scene.sun.xyz - way);
+    float gloss = pow(abs(dot(n, halfway)), 30.0) * 0.12 * t * felt.w;
+    vec3 sunlight = vec3(1.0, 0.92, 0.76) * 3.4 * felt.y;
+    vec3 sky = vec3(0.42, 0.55, 0.78) * 0.75;
+    vec3 near = tint * (sunlight * (0.85 * toward + 0.75 * through * t * vec3(1.0, 1.1, 0.5)) + sky) * deep * (0.9 + 0.35 * felt.x) + sunlight * gloss * deep;
+    vec3 whole = sward(tint, vec3(0, 1, 0), way, felt.x, felt.y) * mix(1.0 - 0.3 * felt.w, 1.0 + 0.15 * felt.w, t);
+    return shown(hazed(mix(near, whole, smoothstep(30.0, 220.0, felt.z)), place));
+  }
+"""
+}
+fun stripOf(ups : List<float>) : string {
+  val out : List<string> = []
+  for (n in 0..<ups.size - 2) {
+    val (a, b) = Pair(ups[n], ups[n + 1])
+    out.addAll(["vec2($a, -1)", "vec2($a, 1)", "vec2($b, -1)", "vec2($b, -1)", "vec2($a, 1)", "vec2($b, 1)"])
+  }
+  out.addAll(["vec2(${ups[ups.size - 2]}, -1)", "vec2(${ups[ups.size - 2]}, 1)", "vec2(1.0, 0)"])
+  return "const vec2 shape[${out.size}] = vec2[${out.size}](${out.join(", ")});"
+}
+
+// The ground: squares about the eye, each level's twice as large as the last's, the outer of each drawn toward the
+// next's so that they meet.
+val levels = 10
+val squares = 128
+val landLook = common + """
+  varying vec3 place;
+  vec4 corner() {
+    int each = $squares * $squares;
+    int level = instance / each;
+    int n = instance % each;
+    float cell = 0.5 * float(1 << level);
+    vec2 middle = 2.0 * floor(scene.eye.xz / (2.0 * cell) + 0.5);
+    ivec2 square = ivec2(n % $squares, n / $squares) - $squares / 2;
+    ivec2 c = square + ivec2(vertex == 1 || vertex == 2 || vertex == 4 ? 1 : 0, vertex == 2 || vertex == 4 || vertex == 5 ? 1 : 0);
+    vec2 at = middle + vec2(c);
+    if (level > 0) {
+      // What the level below covers is its own.
+      vec2 inner = 2.0 * floor(scene.eye.xz / cell + 0.5) * 0.5;
+      vec2 mid = middle + vec2(square) + 0.5;
+      vec2 off = abs(mid - inner);
+      if (max(off.x, off.y) < float($squares / 4)) return vec4(0, 0, 0, -1);
+    }
+    vec2 off = abs(at - scene.eye.xz / cell);
+    float drawnOver = clamp((max(off.x, off.y) - float($squares) * 0.34) / (float($squares) * 0.12), 0.0, 1.0);
+    vec2 odd = at - 2.0 * floor(at * 0.5);
+    at -= odd * drawnOver;
+    vec2 world = at * cell;
+    place = vec3(world.x - scene.eye.x, ground(world) - scene.eye.y, world.y - scene.eye.z);
+    return scene.view * vec4(place, 1);
+  }
+  vec4 shade() {
+    float far = length(place);
+    vec3 way = place / far;
+    vec2 world = scene.eye.xz + place.xz;
+    vec3 up = upOf(world, clamp(far * 0.004, 0.4, 12.0));
+    vec3 tint = tintAt(world);
+    float gust = gustAt(world);
+    // Seen from above, near, it is what is between the blades: dead stems, earth, dark. Farther off, the grass.
+    vec3 between = mix(vec3(0.085, 0.068, 0.036), tint * 0.8, 0.45) * (0.65 + 0.7 * smoothed(world * 23.0, 12u));
+    float lit = sunny(world);
+    vec3 low = between * (vec3(1.0, 0.92, 0.76) * 0.75 * lit * max(dot(up, scene.sun.xyz), 0.0) + vec3(0.42, 0.55, 0.78) * 0.32);
+    float speck = 0.88 + 0.24 * speckled(world, far, 13u);
+    vec3 whole = sward(tint, up, way, gust, lit) * speck;
+    return shown(hazed(mix(low, whole, smoothstep(18.0, 160.0, far)), place));
+  }
+"""
+
+val skyLook = common + """
+  varying vec2 on;
+  vec4 corner() { on = vec2(vertex == 1 ? 3 : -1, vertex == 2 ? 3 : -1); return vec4(on, 0, 1); }
+  vec4 shade() {
+    vec3 right = vec3(scene.view[0].x, scene.view[1].x, scene.view[2].x) / scene.lens.x;
+    vec3 down = vec3(scene.view[0].y, scene.view[1].y, scene.view[2].y) / scene.lens.y;
+    vec3 ahead = vec3(scene.view[0].w, scene.view[1].w, scene.view[2].w);
+    vec3 way = normalize(ahead + right * on.x / scene.lens.x + down * on.y / scene.lens.y);
+    vec3 c = skyAt(way);
+    if (way.y > 0.01) {
+      vec2 p = way.xz / (way.y + 0.12) * 2.2 + scene.wind.xy * scene.eye.w * 0.004;
+      float f = smoothed(p, 20u) * 0.5 + smoothed(p * 2.1 + 5.0, 21u) * 0.26 + smoothed(p * 4.3, 22u) * 0.14 + smoothed(p * 8.9, 23u) * 0.10;
+      float cloud = smoothstep(0.52, 0.78, f) * smoothstep(0.01, 0.16, way.y);
+      float lit = 0.75 + 0.5 * pow(max(dot(way, scene.sun.xyz), 0.0), 4.0) - 0.35 * smoothstep(0.66, 0.95, f);
+      c = mix(c, vec3(1.0, 0.98, 0.95) * lit, cloud * 0.85);
+    }
+    c += vec3(9.0, 7.6, 5.2) * smoothstep(0.99996, 0.99999, dot(way, scene.sun.xyz));
+    return shown(c);
+  }
+"""
+
+// ---- The field, for the program ----
+
+val finest = 0.04            // metres: the side of a cell, a blade in each: 625 to a square metre
+val tallest = 0.62
+val broadest = 0.0066
+val patchesMost = 65535
+val closeMost = 160000
+val nearMost = 700000
+val awayMost = 3000000
+
+// `ground()` as the card has it, for what walks on it.
+private fun times32(a : int, b : int) : int => (a * (b & 0xFFFF) + (((a * (b >> 16)) & 0xFFFF) << 16)) & 0xFFFFFFFF
+private fun mixed(m : int) : int {
+  var n = m
+  n = times32(n ^ (n >> 16), 0x7feb352d)
+  n = times32(n ^ (n >> 15), 0x846ca68b)
+  return n ^ (n >> 16)
+}
+private fun lattice(x : int, z : int, seed : int) : float {
+  val a = (x + seed * 7919) & 0xFFFFFFFF
+  val n = mixed((times32(a, 0x9e3779b9) + mixed(((z & 0xFFFFFFFF) + 0x3c6ef372) & 0xFFFFFFFF)) & 0xFFFFFFFF)
+  return (n >> 8) / 16777216.0
+}
+private fun smoothed(x : float, z : float, seed : int) : float {
+  val (fx, fz) = Pair(Math.floor(x), Math.floor(z))
+  val (i, j) = Pair(fx.toInt(), fz.toInt())
+  fun eased(t : float) : float => t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+  val (s, t) = Pair(eased(x - fx), eased(z - fz))
+  val a = lattice(i, j, seed) * (1 - s) + lattice(i + 1, j, seed) * s
+  val b = lattice(i, j + 1, seed) * (1 - s) + lattice(i + 1, j + 1, seed) * s
+  return a * (1 - t) + b * t
+}
+fun groundAt(x : float, z : float) : float {
+  val (p, q) = Pair(x * 0.8 + z * 0.6, z * 0.8 - x * 0.6)
+  val broad = smoothed(x / 1400, z / 1400, 1)
+  return broad * broad * 260 + smoothed(p / 420, q / 420, 2) * 46 + smoothed(x / 150, z / 150, 3) * 11 + smoothed(p / 52, q / 52, 4) * 2.2
+}
+
+class Meadow {
+  // Where it is seen from, in metres: `y` is up, and groundAt(x, z) is where the ground is.
+  val camera = Camera3D(0, 0, 0)
+  // Which way the wind goes, how hard (0 is still, 1 a gale), and toward the sun.
+  var windWay = [0.8, 0.6]
+  var wind = 0.55
+  var sun = [-0.55, 0.52, -0.65]
+  // How far off there are blades. The ground beyond has their colour.
+  var farthest = 2600.0
+  // Whether what is out of the picture, or behind a rise, is left out: the picture is the same either way.
+  var culled = true
+
+  private val scene : Buffer3D
+  private val patches = Buffer3D(patchesMost * 16)
+  private val counts = Buffer3D(16)
+  private val drawn = Buffer3D(72)
+  // The blades of the last picture, 32 bytes each: those near, those farther and those far off.
+  val close = Buffer3D(closeMost * 32)
+  val nearby = Buffer3D(nearMost * 32)
+  val away = Buffer3D(awayMost * 32)
+  private var depths : Buffer3D? = null
+  private val choose = Compute3D(chooseWork)
+  private val grow = Compute3D(growWork)
+  private val closeLook = Program3D(bladeLook(stripOf([0.0, 0.2, 0.4, 0.575, 0.75, 0.9, 1.0]), 33, closest))
+  private val nearLook = Program3D(bladeLook(stripOf([0.0, 0.4, 0.75, 1.0]), 15, nearer))
+  private val awayLook = Program3D(bladeLook(stripOf([0.0, 1.0]), 3, farther))
+  private val land = Program3D(landLook)
+  private val sky = Program3D(skyLook)
+  private val told : Bytes
+  // Where feet were, from when until when.
+  private class Foot(val x : float, val z : float, val about : float, val from : float, val until : float)
+  private val feet : List<Foot> = []
+
+  fun init() {
+    told = Bytes(choose.bytesOf("scene"))
+    scene = Buffer3D(told.size)
+    for (p in [choose, grow, closeLook, nearLook, awayLook, land, sky] as List<CardProgram>) { p["scene"] = scene }
+    choose["patches"] = patches
+    choose["counts"] = counts
+    grow["patches"] = patches
+    grow["close"] = close
+    grow["nearby"] = nearby
+    grow["away"] = away
+    grow["drawn"] = drawn
+    closeLook["blades"] = close
+    nearLook["blades"] = nearby
+    awayLook["blades"] = away
+  }
+
+  // A foot set down at a place, in the seconds draw() is told: the grass about it is pressed down, and rises again.
+  fun tread(x : float, z : float, time : float, about : float = 0.45) {
+    // The last one goes along with the feet until it is some way from the one before.
+    var from = time
+    if (feet.size > 1) {
+      val (last, before) = Pair(feet[feet.size - 1], feet[feet.size - 2])
+      if (Math.abs(last.x - before.x) + Math.abs(last.z - before.z) < about * 0.7) {
+        from = last.from
+        feet.removeLast()
+      }
+    }
+    feet.add(Foot(x, z, about, from, time))
+    if (feet.size > 16) { feet.removeAt(0) }
+  }
+
+  private fun put(name : string, values : view List<float>) {
+    val at = choose.offsetOf("scene", name)
+    for (n in 0..<values.size) { told.putFloat32(at + n * 4, values[n]) }
+  }
+  fun draw(v : View3D, time : float) {
+    val (w, h) = Pair(v.deviceWidth, v.deviceHeight)
+    if (depths == null or depths!!.size != w * h * 4) {
+      depths?.dispose()
+      depths = Buffer3D(w * h * 4)
+      grow["depths"] = depths!!
+    }
+    val high = 1.0 / Math.tan(camera.fieldOfView / 2)
+    val pixel = 2.0 / high / h
+    val (cx, cz) = Pair(Math.floor(camera.x / finest), Math.floor(camera.z / finest))
+    put("view", camera.matrix(v.aspect, fromEye = true))
+    put("eye", [camera.x, camera.y, camera.z, time])
+    val at = choose.offsetOf("scene", "cell")
+    told.putInt32(at, cx.toInt())
+    told.putInt32(at + 4, cz.toInt())
+    told.putInt32(at + 8, 16)
+    told.putInt32(at + 12, 9)
+    val over = Math.max(0.0, camera.y - groundAt(camera.x, camera.z))
+    put("within", [camera.x - cx * finest, camera.z - cz * finest, finest, over])
+    put("lens", [high / v.aspect, high, pixel, camera.near])
+    // Past `all` there are fewer than being wider makes up for. From low down they stand before one another there, and it is not
+    // seen; from higher up one looks between them, so it begins farther off. (The more pixels, the more blades: `away` has room.)
+    val widened = Math.max(2.0, broadest / pixel / 0.85)
+    val all = Math.min(45.0 + Math.min(55.0, over * 1.2), 725.0 / widened)
+    put("thin", [widened, all, farthest, tallest])
+    val long = Math.sqrt(sun[0] * sun[0] + sun[1] * sun[1] + sun[2] * sun[2])
+    put("sun", [sun[0] / long, sun[1] / long, sun[2] / long, 0.0])
+    val way = Math.max(0.000001, Math.sqrt(windWay[0] * windWay[0] + windWay[1] * windWay[1]))
+    put("wind", [windWay[0] / way, windWay[1] / way, wind, 1.0])
+    put("size", [w.toFloat(), h.toFloat(), broadest, culled ? 0.0 : 1.0])
+    for (n in 0..<16) {
+      val f = n < feet.size ? feet[n] : null
+      val much = f == null ? 0.0 : Math.min(1.0, Math.max(0.0, time - f!!.from) * 6) * Math.exp(-Math.max(0.0, time - f!!.until) / 2.5)
+      told.putFloat32(choose.offsetOf("scene", "trod") + n * 16, f == null ? 0.0 : f!!.x - camera.x)
+      told.putFloat32(choose.offsetOf("scene", "trod") + n * 16 + 4, f == null ? 0.0 : f!!.z - camera.z)
+      told.putFloat32(choose.offsetOf("scene", "trod") + n * 16 + 8, f == null ? 1.0 : f!!.about)
+      told.putFloat32(choose.offsetOf("scene", "trod") + n * 16 + 12, much < 0.004 ? 0.0 : much)
+    }
+    scene.write(0, told)
+    counts.write(0, Bytes(16).putInt32(4, 1).putInt32(8, 1))
+    drawn.write(0, Bytes(72).putInt32(4, 1).putInt32(28, 1).putInt32(52, 1))
+    v.draw(Color.black) { frame ->
+      GraphicsCard3D.timed("ground") { frame.triangles(land, 6, instances = levels * squares * squares) }
+      GraphicsCard3D.timed("depth") { frame.depth(depths!!) }
+      GraphicsCard3D.timed("patches") { choose.run((9 * 160 * 160 + 63) / 64) }
+      GraphicsCard3D.timed("blades") { grow.runFrom(counts) }
+      GraphicsCard3D.timed("close") { frame.trianglesFrom(closeLook, drawn) }
+      GraphicsCard3D.timed("near") { frame.trianglesFrom(nearLook, drawn, 24) }
+      GraphicsCard3D.timed("away") { frame.trianglesFrom(awayLook, drawn, 48) }
+      GraphicsCard3D.timed("sky") { frame.triangles(sky, 3) }
+    }
+  }
+  // How many blades the last picture has: near, farther and far off. Waits for the card.
+  fun grown() : List<int> {
+    val d = drawn.read()
+    return [d.uint32(20), d.uint32(44), d.uint32(68)]
+  }
+}

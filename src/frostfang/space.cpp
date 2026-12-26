@@ -96,6 +96,7 @@ struct GlSharing {
 const uint32_t kFramesAhead = 2;     // frames told to the card before the first of them is waited for
 const uint32_t kPushBytes = 128;     // what a program is told with each drawing; every card takes this many
 const VkFlags kStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;  // what is told things: all
+const uint32_t kStamps = 128;       // how many times a turn the card's clock is read
 const uint64_t kLongest = 10'000'000'000;  // nanoseconds: a card that has not finished in this time will not
 
 // A buffer on the card, or in memory that both the card and the program reach (`mapped`).
@@ -104,6 +105,12 @@ struct Memory {
     VkDeviceMemory memory = nullptr;
     uint8_t* mapped = nullptr;
     uint64_t size = 0;
+};
+
+// Something timed by the card's clock: which two times it was read.
+struct Stretch {
+    std::string name;
+    uint32_t from, to;
 };
 
 // What belongs to one of the frames told to the card at once, and is free again once it is done.
@@ -115,6 +122,10 @@ struct Turn {
     uint64_t uploaded = 0;               // how much of that block is taken
     std::vector<VkPipeline> pipelines;   // let go of while the card may still be at them
     std::vector<Memory> buffers;
+    VkQueryPool stamps = nullptr;        // the card's clock, read when it comes to them
+    std::vector<Stretch> timed;
+    uint32_t stamped = 0;
+    bool pictured = false;               // a picture is drawn in it: how long all of it takes is told
 };
 
 // How a program is told things: so many buffers, and its numbers.
@@ -139,6 +150,7 @@ struct Card {
     std::array<VkFence, kFramesAhead> done{};
     std::array<Turn, kFramesAhead> turns;
     uint32_t turn = 0;
+    uint64_t turned = 0;        // how many turns there have been
     bool open = false;          // things are being told to the card, in commands[turn]
     // Everything the card does before a `gap` is done, and seen, before what comes after it. A buffer
     // knows after which gap it was last written and read, and so whether another is needed first.
@@ -147,6 +159,8 @@ struct Card {
     uint64_t taken = 0;
     bool written = false;       // a buffer was, since the last
     Memory back;                // what is read from the card comes here
+    std::map<std::string, double> times;  // milliseconds each stretch took, of the last that are done
+    bool clock = false;         // the card has one
     std::string name;
     uint32_t version = 0;
     bool sharing = false;
@@ -154,7 +168,10 @@ struct Card {
 };
 
 struct Program3D {
-    VkPipeline pipeline = nullptr;
+    VkPipeline pipeline = nullptr;       // what works; one that draws has one for each kind of picture
+    std::map<uint32_t, VkPipeline> drawing;  // by how many samples to the pixel
+    std::vector<uint8_t> vertex, fragment;
+    bool hides = true;       // what is farther off and drawn after it
     bool works = false;      // a Compute3D, no Program3D
     uint32_t told = 0;       // bytes of numbers
     std::vector<bool> buffers;  // whether it writes in each
@@ -164,12 +181,23 @@ struct Buffer3D {
     uint64_t writtenAt = 0, readAt = 0;  // after which gap (Card::gaps)
 };
 
+// An image the card draws on, that nothing else sees.
+struct Layer {
+    VkImage image = nullptr;
+    VkDeviceMemory memory = nullptr;
+    VkImageView view = nullptr;
+};
+
 // One picture drawn in 3D: what its Surface keeps (Surface::keeps).
 struct Space {
     int width = 0, height = 0;
     VkImage image = nullptr;
     VkDeviceMemory memory = nullptr;
     VkImageView view = nullptr;
+    // How near each pixel is: 1 at the eye, 0 where nothing is. With more than one sample to the pixel,
+    // both are drawn on layers of so many, and brought together in `image` and `depth`.
+    uint32_t samples = 1;
+    Layer depth, manyColors, manyDepths;
     // Shared with OpenGL.
     bool shared = false;
     VkSemaphore drawn = nullptr, read = nullptr;
@@ -200,6 +228,7 @@ struct State {
     std::map<int64_t, Buffer3D> buffers;
     int64_t next = 1;
     std::shared_ptr<Space> drawing;  // between spaceBegin and spaceEnd
+    bool on = false;                 // the card is being told to draw on it now: not while it works in between
     int drawingSurface = 0;
 };
 
@@ -233,6 +262,11 @@ Space::~Space() {
 #endif
     if (drawn != nullptr) c.vk.DestroySemaphore(c.device, drawn, nullptr);
     if (read != nullptr) c.vk.DestroySemaphore(c.device, read, nullptr);
+    for (const Layer& l : {depth, manyColors, manyDepths}) {
+        if (l.view != nullptr) c.vk.DestroyImageView(c.device, l.view, nullptr);
+        if (l.image != nullptr) c.vk.DestroyImage(c.device, l.image, nullptr);
+        if (l.memory != nullptr) c.vk.FreeMemory(c.device, l.memory, nullptr);
+    }
     if (view != nullptr) c.vk.DestroyImageView(c.device, view, nullptr);
     if (image != nullptr) c.vk.DestroyImage(c.device, image, nullptr);
     if (memory != nullptr) c.vk.FreeMemory(c.device, memory, nullptr);
@@ -492,6 +526,14 @@ bool start(Card& c, const JadesCard& jades, std::string& error) {
         const VkCommandBufferAllocateInfo buffers{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, c.pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, kFramesAhead};
         r = vk.AllocateCommandBuffers(c.device, &buffers, c.commands.data());
     }
+    vk.GetPhysicalDeviceQueueFamilyProperties(c.physical, &count, nullptr);
+    std::vector<VkQueueFamilyProperties> families(count);
+    vk.GetPhysicalDeviceQueueFamilyProperties(c.physical, &count, families.data());
+    c.clock = families[c.family].timestampValidBits == 64 && c.limits.timestampPeriod > 0;
+    for (Turn& t : c.turns) {
+        const VkQueryPoolCreateInfo stamps{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, kStamps, 0};
+        if (r == VK_SUCCESS && c.clock) r = vk.CreateQueryPool(c.device, &stamps, nullptr, &t.stamps);
+    }
     for (VkFence& fence : c.done) {
         const VkFlagsCreateInfo made{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, VK_FENCE_CREATE_SIGNALED_BIT};
         if (r == VK_SUCCESS) r = vk.CreateFence(c.device, &made, nullptr, &fence);
@@ -509,7 +551,8 @@ void letGo(State& s, int64_t id) {
     // Told of last in what is being told now, or else in what was told last.
     Turn& last = c.turns[c.open ? c.turn : (c.turn + kFramesAhead - 1) % kFramesAhead];
     if (auto found = s.programs.find(id); found != s.programs.end()) {
-        last.pipelines.push_back(found->second.pipeline);
+        if (found->second.pipeline != nullptr) last.pipelines.push_back(found->second.pipeline);
+        for (const auto& [samples, pipeline] : found->second.drawing) last.pipelines.push_back(pipeline);
         s.programs.erase(found);
     } else if (auto buffer = s.buffers.find(id); buffer != s.buffers.end()) {
         last.buffers.push_back(buffer->second.memory);
@@ -653,6 +696,46 @@ bool makeImage(Card& c, Space& s, bool shared, std::string& error) {
     return true;
 }
 
+// A layer of so many samples to the pixel, for colours or for how near each is.
+VkResult makeLayer(Card& c, const Space& s, uint32_t samples, bool depth, Layer& made) {
+    VkImageCreateInfo image{};
+    image.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    image.imageType = VK_IMAGE_TYPE_2D;
+    image.format = depth ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
+    image.extent = {static_cast<uint32_t>(s.width), static_cast<uint32_t>(s.height), 1};
+    image.mipLevels = image.arrayLayers = 1;
+    image.samples = samples;
+    image.tiling = VK_IMAGE_TILING_OPTIMAL;
+    image.usage = depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | (samples == 1 ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0) : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    VkResult r = c.vk.CreateImage(c.device, &image, nullptr, &made.image);
+    if (r != VK_SUCCESS) return r;
+    VkMemoryRequirements needs{};
+    c.vk.GetImageMemoryRequirements(c.device, made.image, &needs);
+    int kind = memoryKind(c, needs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (kind < 0) kind = memoryKind(c, needs.memoryTypeBits, 0);
+    const VkMemoryAllocateInfo memory{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, needs.size, static_cast<uint32_t>(std::max(kind, 0))};
+    r = c.vk.AllocateMemory(c.device, &memory, nullptr, &made.memory);
+    if (r == VK_SUCCESS) r = c.vk.BindImageMemory(c.device, made.image, made.memory, 0);
+    VkImageViewCreateInfo view{};
+    view.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    view.image = made.image;
+    view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    view.format = image.format;
+    view.subresourceRange = {depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (r == VK_SUCCESS) r = c.vk.CreateImageView(c.device, &view, nullptr, &made.view);
+    return r;
+}
+
+// The layers a picture is drawn on beside its own. (What is made of them when one cannot be goes with the Space.)
+bool makeLayers(Card& c, Space& s, std::string& error) {
+    step("how near each pixel is, and " + std::to_string(s.samples) + " samples to the pixel");
+    VkResult r = makeLayer(c, s, 1, true, s.depth);
+    if (r == VK_SUCCESS && s.samples > 1) r = makeLayer(c, s, s.samples, false, s.manyColors);
+    if (r == VK_SUCCESS && s.samples > 1) r = makeLayer(c, s, s.samples, true, s.manyDepths);
+    if (r != VK_SUCCESS) error = said("making a picture", r);
+    return r == VK_SUCCESS;
+}
+
 bool makeSemaphore(Card& c, [[maybe_unused]] Space& s, VkSemaphore& made, GLuint& glMade, std::string& error) {
     const VkExportSemaphoreCreateInfo exported{VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO, nullptr, kSharedHandle};
     const VkFlagsCreateInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &exported, 0};
@@ -709,16 +792,17 @@ bool makeBuffer(Card& c, Space& s, std::string& error) {
 
 // A picture drawn on by Vulkan, as one of the renderer's surfaces: its number, 0 with `error` if it
 // cannot be made.
-int makeSpace(Card& c, Renderer& r, int width, int height, std::string& error) {
+int makeSpace(Card& c, Renderer& r, int width, int height, uint32_t samples, std::string& error) {
     int surface = 0;
     std::shared_ptr<Space> made;
     if (c.sharing) {
         made = std::make_shared<Space>();
         made->width = width;
         made->height = height;
+        made->samples = samples;
         made->shared = true;
         std::string why;
-        if (makeImage(c, *made, true, why) && makeSemaphore(c, *made, made->drawn, made->glDrawn, why) && makeSemaphore(c, *made, made->read, made->glRead, why)) {
+        if (makeImage(c, *made, true, why) && makeLayers(c, *made, why) && makeSemaphore(c, *made, made->drawn, made->glDrawn, why) && makeSemaphore(c, *made, made->read, made->glRead, why)) {
             const GLuint texture = made->texture;
             step("a surface of the texture");
             surface = r.adoptSurface(texture, width, height, made);
@@ -735,7 +819,8 @@ int makeSpace(Card& c, Renderer& r, int width, int height, std::string& error) {
         made = std::make_shared<Space>();
         made->width = width;
         made->height = height;
-        if (!makeImage(c, *made, false, error) || !makeBuffer(c, *made, error)) return 0;
+        made->samples = samples;
+        if (!makeImage(c, *made, false, error) || !makeLayers(c, *made, error) || !makeBuffer(c, *made, error)) return 0;
         surface = r.createSurface(width, height);
         if (surface == 0) {
             error = "the graphics card cannot hold a picture of " + std::to_string(width) + " by " + std::to_string(height);
@@ -769,6 +854,13 @@ void destroy(Card& c, const Memory& m) {
     if (m.memory != nullptr) c.vk.FreeMemory(c.device, m.memory, nullptr);
 }
 
+// The card reads its clock once it has done what it was told so far: which time of the turn's this is.
+uint32_t stamp(Card& c) {
+    Turn& t = c.turns[c.turn];
+    c.vk.CmdWriteTimestamp(c.commands[c.turn], VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, t.stamps, t.stamped);
+    return t.stamped++;
+}
+
 // Begins telling the card things, if it is not being told already: the turn's from before is waited
 // for, and what belonged to it is free.
 VkResult open(Card& c) {
@@ -784,10 +876,26 @@ VkResult open(Card& c) {
     for (VkDescriptorPool p : t.pools) c.vk.ResetDescriptorPool(c.device, p, 0);
     t.pool = t.upload = 0;
     t.uploaded = 0;
+    if (t.stamped > 0) {
+        std::array<uint64_t, kStamps> at{};
+        if (c.vk.GetQueryPoolResults(c.device, t.stamps, 0, t.stamped, t.stamped * sizeof(uint64_t), at.data(), sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+            std::map<std::string, double> sums;  // (one done more than once in a turn: all of it)
+            for (const Stretch& one : t.timed) sums[one.name] += static_cast<double>(at[one.to] - at[one.from]) * static_cast<double>(c.limits.timestampPeriod) / 1e6;
+            for (const auto& [name, ms] : sums) c.times[name] = ms;
+        }
+    }
+    t.timed.clear();
+    t.stamped = 0;
+    t.pictured = false;
     const VkCommandBufferBeginInfo info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
     r = c.vk.BeginCommandBuffer(c.commands[c.turn], &info);
     c.open = r == VK_SUCCESS;
     c.told = c.taken = 0;
+    c.turned++;
+    if (c.open && c.clock) {
+        c.vk.CmdResetQueryPool(c.commands[c.turn], t.stamps, 0, kStamps);
+        stamp(c);
+    }
     return r;
 }
 
@@ -796,6 +904,7 @@ VkResult submitted(Card& c, VkSubmitInfo submit = {}) {
     c.open = false;
     const VkCommandBuffer commands = c.commands[c.turn];
     const VkFence fence = c.done[c.turn];
+    if (c.clock && c.turns[c.turn].pictured) c.turns[c.turn].timed.push_back({"all", 0, stamp(c)});
     VkResult r = c.vk.EndCommandBuffer(commands);
     if (r != VK_SUCCESS) return r;
     submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -811,6 +920,7 @@ VkResult submitted(Card& c, VkSubmitInfo submit = {}) {
 // is read: a program that only works does not pile it up.
 VkResult getOn(Card& c, uint64_t bytes) {
     c.taken += bytes;
+    if (state().drawing != nullptr) return VK_SUCCESS;  // (its end sends it)
     if (++c.told < 512 && c.taken < (64u << 20)) return VK_SUCCESS;
     return submitted(c);
 }
@@ -823,37 +933,102 @@ void gap(Card& c) {
     c.written = false;
 }
 
-VkResult begin(Card& c, Space& s, const float color[4]) {
-    if (const VkResult r = open(c); r != VK_SUCCESS) return r;
+// An image of a picture's put to another use, after all told before and before all after.
+void change(Card& c, VkImage image, VkFlags aspect, uint32_t from, uint32_t to) {
+    VkImageMemoryBarrier b{};
+    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    b.oldLayout = from;
+    b.newLayout = to;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = image;
+    b.subresourceRange = {aspect, 0, 1, 0, 1};
+    c.vk.CmdPipelineBarrier(c.commands[c.turn], VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+}
+
+enum class Together { No, Colors, Depths };
+
+// What is told from here on draws on the picture: anew over a colour, or, with none, over what is there.
+// `together` says what is brought together, of the many samples to a pixel, once that is done.
+void drawOn(Card& c, const Space& s, const float* color, Together together = Together::No) {
     const VkCommandBuffer commands = c.commands[c.turn];
-    if (c.written) gap(c);  // which buffers will be drawn from is not known yet, and it is too late once drawing
-    // What it held is not wanted, all of it being drawn anew; so it is not taken back from OpenGL either.
-    barrier(c, commands, s, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
-    VkRenderingAttachmentInfo target{};
-    target.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-    target.imageView = s.view;
-    target.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    target.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    target.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    std::copy(color, color + 4, target.clearValue.color);
+    const bool many = s.samples > 1;
+    VkRenderingAttachmentInfo colors{}, depths{};
+    colors.sType = depths.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+    colors.imageView = many ? s.manyColors.view : s.view;
+    colors.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    depths.imageView = many ? s.manyDepths.view : s.depth.view;
+    depths.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    colors.loadOp = depths.loadOp = color != nullptr ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+    colors.storeOp = depths.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    if (color != nullptr) std::copy(color, color + 4, colors.clearValue.color);  // (and nothing near: 0)
+    if (together == Together::Colors) {
+        colors.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
+        colors.resolveImageView = s.view;
+        colors.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    } else if (together == Together::Depths) {
+        depths.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;  // the one way every card has
+        depths.resolveImageView = s.depth.view;
+        depths.resolveImageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    }
     VkRenderingInfo rendering{};
     rendering.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
     rendering.renderArea.extent = {static_cast<uint32_t>(s.width), static_cast<uint32_t>(s.height)};
     rendering.layerCount = 1;
     rendering.colorAttachmentCount = 1;
-    rendering.pColorAttachments = &target;
+    rendering.pColorAttachments = &colors;
+    rendering.pDepthAttachment = &depths;
     c.vk.CmdBeginRendering(commands, &rendering);
     const VkViewport viewport{0, 0, static_cast<float>(s.width), static_cast<float>(s.height), 0, 1};
     c.vk.CmdSetViewport(commands, 0, 1, &viewport);
     c.vk.CmdSetScissor(commands, 0, 1, &rendering.renderArea);
+}
+
+VkResult begin(Card& c, Space& s, const float color[4]) {
+    if (const VkResult r = open(c); r != VK_SUCCESS) return r;
+    if (c.written) gap(c);  // which buffers will be drawn from is not known yet, and it is too late once drawing
+    // What it held is not wanted, all of it being drawn anew; so it is not taken back from OpenGL either.
+    barrier(c, c.commands[c.turn], s, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+    change(c, s.depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    if (s.samples > 1) {
+        change(c, s.manyColors.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        change(c, s.manyDepths.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    }
+    drawOn(c, s, color);
     return VK_SUCCESS;
+}
+
+// Something other than drawing is to be told: the picture being drawn, if one is, waits, all drawn so far done.
+void aside(Card& c) {
+    State& s = state();
+    if (s.drawing == nullptr || !s.on) return;
+    c.vk.CmdEndRendering(c.commands[c.turn]);
+    s.on = false;
+    gap(c);
+}
+// And is gone on with, all told in between done.
+void goOn(Card& c) {
+    State& s = state();
+    if (s.on) return;
+    if (c.written) gap(c);
+    drawOn(c, *s.drawing, nullptr);
+    s.on = true;
+}
+// Brings the many samples of each pixel together. Not while the card is told to draw.
+void bring(Card& c, const Space& s, Together what) {
+    gap(c);
+    drawOn(c, s, nullptr, what);
+    c.vk.CmdEndRendering(c.commands[c.turn]);
 }
 
 VkResult end(Card& c, Renderer& renderer, Space& s, int surface) {
     const VkCommandBuffer commands = c.commands[c.turn];
     const VkFence fence = c.done[c.turn];
-    c.vk.CmdEndRendering(commands);
+    if (state().on) c.vk.CmdEndRendering(commands);
+    state().on = false;
+    if (s.samples > 1) bring(c, s, Together::Colors);
     if (s.shared) {
         barrier(c, commands, s, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                 VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, 0, VK_QUEUE_FAMILY_EXTERNAL);
@@ -1013,10 +1188,11 @@ VkResult makeCompute(Card& c, const std::vector<uint8_t>& work, VkPipelineLayout
 }
 
 // A program for drawing: its two shaders and how what they draw is laid down, colours multiplied by their alpha.
-VkResult makeProgram(Card& c, const std::vector<uint8_t>& vertex, const std::vector<uint8_t>& fragment, VkPipelineLayout layout, VkPipeline& made) {
+// What it draws hides what is farther off, and, where it `hides`, also that drawn after it.
+VkResult makeProgram(Card& c, const Program3D& p, VkPipelineLayout layout, uint32_t samplesEach, VkPipeline& made) {
     VkShaderModule modules[2] = {};
     VkResult r = VK_SUCCESS;
-    const std::vector<uint8_t>* const code[2] = {&vertex, &fragment};
+    const std::vector<uint8_t>* const code[2] = {&p.vertex, &p.fragment};
     for (int i = 0; i < 2 && r == VK_SUCCESS; i++) r = makeModule(c, *code[i], modules[i]);
     if (r == VK_SUCCESS) {
         VkPipelineShaderStageCreateInfo stages[2] = {};
@@ -1039,7 +1215,13 @@ VkResult makeProgram(Card& c, const std::vector<uint8_t>& vertex, const std::vec
         raster.lineWidth = 1;
         VkPipelineMultisampleStateCreateInfo samples{};
         samples.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-        samples.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        samples.rasterizationSamples = samplesEach;
+        VkPipelineDepthStencilStateCreateInfo nearer{};
+        nearer.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+        nearer.depthTestEnable = 1;
+        nearer.depthWriteEnable = p.hides ? 1 : 0;
+        nearer.depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL;
+        nearer.maxDepthBounds = 1;
         const VkPipelineColorBlendAttachmentState over{1, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, 0, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, 0, 0xF};
         VkPipelineColorBlendStateCreateInfo blend{};
         blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
@@ -1055,6 +1237,7 @@ VkResult makeProgram(Card& c, const std::vector<uint8_t>& vertex, const std::vec
         rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
         rendering.colorAttachmentCount = 1;
         rendering.pColorAttachmentFormats = &format;
+        rendering.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
         VkGraphicsPipelineCreateInfo info{};
         info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
         info.pNext = &rendering;
@@ -1065,6 +1248,7 @@ VkResult makeProgram(Card& c, const std::vector<uint8_t>& vertex, const std::vec
         info.pViewportState = &viewport;
         info.pRasterizationState = &raster;
         info.pMultisampleState = &samples;
+        info.pDepthStencilState = &nearer;
         info.pColorBlendState = &blend;
         info.pDynamicState = &dynamic;
         info.layout = layout;
@@ -1073,6 +1257,19 @@ VkResult makeProgram(Card& c, const std::vector<uint8_t>& vertex, const std::vec
     }
     for (VkShaderModule m : modules)
         if (m != nullptr) c.vk.DestroyShaderModule(c.device, m, nullptr);
+    return r;
+}
+
+// The program as it draws on pictures of so many samples to the pixel: made when it first does.
+VkResult drawingWith(Card& c, Program3D& p, uint32_t samples, VkPipeline& found) {
+    if (auto had = p.drawing.find(samples); had != p.drawing.end()) {
+        found = had->second;
+        return VK_SUCCESS;
+    }
+    Layout layout;
+    VkResult r = layoutFor(c, static_cast<uint32_t>(p.buffers.size()), layout);
+    if (r == VK_SUCCESS) r = makeProgram(c, p, layout.layout, samples, found);
+    if (r == VK_SUCCESS) p.drawing[samples] = found;
     return r;
 }
 
@@ -1086,7 +1283,7 @@ const ObjBytes& spirvOf(VM& vm, Value v, const char* what) {
 }
 
 // Tells the card which program is next, its buffers and its numbers. `buffers` are found already.
-VkResult tell(Card& c, const Program3D& p, const std::vector<Buffer3D*>& buffers, const std::vector<uint8_t>& numbers) {
+VkResult tell(Card& c, const Program3D& p, VkPipeline pipeline, const std::vector<Buffer3D*>& buffers, const std::vector<uint8_t>& numbers) {
     Layout layout;
     VkResult r = layoutFor(c, static_cast<uint32_t>(buffers.size()), layout);
     if (r != VK_SUCCESS) return r;
@@ -1122,7 +1319,7 @@ VkResult tell(Card& c, const Program3D& p, const std::vector<Buffer3D*>& buffers
         c.vk.UpdateDescriptorSets(c.device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
         c.vk.CmdBindDescriptorSets(commands, point, layout.layout, 0, 1, &set, 0, nullptr);
     }
-    c.vk.CmdBindPipeline(commands, point, p.pipeline);
+    c.vk.CmdBindPipeline(commands, point, pipeline);
     if (!numbers.empty()) c.vk.CmdPushConstants(commands, layout.layout, kStages, 0, static_cast<uint32_t>(numbers.size()), numbers.data());
     return VK_SUCCESS;
 }
@@ -1168,6 +1365,22 @@ void check(VM& vm, const char* what, VkResult r) {
     if (r != VK_SUCCESS) throw vm.runtimeError(Thrown::IllegalStateException, said(what, r));
 }
 
+// Where in a buffer the card finds how many: so many uints from there.
+uint64_t countsAt(VM& vm, const Buffer3D& b, Value v, uint64_t uints) {
+    const int64_t at = vm.toInt(v, "at");
+    if (at < 0 || at % 4 != 0 || static_cast<uint64_t>(at) + uints * 4 > b.memory.size)
+        throw vm.runtimeError(Thrown::IndexOutOfBoundsException, std::to_string(uints) + " uints from byte " + std::to_string(at) + " are not in a buffer of " + std::to_string(b.memory.size));
+    return static_cast<uint64_t>(at);
+}
+// What is told next is a drawing by this program.
+void toDraw(VM& vm, Card& c, Program3D& p, const std::vector<Buffer3D*>& buffers, const std::vector<uint8_t>& numbers) {
+    VkPipeline pipeline = nullptr;
+    check(vm, "making a program", drawingWith(c, p, state().drawing->samples, pipeline));
+    goOn(c);
+    check(vm, "telling the card", tell(c, p, pipeline, buffers, numbers));  // (what wrote in them was before the gap)
+    for (Buffer3D* b : buffers) used(c, *b, false);
+}
+
 }  // namespace
 
 void registerFrostfangSpace(VM& vm, ObjClass* lib) {
@@ -1186,8 +1399,9 @@ void registerFrostfangSpace(VM& vm, ObjClass* lib) {
         list->values().push_back(c.sharing ? Value::null() : vm.str(c.whyNot));
         return Value::object(list);
     });
-    // spaceMake(width, height): a picture of so many pixels to draw in 3D, clear: a Surface's handle.
-    def("spaceMake", 2, 2, [](VM& vm, int, Value* args) -> Value {
+    // spaceMake(width, height, samples): a picture of so many pixels to draw in 3D, clear: a Surface's
+    // handle, and how many samples each pixel has, the most the card has up to those asked for.
+    def("spaceMake", 3, 3, [](VM& vm, int, Value* args) -> Value {
         Card& c = cardOf(vm);
         Renderer& r = jade::drawingRenderer(vm);
         const int64_t w = vm.toInt(args[0], "width"), h = vm.toInt(args[1], "height");
@@ -1197,31 +1411,43 @@ void registerFrostfangSpace(VM& vm, ObjClass* lib) {
                                                                         std::to_string(w) + " by " + std::to_string(h));
         if (state().drawing != nullptr) throw vm.runtimeError(Thrown::IllegalStateException, "a picture is being drawn in 3D: another is made before or after it");
         for (auto at = state().spaces.begin(); at != state().spaces.end();) at = at->second.expired() ? state().spaces.erase(at) : std::next(at);
+        const int64_t asked = vm.toInt(args[2], "samples");
+        uint32_t samples = 1;
+        while (samples * 2 <= asked && samples < 64 && (c.limits.framebufferColorSampleCounts & c.limits.framebufferDepthSampleCounts & samples * 2) != 0) samples *= 2;
         std::string error;
-        const int surface = makeSpace(c, r, static_cast<int>(w), static_cast<int>(h), error);
+        const int surface = makeSpace(c, r, static_cast<int>(w), static_cast<int>(h), samples, error);
         if (surface == 0) throw vm.runtimeError(Thrown::IllegalStateException, error);
         // Clear, as any new picture is.
         step("drawn clear");
         const float none[4] = {0, 0, 0, 0};
         const std::shared_ptr<Space> made = state().spaces[surface].lock();
         VkResult result = begin(c, *made, none);
+        state().on = result == VK_SUCCESS;
         if (result == VK_SUCCESS) result = end(c, r, *made, surface);
         if (result != VK_SUCCESS) throw vm.runtimeError(Thrown::IllegalStateException, said("drawing", result));
         step("it is made");
-        return jade::drawingValue(vm, surface);
+        ObjList* list = newList(vm);
+        TempRoot keep(vm, Value::object(list));
+        const Value handle = jade::drawingValue(vm, surface);
+        list->values().push_back(handle);
+        list->values().push_back(Value::integer(samples));
+        return Value::object(list);
     });
-    // spaceProgram(vertex, fragment, told, buffers): a program from its two shaders in SPIR-V, "main" in
+    // spaceProgram(vertex, fragment, told, buffers, hides): a program from its two shaders in SPIR-V, "main" in
     // each. What it is told with each drawing is a push constant of so many bytes, up to 128, and as
-    // many buffers as there are in the list, in set 0, which it only reads.
-    def("spaceProgram", 4, 4, [](VM& vm, int, Value* args) -> Value {
+    // many buffers as there are in the list, in set 0, which it only reads. Whether what it draws
+    // hides what is farther off and drawn after it.
+    def("spaceProgram", 5, 5, [](VM& vm, int, Value* args) -> Value {
         Card& c = cardOf(vm);
         const ObjBytes& vertex = spirvOf(vm, args[0], "vertex shader");
         const ObjBytes& fragment = spirvOf(vm, args[1], "fragment shader");
         Program3D made;
         toldOf(vm, made, args[2], args[3]);
-        Layout layout;
-        VkResult r = layoutFor(c, static_cast<uint32_t>(made.buffers.size()), layout);
-        if (r == VK_SUCCESS) r = makeProgram(c, vertex.data, fragment.data, layout.layout, made.pipeline);
+        made.hides = args[4].truthy();
+        made.vertex = vertex.data;
+        made.fragment = fragment.data;
+        VkPipeline pipeline = nullptr;
+        const VkResult r = drawingWith(c, made, VK_SAMPLE_COUNT_1_BIT, pipeline);
         if (r != VK_SUCCESS) throw vm.runtimeError(Thrown::IllegalArgumentException, said("making a program of these shaders", r));
         const int64_t id = state().next++;
         state().programs[id] = made;
@@ -1261,10 +1487,10 @@ void registerFrostfangSpace(VM& vm, ObjClass* lib) {
         const int64_t size = vm.toInt(args[0], "bytes");
         if (size < 1 || size > c.limits.maxStorageBufferRange)
             throw vm.runtimeError(Thrown::IllegalArgumentException, "a buffer has from 1 to " + std::to_string(c.limits.maxStorageBufferRange) + " bytes on this card, not " + std::to_string(size));
-        notWhileDrawing(vm, "a buffer is made");
         check(vm, "telling the card", open(c));
+        aside(c);
         Buffer3D made;
-        check(vm, "making a buffer", makeMemory(c, (static_cast<uint64_t>(size) + 3) / 4 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false, made.memory));
+        check(vm, "making a buffer", makeMemory(c, (static_cast<uint64_t>(size) + 3) / 4 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false, made.memory));
         c.vk.CmdFillBuffer(c.commands[c.turn], made.memory.buffer, 0, made.memory.size, 0);
         used(c, made, true);
         const int64_t id = state().next++;
@@ -1282,8 +1508,8 @@ void registerFrostfangSpace(VM& vm, ObjClass* lib) {
         if (at < 0 || static_cast<uint64_t>(at) > b.memory.size || bytes.size() > b.memory.size - static_cast<uint64_t>(at))
             throw vm.runtimeError(Thrown::IndexOutOfBoundsException, std::to_string(bytes.size()) + " bytes from " + std::to_string(at) + " do not fit in a buffer of " + std::to_string(b.memory.size));
         if (bytes.empty()) return Value::null();
-        notWhileDrawing(vm, "a buffer is written in");
         check(vm, "telling the card", open(c));
+        aside(c);
         VkBuffer from = nullptr;
         VkBufferCopy copy{0, static_cast<uint64_t>(at), bytes.size()};
         check(vm, "taking bytes to the card", takeAlong(c, bytes.data(), bytes.size(), from, copy.srcOffset));
@@ -1336,11 +1562,32 @@ void registerFrostfangSpace(VM& vm, ObjClass* lib) {
         }
         const std::vector<uint8_t>& numbers = numbersOf(vm, p, args[4]);
         const std::vector<Buffer3D*> buffers = buffersOf(vm, p, args[5]);
-        notWhileDrawing(vm, "work is done");
         check(vm, "telling the card", open(c));
+        aside(c);
         for (size_t i = 0; i < buffers.size(); i++) use(c, *buffers[i], p.buffers[i]);
-        check(vm, "telling the card", tell(c, p, buffers, numbers));
+        check(vm, "telling the card", tell(c, p, p.pipeline, buffers, numbers));
         c.vk.CmdDispatch(c.commands[c.turn], groups[0], groups[1], groups[2]);
+        for (size_t i = 0; i < buffers.size(); i++) used(c, *buffers[i], p.buffers[i]);
+        check(vm, "telling the card", getOn(c, 0));
+        return Value::null();
+    });
+    // spaceRunFrom(program, counts, at, numbers, buffers): as many groups each way as three uints of a buffer say.
+    def("spaceRunFrom", 5, 5, [](VM& vm, int, Value* args) -> Value {
+        Card& c = cardOf(vm);
+        const Program3D& p = programOf(vm, args[0], true);
+        Buffer3D& counts = bufferOf(vm, args[1]);
+        const uint64_t at = countsAt(vm, counts, args[2], 3);
+        const std::vector<uint8_t>& numbers = numbersOf(vm, p, args[3]);
+        const std::vector<Buffer3D*> buffers = buffersOf(vm, p, args[4]);
+        for (size_t i = 0; i < buffers.size(); i++)
+            if (buffers[i] == &counts && p.buffers[i]) throw vm.runtimeError(Thrown::IllegalArgumentException, "the work writes in the buffer that says how much there is of it");
+        check(vm, "telling the card", open(c));
+        aside(c);
+        use(c, counts, false);
+        for (size_t i = 0; i < buffers.size(); i++) use(c, *buffers[i], p.buffers[i]);
+        check(vm, "telling the card", tell(c, p, p.pipeline, buffers, numbers));
+        c.vk.CmdDispatchIndirect(c.commands[c.turn], counts.memory.buffer, at);
+        used(c, counts, false);
         for (size_t i = 0; i < buffers.size(); i++) used(c, *buffers[i], p.buffers[i]);
         check(vm, "telling the card", getOn(c, 0));
         return Value::null();
@@ -1366,6 +1613,8 @@ void registerFrostfangSpace(VM& vm, ObjClass* lib) {
         for (int i = 0; i < 3; i++) color[i] *= color[3];
         if (const VkResult r = begin(c, *space, color); r != VK_SUCCESS) throw vm.runtimeError(Thrown::IllegalStateException, said("drawing", r));
         s.drawing = space;
+        c.turns[c.turn].pictured = true;
+        s.on = true;
         s.drawingSurface = surface;
         return Value::null();
     });
@@ -1374,15 +1623,80 @@ void registerFrostfangSpace(VM& vm, ObjClass* lib) {
         Card& c = cardOf(vm);
         State& s = state();
         if (s.drawing == nullptr) throw vm.runtimeError(Thrown::IllegalStateException, "no picture is being drawn in 3D");
-        const Program3D& p = programOf(vm, args[0], false);
+        Program3D& p = programOf(vm, args[0], false);
         const int32_t vertices = vm.toInt32(args[1], "vertices"), instances = vm.toInt32(args[2], "instances");
         if (vertices < 0 || instances < 0) throw vm.runtimeError(Thrown::IllegalArgumentException, "a count of what to draw is below zero");
         const std::vector<uint8_t>& numbers = numbersOf(vm, p, args[3]);
         const std::vector<Buffer3D*> buffers = buffersOf(vm, p, args[4]);
-        check(vm, "telling the card", tell(c, p, buffers, numbers));  // (what wrote in them was before spaceBegin's gap)
-        for (Buffer3D* b : buffers) used(c, *b, false);
+        toDraw(vm, c, p, buffers, numbers);
         c.vk.CmdDraw(c.commands[c.turn], static_cast<uint32_t>(vertices), static_cast<uint32_t>(instances), 0, 0);
         return Value::null();
+    });
+    // spaceDrawFrom(program, counts, at, numbers, buffers): as many corners and instances as two uints of
+    // a buffer say, and two more after them that are nought.
+    def("spaceDrawFrom", 5, 5, [](VM& vm, int, Value* args) -> Value {
+        Card& c = cardOf(vm);
+        if (state().drawing == nullptr) throw vm.runtimeError(Thrown::IllegalStateException, "no picture is being drawn in 3D");
+        Program3D& p = programOf(vm, args[0], false);
+        Buffer3D& counts = bufferOf(vm, args[1]);
+        const uint64_t at = countsAt(vm, counts, args[2], 4);
+        const std::vector<uint8_t>& numbers = numbersOf(vm, p, args[3]);
+        const std::vector<Buffer3D*> buffers = buffersOf(vm, p, args[4]);
+        toDraw(vm, c, p, buffers, numbers);
+        used(c, counts, false);
+        c.vk.CmdDrawIndirect(c.commands[c.turn], counts.memory.buffer, at, 1, 16);
+        return Value::null();
+    });
+    // spaceDepth(buffer): how near each pixel is as the picture has been drawn so far, a float each, row
+    // by row from the top, put in a buffer.
+    def("spaceDepth", 1, 1, [](VM& vm, int, Value* args) -> Value {
+        Card& c = cardOf(vm);
+        if (state().drawing == nullptr) throw vm.runtimeError(Thrown::IllegalStateException, "no picture is being drawn in 3D");
+        const Space& s = *state().drawing;
+        Buffer3D& b = bufferOf(vm, args[0]);
+        const uint64_t bytes = static_cast<uint64_t>(s.width) * static_cast<uint64_t>(s.height) * 4;
+        if (b.memory.size < bytes)
+            throw vm.runtimeError(Thrown::IllegalArgumentException, "how near " + std::to_string(s.width) + " by " + std::to_string(s.height) + " pixels are takes " + std::to_string(bytes) +
+                                                                        " bytes, and the buffer has " + std::to_string(b.memory.size));
+        aside(c);
+        if (s.samples > 1) bring(c, s, Together::Depths);
+        use(c, b, true);
+        change(c, s.depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        VkBufferImageCopy copy{};
+        copy.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+        copy.imageExtent = {static_cast<uint32_t>(s.width), static_cast<uint32_t>(s.height), 1};
+        c.vk.CmdCopyImageToBuffer(c.commands[c.turn], s.depth.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, b.memory.buffer, 1, &copy);
+        change(c, s.depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        used(c, b, true);
+        return Value::null();
+    });
+    // spaceClock(name): what is told from here on, to the spaceClocked given what this gives, is timed.
+    // -1 where the card has no clock, or has been asked too often since a picture's end.
+    def("spaceClock", 0, 0, [](VM& vm, int, Value*) -> Value {
+        Card& c = cardOf(vm);
+        check(vm, "telling the card", open(c));
+        if (!c.clock || c.turns[c.turn].stamped + 3 > kStamps) return Value::integer(-1);
+        return Value::integer(static_cast<int64_t>(c.turned * kStamps + stamp(c)));
+    });
+    def("spaceClocked", 2, 2, [](VM& vm, int, Value* args) -> Value {
+        Card& c = cardOf(vm);
+        const int64_t from = vm.toInt(args[1], "from");
+        const std::string& name = vm.toStr(args[0], "name");
+        // (Begun before the last picture's end, which sent it: not timed.)
+        if (from < 0 || !c.open || static_cast<uint64_t>(from) / kStamps != c.turned || c.turns[c.turn].stamped + 2 > kStamps) return Value::null();
+        c.turns[c.turn].timed.push_back({name, static_cast<uint32_t>(from % kStamps), stamp(c)});
+        return Value::null();
+    });
+    // spaceTimes(): each name and its milliseconds, one after another, of the last that are done.
+    def("spaceTimes", 0, 0, [](VM& vm, int, Value*) -> Value {
+        const Card& c = cardOf(vm);
+        ObjList* list = newList(vm);
+        TempRoot keep(vm, Value::object(list));
+        for (const auto& [name, ms] : c.times) {
+            list->values().push_back(vm.str(name));
+            list->values().push_back(Value::number(ms));
+        }
+        return Value::object(list);
     });
     // spaceEnd(): the picture is drawn, and what draws the Surface from now on draws it.
     def("spaceEnd", 0, 0, [](VM& vm, int, Value*) -> Value {
