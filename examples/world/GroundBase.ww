@@ -1,0 +1,782 @@
+// What a world's ground is made with (JadeGate's ground, its first half): what a world is, what a place on it is, and
+// under all the rest its climate, its plates and its biomes' heights.
+import WorldMath.*
+import CubeSphere.*
+import Tables.*
+
+// ── What a world is, and what a place on it is ─────────────────────
+// How a world turns: it spins; one side always faces its sun (mild, or hot), or its planet; its pole faces its sun;
+// it tumbles; or it is locked to its moon as the moon is to it.
+val spins = 0
+val lockedToSun = 1
+val lockedToPlanet = 2
+val poleOn = 3
+val lockedHot = 4
+val earthTilt = 17067   // 23.44 degrees, out of one of a right angle
+
+// What a world is made from: its seed, its radius (1/256 m, at most 67,000 km), its kind of ground (in the tables'),
+// its tilt (out of one of a right angle) and how it turns.
+value Recipe(val seed : int, val radius : int, val ground : int, val tilt : int = earthTilt, val lock : int = spins) {
+  fun facesSun() : bool { return lock == lockedToSun or lock == lockedHot }
+}
+
+// 0 to one: heat, wet and how far from the sea; and, where the world has a map, how far its heat swings from summer
+// to winter and how much of its rain comes in one wet season.
+value Climate(val heat : int = 0, val wet : int = 0, val land : int = 0, val swing : int = 0, val monsoon : int = 0)
+
+// A climate read finely (out of fineOne), so that the ground made of it is smooth and not in steps; with it what the
+// plates add to the ground's height, and what its wet is made of (its noise, the winds' bands, how baked: out of
+// one).
+value ClimateRead(val heat : int, val wet : int, val land : int, val uplift : int, val wetNoise : int, val band : int, val baked : int) {
+  fun rough() : Climate { return Climate(heat / fineUp, wet / fineUp, land / fineUp) }
+}
+
+// No river or lake here, no old lava on this ground.
+val noWater = int.minValue
+val noFlood = -2147483648
+// Kinds of water.
+val dryLand = 0
+val riverWater = 1
+val lakeWater = 2
+val saltWater = 3
+val iceWater = 4
+val lavaWater = 5
+// How a place looks besides its biome.
+val lookNone = 0
+val lookBasalt = 1
+val lookEjecta = 2      // a fresh crater's bright throw-out
+val lookIce = 3
+val lookGreen = 4       // an oasis, a delta
+val lookSand = 5
+val lookLimestone = 6
+val lookRock = 7        // bare hard rock
+val lookClay = 8        // a dry pan's
+val lookSalt = 9
+val lookSulphur = 10
+val lookMud = 11
+val lookNames = ["", "basalt", "ejecta", "ice", "green", "sand", "limestone", "rock", "clay", "salt", "sulphur", "mud"]
+// Those next to nothing grows on.
+fun lookBares(look : int) : bool { return look == lookRock or look == lookClay or look == lookSalt or look == lookSulphur or look == lookMud }
+
+// What the ground is at a place.
+class Surface {
+  var height = 0            // over the radius, 1/256 m
+  var biome = -1            // the one weighing most (in the tables')
+  var climate = Climate()
+  var water = noWater       // a river's or lake's top over the radius, where it is over the ground
+  var waters = dryLand      // and what water
+  var plain = noWater       // the water of the river whose floodplain it is on, or the lake it is by
+  var look = lookNone       // and how much of it, 0 to 255
+  var lookShare = 0
+  var pit = 0               // how much of its height is its small craters'
+  var flood = noFlood       // how deep it lies under old lava, the biomes its bed would be, and which flow it is
+  var bed = -1
+  var bed2 = -1
+  var bed2Share = 0
+  var flow = 128
+  var also = -1             // asked roughly: the other biome where two meet in patches too small for that, and its share
+  var alsoShare = 0
+  var sand = 0              // how much of a sand sea it is in, 0 to 255
+
+  fun looks(kind : int, much : int) {
+    if (much > lookShare) {
+      look = kind
+      lookShare = Math.min(255, much)
+    }
+  }
+  fun holds(top : int, kind : int) {
+    water = top
+    waters = kind
+  }
+}
+
+// What a place's landforms add to its ground, each 1/256 m (for those who ask).
+class Landforms {
+  var dunes = 0
+  var terraces = 0
+  var craters = 0
+  var volcanoes = 0
+  var streams = 0
+  var karst = 0
+  var crevasses = 0
+  var pools = 0
+  var isles = 0
+
+  fun add(form : int, much : int) {
+    when (form) {
+      formDunes -> { dunes += much }
+      formTerraces -> { terraces += much }
+      formCraters -> { craters += much }
+      formKarst -> { karst += much }
+      formCrevasses -> { crevasses += much }
+      else -> {}
+    }
+  }
+}
+
+// What the streams ask of a place besides its surface: the nearest stream, how far off its edge, its top and its
+// middle; how high its biomes' hills are, what the plates raised it, how volcanic it is.
+class Meets {
+  var off = int.maxValue
+  var top = 0
+  var at = Point()
+  var rise = 0
+  var uplift = 0
+  var volcanic = 0
+}
+
+// ── What a ground keeps ────────────────────────────────────────────
+// A biome's landforms.
+val formNone = 0
+val formDunes = 1
+val formTerraces = 2
+val formCraters = 3
+val formCones = 4
+val formShields = 5
+val formKarst = 6
+val formCrevasses = 7
+val formNames = ["", "dunes", "terraces", "craters", "cones", "shields", "karst", "crevasses"]
+
+// A biome of this ground, its numbers made whole; under 0, a climate it does not care about.
+class Biome(val id : int, kind : BiomeKind, seed : int, scale : int) {
+  val hot = kind.hot < 0.0 ? -1 : fraction(kind.hot)
+  val wet = kind.wet < 0.0 ? -1 : fraction(kind.wet)
+  val land = kind.land < 0.0 ? -1 : fraction(kind.land)
+  val height = metres(kind.height) * scale / one
+  val rise = metres(kind.rise) * scale / one
+  val hills = Field((seed + 1009 * (id + 1)) & 0xffffffff, Math.max(metre, roundOut(kind.across * 1000.0) * metre * scale / one), kind.octaves)
+  val ridged = kind.ridged
+  val form = Math.max(0, formNames.indexOf(kind.form))
+  val formSize = metres(kind.formSize)
+  val formHeight = metres(kind.formHeight) * scale / one
+  val formShare = fraction(kind.formShare.coerceIn(0.0, 1.0))
+  val isles = fraction(kind.isles.coerceIn(0.0, 1.0))
+  // Whether it has landforms of its own (not counting volcanoes, which are from their middles).
+  val shapes = (form != formNone and form != formCones and form != formShields) or isles > 0
+  val floods = kind.flood != null
+  val flood = metres(kind.flood ?: 0.0) * scale / one
+  // How far a climate is from its own.
+  fun apart(heat : int, w : int, l : int) : int {
+    val dh = hot < 0 ? 0 : heat - hot
+    val dw = wet < 0 ? 0 : w - wet
+    val dl = land < 0 ? 0 : l - land
+    return dh * dh + dw * dw + dl * dl
+  }
+}
+
+// A plate: the point on the sphere it is about, its size (bigger, nearer), the pole it turns about and how fast, and
+// whether it is a continent or the sea's floor. (Out of one.)
+class Plate(val at : Point, val pole : Point, val size : int, val rate : int, val continent : bool)
+// A volcano: its middle, its foot's radius, its height; a shield or a cone; whether it is alive; or one long sunk, a
+// ring of reef over it.
+value Volcano(val at : Point, val radius : int, val tall : int, val shield : bool, val alive : bool, val atoll : bool = false) {
+  // How far out its crater reaches.
+  fun mouth() : int { return radius * (shield ? 12 : 8) / 100 }
+}
+
+// What the plates make at a place: how much land (out of fineOne), the height their edges add, and where volcanoes
+// rise, behind a trench (out of one).
+value Tectonics(val land : int, val height : int = 0, val volcanic : int = 0)
+
+// The biomes' heights at a place by its climate: the outline (their heights, weighed) and with their hills; how much
+// of it ridged, swamp; which biome is nearest, and the nearest two that are no lava.
+value Relief(val base : int, val height : int, val rises : int, val ridges : int, val weights : int, val swamp : int,
+  val biome : int, val bed : int, val bed2 : int, val bed2Share : int)
+
+// Each noise's own seed, stirred into the world's.
+val saltHeat = 0x51ed27
+val saltWet = 0x7c3a91
+val saltLand = 0x2b8f45
+val saltCaveA = 0x6e1d03
+val saltCaveB = 0x19a4c7
+val saltMouth = 0x4f72b9
+val saltDetail = 0x3c6ef3
+val saltPlates = 0x5d2a61
+val saltWarpX = 0x13c7e5
+val saltWarpY = 0x6a9f17
+val saltWarpZ = 0x2e85b3
+val saltArc = 0x47d1c9
+val saltSwell = 0x5b19e3
+val saltRidge = 0x2f6ab1
+val saltFlow = 0x64c80d
+val saltErg = 0x6d2b47
+val saltDuneWarp = 0x1f83a5
+val saltDuneBend = 0x3a6c19
+val saltDuneBreak = 0x58e4d3
+val saltCanyon = 0x27b9f1
+val saltGorgeWall = 0x29d7e5
+val saltTube = 0x5a17c3
+val saltTubeMask = 0x2c94e7
+val saltBraid = 0x71d4b9
+val saltIceA = 0x4e6a1d
+val saltIceField = 0x36b8f5
+val saltKarst = 6              // (JadeGate has 0x63f1a8 for it, and uses the landform's number by its name instead)
+
+val finest = 8                      // each of the landscape's nets' landforms, then its streams
+val isleTall = 450 * metre          // a rock island's most
+
+// What all of a ground is made with: its fields of noise, its climate, its plates, its biomes' heights. Ground.ww puts
+// everything together over this; the files between add their own part, each knowing only this one.
+abstract class GroundBase(val tables : Tables, val recipe : Recipe) {
+  // The surface at a place on the sphere, and the climate that covers it (both Ground's).
+  abstract fun surfaceOn(q : Point, made : Landforms? = null, pools : bool = true, nets : int = finest, across : int = 0, meets : Meets? = null) : Surface
+  abstract fun coverAt(q : Point) : Climate
+
+  val kind = tables.grounds[recipe.ground]
+  val R = recipe.radius
+  // Small bodies' heights and hills are smaller, by the square root of their size against 1,000 km (out of one).
+  val heightScale = R >= 1000000 * metre ? one : root((R << 32) / (1000000 * metre))
+  val biomes : List<Biome> = []
+  var saltBiome = -1    // its salt flat and its swamp (in the tables'), placed by the map
+  var swampBiome = -1
+  var swampAt = -1
+  var hasForms = false
+  var lavaAt = -1       // its old lava, and its volcanoes', in biomes
+  val volcanoBiomes : List<int> = []
+  var isDry = true      // (no biomes: a star, a gas giant)
+
+  init {
+    val mine : List<int> = []
+    for ((b, bio) in tables.biomes.withIndex()) {
+      if (!bio.grounds.contains(kind.id)) { continue }
+      mine.add(b)
+      if (bio.map != "") {
+        if (bio.map == "salt") { saltBiome = b }
+        if (bio.map == "swamp") { swampBiome = b }
+        continue
+      }
+      val q = Biome(b, bio, recipe.seed, heightScale)
+      if (q.floods) { lavaAt = biomes.size }
+      if (q.form == formCones or q.form == formShields) { volcanoBiomes.add(biomes.size) }
+      hasForms = hasForms or q.isles > 0 or q.form != formNone
+      biomes.add(q)
+    }
+    swampAt = mine.indexOf(swampBiome)
+    isDry = biomes.isEmpty()
+  }
+
+  val heatOffset = fraction(kind.heat)
+  val landOffset = fraction(kind.land)
+  val blendWidth = fraction(kind.blend)
+  val caveShare = fraction(kind.caves)
+  val deepestCave = Math.min(metres(kind.caveDepth), R / 4)
+  // Where its sea's top is, from the middle (0: no sea), and over the radius.
+  val seaRadius = kind.sea == "none" ? 0 : R + metres(kind.seaLevel) * heightScale / one
+  val seaTop = seaRadius > 0 ? seaRadius - R : int.minValue / 2
+  // Its heat falls by all of it over that height, so mountains are cold (0: no such fall).
+  val snowLine = kind.snowLine > 0.0 ? metres(kind.snowLine) * heightScale / one : 0
+  // How much its small craters show (none under a fiftieth of the Earth's air), and whether its mountains are worn by
+  // water, now or once.
+  val pitting = ((1.0 - kind.airThickness / 0.02).coerceIn(0.0, 1.0) * 65536.0).toInt()
+  val hasRain = kind.sea == "water" or kind.sea == "methane" or kind.streams != ""
+
+  private fun field(salt : int, across : int, octaves : int) : Field { return Field(recipe.seed ^ salt, across, octaves) }
+  private fun scaled(m : int) : int { return Math.max(metre, m * metre * heightScale / one) }
+  val heatField = field(saltHeat, R / 2, 4)
+  val wetField = field(saltWet, R * 35 / 100, 5)
+  val landField = field(saltLand, R / 2, 6)
+  val caveFieldA = field(saltCaveA, 60 * metre, 2)
+  val caveFieldB = field(saltCaveB, 60 * metre, 2)
+  val mouthField = field(saltMouth, 500 * metre, 2)
+  val detailField = field(saltDetail, 2000 * metre, 8)
+  val rangeField = field(saltDetail ^ 0x7a19, Math.max(metre, Math.min(15000 * metre, R / 12)), 6)
+  val ridgeField = field(saltRidge, scaled(24000), 3)
+  val flowField = field(saltFlow, scaled(30000), 7)
+  val edgeField = field(saltDetail ^ 0x3d5, 1500 * metre, 5)
+  val ergField = field(saltErg, R / 12, 3)
+  val duneWarpField = field(saltDuneWarp, 10000 * metre, 2)
+  val duneBendField = field(saltDuneBend, 80000 * metre, 2)
+  val duneBreakField = field(saltDuneBreak, 6000 * metre, 2)
+  val canyonField = field(saltCanyon, scaled(30000), 3)
+  val karstField = field(saltKarst, 3000 * metre, 2)
+  val iceField = field(saltIceA, 300 * metre, 2)
+  val iceWhere = field(saltIceField, 2000 * metre, 2)
+  val braidField = field(saltBraid, 400 * metre, 2)
+  val shoreField = field(saltBraid ^ 0x51a7, 9000 * metre, 5)
+  val tubeField = field(saltTube, 400 * metre, 2)
+  val tubeWhere = field(saltTubeMask, 3000 * metre, 2)
+  val warpX = field(saltWarpX, R / 2, 3)
+  val warpY = field(saltWarpY, R / 2, 3)
+  val warpZ = field(saltWarpZ, R / 2, 3)
+  val wanderField = field(saltArc ^ 0x51d3, R / 14, 5)
+  val arcField = field(saltArc, R / 30, 3)
+  val swellField = field(saltSwell, R / 6, 2)
+  val hasTubes = !volcanoBiomes.isEmpty() and caveShare > 0
+
+  // The lowest and the highest its surface can be, over the radius.
+  var lowest = int.maxValue
+  var highest = int.minValue
+  val heatBySine = heatsOf()
+  val plates : List<Plate> = []
+  val plateGaps : List<int> = []   // the plates' distances from each other
+  var plateSpacing = one           // a plate's distance from its nearest, on average
+  // Lone giants and chains of volcanoes over plumes from deep down.
+  val hotSpots : List<Volcano> = []
+  // Its coarse map (null: no water to run, or too small), its land rising inland in broad swells where it has one.
+  val hasMap = (kind.sea == "water" or kind.sea == "methane") and R >= 500000 * metre and !isDry
+
+  init {
+    if (!isDry) {
+      findBounds()
+      if (kind.plates == "active" and R >= 2000000 * metre) { makePlates() }
+      if (hasMap) {
+        highest += metres(1150.0) * heightScale / one
+        lowest -= metres(150.0) * heightScale / one
+      }
+    }
+  }
+
+  private fun findBounds() {
+    var dunesUp = 0
+    var volcanoesUp = 0
+    var canyonsDown = 0
+    var cratersUp = 0
+    var cratersDown = 0
+    for (b in biomes) {
+      val detail = 3 * metre + Math.abs(b.rise) / 10
+      lowest = Math.min(lowest, b.height - Math.abs(b.rise) - detail)
+      highest = Math.max(highest, b.height + Math.abs(b.rise) + detail)
+      if (b.isles > 0) { volcanoesUp = Math.max(volcanoesUp, isleTall) }
+      if (b.form == formDunes) {
+        dunesUp = Math.max(dunesUp, b.formHeight * 3)
+      } else if (b.form == formTerraces or b.form == formCrevasses) {
+        canyonsDown = Math.max(canyonsDown, b.formHeight)
+      } else if (b.form == formCones or b.form == formShields or b.form == formKarst) {
+        volcanoesUp = Math.max(volcanoesUp, b.formHeight)
+      } else if (b.form == formCraters) {
+        var up = 0
+        var down = 0
+        var S = Math.min(b.formSize, R / 8)
+        while (S >= 120 * metre) {
+          val r = S / 5
+          val turns = 3000 * metre
+          val depth = r <= turns ? r * 2 / 5 : root(r * turns) * 2 / 5
+          up += depth / 4 * 3   // (two rims, where craters overlap, or one's highest)
+          down += depth + depth / 4
+          S /= 4
+        }
+        cratersUp = Math.max(cratersUp, up)
+        cratersDown = Math.max(cratersDown, down)
+      }
+    }
+    if (pitting > 0) {
+      lowest -= 6 * metre
+      highest += 2 * metre
+    }
+    highest += dunesUp + volcanoesUp + cratersUp
+    lowest -= canyonsDown + cratersDown
+  }
+
+  // Its heat by latitude (by the sine of it, 64 steps): the sun a place gets in a year (on average, a day's and a
+  // year's) with this world's tilt; then the latitude on an Earth that gets as much, and that latitude's heat (the
+  // tropics' 1.1, falling to 0 by 80 degrees). So an Earth's tilt gives an Earth's climate, more of it the poles'
+  // summers warmer (over about 54 degrees the poles warmer than the equator), none no seasons.
+  private fun heatsOf() : List<int> {
+    val earth = List(65) { sunlight(earthTilt, it * one / 64) }
+    val span = Math.max(1, earth[0] - earth[64])
+    return List(65) { i ->
+      val q = sunlight(recipe.tilt, latitudes[i])
+      var lat = 0   // (the Earth's latitude with as much sun, out of one of a right angle)
+      if (q >= earth[0]) {
+        lat = -(q - earth[0]) * one / span
+      } else if (q <= earth[64]) {
+        lat = one + (earth[64] - q) * one / span
+      } else {
+        var j = 0
+        while (j < 63 and earth[j + 1] > q) { j += 1 }
+        val a = earth[j]
+        val b = earth[j + 1]
+        lat = j * 1024 + (a > b ? (a - q) * 1024 / (a - b) : 0)
+      }
+      72090 - lat * 5 / 4
+    }
+  }
+  private fun sunlight(tilt : int, lat : int) : int {
+    val sinLat = sine(lat / 4)
+    val cosLat = sine(lat / 4 + 16384)
+    val sinTilt = sine(tilt / 4)
+    var sum = 0
+    for (j in 0..<64) {
+      val sinDec = sinTilt * sine(j * 1024) / one
+      val cosDec = root(one * one - sinDec * sinDec)
+      val high = sinLat * sinDec / one
+      val across = cosLat * cosDec / one
+      for (k in 0..<64) { sum += Math.max(0, high + across * sine(k * 1024 + 16384) / one) }
+    }
+    return sum / 4096
+  }
+
+  // Its plates, on a ground with active ones 2,000 km across and more: about 15 to 19 on an Earth, fewer on smaller
+  // worlds (6 at the least), some bigger than others; a continent's as often as its ground has land (an Earth's
+  // 0.41); each turning its own way about its own pole, 0.3 to 1 as fast as the fastest.
+  private fun makePlates() {
+    val draws = Draws((recipe.seed << 32) ^ saltPlates)
+    val earths = R * 100 / (6371000 * metre)   // (hundredths of an Earth's radius)
+    val count = clamp(earths * 15 / 100, 6, 30) + draws.next().remainderUnsigned(5)
+    val continents = clamp(one / 3 + landOffset, 0, one)
+    for (i in 0..<count) {
+      val at = draws.way()
+      val pole = draws.way()
+      val size = draws.share() / 5
+      val rate = one * 3 / 10 + draws.share() * 7 / 10
+      plates.add(Plate(at, pole, size, rate, draws.share() < continents))
+    }
+    var sum = 0
+    for (i in 0..<count) {
+      var nearest = 2 * one
+      for (j in 0..<count) {
+        val a = plates[i].at
+        val b = plates[j].at
+        val dx = a.x - b.x
+        val dy = a.y - b.y
+        val dz = a.z - b.z
+        val d = Math.max(1, root(dx * dx + dy * dy + dz * dz))
+        plateGaps.add(d)
+        if (i != j) { nearest = Math.min(nearest, d) }
+      }
+      sum += nearest
+    }
+    plateSpacing = Math.max(1, sum / count)
+    // (What their edges add: ranges up to 3 km over their biomes', and volcanoes on them; trenches 3.5 km under.)
+    highest += metres(3000.0) * heightScale / one + metres(3000.0) * heightScale / one
+    lowest -= metres(3500.0) * heightScale / one + metres(1200.0) * heightScale / one
+  }
+
+  // ── Asked of a place ───────────────────────────────────────────────
+  // The place on the sphere of the world's radius the way points to (r: its distance from the middle, if known).
+  fun onSphere(way : Point, known : int = 0) : Point {
+    val r = known != 0 ? known : distance(way.x, way.y, way.z)
+    if (r == 0) { return Point(R, 0, 0) }
+    val scale = (R << 28) / r
+    return Point(mulShift(way.x, scale, 28), mulShift(way.y, scale, 28), mulShift(way.z, scale, 28))
+  }
+
+  // A place's heat where it is: its climate's (at the sea's level) less as it is higher, all of it by its snow line.
+  // And the same on down past a climate's least: what a high place's year swings about.
+  fun heatAt(c : Climate, height : int) : int { return snowLine <= 0 ? c.heat : clamp(c.heat - Math.max(0, height) * one / snowLine, 0, one) }
+  fun coldAt(c : Climate, height : int) : int { return snowLine <= 0 ? c.heat : Math.max(c.heat - Math.max(0, height) * one / snowLine, -one) }
+
+  // The climate at a place on the sphere. Heat by latitude (the spin axis z: 1 to the tropics, 0 by 80 degrees north
+  // or south), the ground's own, and slow noise; wet slow noise and the winds' bands, as the Earth's (wet at the
+  // equator and 60 degrees, dry by 30 and at the poles); land slow noise, the ground's more or less sea too.
+  //
+  // A locked world (or a pole-on one) has no latitudes but how far a place is from the point under its sun: hot
+  // there, falling to nothing at the twilight ring and cold beyond (an eyeball), its winds' bands about that point.
+  fun climateAt(q : Point) : ClimateRead {
+    var base = 0
+    var band = 0
+    if (recipe.facesSun() or recipe.lock == poleOn) {
+      val toward = recipe.lock == poleOn ? q.z : q.x
+      val c = clamp(toward * fineOne / R, -fineOne, fineOne)   // (the cosine of the angle from the point under the sun)
+      // (Hot: 2.3 to 3.3 times an Earth's equator under its sun, by its seed; mild only in a ring 70 to 85 degrees
+      // off.)
+      val sun = recipe.lock == lockedHot ? 150000 + ((recipe.seed >> 8) & 0xffff) * 70000 / 65536 : 72090
+      base = sun * c / one - 3277 * fineUp
+      val from = c >= 0 ? fineOne - latitudeFine(c) : fineOne
+      band = c >= 0 ? sineFine(from * 3 / 2 + fineOne / 4) : -fineOne
+    } else {
+      val s = Math.min((Math.abs(q.z) << 26) / R, fineOne)
+      val i = s >> 20
+      val f = s & ((1 << 20) - 1)
+      base = i >= 64 ? heatBySine[64] * fineUp : heatBySine[i] * fineUp + (heatBySine[i + 1] - heatBySine[i]) * f / 1024
+      band = sineFine(latitudeFine(s) * 3 / 2 + fineOne / 4)
+    }
+    val heat = base + heatField.fineShare(q) * 3 / 10 + heatOffset * fineUp
+    // (Hotter than the hottest climate, under a hot locked world's sun: baked dry, a desert where nothing lives.)
+    val baked = recipe.lock == lockedHot ? Math.max(0, heat - fineOne) * 2 : 0
+    val wetNoise = wetField.fineShare(q)
+    val wet = fineOne / 2 + wetNoise * 6 / 5 + band * 22 / 100 - baked
+    // (With plates, their continents, ranges and trenches are the land, the noise's less: hills and lowlands inside a
+    // continent, its coast's bays and capes.)
+    var land = 0
+    var uplift = 0
+    if (!plates.isEmpty()) {
+      val t = tectonics(q)
+      land = t.land + landField.fineShare(q) * 65 / 100
+      uplift = t.height
+    } else {
+      land = fineOne / 2 + landField.fineShare(q) * 7 / 5 + landOffset * fineUp
+    }
+    return ClimateRead(clamp(heat, 0, fineOne), clamp(wet, 0, fineOne), clamp(land, 0, fineOne), uplift, wetNoise / fineUp, band / fineUp, baked / fineUp)
+  }
+
+  // What the plates make at a place on the sphere. The way to it is out of 2^30 (6 mm on an Earth, so slopes are
+  // smooth), warped a little by slow noise, so the plates' edges wander; the plates' points are out of one.
+  fun tectonics(q : Point) : Tectonics {
+    val way = fineOne * 16
+    val ux = shareOfWay(q.x) + warpX.fineAt(q) * (way / 2) / fineNoiseScale
+    val uy = shareOfWay(q.y) + warpY.fineAt(q) * (way / 2) / fineNoiseScale
+    val uz = shareOfWay(q.z) + warpZ.fineAt(q) * (way / 2) / fineNoiseScale
+    // How near each plate is (the way's dot with its point, and its size): the nearest three.
+    val n = plates.size
+    val near = List(n) { 0 }
+    var top0 = 0
+    var top1 = 0
+    var best0 = int.minValue
+    var best1 = int.minValue
+    var best2 = int.minValue
+    for (i in 0..<n) {
+      val p = plates[i]
+      val d = (ux * p.at.x + uy * p.at.y + uz * p.at.z) / one + p.size * fineUp * 16
+      near[i] = d
+      if (d > best0) {
+        best2 = best1
+        best1 = best0
+        top1 = top0
+        best0 = d
+        top0 = i
+      } else if (d > best1) {
+        best2 = best1
+        best1 = d
+        top1 = i
+      } else if (d > best2) { best2 = d }
+    }
+    // How much continent here: each plate weighed by how near its edge is (within 0.09 of the radius: 570 km on an
+    // Earth), so a continent's edge slopes down to the sea floor, its coast where the noise puts it on that slope,
+    // not along the plate's edge.
+    val shelf = way * 9 / 100
+    var weights = 0
+    var share = 0
+    for (i in 0..<n) {
+      val w = shelf - (best0 - near[i]) * one / plateSpacing
+      if (w > 0) {
+        weights += w
+        if (plates[i].continent) { share += w }
+      }
+    }
+    val land = fineOne * 5 / 100 + (weights > 0 ? share * fineOne / weights : 0) * 68 / 100
+    // The edge between the nearest two: how far from it (over 0 on the first's side, the first the one with the lower
+    // index, so it is the same from either side), faded out where a third plate comes near.
+    val a = Math.min(top0, top1)
+    val b = Math.max(top0, top1)
+    if (n < 2 or a == b) { return Tectonics(land) }
+    val pa = plates[a]
+    val pb = plates[b]
+    val gap = plateGaps[a * n + b]
+    // (Its line wandering at every size, not only the plates' own.)
+    val s = (near[a] - near[b]) * one / gap + wanderField.fineAt(q) * (way * 2 / 100) / fineNoiseScale
+    val wide = way * 4 / 100   // (a range's half-width: 250 km on an Earth)
+    val fade = clamp((best1 - best2) * one / plateSpacing * fineOne / wide, 0, fineOne)
+    if (fade == 0 or Math.abs(s) > 2 * wide) { return Tectonics(land) }
+    // How they move against each other there: each turns about its pole (its speed the pole's cross the way), the
+    // first's against the second's along the way from the first to the second: over 0 they meet, under 0 they part.
+    val vx = (pa.pole.y * uz - pa.pole.z * uy) / one * pa.rate / one - (pb.pole.y * uz - pb.pole.z * uy) / one * pb.rate / one
+    val vy = (pa.pole.z * ux - pa.pole.x * uz) / one * pa.rate / one - (pb.pole.z * ux - pb.pole.x * uz) / one * pb.rate / one
+    val vz = (pa.pole.x * uy - pa.pole.y * ux) / one * pa.rate / one - (pb.pole.x * uy - pb.pole.y * ux) / one * pb.rate / one
+    val meet = clamp((vx * (pb.at.x - pa.at.x) + vy * (pb.at.y - pa.at.y) + vz * (pb.at.z - pa.at.z)) / gap / 16, -fineOne, fineOne)
+    val k = meet * fade / fineOne   // (how hard, faded)
+    var dl = 0
+    var dh = 0                      // (1/256 m, times fineOne)
+    var volcanic = 0
+    if (k > 0) {
+      if (pa.continent and pb.continent) {
+        // Two continents: a great range along where they meet (the Himalaya).
+        val r = k * bump(s, wide) / fineOne
+        dl = r / 2
+        dh = r * (3000 * metre)
+      } else if (pa.continent != pb.continent) {
+        // The sea's floor under a continent: a trench off its coast, a range of volcanoes inland (the Andes). (side:
+        // 1 where the sea's floor is on the first's side.)
+        val side = pa.continent ? -1 : 1
+        val trench = k * bump(s - side * wide / 4, wide / 4) / fineOne
+        val range = k * bump(s + side * wide * 9 / 10, wide * 7 / 10) / fineOne
+        dl = range * 45 / 100 - trench * 3 / 10
+        dh = range * (2500 * metre) - trench * (3500 * metre)
+        volcanic = k * bump(s + side * wide * 8 / 10, wide * 35 / 100) / fineOne / fineUp
+      } else {
+        // Two sea floors: a trench where the first goes under, an arc of volcanic islands behind it (Japan, the
+        // Aleutians), broken into islands.
+        val chop = clamp(fineOne / 2 + 2 * arcField.fineShare(q), 0, fineOne)
+        val trench = k * bump(s - wide / 4, wide / 4) / fineOne
+        val islands = k * bump(s + wide * 7 / 10, wide * 35 / 100) / fineOne
+        val arc = islands * chop / fineOne
+        dl = arc * 7 / 10 - trench * 3 / 10
+        dh = arc * (800 * metre) - trench * (3500 * metre)
+        volcanic = islands / fineUp
+      }
+    } else if (k < 0) {
+      if (!pa.continent and !pb.continent) {
+        // Sea floors parting: a ridge along the middle of the ocean, 2 km over its floor.
+        dh = -k * bump(s, wide * 12 / 10) / fineOne * (2000 * metre)
+      } else if (pa.continent and pb.continent) {
+        // A continent splitting: a rift valley, a sea coming in where it is deepest (East Africa, the Red Sea).
+        val r = -k * bump(s, wide * 3 / 10) / fineOne
+        dl = -(r / 4)
+        dh = -(r * (1200 * metre))
+      }
+    }
+    return Tectonics(land + dl, dh / fineUp * heightScale / (one * one), volcanic)
+  }
+  // (In two parts: a great world's radius times 2^30 is past 64 bits.)
+  private fun shareOfWay(v : int) : int { return v * fineOne / R * 16 + v * fineOne % R * 16 / R }
+  // A smooth bump, fineOne at its middle, 0 a width away.
+  private fun bump(x : int, width : int) : int {
+    val v = x * fineOne / width
+    if (Math.abs(v) >= fineOne) { return 0 }
+    val e = fineOne - v * v / fineOne
+    return e * e / fineOne
+  }
+
+  // ── Its biomes' heights ────────────────────────────────────────────
+  // Each biome's distance in climate; those within the blend of the nearest mix in, the nearer the more (so there is
+  // never a place no biome reaches).
+  fun relief(q : Point, c : ClimateRead, hills : bool) : Relief {
+    val count = Math.min(biomes.size, 64)
+    val far = List(count) { 0 }
+    var nearest = int.maxValue
+    var biome = -1
+    var bed = -1
+    var bed2 = -1
+    var nearBed = int.maxValue
+    var nextBed = int.maxValue
+    for (i in 0..<count) {
+      val b = biomes[i]
+      val dh = b.hot < 0 ? 0 : c.heat - b.hot * fineUp
+      val dw = b.wet < 0 ? 0 : c.wet - b.wet * fineUp
+      val dl = b.land < 0 ? 0 : c.land - b.land * fineUp
+      val d = root(dh * dh + dw * dw + dl * dl)
+      far[i] = d
+      if (d < nearest) {
+        nearest = d
+        biome = b.id
+      }
+      if (lavaAt >= 0 and !b.floods) {
+        if (d < nearBed) {
+          nextBed = nearBed
+          bed2 = bed
+          nearBed = d
+          bed = b.id
+        } else if (d < nextBed) {
+          nextBed = d
+          bed2 = b.id
+        }
+      }
+    }
+    val bed2Share = bed2 >= 0 ? clamp(one / 2 - (nextBed - nearBed) / 2 / Math.max(1, blendWidth * fineUp / one), 0, one / 2) : 0
+    val blend = blendWidth * fineUp
+    var total = 0
+    var base = 0
+    var weights = 0
+    var rises = 0
+    var ridges = 0
+    var swamp = 0
+    for (i in 0..<count) {
+      val near = blend - (far[i] - nearest)
+      if (near <= 0) { continue }
+      // (Squared: a biome comes into the blend with no crease in the ground along the line where it does.)
+      val w = Math.max(1, near * near / Math.max(1, blend))
+      val b = biomes[i]
+      base += w * b.height
+      if (hills) {
+        val shape = b.ridged ? Math.min(crests(b.hills, q) * 22 / 10 - noiseScale, noiseScale) : clamp(2 * b.hills.at(q), -noiseScale, noiseScale)
+        total += w * (b.height + b.rise * shape / noiseScale)
+      }
+      weights += w
+      rises += w * Math.abs(b.rise)
+      if (b.ridged) { ridges += w }
+      if (i == swampAt) { swamp += w }
+    }
+    var outline = weights > 0 ? base / weights : 0
+    var height = hills ? (weights > 0 ? total / weights : 0) : outline
+    if (hasMap) {
+      // (Its land rising inland, up to 1 km far in, and in broad swells 150 m up and down, a sixth of its radius
+      // across: plains that slope, so rain runs somewhere, not in lines across a flat.)
+      val onLand = clamp((c.land - fineOne * 40 / 100) * 10, 0, fineOne)
+      val inland = clamp(c.land - fineOne * 45 / 100, 0, fineOne) * (1000 * metre) / fineOne
+      val swell = swellField.share(q) * (150 * metre) / one
+      val add = (inland + swell) * onLand / fineOne * heightScale / one
+      outline += add
+      height += add
+    }
+    return Relief(outline, height, rises, ridges, weights, swamp, biome, bed, bed2, bed2Share)
+  }
+
+  // The biome whose climate is nearest. (dry: not a sea's floor's, whatever raised it; peaks: its ground is ridged,
+  // so may be mountains.)
+  fun nearestBiome(c : Climate, dry : bool = false, peaks : bool = true) : int {
+    var nearest = int.maxValue
+    var best = -1
+    for (b in biomes) {
+      if (dry and b.height < 0 and b.hot < 0 and b.wet < 0) { continue }
+      if (!peaks and b.ridged) { continue }
+      val d = b.apart(c.heat, c.wet, c.land)
+      if (d < nearest) {
+        nearest = d
+        best = b.id
+      }
+    }
+    return best
+  }
+
+  // A volcano's ground under its crater (its biomes' hills', no detail: its crater's floor the same all across).
+  fun baseAt(c : Point) : int {
+    val climate = climateAt(c)
+    return relief(c, climate, true).height + climate.uplift
+  }
+
+  // Mountains' shape: 0 (a valley's floor) to noiseScale (the highest peaks). Three octaves of noise: the massifs,
+  // and on them ridges. Then water: stripes run down whatever slope there is, five times over, each half as wide as
+  // the last and turned by what the last cut, so the ravines branch and the spurs between them run down off the
+  // ridges, as rain cuts them.
+  fun crests(f : Field, p : Point) : int {
+    val ax = mulShift(p.x, f.scale, 32)
+    val ay = mulShift(p.y, f.scale, 32)
+    val az = mulShift(p.z, f.scale, 32)
+    val upX = p.x * one / R
+    val upY = p.y * one / R
+    val upZ = p.z * one / R
+    // (Rolling: folded, their crests would be clean curves for kilometres.)
+    var h = one * 40 / 100
+    var gx = 0
+    var gy = 0
+    var gz = 0
+    for (i in 0..<3) {
+      val much = i == 0 ? one * 46 / 100 : (i == 1 ? one * 24 / 100 : one * 12 / 100)
+      val n = slopes3((f.seed + i * 7919) & 0xffffffff, ax << i, ay << i, az << i)
+      val by = much * (1 << i)
+      h += n.v * much / one
+      gx += by * n.x / one
+      gy += by * n.y / one
+      gz += by * n.z / one
+    }
+    if (!hasRain) {
+      // (Where no rain ever fell: broken, not worn; crests every way.)
+      var much = one * 20 / 100
+      for (i in 2..<Math.min(f.octaves, mostOctaves)) {
+        val n = gradient3(f.seed + 5 + i * 7919, (ax << i) + (ay << i) / 3, (ay << i) - (ax << i) / 3, az << i)
+        h += (one / 4 - length(n, one / 16)) * much / one
+        much /= 2
+      }
+      return clamp(h, 0, one) * noiseScale / one
+    }
+    var deep = one * 110 / 1000
+    for (i in 0..<clamp(f.octaves - 2, 1, 6)) {
+      // Across the slope, along the ground.
+      val dx = gx / 4
+      val dy = gy / 4
+      val dz = gz / 4
+      val rawX = (upY * dz - upZ * dy) / one
+      val rawY = (upZ * dx - upX * dz) / one
+      val rawZ = (upX * dy - upY * dx) / one
+      val steep = root(rawX * rawX + rawY * rawY + rawZ * rawZ)
+      if (steep < 16) { break }
+      val sideX = rawX * one / steep
+      val sideY = rawY * one / steep
+      val sideZ = rawZ * one / steep
+      // (Three cells a lattice cell of the biggest, then twice as many.)
+      val wave = stripes(f.seed + 101 + i, ax * 3 << i, ay * 3 << i, az * 3 << i, sideX, sideY, sideZ)
+      // (None on the flat: neither tops nor valley floors.)
+      val much = deep * Math.min(one, steep * 4 * 10 / 13) / one
+      // (Sharp between two ravines, round at the foot of one: less in all than the slope had. Its crest a little
+      // round: a slope's, not a crease.)
+      val fold = length(root((one - Math.min(wave.cosine, one)) * one / 2), one * 14 / 100) - one * 14 / 100
+      h -= much * fold / one
+      val climbs = -much * wave.sine / one * 13 / 10 * 4 * (3 << i) / 2   // (nearly: a cosine's, not the fold's)
+      gx += climbs * sideX / one
+      gy += climbs * sideY / one
+      gz += climbs * sideZ / one
+      deep = deep * 50 / 100
+    }
+    return clamp(h, 0, one) * noiseScale / one
+  }
+}

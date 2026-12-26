@@ -1,0 +1,527 @@
+// A world's ground as JadeGate has it (examples/world), about where one is: for a meadow (meadow_field.ww) to stand on.
+//
+// It is made in pieces of 32 by 32 by 32 cells, the cells twice as large each time the piece is twice as far off, by
+// workers on cores of their own (land_maker.ww). They come as bytes and go to the graphics card as they are, which
+// finds the clusters of their triangles that are in the picture and draws those. The nearer they are the finer: when
+// other pieces are to be there, the old ones stay until all that take their place are made.
+//
+// For what grows on it, and for who walks on it, the card also has it from above, in squares of places about the eye.
+import Jade.*
+import Frostfang.*
+import world.WorldMath.*
+import world.Tables.*
+import world.GroundBase.*
+import world.Drawn.*
+import world.Packed.*
+import meadow_field.*
+import land_look.*
+import land_room.*
+import land_stones.*
+
+val clusterSize = 64
+
+// Triangles of many pieces in the card's memory: their corners, their clusters, and which of those are in a picture.
+class Pool(val cornerSize : int, val cornersMost : int, val slotsMost : int, val pieces : Buffer3D, common : string) {
+  val corners = Buffer3D(cornersMost * cornerSize)
+  val indices = Buffer3D(slotsMost * clusterSize * 6)
+  val slots = Buffer3D(slotsMost * 32)
+  private val seen = Buffer3D(slotsMost * 16)
+  private val counts = Buffer3D(80)
+  private val choose = Compute3D(chooseSlots(common))
+  val cornerRoom = Room(cornersMost)
+  val slotRoom = Room(slotsMost)
+  private var top = 0             // the clusters are all under this one
+
+  init {
+    slots.write(0, Bytes(slotsMost * 32).fill(255))
+    choose["pieces"] = pieces
+    choose["slots"] = slots
+    choose["seen"] = seen
+    choose["counts"] = counts
+    choose["most"] = slotsMost
+  }
+  fun give(to : Program3D) {
+    to["pieces"] = pieces
+    to["slots"] = slots
+    to["indices"] = indices
+    to["seen"] = seen
+  }
+  fun set(scene : Buffer3D) { choose["scene"] = scene }
+  // Where its corners and its clusters went; -1 where there is no room.
+  fun put(piece : int, of : Bytes, triangles : Bytes, clusters : Bytes) : List<int> {
+    val (nc, ns) = Pair(of.size / cornerSize, clusters.size / 32)
+    if (ns == 0) { return [0, 0, 0, 0] }
+    val c = cornerRoom.take(nc)
+    val s = c < 0 ? -1 : slotRoom.take(ns)
+    if (s < 0) {
+      if (c >= 0) { cornerRoom.give(c, nc) }
+      return [-1, 0, 0, 0]
+    }
+    for (i in 0..<ns) { clusters.putInt32(i * 32 + 16, piece) }
+    corners.write(c * cornerSize, of)
+    indices.write(s * clusterSize * 6, triangles)
+    slots.write(s * 32, clusters)
+    top = Math.max(top, s + ns)
+    return [c, nc, s, ns]
+  }
+  fun remove(at : view List<int>) {
+    if (at[1] > 0) { cornerRoom.give(at[0], at[1]) }
+    if (at[3] > 0) {
+      slots.write(at[2] * 32, Bytes(at[3] * 32).fill(255))
+      slotRoom.give(at[2], at[3])
+    }
+  }
+  fun find() {
+    val zero = Bytes(80)
+    for (n in 0..<4) { zero.putInt32(n * 16, clusterSize * 3) }
+    counts.write(0, zero)
+    if (top > 0) { choose.run((top + 63) / 64) }
+  }
+  fun draw(frame : Frame3D, with : Program3D, nearFirst : bool) {
+    for (n in nearFirst ? [0, 1, 2, 3] : [3, 2, 1, 0]) {
+      with["listAt"] = n * slotsMost
+      frame.trianglesFrom(with, counts, n * 16)
+    }
+  }
+  fun drawn() : List<int> {
+    val c = counts.read()
+    return List(4) { c.int32(it * 16 + 4) }
+  }
+}
+
+// One piece: which, with the levels about it (they are in its seams), and once it is made what it is.
+class LandPiece(val id : int, val level : int, val x : int, val y : int, val z : int, val asked : Bytes) {
+  var made : Bytes? = null
+  var asking = false
+  var isMade = false
+  var shown = false
+  var index = -1
+  var ground : view List<int> = [0, 0, 0, 0]
+  var water : view List<int> = [0, 0, 0, 0]
+  var surface = 0                 // how many of its clusters are not its skirt's
+  var low : view List<float> = [0.0, 0.0, 0.0]
+  val takes : List<LandPiece> = []       // those shown whose place it takes
+  val waits : List<LandPiece> = []       // those that take its place
+  val side : float
+    get() => 32.0 * (1 << level)
+  // Which place it is in, of those so many levels coarser.
+  fun placeAt(up : int) : int => ((level + up) << 57) ^ (((x >> up) & 0x7ffff) << 38) ^ (((y >> up) & 0x7ffff) << 19) ^ ((z >> up) & 0x7ffff)
+}
+
+val piecesMost = 16384
+val pieceAsked = 31 * 4
+
+// A worker that makes pieces, and near what the last one was: what it has worked out of the ground there it need not again.
+private class Maker {
+  var worker : Worker? = null
+  var last : LandPiece? = null
+}
+
+// `at`: the place told as 0, 0 (its way from the world's middle), as high as the world is round. `detail`: a piece is drawn as finer ones
+// where the eye is nearer than so many times its side. `cores`: on how many it is made (each takes about half a gigabyte; 0: six, or half of what there is).
+class LandGround : FieldGround {
+  val recipe : Recipe
+  val detail : float
+  // The frame its places are told in, in the world's own.
+  val on : Local
+  // How far off there is ground, and from where on its woods are a tint of it.
+  var farthest = 90000.0
+  var woodsFrom = 350.0
+  // The year: 1 is the north's summer, -1 its winter.
+  var season = 1.0
+  // Where the pieces made are kept, for the next time the program is run; null: nowhere.
+  var folder : string? = null
+
+  private val tables : Tables
+  private val pieces = Buffer3D(piecesMost * 32)
+  private val land : Pool
+  private val sheets : Pool
+  private val landLook : Program3D
+  private val waterLook : Program3D
+  private val stones : LandStones
+  private val stamp : Compute3D
+  private val wipe = Compute3D("layout(local_size_x = 64) in; writeonly buffer uint all[]; void work() { all[item.x] = 0u; }")
+  private val mapHigh = Buffer3D(mapLevels * mapWide * mapWide * 4)
+  private val mapLook = Buffer3D(mapLevels * mapWide * mapWide * 8)
+  private val mapAt = Buffer3D(mapLevels * 16)
+  private var jobs = Buffer3D(65536 * 4)
+  private var sceneOf : Buffer3D? = null
+  private val room = Room(piecesMost)
+
+  private val planner : Worker
+  private val idle : List<Maker> = []
+  private var planning = false
+  private var planned : view List<float>? = null       // where the eye was
+  private var step = 0                                 // each plan of the first ones is finer than the last
+  private val known : Map<int, LandPiece> = {:}
+  private var plan : List<LandPiece> = []
+  private val queue : List<LandPiece> = []
+  private val shown : List<LandPiece> = []
+  private var changed = true
+  private var lately = 0
+  private var heights : Bytes? = null
+  private var heightsAt : List<int> = []                     // where each level of those begins
+  private val mapBegins : List<int> = List(mapLevels * 2) { 0 }
+  private var readIn = 0
+  // Every cluster's number and a level's with it, for each level: so that thousands of them are told as pieces of these.
+  private val counted : List<Bytes>
+  private var now = 0.0
+
+  fun init(tables : Tables, recipe : Recipe, way : Place, detail : float = 2.0, cores : int = 0) {
+    this.tables = tables
+    this.recipe = recipe
+    this.detail = detail
+    on = localAt(way, recipe.radius / 256.0)
+    val plain = sharedBy("", haze)
+    land = Pool(cornerBytes, 3000000, 90000, pieces, plain)
+    counted = List(mapLevels) { l ->
+      val all = Bytes(land.slotsMost * 4)
+      for (n in 0..<land.slotsMost) { all.putInt32(n * 4, l << 24 | n) }
+      all
+    }
+    sheets = Pool(waterBytes, 300000, 12000, pieces, plain)
+    landLook = Program3D(landShade(plain, clusterSize))
+    waterLook = Program3D(waterShade(plain, clusterSize), hides = false)
+    stones = LandStones(plain)
+    stamp = Compute3D(stampWork(plain, clusterSize))
+    wipe["all"] = mapHigh
+    land.give(landLook)
+    landLook["corners"] = land.corners
+    sheets.give(waterLook)
+    waterLook["drops"] = sheets.corners
+    for ((name, buffer) in [Pair("pieces", pieces), Pair("slots", land.slots), Pair("corners", land.corners), Pair("indices", land.indices), Pair("mapAt", mapAt), Pair("mapHigh", mapHigh), Pair("mapLook", mapLook)]) { stamp[name] = buffer }
+
+    val many = cores > 0 ? cores : Math.max(1, Math.min(6, System.processors / 2))
+    planner = started(null, { m ->
+      if (m is Bytes) {
+        if (m.size > 3 and m.int32(0) < 0) {
+          stones.came(m)
+          hand()
+        } else { arrange(m) }
+      } else {
+        // The world's map of its rains and rivers, made once: the others are given it.
+        val map = m as List<int>
+        for (n in 0..<many) { addMaker(map) }
+        hand()
+      }
+    })
+  }
+  private fun addMaker(map : view List<int>) {
+    val m = Maker()
+    m.worker = started(map, { made ->
+      idle.add(m)
+      val b = made as Bytes
+      if (b.int32(0) < 0) { stones.came(b) } else { came(b) }
+      hand()
+    })
+    idle.add(m)
+  }
+  private fun started(map : view List<int>?, then : (any?) -> unit) : Worker {
+    val w = Worker("land_maker.ww", isDaemon = true)
+    w.onMessage = then
+    w.post({"what": "world", "tables": tables.texts, "recipe": [recipe.seed, recipe.radius, recipe.ground, recipe.tilt], "on": on.numbers, "map": map})
+    return w
+  }
+
+  override val source : string
+    get() => mapSource
+  override val tallest : float
+    get() => 1.3
+  override val haze : int
+    get() => 22000
+  override fun give(to : CardProgram) {
+    to["mapAt"] = mapAt
+    if (to.buffers.contains("mapHigh")) { to["mapHigh"] = mapHigh }
+    if (to.buffers.contains("mapLook")) { to["mapLook"] = mapLook }
+  }
+
+  // ---- Which pieces there are ----
+
+  // How many of those that are to be there are not made yet; -1 before it is known which are.
+  val missing : int
+    get() => step == 0 or planning and step <= details.size ? -1 : plan.count { !it.isMade } + stones.missing
+  // Whether it is being found out which are to be there now.
+  val isPlanning : bool
+    get() => planning
+  val total : int
+    get() => plan.size + stones.total
+  private val details : List<float>
+    get() => [detail * 0.3, detail]
+
+  private fun ask(eye : Camera3D) {
+    if (planning) { return }
+    val last = planned
+    // (The first are few, so that there is something to stand on; the next once those are there.)
+    if (step > 0 and step < details.size and plan.any { !it.isMade }) { return }
+    if (step >= details.size and last != null) {
+      val moved = Math.abs(eye.x - last!![0]) + Math.abs(eye.y - last!![1]) + Math.abs(eye.z - last!![2])
+      if (moved < Math.max(6.0, last!![3] * 0.15)) { return }
+    }
+    planning = true
+    val at = [eye.x, eye.y, eye.z, Math.abs(eye.y - heightAt(eye.x, eye.z))]
+    planned = at
+    if (step == 0) { planner.post({"what": "shapes"}) }
+    if (step >= details.size - 1) { planner.post({"what": "tiles", "at": at[0..<3], "farthest": farthest}) }
+    planner.post({"what": "plan", "at": at[0..<3], "detail": details[Math.min(step, details.size - 1)], "farthest": farthest})
+    step += 1
+  }
+
+  private fun arrange(b : Bytes) {
+    planning = false
+    val each = pieceAsked
+    val next : List<LandPiece> = []
+    val kept : Set<int> = Set()
+    for (n in 0..<b.size / each) {
+      val asked = b[n * each..<(n + 1) * each]
+      val id = nameOf(asked, pieceAsked)
+      val had = known[id]
+      val p = had ?: LandPiece(id, asked.int32(0), asked.int32(4), asked.int32(8), asked.int32(12), asked)
+      known[id] = p
+      kept.add(id)
+      next.add(p)
+    }
+    plan = next
+    // Those neither shown nor to be are let go.
+    for (p in known.values.toList()) { if (p.id !in kept and !p.shown) { known.remove(p.id) } }
+    queue.clear()
+    queue.addAll(next.filter { !it.isMade })
+    // Who takes whose place.
+    val places : Map<int, List<LandPiece>> = {:}
+    for (p in shown) {
+      p.waits.clear()
+      if (p.id !in kept) { places.getOrPut(p.placeAt(0)) { [] }.add(p) }
+    }
+    val fresh : Map<int, LandPiece> = {:}
+    for (p in next) {
+      p.takes.clear()
+      if (p.shown) { continue }
+      fresh[p.placeAt(0)] = p
+      for (up in 0..<24) {
+        val olds = places[p.placeAt(up)]
+        if (olds == null) { continue }
+        for (o in olds!!) {
+          p.takes.add(o)
+          o.waits.add(p)
+        }
+      }
+    }
+    for (olds in places.values.toList()) {
+      for (o in olds) {
+        for (up in 1..<24) {
+          val p = fresh[o.placeAt(up)]
+          if (p == null) { continue }
+          p!!.takes.add(o)
+          o.waits.add(p!!)
+        }
+      }
+    }
+    val wanted = next.toSet()
+    for (o in shown.toList()) { if (o.waits.isEmpty() and !(o in wanted)) { hide(o) } }
+    for (p in next) { trade(p) }
+    hand()
+  }
+
+  private fun hand() {
+    while (!queue.isEmpty() and !idle.isEmpty()) {
+      val m = idle.removeAt(idle.size - 1)
+      // The nearest to the eye, or one near those it made before.
+      var at = 0
+      val last = m.last
+      if (last != null) {
+        val block = last!!.placeAt(2)
+        for (i in 0..<Math.min(queue.size, 400)) {
+          if (Math.abs(queue[i].level - last!!.level) <= 2 and queue[i].placeAt(last!!.level + 2 - queue[i].level) == block) {
+            at = i
+            break
+          }
+        }
+      }
+      val p = queue.removeAt(at)
+      if (p.isMade or p.asking) {
+        idle.add(m)
+        continue
+      }
+      p.asking = true
+      m.last = p
+      m.worker!!.post({"what": "piece", "piece": p.asked, "clusters": clusterSize, "folder": folder})
+    }
+    // The stones once the ground is there.
+    while (queue.isEmpty() and !idle.isEmpty()) {
+      val tile = stones.next()
+      if (tile == null) { return }
+      idle.removeAt(idle.size - 1).worker!!.post({"what": "stones", "tile": tile, "folder": folder})
+    }
+  }
+  private fun came(made : Bytes) {
+    val p = known[nameOf(made, pieceAsked)]
+    if (p == null or p!!.isMade) { return }
+    p!!.made = made
+    p!!.isMade = true
+    trade(p!!)
+  }
+
+  // Puts a piece there if its place is ready for it: at once, or with the others that take an old one's place when all are made.
+  private fun trade(p : LandPiece) {
+    if (!p.isMade or p.shown) { return }
+    if (p.takes.isEmpty()) {
+      show(p)
+      return
+    }
+    val group = p.takes[0].waits.toList()
+    if (group.any { !it.isMade }) { return }
+    for (o in p.takes.toList()) { if (o.shown) { hide(o) } }
+    for (g in group) { if (!g.shown) { show(g) } }
+  }
+  private fun show(p : LandPiece) {
+    val m = p.made!!
+    val much = List(5) { m.int32(pieceAsked + it * 4) }
+    p.low = [m.float64(pieceAsked + 20), m.float64(pieceAsked + 28), m.float64(pieceAsked + 36)]
+    p.made = null
+    p.shown = true
+    p.takes.clear()
+    shown.add(p)
+    if (much[2] + much[4] == 0) { return }
+    p.index = room.take(1)
+    if (p.index < 0) { throw IllegalStateException("more pieces of ground than there is room for") }
+    var at = pieceAsked + 44
+    fun part(size : int) : Bytes {
+      at += size
+      return m[(at - size)..<at]
+    }
+    p.ground = land.put(p.index, part(much[1]), part(much[2] / 32 * clusterSize * 6), part(much[2]))
+    p.water = sheets.put(p.index, part(much[3]), part(much[4] / 32 * clusterSize * 6), part(much[4]))
+    if (p.ground[0] < 0 or p.water[0] < 0) { throw IllegalStateException("more ground than there is room for on the card: ask for less detail") }
+    p.surface = much[0]
+    pieces.write(p.index * 32, Bytes(32).putFloat32(0, p.low[0]).putFloat32(4, p.low[1]).putFloat32(8, p.low[2]).putFloat32(12, p.side)
+        .putFloat32(16, shown.isEmpty() ? -100.0 : now).putInt32(20, p.ground[0]).putInt32(24, p.water[0]))
+    changed = true
+  }
+  private fun hide(p : LandPiece) {
+    p.shown = false
+    // (What is gone is not to be held by what came after it.)
+    p.takes.clear()
+    p.waits.clear()
+    shown.remove(p)
+    known.remove(p.id)
+    if (p.index < 0) { return }
+    land.remove(p.ground)
+    sheets.remove(p.water)
+    room.give(p.index, 1)
+    p.index = -1
+    changed = true
+  }
+
+  // ---- From above ----
+
+  private fun mapped(eye : Camera3D) {
+    // How high it is, for the program: read when the card has long done it, so that it is not waited for.
+    if (readIn > 0) {
+      readIn -= 1
+      if (readIn > 0) { return }
+      heights = mapHigh.read()
+      heightsAt = mapBegins.toList()
+    }
+    // The squares are moved some places at a time: more from high up, where one goes fast and sees no single place.
+    var moved = false
+    val by = eye.y - heightAt(eye.x, eye.z) > 20 ? 64 : 16
+    val at = Bytes(mapLevels * 16)
+    for (l in 0..<mapLevels) {
+      val each = mapFinest * (1 << l)
+      val x = Math.round(eye.x / each / by).toInt() * by - mapWide / 2
+      val z = Math.round(eye.z / each / by).toInt() * by - mapWide / 2
+      if (x != mapBegins[l * 2] or z != mapBegins[l * 2 + 1]) { moved = true }
+      mapBegins[l * 2] = x
+      mapBegins[l * 2 + 1] = z
+      at.putInt32(l * 16, x)
+      at.putInt32(l * 16 + 4, z)
+    }
+    lately += 1
+    if (!moved and !(changed and lately > 12)) { return }
+    changed = false
+    lately = 0
+    mapAt.write(0, at)
+    val runs : List<int> = []         // which clusters: a level of the map, the first, how many
+    var many = 0
+    for (l in 0..<mapLevels) {
+      val each = mapFinest * (1 << l)
+      val x0 = mapBegins[l * 2] * each
+      val z0 = mapBegins[l * 2 + 1] * each
+      val wide = mapWide * each
+      for (p in shown) {
+        if (p.index < 0 or p.surface == 0 or p.side > wide * 2) { continue }
+        // (A piece lies askew in this frame: it is within its side times the root of 3 of its corner.)
+        val r = p.side * 1.7321
+        if (p.low[0] + r < x0 or p.low[0] - r > x0 + wide or p.low[2] + r < z0 or p.low[2] - r > z0 + wide) { continue }
+        runs.add(l)
+        runs.add(p.ground[2])
+        runs.add(p.surface)
+        many += p.surface
+      }
+    }
+    val told = Bytes(many * 4)
+    var to = 0
+    for (i in 0..<runs.size step 3) {
+      counted[runs[i]].copyInto(told, to, runs[i + 1] * 4, (runs[i + 1] + runs[i + 2]) * 4)
+      to += runs[i + 2] * 4
+    }
+    if (told.size > jobs.size) {
+      jobs.dispose()
+      jobs = Buffer3D(told.size * 3 / 2)
+    }
+    if (told.size == 0) { return }
+    jobs.write(0, told)
+    wipe.run(mapHigh.size / 4 / 64)
+    stamp["jobs"] = jobs
+    stamp["look"] = 0
+    stamp.run(many)
+    stamp["look"] = 1
+    stamp.run(many)
+    readIn = 3
+  }
+  override fun heightAt(x : float, z : float) : float {
+    val h = heights
+    if (h == null) { return 0.0 }
+    for (l in 0..<mapLevels) {
+      val each = mapFinest * (1 << l)
+      val u = x / each - heightsAt[l * 2]
+      val v = z / each - heightsAt[l * 2 + 1]
+      if (Math.min(u, v) < 0 or Math.max(u, v) >= mapWide - 1) { continue }
+      val (i, j) = Pair(u.toInt(), v.toInt())
+      val at = ((l * mapWide + j) * mapWide + i) * 4
+      val (a, b, c, d) = [h!!.uint32(at), h!!.uint32(at + 4), h!!.uint32(at + mapWide * 4), h!!.uint32(at + mapWide * 4 + 4)]
+      if (a == 0 or b == 0 or c == 0 or d == 0) { continue }
+      val (s, t) = Pair(u - i, v - j)
+      return ((a * (1 - s) + b * s) * (1 - t) + (c * (1 - s) + d * s) * t - 1073741824.0) / 1024.0
+    }
+    return 0.0
+  }
+
+  // ---- A picture ----
+
+  override fun ready(eye : Camera3D, scene : Buffer3D, v : View3D, time : float) {
+    now = time
+    if (sceneOf != scene) {
+      sceneOf = scene
+      for (p in [landLook, waterLook, stamp] as List<CardProgram>) { p["scene"] = scene }
+      land.set(scene)
+      sheets.set(scene)
+      stones.set(scene)
+    }
+    ask(eye)
+    mapped(eye)
+    landLook["detail"] = detail
+    landLook["season"] = season
+    landLook["woodsFrom"] = woodsFrom
+    land.find()
+    sheets.find()
+    stones.find()
+  }
+  override fun draw(frame : Frame3D) {
+    land.draw(frame, landLook, true)
+    GraphicsCard3D.timed("stones") { stones.draw(frame, season) }
+  }
+  override fun after(frame : Frame3D) { GraphicsCard3D.timed("water") { sheets.draw(frame, waterLook, false) } }
+
+  // What the last picture had: pieces, and clusters in the picture by how far. Waits for the card.
+  fun drawn() : string => "${shown.count { it.index >= 0 }} pieces, ${land.slotRoom.size - land.slotRoom.free} clusters and ${land.cornerRoom.size - land.cornerRoom.free} corners, ${land.drawn()} in the picture, ${stones.many} stones"
+}

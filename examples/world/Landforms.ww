@@ -1,0 +1,720 @@
+// What each of the smaller landforms does to the ground (JadeGate's: the shapes the rows of data/landforms.csv are
+// made of). Landscape.ww sets them out on its nets of cells, each where the place has what it needs.
+import WorldMath.*
+import Tables.*
+import GroundBase.*
+
+val frameUnit = 1 << 20
+
+value Flat(val x : int, val y : int)
+
+// The ground about a place, flat: where things are from its middle, east and north. Things further apart than a few
+// kilometres are a little nearer in it than they are (a sphere's), but what is near a place is as far from it in one
+// frame as in the next.
+value Frame(val o : Point, val east : Point, val north : Point) {
+  fun flat(q : Point) : Flat {
+    val vx = q.x - o.x
+    val vy = q.y - o.y
+    val vz = q.z - o.z
+    return Flat((vx * east.x + vy * east.y + vz * east.z) >> 20, (vx * north.x + vy * north.y + vz * north.z) >> 20)
+  }
+  // The place on the sphere so far east and north of its middle.
+  fun round(x : int, y : int, R : int) : Point { return onto(o.x + ((x * east.x + y * north.x) >> 20), o.y + ((x * east.y + y * north.y) >> 20), o.z + ((x * east.z + y * north.z) >> 20), R) }
+}
+fun frameAt(o : Point, R : int) : Frame {
+  // (Near a pole: about y.)
+  val e = Math.abs(o.z) > R * 9 / 10 ? Point(o.z, 0, -o.x) : Point(-o.y, o.x, 0)
+  val by = (frameUnit << 24) / Math.max(1, distance(e.x, e.y, e.z))
+  val east = Point(mulShift(e.x, by, 24), mulShift(e.y, by, 24), mulShift(e.z, by, 24))
+  val high = (frameUnit << 24) / R
+  val ux = mulShift(o.x, high, 24)
+  val uy = mulShift(o.y, high, 24)
+  val uz = mulShift(o.z, high, 24)
+  val north = Point((uy * east.z - uz * east.y) / frameUnit, (uz * east.x - ux * east.z) / frameUnit, (ux * east.y - uy * east.x) / frameUnit)
+  return Frame(o, east, north)
+}
+
+// The shapes, and their names in the table.
+val shapeRaised = 0
+val shapeCone = 1
+val shapeBowl = 2
+val shapeRings = 3
+val shapeRidge = 4
+val shapeDikes = 5
+val shapeArc = 6
+val shapeCut = 7
+val shapeRows = 8
+val shapeMounds = 9
+val shapeBlades = 10
+val shapeGullies = 11
+val shapeHexes = 12
+val shapeSteps = 13
+val shapePolygons = 14
+val shapePools = 15
+val shapeSlide = 16
+val shapeCirque = 17
+val shapeFan = 18
+val shapeArch = 19
+val shapeBar = 20
+val shapeCliff = 21
+val shapeReef = 22
+val shapeMarsh = 23
+val shapeShoreDunes = 24
+val shapeTerraces = 25
+private val shapeNames = ["raised", "cone", "bowl", "rings", "ridge", "dikes", "arc", "cut", "rows", "mounds", "blades", "gullies", "hexes", "steps", "polygons", "pools", "slide", "cirque", "fan", "arch", "bar", "cliff", "reef", "marsh", "shore_dunes", "terraces"]
+private val netNames = ["45", "9", "2.4", "0.6"]
+// Those that are a pattern over the ground, not one thing on it.
+fun isPattern(shape : int) : bool {
+  return shape == shapeRows or shape == shapeMounds or shape == shapeBlades or shape == shapeGullies or shape == shapeHexes or shape == shapePolygons or shape == shapePools
+}
+val nearVolcano = 1
+val nearRange = 2
+val nearRift = 4
+val nearShore = 8
+val nearWater = 16
+private val nearNames = ["volcano", "range", "rift", "shore", "water"]
+
+// From one number to another.
+value Range(val least : int, val most : int) { fun has(v : int) : bool { return v >= least and v <= most } }
+private fun rangeOf(text : string, least : float, most : float, scale : (float) -> int) : Range {
+  val ends = text.split("..")
+  if (ends.size != 2) { return Range(scale(least), scale(most)) }
+  return Range(scale(ends[0].toFloat()), scale(ends[1].toFloat()))
+}
+private fun shareOf(v : float) : int { return (v.coerceIn(0.0, 16.0) * 65536.0).toInt() }
+
+// A row of the table made whole, for a ground whose heights are `heightScale` of an Earth's.
+class Landform(val id : int, k : LandformKind, tables : Tables, heightScale : int) {
+  val shape = shapeNames.indexOf(k.shape)
+  // (By its name, so a row more elsewhere in the table moves none.)
+  val salt = k.id.toList().fold(1469598103934665603) { sum, c -> (sum ^ c.code) &* 1099511628211 }
+  val chance = shareOf(Math.min(k.chance, 1.0))
+  val patch = (k.patch * 1000.0).toInt() * metre
+  val size = rangeOf(k.size, 100.0, 200.0) { (it * 256.0).toInt() }
+  val tall = rangeOf(k.tall, 10.0, 20.0) { (it * 256.0).toInt() * (k.net == "0.6" ? one : heightScale) / one }
+  val over = rangeOf(k.over, 1.0, 9000.0) { (it * 256.0).toInt() }
+  val steep = rangeOf(k.steep, 0.0, 1000.0) { (it * 65536.0 / 100.0).toInt() }
+  val heat = rangeOf(k.heat, 0.0, 1.0, shareOf)
+  val wet = rangeOf(k.wet, 0.0, 1.0, shareOf)
+  val grain = Math.max(metre, (k.grain * 256.0).toInt())
+  val edge = Math.max(one / 50, shareOf(k.edge))
+  val rim = shareOf(k.rim)
+  val fill = shareOf(k.fill)
+  val ragged = shareOf(k.ragged)
+  val aim = k.aim == "down"
+  val near = k.near.fold(0) { sum, w -> sum | (1 << nearNames.indexOf(w)) }
+  val look = Math.max(0, lookNames.indexOf(k.look))
+  val share = (k.share.coerceIn(0.0, 1.0) * 255.0).toInt()
+  val biomes = k.biomes.map { tables.biome(it) }.filter { it >= 0 }
+}
+// The landforms on this ground set out on one of the nets.
+fun landformsOf(tables : Tables, net : int, ground : string, heightScale : int) : List<Landform> {
+  val out : List<Landform> = []
+  for ((i, k) in tables.landforms.withIndex()) {
+    if (k.net == netNames[net] and k.grounds.contains(ground)) { out.add(Landform(i, k, tables, heightScale)) }
+  }
+  return out
+}
+
+// One on the ground: about its middle, `r` its half width, turned its own way (c, s: its turn's cosine and sine).
+class Form(val f : Frame, val kind : Landform, val r : int, val tall : int, val base : int, val sea : int, val seed : int) {
+  val shape = kind.shape
+  val grain = kind.grain
+  val edge = kind.edge
+  val rim = kind.rim
+  val fill = kind.fill
+  val ragged = kind.ragged
+  val under = kind.over.least < 0
+  var c = one
+  var s = 0
+  var top = base    // (a fan's or a cirque's head, and its foot)
+  var low = 0
+}
+
+// How much of each of a coast's shapes is asked for at a place, and how tall (they run on from cell to cell, so all
+// of them together, once).
+class Shores {
+  val much = List(6) { 0 }
+  val tall = List(6) { 0 }
+  var any = false
+}
+
+private fun upToOne(v : int) : int { return clamp(v, 0, one) }
+// Noise at a place on a form, `size` across (out of one, either side of 0).
+private fun wave(seed : int, x : int, y : int, wide : int) : int {
+  val size = Math.max(1, wide)
+  // (Turned a little, and through the lattice's middle, where it is never 0 all along.)
+  return clamp(gradient3(seed & 0xffffffff, (x * 12 + y * 5) * noiseUnit / (size * 13), (y * 12 - x * 5) * noiseUnit / (size * 13) + noiseUnit * 37 / 100, noiseUnit * 45 / 100) * 15 / 10, -one, one)
+}
+private fun cellHash(seed : int, i : int, j : int) : int { return mix(mix((seed << 20) ^ i) ^ j) }
+
+// What a landform does at a place q. (`other`: how far into the next pattern the place is too, out of one; `across`:
+// how far apart the places asked for are.)
+fun shapeAt(form : Form, q : Point, across : int, other : int, s : Surface, shores : Shores) {
+  val p = form.f.flat(q)
+  val far = length(p.x, p.y)
+  val r = form.r
+  if (far >= r) { return }
+  val shape = form.shape
+  // (Its outline in and out, never past its round. Long ones taper to their own ends: cut off by a ragged outline, a
+  // channel would end in a cliff.)
+  val n = clamp(wave(form.seed, p.x, p.y, r * 2 / 3) + wave(form.seed + 1, p.x, p.y, r / 5) / 3 + wave(form.seed + 2, p.x, p.y, r / 16) / 10, -one, one)
+  val tapers = shape == shapeRidge or shape == shapeCut or shape == shapeDikes or shape == shapeArc or shape == shapeFan or shape == shapeArch
+  val d = tapers ? far : far + far * (n + one) / one * Math.max(form.ragged, isPattern(shape) ? one * 6 / 10 : 0) / (2 * one)
+  var into = d * one / r
+  val blurred = (shape == shapeSteps ? form.tall * 2 : form.grain) < across * 2   // (its pattern smaller than the grid asking)
+  if (other > 0 and !blurred) { into = Math.max(into, one - (one - into - other) * 3) }   // (up to where it meets the next)
+  if (into >= one) { return }
+  val o = one - into
+  if (shape >= shapeBar) {
+    val i = shape - shapeBar
+    val m = smooth(o * 5 / 2)
+    shores.any = true
+    // (As tall as those about here, by how near each.)
+    val had = shores.much[i]
+    shores.tall[i] = had + m > 0 ? (shores.tall[i] * had + form.tall * m) / (had + m) : form.tall
+    shores.much[i] = Math.max(had, m)
+    return
+  }
+  // (A pattern's: all of it but by its edge. Blurred, only its colour is seen, which runs on into the next's: no
+  // seams.)
+  val fade = smooth((blurred ? o + other : o) * 3)
+  val at = Shaping(form, s, p.x, p.y, d, into, n, fade, blurred, across)
+  when (shape) {
+    shapeRaised -> at.raised()
+    shapeCone -> at.cone()
+    shapeBowl -> at.bowl()
+    shapeRings -> at.rings()
+    shapeRidge, shapeCut -> at.ridge()
+    shapeDikes -> at.dikes()
+    shapeArc -> at.arc()
+    shapeRows -> at.rows()
+    shapeMounds -> at.mounds()
+    shapeBlades, shapeGullies -> at.blades()
+    shapeHexes -> at.hexes()
+    shapeSteps -> at.steps()
+    shapePolygons -> at.polygons()
+    shapePools -> at.pools()
+    shapeSlide -> at.slide()
+    shapeCirque -> at.cirque()
+    shapeFan -> at.fan()
+    else -> at.arch()
+  }
+}
+
+// A landform at a place on it: px and py from its middle, x and y turned its way; `into` 0 at its middle, one at its
+// edge, `o` the other way about; n the noise of its outline.
+private class Shaping(val form : Form, val s : Surface, val px : int, val py : int, val d : int, val into : int, val n : int,
+  val fade : int, val blurred : bool, val across : int) {
+  val x = (px * form.c + py * form.s) / one
+  val y = (py * form.c - px * form.s) / one
+  val o = one - into
+  val r = form.r
+  val H = form.tall
+  val g = form.grain
+  val before = s.height
+
+  // So much of its colour here.
+  fun colored(share : int) { if (form.kind.look != lookNone) { s.looks(form.kind.look, share * form.kind.share / one) } }
+  fun pooled(top : int) { if (top > s.height and (s.water == noWater or top > s.water)) { s.holds(top, lakeWater) } }
+
+  // A dome (all edge) or a flat top with steep sides (little).
+  fun raised() {
+    // (Out of the sea, for those that stand in it: a stack.)
+    val tall = H + (form.fill > 0 ? Math.max(0, form.sea - form.base) : 0)
+    var up = 0
+    if (form.edge < one * 3 / 10) {
+      // (A cliff, on a slope of what's fallen from it.) Its wall jointed and ledged, its top broken: a small one (a
+      // stack, a tor) worn to blocks, higher one side than the other.
+      val cracks = joint(wave(form.seed + 3, px, py, r / 2)) * 40 / 100 + joint(wave(form.seed + 4, px, py, Math.min(r / 6, 45 * metre))) * 26 / 100 +
+                    Math.max(0, wave(form.seed + 8, px, py, Math.min(r / 2, 120 * metre))) * 45 / 100
+      val f = upToOne((o - one * 18 / 100) * one / form.edge - cracks)
+      val small = clamp((200 * metre - r) * one / (150 * metre), 0, one)
+      val broken = Math.max(0, wave(form.seed + 5, px, py, r * 6 / 10)) * 55 / 100 + (x + r) * 25 / 100 * one / (2 * r) + Math.max(0, wave(form.seed + 6, px, py, r / 4)) * 20 / 100
+      val left = one - broken * (small * 9 / 10 + one / 10) / one
+      up = tall * 7 / 10 * left / one * ledges(f, wave(form.seed + 7, px, py, r * 7 / 10), tall > 60 * metre ? 4 : 3) / one + tall * 3 / 10 * upToOne(o * 10 / 3) / one
+    } else {
+      up = tall * smooth(o * one / form.edge) / one
+    }
+    s.height += up + up * o / one * 6 / 100
+    colored(upToOne(up * 4 * one / Math.max(1, tall)))
+  }
+
+  // A cone with a crater (edge: how wide its mouth; rim: how deep).
+  fun cone() {
+    fun side(e : int) : int { return H * (e * 6 / 10 + e * e / one * 4 / 10) / one }
+    val mouth = form.edge
+    if (into >= mouth) {
+      s.height += side(o)
+    } else {
+      val deep = H * form.rim / one
+      val w = smooth((mouth - into) * 4 * one / mouth)
+      val floor = form.base + side(one - mouth) - deep * Math.min(one, (one - into * into / mouth * one / mouth) * 3 / 2) / one
+      s.height += side(o)
+      s.height += (floor - s.height) * w / one
+      if (form.fill > 0) {
+        pooled(form.base + side(one - mouth) - deep * (one - form.fill) / one)
+      }
+    }
+    colored(upToOne(o * 3))
+  }
+
+  // A hollow with a rim (rim: how high; edge: how much of it flat floor).
+  fun bowl() {
+    val at = form.rim > 0 ? one * 70 / 100 : one * 92 / 100
+    val high = H * form.rim / one
+    if (into < at) {
+      val xi = into * one / at
+      val xs = Math.max(0, xi - form.edge) * one / Math.max(1, one - form.edge)
+      val v = -H + (H + high) * xs / one * xs / one
+      s.height += (form.base + v - s.height) * smooth((one - xi) * 4) / one
+      if (xi > one * 75 / 100) {
+        s.height = Math.max(s.height, Math.min(before + high, form.base + v))
+      }
+      if (form.fill > 0 and form.base > form.sea) {
+        pooled(form.base - H + H * form.fill / one)
+      }
+    } else {
+      val e = (one - into) * one / (one - at)
+      s.height += high * e / one * e / one
+    }
+    colored(upToOne(o * 3))
+  }
+
+  // Rings of ridges, grain apart.
+  fun rings() {
+    if (!blurred) {
+      val c = sine(d * one / g + 16384) / 2 + one / 2
+      s.height += H * c / one * smooth(o * 3) / one * (one * 7 / 10 + n * 3 / 10) / one
+      colored(c * fade / one)
+    }
+  }
+
+  // Ridge: a winding ridge, grain wide; cut: a winding cut, grain wide.
+  fun ridge() {
+    // (Winding: more at first glance than close to.)
+    val bend = wave(form.seed + 3, x, 0, r * 60 / 100) * r / one * 30 / 100 + wave(form.seed + 4, x, 0, Math.max(r / 5, g * 6)) * Math.max(r / 11, g) / one
+    val taper = smooth((one - Math.abs(x) * one / (r * 9 / 10)) * 4)
+    val half = Math.max(1, g / 2 * (one * 4 / 10 + taper * 6 / 10) / one)
+    val e = Math.abs(y - bend)
+    if (blurred or taper <= 0 or e >= half) { return }
+    val t = form.edge >= one ? one - e * e / half * one / half : smooth((half - e) * one / half * one / form.edge)
+    val uneven = one - (form.shape == shapeCut ? form.ragged / 4 : form.ragged) * (one + wave(form.seed + 5, x, 0, g * 14)) / one / 2
+    val by = H * taper / one * t / one * uneven / one
+    s.height += form.shape == shapeCut ? -by : by
+    colored(taper * upToOne(t * 2) / one)
+  }
+
+  // Walls out from a middle, grain wide.
+  fun dikes() {
+    if (blurred) { return }
+    var top = 0
+    for (i in 0..<4) {
+      val h = cellHash(form.seed, i, 77)
+      val a = i * 16384 + (h & 0x1fff) - 4096
+      val ca = sine(a + 16384)
+      val sa = sine(a)
+      val along = (px * ca + py * sa) / one
+      val off = (py * ca - px * sa) / one + wave(form.seed + 9 + i, along, 0, r / 3) * r / 30 / one
+      val far = r * (45 + ((h >> 20) & 0xff) * 50 / 256) / 100
+      if (along <= 0 or along >= far or Math.abs(off) >= g / 2) { continue }
+      val gap = upToOne((wave(form.seed + 20 + i, along, 0, g * 8) + one * 6 / 10) * 3)
+      top = Math.max(top, H * smooth((g / 2 - Math.abs(off)) * 5 * one / g) / one * (one - along * one / far * 7 / 10) / one * gap / one)
+    }
+    s.height += top
+    colored(upToOne(top * 6 * one / Math.max(1, H)))
+  }
+
+  // A crescent ridge on its downhill side.
+  fun arc() {
+    // (Its horns uphill, thinning.)
+    val e = Math.abs(length(px, py) - r * 78 / 100 - n * r / 14 / one)
+    val half = g / 2
+    val round = upToOne((x * one / Math.max(1, length(px, py)) + one * 35 / 100) * 2)
+    if (e < half and round > 0) {
+      val t = one - e * e / half * one / half
+      s.height += H * t / one * round / one * (one * 7 / 10 + n * 5 / 10) / one
+      colored(t * round / one)
+    }
+  }
+
+  // Ridges side by side, grain apart (edge: the steep side's share).
+  fun rows() {
+    val p = y + wave(form.seed + 3, px, py, g * 7) * g * 13 / 10 / one + wave(form.seed + 4, px, py, g * 3 / 2) * g / 8 / one
+    val k = floorDiv(p, g)
+    val t = (p - k * g) * one / g
+    if (blurred) {
+      s.height += H * 3 / 10 * fade / one
+      return
+    }
+    val lee = clamp(form.edge / 2, one / 20, one / 2)
+    val up = t < lee ? t * one / lee : (one - t) * one / (one - lee)
+    val row = form.seed + 40 + (k & 1023)
+    val whole = upToOne(one - form.ragged + (wave(row, x, 0, g * 5) + one / 3) * 2 * form.ragged / one) * (one * 7 / 10 + wave(row + 9000, x, 0, g * 6 / 5) * 3 / 10) / one
+    val by = smooth(up) * whole / one * fade / one
+    s.height += H * by / one
+    colored(form.edge < one / 2 ? by : fade)
+  }
+
+  // Hills or pillars, grain apart (edge: how much of each is slope; rim: how much longer than wide).
+  fun mounds() {
+    val longer = one + form.rim
+    val gx = g * longer / one
+    val tall = H + (form.fill > 0 ? Math.max(0, form.sea - form.base) : 0)
+    if (blurred) {
+      s.height += tall / 4 * fade / one
+      colored(form.edge < one ? fade * 28 / 100 : fade) // (as much of it as they cover)
+      return
+    }
+    // (Rows a little apart, each shifted along its own way, so they never stand in lines; long ones packed closer.)
+    val j0 = floorDiv(y - g / 2, g)
+    var top = 0
+    for (k in 0..<4) {
+      val j = j0 + (k >> 1)
+      val shift = (cellHash(form.seed, j, 5) & 0xffff) * gx / one
+      val i = floorDiv(x - shift - gx / 2, gx) + (k & 1)
+      val h = cellHash(form.seed, i, j)
+      if ((h & 0xff) > (form.rim > 0 ? 238 : 200)) { continue }
+      val cx = shift + i * gx + gx * (24 + ((h >> 8) & 0xff) * 52 / 256) / 100
+      val cy = j * g + g * (24 + ((h >> 16) & 0xff) * 52 / 256) / 100
+      val big = (h >> 24) & 0xff
+      val rr = g * (17 + big * big / 256 * 25 / 256) / 100
+      val ex = (x - cx) * one / longer
+      // (Blunt to the wind or the ice, drawn out behind.)
+      val ey = form.rim > 0 ? (y - cy) * (one + clamp(ex * one / rr, -one, one) * 7 / 10) / one : y - cy
+      if (form.edge < one and form.ragged == 0) {
+        // A crystal: six flat sides, its top cut slanting.
+        val vx = ((h >> 40) & 0xff) - 128
+        val vy = ((h >> 48) & 0xff) - 128
+        val vl = Math.max(1, length(vx * 256, vy * 256))
+        val co = vl > 256 ? vx * 256 * one / vl : one
+        val si = vl > 256 ? vy * 256 * one / vl : 0
+        val a = (ex * co + ey * si) / one
+        val b = (ey * co - ex * si) / one
+        val e6 = Math.max(Math.abs(a), (Math.abs(a) + Math.abs(b) * 1774 / 1024) / 2)
+        if (e6 < rr) {
+          val whole = tall * (35 + big * 40 / 256 + ((h >> 32) & 0xff) * 25 / 256) / 100
+          val slant = whole - whole * 35 / 100 * (b + rr * 12 / 10) / (rr * 24 / 10)
+          top = Math.max(top, slant * upToOne((rr - e6) * one / rr * one / form.edge) / one)
+        }
+        continue
+      }
+      var e = length(ex, ey)
+      e += e * (wave(form.seed + 6, px, py, rr * 3 / 2) + one / 3) / one * form.ragged / one
+      if (e >= rr) { continue }
+      var t = 0
+      if (form.edge >= one) {
+        t = one - e * e / rr * one / rr
+      } else if (form.rim > 0) {
+        t = smooth((rr - e) * one / rr * one / form.edge)
+      } else {
+        // (Rock standing up: jointed, ledged, its top uneven.)
+        val f = upToOne((rr - e) * one / rr * one / form.edge - joint(wave(form.seed + 8, px, py, rr * 6 / 10)) * 30 / 100 -
+                         joint(wave(form.seed + 11, px, py, rr / 5)) * 22 / 100 - Math.max(0, wave(form.seed + 12, px, py, rr / 2)) * 40 / 100)
+        t = ledges(f, wave(form.seed + 9, px, py, rr), 3) * (one - Math.max(0, wave(form.seed + 10, px, py, rr * 8 / 10)) * 35 / 100) / one
+      }
+      top = Math.max(top, tall * (35 + big * 40 / 256 + ((h >> 32) & 0xff) * 25 / 256) / 100 * t / one)
+    }
+    top = top * fade / one
+    s.height += top
+    colored(form.edge < one ? upToOne(top * 6 * one / Math.max(1, tall)) : fade)
+  }
+
+  // Blades: sharp ridges every way; gullies: ditches every way, branching.
+  fun blades() {
+    if (blurred) {
+      s.height += (form.shape == shapeBlades ? H / 3 : -H / 4) * fade / one
+      colored(fade)
+      return
+    }
+    val a = Math.abs(wave(form.seed + 7, px, py, g))
+    val b = Math.abs(wave(form.seed + 8, px, py, g * 2 / 5))
+    val sharp = Math.max(0, one - a * (form.shape == shapeBlades ? 5 : 4))
+    val finer = Math.max(0, one - b * 4)
+    if (form.shape == shapeBlades) {
+      s.height += H * (sharp * 7 / 10 + finer * 3 / 10 * sharp / one) / one * fade / one
+      colored(fade)
+    } else {
+      // (Deep where they meet; the little ones shallow.)
+      s.height -= H * (sharp * 7 / 10 + finer * 3 / 10) / one * fade / one
+      colored(fade)
+    }
+  }
+
+  // Six-sided columns, grain wide, each its own height.
+  fun hexes() {
+    if (blurred or fade < one / 3) { return }
+    // (The nearest middle of a grid of hexagons: rows 7/8 as far apart, every other one half a step along.)
+    val row = Math.max(1, g * 866 / 1000)
+    val j0 = floorDiv(y, row)
+    var best = int.maxValue
+    var h = 0
+    for (j in j0 - 1..j0 + 2) {
+      val shift = (j & 1) != 0 ? g / 2 : 0
+      val i0 = floorDiv(x - shift, g)
+      for (i in i0..i0 + 1) {
+        val ex = x - i * g - shift
+        val ey = y - j * row
+        val dd = ex * ex + ey * ey
+        if (dd < best) {
+          best = dd
+          h = cellHash(form.seed, i, j)
+        }
+      }
+    }
+    val off = (h & 0xffff) * H / one
+    s.height = floorDiv(s.height + off, H) * H - off + H / 2
+    colored(one)
+  }
+
+  // Steps down a slope, each a shallow pool.
+  fun steps() {
+    // (On a mound of what its springs have laid down.)
+    s.height += r / 7 * smooth(o) / one
+    val t = s.height + (wave(form.seed + 3, px, py, H * 14) * 14 / 10 + wave(form.seed + 4, px, py, H * 5) * 5 / 10) * H / one
+    val k = floorDiv(t, H)
+    val f = (t - k * H) * one / H
+    val foot = k * H
+    if (blurred or H < across) {
+      colored(fade)
+      return
+    }
+    var to = 0
+    if (f < one * 12 / 100) {
+      to = foot + H * 40 / 100 // (its lip)
+    } else if (f < one * 72 / 100) {
+      to = foot + H * 5 / 100
+    } else {
+      to = foot + H * 5 / 100 + H * 135 / 100 * smooth((f - one * 72 / 100) * 100 / 28) / one
+    }
+    s.height += (to - s.height) * fade / one
+    if (fade > one * 9 / 10 and form.fill > 0) {
+      pooled(foot + H * 30 / 100)
+    }
+    colored(fade)
+  }
+
+  // Cracks in many-sided cells, grain across.
+  fun polygons() {
+    if (blurred) { return }
+    // (How much nearer the nearest of a jittered grid's points is than the next.)
+    val i0 = floorDiv(x, g)
+    val j0 = floorDiv(y, g)
+    var nearest = int.maxValue
+    var second = nearest
+    for (j in j0 - 1..j0 + 1) {
+      for (i in i0 - 1..i0 + 1) {
+        val h = cellHash(form.seed, i, j)
+        val e = length(x - i * g - (h & 0xffff) * g / one, y - j * g - ((h >> 16) & 0xffff) * g / one)
+        if (e < nearest) {
+          second = nearest
+          nearest = e
+        } else if (e < second) { second = e }
+      }
+    }
+    val wide = Math.max(g / 9, across * 3 / 2)
+    val e = second - nearest
+    if (e < wide) {
+      s.height -= H * (one - e * one / wide) / one * fade / one
+    } else if (form.rim > 0 and e < 3 * wide) {
+      s.height += H * form.rim / one * (one - Math.abs(e - 2 * wide) * one / wide) / one * fade / one
+    }
+    colored(fade)
+  }
+
+  // Pools, grain apart, all to one level.
+  fun pools() {
+    // (The land there levelled, so all their water's as high.)
+    s.height += (form.base + (s.height - form.base) / 8 - s.height) * smooth(o * 3) / one
+    if (blurred or o < one / 5) {
+      colored(fade * 6 / 10)
+      return
+    }
+    val i0 = floorDiv(x - g / 2, g)
+    val j0 = floorDiv(y - g / 2, g)
+    var near = int.maxValue
+    val crowd = 150 + wave(form.seed + 11, px, py, g * 5) * 170 / one // (many here, few there)
+    for (k in 0..<4) {
+      val h = cellHash(form.seed, i0 + (k & 1), j0 + (k >> 1))
+      if ((h & 0xff) > crowd) { continue }
+      val cx = (i0 + (k & 1)) * g + g * (14 + ((h >> 8) & 0xff) * 72 / 256) / 100
+      val cy = (j0 + (k >> 1)) * g + g * (14 + ((h >> 16) & 0xff) * 72 / 256) / 100
+      val big = (h >> 24) & 0xff
+      val rr = g * (6 + big * big / 256 * 42 / 256) / 100
+      var e = length(x - cx, y - cy)
+      e += e * (wave(form.seed + 6, px, py, rr) + one / 3) / one * form.ragged / one
+      near = Math.min(near, e * one / Math.max(1, rr))
+    }
+    if (near < one) {
+      s.height = form.base - metre / 4 - H * (one - near / 256 * near / 256) / one
+      if (form.fill > 0) {
+        pooled(form.base - metre / 5)
+      }
+    } else if (near < one * 16 / 10 and form.rim > 0) {
+      s.height += H * form.rim / one * (one - Math.abs(near - one * 13 / 10) * 10 / 3) / one
+    }
+    if (near < one * 5 / 2) {
+      colored(upToOne((one * 5 / 2 - near)))
+    }
+  }
+
+  // A hillside fallen: a scar, and its heap below.
+  fun slide() {
+    // Where it came from, above: a hollow with a steep back; below, a heap of blocks and hollows, run out in a
+    // lobe.
+    val up = length(x + r * 45 / 100, y) * one / (r * 48 / 100)
+    val low = length(x - r * 25 / 100, y * 13 / 10) * one / (r * 70 / 100)
+    if (up < one) {
+      val e = one - up
+      s.height -= H * Math.min(one, smooth(e * 3)) / one * (x < -r * 45 / 100 ? one : Math.max(0, one - (x + r * 45 / 100) * one / (r * 48 / 100))) / one
+      colored(smooth(e * 5))
+    }
+    if (low < one and x > -r * 20 / 100) {
+      val e = smooth((one - low) * 3) * upToOne((x + r * 20 / 100) * 4 * one / r) / one
+      val lumps = Math.abs(wave(form.seed + 6, px, py, g)) + Math.abs(wave(form.seed + 7, px, py, g * 2 / 5)) / 2
+      s.height += H * e / one * (one * 35 / 100 + (blurred ? one / 4 : lumps)) / one * 7 / 10
+    }
+  }
+
+  // A bowl with a steep back wall, open downhill, a lake in it.
+  fun cirque() {
+    // Cut back into the slope: its floor a little under the ground below its lip, its back wall up to the ground
+    // above; drawn out downhill, where it's open.
+    val floor = form.low - H / 12
+    val lake = form.edge * 8 / 10
+    var e = length(x > 0 ? x * 6 / 10 : x, y)
+    e = (e + e * (n + one) / one * form.ragged / (2 * one)) * one / (r * 9 / 10)
+    if (e >= one) { return }
+    if (e < form.edge) {
+      s.height = Math.min(s.height, floor - (e < lake ? 14 * metre * (one - e * one / lake * e / lake) / one : 0))
+      if (e < lake) { pooled(floor - metre) }
+    } else {
+      val up = (e - form.edge) * one / (one - form.edge)
+      s.height = Math.min(s.height, floor + Math.max(0, s.height - floor) * smooth(up * 14 / 10) / one)
+    }
+    colored(upToOne((one - into) * 3))
+  }
+
+  // A cone of gravel from a valley's mouth.
+  fun fan() {
+    val ax = x + r * 8 / 10
+    val da = length(ax, y)
+    val whole = r * 16 / 10
+    if (ax <= 0 or da >= whole) { return }
+    val aside = Math.abs(y) * one / Math.max(1, da)
+    val e = upToOne((one * 78 / 100 + n * 12 / 100 - aside) * 2)
+    // (Even from its head to its foot, and heaped between: what the hollow at the slope's foot is filled with.)
+    val t = da * one / whole
+    val to = form.top + (form.low - form.top) * t / one + H * t / one * (one - t) / one * 3 - H * aside / one * t / one / 2
+    if (to <= s.height) { return }
+    // (Over a channel or a pit at its foot, its front lies as loose gravel does: no wall.)
+    s.height += Math.min(to - s.height, (whole - da) / 2) * smooth(e) / one
+    // (Its streams' old beds, fanning out.)
+    val threads = Math.abs(wave(form.seed + 6, y * r / Math.max(r / 10, ax), 0, r / 6))
+    if (!blurred and threads < one / 12) {
+      s.height -= metre * e / one
+    }
+    colored(smooth(e))
+  }
+
+  // A wall of rock with a hole through it.
+  fun arch() {
+    val tall = H + (form.fill > 0 ? Math.max(0, form.sea - form.base) : 0)
+    val e = Math.abs(y + wave(form.seed + 3, x, 0, r) * g / 4 / one)
+    val half = g / 2
+    if (e < half) {
+      val up = tall * smooth((half - e) * one / half * 5 / 2) / one * smooth((one - Math.abs(x) * one / (r * 8 / 10)) * 3) / one
+      s.height += up * (one * 9 / 10 + n / 10) / one
+      colored(upToOne(up * 6 * one / Math.max(1, tall)))
+    }
+  }
+}
+
+// What the coast's shapes make of the ground at a place, by its height over the sea; and how much wetter it is there.
+fun shoreAt(shores : Shores, q : Point, sea : int, s : Surface) : int {
+  var wet = 0
+  if (!shores.any or sea < -1000000 * metre) { return 0 }
+  fun at(seed : int, wide : int) : int {
+    val size = wide * metre
+    return clamp(gradientAt(seed, q, size) * 15 / 10, -one, one)
+  }
+  var h = s.height - sea // (over the sea)
+  if (h < -40 * metre or h > 140 * metre) { return 0 }
+  val terraces = shores.much[shapeTerraces - shapeBar]
+  if (terraces > 0 and h > 5 * metre) {
+    // (Each an old shore: flat, then a worn cliff up to the next.)
+    val T = Math.max(4 * metre, shores.tall[shapeTerraces - shapeBar])
+    val t = h + at(0x7e11, 900) * T / 4 / one
+    val k = floorDiv(t, T)
+    val f = (t - k * T) * one / T
+    val to = h - t + k * T + T * (f / 5 + smooth((f - one * 82 / 100) * 100 / 18) * 4 / 5) / one
+    h += (to - h) * terraces / one * Math.min(one, (h - 5 * metre) * one / (8 * metre)) / one
+  }
+  val cliff = shores.much[shapeCliff - shapeBar]
+  if (cliff > 0) {
+    val H = shores.tall[shapeCliff - shapeBar] * (one + at(0x5c1f, 700) * 5 / 10 + at(0x5c20, 120) * 2 / 10) / one * cliff / one
+    if (h > 0 and h < H) {
+      // (Everything lower gone, worn off to a shelf the tide covers.)
+      val shelf = -metre * 6 / 10 + h * 5 / 100 + at(0x5c21, 14) * metre * 6 / 10 / one
+      val wall = Math.max(metre / 2, H * 5 / 100)
+      val to = h < H - wall ? shelf : shelf + (H - shelf) * smooth((h - H + wall) * one / wall) / one
+      h = to
+      s.looks(lookRock, 200)
+    }
+  }
+  val marsh = shores.much[shapeMarsh - shapeBar]
+  if (marsh > 0 and Math.abs(h) < 4 * metre) {
+    val w = marsh * Math.min(one, (4 * metre - Math.abs(h)) * one / metre) / one
+    var to = h * 22 / 100 + metre * 35 / 100
+    val n = Math.min(Math.abs(at(0x3a9d, 130)), Math.abs(at(0x3a9e, 420)) / 2)
+    if (n < one / 14) {
+      to -= shores.tall[shapeMarsh - shapeBar] * (one - n * 14) / one // (creeks, branching, that the tide fills)
+    }
+    h += (to - h) * w / one
+    s.looks(h > metre * 25 / 100 ? lookGreen : lookMud, w * 200 / one)
+    wet += w * 15 / 100
+  }
+  fun band(middle : int, half : int) : int { return upToOne((half - Math.abs(h - middle)) * one / half * 3 / 2) }
+  val reef = shores.much[shapeReef - shapeBar]
+  if (reef > 0) {
+    val w = smooth(band(-9 * metre, 4 * metre)) * reef / one * upToOne((at(0x2d07, 1900) + one * 7 / 10) * 4) / one
+    if (w > 0) {
+      h += (-metre * 8 / 10 + at(0x2d08, 22) * metre * 7 / 10 / one - h) * w / one
+      s.looks(lookLimestone, w * 170 / one)
+    }
+  }
+  val bar = shores.much[shapeBar - shapeBar]
+  if (bar > 0) {
+    // (Cut by inlets.)
+    val w = smooth(band(-4 * metre, 2 * metre)) * bar / one * upToOne((at(0x1b43, 2600) + one * 6 / 10) * 5) / one
+    if (w > 0) {
+      h += (shores.tall[shapeBar - shapeBar] + at(0x1b44, 60) * shores.tall[shapeBar - shapeBar] / 2 / one - h) * w / one
+      s.looks(lookSand, w * 230 / one)
+    }
+  }
+  val shoreDunes = shores.much[shapeShoreDunes - shapeBar]
+  if (shoreDunes > 0 and h > metre and h < 14 * metre) {
+    val w = upToOne((h - metre) * one / (2 * metre)) * upToOne((14 * metre - h) * one / (4 * metre)) / one * shoreDunes / one
+    val n = Math.max(0, one - Math.abs(at(0x66b1, 75)) * 5 / 2)
+    h += shores.tall[shapeShoreDunes - shapeBar] * n / one * n / one * w / one
+    s.looks(lookSand, w * 200 / one)
+  }
+  s.height = sea + h
+  return wet
+}
+
+// How far into an arch's opening a place `height` over the radius is.
+fun holeAt(form : Form, q : Point, height : int) : int {
+  val p = form.f.flat(q)
+  val px = p.x
+  val py = p.y
+  val x = (px * form.c + py * form.s) / one
+  val y = (py * form.c - px * form.s) / one
+  if (Math.abs(y) > form.grain) { return int.minValue / 4 }
+  // (A little off its middle, taller than it's wide, open to the ground.)
+  val base = form.fill > 0 ? Math.max(form.base, form.sea) : form.base
+  val H = form.tall
+  val ex = x - (form.seed & 0xff) * H / 1024
+  val ez = height - base - H * 30 / 100
+  return H * 34 / 100 - length(ex, ez * 85 / 100)
+}

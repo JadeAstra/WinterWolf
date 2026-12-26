@@ -1,0 +1,363 @@
+// The loose stones on a world's ground (land_ground.ww): where JadeGate's rules lay them, each of the shape and rock they
+// say (world/Batches.ww, world/Stones.ww). A tile's are made by a worker (land_maker.ww) and go to the graphics card as they
+// come; it finds those in the picture and draws each in one of three shapes, by how many pixels it is.
+import Jade.*
+import Frostfang.*
+import world.Things.*
+import world.Batches.*
+import world.Stones.*
+import world.Drawn.*
+import world.Packed.*
+import land_look.*
+import land_room.*
+import meadow_field.*
+
+val stoneBytes = 80
+private val shapeNames = ["rock", "block", "slab", "cobble"]
+val shapesMost = 64
+// What a worker's answer begins with, where it is not a piece of ground's: which tiles there are, one's stones, or the shapes.
+val saysTiles = -2
+val saysStones = -3
+val saysShapes = -4
+// How far off the stones of each size are drawn (metres).
+val stoneReach = [100.0, 400.0, 1600.0, 4000.0]
+
+// ---- What the workers make ----
+
+// Every shape there is a kind for, three times: far off, farther than near by, and near. First how many corners each has.
+fun stoneShapes(of : Things) : Bytes {
+  val much = Bytes(4 + shapesMost * 3 * 4)
+  much.putInt32(0, saysShapes)
+  val all : List<Bytes> = [much]
+  for (id in 0..<shapesMost) {
+    val (name, tier, which) = [shapeNames[id / 16], id / 4 % 4, id % 4]
+    if (which as int >= shapesOf(name as string, tier as int) or !of.g.tables.things.any { it.shape == name and it.tier == tier }) { continue }
+    for (detail in 0..2) {
+      val s = stoneShape(name as string, tier as int, which as int, detail)
+      val out = Bytes(s.faces.size * 32)
+      for ((n, i) in s.faces.withIndex()) {
+        val (p, u) = Pair(s.points[i], s.normals[i])
+        out.putFloat32(n * 32, p.x).putFloat32(n * 32 + 4, p.y).putFloat32(n * 32 + 8, p.z).putFloat32(n * 32 + 12, s.edges[i])
+        out.putFloat32(n * 32 + 16, u.x).putFloat32(n * 32 + 20, u.y).putFloat32(n * 32 + 24, u.z).putFloat32(n * 32 + 28, s.broken)
+      }
+      much.putInt32(4 + (id * 3 + detail) * 4, s.faces.size)
+      all.add(out)
+    }
+  }
+  return joined(all)
+}
+// The tiles about a place, four numbers each, the nearest sizes first.
+fun stoneTiles(of : Things, on : Local, x : float, z : float, farthest : float) : Bytes {
+  val at = on.out(Place(x, 0.0, z)) * 256.0
+  val way = Point(at.x.toInt(), at.y.toInt(), at.z.toInt())
+  val list : List<Tile> = []
+  for (tier in 0..3) { list.addAll(of.tiles(tier, way, (Math.min(farthest, stoneReach[tier]) * 256).toInt())) }
+  val out = Bytes(4 + list.size * 16)
+  out.putInt32(0, saysTiles)
+  for ((n, t) in list.withIndex()) { out.putInt32(4 + n * 16, t.tier).putInt32(8 + n * 16, t.x).putInt32(12 + n * 16, t.y).putInt32(16 + n * 16, t.z) }
+  return out
+}
+// A tile's stones: after which tile it is, 80 bytes each.
+fun stonesOf(of : Things, on : Local, asked : Bytes) : Bytes {
+  val b = batchThings(of, Tile(asked.int32(0), asked.int32(4), asked.int32(8), asked.int32(12)))
+  val head = Bytes(4)
+  head.putInt32(0, saysStones)
+  val all : List<Bytes> = [head, asked]
+  for (g in b.groups) {
+    val k = of.g.tables.things[g.kind]
+    val named = shapeNames.indexOf(k.shape)
+    if (named < 0) { continue }
+    val out = Bytes(g.count * stoneBytes)
+    for (n in 0..<g.count) {
+      val (from, to) = Pair(n * thingParts, n * stoneBytes)
+      fun part(i : int) : float => g.data[from + i].toFloat()
+      fun column(i : int) : Place => Place(part(i), part(4 + i), part(8 + i))
+      val at = on.into(b.origin + column(3))
+      for ((i, w) in [at.x, at.y, at.z].withIndex()) {
+        val c = on.turned(column(i))
+        out.putFloat32(to + i * 16, c.x).putFloat32(to + i * 16 + 4, c.y).putFloat32(to + i * 16 + 8, c.z).putFloat32(to + i * 16 + 12, w)
+      }
+      for (i in 0..<4) { out.putFloat32(to + 48 + i * 4, part(12 + i)) }
+      out.putFloat32(to + 64, part(16)).putFloat32(to + 68, part(17)).putFloat32(to + 72, part(19))
+      out.putInt32(to + 76, named * 16 + k.tier * 4 + g.shape)
+    }
+    all.add(out)
+  }
+  return joined(all)
+}
+private fun joined(all : List<Bytes>) : Bytes {
+  val out = Bytes(all.sumOf { it.size })
+  var at = 0
+  for (b in all) {
+    b.copyInto(out, at, 0, b.size)
+    at += b.size
+  }
+  return out
+}
+
+// ---- On the graphics card ----
+
+private val stoneParts = """
+  struct Stone { vec4 x; vec4 y; vec4 z; vec4 tint; vec3 more; int shape; };   // its three axes, and in their fourths its place
+  // How much of it there is, so far off: each goes at a distance of its own.
+  float grownAt(Stone s, float far) {
+    int tier = (s.shape >> 2) & 3;
+    float ends = (tier == 0 ? ${stoneReach[0]} : tier == 1 ? ${stoneReach[1]} : tier == 2 ? ${stoneReach[2]} : ${stoneReach[3]}) * (0.55 + 0.45 * fract(s.more.z / 256.0 / 255.0 * 7.31));
+    return clamp((ends - far) / (ends * 0.12), 0.0, 1.0);
+  }
+"""
+private fun chooseStones(common : string) : string => common + stoneParts + """
+  layout(local_size_x = 64) in;
+  readonly buffer Stone stones[];
+  readonly buffer int begins[];         // where the seen of each shape are to be told
+  writeonly buffer uint seen[];
+  buffer uint counts[];
+  uniform int all;
+  void work() {
+    if (item.x >= uint(all)) return;
+    Stone s = stones[item.x];
+    if (s.shape < 0) return;
+    vec3 at = vec3(s.x.w, s.y.w, s.z.w) - scene.eye.xyz;
+    float r = max(length(s.y.xyz), length(s.x.xyz) + length(s.z.xyz));
+    float far = length(at);
+    if (grownAt(s, far) <= 0.0) return;
+    vec4 p = scene.view * vec4(at, 1);
+    if (p.w < -r) return;
+    if (abs(p.x) - p.w > r * sqrt(scene.lens.x * scene.lens.x + 1.0)) return;
+    if (abs(p.y) - p.w > r * sqrt(scene.lens.y * scene.lens.y + 1.0)) return;
+    float pixels = r / (max(far - r, 0.05) * scene.lens.z);
+    if (pixels < 0.7) return;
+    int which = s.shape * 3 + (pixels > 45.0 ? 2 : pixels > 9.0 ? 1 : 0);
+    seen[begins[which] + int(atomicAdd(counts[which * 4 + 1], 1u))] = item.x;
+  }
+"""
+// (After JadeGate's ground_thing.gdshader, shortened.)
+private fun stoneLook(common : string) : string => common + spaceNoise + lightParts + stoneParts + """
+  struct Dot { vec4 at; vec4 way; };    // and how near an edge; and how broken
+  readonly buffer Stone stones[];
+  readonly buffer Dot dots[];
+  readonly buffer uint seen[];
+  uniform int listAt;
+  uniform int dotAt;
+  uniform float season;
+  varying vec3 from;
+  varying vec3 upward;
+  varying vec3 lie;             // on the stone, in metres
+  varying vec3 color;
+  varying float edge;
+  varying float tall;           // how far up it, from its foot
+  flat varying vec4 its;        // what grows on it: moss, lichen; how broken; its number
+  flat varying vec3 winter;     // and its kind of rock
+  vec4 corner() {
+    Stone s = stones[seen[listAt + instance]];
+    Dot d = dots[dotAt + vertex];
+    vec3 foot = vec3(s.x.w, s.y.w, s.z.w) - scene.eye.xyz;
+    float grown = grownAt(s, length(foot));
+    from = foot + (s.x.xyz * d.at.x + s.y.xyz * d.at.y + s.z.xyz * d.at.z) * grown;
+    upward = s.x.xyz * (d.way.x / dot(s.x.xyz, s.x.xyz)) + s.y.xyz * (d.way.y / dot(s.y.xyz, s.y.xyz)) + s.z.xyz * (d.way.z / dot(s.z.xyz, s.z.xyz));
+    lie = d.at.xyz * vec3(length(s.x.xyz), length(s.y.xyz), length(s.z.xyz));
+    color = s.tint.rgb;
+    edge = d.at.w;
+    tall = d.at.y * length(s.y.xyz);
+    float n = floor(s.more.z);
+    its = vec4(mod(floor(n / 16.0), 16.0) / 15.0, mod(n, 16.0) / 15.0, d.way.w, floor(n / 256.0) / 255.0);
+    winter = vec3(s.more.xy, floor(s.tint.w));
+    return scene.view * vec4(from, 1);
+  }
+  vec4 shade() {
+    if (!front) discard;
+    float far = length(from);
+    vec3 way = from / far;
+    vec3 n = normalize(upward);
+    vec3 dx = dFdx(from), dy = dFdy(from);
+    float px = max(length(dx), length(dy));
+    vec3 p = lie + floor(its.w * 255.0) * 3.7;
+    float o1 = 1.0 - smoothstep(0.08, 0.35, px), o2 = 1.0 - smoothstep(0.02, 0.09, px), o3 = 1.0 - smoothstep(0.004, 0.016, px);
+    vec3 albedo = litColor(clamp(color, 0.0, 1.0));
+    // Its faces, cracks and grain; sandstone, limestone and schist in layers.
+    vec3 f1 = cells(p + (noise(p, 1.0) - 0.5) * 0.4, 1.1), f2 = cells(p + 7.0, 0.3);
+    float crack = (1.0 - smoothstep(0.01, 0.05 + px, (f1.y - f1.x) * 0.6)) * smoothstep(0.4, 0.7, noise(p + 57.0, 2.0)) * o1;
+    float tone = (noise(p, 1.0) - 0.5) * 0.25 + (f1.z - 0.5) * 0.12 * o1 + (f2.z - 0.5) * 0.08 * o2 + (noise(p, 0.0625) - 0.5) * 0.16 * o3 - crack * 0.35;
+    float bump = (noise(p, 0.5) - 0.5) * 0.06 * o1 + (noise(p, 0.125) - 0.5) * 0.02 * o2 + (noise(p, 0.03125) - 0.5) * 0.007 * o3 - crack * 0.03;
+    float layered = winter.z > 3.5 ? 1.0 : 0.0;
+    float layer = noise(vec3(p.x * 0.15, p.y + (noise(p, 1.0) - 0.5) * 0.1, p.z * 0.15), 0.125) - 0.5;
+    tone += layered * layer * 0.3 * o2;
+    bump += layered * layer * 0.03 * o2;
+    albedo *= clamp(1.0 + tone, 0.4, 1.6) * (1.0 + 0.35 * edge * its.z);
+    vec3 r1 = cross(dy, n), r2 = cross(n, dx);
+    float det = dot(dx, r1);
+    if (abs(det) > 1e-14) {
+      vec3 g = sign(det) * (dFdx(bump) * r1 + dFdy(bump) * r2);
+      g *= min(1.0, abs(det) * 1.2 / max(length(g), 1e-14));
+      n = normalize(abs(det) * n - g);
+    }
+    // Lichen in spots, moss on what looks up where it is wet, snow on it in winter; and earth where it goes into the ground.
+    float spots = smoothstep(0.58, 0.70, noise(p + 3.0, 0.125) * 0.55 + noise(p, 0.03125) * 0.3 * o3 + 0.15 + its.y * 0.18 - 0.1) * smoothstep(0.02, 0.2, its.y);
+    albedo = mix(albedo, albedo * 0.55 + vec3(0.13, 0.135, 0.095), spots * 0.75 * mix(0.35, 1.0, o2));
+    float mossy = smoothstep(0.5, 0.75, n.y * 0.6 + noise(p, 0.5) * 0.4 + its.x * 0.6 - 0.35) * smoothstep(0.02, 0.3, its.x);
+    albedo = mix(albedo, vec3(0.05, 0.085, 0.02) * (0.7 + 0.6 * noise(p, 0.0625)), mossy);
+    float now = winter.x + winter.y * season;
+    albedo = mix(albedo, vec3(0.86, 0.89, 0.93), clamp(-now / 0.04, 0.0, 1.0) * smoothstep(0.35, 0.65, n.y));
+    float low = smoothstep(0.0, 0.25, tall + (noise(p, 0.25) - 0.5) * 0.12);
+    float lit = sunny(scene.eye.xz + from.xz);
+    vec3 sunlight = vec3(1.0, 0.92, 0.76) * 3.4 * lit;
+    vec3 sky = vec3(0.42, 0.55, 0.78) * 0.75;
+    vec3 ground = vec3(0.10, 0.14, 0.04) * (0.4 + 0.6 * lit);
+    vec3 light = albedo * (sunlight * 0.72 * max(dot(n, scene.sun.xyz), 0.0) + mix(ground, sky, 0.5 + 0.5 * n.y) * (0.45 + 0.55 * low));
+    return shown(hazed(light, from));
+  }
+"""
+
+// A number for what is asked for by the first `size` of these bytes: as good as different for every two.
+fun nameOf(asked : Bytes, size : int) : int {
+  var h = 0
+  for (at in 0..<size step 4) {
+    h = (h ^ asked.int32(at)) &* 0x2545f4914f6cdd1d
+    h ^= h >>> 29
+  }
+  return h
+}
+
+private class StoneTile(val id : int, val asked : Bytes) {
+  var made : Bytes? = null
+  var at = -1
+  var many = 0
+  var isMade = false
+  val shapes : Map<int, int> = {:}
+}
+
+class LandStones(common : string) {
+  private val most = 100000
+  private val stones = Buffer3D(most * stoneBytes)
+  private val begins = Buffer3D(shapesMost * 3 * 4)
+  private val counts = Buffer3D(shapesMost * 3 * 16)
+  private var seen = Buffer3D(4096)
+  private var dots : Buffer3D? = null
+  private val choose = Compute3D(chooseStones(common))
+  private val look = Program3D(stoneLook(common))
+  private val places = Room(most)
+  private val corners : List<int> = List(shapesMost * 3) { 0 }
+  private val firsts : List<int> = List(shapesMost * 3) { 0 }
+  private val lists : List<int> = List(shapesMost * 3) { 0 }
+  private val each : List<int> = List(shapesMost) { 0 }
+  private val known : Map<int, StoneTile> = {:}
+  private val queue : List<StoneTile> = []
+  private var top = 0
+  private var changed = false
+
+  init {
+    stones.write(0, Bytes(most * stoneBytes).fill(255))
+    choose["stones"] = stones
+    choose["begins"] = begins
+    choose["counts"] = counts
+    look["stones"] = stones
+  }
+  fun set(scene : Buffer3D) {
+    choose["scene"] = scene
+    look["scene"] = scene
+  }
+  // How many tiles are still to be made, and how many there are.
+  val missing : int
+    get() => known.values.count { !it.isMade }
+  val total : int
+    get() => known.size
+  val many : int
+    get() => each.sum()
+
+  // The next tile to be made; null when there is none.
+  fun next() : Bytes? {
+    while (!queue.isEmpty()) {
+      val t = queue.removeAt(0)
+      if (known[t.id] == t and !t.isMade) { return t.asked }
+    }
+    return null
+  }
+  // What a worker said.
+  fun came(b : Bytes) {
+    val says = b.int32(0)
+    if (says == saysShapes) {
+      var at = 0
+      for (i in 0..<shapesMost * 3) {
+        corners[i] = b.int32(4 + i * 4)
+        firsts[i] = at
+        at += corners[i]
+      }
+      dots = Buffer3D(Math.max(32, at * 32))
+      dots!!.write(0, b[(4 + shapesMost * 12)..<b.size])
+      look["dots"] = dots!!
+    } else if (says == saysTiles) {
+      val kept : Set<int> = Set()
+      queue.clear()
+      for (n in 0..<(b.size - 4) / 16) {
+        val asked = b[(4 + n * 16)..<(20 + n * 16)]
+        val id = nameOf(asked, 16)
+        kept.add(id)
+        val t = known.getOrPut(id) { StoneTile(id, asked) }
+        if (!t.isMade) { queue.add(t) }
+      }
+      for (t in known.values.toList()) {
+        if (t.id in kept) { continue }
+        known.remove(t.id)
+        if (t.many == 0) { continue }
+        stones.write(t.at * stoneBytes, Bytes(t.many * stoneBytes).fill(255))
+        places.give(t.at, t.many)
+        for ((shape, n) in t.shapes) { each[shape] -= n }
+        changed = true
+      }
+    } else {
+      val t = known[nameOf(b[4..<20], 16)]
+      if (t == null or t!!.isMade) { return }
+      t!!.isMade = true
+      val many = (b.size - 20) / stoneBytes
+      if (many == 0) { return }
+      val at = places.take(many)
+      if (at < 0) { return }                // (more than there is room for: those are not there)
+      t!!.at = at
+      t!!.many = many
+      for (n in 0..<many) {
+        val shape = b.int32(20 + n * stoneBytes + 76)
+        t!!.shapes[shape] = (t!!.shapes[shape] ?: 0) + 1
+      }
+      for ((shape, n) in t!!.shapes) { each[shape] += n }
+      stones.write(at * stoneBytes, b[20..<b.size])
+      top = Math.max(top, at + many)
+      changed = true
+    }
+  }
+
+  fun find() {
+    if (top == 0 or dots == null) { return }
+    if (changed) {
+      changed = false
+      val told = Bytes(shapesMost * 3 * 4)
+      var at = 0
+      for (i in 0..<shapesMost * 3) {
+        lists[i] = at
+        told.putInt32(i * 4, at)
+        at += each[i / 3]
+      }
+      begins.write(0, told)
+      if (at * 4 > seen.size) {
+        seen.dispose()
+        seen = Buffer3D(at * 6)
+      }
+      choose["seen"] = seen
+      look["seen"] = seen
+    }
+    val zero = Bytes(shapesMost * 3 * 16)
+    for (i in 0..<shapesMost * 3) { zero.putInt32(i * 16, corners[i]) }
+    counts.write(0, zero)
+    choose["all"] = top
+    choose.run((top + 63) / 64)
+  }
+  fun draw(frame : Frame3D, season : float) {
+    if (top == 0 or dots == null) { return }
+    look["season"] = season
+    for (i in 0..<shapesMost * 3) {
+      if (each[i / 3] == 0) { continue }
+      look["listAt"] = lists[i]
+      look["dotAt"] = firsts[i]
+      frame.trianglesFrom(look, counts, i * 16)
+    }
+  }
+}

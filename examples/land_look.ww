@@ -1,0 +1,531 @@
+// How a world's ground looks close by and far off, for the graphics card: what land_ground.ww draws its pieces with.
+import world.Packed.*
+
+// Chance numbers on a lattice in space, the same again every 1024 m.
+val spaceNoise = """
+  float hash3(ivec3 c) {
+    uvec3 u = uvec3(c);
+    uint h = u.x * 0x8da6b343u ^ u.y * 0xd8163841u ^ u.z * 0xcb1ab31fu;
+    h ^= h >> 13;
+    h *= 0x5bd1e995u;
+    h ^= h >> 15;
+    return float(h & 0xffffffu) / 16777215.0;
+  }
+  ivec3 wrapped(ivec3 c, float cell) {
+    int m = int(1024.0 / cell) - 1;           // (every cell is a power of two or near one: see even())
+    return c & m;
+  }
+  // (Cells are told in powers of two, so that so many fit in 1024 m.)
+  float noise(vec3 p, float cell) {
+    vec3 q = p / cell;
+    vec3 i = floor(q);
+    vec3 f = q - i;
+    f = f * f * (3.0 - 2.0 * f);
+    ivec3 a = ivec3(i);
+    vec4 low = vec4(hash3(wrapped(a, cell)), hash3(wrapped(a + ivec3(1, 0, 0), cell)), hash3(wrapped(a + ivec3(0, 1, 0), cell)), hash3(wrapped(a + ivec3(1, 1, 0), cell)));
+    vec4 high = vec4(hash3(wrapped(a + ivec3(0, 0, 1), cell)), hash3(wrapped(a + ivec3(1, 0, 1), cell)), hash3(wrapped(a + ivec3(0, 1, 1), cell)), hash3(wrapped(a + ivec3(1, 1, 1), cell)));
+    vec4 m = mix(low, high, f.z);
+    vec2 n = mix(m.xz, m.yw, f.x);
+    return mix(n.x, n.y, f.y);
+  }
+  // The nearest of points one a cell, and the next: how far, and the nearest's own number.
+  vec3 cells(vec3 p, float cell) {
+    vec3 q = p / cell;
+    vec3 i = floor(q);
+    vec3 f = q - i;
+    float one = 9.0, two = 9.0, id = 0.0;
+    for (int z = -1; z <= 1; z++) {
+      for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+          ivec3 c = ivec3(i) + ivec3(x, y, z);
+          float h = hash3(c);
+          vec3 d = vec3(float(x), float(y), float(z)) + fract(h * vec3(1.0, 61.7, 913.3)) - f;
+          float l = dot(d, d);
+          if (l < one) { two = one; one = l; id = fract(h * 377.7); }
+          else if (l < two) two = l;
+        }
+      }
+    }
+    return vec3(sqrt(one), sqrt(two), id);
+  }
+  vec3 wayOf(float id) { return fract(vec3(id, id * 37.13, id * 91.71) + vec3(0.0, 0.31, 0.67)) * 2.0 - 1.0; }
+  // What lies strewn on a plane, stems `reach` by `thin` cells: whether there is one here, its own number, how far across it.
+  vec3 strewn(vec2 p, float cell, float reach, float thin, int salt) {
+    vec2 q = p / cell;
+    vec2 i = floor(q);
+    vec3 found = vec3(0);
+    float top = -1.0;
+    for (int k = 0; k < 9; k++) {
+      vec2 at = i + vec2(float(k % 3) - 1.0, float(k / 3) - 1.0);
+      float h = hash3(ivec3(ivec2(at), salt));
+      vec4 r = fract(h * vec4(1.0, 61.7, 913.3, 7411.1));
+      if (r.x < top) continue;
+      vec2 v = q - at - 0.5 - (r.yz - 0.5) * 0.9;
+      float a = r.w * 6.2831853;
+      vec2 along = vec2(cos(a), sin(a));
+      float t = dot(v, along) / reach;
+      float b = dot(v, vec2(-along.y, along.x));
+      float wide = thin * (1.0 - t * t);
+      if (abs(t) < 1.0 && abs(b) < wide) { top = r.x; found = vec3(1.0, fract(h * 377.7), b / wide); }
+    }
+    return found;
+  }
+"""
+
+// A colour of JadeGate's, which are told as they are shown under its light, under ours: less of it, and less vivid.
+val lightParts = """
+  vec3 litColor(vec3 c) {
+    vec3 l = pow(c, vec3(2.2)) * 0.52;
+    return mix(vec3(dot(l, vec3(0.3, 0.6, 0.1))), l, 0.85);
+  }
+"""
+// The pieces as the card has them.
+val pieceParts = lightParts + cornerParts + """
+  struct Piece { vec3 low; float side; float born; int firstCorner; int firstDrop; int more; };
+  struct Slot { vec3 middle; float about; int piece; int skirt; int nothing; int more; };
+  vec3 wayFrom(uint n) {
+    vec2 e = vec2(float(int(n << 16) >> 16), float(int(n) >> 16)) / 32767.0;
+    vec3 v = vec3(e.x, 1.0 - abs(e.x) - abs(e.y), e.y);
+    if (v.y < 0.0) v.xz = (1.0 - abs(v.zx)) * vec2(v.x >= 0.0 ? 1.0 : -1.0, v.z >= 0.0 ? 1.0 : -1.0);
+    return normalize(v);
+  }
+  // (Colours are told as they are shown. What is handed to a pixel at the edge of a triangle may be past its corners'.)
+  vec3 linear(vec3 c) { return litColor(clamp(c, 0.0, 1.0)); }
+"""
+
+// Its seasons (a place's winter: x how far its year's heat is over where snow lies, y half its swing).
+val seasonParts = """
+  uniform float season;
+  float seasonNow(vec2 w) { return w.x + w.y * season; }
+"""
+
+fun landShade(common : string, triangles : int) : string => common + spaceNoise + pieceParts + waterBack + seasonParts + """
+  readonly buffer Piece pieces[];
+  readonly buffer Slot slots[];
+  readonly buffer Corner corners[];
+  readonly buffer uint indices[];
+  readonly buffer uint seen[];
+  uniform float detail;
+  uniform int listAt;           // where in `seen` this draw's are
+  varying vec3 from;            // from the eye
+  varying vec3 place;           // of the ground's own, for its noise
+  varying vec3 upward;
+  varying vec4 color;           // and 1 but on a skirt
+  varying vec4 earth;
+  varying vec4 kindsHere;
+  varying vec4 otherHere;         // gravel, grass, litter, how dry its year
+  varying vec4 small;
+  varying vec4 big;
+  varying vec4 rest;            // bare in winter (small, big), its grass's dryness, how much is water about it
+  varying vec2 winter;
+  flat varying float side;
+
+  vec4 corner() {
+    uint slot = seen[listAt + instance];
+    Slot s = slots[slot];
+    Piece p = pieces[s.piece];
+    uint n = slot * uint($triangles * 3) + uint(vertex);
+    uint two = indices[n >> 1];
+    Corner c = corners[uint(p.firstCorner) + ((n & 1u) == 0u ? two & 0xffffu : two >> 16)];
+    vec3 at = c.at;
+    vec3 up = wayFrom(c.up);
+    from = p.low + at - scene.eye.xyz;
+    // Where a piece takes a coarser one's place it is drawn as that was, and becomes itself as the eye nears.
+    float off = length(from) / (2.0 * detail * p.side);
+    float coarse = max(smoothstep((detail + 1.9) / (2.0 * detail), 0.99, off), 1.0 - smoothstep(0.0, 0.6, scene.eye.w - p.born));
+    from.y += c.rise * coarse;
+    upward = mix(up, wayFrom(c.coarseUp), coarse);
+    place = mod(p.low, 1024.0) + at;
+    color = unpackUnorm4x8(c.color);
+    earth = unpackUnorm4x8(c.earth);
+    kindsHere = unpackSnorm4x8(c.kinds) * vec4(1, 1, 2, 2);
+    otherHere = unpackUnorm4x8(c.more);
+    small = unpackUnorm4x8(c.small);
+    big = unpackUnorm4x8(c.big);
+    vec4 b = unpackUnorm4x8(c.bares), g = unpackUnorm4x8(c.grass);
+    rest = vec4(b.xy, g.x, g.w);
+    winter = vec2(c.margin, c.swing);
+    side = p.side;
+    return scene.view * vec4(from, 1);
+  }
+
+  vec4 shade() {
+    if (front) discard;           // (its corners go round the other way about)
+    float far = length(from);
+    vec3 way = from / far;
+    vec3 n = normalize(upward);
+    vec3 dx = dFdx(from), dy = dFdy(from);
+    float px = max(length(dx), length(dy));
+    vec3 albedo = linear(color.rgb);
+    vec4 kinds = kindsHere, other = clamp(otherHere, 0.0, 1.0);
+    float rock = max(kinds.x, 0.0), sand = max(kinds.y, 0.0) * (1.0 - smoothstep(0.0, 0.3, -kinds.z)), dust = max(kinds.z, 0.0);
+    float gravel = other.x, grass = other.y;
+    // Water, where pieces are too coarse to be seen into: its edge where they are half and half.
+    float wide = clamp(4.0 * fwidth(kinds.z), 0.16, 1.0);
+    float wet = clamp((-kinds.z - 0.5) / wide + 0.5, 0.0, 1.0);
+    if (rest.w > 0.004) wet = mix(wet, rest.w, smoothstep(0.5, 1.5, px * 32.0 / side));
+    float molten = smoothstep(0.35, 0.65, -kinds.x);
+    bool land = kinds.z > -0.5;
+    vec2 world = scene.eye.xz + from.xz;
+    vec2 lie = place.xz;
+
+    // Near, its earth: under grass the green is its blades'.
+    vec3 soilColor = linear(earth.rgb);
+    vec3 green = albedo;
+    float bare = earth.a * (1.0 - grass) * (1.0 - smoothstep(60.0, 200.0, far));
+    float matted = smoothstep(0.3, 0.75, grass);
+    if (matted > 0.01 && far < 60.0) {
+      float seen = 1.0 - smoothstep(0.008, 0.03, px);
+      vec3 stem = vec3(0);
+      if (seen > 0.0) {
+        stem = strewn(lie, 0.035, 1.35, 0.11, 7);
+        if (stem.x < 0.5) stem = strewn(lie + 0.3, 0.03, 1.35, 0.13, 11) * vec3(0.8, 1, 1);
+        if (stem.x < 0.5) stem = strewn(lie + 0.7, 0.026, 1.35, 0.16, 13) * vec3(0.55, 1, 1);
+      }
+      vec3 leaf = green * 0.72;
+      vec3 straw = vec3(dot(green, vec3(0.45, 0.45, 0.1))) * vec3(1.35, 1.05, 0.55);
+      vec3 mat = stem.x > 0.5 ? mix(straw, leaf, step(0.36, stem.y)) * (0.5 + 0.5 * stem.x) * (0.8 + 0.5 * fract(stem.y * 7.0)) : mix(soilColor, leaf, 0.3) * 0.5;
+      soilColor = mix(soilColor, mix(mix(straw, leaf, 0.55) * 0.62, mat, seen), matted);
+    }
+    float under = grass * earth.a * (1.0 - smoothstep(18.0, 160.0, far));
+    albedo = mix(albedo, linear(earth.rgb), bare);
+    float soil = clamp(1.0 - rock - sand - dust - gravel, 0.0, 1.0);
+
+    // From any height: patches a few pixels to some tens across, in low swells.
+    float bump = 0.0;
+    vec3 tilt = vec3(0);
+    float gloss = 0.0;
+    float rough = 0.55 * soil + 0.8 * dust + 0.5 * sand + rock + 0.9 * gravel;
+    if (land) {
+      float size = log2(max(px, 0.002) * 5.0);
+      float k = floor(size), f = size - k;
+      float swell = 0.0, patches = 0.0;
+      for (int o = 0; o < 6; o++) {
+        float cell = exp2(k + float(o));
+        if (cell > 512.0) break;
+        float v = noise(place + (k + float(o)) * 0.37 * cell, cell) - 0.5;
+        float share = o == 0 ? 1.0 - f : o == 5 ? f : 1.0;
+        patches += v * share * (0.45 + 0.2 * (float(o) - f));
+        if (o < 4) swell += v * (o == 3 ? f : share) * cell;
+      }
+      albedo *= 1.0 + patches * mix(0.17, 0.3, smoothstep(1.5, 10.0, px)) * rough;
+      bump += swell * 0.09 * rough * mix(1.0, 0.5, grass);
+    }
+    float near = 1.0 - smoothstep(0.0, 0.6, px);
+    if (near > 0.0 && land) {
+      vec3 p = place;
+      float close = 0.0, tone = 0.0;
+      if (sand > 0.01) {
+        float speck = hash3(ivec3(floor(p * 128.0)));
+        float specks = (speck > 0.93 ? -0.35 : speck < 0.05 ? 0.3 : 0.0) * smoothstep(0.012, 0.004, px);
+        float fine = (noise(p, 0.03125) - 0.5) * 0.22 * smoothstep(0.05, 0.015, px);
+        float phase = dot(p, vec3(2.4, 1.92, 2.56)) * 6.2831853 + noise(p, 2.0) * 9.0 + noise(p, 0.5) * 2.0;
+        float ripple = (pow(0.5 + 0.5 * sin(phase), 2.0) - 0.35) * smoothstep(0.05, 0.012, px) * smoothstep(0.3, 0.6, noise(p, 8.0));
+        tone += sand * (specks + fine + (noise(p, 2.0) - 0.5) * 0.12 + ripple * 0.05);
+        close += sand * (ripple * 0.005 + fine * 0.004);
+      }
+      if (rock > 0.01) {
+        // Broken faces, each tilted its own way, big ones and smaller ones on them; cracks between the big.
+        float o1 = smoothstep(0.3, 0.07, px), o2 = smoothstep(0.08, 0.02, px), o3 = smoothstep(0.015, 0.004, px);
+        vec3 bent = p + (vec3(noise(p, 1.0), noise(p + 5.0, 1.0), noise(p + 11.0, 1.0)) - 0.5) * 0.4;
+        vec3 f0 = cells(p + (vec3(noise(p, 2.0), noise(p + 5.0, 2.0), noise(p + 11.0, 2.0)) - 0.5) * 0.9, 4.0);
+        vec3 f1 = cells(bent, 1.2), f2 = cells(bent + 7.0, 0.35);
+        float o0 = smoothstep(0.5, 0.12, px);
+        tilt += rock * (wayOf(f0.z) * 0.16 * o0 + wayOf(f1.z) * 0.25 * o1 + wayOf(f2.z) * 0.15 * o2);
+        float open = smoothstep(0.42, 0.72, noise(p + 31.0, 4.0));
+        float crack = (1.0 - smoothstep((0.02 + 0.07 * open) * 0.4, 0.02 + 0.07 * open + px, (f0.y - f0.x) * 2.0)) * (0.1 + 0.9 * open) * o0;
+        crack = max(crack, (1.0 - smoothstep(0.01, 0.04 + px, (f1.y - f1.x) * 0.6)) * smoothstep(0.45, 0.7, noise(p + 57.0, 2.0)) * 0.7 * o1);
+        float lumps = (noise(p, 4.0) - 0.5) * 0.3 + (noise(p, 1.0) - 0.5) * 0.08 * o1 + (noise(p, 0.25) - 0.5) * 0.025 * o2 + (noise(p, 0.03125) - 0.5) * 0.006 * o3;
+        tone += rock * ((noise(p, 4.0) - 0.5) * 0.3 + (noise(p, 0.5) - 0.5) * 0.12 * o1 + (f1.z - 0.5) * 0.1 * o1 + (f2.z - 0.5) * 0.05 * o2 - crack * 0.3);
+        close += rock * (lumps - crack * 0.03);
+      }
+      if (gravel > 0.01) {
+        float o1 = smoothstep(0.06, 0.015, px), o2 = smoothstep(0.02, 0.006, px);
+        vec3 s1 = cells(p, 0.12), s2 = cells(p + 13.0, 0.04);
+        float r1 = 0.35 + 0.25 * s1.z;
+        float dome1 = sqrt(max(0.0, 1.0 - s1.x * s1.x / (r1 * r1))) * step(0.5, s1.z), dome2 = sqrt(max(0.0, 1.0 - s2.x * s2.x / 0.3));
+        tone += gravel * (((dome1 > 0.0 ? s1.z : s2.z) - 0.5) * 0.35 * max(o1, o2) - (1.0 - smoothstep(0.0, 0.12, s2.y - s2.x)) * 0.25 * o2 + (noise(p, 4.0) - 0.5) * 0.15);
+        close += gravel * (dome1 * 0.018 * r1 * o1 + dome2 * 0.004 * o2);
+      }
+      if (dust > 0.01) {
+        float fine = (noise(p, 0.03125) - 0.5) * 0.16 * smoothstep(0.03, 0.008, px);
+        vec3 pebble = cells(p, 0.08);
+        float stones = step(0.75, pebble.z) * (1.0 - smoothstep(0.18, 0.3, pebble.x)) * smoothstep(0.03, 0.01, px);
+        tone += dust * (fine + (noise(p, 4.0) - 0.5) * 0.14 + (pebble.z - 0.85) * stones * 1.2);
+        close += dust * (stones * 0.008 + fine * 0.004);
+      }
+      if (soil > 0.01) {
+        float clumps = (noise(p, 0.5) - 0.5) * 0.22 * smoothstep(0.1, 0.03, px) + (noise(p, 0.125) - 0.5) * 0.1 * smoothstep(0.03, 0.01, px);
+        tone += soil * (clumps + (noise(p, 4.0) - 0.5) * 0.12);
+        close += soil * clumps * 0.03;
+      }
+      albedo *= clamp(1.0 + tone * near, 0.3, 1.8);
+      bump += close * near;
+      tilt *= near;
+    }
+
+    // Its woods, bushes and flowers from far off: a tint, a wood's canopy lumpy with its crowns.
+    float now = seasonNow(winter);
+    if (land && small.a + big.a > 0.004) {
+      float shown = 1.0 - smoothstep(4.0, 9.0, px);
+      float crowns = mix(0.5, smoothstep(0.32, 0.68, noise(place, 8.0)), shown);
+      float groves = mix(noise(place + 77.0, 32.0), noise(place + 177.0, 128.0), smoothstep(6.0, 24.0, px));
+      float taking = smoothstep(60.0, 400.0, far);
+      albedo *= 1.0 - 0.1 * small.a * taking;
+      albedo = mix(albedo, linear(small.rgb), small.a * taking);
+      taking = smoothstep(woodsFrom, woodsFrom * 1.7, far);
+      float covers = min(big.a * 1.35, 0.95);
+      float lump = mix((1.0 + 1.8 * (crowns - 0.5)) * (1.0 + 1.6 * (groves - 0.5)), 1.0 + 0.2 * (crowns - 0.5), smoothstep(0.55, 0.85, big.a));
+      albedo *= 1.0 - min(mix(1.1, 0.7, crowns) * (0.6 + 0.8 * groves) * covers, 0.85) * taking;
+      albedo = mix(albedo, linear(big.rgb) * (0.36 + 0.4 * crowns), clamp(covers * lump, 0.0, 1.0) * taking);
+      bump += crowns * 6.0 * smoothstep(0.0, 0.3, covers) * taking * (1.0 - smoothstep(1.0, 2.8, px));
+    }
+    // Snow of the season, its edge ragged.
+    float ragged = (noise(place, 2.0) - 0.5) * 0.02 * (1.0 - smoothstep(0.4, 0.9, px)) + (noise(place, 0.25) - 0.5) * 0.008 * (1.0 - smoothstep(0.06, 0.14, px));
+    float snowed = land ? clamp((-now + ragged) / 0.04, 0.0, 1.0) * (1.0 - smoothstep(0.05, 0.3, -kinds.w)) : 0.0;
+    albedo = mix(albedo, vec3(0.86, 0.89, 0.93), snowed);
+    bump *= 1.0 - snowed;
+    tilt *= 1.0 - snowed;
+
+    // The bumps' slopes, from how they change across the picture.
+    vec3 r1 = cross(dy, n), r2 = cross(n, dx);
+    float det = dot(dx, r1);
+    if (abs(det) > 1e-12) {
+      vec3 g = sign(det) * (dFdx(bump) * r1 + dFdy(bump) * r2);
+      g *= min(1.0, abs(det) * mix(4.0, 0.4, smoothstep(0.1, 2.0, px)) / max(length(g), 1e-12));
+      n = normalize(abs(det) * n - g);
+    }
+    n = normalize(n + tilt - n * dot(tilt, n));
+
+    float lit = sunny(world);
+    vec3 sunlight = vec3(1.0, 0.92, 0.76) * 3.4 * lit;
+    vec3 sky = vec3(0.42, 0.55, 0.78) * 0.75;
+    float toward = max(dot(n, scene.sun.xyz), 0.0);
+    // (Wet where waves run up.)
+    float washed = land ? smoothstep(0.3, 0.05, kinds.w) * (1.0 - smoothstep(0.4, 1.2, px)) : 0.0;
+    albedo *= 1.0 - 0.42 * washed;
+    vec3 light = albedo * (sunlight * 0.72 * toward + sky * (0.6 + 0.4 * n.y));
+    if (grass * (1.0 - snowed) > 0.004) {
+      // Its grass: seen from above, near, what is between the blades; farther off the grass as a whole.
+      vec3 low = soilColor * (sunlight * 0.3 * toward + sky * 0.42);
+      float gust = gustAt(world);
+      vec3 whole = sward(albedo, n, way, gust, lit) * (0.88 + 0.24 * speckled(world, far, 13u));
+      float woods = big.a * smoothstep(woodsFrom, woodsFrom * 1.7, far);
+      light = mix(light, mix(mix(low, whole, smoothstep(18.0, 160.0, far)), light, woods), grass * (1.0 - snowed));
+    }
+    if (wet > 0.0) {
+      float ruffled = noise(place + vec3(scene.wind.x, 0, scene.wind.y) * scene.eye.w, 4.0) * 0.6 + noise(place - vec3(scene.wind.x, 0, scene.wind.y) * scene.eye.w * 0.7, 1.0) * 0.4;
+      vec3 flatly = normalize(vec3(0, 1, 0) + vec3(dFdx(ruffled), 0, dFdy(ruffled)) * 0.4 * smoothstep(1.5, 0.2, px));
+      vec3 water = linear(color.rgb) * mix(0.5, 0.85, clamp(-kinds.z - 1.0, 0.0, 1.0)) * (sunlight * 0.5 * scene.sun.y + sky);
+      light = mix(light, wetly(water, flatly, way, lit), wet);
+    }
+    if (molten > 0.0) {
+      float seam = 1.0 - smoothstep(0.02, 0.08, abs(noise(place, 8.0) - 0.5));
+      light = mix(light, vec3(0.02) + vec3(1.0, 0.3, 0.04) * 3.0 * seam, molten);
+    }
+    return shown(hazed(light, from));
+  }
+"""
+
+// What water gives back: the sky, more the lower one looks across it, and the sun.
+val waterBack = """
+  uniform float woodsFrom;
+  vec3 wetly(vec3 below, vec3 n, vec3 way, float lit) {
+    vec3 back = reflect(way, n);
+    back.y = abs(back.y);
+    float across = 1.0 - clamp(dot(n, -way), 0.0, 1.0);
+    float mirrored = 0.02 + 0.9 * pow(across, 5.0);
+    float glint = pow(max(dot(back, scene.sun.xyz), 0.0), 400.0);
+    return mix(below, skyAt(back), mirrored) + vec3(1.0, 0.92, 0.76) * 12.0 * glint * lit;
+  }
+"""
+
+// The water that is seen into: a sheet over the bed.
+fun waterShade(common : string, triangles : int) : string => common + spaceNoise + pieceParts + waterBack + """
+  struct Drop { vec4 at; vec4 kind; vec4 more; };     // place, how deep; whose it is, its colour in the deep; ice, its winter
+  readonly buffer Piece pieces[];
+  readonly buffer Slot slots[];
+  readonly buffer Drop drops[];
+  readonly buffer uint indices[];
+  readonly buffer uint seen[];
+  uniform int listAt;
+  varying vec3 from;
+  varying vec3 place;
+  varying vec4 kind;
+  varying float lies;         // how deep, under 0 where the ground is over it: that hides it
+  vec4 corner() {
+    uint slot = seen[listAt + instance];
+    Piece p = pieces[slots[slot].piece];
+    uint n = slot * uint($triangles * 3) + uint(vertex);
+    uint two = indices[n >> 1];
+    Drop d = drops[uint(p.firstDrop) + ((n & 1u) == 0u ? two & 0xffffu : two >> 16)];
+    from = p.low + d.at.xyz - scene.eye.xyz;
+    place = mod(p.low, 1024.0) + d.at.xyz;
+    kind = d.kind;
+    lies = d.at.w;
+    return scene.view * vec4(from, 1);
+  }
+  vec4 shade() {
+    float far = length(from), deep = max(lies, 0.0);
+    vec3 way = from / far;
+    float px = max(length(dFdx(from)), length(dFdy(from)));
+    float salty = clamp(kind.x, 0.0, 1.0);
+    vec2 blows = scene.wind.xy;
+    float t = scene.eye.w;
+    // Its waves, each size while it is over a few pixels: how it slopes.
+    vec3 n = vec3(0, 1, 0);
+    float e = 0.06;
+    vec3 q = place, a = vec3(blows.x, 0, blows.y);
+    for (int k = 0; k < 3; k++) {
+      float cell = k == 0 ? 4.0 : k == 1 ? 1.0 : 0.25;
+      float some = (1.0 - smoothstep(cell * 0.12, cell * 0.4, px)) * (k == 0 ? 0.10 : k == 1 ? 0.10 : 0.07) * (0.3 + scene.wind.z) * mix(0.5, 1.0, salty);
+      if (some < 0.001) continue;
+      vec3 r = q - a * t * sqrt(cell) * 0.8 + vec3(0, t * 0.1, 0);
+      float s = cell * e * 4.0;
+      float h = noise(r, cell);
+      n.x -= (noise(r + vec3(s, 0, 0), cell) - h) / (e * 4.0) * some;
+      n.z -= (noise(r + vec3(0, 0, s), cell) - h) / (e * 4.0) * some;
+    }
+    n = normalize(n);
+    float lit = sunny(scene.eye.xz + from.xz);
+    vec3 fades = mix(vec3(0.55, 0.28, 0.36), vec3(0.20, 0.06, 0.042), salty) + vec3(2.2, 2.9, 4.2) * max(-kind.x, 0.0);
+    float through = deep / max(0.15, abs(way.y)) * 0.5 + deep * 0.5;
+    vec3 left = exp(-fades * through * 1.6);
+    float hidesBed = 1.0 - dot(left, vec3(0.3, 0.45, 0.25));
+    vec3 sky = vec3(0.42, 0.55, 0.78) * 0.75;
+    vec3 body = linear(kind.yzw) * (vec3(1.0, 0.92, 0.76) * 3.4 * lit * 0.5 * scene.sun.y + sky);
+    float across = pow(1.0 - clamp(dot(n, -way), 0.0, 1.0), 5.0);
+    float edge = smoothstep(-0.6, 0.03, lies);
+    float alpha = clamp(max(hidesBed, 0.04 + 0.9 * across), 0.0, 1.0) * edge;
+    vec3 light = wetly(body * hidesBed, n, way, lit);
+    if (kind.x > 1.5) light = mix(light, vec3(0.9), 0.6);
+    return vec4(shown(hazed(light, from)).rgb, alpha);
+  }
+"""
+
+// Which clusters are in the picture, those near the eye told first, so that what is behind them is hidden before it is worked out.
+fun chooseSlots(common : string) : string => common + pieceParts + """
+  layout(local_size_x = 64) in;
+  readonly buffer Piece pieces[];
+  readonly buffer Slot slots[];
+  writeonly buffer uint seen[];
+  buffer uint counts[];
+  uniform int most;             // clusters in each of the four lists
+  void work() {
+    Slot s = slots[item.x];
+    if (s.piece < 0) return;
+    vec3 at = pieces[s.piece].low + s.middle - scene.eye.xyz;
+    float r = s.about;
+    vec4 p = scene.view * vec4(at, 1);
+    if (p.w < -r) return;
+    if (abs(p.x) - p.w > r * sqrt(scene.lens.x * scene.lens.x + 1.0)) return;
+    if (abs(p.y) - p.w > r * sqrt(scene.lens.y * scene.lens.y + 1.0)) return;
+    float far = length(at) - r;
+    int list = far < 40.0 ? 0 : far < 250.0 ? 1 : far < 1500.0 ? 2 : 3;
+    uint to = atomicAdd(counts[16 + list], 1u);
+    if (to >= uint(most)) return;
+    seen[list * most + int(to)] = item.x;
+    atomicMax(counts[list * 4 + 1], to + 1u);
+  }
+"""
+
+// ---- The ground from above, for what grows on it ----
+
+// Squares of places about the eye, each twice as far apart as the last: how high the ground is, its colour, its grass.
+val mapWide = 256
+val mapLevels = 7
+val mapFinest = 0.5
+val mapParts = """
+  readonly buffer ivec4 mapAt[];        // of each level, its first place (x, z)
+  int mapPlace(ivec2 at, int level) { return (level * $mapWide + at.y) * $mapWide + at.x; }
+"""
+// What meadow_field.ww asks of a ground, from those.
+val mapSource = lightParts + mapParts + """
+  readonly buffer uint mapHigh[];
+  readonly buffer uvec2 mapLook[];
+  // The finest level that has the four places about one; where they begin, and how far between.
+  int mapFind(vec2 p, out ivec2 first, out vec2 between) {
+    for (int l = 0; l < $mapLevels; l++) {
+      vec2 q = p / ($mapFinest * float(1 << l)) - vec2(mapAt[l].xy);
+      if (min(q.x, q.y) < 0.0 || max(q.x, q.y) >= float($mapWide - 1)) continue;
+      first = ivec2(q);
+      between = q - vec2(first);
+      if (mapHigh[mapPlace(first, l)] != 0u && mapHigh[mapPlace(first + ivec2(1, 0), l)] != 0u && mapHigh[mapPlace(first + ivec2(0, 1), l)] != 0u && mapHigh[mapPlace(first + 1, l)] != 0u) return l;
+    }
+    return -1;
+  }
+  float mapHeight(ivec2 at, int l) { return float(int(mapHigh[mapPlace(at, l)]) - 1073741824) / 1024.0; }
+  float ground(vec2 p) {
+    ivec2 a;
+    vec2 t;
+    int l = mapFind(p, a, t);
+    if (l < 0) return 0.0;
+    return mix(mix(mapHeight(a, l), mapHeight(a + ivec2(1, 0), l), t.x), mix(mapHeight(a + ivec2(0, 1), l), mapHeight(a + 1, l), t.x), t.y);
+  }
+  vec4 mapped(vec2 p, int which) {
+    ivec2 a;
+    vec2 t;
+    int l = mapFind(p, a, t);
+    if (l < 0) return vec4(0);
+    vec4 q[4];
+    for (int k = 0; k < 4; k++) {
+      uvec2 u = mapLook[mapPlace(a + ivec2(k & 1, k >> 1), l)];
+      q[k] = unpackUnorm4x8(which == 0 ? u.x : u.y);
+    }
+    return mix(mix(q[0], q[1], t.x), mix(q[2], q[3], t.x), t.y);
+  }
+  float tallAt(vec2 p) { return mapped(p, 1).x * 2.0 / scene.thin.w; }
+  vec3 tintAt(vec2 p) { return litColor(mapped(p, 0).rgb); }
+  float coverAt(vec2 p) { return mapped(p, 0).w; }
+"""
+
+// Puts triangles in the squares: twice, first how high the highest is at each place, and then what it looks like.
+fun stampWork(common : string, triangles : int) : string => common + pieceParts + mapParts + """
+  layout(local_size_x = 64) in;
+  readonly buffer Piece pieces[];
+  readonly buffer Slot slots[];
+  readonly buffer Corner corners[];
+  readonly buffer uint indices[];
+  readonly buffer uint jobs[];          // a cluster, and in the upper 8 bits a level
+  buffer uint mapHigh[];
+  writeonly buffer uvec2 mapLook[];
+  uniform int look;
+  Corner cornerOf(int first, uint n) {
+    uint two = indices[n >> 1];
+    return corners[first + int((n & 1u) == 0u ? two & 0xffffu : two >> 16)];
+  }
+  void work() {
+    uint job = jobs[item.x / uint($triangles)];
+    uint slot = job & 0xffffffu;
+    int level = int(job >> 24);
+    Piece p = pieces[slots[slot].piece];
+    uint n = (slot * uint($triangles) + item.x % uint($triangles)) * 3u;
+    Corner a = cornerOf(p.firstCorner, n), b = cornerOf(p.firstCorner, n + 1u), c = cornerOf(p.firstCorner, n + 2u);
+    float each = $mapFinest * float(1 << level);
+    vec2 zero = vec2(mapAt[level].xy) * each - p.low.xz;
+    vec2 u = (a.at.xz - zero) / each, v = (b.at.xz - zero) / each, w = (c.at.xz - zero) / each;
+    float area = (w.x - u.x) * (v.y - u.y) - (v.x - u.x) * (w.y - u.y);
+    if (area >= -1e-6) return;          // (seen from below, or on its edge)
+    ivec2 low = max(ivec2(ceil(min(u, min(v, w)))), 0), high = min(ivec2(floor(max(u, max(v, w)))), $mapWide - 1);
+    high = min(high, low + 95);
+    for (int y = low.y; y <= high.y; y++) {
+      for (int x = low.x; x <= high.x; x++) {
+        vec2 q = vec2(float(x), float(y));
+        float kb = ((w.x - u.x) * (q.y - u.y) - (q.x - u.x) * (w.y - u.y)) / area;
+        float kc = ((q.x - u.x) * (v.y - u.y) - (v.x - u.x) * (q.y - u.y)) / area;
+        float ka = 1.0 - kb - kc;
+        if (min(ka, min(kb, kc)) < -0.0005) continue;
+        float tall = p.low.y + a.at.y * ka + b.at.y * kb + c.at.y * kc;
+        uint key = uint(1073741824 + int(floor(tall * 1024.0 + 0.5)));
+        int to = mapPlace(ivec2(x, y), level);
+        if (look == 0) { atomicMax(mapHigh[to], key); continue; }
+        if (mapHigh[to] != key) continue;
+        vec4 color = unpackUnorm4x8(a.color) * ka + unpackUnorm4x8(b.color) * kb + unpackUnorm4x8(c.color) * kc;
+        vec4 more = unpackUnorm4x8(a.grass) * ka + unpackUnorm4x8(b.grass) * kb + unpackUnorm4x8(c.grass) * kc;
+        vec4 tallness = unpackUnorm4x8(a.bares) * ka + unpackUnorm4x8(b.bares) * kb + unpackUnorm4x8(c.bares) * kc;
+        // (How tall is that of its grass where there is any, though a corner has none.)
+        mapLook[to] = uvec2(packUnorm4x8(vec4(color.rgb, tallness.w)), packUnorm4x8(vec4(min(1.0, tallness.z), more.xyz)));
+      }
+    }
+  }
+"""

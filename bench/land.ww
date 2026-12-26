@@ -1,0 +1,78 @@
+// The grassland of examples/land.ww at 1920 by 1080, drawn off the screen as one walks and flies over it while its ground is
+// made: what each part of a picture takes the graphics card, and how long the program itself is at one.
+//
+//   ff bench/land.ww <a folder the pieces of ground are kept in> [a folder for pictures, or -] [on how many cores they are made]
+import Jade.*
+import Frostfang.*
+import "../examples/world/WorldMath.ww".*
+import "../examples/world/Tables.ww".*
+import "../examples/world/GroundBase.ww".*
+import "../examples/world/Drawn.ww".*
+import "../examples/meadow_field.ww".*
+import "../examples/land_ground.ww".*
+
+val missing = GraphicsCard3D.missing
+if (missing != null) { throw IllegalStateException(missing!!) }
+val here = FilePath(Process.currentCommand().first { it.endsWith("land.ww") }).parent ?: FilePath(".")
+val tables = tablesIn(here.resolve("../examples/resources/world").text)
+val (lat, lon) = Pair(49.699497 * Math.pi / 180, -85.243814 * Math.pi / 180)
+val ground = LandGround(tables, Recipe(19088743, 6371000 * metre, tables.ground("temperate"), 17067), Place(Math.cos(lat) * Math.cos(lon), Math.cos(lat) * Math.sin(lon), Math.sin(lat)), 1.2, Program.arguments.size > 2 ? Program.arguments[2].toInt() : 0)
+ground.folder = Program.arguments[0]
+val into = Program.arguments.size > 1 and Program.arguments[1] != "-" ? Program.arguments[1] : null
+val field = Meadow(ground)
+val view = View3D(1920, 1080, samples = 4)
+println("${GraphicsCard3D.name}, 1920 by 1080, ${view.samples} samples to a pixel")
+fun hundredths(v : float) : float => Math.round(v * 100) / 100.0
+fun now() : float => Native.nanoTime() / 1e9
+
+// From a place, so many metres a second, some way over the ground, for so many seconds.
+class Way(val name : string, val x : float, val z : float, val yaw : float, val pitch : float, val over : float, val speed : float, val long : float)
+val ways = [Way("standing", 0.0, 0.0, 3.14, -0.08, 1.7, 0.0, 3.0), Way("running", 0.0, 0.0, 3.14, -0.12, 1.7, 5.5, 6.0),
+            Way("by the lake", 180.0, 2700.0, 3.14, -0.12, 14.0, 10.0, 6.0), Way("by stones", 4438.0, 9068.0, 3.5, -0.2, 1.7, 1.4, 5.0), Way("flying", 180.0, 2700.0, 3.14, -0.25, 60.0, 80.0, 10.0), Way("high up", 180.0, 2700.0, 2.0, -0.4, 400.0, 150.0, 6.0)]
+val began = now()
+var at = 0
+var standing = false       // whether there is ground yet, if only coarse
+var from = -1.0          // when this way was begun: once its ground is there
+val program : List<float> = []
+val parts : Map<string, List<float>> = {:}
+fun middle(l : List<float>) : float { l.sort(); return hundredths(l[l.size / 2]) }
+
+fun picture() {
+  val w = ways[at]
+  val t = from < 0 ? 0.0 : now() - from
+  val c = field.camera
+  c.yaw = w.yaw
+  c.pitch = w.pitch
+  c.fieldOfView = 1.05
+  c.near = 0.08
+  c.x = w.x - Math.sin(w.yaw) * w.speed * t
+  c.z = w.z - Math.cos(w.yaw) * w.speed * t
+  c.y = ground.heightAt(c.x, c.z) + w.over
+  val started = now()
+  field.draw(view, now() - began)
+  if (!standing and ground.heightAt(c.x, c.z) != 0.0) {
+    standing = true
+    println("ground to stand on after ${hundredths(now() - began)} s")
+  }
+  if (from >= 0) {
+    program.add((now() - started) * 1000)
+    for ((name, ms) in GraphicsCard3D.times) { parts.getOrPut(name) { [] }.add(ms) }
+  } else if (!ground.isPlanning and ground.missing == 0 and ground.heightAt(c.x, c.z) != 0.0) {
+    println("${w.name}: its ground was there after ${hundredths(now() - began)} s")
+    from = now()
+  }
+  if (from >= 0 and t > w.long) {
+    program.sort()
+    println("  the program: ${hundredths(program[program.size / 2])} ms a picture, the slowest of a hundred ${hundredths(program[program.size * 99 / 100])}, the slowest ${hundredths(program[^1])}; ${field.grown().sum()} blades")
+    println("  the card: " + parts.toList().map { "${it.first} ${middle(it.second)}" }.join(", "))
+    println("  ${ground.drawn()}, ${Math.max(0, ground.missing)} still to be made")
+    if (into != null) { try { view.toImage().save("$into/${w.name.replace(" ", "_")}.png") } catch (e : IOException) { println("$e") } }
+    program.clear()
+    parts.clear()
+    from = -1.0
+    at += 1
+    if (at == ways.size) { exit(0) }
+  }
+  EventLoop.after(12.milliseconds) { picture() }
+}
+picture()

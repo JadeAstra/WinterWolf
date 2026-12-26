@@ -1,0 +1,212 @@
+// Rocks and plants as they are drawn (JadeGate's): a tile's things by kind, colour and shape, each a matrix and its own
+// numbers, ready for a buffer.
+import WorldMath.*
+import Tables.*
+import GroundBase.*
+import Things.*
+import Colours.*
+import Drawn.*
+
+// A thing's numbers: a 3x4 matrix, row by row (its columns its sideways, up and other sideways axes, scaled from a shape made
+// 1 m tall and 1 m from its middle to its side, and its place, metres from the batch's origin in the world's frame); its
+// colour (its shade; rock's the ground's rock there) and, a stone's, its kind of rock and how deep it lies (half its height
+// 0.25); its winter: its snow margin, its half swing (under 0 in the south), how much of its year is dry; and what grows on it
+// and how it is tipped, in one: its own number out of 255 times 256, moss out of 15 times 16, lichen out of 15, and its tilt
+// over 1.6.
+val thingParts = 20
+
+class ThingGroup(val kind : int, val colour : int, val shape : int) {
+  var count = 0
+  val data : List<float32> = []
+  val stones : List<int> = []   // (loose stones' ids)
+}
+class ThingBatch(val origin : Place) {
+  val groups : List<ThingGroup> = []
+}
+
+private val rockNames = ["", "basalt", "granite", "gneiss", "schist", "sandstone", "limestone"]
+private val plainRock = 0
+private val basalt = 1
+private val granite = 2
+private val limestone = 6
+private val rockTints = [Float4.of(1, 1, 1, 0), Float4.of(0.7, 0.71, 0.74, 0), Float4.of(1.14, 1.1, 1.06, 0), Float4.of(1.12, 1.1, 1.07, 0),
+  Float4.of(0.98, 1.05, 1.03, 0), Float4.of(1.55, 1.27, 0.95, 0), Float4.of(1.65, 1.6, 1.48, 0)]
+// (A rock's shape by its kind: worn round, 0 and 1, broken, 2, or broken in slabs, 3.)
+private val rockShapes = [[0, 1, 2, 3], [0, 1, 0, 2], [2, 3, 2, 0], [3, 2, 3, 1], [3, 3, 1, 2], [1, 0, 1, 3], [0, 1, 1, 2]]
+private val stoneShapes = ["rock", "block", "slab", "cobble"]
+
+// How many shapes a kind is drawn in, so a stand of them isn't all one.
+fun shapesOf(shape : string, tier : int) : int {
+  if (stoneShapes.contains(shape)) { return tier == 0 ? 2 : 4 }
+  if (["conifer", "tree", "canopy", "willow", "acacia", "log"].contains(shape)) { return 3 }
+  return ["coral_branch", "coral_dome", "cypress", "baobab", "bottle_tree", "dead_tree", "bush", "shrub", "bloom_bush", "big_leaf"].contains(shape) ? 2 : 1
+}
+
+// "basalt:2 granite": how much of each kind of rock.
+private fun rockShares(list : string) : List<float> {
+  val out = List(rockNames.size) { 0.0 }
+  for (word in list.split(" ")) {
+    if (word == "") { continue }
+    val parts = word.split(":")
+    val k = rockNames.indexOf(parts[0])
+    if (k > 0) { out[k] += parts.size > 1 ? parts[1].toFloat() : 1.0 }
+  }
+  return out
+}
+
+// The kind of rock a loose stone is of: most like those about it (country a few hundred metres across of one rock, its edges
+// mixed), one in four its own; the great ones left by ice any of them.
+private fun rockKindAt(shares : List<float>, t : Thing, foot : Place, tier : int) : int {
+  if (t.look == lookBasalt and t.lookShare > 100) { return basalt }
+  if (t.look == lookLimestone and t.lookShare > 100) { return limestone }
+  val all = shares.sum()
+  if (all <= 0.0) { return granite }
+  val golden = 0x9E3779B97F4A7C15
+  val mine = mix((t.turn | (t.variety << 16) | (t.tint << 24)) &- golden)
+  var h = mine
+  if (tier < 3 and (mine & 3) != 0) {
+    h = golden
+    fun stir(v : float, bits : int) { h = mix((h ^ Math.floor(v / 420.0 + ((mine >>> bits) & 255) / 255.0 * 0.35).toInt()) &- golden) }
+    stir(foot.x, 8)
+    stir(foot.y, 16)
+    stir(foot.z, 24)
+  }
+  var u = (h >>> 40) / 16777216.0 * all
+  for (k in 1..<shares.size) {
+    u -= shares[k]
+    if (u < 0.0) { return k }
+  }
+  return granite
+}
+
+// Its colour beside its world's rock: less on ground whose rock is red already, and where the rock is near black.
+private fun kindTint(kind : int, c : Float4) : Float4 {
+  val red = ((c.x - c.y) / 0.2).coerceIn(0.0, 1.0)
+  val light = ((0.3 * c.x + 0.6 * c.y + 0.1 * c.z - 0.12) / 0.22).coerceIn(0.0, 1.0)
+  val ones = Float4.of(1, 1, 1, 0)
+  val t = ones + (rockTints[kind] - ones) * (light * (1.0 - 0.75 * red))
+  return Float4(Math.min(t.x, 0.92 / Math.max(c.x, 0.01)), Math.min(t.y, 0.92 / Math.max(c.y, 0.01)), Math.min(t.z, 0.92 / Math.max(c.z, 0.01)), 0.0)
+}
+
+private fun batchList(of : Things, list : List<Thing>) : ThingBatch {
+  if (list.isEmpty()) { return ThingBatch(Place(0.0, 0.0, 0.0)) }
+  val tables = of.g.tables
+  val ground = of.g.kind
+  val hasRock = ground.rockColor != ""
+  val rock = hasRock ? colorOf(ground.rockColor) : Float4.zero
+  val biomeRocks : Map<int, List<float>> = {:}
+  fun rocksOf(biome : int) : List<float> {
+    val known = biomeRocks[biome]
+    if (known != null) { return known }
+    val own = biome >= 0 ? tables.biomes[biome].rocks : ""
+    val shares = rockShares(own != "" ? own : ground.rocks)
+    biomeRocks[biome] = shares
+    return shares
+  }
+  fun placeOf(p : Point) : Place { return Place(p.x / 256.0, p.y / 256.0, p.z / 256.0) }
+  val b = ThingBatch(placeOf(list[0].at))
+  val groupOf : Map<int, ThingGroup> = {:}
+  for (t in list) {
+    val k = tables.things[t.kind]
+    val foot = placeOf(t.at)
+    // Which of its colours ("a|b|c"): by patches about 8 m across, one in four its own.
+    val colours = k.color2.split("|").size
+    var colour = 0
+    if (colours > 1) {
+      var h = t.kind &* 0x9E3779B97F4A7C15
+      fun stir(v : float) {
+        h = (h ^ Math.floor(v / 8.0).toInt()) &* 0xBF58476D1CE4E5B9
+        h = h ^ (h >>> 29)
+      }
+      stir(foot.x)
+      stir(foot.y)
+      stir(foot.z)
+      colour = ((t.variety & 3) == 0 ? t.variety >> 2 : h >>> 33) % colours
+    }
+    // Which of its shapes: from how it is turned (its own, and not its stretch's or colour's bits).
+    val shapes = shapesOf(k.shape, k.tier)
+    var shape = (((t.turn * 2654435761) & 0xffffffff) >> 20) % shapes
+    val isRock = k.color == "rock"
+    val rockKind = isRock ? rockKindAt(rocksOf(t.biome), t, foot, k.tier) : plainRock
+    if (k.shape == "rock" and shapes == 4) { shape = rockShapes[rockKind][shape] }
+    val key = t.kind * 4096 + colour * 16 + shape
+    var g = groupOf[key]
+    if (g == null) {
+      g = ThingGroup(t.kind, colour, shape)
+      groupOf[key] = g
+      b.groups.add(g)
+    }
+    // Its frame: up from the world's middle, turned about it.
+    val up = foot.unit()
+    val east = Math.abs(up.x) + Math.abs(up.y) < 1e-9 ? Place(1.0, 0.0, 0.0) : Place(-up.y, up.x, 0.0).unit()
+    val turn = t.turn * (Math.pi * 2.0 / 65536.0)
+    val x = east * Math.cos(turn) + up.cross(east) * Math.sin(turn)
+    val z = x.cross(up)
+    val height = t.height / 256.0
+    val spread = t.spread / 256.0
+    // (Rocks a little longer one way than the other.)
+    val stone = isRock or stoneShapes.contains(k.shape)
+    val sx = spread * (stone ? 0.8 + 0.4 * (t.variety & 15) / 15.0 : 1.0)
+    val sz = spread * (stone ? 0.8 + 0.4 * ((t.variety >> 4) & 15) / 15.0 : 1.0)
+    // A stone lies as it fell: tipped about its x (its turn is any way), most a little and a few steeply, sunk so its raised
+    // side is still in the ground and some of them deeper.
+    var tilt = 0.0
+    var sink = 0.0
+    val bits = t.turn | (t.variety << 16) | (t.tint << 24)
+    if (stone) {
+      var h = ((bits ^ (bits >> 15)) &* 0x85EBCA6B) & 0xffffffff
+      h = ((h ^ (h >> 13)) &* 0xC2B2AE35) & 0xffffffff
+      h = h ^ (h >> 16)
+      val lean = (h & 0xffff) / 65535.0
+      val deep = (h >> 16) / 65535.0
+      tilt = (k.shape == "slab" ? 0.4 : (k.shape == "block" ? 0.55 : 0.65)) * lean * Math.sqrt(lean)
+      sink = Math.max(0.0, 0.9 * sz * Math.sin(tilt) - 0.25 * height * Math.cos(tilt)) + 0.4 * height * deep * deep
+      sink = Math.min(sink, 0.6 * height + 0.35 * sz * Math.sin(tilt))
+    }
+    val tipped = (up * Math.cos(tilt) + z * Math.sin(tilt)) * height
+    val across = (z * Math.cos(tilt) - up * Math.sin(tilt)) * sz
+    val long = x * sx
+    val o = foot - b.origin - up * sink
+    val d = g.data
+    fun row(a : float, b : float, c : float, e : float) {
+      d.add(a)
+      d.add(b)
+      d.add(c)
+      d.add(e)
+    }
+    row(long.x, tipped.x, across.x, o.x)
+    row(long.y, tipped.y, across.y, o.y)
+    row(long.z, tipped.z, across.z, o.z)
+    // Its shade; rock the ground's rock where it lies (its biome's in it, its look's: dark about volcanoes, bright about
+    // fresh craters).
+    val shade = 0.82 + 0.36 * t.tint / 255.0
+    var c = Float4.all(shade)
+    if (isRock) {
+      var base = t.biome >= 0 ? colorOf(tables.biomes[t.biome].color) : grey
+      if (t.look != lookNone and t.lookShare > 0) { base = between(base, lookColor(t.look, base), t.lookShare / 255.0) }
+      val its = rockOf(base, rock, hasRock)
+      c = its * shade * kindTint(rockKind, its)
+    } else {
+      // (Plants a little warmer or cooler, one to the next.)
+      val hue = (t.variety & 15) / 15.0 - 0.5
+      c = c * Float4(1.0 + 0.12 * hue, 1.0, 1.0 - 0.12 * hue, 0.0)
+    }
+    row(c.x, c.y, c.z, stone ? rockKind + (sink / height * 0.5).coerceIn(0.0, 0.99) : 1.0)
+    // (Its own number is said here, not worked out from where it is drawn: that moves with the view.)
+    var its = ((bits ^ (bits >> 16)) &* 0x9E3779B1) & 0xffffffff
+    its = ((its ^ (its >> 13)) &* 0xC2B2AE35) & 0xffffffff
+    row(t.snowMargin / 65536.0, Math.max(t.halfSwing / 65536.0, 0.002) * (foot.z < 0.0 ? -1.0 : 1.0), t.dry / 65536.0,
+      (its >> 24) * 256 + (t.moss >> 4) * 16 + (stone and !isRock ? 0 : t.lichen >> 4) + tilt / 1.6)
+    g.count += 1
+    if (stoneMass(k, t) > 0.0) { g.stones.add(t.id) }
+  }
+  return b
+}
+
+fun batchThings(of : Things, tile : Tile) : ThingBatch { return batchList(of, of.things(tile)) }
+
+// The one in a tier's cell alone (`cell` the cell, not a tile), its origin its foot; no groups if there is none.
+fun batchOne(of : Things, cell : Tile) : ThingBatch {
+  val t = of.inCell(cell.tier, cell.x, cell.y, cell.z)
+  return batchList(of, t != null ? [t] : [])
+}

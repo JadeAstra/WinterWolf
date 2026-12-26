@@ -1,0 +1,334 @@
+// Loose stones' shapes (JadeGate's): the one place they are made, so what is drawn is what is solid.
+import WorldMath.*
+import Drawn.*
+import Batches.*
+import Things.*
+
+// A stone 1 m tall over its foot (sunk a bit under it) and 1 m to its side at most, y up: its corners, their normals, how
+// near an edge each is (0 to 1: its edges are knocked paler), and its faces. `broken`: 0 worn round to 1 broken, its edges
+// nearly sharp.
+class StoneShape(val broken : float) {
+  val points : List<Place> = []
+  val normals : List<Place> = []
+  val edges : List<float> = []
+  val faces : List<int> = []   // three corners each
+}
+
+// (Numbers and noise of their own, 0 to 1.)
+private fun chance(i : int) : float {
+  val h = (i &* 73856093) ^ ((i &* 19349663) >> 3)
+  return (((h ^ (h >> 13)) &* 1274126177) & 0xffff) / 65535.0
+}
+private fun noise(p : Place, seed : int) : float {
+  val fx = Math.floor(p.x)
+  val fy = Math.floor(p.y)
+  val fz = Math.floor(p.z)
+  fun smooth(f : float) : float { return f * f * (3.0 - 2.0 * f) }
+  val x = smooth(p.x - fx)
+  val y = smooth(p.y - fy)
+  val z = smooth(p.z - fz)
+  var out = 0.0
+  for (c in 0..<8) {
+    val ox = c & 1
+    val oy = (c >> 1) & 1
+    val oz = c >> 2
+    val w = (ox != 0 ? x : 1.0 - x) * (oy != 0 ? y : 1.0 - y) * (oz != 0 ? z : 1.0 - z)
+    out += w * chance((fx.toInt() + ox) * 1619 + (fy.toInt() + oy) * 31337 + (fz.toInt() + oz) * 6971 + seed * 1013)
+  }
+  return out
+}
+private fun long(p : Place) : Place {
+  val l = p.far()
+  return l > 0.0 ? p * (1.0 / l) : p
+}
+
+// An icosphere divided `levels` times: its corners into `v`, its faces given.
+private fun icosphere(levels : int, v : List<Place>) : List<int> {
+  val t = (1.0 + Math.sqrt(5.0)) / 2.0
+  val o = 0.0
+  for (p in [Place(-1.0, t, o), Place(1.0, t, o), Place(-1.0, -t, o), Place(1.0, -t, o), Place(o, -1.0, t), Place(o, 1.0, t),
+    Place(o, -1.0, -t), Place(o, 1.0, -t), Place(t, o, -1.0), Place(t, o, 1.0), Place(-t, o, -1.0), Place(-t, o, 1.0)]) { v.add(long(p)) }
+  var faces : List<int> = [0, 11, 5, 0, 5, 1, 0, 1, 7, 0, 7, 10, 0, 10, 11, 1, 5, 9, 5, 11, 4, 11, 10, 2, 10, 7, 6, 7, 1, 8,
+    3, 9, 4, 3, 4, 2, 3, 2, 6, 3, 6, 8, 3, 8, 9, 4, 9, 5, 2, 4, 11, 6, 2, 10, 8, 6, 7, 9, 8, 1]
+  for (level in 0..<levels) {
+    val middles : Map<int, int> = {:}
+    val finer : List<int> = []
+    fun middle(a : int, b : int) : int {
+      val key = Math.min(a, b) * 65536 + Math.max(a, b)
+      val known = middles[key]
+      if (known != null) { return known }
+      v.add(long((v[a] + v[b]) * 0.5))
+      middles[key] = v.size - 1
+      return v.size - 1
+    }
+    for (f in 0..<faces.size step 3) {
+      val a = faces[f]
+      val b = faces[f + 1]
+      val c = faces[f + 2]
+      val ab = middle(a, b)
+      val bc = middle(b, c)
+      val ca = middle(c, a)
+      finer.addAll([a, ab, ca, b, bc, ab, c, ca, bc, ab, bc, ca])
+    }
+    faces = finer
+  }
+  return faces
+}
+
+// A stone: flat faces, meeting in edges worn round, as far as a direction's nearest face. `broken` 0: worn all over (many
+// faces, soft edges); 1: broken (a box askew, `corners` of them off it, edges nearly sharp). `sunk` how much of it is under
+// its foot. What is near an edge is put onto it, so a few triangles do for a clean one.
+private fun makeStone(sunk : float, levels : int, seed : int, broken : float, corners : int) : StoneShape {
+  val out = StoneShape(broken)
+  val v : List<Place> = []
+  out.faces.addAll(icosphere(levels, v))
+  val whole = Math.pi * 2.0
+  // (Its faces, each the way it faces over how far off it is.)
+  val sides : List<Place> = []
+  fun askew(k : int) : Place { return Place(chance(seed * 13 + k) - 0.5, chance(seed * 17 + k) - 0.5, chance(seed * 19 + k) - 0.5) }
+  if (broken < 0.5) {
+    val turn = chance(seed * 11) * whole
+    for (k in 0..<11) {
+      val y = 1.0 - 2.0 * (k + 0.5) / 11.0
+      val a = turn + 2.39996 * k
+      val flat = Math.sqrt(1.0 - y * y)
+      sides.add(long(Place(Math.cos(a) * flat, y, Math.sin(a) * flat) + askew(k) * 0.42) * (1.0 / (0.72 + 0.3 * chance(seed * 23 + k))))
+    }
+  } else {
+    val a = chance(seed * 11) * whole
+    val b = (chance(seed * 12) - 0.5) * 0.5
+    val ca = Math.cos(a)
+    val sa = Math.sin(a)
+    val cb = Math.cos(b)
+    val sb = Math.sin(b)
+    for (k in 0..<6) {
+      val to = (k & 1) != 0 ? 1.0 : -1.0
+      val n = Place(k >> 1 == 0 ? to : 0.0, k >> 1 == 1 ? to : 0.0, k >> 1 == 2 ? to : 0.0) + askew(k) * 0.6
+      // (Tipped about x, then turned about y.)
+      val y = n.y * cb - n.z * sb
+      val z = n.y * sb + n.z * cb
+      sides.add(long(Place(n.x * ca + z * sa, y, -n.x * sa + z * ca)) * (1.0 / (0.6 + 0.24 * chance(seed * 23 + k))))
+    }
+    for (k in 0..<corners) {   // (broken off)
+      val w = 2.39996 * k + chance(seed * 29 + k) * 1.2
+      sides.add(long(Place(Math.cos(w), 0.9 - 1.5 * (k + 0.5) / corners, Math.sin(w))) * (1.0 / (0.76 + 0.2 * chance(seed * 31 + k))))
+    }
+  }
+  val worn = 9.0 + 25.0 * broken
+  val nearEdge = 0.5 / (1 << levels)
+  val points : List<Place> = []
+  val normals : List<Place> = []
+  for (from in v) {
+    var d = from
+    for (again in 0..<2) {
+      var first = -1.0
+      var second = -1.0
+      var m1 = Place(0.0, 0.0, 0.0)
+      var m2 = m1
+      for (m in sides) {
+        val to = m.dot(d)
+        if (to > first) {
+          second = first
+          m2 = m1
+          first = to
+          m1 = m
+        } else if (to > second) {
+          second = to
+          m2 = m
+        }
+      }
+      val apart = m1 - m2
+      val off = apart * (d.dot(apart) / Math.max(apart.dot(apart), 1e-6))
+      if (off.far() < nearEdge) { d = long(d - off) }
+    }
+    var sum = 0.0
+    var most = 0.0
+    var n = Place(0.0, 0.0, 0.0)
+    for (m in sides) {
+      val to = m.dot(d)
+      if (to > 0.0) {
+        val w = Math.pow(to, worn).toFloat()
+        sum += w
+        most = Math.max(most, w)
+        n = n + m * (w / to)
+      }
+    }
+    points.add(d * (Math.pow(sum, -1.0 / worn).toFloat() * (1.0 + 0.05 * (noise(d * 2.6, seed + 5) - 0.5))))
+    normals.add(n)
+    out.edges.add(1.0 - most / sum)
+  }
+  // (To its size: its top 1 m up, its bottom `sunk` under; 1 m to its side.)
+  val low = points.minOf { it.y }
+  val wide = points.maxOf { Math.sqrt(it.x * it.x + it.z * it.z) }
+  val tall = (1.0 + sunk) / Math.max(points.maxOf { it.y } - low, 1e-4)
+  for (i in 0..<points.size) {
+    val p = points[i]
+    out.points.add(Place(p.x / wide, -sunk + (p.y - low) * tall, p.z / wide))
+    out.normals.add(long(Place(normals[i].x * wide, normals[i].y / tall, normals[i].z * wide)))
+  }
+  return out
+}
+
+private val made : Map<string, StoneShape> = {:}
+
+// The `which`th shape of a kind's shape ("rock", "slab", "cobble", "block"; anything else a plain stone) and tier.
+// `detail`: 2 near by (as solid), 1 far off, 0 the simplest. Made once, kept.
+fun stoneShape(shape : string, tier : int, which : int, detail : int = 2) : StoneShape {
+  val key = "$shape $tier $which $detail"
+  val known = made[key]
+  if (known != null) { return known }
+  val levels = detail < 2 ? 1 : (tier >= 2 ? 3 : 2)
+  // (Pebbles simpler; boulders broken more. 0 and 1 worn round, 2 broken, 3 broken in slabs: Batches.ww picks by its kind of
+  // rock.)
+  val w = tier == 0 and which == 1 ? 2 : which
+  val stone = detail == 0 ? makeStone(0.25, 0, 9, shape == "block" ? 1.0 : 0.3, 5) : when (shape) {
+    "rock" -> makeStone(0.3, tier == 0 ? 1 : levels, w * 7 + 1, w < 2 ? 0.0 : 1.0, w == 2 ? 6 : 3)
+    "slab" -> makeStone(0.25, 1, which * 7 + 2, 0.7, 5)
+    "cobble" -> makeStone(0.4, 1, which * 7 + 3, 0.0, 5)
+    "block" -> makeStone(0.25, levels, which * 7 + 4, 1.0, 3)
+    else -> makeStone(0.3, 1, 1, 0.5, 5)
+  }
+  made[key] = stone
+  return stone
+}
+
+// A stone as it lies on a world: its shape, and that put in a frame at its foot (east, up, south): what the shape's three axes
+// come to, and where its middle is.
+class LaidStone(val shape : StoneShape, val x : Place, val y : Place, val z : Place, val off : Place)
+
+// The one in a tier's cell, as it is drawn, in a frame given in the planet's; nothing if there is none, or it isn't a loose
+// stone.
+fun layStone(of : Things, cell : Tile, east : Place, up : Place, south : Place) : LaidStone? {
+  val b = batchOne(of, cell)
+  if (b.groups.isEmpty() or b.groups[0].stones.isEmpty()) { return null }
+  val g = b.groups[0]
+  fun column(j : int) : Place {
+    val c = Place(g.data[j].toFloat(), g.data[4 + j].toFloat(), g.data[8 + j].toFloat())
+    return Place(c.dot(east), c.dot(up), c.dot(south))
+  }
+  return LaidStone(stoneShape(of.g.tables.things[g.kind].shape, cell.tier, g.shape), column(0), column(1), column(2), column(3))
+}
+
+// Its corners from its foot, turned (x, y, z, w) since it lay as it was: rolled over, it lies on the ground, not in it.
+fun laidPoints(stone : LaidStone, x : float, y : float, z : float, w : float) : List<Place> {
+  fun turned(p : Place) : Place {
+    return Place((1.0 - 2.0 * (y * y + z * z)) * p.x + 2.0 * (x * y - w * z) * p.y + 2.0 * (x * z + w * y) * p.z,
+      2.0 * (x * y + w * z) * p.x + (1.0 - 2.0 * (x * x + z * z)) * p.y + 2.0 * (y * z - w * x) * p.z,
+      2.0 * (x * z - w * y) * p.x + 2.0 * (y * z + w * x) * p.y + (1.0 - 2.0 * (x * x + y * y)) * p.z)
+  }
+  val a = turned(stone.x)
+  val b = turned(stone.y)
+  val c = turned(stone.z)
+  // (Out of the ground it was sunk in as it rolls: resting on its side.)
+  val k = ((Math.acos((1.0 - 2.0 * (x * x + z * z)).coerceIn(-1.0, 1.0)) - 0.02) / 0.48).coerceIn(0.0, 1.0)
+  val over = k * k * (3.0 - 2.0 * k)
+  val middle = 0.375
+  val rests = 0.86 * Math.sqrt(a.y * a.y + b.y * b.y * 0.625 * 0.625 + c.y * c.y)
+  val centre = (stone.off + stone.y * middle) * (1.0 - over) + Place(0.0, rests * over, 0.0)
+  return stone.shape.points.map { centre + a * it.x + b * (it.y - middle) + c * it.z }
+}
+
+// A place seen from above: east and south.
+value Corner(val x : float, val y : float)
+
+// Around a stone from above (anticlockwise as east and south go), between two heights: `most` corners at most, those that
+// matter least left out. Empty where it is not that high, or that low.
+fun stoneOutline(points : List<Place>, faces : List<int>, low : float, high : float, most : int = 8) : List<Corner> {
+  val at : List<Corner> = []
+  for (p in points) { if (p.y >= low and p.y <= high) { at.add(Corner(p.x, p.z)) } }
+  // (And where its sides go through the two heights.)
+  for (f in 0..<faces.size) {
+    val i = faces[f]
+    val j = faces[f % 3 == 2 ? f - 2 : f + 1]
+    if (i > j) { continue }   // (each edge once)
+    val a = points[i]
+    val b = points[j]
+    for (h in [low, high]) {
+      if ((a.y < h) != (b.y < h)) {
+        val k = (h - a.y) / (b.y - a.y)
+        at.add(Corner(a.x + k * (b.x - a.x), a.z + k * (b.z - a.z)))
+      }
+    }
+  }
+  if (at.size < 3) { return [] }
+  at.sortWith { p, q -> p.x != q.x ? p.x.compareTo(q.x) : p.y.compareTo(q.y) }
+  fun cross(o : Corner, a : Corner, b : Corner) : float { return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x) }
+  val hull : List<Corner> = []
+  for (way in 0..<2) {
+    val from = hull.size
+    for (i in 0..<at.size) {
+      val p = way == 0 ? at[i] : at[at.size - 1 - i]
+      while (hull.size >= from + 2 and cross(hull[hull.size - 2], hull[hull.size - 1], p) <= 1e-9) { hull.removeLast() }
+      hull.add(p)
+    }
+    hull.removeLast()
+  }
+  while (hull.size > Math.max(most, 3)) {
+    var least = 0
+    var lost = 1e30
+    for (i in 0..<hull.size) {
+      val a = cross(hull[(i + hull.size - 1) % hull.size], hull[i], hull[(i + 1) % hull.size])
+      if (a < lost) {
+        lost = a
+        least = i
+      }
+    }
+    hull.removeAt(least)
+  }
+  return hull.size < 3 ? [] : hull
+}
+
+// How far level from a place (east, south) at a height, the way (dx, dy, a unit's) goes, a stone's side is; from up to half a
+// metre behind it, under 0; endless if it doesn't meet it.
+fun stoneSide(points : List<Place>, faces : List<int>, x : float, y : float, height : float, dx : float, dy : float) : float {
+  var near = float.positiveInfinity
+  for (f in 0..<faces.size step 3) {
+    // (Where the face goes through that height: a line; where that is met.)
+    var cuts = 0
+    var x0 = 0.0
+    var y0 = 0.0
+    var x1 = 0.0
+    var y1 = 0.0
+    for (e in 0..<3) {
+      val a = points[faces[f + e]]
+      val b = points[faces[f + (e + 1) % 3]]
+      if (cuts < 2 and (a.y < height) != (b.y < height)) {
+        val k = (height - a.y) / (b.y - a.y)
+        val cx = a.x + k * (b.x - a.x) - x
+        val cy = a.z + k * (b.z - a.z) - y
+        if (cuts == 0) {
+          x0 = cx
+          y0 = cy
+        } else {
+          x1 = cx
+          y1 = cy
+        }
+        cuts += 1
+      }
+    }
+    if (cuts < 2) { continue }
+    val s0 = dx * y0 - dy * x0   // (aside of the way)
+    val s1 = dx * y1 - dy * x1
+    if ((s0 < 0.0) == (s1 < 0.0)) { continue }
+    val k = s0 / (s0 - s1)
+    val far = dx * (x0 + k * (x1 - x0)) + dy * (y0 + k * (y1 - y0))
+    if (far > -0.5) { near = Math.min(near, far) }
+  }
+  return near
+}
+
+// A stone's top at a place (east, south), or endlessly low off it.
+fun stoneTop(points : List<Place>, faces : List<int>, x : float, y : float) : float {
+  var top = float.negativeInfinity
+  for (f in 0..<faces.size step 3) {
+    val a = points[faces[f]]
+    val b = points[faces[f + 1]]
+    val c = points[faces[f + 2]]
+    val whole = (b.x - a.x) * (c.z - a.z) - (b.z - a.z) * (c.x - a.x)
+    if (Math.abs(whole) < 1e-12) { continue }
+    val u = ((x - a.x) * (c.z - a.z) - (y - a.z) * (c.x - a.x)) / whole
+    val v = ((b.x - a.x) * (y - a.z) - (b.z - a.z) * (x - a.x)) / whole
+    if (u >= -1e-9 and v >= -1e-9 and u + v <= 1.0 + 1e-9) { top = Math.max(top, a.y + u * (b.y - a.y) + v * (c.y - a.y)) }
+  }
+  return top
+}

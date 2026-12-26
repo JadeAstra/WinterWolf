@@ -1,0 +1,198 @@
+// A world's colours (JadeGate's): its air and what that makes of its sky and its snow, its rock, the looks of its
+// landforms, and the whole ground's colour as a map shows it. A colour is a Float4: red, green and blue from 0 to 1 as
+// they are shown (sRGB), and nothing in its fourth part.
+import WorldMath.*
+import Tables.*
+import GroundBase.*
+import Ground.*
+import Things.*
+
+val lavaColor = Float4(1.0, 0.42, 0.1, 0.0)
+val grey = Float4(0.5, 0.5, 0.5, 0.0)
+fun colorOf(hex : string) : Float4 {
+  val c = hexParts(hex)
+  return Float4(c[0], c[1], c[2], 0.0)
+}
+fun between(a : Float4, b : Float4, much : float) : Float4 { return a * (1.0 - much) + b * much }
+
+// ── The air ─────────────────────────────────────────────────────────
+val gasNames = ["n2", "o2", "co2", "ch4", "so2", "ar", "h2o", "co", "nh3", "h2", "he"]
+private val nitrogen = 0
+private val oxygen = 1
+private val carbonDioxide = 2
+private val methane = 3
+private val sulphurDioxide = 4
+private val carbonMonoxide = 7
+private val ammonia = 8
+// What its snow is.
+val waterSnow = 0
+val carbonFrost = 1
+val methaneSnow = 2
+val sulphurFrost = 3
+private val saltAir = 0xa1e5
+
+// A colour in whole numbers, 0 to 255.
+private value Paint(val red : int, val green : int, val blue : int) {
+  fun toward(o : Paint, much : int) : Paint {
+    val t = clamp(much, 0, one)
+    return Paint(red + (o.red - red) * t / one, green + (o.green - green) * t / one, blue + (o.blue - blue) * t / one)
+  }
+  fun color() : Float4 { return Float4(clamp(red, 0, 255) / 255.0, clamp(green, 0, 255) / 255.0, clamp(blue, 0, 255) / 255.0, 0.0) }
+}
+private fun paintOf(hex : string, other : Paint) : Paint {
+  if (hex.size < 7 or !hex.startsWith("#")) { return other }
+  return Paint(hex[1..<3].toInt(16), hex[3..<5].toInt(16), hex[5..<7].toInt(16))
+}
+// "#rrggbb how much".
+private class Tint(text : string, other : Paint) {
+  private val parts = text.split(" ")
+  var color = parts.size < 2 ? other : paintOf(parts[0], other)
+  var much = parts.size < 2 ? 0 : clamp(fraction(parts[1].toFloat()), 0, one)
+}
+
+// Its gases' shares (out of one), how much of it there is (the Earth's one), its haze and its dust, and the world's age
+// in millions of years; what may be breathed; the sky's colour, high and at dusk, and the snow's.
+class Air(val gases : List<int>, val thickness : int, val haze : int, val dust : int, val age : int, val lives : bool, val breathable : bool, val snow : int,
+  val sky : Float4, val dusk : Float4, val hazeColor : Float4, val dustColor : Float4, val snowColor : Float4)
+
+// (`thick` under 0: its ground's own. `peopled`: its life old enough that its people breathe it.)
+fun airOf(tables : Tables, recipe : Recipe, thick : int = -1, peopled : bool = false) : Air {
+  val kind = tables.grounds[recipe.ground]
+  val share = List(gasNames.size) { 0 }
+  var total = 0
+  for (k in 0..<kind.air.size / 2) {
+    val gas = gasNames.indexOf(kind.air[2 * k])
+    val much = Math.max(0, roundOut(kind.air[2 * k + 1].toFloat() * 1000.0))
+    if (gas >= 0) {
+      share[gas] += much
+      total += much
+    }
+  }
+  var thickness = thick >= 0 ? thick : fraction(Math.max(0.0, kind.airThickness))
+  val lives = groundLives(tables, recipe.ground)
+  val h = mix((recipe.seed &* saltAir) &+ saltAir)
+  // Its age: a living world's from 2,000 million years (life takes that long to start and spread), others' from 500; a
+  // peopled world's old enough for its air to be breathed.
+  var age = lives ? 2000 + h.remainderUnsigned(8000) : 500 + h.remainderUnsigned(9500)
+  if (peopled) { age = Math.max(age, 4000 + (h >>> 24) % 4000) }
+  val haze = Tint(kind.haze, Paint(200, 160, 100))
+  val dust = Tint(kind.dust, Paint(180, 140, 100))
+  if (total > 0) {
+    for (i in 0..<share.size) { share[i] = share[i] * one / total }
+    if (lives) {
+      // Its plants' oxygen: rising from about 1,800 million years old, all of it by about 3,500 (16 to 28% of the air), its
+      // carbon dioxide drawn down to a trace as it does; a young living world's air still with its first life's methane,
+      // hazy orange with it.
+      val f = clamp((age - 1800) * one / 1700, 0, one)
+      val target = one * 16 / 100 + (h >>> 32) % (one * 12 / 100)
+      val left = one - f
+      share[oxygen] += target * f / one
+      share[carbonDioxide] = share[carbonDioxide] * left / one * left / one + one * 4 / 10000 * f / one
+      share[methane] += left * 2 / 100
+      if (left > 0) {
+        haze.color = haze.color.toward(Paint(200, 154, 90), haze.much > 0 ? left / 2 : one)
+        haze.much = Math.max(haze.much, left * 35 / 100)
+      }
+      var rest = 0
+      for (i in 0..<share.size) { rest += i == nitrogen ? 0 : share[i] }
+      share[nitrogen] = Math.max(0, one - rest)
+    }
+  } else { thickness = 0 }
+  val hazy = thickness > 0 ? haze.much : 0
+  val dusty = thickness > 0 ? dust.much : 0
+  // Breathable: enough oxygen and not too much (as much as the Earth's at half to more than twice its air), neither too
+  // thin nor crushing, and little of what poisons.
+  fun part(gas : int) : int { return share[gas] * thickness / one }
+  val breathable = thickness >= one * 4 / 10 and thickness <= one * 4 and part(oxygen) >= one / 10 and part(oxygen) <= one / 2 and
+    part(carbonDioxide) < one * 2 / 100 and part(sulphurDioxide) < one / 2000 and part(methane) < one * 5 / 100 and
+    part(carbonMonoxide) < one / 1000 and part(ammonia) < one / 1000
+  // Its sky: blue as its air scatters sunlight, deeper and darker the thinner, paler the thicker; tinted by its dust and
+  // haze. At dusk orange, but blue where dust scatters it (as Mars's), its haze's where it is hazy.
+  var sky = Paint(0, 0, 3)
+  var dusk = Paint(0, 0, 3)
+  if (thickness > one / 1000) {
+    val bright = clamp(root(thickness * one), one * 15 / 100, one)
+    sky = Paint(194 * bright / one, 221 * bright / one, 246 * bright / one)
+    sky = sky.toward(Paint(222, 226, 232), Math.min(one * 7 / 10, Math.max(0, thickness - one) / 40))
+    val c = dust.color
+    sky = sky.toward(Paint(c.red + (255 - c.red) / 3, c.green + (255 - c.green) / 3, c.blue + (255 - c.blue) / 3), dusty * 16 / 10)
+    sky = sky.toward(haze.color, hazy)
+    dusk = Paint(250, 128, 56).toward(Paint(100, 140, 216), dusty * 3 / 2)
+    dusk = dusk.toward(Paint(haze.color.red * 8 / 10, haze.color.green * 6 / 10, haze.color.blue * 5 / 10), hazy)
+  }
+  // Its snow: what it is made of, white as any ice, stained by its haze (a methane world's most: its haze's soot settling
+  // on it) and dust.
+  val snow = kind.sea == "methane" ? methaneSnow : (share[sulphurDioxide] > one * 3 / 10 ? sulphurFrost :
+    (share[carbonDioxide] > one / 2 and thickness < one / 10 ? carbonFrost : waterSnow))
+  var white = snow == waterSnow ? Paint(238, 242, 246) : (snow == carbonFrost ? Paint(246, 244, 240) : (snow == methaneSnow ? Paint(242, 228, 214) : Paint(240, 228, 160)))
+  white = white.toward(haze.color, hazy * (snow == methaneSnow ? 50 : 20) / 100)
+  white = white.toward(dust.color, dusty * 35 / 100)
+  return Air(share, thickness, hazy, dusty, age, lives, breathable, snow, sky.color(), dusk.color(), haze.color.color(), dust.color.color(), white.color())
+}
+
+// Its snow's colour: its ground's own if it says, or its air's.
+fun snowColorOf(tables : Tables, recipe : Recipe) : Float4 {
+  val own = tables.grounds[recipe.ground].snowColor
+  return own != "" ? colorOf(own) : airOf(tables, recipe).snowColor
+}
+
+// ── The ground's ────────────────────────────────────────────────────
+// A biome's rock, by the colour of its ground: the world's own rock with some of the ground's in it, more where that is
+// red with rust.
+fun rockOf(ground : Float4, rock : Float4, own : bool) : Float4 {
+  val red = ((ground.x - ground.y - 0.04) / 0.2).coerceIn(0.0, 1.0)
+  val share = 0.15 + 0.6 * red
+  return own ? rock * (1.0 - share) + ground * (share * (1.0 - 0.18 * red)) : ground * (0.45 + 0.3 * red) + Float4.of(1, 1, 1, 0) * (0.16 * (1.0 - 0.6 * red))
+}
+
+// What a landform's look makes of a ground's colour.
+fun lookColor(look : int, base : Float4) : Float4 {
+  return when (look) {
+    lookBasalt -> Float4.of(0.17, 0.16, 0.16, 0)
+    lookEjecta -> Float4.min(Float4.of(1, 1, 1, 0), base * 1.45 + Float4.of(0.12, 0.12, 0.12, 0))
+    lookIce -> Float4.of(0.82, 0.9, 0.96, 0)
+    lookGreen -> Float4.of(0.27, 0.48, 0.2, 0)
+    lookSand -> Float4.of(0.86, 0.8, 0.64, 0)
+    lookLimestone -> Float4.of(0.62, 0.63, 0.58, 0)
+    lookClay -> Float4.of(0.30, 0.26, 0.18, 0) + Float4.max(base, Float4.of(0.6, 0.56, 0.46, 0)) * 0.5
+    lookSalt -> Float4.of(0.93, 0.93, 0.91, 0)
+    lookSulphur -> Float4.of(0.80, 0.62, 0.24, 0)
+    lookMud -> Float4.of(0.40, 0.36, 0.31, 0)
+    lookRock -> {
+      // (Red where it is hot and bare, rusted; grey under green and cold land.)
+      val red = ((base.x - base.y) * 7.0).coerceIn(0.0, 1.0)
+      Float4.of(0.36 + 0.1 * red, 0.35 - 0.08 * red, 0.33 - 0.16 * red, 0) + base * 0.2
+    }
+    else -> base
+  }
+}
+
+// The ground's colour a way from the middle, as a map shows it (nothing finer than 4 km); `snowColor` is snowColorOf's.
+fun Ground.color(way : Point, snowColor : Float4) : Float4 {
+  if (isDry) { return Float4.zero }
+  val s = surface(way, 4000 * metre)
+  val heat = s.climate.heat / 65536.0
+  if (seaRadius > 0 and s.height < seaTop) {
+    // Sea: its colour, darker the deeper; frozen where it is as cold as the poles.
+    val deep = ((seaTop - s.height) / (5000.0 * metre)).coerceIn(0.0, 1.0)
+    val c = colorOf(kind.seaColor) * (1.15 - 0.45 * deep)
+    return snowLine <= 0 ? c : between(c, snowColor, ((0.07 - heat) / 0.05).coerceIn(0.0, 1.0))
+  }
+  if (s.water != noWater and s.water > s.height) {
+    if (s.waters == lavaWater) { return lavaColor }
+    // A lake or a river: the sea's colour, lighter (a salt lake's paler).
+    val c = colorOf(kind.seaColor)
+    val all = Float4.of(1, 1, 1, 0)
+    return s.waters == saltWater ? c * 0.5 + all * 0.45 : Float4.min(all, c * 1.2 + all * 0.03)
+  }
+  var c = colorOf(tables.biomes[s.biome].color)
+  if (s.flood > 0) { c = c * (0.92 + 0.16 * s.flow / 255.0) }
+  // Its landforms' look: a volcano's dark rock, a fresh crater's bright throw-out, a glacier's ice, an oasis's green.
+  if (s.look != lookNone and s.lookShare > 0) { c = between(c, lookColor(s.look, c), s.lookShare / 255.0) }
+  // Snow above the snow line.
+  if (snowLine > 0) {
+    val line = kind.snowLine * heightScale / 65536.0 * clamp(lastingHeat(s.climate.heat, s.climate.swing), 0, one) / 65536.0
+    c = between(c, snowColor, ((s.height / 256.0 - line) / 300.0).coerceIn(0.0, 1.0))
+  }
+  return c
+}

@@ -1,0 +1,321 @@
+// A chunk's water, seen into (JadeGate's mesher's): a sheet at its seas', lakes' and rivers' tops over the ground's bed, and
+// curtains where a stream goes down steep rock.
+import WorldMath.*
+import GroundBase.*
+import Ground.*
+import Landscape.*
+import Drawn.*
+import Chunk.*
+
+// A row across a curtain: its middle, the way up, the way across; the ground's height there, how steep, how wide.
+private class CurtainRow(var at : Place, val side : Place, val height : float, var steep : float, var half : float)
+private value Curtain(val at : Place, val half : float)
+// A point of the sheet's grid.
+private class SheetPoint {
+  var at = Place(0.0, 0.0, 0.0)
+  var top = 0.0
+  var ground = 0.0
+  var murk = 0.0
+  var open = false
+  var any = false     // whether there is water at its way
+  var has = false     // and over the ground
+  var index = -1
+  var i = 0
+  var j = 0
+}
+private val curtainParts = 4
+private val steepFall = 0.3
+private val past = 3            // (some cells past its sides too, so what is by its edge is as the next chunk has it)
+private val gridSide = chunkCells + 1 + 2 * past
+private val on = 2
+
+class Sheets(val g : Ground, val f : Drawn, val out : ChunkMesh, val around : view List<int>) {
+  private val c = out.of.cell()
+  private val size = out.of.size()
+  private val base = out.of.low()
+  private val middle = base + Place(size * 0.5, size * 0.5, size * 0.5)
+  private val curtains : List<Curtain> = []
+
+  fun lay() {
+    if (c <= 8.0) { layFalls() }
+    laySheet()
+  }
+
+  private fun put(p : Place, deep : float, kind : float) {
+    out.water.add(p.x - base.x)
+    out.water.add(p.y - base.y)
+    out.water.add(p.z - base.z)
+    out.water.add(deep)
+    out.water.add(kind)
+    out.water.add(f.sheetDeep.x)
+    out.water.add(f.sheetDeep.y)
+    out.water.add(f.sheetDeep.z)
+    out.water.add(f.sheetIce)
+    out.water.add(f.sheetWinter)
+    out.water.add(f.sheetSwing)
+    out.water.add(-1.0)
+  }
+  private fun joined(corners : List<int>) { for (v in corners) { out.waterIndices.add(v) } }
+
+  // ── Its waterfalls ─────────────────────────────────────────────────
+  // Where a stream goes down steep rock, a curtain of water down its way, a little clear of the rock (all its rows whose
+  // middle's in the chunk), its sides told from its middle so that they can be ragged. Where they are and how wide is kept, of
+  // those near by too: no sheet is laid there.
+  private fun layFalls() {
+    for (fall in g.landscape?.fallsAbout(middle.point(), metres(size + 2.0 * c)) ?: []) {
+      val rows = rowsOf(fall)
+      // (Only where it falls a good way: a brook's small steps are the sheet's.)
+      var i = 0
+      while (i < rows.size) {
+        var j = i
+        while (j < rows.size and rows[j].steep > steepFall) { j += 1 }
+        // (Where its way begins or ends in the drop, from a little past it.)
+        fun beyond(at : int, by : int) : float { return f.height(rows[at].at + (rows[at].at - rows[by].at) * 3.0) }
+        if (j > i and rows.size > 1) {
+          val above = i > 0 ? rows[i - 1].height : beyond(0, 1)
+          val below = j < rows.size ? rows[j].height : beyond(rows.size - 1, rows.size - 2)
+          if (above - below < 1.5 + 0.5 * c) { for (k in i..<j) { rows[k].steep = 0.0 } }
+        }
+        i = j + 1
+      }
+      fun steepAt(k : int) : bool { return k >= 0 and k < rows.size and rows[k].steep > steepFall }
+      for (k in 0..<rows.size) {
+        if (steepAt(k) or steepAt(k - 1) or steepAt(k + 1)) { curtains.add(Curtain(rows[k].at, rows[k].half)) } else { rows[k].half = 0.0 }
+      }
+      hang(rows)
+    }
+  }
+  private fun rowsOf(fall : Falls) : List<CurtainRow> {
+    val rows : List<CurtainRow> = []
+    val half = Math.max(fall.half / 256.0 * 1.1, c * 0.45)
+    for (i in 0..<fall.down.size - 1) {
+      val a = fall.down[i]
+      val b = fall.down[i + 1]
+      val from = Place(a.x / 256.0, a.y / 256.0, a.z / 256.0)
+      val way = Place(b.x / 256.0, b.y / 256.0, b.z / 256.0) - from
+      val l = way.far()
+      if (l < 0.01) { continue }
+      val many = Math.max(1, Math.ceil(l / Math.max(0.4, c * 0.4)).toInt())
+      for (j in 0..<many + (i + 2 == fall.down.size ? 1 : 0)) {
+        val p = Place(from.x + way.x * j / many, from.y + way.y * j / many, from.z + way.z * j / many)
+        val r = p.far()
+        val over = Place(p.x / r, p.y / r, p.z / r)
+        val ahead = Place(way.x / l, way.y / l, way.z / l)
+        val height = f.height(p)
+        val steep = (f.height(p - ahead * (c * 1.5)) - f.height(p + ahead * (c * 1.5))) / (3.0 * c)
+        // (Clear of it, out from its face.)
+        val s = steep.coerceIn(0.0, 8.0)
+        val by = 0.15 + 0.2 * c
+        val n = Math.sqrt(1.0 + s * s)
+        rows.add(CurtainRow(over * (f.radius + height + by / n) + ahead * (by * s / n), ahead.cross(over), height, steep, half))
+      }
+    }
+    return rows
+  }
+  private fun hang(rows : List<CurtainRow>) {
+    fun putRow(row : CurtainRow) : int {
+      val first = out.water.size / waterParts
+      f.sheetLook(row.at, row.height, false, 0.0)
+      for (k in 0..curtainParts) {
+        val t = 2.0 * k / curtainParts - 1.0
+        put(row.at + row.side * (t * row.half), 4.0, 3.0 - Math.abs(t))
+      }
+      return first
+    }
+    var last = 0
+    var lastRow = -1
+    for (i in 0..<rows.size - 1) {
+      if (rows[i].half <= 0.0 or rows[i + 1].half <= 0.0) { continue }
+      val m = (rows[i].at + rows[i + 1].at) * 0.5
+      if (m.x < base.x or m.y < base.y or m.z < base.z or m.x >= base.x + size or m.y >= base.y + size or m.z >= base.z + size) { continue }
+      val a = lastRow == i ? last : putRow(rows[i])
+      val b = putRow(rows[i + 1])
+      last = b
+      lastRow = i + 1
+      for (k in 0..<curtainParts) { joined([a + k, a + k + 1, b + k + 1, a + k, b + k + 1, b + k]) }
+    }
+  }
+
+  // ── Its sheet ──────────────────────────────────────────────────────
+  // A grid across it, square to the axis nearest up, each point at the water's top there; a square of it is the chunk's its
+  // middle's in, kept where any corner's wet.
+  private var axis = 0
+  private var side = 1.0
+  private fun part(p : Place, k : int) : float { return k == 0 ? p.x : (k == 1 ? p.y : p.z) }
+  // The place `u` and `v` along the grid's two axes and `out` along the one nearest up.
+  private fun placed(u : float, v : float, up : float) : Place { return axis == 0 ? Place(up, u, v) : (axis == 1 ? Place(v, up, u) : Place(u, v, up)) }
+
+  private fun laySheet() {
+    for (k in 1..<3) { if (Math.abs(part(middle, k)) > Math.abs(part(middle, axis))) { axis = k } }
+    side = part(middle, axis) < 0.0 ? -1.0 : 1.0
+    val grid = List(gridSide * gridSide) { SheetPoint() }
+    val far = middle.far()
+    var wet = false
+    for (j in 0..<gridSide) {
+      for (i in 0..<gridSide) {
+        val q = grid[j * gridSide + i]
+        q.i = i
+        q.j = j
+        settle(q, part(base, (axis + 1) % 3) + (i - past) * c, part(base, (axis + 2) % 3) + (j - past) * c, far)
+        q.has = q.any and q.top > q.ground
+        wet = wet or q.has
+      }
+    }
+    if (!wet) { return }
+    for (pass in 0..<past) { carryOn(grid) }
+
+    for (j in past - on..<past + chunkCells + on) {
+      for (i in past - on..<past + chunkCells + on) {
+        if ((outside(i) != 0 or outside(j) != 0) and !onPast(i, j)) { continue }
+        val at = j * gridSide + i
+        val q = [grid[at], grid[at + 1], grid[at + gridSide + 1], grid[at + gridSide]]
+        var all = true
+        var some = false
+        var mid = 0.0
+        for (p in q) {
+          all = all and p.has
+          some = some or p.top > p.ground - (p.open ? 0.4 : 0.1)
+          mid += p.any ? part(p.at, axis) * 0.25 : 0.0
+        }
+        // (A cell over into the chunks over and under it: where one of them is of a coarser level its steps aren't these, and
+        // between them the bed would show through in rows of dots.)
+        if (!all or !some or mid < part(base, axis) - c or mid >= part(base, axis) + size + c or fallsThere(q)) { continue }
+        val v = q.map { putPoint(it) }
+        joined(side < 0.0 ? [v[0], v[1], v[2], v[0], v[2], v[3]] : [v[0], v[2], v[1], v[0], v[3], v[2]])
+      }
+    }
+  }
+  // Along its column to the ground there, or to the water over it: from where the chunk is, as the column may lean.
+  private fun settle(q : SheetPoint, u : float, v : float, from : float) {
+    val flat = u * u + v * v
+    var r = from
+    var settled = false
+    fun look() {
+      q.any = f.sheet(q.at)
+      q.top = f.sheetTop
+      q.ground = f.sheetGround
+      q.open = f.sheetOpen
+      q.murk = f.sheetMurk
+    }
+    q.at = placed(u, v, 0.0)
+    for (again in 0..<8) {
+      val left = r * r - flat
+      if (left <= 0.0) {
+        q.any = false
+        break
+      }
+      q.at = placed(u, v, side * Math.sqrt(left))
+      look()
+      val to = f.radius + (q.any and q.top > q.ground ? q.top : q.ground)
+      if (Math.abs(to - r) < 0.001) {
+        settled = true
+        break
+      }
+      r = to
+    }
+    // (By a sheer rock the column can meet its top and the water by it in turns, never settling: the water's then, if there
+    // is any there at its own height, not up at the rock's.)
+    var again = 0
+    while (again < 6 and !settled and q.any) {
+      again += 1
+      r = f.radius + q.top
+      val left = r * r - flat
+      if (left <= 0.0) {
+        q.any = false
+        break
+      }
+      q.at = placed(u, v, side * Math.sqrt(left))
+      look()
+      settled = Math.abs(f.radius + q.top - r) < 0.01
+    }
+    if (!settled and q.any) { q.ground = Math.max(q.ground, q.top + 0.01) }
+  }
+  // Where there is none, just past the edge of some: that water's top carried on into its banks (a pool's would drop to the
+  // sea's, metres down, as a wall), sloping as it did, and never over ground that is dry, so its edge is where the two cross.
+  private fun carryOn(grid : List<SheetPoint>) {
+    val carry : List<SheetPoint> = []
+    val from : List<SheetPoint> = []
+    val tops : List<float> = []
+    for (q in grid) {
+      if (q.has) { continue }
+      var sum = 0.0
+      var many = 0
+      var last = q
+      for (dj in -1..1) {
+        for (di in -1..1) {
+          val x = q.i + di
+          val y = q.j + dj
+          if (x < 0 or y < 0 or x >= gridSide or y >= gridSide) { continue }
+          val o = grid[y * gridSide + x]
+          if (!o.has) { continue }
+          val x2 = x + di
+          val y2 = y + dj
+          val next = x2 >= 0 and y2 >= 0 and x2 < gridSide and y2 < gridSide ? grid[y2 * gridSide + x2] : o
+          sum += o.top + (o.top - (next.has ? next.top : o.top)).coerceIn(-0.3, 0.0)
+          many += 1
+          last = o
+        }
+      }
+      if (many > 0) {
+        carry.add(q)
+        from.add(last)
+        tops.add(q.any ? Math.min(sum / many, q.ground - 0.01) : sum / many)
+      }
+    }
+    for ((k, q) in carry.withIndex()) {
+      val r = f.radius + tops[k]
+      val u = part(q.at, (axis + 1) % 3)
+      val v = part(q.at, (axis + 2) % 3)
+      val left = r * r - u * u - v * v
+      if (left <= 0.0) { continue }
+      if (!q.any) { q.ground = tops[k] }
+      q.at = placed(u, v, side * Math.sqrt(left))
+      q.top = tops[k]
+      q.open = from[k].open
+      q.murk = from[k].murk
+      q.any = true
+      q.has = true
+    }
+  }
+  // Where it falls down rock it is a curtain of its own: the sheet, as thin as it is, would come through the rock there in
+  // strips.
+  private fun fallsThere(q : List<SheetPoint>) : bool {
+    val low = Math.min(Math.min(q[0].ground, q[1].ground), Math.min(q[2].ground, q[3].ground))
+    val high = Math.max(Math.max(q[0].ground, q[1].ground), Math.max(q[2].ground, q[3].ground))
+    val lowTop = Math.min(Math.min(q[0].top, q[1].top), Math.min(q[2].top, q[3].top))
+    val highTop = Math.max(Math.max(q[0].top, q[1].top), Math.max(q[2].top, q[3].top))
+    // (Steeper than two in one: what is at a cliff's foot and what is up it, nothing between.)
+    if (highTop - lowTop > c * 2.0) { return true }
+    if (high - low < c * 0.1) { return false }
+    val at = q[0].at
+    return curtains.any {
+      val d = at - it.at
+      val r = it.half + c * 3.2
+      d.dot(d) < r * r
+    }
+  }
+  // (On past a side whose neighbour's water is painted on it, its own mesh starting half a cell of its in, and a little under
+  // that.)
+  private fun outside(i : int) : int { return i < past ? -1 : (i >= past + chunkCells ? 1 : 0) }
+  private fun onPast(i : int, j : int) : bool {
+    val si = outside(i)
+    val sj = outside(j)
+    for (up in -1..1) {
+      val dx = axis == 0 ? up : (axis == 1 ? sj : si)
+      val dy = axis == 0 ? si : (axis == 1 ? up : sj)
+      val dz = axis == 0 ? sj : (axis == 1 ? si : up)
+      val other = around[(dx + 1) + 3 * (dy + 1) + 9 * (dz + 1)]
+      if (other > clearLevel and other > out.of.level) { return true }
+    }
+    return false
+  }
+  private fun putPoint(q : SheetPoint) : int {
+    if (q.index < 0) {
+      q.index = out.water.size / waterParts
+      f.sheetLook(q.at, q.top, q.open, q.murk)
+      if (q.i < past or q.i > past + chunkCells or q.j < past or q.j > past + chunkCells) { q.at = q.at - placed(0.0, 0.0, side * 0.15) }
+      put(q.at, q.top - q.ground, q.open ? 1.0 : -q.murk)
+    }
+    return q.index
+  }
+}

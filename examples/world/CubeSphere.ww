@@ -1,0 +1,106 @@
+// The cube sphere (JadeGate's, MK's before it): a world's surface as six faces of n by n cells, its seams worked out
+// from the cube itself in doubled coordinates, so any way walked comes home. For where on the surface: a world's
+// maps, and the nets of cells its landforms and streams are set out on. The rock itself is cubes in the world's own
+// frame, with no seams at all.
+import WorldMath.*
+
+// Three small whole numbers: a cube's axes, and its cells' middles.
+value Axis(val x : int, val y : int, val z : int) {
+  op +(o : Axis) : Axis { return Axis(x + o.x, y + o.y, z + o.z) }
+  op *(s : int) : Axis { return Axis(x * s, y * s, z * s) }
+  fun along(p : Point) : int { return x * p.x + y * p.y + z * p.z }
+}
+// A face's right, up and outward ways, right-handed.
+class Face(val right : Axis, val up : Axis, val normal : Axis)
+val faces = [
+  Face(Axis(0, 0, -1), Axis(0, 1, 0), Axis(1, 0, 0)),   // +x
+  Face(Axis(0, 0, 1), Axis(0, 1, 0), Axis(-1, 0, 0)),   // -x
+  Face(Axis(1, 0, 0), Axis(0, 0, -1), Axis(0, 1, 0)),   // +y
+  Face(Axis(1, 0, 0), Axis(0, 0, 1), Axis(0, -1, 0)),   // -y
+  Face(Axis(1, 0, 0), Axis(0, 1, 0), Axis(0, 0, 1)),    // +z
+  Face(Axis(-1, 0, 0), Axis(0, 1, 0), Axis(0, 0, -1))]  // -z
+
+private fun faceOf(normal : Axis) : int {
+  for (f in 0..<6) { if (faces[f].normal == normal) { return f } }
+  return 0
+}
+
+// The four ways to walk on a face, and each one's way back.
+val plusU = 0
+val minusU = 1
+val plusV = 2
+val minusV = 3
+fun back(bearing : int) : int { return bearing ^ 1 }
+
+private fun wayOf(face : int, bearing : int) : Axis {
+  val f = faces[face]
+  return bearing == plusU ? f.right : (bearing == minusU ? f.right * -1 : (bearing == plusV ? f.up : f.up * -1))
+}
+private fun bearingOf(face : int, way : Axis) : int {
+  for (b in 0..<4) { if (wayOf(face, b) == way) { return b } }
+  return plusU
+}
+
+value FaceCell(val face : int, val u : int, val v : int)
+value Walked(val cell : FaceCell, val bearing : int)
+
+class CubeSphere(val n : int) {
+  // A cell's middle on the cube in doubled coordinates (half its side n), so every part of it is whole.
+  fun middle(c : FaceCell) : Axis {
+    val f = faces[c.face]
+    return f.normal * n + f.right * (2 * c.u + 1 - n) + f.up * (2 * c.v + 1 - n)
+  }
+  // A cell one of whose u and v has walked off its face (by less than a face), on the face it has come to.
+  fun normalised(c : FaceCell) : FaceCell {
+    if (c.u >= 0 and c.u < n and c.v >= 0 and c.v < n) { return c }
+    val out = c.u >= n ? plusU : (c.u < 0 ? minusU : (c.v >= n ? plusV : minusV))
+    val alongU = out == plusU or out == minusU
+    val aside = clamp(alongU ? c.v : c.u, 0, n - 1)
+    // (Over the edge: the way it left by is the next face's outward; what was outward there is the way in from the edge.)
+    val here = faces[c.face]
+    val left = wayOf(c.face, out)
+    val next = faceOf(left)
+    val f = faces[next]
+    // (Its middle, in doubled coordinates: one cell in from the edge, `aside` along it.)
+    val m = left * n + here.normal * (n - 1) + (alongU ? here.up : here.right) * (2 * aside + 1 - n)
+    val u = (m.x * f.right.x + m.y * f.right.y + m.z * f.right.z + n - 1) / 2
+    val v = (m.x * f.up.x + m.y * f.up.y + m.z * f.up.z + n - 1) / 2
+    return FaceCell(next, u, v)
+  }
+  // Many cells one way, the way carried across each seam, so a long walk is straight.
+  fun walk(from : FaceCell, bearing : int, many : int) : Walked {
+    var c = from
+    var b = bearing
+    for (i in 0..<many) {
+      val u = c.u + (b == plusU ? 1 : (b == minusU ? -1 : 0))
+      val v = c.v + (b == plusV ? 1 : (b == minusV ? -1 : 0))
+      if (u >= 0 and u < n and v >= 0 and v < n) {
+        c = FaceCell(c.face, u, v)
+      } else {
+        // (Over a seam the way on is down the next face, away from the one left.)
+        val inward = faces[c.face].normal * -1
+        c = normalised(FaceCell(c.face, u, v))
+        b = bearingOf(c.face, inward)
+      }
+    }
+    return Walked(c, b)
+  }
+}
+
+// Where a way from the middle is on the cube: its face, and its place on it, a along the face's right, b along its up
+// and m along its outward way (so a / m and b / m, -1 to 1).
+value FacePlace(val face : int, val a : int, val b : int, val m : int)
+fun facePlace(w : Point) : FacePlace {
+  val ax = Math.abs(w.x)
+  val ay = Math.abs(w.y)
+  val az = Math.abs(w.z)
+  val face = ax >= ay and ax >= az ? (w.x >= 0 ? 0 : 1) : (ay >= az ? (w.y >= 0 ? 2 : 3) : (w.z >= 0 ? 4 : 5))
+  return when (face) {
+    0 -> FacePlace(0, -w.z, w.y, Math.max(1, w.x))
+    1 -> FacePlace(1, w.z, w.y, Math.max(1, -w.x))
+    2 -> FacePlace(2, w.x, -w.z, Math.max(1, w.y))
+    3 -> FacePlace(3, w.x, w.z, Math.max(1, -w.y))
+    4 -> FacePlace(4, w.x, w.y, Math.max(1, w.z))
+    else -> FacePlace(5, -w.x, w.y, Math.max(1, -w.z))
+  }
+}

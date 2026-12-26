@@ -1,0 +1,175 @@
+// Which pieces of a world's ground to draw from a place (JadeGate's): fine where they are near and in the picture, coarse far
+// off, out of the picture and past the horizon.
+import WorldMath.*
+import GroundBase.*
+import Ground.*
+import Drawn.*
+import Chunk.*
+
+// How far each tier's things are drawn, metres.
+val thingReach = [100.0, 400.0, 2400.0, 8000.0]
+
+// Where the ground is looked at from: a place (metres in the planet's frame), and which way, if it matters: `way`, `right`
+// across the picture, and how far from `way` it reaches sideways and up (radians; `wide` 0: all about, no picture). `detail`
+// says how fine: a chunk is split into its eight while it is nearer than `detail` times its size; that is within the picture,
+// easing off to `around` out of it.
+class Look(val at : Place, val detail : float = 2.5, val way : Place = Place(0.0, 0.0, 0.0), val right : Place = Place(0.0, 0.0, 0.0), val wide : float = 0.0, val high : float = 0.0, val around : float = 1.25) {
+  private val over = right.cross(way)
+  // How far a ball is outside the picture (metres; 0 in it): past the nearest of its four sides, or behind.
+  fun outside(middle : Place, reach : float) : float {
+    if (wide <= 0.0) { return 0.0 }
+    val d = middle - at
+    val along = d.dot(way)
+    val from = Math.max(Math.max(Math.abs(d.dot(right)) * Math.cos(wide) - along * Math.sin(wide), Math.abs(d.dot(over)) * Math.cos(high) - along * Math.sin(high)), -along)
+    return Math.max(0.0, from - reach)
+  }
+}
+
+private value Heights(val low : float, val high : float)
+private value Patch(val level : int, val face : int, val i : int, val j : int)
+
+// How low and high the ground (and its water) is, patch by patch, each asked for once and kept: so the chunks of air over it
+// and of rock under it are known for that without being made.
+class HeightRanges(val g : Ground) {
+  private val known : Map<Patch, Heights> = {:}
+  private val R = g.R / 256.0
+
+  // A patch: a square of a cube's face (out from the middle; past its edges it goes on), about two chunks of its level wide,
+  // asked at 9 by 9 places.
+  private fun ask(p : Patch) : Heights {
+    val had = known[p]
+    if (had != null) { return had }
+    val wide = 64.0 * (1 << p.level) / R
+    val out = (p.face & 1) != 0 ? -1.0 : 1.0
+    var low = 1e30
+    var high = -1e30
+    for (v in 0..8) {
+      for (u in 0..8) {
+        val a = (p.i + u / 8.0) * wide
+        val b = (p.j + v / 8.0) * wide
+        val d = p.face / 2 == 0 ? Place(out, a, b) : (p.face / 2 == 1 ? Place(b, out, a) : Place(a, b, out))
+        val s = g.surface((d * (1.0 / d.far()) * R).point(), (1 << p.level) * metre)
+        low = Math.min(low, s.height / 256.0)
+        high = Math.max(high, (s.water != noWater ? Math.max(s.water, s.height) : s.height) / 256.0)
+      }
+    }
+    if (g.seaRadius > 0) { high = Math.max(high, g.seaTop / 256.0) }
+    val found = Heights(low, high)
+    known[p] = found
+    return found
+  }
+
+  // Whether a chunk may hold ground, water or what is a little under it.
+  fun mayHold(k : Chunk) : bool {
+    if (known.size > 200000) { known.clear() }
+    val size = k.size()
+    if (size > R * 0.2) { return true }   // (too big a piece of the world to be worth it)
+    val lo = k.low()
+    val m = lo + Place(size, size, size) * 0.5
+    var a = Math.abs(m.y) > Math.abs(m.x) ? 1 : 0
+    if (Math.abs(m.z) > (a == 1 ? Math.abs(m.y) : Math.abs(m.x))) { a = 2 }
+    val wide = 2.0 * size / R
+    // Which patches it is over: its corners', out from the middle.
+    var u0 = 1e30
+    var u1 = -1e30
+    var v0 = 1e30
+    var v1 = -1e30
+    for (c in 0..<8) {
+      val x = lo.x + ((c & 1) != 0 ? size : 0.0)
+      val y = lo.y + ((c & 2) != 0 ? size : 0.0)
+      val z = lo.z + ((c & 4) != 0 ? size : 0.0)
+      val out = Math.abs(a == 0 ? x : (a == 1 ? y : z))
+      val u = (a == 0 ? y : (a == 1 ? z : x)) / out
+      val v = (a == 0 ? z : (a == 1 ? x : y)) / out
+      u0 = Math.min(u0, u)
+      u1 = Math.max(u1, u)
+      v0 = Math.min(v0, v)
+      v1 = Math.max(v1, v)
+    }
+    val face = 2 * a + ((a == 0 ? m.x : (a == 1 ? m.y : m.z)) < 0.0 ? 1 : 0)
+    var low = 1e30
+    var high = -1e30
+    for (j in Math.floor(v0 / wide).toInt()..Math.floor(v1 / wide).toInt()) {
+      for (i in Math.floor(u0 / wide).toInt()..Math.floor(u1 / wide).toInt()) {
+        val r = ask(Patch(k.level, face, i, j))
+        low = Math.min(low, r.low)
+        high = Math.max(high, r.high)
+      }
+    }
+    // (Between the places asked, a quarter of a chunk apart, it is no more than three quarters of a chunk higher or lower.
+    // Caves' mouths are drawn to 48 m under the ground.)
+    val room = size * 0.75 + 16.0
+    val hi = lo + Place(size, size, size)
+    return nearestOf(lo, hi) <= R + high + room and farthestOf(lo, hi) >= R + low - room - 48.0
+  }
+}
+
+// The chunks to draw: those that may hold the surface, in order of level and place. Neighbours are within two levels of each
+// other. `split`: chunks (their keys) drawn finer than themselves now: as fine out of the picture as in it, so they stay as
+// they are when it turns away. `ranges` (null: none): only those near the ground, else all between the world's lowest and its
+// highest.
+fun chunksAbout(g : Ground, look : Look, split : Set<int>? = null, ranges : HeightRanges? = null) : List<Chunk> {
+  val out : List<Chunk> = []
+  if (g.isDry) { return out }
+  val view = look.at
+  // (Out of the picture counted as further off, by so much that the coarsest there is still as `around`; past the horizon the
+  // same, and never finer than 1.25.)
+  val spread = Math.max(0.0, look.detail / look.around - 1.0)
+  val beyond = Math.max(0.0, look.detail / 1.25 - 1.0)
+  val radius = g.R / 256.0
+  val low = radius + g.lowest / 256.0 - 1.0
+  val high = Math.max(radius + g.highest / 256.0, g.seaRadius / 256.0) + 1.0
+  var top = 0
+  while (top < coarsestLevel and 32.0 * (1 << top) < high) { top += 1 }
+  // (Past the horizon it is all hidden by the world's curve, whatever the way looked: how far off the furthest place seen can
+  // be, over the lowest ground (or the sea) there is, to the top of the highest.)
+  val under = Math.max(low, g.seaRadius / 256.0 - 1.0)
+  val seen = Math.sqrt(Math.max(0.0, view.dot(view) - under * under))
+  fun check(key : Chunk, finer : List<Chunk>) {
+    val size = key.size()
+    val lo = key.low()
+    val hi = lo + Place(size, size, size)
+    val farthest = farthestOf(lo, hi)
+    if (farthest < low or nearestOf(lo, hi) > high) { return }
+    fun gap(a : float, b : float, v : float) : float { return Math.max(Math.max(a - v, v - b), 0.0) }
+    var far = Place(gap(lo.x, hi.x, view.x), gap(lo.y, hi.y, view.y), gap(lo.z, hi.z, view.z)).far()
+    if (key.level > 0 and far < look.detail * size) {
+      val to = Math.min(high, farthest)
+      val past = Math.max(0.0, far - seen - Math.sqrt(Math.max(0.0, to * to - under * under)))
+      val aside = split != null and split.contains(key.key()) ? 0.0 : look.outside((lo + hi) * 0.5, size * 0.8660254037844386)
+      far += Math.max(beyond * past, spread * aside)
+    }
+    if (key.level > 0 and far < look.detail * size) {
+      for (k in 0..<8) { finer.add(Chunk(key.level - 1, key.x * 2 + (k & 1), key.y * 2 + ((k >> 1) & 1), key.z * 2 + (k >> 2))) }
+    } else { out.add(key) }
+  }
+  var these : List<Chunk> = List(8) { k -> Chunk(top, (k & 1) != 0 ? 0 : -1, (k & 2) != 0 ? 0 : -1, (k & 4) != 0 ? 0 : -1) }
+  while (!these.isEmpty()) {
+    val finer : List<Chunk> = []
+    for (key in these) { check(key, finer) }
+    these = ranges != null ? finer.filter { ranges.mayHold(it) } : finer
+  }
+  out.sortWith { a, b -> a.level != b.level ? a.level - b.level : (a.x != b.x ? a.x - b.x : (a.y != b.y ? a.y - b.y : a.z - b.z)) }
+  return out
+}
+
+// The levels of a chunk's neighbours among `chunks` (their keys).
+fun neighboursOf(chunks : Set<int>, of : Chunk) : List<int> {
+  val n = alone(of)
+  val size = of.size()
+  val middle = of.low() + Place(size, size, size) * 0.5
+  val step = (size + of.cell()) * 0.5
+  for (w in 0..<27) {
+    if (w == 13) { continue }
+    val q = middle + Place(w % 3 - 1.0, w / 3 % 3 - 1.0, w / 9 - 1.0) * step
+    // (Two levels looked at, to be safe.)
+    for (l in of.level + 1..Math.min(of.level + 2, coarsestLevel)) {
+      val s = 32.0 * (1 << l)
+      if (chunks.contains(Chunk(l, Math.floor(q.x / s).toInt(), Math.floor(q.y / s).toInt(), Math.floor(q.z / s).toInt()).key())) {
+        n[w] = l
+        break
+      }
+    }
+  }
+  return n
+}

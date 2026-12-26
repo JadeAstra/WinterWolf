@@ -1,0 +1,442 @@
+// A world's ground meshed by Dual Contouring (JadeGate's mesher), a chunk at a time: cubes of 32 cells in the planet's own
+// frame, a cell 2^level metres. The field is asked once at every corner of the chunk's cells; a vertex stands in each cell
+// the surface passes through, moved toward the planes of its crossings; a quad goes about each edge that crosses. So caves,
+// overhangs and cliffs are as they are.
+//
+// There is one layer of cells past the chunk on its positive faces, so neighbours meet, and the cells along any face, edge
+// or corner whose neighbour is coarser are worked out on the neighbour's grid. Each level's field is read from its own grid
+// of surface heights, so a fine chunk and a coarse one can disagree by a sliver near their seam: every chunk hangs a skirt
+// from its open edges, two cells on past the edge and as far down into the rock, so under its neighbour.
+import WorldMath.*
+import Tables.*
+import GroundBase.*
+import Ground.*
+import Drawn.*
+import Chunk.*
+import Sheets.*
+
+// A cell's twelve edges, as pairs of corners; corner i is at (i & 1, (i >> 1) & 1, i >> 2).
+private val edgeFrom = [0, 2, 4, 6, 0, 1, 4, 5, 0, 1, 2, 3]
+private val edgeTo = [1, 3, 5, 7, 2, 3, 6, 7, 4, 5, 6, 7]
+private val dim = chunkCells + 1
+private val span = dim + 1
+
+private fun crossing(a : float, b : float) : float { return Math.abs(a - b) < 1e-12 ? 0.5 : (a / (a - b)).coerceIn(0.0, 1.0) }
+// The field's slope (outward: the field is over 0 inside).
+private fun normalAt(f : Drawn, p : Place, h : float) : Place {
+  val x = f.density(Place(p.x - h, p.y, p.z)) - f.density(Place(p.x + h, p.y, p.z))
+  val y = f.density(Place(p.x, p.y - h, p.z)) - f.density(Place(p.x, p.y + h, p.z))
+  val z = f.density(Place(p.x, p.y, p.z - h)) - f.density(Place(p.x, p.y, p.z + h))
+  return Place(x, y, z).unit()
+}
+
+// Makes chunks of one ground's meshes. Not for two threads at once: it keeps what it has worked out of the surface.
+class Mesher(val look : GroundPaints) {
+  val g = look.g
+  private val fields : List<Drawn?> = List(coarsestLevel + 1) { null }
+  private var clear = false
+  private fun field(level : int) : Drawn {
+    val k = clamp(level, 0, coarsestLevel)
+    var f = fields[k]
+    if (f == null) {
+      f = Drawn(look, k)
+      fields[k] = f
+    }
+    f!!.clear = clear
+    return f!!
+  }
+
+  private val grid = List(span * span * span) { 0.0 }
+  private val vertices = List(dim * dim * dim) { -1 }
+  private val crossed = List(span * span * span * 3) { -1 }   // (an edge's crossing's normal, six densities' work, is all four of its cells')
+  private val slopes : List<Place> = []
+  // The crossings of the cell being solved, in it (0 to 1 on each axis), and their normals.
+  private val spots : List<Place> = []
+  private val planes : List<Place> = []
+  // The coarsest level whose corners are told their grass.
+  var grassTo = 0
+  // The cell's vertex, in it: the crossings' average moved toward their planes.
+  private fun solve() : Place {
+    var x = 0.0
+    var y = 0.0
+    var z = 0.0
+    val n = spots.size
+    for (p in spots) {
+      x += p.x
+      y += p.y
+      z += p.z
+    }
+    x /= n
+    y /= n
+    z /= n
+    for (sweep in 0..<12) {
+      for (i in 0..<n) {
+        val p = spots[i]
+        val m = planes[i]
+        val d = (x - p.x) * m.x + (y - p.y) * m.y + (z - p.z) * m.z
+        x -= 0.6 * d * m.x
+        y -= 0.6 * d * m.y
+        z -= 0.6 * d * m.z
+      }
+    }
+    return Place(x.coerceIn(0.0, 1.0), y.coerceIn(0.0, 1.0), z.coerceIn(0.0, 1.0))
+  }
+  private fun facing() : Place {
+    var sum = Place(0.0, 0.0, 0.0)
+    for (m in planes) { sum = sum + m }
+    return sum.unit()
+  }
+  private fun cornerOf(c : int) : Place { return Place((c & 1).toFloat(), ((c >> 1) & 1).toFloat(), (c >> 2).toFloat()) }
+  // A cell's vertex worked out on its own (a cell on a coarser neighbour's grid), from its lowest corner and its side;
+  // whether it has one.
+  private val eight = List(8) { 0.0 }
+  private var solved = Place(0.0, 0.0, 0.0)
+  private var solvedFacing = Place(0.0, 0.0, 0.0)
+  private fun solveCell(f : Drawn, o : Place, size : float) : bool {
+    for (c in 0..<8) { eight[c] = f.density(o + cornerOf(c) * size) }
+    spots.clear()
+    planes.clear()
+    for (e in 0..<12) {
+      val p = eight[edgeFrom[e]]
+      val q = eight[edgeTo[e]]
+      if ((p > 0.0) == (q > 0.0)) { continue }
+      val from = cornerOf(edgeFrom[e])
+      val at = from + (cornerOf(edgeTo[e]) - from) * crossing(p, q)
+      spots.add(at)
+      planes.add(normalAt(f, o + at * size, size * 0.5))
+    }
+    if (spots.isEmpty()) { return false }
+    solved = o + solve() * size
+    solvedFacing = facing()
+    return true
+  }
+
+  // The lowest and highest the drawn surface is over a box (false: too big a box to be worth asking).
+  private var lowest = 0.0
+  private var highest = 0.0
+  private fun part(p : Place, axis : int) : float { return axis == 0 ? p.x : (axis == 1 ? p.y : p.z) }
+  private fun rangeOver(f : Drawn, low : Place, high : Place) : bool {
+    lowest = 1.0e300
+    highest = -1.0e300
+    val n = f.across
+    val ranges : List<List<int>> = []
+    var count = 0
+    for (face in 0..<6) {
+      val a = face / 2
+      val b = (a + 1) % 3
+      val c = (a + 2) % 3
+      val s = (face & 1) != 0 ? -1.0 : 1.0
+      // Can any of the box's points lie on this face (its axis the largest)? Its largest against its least across it.
+      val most = Math.max(s * part(low, a), s * part(high, a))
+      fun least(k : int) : float { return part(low, k) <= 0.0 and part(high, k) >= 0.0 ? 0.0 : Math.min(Math.abs(part(low, k)), Math.abs(part(high, k))) }
+      if (most <= 0.0 or most < Math.max(least(b), least(c))) { continue }
+      var u0 = -1.0
+      var u1 = 1.0
+      var v0 = -1.0
+      var v1 = 1.0
+      if (s * part(low, a) > 0.0 and s * part(high, a) > 0.0) {
+        // All its corners in front: the box's shadow on the face is within its corners' (a straight line is straight there).
+        u0 = 1.0e300
+        u1 = -1.0e300
+        v0 = 1.0e300
+        v1 = -1.0e300
+        for (k in 0..<8) {
+          val p = Place((k & 1) != 0 ? high.x : low.x, (k & 2) != 0 ? high.y : low.y, (k & 4) != 0 ? high.z : low.z)
+          val nn = s * part(p, a)
+          u0 = Math.min(u0, part(p, b) / nn)
+          u1 = Math.max(u1, part(p, b) / nn)
+          v0 = Math.min(v0, part(p, c) / nn)
+          v1 = Math.max(v1, part(p, c) / nn)
+        }
+        u0 = Math.max(u0, -1.0)
+        v0 = Math.max(v0, -1.0)
+        u1 = Math.min(u1, 1.0)
+        v1 = Math.min(v1, 1.0)
+        if (u0 > u1 or v0 > v1) { continue }
+      }
+      fun index(u : float) : int { return clamp(Math.floor((u + 1.0) * 0.5 * n).toInt(), 0, n) }
+      val r = [face, index(u0), Math.min(index(u1) + 1, n), index(v0), Math.min(index(v1) + 1, n)]
+      count += (r[2] - r[1] + 1) * (r[4] - r[3] + 1)
+      ranges.add(r)
+    }
+    if (count > 40000) { return false }
+    for (r in ranges) {
+      for (j in r[3]..r[4]) {
+        for (i in r[1]..r[2]) {
+          val at = f.node(r[0], i, j)
+          val h = at.height.toFloat()
+          lowest = Math.min(lowest, h)
+          highest = Math.max(highest, at.wet ? Math.max(h, at.water.toFloat()) : h)
+        }
+      }
+    }
+    return !ranges.isEmpty()
+  }
+
+  // One chunk's mesh. Where a neighbour is coarser, the cells along it are worked out on its grid, so the two meet.
+  // (`everywhere`: not taken for empty from a few places.)
+  fun mesh(of : Chunk, around : view List<int>, everywhere : bool = false) : ChunkMesh {
+    val out = ChunkMesh(of)
+    if (g.isDry) { return out }
+    clear = of.level <= clearLevel and g.kind.sea != "lava"   // (water and methane seen into near by; a lava sea's never)
+    val f = field(of.level)
+    val c = of.cell()
+    val size = of.size()
+    val base = of.low()
+    f.openCaves()
+    if (f.caves) {
+      for (w in 0..<27) {
+        if (w == 13 or around[w] <= of.level or field(around[w]).caves) { continue }
+        val low = base + Place((w % 3 - 1) * size, (w / 3 % 3 - 1) * size, (w / 9 - 1) * size)
+        f.closeCaves(low, low + Place(size, size, size))
+      }
+    }
+
+    // Nothing to draw if it is all air or all under the ground (what is in the rock, caves too, isn't seen).
+    var airFrom = 1.0e300
+    var rockTo = -1.0e300
+    val low = base - Place(c, c, c)
+    val high = base + Place(size + 2.0 * c, size + 2.0 * c, size + 2.0 * c)
+    val nearest = nearestOf(low, high)
+    val farthest = farthestOf(low, high)
+    val under = of.level <= 1 ? 48.0 : 0.0   // (where caves are drawn, a little under the ground too, so a cave's mouth doesn't show the sky through it)
+    // First a sixteenth as many places asked: if the ground is a whole chunk's size off what is found, nothing is here.
+    if (!everywhere and rangeOver(field(of.level + 2), low, high)) {
+      if (nearest > Math.max(f.radius + highest, f.sea) + size or farthest < f.radius + lowest - under - size) { return out }
+    }
+    if (rangeOver(f, low, high)) {
+      val top = Math.max(f.radius + highest, f.sea)
+      if (nearest > top or farthest < f.radius + lowest - under) { return out }
+      // (More than two cells over the highest here it is all air, and the same under the lowest where there are no caves: no
+      // need to ask at each corner.)
+      airFrom = top + 2.0 * c
+      if (!f.caves) { rockTo = f.radius + lowest - 2.0 * c }
+    }
+
+    if (clear) { Sheets(g, f, out, around).lay() }
+
+    var anyRock = false
+    var anyAir = false
+    for (k in 0..<span) {
+      for (j in 0..<span) {
+        for (i in 0..<span) {
+          val p = Place(base.x + i * c, base.y + j * c, base.z + k * c)
+          val r = p.far()
+          val d = r > airFrom ? airFrom - r - c : (r < rockTo ? rockTo - r + c : f.density(p))
+          grid[(k * span + j) * span + i] = d
+          if (d > 0.0) { anyRock = true } else { anyAir = true }
+        }
+      }
+    }
+    if (!anyRock or !anyAir) { return out }
+
+    vertices.fill(-1)
+    crossed.fill(-1)
+    slopes.clear()
+    val grassy = of.level <= grassTo
+    // How long each vertex's skirt is, in cells: two on the ground's open top; a fifth in a cave, whose roof's would come up
+    // out of the ground.
+    val hangs : List<float> = []
+    fun emit(from : Drawn, p : Place, n : Place) : int {
+      val index = out.cracks.size
+      out.positions.add(p.x - base.x)
+      out.positions.add(p.y - base.y)
+      out.positions.add(p.z - base.z)
+      val lit = from.withoutPits(p, n)
+      out.normals.add(lit.x)
+      out.normals.add(lit.y)
+      out.normals.add(lit.z)
+      val color = from.color(p, n)
+      val soil = from.soil
+      if (grassy) {
+        out.grass.add(from.grassTall)
+        out.grass.add(from.grassCover)
+        out.grass.add(from.grassDry)
+        out.grass.add(from.grassGlow)
+        out.grass.add(from.grassShine)
+      }
+      // (How far under water it is: its gravel under 0; or how little over it. Its winter's the land's by it: the snow on it
+      // ends at the water's edge.)
+      soil[soilOverWater] = farOverWater
+      if (clear and soil[soilRock] >= 0.0) {
+        val deep = from.sunk(p)
+        soil[soilOverWater] = (-deep).coerceIn(0.0, farOverWater)
+        if (deep > 0.02) {
+          soil[soilGravel] = -Math.min(deep, 1000.0)
+          soil[soilLitter] = 0.0
+        }
+      }
+      out.colors.add(color.x)
+      out.colors.add(color.y)
+      out.colors.add(color.z)
+      out.cracks.add(from.crack(p))
+      for (v in soil) { out.soils.add(v) }
+      val r = p.far()
+      hangs.add(!f.caves or (r - f.radius - from.height(p) > -0.75 * c and n.dot(p) / r > 0.5) ? 2.0 : 0.2)
+      // A level coarser (only the ground's top: not caves, nor water).
+      var cn = lit
+      var rise = 0.0
+      if (from.level == of.level and of.level < coarsestLevel and soil[soilDry] >= 0.0 and Math.abs(r - f.radius - f.height(p)) < 1.5 * c) {
+        val over = field(of.level + 1)
+        val up = p * (1.0 / r)
+        val e = eastOf(up)
+        val q = up.cross(e)
+        fun top(at : Place) : float { return over.height(at) - over.pit(at) }
+        val se = (top(p + e * c) - top(p - e * c)) / (2.0 * c)
+        val sq = (top(p + q * c) - top(p - q * c)) / (2.0 * c)
+        cn = (up - e * se - q * sq).unit()
+        rise = (f.radius + over.height(p) - r).coerceIn(-4.0 * c, 4.0 * c)
+      }
+      val about = clear ? 1.0 : 1.0 + from.waterAbout(p)
+      out.coarse.add(cn.x * about)
+      out.coarse.add(cn.y * about)
+      out.coarse.add(cn.z * about)
+      out.coarse.add(rise)
+      return index
+    }
+
+    fun side(i : int) : int { return i == 0 ? -1 : (i == chunkCells ? 1 : 0) }
+    for (k in 0..<dim) {
+      for (j in 0..<dim) {
+        for (i in 0..<dim) {
+          val at = (k * span + j) * span + i
+          val cell = (k * dim + j) * dim + i
+          // The cells along a coarser neighbour (in any of the ways this cell touches) are its: worked out on its grid.
+          val sx = side(i)
+          val sy = side(j)
+          val sz = side(k)
+          if (sx != 0 or sy != 0 or sz != 0) {
+            var seam = of.level
+            for (ez in 0..Math.abs(sz)) {
+              for (ey in 0..Math.abs(sy)) {
+                for (ex in 0..Math.abs(sx)) { seam = Math.max(seam, around[(ex * sx + 1) + 3 * (ey * sy + 1) + 9 * (ez * sz + 1)]) }
+              }
+            }
+            if (seam != of.level) {
+              val cs = (1 << seam).toFloat()
+              fun down(v : float) : float { return Math.floor(v / cs) * cs }
+              val coarse = field(seam)
+              if (solveCell(coarse, Place(down(base.x + i * c), down(base.y + j * c), down(base.z + k * c)), cs)) {
+                vertices[cell] = emit(coarse, solved, solvedFacing)
+                continue
+              }
+              // (The coarse grid finds no surface where this one does: something smaller than its cells, a cave's end. The
+              // cell's own vertex, so this side has no hole.)
+            }
+          }
+          var inside = 0
+          for (q in 0..<8) {
+            eight[q] = grid[at + (q & 1) + ((q >> 1) & 1) * span + (q >> 2) * span * span]
+            if (eight[q] > 0.0) { inside += 1 }
+          }
+          if (inside == 0 or inside == 8) { continue }
+          spots.clear()
+          planes.clear()
+          for (e in 0..<12) {
+            val from = edgeFrom[e]
+            val a = eight[from]
+            val b = eight[edgeTo[e]]
+            if ((a > 0.0) == (b > 0.0)) { continue }
+            val start = cornerOf(from)
+            val p = start + (cornerOf(edgeTo[e]) - start) * crossing(a, b)
+            spots.add(p)
+            val edge = (at + (from & 1) + ((from >> 1) & 1) * span + (from >> 2) * span * span) * 3 + e / 4
+            if (crossed[edge] < 0) {
+              crossed[edge] = slopes.size
+              slopes.add(normalAt(f, Place(base.x + (i + p.x) * c, base.y + (j + p.y) * c, base.z + (k + p.z) * c), c * 0.5))
+            }
+            planes.add(slopes[crossed[edge]])
+          }
+          val l = solve()
+          vertices[cell] = emit(f, Place(base.x + (i + l.x) * c, base.y + (j + l.y) * c, base.z + (k + l.z) * c), facing())
+        }
+      }
+    }
+
+    // Quads: about each edge that crosses, its four cells' vertices, wound to face out of the rock.
+    fun quad(a : int, b : int, q : int, e : int, flip : bool) {
+      if (a < 0 or b < 0 or q < 0 or e < 0) { return }
+      for (v in (flip ? [a, q, b, a, e, q] : [a, b, q, a, q, e])) { out.indices.add(v) }
+    }
+    for (k in 0..<dim) {
+      for (j in 0..<dim) {
+        for (i in 0..<dim) {
+          val at = (k * span + j) * span + i
+          val here = grid[at] > 0.0
+          val v = (k * dim + j) * dim + i
+          if (i > 0 and j > 0 and here != (grid[at + span * span] > 0.0)) { quad(vertices[v - 1 - dim], vertices[v - dim], vertices[v], vertices[v - 1], here) }
+          if (i > 0 and k > 0 and here != (grid[at + span] > 0.0)) { quad(vertices[v - 1 - dim * dim], vertices[v - dim * dim], vertices[v], vertices[v - 1], !here) }
+          if (j > 0 and k > 0 and here != (grid[at + 1] > 0.0)) { quad(vertices[v - dim - dim * dim], vertices[v - dim * dim], vertices[v], vertices[v - dim], here) }
+        }
+      }
+    }
+    skirt(out, hangs, c)
+    return out
+  }
+
+  // The skirt: from each edge only one triangle has (the mesh's border), a strip on past it and down into the rock, both ways
+  // about.
+  private fun skirt(out : ChunkMesh, hangs : List<float>, c : float) {
+    val surface = out.indices.size
+    out.surfaceIndices = surface
+    out.surfaceVertices = out.cracks.size
+    val uses : Map<int, int> = {:}
+    fun edge(a : int, b : int) : int { return a < b ? (a << 32) | b : (b << 32) | a }
+    for (t in 0..<surface step 3) {
+      for (e in 0..<3) {
+        val a = out.indices[t + e]
+        val b = out.indices[t + (e + 1) % 3]
+        if (a != b) {
+          val key = edge(a, b)
+          uses[key] = (uses[key] ?: 0) + 1
+        }
+      }
+    }
+    // Which way is on past the edge, at each of its vertices: in its triangles' own planes, away from their third corners.
+    val past : Map<int, Place> = {:}
+    fun placeOf(v : int) : Place { return Place(out.positions[v * 3], out.positions[v * 3 + 1], out.positions[v * 3 + 2]) }
+    val open : List<int> = []
+    for (t in 0..<surface step 3) {
+      for (e in 0..<3) {
+        val a = out.indices[t + e]
+        val b = out.indices[t + (e + 1) % 3]
+        if (a == b or uses[edge(a, b)] != 1) { continue }
+        open.add(a)
+        open.add(b)
+        val pa = placeOf(a)
+        val along = (placeOf(b) - pa).unit()
+        var w = pa - placeOf(out.indices[t + (e + 2) % 3])
+        w = w - along * w.dot(along)
+        if (w.dot(w) < 1e-10) { continue }   // (no width to it: no way of its own)
+        w = w.unit()
+        for (v in [a, b]) { past[v] = (past[v] ?: Place(0.0, 0.0, 0.0)) + w }
+      }
+    }
+    val below : Map<int, int> = {:}
+    fun lowered(v : int) : int {
+      val had = below[v]
+      if (had != null) { return had }
+      val p = past[v] ?: Place(0.0, 0.0, 0.0)
+      val on = p * (1.0 / Math.max(p.far(), 1e-6))
+      val hang = c * hangs[v]
+      val index = out.cracks.size
+      out.positions.add(out.positions[v * 3] + hang * (on.x - out.normals[v * 3]))
+      out.positions.add(out.positions[v * 3 + 1] + hang * (on.y - out.normals[v * 3 + 1]))
+      out.positions.add(out.positions[v * 3 + 2] + hang * (on.z - out.normals[v * 3 + 2]))
+      for (k in 0..<3) { out.normals.add(out.normals[v * 3 + k]) }
+      for (k in 0..<3) { out.colors.add(out.colors[v * 3 + k]) }
+      out.cracks.add(out.cracks[v])
+      for (k in 0..<soilParts) { out.soils.add(out.soils[v * soilParts + k]) }
+      for (k in 0..<4) { out.coarse.add(out.coarse[v * 4 + k]) }
+      below[v] = index
+      return index
+    }
+    for (n in 0..<open.size step 2) {
+      val a = open[n]
+      val b = open[n + 1]
+      val a2 = lowered(a)
+      val b2 = lowered(b)
+      for (v in [a, b, b2, a, b2, a2, a, b2, b, a, a2, b2]) { out.indices.add(v) }
+    }
+  }
+}

@@ -1,0 +1,146 @@
+// A piece of ground as the graphics card has it: its mesh turned into a frame on the ground (x east, y up, z south), and what
+// each corner is told packed small.
+import WorldMath.*
+import GroundBase.*
+import Drawn.*
+import Chunk.*
+
+// A frame on a world's ground: a place on it, and its ways.
+class Local(val at : Place, val east : Place, val up : Place, val south : Place) {
+  fun turned(p : Place) : Place { return Place(p.dot(east), p.dot(up), p.dot(south)) }
+  fun into(p : Place) : Place { return turned(p - at) }
+  fun out(p : Place) : Place { return at + east * p.x + up * p.y + south * p.z }
+  val numbers : List<float>
+    get() => [at.x, at.y, at.z, east.x, east.y, east.z, up.x, up.y, up.z, south.x, south.y, south.z]
+}
+// The one at a way from the middle, that many metres from it.
+fun localAt(way : Place, far : float) : Local {
+  val up = way.unit()
+  val east = Place(-up.y, up.x, 0.0).unit()
+  return Local(up * far, east, up, east.cross(up))
+}
+fun localOf(n : view List<float>) : Local {
+  return Local(Place(n[0], n[1], n[2]), Place(n[3], n[4], n[5]), Place(n[6], n[7], n[8]), Place(n[9], n[10], n[11]))
+}
+
+val cornerBytes = 64
+val waterBytes = 48
+// (As the programs of land_ground.ww read them.)
+val cornerParts = """
+  struct Corner {
+    vec3 at; uint up;           // from the piece's corner; its normal
+    uint coarseUp; float rise;  // a level coarser: its normal, and how much higher
+    float margin; float swing;  // its winter
+    uint color; uint earth;     // its colour and how far in a cave's mouth; its earth's, and how much of it is earth
+    uint kinds; uint more;      // rock, sand, dust, over water (both ways, 1 is 2 m); gravel, grass, litter, how dry its year
+    uint small; uint big;       // what its things come to from far off, and how much they cover
+    uint bares; uint grass;     // how much of those is bare in winter, how tall its grass (1 is 2 m) and how much; its grass's dryness, glow and shine, and how much is water about it
+  };
+"""
+
+private fun unorm(v : float) : int { return (v <= 0.0 ? 0.0 : (v >= 1.0 ? 255.0 : v * 255.0 + 0.5)).toInt() }
+private fun snorm(v : float) : int { return Math.floor((v <= -1.0 ? -1.0 : (v >= 1.0 ? 1.0 : v)) * 127.0 + 0.5).toInt() & 255 }
+private fun four(a : int, b : int, c : int, d : int) : int { return a | (b << 8) | (c << 16) | (d << 24) }
+// A way as two numbers of 16 bits: put on an octahedron, unfolded.
+private fun wayOf(p : Place) : int {
+  val sum = Math.abs(p.x) + Math.abs(p.y) + Math.abs(p.z)
+  if (sum < 1e-12) { return 0 }
+  var a = p.x / sum
+  var b = p.z / sum
+  if (p.y < 0.0) {
+    val t = (1.0 - Math.abs(b)) * (a >= 0.0 ? 1.0 : -1.0)
+    b = (1.0 - Math.abs(a)) * (b >= 0.0 ? 1.0 : -1.0)
+    a = t
+  }
+  return (Math.floor(a * 32767.0 + 0.5).toInt() & 0xffff) | ((Math.floor(b * 32767.0 + 0.5).toInt() & 0xffff) << 16)
+}
+
+fun packedCorners(m : ChunkMesh, on : Local) : Bytes {
+  val many = m.cracks.size
+  val out = Bytes(many * cornerBytes)
+  val cell = m.of.cell()
+
+  val s = m.soils
+  for (i in 0..<many) {
+    val to = i * cornerBytes
+    val p = on.turned(Place(m.positions[i * 3], m.positions[i * 3 + 1], m.positions[i * 3 + 2]))
+    out.putFloat32(to, p.x)
+    out.putFloat32(to + 4, p.y)
+    out.putFloat32(to + 8, p.z)
+    out.putUint32(to + 12, wayOf(on.turned(Place(m.normals[i * 3], m.normals[i * 3 + 1], m.normals[i * 3 + 2]))))
+    val c = Place(m.coarse[i * 4], m.coarse[i * 4 + 1], m.coarse[i * 4 + 2])
+    out.putUint32(to + 16, wayOf(on.turned(c)))
+    out.putFloat32(to + 20, m.coarse[i * 4 + 3])
+    val k = i * soilParts
+    out.putFloat32(to + 24, s[k + soilWinter])
+    out.putFloat32(to + 28, s[k + soilSwing])
+    out.putUint32(to + 32, four(unorm(m.colors[i * 3]), unorm(m.colors[i * 3 + 1]), unorm(m.colors[i * 3 + 2]), unorm(0.5 + m.cracks[i] / cell / 4.0)))
+    out.putUint32(to + 36, four(unorm(s[k + soilEarth]), unorm(s[k + soilEarth + 1]), unorm(s[k + soilEarth + 2]), unorm(s[k + soilEarthShare])))
+    // (Under water its gravel is under 0, how far.)
+    val over = s[k + soilGravel] < 0.0 ? s[k + soilGravel] : s[k + soilOverWater]
+    // (Dust under 0 says water, -1 to -2: halved.)
+    val dust = s[k + soilDust]
+    out.putUint32(to + 40, four(snorm(s[k + soilRock]), snorm(s[k + soilSand]), snorm(dust < 0.0 ? dust / 2.0 : dust), snorm(over / 2.0)))
+    out.putUint32(to + 44, four(unorm(s[k + soilGravel]), unorm(s[k + soilGrass]), unorm(s[k + soilLitter]), unorm(s[k + soilDry])))
+    out.putUint32(to + 48, four(unorm(s[k + soilSmall + 1]), unorm(s[k + soilSmall + 2]), unorm(s[k + soilSmall + 3]), unorm(s[k + soilSmall])))
+    out.putUint32(to + 52, four(unorm(s[k + soilBig + 1]), unorm(s[k + soilBig + 2]), unorm(s[k + soilBig + 3]), unorm(s[k + soilBig])))
+    val g = i * 5
+    val grassy = g < m.grass.size    // (a skirt has none)
+    out.putUint32(to + 56, four(unorm(s[k + soilSmall + 4]), unorm(s[k + soilBig + 4]), grassy ? unorm(m.grass[g] / 2.0) : 0, grassy ? unorm(m.grass[g + 1]) : 0))
+    out.putUint32(to + 60, four(grassy ? unorm(m.grass[g + 2]) : 0, grassy ? unorm(m.grass[g + 3]) : 0, grassy ? unorm(m.grass[g + 4]) : 0, unorm(c.far() - 1.0)))
+  }
+  return out
+}
+// Its water's sheet: place, how deep, whose it is, its colour in the deep, ice, its winter.
+fun packedWater(m : ChunkMesh, on : Local) : Bytes {
+  val many = m.water.size / waterParts
+  val out = Bytes(many * waterBytes)
+  for (i in 0..<many) {
+    val w = i * waterParts
+    val p = on.turned(Place(m.water[w], m.water[w + 1], m.water[w + 2]))
+    out.putFloat32(i * waterBytes, p.x)
+    out.putFloat32(i * waterBytes + 4, p.y)
+    out.putFloat32(i * waterBytes + 8, p.z)
+    for (k in 3..<waterParts) { out.putFloat32(i * waterBytes + k * 4, m.water[w + k]) }
+  }
+  return out
+}
+// Its triangles in clusters of `each`, two bytes a corner, the last made up with nothings: the surface's and then the skirt's.
+// And of each cluster, 32 bytes: its middle and how far about it goes, room for whose it is, and whether it is a skirt's.
+class Clusters(val triangles : Bytes, val slots : Bytes, val surface : int)
+fun packedTriangles(l : List<int32>, surface : int, corners : Bytes, cornerSize : int, rises : bool, each : int) : Clusters {
+  val run = each * 3
+  val first = (surface + run - 1) / run
+  val many = first + (l.size - surface + run - 1) / run
+  val out = Bytes(many * run * 2)
+  val slots = Bytes(many * 32)
+  for (c in 0..<many) {
+    val skirt = c >= first
+    val from = skirt ? surface + (c - first) * run : c * run
+    val to = Math.min(from + run, skirt ? l.size : surface)
+    var (x0, y0, z0) = Triple(1e30, 1e30, 1e30)
+    var (x1, y1, z1) = Triple(-1e30, -1e30, -1e30)
+    var rise = 0.0
+    for (n in from..<to) {
+      out.putUint16((c * run + n - from) * 2, l[n])
+      val at = l[n] * cornerSize
+      val x = corners.float32(at)
+      val y = corners.float32(at + 4)
+      val z = corners.float32(at + 8)
+      x0 = Math.min(x0, x)
+      y0 = Math.min(y0, y)
+      z0 = Math.min(z0, z)
+      x1 = Math.max(x1, x)
+      y1 = Math.max(y1, y)
+      z1 = Math.max(z1, z)
+      if (rises) { rise = Math.max(rise, Math.abs(corners.float32(at + 20))) }
+    }
+    val s = c * 32
+    slots.putFloat32(s, (x0 + x1) / 2)
+    slots.putFloat32(s + 4, (y0 + y1) / 2)
+    slots.putFloat32(s + 8, (z0 + z1) / 2)
+    slots.putFloat32(s + 12, Math.sqrt((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0) + (z1 - z0) * (z1 - z0)) / 2 + rise)
+    slots.putInt32(s + 20, skirt ? 1 : 0)
+  }
+  return Clusters(out, slots, first)
+}

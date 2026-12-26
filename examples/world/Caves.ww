@@ -1,0 +1,68 @@
+// What is under the ground, and the field of rock and air itself (JadeGate's caves): tunnels where two noises are both
+// near 0, their mouths here and there on the surface, lava tubes under volcanic ground, stone arches' openings.
+import WorldMath.*
+import GroundBase.*
+import Ground.*
+import Shapes.*
+
+private val nothing = int.minValue / 4   // (no hollow anywhere near)
+
+// Over 0 in rock, under 0 in air or sea, about how far from the ground's surface.
+fun Ground.density(p : Point) : int {
+  val r = distance(p.x, p.y, p.z)
+  if (isDry) { return -r }
+  if (r == 0) { return R }
+  val s = surfaceOn(onSphere(p, r))
+  return densityUnder(p, R + s.height - r, s.height, s.sand)
+}
+
+// The same, where the surface above is known: `depth` under it, its height, how deep in sand it is.
+fun Ground.densityUnder(p : Point, under : int, height : int, sand : int = 0) : int {
+  var depth = under
+  if (isDry or depth <= 0) { return depth }
+  val land = landscape
+  if (depth < 90 * metre and land != null) { depth = Math.min(depth, -land.hollow(p)) }   // (a stone arch's opening)
+  if (depth <= 0 or caveShare <= 0 or depth > deepestCave + 64 * metre) { return depth }
+  val seaFloor = seaRadius > 0 and R + height < seaRadius + 2 * metre
+  var hollow = cave(p, depth, seaFloor, sand)
+  if (hasTubes and !seaFloor) { hollow = Math.max(hollow, tube(p, depth)) }
+  return Math.min(depth, -hollow)
+}
+
+// How far into a cave a place is, `depth` under the ground (under 0: how far from one).
+fun Ground.cave(p : Point, depth : int, seaFloor : bool = false, sand : int = 0) : int {
+  // A line through the rock, a few metres wide, where two noises are both near 0. (Round, not the larger of the two:
+  // that made square tunnels.)
+  val t = caveShare * noiseScale / (10 * one)
+  val a = Math.abs(caveFieldA.at(p))
+  val b = Math.abs(caveFieldB.at(p))
+  var c = (t * 9 / 8 - root(a * a + b * b)) * (60 * metre) / noiseScale
+  // Kept under the ground (6 m of rock over them) but at their mouths, and always under a sea (which would pour in), and
+  // no deeper than the ground's caves go. A mouth opens by degrees, so a crack narrows to its ends; and it is wider at
+  // its top, its lip fallen in (and so wide enough for the ground's cells, a metre or two, not to make a saw of its
+  // edge). (Sand fills a mouth.)
+  val open = seaFloor or sand == 255 ? 0 : mouthOpen(p) * (255 - sand) / 255
+  c -= Math.max(0, (seaFloor ? 9 : 6) * metre - depth) * 3 * (one - open) / one
+  val lip = clamp(4 * metre - depth, 0, 4 * metre)
+  c += lip * lip / (4 * metre) * open / one * 45 / 100
+  c -= Math.max(0, depth - deepestCave) / 2
+  return c
+}
+// How far a cave's mouth is open there (0 to one).
+fun Ground.mouthOpen(p : Point) : int {
+  return clamp((mouthField.at(p) - noiseScale * 24 / 100) * one / (noiseScale * 12 / 100), 0, one)
+}
+// How near a cave's opening in the ground is there, over 0 in one (so nothing grows over it).
+fun Ground.opening(p : Point, sand : int = 0) : int {
+  return isDry or caveShare <= 0 or mouthOpen(p) <= 0 ? -1000 * metre : cave(p, metre / 2, false, sand)
+}
+
+// Lava tubes: where a lava flow's top cooled and its inside ran out, tunnels 10 m wide and 8 high a few metres under
+// volcanic ground, in patches; rising to the top at their patches' edges, where their roofs have fallen in.
+fun Ground.tube(p : Point, depth : int) : int {
+  val mask = tubeWhere.at(p)
+  if (mask < noiseScale / 5) { return nothing }
+  val centre = 2 * metre + 14 * metre * clamp((mask - noiseScale / 5) * 3 * one / noiseScale, 0, one) / one
+  val across = (noiseScale / 40 - Math.abs(tubeField.at(p))) * (5 * metre) / (noiseScale / 40)
+  return Math.min(across, 4 * metre - Math.abs(depth - centre))
+}

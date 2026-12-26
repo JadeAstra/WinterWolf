@@ -1,0 +1,1126 @@
+// The ground's finer shapes (JadeGate's landscape): what the coarse map is too coarse for. Its cells are 75 km across,
+// so its rivers begin 44 m wide and nothing is smaller; here, finer nets of cells under it (9 km, 2.4 km and 600 m
+// across) each give the ground its small rivers, creeks and brooks, their ponds, and in dry land its dry washes and
+// clay pans; and those and one of 45 km its landforms (Landforms.ww).
+//
+// Each cell has one spot, a low place in it. A spot's water runs to the lowest of the spots about it that is lower than
+// it (never up, so never in a ring), down the lowest way between the two, and into whatever bigger water it meets on
+// the way; how much has gathered by the time it is there says how wide it is. A spot with none lower about it is a
+// hollow: a pond where it is wet, a pan of dry clay where it is not. So it is all worked out from a place and what is
+// near it, in whole numbers, never saved: the same for everyone, whoever comes there first. Kept a while once worked
+// out, as each is asked for thousands of times.
+import WorldMath.*
+import CubeSphere.*
+import GroundBase.*
+import Shapes.*
+import Landforms.*
+
+private val nets = 4
+private val netSize = [45000 * metre, 9000 * metre, 2400 * metre, 600 * metre]
+private val firstStreams = 1   // (the first net with streams: the biggest has only landforms)
+// How deep a net's streams have cut their valleys, a share of how high the land's hills are (thousandths): what is left
+// between them is the hills' ridges and spurs.
+private val netCut = [0, 105, 42, 13]
+private val saltSpot = 0x5b7de913a4c1
+private val saltWay = 0x1c94fb6e73d5
+private val saltForm = 0x72e8a35d09bf
+private val gather = 4         // (how many spots up a stream its water is counted)
+
+// What has been worked out, by its cell: the last so many, and as many of those before that were not asked for since.
+private class Kept<T>(val most : int) {
+  private var known : Map<int, T> = {:}
+  private var before : Map<int, T> = {:}
+  fun has(cell : int) : bool { return known.keys.contains(cell) or before.keys.contains(cell) }
+  fun get(cell : int) : T? {
+    val had = known[cell]
+    if (had != null) { return had }
+    val older = before[cell]
+    if (older != null) { keep(cell, older!!) }
+    return older
+  }
+  fun keep(cell : int, made : T) : T {
+    if (known.size >= most) {
+      before = known
+      known = {:}
+    }
+    known[cell] = made
+    return made
+  }
+}
+
+// A cell's spot, before this net's streams: where, how high, its heat at its height, how wet, how high the hills are
+// about it; whether it is under a sea's, a lake's or a bigger stream's water, and that water's top.
+private class LowSpot(val at : Point, val height : int, val heat : int, val wet : int, val rise : int, val water : bool, val top : int)
+// Where its water runs (-1: nowhere).
+private class Drain(val to : int, val hollow : bool)
+// How much runs through a spot: how many cells' rain (by how wet they are, out of one a cell) and how many cells.
+private value Gathered(val run : int, val cells : int)
+
+private class Pond(val at : Point, var r : int, val top : int, val deep : int, val seed : int, val dry : bool)   // (dry: a pan, clay, no water)
+
+private val noStream = 0
+private val stream = 1
+private val wash = 2
+private val swale = 3
+// What a spot's stream is: its kind, half its width, its water's top at the spot (what flows in and what flows out meet
+// at it), and how deep its valley is cut.
+private value StreamAt(val kind : int, val half : int, val deep : int, val top : int, val cut : int)
+// A stream from a spot to the next: points down it, each its water's top; how far its valley reaches to its sides, at
+// its start and its end.
+private class Way(val kind : int, val half : int, val deep : int, val plain : int, val reach0 : int, val reach1 : int) {
+  val points : List<Point> = []
+  val tops : List<int> = []
+  val ponds : List<Pond> = []
+  val reach = Math.max(reach0, reach1)
+}
+
+// What is about a cell, laid out flat, and which of it is near each of its 256 patches. A piece of a stream: from, to,
+// the water's top at each, how far its valley reaches there.
+private class Piece(val x0 : int, val y0 : int, val x1 : int, val y1 : int, val z0 : int, val z1 : int, val r0 : int, val r1 : int)
+// Eight pieces on: a circle about them, and the straight way from its start to its end (a loop's middle line).
+private class Run(val first : int, val last : int, val way : int, val x : int, val y : int, val r : int, val start : Piece, val end : Piece) {
+  val dx = end.x1 - start.x0
+  val dy = end.y1 - start.y0
+}
+private class Pool(val f : Frame, val x : int, val y : int, val pond : Pond)
+private class Cell(val id : int, val f : Frame, val size : int) {
+  val pieces : List<Piece> = []
+  val runs : List<Run> = []
+  val courses : List<Way> = []
+  val pools : List<Pool> = []
+  val near = List(256) { noRuns }   // (each patch's runs, a stream's together)
+}
+private val noRuns : List<int> = []
+
+// The landforms that reach a cell, each with its middle in the cell's frame.
+private class FormNear(val form : Form, val x : int, val y : int)
+private class About(val id : int, val f : Frame, val forms : List<FormNear>, val arches : bool)
+
+// A net of cells: how big they are, how many along a face's side, what lies on them.
+private class Net(val index : int, val R : int, val kinds : List<Landform>) {
+  // (On a small body, no bigger than a sixtieth of its radius; the biggest a fourteenth.)
+  val size = Math.max(20 * metre, Math.min(netSize[index], R / (index == 0 ? 14 : 60)))
+  val reach = size * 14 / 100
+  // (A cell at a face's middle is 2 R / n across: the widest.)
+  val n = clamp(2 * R / size, 4, 1 << 20)
+  val sphere = CubeSphere(n)
+  val spots = Kept<LowSpot>(2000)
+  val drains = Kept<Drain>(2000)
+  val ways = Kept<Way>(300)
+  val cells = Kept<Cell>(40)
+  val placed = Kept<Form?>(1200)
+  val abouts = Kept<About>(150)
+  // (The cells asked for last: the next question's most likely in one of them.)
+  val heldCells = List<Cell?>(16) { null }
+  val heldAbouts = List<About?>(16) { null }
+
+  fun idOf(c : FaceCell) : int { return (c.face * n + c.v) * n + c.u }
+  fun cellOf(id : int) : FaceCell { return FaceCell(id / (n * n), id % n, id / n % n) }
+  // The cell a place is in.
+  fun cellAt(q : Point) : FaceCell {
+    val f = facePlace(q)
+    return FaceCell(f.face, clamp(floorDiv((f.a + f.m) * n, 2 * f.m), 0, n - 1), clamp(floorDiv((f.b + f.m) * n, 2 * f.m), 0, n - 1))
+  }
+  // The cell so many off, straight on across a cube's edge.
+  fun off(c : FaceCell, du : int, dv : int) : int {
+    val u = c.u + du
+    val v = c.v + dv
+    if (u >= 0 and v >= 0 and u < n and v < n) { return (c.face * n + v) * n + u }
+    var b = plusU
+    var at = c
+    if (du != 0) {
+      val walked = sphere.walk(c, du > 0 ? plusU : minusU, Math.abs(du))
+      at = walked.cell
+      b = du > 0 ? walked.bearing : back(walked.bearing)
+    }
+    val up = b == plusU ? plusV : (b == plusV ? minusU : (b == minusU ? minusV : plusU))
+    if (dv != 0) { at = sphere.walk(at, dv > 0 ? up : back(up), Math.abs(dv)).cell }
+    return idOf(at)
+  }
+  // A place in a cell: ju, jv off its middle, thousandths of a half cell.
+  fun middle(id : int, ju : int, jv : int) : Point {
+    val c = cellOf(id)
+    val f = faces[c.face]
+    val m = sphere.middle(c) * 1000 + f.right * ju + f.up * jv
+    return onto(m.x, m.y, m.z, R)
+  }
+}
+
+// Which landscape a ground has: 0 landforms only, 1 streams where rain runs, 2 only the dry beds of streams long gone
+// (null: nothing at all).
+fun landscapeOf(g : GroundBase, streams : int) : Landscape? {
+  val made = Landscape(g, streams)
+  if (streams == 0 and !made.hasForms) { return null }
+  g.highest += made.most
+  g.lowest -= made.most + (streams != 0 ? 260 * metre * g.heightScale / one : 0)
+  return made
+}
+
+class Landscape(val g : GroundBase, streams : int) {
+  private val nets4 = List(nets) { k ->
+    val size = Math.max(20 * metre, Math.min(netSize[k], g.R / (k == 0 ? 14 : 60)))
+    // (None bigger than its cells are here: a small body's.)
+    Net(k, g.R, landformsOf(g.tables, k, g.kind.id, g.heightScale).filter { it.size.least <= size })
+  }
+  val runs = streams != 0
+  val wet = streams == 1
+  val hasForms = nets4.any { !it.kinds.isEmpty() }
+  // The highest (or deepest) of its landforms.
+  val most = nets4.flatMap { it.kinds }.fold(0) { m, k -> Math.max(m, k.tall.most * 14 / 10) }
+  private val grassy = g.tables.biomes.map { it.grassCover > 0.5 }
+  private val R = g.R
+
+  private fun hash(k : int, c : int, salt : int) : int { return mix(mix((g.recipe.seed << 32) ^ salt ^ k) ^ c) }
+  // The ground there before a net's streams (its landforms on it).
+  private fun before(k : int, q : Point, meets : Meets? = null) : Surface { return g.surfaceOn(q, nets = 2 * k + 1, meets = meets) }
+  // Whether that is under water, and that water's top.
+  private fun under(s : Surface) : bool {
+    return (s.water != noWater and s.water > s.height and s.water >= seaOr) or s.height < seaOr
+  }
+  private fun topOf(s : Surface) : int { return s.water != noWater and s.water > s.height and s.water >= seaOr ? s.water : seaOr }
+  private val seaOr = g.seaRadius > 0 ? g.seaTop : int.minValue
+
+  private fun spot(k : int, c : int) : LowSpot {
+    val net = nets4[k]
+    val had = net.spots.get(c)
+    if (had != null) { return had }
+    // (The lowest of five places in the cell: streams gather in low ground.)
+    val h = hash(k, c, saltSpot)
+    val ju = (h & 1023) - 512
+    val jv = ((h >> 10) & 1023) - 512
+    var best : LowSpot? = null
+    for (i in 0..<5) {
+      val at = net.middle(c, ju + (i == 1 ? 380 : (i == 2 ? -380 : 0)), jv + (i == 3 ? 380 : (i == 4 ? -380 : 0)))
+      val asked = Meets()
+      val s = before(k, at, asked)
+      val water = under(s)
+      val top = topOf(s)
+      val height = water ? top : s.height
+      if (best == null or height < best.height) { best = LowSpot(at, height, g.heatAt(s.climate, s.height), s.climate.wet, asked.rise, water, top) }
+    }
+    return net.spots.keep(c, best!!)
+  }
+
+  private fun drain(k : int, c : int) : Drain {
+    val net = nets4[k]
+    val had = net.drains.get(c)
+    if (had != null) { return had }
+    val me = spot(k, c)
+    if (me.water) { return net.drains.keep(c, Drain(-1, false)) }
+    val cell = net.cellOf(c)
+    var best = me.height
+    var to = c
+    fun ask(du : int, dv : int) {
+      val o = net.off(cell, du, dv)
+      val height = spot(k, o).height
+      if (height < best or (height == best and o < to)) {
+        best = height
+        to = o
+      }
+    }
+    for (dv in -1..1) { for (du in -1..1) { if (du != 0 or dv != 0) { ask(du, dv) } } }
+    if (to == c) {
+      // (None by it: it may still run out past a low rise.)
+      for (i in -2..2) {
+        ask(i, -2)
+        ask(i, 2)
+        if (i > -2 and i < 2) {
+          ask(-2, i)
+          ask(2, i)
+        }
+      }
+    }
+    return net.drains.keep(c, Drain(to == c ? -1 : to, to == c))
+  }
+
+  private fun gathered(k : int, c : int, deep : int) : Gathered {
+    val net = nets4[k]
+    val me = spot(k, c)
+    if (me.water) { return Gathered(0, 0) }
+    var cells = 1
+    var run = clamp((me.wet - one * 16 / 100) * 3 / 2, 0, one)
+    if (deep > 0) {
+      val cell = net.cellOf(c)
+      for (dv in -1..1) {
+        for (du in -1..1) {
+          if (du == 0 and dv == 0) { continue }
+          val o = net.off(cell, du, dv)
+          if (spot(k, o).height > me.height and drain(k, o).to == c) {
+            val more = gathered(k, o, deep - 1)
+            run += more.run
+            cells += more.cells
+          }
+        }
+      }
+    }
+    return Gathered(run, cells)
+  }
+
+  private fun streamAt(k : int, c : int) : StreamAt {
+    val size = nets4[k].size
+    val me = spot(k, c)
+    val none = StreamAt(noStream, 0, 0, me.height, 0)
+    if (me.water or (wet and me.heat < one * 5 / 100)) { return none }   // (in water; or under ice the year through)
+    val all = gathered(k, c, gather)
+    // (Width by the square root of the land it drains, as real streams': 1.6 m from a third of a square kilometre, 16 m
+    // from eighty.)
+    var kind = noStream
+    var half = 0
+    if (wet and all.run >= (k == 3 ? one * 13 / 10 : one * 3 / 10)) {
+      kind = stream
+      half = (6 * metre / 10 + size / 1000 * root(all.run * one) / one * 17 / 10) / 2
+    } else if (!wet or me.wet < one * 3 / 10) {
+      if (all.cells < (wet ? (k == 3 ? 4 : 2) : (k == 3 ? 12 : 6))) { return none }
+      // (Rain fell only here and there on what is dry now.)
+      if (!wet and noiseAt(g.recipe.seed ^ 0x3b91, me.at, R / 9) < noiseScale / 20) { return none }
+      // (A dry wash, an arroyo, a wadi: wide and flat, its floor sand.)
+      kind = wash
+      half = (3 * metre + size / 1000 * root(all.cells * one * one) / one * 22 / 10) / 2
+    } else if (all.cells >= 2) {
+      kind = swale
+      half = metre
+    } else {
+      return none
+    }
+    val deep = kind == stream ? metre * 15 / 100 + half * 22 / 100 : 0
+    val top = me.height - (kind == swale ? metre * 3 / 10 : metre * 4 / 10 + half * 12 / 100)
+    // (Its valley, deeper the more has run down it; not where the land is hardly over the sea; none at its springs.)
+    val valley = Math.max(0, me.rise - 90 * metre) * netCut[k] / 1000 * clamp(all.cells - 2, 0, 9) / 9
+    // (With no sea, only on land under the world's own middle height: JadeGate's sum overflows over it, and its worlds
+    // are kept as they are.)
+    val cut = g.seaRadius > 0 ? clamp(valley, 0, Math.max(0, (top - g.seaTop) * 6 / 10 - 2 * metre)) : (top < 0 ? valley : 0)
+    return StreamAt(kind, half, deep, top - cut, cut)
+  }
+
+  // Where the land is lowest between two places, by halves: the middle moved aside to the lowest of five, and again in
+  // each half.
+  private fun findWay(k : int, a : Point, b : Point, deep : int, out : List<Point>) {
+    if (deep <= 0) {
+      out.add(b)
+      return
+    }
+    val m = onto(a.x + b.x, a.y + b.y, a.z + b.z, R)
+    val f = frameAt(m, R)
+    val fa = f.flat(a)
+    val fb = f.flat(b)
+    val dx = fb.x - fa.x
+    val dy = fb.y - fa.y
+    val l = Math.max(1, length(dx, dy))
+    var best = m
+    var low = 0
+    for (i in 0..<(deep > 1 ? 5 : 3)) {
+      val s = (i == 0 ? 0 : (i == 1 ? 1 : (i == 2 ? -1 : (i == 3 ? 2 : -2)))) * l / 9
+      val at = i == 0 ? m : f.round(-dy * s / l, dx * s / l, R)
+      val h = before(k, at).height + Math.abs(s) / 60   // (not aside for nothing)
+      if (i == 0 or h < low) {
+        low = h
+        best = at
+      }
+    }
+    findWay(k, a, best, deep - 1, out)
+    findWay(k, best, b, deep - 1, out)
+  }
+
+  // A pond made to fit where it is: smaller, till the ground about it holds its water in (on a slope a big one's lower
+  // side would hang in the air); not, if it never does.
+  private fun fits(k : int, p : Pond, least : int) : bool {
+    val f = frameAt(p.at, R)
+    for (again in 0..<4) {
+      if (p.r < least) { break }
+      val r = p.r * 12 / 10
+      if ((0..<8).all { before(k, f.round(sine(it * 8192 + 16384) * r / one, sine(it * 8192) * r / one, R)).height > p.top - 4 * metre }) { return true }
+      p.r = p.r * 6 / 10
+    }
+    return false
+  }
+
+  private fun way(k : int, c : int) : Way {
+    val net = nets4[k]
+    return net.ways.get(c) ?: net.ways.keep(c, makeWay(k, c))
+  }
+
+  private fun makeWay(k : int, c : int) : Way {
+    val net = nets4[k]
+    val here = streamAt(k, c)
+    val dr = drain(k, c)
+    val me = spot(k, c)
+    val h = hash(k, c, saltWay)
+    if (dr.hollow and !me.water and (wet ? me.heat >= one * 5 / 100 : (h & 3) == 0)) {
+      // A hollow: a pond by how much runs in, or a clay pan.
+      val none = Way(noStream, 0, 0, 0, 0, 0)
+      val all = gathered(k, c, gather)
+      val many = root(all.cells * one * one)
+      val dry = !wet or all.run < all.cells * one * 22 / 100
+      val r = net.size * (40 + ((h >> 8) & 0xff) * 60 / 256) / 1000 * Math.min(many, 3 * one) / one * (dry ? 3 : 2) / 2
+      val p = Pond(me.at, r, here.kind != noStream ? here.top + here.cut : me.height - metre * 6 / 10, dry ? 0 : 2 * metre + r / 30, (h >> 20) & 0xffffffff, dry)
+      if ((dry or all.run >= one * 6 / 10) and fits(k, p, 4 * metre)) { none.ponds.add(p) }
+      return none
+    }
+    if (here.kind == noStream or dr.to < 0) { return Way(noStream, 0, 0, 0, 0, 0) }
+    val next = spot(k, dr.to)
+    val nextIs = streamAt(k, dr.to)
+    val reach0 = clamp(here.cut * 3, net.reach, net.size * 40 / 100)
+    val reach1 = clamp(nextIs.cut * 3, net.reach, net.size * 40 / 100)
+    // Its way: down the lowest ground, rounded, swinging from side to side as it runs (loops eleven widths long, bigger
+    // where it is flat: Leopold and Wolman).
+    val bends = [me.at]
+    findWay(k, me.at, next.at, k == firstStreams ? 4 : 3, bends)
+    val f = frameAt(me.at, R)
+    val b = bends.map { f.flat(it) }
+    var whole = 0
+    for (i in 1..<b.size) { whole += length(b[i].x - b[i - 1].x, b[i].y - b[i - 1].y) }
+    whole = Math.max(metre, whole)
+    val end = next.water ? next.top : nextIs.top
+    val slope = Math.max(0, here.top - end) * one / whole
+    val level = clamp(one - slope * 20, 0, one)   // (none of it on a slope of one in twenty)
+    val wide = 2 * here.half
+    val loop = Math.max(24 * metre, 12 * wide)
+    val swing = wide * (one * 2 / 10 + level * 17 / 10) / one + metre * level / one
+    val out = Way(here.kind, here.half, here.deep, here.kind == stream ? wide * (one / 2 + level * 2) / one : 0, reach0, reach1)
+    val step = Math.max(loop / 11, whole / 360)
+    // Dots along it: where, and how far along.
+    val dotX : List<int> = []
+    val dotY : List<int> = []
+    val dotS : List<int> = []
+    // (No two loops alike: each its own length and width, some of it nearly straight.)
+    fun vary(salt : int, along : int, size : int) : int {
+      return gradient3((h + salt) & 0xffffffff, along * noiseUnit / size, noiseUnit * 37 / 100, noiseUnit * 45 / 100)
+    }
+    var gone = 0
+    for (i in 0..<b.size - 1) {
+      val p0 = b[i == 0 ? 0 : i - 1]
+      val p1 = b[i]
+      val p2 = b[i + 1]
+      val p3 = b[Math.min(i + 2, b.size - 1)]
+      val l = Math.max(1, length(p2.x - p1.x, p2.y - p1.y))
+      val many = Math.max(1, l / step)
+      for (j in 0..<many) {
+        // (Catmull and Rom's curve through them.)
+        val t = j * 1024 / many
+        val t2 = t * t / 1024
+        val t3 = t2 * t / 1024
+        fun at(q0 : int, q1 : int, q2 : int, q3 : int) : int {
+          return (2 * q1 * 1024 + (q2 - q0) * t + (2 * q0 - 5 * q1 + 4 * q2 - q3) * t2 + (3 * q1 - q0 - 3 * q2 + q3) * t3) / 2048
+        }
+        fun toward(q0 : int, q1 : int, q2 : int, q3 : int) : int {
+          return q2 - q0 + (2 * (2 * q0 - 5 * q1 + 4 * q2 - q3) * t + 3 * (3 * q1 - q0 - 3 * q2 + q3) * t2) / 1024
+        }
+        val wayX = toward(p0.x, p1.x, p2.x, p3.x)
+        val wayY = toward(p0.y, p1.y, p2.y, p3.y)
+        val long = Math.max(1, length(wayX, wayY))
+        val along = gone + l * j / many
+        val fade = clamp(Math.min(along, whole - along) * one / loop, 0, one)
+        val phase = along * one / loop + vary(1, along, loop * 4) * 26 / 10 + (h & 0xffff)
+        val broad = clamp(one * 45 / 100 + vary(2, along, loop * 5 / 2) * 28 / 10, 0, one * 13 / 10)
+        val by = swing * fade / one * (sine(phase) * broad / one + vary(3, along, loop * 9 / 10) * 9 / 10) / one
+        // (And all of that wandering across its valley, bends several loops long.)
+        val aside = by + loop * 7 / 10 * fade / one * level / one * level / one * vary(4, along, loop * 7) / one
+        dotX.add(at(p0.x, p1.x, p2.x, p3.x) - wayY * aside / long)
+        dotY.add(at(p0.y, p1.y, p2.y, p3.y) + wayX * aside / long)
+        dotS.add(along)
+      }
+      gone += l
+    }
+    dotX.add(b.last().x)
+    dotY.add(b.last().y)
+    dotS.add(whole)
+    // (Its corners rounded: water cuts no sharp ones.)
+    for (pass in 0..<2) {
+      var x = dotX[0]
+      var y = dotY[0]
+      for (i in 1..<dotX.size - 1) {
+        val mx = (x + 2 * dotX[i] + dotX[i + 1]) / 4
+        val my = (y + 2 * dotY[i] + dotY[i + 1]) / 4
+        x = dotX[i]
+        y = dotY[i]
+        dotX[i] = mx
+        dotY[i] = my
+      }
+    }
+    // The ground along it, and its water down it: as low as the ground has been, never up, at the next spot at that
+    // spot's. It ends in the first bigger water it meets.
+    val dots = dotX.size
+    val bank = me.height - here.top - here.cut
+    var found : List<Sounding> = []
+    var lastTop = end
+    val pts = List(dots) { f.round(dotX[it], dotY[it], R) }
+    fun cutTo(size : int) { while (pts.size > size) { pts.removeLast() } }
+    val every = Math.max(1, dots / 72)
+    var i = 0
+    while (i < dots) {
+      val meets = Meets()
+      val at = before(k, pts[i], meets)
+      if (i > 0 and under(at)) {
+        lastTop = topOf(at)
+        found.add(Sounding(i, at.height))
+        cutTo(i + 1)
+        break
+      }
+      if (i > 0 and meets.off < Math.max(step * every, 2 * metre)) {
+        // (By a bigger stream: into it.)
+        lastTop = meets.top
+        cutTo(i + 1)
+        pts.add(meets.at)
+        found.add(Sounding(i, at.height))
+        found.add(Sounding(i + 1, meets.top))
+        break
+      }
+      found.add(Sounding(i, at.height))
+      if (i + 1 == dots) { break }
+      i = Math.min(i + every, dots - 1)
+    }
+    if (found.size < 2) { return Way(noStream, 0, 0, 0, 0, 0) }
+    // (Down a cliff, every dot of it sounded: a straight line between two would lie far over its foot, or cut a slit in
+    // its brow.)
+    if (here.kind == stream and every > 1) {
+      val finer : List<Sounding> = []
+      for (n in 0..<found.size) {
+        val from = found[n]
+        finer.add(from)
+        if (n + 1 == found.size) { break }
+        val to = found[n + 1]
+        val drop = Math.abs(from.ground - to.ground)
+        if (drop > 6 * metre and drop * 2 > step * (to.dot - from.dot)) {
+          for (j in from.dot + 1..<to.dot) { finer.add(Sounding(j, before(k, pts[j]).height)) }
+        }
+      }
+      found = finer
+    }
+    val firstTop = Math.max(here.top, lastTop)
+    var top = firstTop
+    for (n in 0..<found.size) {
+      if (n > 0) { top = Math.max(lastTop, Math.min(top, found[n].ground - bank)) }
+      found[n].top = top
+    }
+    found.last().top = lastTop
+    // Where the ground dips under its water, a pond (or a hollow in a wash filled with silt).
+    var n = 1
+    while (n + 1 < found.size) {
+      var j = n
+      var low = n
+      while (j + 1 < found.size and found[j].ground < found[j].top - metre) {
+        if (found[j].ground < found[low].ground) { low = j }
+        j += 1
+      }
+      if (j == n) {
+        n += 1
+        continue
+      }
+      val deep = found[low].top - found[low].ground
+      if (here.kind == stream and deep > metre * 3 / 2) {
+        val to = Math.min(found[j].dot, dots - 1)
+        val from = found[n - 1].dot
+        val r = clamp((dotS[to] - dotS[from]) * 6 / 10, 3 * wide, net.size * 3 / 10)
+        val p = Pond(pts[Math.min(found[low].dot, pts.size - 1)], r, found[low].top, deep + metre, ((h >> 24) + n) & 0xffffffff, false)
+        if (fits(k, p, wide)) { out.ponds.add(p) }
+      }
+      n = j
+    }
+    // Down steep ground it falls in steps: a pool, a drop, a pool (a mountain stream's); now and then all of it at once,
+    // a waterfall, the ground under it cut back into a gorge.
+    val tops = List(pts.size) { 0 }
+    for (n in 0..<found.size - 1) {
+      val from = found[n]
+      val to = found[n + 1]
+      for (j in from.dot..to.dot) { tops[j] = from.top + (to.top - from.top) * (j - from.dot) / Math.max(1, to.dot - from.dot) }
+    }
+    val drop = firstTop - lastTop
+    val falls = here.kind == stream and slope > one * 4 / 100 and ((h >> 40) & 3) == 0 and drop > 10 * metre
+    val fall = falls ? Math.min(drop * 45 / 100, (7 + ((h >> 44) & 0xff) * 30 / 256) * metre) : 0
+    val fallFrom = firstTop - drop * (15 + ((h >> 52) & 0xff) * 30 / 256) / 100
+    fun add(at : Point, z : int) {
+      out.points.add(at)
+      out.tops.add(z)
+    }
+    add(pts[0], tops[0])
+    i = 0
+    while (i + 1 < pts.size) {
+      var j = i + 1
+      val steep = (tops[i] - tops[j]) * one / Math.max(1, step)
+      val great = falls and tops[i] <= fallFrom and tops[i] > fallFrom - fall
+      if (great or (here.kind == stream and steep > one * 5 / 100)) {
+        val most = great ? fall : metre * 2 / 10 + (mix(h ^ i) & 0xff) * (metre * 3 / 10 + here.half / 6) / 256
+        while (j + 1 < pts.size and tops[i] - tops[j] < most) { j += 1 }
+        // (Over its lip, down a metre on, level to the next.)
+        val a = pts[i]
+        val c1 = pts[i + 1]
+        val l = Math.max(1, distance(c1.x - a.x, c1.y - a.y, c1.z - a.z))
+        val lip = Math.min(l / 2, metre + (tops[i] - tops[j]) / 6)
+        add(Point(a.x + (c1.x - a.x) * lip / l, a.y + (c1.y - a.y) * lip / l, a.z + (c1.z - a.z) * lip / l), tops[j])
+        for (q in i + 1..j) { add(pts[q], tops[j]) }
+      } else {
+        add(pts[j], tops[j])
+      }
+      i = j
+    }
+    return out
+  }
+
+  private fun cell(k : int, c : int) : Cell {
+    val net = nets4[k]
+    return net.cells.get(c) ?: net.cells.keep(c, makeCell(k, c))
+  }
+
+  private fun makeCell(k : int, c : int) : Cell {
+    val net = nets4[k]
+    val face = net.cellOf(c)
+    // (A cell's sides at most its size across here, less at a cube's corner: its patches laid over that much of its
+    // frame.)
+    val out = Cell(c, frameAt(net.middle(c, 0, 0), R), net.size * 9 / 8)
+    val size = out.size
+    val edge = size / 2
+    val patch = size / 16
+    fun add(run : int, x : int, y : int, r : int) {
+      fun at(v : int) : int { return clamp(floorDiv(v + edge, patch), 0, 15) }
+      for (j in at(y - r)..at(y + r)) {
+        for (i in at(x - r)..at(x + r)) {
+          // (The patch's nearest to the circle; its outermost hold whatever is past them.)
+          val x0 = i * patch - edge
+          val y0 = j * patch - edge
+          val ox = i == 0 and x < x0 ? 0 : (i == 15 and x > x0 + patch ? 0 : Math.max(0, Math.max(x0 - x, x - x0 - patch)))
+          val oy = j == 0 and y < y0 ? 0 : (j == 15 and y > y0 + patch ? 0 : Math.max(0, Math.max(y0 - y, y - y0 - patch)))
+          if (ox * ox + oy * oy <= r * r) {
+            val at = j * 16 + i
+            if (out.near[at].isEmpty()) { out.near[at] = [run] } else { out.near[at].add(run) }
+          }
+        }
+      }
+    }
+    // (A stream runs two cells from its own at most, and strays under half of one.)
+    for (dv in -3..3) {
+      for (du in -3..3) {
+        val o = net.off(face, du, dv)
+        val from = spot(k, o)
+        if (from.water) { continue }
+        val dr = drain(k, o)
+        val s = out.f.flat(from.at)
+        val e = dr.to >= 0 ? out.f.flat(spot(k, dr.to).at) : s
+        // (Only those whose way or valley can come into it: working one out is what all of this costs.)
+        var far = net.size * 5 / 100
+        if (dr.to >= 0) {
+          val its = streamAt(k, o)
+          if (its.kind == noStream) { continue }
+          far += length(e.x - s.x, e.y - s.y) * 35 / 100 + clamp(Math.max(its.cut, streamAt(k, dr.to).cut) * 3, net.reach, net.size * 40 / 100)
+        } else {
+          far += net.size
+        }
+        if (Math.min(s.x, e.x) - far > edge or Math.max(s.x, e.x) + far < -edge or Math.min(s.y, e.y) - far > edge or Math.max(s.y, e.y) + far < -edge) { continue }
+        val w = way(k, o)
+        for (p in w.ponds) {
+          val at = out.f.flat(p.at)
+          if (Math.abs(at.x) < edge + 2 * p.r + patch and Math.abs(at.y) < edge + 2 * p.r + patch) { out.pools.add(Pool(frameAt(p.at, R), at.x, at.y, p)) }
+        }
+        if (w.kind == noStream or w.points.size < 2) { continue }
+        val course = out.courses.size
+        var any = false
+        val at = w.points.map { out.f.flat(it) }
+        val last = at.size - 1
+        // (Its valley widens as it deepens, along its way.)
+        fun wideAt(j : int) : int { return w.reach0 + (w.reach1 - w.reach0) * j / last }
+        for (i in 0..<last step 8) {
+          val to = Math.min(i + 8, last)
+          var x0 = at[i].x
+          var x1 = x0
+          var y0 = at[i].y
+          var y1 = y0
+          for (j in i..to) {
+            x0 = Math.min(x0, at[j].x)
+            x1 = Math.max(x1, at[j].x)
+            y0 = Math.min(y0, at[j].y)
+            y1 = Math.max(y1, at[j].y)
+          }
+          val cx = (x0 + x1) / 2
+          val cy = (y0 + y1) / 2
+          val cr = length(x1 - x0, y1 - y0) / 2 + 1
+          if (Math.abs(cx) > edge + cr + w.reach or Math.abs(cy) > edge + cr + w.reach or out.runs.size >= 65000) { continue }
+          val first = out.pieces.size
+          for (j in i..<to) { out.pieces.add(Piece(at[j].x, at[j].y, at[j + 1].x, at[j + 1].y, w.tops[j], w.tops[j + 1], wideAt(j), wideAt(j + 1))) }
+          add(out.runs.size, cx, cy, cr + w.reach)
+          out.runs.add(Run(first, out.pieces.size, course, cx, cy, cr, out.pieces[first], out.pieces.last()))
+          any = true
+        }
+        if (any) { out.courses.add(w) }
+      }
+    }
+    return out
+  }
+
+  // The landform a cell holds (null: none): each kind in turn, if its number comes up here (or here is in one of its
+  // patches) and the place has what it needs.
+  private fun placed(k : int, c : int) : Form? {
+    val net = nets4[k]
+    if (net.placed.has(c)) { return net.placed.get(c) }
+    return net.placed.keep(c, makePlaced(k, c))
+  }
+
+  private fun makePlaced(k : int, c : int) : Form? {
+    val net = nets4[k]
+    val sea = g.seaTop
+    val h0 = hash(k, c, saltForm)
+    val at = net.middle(c, (h0 & 1023) * 14 / 10 - 716, ((h0 >> 10) & 1023) * 14 / 10 - 716)
+    var site : Surface? = null
+    var heat = 0
+    val asked = Meets()
+    fun ground(q : Point, meets : Meets? = null) : Surface { return g.surfaceOn(q, nets = 2 * k, meets = meets) }
+    for (kind in net.kinds) {
+      val h = mix(h0 ^ mix(kind.salt))
+      var chance = kind.chance
+      if (kind.patch > 0) {
+        // (In patches: all of them there, none elsewhere.)
+        val n = noiseAt((kind.salt & 0xffffffff) ^ g.recipe.seed, at, kind.patch)
+        chance = clamp((n * one / noiseScale - (one * 55 / 100 - kind.chance * 11 / 10)) * 6, 0, one)
+      }
+      if ((h & 0xffff) >= chance) { continue }
+      fun between(of : Range, bit : int) : int {
+        val t = (h >> bit) & 0xfff
+        return of.least + (of.most - of.least) * (t * t / 4096 + t) / 2 / 4096   // (more small than big)
+      }
+      val r = Math.min(between(kind.size, 16), net.size)
+      if (site == null) {
+        site = ground(at, asked)
+        heat = g.heatAt(site.climate, site.height)
+      }
+      val here = site
+      // (What needs no more looking about first.)
+      if (!kind.heat.has(heat) or !kind.wet.has(here.climate.wet) or !kind.over.has(here.height - (g.seaRadius > 0 ? sea : 0))) { continue }
+      if ((kind.near & nearRange) != 0 and asked.uplift < 350 * metre) { continue }
+      if ((kind.near & nearRift) != 0 and asked.uplift > -120 * metre) { continue }
+      if (!kind.biomes.isEmpty() and !kind.biomes.contains(here.biome)) { continue }
+      if ((kind.near & nearVolcano) != 0 and asked.volcanic < one * 4 / 100 and g.volcanoesNear(at, 25000 * metre).isEmpty()) { continue }
+      if (here.water != noWater and here.water > here.height and (kind.near & nearWater) == 0) { continue }
+      // (The land about it, as far off as it is wide.)
+      val f = frameAt(at, R)
+      var low = here.height
+      var high = low
+      var gx = 0
+      var gy = 0
+      var wets = 0
+      val far = (kind.near & nearShore) != 0 ? Math.max(r, net.size * 7 / 10) : r
+      for (a in 0..<8) {
+        val s = ground(f.round(aboutX[a] * far / 65536, aboutX[(a + 6) & 7] * far / 65536, R))
+        low = Math.min(low, s.height)
+        high = Math.max(high, s.height)
+        gx += aboutX[a] * (s.height / 16) / 4096
+        gy += aboutX[(a + 6) & 7] * (s.height / 16) / 4096
+        if (s.height < sea) { wets += 1 }
+      }
+      if (!kind.steep.has((high - low) * one / (2 * far))) { continue }
+      if ((kind.near & nearShore) != 0 and (wets == 0 or wets == 8)) { continue }
+      val form = Form(f, kind, r, between(kind.tall, 28), here.height, sea, mix(h) >>> 32)
+      // (Turned its own way, or downhill.)
+      val steepest = length(gx, gy)
+      if (kind.aim and steepest > 0) {
+        form.c = -gx * 65536 / steepest
+        form.s = -gy * 65536 / steepest
+        if (kind.shape == shapeFan or kind.shape == shapeCirque) {
+          // (From where the slope eases to where it has run out.)
+          fun along(a : int) : int { return ground(f.round(form.c * a / one, form.s * a / one, R)).height }
+          form.top = along(-r * 8 / 10)
+          form.low = along(r * 8 / 10)
+          if (form.top - form.low < (kind.shape == shapeCirque ? form.tall / 2 : 0)) { continue }
+        }
+      } else {
+        // (Those in patches lie one way, as the ice or the wind that made them went.)
+        var turn = (h >> 40) & 0xffff
+        if (kind.patch > 0) { turn = turn / 24 + noiseAt((kind.salt >>> 32) ^ g.recipe.seed, at, kind.patch * 3) * one / noiseScale }
+        form.c = sine(turn + 16384)
+        form.s = sine(turn)
+      }
+      return form
+    }
+    return null
+  }
+
+  private fun about(k : int, c : int) : About {
+    val net = nets4[k]
+    return net.abouts.get(c) ?: net.abouts.keep(c, makeAbout(k, c))
+  }
+
+  private fun makeAbout(k : int, c : int) : About {
+    val net = nets4[k]
+    val face = net.cellOf(c)
+    val f = frameAt(net.middle(c, 0, 0), R)
+    val forms : List<FormNear> = []
+    for (dv in -2..2) {
+      for (du in -2..2) {
+        val form = placed(k, net.off(face, du, dv))
+        if (form == null or forms.any { it.form.f.o == form.f.o }) { continue }   // (a cell come to two ways, by a cube's corner)
+        val at = f.flat(form.f.o)
+        val most = net.size * 9 / 16 + form.r
+        if (Math.abs(at.x) <= most and Math.abs(at.y) <= most) { forms.add(FormNear(form, at.x, at.y)) }
+      }
+    }
+    return About(c, f, forms, forms.any { it.form.shape == shapeArch })
+  }
+
+  // What is about a place, on one of the nets.
+  private fun aboutAt(k : int, q : Point) : About {
+    val net = nets4[k]
+    val c = net.cellAt(q)
+    val id = net.idOf(c)
+    val slot = (c.v & 3) * 4 + (c.u & 3)
+    val held = net.heldAbouts[slot]
+    if (held != null and held.id == id) { return held }
+    val made = about(k, id)
+    net.heldAbouts[slot] = made
+    return made
+  }
+  private fun cellAt(k : int, q : Point) : Cell {
+    val net = nets4[k]
+    val c = net.cellAt(q)
+    val id = net.idOf(c)
+    val slot = (c.v & 3) * 4 + (c.u & 3)
+    val held = net.heldCells[slot]
+    if (held != null and held.id == id) { return held }
+    val made = cell(k, id)   // (which may ask for others, coarser)
+    net.heldCells[slot] = made
+    return made
+  }
+
+  // The landscape laid over a place's ground: its landforms and its streams, net by net, `most` steps of them (each
+  // net's landforms, then its streams). Gives how much wetter it is by them. (`marsh`: how much of a swamp it is.)
+  fun at(q : Point, most : int, across : int, s : Surface, made : Landforms?, meets : Meets?, marsh : int) : int {
+    var wetter = 0
+    val sinks = Math.max(clamp((marsh - one / 8) * 4, 0, one), s.sand * one / 255)
+    val before = s.height
+    val sea = seaOr
+    for (k in 0..<nets) {
+      if (most <= 2 * k) { break }
+      val net = nets4[k]
+      // (None of what is smaller than the grid asking can show.)
+      if (!net.kinds.isEmpty() and across * 8 <= net.size) { wetter += formsAt(k, q, across, s) }
+      if (!runs or k < firstStreams or most <= 2 * k + 1 or across * 24 > net.size) { continue }
+      // (Under water already.)
+      if (s.height < sea or (s.water != noWater and s.water > s.height and meets == null)) { continue }
+      wetter += streamsAt(k, q, across, s, meets, sinks)
+    }
+    if (s.height > before and s.water != noWater and s.water <= s.height and s.waters <= lakeWater) {
+      s.holds(noWater, dryLand)   // (a landform has risen out of it)
+    }
+    if (made != null) { made.streams += s.height - before }
+    return wetter
+  }
+
+  private fun formsAt(k : int, q : Point, across : int, s : Surface) : int {
+    val near = aboutAt(k, q)
+    if (near.forms.isEmpty()) { return 0 }
+    val under = s.height < seaOr or (s.water != noWater and s.water > s.height)
+    val p = near.f.flat(q)
+    // (Where patterns meet, only the one it is further into, less how far it is into the next: two over each other would
+    // be a third, cross-hatched.)
+    var most = 0
+    var next = 0
+    var first = -1
+    var any = false
+    for (i in 0..<near.forms.size) {
+      val it = near.forms[i]
+      val form = it.form
+      if (Math.abs(p.x - it.x) >= form.r or Math.abs(p.y - it.y) >= form.r) { continue }
+      any = true
+      if (!isPattern(form.shape)) { continue }
+      val o = one - length(p.x - it.x, p.y - it.y) * one / form.r
+      if (o > most) {
+        next = most
+        most = o
+        first = i
+      } else {
+        next = Math.max(next, o)
+      }
+    }
+    if (!any) { return 0 }
+    val shores = Shores()
+    val bare = s.height
+    val look = s.look
+    val lookShare = s.lookShare
+    for (i in 0..<near.forms.size) {
+      val it = near.forms[i]
+      val form = it.form
+      if (Math.abs(p.x - it.x) >= form.r or Math.abs(p.y - it.y) >= form.r or (under and !form.under)) { continue }
+      val pattern = isPattern(form.shape)
+      if (!pattern or i == first) { shapeAt(form, q, across, pattern ? next : 0, s, shores) }
+    }
+    if (s.sand > 0) {
+      // (Deep sand buries all but what stands high over it.)
+      val made = s.height - bare
+      val over = clamp((made - 50 * metre) * one / (40 * metre), 0, one)
+      s.height = bare + made * (one - (one - over) * s.sand / 255) / one
+      if (s.sand > 127 and over < one / 2) {
+        s.look = look
+        s.lookShare = lookShare
+      }
+    }
+    return shoreAt(shores, q, seaOr, s)
+  }
+
+  private fun streamsAt(k : int, q : Point, across : int, s : Surface, meets : Meets?, sinks : int) : int {
+    var wetter = 0
+    val cell = cellAt(k, q)
+    if (cell.runs.isEmpty() and cell.pools.isEmpty()) { return 0 }
+    val here = cell.f.flat(q)
+    val x = here.x
+    val y = here.y
+    var inPond = false
+    for (pool in cell.pools) {
+      val p = pool.pond
+      if (Math.abs(x - pool.x) >= 2 * p.r or Math.abs(y - pool.y) >= 2 * p.r) { continue }
+      val by = pool.f.flat(q)
+      // (Longer than it is wide, lying its own way.)
+      val turn = p.seed & 0xffff
+      val co = sine(turn + 16384)
+      val si = sine(turn)
+      val px = (by.x * co + by.y * si) / one
+      val py = (by.y * co - by.x * si) / one * (one + ((p.seed >> 16) & 0xff) * one / 300) / one
+      val d0 = length(px, py)
+      if (d0 >= 2 * p.r) { continue }
+      // (Its shore in and out, in bays a half and a seventh of it across; each turned from the last, so none of it
+      // follows the noise's grid.)
+      fun shore(a : int, b : int, size : int) : int { return noise3(p.seed, a * noiseUnit / size, b * noiseUnit / size, size) }
+      val n = clamp(shore(px + py / 2, py - px / 2, p.r) + shore(px - py, px + py, p.r * 2 / 3) * 2 / 3 + shore(px, py, p.r / 6) / 5, -noiseScale, noiseScale)
+      val d = d0 + d0 * (n + noiseScale) / noiseScale * 5 / 10
+      val into = d * one / Math.max(1, p.r)
+      if (p.dry) {
+        // (A pan: flat, bare, pale; its sides the ground's.)
+        if (into < one * 14 / 10) {
+          val w = smooth((one * 14 / 10 - into) * 5 / 2)
+          s.height += (p.top - s.height) * w / one
+          s.looks(lookClay, w * 215 / one)
+        }
+      } else if (into < one) {
+        inPond = true
+        s.height = Math.min(s.height, p.top - p.deep * (one - into * into / one) / one)
+        if (s.water == noWater or p.top > s.water) { s.holds(p.top, lakeWater) }
+        s.plain = Math.max(s.plain, p.top)
+      } else if (into < 2 * one) {
+        s.height = Math.max(s.height, Math.min(s.height + 12 * metre * (2 * one - into) / one, p.top + metre * 3 / 10 + metre * (into - one) / one))
+        s.height = Math.min(s.height, p.top + metre * 3 / 10 + p.r * (into - one) / one * 4 / 10 + Math.max(0, s.height - p.top) * (into - one) / one)
+        wetter += one / 10 * (2 * one - into) / one
+      }
+    }
+    if (inPond and meets == null) { return wetter }   // (what runs in is the pond's now)
+    val patch = cell.size / 16
+    val near = cell.near[clamp(floorDiv(y + cell.size / 2, patch), 0, 15) * 16 + clamp(floorDiv(x + cell.size / 2, patch), 0, 15)]
+    if (near.isEmpty()) { return wetter }
+    val ground = s.height
+    var lowest = ground
+    var raised = int.minValue
+    var greener = 0
+    // (The streams it is in, six at most: their tops, and how deep each may be here.)
+    var tops : List<int>? = null
+    var i = 0
+    while (i < near.size) {
+      val of = cell.runs[near[i]].way
+      val w = cell.courses[of]
+      // The nearest place on this stream.
+      var best = w.reach * w.reach
+      var top = 0
+      var nx = 0
+      var ny = 0
+      var reach = w.reach
+      // (From its loops' middle line, which its valley follows; and its top along that, its steps and falls evened out.)
+      var middle = best
+      var even = 0
+      var any = false
+      var steep = false   // (falling one in two)
+      // (Its loops too small for the grid asking: straight down their middle, as they would be drawn as teeth.)
+      val plainly = across * 8 > Math.max(24 * metre, 24 * w.half)
+      while (i < near.size) {
+        val run = cell.runs[near[i]]
+        if (run.way != of) { break }
+        i += 1
+        val sx = x - run.start.x0
+        val sy = y - run.start.y0
+        val st = clamp((sx * run.dx + sy * run.dy) * one / Math.max(1, run.dx * run.dx + run.dy * run.dy), 0, one)
+        val mx = sx - run.dx * st / one
+        val my = sy - run.dy * st / one
+        val mm = mx * mx + my * my
+        if (mm < middle) {
+          middle = mm
+          even = run.start.z0 + (run.end.z1 - run.start.z0) * st / one
+          if (plainly and mm < best) {
+            best = mm
+            top = even
+            nx = x - mx
+            ny = y - my
+            reach = run.start.r0 + (run.end.r1 - run.start.r0) * st / one
+            any = true
+          }
+        }
+        if (plainly) { continue }
+        val rx = x - run.x
+        val ry = y - run.y
+        val rr = rx * rx + ry * ry
+        if (rr > run.r * run.r) {
+          val far = length(rx, ry) - run.r
+          if (far > 0 and far * far > best) { continue }
+        }
+        for (j in run.first..<run.last) {
+          val p = cell.pieces[j]
+          val dx = p.x1 - p.x0
+          val dy = p.y1 - p.y0
+          val ax = x - p.x0
+          val ay = y - p.y0
+          val ll = Math.max(1, dx * dx + dy * dy)
+          val t = clamp((ax * dx + ay * dy) * one / ll, 0, one)
+          val ox = ax - dx * t / one
+          val oy = ay - dy * t / one
+          val dd = ox * ox + oy * oy
+          if (dd < best) {
+            best = dd
+            top = p.z0 + (p.z1 - p.z0) * t / one
+            nx = x - ox
+            ny = y - oy
+            reach = p.r0 + (p.r1 - p.r0) * t / one
+            steep = (p.z0 - p.z1) * (p.z0 - p.z1) * 4 > ll
+            any = true
+          }
+        }
+      }
+      if (!any) { continue }
+      val d = root(best)
+      if (meets != null and w.kind == stream and d - w.half < meets.off) {
+        meets.off = d - w.half
+        meets.top = top
+        meets.at = cell.f.round(nx, ny, R)
+      }
+      // (Drawn no narrower than half a grid's step, so it is a line and not dots; not at all where it is a quarter of
+      // one.)
+      val seen = w.half * 2 >= across / 4
+      val half = seen ? Math.max(w.half, across * 55 / 100) : w.half
+      val bank = top + metre * 3 / 10 + half / 14
+      // (Only as deep as its valley has room for, sides no steeper than about 45 degrees: a ridge higher than that it
+      // does not go through, which would be a slit. Its valley's middle can be far from the stream in its loops: all of
+      // it over before how far off it is looked for.)
+      val room = Math.max(reach - half - w.plain, half + metre)
+      val lost = w.kind == wash ? sinks : 0   // (a wash is lost in a marsh it comes to, and in deep sand)
+      val through = (one - lost) * Math.min(clamp((room * 13 / 10 - (ground - bank)) * one * 4 / room, 0, one), clamp((w.reach - d) * one * 4 / Math.max(1, w.reach), 0, one)) / one
+      // (Over a pit, a crater or a gully it has gone down it, not across on a dam; nor out from the foot of a cliff it
+      // falls down: a slab.)
+      val dam = steep ? 2 * metre : 4 * metre + half / 2
+      val over = clamp((dam - (top - ground)) * one / (2 * metre), 0, one) * (one - lost) / one
+      if (through <= 0 or over <= 0) { continue }
+      var h = ground
+      if (d <= half) {
+        val into = d * one / Math.max(1, half)
+        if (w.kind == stream) {
+          h = top - w.deep * (one - into * into / one) / one
+          if (seen and over == one) {
+            val had = tops
+            if (had == null) { tops = [top, w.deep + metre * 3 / 10] } else if (had.size < 12) { had.addAll([top, w.deep + metre * 3 / 10]) }
+          }
+        } else if (w.kind == wash) {
+          // (Sand, a little lower in threads where the last flood ran: bare in a desert; where grass grows, half grown
+          // over.)
+          h = top
+          s.looks(lookSand, (!wet ? 70 : (s.biome >= 0 and grassy[s.biome] ? 55 : 190)) * (one - lost) / one)
+        } else {
+          h = top + (bank - top) * into / one
+        }
+      } else {
+        // Its bank, a strip of flat land by it, then its valley's sides up to the ground (steep where it is cut deep).
+        val e = Math.min(d - half - w.plain, root(middle) - half - w.plain * 2)
+        // (Off its water, no sign of its steps: they would be terraces across all its flat.)
+        val rise = ground - bank - (even != 0 ? (even - top) * Math.min(one, (d - half) * one / (3 * metre + half)) / one : 0)
+        val foot = ground - rise
+        if (rise < 0) {
+          // (Lower ground by it: a low bank it has laid down, not a dam.)
+          raised = Math.max(raised, ground + (foot - Math.max(0, d - half - metre) * 6 / 10 - ground) * over / one)
+          continue
+        }
+        if (e <= 0) {
+          h = foot
+        } else {
+          val wall = clamp(Math.abs(rise) * 5 / 2, half + metre, room)
+          // (A wash's banks are cut: a step up out of it.)
+          val t = e * one / wall
+          val up = w.kind == wash ? Math.min(one, smooth(t) + Math.min(one, e * one / (metre * 3 / 2)) * Math.min(one, metre * 2 * one / Math.max(1, rise)) / one) : (smooth(t) + t) / 2
+          h = e < wall ? foot + rise * up / one : ground
+        }
+      }
+      if (h > ground) { raised = Math.max(raised, ground + (h - ground) * over / one) }
+      if (h < ground) { h = ground - (ground - h) * through / one }
+      lowest = Math.min(lowest, h)
+      val green = 6 * half + 25 * metre
+      if (w.kind != swale and d < half + green) {
+        greener = Math.max(greener, (w.kind == stream ? one * 22 / 100 : one * 9 / 100) * (half + green - d) / (half + green))
+      }
+    }
+    s.height = lowest < ground ? lowest : Math.max(ground, raised)
+    if (tops != null) {
+      for (j in 0..<tops.size step 2) {
+        // (Not one left hanging where a deeper one's valley cut its bed away: it has run down into that.)
+        val top = tops[j]
+        if (top > s.height and top - s.height <= tops[j + 1] and (s.water == noWater or top > s.water)) { s.holds(top, riverWater) }
+      }
+    }
+    return wetter + greener
+  }
+
+  // How far into an arch's opening a place is (far under 0: into none).
+  fun hollow(p : Point) : int {
+    var hollow = int.minValue / 4
+    val r = distance(p.x, p.y, p.z)
+    val q = g.onSphere(p, r)
+    for (k in nets - 2..<nets) {
+      if (nets4[k].kinds.isEmpty()) { continue }
+      val near = aboutAt(k, q)
+      if (!near.arches) { continue }
+      val at = near.f.flat(q)
+      for (it in near.forms) {
+        if (it.form.shape == shapeArch and Math.abs(at.x - it.x) < it.form.r * 2 and Math.abs(at.y - it.y) < it.form.r * 2) {
+          hollow = Math.max(hollow, holeAt(it.form, q, r - R))
+        }
+      }
+    }
+    return hollow
+  }
+
+  // The landforms within `reach` of a place (`kind`: only that one, by its row).
+  fun landformsAbout(way : Point, reach : int, kind : int = -1) : List<Form> {
+    val out : List<Form> = []
+    val q = g.onSphere(way)
+    for ((k, net) in nets4.withIndex()) {
+      if (!net.kinds.any { kind < 0 or it.id == kind }) { continue }
+      val middle = net.cellAt(q)
+      val n = Math.min(reach / net.size * 13 / 10 + 2, 60)
+      for (dv in -n..n) {
+        for (du in -n..n) {
+          val form = placed(k, net.off(middle, du, dv))
+          if (form == null or (kind >= 0 and form.kind.id != kind)) { continue }
+          val o = form.f.o
+          if (distance(o.x - q.x, o.y - q.y, o.z - q.z) <= reach and !out.any { it.f.o == o }) { out.add(form) }
+        }
+      }
+    }
+    return out
+  }
+
+  // The falls of its streams within `reach` of a place, about: points down each, and half its width.
+  fun fallsAbout(way : Point, reach : int) : List<Falls> {
+    val out : List<Falls> = []
+    if (!wet) { return out }
+    val q = onto(way.x, way.y, way.z, R)
+    for (k in firstStreams..<nets) {
+      val cell = cellAt(k, q)
+      val at = cell.f.flat(q)
+      for (run in cell.runs) {
+        val w = cell.courses[run.way]
+        val drop = run.start.z0 - run.end.z1
+        if (w.kind != stream or Math.abs(run.x - at.x) > reach + run.r or Math.abs(run.y - at.y) > reach + run.r or drop < 2 * metre) { continue }
+        // (One in four down all of it; or anywhere in it as steep as three in five, and a metre high.)
+        val its = cell.pieces[run.first..<run.last]
+        if (drop * 4 <= length(run.dx, run.dy) and !its.any { it.z0 - it.z1 > metre and (it.z0 - it.z1) * 5 > length(it.x1 - it.x0, it.y1 - it.y0) * 3 }) { continue }
+        val down = its.map { cell.f.round(it.x0, it.y0, R) }
+        down.add(cell.f.round(run.end.x1, run.end.y1, R))
+        out.add(Falls(down, w.half))
+      }
+    }
+    return out
+  }
+}
+class Falls(val down : List<Point>, val half : int)
+
+// (Eight ways about a place: the cosines; a quarter turn back, the sines.)
+private val aboutX = [65536, 46341, 0, -46341, -65536, -46341, 0, 46341]
+// How far a sounding of a stream's ground is along it, and its water's top there.
+private class Sounding(val dot : int, val ground : int) { var top = 0 }
+private fun noiseAt(seed : int, p : Point, size : int) : int { return noise3(seed, p.x * noiseUnit / size, p.y * noiseUnit / size, p.z * noiseUnit / size) }

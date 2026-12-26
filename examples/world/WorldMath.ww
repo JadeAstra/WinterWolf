@@ -1,0 +1,465 @@
+// The whole-number arithmetic a world's ground is made of, after JadeGate's (core/src/world/ground.cpp, itself after
+// MK's noise.cpp and wide.hpp): the same number on every machine, so never floating point, whose sin and cos differ
+// between them. Places are in 1/256 m from a world's middle, fractions out of 65,536 (`one`), and what is read
+// finely out of 2^26 (`fineOne`).
+
+val metre = 256          // a metre, in a place's whole units
+val one = 65536          // a fraction's 1
+val fineOne = 1 << 26    // a fine fraction's 1
+val fineUp = fineOne / one
+val noiseScale = 1000000                  // noise is from -this to this
+val fineNoiseScale = noiseScale * 1024    // and noiseFine's from -this to this
+val noiseUnit = 65536    // a cell of a noise's lattice
+val mostOctaves = 8
+
+// A place from a world's middle, in 1/256 m.
+value Point(val x : int = 0, val y : int = 0, val z : int = 0)
+
+fun clamp(v : int, least : int, most : int) : int { return v < least ? least : (v > most ? most : v) }
+
+// Whole numbers of metres, and of fractions, from the tables' own (a power of two times them, which is exact).
+fun metres(m : float) : int { return roundOut(m * 256.0) }
+fun fraction(v : float) : int { return roundOut(v * 65536.0) }
+// The nearest whole number, halves away from 0 (C's llround).
+fun roundOut(v : float) : int {
+  val whole = v.toInt()
+  val rest = v - whole.toFloat()
+  return rest >= 0.5 ? whole + 1 : (rest <= -0.5 ? whole - 1 : whole)
+}
+
+// Divided downward, below 0 too, and what is left over.
+fun floorDiv(a : int, b : int) : int {
+  val q = a / b
+  return a % b != 0 and (a < 0) != (b < 0) ? q - 1 : q
+}
+fun floorMod(a : int, b : int) : int {
+  val r = a % b
+  return r != 0 and (r < 0) != (b < 0) ? r + b : r
+}
+
+// A number's bits stirred (splitmix64's last step): the same number in, the same out.
+fun mix(n : int) : int {
+  var x = n &+ 0x9e3779b97f4a7c15
+  x = (x ^ (x >>> 30)) &* 0xbf58476d1ce4e5b9
+  x = (x ^ (x >>> 27)) &* 0x94d049bb133111eb
+  return x ^ (x >>> 31)
+}
+
+// Numbers one after another from a seed (splitmix64).
+class Draws(var state : int) {
+  fun next() : int {
+    val x = mix(state)
+    state = state &+ 0x9e3779b97f4a7c15
+    return x
+  }
+  // 0 to one, not one itself.
+  fun share() : int { return next() >>> 48 }
+  // A way in space, `one` long, evenly over the sphere.
+  fun way() : Point {
+    while (true) {
+      val x = (next() >>> 47) - one
+      val y = (next() >>> 47) - one
+      val z = (next() >>> 47) - one
+      val square = x * x + y * y + z * z
+      if (square > one * one / 16 and square <= one * one) {
+        val n = root(square)
+        return Point(x * one / n, y * one / n, z * one / n)
+      }
+    }
+  }
+}
+
+// The whole square root, rounded down. The processor's root is only a guess, set right in whole numbers.
+fun root(n : int) : int {
+  var r = Math.sqrt(n.toFloat()).toInt()
+  if (r > 3037000499) { r = 3037000499 }
+  while (r * r > n) { r -= 1 }
+  while (r < 3037000499 and (r + 1) * (r + 1) <= n) { r += 1 }
+  return r
+}
+fun length(x : int, y : int) : int { return root(x * x + y * y) }
+
+// v * k / 2^shift (shift 16 to 32, v under 2^46), cut toward 0, by way of the wider product.
+fun mulShift(v : int, k : int, shift : int) : int {
+  val m = v < 0 ? -v : v
+  val low = m * ((k >>> 16) & 65535) + ((m * (k & 65535)) >>> 16)
+  val p = ((m * (k >>> 32)) << (32 - shift)) + (low >> (shift - 16))
+  return v < 0 ? -p : p
+}
+
+// How far a place is from the middle.
+fun distance(x : int, y : int, z : int) : int {
+  val a = Math.max(Math.abs(x), Math.max(Math.abs(y), Math.abs(z)))
+  return a < 1700000000 ? root(x * x + y * y + z * z) : farDistance(x, y, z)
+}
+// The same where the squares are past 64 bits (a place over 6,600 km out): in two halves of 64, digit by digit.
+private fun farDistance(x : int, y : int, z : int) : int {
+  var low = 0
+  var high = 0
+  for (v in [x, y, z]) {
+    val m = Math.abs(v)
+    val a = m & 0xffffffff
+    val b = m >>> 32
+    val square = a &* a
+    val middle = 2 * a * b
+    val part = square &+ (middle << 32)
+    high += b * b + (middle >>> 32) + (part.compareUnsigned(square) < 0 ? 1 : 0)
+    val sum = low &+ part
+    if (sum.compareUnsigned(low) < 0) { high += 1 }
+    low = sum
+  }
+  var r = 0
+  var bit = 1 << 40
+  while (bit > 0) {
+    val t = r + bit
+    // (t * t, in the same two halves.)
+    val a = t & 0xffffffff
+    val b = t >>> 32
+    val square = a &* a
+    val middle = 2 * a * b
+    val part = square &+ (middle << 32)
+    val top = b * b + (middle >>> 32) + (part.compareUnsigned(square) < 0 ? 1 : 0)
+    if (top < high or (top == high and part.compareUnsigned(low) <= 0)) { r = t }
+    bit = bit >> 1
+  }
+  return r
+}
+
+// ── Fixed tables: a sine over a quarter turn, and a latitude from its sine (a share of a right angle), 64 steps each.
+private val sines = [0, 1608, 3216, 4821, 6424, 8022, 9616, 11204, 12785, 14359, 15924, 17479, 19024, 20557, 22078, 23586,
+  25080, 26558, 28020, 29466, 30893, 32303, 33692, 35062, 36410, 37736, 39040, 40320, 41576, 42806, 44011, 45190,
+  46341, 47464, 48559, 49624, 50660, 51665, 52639, 53581, 54491, 55368, 56212, 57022, 57798, 58538, 59244, 59914,
+  60547, 61145, 61705, 62228, 62714, 63162, 63572, 63944, 64277, 64571, 64827, 65043, 65220, 65358, 65457, 65516, 65536]
+val latitudes = [0, 652, 1304, 1956, 2609, 3263, 3917, 4572, 5229, 5887, 6546, 7207, 7869, 8534, 9201, 9870, 10542,
+  11217, 11895, 12576, 13260, 13948, 14640, 15337, 16038, 16743, 17454, 18170, 18892, 19620, 20355, 21096, 21845,
+  22602, 23367, 24141, 24925, 25718, 26523, 27339, 28168, 29009, 29866, 30738, 31627, 32534, 33461, 34410, 35382,
+  36382, 37410, 38472, 39570, 40710, 41898, 43142, 44452, 45840, 47326, 48935, 50707, 52711, 55078, 58151, 65536]
+
+// The sine of a share of a turn, both out of `one`.
+fun sine(turn : int) : int {
+  val t = turn & 65535
+  val quarter = t >> 14
+  val along = (t & 16383) * 4
+  val x = quarter == 1 or quarter == 3 ? 65536 - along : along
+  val i = x >> 10
+  val v = i >= 64 ? 65536 : sines[i] + (sines[i + 1] - sines[i]) * (x & 1023) / 1024
+  return quarter >= 2 ? -v : v
+}
+// One of the tables read finely, x and the answer out of fineOne.
+private fun readFine(table : List<int>, at : int) : int {
+  val x = clamp(at, 0, fineOne)
+  val i = x >> 20
+  if (i >= 64) { return table[64] * 1024 }
+  return table[i] * 1024 + (table[i + 1] - table[i]) * (x & ((1 << 20) - 1)) / 1024
+}
+// A latitude (out of one of a right angle) from its sine, both out of one.
+fun latitude(sine : int) : int {
+  val x = clamp(sine, 0, 65536)
+  val i = x >> 10
+  return i >= 64 ? latitudes[64] : latitudes[i] + (latitudes[i + 1] - latitudes[i]) * (x & 1023) / 1024
+}
+fun latitudeFine(sine : int) : int { return readFine(latitudes, sine) }
+// The sine of a share of a turn, both out of fineOne.
+fun sineFine(turn : int) : int {
+  val t = turn & (fineOne - 1)
+  val quarter = t >> 24
+  val along = (t & ((1 << 24) - 1)) * 4
+  val v = readFine(sines, quarter == 1 or quarter == 3 ? fineOne - along : along)
+  return quarter >= 2 ? -v : v
+}
+
+// The angle of (x, y) from the x axis, by turning it through smaller and smaller known angles till y is 0: 2^32 a
+// turn, -2^31 to 2^31.
+private val atans = [536870912, 316933406, 167458907, 85004756, 42667331, 21354465, 10679838, 5340245, 2670163, 1335087, 667544,
+  333772, 166886, 83443, 41722, 20861, 10430, 5215, 2608, 1304, 652, 326, 163, 81, 41, 20, 10, 5, 3, 1, 1]
+fun angleOf(aside : int, along : int) : int {
+  var x = along
+  var y = aside
+  if (x == 0 and y == 0) { return 0 }
+  while (Math.abs(x) > (1 << 40) or Math.abs(y) > (1 << 40)) {
+    x /= 2
+    y /= 2
+  }
+  while (Math.abs(x) < (1 << 30) and Math.abs(y) < (1 << 30)) {
+    x *= 2
+    y *= 2
+  }
+  var angle = 0
+  if (x < 0) {
+    x = -x
+    y = -y
+    angle = 1 << 31
+  }
+  for (i in 0..<31) {
+    val dx = x / (1 << i)
+    val dy = y / (1 << i)
+    if (y > 0) {
+      x += dy
+      y -= dx
+      angle += atans[i]
+    } else {
+      x -= dy
+      y += dx
+      angle -= atans[i]
+    }
+  }
+  return angle > (1 << 31) ? angle - (1 << 32) : angle
+}
+
+// ── Noise: numbers on a lattice's corners, eased between them ───────
+// A corner's own number (mulberry32, its second, for neighbouring seeds open too alike).
+private fun corner(seed : int, x : int, y : int, z : int) : int {
+  val start = seed ^ (x &* 0x9E3779B9) ^ (y &* 0x85EBCA6B) ^ (z &* 0xC2B2AE35)
+  val state = (start &+ 0xDA56F3EA) & 0xffffffff
+  var t = ((state ^ (state >> 15)) &* (1 | state)) & 0xffffffff
+  t = ((t &+ ((t ^ (t >> 7)) &* (61 | t))) & 0xffffffff) ^ t
+  return (((t ^ (t >> 14)) * 2000001) >> 32) - 1000000
+}
+fun smoothstep(t : int) : int {
+  val t2 = (t * t) >> 16
+  return 3 * t2 - 2 * ((t2 * t) >> 16)
+}
+fun noise3(seed : int, x : int, y : int, z : int) : int {
+  val cx = x >> 16
+  val cy = y >> 16
+  val cz = z >> 16
+  val fx = smoothstep(x & 65535)
+  val fy = smoothstep(y & 65535)
+  val fz = smoothstep(z & 65535)
+  val a = corner(seed, cx, cy, cz)
+  val b = corner(seed, cx, cy + 1, cz)
+  val c = corner(seed, cx, cy, cz + 1)
+  val d = corner(seed, cx, cy + 1, cz + 1)
+  val ab = a + (corner(seed, cx + 1, cy, cz) - a) * fx / 65536
+  val bb = b + (corner(seed, cx + 1, cy + 1, cz) - b) * fx / 65536
+  val cb = c + (corner(seed, cx + 1, cy, cz + 1) - c) * fx / 65536
+  val db = d + (corner(seed, cx + 1, cy + 1, cz + 1) - d) * fx / 65536
+  val near = ab + (bb - ab) * fy / 65536
+  val far = cb + (db - cb) * fy / 65536
+  return near + (far - near) * fz / 65536
+}
+// Octaves of it, each twice as fine and half as strong, and of a seed of its own (or they would line up).
+fun octaves3(seed : int, x : int, y : int, z : int, octaves : int) : int {
+  val count = clamp(octaves, 1, mostOctaves)
+  var total = 0
+  var strength = noiseScale
+  var strengths = 0
+  var often = 1
+  for (i in 0..<count) {
+    total += noise3((seed + often * 7919) & 0xffffffff, x * often, y * often, z * often) * strength / noiseScale
+    strengths += strength
+    strength /= 2
+    often *= 2
+  }
+  return total * noiseScale / strengths
+}
+// A smooth step, 0 to one as t goes 0 to one.
+fun smooth(t : int) : int {
+  val c = clamp(t, 0, one)
+  return c * c / one * (3 * one - 2 * c) / one
+}
+
+// The same noise read finely: places in 2^-30 of a cell, and answers 1024 times as fine. For big slow fields whose
+// every metre shows: a plate's edge, warped by one a thousand kilometres across, would else move in steps.
+private val fineCell = 1 << 30
+private fun easeFine(t : int) : int {
+  val t2 = (t * t) >> 30
+  return 3 * t2 - 2 * ((t2 * t) >> 30)
+}
+private fun noise3Fine(seed : int, x : int, y : int, z : int) : int {
+  val cx = x >> 30
+  val cy = y >> 30
+  val cz = z >> 30
+  val fx = easeFine(x & (fineCell - 1))
+  val fy = easeFine(y & (fineCell - 1))
+  val fz = easeFine(z & (fineCell - 1))
+  val a = 1024 * corner(seed, cx, cy, cz)
+  val b = 1024 * corner(seed, cx, cy + 1, cz)
+  val c = 1024 * corner(seed, cx, cy, cz + 1)
+  val d = 1024 * corner(seed, cx, cy + 1, cz + 1)
+  val ab = a + (1024 * corner(seed, cx + 1, cy, cz) - a) * fx / fineCell
+  val bb = b + (1024 * corner(seed, cx + 1, cy + 1, cz) - b) * fx / fineCell
+  val cb = c + (1024 * corner(seed, cx + 1, cy, cz + 1) - c) * fx / fineCell
+  val db = d + (1024 * corner(seed, cx + 1, cy + 1, cz + 1) - d) * fx / fineCell
+  val near = ab + (bb - ab) * fy / fineCell
+  val far = cb + (db - cb) * fy / fineCell
+  return near + (far - near) * fz / fineCell
+}
+fun octaves3Fine(seed : int, x : int, y : int, z : int, octaves : int) : int {
+  val count = clamp(octaves, 1, mostOctaves)
+  var total = 0
+  var strength = noiseScale
+  var strengths = 0
+  var often = 1
+  for (i in 0..<count) {
+    total += noise3Fine((seed + often * 7919) & 0xffffffff, x * often, y * often, z * often) * strength / noiseScale
+    strengths += strength
+    strength /= 2
+    often *= 2
+  }
+  return total * noiseScale / strengths
+}
+
+// One noise field: its seed, how wide its biggest cells are (1/256 m), and how many octaves of it.
+class Field(val seed : int, across : int, val octaves : int) {
+  val scale = (noiseUnit << 32) / Math.max(across, 1)   // a place to the lattice, times 2^32
+  // At a place: -noiseScale to noiseScale; and finely, -fineNoiseScale to fineNoiseScale.
+  fun at(p : Point) : int {
+    return octaves3(seed, mulShift(p.x, scale, 32), mulShift(p.y, scale, 32), mulShift(p.z, scale, 32), octaves)
+  }
+  fun fineAt(p : Point) : int {
+    return octaves3Fine(seed, mulShift(p.x, scale, 18), mulShift(p.y, scale, 18), mulShift(p.z, scale, 18), octaves)
+  }
+  // The same as fractions, out of one and of fineOne.
+  fun share(p : Point) : int { return at(p) * one / noiseScale }
+  fun fineShare(p : Point) : int { return fineAt(p) * fineOne / fineNoiseScale }
+}
+
+// Noise of slopes (Perlin's): 0 at every corner of its lattice, a way to climb set at each, about one at most either
+// side. Folded where it is 0 it makes crests that branch and join; noise3's would go around in boxes.
+private fun cornerHash(seed : int, x : int, y : int, z : int) : int {
+  var h = (seed ^ (x &* 0x8da6b343) ^ (y &* 0xd8163841) ^ (z &* 0xcb1ab31f)) & 0xffffffff
+  h = ((h ^ (h >> 13)) &* 0x5bd1e995) & 0xffffffff
+  h = ((h ^ (h >> 15)) &* 0x2c1b3c6d) & 0xffffffff
+  return h ^ (h >> 14)
+}
+// A corner's part, from its climb (one of the twelve ways to a cube's edges' middles) and the way from it.
+private fun climb(hash : int, dx : int, dy : int, dz : int) : int {
+  val way = ((hash & 0xffff) * 12) >> 16
+  val u = way < 8 ? dx : dy
+  val v = way < 4 ? dy : dz
+  return ((way & 1) != 0 ? -u : u) + ((way & 2) != 0 ? -v : v)
+}
+fun gradient3(seed : int, x : int, y : int, z : int) : int {
+  val xi = x >> 16
+  val yi = y >> 16
+  val zi = z >> 16
+  val fx = x & 65535
+  val fy = y & 65535
+  val fz = z & 65535
+  val sx = smooth(fx)
+  val sy = smooth(fy)
+  val sz = smooth(fz)
+  val s = seed & 0xffffffff
+  val a = climb(cornerHash(s, xi, yi, zi), fx, fy, fz)
+  val b = climb(cornerHash(s, xi, yi + 1, zi), fx, fy - noiseUnit, fz)
+  val c = climb(cornerHash(s, xi, yi, zi + 1), fx, fy, fz - noiseUnit)
+  val d = climb(cornerHash(s, xi, yi + 1, zi + 1), fx, fy - noiseUnit, fz - noiseUnit)
+  val gx = fx - noiseUnit
+  val ab = a + (climb(cornerHash(s, xi + 1, yi, zi), gx, fy, fz) - a) * sx / one
+  val bb = b + (climb(cornerHash(s, xi + 1, yi + 1, zi), gx, fy - noiseUnit, fz) - b) * sx / one
+  val cb = c + (climb(cornerHash(s, xi + 1, yi, zi + 1), gx, fy, fz - noiseUnit) - c) * sx / one
+  val db = d + (climb(cornerHash(s, xi + 1, yi + 1, zi + 1), gx, fy - noiseUnit, fz - noiseUnit) - d) * sx / one
+  val near = ab + (bb - ab) * sy / one
+  val far = cb + (db - cb) * sy / one
+  return near + (far - near) * sz / one
+}
+// The same noise about a place `size` a cell (1/256 m).
+fun gradientAt(seed : int, p : Point, size : int) : int {
+  return gradient3(seed, p.x * noiseUnit / size, p.y * noiseUnit / size, p.z * noiseUnit / size)
+}
+
+// A rock wall's rise (out of one), `f` of the way in from its foot to its brink: cliffs with ledges between, never at
+// one height all along (`bend`: noise at the place, out of one either side of 0).
+fun ledges(rise : int, bend : int, steps : int) : int {
+  val f = clamp(rise, 0, one)
+  if (f == 0 or f == one) { return f }
+  // (None of its bend at its foot and its brink: it begins and ends whole.)
+  val at = clamp(f * steps + bend * steps / 3 * (4 * f * (one - f) / one) / one, 0, one * steps - 1)
+  val k = at / one
+  val part = at - k * one
+  val flat = one * 28 / 100   // (a ledge, sloping a little; then its cliff)
+  val rises = one * 8 / 100
+  val up = part < flat ? part * rises / flat : rises + (one - rises) * (part - flat) / (one - flat)
+  return (k * one + up) / steps
+}
+// How far a joint (an upright crack weathered back) cuts into a wall: noise at the place in, 0 to one out.
+fun joint(noise : int) : int { return Math.max(0, one - Math.abs(noise) * 5) }
+
+// A place the way of (x, y, z), on the sphere of radius R.
+fun onto(x : int, y : int, z : int, R : int) : Point {
+  val far = distance(x, y, z)
+  if (far == 0) { return Point(R, 0, 0) }
+  val k = (R << 24) / far
+  return Point(mulShift(x, k, 24), mulShift(y, k, 24), mulShift(z, k, 24))
+}
+// Its nearest place, of metres.
+fun pointOf(x : float, y : float, z : float) : Point { return Point(metres(x), metres(y), metres(z)) }
+
+// The noise of slopes with which way it climbs (one a lattice cell), and stripes run down a slope.
+value Sloped(val v : int, val x : int, val y : int, val z : int)
+fun slopes3(seed : int, x : int, y : int, z : int) : Sloped {
+  val xi = x >> 16
+  val yi = y >> 16
+  val zi = z >> 16
+  val fx = x & 65535
+  val fy = y & 65535
+  val fz = z & 65535
+  val wx = smooth(fx)
+  val wy = smooth(fy)
+  val wz = smooth(fz)
+  // (Each axis's smooth step above, and how fast it climbs.)
+  val cx = 6 * fx * (one - fx) / one
+  val cy = 6 * fy * (one - fy) / one
+  val cz = 6 * fz * (one - fz) / one
+  var v = 0
+  var gx = 0
+  var gy = 0
+  var gz = 0
+  for (c in 0..<8) {
+    val ox = c & 1
+    val oy = (c >> 1) & 1
+    val oz = c >> 2
+    val way = ((cornerHash(seed, xi + ox, yi + oy, zi + oz) & 0xffff) * 12) >> 16
+    val dx = fx - ox * noiseUnit
+    val dy = fy - oy * noiseUnit
+    val dz = fz - oz * noiseUnit
+    val su = (way & 1) != 0 ? -1 : 1
+    val sv = (way & 2) != 0 ? -1 : 1
+    val d = su * (way < 8 ? dx : dy) + sv * (way < 4 ? dy : dz)
+    val sx = ox != 0 ? wx : one - wx
+    val sy = oy != 0 ? wy : one - wy
+    val sz = oz != 0 ? wz : one - wz
+    val yz = sy * sz / one
+    val xz = sx * sz / one
+    val xy = sx * sy / one
+    val all = sx * yz / one
+    v += all * d / one
+    gx += (ox != 0 ? cx : -cx) * yz / one * d / one
+    gy += (oy != 0 ? cy : -cy) * xz / one * d / one
+    gz += (oz != 0 ? cz : -cz) * xy / one * d / one
+    if (way < 8) { gx += su * all } else { gy += su * all }
+    if (way < 4) { gy += sv * all } else { gz += sv * all }
+  }
+  return Sloped(v, gx, gy, gz)
+}
+
+// Stripes across a way (`one` long): each corner's own, blended; the cosine and the sine of where between two crests
+// the place is.
+value Stripe(val cosine : int, val sine : int)
+fun stripes(seed : int, x : int, y : int, z : int, sideX : int, sideY : int, sideZ : int) : Stripe {
+  val xi = x >> 16
+  val yi = y >> 16
+  val zi = z >> 16
+  val dx = x & 65535
+  val dy = y & 65535
+  val dz = z & 65535
+  val wx = smooth(dx)
+  val wy = smooth(dy)
+  val wz = smooth(dz)
+  var co = 0
+  var si = 0
+  for (c in 0..<8) {
+    val ox = c & 1
+    val oy = (c >> 1) & 1
+    val oz = c >> 2
+    val much = (ox != 0 ? wx : one - wx) * (oy != 0 ? wy : one - wy) / one * (oz != 0 ? wz : one - wz) / one
+    if (much == 0) { continue }
+    val along = ((dx - ox * noiseUnit) * sideX + (dy - oy * noiseUnit) * sideY + (dz - oz * noiseUnit) * sideZ) / one
+    val turn = along * 13 / 10 + (cornerHash(seed, xi + ox, yi + oy, zi + oz) & 0xffff)
+    co += sine(turn + 16384) * much / one
+    si += sine(turn) * much / one
+  }
+  val whole = Math.max(one / 12, length(co, si))
+  return Stripe(co * one / whole, si * one / whole)
+}

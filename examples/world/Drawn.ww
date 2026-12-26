@@ -1,0 +1,789 @@
+// A world's ground as it is drawn (JadeGate's mesher's field): its surface asked on a grid on each of the cube's six
+// faces, points about a cell of the level apart, and read between them. Working out a surface is most of what the ground
+// costs, and a grid's points are the same whoever asks, so what is drawn side by side meets. And what a place on it
+// looks like: its colour, what it is made of, its grass, its winter.
+//
+// This is a picture of the ground, which itself is whole numbers: places here are metres from the world's middle, in
+// floats, the pole along z.
+import WorldMath.*
+import CubeSphere.*
+import Tables.*
+import GroundBase.*
+import Ground.*
+import Caves.*
+import Things.*
+import Colours.*
+
+value Place(val x : float, val y : float, val z : float) {
+  op +(o : Place) : Place { return Place(x + o.x, y + o.y, z + o.z) }
+  op -(o : Place) : Place { return Place(x - o.x, y - o.y, z - o.z) }
+  op *(k : float) : Place { return Place(x * k, y * k, z * k) }
+  fun dot(o : Place) : float { return x * o.x + y * o.y + z * o.z }
+  fun cross(o : Place) : Place { return Place(y * o.z - z * o.y, z * o.x - x * o.z, x * o.y - y * o.x) }
+  fun far() : float { return Math.sqrt(x * x + y * y + z * z) }
+  fun unit() : Place {
+    val l = far()
+    return l < 1e-12 ? Place(0.0, 0.0, 1.0) : Place(x / l, y / l, z / l)
+  }
+  fun point() : Point { return pointOf(x, y, z) }
+}
+// Two ways along the ground at a place whose way up is `up`.
+fun eastOf(up : Place) : Place { return up.cross(Math.abs(up.z) > 0.9 ? Place(1.0, 0.0, 0.0) : Place(0.0, 0.0, 1.0)).unit() }
+
+private value Closed(val low : Place, val high : Place)
+private val nowhere = -1.0e30
+private val blockBits = 3
+private val blockSide = 1 << blockBits
+private val blocksMost = 300      // (kept of each level, and as many of those before: a block is about 20 KB)
+
+// The surface at a point of a level's grid.
+class Node {
+  var height : float32 = 0.0       // metres over the radius
+  var pit : float32 = 0.0          // how much of that is its small craters'
+  var heat : float32 = 0.0         // 0 to 1
+  var water : float32 = 0.0        // a river's or lake's top over the radius
+  var biome = -1
+  var wet = false
+  var lava = false
+  var look = lookNone
+  var lookShare : float32 = 0.0
+  var flood : float32 = 0.0        // old lava: how deep it is under it (under 0: over it), and which flow
+  var flow : float32 = 0.5
+  var bed = -1                     // what it would be without (under 0: no lava on this ground), the next nearest, and how much of that
+  var bed2 = -1
+  var bed2Share : float32 = 0.0
+  var also = -1                    // the biome its patches too small to draw are, and how much of it
+  var alsoShare : float32 = 0.0
+  var grass : float32 = 0.0        // metres tall
+  var cover : float32 = 0.0
+  var grassDry : float32 = 0.0
+  var glow : float32 = 0.0
+  var shine : float32 = 0.0
+  // Its things from far off, the small and the big: their colour and, as its fourth part, how much they cover; and how
+  // much of that is bare in the cold.
+  var small = Float4.zero
+  var big = Float4.zero
+  var smallBare : float32 = 0.0
+  var bigBare : float32 = 0.0
+  var hard : float32 = 0.0         // how much of it is a rock island's own rock, its sides too (under 0: sand or ice, no rock showing through)
+  var sand : float32 = 0.0         // how much of a sand sea it is in
+  var swing : float32 = 0.0        // its seasons' swing, how wet its climate, how much of its year is dry
+  var damp : float32 = 0.0
+  var dry : float32 = 0.0
+}
+
+// Each biome's colours and soils, worked out once for a ground.
+class GroundPaints(val of : Things) {
+  val g = of.g
+  private val biomes = g.tables.biomes
+  val colors = biomes.map { colorOf(it.color) }
+  // The earth under its grass (where nothing grows there is none: its own colour), and its grass's own colour.
+  val earths = biomes.map { it.earth != "" ? colorOf(it.earth) : (it.grass == "" ? colorOf(it.color) : Float4.of(0.31, 0.23, 0.15, 0)) }
+  val grasses = biomes.map { colorOf(it.grassColor == "" ? it.color : it.grassColor) }
+  val swampy = biomes.map { it.map == "swamp" }
+  val litters = biomes.map { it.litter.coerceIn(0.0, 1.0) }
+  // Its soil: rock, sand, dust, or none of them.
+  val soils = biomes.map { it.soil == "rock" ? Float4.of(1, 0, 0, 0) : (it.soil == "sand" ? Float4.of(0, 1, 0, 0) : (it.soil == "dust" ? Float4.of(0, 0, 1, 0) : Float4.zero)) }
+  val hasRock = g.kind.rockColor != ""
+  val rock = hasRock ? colorOf(g.kind.rockColor) : Float4.zero
+  val hasShore = g.kind.shoreColor != "" and g.seaRadius > 0
+  val shore = hasShore ? colorOf(g.kind.shoreColor) : Float4.zero
+  val snow = snowColorOf(g.tables, g.recipe)
+  val sea = g.kind.sea == "none" ? Float4.zero : colorOf(g.kind.seaColor)
+}
+
+// How a vertex's close look is laid out (`Drawn.soil`): how much of it is rock (under 0: lava), sand (or, of water, under
+// 0 the sea's, over it how much a swamp's), dust (under 0: water, past -1 how shallow), grass and gravel (under 0: how far
+// under water it is, metres); its earth's colour (three) and how much of it is earth; its winter: how far its year's
+// average heat is over where the season's snow lies, half its heat's swing (less than 0 in the south), how much of its
+// year is dry (under 0: water); its fallen leaves; its small things from far off and its big ones (how much they cover,
+// their colour, how much is bare in the cold: five each); how far it is over water by it.
+val soilParts = 24
+val soilRock = 0
+val soilSand = 1
+val soilDust = 2
+val soilGrass = 3
+val soilGravel = 4
+val soilEarth = 5
+val soilEarthShare = 8
+val soilWinter = 9
+val soilSwing = 10
+val soilDry = 11
+val soilLitter = 12
+val soilSmall = 13
+val soilBig = 18
+val soilOverWater = 23
+val farOverWater = 2.0
+
+// How fast light fades in water (a metre: red, green, blue): a clear sea's (red gone in some 5 m, blue seen by for 40), a
+// lake's or a river's; and more, by how much of a swamp's it is.
+private val seaFades = Float4.of(0.20, 0.06, 0.042, 0)
+private val lakeFades = Float4.of(0.55, 0.28, 0.36, 0)
+private val swampFades = Float4.of(2.2, 2.9, 4.2, 0)
+private val straw = Float4.of(0.74, 0.66, 0.42, 0)
+private val silt = Float4.of(0.40, 0.35, 0.27, 0)
+private val tea = Float4.of(0.22, 0.18, 0.10, 0)
+private val mud = Float4.of(0.42, 0.34, 0.20, 0)
+
+private fun kept(v : float) : float { return v.coerceIn(0.0, 1.0) }
+private fun byte(v : float) : float { return Math.floor(kept(v) * 255.0 + 0.5) / 255.0 }
+// The picture's own noise: of the place, not the ground's.
+private fun noiseOf(seed : int, p : Place, across : float, octaves : int) : float {
+  fun at(v : float) : int { return Math.floor(v / across * 65536.0).toInt() }
+  return octaves3(seed, at(p.x), at(p.y), at(p.z), octaves).toFloat() / 1000000.0
+}
+fun wobbleAt(p : Place) : float { return noiseOf(0x30bb, p, 600.0, 4) }
+
+// The ground as drawn at one level (cells of 2^level metres). Not for two threads at once.
+class Drawn(val look : GroundPaints, val level : int) {
+  val g = look.g
+  val of = look.of
+  val cell = (1 << level).toFloat()
+  val radius = g.R / 256.0
+  val sea = g.seaRadius / 256.0
+  private val caveDepth = g.caveShare > 0 ? g.deepestCave / 256.0 + 64.0 : 0.0
+  // How many cells a face is across.
+  val across = Math.max(2, Math.ceil(2.0 * radius / cell).toInt())
+  // Caves only at cells of 2 m or less (they are 3 to 6 m across).
+  val caves = level <= 1 and caveDepth > 0.0
+  // Its water left out (but lava): the ground down to its bed, for where the water is a sheet of its own.
+  var clear = false
+  private val moltenSea = g.kind.sea == "lava"
+  private val freezes = g.kind.sea == "water" or g.kind.sea == "none"
+  private val snowLine = Math.max(0.0, g.kind.snowLine) * g.heightScale / 65536.0
+  private val strata = kept(g.kind.strata)
+  private val airless = g.kind.airThickness <= 0.0
+  private val lavaBiome = g.lavaAt >= 0 ? g.biomes[g.lavaAt].id : -1
+
+  // ── The grid's points ──────────────────────────────────────────────
+  private var known : Map<int, List<Node>> = {:}
+  private var before : Map<int, List<Node>> = {:}
+  // (The blocks last asked for, by where they are: those side by side never share a place here.)
+  private val nearKeys = List(256) { -1 }
+  private val near : List<List<Node>> = List(256) { [] }
+
+  fun node(face : int, i : int, j : int) : Node {
+    val bi = i >> blockBits
+    val bj = j >> blockBits
+    val key = (face << 48) | (bi << 24) | bj
+    val at = ((bj & 15) << 4) | (bi & 15)
+    if (nearKeys[at] != key) {
+      near[at] = block(key, face, bi, bj)
+      nearKeys[at] = key
+    }
+    return near[at][((j & (blockSide - 1)) << blockBits) | (i & (blockSide - 1))]
+  }
+  private fun block(key : int, face : int, bi : int, bj : int) : List<Node> {
+    val had = known[key]
+    if (had != null) { return had }
+    val older = before[key]
+    if (older != null) {
+      keep(key, older)
+      return older
+    }
+    val made = List(blockSide * blockSide) { Node() }
+    for (j in 0..<blockSide) {
+      for (i in 0..<blockSide) {
+        val gi = bi * blockSide + i
+        val gj = bj * blockSide + j
+        if (gi <= across and gj <= across) { workOut(made[j * blockSide + i], face, gi, gj) }
+      }
+    }
+    keep(key, made)
+    return made
+  }
+
+  private fun keep(key : int, block : List<Node>) {
+    if (known.size >= blocksMost) {
+      before = known
+      known = {:}
+    }
+    known[key] = block
+  }
+
+  private fun workOut(n : Node, face : int, i : int, j : int) {
+    val main = (face & 1) != 0 ? -1.0 : 1.0
+    val u = -1.0 + 2.0 * i / across
+    val v = -1.0 + 2.0 * j / across
+    val axis = face / 2
+    val d = axis == 0 ? Place(main, u, v) : (axis == 1 ? Place(v, main, u) : Place(u, v, main))
+    val l = d.far()
+    val at = Place(d.x / l * radius, d.y / l * radius, d.z / l * radius).point()
+    val s = g.surface(at, metres(cell))
+    // (Small craters: too small for cells this big, painted instead.)
+    if (cell >= 4.0) {
+      s.height -= s.pit
+      s.pit = 0
+    }
+    n.pit = s.pit / 256.0
+    n.height = s.height / 256.0
+    n.heat = s.climate.heat / 65536.0
+    n.biome = s.biome
+    n.flood = s.flood == noFlood ? 0.0 : (s.flood / 256.0).coerceIn(-4000.0, 4000.0)
+    n.bed = s.flood == noFlood ? -1 : s.bed
+    n.flow = s.flow / 255.0
+    n.bed2 = s.bed2
+    n.bed2Share = s.bed2Share / 255.0
+    n.also = s.also
+    n.alsoShare = s.also >= 0 ? s.alsoShare / 255.0 : 0.0
+    n.wet = s.water != noWater
+    n.water = n.wet ? s.water / 256.0 : n.height - 500.0
+    n.lava = n.wet and (s.waters == lavaWater or moltenSea)
+    n.look = s.look
+    n.lookShare = s.lookShare / 255.0
+    n.sand = s.sand / 255.0
+    n.hard = s.look == lookRock ? n.lookShare : -Math.max(n.sand, s.look == lookIce ? n.lookShare : 0.0)
+    val blades = of.grass(at, s)
+    n.grass = blades.height / 256.0
+    n.cover = blades.cover / 255.0
+    n.grassDry = blades.dry / 255.0
+    n.glow = blades.glow / 255.0
+    n.shine = blades.shine / 255.0
+    val wide = roundOut(2.0 * radius / across * 256.0)
+    val far = of.growth(at, s, wide)
+    val biome = s.biome
+    if (n.alsoShare > 0.0) {
+      s.biome = s.also
+      val there = of.growth(at, s, wide)
+      s.biome = biome
+      blend(far.small, there.small, n.alsoShare)
+      blend(far.big, there.big, n.alsoShare)
+    }
+    val rock = rockOf(biome >= 0 ? look.colors[biome] : grey, look.rock, look.hasRock)
+    n.small = farColor(far.small, rock)
+    n.big = farColor(far.big, rock)
+    n.smallBare = byte(far.small.bare * (1.0 - far.small.stone))
+    n.bigBare = byte(far.big.bare * (1.0 - far.big.stone))
+    n.swing = s.climate.swing / 65536.0
+    n.damp = s.climate.wet / 65536.0
+    n.dry = of.year(s).dry / 65536.0
+  }
+  private fun blend(a : Cover, b : Cover, share : float) {
+    val (ka, kb) = Pair(a.cover * (1.0 - share), b.cover * share)
+    val all = ka + kb
+    if (all > 0.0) {
+      a.stone = (a.stone * ka + b.stone * kb) / all
+      a.bare = (a.bare * ka + b.bare * kb) / all
+      a.red = (a.red * ka + b.red * kb) / all
+      a.green = (a.green * ka + b.green * kb) / all
+      a.blue = (a.blue * ka + b.blue * kb) / all
+    }
+    a.cover = all
+  }
+  private fun farColor(c : Cover, rock : Float4) : Float4 {
+    val k = 1.0 - c.stone
+    return Float4(byte(k * c.red + c.stone * rock.x), byte(k * c.green + c.stone * rock.y), byte(k * c.blue + c.stone * rock.z), byte(c.cover))
+  }
+
+  // ── The four points about a place ──────────────────────────────────
+  private var a = Node()
+  private var b = Node()
+  private var c = Node()
+  private var d = Node()
+  private var s = 0.0        // how far it is from a to b, and from a to c
+  private var t = 0.0
+  private var ka = 1.0       // and how much of each it is
+  private var kb = 0.0
+  private var kc = 0.0
+  private var kd = 0.0
+  private var face = 0
+  private var gridI = 0.0
+  private var gridJ = 0.0
+  private var foundX = 0.0
+  private var foundY = 0.0
+  private var foundZ = 0.0
+  private var middle = true
+
+  // (False: the world's very middle.)
+  private fun find(p : Place) : bool {
+    if (p.x == foundX and p.y == foundY and p.z == foundZ) { return !middle }
+    foundX = p.x
+    foundY = p.y
+    foundZ = p.z
+    val (x, y, z) = Triple(Math.abs(p.x), Math.abs(p.y), Math.abs(p.z))
+    var u = 0.0
+    var v = 0.0
+    if (z > x and z > y) {
+      face = p.z < 0.0 ? 5 : 4
+      u = p.x / z
+      v = p.y / z
+    } else if (y > x) {
+      face = p.y < 0.0 ? 3 : 2
+      u = p.z / y
+      v = p.x / y
+    } else {
+      middle = x <= 0.0
+      if (middle) { return false }
+      face = p.x < 0.0 ? 1 : 0
+      u = p.y / x
+      v = p.z / x
+    }
+    middle = false
+    gridI = (u + 1.0) * 0.5 * across
+    gridJ = (v + 1.0) * 0.5 * across
+    val i = clamp(Math.floor(gridI).toInt(), 0, across - 1)
+    val j = clamp(Math.floor(gridJ).toInt(), 0, across - 1)
+    s = kept(gridI - i)
+    t = kept(gridJ - j)
+    a = node(face, i, j)
+    b = node(face, i + 1, j)
+    c = node(face, i, j + 1)
+    d = node(face, i + 1, j + 1)
+    ka = (1.0 - s) * (1.0 - t)
+    kb = s * (1.0 - t)
+    kc = (1.0 - s) * t
+    kd = s * t
+    return true
+  }
+  private fun mixed(p : float, q : float, r : float, o : float) : float { return (1.0 - t) * ((1.0 - s) * p + s * q) + t * ((1.0 - s) * r + s * o) }
+
+  // The surface's height over the radius (metres) at a place's way.
+  fun height(p : Place) : float {
+    if (!find(p)) { return node(0, across / 2, across / 2).height }
+    return mixed(a.height, b.height, c.height, d.height)
+  }
+  // Its rivers' and lakes' top there. (A grid point with none: half a kilometre under its ground, so a top read between one
+  // with water and one without meets the ground near the water's edge, and never fills a cave.)
+  private fun riverTop() : float { return a.wet or b.wet or c.wet or d.wet ? mixed(a.water, b.water, c.water, d.water) : nowhere }
+  private fun lavaShare() : float {
+    val wet = (a.wet ? ka : 0.0) + (b.wet ? kb : 0.0) + (c.wet ? kc : 0.0) + (d.wet ? kd : 0.0)
+    return wet > 0.0 ? ((a.lava ? ka : 0.0) + (b.lava ? kb : 0.0) + (c.lava ? kc : 0.0) + (d.lava ? kd : 0.0)) / wet : 0.0
+  }
+  // How much of its height there is its small craters' (metres).
+  fun pit(p : Place) : float { return g.pitting <= 0 or cell >= 4.0 or !find(p) ? 0.0 : mixed(a.pit, b.pit, c.pit, d.pit) }
+
+  // How far under water the ground's top is there (metres; under 0 out of it).
+  fun sunk(p : Place) : float {
+    val h = height(p)
+    return Math.max(sea > 0.0 ? sea - radius - h : nowhere, riverTop() - h)
+  }
+  // How much of the ground about a place is water, three cells each way (0 to 1): what it comes to where it is seen so low
+  // that they are all in one pixel.
+  fun waterAbout(p : Place) : float {
+    if (!find(p)) { return 0.0 }
+    val i = roundOut(gridI)
+    val j = roundOut(gridJ)
+    val from = face
+    var all = 0
+    var wet = 0
+    for (v in Math.max(0, j - 3)..Math.min(across, j + 3)) {
+      for (u in Math.max(0, i - 3)..Math.min(across, i + 3)) {
+        val n = node(from, u, v)
+        all += 1
+        if (!n.lava and !moltenSea and ((n.wet and n.water > n.height) or (sea > 0.0 and radius + n.height < sea))) { wet += 1 }
+      }
+    }
+    return all > 0 ? wet.toFloat() / all : 0.0
+  }
+
+  // ── Water that is a sheet of its own ───────────────────────────────
+  // Its top at a place's way (metres over the radius): the sea's, or a river's or lake's carried on level past its edge
+  // (into its banks: the ground hides it there); false where there is none about, or lava. With it the ground's top there,
+  // whether it is the sea's, and how much of a swamp's, brown and thick.
+  var sheetTop = 0.0
+  var sheetGround = 0.0
+  var sheetOpen = false
+  var sheetMurk = 0.0
+  fun sheet(p : Place) : bool {
+    if (!find(p)) { return false }
+    if (a.lava or b.lava or c.lava or d.lava) { return false }
+    sheetGround = ka * a.height + kb * b.height + kc * c.height + kd * d.height
+    val many = (a.wet ? 1 : 0) + (b.wet ? 1 : 0) + (c.wet ? 1 : 0) + (d.wet ? 1 : 0)
+    var river = nowhere
+    if (many > 0) {
+      val mean = ((a.wet ? a.water : 0.0) + (b.wet ? b.water : 0.0) + (c.wet ? c.water : 0.0) + (d.wet ? d.water : 0.0)) / many
+      river = ka * (a.wet ? a.water : mean) + kb * (b.wet ? b.water : mean) + kc * (c.wet ? c.water : mean) + kd * (d.wet ? d.water : mean)
+    }
+    val over = sea > 0.0 ? sea - radius : nowhere
+    sheetTop = Math.max(over, river)
+    sheetOpen = many == 0 or river < over - 1.0
+    fun swamp(n : Node) : bool { return n.biome >= 0 and look.swampy[n.biome] }
+    sheetMurk = sheetOpen ? 0.0 : (swamp(a) ? ka : 0.0) + (swamp(b) ? kb : 0.0) + (swamp(c) ? kc : 0.0) + (swamp(d) ? kd : 0.0)
+    return sheetTop > -1.0e29
+  }
+  // And its colour in the deep, how much ice lies on it, and its winter (as color()'s water's, without its bed).
+  var sheetDeep = Float4.zero
+  var sheetIce = 0.0
+  var sheetWinter = 0.0
+  var sheetSwing = 0.0
+  fun sheetLook(p : Place, top : float, open : bool, murk : float) {
+    find(p)
+    val heat = mixed(a.heat, b.heat, c.heat, d.heat)
+    sheetDeep = Float4.max(Float4.zero, Float4.min(Float4.one, (open ? look.sea : inlandWater(landColor(p), p, murk)) * 1.2))
+    val wobble = wobbleAt(p)
+    sheetIce = snowLine > 0.0 ? kept((0.07 - heat) / 0.05 + 0.3 * wobble) : 0.0
+    sheetWinter = 10.0
+    sheetSwing = 0.0
+    if (freezes and snowLine > 0.0) {
+      val mean = (heat - Math.max(0.0, top) / snowLine).coerceIn(-1.0, 1.0)
+      sheetWinter = mean - 0.25 + (open ? 0.12 : 0.03) + 0.03 * wobble
+      sheetSwing = Math.max(0.5 * mixed(a.swing, b.swing, c.swing, d.swing), 0.002) * (p.z < 0.0 ? -1.0 : 1.0)
+    }
+  }
+  // Clouded with the land about it: greener in green land, browner in brown; a swamp's dark as tea, brown with mud in some,
+  // near black with dead leaves in others.
+  private fun inlandWater(land : Float4, p : Place, murk : float) : Float4 {
+    val out = look.sea * Float4.of(0.62, 0.68, 0.62, 0) + land * Float4.of(0.3, 0.3, 0.25, 0)
+    return murk > 0.0 ? between(out, between(tea, mud, kept(0.5 + 2.5 * wobbleAt(p))), murk) : out
+  }
+
+  // ── The field ──────────────────────────────────────────────────────
+  // Caves closed off with rock by a place without them (a coarser chunk's: run on into it, they would open on nothing).
+  private val closed : List<Closed> = []
+  fun closeCaves(low : Place, high : Place) { closed.add(Closed(low, high)) }
+  fun openCaves() { closed.clear() }
+
+  // How far a place is in rock (metres; under 0 in the air); and whether its top there is water's, and lava's, and how far
+  // from the middle that top is.
+  var wetHere = false
+  var lavaHere = false
+  var topHere = 0.0
+  fun density(p : Place) : float {
+    val r = p.far()
+    val h = height(p)
+    val river = middle ? nowhere : riverTop()
+    val depth = radius + h - r
+    var out = depth
+    if (caves and depth > 0.0 and depth < caveDepth) {
+      val sand = (kept(mixed(a.sand, b.sand, c.sand, d.sand)) * 255.0).toInt()
+      out = g.densityUnder(p.point(), metres(depth), metres(h), sand) / 256.0
+      for (box in closed) {
+        val off = Math.max(0.0, Math.max(Math.max(Math.max(box.low.x - p.x, p.x - box.high.x), Math.max(box.low.y - p.y, p.y - box.high.y)), Math.max(box.low.z - p.z, p.z - box.high.z)))
+        out = Math.max(out, Math.min(depth, 1.6 * cell - off))
+      }
+    }
+    wetHere = false
+    topHere = 0.0
+    if (!clear and sea > 0.0 and sea - r > out) {
+      out = sea - r
+      wetHere = true
+      topHere = sea
+    }
+    lavaHere = wetHere and moltenSea   // (a sea of lava: not red water with surf on it)
+    if (river > -1.0e29) {
+      val molten = lavaShare() > 0.5
+      if (radius + river - r > out and (!clear or molten)) {
+        out = radius + river - r
+        wetHere = true
+        topHere = radius + river
+        lavaHere = molten
+      } else if (wetHere and radius + river > sea - 1.0) {
+        topHere = sea + 0.02   // (a river come down to the sea's level: still a river, no surf in it)
+      }
+    }
+    return out
+  }
+
+  // A normal of the ground's top there as it would be without its small craters: they are drawn finer than its corners
+  // could, the same from any height.
+  fun withoutPits(p : Place, n : Place) : Place {
+    if (g.pitting <= 0 or cell >= 4.0) { return n }
+    val r = p.far()
+    val up = p * (1.0 / r)
+    val steep = n.dot(up)
+    if (steep < 0.3 or Math.abs(r - radius - height(p)) > 1.5 * cell) { return n }   // (a cave's, or a cliff)
+    val e = eastOf(up)
+    val q = up.cross(e)
+    val h = 0.5 * cell
+    val se = (pit(p + e * h) - pit(p - e * h)) / (2.0 * h)
+    val sq = (pit(p + q * h) - pit(p - q * h)) / (2.0 * h)
+    return (n * (1.0 / steep) + e * se + q * sq).unit()
+  }
+
+  // How far inside a cave's mouth a place on the ground is (metres), where cells are too big to cut it out; far outside
+  // where they are not, or there is none.
+  fun crack(p : Place) : float {
+    if (caves or caveDepth <= 0.0 or cell > 64.0) { return -1000.0 }
+    if (radius + height(p) <= sea + 2.0) { return -1000.0 }
+    return g.opening(p.point(), (kept(mixed(a.sand, b.sand, c.sand, d.sand)) * 255.0).toInt()) / 256.0
+  }
+
+  // ── Its look ───────────────────────────────────────────────────────
+  // The land's colour at the place found: its biomes', their landforms' over it, old lava's where there is some.
+  private fun colorAt(biome : int) : Float4 { return biome >= 0 ? look.colors[biome] : grey }
+  private fun nodeColor(n : Node) : Float4 {
+    var q = colorAt(n.biome)
+    if (n.alsoShare > 0.0 and n.also >= 0) { q = q + (look.colors[n.also] - q) * n.alsoShare }
+    if (n.look != lookNone and n.lookShare > 0.0) { q = between(q, lookColor(n.look, q), n.lookShare) }
+    return q
+  }
+  private fun landColor(p : Place) : Float4 {
+    if (a.bed >= 0) { return lavaShore(p) }
+    return nodeColor(a) * ka + nodeColor(b) * kb + nodeColor(c) * kc + nodeColor(d) * kd
+  }
+  // Old lava and the pale land about it: where they meet is where the lava is as deep as nothing, not a grid point's one or
+  // the other; ragged, the land's pale dust lying over its edge, thinner further out, and thrown across it in patches; its
+  // flows each a shade of their own (more iron and titanium, darker and bluer).
+  private fun lavaShore(p : Place) : Float4 {
+    fun looked(n : Node, base : Float4) : Float4 { return n.look == lookNone ? base : base + (lookColor(n.look, base) - base) * n.lookShare }
+    fun landOf(n : Node) : Float4 {
+      var q = colorAt(n.bed)
+      if (n.bed2Share > 0.0 and n.bed2 >= 0) { q = q + (look.colors[n.bed2] - q) * n.bed2Share }
+      return n.flood > 0.0 ? q : looked(n, q)
+    }
+    fun lavaOf(n : Node) : Float4 { return n.flood > 0.0 ? looked(n, colorAt(n.biome)) : colorAt(lavaBiome) }
+    val land = landOf(a) * ka + landOf(b) * kb + landOf(c) * kc + landOf(d) * kd
+    val lava = lavaOf(a) * ka + lavaOf(b) * kb + lavaOf(c) * kc + lavaOf(d) * kd
+    val deep = ka * a.flood + kb * b.flood + kc * c.flood + kd * d.flood
+    val flow = ka * a.flow + kb * b.flow + kc * c.flow + kd * d.flow
+    val ragged = noiseOf(0x71a3, p, 700.0, 8)
+    val thrown = noiseOf(0x44e9, p, 1700.0, 6)
+    val shore = kept((deep + 30.0 * ragged + 2.0) / 6.0)
+    val dust = (0.6 * Math.exp(-Math.max(deep, 0.0) / 30.0) * (1.0 + 2.0 * ragged) + 1.2 * (thrown - 0.17).coerceIn(0.0, 0.3)).coerceIn(0.0, 0.7)
+    val lies = shore * (1.0 - dust)
+    val tint = (Float4.of(0.015, 0, -0.02, 0) * (2.0 * flow - 1.0) + Float4.one) * (0.91 + 0.18 * flow)
+    return land * (1.0 - lies) + lava * tint * lies
+  }
+  // What a grid point's ground is, close by: rock, sand, dust.
+  private fun soilOf(n : Node) : Float4 {
+    var q = n.biome >= 0 ? look.soils[n.biome] : Float4.zero
+    if (n.alsoShare > 0.0 and n.also >= 0) { q = q + (look.soils[n.also] - q) * n.alsoShare }
+    val much = n.lookShare
+    val k = n.look
+    if (k == lookSand or k == lookBasalt or k == lookLimestone or k == lookEjecta or lookBares(k)) {
+      q = q * (1.0 - much)
+      return q + (k == lookSand ? Float4.of(0, much, 0, 0) : (k == lookEjecta or (lookBares(k) and k != lookRock) ? Float4.of(0, 0, much, 0) : Float4.of(much, 0, 0, 0)))
+    }
+    return k == lookIce ? q * (1.0 - much) : q   // (a glacier's ice: none of the stony ground under it)
+  }
+  private val unknownEarth = Float4.of(0.31, 0.31, 0.31, 0)
+  private val unknownGrass = Float4.of(0.4, 0.4, 0.4, 0)
+  private fun earthOf(n : Node) : Float4 { return n.biome >= 0 ? look.earths[n.biome] : unknownEarth }
+  private fun grassColorOf(n : Node) : Float4 { return n.biome >= 0 ? look.grasses[n.biome] : unknownGrass }
+  private fun litterOf(n : Node) : float { return n.biome >= 0 ? look.litters[n.biome] : 0.0 }
+
+  // What its things from far off come to there: their colours by how much they cover.
+  private var farColorHere = Float4.zero
+  private var farCover = 0.0
+  private var farBare = 0.0
+  private fun grownAt(big : bool) {
+    var sum = Float4.zero
+    var cover = 0.0
+    var bare = 0.0
+    fun add(n : Node, k : float) {
+      val q = big ? n.big : n.small
+      val much = k * q.w
+      cover += much
+      sum = sum + q * much
+      bare += much * (big ? n.bigBare : n.smallBare)
+    }
+    add(a, ka)
+    add(b, kb)
+    add(c, kc)
+    add(d, kd)
+    farCover = cover
+    farColorHere = cover > 0.0 ? sum * (1.0 / cover) : Float4.zero
+    farBare = cover > 0.0 ? bare / cover : 0.0
+  }
+
+  // A vertex's colour: its biomes', bare toward rock above the tree line, sand at a shore, snow above the snow line (on
+  // ground not too steep for it to lie), rock on cliffs and in caves, in layers where the ground has them; or its water's
+  // (darker the deeper, its floor showing through in the shallows). With it its close look, in `soil`, and its grass.
+  val soil = List<float32>(soilParts) { 0.0 }
+  var grassTall = 0.0
+  var grassCover = 0.0
+  var grassDry = 0.0
+  var grassGlow = 0.0
+  var grassShine = 0.0
+  fun color(p : Place, normal : Place) : Float4 {
+    grassTall = 0.0
+    grassCover = 0.0
+    grassDry = 0.0
+    grassGlow = 0.0
+    grassShine = 0.0
+    for (k in 0..<soilParts) { soil[k] = 0.0 }
+    soil[soilWinter] = 10.0   // (no snow: water's ice is its own)
+    density(p)
+    val (wet, molten, top) = Triple(wetHere, lavaHere, topHere)
+    val h = height(p)
+    val r = p.far()
+    val river = middle ? nowhere : riverTop()
+    val heat = mixed(a.heat, b.heat, c.heat, d.heat)
+    val dryLand = landColor(p)
+    var land = dryLand
+    var bladesCover = mixed(a.cover, b.cover, c.cover, d.cover)
+    val bladesTall = mixed(a.grass, b.grass, c.grass, d.grass)
+    val bladesDry = mixed(a.grassDry, b.grassDry, c.grassDry, d.grassDry)
+    var kinds = soilOf(a) * ka + soilOf(b) * kb + soilOf(c) * kc + soilOf(d) * kd
+    var earth = earthOf(a) * ka + earthOf(b) * kb + earthOf(c) * kc + earthOf(d) * kd
+    var grassColor = grassColorOf(a) * ka + grassColorOf(b) * kb + grassColorOf(c) * kc + grassColorOf(d) * kd
+    var litter = litterOf(a) * ka + litterOf(b) * kb + litterOf(c) * kc + litterOf(d) * kd
+    val swing = mixed(a.swing, b.swing, c.swing, d.swing)
+    val damp = mixed(a.damp, b.damp, c.damp, d.damp)
+    val dryYear = mixed(a.dry, b.dry, c.dry, d.dry)
+    val hard = mixed(a.hard, b.hard, c.hard, d.hard)
+    // Patches lighter and darker, tens of metres and a few across; and a wobble hundreds of metres across for lines (snow,
+    // trees, shores) not to be level.
+    val patch = noiseOf(0x5eed, p, 40.0, 3)
+    fun small(v : float) : int { return Math.floor(v / 3.0 * 65536.0).toInt() }
+    val grain = noise3(0x6a1e, small(p.x), small(p.y), small(p.z)).toFloat() / 1000000.0
+    val wobble = wobbleAt(p)
+    // The bed under water: sand (a sea's), silt and gravel (a river's or a lake's), what grows on it over that from afar;
+    // nothing of the land's (its grass, its earth).
+    val seaOver = sea > 0.0 ? sea - radius - h : nowhere
+    val under = Math.max(seaOver, river - h)
+    if (under > 0.0) {
+      val k = kept(under / 0.3)
+      val salt = seaOver >= river - h - 1.0
+      val rough = 0.94 + 0.12 * patch + 0.05 * grain
+      val bed = (salt ? (look.hasShore ? look.shore : land) * 0.75 + land * 0.25 : land * 0.3 + silt * 0.7) * rough
+      land = between(land, bed, k)
+      earth = between(earth, land, k)
+      grassColor = between(grassColor, land, k)
+      kinds = kinds * (1.0 - k) + Float4.of(0, k * (salt ? 0.9 : 0.35), 0, 0)
+      litter *= 1.0 - k
+      bladesCover = 0.0
+    }
+    if (wet and molten) {
+      // Lava: glowing, darker crusts across it (its rock under 0 says it is lava).
+      soil[soilRock] = -1.0
+      val crust = kept(0.5 + 1.6 * patch)
+      return lavaColor * Float4.of(1.0 - 0.55 * crust, 1.0 - 0.7 * crust, 1.0 - 0.8 * crust, 0)
+    }
+    if (wet) { return waterColor(p, land, dryLand, top, h, heat, swing, damp, patch, wobble) }
+
+    val up = normal.dot(p) / Math.max(r, 1e-9)
+    val flat = kept((up - 0.45) / 0.2)   // (flatter than about 50 degrees: 1)
+    // Under the top: caves (only where they are drawn: coarser, the drawn surface can lie metres off the top).
+    val cave = caves ? kept((radius + h - r - 1.5) / 3.0) : 0.0
+    val rock = Math.max(kept((0.8 - up) / 0.25), cave)   // (steeper than about 40 degrees, or caves)
+    // (Where the ground has layers, they show a little on any slope of more than about 6 degrees: worn ground. None through
+    // a sand sea's.)
+    val worn = strata * 0.8 * kept((0.995 - up) / 0.08) * (1.0 + Math.min(0.0, hard))
+    // The rock: the ground's (a little of the biome's in it), or the biome's darkened; in layers a few metres thick on
+    // cliffs.
+    var stone = rockOf(land, look.rock, look.hasRock)
+    stone = stone + (land * 0.86 - stone) * kept(hard * 3.0)
+    val beds = strata * (1.0 - 0.75 * Math.max(0.0, hard)) * (1.0 + Math.min(0.0, hard))
+    if (beds > 0.0) {
+      // (Layers by height, a little warped: beds tens of metres thick, and thinner ones in them.)
+      val over = r - radius + 6.0 * patch + 20.0 * wobble
+      val band = 0.55 * Math.sin(over * 0.21) + 0.3 * Math.sin(over * 0.67 + 1.3) + 0.15 * Math.sin(over * 2.1 + 0.4)
+      val warm = 0.5 + 0.5 * Math.sin(over * 0.083 + 0.7)
+      stone = stone * (1.0 + 0.35 * beds * band) * (Float4.of(0.12, 0.03, -0.1, 0) * (beds * warm) + Float4.one)
+    }
+    // Above the tree line (a kilometre under the snow line), barer toward rock; sand at a shore (up to a few metres over the
+    // sea, on gentle ground); snow above the snow line where it can lie.
+    var bare = 0.0
+    var snow = 0.0
+    var shore = 0.0
+    if (snowLine > 0.0) {
+      bare = 0.6 * kept((h - (snowLine * kept(heat) - 1000.0) + 250.0 * wobble) / 600.0)
+      snow = of.snow(p.point(), metres(h), fraction(heat), fraction(swing)) / 65536.0 * flat * (1.0 - cave)
+    }
+    if (look.hasShore) { shore = kept(1.6 + 1.6 * wobble + 0.6 * patch - (radius + h - sea)) * kept((up - 0.88) / 0.06) }
+    val shade = 1.0 + 0.22 * patch + 0.07 * grain
+    // Its grass: none on rock, sand, snow or in caves, thinning above the tree line; seen from afar, long grass a little
+    // lighter (its seed heads) and dry grass toward straw.
+    val cover = bladesCover * kept(1.0 - bare * 1.6) * (1.0 - snow) * (1.0 - shore) * (1.0 - Math.max(rock, 0.6 * worn)) * (1.0 - cave)
+    if (cover > 0.01) {
+      grassTall = bladesTall
+      grassCover = cover
+      grassDry = bladesDry
+      grassGlow = mixed(a.glow, b.glow, c.glow, d.glow)
+      grassShine = mixed(a.shine, b.shine, c.shine, d.shine)
+    }
+    // Its close look: solid rock on cliffs, in caves and on the slopes of bare rocky ground (a rocky biome's, above the tree
+    // line); on its flats, gravel; sand at shores and where its biome's sand; none under snow.
+    val steep = kept((0.97 - up) / 0.12)   // (steeper than about 15 degrees)
+    val rocky = Math.max(kinds.x, bare / 0.6 * 0.8) * (1.0 + Math.min(0.0, hard))
+    val stony = Math.max(Math.max(rocky * steep, rock), Math.max(worn, cave))
+    val sandy = Math.max(kinds.y, shore) * (1.0 - stony)
+    val gravel = rocky * (1.0 - stony) * (1.0 - sandy)
+    val dusty = kinds.z * (1.0 - stony) * (1.0 - sandy) * (1.0 - gravel)
+    val clearOfSnow = 1.0 - snow
+    soil[soilRock] = stony * clearOfSnow
+    soil[soilSand] = sandy * clearOfSnow
+    soil[soilDust] = dusty * clearOfSnow
+    soil[soilGrass] = cover
+    soil[soilGravel] = gravel * clearOfSnow
+    putColor(soilEarth, earth)
+    soil[soilEarthShare] = kept(1.0 - stony - sandy - gravel - dusty) * clearOfSnow * (1.0 - shore) * (1.0 + Math.min(0.0, hard))
+    // Its winter: its heat here on average (its climate's, less with height) over where the season's snow lies, by how wet it
+    // is; far over where snow can't lie (its slope's part small at first: with much of it at once, the snow's edge would be
+    // the grid's teeth); half its swing, less in the south, never quite 0, so its sign still says its hemisphere.
+    val mean = snowLine > 0.0 ? (heat - Math.max(0.0, h) / snowLine).coerceIn(-1.0, 1.0) : heat
+    soil[soilWinter] = mean - snowHeat(fraction(damp)) / 65536.0 + 0.12 * (1.0 - flat) + 1.4 * Math.pow(1.0 - flat, 4.0) + 2.0 * cave + (airless ? 4.0 : 0.0)
+    soil[soilSwing] = Math.max(0.5 * swing, 0.002) * (p.z < 0.0 ? -1.0 : 1.0)
+    soil[soilDry] = dryYear
+    soil[soilLitter] = litter
+    // What its things come to from far off (none on cliffs).
+    val holds = kept((up - 0.66) / 0.1) * (1.0 - cave)
+    for (big in [false, true]) {
+      grownAt(big)
+      val at = big ? soilBig : soilSmall
+      soil[at] = farCover * holds
+      putColor(at + 1, farColorHere)
+      soil[at + 4] = farBare
+    }
+    // Where grass grows, from afar the ground's its grass's colour (up close it is the earth under it, the green its
+    // blades').
+    land = between(land, grassColor, cover)
+    // Down a cave's mouth too far off to be cut out, where it goes deep: dark (a shallow one's as light as the ground, as it
+    // is near to).
+    var deep = 0.0
+    if (crack(p) > -cell) {
+      // (Hollow at the place that far under it.)
+      fun down(m : int) : float { return kept(g.cave((p * ((r - m) / r)).point(), m * metre) / 256.0 / 1.5 + 0.2) }
+      deep = (0.4 * down(6) + 0.6 * Math.min(down(6), down(12))) * Math.min(1.0, 6.0 / cell)
+    }
+    val lift = 1.0 + cover * (0.12 * kept(bladesTall / 0.9) - 0.04)
+    val dried = 0.3 * cover * bladesDry
+    var out = land * (lift * (1.0 - dried)) + straw * dried
+    out = between(out, stone, bare)
+    out = between(out, look.shore, shore)
+    out = between(out, stone, Math.max(rock, worn)) * (shade * (1.0 - 0.6 * deep))
+    out = between(out, look.snow * (1.0 + 0.05 * patch + 0.03 * grain), snow)
+    return Float4.max(Float4.zero, Float4.min(Float4.one, out))
+  }
+  private fun putColor(at : int, c : Float4) {
+    soil[at] = c.x
+    soil[at + 1] = c.y
+    soil[at + 2] = c.z
+  }
+
+  private fun waterColor(p : Place, land : Float4, dryLand : Float4, top : float, h : float, heat : float, swing : float, damp : float, patch : float, wobble : float) : Float4 {
+    val depth = top - radius - h
+    val inland = Math.abs(top - sea) > 0.01
+    // (Its dust under 0 says it is water, past -1 how shallow, all by -2; its sand under 0 that it is the sea's, over 0 how
+    // much of a swamp's it is; the land's colour by it.)
+    soil[soilSand] = inland ? 0.0 : -1.0
+    soil[soilDust] = -1.0 - kept(1.0 - depth / 8.0)
+    putColor(soilEarth, dryLand)
+    val deep = kept(depth / 4000.0)
+    // (As much of its floor as comes back up through the water, each colour its own.)
+    var fades = seaFades
+    var murk = 0.0
+    if (inland) {
+      murk = sheet(p) ? sheetMurk : 0.0
+      fades = lakeFades + swampFades * murk
+      soil[soilSand] = murk
+    }
+    grownAt(false)
+    val floor = between(land, farColorHere, farCover)   // (coral, weed, kelp)
+    val body = inland ? inlandWater(dryLand, p, murk) : look.sea
+    // (Frozen where it is as cold as the poles: a water sea's ice, a locked world's night side white over.)
+    val ice = snowLine > 0.0 ? kept((0.07 - heat) / 0.05 + 0.3 * wobble) : 0.0
+    // Its winter: ice over it while its heat is under freezing (a quarter), a lake's and a river's a little later than the
+    // land by it, the sea's (salt, stirred) only in a hard frost; how dry its year is under 0 saying it is water.
+    if (snowLine > 0.0) {
+      val surface = freezes ? Math.max(0.0, top - radius) : Math.max(0.0, h)
+      val mean = (heat - surface / snowLine).coerceIn(-1.0, 1.0)
+      soil[soilSwing] = Math.max(0.5 * swing, 0.002) * (p.z < 0.0 ? -1.0 : 1.0)
+      if (freezes) {
+        soil[soilWinter] = mean - 0.25 + (inland ? 0.03 : 0.12) + 0.03 * wobble
+        soil[soilDry] = -1.0
+      } else {
+        // (Never ice: the land's winter by it, or its snow would end a triangle short of the water.)
+        soil[soilWinter] = mean - snowHeat(fraction(damp)) / 65536.0 + (airless ? 4.0 : 0.0)
+      }
+    }
+    fun seen(fade : float, of : float, bed : float) : float {
+      val through = Math.exp(-2.0 * fade * Math.max(0.0, depth)) * 0.85
+      val own = of * (1.2 - 0.55 * deep)
+      return Math.sqrt((1.0 - through) * own * own + through * bed * bed)
+    }
+    val water = Float4.of(seen(fades.x, body.x, floor.x), seen(fades.y, body.y, floor.y), seen(fades.z, body.z, floor.z), 0)
+    return water * (1.0 - ice) + look.snow * (ice * (0.93 + 0.05 * patch))
+  }
+}

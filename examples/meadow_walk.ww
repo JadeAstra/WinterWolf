@@ -1,0 +1,121 @@
+// Walking and flying in a meadow (meadow_field.ww), whatever ground it stands on: what examples/meadow.ww and
+// examples/land.ww are but for that.
+//
+// Click to look about with the mouse, Escape lets go of it. W, A, S and D or the arrows walk, Shift runs,
+// Space rises and C sinks; back on the ground one walks again. 1 to 5 set the wind, F1 hides the writing,
+// F11 fills the screen.
+import Jade.*
+import Frostfang.*
+import meadow_field.*
+
+private class Eye(var x : float, var over : float, var z : float)
+private val eyes = 1.7                // metres over the ground, walking
+
+// `make` makes the field, where the card can draw it; `waits` says what there is to wait for, null when there is nothing.
+fun walkIn(title : string, x : float, z : float, towards : float, make : () -> Meadow, waits : () -> string? = { null }) {
+  val game = Game(title, 1280, 720)
+  val missing = GraphicsCard3D.missing
+  val field = missing == null ? make() : null
+  val input = game.input
+  val walk = input.stick("walk", Binding.wasd + Binding.arrows + Binding.leftStick)
+  val look = input.stick("look", Binding.rightStick)
+  val run = input.action("run", [Binding.key(KeyCode.shiftLeft), Binding.pad(PadButton.leftStick)])
+  val rise = input.action("rise", [Binding.key(KeyCode.space), Binding.pad(PadButton.south)])
+  val sink = input.action("sink", [Binding.key(KeyCode.c), Binding.pad(PadButton.east)])
+
+  val now = Eye(x, eyes, z)
+  val last = Eye(x, eyes, z)
+  var (yaw, pitch) = [towards, -0.12]
+  var (goX, goY, goZ) = [0.0, 0.0, 0.0]
+  var walked = 0.0
+  var time = 0.0
+  var under = 0.0
+  var writing = true
+  var view : View3D? = null
+  var saying = ""
+  var saidAt = -1.0
+
+  fun step() {
+    val dt = game.clock.stepSeconds
+    time += dt
+    last.x = now.x
+    last.over = now.over
+    last.z = now.z
+    if (input.mouse.wasPressed(PointerButton.left)) { game.window.cursorMode = CursorMode.locked }
+    if (input.keys.wasPressed(KeyCode.escape)) { game.window.cursorMode = CursorMode.normal }
+    if (input.keys.wasPressed(KeyCode.f1)) { writing = !writing }
+    for ((n, key) in [KeyCode.digit1, KeyCode.digit2, KeyCode.digit3, KeyCode.digit4, KeyCode.digit5].withIndex()) {
+      if (input.keys.wasPressed(key)) { field?.wind = [0.05, 0.3, 0.55, 0.85, 1.25][n] }
+    }
+    if (game.window.cursorMode == CursorMode.locked) {
+      yaw -= input.mouse.dx * 0.0022
+      pitch -= input.mouse.dy * 0.0022
+    }
+    yaw -= look.x * 2.2 * dt
+    pitch = Math.min(1.5, Math.max(-1.5, pitch - look.y * 1.6 * dt))
+
+    // Faster the higher up, and there where one looks.
+    val flying = now.over > eyes + 0.01
+    val fast = (run.isDown ? 5.5 : 1.6) * (flying ? 2.5 + now.over * 0.5 : 1.0)
+    val (ahead, side) = Pair(-walk.y * fast, walk.x * fast)
+    val eased = Math.min(1.0, dt * (flying ? 4.0 : 9.0))
+    goX += (-Math.sin(yaw) * ahead + Math.cos(yaw) * side - goX) * eased
+    goZ += (-Math.cos(yaw) * ahead - Math.sin(yaw) * side - goZ) * eased
+    val up = ((rise.isDown ? 1.0 : 0.0) - (sink.isDown ? 1.0 : 0.0)) * (2.0 + now.over * 0.8)
+    goY += (up - goY) * eased
+    now.x += goX * dt
+    now.z += goZ * dt
+    now.over = Math.max(eyes, now.over + goY * dt)
+    if (now.over == eyes and goY < 0) { goY = 0.0 }
+    if (!flying) {
+      walked += Math.sqrt(goX * goX + goZ * goZ) * dt
+      field?.tread(now.x, now.z, time)
+    }
+  }
+
+  fun draw(canvas : Canvas, blend : float) {
+    if (field == null) {
+      canvas.color = Color.white
+      canvas.drawString("$missing.", 24, 40)
+      return
+    }
+    val v = View3D.fitting(canvas, view, samples = 4)
+    view = v
+    val at = field!!.camera
+    at.x = last.x + (now.x - last.x) * blend
+    at.z = last.z + (now.z - last.z) * blend
+    // A walker's eyes go up and down a little at each step.
+    // (The ground about one may be made finer as one stands on it: the eyes follow.)
+    val stands = field!!.ground.heightAt(at.x, at.z)
+    under = Math.abs(stands - under) > 3 ? stands : under + (stands - under) * (now.over <= eyes ? 0.35 : 0.1)
+    at.y = under + last.over + (now.over - last.over) * blend + (now.over <= eyes ? Math.sin(walked * 4.2) * 0.02 : 0.0)
+    at.yaw = yaw
+    at.pitch = pitch
+    at.fieldOfView = 1.05
+    at.near = 0.08
+    field!!.draw(v, time + (blend - 1) * game.clock.stepSeconds)
+    canvas.draw(v, 0, 0)
+    val waiting = waits()
+    if (waiting != null) {
+      canvas.color = Color(0, 0, 0, 110)
+      canvas.fillRoundRect(12, 72, 520, 28, 10, 10)
+      canvas.color = Color.white
+      canvas.drawString(waiting!!, 24, 91)
+    }
+    if (!writing) { return }
+    if (time - saidAt > 0.5 or saidAt < 0) {
+      saidAt = time
+      val card = GraphicsCard3D.times["all"]
+      val blades = field!!.grown().sum()
+      saying = "${Math.round(blades / 1000.0).toInt()},000 blades, ${Math.round(game.framesPerSecond).toInt()} frames a second" +
+          (card == null ? "" : ", the card's part ${Math.round(card!! * 10) / 10.0} ms")
+    }
+    canvas.color = Color(0, 0, 0, 110)
+    canvas.fillRoundRect(12, 12, 520, 48, 10, 10)
+    canvas.color = Color.white
+    canvas.drawString(saying, 24, 32)
+    canvas.drawString("Click to look about, WASD to walk, Shift runs, Space and C fly, 1 to 5 the wind, F1 hides this", 24, 50)
+  }
+
+  game.run({ step() }, { canvas, blend -> draw(canvas, blend) })
+}

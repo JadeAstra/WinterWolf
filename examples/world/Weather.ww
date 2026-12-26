@@ -1,0 +1,409 @@
+// A world's weather (JadeGate's): cloud, rain, snow, hail, wind and storms at a place and a time, from the world's seed
+// alone, as its ground is: never stored, the same for everyone, whole numbers only. It comes from the place's climate (its
+// heat and wet, its monsoon, the time of year) and its air: wet places rain, cold ones snow, deserts blow with dust, worlds
+// with next to no air have none.
+//
+// It moves faster than a true world's (a band of rain by in a quarter of an hour, not half a day; a hurricane's life three
+// hours): seen from start to end by someone playing.
+import WorldMath.*
+import Tables.*
+import GroundBase.*
+import Ground.*
+import Things.*
+import Colours.*
+
+// What a storm is. A tornado, a hurricane and a tsunami are things with a place and a way they go; the rest is what the
+// weather comes to where one is. (The worse the later.)
+val noStorm = 0
+val thunderstorm = 1
+val blizzard = 2
+val dustStorm = 3
+val hurricane = 4
+val tornado = 5
+val tsunami = 6
+val stormNames = ["", "thunderstorm", "blizzard", "dust_storm", "hurricane", "tornado", "tsunami"]
+// What falls: water, a methane world's methane, a volcanic world's acid.
+val waterRain = 0
+val methaneRain = 1
+val acidRain = 2
+
+// A storm: its middle, on the sphere; how far out it is strongest (a tsunami's: how far its wave has come) and how far it is
+// felt (how far it goes); how strong now, out of one; its strongest wind now, and the way it goes (all cm a second).
+class Storm(val kind : int, val at : Point, val radius : int, val reach : int, val strength : int, val wind : int, val east : int, val north : int, val id : int)
+
+class Weather(val what : int) {
+  var any = false      // (a world with weather at all)
+  // Out of one. Rain: how hard whatever falls falls; snow: the share of it that is snow; dust: sand or dust in the air;
+  // soaked: how much rain there has been about here lately; drought: how dry it has been for days; virga: rain that dries up
+  // in the hot dry air under its clouds.
+  var cloud = 0
+  var rain = 0
+  var snow = 0
+  var hail = 0
+  var thunder = 0
+  var dust = 0
+  var soaked = 0
+  var drought = 0
+  var virga = 0
+  var heat = 0         // now, as a climate's
+  var east = 0         // the wind: the way it blows, and how strong (cm a second)
+  var north = 0
+  var wind = 0
+  var storm = noStorm  // the worst of it here
+  // How far rivers and lakes are up (a flood) or down (a drought), and the sea (a hurricane's surge, a tsunami's wave).
+  var rivers = 0
+  var sea = 0
+}
+
+private val wide = 4000 * metre        // (storms are hundreds of kilometres apart: the ground as it is from afar)
+private val saltFronts = 0x3a11
+private val saltShowers = 0x51c3
+private val saltGusts = 0x77d5
+private val saltWindEast = 0x1f07
+private val saltWindNorth = 0x2e93
+private val saltDrought = 0x6b2b
+private val drift = 160                // metres a second a band of weather goes by (on an Earth)
+private val frontLife = 2700           // seconds for its bands to become others, and its showers
+private val showerLife = 600
+private val droughtLife = 3 * 86400
+private val hurricaneLife = 3 * 3600
+private val tornadoLife = 480
+private val tsunamiLife = 1800
+private val tornadoCell = 14000 * metre
+private val waveSpeed = 200            // metres a second, a tsunami's
+private val sectors = 10
+
+private fun part(v : int) : int { return clamp(v, 0, one) }
+// 0 under `low`, one over `high`, eased between.
+private fun ease(v : int, low : int, high : int) : int {
+  val t = part((v - low) * one / (high - low))
+  return t * t / one * (3 * one - 2 * t) / one
+}
+private fun apart(a : Point, b : Point) : int {
+  // (Near, to the 1/256 m; far, to a quarter: squares of a world's width fit.)
+  val x = a.x - b.x
+  val y = a.y - b.y
+  val z = a.z - b.z
+  if (Math.max(Math.max(Math.abs(x), Math.abs(y)), Math.abs(z)) < 1 << 30) { return root(x * x + y * y + z * z) }
+  return root(x / 64 * (x / 64) + y / 64 * (y / 64) + z / 64 * (z / 64)) * 64
+}
+// The ways east and north at a place, out of one.
+private class Ways(q : Point, R : int) {
+  private val flat = root(q.x / 16 * (q.x / 16) + q.y / 16 * (q.y / 16)) * 16
+  private val pole = flat < R / 4096   // (at a pole: any)
+  val east = pole ? Point(0, one, 0) : Point(-q.y * one / flat, q.x * one / flat, 0)
+  val north = pole ? Point(0, 0, one) : northOf(q.x * one / R, q.y * one / R, q.z * one / R)
+  private fun northOf(x : int, y : int, z : int) : Point { return Point(-z * east.y / one, z * east.x / one, (x * east.y - y * east.x) / one) }
+  fun along(way : Point, x : int, y : int, z : int) : int { return (x * way.x + y * way.y + z * way.z) / one }
+}
+
+class WeatherMaker(val of : Things, val air : Air) {
+  private val g = of.g
+  private val seed = (g.recipe.seed * 2654435761 + 77) & 0xffffffff
+  private val R = g.R
+  private val thick = air.thickness
+  val any = !g.isDry and thick >= one / 200 and R > 200000 * metre
+  private val sea = g.seaRadius > 0 and g.kind.sea == "water"
+  // What falls: water where there is any; a methane haze's methane; a sulphurous air's acid.
+  private val what = air.snow == methaneSnow ? methaneRain : (air.snow == sulphurFrost ? acidRain : waterRain)
+  private val falls = any and thick >= one / 20 and (g.waterMap != null or sea or what != waterRain)
+  private val dusty = air.dust > one / 10
+
+  private fun on(way : Point) : Point {
+    val r = apart(way, Point())
+    if (r <= 0) { return Point(R, 0, 0) }
+    val k = (R << 20) / r
+    return Point((way.x * k) >> 20, (way.y * k) >> 20, (way.z * k) >> 20)
+  }
+  // The place turned about the world's axis, `far` metres along its equator.
+  private fun drifted(q : Point, far : int) : Point {
+    val about = Math.max(1, R / metre * 710 / 113)
+    val turn = far % about * fineOne / about
+    val s = sineFine(turn)
+    val c = sineFine(turn + fineOne / 4)
+    return Point((q.x * c - q.y * s) >> 26, (q.x * s + q.y * c) >> 26, q.z)
+  }
+  // Noise `across` wide that turns into other noise every so many seconds (-one to one).
+  private fun changing(salt : int, q : Point, across : int, octaves : int, second : int, every : int) : int {
+    val k = floorDiv(second, every)
+    val f = smoothstep((second - k * every) * noiseUnit / every)
+    fun at(n : int) : int {
+      return octaves3(seed ^ salt ^ (((n & 0xffffffff) * 40503) & 0xffffffff), q.x * noiseUnit / across, q.y * noiseUnit / across, q.z * noiseUnit / across, octaves)
+    }
+    val a = at(k)
+    // (Half of one and half of the other is flatter than either: made up for.)
+    val mid = noiseUnit - Math.abs(2 * f - noiseUnit)
+    return (a + (at(k + 1) - a) * f / noiseUnit) * (noiseUnit + mid * 4 / 10) / noiseUnit * one / noiseScale
+  }
+  // Bands of cloud a thousand km across going around the world, and showers some tens of km across in them.
+  private fun coverAt(q : Point, wet : int, second : int) : int {
+    val m = drifted(q, -second * drift * (R / metre) / 6371000)
+    return part(one * 45 / 100 + changing(saltFronts, m, Math.min(1400000 * metre, R / 4), 4, second, frontLife) * 16 / 10 + (wet - one / 2) * 9 / 10)
+  }
+  private fun showerAt(q : Point, second : int) : int {
+    return changing(saltShowers, drifted(q, -second * drift * (R / metre) / 6371000), 40000 * metre, 3, second, showerLife)
+  }
+
+  // Born over warm sea 10 to 18 degrees from the equator, going west and toward the pole over three hours, weaker over land.
+  private fun hurricanes(q : Point, reach : int, second : int, season : int, out : List<Storm>) {
+    if (!sea or !falls or thick < one / 2 or R < 1500000 * metre) { return }
+    val degree = fineOne / 360
+    for (half in 0..<2) {
+      for (k in 0..<sectors) {
+        // (Each part of the sea's storms start at its own time.)
+        val shift = hurricaneLife * ((k * 3 + half * 5) % sectors) / sectors
+        val slot = floorDiv(second + shift, hurricaneLife)
+        val t = (second + shift - slot * hurricaneLife) * one / hurricaneLife
+        val h = mix(mix(seed ^ 0x4855) ^ (slot * 64) ^ (k * 2 + half))
+        // (Likelier in their half's summer.)
+        if ((h & 0xffff) >= one * 45 / 100 + (half == 0 ? season : -season) * 30 / 100) { continue }
+        val lon0 = (k * 65536 + ((h >> 16) & 0xffff)) * (fineOne / 65536) / sectors
+        val lat0 = degree * 10 + degree * 8 * ((h >> 32) & 0xff) / 256
+        fun place(at : int) : Point {
+          val lon = lon0 - degree * 28 * at / one * (one - at / 3) / one
+          val up = lat0 + degree * 18 * at / one * at / one
+          val lat = half == 0 ? up : -up
+          val level = (R * sineFine(lat + fineOne / 4)) >> 26
+          return Point((level * sineFine(lon + fineOne / 4)) >> 26, (level * sineFine(lon)) >> 26, (R * sineFine(lat)) >> 26)
+        }
+        val at = place(t)
+        val scale = Math.min(one, R / metre * one / 6371000)
+        val far = 420000 * metre * scale / one
+        if (apart(at, q) > reach + far) { continue }
+        val born = g.surface(place(0), wide)
+        if (R + born.height >= g.seaRadius or born.climate.heat < one * 62 / 100) { continue }
+        val land = R + g.surface(at, wide).height >= g.seaRadius
+        var strong = ease(t, 0, one / 5) * (one - ease(t, one * 7 / 10, one)) / one
+        strong = strong * (land ? one * 55 / 100 : one) / one * (one * 6 / 10 + ((h >> 40) & 0xffff) * 4 / 10) / one
+        if (strong < one / 20) { continue }
+        // (The way it goes: where it will be a hundredth of its life on.)
+        val then = place(t + one / 100)
+        val w = Ways(at, R)
+        val over = hurricaneLife / 100
+        out.add(Storm(hurricane, at, 45000 * metre * scale / one, far, strong, 7800 * strong / one,
+          w.along(w.east, then.x - at.x, then.y - at.y, then.z - at.z) * 100 / metre / over, w.along(w.north, then.x - at.x, then.y - at.y, then.z - at.z) * 100 / metre / over, h))
+      }
+    }
+  }
+
+  // In thunderstorms over warm land: one in a cell of 14 km at most, each eight minutes long, its path a few km.
+  private fun tornadoes(q : Point, reach : int, second : int, season : int, out : List<Storm>) {
+    if (!falls or thick < one / 4) { return }
+    val S = tornadoCell
+    val span = Math.min(2, reach / S + 1)
+    val cx = floorDiv(q.x, S)
+    val cy = floorDiv(q.y, S)
+    val cz = floorDiv(q.z, S)
+    for (ix in cx - span..cx + span) {
+      for (iy in cy - span..cy + span) {
+        for (iz in cz - span..cz + span) {
+          // (Only a cell the ground goes through the middle of.)
+          val mid = Point(ix * S + S / 2, iy * S + S / 2, iz * S + S / 2)
+          if (Math.abs(apart(mid, Point()) - R) > S / 2) { continue }
+          val own = mix(mix(mix(mix(seed ^ 0x70a1) ^ ix) ^ iy) ^ iz)
+          val shift = own.remainderUnsigned(tornadoLife)
+          val slot = floorDiv(second + shift, tornadoLife)
+          val t = second + shift - slot * tornadoLife
+          val h = mix(own ^ slot)
+          if ((h & 0xff) >= 90) { continue }
+          // (Where it is first, the ground under it after: most are too far off to matter, and the ground takes long to ask.)
+          val start = on(mid)
+          val w = Ways(start, R)
+          val turn = ((h >> 8) & 0xffff) * (fineOne / 65536) / 4   // (between north and east)
+          val e = sineFine(turn)
+          val n = sineFine(turn + fineOne / 4)
+          val speed = 900 + ((h >> 24) & 0xff) * 6                 // (9 to 24 m/s)
+          val gone = (t - tornadoLife / 2) * speed * metre / 100
+          val a = (e * gone) >> 26
+          val b = (n * gone) >> 26
+          val at = on(Point(start.x + (w.east.x * a + w.north.x * b) / one, start.y + (w.east.y * a + w.north.y * b) / one, start.z + (w.east.z * a + w.north.z * b) / one))
+          // (Coming down, on the ground, roping out.)
+          val life = ease(t, 0, 50) * (one - ease(t, tornadoLife - 70, tornadoLife)) / one
+          val much = (h >> 32) & 0xff
+          val radius = 35 * metre + much * much * 165 * metre / 65536   // (35 to 200 m, most small)
+          if (life <= one / 50 or apart(at, q) > reach + radius * 6) { continue }
+          val under = g.surface(start, wide)
+          if (sea and R + under.height < g.seaRadius) { continue }
+          val warm = of.year(under).mean + under.climate.swing / 2 * (start.z >= 0 ? season : -season) / one
+          if (warm < one * 48 / 100) { continue }
+          // (A thunderstorm there as it comes down.)
+          val then = slot * tornadoLife - shift + tornadoLife / 3
+          if (ease(coverAt(start, under.climate.wet, then), one * 72 / 100, one * 95 / 100) * ease(showerAt(start, then), one * 12 / 100, one * 40 / 100) / one < one / 4) { continue }
+          out.add(Storm(tornado, at, radius, radius * 6, life, (4500 + ((h >> 40) & 0xff) * 20) * life / one, (e * speed) >> 26, (n * speed) >> 26, h))
+        }
+      }
+    }
+  }
+
+  // The deep sea's floor jumps: a wave goes out from there, for half an hour. Each cell of 700 km has its own times.
+  private fun tsunamis(q : Point, reach : int, second : int, out : List<Storm>) {
+    if (!sea or g.seaRadius - R - g.lowest < 1500 * metre) { return }
+    val S = 700000 * metre
+    val far = waveSpeed * tsunamiLife * metre
+    for (k in 0..<8) {
+      val ix = floorDiv(q.x - S / 2, S) + (k & 1)
+      val iy = floorDiv(q.y - S / 2, S) + ((k >> 1) & 1)
+      val iz = floorDiv(q.z - S / 2, S) + (k >> 2)
+      val own = mix(mix(mix(mix(seed ^ 0x7583) ^ ix) ^ iy) ^ iz)
+      val shift = own.remainderUnsigned(tsunamiLife)
+      val slot = floorDiv(second + shift, tsunamiLife)
+      val h = mix(own ^ slot)
+      if ((h & 0xff) >= 2) { continue }   // (one in some 128 half hours in a cell)
+      val p = Point(ix * S + ((h >> 8) & 0xffff) * S / 65536, iy * S + ((h >> 24) & 0xffff) * S / 65536, iz * S + ((h >> 40) & 0xffff) * S / 65536)
+      if (Math.abs(apart(p, Point()) - R) > S / 2) { continue }
+      val at = on(p)
+      if (apart(at, q) > reach + far or R + g.surface(at, wide).height > g.seaRadius - 1500 * metre) { continue }
+      out.add(Storm(tsunami, at, (second + shift - slot * tsunamiLife) * waveSpeed * metre, far, one / 2 + ((h >> 56) & 0xff) * one / 512, 0, 0, 0, h))
+    }
+  }
+
+  // The storms with a place within `reach` of a way.
+  fun storms(way : Point, reach : int, second : int, season : int) : List<Storm> {
+    val out : List<Storm> = []
+    if (!any) { return out }
+    val q = on(way)
+    hurricanes(q, reach, second, season, out)
+    tornadoes(q, reach, second, season, out)
+    tsunamis(q, reach, second, out)
+    return out
+  }
+
+  // The weather at a way from the middle, at a second (any whole count of them, going up) and a time of year (one the height
+  // of the north's summer, -one its winter); `s` the ground's surface there.
+  fun at(way : Point, s : Surface, second : int, season : int) : Weather {
+    val w = Weather(what)
+    if (!any) { return w }
+    w.any = true
+    val q = on(way)
+    val here = q.z >= 0 ? season : -season   // (its own summer)
+    var heat = of.year(s).mean + s.climate.swing / 2 * here / one
+    // How wet it is now: its rains with its summer where they are a monsoon's; less in a drought (days on end, a country
+    // wide).
+    var wet = s.climate.wet + s.climate.monsoon * here / one * 45 / 100
+    if (falls) {
+      w.drought = ease(changing(saltDrought, q, Math.min(900000 * metre, R / 5), 2, second, droughtLife), one * 22 / 100, one * 45 / 100)
+      wet -= w.drought * 35 / 100
+    }
+    val baseCover = coverAt(q, wet, second)
+    val shower = showerAt(q, second)
+    // The wind: by latitude (from the east by the equator and the poles, from the west between), wandering.
+    val sine = Math.min(Math.abs(q.z) * one / R, one)
+    val belt = sine < one * 45 / 100 or sine > one * 87 / 100 ? -350 : 350
+    val across = Math.min(500000 * metre, R / 8)
+    var e = belt + changing(saltWindEast, q, across, 3, second, 1500) * 1500 / one
+    var n = changing(saltWindNorth, q, across, 3, second, 1700) * 1500 / one
+    var more = one   // (how much stronger)
+    if (falls) {
+      // Over hot dry land clouds stand high and tall in the heat, and the air under them dries their rain up as it falls (all
+      // but the hardest): thunder there comes easily, rain hardly.
+      val parched = ease(one * 46 / 100 - wet, 0, one * 14 / 100) * ease(heat, one * 52 / 100, one * 62 / 100) / one
+      val cover = part(baseCover + parched * 13 / 100)
+      val dries = parched * (one - ease(baseCover, one * 78 / 100, one * 96 / 100)) / one
+      w.cloud = ease(cover, one * 25 / 100, one * 70 / 100)
+      fun rains(of : int) : int { return ease(of, one * 58 / 100, one * 95 / 100) }
+      val falling = rains(cover) * ease(shower, -one * 30 / 100, one * 30 / 100) / one
+      w.virga = falling * dries / one
+      w.rain = Math.max(0, falling - w.virga)
+      // The rain there has been: the bands now, 25 minutes and 50 ago.
+      w.soaked = (rains(baseCover) + rains(coverAt(q, wet, second - 1500)) + rains(coverAt(q, wet, second - 3000))) / 3
+      heat -= w.cloud * 4 / 100
+      val core = ease(shower, one * 15 / 100, one * 42 / 100)
+      w.thunder = ease(cover, one * 68 / 100, one * 92 / 100) * core / one * ease(heat, one * 40 / 100, one * 55 / 100) / one
+      w.hail = ease(w.thunder, one * 55 / 100, one) * ease(shower, one * 34 / 100, one * 48 / 100) / one * (one - dries) / one
+      more += w.rain * 5 / 10 + w.thunder * 8 / 10
+    }
+    // (Water's snow; the cold blows harder with it: a blizzard.)
+    val froze = what == waterRain ? ease(freezing + one * 3 / 100 - heat, 0, one * 5 / 100) : 0
+    w.snow = froze
+    more += w.rain * froze / one
+    // Over high ground, stronger.
+    more = more * (one + clamp(s.height * one / (4000 * metre), 0, one)) / one
+    e = e * more / one
+    n = n * more / one
+    // The great storms.
+    val about = Ways(q, R)
+    var worst = noStorm
+    for (st in storms(way, 0, second, season)) {
+      val d = apart(st.at, q)
+      if (st.kind == tsunami) {
+        // Where the wave has just come: the sea drawn back before it, then in over the land, and again, each smaller.
+        val since = (st.radius - d) / (waveSpeed * metre)   // (seconds)
+        if (since > -90 and since < 900) {
+          val far = one - part(d * one / st.reach) * 6 / 10
+          val H = 16 * metre * st.strength / one * far / one
+          if (since < 0) {
+            w.sea -= H / 3 * ease(since, -90, -20) / one
+          } else if (since < 25) {
+            w.sea += -H / 3 + H * 4 / 3 * since / 25
+          } else {
+            val wave = sineFine(fineOne * ((since - 25) % 300) / 300 + fineOne / 4) >> 10
+            w.sea += H * (one - ease(since, 200, 900)) / one * (one * 55 / 100 + wave * 45 / 100) / one
+          }
+          worst = Math.max(worst, tsunami)
+        }
+        continue
+      }
+      if (d > st.reach) { continue }
+      // Its wind: around its middle, against the clock in the north, a little inward; none in the middle.
+      val r = Math.max(1, st.radius)
+      val share = d <= r ? d * one / r : r * one / d
+      val fade = one - ease(d, st.reach * 7 / 10, st.reach)
+      val v = st.wind * (st.kind == tornado ? Math.max(share, d <= r ? one / 2 : 0) : root(share * one)) / one * fade / one
+      val de = about.along(about.east, q.x - st.at.x, q.y - st.at.y, q.z - st.at.z)
+      val dn = about.along(about.north, q.x - st.at.x, q.y - st.at.y, q.z - st.at.z)
+      val D = Math.max(1, d)
+      val spin = q.z >= 0 ? 1 : -1
+      e += (-dn * spin * 95 / 100 - de * 30 / 100) * v / D
+      n += (de * spin * 95 / 100 - dn * 30 / 100) * v / D
+      if (st.kind == hurricane) {
+        // Rain in its wall, and in showers about it; clear in its eye.
+        val eye = r * 45 / 100
+        val wall = ease(d, eye, r * 8 / 10) * (one - ease(d, r * 2, r * 5)) / one
+        val rest = one - ease(d, st.reach / 2, st.reach)
+        val clear = ease(d, eye * 7 / 10, eye)
+        val rain = Math.max(wall, rest * ease(shower, -one / 10, one * 3 / 10) / one) * st.strength / one
+        w.rain = Math.max(w.rain, rain) * clear / one
+        w.cloud = Math.max(w.cloud, rest) * clear / one
+        w.soaked = Math.max(w.soaked, rest * st.strength / one)
+        w.sea += 6 * metre * (one - ease(d, r, r * 4)) / one * st.strength / one   // (its surge)
+        if (v > 1700 or (d < r and st.strength > one / 4)) { worst = Math.max(worst, hurricane) }
+      } else {
+        e += st.east * share / one
+        n += st.north * share / one
+        if (d < r * 3) {
+          worst = Math.max(worst, tornado)
+          w.dust = Math.max(w.dust, (one - d * one / (r * 3)) * 8 / 10)
+        }
+      }
+    }
+    // Dust: where it is dry and it blows; a dusty world's storms.
+    val bare = Math.max(ease(one * 30 / 100 - s.climate.wet, 0, one * 15 / 100), dusty ? one : 0)
+    if (bare > 0 and !(g.seaRadius > 0 and R + s.height < g.seaRadius) and w.rain < one / 8 and (falls or dusty)) {
+      val gust = ease(changing(saltGusts, drifted(q, -second * drift / 2), Math.min(300000 * metre, R / 8), 3, second, 1800), one * 16 / 100, one * 40 / 100)
+      val dust = gust * bare / one * (one - (dusty ? 0 : froze)) / one
+      e += e * dust * 2 / one + (e >= 0 ? 700 : -700) * dust / one
+      n += n * dust * 2 / one
+      w.dust = Math.max(w.dust, dust)
+    }
+    w.heat = clamp(heat, -one, 2 * one)
+    w.east = e
+    w.north = n
+    w.wind = root(e * e + n * n)
+    if (worst == noStorm) {
+      worst = w.dust > one / 2 ? dustStorm : (w.snow > one / 2 and w.rain > one * 35 / 100 and w.wind > 1300 ? blizzard : (w.thunder > one * 35 / 100 ? thunderstorm : noStorm))
+    }
+    w.storm = worst
+    // Rivers up after an hour of rain or a hurricane's; down in a drought.
+    if (falls) { w.rivers = 6 * metre * ease(w.soaked, one * 72 / 100, one) / one * (one - froze) / one - 2 * metre * w.drought / one }
+    return w
+  }
+
+  // The water over a place's ground that isn't there on a still day: the top of its river's or lake's flood, or of the sea's
+  // surge or wave; noWater if none.
+  fun flood(s : Surface, w : Weather) : int {
+    var top = noWater
+    if (s.plain != noWater and w.rivers > 0) { top = s.plain + w.rivers }
+    if (sea and w.sea > 0) { top = Math.max(top, g.seaRadius - R + w.sea) }
+    return top > s.height ? top : noWater
+  }
+}

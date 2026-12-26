@@ -1,0 +1,53 @@
+// A piece of a world's ground as it is drawn: a cube of 32 cells in the planet's own frame, a cell 2^level metres, and its
+// mesh (Mesher.ww makes them).
+import Drawn.*
+
+val chunkCells = 32
+val coarsestLevel = 40
+val clearLevel = 3        // water is seen into up to this level (8 m cells)
+val waterParts = 12
+
+value Chunk(val level : int, val x : int, val y : int, val z : int) {
+  fun cell() : float { return (1 << level).toFloat() }
+  fun size() : float { return 32.0 * cell() }
+  fun low() : Place { return Place(x * size(), y * size(), z * size()) }
+  fun key() : int { return (level << 57) ^ ((x & 0x7ffff) << 38) ^ ((y & 0x7ffff) << 19) ^ (z & 0x7ffff) }
+}
+
+class ChunkMesh(val of : Chunk) {
+  val positions : List<float32> = []    // 3 a vertex: metres from the chunk's lowest corner
+  val normals : List<float32> = []      // 3 a vertex
+  val colors : List<float32> = []       // 3 a vertex, 0 to 1
+  val cracks : List<float32> = []       // how far inside a cave's mouth (metres; under 0 outside), where cells are too big to cut it out
+  val soils : List<float32> = []        // soilParts a vertex (Drawn.ww)
+  // 4 a vertex: its normal (as long as 1 and, on levels coarser than clearLevel, how much of the ground a few cells about it
+  // is water) and how much higher it is, a level coarser: a chunk is drawn so where it takes a coarser one's place, and
+  // becomes itself as the view nears.
+  val coarse : List<float32> = []
+  val grass : List<float32> = []        // 5 a vertex, to the level Mesher.grassTo: its grass, how tall, how much, how dry, its glow and its shine
+  val indices : List<int32> = []        // the surface's triangles, then its skirt's
+  var surfaceIndices = 0
+  var surfaceVertices = 0
+  // Its water, seen into: at the finest levels the ground is drawn down to the bed, and its seas', lakes' and rivers' tops are
+  // a sheet of their own over it, each vertex: its place (3), how deep it is there (metres; under 0 where the ground is over
+  // it), 1 for the sea's (under 0 how much of a swamp's; 2 to 3 a waterfall's, from its sides to its middle), its colour in
+  // the deep (3), how much ice lies on it, its winter (3).
+  val water : List<float32> = []
+  val waterIndices : List<int32> = []
+  val empty : bool
+    get() => indices.isEmpty() and waterIndices.isEmpty()
+}
+
+// The levels of the chunks about one, in the 27 ways (index (dx + 1) + 3 (dy + 1) + 9 (dz + 1); 13 is itself): a coarser
+// neighbour's level where there is one, else its own.
+fun alone(of : Chunk) : List<int> { return List(27) { of.level } }
+
+// The nearest and farthest a box's points are from the middle.
+fun nearestOf(low : Place, high : Place) : float {
+  fun near(a : float, b : float) : float { return a > 0.0 ? a : (b < 0.0 ? b : 0.0) }
+  return Place(near(low.x, high.x), near(low.y, high.y), near(low.z, high.z)).far()
+}
+fun farthestOf(low : Place, high : Place) : float {
+  fun far(a : float, b : float) : float { return Math.max(Math.abs(a), Math.abs(b)) }
+  return Place(far(low.x, high.x), far(low.y, high.y), far(low.z, high.z)).far()
+}

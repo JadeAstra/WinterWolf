@@ -1,0 +1,828 @@
+// The rocks and plants of a world (JadeGate's): loose rock lies where the land puts it (under cliffs, on steep ground,
+// where ice left it, on rivers' bars, about volcanoes and fresh craters, on stony desert flats and rocky coasts);
+// plants grow by biome and climate. And its grass, its snow and its year. Each thing is a cell's of its tier, decided
+// from its place alone, in whole numbers.
+import WorldMath.*
+import Tables.*
+import GroundBase.*
+import Ground.*
+
+// Things are set out on a lattice in space about the sphere, a tier's cells this far apart (1.5, 4, 10 and 40 m), each
+// holding one at most; a tile is 32 of a tier's cells each way.
+val thingTiers = 4
+val thingSpacing = [384, 1024, 2560, 10240]
+val tileCells = 32
+private val thingSalt = 0x3b9e17c5
+
+// ── Where a thing may be ───────────────────────────────────────────
+val ruleScree = 0
+val ruleRocky = 1
+val ruleCold = 2
+val ruleGravel = 3
+val ruleBasalt = 4
+val ruleEjecta = 5
+val rulePavement = 6
+val ruleShore = 7
+val ruleGreen = 8
+val ruleOasis = 9
+val ruleShallows = 10
+val ruleBeach = 11
+val ruleTide = 12
+// (From here on, under water.)
+val ruleReef = 13
+val ruleKelp = 14
+val ruleSeagrass = 15
+val ruleSeabed = 16
+val ruleAbyss = 17
+val ruleLakebed = 18
+val rulePond = 19
+val ruleSwamp = 20
+val thingRules = ["@scree", "@rocky", "@cold", "@gravel", "@basalt", "@ejecta", "@pavement", "@shore", "@green", "@oasis", "@shallows",
+  "@beach", "@tideline", "@reef", "@kelp", "@seagrass", "@seabed", "@abyss", "@lakebed", "@pond", "@swampwater"]
+
+// ── Shapes ─────────────────────────────────────────────────────────
+// How far each spreads, as a share of its height (in a hundred: the least, and how much more by chance), and its solid
+// part (trees: a trunk, its height over this; 0, rocks: most of their spread).
+class ThingShape(val name : string, val spread : int, val more : int, val trunk : int)
+val thingShapes = [
+  ThingShape("rock", 60, 36, 0), ThingShape("cobble", 80, 30, 0), ThingShape("block", 55, 30, 0), ThingShape("slab", 250, 150, 0), ThingShape("crystal", 25, 15, 0),
+  // (From here on they grow, but for what fell off them.)
+  ThingShape("tree", 28, 8, 35), ThingShape("conifer", 18, 6, 45), ThingShape("palm", 30, 10, 50), ThingShape("acacia", 60, 20, 30), ThingShape("dead_tree", 20, 10, 35),
+  ThingShape("bush", 55, 25, 0), ThingShape("shrub", 100, 50, 0), ThingShape("fern", 70, 30, 0), ThingShape("grass", 50, 30, 0), ThingShape("flowers", 110, 50, 0),
+  ThingShape("reeds", 15, 10, 0), ThingShape("cactus", 25, 10, 10), ThingShape("spike", 60, 30, 0), ThingShape("cup", 90, 40, 0), ThingShape("bell", 90, 40, 0),
+  ThingShape("big_head", 30, 10, 0), ThingShape("cushion", 180, 80, 0), ThingShape("rosette", 120, 60, 0), ThingShape("thistle", 45, 20, 0), ThingShape("weed", 45, 20, 0),
+  ThingShape("bloom_bush", 55, 25, 0), ThingShape("log", 450, 150, 0), ThingShape("sticks", 800, 400, 0), ThingShape("stump", 70, 30, 0), ThingShape("snag", 12, 6, 30),
+  ThingShape("canopy", 30, 12, 40), ThingShape("big_leaf", 60, 25, 0), ThingShape("shell_fan", 1000, 300, 0), ThingShape("shell_spiral", 1000, 300, 0),
+  ThingShape("starfish", 420, 120, 0), ThingShape("sand_dollar", 330, 80, 0), ThingShape("coral_branch", 75, 30, 0), ThingShape("coral_dome", 95, 30, 0),
+  ThingShape("coral_table", 150, 60, 0), ThingShape("sea_fan", 55, 15, 0), ThingShape("tube_sponge", 42, 15, 0), ThingShape("anemone", 80, 30, 0),
+  ThingShape("urchin", 100, 20, 0), ThingShape("kelp", 9, 4, 0), ThingShape("sea_grass", 200, 60, 0), ThingShape("lily_pad", 900, 300, 0), ThingShape("wrack", 600, 250, 0),
+  ThingShape("willow", 46, 12, 22), ThingShape("cypress", 20, 8, 26), ThingShape("baobab", 40, 12, 8), ThingShape("bottle_tree", 27, 7, 11), ThingShape("tree_fern", 45, 15, 26)]
+val firstPlant = 5
+val shapeLog = 26
+val shapeLily = 45     // (floats on the water)
+private val shapeWillow = 47
+private val treeShapes = [5, 6, 29, 30]   // (a tree, a conifer, a snag, a canopy; and all from a willow on)
+private val crowns = ["tree", "willow", "cypress", "baobab", "bottle_tree", "canopy", "conifer", "acacia", "bush", "shrub", "bloom_bush", "cushion"]
+private val woods = ["dead_tree", "snag", "log", "stump", "sticks"]
+private val heads = ["flowers", "spike", "cup", "bell", "big_head", "cushion"]
+
+// Trees need a summer: none where its warmest month's heat is under this (about 10 degrees), whatever the rest of its
+// year.
+private val treeHeat = one * 42 / 100
+// The heat water freezes at, a year's average of about 0 degrees.
+val freezing = 16384
+// As steep as loose rock lies: 35 degrees (its angle of repose; the same however strong the pull, near enough).
+private val loose = one * 7 / 10
+
+// ── What a place's year is ─────────────────────────────────────────
+// Its heat on average, in its winter and in its summer (out of one; may pass 0 and one), how much of the year it is
+// frozen, and how much dry. Trees that store heat live where winters are long, plants that store water where dry
+// seasons are.
+value Year(val mean : int, val winter : int, val summer : int, val frost : int, val dry : int)
+
+// The grass at a place: how tall its blades are, how much of the ground it covers, how dry it is, and how much it
+// glows and shines (0 to 255).
+value Grass(val height : int = 0, val cover : int = 0, val dry : int = 0, val glow : int = 0, val shine : int = 0)
+
+// What lives under the water at a place: how deep it is, and how much of each (out of one).
+class WaterLife(val depth : int, val much : List<int>)
+
+// What grows and lies on a place, seen from far off: how much of the ground it covers, how much of that is stone, how
+// much of its plants go bare in winter, and their colour. The small things' and the big ones' apart.
+class Cover {
+  var cover = 0.0
+  var stone = 0.0
+  var bare = 0.0
+  var red = 0.0
+  var green = 0.0
+  var blue = 0.0
+}
+class Growth {
+  val small = Cover()
+  val big = Cover()
+}
+
+// A rock or a plant on the ground: its foot, how tall it is and how far it spreads, its solid part's radius (0: walked
+// through), its kind (in the tables'), and a little of its own.
+class Thing {
+  var id = 0
+  var at = Point()
+  var height = 0
+  var spread = 0
+  var solid = 0
+  var kind = -1
+  var biome = -1
+  var look = lookNone
+  var lookShare = 0
+  var turn = 0            // how it is turned about its up, out of 65536
+  var tint = 128          // its shade, and its shape's variety, 0 to 255
+  var variety = 0
+  var snowMargin = one    // how far its year's average heat is over where the season's snow lies there
+  var halfSwing = 0
+  var dry = 0
+  var moss = 0            // what grows on stone and wood there, 0 to 255
+  var lichen = 0
+}
+
+// A kind of thing, its numbers made whole.
+private class Kind(val id : int, val row : ThingKind, biomes : List<string>, biomeAt : List<int>) {
+  val shape = Math.max(0, thingShapes.indexOfFirst { it.name == row.shape })
+  val plant = shape >= firstPlant
+  val solid = row.solid
+  val low = Math.max(1, metres(row.heightLeast))
+  val high = Math.max(low, metres(row.heightMost))
+  val density = fraction(row.density.coerceIn(0.0, 1.0))
+  var heatLeast = 0
+  var heatMost = one
+  var wetLeast = 0
+  var wetMost = one
+  val frost = fraction(row.frost.coerceIn(0.0, 1.0))
+  val drought = fraction(row.drought.coerceIn(0.0, 1.0))
+  val patch = metres(Math.max(0.0, row.patch))
+  // How likely it is by each rule, and in each biome (-1: said nothing of; 0: never there, whatever its rules say).
+  val rules = List(thingRules.size) { 0 }
+  val inBiome = List(biomes.size) { -1 }
+  var any = false
+  val tree = treeShapes.contains(shape) or shape >= shapeWillow
+  val stands = (plant and shape < shapeLog) or shape >= shapeWillow
+  // Seen from far off: how much of the ground one covers, of the average size (square metres).
+  var shades = 0.0
+  val stone = row.color == "rock"
+  val bare = row.winter == "bare" or row.winter == "dies"
+  var red = 0.0
+  var green = 0.0
+  var blue = 0.0
+
+  init {
+    range(row.heat) { a, b ->
+      heatLeast = a
+      heatMost = b
+    }
+    range(row.wet) { a, b ->
+      wetLeast = a
+      wetMost = b
+    }
+    for (token in row.where) {
+      val parts = token.split(":")
+      val likely = parts.size > 1 ? fraction(parts[1].toFloat().coerceIn(0.0, 1.0)) : one
+      if (parts[0].startsWith("@")) {
+        val r = thingRules.indexOf(parts[0])
+        if (r >= 0) {
+          rules[r] = Math.max(rules[r], likely)
+          any = true
+        }
+        continue
+      }
+      for (b in biomeAt) {
+        if (biomes[b] == parts[0]) {
+          inBiome[b] = inBiome[b] == 0 or likely == 0 ? 0 : Math.max(inBiome[b], likely)
+          any = true
+        }
+      }
+    }
+    val z = thingShapes[shape]
+    val s = row.shape
+    val wide = (low.toFloat() + (high - low).toFloat() / 3.0) / 256.0 * (z.spread + z.more / 2).toFloat() / 100.0
+    val full = crowns.contains(s) ? 0.75 : (!plant ? 0.8 : (s == "log" ? 0.12 : (woods.contains(s) ? 0.1 : (s == "palm" or s == "tree_fern" ? 0.45
+      : (s == "cactus" ? 0.5 : (s == "sea_grass" ? 0.85 : 0.35))))))
+    shades = Math.pi * wide * wide * full
+    // (Its leaves' colour; flowers': their colours' average, about half of what is seen.)
+    val leaf = hexParts(row.color)
+    val blooms = heads.contains(s) ? 0.5 : (s == "bloom_bush" ? 0.35 : 0.0)
+    val sum = [0.0, 0.0, 0.0]
+    val petals = row.color2 == "" ? [] as List<string> : row.color2.split("|")
+    for (petal in petals) { for ((i, v) in hexParts(petal).withIndex()) { sum[i] += v / petals.size.toFloat() } }
+    val much = petals.isEmpty() ? 0.0 : blooms
+    red = (1.0 - much) * leaf[0] + much * sum[0]
+    green = (1.0 - much) * leaf[1] + much * sum[1]
+    blue = (1.0 - much) * leaf[2] + much * sum[2]
+  }
+  val under = (ruleReef..ruleSwamp).any { rules[it] > 0 }
+
+  // Its climate: "lo-hi", all if left out.
+  private fun range(text : string, take : (int, int) -> unit) {
+    val dash = text.indexOf("-", 1)
+    if (text == "" or dash < 0) { return }
+    val a = fraction(text[0..<dash].toFloat().coerceIn(0.0, 1.0))
+    take(a, Math.max(a, fraction(text[dash + 1..<text.size].toFloat().coerceIn(0.0, 1.0))))
+  }
+}
+// "#rrggbb" as three shares (grey if it is not one).
+fun hexParts(hex : string) : List<float> {
+  if (hex.size < 7 or !hex.startsWith("#")) { return [0.5, 0.5, 0.5] }
+  return [1, 3, 5].map { hex[it..<it + 2].toInt(16).toFloat() / 255.0 }
+}
+
+private class GrassKind(b : BiomeKind) {
+  private val dash = b.grass.indexOf("-")
+  private val some = b.grass != "" and dash >= 0 and b.grassCover > 0.0
+  val low = some ? metres(Math.max(0.0, b.grass[0..<dash].toFloat())) : 0
+  val high = some ? Math.max(low, metres(b.grass[dash + 1..<b.grass.size].toFloat())) : 0
+  val cover = some ? fraction(b.grassCover.coerceIn(0.0, 1.0)) : 0
+  val dry = fraction(b.grassDry.coerceIn(0.0, 1.0))
+  val glow = roundOut(b.grassGlow.coerceIn(0.0, 1.0) * 255.0)
+  val shine = roundOut(b.grassShine.coerceIn(0.0, 1.0) * 255.0)
+}
+
+// Where the season's snow begins: the heat it lies under. (A wet place's snow lies once it is freezing; a dry one's only
+// in a harder frost, a cold desert's little.)
+fun snowHeat(wet : int) : int { return freezing - (one - clamp(wet * 3, 0, one)) * 15 / 100 }
+// How much of the ground the season's snow covers where its year's average heat is `mean`, at `season` (one: the height of
+// its summer; -one: of its winter).
+fun seasonSnow(mean : int, swing : int, wet : int, season : int) : int {
+  val now = mean + swing / 2 * clamp(season, -one, one) / one
+  return clamp((snowHeat(wet) - now) * one / (one * 4 / 100), 0, one)
+}
+// (The snow line's for years that swing by a half of it all: by how much warmer than theirs a place's summer is, its line
+// is that much higher.)
+fun lastingHeat(heat : int, swing : int) : int { return heat + Math.max(0, swing / 2 - one / 4) }
+
+// (Full within a kind's range, fading out over a twentieth past each end.)
+private fun fit(v : int, least : int, most : int) : int {
+  val edge = one / 20
+  val off = v < least ? least - v : (v > most ? v - most : 0)
+  return off >= edge ? 0 : one - off * one / edge
+}
+private fun fitShare(v : int, least : int, most : int) : float {
+  val off = v < least ? least - v : (v > most ? v - most : 0)
+  return Math.max(0.0, 1.0 - off.toFloat() / (65536.0 / 20.0))
+}
+// (In at `least`, all there an edge further on; and the same out by `most`.)
+private fun within(x : int, least : int, most : int, edge : int) : int { return clamp(Math.min(x - least, most - x) * one / Math.max(1, edge), 0, one) }
+
+// Whether a cell's box can reach the shell about the sphere of radius R (`shell` either side, give or take a cell: a quick
+// test before the exact one).
+private fun nearShell(x : float, y : float, z : float, size : float, R : float, shell : float) : bool {
+  fun nearest(a : float) : float { return a > 0.0 ? a : (a + size < 0.0 ? a + size : 0.0) }
+  fun farthest(a : float) : float { return Math.max(Math.abs(a), Math.abs(a + size)) }
+  val nx = nearest(x)
+  val ny = nearest(y)
+  val nz = nearest(z)
+  val fx = farthest(x)
+  val fy = farthest(y)
+  val fz = farthest(z)
+  return Math.sqrt(nx * nx + ny * ny + nz * nz) <= R + shell + size and Math.sqrt(fx * fx + fy * fy + fz * fz) >= R - shell - size
+}
+
+value Tile(val tier : int, val x : int, val y : int, val z : int)
+
+class Things(val g : Ground) {
+  private val R = g.R
+  private val seed = g.recipe.seed
+  val water = g.kind.sea == "water"
+  private val names = g.tables.biomes.map { it.id }
+  private val mine = (0..<names.size).filter { g.tables.biomes[it].grounds.contains(g.kind.id) }
+  private val kinds : List<List<Kind>> = [[], [], [], []]
+  private val grasses = g.tables.biomes.map { GrassKind(it) }
+  // Whether anything grows on it, the land's own.
+  var lives = false
+
+  init {
+    for ((k, row) in g.tables.things.withIndex()) {
+      if (row.tier < 0 or row.tier >= thingTiers) { continue }
+      val q = Kind(k, row, names, mine)
+      if (!q.any or q.density <= 0) { continue }
+      kinds[row.tier].add(q)
+      lives = lives or (q.plant and q.inBiome.any { it >= 0 })
+    }
+  }
+  private val solids = kinds.map { its -> its.any { it.solid } }
+  private val unders = kinds.map { its -> its.any { it.under } }
+
+  fun has(tier : int) : bool { return tier >= 0 and tier < thingTiers and !kinds[tier].isEmpty() }
+
+  // ── A place's year, its snow and its trees' line ──────────────────
+  fun year(s : Surface) : Year {
+    val mean = g.coldAt(s.climate, s.height)
+    val half = s.climate.swing / 2
+    // Frozen while its heat (a wave through the year) is under freezing: a half, and asin((freezing - mean) / half) over
+    // pi of it.
+    var frost = 0
+    if (half <= 0) {
+      frost = mean < freezing ? one : 0
+    } else {
+      val x = (freezing - mean) * one / half
+      frost = x >= one ? one : (x <= -one ? 0 : one / 2 + (x < 0 ? -latitude(-x) : latitude(x)) / 2)
+    }
+    // Dry: much of its rain in one wet season (a monsoon's), and dry the drier it is.
+    return Year(mean, mean - half, mean + half, frost, clamp(s.climate.monsoon * 6 / 10 + (one / 2 - s.climate.wet) * 3 / 2, 0, one))
+  }
+
+  // How much snow lies the year through at a height there (out of one).
+  fun snow(c : Point, height : int, heat : int, swing : int) : int {
+    if (g.snowLine <= 0) { return 0 }
+    val line = g.snowLine * clamp(lastingHeat(heat, swing), 0, one) / one
+    if (height < line - 600 * metre) { return 0 }   // (the wobble and the patches move it at most 390 m)
+    if (c.x == 0 and c.y == 0 and c.z == 0) { return 0 }
+    // (Its noise read on the sphere, wherever over it `c` is: a thing's place is at its height, a drawn corner's anywhere
+    // near it.)
+    val on = g.onSphere(c)
+    fun noise(salt : int, across : int, octaves : int) : int {
+      val m = across * metre
+      return octaves3(salt, floorDiv(on.x * noiseUnit, m), floorDiv(on.y * noiseUnit, m), floorDiv(on.z * noiseUnit, m), octaves)
+    }
+    val over = height - line + 250 * metre * noise(0x30bb, 600, 4) / noiseScale + 40 * metre * noise(0x5eed, 40, 3) / noiseScale
+    return clamp(over * one / (200 * metre), 0, one)
+  }
+  fun snowed(c : Point, s : Surface) : bool { return snow(c, s.height, s.climate.heat, s.climate.swing) >= one / 2 }
+
+  // How well trees grow there (out of one), by its warmest month: up a warm hollow, down a windy ridge, fingers of wood
+  // some hundreds of metres long.
+  fun treeLine(c : Point, s : Surface) : int {
+    val mean = s.climate.heat - (g.snowLine > 0 ? Math.max(0, s.height) * one / g.snowLine : 0)
+    val bent = g.karstField.share(c) / 16 + g.iceField.share(c) / 50
+    return clamp((mean + s.climate.swing / 2 + bent - treeHeat) * one / (one * 9 / 100), 0, one)
+  }
+
+  // ── Grass ──────────────────────────────────────────────────────────
+  fun grass(c : Point, s : Surface) : Grass {
+    val none = Grass()
+    if (s.biome < 0) { return none }
+    val q = grasses[s.biome]
+    if (q.cover <= 0 or s.look == lookIce) { return none }
+    // (Under the sea, or a river or a lake: reeds there are things.)
+    if ((g.seaRadius > 0 and s.height < g.seaTop) or (s.water != noWater and s.water > s.height)) { return none }
+    // Its climate: none where snow lies, thinning and shorter toward it; thinner and shorter the drier, longer the wetter.
+    val heat = g.heatAt(s.climate, s.height)
+    val wet = s.climate.wet
+    val warm = clamp((heat - one * 8 / 100) * one / (one * 12 / 100), 0, one)
+    if (warm <= 0) { return none }
+    var cover = q.cover * warm / one * (one - snow(c, s.height, s.climate.heat, s.climate.swing)) / one
+    cover = cover * clamp(one * 2 / 5 + wet * 3, 0, one) / one
+    // (Its looks: sand, dark rock and a crater's throw-out bare it by as much as they show; green, an oasis's or a
+    // delta's, makes it thick.)
+    if (s.look == lookSand or s.look == lookBasalt or s.look == lookEjecta or s.look == lookLimestone or lookBares(s.look)) { cover = cover * (255 - s.lookShare) / 255 }
+    if (s.look == lookGreen) { cover = Math.max(cover, s.lookShare * one / 255) }
+    // Short and long in patches about 30 m across (grazed, trodden, in a hollow's shade); and thin places a few metres
+    // across.
+    val salt = (seed * 2654435761) & 0xffffffff
+    fun noise(stir : int, unit : int) : int { return noise3(salt ^ stir, c.x * noiseUnit / unit, c.y * noiseUnit / unit, c.z * noiseUnit / unit) }
+    val tall = clamp(one / 2 + noise(0x6a55, 30 * metre) * one / noiseScale + (wet - one / 2) / 4, 0, one)
+    var height = (q.low + (q.high - q.low) * tall / one) * (one / 3 + warm * 2 / 3) / one
+    if (s.look == lookGreen) { height = Math.max(height, q.low + (q.high - q.low) * s.lookShare / 255) }
+    cover = cover * clamp(one * 85 / 100 + noise(0x7b11, 5 * metre) * one * 5 / 10 / noiseScale, 0, one) / one
+    if (cover <= 0 or height <= 0) { return none }
+    // Dry: its biome's, more where it is dry and hot, and the cold's brown.
+    val dry = q.dry + clamp((one * 4 / 10 - wet) * 2, 0, one) * clamp(heat, 0, one) / one + (one - warm) / 3
+    return Grass(height, clamp(cover * 255 / one, 0, 255), clamp(dry * 255 / one, 0, 255), q.glow, q.shine)
+  }
+
+  // ── Under water ────────────────────────────────────────────────────
+  // How much of each rule holds `depth` under the top of the sea (`salt`) or of a lake (out of one).
+  private fun waterRules(c : Point, depth : int, salt : bool, s : Surface, heat : int) : List<int> {
+    val v = List(thingRules.size) { 0 }
+    if (!salt) {
+      v[ruleLakebed] = within(depth, metre * 3 / 10, 9 * metre, metre / 2)
+      if (s.biome >= 0 and s.biome == g.swampBiome) { v[ruleSwamp] = within(depth, metre / 10, 5 * metre / 2, metre / 4) }
+      if (s.waters == lakeWater) { v[rulePond] = within(depth, metre * 3 / 10, 3 * metre, metre / 2) }
+      return v
+    }
+    v[ruleSeabed] = within(depth, metre * 2 / 10, 90 * metre, metre / 2)
+    v[ruleAbyss] = depth > 150 * metre ? one : 0
+    if (depth > 45 * metre) { return v }
+    // (-one to one.)
+    fun patches(stir : int, across : int) : int {
+      val m = across * metre
+      return noise3(mix(thingSalt ^ seed ^ (stir << 40)) & 0xffffffff, c.x * noiseUnit / m, c.y * noiseUnit / m, c.z * noiseUnit / m) * one / noiseScale
+    }
+    // Coral where the sea is warm all year, 1 to 30 m down: reefs some hundreds of metres across, in heads with sand
+    // between.
+    var reef = within(heat, one * 58 / 100, 2 * one, one / 20) * within(depth, metre, 30 * metre, 2 * metre) / one
+    if (reef > 0) {
+      val where = patches(1, 700) + patches(2, 160) / 3
+      val lumps = patches(3, 22) + patches(4, 7) / 3
+      reef = reef * clamp(where * 6 + one / 2, 0, one) / one * clamp(lumps * 5 + one * 6 / 10, one / 20, one) / one
+    }
+    v[ruleReef] = reef
+    // Kelp in cool seas, 4 to 28 m down, on rock.
+    var kelp = within(heat, one * 26 / 100, one * 56 / 100, one / 25) * within(depth, 4 * metre, 28 * metre, 2 * metre) / one
+    if (kelp > 0) { kelp = kelp * clamp((patches(5, 500) + patches(6, 60) / 2) * 5 + one / 4, 0, one) / one }
+    v[ruleKelp] = kelp
+    // Meadows of seagrass on sand, in any but a freezing sea.
+    var meadow = within(heat, one * 30 / 100, 2 * one, one / 20) * within(depth, metre * 8 / 10, 11 * metre, metre) / one
+    if (meadow > 0) { meadow = meadow * clamp((patches(7, 260) + patches(8, 30) / 2) * 5, 0, one) / one * (one - reef) / one * (one - kelp) / one }
+    v[ruleSeagrass] = meadow
+    return v
+  }
+
+  fun waterLife(c : Point, s : Surface) : WaterLife? {
+    val sunk = g.seaRadius > 0 ? g.seaTop - s.height : 0
+    val salt = sunk > 0 and (s.water == noWater or s.water <= s.height + sunk + metre)
+    if (!water or (!salt and (s.water == noWater or s.water <= s.height or s.waters == iceWater or s.waters == lavaWater))) { return null }
+    val depth = salt ? sunk : s.water - s.height
+    return WaterLife(depth, waterRules(c, depth, salt, s, g.heatAt(s.climate, s.height + depth)))
+  }
+
+  // ── Seen from far off ──────────────────────────────────────────────
+  // What grows and lies there, asked over ground `across` wide.
+  fun growth(c : Point, s : Surface, across : int) : Growth {
+    val out = Growth()
+    val under = g.seaRadius > 0 ? g.seaTop - s.height : 0
+    val wet = under > 0 or (s.water != noWater and s.water > s.height)
+    if (s.biome < 0 or s.look == lookIce) { return out }
+    if (wet and (!water or under > 45 * metre or (under <= 0 and (s.waters == iceWater or s.waters == lavaWater)))) { return out }
+    val heat = g.heatAt(s.climate, wet ? Math.max(s.height, s.height + under) : s.height)
+    val sunk = !wet ? 0 : (under > 0 ? under : s.water - s.height)
+    val looked = s.lookShare.toFloat() / 255.0
+    var rules = List(thingRules.size) { 0.0 }
+    if (wet) {
+      val salt = under > 0 and (s.water == noWater or s.water <= s.height + under + metre)
+      rules = waterRules(c, salt ? under : s.water - s.height, salt, s, heat).map { it.toFloat() / 65536.0 }
+    } else {
+      rules[ruleCold] = heat < one * 18 / 100 ? 1.0 : 0.0
+      rules[ruleGravel] = s.look == lookSand ? looked : 0.0
+      rules[ruleBasalt] = s.look == lookBasalt ? looked : 0.0
+      rules[ruleEjecta] = s.look == lookEjecta ? looked : 0.0
+      rules[rulePavement] = heat > one / 2 and s.climate.wet < one / 5 and s.look == lookNone ? 1.0 : 0.0
+      rules[ruleGreen] = s.look == lookGreen ? looked : 0.0
+      rules[ruleOasis] = s.climate.heat > one / 2 and s.climate.wet - s.lookShare * (one / 2) / 255 < one * 3 / 10 ? rules[ruleGreen] : 0.0
+    }
+    var white : bool? = null
+    var yr : Year? = null
+    var grows = -1.0
+    for (layer in 0..1) {
+      val o = layer == 0 ? out.small : out.big
+      var area = 0.0
+      var rock = 0.0
+      var bare = 0.0
+      for (tier in layer * 2..layer * 2 + 1) {
+        val S = thingSpacing[tier].toFloat() / 256.0
+        var total = 0.0
+        val chance : List<float> = []
+        val of : List<Kind> = []
+        for (q in kinds[tier]) {
+          if (wet and !q.under) { continue }
+          val here = q.inBiome[s.biome]
+          if (here == 0) { continue }
+          var m = here > 0 and !wet ? here.toFloat() / 65536.0 : 0.0
+          for (k in 0..<rules.size) {
+            if (rules[k] > 0.0 and q.rules[k] > 0) { m = Math.max(m, rules[k] * q.rules[k].toFloat() / 65536.0) }
+          }
+          if (m <= 0.0 or of.size >= 128 or (q.plant and !lives)) { continue }
+          if (q.plant and !(wet and sunk > metre * 8 / 10)) {
+            val snowy = white ?: snowed(c, s)
+            white = snowy
+            if (snowy) { continue }
+          }
+          m *= fitShare(heat, q.heatLeast, q.heatMost) * fitShare(s.climate.wet, q.wetLeast, q.wetMost)
+          if (q.plant and lookBares(s.look)) { m *= 1.0 - looked * 0.97 }   // (in its cracks)
+          if (m > 0.0 and q.tree) {   // (the tree line: fewer and smaller)
+            if (grows < 0.0) { grows = treeLine(c, s).toFloat() / 65536.0 }
+            m *= grows * (0.12 + 0.88 * grows) * (0.12 + 0.88 * grows)
+          }
+          if (m > 0.0 and (q.frost < one or q.drought < one)) {
+            val y = yr ?: year(s)
+            yr = y
+            m *= fitShare(y.frost, 0, q.frost) * fitShare(y.dry, 0, q.drought)
+          }
+          if (q.patch > 0 and m > 0.0) {
+            // (Its patches, while they are as big as what is asked about; else their average, about 0.9.)
+            val evened = (across.toFloat() / q.patch.toFloat() * 2.0 - 0.5).coerceIn(0.0, 1.0)
+            var much = 0.9
+            if (evened < 1.0) { much = evened * 0.9 + (1.0 - evened) * ((patchNoise(q, c).toFloat() / 1000000.0 - 0.15) * 4.0 / 0.3).coerceIn(0.0, 4.0) }
+            m *= much
+          }
+          m *= q.density.toFloat() / 65536.0
+          if (m > 0.0) {
+            chance.add(m)
+            of.add(q)
+            total += m
+          }
+        }
+        // (One place for a thing in each 0.6 of a cell's square: the shell they are in is that much of a cell thick.)
+        val places = 0.6 / (S * S) / Math.max(total, 1.0)
+        for ((i, q) in of.withIndex()) {
+          val a = places * chance[i] * q.shades
+          if (q.stone) {
+            rock += a
+            continue
+          }
+          area += a
+          if (q.bare) { bare += a }
+          o.red += a * q.red
+          o.green += a * q.green
+          o.blue += a * q.blue
+        }
+      }
+      if (area + rock <= 0.0) { continue }
+      o.cover = 1.0 - Math.exp(-(area + rock))
+      o.stone = rock / (area + rock)
+      if (area > 0.0) {
+        o.bare = bare / area
+        o.red /= area
+        o.green /= area
+        o.blue /= area
+      }
+    }
+    return out
+  }
+  fun patchNoise(q : Kind, c : Point) : int {
+    return noise3(mix(thingSalt ^ seed ^ (q.id << 32)) & 0xffffffff, c.x * noiseUnit / q.patch, c.y * noiseUnit / q.patch, c.z * noiseUnit / q.patch)
+  }
+
+  // ── One thing ──────────────────────────────────────────────────────
+  private fun idOf(tier : int, ix : int, iy : int, iz : int) : int {
+    return mix(mix(mix(mix(thingSalt ^ (seed << 20) ^ tier) ^ ix) ^ iy) ^ iz)
+  }
+
+  // The thing in a tier's cell, if there is one.
+  fun inCell(tier : int, ix : int, iy : int, iz : int) : Thing? {
+    if (!has(tier)) { return null }
+    val S = thingSpacing[tier]
+    val h = idOf(tier, ix, iy, iz)
+    val px = ix * S + ((h >> 16) & 0xffff) * S / 65536
+    val py = iy * S + ((h >> 32) & 0xffff) * S / 65536
+    val pz = iz * S + ((h >> 48) & 0xffff) * S / 65536
+    val r = distance(px, py, pz)
+    if (r == 0 or Math.abs(r - R) > S * 3 / 10) { return null }
+    val c = g.onSphere(Point(px, py, pz), r)
+    val made = Landforms()
+    val s = g.surfaceOn(g.onSphere(c), made)   // (put onto the sphere once more: it can move by a unit)
+    val top = s.height
+    // (Under water, a sea of it or a river or lake deeper than a wade: only what lives there.)
+    val hasSea = g.seaRadius > 0
+    val salt = hasSea and top < g.seaTop and (s.water == noWater or s.water <= g.seaTop + metre)
+    val wet = salt or (s.water != noWater and s.water > top)
+    val level = salt ? g.seaTop : (wet ? s.water : top)
+    val depth = level - top
+    if (wet and !salt and (s.waters == iceWater or s.waters == lavaWater)) { return null }
+    val deep = salt or depth > metre * 8 / 10
+    if (deep and (!unders[tier] or !water)) { return null }
+    val heat = g.heatAt(s.climate, level)
+    val at = Asked(this, c, s, made, wet, deep, heat, wet ? waterRules(c, depth, salt, s, heat) : noRules)
+    // Each kind's chance here; the cell holds one of them, or none.
+    val weights : List<int> = []
+    val which : List<Kind> = []
+    var total = 0
+    for (q in kinds[tier]) {
+      if (which.size >= 128) { break }
+      val w = at.chance(q, tier)
+      if (w > 0) {
+        weights.add(w)
+        which.add(q)
+        total += w
+      }
+    }
+    if (which.isEmpty()) { return null }
+    val own = mix(h ^ thingSalt)
+    val pick = (own & 0xffff) * Math.max(total, one) / 65536
+    var sum = 0
+    var chosen : Kind? = null
+    for ((k, w) in weights.withIndex()) {
+      sum += w
+      if (pick < sum) {
+        chosen = which[k]
+        break
+      }
+    }
+    if (chosen == null) { return null }
+    val q = chosen
+    // Its size (more small than big), its spread and its solid part. (A tree near the tree line is small, bent low by wind
+    // and snow.)
+    val v = (own >> 16) & 0xffff
+    var height = q.low + (q.high - q.low) * (v * v / 65536) / 65536
+    if (q.tree) { height = Math.max(metre * 6 / 10, height * (one * 12 / 100 + treeLine(c, s) * 88 / 100) / one) }
+    // (Under water, no taller than it is deep: coral and kelp to its top; what stands, well up out of it or not there.)
+    if (wet and q.stands) {
+      if (height * 2 < depth * 3) { return null }
+    } else if (wet and q.under and q.shape != shapeLily and height > depth * 9 / 10) {
+      height = depth * 9 / 10
+      if (height < q.low / 2) { return null }
+    }
+    val z = thingShapes[q.shape]
+    val out = Thing()
+    out.height = height
+    out.spread = height * (z.spread + ((own >> 32) & 0xff) * z.more / 256) / 100
+    if (q.solid) { out.solid = z.trunk > 0 ? Math.max(metre * 15 / 100, height / z.trunk) : out.spread * 85 / 100 }
+    out.id = h
+    out.kind = q.id
+    out.biome = s.biome
+    out.look = s.look
+    out.lookShare = s.lookShare
+    out.turn = (own >> 40) & 0xffff
+    out.tint = (own >> 56) & 0xff
+    out.variety = h & 0xff
+    // (No air, nothing to snow.)
+    out.snowMargin = g.coldAt(s.climate, level) - snowHeat(s.climate.wet) + (g.kind.airThickness <= 0.0 ? 4 * one : 0)
+    out.halfSwing = s.climate.swing / 2
+    out.dry = at.year().dry
+    if (wet) {
+      out.snowMargin = one   // (no snow on it, winter or summer; nor moss)
+    } else if (lives) {
+      val damp = s.climate.wet
+      val hot = clamp((heat - one * 7 / 10) * 3, 0, one)
+      val bitter = clamp((one / 8 - heat) * 8, 0, one)
+      out.moss = clamp((damp - one * 42 / 100) * 5 / 2, 0, one) * (one - hot / 2) / one * (one - bitter) / one * 255 / one
+      out.lichen = clamp((damp - one * 12 / 100) * 3, 0, one) * (one - hot * 3 / 4) / one * (one - bitter / 2) / one * 255 / one
+    }
+    val foot = wet and q.shape == shapeLily ? level + metre / 40 : top
+    out.at = Point(c.x + c.x * foot / R, c.y + c.y * foot / R, c.z + c.z * foot / R)
+    return out
+  }
+
+  // ── Where to look ──────────────────────────────────────────────────
+  // A tile's things.
+  fun things(t : Tile) : List<Thing> {
+    val out : List<Thing> = []
+    if (!has(t.tier)) { return out }
+    val S = thingSpacing[t.tier].toFloat()
+    for (ix in t.x * tileCells..<(t.x + 1) * tileCells) {
+      for (iy in t.y * tileCells..<(t.y + 1) * tileCells) {
+        for (iz in t.z * tileCells..<(t.z + 1) * tileCells) {
+          if (!nearShell(ix.toFloat() * S, iy.toFloat() * S, iz.toFloat() * S, S, R.toFloat(), S * 0.3)) { continue }
+          val thing = inCell(t.tier, ix, iy, iz)
+          if (thing != null) { out.add(thing) }
+        }
+      }
+    }
+    return out
+  }
+  // The tiles of a tier within `reach` of the way.
+  fun tiles(tier : int, way : Point, reach : int) : List<Tile> {
+    val out : List<Tile> = []
+    if (!has(tier)) { return out }
+    val P = g.onSphere(way)
+    val S = thingSpacing[tier]
+    val T = S * tileCells
+    val m = reach + S * 3 / 10
+    val Td = T.toFloat()
+    fun gap(p : int, i : int) : float { return Math.max(0, Math.max(i * T - p, p - (i + 1) * T)).toFloat() }
+    for (i in floorDiv(P.x - m, T)..floorDiv(P.x + m, T)) {
+      for (j in floorDiv(P.y - m, T)..floorDiv(P.y + m, T)) {
+        for (k in floorDiv(P.z - m, T)..floorDiv(P.z + m, T)) {
+          if (!nearShell(i.toFloat() * Td, j.toFloat() * Td, k.toFloat() * Td, Td, R.toFloat(), (S * 3 / 10).toFloat())) { continue }
+          val gx = gap(P.x, i)
+          val gy = gap(P.y, j)
+          val gz = gap(P.z, k)
+          if (gx * gx + gy * gy + gz * gz <= m.toFloat() * m.toFloat()) { out.add(Tile(tier, i, j, k)) }
+        }
+      }
+    }
+    return out
+  }
+  // The solid things a body within `reach` of the way could touch.
+  fun solidsNear(way : Point, reach : int) : List<Thing> {
+    val out : List<Thing> = []
+    val P = g.onSphere(way)
+    for (tier in 0..<thingTiers) {
+      if (!solids[tier]) { continue }
+      val S = thingSpacing[tier]
+      val m = reach + 12 * metre + S * 3 / 10   // (the widest solid part's reach)
+      val Sd = S.toFloat()
+      for (i in floorDiv(P.x - m, S)..floorDiv(P.x + m, S)) {
+        for (j in floorDiv(P.y - m, S)..floorDiv(P.y + m, S)) {
+          for (k in floorDiv(P.z - m, S)..floorDiv(P.z + m, S)) {
+            if (!nearShell(i.toFloat() * Sd, j.toFloat() * Sd, k.toFloat() * Sd, Sd, R.toFloat(), (S * 3 / 10).toFloat())) { continue }
+            val t = inCell(tier, i, j, k)
+            if (t == null or t.solid <= 0) { continue }
+            val f = g.onSphere(t.at)
+            if (distance(f.x - P.x, f.y - P.y, f.z - P.z) <= reach + t.solid) { out.add(t) }
+          }
+        }
+      }
+    }
+    return out
+  }
+}
+
+// ── What a kind asks of a place ────────────────────────────────────
+// (Each answer worked out once, and only if some kind asks.)
+private val noRules : List<int> = []
+private class Asked(val of : Things, val c : Point, val s : Surface, val made : Landforms, val wet : bool, val deep : bool, val heat : int, val water : List<int>) {
+  private val g = of.g
+  private val R = g.R
+  var slope = 0
+  var steep = 0    // the slope whichever way it falls
+  var cliff = 0    // the highest ground within 10 m over it (a cliff above: scree at its foot)
+  private var measured = false
+  private var snowy = -1
+  private var its : Year? = null
+  private val known = List(thingRules.size) { -1 }
+  private val top = s.height
+  // (How high the ground is over the sea; none: very.)
+  private val dry = g.seaRadius > 0 ? top - g.seaTop : int.maxValue
+
+  fun year() : Year {
+    val y = its ?: of.year(s)
+    its = y
+    return y
+  }
+
+  // How steep it is: six more heights.
+  fun measure() {
+    if (measured) { return }
+    measured = true
+    val el = distance(c.x, c.y, 0)
+    fun east(d : int) : Point { return el > 0 ? Point(-c.y * d / el, c.x * d / el, 0) : Point(d, 0, 0) }
+    fun north(d : int) : Point {
+      if (el <= 0) { return Point(0, d, 0) }
+      val e = east(d)
+      return Point(-c.z * e.y / R, c.z * e.x / R, (c.x * e.y - c.y * e.x) / R)
+    }
+    // (On a landform or by a stream, the ground about it with those on it too: measured against the ground without
+    // them, a hill's flat top would be a cliff, and nothing grow on it.)
+    val shaped = g.surfaceOn(g.onSphere(c), pools = false).height != top
+    fun at(o : Point, k : int) : int { return g.surfaceOn(g.onSphere(Point(c.x + o.x * k, c.y + o.y * k, c.z + o.z * k)), pools = shaped).height - top }
+    val near = metre * 3 / 2
+    val e = at(east(near), 1)
+    val n = at(north(near), 1)
+    slope = Math.max(Math.abs(e), Math.abs(n)) * one / near
+    steep = root(e * e + n * n) * one / near
+    val e2 = east(10 * metre)
+    val n2 = north(10 * metre)
+    cliff = Math.max(Math.max(at(e2, 1), at(e2, -1)), Math.max(at(n2, 1), at(n2, -1)))
+  }
+
+  private fun shows(look : int) : int { return s.look == look ? s.lookShare * one / 255 : 0 }
+  fun rule(k : int) : int {
+    if (known[k] < 0) { known[k] = ruled(k) }
+    return known[k]
+  }
+  private fun ruled(k : int) : int {
+    if (k >= ruleReef) { return wet ? water[k] : 0 }
+    return when (k) {
+      ruleScree -> {   // (what fell off the slope over it)
+        measure()
+        steep <= loose ? clamp((cliff - 6 * metre) * one / (2 * metre), 0, one) : 0
+      }
+      ruleRocky -> {
+        measure()
+        slope >= one * 4 / 10 and slope <= one * 13 / 10 ? one : 0
+      }
+      ruleCold -> heat < one * 18 / 100 and s.look != lookIce and !wet ? one : 0
+      ruleGravel -> shows(lookSand)
+      ruleBasalt -> shows(lookBasalt)
+      ruleEjecta -> shows(lookEjecta)
+      rulePavement -> heat > one / 2 and s.climate.wet < one / 5 and Math.abs(made.dunes) < metre and s.look == lookNone ? one : 0
+      ruleShore -> {
+        if (dry <= 4 * metre) { measure() }
+        dry <= 4 * metre and slope >= one / 5 ? one : 0
+      }
+      ruleGreen -> shows(lookGreen)
+      // (A hot dry place's green: dry before its pool wet it, by up to half.)
+      ruleOasis -> s.climate.heat > one / 2 and s.climate.wet - s.lookShare * (one / 2) / 255 < one * 3 / 10 ? shows(lookGreen) : 0
+      ruleShallows -> wet and !deep and (s.waters == riverWater or s.waters == lakeWater) ? one : 0
+      else -> {
+        // (Sand by the sea, up to 2 m over it; its tide line, where the waves leave what they carry.)
+        val by = !wet and of.water and dry <= 2 * metre and heat > one * 15 / 100
+        if (by) { measure() }
+        by and slope < one / 4 and (k == ruleBeach or (dry > metre / 4 and dry < metre * 8 / 10)) ? one : 0
+      }
+    }
+  }
+
+  // How likely a kind is there.
+  fun chance(q : Kind, tier : int) : int {
+    if (deep ? !q.under : (wet and !q.under and q.rules[ruleShallows] == 0)) { return 0 }
+    val here = s.biome < 0 ? -1 : q.inBiome[s.biome]
+    if (here == 0) { return 0 }
+    var m = here > 0 and !deep ? here : 0
+    for (k in 0..<q.rules.size) {
+      if (q.rules[k] > 0) { m = Math.max(m, q.rules[k] * rule(k) / one) }
+    }
+    if (m <= 0 or (q.plant and (s.look == lookIce or !of.lives))) { return 0 }
+    if (q.plant and !deep) {
+      if (snowy < 0) { snowy = of.snowed(c, s) ? 1 : 0 }
+      if (snowy == 1) { return 0 }
+    }
+    // (Little of the land's own grows on a beach, but for its trees; and stones lie buried in a sand sea, not a beach's
+    // shells.)
+    val shores = q.rules[ruleBeach] != 0 or q.rules[ruleTide] != 0
+    if (q.plant and !wet and tier < 2 and !shores and dry <= 2 * metre) { m -= m * rule(ruleBeach) / one * 15 / 16 }
+    m = m * fit(heat, q.heatLeast, q.heatMost) / one
+    if (!q.plant and !wet and s.sand > 0 and !shores) { m -= m * s.sand / 255 * 98 / 100 }
+    if (q.plant and lookBares(s.look)) { m -= m * s.lookShare / 255 * 97 / 100 }   // (in its cracks)
+    m = m * fit(s.climate.wet, q.wetLeast, q.wetMost) / one
+    // Its year: no longer frozen or dry than it lives through.
+    if (m > 0 and (q.frost < one or q.drought < one)) {
+      m = m * fit(year().frost, 0, q.frost) / one
+      m = m * fit(year().dry, 0, q.drought) / one
+    }
+    if (q.tree and m > 0) { m = m * of.treeLine(c, s) / one }
+    // In patches: up to four times as likely where its own noise is high, not there where it is low (about a third of the
+    // ground its patches).
+    if (q.patch > 0 and m > 0) { m = m * clamp((of.patchNoise(q, c) - noiseScale * 15 / 100) * 4 * one / (noiseScale * 30 / 100), 0, 4 * one) / one }
+    if (m <= 0) { return 0 }
+    // (Nothing grows on a cliff; no loose rock on a slope it would roll down; logs only on gentle ground, lying flat.)
+    measure()
+    if (!q.plant ? steep > loose : slope > (q.shape != shapeLog ? one : one * 35 / 100)) { return 0 }
+    return m * q.density / one
+  }
+}
+
+// How heavy a loose stone is (tonnes): as big as it is drawn, of rock or of ice; 0 for what is not one.
+fun stoneMass(kind : ThingKind, thing : Thing) : float {
+  if (kind.tier < 1 or !["rock", "cobble", "block", "slab"].contains(kind.shape)) { return 0.0 }
+  val wide = thing.spread.toFloat() / 256.0
+  // (A lump: 4/3 pi of its half sizes, a quarter of it in the ground, its corners off.)
+  return (kind.color == "rock" ? 2.6 : 0.92) * 2.1 * wide * wide * thing.height.toFloat() / 256.0
+}
+
+// Whether a kind of ground grows plants: some kind of plant names one of its biomes.
+fun groundLives(tables : Tables, ground : int) : bool {
+  val mine = tables.biomes.filter { it.grounds.contains(tables.grounds[ground].id) }.map { it.id }
+  return tables.things.any { its ->
+    val shape = thingShapes.indexOfFirst { it.name == its.shape }
+    shape >= firstPlant and its.density > 0.0 and its.where.any { mine.contains(it.split(":")[0]) }
+  }
+}

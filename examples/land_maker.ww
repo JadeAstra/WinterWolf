@@ -1,0 +1,113 @@
+// Makes pieces of a world's ground on a core of its own, for land_ground.ww: a worker, told first which world it is, and then
+// which pieces are to be made, or which there are to be about a place.
+import Crypto.*
+import world.WorldMath.*
+import world.Tables.*
+import world.GroundBase.*
+import world.Ground.*
+import world.WaterMap.*
+import world.Things.*
+import world.Colours.*
+import world.Drawn.*
+import world.Chunk.*
+import world.ChunksAbout.*
+import world.Mesher.*
+import world.Packed.*
+import land_stones.*
+
+class Maker(tables : Tables, recipe : Recipe, val on : Local, map : view List<int>?) {
+  // What a kept piece is of, besides the piece: another number here, and none kept before is taken for what is made now.
+  private val which = "1 ${recipe.seed} ${recipe.radius} ${recipe.ground} ${recipe.tilt} ${on.numbers}".toBytes()
+  val g = Ground(tables, recipe, map)
+  private var laid : Things? = null
+  private fun of() : Things {
+    if (laid == null) { laid = Things(g) }
+    return laid!!
+  }
+  private var mesher : Mesher? = null
+  private var ranges : HeightRanges? = null
+
+  // The pieces about a place (metres in the local frame), as fine as `detail` says: four numbers each and the 27 levels about it.
+  fun plan(x : float, y : float, z : float, detail : float, farthest : float) : Bytes {
+    if (ranges == null) { ranges = HeightRanges(g) }
+    val eye = on.out(Place(x, y, z))
+    val list = chunksAbout(g, Look(eye, detail), null, ranges)
+    val all = list.map { it.key() }.toSet()
+    fun off(c : Chunk) : float {
+      val low = c.low() - eye
+      return nearestOf(low, low + Place(c.size(), c.size(), c.size()))
+    }
+    val near = list.filter { off(it) < farthest }.sortedBy { off(it) }
+    val out = Bytes(near.size * 31 * 4)
+    for ((n, c) in near.withIndex()) {
+      val at = n * 31 * 4
+      out.putInt32(at, c.level)
+      out.putInt32(at + 4, c.x)
+      out.putInt32(at + 8, c.y)
+      out.putInt32(at + 12, c.z)
+      for ((k, level) in neighboursOf(all, c).withIndex()) { out.putInt32(at + 16 + k * 4, level) }
+    }
+    return out
+  }
+  // What was made of `asked` before, or is now.
+  private fun kept(asked : Bytes, folder : string?, make : () -> Bytes) : Bytes {
+    if (folder == null) { return make() }
+    val file = FilePath(folder!!, Sha256.hash(asked + which).toHex()[0..<24])
+    try { if (file.exists()) { return file.readBytes().inflate() } } catch (e : IOException | DataFormatException) { }
+    val made = make()
+    try { file.writeBytes(made.deflate(1), whole = true) } catch (e : IOException) { }
+    return made
+  }
+  fun shapes() : Bytes => stoneShapes(of())
+  fun tiles(x : float, z : float, farthest : float) : Bytes => stoneTiles(of(), on, x, z, farthest)
+  fun stones(tile : Bytes, folder : string?) : Bytes => kept(tile, folder) { stonesOf(of(), on, tile) }
+  // A piece: as asked for (so that it is known which it is), five numbers saying how much there is of each part, where its lowest
+  // corner is, and its parts one after another, as the card is to have them. Kept in `folder`, where there is one, for the next time.
+  fun piece(asked : Bytes, clusters : int, folder : string?) : Bytes => kept(asked, folder) { made(asked, clusters) }
+  private fun made(asked : Bytes, clusters : int) : Bytes {
+    if (mesher == null) {
+      mesher = Mesher(GroundPaints(of()))
+      mesher!!.grassTo = 6
+    }
+    val c = Chunk(asked.int32(0), asked.int32(4), asked.int32(8), asked.int32(12))
+    val m = mesher!!.mesh(c, List(27) { asked.int32(16 + it * 4) })
+    val low = on.into(c.low())
+    val corners = packedCorners(m, on)
+    val ground = packedTriangles(m.indices, m.surfaceIndices, corners, cornerBytes, true, clusters)
+    val drops = packedWater(m, on)
+    val water = packedTriangles(m.waterIndices, m.waterIndices.size, drops, waterBytes, false, clusters)
+    val told = Bytes(44)
+    for ((n, v) in [ground.surface, corners.size, ground.slots.size, drops.size, water.slots.size].withIndex()) { told.putInt32(n * 4, v) }
+    told.putFloat64(20, low.x)
+    told.putFloat64(28, low.y)
+    told.putFloat64(36, low.z)
+    return asked + told + corners + ground.triangles + ground.slots + drops + water.triangles + water.slots
+  }
+}
+
+var maker : Maker? = null
+Worker.parent!!.onMessage = { said ->
+  val m = said as Map<string, any?>
+  val what = m["what"]
+  if (what == "world") {
+    val r = m["recipe"] as List<int>
+    maker = Maker(Tables(m["tables"] as Map<string, string>), Recipe(r[0], r[1], r[2], r[3]), localOf(m["on"] as List<float>), m["map"] as List<int>?)
+    // (The first is told no map, and tells the one it made: it is all the others need.)
+    if (m["map"] == null) {
+      val made = maker!!.g.waterMap
+      Worker.parent!!.post((made == null ? [] : numbersOf(made!!)).frozen())
+    }
+  } else if (what == "plan") {
+    val at = m["at"] as List<float>
+    Worker.parent!!.post(maker!!.plan(at[0], at[1], at[2], m["detail"] as float, m["farthest"] as float), handOver = true)
+  } else if (what == "shapes") {
+    Worker.parent!!.post(maker!!.shapes(), handOver = true)
+  } else if (what == "tiles") {
+    val at = m["at"] as List<float>
+    Worker.parent!!.post(maker!!.tiles(at[0], at[2], m["farthest"] as float), handOver = true)
+  } else if (what == "stones") {
+    Worker.parent!!.post(maker!!.stones(m["tile"] as Bytes, m["folder"] as string?), handOver = true)
+  } else {
+    Worker.parent!!.post(maker!!.piece(m["piece"] as Bytes, m["clusters"] as int, m["folder"] as string?), handOver = true)
+  }
+}

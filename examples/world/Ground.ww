@@ -1,0 +1,303 @@
+// A world's ground, after JadeGate's (docs/worlds.html there; core/src/world/ground.cpp): the whole surface of a
+// planet or moon at its real size, a field of rock and air made from a seed, so caves, overhangs and cliffs are real.
+// Nothing of it is stored: any part can be made alone, in any order, on any machine, the same.
+//
+// The field is `density`: over 0 in rock, under 0 in air or sea, about how far from the ground's surface. The
+// surface's height at a place is a function of the way to it from the middle (noise read on the sphere, so there are
+// no seams): plates make the land, a climate picks the biomes, landforms, rivers and streams are laid over them, and
+// caves are carved under it. All of it in whole numbers (WorldMath.ww): places and heights in 1/256 m, fractions out
+// of 65,536.
+//
+// Here: what a place is asked, its climate, its plates, its biomes' heights and how all the rest is put together.
+// Shapes.ww has the biomes' landforms, WaterMap.ww the rain and the rivers, Landscape.ww the streams and the smaller
+// landforms, Caves.ww what is under the ground, Growth.ww what grows and lies on it.
+import WorldMath.*
+import CubeSphere.*
+import Tables.*
+import GroundBase.*
+import Shapes.*
+import WaterMap.*
+import Landscape.*
+
+// (How far each size of the patches where biomes meet moves how wet it is.)
+private val patchy = one * 12 / 1000
+
+// `map`: its coarse map's numbers, where another has made it (numbersOf).
+class Ground(tables : Tables, recipe : Recipe, map : view List<int>? = null) : GroundBase(tables, recipe) {
+  // Its coarse map (null: no water to run, or too small) and its landscape (null: nothing on it).
+  var waterMap : WaterMap? = null
+  var landscape : Landscape? = null
+
+  init {
+    if (!isDry) {
+      makeHotSpots()   // (before the map: its rivers run off them)
+      if (hasMap) { waterMap = map == null ? makeMap(this) : mapFrom(map!!) }
+      landscape = landscapeOf(this, kind.streams == "none" ? 0 : (hasMap ? 1 : (kind.streams == "dry" ? 2 : 0)))
+    }
+  }
+
+  // What the ground is a way from the middle (any length but 0). (`across`: how far apart the places asked for are,
+  // 1/256 m, for drawing: shapes too small to show at that are left out; 0, all.)
+  fun surface(way : Point, across : int = 0) : Surface { return surfaceOn(onSphere(way), across = across) }
+  fun landforms(way : Point, across : int = 0) : Landforms {
+    val made = Landforms()
+    surfaceOn(onSphere(way), made, across = across)
+    return made
+  }
+  fun climate(way : Point) : Climate {
+    if (isDry) { return Climate() }
+    return coverAt(onSphere(way))
+  }
+  // Its climate as covers the ground: the map's wet, where there is a map.
+  override fun coverAt(q : Point) : Climate {
+    val c = climateAt(q).rough()
+    val m = waterMap
+    return m == null ? c : c.copy(wet = clamp(m.sample(q).wet, 0, one))
+  }
+
+  // The ground's surface at a place on the sphere. (`made`: what its landforms add, written into it; `pools` and
+  // `nets`: whether its pools are there yet, and how many steps of its landscape, for what is worked out before
+  // those; `meets`: what the streams ask besides.)
+  override fun surfaceOn(q : Point, made : Landforms?, pools : bool, nets : int, across : int, meets : Meets?) : Surface {
+    val s = Surface()
+    if (isDry) { return s }
+    val read = climateAt(q)
+    s.climate = read.rough()
+    // Its height from the biomes its climate would have (the map's wet does not change the ground's shape, only what
+    // covers it).
+    val rel = relief(q, read, true)
+    s.biome = rel.biome
+    var uplift = read.uplift
+    var ridges = rel.ridges
+    var rises = rel.rises
+    if (uplift > 300 * metre) {
+      // (What the plates pushed up is worn as it rises: a range is peaks and valleys, not a swell; its biomes' hills
+      // are on them.)
+      val range = Math.min(one, (uplift - 300 * metre) * one / (900 * metre))
+      uplift += uplift * range / one * (crests(rangeField, q) * 17 / 10 - noiseScale * 6 / 10) / noiseScale
+      val more = Math.max(0, rel.weights * range / one - ridges)
+      ridges += more
+      rises += more * Math.min(uplift, 2000 * metre)
+    }
+    if (meets != null) {
+      meets.rise = rel.weights > 0 ? rises / rel.weights : 0
+      meets.uplift = uplift
+      meets.volcanic = plates.isEmpty() ? 0 : tectonics(q).volcanic
+    }
+    s.height = rel.height + uplift
+    // What covers it: its climate, the map's wet if it has one; the landforms with it.
+    val world = waterMap
+    val m = world == null ? noMap : world.sample(q)
+    if (world != null) {
+      // (Milder by the sea, within three cells of it: its heat nearer the middle's.)
+      val near = clamp(3 * one - m.inland, 0, 3 * one) / 3
+      val heat = clamp(s.climate.heat + (one * 55 / 100 - s.climate.heat) * near / one * 15 / 100, 0, one)
+      // (Its seasons, read between the map's cells.)
+      s.climate = Climate(heat, s.climate.wet, s.climate.land, clamp(m.swing, 0, one), clamp(m.monsoon, 0, one))
+    }
+    val cover = world == null ? s.climate : s.climate.copy(wet = clamp(m.wet, 0, one))
+    val forms = formShares(cover)
+    var flatShare = 0
+    var duneShare = 0 // (sand, mesas and ice smooth: little of the detail's roughness)
+    for (f in forms) {
+      if (f.biome.form == formDunes or f.biome.form == formTerraces or f.biome.form == formCrevasses) { flatShare += f.share }
+      if (f.biome.form == formDunes) { duneShare += f.share }
+    }
+    // Detail under the biomes' hills (theirs are kilometres across): 2 km down to 8 m, as high as 3 m and a tenth of
+    // their rise (some metres on plains, two hundred in mountains, ridged where they are), so the ground is rough
+    // near to (fun over realism: real plains are flatter).
+    if (rel.weights > 0) {
+      // (Less where its ravines have shaped it already.)
+      val amount = (3 * metre + rises / rel.weights / 10 * (4 * rel.weights - 3 * Math.min(ridges, rel.weights)) / (4 * rel.weights)) * (one - Math.min(flatShare, one) * 9 / 10) / one
+      val plain = ridges < rel.weights ? clamp(2 * detailField.at(q), -noiseScale, noiseScale) : 0
+      val ridged = ridges > 0 ? clamp(noiseScale - 5 * Math.abs(detailField.at(q)) / 2, -noiseScale, noiseScale) : 0
+      val shape = (plain * (rel.weights - ridges) + ridged * ridges) / rel.weights
+      s.height += amount * shape / noiseScale
+    }
+    val peaks = ridges * 5 >= rel.weights * 2
+    var isleShare = 0
+    var sand = 0
+    var young = 0
+    var isleChance = 0
+    for (f in forms) {
+      val b = f.biome
+      val share = f.share
+      var add = 0
+      if (b.form == formDunes) {
+        val seas = dunes(q, b, across)
+        add = seas.height * share / one
+        sand += add
+        s.sand = Math.min(255, s.sand + seas.deep * share / one * 255 / one)
+      } else if (b.form == formTerraces) {
+        add = (terraces(q, b, s.height) - s.height) * share / one
+      } else if (b.floods) {
+        continue // (its craters are since its lava: lavaPlain)
+      } else if (b.form == formCraters) {
+        // (Where there's old lava, those since it are in it too.)
+        val pits = craters(q, b, s, lavaAt >= 0)
+        add = pits.old * share / one
+        young += pits.young * share / one
+      } else if (b.form == formKarst) {
+        add = karst(q, b, s) * Math.min(one, share * 2) / one // (towers full height where it's half karst or more)
+      } else if (b.form == formCrevasses) {
+        add = crevasses(q, b.formSize, b.formHeight, b.formShare) * share / one
+      }
+      s.height += add
+      if (b.isles > 0) {
+        isleShare += share
+        isleChance = Math.max(isleChance, b.isles)
+      }
+      if (made != null) { made.add(b.form, add) }
+    }
+    if (isleShare > one * 42 / 100) {
+      // (Full height where it's six tenths their biomes' or more, none where it's hardly over four; no dunes climbing
+      // them.)
+      val up = isles(q, isleChance, s) * Math.min(one, (isleShare - one * 42 / 100) * 5) / one
+      s.height += up - Math.max(0, sand) * clamp(up * one / (30 * metre), 0, one) / one
+      if (made != null) { made.isles = up }
+    }
+    if (lavaAt >= 0) {
+      s.bed = rel.bed
+      s.bed2 = rel.bed2
+      s.bed2Share = rel.bed2Share * 255 / one
+      val plain = lavaPlain(q, s.height, s)
+      s.height = plain.height + young
+      s.biome = s.flood > 0 or rel.bed < 0 ? biomes[lavaAt].id : rel.bed
+      if (made != null) {
+        made.craters = (s.flood > 0 ? plain.craters : made.craters) + young // (those under its lava aren't seen)
+      }
+    }
+    if (!volcanoBiomes.isEmpty() or !plates.isEmpty() or !hotSpots.isEmpty()) {
+      val before = s.height
+      s.height = volcanoes(q, s, s.height)
+      if (made != null) { made.volcanoes = s.height - before }
+    }
+    if (world != null) {
+      // The coarse map's: its wet (rain, carried by the winds); a dry lake's bed flat and salt; rivers cut into the
+      // ground, green along their banks; lakes' water.
+      val outline = rel.base + uplift + m.silt
+      s.height += m.silt
+      var wet = m.wet
+      var damp = 0 // (damp: by its small streams: what grows there, not another biome)
+      if (m.salt > 0) {
+        s.height = outline + (s.height - outline) * (one - m.salt * 9 / 10) / one
+      }
+      // Swamps, from the map: wet flats where water stands, a silted basin's floor, low ground by a wet coast; warm
+      // enough for plants. The ground there nearly flat.
+      var marsh = 0
+      if (swampBiome >= 0 and m.salt == 0 and outline >= seaTop) {
+        val byWet = (m.wet - one * 55 / 100) * 12
+        val bySilt = (m.silt - metre) * one / (3 * metre)
+        val bySea = seaRadius > 0 ? Math.min((one - m.inland) * 4, (30 * metre - (outline - seaTop)) * one / (8 * metre)) : 0
+        val byHeat = (heatAt(s.climate, outline) - one / 4) * 20
+        marsh = clamp(Math.min(Math.min(byWet, byHeat), Math.max(bySilt, bySea)), 0, one)
+        // (And where its climate's a swamp's by itself.)
+        val byClimate = rel.weights > 0 ? (rel.swamp * one / rel.weights - one * 2 / 10) * 4 : 0
+        marsh = Math.max(marsh, clamp(Math.min(byClimate, byHeat), 0, one))
+        // (Hummocks and hollows a metre or two, whatever the hills about: all of the ground's shape where water
+        // stands.)
+        val flat = clamp(detailField.at(q) * 3, -noiseScale, noiseScale) * metre * 16 / 10 / noiseScale
+        s.height += (outline + flat - s.height) * smooth(marsh * 2) / one
+      }
+      // A lake ends where the ground meets it; and where the map's lake ends over ground lower than it, on a bank
+      // just over the water, easing down either side, never in a wall of water.
+      var inLake = false
+      var lakeShare = 0
+      if (m.lake != noWater) {
+        val shore = one * 35 / 100
+        val edge = m.lakeShare * (one - m.lakeShare) / one
+        val share = m.lakeShare + shoreField.fineShare(q) / fineUp * edge * 8 / 10 / one
+        inLake = share > shore
+        lakeShare = share
+        val crest = m.lake + 2 * metre
+        if (s.height < crest) {
+          val t = clamp(inLake ? one - (share - shore) * one / shore : share * one / shore, 0, one)
+          s.height += (crest - s.height) * smooth(t) / one
+        }
+      }
+      val uncut = s.height
+      wet += riversAt(world, q, s)
+      val cut = Math.abs(uncut - s.height)
+      if (m.lake != noWater and s.height < uncut) {
+        // (No valley's cut down through a lake or its bank: a river leaving far lower falls from it.)
+        val hold = smooth((lakeShare - one * 12 / 100) * one / (one * 21 / 100))
+        val least = Math.min(uncut, m.lake - metre * 3 / 2)
+        if (s.height < least) {
+          s.height += (least - s.height) * hold / one
+        }
+      }
+      if (m.lake != noWater and !m.saltLake) { s.plain = Math.max(s.plain, m.lake) }
+      if (inLake and m.lake > s.height and (s.water == noWater or m.lake > s.water)) {
+        s.water = m.lake
+        s.waters = m.saltLake ? saltWater : lakeWater
+      }
+      if (pools) {
+        wet += poolsAt(q, cover, duneShare, s, made)
+        val land = landscape
+        if (land != null and nets > 0) { damp = land.at(q, nets, across, s, made, meets, marsh) }
+      }
+      // (The map's cells are tens of km across, read in straight lines between: how wet it is wanders some hundred
+      // metres, so a wood's edge does too.)
+      wet += edgeField.at(q) * one * 7 / 100 / noiseScale
+      // (And in tongues and patches tens of metres across, or a meadow and a moor would meet at a line.)
+      var tongue = 0
+      var untold = 0 // (how much of them's too small for this grid: 4 for each size left out, 3 for one at half)
+      for (pass in 0..<2) {
+        val size = (pass == 0 ? 70 : 22) * metre
+        if (across * 2 <= size) {
+          val half = across * 4 > size
+          tongue += gradientAt(saltGorgeWall + 7, q, size) * 45 / (half ? 2000 : 1000)
+          untold += half ? 3 : 0
+        } else { untold += 4 }
+      }
+      val wetWas = wet
+      wet += tongue
+      s.climate = s.climate.copy(wet = clamp(wet, 0, one))
+      val overSea = seaRadius > 0 and R + s.height >= seaRadius
+      // (Its biome as cold as it is up there: mountains' tops tundra and ice.)
+      val here = s.climate.copy(heat = heatAt(s.climate, s.height) + tongue / 3)
+      s.biome = m.salt > one / 2 and saltBiome >= 0 and s.water == noWater ? saltBiome : nearestBiome(here, overSea, peaks)
+      // (Patches too small for this grid: how much of the ground they'd be, from a few of the values they'd have, or
+      // what's near by is mottled and what's further off stops at a line.)
+      if (untold > 0 and s.biome >= 0 and s.biome != saltBiome) {
+        val apart = patchy * (root(untold * 2500)) / 100
+        fun biomeAt(by : int) : int { return nearestBiome(s.climate.copy(wet = clamp(wetWas + tongue + by, 0, one), heat = heatAt(s.climate, s.height) + (tongue + by) / 3), overSea, peaks) }
+        val dryEnd = biomeAt(-apart * 3 / 2)
+        val wetEnd = biomeAt(apart * 3 / 2)
+        if (dryEnd != s.biome or wetEnd != s.biome) {
+          // (Where between them it changes: by halves; the share of a bell curve that's past there.)
+          val other = dryEnd != s.biome ? dryEnd : wetEnd
+          var inner = 0
+          var outer = dryEnd != s.biome ? -apart * 3 / 2 : apart * 3 / 2
+          for (k in 0..<4) {
+            val mid = (inner + outer) / 2
+            if (biomeAt(mid) == s.biome) { inner = mid } else { outer = mid }
+          }
+          val off = Math.min(Math.abs(inner + outer) / 2 * one / apart, one * 3 / 2) // (0 to 1.5 spreads off)
+          s.also = other
+          s.alsoShare = (one * 3 / 2 - off) * 127 / (one * 3 / 2)
+        }
+      }
+      // (A swamp, or a delta's green flats where it's wet.)
+      if (swampBiome >= 0 and s.water == noWater and m.salt == 0 and s.height >= seaTop and here.heat > one / 4 and
+        (marsh > one / 4 or (s.look == lookGreen and s.lookShare >= 80 and s.climate.wet > one * 65 / 100))) {
+        s.biome = swampBiome
+        s.alsoShare = 0
+        // Its water stands in its low places, all to one level (the ground's outline): lower to nothing toward the
+        // swamp's edges and by a river's banks, so it never ends in a wall.
+        val level = outline - metre * 2 / 10 - Math.max(0, one * 7 / 10 - marsh) * 12 * metre / one - 4 * cut
+        if (pools and marsh >= one / 2 and level > s.height) { s.holds(level, lakeWater) }
+      }
+      s.climate = s.climate.copy(wet = clamp(s.climate.wet + damp, 0, one))
+    } else {
+      if (seaRadius > 0 and R + s.height >= seaRadius) { s.biome = nearestBiome(s.climate, true, peaks) }
+      val land = landscape
+      if (land != null and pools and nets > 0 and s.flood <= 0) { land.at(q, nets, across, s, made, meets, 0) }
+    }
+    if (pitting > 0 and s.water == noWater) {
+      s.pit = smallCraters(q, s.height)
+      s.height += s.pit
+    }
+    return s
+  }
+}
