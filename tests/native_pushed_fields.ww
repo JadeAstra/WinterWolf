@@ -1,0 +1,95 @@
+// What native code knows of an object pushed from a local, and of a list it writes to (0.10.00035), both as toww's emulator keeps its
+// stack of calls. `this` pushed for a method put in place, a call before it: the region, made as the function returns, looked at what the
+// slot held by then, an int, and knew nothing of the list two fields down, which it left to the VM. And lists of ints, then of enum entries,
+// bools and strings, read into one slot after another: each write taken for a list of ints' as the slot last held one, a miss each time,
+// and the function's native code dropped after 256 of them. The answers here, then, run by ww itself, that neither function leaves
+// native code more than now and then. (A built program, started alone, has no ww to ask.)
+enum Mode { Real, Protected, Virtual }
+class Flags {
+  var word = 2
+  val vm : bool
+    get() => (word & 0x20000) != 0
+}
+class Registers {
+  val gpr : List<int> = List<int>(8) { it * 100 }
+  val wide : List<float> = List<float>(8) { it * 0.5 }
+  val flags = Flags()
+  fun read32(r : int) : int => gpr[r]
+  fun read16(r : int) : int => gpr[r] & 0xFFFF
+  fun part(r : int) : float => wide[r]
+}
+class Machine {
+  val regs = Registers()
+  var control = 0
+  var base = 0x1000
+  private val sites : List<int> = []
+  private val targets : List<int> = []
+  private val modes : List<Mode> = []
+  private val inside : List<bool> = []
+  private val names : List<string> = []
+  private val parts : List<float> = []
+  private val slots : List<int> = []
+  var depth = 0
+  val wide32 : bool
+    get() {  // (long enough that it is called, not put in place)
+      if ((control & 1) == 0) { return false }
+      var bits = control
+      while (bits > 3) { bits -= 4 }
+      if (base <= 0) { return bits == 5 }
+      return !regs.flags.vm
+    }
+  fun stackPointer() : int => wide32 ? regs.read32(4) : regs.read16(4)
+  fun share() : float => wide32 ? regs.part(5) : regs.part(6)
+  fun stackTop() : int => (base + stackPointer()) & 0xFFFFFFFF
+  fun push(site : int, target : int, inner : bool, mode : Mode, name : string) {
+    val slot = stackTop()
+    val part = share()
+    val i = depth
+    if (i < sites.size) {
+      sites[i] = site; targets[i] = target
+      modes[i] = mode; inside[i] = inner; names[i] = name; parts[i] = part; slots[i] = slot
+    } else {
+      sites.add(site); targets.add(target)
+      modes.add(mode); inside.add(inner); names.add(name); parts.add(part); slots.add(slot)
+    }
+    depth = i + 1
+  }
+  fun pop() : int {
+    depth -= 1
+    val i = depth
+    val m = modes[i] == Mode.Real ? 1 : modes[i] == Mode.Protected ? 2 : 3
+    return (sites[i] * 3 + targets[i] * 5 + slots[i] + m + (inside[i] ? 7 : 0) + names[i].size + (parts[i] * 2.0).toInt()) & 0xFFFFFF
+  }
+}
+fun work(rounds : int) : int {
+  val m = Machine()
+  val all = [Mode.Real, Mode.Protected, Mode.Virtual]
+  val words = ["a", "bc", "def", "ghij"]
+  var sum = 0
+  for (k in 0 ..< rounds) {
+    m.control = k & 3
+    m.regs.gpr[4] = (k * 7919) & 0xFFFFFF
+    m.push(k, k + 1, k % 3 == 0, all[k % 3], words[k & 3])
+    if (k % 5 != 0) { m.push(k * 2, k, k % 2 == 0, all[(k + 1) % 3], words[(k + 1) & 3]); sum = (sum * 31 + m.pop()) & 0xFFFFFF }
+    sum = (sum * 31 + m.pop()) & 0xFFFFFF
+  }
+  return sum
+}
+if (Program.environment["WW_PUSHED_CHILD"] != null) {
+  println(work(20000))
+} else {
+  // expect: 845301
+  // expect: the same, native
+  println(work(20000))
+  val command = Process.currentCommand()
+  if (command.size < 2 or FilePath(command[0]).nameWithoutExtension != "ww") {
+    println("the same, native")
+  } else {
+    val set : Map<string, string?> = {"WW_PUSHED_CHILD": "1", "WW_NATIVE": null, "WW_GC_STRESS": null, "WW_THREAD_STRESS": null, "WW_NATIVE_LEAVE": null, "WW_SSA": null,
+                                       "WW_CHECK_LIVE": null, "WW_COPY_READS": null, "WW_CHECK_NATIVE_RESULTS": null}
+    val alone = Process.run([command[0], command[1]], environment = set + mapOf("WW_NATIVE" to "0")).output.trim()
+    val told = Process.run([command[0], command[1]], environment = set + mapOf("WW_NATIVE_BACKGROUND" to "0", "WW_TRACE_EXITS" to "1000000"))
+    val ins = told.error.split("\n").count { it.contains("region Machine.") }  // (some 3,600; 75,000 or more with either as it was)
+    println(alone == told.output.trim() and ins < 12000 ? "the same, native" : "$alone, ${told.output.trim()}, $ins ways out")
+  }
+}

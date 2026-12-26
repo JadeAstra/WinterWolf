@@ -2692,13 +2692,21 @@ struct Region {
         }
         return from;
     }
-    int fieldClass(const State& s, int objSlot, int cache, int32_t slow) const {
+    int fieldClass(const State& s, int objSlot, int cache, int32_t slow, int i = -1) const {
         Value field;
-        return fieldValue(s, objSlot, cache, slow, field) ? listClass(field) : -1;
+        return fieldValue(s, objSlot, cache, slow, field, i) ? listClass(field) : -1;
     }
     // The field itself, as the frame's object holds it where the region is made.
-    bool fieldValue(const State& s, int objSlot, int cache, int32_t slow, Value& out) const {
-        const Value* const known = knownValue(s, objSlot);
+    // (Of an object the region knows only as memory holds it, pushed there from a local: that local's, 0.10.00035. `this` pushed for a method
+    // put in place, a call before it: a whole function's region, made at a return, found another value in the slot by then, and so nothing of
+    // `regs.gpr[r]` in toww's stackPointer, a list of ints read as none and pushFrame, run at each CALL of the guest's, never native.
+    // WW_FIELD_PUSHED_VM=1: as before.)
+    bool fieldValue(const State& s, int objSlot, int cache, int32_t slow, Value& out, int i = -1) const {
+        const Value* known = knownValue(s, objSlot);
+        static const bool pushedVm = std::getenv("WW_FIELD_PUSHED_VM") != nullptr;
+        if (const Fact* const fact = factOf(s, objSlot); !pushedVm && i >= 0 && (fact == nullptr || !fact->hasObject) && (s.kind(objSlot).bits == kEntry || inMemory(s.kind(objSlot))))
+            if (const int from = pushedFrom(i, objSlot); from >= 0)
+                if (const Value* const pushed = frameAt(from); pushed != nullptr && pushed->isObjType(ObjType::Instance)) known = pushed;
         if (known == nullptr) return false;
         const Value& v = *known;
         if (!v.isObjType(ObjType::Instance) || f.caches == nullptr || cache < 0 || cache >= static_cast<int>(f.cacheCount)) return false;
@@ -6364,7 +6372,7 @@ struct Region {
                     // region was made (a copy of an object is the object), and known as RGetProp's
                     // is, to be looked at once. Anything else the VM's.
                     Value held;
-                    if (!fieldValue(s, obj, u16(x, 2), -1, held) || held.kind != ValueKind::Obj) {
+                    if (!fieldValue(s, obj, u16(x, 2), -1, held, c.i) || held.kind != ValueKind::Obj) {
                         // Any other field, read as RGetProp reads one (objects plan part 1, 2026-11-20:
                         // a global's field, `g.eip`, and a chain's last, `r.flags.zero`, were the
                         // VM's, the region leaving and coming back each time round, twice the VM's
@@ -7133,7 +7141,13 @@ struct Region {
                     // the call the region is made in says what it is taken to be, checked in memory.
                     int root = list;
                     if (const K lk = s.kind(list); (lk.bits & ~kCopies) == 0 && lk.src >= 0) root = lk.src;
-                    const int cls = frameClass(root);
+                    // (The very list, where the region knows it, before the slot as the frame has it, as reads do, 0.10.00035: toww's
+                    // `frameMode[i] = mode`, after `frameTarget[i] = target` in the same slot, taken for a list of ints, a miss each time and
+                    // pushFrame's region dropped. WW_SET_LIST_FRAME=1: as before.)
+                    static const bool setFrame = std::getenv("WW_SET_LIST_FRAME") != nullptr;
+                    const Fact* const held = factOf(s, list);
+                    const bool theList = !setFrame && held != nullptr && held->hasObject && (held->object.isObjType(ObjType::List) || held->object.isObjType(ObjType::Bytes));
+                    const int cls = theList ? listClass(held->object) : frameClass(root);
                     const K vk = s.kind(top - 1);
                     // (Into a list kept as values, as the frame's or one the region read held it, anything, written whole as the
                     // VM's listSet does (setv; the step checks the list is its core's own, not frozen, not the section's, the item
@@ -7141,8 +7155,8 @@ struct Region {
                     // pixels[i].blend(...)`, the VM's, its loop's region left there each round. Not a slot a field's list of ints or
                     // floats is read into anywhere in the loop: the analysis may have planned it typed, as idxv's note says.)
                     static const bool setvOff = std::getenv("WW_SETV_OFF") != nullptr;
-                    if (cls < 0 && !setvOff && fieldLists.count(root) == 0 && fieldLists.count(list) == 0 &&
-                        (frameValues(root) || valuesList(knownValue(s, list)) || valuesList(pushedGlobal(c.i, list)))) {
+                    if (cls < 0 && !setvOff && (theList || (fieldLists.count(root) == 0 && fieldLists.count(list) == 0)) &&
+                        ((!theList && frameValues(root)) || valuesList(knownValue(s, list)) || valuesList(pushedGlobal(c.i, list)))) {
                         const int valueSlot = memorySlot(c, top - 1);
                         LOp& l = c.op("setv", {index}, {index});
                         l.slot = list;
@@ -7540,7 +7554,7 @@ struct Region {
                     l = &c.op("getpv");
                     l->slot2 = a;
                     // A list read from a field: what it holds, for the items read from it.
-                    const int held = fieldClass(s, obj, u16(x, 4), i32(x, 6));
+                    const int held = fieldClass(s, obj, u16(x, 4), i32(x, 6), c.i);
                     if (held >= 0) {
                         auto [it, added] = fieldLists.emplace(a, held);
                         if (!added && it->second != held) it->second = -2;
@@ -7553,7 +7567,7 @@ struct Region {
                 // What the field was seen to hold, for the object's own facts, read before the
                 // destination is written (it may be the object's slot).
                 Value field;
-                const bool seenField = cls < 0 && fieldValue(s, obj, u16(x, 4), i32(x, 6), field);
+                const bool seenField = cls < 0 && fieldValue(s, obj, u16(x, 4), i32(x, 6), field, c.i);
                 bool number = seenField && (field.isInt() || field.isFloat());
                 if (const ObjString* const named = cls < 0 && !number ? slowName(i32(x, 6)) : nullptr; named != nullptr)
                     number = declaredNumber(s, obj, Value::object(const_cast<ObjString*>(named)), u16(x, 4));

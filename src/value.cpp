@@ -1254,8 +1254,9 @@ struct PoolRelease {
 };
 thread_local PoolRelease poolRelease;
 
-Pool& ownPool() {
-    if (pool != nullptr) return *pool;
+// This thread's first pool. Apart from ownPool, which take() and give() ask each time: with a lock waited for in it (0.10.00034), the
+// compiler called it for every object made and freed, 4% of a program that makes small sets.
+[[gnu::noinline]] Pool& findPool() {
     {
         OrphansHeld hold;
         if (orphans != nullptr) {
@@ -1272,6 +1273,7 @@ Pool& ownPool() {
     (void)&poolRelease;  // made on this thread, so that its pool is handed on when the thread ends
     return *pool;
 }
+inline Pool& ownPool() { return pool != nullptr ? *pool : findPool(); }
 
 }  // namespace
 

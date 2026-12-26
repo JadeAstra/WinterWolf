@@ -1982,7 +1982,9 @@ void indexUnder(Encoder& e, const Mem& count, const Index& ix) {
     e.load(kScratch2, count);
     indexUnderReg(e, kScratch2, ix);
 }
-int log2Of(int width) { return width == 1 ? 0 : width == 2 ? 1 : width == 4 ? 2 : 3; }
+// (16, a value in memory, since 0.10.00035: taken for 8 before, so that hidxv was refused, and with it any region that reads a list of strings,
+// of objects or of an enum's entries, looked at once, by an index in a register.)
+int log2Of(int width) { return width == 1 ? 0 : width == 2 ? 1 : width == 4 ? 2 : width == 16 ? 4 : 3; }
 // Item `ix` of `width` bytes from the items' address in `from` (x15 for a constant past reach).
 Mem itemAt(Encoder& e, Reg from, const Index& ix, int width) {
     if (!ix.isK) return at(from, ix.r, static_cast<uint8_t>(log2Of(width)));

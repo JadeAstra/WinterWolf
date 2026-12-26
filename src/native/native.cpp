@@ -1099,6 +1099,21 @@ std::string checkEmittedSteps(size_t* compared) {
         const ProcessorAs as(pass == 0 ? found : Processor{});
         for (const std::string_view familyView : emittedFamilies()) {
             if (familyView == "ret" || familyView == "link") continue;  // (no C++: where the VM, or another region, goes on; every region, and tests/native_links.ww, check them)
+            // (Written with each register all the same, where the step needs no more than its slots: one the processor has no form of is found here,
+            // 0.10.00035, ARM64's hidxv, refused wherever it was asked for since 0.9.5163.)
+            if (familyView == "hidxv" && pass == 0) {
+                CodeBatch batch;
+                for (int r = 0; r < kIntRegisterCount; r++) {
+                    try {
+                        Assembler one;
+                        void* const code = stepRegion(one, "hidxv_" + std::to_string(r), Assembler::Make::Emitted, 0, 7, 2, nullptr, 0, kStepSlot2);
+                        if (code == nullptr) return "no code memory";
+                        retireCode(code);
+                    } catch (const std::exception& e) {
+                        return "hidxv_" + std::to_string(r) + " could not be written: " + e.what();
+                    }
+                }
+            }
             if (familyView == "callnat" || familyView == "hchkall" || familyView == "plcat" || familyView == "plcnext" || familyView == "ncall" || familyView == "ncallv" || familyView == "inl" || familyView == "nleft" || familyView == "inroom" || familyView == "jnseen" || familyView == "jninst" || familyView == "jnval" || familyView == "objcls" || familyView == "clsis" || familyView == "leavenow" || familyView == "pusho" || familyView == "fitsv" || familyView == "cellv" || familyView == "cellk" || familyView == "cellc" || familyView == "vcell" || familyView == "boxc" || familyView == "slotk" || familyView == "mkobjq" || familyView == "cmpstr" || familyView == "cmpstrk" || familyView == "lookv" || familyView == "hidxv" || familyView == "hashstr") continue;  // (no C++: a call of another region, or its body put in place; tests/native_calls.ww and native_bodies.ww check them)
             if (familyView == "dsti" || familyView == "dstb" || familyView == "dstf" || familyView == "dsts" || familyView == "dstq" || familyView == "dstm" || familyView == "dstn") continue;  // (a value mkdest checked and made: no slot of the check's holds one; tests/native_value_fields_set.ww, value_in_place.ww check them)
             const std::string family(familyView);
