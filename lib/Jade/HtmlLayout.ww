@@ -385,6 +385,8 @@ internal class HtmlKept(val style : HtmlStyle, val cbW : int, val fixedW : int?,
   var below = 0
   var escaped = 0
   var hollow = false                         // nothing in it, so that its margins are one
+  // The layout that left something in it as it was for another width, which does for that layout alone; 0 for none.
+  var owedIn = 0
 }
 
 // Boxes laid out at (x, y) of what they are in, and where the first of them was from there. They are moved to
@@ -444,6 +446,10 @@ internal class HtmlLaid(val boxes : List<HtmlBox>, x : int, y : int, waiting : v
   }
 }
 
+// How wide a box would be by its content; and where the counters stood, where what is in it counts, and the layout that
+// was last asked in.
+internal class HtmlWidths(val made : Pair<int, int>, val before : CssCounters?, var layout : int)
+
 // The link a block-level <a> being laid out gives the text in it.
 internal class HtmlLink(val href : string?, val hoverColor : Color?, val hoverBg : Color?, val group : int) {
   // What it was made of: laid out again, a link whose styles are the same is the same link.
@@ -494,12 +500,10 @@ internal class HtmlLayout {
   // The style each such table took its own from, and which one a row or a cell stands in.
   private val madeIn : Map<HtmlElement, HtmlStyle> = {:}
   private val madeOf : Map<HtmlElement, HtmlElement> = {:}
-  // How wide each box would be by its content, once worked out in this layout: the narrowest and widest.
-  private val widthsOf : Map<HtmlElement, Pair<int, int>> = {:}
+  // How wide each box would be by its content, once worked out: the narrowest and widest.
+  private val widthsOf : Map<HtmlElement, HtmlWidths> = {:}
   // The same as a table's cell measures what is in it, where a column of 20% asks for no more than its content.
-  private val widthsInCells : Map<HtmlElement, Pair<int, int>> = {:}
-  // Those whose width counters may change.
-  private val counting : List<HtmlElement> = []
+  private val widthsInCells : Map<HtmlElement, HtmlWidths> = {:}
   // How what is in each of the program's blocks counts.
   private val plans : Map<HtmlElement, CountPlan> = {:}
   private val links : Map<HtmlElement, HtmlLink> = {:}
@@ -515,6 +519,20 @@ internal class HtmlLayout {
   var inUse : view List<int> = []
   // What has been laid out, or put in its place, since what is being laid out was begun.
   private var made : List<HtmlLaid> = []
+
+  // While a window's edge is dragged a long page is not laid out again whole for each width it has on the way. `sight` is
+  // the rows that have to be right; a block in none of them stays as it was laid out for another width, for as long as
+  // there is no time for it (`until`, by clock(); 0 for none at all). Null where all has to be right.
+  var sight : Range? = null
+  var until = 0.0
+  // How often that was done in this layout; and whether it did anything there was time for.
+  private var late = 0
+  private var worked = false
+  // Whether something of the last layout is so, which is then to be laid out again when there is time.
+  val owes : bool
+    get() => late > 0
+  private fun hasTime() : bool => until > 0.0 and (!worked or clock() < until)
+
   private val flex : HtmlFlex
   private val grid : HtmlGrid
   val table : HtmlTable
@@ -940,13 +958,10 @@ internal class HtmlLayout {
     if (parents.isEmpty()) { enlist(root) }
     numbers.clear()
     table.begin()
-    for (el in counting) {
-      widthsOf.remove(el)
-      widthsInCells.remove(el)
-    }
-    counting.clear()
     collected.clear()
     made = []
+    late = 0
+    worked = false
     val flow = HtmlFlow([], [])
     var bottom = 0
     if (root.tag == "body") {
@@ -1546,8 +1561,9 @@ internal class HtmlLayout {
     if (sub != null) { return pieceNow(item, cbW, parentStyle, fixedW, fixedH, cbH, sub) }
     val apart = table.isApart
     val all = kept.getOrPut(item.el) { [] }
-    var k = all.firstOrNull { it.cbW == cbW and it.fixedW == fixedW and it.fixedH == fixedH and it.cbH == cbH and it.apart == apart and holds(it, item.st) }
+    var k = all.firstOrNull { it.cbW == cbW and it.fixedW == fixedW and it.fixedH == fixedH and it.cbH == cbH and it.apart == apart and isDone(it) and holds(it, item.st) }
     if (k != null) {
+      if (k!!.owedIn != 0) { late += 1 }
       val was = counters.copy()
       if (k!!.after != null) { counters = k!!.after!!.copy() }
       val had = taken(k!!)
@@ -1570,15 +1586,18 @@ internal class HtmlLayout {
     }
     val was = counters.copy()
     val counts = counted
+    val lates = late
     val outer = made
     made = []
     val p = pieceNow(item, cbW, parentStyle, fixedW, fixedH, cbH, null)
     if (k == null) {
+      all.removeAll { !isDone(it) }
       k = counted == counts ? HtmlKept(item.st, cbW, fixedW, fixedH, cbH, apart, link, null, null)
           : HtmlKept(item.st, cbW, fixedW, fixedH, cbH, apart, link, was, counters.copy())
       if (all.size >= mostKept) { all.removeAt(0) }
       all.add(k!!)
     }
+    k!!.owedIn = late == lates ? 0 : layouts
     val one = HtmlLaid(p.boxes, p.aheadX, p.aheadY, p.waiting, [], p.w, p.h)
     stood[item.el] = one
     one.left = p.x
@@ -1604,6 +1623,14 @@ internal class HtmlLayout {
 
   // ---- What is kept ----
 
+  // Whether all in it is as it should be, or is left for later in the layout under way.
+  private fun isDone(k : HtmlKept) : bool => k.owedIn == 0 or k.owedIn == layouts
+  // When it was last laid out or put in its place: by which layout.
+  private fun lastOf(k : HtmlKept) : int {
+    var last = 0
+    for (l in k.laid) { if (!l.broken) { last = Math.max(last, l.layout) } }
+    return last
+  }
   // Whether what was laid out would come out as it did: its style, the link round it and the counters are the same.
   private fun holds(k : HtmlKept, st : HtmlStyle) : bool => k.style === st and k.link.same(link) and (k.before == null or k.before!!.same(counters))
   // Lays `one` by for the next layout: all that was made meanwhile is in it, and it in what is round it, `outer`.
@@ -1830,7 +1857,14 @@ internal class HtmlLayout {
   fun widths(el : HtmlElement, ce : CssElement, st : HtmlStyle) : Pair<int, int> {
     val known = table.isApart ? widthsInCells : widthsOf
     val had = known[el]
-    if (had != null) { return had!! }
+    if (had != null and (had!!.before == null or had!!.layout == layouts or had!!.before!!.same(counters))) {
+      if (had!!.before != null) {
+        had!!.layout = layouts
+        counted += 1                                        // so does what it is in
+      }
+      return had!!.made
+    }
+    val counts = counted
     val u = units(st)
     val borderBox = st["box-sizing"]?.trim() == "border-box"
     val d = displayOf(el, st)
@@ -1873,13 +1907,12 @@ internal class HtmlLayout {
       most = Math.max(most, outer(atLeast!!))
     }
     val made = least to Math.max(least, most)
-    known[el] = made
+    known[el] = HtmlWidths(made, counted == counts ? null : counters.copy(), layouts)
     return made
   }
   // The same of its content alone.
   fun contentWidths(el : HtmlElement, ce : CssElement, st : HtmlStyle) : Pair<int, int> {
     val was = counters
-    val counts = counted
     counters = was.copy()                                   // laid out after, it counts then, and once
     if (el.tag.startsWith("::")) { fill(el) }
     st.isBlock = true
@@ -1893,7 +1926,6 @@ internal class HtmlLayout {
                : d == "table" or d == "inline-table" ? table.widths(el, ce, st)
                : flowWidths(el, ce, st)
     counters = was
-    if (counted != counts) { counting.add(el) }
     return made
   }
   // Those of a program's block, less the borders and padding where it draws them itself: they are put to it as to any.
@@ -2125,16 +2157,23 @@ internal class HtmlLayout {
       val all = blocks[c]
       val cst = styleCache[c]
       if (all == null or cst == null) { return false }
-      for (k in all!!) {
-        if (k.cbW != w or k.cbH != cbH or k.apart != apart or !holds(k, cst!!)) { continue }
-        if (k.mark != null and k.mark != (markOf(elemIn(c, ce, kids), cst!!) ?: "")) { continue }
+      fun fits(k : HtmlKept) : bool => k.cbH == cbH and k.apart == apart and holds(k, cst!!) and
+                                       (k.mark == null or k.mark == (markOf(elemIn(c, ce, kids), cst!!) ?: ""))
+      // `isLate`: for another width, and out of sight.
+      fun put(k : HtmlKept, isLate : bool) : bool? {
         flushInline()
-        if (k.beside != flow.floats.isNotEmpty() or !holds(k, cst!!)) { continue }
+        if (k.beside != flow.floats.isNotEmpty() or !holds(k, cst!!)) { return null }
         val passed = !started and firstPlaced
         val top = cy + (passed ? 0 : collapsed(pendingMargin, k.above))
         if (k.beside and !isBelow(top)) { return false }
+        if (isLate) {
+          val had = k.laid.firstOrNull { !it.broken }
+          // What waits for a box round it may be placed where it is seen.
+          if (had == null or had!!.waiting.isNotEmpty() or (top < sight!!.end and top + had!!.h > sight!!.start) or hasTime()) { return false }
+        }
         val one = taken(k)
         if (one == null) { return false }
+        if (isLate or k.owedIn != 0) { late += 1 }
         one!!.putAt(x, top)
         out.addAll(one!!.boxes)
         flow.waiting.addAll(one!!.waitingAt(x, top))
@@ -2147,7 +2186,17 @@ internal class HtmlLayout {
         passOn(top, top + one!!.h, k.above, k.below, passed, k.hollow)
         return true
       }
-      return false
+      for (k in all!!) {
+        if (k.cbW != w or !isDone(k) or !fits(k)) { continue }
+        val did = put(k, false)
+        if (did != null) { return did!! }
+      }
+      // What stays in the window is always seen.
+      if (sight == null or cst!!["position"] != null) { return false }
+      // Of those for other widths the one it was last: what is above the window is then as tall as it was.
+      var had : HtmlKept? = null
+      for (k in all!!) { if (fits(k) and lastOf(k) > (had == null ? 0 : lastOf(had!!))) { had = k } }
+      return had != null and put(had!!, true) == true
     }
     fun one(child : HtmlNode) {
       if (child is HtmlElement and (child as HtmlElement).tag != "br") {
@@ -2171,6 +2220,7 @@ internal class HtmlLayout {
           val keeps = (clear == null or !beside) and (!beside or isBelow(top))
           val was = keeps ? counters.copy() : null
           val counts = counted
+          val lates = late
           val outer = made
           if (keeps) { made = [] }
           val from = out.size
@@ -2178,6 +2228,7 @@ internal class HtmlLayout {
           val floats = flow.floats.size
           val r = beside and isOwnContext(d, cst) ? besideFloats(item, st, x, top, w, out, flow, cbH)
                   : layoutBox(c, cce, cst, x, top, w, out, st, flow, true, cbH)
+          if (late == lates) { worked = true }
           val hollow = r.height == 0 and marginsPass(c, cst, 0) and marginsPass(c, cst, 2, cbH)
           if (keeps) {
             val mark = d == "list-item" ? markOf(cce, cst) ?: "" : null
@@ -2187,8 +2238,9 @@ internal class HtmlLayout {
             k.below = mb
             k.escaped = lastEscaped
             k.hollow = hollow
+            k.owedIn = late == lates ? 0 : layouts
             val all = blocks.getOrPut(c) { [] }
-            all.removeAll { it.style !== cst or (it.cbW == w and it.cbH == cbH and it.apart == apart and it.beside == beside and it.mark == mark and holds(it, cst) and it.laid.all { l -> l.broken }) }
+            all.removeAll { it.style !== cst or (it.cbW == w and it.cbH == cbH and it.apart == apart and it.beside == beside and it.mark == mark and holds(it, cst) and (it.owedIn != 0 or it.laid.all { l -> l.broken })) }
             if (all.size >= mostKept) { all.removeAt(0) }
             all.add(k)
             keep(k, HtmlLaid(out[from ..< out.size], x, top, flow.waiting[waits ..< flow.waiting.size], flow.floats[floats ..< flow.floats.size], w, r.height), outer)

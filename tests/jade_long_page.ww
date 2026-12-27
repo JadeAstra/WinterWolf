@@ -1,0 +1,262 @@
+// needs windows: it opens windows
+// A long page in a window whose width changes: what is in sight is laid out at once and the rest a little at a time, with
+// what is at the window's top left there; a jump, the bar and the wheel lay out where they lead first; a record is whole.
+// Then what scrolling does without laying anything out: words chosen, boxes that stay in the window, items replaced.
+import Jade.*
+
+val opener = HiddenWindowOpener()
+Jade.windowOpener = opener
+val none = Modifiers.none
+
+// A block that is higher the narrower it is.
+class Even(val name : string) : Content, HeightForWidth {
+  override var owner : Component? = null
+  override fun sizes() : Sizes => Sizes(Size(10, 10), Size(200, 200), Size(1000, 1000))
+  override fun heightForWidth(width : int) : int => 20 + 20000 / width
+  override fun paint(canvas : Canvas) { canvas.drawString(name, 0, 12) }
+}
+// Rows of words, as high as they are many.
+class Lines(val rows : List<string>) : Content {
+  override var owner : Component? = null
+  override fun sizes() : Sizes => Sizes(Size(50, 20 * rows.size), Size(200, 20 * rows.size), Size(int.maxValue, 20 * rows.size))
+  override fun paint(canvas : Canvas) { for ((i, t) in rows.withIndex()) { canvas.drawString(t, canvas.width / 10, i * 20 + 14) } }
+}
+val words = "The page is long and its words are many, so that they fill three or four lines of the window however wide it is made. "
+class Long {
+  val items : List<DocItem> = []
+  val blocks : List<Even> = []
+  val view : DocView
+  val scroll : Scroll
+  val host : WindowHost
+  val window : Window
+  // `isNested`: its blocks stand in sections of the program's page, beside a list, as in a design document.
+  fun init(width : int = 700, isNested : bool = false) {
+    for (i in 0 ..< 60) {
+      items.add(DocItem(ProseView("<p id=\"at$i\">$i: $words$words</p><p>$words</p>")))
+      val b = Even("block $i")
+      blocks.add(b)
+      items.add(DocItem(Component(b), "<div></div>"))
+    }
+    view = DocView(items)
+    if (isNested) {
+      val body = Html.parse("<body><div class=wrap><nav>list</nav><main>" + "<section><div class=row></div></section>".repeat(6) + "</main></div></body>")
+      val rows = body.elements("div").drop(1)
+      for ((i, it) in items.withIndex()) {
+        it.element = HtmlElement("div")
+        rows[i / 20].children.add(it.element!!)
+      }
+      view.page = DocPage(body, Css.parse("body { margin: 0 } .wrap { display: grid; grid-template-columns: 100px 1fr } section { margin: 0 0 30px } .row { display: flex; flex-direction: column } section:nth-child(even) .row { display: block }"))
+    }
+    scroll = Scroll(Component(view))
+    window = Window(Component(scroll), "Long", width, 500, exitOnClose = false)
+    window.show()
+    host = opener.opened.last() as WindowHost
+    host.frame()
+    beside = width - items[1].bounds.width
+  }
+  private var beside = 0
+  fun wide(w : int) {
+    host.native.setSize(w, 500)
+    host.frame()
+  }
+  // What the window's width leaves a block. How many blocks are as that has them, and whether those in sight are.
+  fun now() : int => host.native.width - beside
+  private fun isNow(it : DocItem) : bool => it.bounds.width == now() and it.bounds.height == 20 + 20000 / now()
+  fun done() : int => items.withIndex().count { (i, it) -> i % 2 == 1 and isNow(it) }
+  fun atTop() : int => (0 ..< items.size).toList().first { it % 2 == 1 and items[it].bounds.y + items[it].bounds.height > scroll.scrollY } / 2
+  fun isRight() : bool => items.withIndex().all { (i, it) -> i % 2 == 0 or it.bounds.y >= scroll.scrollY + 500 or it.bounds.y + it.bounds.height <= scroll.scrollY or isNow(it) }
+  // Waits until all of it is laid out.
+  suspend fun settle() {
+    val till = clock() + 100
+    while (done() < 60 and clock() < till) { delay(10.milliseconds) }
+    delay(50.milliseconds)
+  }
+  fun places() : string => items.map { "${it.bounds}" }.join("\n")
+}
+
+task {
+  // ---- What is in sight at once, the rest after it ----
+  val p = Long()
+  val tall = p.scroll.child.bounds.height
+  println(tall > 8 * 500, p.done())                              // expect: true 60
+  p.wide(560)
+  println("a new width:", p.isRight(), p.done() < 20)            // expect: a new width: true true
+  p.settle()
+  println("then all:", p.done(), p.scroll.scrollY)               // expect: then all: 60 0
+  val fresh = Long(width = 560)
+  println(p.places() == fresh.places(), p.scroll.child.bounds.height == fresh.scroll.child.bounds.height)      // expect: true true
+
+  // From the middle: the item at the top stays there, by the time all above it has another height too.
+  p.scroll.scrollTo(p.items[61].bounds.y)
+  p.host.frame()
+  for (w in [540, 500, 470, 450]) { p.wide(w) }
+  println("in the middle:", p.atTop(), p.items[61].bounds.y - p.scroll.scrollY, p.isRight(), p.done() < 30)    // expect: in the middle: 30 0 true true
+  p.settle()
+  println(p.atTop(), p.items[61].bounds.y - p.scroll.scrollY, p.done())                                          // expect: 30 0 60
+  fresh.wide(450)
+  fresh.settle()
+  println(p.places() == fresh.places())                         // expect: true
+
+  // ---- The same in boxes within boxes ----
+  val inner = Long(isNested = true)
+  val whole = Long(width = 560, isNested = true)
+  val at = inner.items[61].bounds.y
+  println("nested:", at > 1000, inner.done())                    // expect: nested: true 60
+  inner.scroll.scrollTo(at)
+  inner.host.frame()
+  // Widths left half done, and come back to.
+  for (w in [560, 620, 560, 480, 620, 560]) {
+    inner.wide(w)
+    if (w == 480) { delay(160.milliseconds) }
+    if (!inner.isRight()) { println("not right at $w") }
+  }
+  println(inner.done() < 60)                                     // expect: true
+  inner.settle()
+  println(inner.done(), inner.items[61].bounds.y - inner.scroll.scrollY, inner.places() == whole.places(), inner.scroll.child.bounds.height == whole.scroll.child.bounds.height)    // expect: 60 0 true true
+
+  // ---- Where it is moved to before the rest is done ----
+  // By the program,
+  p.scroll.scrollTo(0)
+  p.host.frame()
+  p.wide(620)
+  p.scroll.scrollTo(p.items[81].bounds.y)
+  p.host.frame()
+  println("a jump:", p.atTop(), p.items[81].bounds.y - p.scroll.scrollY, p.isRight(), p.done() < 40)            // expect: a jump: 40 0 true true
+  // by the bar,
+  p.wide(600)
+  val x = p.host.native.width - 5
+  p.host.send(RawInput.PointerDown(x, p.scroll.scrollY * 500 / p.scroll.child.bounds.height + 5, PointerButton.left, none))
+  p.host.send(RawInput.PointerMove(x, 100, 0, 1, setOf(PointerButton.left), none))
+  p.host.frame()
+  println("the bar:", p.atTop() > 5 and p.atTop() < 20, p.isRight(), p.done() < 45)                              // expect: the bar: true true true
+  p.host.send(RawInput.PointerUp(x, 100, PointerButton.left, none))
+  // and by the wheel.
+  p.wide(580)
+  for (k in 1 .. 30) {
+    p.scroll.owner!!.dispatchWheel(Event.Wheel(50, 50, 120))
+    p.host.frame()
+    if (!p.isRight()) { println("not right after $k") }
+  }
+  println("the wheel:", p.done() < 60)                           // expect: the wheel: true
+  // A record is of all of it, right at once.
+  p.scroll.scrollTo(0)
+  p.wide(530)
+  println("shown:", p.done() < 60)                               // expect: shown: true
+  p.window.root.record(530, 500)
+  println("a record:", p.done())                                 // expect: a record: 60
+  // A short page has no rest.
+  val short = DocView([DocItem(ProseView("<p>$words</p>")), DocItem(Component(Even("one")), "<div></div>")])
+  val w = Window(Component(Scroll(Component(short))), "Short", 700, 500, exitOnClose = false)
+  w.show()
+  val h = opener.opened.last() as WindowHost
+  h.frame()
+  h.native.setSize(400, 500)
+  h.frame()
+  println(short.items[1].bounds.height == 20 + 20000 / short.items[1].bounds.width)                              // expect: true
+
+  // What is typed while the rest waits is there, and stays.
+  p.scroll.scrollTo(0)
+  p.wide(660)
+  p.items[0].prose!!.insertText("Typed. ")
+  p.host.frame()
+  p.settle()
+  fresh.items[0].prose!!.insertText("Typed. ")
+  fresh.wide(660)
+  fresh.settle()
+  println("typed:", p.items[0].html().contains("Typed."), p.places() == fresh.places())                          // expect: typed: true true
+
+  // ---- Jumps, another width and changes before the rest is done ----
+  suspend fun check(what : string, w : int) {
+    p.settle()
+    fresh.wide(w)
+    fresh.settle()
+    println(what, p.done(), p.places() == fresh.places(), p.scroll.child.bounds.height == fresh.scroll.child.bounds.height)
+  }
+  fun startsAt(i : int) : int => p.items[2 * i].bounds.y - p.scroll.scrollY
+  p.scroll.scrollTo(0)
+  p.host.frame()
+  p.wide(520)
+  p.view.revealAnchor("at45")
+  p.host.frame()
+  println("an anchor:", startsAt(45), p.isRight(), p.done() < 45)                                                // expect: an anchor: 0 true true
+  check("then", 520)                                             // expect: then 60 true true
+  println(startsAt(45))                                          // expect: 0
+  // Words that were found are chosen where they stand, and brought into sight.
+  p.scroll.scrollTo(0)
+  p.host.frame()
+  p.wide(610)
+  p.view.enterBlock(100)
+  p.items[100].prose!!.select(4, 12)
+  p.host.frame()
+  println("found:", startsAt(50) >= 0 and startsAt(50) < 500, p.isRight(), p.done() < 45, p.items[100].prose!!.selectedText())      // expect: found: true true true The page
+  check("then", 610)                                             // expect: then 60 true true
+  // Another width while the rest of the last one is being laid out, and back to a width that was left half done.
+  for (w in [480, 610, 480, 590]) {
+    p.wide(w)
+    delay(165.milliseconds)
+    if (!p.isRight()) { println("not right at $w") }
+  }
+  check("widths in between", 590)                                // expect: widths in between 60 true true
+  // Changed meanwhile: an item taken out above, and one with other words.
+  p.scroll.scrollTo(p.items[60].bounds.y)
+  p.host.frame()
+  p.wide(500)
+  for (of in [p, fresh]) {
+    of.items.removeAt(2)
+    of.items.removeAt(2)
+    of.blocks.removeAt(1)
+    of.items[20].prose!!.insertText("Other words here. ")
+    of.view.setItems(of.items)
+  }
+  p.host.frame()
+  val till = clock() + 100
+  while (p.done() < 59 and clock() < till) { delay(10.milliseconds) }
+  delay(50.milliseconds)
+  fresh.wide(500)
+  while (fresh.done() < 59 and clock() < till) { delay(10.milliseconds) }
+  delay(50.milliseconds)
+  println("changed:", p.done(), p.places() == fresh.places())    // expect: changed: 59 true
+  // Closed with the rest still to do.
+  p.wide(450)
+  println("not done:", p.done() < 59)                            // expect: not done: true
+  p.window.close()
+  fresh.window.close()
+  delay(300.milliseconds)
+  println("closed")                                              // expect: closed
+
+  // What stays in the window is seen wherever the page is scrolled: it is right at once too.
+  val held = DocItem(Component(Even("held")), "<div></div>")
+  held.style = "position: sticky; top: 0"
+  val under = DocView([held] + (0 ..< 200).map { DocItem(ProseView("<p>$words$words</p>")) })
+  val far = Scroll(Component(under))
+  val fw = Window(Component(far), "Held", 700, 500, exitOnClose = false)
+  fw.show()
+  val fh = opener.opened.last() as WindowHost
+  fh.frame()
+  val less = 700 - held.bounds.width
+  far.scrollTo(5000)
+  fh.frame()
+  fh.native.setSize(500, 500)
+  fh.frame()
+  println("held:", held.bounds.width == 500 - less, held.bounds.height == 20 + 20000 / (500 - less), under.items[190].bounds.width == 500 - less)      // expect: held: true true false
+
+  // ---- What is no page is laid out as ever ----
+  val rows = (1 .. 400).map { "row $it" }.toList()
+  fun column() : Component => Component(Scroll(Component(Lines(rows))))
+  val plain = column()
+  val other = Window(plain, "Plain", 700, 500, exitOnClose = false)
+  other.show()
+  val ph = opener.opened.last() as WindowHost
+  ph.frame()
+  var same = 0
+  for (w in [650, 420, 300, 640]) {
+    ph.native.setSize(w, 500)
+    ph.frame()
+    val at = (plain.content as Scroll).child.bounds
+    val once = column()
+    once.record(w, 500)
+    if (at == (once.content as Scroll).child.bounds and "${plain.record(w, 500)}" == "${once.record(w, 500)}") { same += 1 }
+  }
+  println("a list:", same)                                       // expect: a list: 4
+  exit(0)
+}

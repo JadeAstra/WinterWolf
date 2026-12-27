@@ -42,8 +42,16 @@ class Scroll : Content, Container {
   fun scrollTo(y : int) {
     scrollY = y.coerceIn(0, Math.max(maxScrollY, 0))
     val aware = child.content
-    if (aware is ScrollAware) { aware.scrollOffset(scrollY) }
+    if (aware is ScrollAware) {
+      aware.scrollOffset(scrollY)
+      aware.unsettledAt(scrollY)
+    }
     Jade.requestLayout()
+  }
+  // Moved by hand to rows that are not laid out yet: they are before they are shown.
+  private fun moved() {
+    val aware = child.content
+    if (aware is ScrollAware and aware.unsettledAt(scrollY)) { Jade.requestLayout() }
   }
 
   // Brings the child's rows from `top` to `bottom` into view as scrollIntoView({ block }) does:
@@ -158,6 +166,18 @@ class Scroll : Content, Container {
       }
     }
     laidInnerW = innerW
+    keepWithin(aware, consumeReveal)
+    // Where it was brought to is laid out now, if it was not: which may put it a little elsewhere.
+    for (k in 0 ..< 2) {
+      if (aware == null or !aware!!.unsettledAt(scrollY)) { break }
+      child.invalidateSizes()
+      contentH = Math.max(child.prefSize().height, viewportH)
+      child.layout(innerW, contentH)
+      keepWithin(aware, consumeReveal)
+    }
+    return contentH
+  }
+  private fun keepWithin(aware : ScrollAware?, consumeReveal : bool) {
     maxScrollY = Math.max(contentH - viewportH, 0)
     // What the child asks to have shown is taken once, here and never in painting, so that
     // whichever of the two runs first cannot swallow it.
@@ -173,7 +193,6 @@ class Scroll : Content, Container {
       }
     }
     scrollY = scrollY.coerceIn(0, maxScrollY)
-    return contentH
   }
 
   // ---- Painting ----
@@ -231,6 +250,7 @@ class Scroll : Content, Container {
     if (event is Event.Wheel) {
       scrollY = (scrollY + event.deltaY).coerceIn(0, maxScrollY)
       cancelPendingReveal()
+      moved()
     } else if (event is Event.Click) {
       if (barVisible and event.x >= innerW) {
         val th = thumbHeight()
@@ -243,11 +263,13 @@ class Scroll : Content, Container {
         }
         draggingBar = true
         cancelPendingReveal()
+        moved()
       }
     } else if (event is Event.Drag) {
       if (draggingBar) {
         scrollForThumbTop(event.y - grabDy)
         cancelPendingReveal()
+        moved()
       }
     } else if (event is Event.Release) {
       draggingBar = false
@@ -268,6 +290,9 @@ internal interface ScrollAware {
   // How far down the child the view is, told as it paints, so that it can hold some rows in
   // place (a sheet's frozen rows).
   fun scrollOffset(px : int) {}
+  // Whether what is to be seen with the view that far down is still to be laid out: it is at the next layout, and keeps
+  // what is at the view's top there.
+  fun unsettledAt(px : int) : bool => false
 }
 
 // What can hold its top rows or columns in place as the view moves past it. The document it is

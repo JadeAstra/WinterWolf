@@ -927,6 +927,9 @@ element: the margins of its first and last children go through it to the page, a
 - **A program with a model of its own** is asked in place of the view: `onRequestDelete`, `onRequestMove`,
   `onRequestMoveInto`, `onRequestDuplicate`, `onRequestMergeBack`, `onRequestDeleteSpan`, `onUndo` and `onRedo`. It changes
   its model and gives the items anew with `setItems`.
+- **Another element for one item**, where the page stays as it is round it: `view.put(old, new)` puts it in the other's
+  place, and `setItems` then gives the items again, that one with its new `element`. All else stays laid out, where another
+  `DocPage` would be laid out whole. False where the page does not have the old one.
 - **Told of**: `onChange` after every change; or `onTyped` where it was by typing, with `onTypingEnd` when that run ends;
   `onActivate` when another item is worked in; `onScroll` and `onViewportWidth`.
 - **Blocks on the clipboard** are the program's: `onBlockCopy`, `onBlockCut` and `onBlockPaste` say whether it took them.
@@ -935,7 +938,11 @@ element: the margins of its first and last children go through it to the page, a
 - **In the margin** a plus between two blocks calls `onInsertAt`, where that is set. A block that is `resizable` has a grip at
   its corner while it is selected; `onResize` is told the width asked for.
 
-A window made narrower keeps the text that was at its top. Only what is in the window is drawn, and only what a change
+A window made narrower keeps the text that was at its top. While its edge is dragged, a page more than eight times as tall
+as the window is laid out for the new width where it is seen, with as much again above and below; the rest follows in steps
+of about 10 ms once the edge has rested for 0.15 s, and where the page is scrolled to before that, it is laid out before it
+is shown. Until then `bounds` of what is out of sight are those of the width before. A picture or a record of the page
+(`Component.record`, `paintInto`, a PDF) is always of all of it. Only what is in the window is drawn, and only what a change
 touches laid out again: in a document of 100,000 pixels, 85,000 words and 30 blocks, a letter typed is shown in 16 ms. That
 document takes up to two seconds to lay out the first time.
 

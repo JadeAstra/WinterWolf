@@ -246,6 +246,14 @@ internal class DocLayout : HtmlPictures {
       if (put(el, root)) { swapped[el] = root }
     }
   }
+  // The same for the program, which has another element for an item.
+  fun replace(old : HtmlElement, now : HtmlElement) : bool {
+    if (given == null) { return false }
+    val root = swapped.remove(old)
+    if (root != null) { put(root!!, old) }
+    blocks.remove(old)
+    return put(old, now)
+  }
   // `now` in the place of `old`; false where that is not in the page.
   private fun put(old : HtmlElement, now : HtmlElement) : bool {
     val round = holderOf(given!!.body, old)
@@ -298,10 +306,12 @@ internal class DocLayout : HtmlPictures {
   }
   fun heightAt(width : int) : int {
     refresh()
+    look()
     return page.heightForWidth(Math.max(1, width))
   }
   fun layAt(width : int) {
     refresh()
+    look()
     page.layAt(Math.max(1, width))
     find()
     for (it in items) {
@@ -314,6 +324,30 @@ internal class DocLayout : HtmlPictures {
       }
     }
   }
+  // ---- A long page, a part at a time ----
+
+  // A page this many times as tall as the window on it is laid out for another width where it is seen first, with as much
+  // again above and below, and the rest of it a little at a time (work).
+  private const longPage = 8
+  private var seen : Range? = null
+  private var working = false
+  private fun look() {
+    val long = Jade.isShowing and viewH > 0 and page.lastHeight() > viewH * longPage
+    if (page.owes and (!long or working or !covers(page.scrollTop))) { page.forgetLayout() }
+    if (long and (seen == null or !page.owes or !covers(page.scrollTop))) { seen = page.scrollTop - viewH .. page.scrollTop + 2 * viewH }
+    page.glance = long ? seen : null
+    page.workFor = long and working ? workTime : 0.0
+    working = false
+  }
+  private const workTime = 0.008
+  // Whether what the window shows when it is scrolled to `top` is laid out for the width it has.
+  private fun covers(top : int) : bool => seen != null and seen!!.start <= top and top + viewH <= seen!!.end
+  val owes : bool
+    get() => page.owes
+  fun owesAt(top : int) : bool => page.owes and !covers(top)
+  // At the next layout some more of what is not.
+  fun work() { working = true }
+
   // The window's height, and how far the page is scrolled under its top.
   fun window(height : int) {
     if (viewH == height) { return }
@@ -324,10 +358,19 @@ internal class DocLayout : HtmlPictures {
     if (top == page.scrollTop) { return }
     page.scrolledTo(top)
     if (page.movingBoxes().isEmpty()) { return }
-    known = false
-    for (it in items) { it.prose?.laidAgain() }
     find()
-    for (it in items) { if (it.prose == null and it.shown) { it.component.bounds = roomOf(it) } }
+    // Scrolling moves what the page holds in the window and nothing else: neither the rest nor which words are where is
+    // looked for again, as this is done for every row that a bar is dragged.
+    for (it in items) {
+      if (!it.stuck) { continue }
+      it.place = it.boxes.map { placeOf(it.start) }.reduce { a, b -> a.union(b) }
+      if (it.prose == null) { it.component.bounds = roomOf(it) }
+    }
+  }
+  // Where box `i` is seen.
+  private fun placeOf(i : int) : Rect {
+    val b = page.shownBoxes()[i]
+    return Rect(b.x, b.y + page.shiftOfBox(i), b.w, b.h)
   }
 
   // The place of a block's component: in its borders and padding, but where it draws those.
@@ -366,7 +409,7 @@ internal class DocLayout : HtmlPictures {
       val block = e == null ? null : blocks[e!!]
       val item = block ?: (round == null ? null : roots[round!!])
       if (item != null) {
-        add(item!!, i ..< i + b.count, b, i < stuckTo)
+        add(item!!, i ..< i + b.count, i < stuckTo)
         i += b.count
         continue
       }
@@ -376,15 +419,15 @@ internal class DocLayout : HtmlPictures {
         val by = n == null ? null : page.engine.around(n!!)
         val of = by == null ? null : roots[by!!]
         if (of != null) {
-          add(of!!, i ..< i + 1, b, i < stuckTo)
+          add(of!!, i ..< i + 1, i < stuckTo)
           break
         }
       }
       i += 1
     }
   }
-  private fun add(it : DocItem, r : Range, b : HtmlBox, stuck : bool) {
-    val at = Rect(b.x, b.y + page.shiftOfBox(r.start), b.w, b.h)
+  private fun add(it : DocItem, r : Range, stuck : bool) {
+    val at = placeOf(r.start)
     it.place = it.shown ? it.place.union(at) : at
     it.shown = true
     if (stuck) { it.stuck = true }

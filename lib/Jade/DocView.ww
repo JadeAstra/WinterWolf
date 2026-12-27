@@ -161,6 +161,10 @@ class DocView : Content, Container, FocusTarget, FocusAware, FocusHolder, TabAwa
   // Told that `node` of the program's page is no longer as it was, as HtmlView.changed is.
   fun changed(node : HtmlNode, what : HtmlChange = HtmlChange.all) { layout.page.changed(node, what) }
 
+  // Puts `now` in the place of `old`, the element of an item in the program's page, which is laid out again round that
+  // alone. The items are then to be given again (setItems), that one with `now`. False where the page has no such element.
+  fun put(old : HtmlElement, now : HtmlElement) : bool => layout.replace(old, now)
+
   // Another element of the program's page is the :target; `HtmlView.aim` does the same for a block that is a view of its
   // own. False where the page is to be made anew for it.
   fun aim(id : string?) : bool {
@@ -735,18 +739,55 @@ class DocView : Content, Container, FocusTarget, FocusAware, FocusHolder, TabAwa
   override fun layoutChildren(width : int, height : int) {
     layout.layAt(width)
     val a = top
+    val again = anew
     top = null
+    anew = false
+    val other = laidW != width
     laidW = width
     if (viewW != toldW) {                     // told once it is settled, with the bar or without
       toldW = viewW
       onViewportWidth?.invoke(viewW)
     }
-    if (a != null and a!!.width != width) {
+    if (a != null and (again or a!!.width != width)) {
       keptRow = rowOf(a!!)
       lastTop = a
       lastRow = keptRow
     }
     tellScroll()
+    if (layout.owes) { finishSoon(again and !other ? 5.milliseconds : 150.milliseconds) }
+  }
+
+  // ---- A long page at another width, a part at a time ----
+
+  // Laid out again though its width is the same.
+  private var anew = false
+  private var finishing : Timer? = null
+  // The rest of the page once its width has stopped changing, in short steps, so that it can be used meanwhile.
+  private fun finishSoon(wait : Duration) {
+    finishing?.cancel()
+    finishing = EventLoop.after(wait) {
+      finishing = null
+      if (owner == null or !layout.owes) { return@after }
+      noteTop()
+      anew = true
+      layout.work()
+      owner!!.invalidateLayout()
+    }
+  }
+  override fun unsettledAt(px : int) : bool {
+    if (!layout.owesAt(px)) { return false }
+    scrollOffset(px)
+    noteTop()
+    anew = true
+    return true
+  }
+  // What is at the window's top, to be there still when it is laid out again.
+  private fun noteTop() {
+    if (top != null or laidW <= 0 or scrolled <= 0) { return }
+    // Where it was not scrolled since the last new width it is what it was then: found again each time, a character in
+    // the middle of a line would become the line's first, and the text creep down as an edge is dragged to and fro.
+    val had = lastTop
+    top = had != null and scrolled == lastRow and numberOf(had!!.item) >= 0 ? DocTop(laidW, had!!.item, had!!.offset, had!!.part, had!!.by) : atTop()
   }
 
   override fun viewedHeight(px : int) {
@@ -767,12 +808,7 @@ class DocView : Content, Container, FocusTarget, FocusAware, FocusHolder, TabAwa
     val new = px != laidW and px != widthBefore
     widthBefore = widthLast
     widthLast = px
-    if (other and new and top == null and laidW > 0 and scrolled > 0) {
-      // Where it was not scrolled since the last new width it is what it was then: found again each time, a character in
-      // the middle of a line would become the line's first, and the text creep down as an edge is dragged to and fro.
-      val had = lastTop
-      top = had != null and scrolled == lastRow and numberOf(had!!.item) >= 0 ? DocTop(laidW, had!!.item, had!!.offset, had!!.part, had!!.by) : atTop()
-    }
+    if (other and new) { noteTop() }
     viewW = px
   }
   private var top : DocTop? = null

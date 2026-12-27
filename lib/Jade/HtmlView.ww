@@ -196,6 +196,8 @@ class HtmlView : Content, HeightForWidth, CursorProvider, TextEditable, TextComp
   internal fun edited() { onEdit?.invoke(wrapped ? Html.writeInside(engine.root) : Html.write(engine.root)) }
   internal fun wordsChanged() { relayout() }
   internal fun laidNow() { laid() }
+  // How tall it was when it was last laid out, 0 for never.
+  internal fun lastHeight() : int => laidHeight
   internal fun layAt(width : int) { if (width > 0) { layout(width) } else { laid() } }
   internal fun shownBoxes() : view List<HtmlBox> => boxes
   internal fun shiftOfBox(i : int) : int => shiftOf(i)
@@ -227,6 +229,15 @@ class HtmlView : Content, HeightForWidth, CursorProvider, TextEditable, TextComp
   // Which of the engine's layouts the boxes shown, and the spare ones, are from.
   private var shownFrom = 0
   private var spareFrom = 0
+
+  // The rows that have to be right at once, and for how many seconds more than those are laid out: HtmlLayout.sight. Null
+  // where all of it has to be.
+  internal var glance : Range? = null
+  internal var workFor = 0.0
+  // Whether something past those is still as it was for another width.
+  internal var owes = false
+    private set
+  private var spareOwes = false
   private fun run(width : int, out : List<HtmlBox>, shown : bool) : int {
     freshen?.invoke()
     if (fitted === boxes) { boxes[0].h = tall }
@@ -235,6 +246,8 @@ class HtmlView : Content, HeightForWidth, CursorProvider, TextEditable, TextComp
     if (shown and laidWidth > 0) { busy.add(shownFrom) }
     if (spareWidth > 0 and (!shown or width == prefWidth)) { busy.add(spareFrom) }
     engine.inUse = busy
+    engine.sight = glance
+    engine.until = workFor > 0 ? clock() + workFor : 0.0
     return engine.layout(width, out)
   }
 
@@ -258,11 +271,13 @@ class HtmlView : Content, HeightForWidth, CursorProvider, TextEditable, TextComp
       boxes = spareBoxes
       if (engine.rolledTo.isNotEmpty()) { engine.hide(boxes) }          // scrolled since
       shownFrom = spareFrom
+      owes = spareOwes
       laidHeight = measured[width]!!
       spareWidth = -1
     } else {
       val out : List<HtmlBox> = []
       laidHeight = run(width, out, false)
+      owes = engine.owes
       shownFrom = engine.layouts
       boxes = out
     }
@@ -284,6 +299,7 @@ class HtmlView : Content, HeightForWidth, CursorProvider, TextEditable, TextComp
     measured[width] = h
     if (width != prefWidth) {                // what sizes() asks is not where it will be shown
       spareFrom = engine.layouts
+      spareOwes = engine.owes
       spareWidth = width
       spareBoxes = out
     }
