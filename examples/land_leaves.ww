@@ -1,0 +1,673 @@
+// The leaves of what grows on a world's ground (land_things.ww), each one a shape of its own that the graphics card grows for
+// every picture, as the meadow's grass is grown (meadow_field.ww): nothing is cut out of flat pieces.
+//
+// All that is kept of a crown is its sprays, some hundreds of places with a way they face, each standing for some hundreds of
+// leaves about it. From how large the crown is in the picture follows how many leaves it is given there: as many as it has
+// close by, and farther off fewer, each as much larger as makes up for the others, so that it stays as thick. Every leaf has
+// its turn, spread over the whole crown, and shrinks to nothing before it goes: there is no step from one shape to another.
+import Frostfang.*
+import land_look.*
+import land_hidden.*
+import land_plants.*
+import land_shapes.*
+
+val leavesInBlock = 8
+val leafCorners = [24, 6]        // of one close by, folded and curved; and of the others, two triangles
+val leafBytes = 32
+val needlesEach = 1400.0        // on a conifer's branch
+
+// (What is told of sprays and crowns, and how the card keeps those it draws.)
+private val leafParts = """
+  // Its middle, its two ways across, the way it is lit from, its colour, and in one number how many leaves lie across it, its own
+  // number and of which kind it is: 0 leaves about its middle; 1 a conifer's branch, from its foot, along it and to its side,
+  // needles on twigs down both sides; 2 a willow's withies, hanging side by side.
+  struct Spray { float v[16]; };
+  struct Crown { int first; int sprays; float each; float area; };    // each: how many leaves a spray has; area: of all its leaves, it being 1 tall
+  struct Chunk { uint thing; uint first; float leaves; float widened; };
+  struct Block { vec3 sways; uint thing; uint spray; uint first; float leaves; float widened; };   // sways: what the wind does to its spray
+  // A leaf in the picture: its foot from the eye; which way it points, and how sunny it is there; which way its side is; how long
+  // and how wide to one side; its colour, and how much snow lies on it and how it glows; the way it is lit from.
+  struct Leaf { vec3 at; uint way; uint side; uint size; uint color; uint normal; };
+  // Lists are worked on 64 at a time, 64 of those to a row: how many rows so many need.
+  uint rowsOf(uint many) { return (many + 4095u) / 4096u; }
+  vec3 three(Spray s, int at) { return vec3(s.v[at], s.v[at + 1], s.v[at + 2]); }
+  vec3 shaped(vec3 v, Thing s) { return s.x.xyz * v.x + s.y.xyz * v.y + s.z.xyz * v.z; }
+  uint nameOf(uint spray, uint leaf, float own) { return two(spray * 977u + leaf, uint(own * 65536.0)); }
+  // Where a leaf is on its spray, a round one, a little thick: across it both ways, and before it.
+  vec3 placeOf(uint name) {
+    float turn = part(name) * 6.2831853, outward = sqrt(part(mixed(name + 1u))) * 0.95;
+    return vec3(cos(turn) * outward, sin(turn) * outward, (part(mixed(name + 2u)) - 0.5) * 0.5 * (1.0 - 0.5 * outward));
+  }
+  int kindOf(Spray s) { return int(s.v[15] / 100.0); }
+  float acrossOf(Spray s) { return mod(floor(s.v[15]), 100.0); }
+  // How long a spray's leaves are.
+  float longOf(Spray s, int kind, vec3 wide, vec3 over) { return kind == 0 ? 1.5 * length(wide) / acrossOf(s) : (kind == 1 ? 0.14 : 0.3) * length(over); }
+  // Where a needle or a withy's leaf is, from the foot of its spray; which way its twig goes, and how far along the branch.
+  vec3 twigAt(Spray s, int kind, vec3 a, vec3 b, vec3 up, uint name, out vec3 way, out float along, out float reaches) {
+    float one = part(name), two1 = part(mixed(name + 1u)), three1 = part(mixed(name + 2u)), rows = acrossOf(s), broad = length(b);
+    vec3 ahead = normalize(a);
+    uint seed = uint(fract(s.v[15]) * 4096.0) * 64u;
+    if (kind == 2) {
+      float strand = floor(one * rows);
+      float own = part(mixed(seed + uint(strand)));
+      reaches = 0.55 + 0.45 * own;
+      along = two1 * reaches;
+      way = normalize(ahead + b / broad * 0.25 * cos(along * 7.0 + own * 40.0) * broad / length(a));
+      return b * ((strand + 0.2 + 0.6 * part(mixed(seed + uint(strand) + 32u))) / rows * 2.0 - 1.0 + 0.1 * sin(along * 7.0 + own * 40.0)) + a * along;
+    }
+    float side = one < 0.5 ? -1.0 : 1.0;
+    float row = floor(two1 * rows);
+    uint twig = seed + uint(row) * 2u + (side > 0.0 ? 1u : 0u);
+    along = (row + 0.5 + 0.6 * (part(mixed(twig)) - 0.5)) / rows;
+    float wide = mix(0.55, 1.0, min(along * 2.2, 1.0)) * mix(1.0, 0.5, max(along - 0.5, 0.0) * 2.0);
+    reaches = (0.58 + 0.42 * part(mixed(twig + 77u))) * min(1.0, (1.0 - along) * 3.0 + 0.12) * wide;
+    float f = pow(three1, 0.75) * reaches;
+    way = normalize(b / broad * side + ahead - up * 0.5 * f);
+    return a * along + (b * side + ahead * broad) * f - up * (0.4 * f * f * broad);
+  }
+  // What light a leaf gives, of its own and through it.
+  vec3 lightOn(vec3 a, vec3 b, vec3 n, float lit) {
+    vec3 sunlight = vec3(1.0, 0.92, 0.76) * 3.4 * lit;
+    vec3 sky = vec3(0.42, 0.55, 0.78) * 0.75;
+    vec3 ground = vec3(0.22, 0.24, 0.12) * (0.4 + 0.6 * lit);
+    float toward = max(dot(n, scene.sun.xyz), 0.0);
+    return sunlight * 0.72 * (a * toward + b * (1.0 - toward)) + (a + b * 0.5) * mix(ground, sky, 0.5 + 0.5 * n.y) * 1.4;
+  }
+  uint folded(vec3 n, float ones) {
+    n /= abs(n.x) + abs(n.y) + abs(n.z);
+    vec2 f = n.y >= 0.0 ? n.xz : (1.0 - abs(n.zx)) * vec2(n.x >= 0.0 ? 1.0 : -1.0, n.z >= 0.0 ? 1.0 : -1.0);
+    uvec2 u = uvec2((f * 0.5 + 0.5) * ones + 0.5);
+    return u.x | u.y << 12;
+  }
+  vec3 unfolded(uint n, float ones) {
+    vec2 f = vec2(float(n & 4095u), float((n >> 12) & 4095u)) / ones * 2.0 - 1.0;
+    vec3 v = vec3(f.x, 1.0 - abs(f.x) - abs(f.y), f.y);
+    float t = max(-v.y, 0.0);
+    v.x += v.x >= 0.0 ? -t : t;
+    v.z += v.z >= 0.0 ? -t : t;
+    return normalize(v);
+  }
+"""
+// Which crowns are in the picture, how many leaves each is given, and sixteen by sixteen its sprays.
+private fun chooseCrowns(common : string) : string => common + spaceNoise + lightParts + wayParts + thingLook + plantParts + leafParts + """
+  layout(local_size_x = 64) in;
+  readonly buffer Thing things[];
+  readonly buffer Look looks[];
+  readonly buffer Crown crowns[];
+  writeonly buffer Chunk chunks[];
+  buffer uint counts[];
+  uniform int all;
+  uniform float season;
+  uniform float finest;           // how many pixels a leaf covers at least
+  void work() {
+    if (item.x >= uint(all)) return;
+    Thing s = things[item.x];
+    if (s.shape < $stoneLooks) return;
+    Crown c = crowns[s.shape];
+    if (c.sprays == 0) return;
+    Look k = looks[s.shape];
+    vec3 at = vec3(s.x.w, s.y.w, s.z.w) - scene.eye.xyz;
+    float far = length(at);
+    float high = length(s.y.xyz);
+    float r = high * 0.75 + max(length(s.x.xyz), length(s.z.xyz)) * 1.5;
+    vec4 p = scene.view * vec4(at + s.y.xyz * 0.5, 1);
+    if (p.w < -r) return;
+    if (abs(p.x) - p.w > r * sqrt(scene.lens.x * scene.lens.x + 1.0)) return;
+    if (abs(p.y) - p.w > r * sqrt(scene.lens.y * scene.lens.y + 1.0)) return;
+    float grown = grownAt(s, k.flags & 3, far) * yearOf(s, k, high, season).z;
+    if (grown <= 0.0) return;
+    float pixel = max(far - high * 0.3, 0.3) * scene.lens.z;
+    float wanted = c.area * high * high * grown * grown / (pixel * pixel * finest);
+    float every = float(c.sprays) * c.each;
+    float leaves = clamp(wanted, 1.0, every);
+    float widened = sqrt(every / (leaves * 0.925));
+    // (The last tenth and a half of them are smaller and smaller.)
+    if (leaves >= every) { leaves = every * 1.2; widened = 1.0; }
+    uint need = (min(uint(c.sprays), uint(ceil(leaves))) + 15u) / 16u;
+    uint to = atomicAdd(counts[3], need);
+    if (to + need > uint(chunks.length())) return;
+    for (uint n = 0u; n < need; n++) chunks[to + n] = Chunk(item.x, n * 16u, leaves, widened);
+    atomicAdd(counts[1], rowsOf((to + need) * 16u) - rowsOf(to * 16u));
+  }
+"""
+
+// The sprays in the picture, their leaves in blocks.
+private fun growSprays(common : string) : string => common + spaceNoise + lightParts + wayParts + thingLook + plantParts + leafParts + hiddenParts + """
+  layout(local_size_x = 64) in;
+  readonly buffer Thing things[];
+  readonly buffer Look looks[];
+  readonly buffer Crown crowns[];
+  readonly buffer Spray sprays[];
+  readonly buffer Chunk chunks[];
+  readonly buffer uint asked[];
+  writeonly buffer Block blocks[];
+  buffer uint counts[];
+  buffer uint late[];             // those not seen in the last picture, for when there is some of this one
+  buffer uint lateCounts[];
+  uniform int again;              // 1: `late` is what is to be looked at
+  uniform int firstBlock;
+  uniform int most;
+  uniform int tries;
+  uniform float season;
+  void work() {
+    uint which = (group.y * 64u + group.x) * 64u + indexInGroup;
+    if (again == 1) {
+      if (which >= min(asked[3], uint(late.length()))) return;
+      which = late[which];
+    } else if (which >= min(asked[3], uint(chunks.length())) * 16u) return;
+    Chunk of = chunks[which / 16u];
+    Thing s = things[of.thing];
+    Crown c = crowns[s.shape];
+    uint n = of.first + which % 16u;
+    if (n >= uint(c.sprays)) return;
+    float leaves = min((of.leaves - float(n)) / float(c.sprays), c.each);
+    if (leaves <= 0.0) return;
+    Spray one = sprays[uint(c.first) + n];
+    vec3 foot = vec3(s.x.w, s.y.w, s.z.w) - scene.eye.xyz;
+    vec3 at = foot + shaped(three(one, 0), s);
+    vec3 wide = shaped(three(one, 3), s), over = shaped(three(one, 6), s);
+    int kind = kindOf(one);
+    float r = length(wide);
+    float leaf = longOf(one, kind, wide, over) * of.widened;
+    vec3 start = at;
+    if (kind > 0) {
+      at += wide * 0.5;
+      r = r * 0.5 + length(over);
+    }
+    float all = r * 1.3 + leaf + length(s.y.xyz) * 0.05;
+    vec4 p = scene.view * vec4(at, 1);
+    if (p.w < -all) return;
+    if (abs(p.x) - p.w > all * sqrt(scene.lens.x * scene.lens.x + 1.0)) return;
+    if (abs(p.y) - p.w > all * sqrt(scene.lens.y * scene.lens.y + 1.0)) return;
+    uint each = uint(ceil(leaves));
+    float tall = length(s.y.xyz);
+    vec3 sways = blown(s, looks[s.shape], foot, at - foot, at - foot, s.y.xyz / tall, tall, true, false) - (at - foot);
+    at += sways;
+    start += sways;
+    // (Whether any of it is to be seen: of so many of its leaves.)
+    vec3 facing = cross(wide, over) / r;
+    float own = ownOf(s);
+    bool seen = false;
+    for (uint i = 0u; i < min(each, uint(tries)) && !seen; i++) {
+      uint name = nameOf(n, i, own);
+      vec3 place = placeOf(name), way;
+      float along, reaches;
+      vec3 to = kind == 0 ? at + wide * place.x + over * place.y + facing * place.z : start + twigAt(one, kind, wide, over, s.y.xyz / tall, name, way, along, reaches);
+      seen = !behind(to, 0.05 * r + 0.3 * leaf);
+    }
+    // (And what sticks out about them, against what lies behind.)
+    vec3 aside = normalize(vec3(at.z, 0.0, -at.x)), above = normalize(cross(at, aside));
+    for (int i = 0; i < 8 && !seen; i++) {
+      float turn = float(i) * 0.7853982;
+      seen = !behind(at + (aside * cos(turn) + above * sin(turn)) * (r + leaf * 0.5), 0.3 * leaf);
+    }
+    if (!seen) {
+      if (again == 0) {
+        uint to = atomicAdd(lateCounts[3], 1u);
+        if (to < uint(late.length())) { late[to] = which; if (to % 4096u == 0u) atomicAdd(lateCounts[1], 1u); }
+      }
+      return;
+    }
+    // (Where all have fallen, only those blocks that have a twig: one in three.)
+    int winter = looks[s.shape].winter;
+    uint step1 = kind == 0 && (winter == 1 || winter == 3) && yearOf(s, looks[s.shape], tall, season).y >= 0.95 ? 3u : 1u;
+    uint need = (each + ${leavesInBlock}u * step1 - 1u) / (${leavesInBlock}u * step1);
+    uint to = atomicAdd(counts[3], need);
+    if (to + need > uint(most)) return;
+    atomicAdd(counts[1], rowsOf((to + need) * ${leavesInBlock}u) - rowsOf(to * ${leavesInBlock}u));
+    for (uint k = 0u; k < need; k++) blocks[uint(firstBlock) + to + k] = Block(sways, of.thing, n, k * step1 * ${leavesInBlock}u, of.leaves, of.widened);
+  }
+"""
+
+// Each leaf of those blocks, if it is to be seen.
+private fun growLeaves(common : string) : string => common + spaceNoise + lightParts + wayParts + thingLook + plantParts + leafParts + hiddenParts + """
+  layout(local_size_x = 64) in;
+  readonly buffer Thing things[];
+  readonly buffer Look looks[];
+  readonly buffer Crown crowns[];
+  readonly buffer Spray sprays[];
+  readonly buffer Block blocks[];
+  readonly buffer uint asked[];
+  writeonly buffer Leaf leaves[];
+  buffer uint drawn[];
+  buffer uint late[];             // as the sprays'
+  buffer uint lateCounts[];
+  uniform int again;
+  uniform int keeps;              // 1: those not seen are to be looked at again
+  uniform int firstBlock;
+  uniform int most;               // how many blocks there may be
+  uniform int list;               // which leaves these are: 0 the first ones, 1 those looked at again
+  uniform int closeMost;          // for how many close by there is room, then for how many others
+  uniform int farMost;
+  uniform int listFrom;           // where this time's list begins
+  uniform float season;
+  uniform float cooling;
+
+  // One that is hidden, as far as the last picture tells.
+  void tryAgain(uint which) {
+    if (keeps == 0) return;
+    uint to = atomicAdd(lateCounts[3], 1u);
+    if (to < uint(late.length())) { late[to] = which; if (to % 4096u == 0u) atomicAdd(lateCounts[1], 1u); }
+  }
+  void work() {
+    uint which = (group.y * 64u + group.x) * 64u + indexInGroup;
+    if (again == 1) {
+      if (which >= min(asked[3], uint(late.length()))) return;
+      which = late[which];
+    } else {
+      if (which >= min(asked[3], uint(most)) * ${leavesInBlock}u) return;
+      which += uint(firstBlock) * ${leavesInBlock}u;
+    }
+    Block b = blocks[which / ${leavesInBlock}u];
+    Thing s = things[b.thing];
+    Crown crown = crowns[s.shape];
+    uint i = b.first + which % ${leavesInBlock}u;
+    float rank = float(i) * float(crown.sprays) + float(b.spray);
+    if (float(i) >= crown.each || rank >= b.leaves) return;
+    float size = clamp((b.leaves - rank) / (b.leaves * 0.15), 0.0, 1.0);
+    Look k = looks[s.shape];
+    Spray of = sprays[uint(crown.first) + b.spray];
+    vec3 foot = vec3(s.x.w, s.y.w, s.z.w) - scene.eye.xyz;
+    float far = length(foot);
+    float tall = length(s.y.xyz);
+    vec3 up = s.y.xyz / tall;
+    float own = ownOf(s);
+    vec3 when = yearOf(s, k, tall, season);
+    float grown = grownAt(s, k.flags & 3, far) * when.z;
+    uint name = nameOf(b.spray, i, own);
+
+    vec3 m = shaped(three(of, 0), s), wide = shaped(three(of, 3), s), over = shaped(three(of, 6), s);
+    int kind = kindOf(of);
+    float broadest = longOf(of, kind, wide, over) * b.widened * grown;
+    float reach = length(wide), aside2 = length(over), along = 1.0, twigLong = 0.0;
+    vec3 place = placeOf(name), twigWay = up, root;
+    if (kind > 0) root = (m + twigAt(of, kind, wide, over, up, name, twigWay, along, twigLong)) * grown;
+    wide /= reach;
+    over = normalize(over - wide * dot(over, wide));
+    vec3 facing = cross(wide, over);
+    if (kind == 0) root = (m + (wide * place.x + over * place.y + facing * place.z) * reach) * grown;
+    vec3 lights = three(of, 9);
+    vec3 whole = normalize(s.x.xyz * (lights.x / dot(s.x.xyz, s.x.xyz)) + s.y.xyz * (lights.y / (tall * tall)) + s.z.xyz * (lights.z / dot(s.z.xyz, s.z.xyz)));
+    // (Bare twigs, one to so many leaves: of a spray's, four go from one place away from the middle of the crown, and the others
+    // off the sides of those.)
+    bool twig = kind == 0 ? (i % 24u) == 0u && (k.winter == 1 || k.winter == 3) && when.y > 0.6 + 0.1 * own : (i % 16u) == 0u;
+    vec3 grows = vec3(0);
+    if (twig && kind == 0) {
+      uint nth = i / 24u, main = nth % 4u;
+      vec3 p = placeOf(nameOf(b.spray, main * 24u, own));
+      vec3 from = m - whole * (0.75 * reach);
+      grows = m + (wide * p.x + over * p.y + facing * p.z) * reach - from;
+      if (nth >= 4u) {
+        float f = 0.2 + 0.7 * part(mixed(name + 9u)), long1 = length(grows);
+        from += grows * f;
+        vec3 off = normalize(cross(grows, vec3(part(mixed(name + 10u)), part(mixed(name + 11u)), part(mixed(name + 12u))) - 0.5));
+        grows = normalize(grows / long1 + off * 0.75) * (long1 * (0.62 - 0.4 * f));
+      }
+      grows *= grown;
+      root = from * grown + grows * 0.5;
+    }
+    vec3 blew = root + b.sways;
+    if (far < 40.0) {
+      float quick = scene.eye.w * (7.0 + 5.0 * fract(own * 57.31)) + dot(root, vec3(9.0, 7.0, 11.0));
+      blew += vec3(cos(quick * 0.9), sin(quick), sin(quick * 1.1)) * min(0.022, 0.05 * tall) * (0.12 + min(scene.wind.z * k.flex, 1.0));
+    }
+    vec3 mid = foot + blew;
+    float slack = 0.3 * broadest;
+    bool peeks = behind(mid, slack);
+    vec4 r = vec4(part(name), part(mixed(name + 1u)), part(mixed(name + 2u)), part(mixed(name + 3u)));
+    vec4 q = vec4(part(mixed(name + 4u)), part(mixed(name + 5u)), part(mixed(name + 6u)), part(mixed(name + 7u)));
+
+    // The colour of its spray, its own, and its year's.
+    vec3 base = pow(vec3(of.v[12], of.v[13], of.v[14]) * s.tint.rgb, vec3(2.2));
+    float chill = when.y, bare = 0.0;
+    vec3 albedo = base;
+    if ((k.winter == 1 || k.winter == 3) && chill > 0.0) {
+      vec3 autumn = k.winter == 3 ? mix(vec3(0.42, 0.36, 0.1), vec3(0.36, 0.26, 0.08), own)
+        : mix(mix(vec3(0.62, 0.42, 0.04), vec3(0.6, 0.2, 0.03), own), vec3(0.45, 0.07, 0.03), step(0.8, own));
+      vec3 spring = albedo * vec3(1.0, 1.25, 0.5) + vec3(0.03, 0.06, 0.0);
+      float turning = smoothstep(0.1 + 0.15 * own, 0.5 + 0.1 * own, chill + 0.3 * (noise(root * 0.55 + own * 31.0, 1.0) - 0.45));
+      bare = smoothstep(0.6 + 0.1 * own, 0.95, chill);
+      albedo = mix(albedo, mix(spring, autumn, k.winter == 3 ? 1.0 : cooling), turning);
+      float blossoming = k.winter == 1 ? (1.0 - cooling) * step(0.66, own) * falls(0.8, 0.95, chill) * smoothstep(0.4, 0.6, chill) : 0.0;
+      if (q.x < blossoming * 0.7) albedo = mix(vec3(0.85, 0.82, 0.8), vec3(0.85, 0.45, 0.58), step(0.85, own));
+      float hue = q.y + 0.25;
+      albedo *= mix(vec3(1), mix(vec3(1.05, 0.55, 0.6), vec3(1.0, 1.35, 1.15), hue), turning * (k.winter == 3 ? 0.4 : cooling) * 0.85);
+    }
+    if (kind == 1) albedo *= pow(mix(0.5, 1.12, along), 2.2) * (0.75 + 0.5 * r.x);
+    if (!twig && q.z < bare * 1.02) return;
+
+    // Which way it points and faces: out of the middle of its spray, more or less. (One that stands for many lies more as the
+    // whole spray does.)
+    float many = clamp(b.widened * 0.25 - 0.25, 0.0, 1.0);
+    vec2 toward = normalize(place.xy * 1.6 + (r.zw - 0.5) * 2.0 + vec2(0.001, 0));
+    vec3 way = normalize(wide * toward.x + over * toward.y + facing * (q.w - 0.5) * 1.1 - up * 0.25);
+    vec3 face = normalize(facing + (wide * (q.x - 0.5) + over * (q.y - 0.5)) * 2.4);
+    vec3 side = normalize(cross(face, way));
+    face = cross(way, side);
+    if (kind > 0) {
+      // (Off its twig to this side and that, and forward.)
+      vec3 off = normalize(cross(twigWay, vec3(q.x, q.y, r.z) - 0.5));
+      if (kind == 1) off = normalize(off + up * 0.35);
+      way = normalize(twigWay + off * (kind == 1 ? 0.75 : 0.45));
+      face = normalize(cross(way, cross(kind == 1 ? up : facing, way)) + off * 0.3);
+      side = normalize(cross(face, way));
+      face = cross(way, side);
+    }
+    float reaches = broadest * (0.75 + 0.5 * q.w) * size;
+    float broad = reaches * (kind == 0 ? 0.24 : kind == 1 ? 0.1 : 0.13);
+    vec3 at = foot + blew - way * ((kind == 0 ? 0.5 : 0.0) * reaches);
+    if (twig) {
+      // (Never thinner than a pixel, but then fewer.)
+      float pixel = far * scene.lens.z;
+      broad = (kind == 0 ? 0.006 * reach : (kind == 1 ? 0.006 : 0.012) * aside2) * grown;
+      float widest = max(broad, 0.6 * pixel);
+      if (fract(r.w * 7.7) > max(broad / widest, 0.15)) return;
+      broad = widest;
+      way = twigWay;
+      reaches = (kind == 1 ? aside2 * 0.38 : reach * 0.14) * grown;
+      at = foot + blew - way * (kind == 1 ? aside2 * 0.35 * grown : 0.0);
+      if (kind == 0) {
+        reaches = length(grows);
+        way = grows / reaches;
+        at = foot + blew - grows * 0.5;
+        if (i >= 96u) broad = max(broad * 0.6, 0.6 * pixel);
+      }
+      side = normalize(cross(way, normalize(at)));
+      face = cross(way, side);
+      albedo = (kind == 2 ? vec3(0.24, 0.2, 0.07) : kind == 1 ? vec3(0.05, 0.036, 0.026) : vec3(0.085, 0.066, 0.052)) * (0.75 + 0.5 * r.x);
+    }
+    // (Of one whose middle is hidden, whether anything along its two sides is not: every other pixel or so.)
+    if (peeks) {
+      int steps = clamp(int(reaches / (2 * length(at) * scene.lens.z)), 2, 12);
+      bool sees = false;
+      for (int n = 0; n <= steps && !sees; n++) {
+        float t = float(n) / float(steps);
+        vec3 on = at + way * (reaches * t), side2 = side * (broad * 2.4 * t * (1.0 - t) + broad * 0.1);
+        sees = !behind(on + side2, slack) || !behind(on - side2, slack);
+      }
+      if (!sees) {
+        tryAgain(which);
+        return;
+      }
+    }
+    vec3 leans = dot(face, whole) < 0.0 ? -face : face;
+    vec3 normal = normalize(whole + leans * (0.75 - 0.45 * many) + (vec3(r.w, q.x, q.y) - 0.5) * 0.5 * (1.0 - many));
+    // (Some lighter than others, those in the spray's depth darker.)
+    albedo *= (0.72 + 0.55 * r.w) * (0.86 + 0.28 * noise((root + own * 19.0) * mix(3.0, 1.2, smoothstep(2.0, 7.0, tall)), 1.0));
+    albedo *= mix(vec3(1), vec3(1.14, 1.05, 0.8), q.y);
+    // (Snow lies on some of them and not on others, mostly on those above.)
+    float cover = when.x * (twig ? 0.4 * r.z : smoothstep(0.0, 0.25, dot(whole, up) * 0.9 - fract(r.z * 11.3)) * 0.93 + 0.05);
+    albedo = mix(mix(vec3(dot(albedo, vec3(0.3, 0.6, 0.1))), albedo, 0.85) * 0.52, vec3(0.86, 0.89, 0.93), cover);
+    float glows = k.glow.w * (1.0 - cover);
+    float lit = sunny(scene.eye.xz + at.xz);
+    uint also = uint(clamp(twig ? 1.0 : cover, 0.0, 1.0) * 15.0 + 0.5) | uint(clamp(glows * 5.0, 0.0, 15.0) + 0.5) << 4;
+    bool close = reaches > 26.0 * length(at) * scene.lens.z;
+    vec3 through = twig ? vec3(0) : albedo * (kind == 1 ? vec3(0.25, 0.3, 0.15) : vec3(0.5, 0.55, 0.2)) * (1.0 - cover);
+    if (!close) {
+      // (Its light is worked out here, once for all of it.)
+      albedo = lightOn(albedo, through, normal, lit) + albedo * glows;
+      albedo = shown(hazed(albedo, at)).rgb;
+      albedo *= albedo;
+    }
+    Leaf l = Leaf(at, folded(way, 4095.0) | uint(clamp(lit, 0.0, 1.0) * 255.0 + 0.5) << 24, folded(side, 4095.0), packHalf2x16(vec2(reaches, broad)),
+      packUnorm4x8(vec4(sqrt(clamp(albedo, 0.0, 1.0)), 0)) | also << 24, folded(normal, 4095.0));
+    int slot = list * 8 + (close ? 0 : 4);
+    uint to = atomicAdd(drawn[slot + 3], 1u);
+    if (to >= uint(close ? closeMost : farMost)) return;
+    leaves[uint(listFrom + (close ? 0 : closeMost)) + to] = l;
+    atomicAdd(drawn[slot], close ? ${leafCorners[0]}u : ${leafCorners[1]}u);
+  }
+"""
+
+private fun leafLook(common : string) : string => common + spaceNoise + lightParts + wayParts + thingLook + leafParts + """
+  readonly buffer Leaf leaves[];
+  uniform int listAt;
+  uniform int fine;
+  varying vec3 from;
+  varying vec2 on;              // along it, and across from its midrib
+  flat varying vec4 albedo;     // and how sunny it is
+  flat varying vec4 through;    // the light that comes through it; and how it glows
+  flat varying vec4 n;          // the way it is lit from, and whether it is a twig
+
+  // A leaf's half width along it.
+  float widthAt(float t) { return clamp(pow(max(t, 0.0), 0.6) * (1.0 - t) * 2.04, 0.0, 1.0); }
+
+  vec4 corner() {
+    int corners = fine == 1 ? ${leafCorners[0]} : ${leafCorners[1]};
+    int c = vertex % corners;
+    Leaf l = leaves[listAt + vertex / corners];
+    vec3 way = unfolded(l.way, 4095.0), side = unfolded(l.side, 4095.0);
+    vec3 face = cross(way, side);
+    vec2 size = unpackHalf2x16(l.size);
+    vec4 color = unpackUnorm4x8(l.color);
+    uint also = l.color >> 24;
+    bool twig = (also & 15u) == 15u;
+    float t, aside;
+    if (fine == 1) {
+      // (A triangle at its foot, two parts of two, one at its tip; and so on its other side.)
+      const vec2 fan[12] = vec2[12](vec2(0, 0), vec2(0.22, 1), vec2(0.22, 0), vec2(0.22, 0), vec2(0.22, 1), vec2(0.6, 1), vec2(0.22, 0), vec2(0.6, 1), vec2(0.6, 0), vec2(0.6, 0), vec2(0.6, 1), vec2(1, 0));
+      vec2 f = fan[c % 12];
+      t = f.x;
+      aside = f.y * (c < 12 ? 1.0 : -1.0);
+    } else {
+      const vec2 kite[6] = vec2[6](vec2(0, 0), vec2(0.42, 1), vec2(0.42, -1), vec2(0.42, 1), vec2(1, 0), vec2(0.42, -1));
+      t = kite[c].x;
+      aside = kite[c].y;
+    }
+    float w = twig ? 1.0 - t * 0.6 : fine == 1 ? widthAt(t) * 1.06 : 1.04;
+    // (Folded a little along its midrib, drooping to its tip.)
+    from = l.at + way * (size.x * t) + side * (size.y * w * aside) + face * (twig ? 0.0 : size.x * (0.09 * abs(aside) * w - 0.16 * t * t));
+    on = vec2(t, aside * w);
+    float cover = float(also & 15u) / 15.0;
+    albedo = vec4(color.rgb * color.rgb, float(l.way >> 24) / 255.0);
+    through = vec4(albedo.rgb * vec3(0.5, 0.55, 0.2) * (1.0 - cover), float(also >> 4) / 5.0);
+    n = vec4(unfolded(l.normal, 4095.0), twig ? 1.0 : 0.0);
+    return scene.view * vec4(from, 1);
+  }
+
+  vec4 shade() {
+    vec3 a = albedo.rgb, b = through.rgb;
+    float lit = albedo.a;
+    if (fine == 1 && n.w == 0.0) {
+      // A pale midrib, veins off it, one half turned to the light.
+      float w = max(widthAt(on.x), 0.05);
+      float near = 1.0 - smoothstep(0.02, 0.09, fwidth(on.x));
+      float across = on.y / w;
+      float rib = 1.0 - smoothstep(0.02, 0.12, abs(across));
+      float vein = smoothstep(0.75, 1.0, abs(fract(on.x * 7.0 - abs(across) * 1.6) - 0.5) * 2.0);
+      float shades = mix(1.0, (across > 0.0 ? 1.1 : 0.88) * (1.0 + 0.4 * rib + 0.16 * vein) * (0.82 + 0.25 * on.x), near);
+      a *= shades;
+      b *= shades;
+    }
+    vec3 light = lightOn(a, b, n.xyz, lit);
+    return shown(hazed(light + a * through.a, from));
+  }
+"""
+
+// Those farther off: two triangles in one colour.
+private fun farLook(common : string) : string => common + lightParts + thingLook + leafParts + """
+  readonly buffer Leaf leaves[];
+  uniform int listAt;
+  flat varying vec3 color;
+  vec4 corner() {
+    int c = vertex % 6;
+    Leaf l = leaves[listAt + vertex / 6];
+    vec3 way = unfolded(l.way, 4095.0), side = unfolded(l.side, 4095.0);
+    vec2 size = unpackHalf2x16(l.size);
+    const vec2 kite[6] = vec2[6](vec2(0, 0), vec2(0.42, 1.04), vec2(0.42, -1.04), vec2(0.42, 1.04), vec2(1, 0), vec2(0.42, -1.04));
+    vec2 k = kite[c];
+    color = unpackUnorm4x8(l.color).rgb;
+    return scene.view * vec4(l.at + way * (size.x * k.x) + side * (size.y * k.y), 1);
+  }
+  vec4 shade() { return vec4(color, 1); }
+"""
+
+class LandLeaves(common : string, private val hidden : Hidden) {
+  private val chunksMost = 200000
+  private val blocksMost = 1000000          // (the first time; and the second)
+  private val blocksAgain = 300000
+  private val closeMost = 200000            // (each time)
+  private val farMost = 3000000
+  private val farAgain = 800000
+  private val crowns = Buffer3D(looksMost * 16)
+  private val chunks = Buffer3D(chunksMost * 16)
+  private val blocks = Buffer3D((blocksMost + blocksAgain) * 32)
+  private val leaves = Buffer3D((closeMost * 2 + farMost + farAgain) * leafBytes)
+  private val lateSprays = Buffer3D(4 * 3000000)
+  private val lateLeaves = Buffer3D(4 * 6000000)
+  // How many rows of each there are to be worked on, and how many of them: chunks, blocks, sprays and leaves to be looked at
+  // again, and blocks of those sprays. And how many corners are to be drawn, close by and farther, first and again.
+  private val chunkCounts = Buffer3D(16)
+  private val blockCounts = Buffer3D(16)
+  private val sprayCounts = Buffer3D(16)
+  private val leafCounts = Buffer3D(16)
+  private val blockCountsAgain = Buffer3D(16)
+  private val drawn = Buffer3D(64)
+  private var sprays = Buffer3D(sprayBytes)
+  private val choose = Compute3D(chooseCrowns(common))
+  private val grow = Compute3D(growSprays(common))
+  private val leave = Compute3D(growLeaves(common))
+  private val closeLook = Program3D(leafLook(common))
+  private val look = Program3D(farLook(common))
+  private val told : Map<int, Bytes> = {:}
+  private var changed = false
+  // How many pixels a leaf covers at least: fewer and larger ones where they would be smaller.
+  var finest = 10.0
+
+  fun give(things : Buffer3D, looks : Buffer3D) {
+    for (p in [choose, grow, leave]) {
+      p["things"] = things
+      p["crowns"] = crowns
+    }
+    choose["looks"] = looks
+    choose["chunks"] = chunks
+    choose["counts"] = chunkCounts
+    grow["looks"] = looks
+    grow["chunks"] = chunks
+    grow["blocks"] = blocks
+    grow["late"] = lateSprays
+    grow["tries"] = 12
+    leave["looks"] = looks
+    leave["blocks"] = blocks
+    leave["leaves"] = leaves
+    leave["drawn"] = drawn
+    leave["late"] = lateLeaves
+    leave["closeMost"] = closeMost
+    look["leaves"] = leaves
+    closeLook["leaves"] = leaves
+    closeLook["fine"] = 1
+  }
+  fun set(scene : Buffer3D) { for (p in [choose, grow, leave, closeLook, look] as List<CardProgram>) { p["scene"] = scene } }
+  // The sprays of one shape.
+  fun came(shape : int, of : Bytes) {
+    told[shape] = of
+    changed = true
+  }
+  private fun arrange() {
+    changed = false
+    sprays.dispose()
+    sprays = Buffer3D(Math.max(told.values.sumOf { it.size }, sprayBytes))
+    val heads = Bytes(looksMost * 16)
+    var at = 0
+    for ((shape, b) in told) {
+      sprays.write(at * sprayBytes, b)
+      val many = b.size / sprayBytes
+      // (They lay about 1 apart, `across` of them from a spray's middle to its side, a leaf 1.5 long and 0.72 at its widest.)
+      var area = 0.0
+      var each = 0.0
+      for (n in 0..<many) {
+        val kind = Math.floor(b.float32(n * sprayBytes + 60) / 100).toInt()
+        if (kind > 0) {
+          fun size(at : int) : float => Math.sqrt(List(3) { b.float32(n * sprayBytes + at + it * 4) }.sumOf { it * it })
+          val (long, half) = Pair(size(12), size(24))
+          val its = kind == 1 ? needlesEach : 48.0 * long / half
+          each += its
+          area += its * 0.5 * half * half * (kind == 1 ? 0.14 * 0.14 * 0.2 : 0.3 * 0.3 * 0.26)
+          continue
+        }
+        val across = Math.floor(b.float32(n * sprayBytes + 60))
+        val o = n * sprayBytes + 24
+        val r = Math.sqrt(b.float32(o) * b.float32(o) + b.float32(o + 4) * b.float32(o + 4) + b.float32(o + 8) * b.float32(o + 8))
+        each += Math.pi * 0.62 * across * across
+        area += Math.pi * 0.62 * across * across * 0.5 * 1.5 * 0.72 * r * r / (across * across)
+      }
+      heads.putInt32(shape * 16, at).putInt32(shape * 16 + 4, many).putFloat32(shape * 16 + 8, each / many).putFloat32(shape * 16 + 12, area)
+      at += many
+    }
+    crowns.write(0, heads)
+    for (p in [grow, leave] as List<CardProgram>) { p["sprays"] = sprays }
+  }
+  // Finds those of the first `top` things, and grows the leaves that were to be seen in the last picture.
+  fun find(top : int, season : float, isSpring : bool) {
+    if (changed) { arrange() }
+    if (told.isEmpty()) { return }
+    val none = Bytes(16).putInt32(0, 64).putInt32(8, 1)
+    for (b in [chunkCounts, blockCounts, sprayCounts, leafCounts, blockCountsAgain]) { b.write(0, none) }
+    drawn.write(0, Bytes(64).putInt32(4, 1).putInt32(20, 1).putInt32(36, 1).putInt32(52, 1))
+    choose["all"] = top
+    choose["season"] = season
+    grow["season"] = season
+    choose["finest"] = finest
+    leave["season"] = season
+    leave["cooling"] = isSpring ? 0.0 : 1.0
+    GraphicsCard3D.timed("crowns") { choose.run((top + 63) / 64) }
+    for (p in [grow, leave]) {
+      p["again"] = 0
+      hidden.before(p)
+      p["firstBlock"] = 0
+      p["most"] = blocksMost
+    }
+    grow["asked"] = chunkCounts
+    grow["counts"] = blockCounts
+    grow["lateCounts"] = sprayCounts
+    GraphicsCard3D.timed("sprays") { grow.runFrom(chunkCounts) }
+    leave["asked"] = blockCounts
+    leave["lateCounts"] = leafCounts
+    leave["keeps"] = 1
+    leave["list"] = 0
+    leave["listFrom"] = 0
+    leave["farMost"] = farMost
+    GraphicsCard3D.timed("leaves found") { leave.runFrom(blockCounts) }
+  }
+  private fun drawList(frame : Frame3D, list : int) {
+    for (far in 0..1) {
+      val p = far == 0 ? closeLook : look
+      p["listAt"] = list * (closeMost + farMost) + far * closeMost
+      frame.trianglesFrom(p, drawn, list * 32 + far * 16)
+    }
+  }
+  fun draw(frame : Frame3D) { if (!told.isEmpty()) { GraphicsCard3D.timed("leaves") { drawList(frame, 0) } } }
+  // The others, of which some may be seen now that there is most of the picture.
+  fun drawAgain(frame : Frame3D) {
+    if (told.isEmpty()) { return }
+    GraphicsCard3D.timed("leaves again") {
+      for (p in [grow, leave]) {
+        p["again"] = 1
+        hidden.here(p)
+        p["firstBlock"] = blocksMost
+        p["most"] = blocksAgain
+      }
+      grow["asked"] = sprayCounts
+      grow["counts"] = blockCountsAgain
+      grow["lateCounts"] = chunkCounts        // (none are told a second time)
+      grow.runFrom(sprayCounts)
+      leave["keeps"] = 0
+      leave["list"] = 1
+      leave["listFrom"] = closeMost + farMost
+      leave["farMost"] = farAgain
+      leave["asked"] = leafCounts
+      leave["lateCounts"] = chunkCounts
+      leave.runFrom(leafCounts)
+      leave["again"] = 0
+      leave["asked"] = blockCountsAgain
+      leave.runFrom(blockCountsAgain)
+      drawList(frame, 1)
+    }
+  }
+  // How many of each the last picture had: chunks of sprays, blocks, sprays and leaves looked at again, blocks of those; then the
+  // leaves drawn, close by and farther, first and again. Waits for the card.
+  fun found() : List<int> {
+    val c = drawn.read()
+    return [chunkCounts, blockCounts, sprayCounts, leafCounts, blockCountsAgain].map { it.read().uint32(12) } + List(4) { c.uint32(it * 16 + 12) }
+  }
+}

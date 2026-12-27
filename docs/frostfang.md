@@ -217,6 +217,8 @@ with the line it is on before the card sees the shader:
 What is left is the arithmetic of floats, ints, bools and their vectors, square matrices, arrays,
 functions of the shader's own, `if`, `for`, `while`, `do`, `break`, `continue`, `return` and
 `discard`, and GLSL's other functions (`sin`, `mix`, `smoothstep`, `length`, `dFdx`, `fwidth`...).
+(A program with a `discard` anywhere in it can have every pixel of its triangles coloured, those too that something
+nearer hides: the card cannot tell beforehand. Without one, what is hidden costs next to nothing.)
 The driver checks the rest and its words come back in the error.
 
 A sandbox makes no shaders: the card runs them beyond a sandbox's limits. It draws sprites and
@@ -271,7 +273,11 @@ the horizon; `bench/meadow.ww` times it.
 and flowers: a place on a planet as large as the Earth, all of it worked out from a number by
 `examples/world`. Workers make the ground in pieces, finer the nearer they are (`land_maker.ww`), and
 `land_ground.ww` puts them on the card, which finds those in the picture; `land_things.ww` does so with
-what stands and lies on it, each kind in three shapes, the simpler the farther off. What is in the
+what stands and lies on it, each kind in three shapes, the simpler the farther off. The leaves of trees and
+bushes are solid, none cut out of flat pieces: the card grows them for each picture out of a few hundred
+sprays a crown, fewer and larger ones the farther off, so that a crown stays as thick (`land_leaves.ww`). What
+has something before it is left out, ground, trees and leaves alike: a picture is drawn in two turns, what
+was to be seen in the last one, and then what the first turn leaves open (`land_hidden.ww`). What is in the
 picture is made first and finest, what is behind one coarser. The first start takes some minutes to make
 it all (and some 5 GB of memory); it is kept for the next, with the world's map of rain and rivers and how
 high the ground is, so that there is land after half a second then. `bench/land.ww` times it, in a wood as well.

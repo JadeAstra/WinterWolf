@@ -10,10 +10,12 @@ import world.Plants.*
 import world.Drawn.*
 import world.Packed.*
 import land_look.*
+import land_hidden.*
 import land_room.*
 import land_shapes.*
 import land_stones.*
 import land_plants.*
+import land_leaves.*
 import meadow_field.*
 
 // ---- What the workers make ----
@@ -67,18 +69,23 @@ fun thingsOf(of : Things, on : Local, asked : Bytes) : Bytes {
 
 // ---- On the graphics card ----
 
-private fun chooseThings(common : string) : string => common + thingLook + """
+private fun chooseThings(common : string) : string => common + thingLook + hiddenParts + """
   layout(local_size_x = 64) in;
   readonly buffer Thing things[];
   readonly buffer int begins[];         // where the seen of each shape are to be told
   readonly buffer Look looks[];
   writeonly buffer uint seen[];
   buffer uint counts[];
+  buffer uint late[];                   // those hidden in the last picture, to be tried again: how many groups, and how many of them
   uniform int all;
-  void tell(int which) { seen[begins[which] + int(atomicAdd(counts[which * 4 + 1], 1u))] = item.x; }
+  uniform int again;                    // 1: they are
+  uniform int listsAt;                  // where the lists of this turn begin
+  void tell(uint one, int which) { seen[listsAt + begins[which] + int(atomicAdd(counts[which * 4 + 1], 1u))] = one; }
   void work() {
-    if (item.x >= uint(all)) return;
-    Thing s = things[item.x];
+    uint one = item.x;
+    if (one >= (again == 1 ? late[3] : uint(all))) return;
+    if (again == 1) one = late[4u + one];
+    Thing s = things[one];
     if (s.shape < 0) return;
     bool stone = s.shape < $stoneLooks;
     vec3 at = vec3(s.x.w, s.y.w, s.z.w) - scene.eye.xyz;
@@ -93,8 +100,16 @@ private fun chooseThings(common : string) : string => common + thingLook + """
     if (abs(p.y) - p.w > r * sqrt(scene.lens.y * scene.lens.y + 1.0)) return;
     float pixels = r / (max(far - r, 0.05) * scene.lens.z);
     if (pixels < 0.7) return;
+    if (hiddenBall(at, r * (stone ? 1.0 : 0.85))) {
+      if (again == 0) {
+        uint to = atomicAdd(late[3], 1u);
+        late[4u + to] = one;
+        if (to % 64u == 0u) atomicAdd(late[0], 1u);
+      }
+      return;
+    }
     if (stone) {
-      if (grownAt(s, (s.shape >> 2) & 3, far) > 0.0) tell(s.shape * 3 + (pixels > 45.0 ? 2 : pixels > 9.0 ? 1 : 0));
+      if (grownAt(s, (s.shape >> 2) & 3, far) > 0.0) tell(one, s.shape * 3 + (pixels > 45.0 ? 2 : pixels > 9.0 ? 1 : 0));
       return;
     }
     Look k = looks[s.shape];
@@ -102,9 +117,9 @@ private fun chooseThings(common : string) : string => common + thingLook + """
     // (Where one shape goes over into the next it is drawn in both, dotted.)
     vec2 ends = tradedAt(k);
     float off = offOf(s, far);
-    if (off < ends.x) tell(s.shape * 3 + 2);
-    if (ends.x < ends.y && off > ends.x * 0.93 && off < ends.y) tell(s.shape * 3 + 1);
-    if (off > ends.y * 0.93) tell(s.shape * 3);
+    if (off < ends.x) tell(one, s.shape * 3 + 2);
+    if (ends.x < ends.y && off > ends.x * 0.93 && off < ends.y) tell(one, s.shape * 3 + 1);
+    if (off > ends.y * 0.93) tell(one, s.shape * 3);
   }
 """
 
@@ -131,17 +146,28 @@ private class ShapeCorners(val which : int, val dots : Bytes) {
   var list = 0
 }
 
-class LandThings(common : string) {
+class LandThings(common : string, private val hidden : Hidden) {
   private val most = 600000
   private val things = Buffer3D(most * thingBytes)
   private val begins = Buffer3D(looksMost * 3 * 4)
   private val counts = Buffer3D(looksMost * 3 * 16)
+  private val countsAgain = Buffer3D(looksMost * 3 * 16)
+  private val late = Buffer3D(16 + most * 4)
+  private val lateRuns = Buffer3D(16)
+  private var listed = 0
   private val looks = Buffer3D(looksMost * lookBytes)
   private var seen = Buffer3D(4096)
   private var dots = Buffer3D(4096)
   private val choose = Compute3D(chooseThings(common))
+  private val copy = Compute3D("""
+    layout(local_size_x = 4) in;
+    readonly buffer uint from[];
+    writeonly buffer uint to[];
+    void work() { to[item.x] = from[item.x]; }
+  """)
   private val stoneProgram = Program3D(stoneLook(common))
   private val plantProgram = Program3D(plantLook(common))
+  val leaves = LandLeaves(common, hidden)
   private val places = Room(most)
   // The shapes there are, the fullest ones first; and how many of each there are to be drawn.
   private val shapes : List<ShapeCorners> = []
@@ -164,8 +190,12 @@ class LandThings(common : string) {
     for (p in [choose, stoneProgram, plantProgram] as List<CardProgram>) { p["things"] = things }
     choose["looks"] = looks
     plantProgram["looks"] = looks
+    leaves.give(things, looks)
   }
-  fun set(scene : Buffer3D) { for (p in [choose, stoneProgram, plantProgram] as List<CardProgram>) { p["scene"] = scene } }
+  fun set(scene : Buffer3D) {
+    for (p in [choose, stoneProgram, plantProgram] as List<CardProgram>) { p["scene"] = scene }
+    leaves.set(scene)
+  }
   // How many tiles are still to be made, and how many there are.
   val missing : int
     get() => known.values.count { !it.isMade } + coming
@@ -198,7 +228,8 @@ class LandThings(common : string) {
       val (id, detail, corners) = [b.int32(12 + n * 12), b.int32(16 + n * 12), b.int32(20 + n * 12)]
       looks.write(id * lookBytes, b[(from + n * lookBytes)..<(from + (n + 1) * lookBytes)])
       if (corners == 0) { continue }
-      shapes.add(ShapeCorners(id * 3 + detail, b[at..<at + corners * dotBytes]))
+      val own = b[at..<at + corners * dotBytes]
+      if (detail == spraysToo) { leaves.came(id, own) } else { shapes.add(ShapeCorners(id * 3 + detail, own)) }
       at += corners * dotBytes
     }
     shapes.sortBy { -(it.which % 3) }
@@ -283,32 +314,59 @@ class LandThings(common : string) {
       none.putInt32(s.which * 16, s.corners)
     }
     begins.write(0, told)
-    if (at * 4 > seen.size) {
+    if (at * 8 > seen.size) {
       seen.dispose()
-      seen = Buffer3D(at * 6)
+      seen = Buffer3D(at * 12)
     }
+    listed = at
     for (p in [choose, stoneProgram, plantProgram] as List<CardProgram>) { p["seen"] = seen }
   }
 
-  fun find() {
+  fun find(season : float, isSpring : bool) {
     if (top == 0 or shapes.isEmpty()) { return }
     if (changed) { arrange() }
     counts.write(0, none)
+    late.write(0, Bytes(16).putInt32(4, 1).putInt32(8, 1))
+    choose["late"] = late
+    choose["counts"] = counts
     choose["all"] = top
+    choose["again"] = 0
+    choose["listsAt"] = 0
+    hidden.before(choose)
     choose.run((top + 63) / 64)
+    leaves.find(top, season, isSpring)
   }
   // `season`: 1 at midsummer, -1 at midwinter; and whether it is spring and not autumn between.
   fun draw(frame : Frame3D, season : float, isSpring : bool) {
     if (top == 0 or shapes.isEmpty()) { return }
+    drawList(frame, season, isSpring, false)
+    leaves.draw(frame)
+  }
+  // Those that were hidden before, and may not be now.
+  fun drawAgain(frame : Frame3D, season : float, isSpring : bool) {
+    if (top == 0 or shapes.isEmpty()) { return }
+    countsAgain.write(0, none)
+    copy["from"] = late
+    copy["to"] = lateRuns
+    copy.run(1)
+    choose["counts"] = countsAgain
+    choose["again"] = 1
+    choose["listsAt"] = listed
+    hidden.here(choose)
+    GraphicsCard3D.timed("things again") { choose.runFrom(lateRuns) }
+    drawList(frame, season, isSpring, true)
+    leaves.drawAgain(frame)
+  }
+  private fun drawList(frame : Frame3D, season : float, isSpring : bool, again : bool) {
     for (p in [stoneProgram, plantProgram]) { p["season"] = season }
     plantProgram["cooling"] = isSpring ? 0.0 : 1.0
     fun each(p : Program3D, what : (ShapeCorners) -> bool) {
       for (s in drawn) {
         if (!what(s)) { continue }
-        p["listAt"] = s.list
+        p["listAt"] = s.list + (again ? listed : 0)
         p["dotAt"] = s.first
         if (p == plantProgram) { p["detail"] = s.which % 3 }
-        frame.trianglesFrom(p, counts, s.which * 16)
+        frame.trianglesFrom(p, again ? countsAgain : counts, s.which * 16)
       }
     }
     GraphicsCard3D.timed("stones") { each(stoneProgram) { it.which < stoneLooks * 3 } }
@@ -319,11 +377,11 @@ class LandThings(common : string) {
   }
   // How many of the plants are in the last picture, far off, nearer and near; and their triangles. Waits for the card.
   fun found() : List<int> {
-    val c = counts.read()
+    val (c, d) = Pair(counts.read(), countsAgain.read())
     val out = [0, 0, 0, 0]
     for (s in drawn) {
       if (s.which < stoneLooks * 3) { continue }
-      val n = c.uint32(s.which * 16 + 4)
+      val n = c.uint32(s.which * 16 + 4) + d.uint32(s.which * 16 + 4)
       out[s.which % 3] += n
       out[3] += n * s.corners / 3
     }

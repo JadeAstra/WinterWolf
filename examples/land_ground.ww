@@ -15,18 +15,22 @@ import world.Drawn.*
 import world.Packed.*
 import meadow_field.*
 import land_look.*
+import land_hidden.*
 import land_room.*
 import land_things.*
 
 val clusterSize = 64
 
 // Triangles of many pieces in the card's memory: their corners, their clusters, and which of those are in a picture.
-class Pool(val cornerSize : int, val cornersMost : int, val slotsMost : int, val pieces : Buffer3D, common : string) {
+class Pool(val cornerSize : int, val cornersMost : int, val slotsMost : int, val pieces : Buffer3D, common : string, private val hidden : Hidden) {
   val corners = Buffer3D(cornersMost * cornerSize)
   val indices = Buffer3D(slotsMost * clusterSize * 6)
   val slots = Buffer3D(slotsMost * 32)
-  private val seen = Buffer3D(slotsMost * 16)
+  private val seen = Buffer3D(slotsMost * 32)
   private val counts = Buffer3D(80)
+  private val countsAgain = Buffer3D(80)
+  private val late = Buffer3D(slotsMost * 4)
+  private val lateRuns = Buffer3D(16)
   private val choose = Compute3D(chooseSlots(common))
   val cornerRoom = Room(cornersMost)
   val slotRoom = Room(slotsMost)
@@ -37,7 +41,7 @@ class Pool(val cornerSize : int, val cornersMost : int, val slotsMost : int, val
     choose["pieces"] = pieces
     choose["slots"] = slots
     choose["seen"] = seen
-    choose["counts"] = counts
+    choose["late"] = late
     choose["most"] = slotsMost
   }
   fun give(to : Program3D) {
@@ -71,11 +75,33 @@ class Pool(val cornerSize : int, val cornersMost : int, val slotsMost : int, val
       slotRoom.give(at[2], at[3])
     }
   }
-  fun find() {
+  // `now`: of this picture as far as it is drawn, not by the last.
+  fun find(now : bool = false) {
     val zero = Bytes(80)
     for (n in 0..<4) { zero.putInt32(n * 16, clusterSize * 3) }
     counts.write(0, zero)
+    countsAgain.write(0, zero)
+    lateRuns.write(0, Bytes(16).putInt32(4, 1).putInt32(8, 1))
+    choose["counts"] = counts
+    choose["lateRuns"] = lateRuns
+    choose["again"] = 0
+    choose["all"] = top
+    choose["asked"] = slots
+    if (now) { hidden.here(choose) } else { hidden.before(choose) }
     if (top > 0) { choose.run((top + 63) / 64) }
+  }
+  // Those that were hidden in the last picture and are not in this one.
+  fun drawAgain(frame : Frame3D, with : Program3D) {
+    choose["counts"] = countsAgain
+    choose["lateRuns"] = countsAgain         // (none are told a second time)
+    choose["asked"] = lateRuns
+    choose["again"] = 1
+    hidden.here(choose)
+    choose.runFrom(lateRuns)
+    for (n in 0..<4) {
+      with["listAt"] = (4 + n) * slotsMost
+      frame.trianglesFrom(with, countsAgain, n * 16)
+    }
   }
   fun draw(frame : Frame3D, with : Program3D, nearFirst : bool) {
     for (n in nearFirst ? [0, 1, 2, 3] : [3, 2, 1, 0]) {
@@ -84,8 +110,8 @@ class Pool(val cornerSize : int, val cornersMost : int, val slotsMost : int, val
     }
   }
   fun drawn() : List<int> {
-    val c = counts.read()
-    return List(4) { c.int32(it * 16 + 4) }
+    val (c, d) = Pair(counts.read(), countsAgain.read())
+    return List(4) { c.int32(it * 16 + 4) + d.int32(it * 16 + 4) }
   }
 }
 
@@ -143,6 +169,7 @@ class LandGround : FieldGround {
   private val landLook : Program3D
   private val waterLook : Program3D
   val things : LandThings
+  val hidden : Hidden
   private val stamp : Compute3D
   private val wipe = Compute3D("layout(local_size_x = 64) in; writeonly buffer uint all[]; void work() { all[item.x] = 0u; }")
   private val mapHigh = Buffer3D(mapLevels * mapWide * mapWide * 4)
@@ -179,16 +206,17 @@ class LandGround : FieldGround {
     this.detail = detail
     on = localAt(way, recipe.radius / 256.0)
     val plain = sharedBy("", haze)
-    land = Pool(cornerBytes, 6000000, 200000, pieces, plain)
+    hidden = Hidden(plain)
+    land = Pool(cornerBytes, 6000000, 200000, pieces, plain, hidden)
     counted = List(mapLevels) { l ->
       val all = Bytes(land.slotsMost * 4)
       for (n in 0..<land.slotsMost) { all.putInt32(n * 4, l << 24 | n) }
       all
     }
-    sheets = Pool(waterBytes, 600000, 24000, pieces, plain)
+    sheets = Pool(waterBytes, 600000, 24000, pieces, plain, hidden)
     landLook = Program3D(landShade(plain, clusterSize))
     waterLook = Program3D(waterShade(plain, clusterSize), hides = false)
-    things = LandThings(plain)
+    things = LandThings(plain, hidden)
     stamp = Compute3D(stampWork(plain, clusterSize))
     wipe["all"] = mapHigh
     land.give(landLook)
@@ -529,19 +557,26 @@ class LandGround : FieldGround {
       land.set(scene)
       sheets.set(scene)
       things.set(scene)
+      hidden.set(scene)
     }
     ask(eye, v)
     mapped(eye)
     landLook["detail"] = detail
     landLook["season"] = season
     landLook["woodsFrom"] = woodsFrom
+    hidden.begin(eye, v)
     land.find()
-    sheets.find()
-    things.find()
+    things.find(season, isSpring)
   }
   override fun draw(frame : Frame3D) {
-    land.draw(frame, landLook, true)
+    // (The trees first: what is behind them is not coloured, and the ground takes the longest to.)
     things.draw(frame, season, isSpring)
+    GraphicsCard3D.timed("land") { land.draw(frame, landLook, true) }
+    hidden.look(frame)
+    sheets.find(true)
+    things.drawAgain(frame, season, isSpring)
+    GraphicsCard3D.timed("land again") { land.drawAgain(frame, landLook) }
+    hidden.end(frame)
   }
   override fun after(frame : Frame3D) { GraphicsCard3D.timed("water") { sheets.draw(frame, waterLook, false) } }
 

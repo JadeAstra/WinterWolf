@@ -1,5 +1,6 @@
 // How a world's ground looks close by and far off, for the graphics card: what land_ground.ww draws its pieces with.
 import world.Packed.*
+import land_hidden.*
 
 // Chance numbers on a lattice in space, the same again every 1024 m.
 val spaceNoise = """
@@ -155,7 +156,6 @@ fun landShade(common : string, triangles : int) : string => common + spaceNoise 
   }
 
   vec4 shade() {
-    if (front) discard;           // (its corners go round the other way about)
     float far = length(from);
     vec3 way = from / far;
     vec3 n = normalize(upward);
@@ -420,15 +420,26 @@ fun waterShade(common : string, triangles : int) : string => common + spaceNoise
 """
 
 // Which clusters are in the picture, those near the eye told first, so that what is behind them is hidden before it is worked out.
-fun chooseSlots(common : string) : string => common + pieceParts + """
+fun chooseSlots(common : string) : string => common + pieceParts + hiddenParts + """
   layout(local_size_x = 64) in;
   readonly buffer Piece pieces[];
   readonly buffer Slot slots[];
   writeonly buffer uint seen[];
   buffer uint counts[];
+  buffer uint late[];           // those hidden in the last picture, to be tried again
+  buffer uint lateRuns[];
   uniform int most;             // clusters in each of the four lists
+  uniform int all;
+  readonly buffer uint asked[];  // (how many those are is its fourth)
+  uniform int again;            // 1: they are
   void work() {
-    Slot s = slots[item.x];
+    uint one = item.x;
+    if (again == 1) {
+      if (one >= asked[3]) return;
+      one = late[one];
+    }
+    if (one >= uint(all)) return;
+    Slot s = slots[one];
     if (s.piece < 0) return;
     vec3 at = pieces[s.piece].low + s.middle - scene.eye.xyz;
     float r = s.about;
@@ -436,11 +447,19 @@ fun chooseSlots(common : string) : string => common + pieceParts + """
     if (p.w < -r) return;
     if (abs(p.x) - p.w > r * sqrt(scene.lens.x * scene.lens.x + 1.0)) return;
     if (abs(p.y) - p.w > r * sqrt(scene.lens.y * scene.lens.y + 1.0)) return;
+    if (hiddenBall(at, r)) {
+      if (again == 0) {
+        uint to = atomicAdd(lateRuns[3], 1u);
+        late[to] = one;
+        if (to % 64u == 0u) atomicAdd(lateRuns[0], 1u);
+      }
+      return;
+    }
     float far = length(at) - r;
     int list = far < 40.0 ? 0 : far < 250.0 ? 1 : far < 1500.0 ? 2 : 3;
     uint to = atomicAdd(counts[16 + list], 1u);
     if (to >= uint(most)) return;
-    seen[list * most + int(to)] = item.x;
+    seen[(again * 4 + list) * most + int(to)] = one;
     atomicMax(counts[list * 4 + 1], to + 1u);
   }
 """
