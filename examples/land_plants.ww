@@ -1,0 +1,643 @@
+// How what grows on a world's ground is shaped and looks (land_things.ww): trees, bushes, flowers, dead wood.
+import world.Tables.*
+import world.Plants.*
+import world.Batches.*
+import land_look.*
+import land_shapes.*
+
+// How a shape gives to the wind (JadeGate's), 1 most plants; one that is not here stands still.
+private val gives : Map<string, float> = {"tree": 1.0, "willow": 1.5, "cypress": 0.8, "baobab": 0.35, "bottle_tree": 0.6, "tree_fern": 1.2, "canopy": 0.9, "conifer": 0.8,
+  "acacia": 0.8, "palm": 1.5, "dead_tree": 0.45, "snag": 0.3, "bush": 0.9, "shrub": 0.7, "bloom_bush": 0.9, "fern": 1.2, "big_leaf": 1.2, "reeds": 1.4, "flowers": 1.2,
+  "spike": 1.1, "cup": 1.1, "bell": 1.1, "big_head": 0.9, "cushion": 0.35, "rosette": 0.6, "thistle": 0.8, "weed": 1.1, "cactus": 0.08}
+
+// Every shape of a kind, in each of its colours, as the card has them: 32 bytes a corner.
+fun plantShapes(k : ThingKind, kind : int) : Bytes {
+  val told = Shapes()
+  val colours = k.color2.split("|")
+  val glows = k.glow > 0
+  val bloomed = ["flowers", "spike", "cup", "bell", "big_head", "cushion", "thistle", "rosette", "bloom_bush"].contains(k.shape)
+  val simpler = isSimplified(k.shape)
+  for (c in 0..<colours.size) {
+    val glow = hueOf(bloomed and colours[c] != "" ? colours[c] : k.color)
+    val look = Bytes(lookBytes)
+    look.putFloat32(0, glow.r).putFloat32(4, glow.g).putFloat32(8, glow.b).putFloat32(12, glows ? k.glow * 0.45 : 0.0)
+    look.putInt32(16, ["bare", "dies", "dry"].indexOf(k.winter) + 1)
+    look.putFloat32(20, gives[k.shape] ?: 0.0)
+    look.putInt32(24, k.tier + (k.shape == "willow" ? 4 : 0) + (k.solid ? 8 : 0) + (k.shape == "log" ? 16 : 0) + (simpler ? 32 : 0))
+    look.putFloat32(28, k.shine)
+    for (shape in 0..<shapesOf(k.shape, k.tier)) {
+      for (detail in 0..2) {
+        if (detail == 1 and !simpler) { continue }
+        told.add(stoneLooks + kind * looksEach + c * 3 + shape, detail, packed(PlantShape(k, c, shape, detail)), look)
+      }
+    }
+  }
+  return told.all(kind)
+}
+private fun packed(s : PlantShape) : Bytes {
+  val out = Bytes(s.size * dotBytes)
+  val n = s.numbers
+  fun part(v : float, ones : float) : int => Math.round(v.coerceIn(-32767.0 / ones, 32767.0 / ones) * ones).toInt() & 0xffff
+  fun byte(v : float) : int => Math.round(v.coerceIn(0.0, 1.0) * 255.0).toInt()
+  for (i in 0..<s.size) {
+    val (f, t) = Pair(i * 14, i * dotBytes)
+    out.putFloat32(t, n[f]).putFloat32(t + 4, n[f + 1]).putFloat32(t + 8, n[f + 2])
+    // (Its normal, folded flat on the faces of eight sides: see wayFrom().)
+    val (x, y, z) = [n[f + 3], n[f + 4], n[f + 5]]
+    val all = Math.max(Math.abs(x) + Math.abs(y) + Math.abs(z), 1e-9)
+    var (a, b) = Pair(x / all, z / all)
+    if (y < 0.0) {
+      val c = (1.0 - Math.abs(b)) * (a >= 0.0 ? 1.0 : -1.0)
+      b = (1.0 - Math.abs(a)) * (b >= 0.0 ? 1.0 : -1.0)
+      a = c
+    }
+    out.putUint32(t + 12, part(a, 32767.0) | part(b, 32767.0) << 16)
+    out.putUint32(t + 16, byte(n[f + 6]) | byte(n[f + 7]) << 8 | byte(n[f + 8]) << 16 | byte(n[f + 9]) << 24)
+    out.putUint32(t + 20, part(n[f + 10], 128.0) | part(n[f + 11], 128.0) << 16)
+    out.putUint32(t + 24, part(n[f + 12], 256.0) | part(n[f + 13], 4096.0) << 16)
+  }
+  return out
+}
+
+// (After JadeGate's ground_thing.gdshader and wind.gdshaderinc: what is cut out of a shape's flat pieces, its seasons, its wind.)
+fun plantLook(common : string) : string => common + spaceNoise + lightParts + wayParts + thingLook + """
+  struct Dot { vec3 at; uint way; uint color; uint on; uint cut; uint nothing; };
+  readonly buffer Thing things[];
+  readonly buffer Look looks[];
+  readonly buffer Dot dots[];
+  readonly buffer uint seen[];
+  uniform int listAt;
+  uniform int dotAt;
+  uniform int detail;           // 2 in full, 1 simpler, 0 a few faces
+  uniform float season;
+  uniform float cooling;        // 1 toward winter, 0 toward summer
+  varying vec3 from;
+  varying vec3 upward;
+  varying vec3 spot;            // from its foot, in metres
+  varying vec4 color;           // and what it is a part of
+  varying vec2 on;              // where on its piece
+  flat varying vec2 cut;        // how many are cut out across it, and what
+  flat varying vec4 its;        // its own number, moss, how tall it is, how large its leaves (0 a bush's, 1 a tree's)
+  flat varying vec4 year;       // how much snow lies, how near its winter is, whether what falls there is its leaves, how dry
+  flat varying vec4 glow;
+  flat varying vec3 upWay;
+  flat varying vec2 trade;      // how far it has come in, and gone
+  flat varying int flags;
+
+  float falls(float a, float b, float x) { return 1.0 - smoothstep(a, b, x); }
+  vec2 halves(uint n, float ones) { return vec2(float(int(n << 16) >> 16), float(int(n) >> 16)) / ones; }
+  float vnoise(vec3 p) { return noise(p, 1.0); }
+  float hashed(vec3 p) { return hash3(ivec3(floor(p))); }
+  vec4 hash4(vec2 p) {
+    uint h = two(uint(int(p.x)), uint(int(p.y)));
+    return vec4(float(h & 0xffu), float((h >> 8) & 0xffu), float((h >> 16) & 0xffu), float(h >> 24)) / 255.0;
+  }
+
+  // A point `high` metres up something, `share` of the way, leant over by an angle that grows to its top, its length kept.
+  vec3 leant(vec3 lean, vec3 up, float high, float share, float most) {
+    float hard = length(lean);
+    if (hard < 1e-4) return vec3(0);
+    float a = most * (1.0 - exp(-hard / most)) * share;
+    return (lean / hard * sin(a) - up * (1.0 - cos(a))) * high;
+  }
+  // Those who walk through push it aside.
+  vec3 trodden(vec3 foot, float tall) {
+    vec3 to = vec3(0);
+    for (int n = 0; n < 16; n++) {
+      vec4 t = scene.trod[n];
+      vec2 away = foot.xz - t.xy;
+      float gap = length(away), wide = t.z + min(tall, 1.6) * 0.5;
+      if (t.w > 0.0 && gap < wide) to += vec3(away.x, 0, away.y) / max(gap, 0.01) * (1.0 - gap / wide) * 1.5 * t.w;
+    }
+    return to;
+  }
+
+  vec4 corner() {
+    Thing s = things[seen[listAt + instance]];
+    Look k = looks[s.shape];
+    Dot d = dots[dotAt + vertex];
+    vec3 foot = vec3(s.x.w, s.y.w, s.z.w) - scene.eye.xyz;
+    float far = length(foot);
+    float tall = length(s.y.xyz);
+    vec3 up = s.y.xyz / tall;
+    float n = floor(s.more.z);
+    float own = ownOf(s);
+    float little = fract(own * 57.31);
+    float big = smoothstep(2.0, 7.0, tall);
+    // Its year.
+    float now = s.more.x + s.more.y * season;
+    float snowed = clamp(-now / 0.04, 0.0, 1.0);
+    float chill = clamp((0.1 - now) / 0.12, 0.0, 1.0);
+    if (k.winter == 3) {
+      float span = s.tint.w * 3.14159265;
+      chill = falls(span - 0.35, span + 0.35, acos(clamp(s.more.y >= 0.0 ? -season : season, -1.0, 1.0))) * smoothstep(0.08, 0.3, s.tint.w);
+    }
+    // (What is smaller than the snow is deep is under it; what dies back withers into the ground.)
+    float gone = (k.flags & 8) != 0 ? 0.0 : smoothstep(0.75, 1.0, snowed * (0.05 + clamp(-now * 3.0, 0.0, 1.0)) / max(tall, 0.01));
+    if (k.winter == 2) gone = max(gone, smoothstep(0.45 + 0.2 * own, 0.85 + 0.1 * own, chill));
+    float grown = grownAt(s, k.flags & 3, far) * (1.0 - gone);
+    vec2 ends = tradedAt(k);
+    float off = offOf(s, far);
+    vec2 mine = detail == 2 ? vec2(0, ends.x) : detail == 1 ? ends : vec2(ends.y, 1e9);
+    trade = vec2(mine.x > 0.0 ? smoothstep(mine.x * 0.93, mine.x, off) : 1.0, smoothstep(mine.y * 0.93, mine.y, off));
+    vec3 at = (s.x.xyz * d.at.x + s.y.xyz * d.at.y + s.z.xyz * d.at.z) * grown;
+    vec3 way = wayFrom(d.way);
+    upward = s.x.xyz * (way.x / dot(s.x.xyz, s.x.xyz)) + s.y.xyz * (way.y / (tall * tall)) + s.z.xyz * (way.z / dot(s.z.xyz, s.z.xyz));
+    spot = at;
+    color = unpackUnorm4x8(d.color) * vec4(s.tint.rgb, 1);
+    on = halves(d.on, 128.0);
+    cut = halves(d.cut, 1.0) / vec2(256.0, 4096.0);
+    its = vec4(own, mod(floor(n / 16.0), 16.0) / 15.0, tall, big);
+    year = vec4(snowed, chill, float(k.winter), s.tint.w);
+    glow = k.glow;
+    upWay = up;
+    flags = k.flags;
+    // The wind: its stem leans, the taller the less, swaying at its own pace; its boughs heave, each bunch of leaves a little
+    // after the next; its leaves flutter. (Not where that is less than a pixel.)
+    if (k.flex > 0.0 && far < 60.0 + 45.0 * tall) {
+      float time = scene.eye.w;
+      vec3 blows = vec3(scene.wind.x, 0, scene.wind.y);
+      vec3 aside = cross(up, blows);
+      vec3 lean = blows * scene.wind.z * (0.35 + 1.3 * smoothstep(0.15, 0.85, gustAt(scene.eye.xz + foot.xz)));
+      float hard = length(lean);
+      float give = k.flex / (1.0 + 0.7 * tall);
+      float pace = clamp(6.5 / sqrt(max(tall, 0.05)), 1.1, 7.0);
+      float when = time * pace * (0.85 + 0.3 * little) + own * 40.0;
+      lean *= 1.0 + 0.3 * sin(when);
+      lean += aside * hard * 0.22 * sin(when * 0.83 + 2.0) + (blows * sin(when * 0.6) + aside * cos(when * 0.47)) * 0.04;
+      if (tall < 3.0 && far < 8.0) lean += trodden(foot, tall) * (1.0 + 0.7 * tall) * 0.7;
+      float high = max(dot(at, up), 0.0);
+      float share = clamp(high / max(tall, 0.01), 0.0, 1.0);
+      vec3 offset = leant(lean * give, up, high, share, 1.2);
+      if (detail > 0) {
+        vec3 outward = at - up * high;
+        float outFar = length(outward);
+        float shake = min(hard, 1.5) * k.flex;
+        float heave = time * pace * 1.6 + dot(at * (tall > 3.0 ? 0.55 : 2.5) + own * 30.0, vec3(1.0, 0.7, 1.3));
+        float much = min(outFar * 0.09, 0.45) * shake * smoothstep(0.05, 0.5, share + outFar * 0.1);
+        offset += (up * sin(heave) + blows * 0.7 * sin(heave * 0.71 + 1.3) + aside * 0.5 * sin(heave * 1.21 + 4.0)) * much;
+        if (color.a > 0.35) {
+          float quick = time * (7.0 + 5.0 * little) + dot(at, vec3(9.0, 7.0, 11.0));
+          offset += (up * sin(quick) + aside * cos(quick * 0.9)) * min(0.022, 0.05 * tall) * (0.12 + min(shake, 1.0)) * smoothstep(0.0, 0.3, share);
+        }
+      }
+      at += offset;
+    }
+    from = foot + at;
+    if (trade.x <= 0.0 || trade.y >= 1.0 || grown <= 0.0) return vec4(0, 0, 0, -1);
+    return scene.view * vec4(from, 1);
+  }
+
+  // ---- What is cut out of a piece ----
+
+  // Three numbers, 0 to 1, for a whole place; and smooth noise about 1 across, -1 to 1, with its slope: for bumps.
+  vec3 chances(ivec3 c) {
+    uvec3 v = uvec3(c) * 1664525u + 1013904223u;
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    v ^= v >> 16u;
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    return vec3(v >> 8u) / 16777216.0;
+  }
+  vec4 slopes(vec3 p) {
+    vec3 i = floor(p), f = p - i;
+    vec3 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    vec3 du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+    float v[8];
+    vec3 g[8];
+    for (int k = 0; k < 8; k++) {
+      ivec3 o = ivec3(k & 1, (k >> 1) & 1, (k >> 2) & 1);
+      g[k] = chances(ivec3(i) + o) * 2.0 - 1.0;
+      v[k] = dot(g[k], f - vec3(o));
+    }
+    float a0 = mix(v[0], v[1], u.x), a1 = mix(v[2], v[3], u.x), a2 = mix(v[4], v[5], u.x), a3 = mix(v[6], v[7], u.x);
+    float b0 = mix(a0, a1, u.y), b1 = mix(a2, a3, u.y);
+    vec3 slope = mix(mix(mix(g[0], g[1], u.x), mix(g[2], g[3], u.x), u.y), mix(mix(g[4], g[5], u.x), mix(g[6], g[7], u.x), u.y), u.z);
+    slope += du * vec3(mix(mix(v[1] - v[0], v[3] - v[2], u.y), mix(v[5] - v[4], v[7] - v[6], u.y), u.z), mix(a1 - a0, a3 - a2, u.z), b1 - b0);
+    return vec4(mix(b0, b1, u.z), slope);
+  }
+  vec4 creased(vec4 n) {
+    float soft = sqrt(n.x * n.x + 0.0009);
+    return vec4(soft, n.yzw * n.x / soft);
+  }
+  // Bark's ridges, a ridge about 1 across and as long as several: how far up one, and which way it is up from there. Its furrows
+  // wander, part and meet again.
+  vec4 barkRidge(vec3 p) {
+    vec3 run = vec3(1.0, 1.0, 0.55);
+    vec4 a = creased(slopes(p * run * 0.8));
+    vec4 b = creased(slopes(p * run * 1.5 + 17.0));
+    a.yzw *= run * 0.8;
+    b.yzw *= run * 1.5;
+    b.x += 0.05;
+    return (a.x < b.x ? a : b) * 2.6;
+  }
+
+  // A leaf's half width along it (0 its foot, 1 its tip); and its shade: a pale midrib, veins off it, one half turned to the light.
+  float leafWidth(float t) { return clamp(pow(max(t, 0.0), 0.6) * (1.0 - t) * 2.04, 0.0, 1.0); }
+  float leafShade(float t, float across, float near) {
+    float rib = falls(0.02, 0.12, abs(across));
+    float vein = smoothstep(0.75, 1.0, abs(fract(t * 7.0 - abs(across) * 1.6) - 0.5) * 2.0);
+    return mix(1.0, (across > 0.0 ? 1.1 : 0.88) * (1.0 + 0.4 * rib + 0.16 * vein) * (0.82 + 0.25 * t), near);
+  }
+  // Leaves lying over a plane about 1 apart, over one another, pointing mostly `way`: whether there is one, along it, across it,
+  // its own number. And the same for leaves a few pixels long: two sets, each whole in its own square, for a fifth of the work.
+  vec4 leavesOver(vec2 p, vec2 way) {
+    vec2 i = floor(p);
+    vec4 found = vec4(0);
+    float top = -1.0;
+    for (int k = 0; k < 9; k++) {
+      vec2 cell = i + vec2(float(k % 3) - 1.0, float(k / 3) - 1.0);
+      vec4 r = hash4(cell);
+      vec2 axis = normalize(way * 1.1 + (r.zw - 0.5) * 2.0 + vec2(0.001, 0.0));
+      vec2 v = p - cell - 0.5 - (r.xy - 0.5) * 0.8;
+      float t = dot(v, axis) / 1.5 + 0.5;
+      float w = 0.36 * leafWidth(t);
+      float b = dot(v, vec2(-axis.y, axis.x));
+      float order = fract(r.x * 7.0 + r.w * 3.0);
+      if (t > 0.0 && t < 1.0 && abs(b) < w && order > top) { top = order; found = vec4(1.0, t, b / max(w, 0.01), r.z); }
+    }
+    return found;
+  }
+  vec4 leavesSmall(vec2 p, vec2 way) {
+    for (int k = 0; k < 2; k++) {
+      vec2 at = k == 0 ? p : vec2(0.8 * p.x + 0.6 * p.y, 0.8 * p.y - 0.6 * p.x) + 7.37;
+      vec2 toward = k == 0 ? way : vec2(0.8 * way.x + 0.6 * way.y, 0.8 * way.y - 0.6 * way.x);
+      vec2 cell = floor(at);
+      vec4 r = hash4(cell);
+      vec2 axis = normalize(toward + (r.zw - 0.5) * 2.2 + vec2(0.001, 0.0));
+      vec2 v = at - cell - 0.5 - (r.xy - 0.5) * 0.36;
+      float t = dot(v, axis) / 1.12 + 0.5;
+      float w = 0.36 * leafWidth(t);
+      float b = dot(v, vec2(-axis.y, axis.x));
+      if (t > 0.0 && t < 1.0 && abs(b) < w) return vec4(1.0, t, b / max(w, 0.01), r.z);
+    }
+    return vec4(0);
+  }
+  // A bare spray's twigs: a few from its middle, forking twice, each to its own length; never thinner than a pixel, but fewer.
+  bool twigs(vec2 u, float chance, float px) {
+    float far = length(u);
+    float seed = floor(chance * 97.0);
+    float turn = (atan(u.y, u.x) / 6.2831853 + 0.5 + 0.035 * sin(far * 7.0 + chance * 50.0) + 0.012 * sin(far * 23.0 + chance * 90.0)) * 5.0 + 5.0;
+    float id = mod(floor(turn), 5.0);
+    float c = fract(turn) - 0.5;
+    float one = hashed(vec3(id, seed, 5.0));
+    id = id * 2.0 + step(0.0, c);
+    c = abs(c) - (0.17 + 0.12 * one) * smoothstep(0.1 + 0.25 * one, 0.75, far);
+    float fork = hashed(vec3(id, seed, 9.0));
+    id = id * 2.0 + step(0.0, c);
+    c = abs(c) - (0.07 + 0.07 * fork) * smoothstep(0.3 + 0.35 * fork, 1.0, far);
+    float tip = hashed(vec3(id, seed, 13.0));
+    float w = mix(0.03, 0.009, min(far, 1.0));
+    float wide = max(w, 0.6 * px);
+    return far < 0.6 + 0.45 * tip && abs(c) / 5.0 * 6.2831853 * far < wide && fract(tip * 7.7) < max(1.6 * w / wide, 0.3);
+  }
+  // A willow's withies hanging side by side over a strip: narrow leaves down both sides of each; past what can be seen, fewer
+  // and larger. As leavesOver.
+  vec4 withies(vec2 p, float reaches, float chance, float coarse, float fallen) {
+    float each = max(3.0 / coarse, 1.0);
+    float x = p.x * each + 0.35 * sin(p.y * 0.55 + chance * 40.0) + 20.0;
+    float strand = floor(x);
+    float one = hashed(vec3(strand, floor(chance * 97.0), 3.0));
+    if (p.y / reaches > 0.55 + 0.45 * one || abs(p.x) > 1.0 - 0.1 * one || fract(one * 5.3) < 0.34 * fallen) return vec4(0);
+    float aside = (fract(x) - 0.5) / each;
+    float stride = 0.13 * coarse;
+    vec4 found = vec4(abs(aside) < 0.012 * coarse ? 1.0 : 0.0, 0.1, 0.0, one);
+    float at = p.y / stride + one * 7.0;
+    for (int k = 0; k < 4; k++) {
+      float n = floor(at) - float(k);
+      float side = mod(n, 2.0) < 0.5 ? 1.0 : -1.0;
+      float own = hashed(vec3(n, strand, 7.0));
+      if (own < 0.18 + 0.84 * fallen) continue;
+      vec2 way = normalize(vec2(side * (0.1 + 0.65 * fract(own * 7.3)), 1.0));
+      vec2 v = vec2(aside, (at - n - 0.8 * fract(own * 13.7)) * stride);
+      float t = dot(v, way) / ((0.24 + 0.16 * fract(own * 29.1)) * coarse);
+      float w = 0.046 * coarse * leafWidth(clamp(t, 0.0, 1.0));
+      float b = dot(v, vec2(-way.y, way.x));
+      if (t > 0.0 && t < 1.0 && abs(b) < w) return vec4(1.0, t, b / max(w, 0.001), own);
+    }
+    return found;
+  }
+  // A flower's petals about its middle (1 its tips): in one or not, its shade, in its middle or not.
+  vec3 flower(vec2 u, float petals, float disc, float chance) {
+    float r = length(u);
+    float around = (atan(u.y, u.x) + chance * 6.0) * petals / 6.2831853;
+    float f = abs(fract(around) - 0.5) * 2.0;
+    float each = fract(sin(mod(floor(around), petals) * 91.7 + chance * 50.0) * 437.5);
+    float bend = clamp((r / (1.0 - 0.14 * each) - 0.55) / 0.45, 0.0, 1.0);
+    bool there = r < 1.0 - 0.14 * each && f < sqrt(max(1.0 - bend * bend, 0.0)) * (petals > 10.0 ? 0.86 : 0.97) + 0.02;
+    float shade = (0.62 + 0.45 * smoothstep(0.1, 0.8, r)) * (0.96 + 0.06 * cos(f * 12.0)) * (1.0 - 0.28 * f * f) * (0.9 + 0.2 * each);
+    return vec3(there || r < disc ? 1.0 : 0.0, shade, step(r, disc));
+  }
+
+  vec4 shade() {
+    if (trade.x < 1.0 || trade.y > 0.0) {
+      float dotted = fract(52.9829189 * fract(dot(floor(pixel), vec2(0.06711056, 0.00583715))));
+      if (dotted >= trade.x || dotted < trade.y) discard;
+    }
+    float own = its.x, tall = its.z, big = its.w, chill = year.y;
+    vec4 c = clamp(color, 0.0, 1.0);
+    vec3 albedo = pow(c.rgb, vec3(2.2));
+    vec3 wn = normalize(upward);
+    vec3 n = wn;
+    vec3 through = vec3(0);     // the light that comes through it
+    vec3 dx = dFdx(from), dy = dFdy(from);
+    float blur = length(fwidth(spot));
+    bool simple = detail == 0;
+    bool broad = c.a > 0.4 && c.a < 0.6, bark = c.a < 0.35, needles = c.a > 0.6 && c.a < 0.9;
+    int what = int(cut.y + 0.001);
+    float chance = fract(cut.y) / 0.9;
+    bool piece = on.x > 0.1;    // (one something is cut out of)
+    vec2 u = on - 2.0;
+    vec2 uBlur = fwidth(u);
+    bool spray = broad && piece && (what == 0 || what == 6);
+    bool petals = broad && piece && (what == 2 || what == 3);
+    bool twig = false;
+    bool weeps = (flags & 4) != 0;
+    int winter = int(year.z + 0.5);
+    float leafy = bark || petals ? 0.0 : broad ? 1.0 : smoothstep(0.0, 0.06, c.g - max(c.r, c.b));
+    float bare = 0.0, turnedFar = 0.0;
+    // Leaves turning gold, orange and red, then fallen, down to grey brown twigs; in spring budding fresh green, some in blossom.
+    if ((winter == 1 || winter == 3) && chill > 0.0) {
+      vec3 autumn = winter == 3 ? mix(vec3(0.42, 0.36, 0.1), vec3(0.36, 0.26, 0.08), own)
+        : mix(mix(vec3(0.62, 0.42, 0.04), vec3(0.6, 0.2, 0.03), own), vec3(0.45, 0.07, 0.03), step(0.8, own));
+      vec3 spring = albedo * vec3(1.0, 1.25, 0.5) + vec3(0.03, 0.06, 0.0);
+      float turning = smoothstep(0.1 + 0.15 * own, 0.5 + 0.1 * own, chill + 0.3 * (vnoise(spot * 0.55 + own * 31.0) - 0.45));
+      turnedFar = turning * (winter == 3 ? 0.4 : cooling);
+      bare = smoothstep(0.6 + 0.1 * own, 0.95, chill);
+      vec3 turned = mix(spring, autumn, winter == 3 ? 1.0 : cooling);
+      albedo = mix(albedo, mix(mix(albedo, turned, turning), vec3(0.2, 0.16, 0.13), bare), leafy);
+      float blossoming = winter == 1 ? (1.0 - cooling) * step(0.66, own) * falls(0.8, 0.95, chill) * smoothstep(0.4, 0.6, chill) : 0.0;
+      bool bloom = leafy > 0.5 && hashed(spot * 9.0) < blossoming * 0.7;
+      if (bloom) albedo = mix(vec3(0.85, 0.82, 0.8), vec3(0.85, 0.45, 0.58), step(0.85, own));
+      if (leafy > 0.5 && bare > 0.0 && !bloom && !simple && !spray) {
+        float thin = 0.22, streak;
+        if (broad) {
+          vec3 t = spot * mix(4.5, 1.9, big) + 1.3 * vec3(vnoise(spot * 1.3), vnoise(spot * 1.3 + 9.0), vnoise(spot * 1.3 + 23.0));
+          streak = min(abs(vnoise(t) - 0.5), abs(vnoise(t * 1.7 + 5.0) - 0.5) * 1.3) + 0.02;
+          thin = mix(0.035, 0.1, smoothstep(0.05, 0.25, blur));
+        } else {
+          vec3 w = spot * 1.6;
+          streak = abs(sin(w.x * 3.0 + 2.0 * sin(w.y * 1.7)) + sin(w.z * 3.0 + 2.0 * sin(w.y * 1.3 + w.x)));
+        }
+        if (streak > thin && hashed(spot * 7.0) < bare * 1.05) discard;
+      }
+      if (simple && broad && !spray && piece && vnoise(spot * 1.7 + own * 31.0) < bare * 0.75) discard;
+    } else if (winter == 2) {
+      albedo = mix(albedo, vec3(0.3, 0.24, 0.13), smoothstep(0.2, 0.6, chill) * leafy * cooling);
+    }
+    float before = dot(albedo, vec3(0.333));
+
+    if (simple && needles) {
+      // A conifer far off, on a sheet up through it: its trunk, and branches off it both ways, each its own length, drooping and
+      // lifted at their tips, shorter to its top.
+      vec2 w = vec2(u.x, (on.y - 1.0) * 0.5);
+      float far = abs(w.x), side = step(0.0, w.x);
+      float sheet = floor(cut.y * 10.0) + side * 5.0 + floor(own * 60.0) * 11.0;
+      float full = 0.94 * pow(max(1.0 - w.y, 0.0), 0.8) * smoothstep(0.02, 0.16, w.y);
+      float row = w.y * 17.0 + far * 3.4 - far * far * 1.6 + 0.43 * side + 0.31 * floor(cut.y * 10.0) + 0.35 * (vnoise(vec3(w.y * 9.0, far * 5.0, sheet)) - 0.5);
+      float each = hashed(vec3(row, sheet, 3.0));
+      float off = abs(fract(row) - 0.5) * 2.0;
+      float reach = full * (0.6 + 0.42 * each) + 0.015;
+      float thick = mix(1.05 * sqrt(max(1.0 - far / reach, 0.0)) + 0.06 * sin(far * 70.0 + each * 40.0), 1.0, smoothstep(0.5, 1.0, length(vec2(dFdx(row), dFdy(row)))));
+      bool stem = far < 0.045 * (1.0 - w.y) + 0.004;
+      if (!stem && (far > reach || off > thick || bare > 0.5)) discard;
+      albedo *= (0.68 + 0.5 * each) * (0.8 + 0.4 * smoothstep(0.0, 0.8, far / reach)) * (1.12 - 0.35 * off);
+      if (stem && (off > 0.55 || bare > 0.5)) albedo = vec3(0.075, 0.052, 0.035);
+    } else if (simple && !(broad && piece)) {
+      if (bare > 0.3 && !bark && hashed(spot * 3.0) < bare * 0.6) discard;
+      if (leafy > 0.5) {
+        // (Its edge ragged, its sprays light on top and dark under each: no smooth ball.)
+        float speck = falls(0.5, 1.6, blur);
+        vec3 at = spot * mix(3.2, 1.3, big) + own * 40.0;
+        float gaps = 0.65 * vnoise(at) + 0.35 * vnoise(at * 2.3);
+        if (abs(dot(wn, normalize(from))) < 1.25 * gaps - 0.12) discard;
+        albedo *= 0.72 + 0.55 * gaps;
+        vec3 tuft = spot * mix(4.0, 1.7, big) + own * 23.0;
+        albedo *= 1.0 + 1.5 * (vnoise(tuft) - vnoise(tuft + upWay * 0.55)) * speck + 0.7 * (vnoise(tuft * 2.1 + 5.0) - 0.5) * speck;
+      }
+    } else if (petals) {
+      // One petal; one flower; or a head of many.
+      float fine = length(uBlur);
+      vec3 f;
+      if (what == 2 && cut.x < 1.5) {
+        float t = u.y * 0.5 + 0.5;
+        float w = sqrt(clamp(1.0 - pow(abs(t * 1.35 - 0.62) / 0.75, 2.6), 0.0, 1.0));
+        f = vec3(step(abs(u.x), w), (0.7 + 0.4 * t) * (0.93 + 0.1 * cos(u.x * 14.0)) * (1.0 - 0.18 * u.x * u.x), 0.0);
+      } else if (what == 2) {
+        f = flower(u, floor(cut.x), fract(cut.x), chance);
+        f.x = mix(f.x, step(length(u), 0.92), smoothstep(0.35, 0.9, fine * floor(cut.x) * 0.3));
+      } else {
+        vec2 p = u * cut.x + chance * 40.0;
+        vec2 i = floor(p);
+        f = vec3(0);
+        float top = -1.0;
+        for (int k = 0; k < 9; k++) {
+          vec2 cell = i + vec2(float(k % 3) - 1.0, float(k / 3) - 1.0);
+          vec4 r = hash4(cell);
+          vec2 middle = cell + 0.5 + (r.xy - 0.5) * 0.6;
+          if (r.z > top && length((middle - chance * 40.0) / cut.x) < 0.8) {
+            vec3 one = flower((p - middle) / (0.52 + 0.12 * r.w), 5.0, 0.16, r.w);
+            if (one.x > 0.5) { top = r.z; f = one * vec3(1.0, 0.85 + 0.25 * r.w, 1.0); }
+          }
+        }
+        float merged = smoothstep(0.2, 0.5, fine * cut.x);
+        f.x = mix(f.x, step(length(u), 0.65 + 0.3 * vnoise(vec3(p, 1.0))), merged);
+        f.y = mix(f.y, 0.9, merged);
+      }
+      if (f.x < 0.5) discard;
+      albedo *= f.y * 0.8;
+      vec3 middling = what == 2 && fract(cut.x) > 0.3 ? vec3(0.05, 0.028, 0.015) : vec3(0.62, 0.42, 0.04);
+      albedo = mix(albedo, middling * mix(0.6 + 0.8 * hashed(vec3(u * 26.0, 1.0)), 1.0, smoothstep(0.02, 0.06, fine)), f.z);
+      through = albedo * 0.45;
+    } else if (broad && (bare < 0.2 || simple || spray)) {
+      // Leaf by leaf, each with its midrib and veins: over one another on a spray and a crown's own surface; or one leaf, lobed or
+      // not; or a frond's leaflets.
+      bool many = !piece || what == 0;
+      float clump = vnoise((spot + own * 19.0) * mix(3.0, 1.2, big));
+      vec4 leaf = vec4(1.0, 0.5, 0.0, chance);
+      float close = 1.0, fineLeaf = 1.0;
+      if (many) {
+        vec2 p, way;
+        float most, swap, outward = 0.0;
+        if (piece) {
+          p = u * cut.x;
+          most = max(log2(cut.x / 1.7), 0.0);
+          swap = fract(chance * 17.3);
+          way = u * 1.6;
+          // (Seen edge on it is gone, so that it is no blade; ragged at its edge.)
+          float edgeOn = abs(dot(normalize(cross(dx, dy)), normalize(from)));
+          outward = length(u) + falls(0.12, 0.4, edgeOn) + (simple ? 0.2 : 0.34) + 0.17 * sin(u.x * 5.1 + chance * 61.0 + 1.7 * sin(u.y * 3.3 + chance * 23.0)) * sin(u.y * 6.1 + chance * 97.0)
+            + 0.08 * sin(u.x * 13.0 + u.y * 5.0 + chance * 41.0);
+          twig = bare > 0.0 && !weeps && edgeOn > 0.12 && twigs(u, chance, 0.7 * length(uBlur));
+          if (outward > 1.05 && !twig) discard;
+        } else {
+          vec3 q = (spot + own * 19.0) * mix(13.0, 9.0, big);
+          vec3 facing = abs(wn);
+          p = facing.y > max(facing.x, facing.z) ? q.xz : facing.x > facing.z ? q.zy : q.xy;
+          way = vec2(0.3, -0.5);
+          most = 5.0;
+          swap = vnoise(spot * 0.9 + own * 7.0);
+        }
+        // (Never smaller than a few pixels: past that clusters of them are drawn as one, twice as wide each time.)
+        float px = min(length(dFdx(p)), length(dFdy(p)));
+        float coarser = clamp(floor(log2(max(px / 0.34, 1.0)) + swap), 0.0, floor(most + 0.5));
+        float shrink = exp2(-coarser);
+        px *= shrink;
+        close = falls(0.45, 0.9, px);
+        fineLeaf = falls(0.08, 0.2, px) * (coarser > 0.5 ? 0.45 : 1.0);
+        vec2 at = p * shrink + (piece ? chance * 60.0 : 0.0) + coarser * 17.0;
+        leaf = px > 0.12 ? leavesSmall(at, way) : leavesOver(at, way);
+        bool gone = outward > 1.05 || (leaf.x < 0.5 && close > 0.35)
+          || (bare > 0.0 && spray && hashed(vec3(p * shrink, floor(chance * 90.0) + floor(leaf.w * 50.0))) < bare * 1.02);
+        if (gone && !twig) discard;
+        twig = twig && gone;
+        if (leaf.x < 0.5) leaf = vec4(1.0, 0.5, 0.0, 0.3);
+      } else {
+        float t = u.y * 0.5 + 0.5;
+        float w = 1.0;
+        leaf.y = t;
+        if (what == 6) {
+          vec2 p = vec2(u.x, t * cut.x);
+          float coarse = clamp(max(length(dFdx(p)), length(dFdy(p))) / 0.03, 1.0, 6.0);
+          fineLeaf = falls(1.0, 2.0, coarse);
+          leaf = withies(p, cut.x, chance, coarse, bare);
+          twig = bare > 0.0 && leaf.y == 0.1;
+          if (leaf.x < 0.5) discard;
+        } else if (what == 4) {
+          w = smoothstep(0.0, 0.18, t) * (1.0 - pow(max(t, 0.0), 2.2)) + 0.04;
+          float along = t * cut.x - abs(u.x) * 1.7 + 8.0;
+          float f = abs(fract(along) - 0.5) * 2.0;
+          close = falls(0.25, 0.7, fwidth(along));
+          float thick = mix(0.95, 0.5, smoothstep(0.45, 0.95, t)) * sqrt(max(1.0 - abs(u.x) / w, 0.0)) + 0.06;
+          if (abs(u.x) > 0.045 && f > thick && close > 0.3) discard;
+          albedo *= mix(1.0, (0.75 + 0.35 * (1.0 - f)) * (abs(u.x) < 0.045 ? 1.25 : 1.0) * (u.x > 0.0 ? 1.08 : 0.9), close);
+        } else {
+          w = leafWidth(t);
+          if (what == 5) {
+            w *= 0.32 + 0.68 * (1.0 - fract(t * 6.0 + abs(u.x) * 0.5));     // (lobed, its lobes pointing back)
+          } else if (cut.x > 1.5 && w > 0.0) {
+            // (A great one is torn between its veins by the wind.)
+            float at = t * 11.0 - abs(u.x) * 1.2;
+            float torn = hashed(vec3(at, step(0.0, u.x), floor(chance * 90.0)));
+            if (torn > 0.62 && fract(at) < 0.16 * (abs(u.x) / w - 0.25 - 0.4 * fract(torn * 7.3))) discard;
+          }
+          w = max(w, 0.05 * step(t, 0.3));
+          leaf.z = u.x / max(w, 0.01);
+          close = falls(0.08, 0.3, uBlur.x);
+        }
+        if (abs(u.x) > w) discard;
+      }
+      albedo *= 0.8 + 0.4 * clump;
+      albedo *= mix(1.0, 0.72 + 0.55 * leaf.w, close * (many ? 1.0 : 0.3));
+      if (many || what != 4) albedo *= leafShade(leaf.y, leaf.z, close * fineLeaf);
+      albedo *= mix(vec3(1), vec3(1.14, 1.05, 0.8), fract(leaf.w * 5.7) * close);
+      float hue = fract(leaf.w * 23.7) + 0.5 * (clump - 0.5);
+      albedo *= mix(vec3(1), mix(vec3(1.05, 0.55, 0.6), vec3(1.0, 1.35, 1.15), hue), turnedFar * 0.85);
+      vec3 lean = vec3(fract(leaf.w * 13.7), fract(leaf.w * 29.3), fract(leaf.w * 57.1)) - 0.5;
+      n = normalize(wn + lean * (many ? 1.0 : 0.25) * close);
+      through = albedo * vec3(0.5, 0.55, 0.2);
+      if (twig) {
+        albedo = (what == 6 ? vec3(0.34, 0.24, 0.07) : vec3(0.115, 0.09, 0.07)) * (0.75 + 0.5 * chance);
+        through = vec3(0);
+      }
+    } else if (bark) {
+      // Long plates with dark furrows wandering between them, whichever way its trunk or limb goes; moss at its foot and on its
+      // tops where it is wet.
+      vec3 q = spot + own * 23.0;
+      bool lying = (flags & 16) != 0;
+      float green = lying ? smoothstep(0.0, 0.07, c.g - max(c.r, c.b) + 0.05 * (vnoise(q * 9.0) - 0.5)) : 0.0;
+      float groove = 1.0, near = 0.0;
+      vec3 slopeOn = vec3(0);
+      float turn = cut.x > 0.5 ? on.x / cut.x * 6.2831853 : 0.0;
+      vec3 skin = cut.x > 0.5 ? vec3(vec2(cos(turn), sin(turn)) * cut.x * 0.16, on.y) : q * 3.0;
+      vec3 skinX = dFdx(skin), skinY = dFdy(skin);
+      skin.z += own * 40.0;
+      albedo *= 0.8 + 0.3 * vnoise(skin * vec3(1.0, 1.0, 0.35)) + 0.2 * vnoise(skin * vec3(2.3, 2.3, 0.8) + 9.0);
+      albedo = mix(albedo, vec3(dot(albedo, vec3(0.333))) * 1.12, 0.45 * smoothstep(0.35, 0.8, vnoise(skin * vec3(0.8, 0.8, 0.5) + 31.0)));
+      if (cut.x > 0.5) {
+        float fine = max(length(dFdx(on)), length(dFdy(on)));
+        near = falls(0.3, 0.9, fine) * (1.0 - 0.85 * green);
+        if (near > 0.0) {
+          vec3 p = skin + vec3(0.0, 0.0, cut.y * 30.0);
+          vec4 ridge = barkRidge(p);
+          float close = falls(0.08, 0.3, fine);
+          vec4 flakes = close > 0.0 ? slopes(p * vec3(2.6, 2.6, 3.4) + 7.0) : vec4(0);
+          groove = smoothstep(0.02, 0.42, ridge.x + 0.08 * flakes.x);
+          float grain = mix(vnoise(p * vec3(9.0, 9.0, 2.5) + 3.0), 0.5, smoothstep(0.02, 0.09, fine));
+          float tone = vnoise(p * vec3(0.8, 0.8, 0.4) + 71.0);
+          vec3 top = albedo * (0.9 + 0.3 * tone) * (0.86 + 0.28 * grain + 0.3 * flakes.x * close) * 1.06;
+          albedo = mix(albedo, mix(albedo * vec3(0.36, 0.32, 0.3), top, groove), near);
+          slopeOn = (ridge.yzw * falls(0.42, 0.75, ridge.x) + flakes.yzw * vec3(2.6, 2.6, 3.4) * 0.16 * close) * near;
+        }
+      }
+      float mossy = 0.0;
+      if (its.y > 0.0 || green > 0.0) {
+        float above = dot(spot, upWay);
+        float want = (lying ? 0.35 * dot(wn, upWay) + 0.2 : 0.75 * falls(0.0, 1.3, above) - 0.15 + 0.2 * dot(wn, vec3(0.6, 0.0, 0.8)))
+          + (vnoise(q * 2.2) * 0.6 + vnoise(q * 4.5) * 0.4 - 0.5) + 0.35 * (vnoise(q * 9.0) - 0.5) - 0.25 * (1.0 - groove);
+        mossy = smoothstep(0.0, 0.25, want - mix(0.8, 0.15, its.y * (0.4 + 0.6 * fract(own * 5.13)))) * step(0.001, its.y);
+        mossy = max(mossy, green);
+        float tuft = 0.5 * mix(vnoise(q * 45.0), 0.5, smoothstep(0.01, 0.03, blur)) + 0.5 * mix(vnoise(q * 17.0 + 3.0), 0.5, smoothstep(0.03, 0.08, blur));
+        albedo = mix(albedo, vec3(0.095, 0.15, 0.035) * (0.3 + 0.7 * tuft + 0.8 * vnoise(q * 6.0 + 2.0)), mossy * 0.9);
+        n = normalize(wn - (vec3(vnoise(q * 14.0), vnoise(q * 14.0 + 31.0), vnoise(q * 14.0 + 57.0)) - 0.5) * 0.7 * mossy * falls(0.03, 0.1, blur));
+      }
+      slopeOn *= mix(0.006, 0.02, big) * (1.0 - 0.6 * mossy);
+      vec3 r1 = cross(dy, n), r2 = cross(n, dx);
+      float det = dot(dx, r1);
+      if (near > 0.0 && abs(det) > 1e-12) {
+        vec3 slope = sign(det) * (dot(slopeOn, skinX) * r1 + dot(slopeOn, skinY) * r2) / abs(det);
+        n = normalize(n - slope * min(1.0, 1.5 / max(length(slope), 1e-4)));
+      }
+    } else if (needles) {
+      // A conifer's branch: twigs off it both ways, swept to its tip, close set with needles; as many as it is long for, fewer and
+      // wider once they would be under a few pixels.
+      vec2 w = vec2(u.x, (on.y - 1.0) * 0.5);
+      float slim = max(cut.x, 1.0), kept = cut.y;
+      float many = slim * clamp(tall * 0.3, 2.0, 5.0);
+      float px = max(length(vec2(dFdx(w.y), dFdy(w.y))), length(vec2(dFdx(w.x), dFdy(w.x))) / slim) * many;
+      many *= exp2(-clamp(floor(log2(max(px / 0.22, 1.0)) + kept), 0.0, 4.0));
+      float side = step(0.0, w.x), far = abs(w.x);
+      float row = (w.y - far * (1.0 + 0.25 * far) / slim) * many + 0.37 * side + kept * 7.0;
+      row += 0.5 * (vnoise(vec3(row * 0.9, far * 1.5, side * 5.0 + kept * 31.0)) - 0.5);
+      float cell = floor(row);
+      float off = abs(row - cell - 0.5) * 2.0;
+      float each = hashed(vec3(cell, side, floor(kept * 200.0) + floor(own * 50.0)));
+      float reach = (0.58 + 0.42 * each) * min(1.0, (1.0 - w.y) * 3.0 + 0.12);
+      float thick = sqrt(max(1.0 - far / max(reach, 0.01), 0.0)) + 0.05;
+      float comb = abs(fract(far * many / slim * 9.0 - off * 1.6) - 0.5) * 2.0;
+      float combed = falls(0.3, 0.9, length(vec2(dFdx(far), dFdy(far))) * many / slim * 9.0);
+      thick *= mix(0.84, 0.3 + 0.85 * comb, combed);
+      if (far > reach + 0.04 || (off > thick && far > 0.035)) discard;
+      if (bare > 0.0 && hashed(spot * 7.0) < bare) discard;
+      albedo *= mix(1.0, 0.78 + 0.34 * comb, combed) * (0.82 + 0.36 * each) * (0.78 + 0.3 * smoothstep(0.0, 0.6, off));
+      albedo = mix(albedo, vec3(0.09, 0.062, 0.04), falls(0.012, 0.03, far) * combed * (1.0 - w.y) * 0.8);
+      vec3 q = spot + own * 19.0;
+      albedo *= 0.82 + 0.4 * vnoise(q * 1.7);
+      n = normalize(wn + vec3(vnoise(q * 13.0) - 0.5, 0.0, vnoise(q * 13.0 + 9.0) - 0.5) * 0.5);
+      through = albedo * vec3(0.25, 0.3, 0.15);
+    } else if (leafy > 0.5 && !broad) {
+      vec3 q = spot + own * 19.0;
+      float needle = mix(vnoise(q * vec3(22.0, 6.0, 22.0)), 0.5, smoothstep(0.015, 0.06, blur));
+      albedo *= 0.74 + 0.38 * vnoise(q * 4.0) + 0.34 * (needle - 0.5);
+      // (Blades and stems are thin: lit as the grass about them is, mostly from above, and light comes through them.)
+      n = normalize(wn + upWay * 1.2);
+      through = albedo * vec3(0.6, 0.65, 0.3);
+    }
+    // Snow on what faces up, in clumps.
+    float facing = dot(wn, upWay);
+    vec3 s = spot * 3.0 / max(tall, 0.5) + own * vec3(61.0, 37.0, 97.0);
+    float clumps = 0.5 + 0.5 * sin(s.x * 2.1 + sin(s.z * 1.7)) * sin(s.y * 2.6 + s.z);
+    float cover = max(year.x * smoothstep(0.05, 0.5, facing) * mix(0.45, 0.95, clumps), year.x * 0.12) * (twig ? 0.45 : 1.0);
+    albedo = mix(mix(vec3(dot(albedo, vec3(0.3, 0.6, 0.1))), albedo, 0.85) * 0.52, vec3(0.86, 0.89, 0.93), cover);
+    through *= 0.52 * (1.0 - cover);
+    float lit = sunny(scene.eye.xz + from.xz);
+    vec3 sunlight = vec3(1.0, 0.92, 0.76) * 3.4 * lit;
+    vec3 sky = vec3(0.42, 0.55, 0.78) * 0.75;
+    vec3 ground = vec3(0.22, 0.24, 0.12) * (0.4 + 0.6 * lit);
+    float toward = max(dot(n, scene.sun.xyz), 0.0);
+    vec3 light = sunlight * 0.72 * (albedo * toward + through * (1.0 - toward)) + (albedo + through * 0.5) * mix(ground, sky, 0.5 + 0.5 * n.y) * 1.4;
+    // (Its glow in its leaves, shaded as they are; hardly any in its bark.)
+    float glows = broad || needles ? clamp(dot(albedo, vec3(0.333)) / max(before, 1e-3) * dot(c.rgb, vec3(0.8)), 0.05, 1.3) : bark ? 0.06 : 1.0;
+    light += pow(glow.rgb, vec3(2.2)) * glow.w * glows * (1.0 - cover);
+    return shown(hazed(light, from));
+  }
+"""

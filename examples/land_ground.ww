@@ -16,7 +16,7 @@ import world.Packed.*
 import meadow_field.*
 import land_look.*
 import land_room.*
-import land_stones.*
+import land_things.*
 
 val clusterSize = 64
 
@@ -129,9 +129,10 @@ class LandGround : FieldGround {
   val on : Local
   // How far off there is ground, and from where on its woods are a tint of it.
   var farthest = 90000.0
-  var woodsFrom = 350.0
+  var woodsFrom = 880.0
   // The year: 1 is the north's summer, -1 its winter.
   var season = 1.0
+  var isSpring = false             // (between them: whether it goes toward summer)
   // Where the pieces made are kept, and what is found out of the world first, for the next time the program is run; null: nowhere.
   val folder : string?
 
@@ -141,7 +142,7 @@ class LandGround : FieldGround {
   private val sheets : Pool
   private val landLook : Program3D
   private val waterLook : Program3D
-  private val stones : LandStones
+  val things : LandThings
   private val stamp : Compute3D
   private val wipe = Compute3D("layout(local_size_x = 64) in; writeonly buffer uint all[]; void work() { all[item.x] = 0u; }")
   private val mapHigh = Buffer3D(mapLevels * mapWide * mapWide * 4)
@@ -187,7 +188,7 @@ class LandGround : FieldGround {
     sheets = Pool(waterBytes, 600000, 24000, pieces, plain)
     landLook = Program3D(landShade(plain, clusterSize))
     waterLook = Program3D(waterShade(plain, clusterSize), hides = false)
-    stones = LandStones(plain)
+    things = LandThings(plain)
     stamp = Compute3D(stampWork(plain, clusterSize))
     wipe["all"] = mapHigh
     land.give(landLook)
@@ -200,7 +201,7 @@ class LandGround : FieldGround {
     planner = started(null, { m ->
       if (m is Bytes) {
         if (m.size > 3 and m.int32(0) < 0) {
-          stones.came(m)
+          things.came(m)
           hand()
         } else {
           held = m
@@ -219,7 +220,7 @@ class LandGround : FieldGround {
     m.worker = started(map, { made ->
       idle.add(m)
       val b = made as Bytes
-      if (b.int32(0) < 0) { stones.came(b) } else { came(b) }
+      if (b.int32(0) < 0) { things.came(b) } else { came(b) }
       hand()
     })
     idle.add(m)
@@ -247,12 +248,12 @@ class LandGround : FieldGround {
 
   // How many of those that are to be there are not made yet; -1 before it is known which are.
   val missing : int
-    get() => step == 0 or planning and step <= details.size ? -1 : plan.count { !it.isMade } + stones.missing
+    get() => step == 0 or planning and step <= details.size ? -1 : plan.count { !it.isMade } + things.missing
   // Whether it is being found out which are to be there now.
   val isPlanning : bool
     get() => planning
   val total : int
-    get() => plan.size + stones.total
+    get() => plan.size + things.total
   private val details : List<float>
     get() => [detail * 0.3, detail]
 
@@ -275,7 +276,6 @@ class LandGround : FieldGround {
     val wide = Math.atan(Math.tan(high) * v.width / v.height)
     val sees = eye.forward + eye.right + [wide + turnedMost, high + turnedMost]
     planned = at
-    if (step == 0) { planner.post({"what": "shapes"}) }
     if (step >= details.size - 1) { planner.post({"what": "tiles", "at": at[0..<3], "farthest": farthest}) }
     planner.post({"what": "plan", "at": at[0..<3], "sees": sees, "detail": details[Math.min(step, details.size - 1)], "farthest": farthest})
     step += 1
@@ -367,11 +367,11 @@ class LandGround : FieldGround {
       m.last = p
       m.worker!!.post({"what": "piece", "piece": p.asked, "clusters": clusterSize, "folder": folder})
     }
-    // The stones once the ground is there.
+    // What lies and grows on it once the ground is there.
     while (queue.isEmpty() and !idle.isEmpty()) {
-      val tile = stones.next()
-      if (tile == null) { return }
-      idle.removeAt(idle.size - 1).worker!!.post({"what": "stones", "tile": tile, "folder": folder})
+      val wanted = things.next(folder)
+      if (wanted == null) { return }
+      idle.removeAt(idle.size - 1).worker!!.post(wanted!!)
     }
   }
   private fun came(made : Bytes) {
@@ -528,7 +528,7 @@ class LandGround : FieldGround {
       for (p in [landLook, waterLook, stamp] as List<CardProgram>) { p["scene"] = scene }
       land.set(scene)
       sheets.set(scene)
-      stones.set(scene)
+      things.set(scene)
     }
     ask(eye, v)
     mapped(eye)
@@ -537,14 +537,14 @@ class LandGround : FieldGround {
     landLook["woodsFrom"] = woodsFrom
     land.find()
     sheets.find()
-    stones.find()
+    things.find()
   }
   override fun draw(frame : Frame3D) {
     land.draw(frame, landLook, true)
-    GraphicsCard3D.timed("stones") { stones.draw(frame, season) }
+    things.draw(frame, season, isSpring)
   }
   override fun after(frame : Frame3D) { GraphicsCard3D.timed("water") { sheets.draw(frame, waterLook, false) } }
 
   // What the last picture had: pieces, and clusters in the picture by how far. Waits for the card.
-  fun drawn() : string => "${shown.count { it.index >= 0 }} pieces, ${land.slotRoom.size - land.slotRoom.free} clusters and ${land.cornerRoom.size - land.cornerRoom.free} corners, ${land.drawn()} in the picture, ${stones.many} stones"
+  fun drawn() : string => "${shown.count { it.index >= 0 }} pieces, ${land.slotRoom.size - land.slotRoom.free} clusters and ${land.cornerRoom.size - land.cornerRoom.free} corners, ${land.drawn()} in the picture, ${things.told()}"
 }
