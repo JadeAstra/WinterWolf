@@ -273,9 +273,12 @@ the horizon; `bench/meadow.ww` times it.
 and flowers: a place on a planet as large as the Earth, all of it worked out from a number by
 `examples/world`. Workers make the ground in pieces, finer the nearer they are (`land_maker.ww`), and
 `land_ground.ww` puts them on the card, which finds those in the picture; `land_things.ww` does so with
-what stands and lies on it, each kind in three shapes, the simpler the farther off. The leaves of trees and
+what stands and lies on it: a stone in five shapes, the coarsest that is right to half a pixel, flowers and
+other small plants in two or three, the simpler the farther off. The leaves of trees and
 bushes are solid, none cut out of flat pieces: the card grows them for each picture out of a few hundred
-sprays a crown, fewer and larger ones the farther off, so that a crown stays as thick (`land_leaves.ww`). What
+sprays a crown, fewer and larger ones the farther off, so that a crown stays as thick (`land_leaves.ww`).
+Trunks, branches and twigs it makes too, each length with as many sides and bends as are to be seen, twigs
+finer than a pixel fewer and thicker (`land_wood.ww`): so a tree never changes as a whole. What
 has something before it is left out, ground, trees and leaves alike: a picture is drawn in two turns, what
 was to be seen in the last one, and then what the first turn leaves open (`land_hidden.ww`). What is in the
 picture is made first and finest, what is behind one only roughly until one turns

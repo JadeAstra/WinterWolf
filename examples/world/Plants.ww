@@ -98,6 +98,14 @@ private val grownHere = simplified + ["palm", "tree_fern", "big_leaf", "fern", "
   "rosette", "thistle", "weed", "sticks", "stump", "snag", "crystal", "lily_pad"]
 fun isPlant(shape : string) : bool { return grownHere.contains(shape) }
 
+// A length of wood in one skin, a trunk's, a limb's or a twig's: rings about a line through places, all of it as it is in the
+// world, 1 being the plant's height. The graphics card makes its sides (land_wood.ww), as many as it needs in the picture.
+class Strand(val foot : Hue, val top : Hue, val furrows : int, val its : float) {
+  val places : List<Place> = []
+  val thick : List<float> = []
+  val flares : List<float> = []       // how far it spreads into roots there
+}
+
 // One of a kind's shapes, its corners three by three. `detail`: 2 near by, 1 farther off, 0 a few faces of its colours.
 class PlantShape(kind : ThingKind, colour : int, private val shape : int, detail : int) {
   // 14 numbers a corner: its place, its normal, its colour and what it is part of, where on its piece (from the middle of a
@@ -109,12 +117,15 @@ class PlantShape(kind : ThingKind, colour : int, private val shape : int, detail
   // ways across, as long as it is wide, the way it is lit from, its colour, its own number, how many leaves lie from its middle
   // to its side. In no order, so that the first few of them stand for all.
   val sprays : List<float> = []
+  // Its wood, told for near by only: it is the same from anywhere.
+  val strands : List<Strand> = []
   private val far = detail < 2
   private val least = detail == 0
   private val c1 = hueOf(kind.color)
   private val twos = kind.color2.split("|")
   private val c2 = kind.color2 == "" ? c1 : hueOf(twos[Math.min(colour, twos.size - 1)])
-  private var wide = 1.0
+  var wide = 1.0
+    private set
   private var many = 0.0          // (what is cut out of the pieces that come)
   private var cut = 0.0
 
@@ -230,6 +241,10 @@ class PlantShape(kind : ThingKind, colour : int, private val shape : int, detail
   }
   // A length of wood or stem, round in the world, its thickness a share of the plant's height.
   private fun limb(a : Place, b : Place, ra : float, rb : float, sides : int, ca : Hue, cb : Hue) {
+    if (ca.part == partBark) {
+      strand([a, b], [ra, rb], 0, ca, cb)
+      return
+    }
     val wa = world(a)
     val wb = world(b)
     val axis = (wb - wa).unit()
@@ -251,54 +266,27 @@ class PlantShape(kind : ThingKind, colour : int, private val shape : int, detail
     }
   }
   // A trunk or a limb through places, so thick at each, in one skin: its bark's furrows run along it, so many round it.
-  // `flare`: how far its foot spreads into roots.
-  private fun wood(places : List<Place>, thick : List<float>, sides : int, furrows : int, ca : Hue, cb : Hue, flare : float = 0.0, its : float = 0.5) {
+  // `flare`: how far its foot spreads into roots. Curved through its places, not cornered at them.
+  private fun strand(places : List<Place>, thick : List<float>, furrows : int, ca : Hue, cb : Hue, flare : float = 0.0, its : float = 0.5) {
+    if (far) { return }
+    val s = Strand(ca, cb, furrows, its)
     val last = places.size - 1
-    val rings : List<List<Place>> = []
-    val ways : List<List<Place>> = []
-    val lengths = [0.0]
-    var side = nought
-    for (i in 0..last) {
-      val here = world(places[i])
-      val axis = world(places[Math.min(i + 1, last)] - places[Math.max(i - 1, 0)]).unit()
-      // (Turned as little as can be from the ring before, so that it is not twisted.)
-      if (i == 0) { side = sideOf(axis) }
-      side = (side - axis * side.dot(axis)).unit()
-      val other = axis.cross(side)
-      val foot = flare * Math.exp(-Math.max(here.y, 0.0) * 26.0)
-      val ring : List<Place> = []
-      val way : List<Place> = []
-      for (j in 0..sides) {
-        val a = whole * (j % sides) / sides
-        val d = side * Math.cos(a) + other * Math.sin(a)
-        val root = Math.pow(0.5 + 0.5 * Math.cos(a * 5.0 + 1.3 * Math.sin(a + its * 6.0) + its * 9.0), 2.0)
-        val lump = 0.94 + 0.12 * chance(j % sides + i * 31 + (its * 900.0).toInt())
-        ring.add(own(here + d * (thick[i] * (lump + foot * root))))
-        way.add(world(d).unit())
-      }
-      rings.add(ring)
-      ways.add(way)
-      if (i > 0) {
-        val plate = whole * (thick[i] + thick[i - 1]) * 0.5 / furrows * 4.5
-        lengths.add(lengths[i - 1] + world(places[i] - places[i - 1]).far() / Math.max(plate, 0.0001))
-      }
-    }
-    many = furrows.toFloat()
-    cut = its
+    val parts = last < 2 ? 1 : last > 6 ? 2 : 4
+    fun curved(a : float, b : float, c : float, d : float, t : float) : float =>
+      b + 0.5 * t * (c - a + t * (2.0 * a - 5.0 * b + 4.0 * c - d + t * (3.0 * (b - c) + d - a)))
     for (i in 0..<last) {
-      val foot = ca.to(cb, i.toFloat() / last)
-      val top = ca.to(cb, (i + 1).toFloat() / last)
-      for (j in 0..<sides) {
-        fun at(k : int, m : int) { corner(rings[k][m], ways[k][m], k == i ? foot : top, furrows.toFloat() * m / sides, lengths[k]) }
-        at(i, j)
-        at(i, j + 1)
-        at(i + 1, j + 1)
-        at(i, j)
-        at(i + 1, j + 1)
-        at(i + 1, j)
+      val around = [Math.max(i - 1, 0), i, i + 1, Math.min(i + 2, last)]
+      val (a, b, c, d) = [world(places[around[0]]), world(places[around[1]]), world(places[around[2]]), world(places[around[3]])]
+      for (n in 0..<parts) {
+        val t = n.toFloat() / parts
+        s.places.add(Place(curved(a.x, b.x, c.x, d.x, t), curved(a.y, b.y, c.y, d.y, t), curved(a.z, b.z, c.z, d.z, t)))
+        s.thick.add(Math.max(curved(thick[around[0]], thick[around[1]], thick[around[2]], thick[around[3]], t), Math.min(thick[i], thick[i + 1]) * 0.8))
       }
     }
-    uncut()
+    s.places.add(world(places[last]))
+    s.thick.add(thick[last])
+    for (p in s.places) { s.flares.add(flare * Math.exp(-Math.max(p.y, 0.0) * 26.0)) }
+    strands.add(s)
   }
 
   // Leaves or flowers over a square that faces `facing` in the world, so many from its middle to its side; far off a triangle about it.
@@ -533,6 +521,7 @@ class PlantShape(kind : ThingKind, colour : int, private val shape : int, detail
   // ---- Trees ----
 
   private fun grown(name : string, leaves : Hue, wooden : Hue) {
+    if (far) { return }     // (all wood and leaves, which are told for near by only)
     val s = habits[name]!!
     val seed = shape * 37 + name.size * 101 + 13
     val bark = wooden.of(partBark)
@@ -548,36 +537,28 @@ class PlantShape(kind : ThingKind, colour : int, private val shape : int, detail
       thick.add(t[1] * (0.92 + 0.16 * chance(seed + 3)))
     }
     val furrows = s.smooth ? 17 : 28
-    if (!far) {
-      // (Curved through its places, not cornered at them.)
-      val more : List<Place> = []
-      val each : List<float> = []
-      fun curved(a : float, b : float, c : float, d : float) : float { return 0.5 * (b + 0.5 * (c - a) * 0.5 + (2.0 * a - 5.0 * b + 4.0 * c - d) * 0.25 * 0.5 + (3.0 * b - a - 3.0 * c + d) * 0.125 * 0.5 + b) }
-      for (i in 0..<places.size - 1) {
-        val (a, b, c, d) = [Math.max(i - 1, 0), i, i + 1, Math.min(i + 2, places.size - 1)]
-        more.add(places[b])
-        each.add(thick[b])
-        more.add(Place(curved(places[a].x, places[b].x, places[c].x, places[d].x), curved(places[a].y, places[b].y, places[c].y, places[d].y), curved(places[a].z, places[b].z, places[c].z, places[d].z)))
-        each.add(curved(thick[a], thick[b], thick[c], thick[d]))
-      }
-      more.add(places[^1])
-      each.add(thick[^1])
-      places = more
-      thick = each
+    // (Curved through its places, not cornered at them.)
+    val more : List<Place> = []
+    val each : List<float> = []
+    fun curved(a : float, b : float, c : float, d : float) : float { return 0.5 * (b + 0.5 * (c - a) * 0.5 + (2.0 * a - 5.0 * b + 4.0 * c - d) * 0.25 * 0.5 + (3.0 * b - a - 3.0 * c + d) * 0.125 * 0.5 + b) }
+    for (i in 0..<places.size - 1) {
+      val (a, b, c, d) = [Math.max(i - 1, 0), i, i + 1, Math.min(i + 2, places.size - 1)]
+      more.add(places[b])
+      each.add(thick[b])
+      more.add(Place(curved(places[a].x, places[b].x, places[c].x, places[d].x), curved(places[a].y, places[b].y, places[c].y, places[d].y), curved(places[a].z, places[b].z, places[c].z, places[d].z)))
+      each.add(curved(thick[a], thick[b], thick[c], thick[d]))
     }
+    more.add(places[^1])
+    each.add(thick[^1])
+    places = more
+    thick = each
     val top = places.size - 1
-    if (least) {
-      val few = s.flat or s.dead ? [0, 2, top] : s.smooth ? [0, 3, 5, top] : [0, 3, top]
-      wood(few.map { own(places[it]) }, few.map { thick[it] * 1.15 }, s.smooth ? 4 : 3, furrows, bark.darker(0.12), bark)
-    } else {
-      wood(places.map { own(it) }, thick, far ? 6 : s.smooth ? 18 : 13, furrows, bark.darker(0.12), bark, far ? 0.0 : s.flare, chance(seed + 60))
-    }
+    strand(places.map { own(it) }, thick, furrows, bark.darker(0.12), bark, s.flare, chance(seed + 60))
     // Where limbs may leave it.
     val forks : List<Fork> = []
-    val parts = far ? 3 : 2
     for (i in 0..<top) {
-      for (j in 0..<parts) {
-        val t = j.toFloat() / parts
+      for (j in 0..1) {
+        val t = j * 0.5
         val p = along(places[i], places[i + 1], t)
         if (p.y >= s.first) { forks.add(Fork(p, (places[i + 1] - places[i]).unit(), mixed(thick[i], thick[i + 1], t))) }
       }
@@ -601,8 +582,7 @@ class PlantShape(kind : ThingKind, colour : int, private val shape : int, detail
       val to = s.flat ? middle + round(a) * (out * (0.42 + 0.3 * reach)) - up(falls + 0.02)
         : middle + edge(raised(a, mixed(-0.55, 0.8, (k + 0.5) / s.limbs))) * (0.62 + 0.16 * reach)
       val short = s.dead and chance(seed + k + 50) < 0.4   // (snapped off)
-      val shown = !(least and !s.flat and !s.dead and (s.thick < 0.02 or k % 2 == 1))
-      bough(shown, forks, to, s.thick * (least ? 1.3 : 1.0), short ? 0.75 : 0.35, s.arch, short ? 0.5 : 1.0, far ? 3 : 5, least and !s.flat ? 1 : far ? 2 : 4, bark, seed + k * 7 + 70, limbs, true)
+      bough(forks, to, s.thick, short ? 0.75 : 0.35, s.arch, short ? 0.5 : 1.0, 4, bark, seed + k * 7 + 70, limbs, true)
     }
     limbs.add(forks[^1])
     if (!s.flat) { for (i in Math.max(forks.size - 4, 0)..<forks.size - 1) { limbs.add(forks[i]) } }
@@ -622,12 +602,12 @@ class PlantShape(kind : ThingKind, colour : int, private val shape : int, detail
       }
       val ends : List<Fork> = []
       val short = s.dead and chance(own0 + 2) < 0.35
-      bough(!far, limbs, to, s.thick * 0.42, 0.3, s.arch * 0.6, short ? 0.55 : 1.0, 3, 3, bark, own0, ends, false)
+      bough(limbs, to, s.thick * 0.42, 0.3, s.arch * 0.6, short ? 0.55 : 1.0, 3, bark, own0, ends, false)
       val tip = ends[^1]
       val away = tip.at - middle
       val outward = Place(away.x / (out * out), away.y / (rises * rises), away.z / (out * out)).unit()
       if (s.dead) {
-        for (i in 0..<(far or short ? 0 : s.sprays)) {
+        for (i in 0..<(short ? 0 : s.sprays)) {
           val from = ends[Math.min(i, ends.size - 1)].at
           val twig = (tip.way + anyWay(own0 + 20 + i) * 1.4 + up(0.3)).unit()
           limb(own(from), own(from + twig * (s.bunch * (0.6 + 0.7 * chance(own0 + 30 + i)))), 0.0022, 0.0008, 3, bark, bark.lighter(0.1))
@@ -635,23 +615,23 @@ class PlantShape(kind : ThingKind, colour : int, private val shape : int, detail
         continue
       }
       val tone = 0.9 + 0.2 * chance(own0 + 3)
-      for (i in 0..<(least ? 1 : far ? Math.max(s.sprays / 3, 1) : s.sprays)) {
+      for (i in 0..<s.sprays) {
         val k1 = own0 + 400 + i * 11
         // (About its end, more out and up than back; a few along it.)
         var off = outward * 0.55 + tip.way * 0.35 + up(0.25) + anyWay(k1) * 1.15
         if (s.flat) { off = Place(off.x, off.y * 0.22, off.z) }
-        off = off.unit() * (s.bunch * (0.45 + 0.75 * chance(k1 + 3)) * (far ? 0.7 : 1.0))
+        off = off.unit() * (s.bunch * (0.45 + 0.75 * chance(k1 + 3)))
         val root = i < 4 ? tip.at : ends[Math.max(ends.size - 2, 0)].at
         val at = root + off
-        val r = s.bunch * (0.82 + 0.36 * chance(k1 + 4)) * (least ? 2.1 : far ? 1.75 : 1.0)
-        if (!far and i % 3 == 0) { limb(own(root), own(root + off * 0.9), 0.0018, 0.0006, 3, bark, bark) }
+        val r = s.bunch * (0.82 + 0.36 * chance(k1 + 4))
+        if (i % 3 == 0) { limb(own(root), own(root + off * 0.9), 0.0018, 0.0006, 3, bark, bark) }
         val rel = over(at - middle, Place(out, at.y > middle.y ? rises : falls, out))
         val open = rel.far().coerceIn(0.0, 1.1)
         // (Darker inside and underneath, where the sky is shut out.)
         val light = (0.42 + 0.34 * open * open + 0.3 * (0.5 + 0.5 * rel.y).coerceIn(0.0, 1.0) + 0.1 * off.y / s.bunch) * tone * (0.9 + 0.2 * chance(k1 + 5)) * (s.hang > 0.0 ? 0.86 : 1.0)
         val normal = (outward * 0.7 + off.unit() * 0.55 + up(0.25)).unit()
         val facing = s.flat or s.level ? (upward + anyWay(k1 + 6) * (s.flat ? 0.75 : 1.0)).unit() : (outward * 0.6 + up(0.55) + anyWay(k1 + 6) * 0.95).unit()
-        spray(own(at), facing, r, leaves * light, normal, cutLeaves, s.leaves, chance(k1 + 9), far)
+        spray(own(at), facing, r, leaves * light, normal, cutLeaves, s.leaves, chance(k1 + 9))
       }
       if (s.hang > 0.0) { withies(ends, middle, s.hang, leaves, own0 + 700) }
     }
@@ -659,7 +639,7 @@ class PlantShape(kind : ThingKind, colour : int, private val shape : int, detail
 
   // A limb or a bough from the best of `forks` (near, and lower than where it goes) toward `to`, `share` of the way there: it
   // sets off partly along what it leaves, and turns; crooked a little. `ends` gets its own places to leave from.
-  private fun bough(shown : bool, forks : List<Fork>, to : Place, thick : float, thin : float, arch : float, share : float, sides : int, parts : int, bark : Hue, seed : int, ends : List<Fork>, low : bool) {
+  private fun bough(forks : List<Fork>, to : Place, thick : float, thin : float, arch : float, share : float, parts : int, bark : Hue, seed : int, ends : List<Fork>, low : bool) {
     var best = forks[0]
     var least = 1e30
     for (f in forks) {
@@ -684,7 +664,7 @@ class PlantShape(kind : ThingKind, colour : int, private val shape : int, detail
       places.add(p)
       each.add(mixed(r0, r0 * thin, i.toFloat() / parts))
     }
-    if (shown) { wood(places.map { own(it) }, each, sides, low ? 14 : 8, bark, bark.darker(0.06), 0.0, chance(seed + 5)) }
+    strand(places.map { own(it) }, each, low ? 14 : 8, bark, bark.darker(0.06), 0.0, chance(seed + 5))
     for (i in 1..parts) { ends.add(Fork(places[i], (places[i] - places[i - 1]).unit(), each[i])) }
   }
 
@@ -709,10 +689,11 @@ class PlantShape(kind : ThingKind, colour : int, private val shape : int, detail
   // A rainforest's tree: a trunk bare up to its crown, standing on buttresses; vines hang from its limbs, and leaves climb it.
   private fun rainforestTree() {
     grown("canopy", c1, c2)
-    if (far) { return }
+    if (least) { return }
     val bark = c2.of(partBark)
     val seed = shape * 23 + 211
     buttresses(bark, seed)
+    if (far) { return }
     val vine = Hue(bark.r * 0.62, bark.g * 0.66, bark.b * 0.55, partBark)
     for (n in 0..<5) {
       // (From under its crown to the ground, slack; every other one looping back up.)
@@ -776,22 +757,14 @@ class PlantShape(kind : ThingKind, colour : int, private val shape : int, detail
   // either side: the low ones long and drooping to a lifted tip, the top ones short and reaching up. Three of them: a
   // narrow spruce, a full fir, and an old one, uneven, bare below.
   private fun conifer() {
+    if (far) { return }
     wide = 0.22
     val seed = shape * 13 + 5
     val bark = c2.of(partBark)
     val lean = Place(chance(seed) - 0.5, 0.0, chance(seed + 1) - 0.5) * 0.08
-    if (far) { wood([up(-0.05), lean * 0.9 + up(0.9)], [0.018, 0.003], 5, 18, bark.darker(0.1), bark) } else {
-      wood([up(-0.05), nought, up(0.04), lean * 0.4 + up(0.4), lean * 0.95 + up(0.95)], [0.022, 0.0195, 0.0165, 0.0115, 0.002], 9, 18, bark.darker(0.1), bark, 0.6, chance(seed + 60))
-    }
+    strand([up(-0.05), nought, up(0.04), lean * 0.4 + up(0.4), lean * 0.95 + up(0.95)], [0.022, 0.0195, 0.0165, 0.0115, 0.002], 18, bark.darker(0.1), bark, 0.6, chance(seed + 60))
     val low = [0.07, 0.05, 0.2][shape % 3]
     val full = [0.84, 1.0, 0.94][shape % 3]
-    if (far) {
-      // (Its dark inside, where its branches are too few to hide it: a cone up its middle.)
-      val inside = c1.darker(0.42).of(partBoughs)
-      fun rim(i : int) : Place { return round(whole * i / 6) * (full * (0.26 + 0.16 * chance(seed + 300 + i % 6))) + up(low + 0.05 + 0.05 * chance(seed + 320 + i % 6)) }
-      for (i in 0..<6) { face(rim(i), rim(i + 1), lean * 0.85 + up(0.88), rim(i) + rim(i + 1), inside, inside, inside) }
-      return
-    }
     val whorls = 28
     for (w in 0..<whorls) {
       val t = (w + 0.4 * chance(seed + 80 + w)) / whorls
@@ -812,7 +785,7 @@ class PlantShape(kind : ThingKind, colour : int, private val shape : int, detail
         val half = Math.max(long * 0.4, 0.095)
         val tone = (0.86 + 0.24 * chance(k + 5)) * (0.88 + 0.16 * t)
         val wooden = bark.darker(0.25)
-        tube(from, tip, 0.0035 * (1.0 - 0.6 * t), 0.0006, 3, wooden, wooden)
+        strand([from, tip], [0.0016 * (1.0 - 0.6 * t), 0.0003], 0, wooden, wooden)
         told(from, tip - from, across(way) * half, c1 * tone, (way * 0.55 + up(0.35)).unit(), 1, Math.round(long / half * 4.0).toInt(), chance(k + 6))
       }
     }
@@ -834,7 +807,7 @@ class PlantShape(kind : ThingKind, colour : int, private val shape : int, detail
       places.add(Place(0.26 * t * t - 0.05 * Math.sin(t * Math.pi), -0.05 + 0.92 * t, 0.03 * Math.sin(t * Math.pi)))
       thick.add(0.0125 + 0.004 * (1.0 - t) + 0.013 * Math.exp(-t * 11.0) + (i == 8 ? 0.004 : 0.0))
     }
-    wood(places, thick, 9, 9, bark.darker(0.1), bark, 0.0, 0.3)
+    strand(places, thick, 9, bark.darker(0.1), bark, 0.0, 0.3)
     fronds(places[^1], Hue(bark.r * 1.05, bark.g * 0.95, bark.b * 0.75), 22, 5, 0.98, 0.2, 40.0, 0.55, 200)
   }
   // A tree fern: a dark trunk rough with old stalks, and a wide flat head of finely cut fronds.
@@ -848,7 +821,7 @@ class PlantShape(kind : ThingKind, colour : int, private val shape : int, detail
       places.add(Place(0.05 * Math.sin(t * 2.5), -0.05 + 0.8 * t, 0.03 * t))
       thick.add(0.024 + 0.02 * Math.exp(-t * 6.0) + 0.012 * eased(0.7, 1.0, t))
     }
-    wood(places, thick, 9, 15, bark.darker(0.25), bark, 0.35, 0.6)
+    strand(places, thick, 15, bark.darker(0.25), bark, 0.35, 0.6)
     fronds(places[^1], Hue(bark.r * 1.2, bark.g * 1.05, bark.b * 0.8), 17, 4, 1.0, 0.27, 34.0, 0.3, 300)
   }
   // A head of fronds (and `old` dead ones hanging), each folded down along its rib, its leaflets `count` a side; `droop`: how far
@@ -920,7 +893,7 @@ class PlantShape(kind : ThingKind, colour : int, private val shape : int, detail
     if (!far) {
       for (to in middles) {
         val foot = Place(to.x * 0.18, -0.04, to.z * 0.18)
-        wood([foot, along(foot, to, 0.5) + Place(to.x, 0.0, to.z) * 0.12, to], [0.03, 0.02, 0.008], 5, 8, bark.darker(0.2), bark)
+        strand([foot, along(foot, to, 0.5) + Place(to.x, 0.0, to.z) * 0.12, to], [0.03, 0.02, 0.008], 8, bark.darker(0.2), bark)
       }
     }
     crown(middles, sizes, seed)
@@ -1296,8 +1269,8 @@ class PlantShape(kind : ThingKind, colour : int, private val shape : int, detail
     wide = 5.25
     val bark = c1.of(partBark)
     val seed = shape * 37 + 13
-    val sides = far ? 6 : 12
-    val count = far ? 3 : 9
+    val sides = far ? 6 : 24
+    val count = far ? 3 : 17
     val bend = (chance(seed) - 0.5) * 0.16
     val rings : List<List<Place>> = []
     val hues : List<List<Hue>> = []
@@ -1403,7 +1376,7 @@ class PlantShape(kind : ThingKind, colour : int, private val shape : int, detail
     wide = 0.9
     val sides = 14
     val bark = c1.of(partBark)
-    wood([up(-0.06), up(0.05), up(0.2), Place(0.01, 0.5, 0.0), Place(0.015, 0.9, 0.0)], [0.66, 0.56, 0.475, 0.435, 0.425], sides, 22, bark.darker(0.2), bark, 0.55, 0.4)
+    strand([up(-0.06), up(0.05), up(0.2), Place(0.01, 0.5, 0.0), Place(0.015, 0.9, 0.0)], [0.66, 0.56, 0.475, 0.435, 0.425], 22, bark.darker(0.2), bark, 0.55, 0.4)
     val rings = [0.475, 0.44, 0.34, 0.26, 0.17, 0.09, 0.0]
     val tones = [0.45, 0.0, 0.14, 0.03, 0.16, 0.06, 0.3]
     fun at(k : int, i : int) : Place {
@@ -1421,7 +1394,7 @@ class PlantShape(kind : ThingKind, colour : int, private val shape : int, detail
     for (r in 0..<5) {
       val way = round(whole * (r + 0.5 * chance(r + 150)) / 5.0)
       val side = across(way) * (0.3 * chance(r + 155) - 0.15)
-      wood([way * 0.4 + up(0.16), way * 0.7 + side * 0.4 + up(0.05), way * 1.05 + side - up(0.09)], [0.15, 0.1, 0.04], 6, 8, bark.darker(0.15), bark.darker(0.2))
+      strand([way * 0.4 + up(0.16), way * 0.7 + side * 0.4 + up(0.05), way * 1.05 + side - up(0.09)], [0.15, 0.1, 0.04], 8, bark.darker(0.15), bark.darker(0.2))
     }
   }
   // A dead tree broken off: a bare trunk, a jagged top, stubs of branches.
@@ -1429,7 +1402,7 @@ class PlantShape(kind : ThingKind, colour : int, private val shape : int, detail
     wide = 0.15
     val bark = c1.of(partBark)
     val top = c2.of(partBark)
-    wood([up(-0.05), nought, Place(0.05, 0.12, 0.02), Place(-0.03, 0.45, 0.05), Place(0.02, 0.88, 0.0)], [0.05, 0.045, 0.039, 0.034, 0.029], 11, 16, bark.darker(0.12), top, 0.6, 0.3)
+    strand([up(-0.05), nought, Place(0.05, 0.12, 0.02), Place(-0.03, 0.45, 0.05), Place(0.02, 0.88, 0.0)], [0.05, 0.045, 0.039, 0.034, 0.029], 16, bark.darker(0.12), top, 0.6, 0.3)
     for (k in 0..<8) {   // (splinters about its broken top, one side torn higher)
       val a = whole * k / 8.0 + 0.4
       val base = round(a) * 0.15 + Place(0.02, 0.86, 0.0)
@@ -1450,13 +1423,9 @@ class PlantShape(kind : ThingKind, colour : int, private val shape : int, detail
     val timber = c1.of(partBark)
     val leaves = c1.of(partLeaves)
     when (s) {
-      "tree" -> grown("oak", c1, c2)
-      "bottle_tree" -> grown("bottle", c1, c2)
-      "dead_tree" -> grown("dead", c1, c2.to(c1, 0.5))
-      "willow", "cypress", "baobab", "canopy", "acacia" -> grown(s, c1, c2)
-      "conifer" -> conifer()
+      // (Wood is told for near by only. The card makes it, and leaves, as fine as they are to be seen.)
+      "tree", "bottle_tree", "dead_tree", "willow", "cypress", "baobab", "canopy", "acacia", "conifer", "snag" -> {}
       "palm", "tree_fern" -> {
-        tube(up(-0.03), Place(0.2, 0.88, 0.0), 0.05, 0.03, 3, bark, bark)
         for (f in 0..<8) {
           val way = round(whole * f / 8.0)
           val side = across(way) * 0.2
@@ -1468,12 +1437,8 @@ class PlantShape(kind : ThingKind, colour : int, private val shape : int, detail
       }
       "bush", "shrub", "bloom_bush" -> lump(up(0.45), Place(0.62, 0.36, 0.62), (c1 * 0.4).of(partBoughs), 7)
       "cushion" -> lump(up(0.3), Place(0.95, 0.6, 0.95), c1.to(c2, 0.5), 9)
-      "snag" -> tube(up(-0.03), Place(0.04, 0.95, 0.0), 0.07, 0.02, 3, timber, timber)
       "log" -> tube(Place(-1.0, 0.4, 0.0), Place(1.0, 0.4, 0.0), 0.45, 0.36, 5, timber, timber)
-      "stump" -> {
-        tube(up(-0.05), up(0.8), 0.7, 0.5, 6, timber, timber)
-        cone(up(0.8), 0.5, up(0.82), 6, bark, bark)
-      }
+      "stump" -> cone(up(0.9), 0.5, up(0.92), 6, bark, bark)
       "cactus" -> {
         tube(up(-0.03), up(0.95), 0.6, 0.5, 6, c1, c1)
         cone(up(0.95), 0.5, upward, 6, c1, c1)

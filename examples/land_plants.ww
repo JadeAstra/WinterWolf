@@ -4,6 +4,7 @@ import world.Plants.*
 import world.Batches.*
 import land_look.*
 import land_shapes.*
+import land_strands.*
 
 // How a shape gives to the wind (JadeGate's), 1 most plants; one that is not here stands still.
 private val gives : Map<string, float> = {"tree": 1.0, "willow": 1.5, "cypress": 0.8, "baobab": 0.35, "bottle_tree": 0.6, "tree_fern": 1.2, "canopy": 0.9, "conifer": 0.8,
@@ -19,19 +20,24 @@ fun plantShapes(k : ThingKind, kind : int) : Bytes {
   val simpler = isSimplified(k.shape)
   for (c in 0..<colours.size) {
     val glow = hueOf(bloomed and colours[c] != "" ? colours[c] : k.color)
-    val look = Bytes(lookBytes)
-    look.putFloat32(0, glow.r).putFloat32(4, glow.g).putFloat32(8, glow.b).putFloat32(12, glows ? k.glow * 0.45 : 0.0)
-    look.putInt32(16, ["bare", "dies", "dry"].indexOf(k.winter) + 1)
-    look.putFloat32(20, gives[k.shape] ?: 0.0)
-    look.putInt32(24, k.tier + (k.shape == "willow" ? 4 : 0) + (k.solid ? 8 : 0) + (k.shape == "log" ? 16 : 0) + (simpler ? 32 : 0))
-    look.putFloat32(28, k.shine)
     for (shape in 0..<shapesOf(k.shape, k.tier)) {
-      for (detail in 0..2) {
-        if (detail == 1 and !simpler) { continue }
-        val made = PlantShape(k, c, shape, detail)
-        val id = stoneLooks + kind * looksEach + c * 3 + shape
-        told.add(id, detail, packed(made), look)
-        if (!made.sprays.isEmpty()) { told.add(id, spraysToo, spraysOf(made), look) }
+      val near = PlantShape(k, c, shape, 2)
+      // (One that is all wood and leaves has nothing in corners.)
+      val grows = near.size == 0
+      val look = Bytes(lookBytes)
+      look.putFloat32(0, glow.r).putFloat32(4, glow.g).putFloat32(8, glow.b).putFloat32(12, glows ? k.glow * 0.45 : 0.0)
+      look.putInt32(16, ["bare", "dies", "dry"].indexOf(k.winter) + 1)
+      look.putFloat32(20, gives[k.shape] ?: 0.0)
+      look.putInt32(24, k.tier + (k.shape == "willow" ? 4 : 0) + (k.solid ? 8 : 0) + (k.shape == "log" ? 16 : 0) + (simpler ? 32 : 0) + (grows ? 64 : 0))
+      look.putFloat32(28, k.shine)
+      val id = stoneLooks + kind * looksEach + c * 3 + shape
+      if (!near.sprays.isEmpty()) { told.add(id, spraysToo, spraysOf(near), look) }
+      if (!near.strands.isEmpty()) { told.add(id, woodToo, woodOf(near), look) }
+      if (!grows) {
+        for (detail in 0..2) {
+          if (detail == 1 and !simpler) { continue }
+          told.add(id, detail, packed(detail == 2 ? near : PlantShape(k, c, shape, detail)), look)
+        }
       }
     }
   }
@@ -50,16 +56,7 @@ private fun packed(s : PlantShape) : Bytes {
   for (i in 0..<s.size) {
     val (f, t) = Pair(i * 14, i * dotBytes)
     out.putFloat32(t, n[f]).putFloat32(t + 4, n[f + 1]).putFloat32(t + 8, n[f + 2])
-    // (Its normal, folded flat on the faces of eight sides: see wayFrom().)
-    val (x, y, z) = [n[f + 3], n[f + 4], n[f + 5]]
-    val all = Math.max(Math.abs(x) + Math.abs(y) + Math.abs(z), 1e-9)
-    var (a, b) = Pair(x / all, z / all)
-    if (y < 0.0) {
-      val c = (1.0 - Math.abs(b)) * (a >= 0.0 ? 1.0 : -1.0)
-      b = (1.0 - Math.abs(a)) * (b >= 0.0 ? 1.0 : -1.0)
-      a = c
-    }
-    out.putUint32(t + 12, part(a, 32767.0) | part(b, 32767.0) << 16)
+    out.putUint32(t + 12, foldedWay(n[f + 3], n[f + 4], n[f + 5]))
     out.putUint32(t + 16, byte(n[f + 6]) | byte(n[f + 7]) << 8 | byte(n[f + 8]) << 16 | byte(n[f + 9]) << 24)
     out.putUint32(t + 20, part(n[f + 10], 128.0) | part(n[f + 11], 128.0) << 16)
     out.putUint32(t + 24, part(n[f + 12], 256.0) | part(n[f + 13], 4096.0) << 16)
@@ -150,15 +147,19 @@ val plantParts = """
 """
 
 // (After JadeGate's ground_thing.gdshader and wind.gdshaderinc: what is cut out of a shape's flat pieces, its seasons, its wind.)
-fun plantLook(common : string) : string => common + spaceNoise + lightParts + wayParts + thingLook + plantParts + """
+// `dotted`: for one going over from one shape into the next, drawn in both, each in some of its pixels. `ofWood`: for lengths of
+// wood, whose corners the card makes (land_wood.ww).
+fun plantLook(common : string, dotted : bool = false, ofWood : bool = false) : string => common + spaceNoise + lightParts + wayParts + thingLook + plantParts + """
   struct Dot { vec3 at; uint way; uint color; uint on; uint cut; uint nothing; };
   readonly buffer Thing things[];
   readonly buffer Look looks[];
+  uniform int listAt;
+  ${ofWood ? strandParts + strandCorners : """
   readonly buffer Dot dots[];
   readonly buffer uint seen[];
-  uniform int listAt;
   uniform int dotAt;
   uniform int detail;           // 2 in full, 1 simpler, 0 a few faces
+  """}
   uniform float season;
   uniform float cooling;        // 1 toward winter, 0 toward summer
   varying vec3 from;
@@ -176,9 +177,11 @@ fun plantLook(common : string) : string => common + spaceNoise + lightParts + wa
 
   vec2 halves(uint n, float ones) { return vec2(float(int(n << 16) >> 16), float(int(n) >> 16)) / ones; }
   vec4 corner() {
-    Thing s = things[seen[listAt + instance]];
+    ${ofWood ? """
+    Length its0 = lengths[listAt + instance];
+    Thing s = things[its0.thing];
+    """ : "Thing s = things[seen[listAt + instance]];"}
     Look k = looks[s.shape];
-    Dot d = dots[dotAt + vertex];
     vec3 foot = vec3(s.x.w, s.y.w, s.z.w) - scene.eye.xyz;
     float far = length(foot);
     float tall = length(s.y.xyz);
@@ -190,23 +193,31 @@ fun plantLook(common : string) : string => common + spaceNoise + lightParts + wa
     vec3 when = yearOf(s, k, tall, season);
     float snowed = when.x, chill = when.y;
     float grown = grownAt(s, k.flags & 3, far) * when.z;
+    ${ofWood ? """
+    vec3 own1, way, sway;
+    woodCorner(its0, s, foot, own1, way, sway);
+    trade = vec2(1, 0);
+    """ : """
+    Dot d = dots[dotAt + vertex];
     vec2 ends = tradedAt(k);
     float off = offOf(s, far);
     vec2 mine = detail == 2 ? vec2(0, ends.x) : detail == 1 ? ends : vec2(ends.y, 1e9);
     trade = vec2(mine.x > 0.0 ? smoothstep(mine.x * 0.93, mine.x, off) : 1.0, smoothstep(mine.y * 0.93, mine.y, off));
-    vec3 at = (s.x.xyz * d.at.x + s.y.xyz * d.at.y + s.z.xyz * d.at.z) * grown;
-    vec3 way = wayFrom(d.way);
-    upward = s.x.xyz * (way.x / dot(s.x.xyz, s.x.xyz)) + s.y.xyz * (way.y / (tall * tall)) + s.z.xyz * (way.z / dot(s.z.xyz, s.z.xyz));
-    spot = at;
-    color = unpackUnorm4x8(d.color) * vec4(s.tint.rgb, 1);
+    vec3 own1 = d.at, way = wayFrom(d.way);
+    color = unpackUnorm4x8(d.color);
     on = halves(d.on, 128.0);
     cut = halves(d.cut, 1.0) / vec2(256.0, 4096.0);
+    """}
+    color *= vec4(s.tint.rgb, 1);
+    vec3 at = (s.x.xyz * own1.x + s.y.xyz * own1.y + s.z.xyz * own1.z) * grown;
+    upward = s.x.xyz * (way.x / dot(s.x.xyz, s.x.xyz)) + s.y.xyz * (way.y / (tall * tall)) + s.z.xyz * (way.z / dot(s.z.xyz, s.z.xyz));
+    spot = at;
     its = vec4(own, mod(floor(n / 16.0), 16.0) / 15.0, tall, big);
     year = vec4(snowed, chill, float(k.winter), s.tint.w);
     glow = k.glow;
     upWay = up;
     flags = k.flags;
-    at = blown(s, k, foot, at, at, up, tall, detail > 0, detail > 0 && color.a > 0.35);
+    ${ofWood ? "at += sway;" : "at = blown(s, k, foot, at, at, up, tall, detail > 0, detail > 0 && color.a > 0.35);"}
     from = foot + at;
     // (A leaf that has fallen, or a bush's dark inside with no leaves about it.)
     float bare = k.winter == 1 || k.winter == 3 ? smoothstep(0.6 + 0.1 * own, 0.95, chill) : 0.0;
@@ -278,10 +289,10 @@ fun plantLook(common : string) : string => common + spaceNoise + lightParts + wa
   }
 
   vec4 shade() {
-    if (trade.x < 1.0 || trade.y > 0.0) {
-      float dotted = fract(52.9829189 * fract(dot(floor(pixel), vec2(0.06711056, 0.00583715))));
-      if (dotted >= trade.x || dotted < trade.y) discard;
-    }
+    ${dotted ? """
+    float dotted = fract(52.9829189 * fract(dot(floor(pixel), vec2(0.06711056, 0.00583715))));
+    if (dotted >= trade.x || dotted < trade.y) discard;
+    """ : ""}
     float own = its.x, tall = its.z, big = its.w, chill = year.y;
     vec4 c = clamp(color, 0.0, 1.0);
     vec3 albedo = pow(c.rgb, vec3(2.2));
@@ -360,8 +371,15 @@ fun plantLook(common : string) : string => common + spaceNoise + lightParts + wa
       vec3 skin = cut.x > 0.5 ? vec3(vec2(cos(turn), sin(turn)) * cut.x * 0.16, on.y) : q * 3.0;
       vec3 skinX = dFdx(skin), skinY = dFdy(skin);
       skin.z += own * 40.0;
-      albedo *= 0.8 + 0.3 * vnoise(skin * vec3(1.0, 1.0, 0.35)) + 0.2 * vnoise(skin * vec3(2.3, 2.3, 0.8) + 9.0);
-      albedo = mix(albedo, vec3(dot(albedo, vec3(0.333))) * 1.12, 0.45 * smoothstep(0.35, 0.8, vnoise(skin * vec3(0.8, 0.8, 0.5) + 31.0)));
+      // (Where a pixel holds a whole patch of it, what they come to.)
+      float rough = max(length(skinX), length(skinY));
+      if (rough < 1.0) {
+        float patchy = falls(0.5, 1.0, rough);
+        albedo *= mix(1.05, 0.8 + 0.3 * vnoise(skin * vec3(1.0, 1.0, 0.35)) + 0.2 * vnoise(skin * vec3(2.3, 2.3, 0.8) + 9.0), patchy);
+        albedo = mix(albedo, vec3(dot(albedo, vec3(0.333))) * 1.12, 0.45 * mix(0.3, smoothstep(0.35, 0.8, vnoise(skin * vec3(0.8, 0.8, 0.5) + 31.0)), patchy));
+      } else {
+        albedo = mix(albedo * 1.05, vec3(dot(albedo, vec3(0.333))) * 1.18, 0.135);
+      }
       if (cut.x > 0.5) {
         float fine = max(length(dFdx(on)), length(dFdy(on)));
         near = falls(0.3, 0.9, fine) * (1.0 - 0.85 * green);

@@ -21,9 +21,22 @@ import land_things.*
 
 val clusterSize = 64
 
+// Copies a buffer into a larger one, 16 bytes each.
+private val growWork = """
+  layout(local_size_x = 64) in;
+  readonly buffer uvec4 old[];
+  writeonly buffer uvec4 larger[];
+  void work() {
+    uint n = item.y * 65536u + item.x;
+    if (n < uint(old.length())) larger[n] = old[n];
+  }
+"""
+
 // Triangles of many pieces in the card's memory: their corners, their clusters, and which of those are in a picture.
-class Pool(val cornerSize : int, val cornersMost : int, val slotsMost : int, val pieces : Buffer3D, common : string, private val hidden : Hidden) {
-  val corners = Buffer3D(cornersMost * cornerSize)
+// There is room for `cornersFirst` corners, a multiple of four, and twice as many each time that is too few.
+class Pool(val cornerSize : int, cornersFirst : int, val slotsMost : int, val pieces : Buffer3D, common : string, private val hidden : Hidden) {
+  var corners = Buffer3D(cornersFirst * cornerSize)
+    private set
   val indices = Buffer3D(slotsMost * clusterSize * 6)
   val slots = Buffer3D(slotsMost * 32)
   private val seen = Buffer3D(slotsMost * 32)
@@ -32,7 +45,7 @@ class Pool(val cornerSize : int, val cornersMost : int, val slotsMost : int, val
   private val late = Buffer3D(slotsMost * 4)
   private val lateRuns = Buffer3D(16)
   private val choose = Compute3D(chooseSlots(common))
-  val cornerRoom = Room(cornersMost)
+  val cornerRoom = Room(cornersFirst)
   val slotRoom = Room(slotsMost)
   private var top = 0             // the clusters are all under this one
 
@@ -55,7 +68,8 @@ class Pool(val cornerSize : int, val cornersMost : int, val slotsMost : int, val
   fun put(piece : int, of : Bytes, triangles : Bytes, clusters : Bytes) : List<int> {
     val (nc, ns) = Pair(of.size / cornerSize, clusters.size / 32)
     if (ns == 0) { return [0, 0, 0, 0] }
-    val c = cornerRoom.take(nc)
+    var c = cornerRoom.take(nc)
+    while (c < 0 and grow()) { c = cornerRoom.take(nc) }
     val s = c < 0 ? -1 : slotRoom.take(ns)
     if (s < 0) {
       if (c >= 0) { cornerRoom.give(c, nc) }
@@ -67,6 +81,21 @@ class Pool(val cornerSize : int, val cornersMost : int, val slotsMost : int, val
     slots.write(s * 32, clusters)
     top = Math.max(top, s + ns)
     return [c, nc, s, ns]
+  }
+  // Whether there is room for twice the corners now: `corners` is another buffer then. Not over 2 GB.
+  private fun grow() : bool {
+    if (corners.size > 1 << 30) { return false }
+    val old = corners
+    val larger = Buffer3D(old.size * 2)
+    val copy = Compute3D(growWork)
+    copy["old"] = old
+    copy["larger"] = larger
+    copy.run(1024, (old.size / 16 + 65535) / 65536)
+    corners = larger
+    old.dispose()
+    copy.dispose()
+    cornerRoom.widen(cornerRoom.size)
+    return true
   }
   fun remove(at : view List<int>) {
     if (at[1] > 0) { cornerRoom.give(at[0], at[1]) }
@@ -147,7 +176,9 @@ private class Maker {
 
 // `at`: the place told as 0, 0 (its way from the world's middle), as high as the world is round. `detail`: a piece is drawn as finer ones
 // where the eye is nearer than so many times its side, if it is in the picture; out of it, down to `roughly` times (land_maker.ww). Under 2 it is
-// too little for the pieces to become coarser as one goes: where they meet it shows. `cores`: on how many it is made (each takes some 300 MB while it works; 0: eight, or a third of what there is).
+// too little for the pieces to become coarser as one goes: where they meet it shows. `cores`: on how many it is made (each takes some
+// 300 MB while it works; 0: eight, or a third of what there is). `cornersFirst`: for how many corners the card has room before it
+// makes more.
 class LandGround : FieldGround {
   val recipe : Recipe
   val detail : float
@@ -199,7 +230,7 @@ class LandGround : FieldGround {
   private val counted : List<Bytes>
   private var now = 0.0
 
-  fun init(tables : Tables, recipe : Recipe, way : Place, detail : float = 2.5, cores : int = 0, folder : string? = null) {
+  fun init(tables : Tables, recipe : Recipe, way : Place, detail : float = 2.5, cores : int = 0, folder : string? = null, cornersFirst : int = 2000000) {
     this.folder = folder
     this.tables = tables
     this.recipe = recipe
@@ -207,23 +238,22 @@ class LandGround : FieldGround {
     on = localAt(way, recipe.radius / 256.0)
     val plain = sharedBy("", haze)
     hidden = Hidden(plain)
-    land = Pool(cornerBytes, 6000000, 200000, pieces, plain, hidden)
+    land = Pool(cornerBytes, cornersFirst, 200000, pieces, plain, hidden)
     counted = List(mapLevels) { l ->
       val all = Bytes(land.slotsMost * 4)
       for (n in 0..<land.slotsMost) { all.putInt32(n * 4, l << 24 | n) }
       all
     }
-    sheets = Pool(waterBytes, 600000, 24000, pieces, plain, hidden)
+    sheets = Pool(waterBytes, cornersFirst / 10, 24000, pieces, plain, hidden)
     landLook = Program3D(landShade(plain, clusterSize))
     waterLook = Program3D(waterShade(plain, clusterSize), hides = false)
     things = LandThings(plain, hidden)
     stamp = Compute3D(stampWork(plain, clusterSize))
     wipe["all"] = mapHigh
     land.give(landLook)
-    landLook["corners"] = land.corners
     sheets.give(waterLook)
-    waterLook["drops"] = sheets.corners
-    for ((name, buffer) in [Pair("pieces", pieces), Pair("slots", land.slots), Pair("corners", land.corners), Pair("indices", land.indices), Pair("mapAt", mapAt), Pair("mapHigh", mapHigh), Pair("mapLook", mapLook)]) { stamp[name] = buffer }
+    for ((name, buffer) in [Pair("pieces", pieces), Pair("slots", land.slots), Pair("indices", land.indices), Pair("mapAt", mapAt), Pair("mapHigh", mapHigh), Pair("mapLook", mapLook)]) { stamp[name] = buffer }
+    giveCorners()
 
     val many = cores > 0 ? cores : Math.max(1, Math.min(8, System.processors / 3))
     planner = started(null, { m ->
@@ -242,6 +272,12 @@ class LandGround : FieldGround {
         hand()
       }
     })
+  }
+  // (The corners' buffers are others once there were too many for them.)
+  private fun giveCorners() {
+    landLook["corners"] = land.corners
+    stamp["corners"] = land.corners
+    waterLook["drops"] = sheets.corners
   }
   private fun addMaker(map : view List<int>) {
     val m = Maker()
@@ -442,6 +478,7 @@ class LandGround : FieldGround {
     p.ground = land.put(p.index, part(much[1]), part(much[2] / 32 * clusterSize * 6), part(much[2]))
     p.water = sheets.put(p.index, part(much[3]), part(much[4] / 32 * clusterSize * 6), part(much[4]))
     if (p.ground[0] < 0 or p.water[0] < 0) { throw IllegalStateException("more ground than there is room for on the card: ask for less detail") }
+    giveCorners()
     p.surface = much[0]
     pieces.write(p.index * 32, Bytes(32).putFloat32(0, p.low[0]).putFloat32(4, p.low[1]).putFloat32(8, p.low[2]).putFloat32(12, p.side)
         .putFloat32(16, shown.isEmpty() ? -100.0 : now).putInt32(20, p.ground[0]).putInt32(24, p.water[0]))

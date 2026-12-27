@@ -1,0 +1,291 @@
+// The trunks, limbs and twigs of what grows on a world's ground (land_things.ww), which the graphics card makes anew for every
+// picture, as it does the leaves (land_leaves.ww).
+//
+// All that is kept of a tree's wood is where each trunk, limb and twig goes and how thick it is there (land_strands.ww). In the
+// picture each length of it is given as many sides and bends as make it round and crooked to half a pixel, and no more: a
+// trunk one stands before has ninety-six sides, a far twig is a flat strip. Each goes over by itself, where it is not seen to: a tree
+// never changes as a whole.
+import Frostfang.*
+import land_look.*
+import land_hidden.*
+import land_plants.*
+import land_shapes.*
+import land_strands.*
+
+private val woodInChunk = 16
+
+private val chunkParts = """
+  struct Chunk { uint thing; uint first; };
+  // Lists are worked on 64 at a time, 64 of those to a row: how many rows so many need.
+  uint rowsOf(uint many) { return (many + 4095u) / 4096u; }
+"""
+// Which plants are in the picture, and of the wood of each, sixteen by sixteen, as much as may be large enough.
+private fun chooseWood(common : string) : string => common + spaceNoise + lightParts + wayParts + thingLook + plantParts + strandParts + chunkParts + """
+  layout(local_size_x = 64) in;
+  readonly buffer Thing things[];
+  readonly buffer Look looks[];
+  readonly buffer WoodHead heads[];
+  readonly buffer Piece pieces[];
+  writeonly buffer Chunk chunks[];
+  buffer uint counts[];
+  uniform int all;
+  uniform float season;
+  void work() {
+    if (item.x >= uint(all)) return;
+    Thing s = things[item.x];
+    if (s.shape < $stoneLooks) return;
+    WoodHead h = heads[s.shape];
+    if (h.many == 0) return;
+    Look k = looks[s.shape];
+    vec3 at = vec3(s.x.w, s.y.w, s.z.w) - scene.eye.xyz;
+    float far = length(at);
+    float high = length(s.y.xyz);
+    float r = high * 0.75 + max(length(s.x.xyz), length(s.z.xyz)) * 1.5;
+    vec4 p = scene.view * vec4(at + s.y.xyz * 0.5, 1);
+    if (p.w < -r) return;
+    if (abs(p.x) - p.w > r * sqrt(scene.lens.x * scene.lens.x + 1.0)) return;
+    if (abs(p.y) - p.w > r * sqrt(scene.lens.y * scene.lens.y + 1.0)) return;
+    float grown = grownAt(s, k.flags & 3, far) * yearOf(s, k, high, season).z;
+    if (grown <= 0.0) return;
+    float size = high * grown / (max(far - r, 0.05) * scene.lens.z);
+    // (They lie by the size from which on they are drawn: how many are.)
+    int low = 0, top = h.many;
+    while (low < top) {
+      int middle = (low + top) / 2;
+      if (pieces[h.pieces + middle].from < size) low = middle + 1; else top = middle;
+    }
+    if (low == 0) return;
+    uint need = uint(low + ${woodInChunk - 1}) / ${woodInChunk}u;
+    uint to = atomicAdd(counts[3], need);
+    if (to + need > uint(chunks.length())) return;
+    for (uint n = 0u; n < need; n++) chunks[to + n] = Chunk(item.x, n * ${woodInChunk}u);
+    atomicAdd(counts[1], rowsOf((to + need) * ${woodInChunk}u) - rowsOf(to * ${woodInChunk}u));
+  }
+"""
+
+// The lengths of those that are to be seen, each to the list of those with as many sides.
+private fun growWood(common : string) : string => common + spaceNoise + lightParts + wayParts + thingLook + plantParts + strandParts + chunkParts + hiddenParts + """
+  layout(local_size_x = 64) in;
+  readonly buffer Thing things[];
+  readonly buffer Look looks[];
+  readonly buffer WoodHead heads[];
+  readonly buffer Ring rings[];
+  readonly buffer Piece pieces[];
+  readonly buffer Strand strands[];
+  readonly buffer Chunk chunks[];
+  readonly buffer uint asked[];
+  writeonly buffer Length lengths[];
+  buffer uint drawn[];
+  buffer uint late[];             // those not seen in the last picture, for when there is some of this one
+  buffer uint lateCounts[];
+  uniform int again;              // 1: `late` is what is to be looked at
+  uniform int listFrom;
+  uniform int drawnFrom;
+  uniform float season;
+  // How much thicker a ring is than it was told. Of what is thinner than a pixel some goes, the rest so much thicker; each thin
+  // before it goes.
+  float thickerAt(Ring r, Strand s, float size) {
+    float there = 2.0 * r.thick * size / $thinnest;
+    if (s.turn <= 0.0 || there >= 1.0) return 1.0;
+    return clamp((there - s.turn) / (there * 0.15), 0.0, 1.0) / (there * 0.925);
+  }
+  // How many sides it needs (which of the numbers there are): less than two pixels across it is flat; else the fewest with which it is right to $askew of a pixel. It is round,
+  // and five times round it go its roots and lumps.
+  int kindAt(Ring r, float size) {
+    const float wide[6] = float[6](${sidesOf.map { 1.0 - Math.cos(Math.pi / it) }.join(", ")});
+    const float lumpy[6] = float[6](${sidesOf.map { 1.0 - Math.cos(Math.min(5.0 * Math.pi / it, Math.pi)) }.join(", ")});
+    float roots = float(r.more >> 16) / 65535.0;
+    if (r.thick * size * (1.0 + roots) < 1.0) return 0;
+    int kind = 1;
+    while (kind < 5 && r.thick * size * (wide[kind] + (roots + 0.03) * lumpy[kind]) > $askew) kind++;
+    return kind;
+  }
+  // What the wind does to a ring's middle.
+  vec3 blownRing(Ring r, Thing s, Look k, vec3 foot, vec3 across, float grown) {
+    float tall = length(s.y.xyz);
+    vec3 v = r.at * across, at = (s.x.xyz * v.x + s.y.xyz * v.y + s.z.xyz * v.z) * grown;
+    return blown(s, k, foot, at, at, s.y.xyz / tall, tall, true, false) - at;
+  }
+  void work() {
+    uint which = (group.y * 64u + group.x) * 64u + indexInGroup;
+    if (again == 1) {
+      if (which >= min(asked[3], uint(late.length()))) return;
+      which = late[which];
+    } else if (which >= min(asked[3], uint(chunks.length())) * ${woodInChunk}u) return;
+    Chunk of = chunks[which / ${woodInChunk}u];
+    Thing s = things[of.thing];
+    WoodHead h = heads[s.shape];
+    int n = int(of.first + which % ${woodInChunk}u);
+    if (n >= h.many) return;
+    Piece one = pieces[h.pieces + n];
+    Strand strand = strands[h.strands + one.strand];
+    Look k = looks[s.shape];
+    vec3 foot = vec3(s.x.w, s.y.w, s.z.w) - scene.eye.xyz;
+    float tall = length(s.y.xyz);
+    float grown = grownAt(s, k.flags & 3, length(foot)) * yearOf(s, k, tall, season).z;
+    float high = tall * grown;
+    vec3 across = vec3(1.0 / strand.wide, 1.0, 1.0 / strand.wide);
+    // (One size for all of a strand, so that its lengths meet.)
+    vec3 v = strand.ball.xyz * across;
+    vec3 at = (s.x.xyz * v.x + s.y.xyz * v.y + s.z.xyz * v.z) * grown;
+    float size = high / (max(length(foot + at) - strand.ball.w * high, 0.05) * scene.lens.z);
+    if (size <= one.from || size > one.to) return;
+    Ring a = rings[h.rings + one.a], b = rings[h.rings + one.b];
+    v = (a.at + b.at) * 0.5 * across;
+    at = (s.x.xyz * v.x + s.y.xyz * v.y + s.z.xyz * v.z) * grown;
+    float roots = max(float(a.more >> 16), float(b.more >> 16)) / 65535.0;
+    float thick = max(a.thick, b.thick);
+    float r = (length(b.at - a.at) * 0.5 + thick * (1.0 + roots)) * high * 1.1 + 0.4 * scene.lens.z * length(foot);
+    at = foot + blown(s, k, foot, at, at, s.y.xyz / tall, tall, true, false);
+    vec4 p = scene.view * vec4(at, 1);
+    if (p.w < -r) return;
+    if (abs(p.x) - p.w > r * sqrt(scene.lens.x * scene.lens.x + 1.0)) return;
+    if (abs(p.y) - p.w > r * sqrt(scene.lens.y * scene.lens.y + 1.0)) return;
+    if (hiddenBall(at, r)) {
+      if (again == 0) {
+        uint to = atomicAdd(lateCounts[3], 1u);
+        if (to < uint(late.length())) { late[to] = which; if (to % 4096u == 0u) atomicAdd(lateCounts[1], 1u); }
+      }
+      return;
+    }
+    // (Each ring by itself, and by the size of the whole strand: the lengths that meet there have it alike, and leave no gap.)
+    vec2 thicker = vec2(thickerAt(a, strand, size), thickerAt(b, strand, size));
+    if (max(thicker.x, thicker.y) <= 0.0) return;
+    int one1 = kindAt(a, size * thicker.x), other = kindAt(b, size * thicker.y);
+    int kind = max(one1, other);
+    uint to = atomicAdd(drawn[drawnFrom + kind * 4 + 1], 1u);
+    const int most[6] = int[6](${woodRooms.join(", ")});
+    int from = listFrom;
+    for (int i = 0; i < kind; i++) from += most[i];
+    if (to >= uint(most[kind])) {
+      // (No room: it is not there, and not counted, so that no more are drawn than were told.)
+      atomicAdd(drawn[drawnFrom + kind * 4 + 1], 0xffffffffu);
+      return;
+    }
+    lengths[from + int(to)] = Length(of.thing, uint(h.pieces + n), uint(s.shape) | uint(one1) << 16 | uint(other) << 24, packHalf2x16(thicker), vec4(blownRing(a, s, k, foot, across, grown), 0), vec4(blownRing(b, s, k, foot, across, grown), 0));
+  }
+"""
+// How many lengths of each number of sides there may be in a picture.
+val woodRooms = [400000, 60000, 40000, 20000, 10000, 6000]
+private val roomInAll = woodRooms.sum()
+
+class LandWood(common : string, private val hidden : Hidden) {
+  private val chunks = Buffer3D(8 * 300000)
+  private val lengths = Buffer3D(roomInAll * 2 * lengthBytes)
+  private val late = Buffer3D(4 * 2000000)
+  private val chunkCounts = Buffer3D(16)
+  private val lateCounts = Buffer3D(16)
+  private val drawn = Buffer3D(sidesOf.size * 2 * 16)
+  private val heads = Buffer3D(looksMost * 16)
+  private var rings = Buffer3D(ringBytes)
+  private var pieces = Buffer3D(pieceBytes)
+  private var strands = Buffer3D(strandBytes)
+  private val choose = Compute3D(chooseWood(common))
+  private val grow = Compute3D(growWood(common))
+  private val look = Program3D(plantLook(common, ofWood = true))
+  private val told : Map<int, Bytes> = {:}
+  private var changed = false
+
+  fun give(things : Buffer3D, looks : Buffer3D) {
+    for (p in [choose, grow, look] as List<CardProgram>) {
+      p["things"] = things
+      p["looks"] = looks
+      p["heads"] = heads
+    }
+    choose["chunks"] = chunks
+    choose["counts"] = chunkCounts
+    grow["chunks"] = chunks
+    grow["lengths"] = lengths
+    grow["drawn"] = drawn
+    grow["late"] = late
+    look["lengths"] = lengths
+  }
+  fun set(scene : Buffer3D) { for (p in [choose, grow, look] as List<CardProgram>) { p["scene"] = scene } }
+  // The wood of one shape.
+  fun came(shape : int, of : Bytes) {
+    told[shape] = of
+    changed = true
+  }
+  private fun arrange() {
+    changed = false
+    fun many(b : Bytes, i : int) : int => b.int32(i * 4)
+    for (b in [rings, pieces, strands]) { b.dispose() }
+    rings = Buffer3D(told.values.sumOf { many(it, 0) } * ringBytes)
+    pieces = Buffer3D(told.values.sumOf { many(it, 1) } * pieceBytes)
+    strands = Buffer3D(told.values.sumOf { many(it, 2) } * strandBytes)
+    val of = Bytes(looksMost * 16)
+    val at = [0, 0, 0]
+    for ((shape, b) in told) {
+      var from = woodHeadBytes
+      for ((i, to) in [rings, pieces, strands].withIndex()) {
+        val each = [ringBytes, pieceBytes, strandBytes][i]
+        to.write(at[i] * each, b[from..<from + many(b, i) * each])
+        from += many(b, i) * each
+        of.putInt32(shape * 16 + i * 4, at[i])
+        at[i] += many(b, i)
+      }
+      of.putInt32(shape * 16 + 12, many(b, 1))
+    }
+    heads.write(0, of)
+    choose["pieces"] = pieces
+    for (p in [grow, look] as List<CardProgram>) {
+      p["rings"] = rings
+      p["pieces"] = pieces
+      p["strands"] = strands
+    }
+  }
+  // Finds what of the wood of the first `top` things was to be seen in the last picture.
+  fun find(top : int, season : float, isSpring : bool) {
+    if (changed) { arrange() }
+    if (told.isEmpty()) { return }
+    val none = Bytes(16).putInt32(0, 64).putInt32(8, 1)
+    for (b in [chunkCounts, lateCounts]) { b.write(0, none) }
+    val args = Bytes(sidesOf.size * 2 * 16)
+    for (n in 0..<sidesOf.size * 2) { args.putInt32(n * 16, sidesOf[n % sidesOf.size] * 6) }
+    drawn.write(0, args)
+    choose["all"] = top
+    for (p in [choose, grow, look] as List<CardProgram>) { p["season"] = season }
+    look["cooling"] = isSpring ? 0.0 : 1.0
+    hidden.before(grow)
+    grow["again"] = 0
+    grow["listFrom"] = 0
+    grow["drawnFrom"] = 0
+    grow["asked"] = chunkCounts
+    grow["lateCounts"] = lateCounts
+    GraphicsCard3D.timed("wood found") {
+      choose.run((top + 63) / 64)
+      grow.runFrom(chunkCounts)
+    }
+  }
+  private fun drawList(frame : Frame3D, turn : int) {
+    var from = turn * roomInAll
+    val begins = woodRooms.map { from += it; from - it }
+    // (The nearest first: what they hide is not coloured.)
+    for (n in sidesOf.size - 1 downTo 0) {
+      look["listAt"] = begins[n]
+      look["sides"] = sidesOf[n]
+      frame.trianglesFrom(look, drawn, (turn * sidesOf.size + n) * 16)
+    }
+  }
+  fun draw(frame : Frame3D) { if (!told.isEmpty()) { GraphicsCard3D.timed("wood") { drawList(frame, 0) } } }
+  // What was hidden before, and may not be now.
+  fun drawAgain(frame : Frame3D) {
+    if (told.isEmpty()) { return }
+    GraphicsCard3D.timed("wood again") {
+      hidden.here(grow)
+      grow["again"] = 1
+      grow["listFrom"] = roomInAll
+      grow["drawnFrom"] = sidesOf.size * 4
+      grow["asked"] = lateCounts
+      grow["lateCounts"] = chunkCounts      // (none are told a second time)
+      grow.runFrom(lateCounts)
+      drawList(frame, 1)
+    }
+  }
+  // How many of each the last picture had: chunks, lengths looked at again; and lengths drawn by their sides, first and again.
+  // Waits for the card.
+  fun found() : List<int> {
+    val c = drawn.read()
+    return [chunkCounts, lateCounts].map { it.read().uint32(12) } + List(sidesOf.size * 2) { c.uint32(it * 16 + 4) }
+  }
+}

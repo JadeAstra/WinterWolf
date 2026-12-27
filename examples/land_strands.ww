@@ -1,0 +1,192 @@
+// The wood of what grows on a world's ground as the graphics card has it: lengths between rings, of which it makes the sides
+// itself (land_wood.ww), as many as are to be seen.
+import world.Plants.*
+import world.Drawn.{Place}
+
+val ringBytes = 32
+val pieceBytes = 32
+val strandBytes = 48
+val lengthBytes = 48
+val woodHeadBytes = 32
+// How many sides a ring may have: one is flat, turned to the eye; then each twice the one before, so that a length between two
+// that differ can take the larger, some of its corners lying together at the other.
+val sidesOf = [1, 6, 12, 24, 48, 96]
+val askew = 0.4                    // how many pixels what is left out may lie beside what is drawn
+val thinnest = 0.8         // how many pixels wood is wide at least
+
+// A way, folded flat on the faces of eight sides: see wayFrom().
+fun foldedWay(x : float, y : float, z : float) : int {
+  fun part(v : float) : int => Math.round(v.coerceIn(-1.0, 1.0) * 32767.0).toInt() & 0xffff
+  val all = Math.max(Math.abs(x) + Math.abs(y) + Math.abs(z), 1e-9)
+  var (a, b) = Pair(x / all, z / all)
+  if (y < 0.0) {
+    val c = (1.0 - Math.abs(b)) * (a >= 0.0 ? 1.0 : -1.0)
+    b = (1.0 - Math.abs(a)) * (b >= 0.0 ? 1.0 : -1.0)
+    a = c
+  }
+  return part(a) | part(b) << 16
+}
+// A shape's wood: how many rings, lengths and strands it has; and those, one after another.
+//
+// A strand is told several times over: through all its rings, through every other one, every fourth, down to one length from end
+// to end. Each is right between two sizes in the picture (told as how many pixels its plant would be high): finer where leaving
+// out more would be seen, coarser where it is not. Twigs that come to less than a pixel across go by turns, those left as much
+// thicker, so that all of them together hide as much as before; and the largest come first, so that far off only the first few
+// are looked at.
+fun woodOf(s : PlantShape) : Bytes {
+  val rings = Bytes(s.strands.sumOf { it.places.size } * ringBytes)
+  val strands = Bytes(s.strands.size * strandBytes)
+  val pieces : List<List<float>> = []        // the least and the most size it is for, its two rings, its strand
+  var first = 0
+  val thickest = s.strands.maxOf { it.thick.max() }
+  for ((n, one) in s.strands.withIndex()) {
+    val last = one.places.size - 1
+    var length = 0.0
+    var side = Place(0.0, 0.0, 0.0)
+    for (i in 0..last) {
+      val at = one.places[i]
+      val axis = (one.places[Math.min(i + 1, last)] - one.places[Math.max(i - 1, 0)]).unit()
+      // (Turned as little as can be from the ring before, so that it is not twisted.)
+      if (i == 0) { side = axis.cross(Math.abs(axis.z) < 0.9 ? Place(0.0, 0.0, -1.0) : Place(1.0, 0.0, 0.0)) }
+      side = (side - axis * side.dot(axis)).unit()
+      if (i > 0 and one.furrows > 0) {
+        val plate = Math.pi * (one.thick[i] + one.thick[i - 1]) / one.furrows * 4.5
+        length += (at - one.places[i - 1]).far() / Math.max(plate, 0.0001)
+      }
+      val t = (first + i) * ringBytes
+      rings.putFloat32(t, at.x).putFloat32(t + 4, at.y).putFloat32(t + 8, at.z).putFloat32(t + 12, one.thick[i])
+      rings.putUint32(t + 16, foldedWay(side.x, side.y, side.z)).putUint32(t + 20, foldedWay(axis.x, axis.y, axis.z))
+      rings.putFloat32(t + 24, length)
+      rings.putUint32(t + 28, Math.round(i.toFloat() / last * 65535.0).toInt() | Math.round(one.flares[i].coerceIn(0.0, 1.0) * 65535.0).toInt() << 16)
+    }
+    val middle = (one.places[0] + one.places[last]) * 0.5
+    val about = one.places.maxOf { (it - middle).far() } + one.thick.max()
+    // (A plant's thickest wood never goes; the rest each at a turn of its own.)
+    val turn = one.thick.max() > thickest * 0.6 ? 0.0 : 0.04 + 0.96 * chanceOf(n)
+    val t = n * strandBytes
+    strands.putFloat32(t, middle.x).putFloat32(t + 4, middle.y).putFloat32(t + 8, middle.z).putFloat32(t + 12, about)
+    strands.putUint32(t + 16, inOne(one.foot)).putUint32(t + 20, inOne(one.top))
+    strands.putFloat32(t + 24, one.furrows.toFloat()).putFloat32(t + 28, one.its).putFloat32(t + 32, s.wide).putFloat32(t + 36, turn)
+    var step = 1
+    var most = 1e30
+    while (true) {
+      // (Up to what size the next coarser one will do.)
+      val from = step >= last ? 0.0 : askew / Math.max(besides(one, step * 2), 1e-9)
+      if (from < most) {
+        for (i in 0..<last step step) {
+          val to = Math.min(i + step, last)
+          val gone = turn * thinnest / Math.max(2.0 * Math.max(one.thick[i], one.thick[to]), 1e-6)
+          if (Math.max(from, gone) < most) { pieces.add([Math.max(from, gone), most, (first + i).toFloat(), (first + to).toFloat(), n.toFloat()]) }
+        }
+      }
+      if (step >= last) { break }
+      most = Math.min(most, from)
+      step *= 2
+    }
+    first += last + 1
+  }
+  pieces.sortBy { it[0] }
+  val told = Bytes(pieces.size * pieceBytes)
+  for ((n, p) in pieces.withIndex()) {
+    val t = n * pieceBytes
+    told.putFloat32(t, p[0]).putFloat32(t + 4, p[1])
+    for (i in 0..<3) { told.putInt32(t + 8 + i * 4, p[2 + i].toInt()) }
+  }
+  return joinedWood([Bytes(woodHeadBytes).putInt32(0, first).putInt32(4, pieces.size).putInt32(8, s.strands.size), rings, told, strands])
+}
+private fun joinedWood(all : List<Bytes>) : Bytes {
+  // (A whole number of corners long, as all shapes are told.)
+  val out = Bytes((all.sumOf { it.size } + 31) / 32 * 32)
+  var at = 0
+  for (b in all) {
+    b.copyInto(out, at, 0, b.size)
+    at += b.size
+  }
+  return out
+}
+private fun chanceOf(n : int) : float {
+  val h = (n + 1) * 0.6180339887498949
+  return h - Math.floor(h)
+}
+private fun inOne(c : Hue) : int {
+  fun byte(v : float) : int => Math.round(v.coerceIn(0.0, 1.0) * 255.0).toInt()
+  return byte(c.r) | byte(c.g) << 8 | byte(c.b) << 16 | byte(c.part) << 24
+}
+// How far the farthest of a strand's rings lies beside it as it is through every `step`th of them.
+private fun besides(s : Strand, step : int) : float {
+  val last = s.places.size - 1
+  var most = 0.0
+  for (a in 0..<last step step) {
+    val b = Math.min(a + step, last)
+    val way = s.places[b] - s.places[a]
+    val long = Math.max(way.dot(way), 1e-12)
+    for (i in a + 1..<b) {
+      val t = ((s.places[i] - s.places[a]).dot(way) / long).coerceIn(0.0, 1.0)
+      val thick = s.thick[a] * (1.0 + s.flares[a]) * (1.0 - t) + s.thick[b] * (1.0 + s.flares[b]) * t
+      most = Math.max(most, (s.places[i] - s.places[a] - way * t).far() + Math.abs(s.thick[i] * (1.0 + s.flares[i]) - thick))
+    }
+  }
+  return most
+}
+
+val strandParts = """
+  // A ring: its middle, how thick; one way across it and the way along; how far along its bark; how far up its strand, and how
+  // much it spreads into roots.
+  struct Ring { vec3 at; float thick; uint side; uint axis; float along; uint more; };
+  struct Piece { float from; float to; int a; int b; int strand; int x; int y; int z; };
+  // A strand: a ball about it; its colours at its foot and top, its bark's furrows, its own number, how wide its plant is and
+  // when it goes.
+  struct Strand { vec4 ball; uint foot; uint top; float furrows; float its; float wide; float turn; float x; float y; };
+  struct WoodHead { int rings; int pieces; int strands; int many; };
+  // One in the picture.
+  // (Its shape, and which number of sides its two rings have; how much thicker those are than told, and what the
+  // wind does to each.)
+  struct Length { uint thing; uint piece; uint shape; uint thicker; vec4 sway; vec4 swayFar; };
+"""
+// The corners of a length: `sides` round it, two triangles each.
+val strandCorners = """
+  readonly buffer WoodHead heads[];
+  readonly buffer Ring rings[];
+  readonly buffer Piece pieces[];
+  readonly buffer Strand strands[];
+  readonly buffer Length lengths[];
+  uniform int sides;
+  // Where it is on its plant, the way out of it, and what the wind does to it; its colour and place on its bark.
+  void woodCorner(Length one, Thing of, vec3 foot, out vec3 at, out vec3 way, out vec3 sway) {
+    WoodHead h = heads[one.shape & 65535u];
+    Piece p = pieces[one.piece];
+    Strand s = strands[h.strands + p.strand];
+    int c = vertex % 6;
+    bool far = c == 2 || c == 4 || c == 5;
+    Ring r = rings[h.rings + (far ? p.b : p.a)];
+    uint kind = far ? one.shape >> 24 : (one.shape >> 16) & 255u;
+    int own = kind == 0u ? 1 : ${sidesOf[1]} << (kind - 1u);
+    int round = (vertex / 6 + (c == 1 || c == 2 || c == 4 ? 1 : 0)) * own / sides;
+    float share = float(round) / float(own);
+    float a = float(round % own) / float(own) * 6.2831853;
+    vec2 thicker = unpackHalf2x16(one.thicker);
+    sway = far ? one.swayFar.xyz : one.sway.xyz;
+    vec3 axis = wayFrom(r.axis), side = wayFrom(r.side);
+    vec3 outward = side * cos(a) + cross(axis, side) * sin(a);
+    vec3 lit = outward;
+    if (kind == 0u) {
+      // (To its two sides as seen from the eye, and lit as if it were round.)
+      vec3 v = vec3(r.at.x / s.wide, r.at.y, r.at.z / s.wide);
+      vec3 seen = foot + of.x.xyz * v.x + of.y.xyz * v.y + of.z.xyz * v.z;
+      seen = vec3(dot(seen, of.x.xyz) / length(of.x.xyz), dot(seen, of.y.xyz) / length(of.y.xyz), dot(seen, of.z.xyz) / length(of.z.xyz));
+      vec3 edge = cross(axis, normalize(seen));
+      outward = normalize(edge + side * 1e-4) * (round == 0 ? -1.0 : 1.0);
+      lit = normalize(outward * 0.7 - normalize(seen));
+      share *= 0.5;
+      a = 0.0;
+    }
+    float root = 0.5 + 0.5 * cos(a * 5.0 + 1.3 * sin(a + s.its * 6.0) + s.its * 9.0);
+    float lump = 1.0 + 0.035 * sin(a * 2.0 + r.along * 0.9 + s.its * 50.0) + 0.025 * sin(a * 5.0 - r.along * 1.3 + s.its * 90.0);
+    vec3 v = r.at + outward * (r.thick * (far ? thicker.y : thicker.x) * (lump + float(r.more >> 16) / 65535.0 * root * root));
+    at = vec3(v.x / s.wide, v.y, v.z / s.wide);
+    way = normalize(vec3(lit.x * s.wide, lit.y, lit.z * s.wide));
+    color = mix(unpackUnorm4x8(s.foot), unpackUnorm4x8(s.top), float(r.more & 65535u) / 65535.0);
+    on = vec2(share * s.furrows, r.along);
+    cut = vec2(s.furrows, s.its);
+  }
+"""

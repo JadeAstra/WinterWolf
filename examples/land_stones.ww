@@ -7,24 +7,47 @@ import land_shapes.*
 
 val stoneNames = ["rock", "block", "slab", "cobble"]
 
-// Every shape there is a kind of stone for, three times: far off, farther than near by, and near.
+// Every shape there is a kind of stone for, as fine as is needed from anywhere: the same stone with its faces divided not at
+// all, once, twice and so on. And how far each lies beside what it would be, at most, so that the card takes the coarsest that
+// is not seen to be one.
 fun stoneShapes(of : Things) : Bytes {
   val told = Shapes()
   for (id in 0..<stoneLooks) {
     val (name, tier, which) = [stoneNames[id / 16], id / 4 % 4, id % 4]
     if (which as int >= shapesOf(name as string, tier as int) or !of.g.tables.things.any { it.shape == name and it.tier == tier }) { continue }
-    for (detail in 0..2) {
-      val s = stoneShape(name as string, tier as int, which as int, detail)
+    val finest = tier as int >= 2 ? stoneLevels - 1 : stoneLevels - 2
+    val look = Bytes(lookBytes)
+    var off = 0.0
+    for (level in finest downTo 0) {
+      look.putFloat32(level * 4, off)
+      if (level > 0) { off += besides(stoneShape(name as string, tier as int, which as int, level)) }
+    }
+    for (level in 0..finest) {
+      val s = stoneShape(name as string, tier as int, which as int, level)
       val out = Bytes(s.faces.size * dotBytes)
       for ((n, i) in s.faces.withIndex()) {
         val (p, u) = Pair(s.points[i], s.normals[i])
         out.putFloat32(n * 32, p.x).putFloat32(n * 32 + 4, p.y).putFloat32(n * 32 + 8, p.z).putFloat32(n * 32 + 12, s.edges[i])
         out.putFloat32(n * 32 + 16, u.x).putFloat32(n * 32 + 20, u.y).putFloat32(n * 32 + 24, u.z).putFloat32(n * 32 + 28, s.broken)
       }
-      told.add(id, detail, out, Bytes(lookBytes))
+      told.add(id, level, out, look)
     }
   }
   return told.all(-1)
+}
+
+// How far a stone's surface lies off the one whose faces were divided once less to make it: the farthest corner in the middle
+// of one of that one's edges. (Four faces for each it had, their corners always in the same turn: Stones.ww's icosphere.)
+private fun besides(s : StoneShape) : float {
+  var most = 0.0
+  for (f in 0..<s.faces.size step 12) {
+    val (a, ab, ca, b, bc) = [s.faces[f], s.faces[f + 1], s.faces[f + 2], s.faces[f + 3], s.faces[f + 4]]
+    val c = s.faces[f + 6]
+    for (e in [[ab, a, b], [bc, b, c], [ca, c, a]]) {
+      most = Math.max(most, Math.abs((s.points[e[0]] - (s.points[e[1]] + s.points[e[2]]) * 0.5).dot(s.normals[e[0]])))
+    }
+  }
+  return most
 }
 
 // (After JadeGate's ground_thing.gdshader, shortened.)
