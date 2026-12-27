@@ -956,6 +956,7 @@ std::vector<std::pair<Value, Value>> stepSlotKinds() {
             {Value::object(&o.ints32), Value::integer(1)},
             {Value::object(&o.overRange), Value::integer(4)},
             {Value::object(reinterpret_cast<Obj*>(fakeObject)), Value::integer(3)},
+            {Value::ref(reinterpret_cast<Obj*>(fakeObject), 0, 0, 0), Value::integer(6)},  // (a value inside an object, 0.10.00037: insideFake)
             {smallValue(0x8877665544332211ull), Value::number(4.0)}};
 }
 void lookedAt(RegionContext& c) {
@@ -989,6 +990,11 @@ uint64_t zeroKeys = 0;
 void* noBox(void*, const void*) noexcept { return nullptr; }
 bool noFit(void*, const void*, const void*) noexcept { return false; }
 bool noAdd(void*, void*, const void*) noexcept { return false; }
+// The bytes of a value inside the object of a class made for the check, whatever class is asked for.
+const uint8_t* insideFake(void*, const void* value, const void*) noexcept {
+    const Value& v = *static_cast<const Value*>(value);
+    return v.isRef() && v.as.obj == reinterpret_cast<const Obj*>(fakeObject) ? fakeObject + 48 : nullptr;
+}
 bool noRoom(void*, const void*) noexcept { return false; }
 int noKey(const void*, const void*, void*) noexcept { return -1; }
 int noSet(void*, const void*, const void*, const void*) noexcept { return -1; }
@@ -1033,6 +1039,7 @@ StepOutcome runStep(void* code, const std::vector<Value>& frame, uint64_t* words
         r.makeObject = &noBox;
         r.fitsField = &noFit;
         r.addToList = &noAdd;
+        r.valueInside = &insideFake;
         return r;
     }();
     c.shared = &shared;

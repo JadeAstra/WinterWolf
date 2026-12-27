@@ -195,7 +195,8 @@ bool wideField(Encoder& e, const Step& st, const EmitPlace& p, WideKind kind) {
     e.aluMemImm(Enc::Cmp, slotAt(st.slot), Lay::kKindRef);
     e.jump(NE, local(called));
     e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypePlaces);
-    e.jump(E, local(known));
+    e.jump(NE, local(called));  // (written so: slowPart starts with the jump on, which a field of an object went, its value never read, 0.10.00002 to 36)
+    e.jump(local(known));
     slowPart(e, called, st, p);
     return true;
 }
