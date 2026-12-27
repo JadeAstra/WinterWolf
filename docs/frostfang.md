@@ -278,8 +278,9 @@ bushes are solid, none cut out of flat pieces: the card grows them for each pict
 sprays a crown, fewer and larger ones the farther off, so that a crown stays as thick (`land_leaves.ww`). What
 has something before it is left out, ground, trees and leaves alike: a picture is drawn in two turns, what
 was to be seen in the last one, and then what the first turn leaves open (`land_hidden.ww`). What is in the
-picture is made first and finest, what is behind one coarser. The first start takes some minutes to make
-it all (and some 5 GB of memory); it is kept for the next, with the world's map of rain and rivers and how
+picture is made first and finest, what is behind one only roughly until one turns
+to it. The first start takes a minute or more to make it all, on up to eight cores (a third of what there is),
+and some 4 GB of memory with eight; it is kept for the next, with the world's map of rain and rivers and how
 high the ground is, so that there is land after half a second then. `bench/land.ww` times it, in a wood as well.
 
 Vulkan and OpenGL share the picture on the card and wait for one another there, so that nothing is
