@@ -38,10 +38,12 @@ val hillsSource = """
     return mix(green, vec3(0.30, 0.265, 0.085), smoothstep(0.45, 0.85, dry) * 0.75);
   }
   float coverAt(vec2 p) { return 1.0; }
+  void fieldAt(vec2 p, out float high, out float tall, out float cover) { high = ground(p); tall = tallAt(p); cover = coverAt(p); }
 """
 
 // What every program here shares: the scene, chance, light and haze, and the ground it is given: ground() is how high it
-// is, tallAt() how tall its grass, as a share of its most, tintAt() its colour, coverAt() how much of it there is. Places
+// is, tallAt() how tall its grass, as a share of its most, tintAt() its colour, coverAt() how much of it there is; and
+// fieldAt() all of these but its colour at once. Places
 // are told from the eye, but for the ground's own, which are the world's. In `haze` metres most of a colour is lost in it.
 fun sharedBy(ground : string, haze : int = 7500) : string {
   return """
@@ -239,16 +241,17 @@ fun growWork(grass : string) : string => grass + """
     grown *= 1.0 - smoothstep(0.75, 1.0, far / scene.thin.z);
 
     vec2 world = scene.eye.xz + from;
-    if (part(mixed(own + 8u)) >= coverAt(world)) return;
+    float high, most, cover;
+    fieldAt(world, high, most, cover);
+    if (part(mixed(own + 8u)) >= cover) return;
     float chance = part(mixed(own + 2u)), other = part(mixed(own + 3u));
     // Tufts: those that stand together are of a height and lean one way.
     vec2 tuft = world / 0.34;
     float stands = smoothed(tuft, 14u);
-    vec2 leans = vec2(smoothed(world / 0.55, 15u), smoothed(world / 0.55, 16u)) - 0.5;
-    float tall = scene.thin.w * tallAt(world) * (0.42 + 0.42 * chance + 0.42 * stands);
+    float tall = scene.thin.w * most * (0.42 + 0.42 * chance + 0.42 * stands);
     bool seeds = part(mixed(own + 6u)) < 0.025 && chance > 0.4;
     if (seeds) tall *= 1.3;
-    vec3 root = vec3(from.x, ground(world) - scene.eye.y, from.y);
+    vec3 root = vec3(from.x, high - scene.eye.y, from.y);
 
     vec4 foot = scene.view * vec4(root, 1);
     vec4 tip = scene.view * vec4(root + vec3(0, tall, 0), 1);
@@ -260,6 +263,7 @@ fun growWork(grass : string) : string => grass + """
     if (tip.y + tip.w < -r * scene.lens.y && foot.y + foot.w < -r * scene.lens.y) return;
     }
 
+    vec2 leans = vec2(smoothed(world / 0.55, 15u), smoothed(world / 0.55, 16u)) - 0.5;
     // As wide as makes up for those given up, and never much thinner than a pixel.
     float wide = scene.size.z * (0.65 + 0.7 * other) * (seeds ? 0.6 : 1.0) * max(1.0, far / scene.thin.x) * grown;
     float gust = gustAt(world);
@@ -510,6 +514,9 @@ abstract class FieldGround {
   // Before a picture is drawn; the ground, first of all; and what is over it, last.
   fun ready(eye : Camera3D, scene : Buffer3D, v : View3D, time : float) { }
   abstract fun draw(frame : Frame3D)
+  // How near each pixel is once it is drawn (Frame3D.depth), where it was looked at already; null: it was not.
+  val depths : Buffer3D?
+    get() => null
   fun after(frame : Frame3D) { }
 }
 class Hills : FieldGround {
@@ -603,11 +610,6 @@ class Meadow {
   }
   fun draw(v : View3D, time : float) {
     val (w, h) = Pair(v.deviceWidth, v.deviceHeight)
-    if (depths == null or depths!!.size != w * h * 4) {
-      depths?.dispose()
-      depths = Buffer3D(w * h * 4)
-      grow["depths"] = depths!!
-    }
     val high = 1.0 / Math.tan(camera.fieldOfView / 2)
     val pixel = 2.0 / high / h
     val (cx, cz) = Pair(Math.floor(camera.x / cellSide), Math.floor(camera.z / cellSide))
@@ -645,7 +647,7 @@ class Meadow {
     drawn.write(0, Bytes(72).putInt32(4, 1).putInt32(28, 1).putInt32(52, 1))
     v.draw(Color.black) { frame ->
       GraphicsCard3D.timed("ground") { ground.draw(frame) }
-      GraphicsCard3D.timed("depth") { frame.depth(depths!!) }
+      GraphicsCard3D.timed("depth") { grow["depths"] = ground.depths ?: looked(frame, w * h * 4) }
       GraphicsCard3D.timed("patches") { choose.run((9 * 160 * 160 + 63) / 64) }
       GraphicsCard3D.timed("blades") { grow.runFrom(counts) }
       GraphicsCard3D.timed("close") { frame.trianglesFrom(closeLook, drawn) }
@@ -654,6 +656,14 @@ class Meadow {
       GraphicsCard3D.timed("sky") { frame.triangles(sky, 3) }
       ground.after(frame)
     }
+  }
+  private fun looked(frame : Frame3D, size : int) : Buffer3D {
+    if (depths == null or depths!!.size != size) {
+      depths?.dispose()
+      depths = Buffer3D(size)
+    }
+    frame.depth(depths!!)
+    return depths!!
   }
   // How many blades the last picture has: near, farther and far off. Waits for the card.
   fun grown() : List<int> {
