@@ -12,6 +12,7 @@ import world.Drawn.*
 import world.Chunk.*
 import world.ChunksAbout.*
 import world.Mesher.*
+import world.PointsTold.*
 import world.Packed.*
 import land_stones.*
 import land_plants.*
@@ -48,6 +49,8 @@ class Maker(private val tables : Tables, val recipe : Recipe, val on : Local, ma
     return laid!!
   }
   private var mesher : Mesher? = null
+  // What the makers tell each other of the ground's points.
+  val points = PointsTold()
   private var ranges : HeightRanges? = null
   private var askedKept = 0       // how many places had been asked for those heights that are kept
 
@@ -118,7 +121,9 @@ class Maker(private val tables : Tables, val recipe : Recipe, val on : Local, ma
   fun piece(asked : Bytes, clusters : int, folder : string?) : Bytes => kept(asked, folder) { made(asked, clusters) }
   private fun made(asked : Bytes, clusters : int) : Bytes {
     if (mesher == null) {
-      mesher = Mesher(GroundPaints(of()))
+      val paints = GroundPaints(of())
+      paints.others = points
+      mesher = Mesher(paints)
       mesher!!.grassTo = 6
     }
     val c = Chunk(asked.int32(0), asked.int32(4), asked.int32(8), asked.int32(12))
@@ -167,6 +172,14 @@ Worker.parent!!.onMessage = { said ->
   } else if (what == "things") {
     Worker.parent!!.post(maker!!.things(m["tile"] as Bytes, m["folder"] as string?), handOver = true)
   } else {
-    Worker.parent!!.post(maker!!.piece(m["piece"] as Bytes, m["clusters"] as int, m["folder"] as string?), handOver = true)
+    // (What the others found out since this one was last asked for a piece; and then what this one did, before the piece itself.)
+    for (list in m["heard"] as List<any?>) { maker!!.points.hear(list as List<int>) }
+    val made = maker!!.piece(m["piece"] as Bytes, m["clusters"] as int, m["folder"] as string?)
+    val told = maker!!.points.handOver()
+    if (told != null) {
+      maker!!.points.hear(told!!)   // (its own too: it keeps no more than those it asked for last)
+      Worker.parent!!.post(told!!)
+    }
+    Worker.parent!!.post(made, handOver = true)
   }
 }

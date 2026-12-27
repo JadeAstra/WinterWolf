@@ -1,0 +1,145 @@
+// What several makers of one world's ground tell each other: the points of its grids each has worked out (Drawn.ww), so that
+// what lies where their pieces meet is worked out once and not by all of them.
+//
+// A maker keeps what it works out in `told` until it hands it over, in one frozen list that all of them read where it lies;
+// what it hears of the others' it finds by the block it is asked for. A point is six numbers there, a hundredth of the time
+// it takes to work it out.
+import WorldMath.*
+import GroundBase.*
+
+// A list of blocks one after another: the level and the block's name, which of its 64 points are here, and those in order.
+private val perPoint = 6
+private val least32 = -2147483648
+
+private class Heard {
+  val lists : List<view List<int>> = []
+  // Where each block is: in which of the lists, where in it, and where it is besides (-1: nowhere).
+  val inList : List<int> = []
+  val at : List<int> = []
+  val before : List<int> = []
+  val newest : Map<int, int> = {:}
+}
+private class Told(val name : int) {
+  var which = 0
+  val points = List<Surface?>(64) { null }
+}
+
+class PointsTold {
+  // (The last so many blocks heard of, and as many before those.)
+  private val most = 120000
+  private var heard = Heard()
+  private var older = Heard()
+  private var told : Map<int, Told> = {:}
+
+  private fun nameOf(level : int, block : int) : int { return level << 52 | block }
+
+  // A point another has worked out (null: none has told of it).
+  fun find(level : int, block : int, k : int) : Surface? {
+    val name = nameOf(level, block)
+    return findIn(heard, name, k) ?: findIn(older, name, k)
+  }
+  private fun findIn(all : Heard, name : int, k : int) : Surface? {
+    var n = all.newest[name] ?: -1
+    while (n >= 0) {
+      val list = all.lists[all.inList[n]]
+      val at = all.at[n]
+      val which = list[at + 1]
+      if ((which >>> k & 1) != 0) { return read(list, at + 2 + perPoint * (which & ~(-1 << k)).countOneBits()) }
+      n = all.before[n]
+    }
+    return null
+  }
+
+  // One worked out here, for the others. (Not one with a number too large for its place in the list: they work it out.)
+  fun tell(level : int, block : int, k : int, s : Surface) {
+    if (!fits(s)) { return }
+    val name = nameOf(level, block)
+    var b = told[name]
+    if (b == null) {
+      b = Told(name)
+      told[name] = b
+    }
+    b!!.which = b!!.which | 1 << k
+    b!!.points[k] = s
+  }
+  // All that is to be told since the last time (null: nothing).
+  fun handOver() : view List<int>? {
+    if (told.isEmpty()) { return null }
+    val out : List<int> = []
+    for (b in told.values) {
+      out.add(b.name)
+      out.add(b.which)
+      for (s in b.points) { if (s != null) { write(out, s!!) } }
+    }
+    told = {:}
+    return out.frozen()
+  }
+  fun hear(list : view List<int>) {
+    if (heard.at.size > most) {
+      older = heard
+      heard = Heard()
+    }
+    val all = heard
+    all.lists.add(list)
+    var at = 0
+    while (at < list.size) {
+      all.before.add(all.newest[list[at]] ?: -1)
+      all.newest[list[at]] = all.at.size
+      all.inList.add(all.lists.size - 1)
+      all.at.add(at)
+      at += 2 + perPoint * list[at + 1].countOneBits()
+    }
+  }
+
+  private fun small(v : int) : bool { return v >= least32 and v <= 2147483647 }
+  private fun share(v : int) : bool { return v >= 0 and v < 1 << 20 }
+  private fun byte(v : int) : bool { return v >= -1 and v < 255 }
+  private fun fits(s : Surface) : bool {
+    val c = s.climate
+    return small(s.height) and (s.water == noWater or small(s.water) and s.water != least32) and (s.plain == noWater or small(s.plain) and s.plain != least32) and
+        small(s.flood) and small(s.pit) and share(c.heat) and share(c.wet) and share(c.land) and share(c.swing) and share(c.monsoon) and
+        byte(s.biome) and byte(s.bed) and byte(s.bed2) and byte(s.also) and
+        (s.waters | s.look) >= 0 and (s.waters | s.look) < 16 and
+        (s.lookShare | s.sand | s.flow | s.bed2Share | s.alsoShare) >= 0 and (s.lookShare | s.sand | s.flow | s.bed2Share | s.alsoShare) < 256
+  }
+  private fun two(high : int, low : int) : int { return high << 32 | low & 0xffffffff }
+  private fun top(v : int) : int { return v == noWater ? least32 : v }
+  private fun write(out : List<int>, s : Surface) {
+    val c = s.climate
+    out.add(two(s.height, top(s.water)))
+    out.add(two(top(s.plain), s.flood))
+    out.add(c.heat << 40 | c.wet << 20 | c.land)
+    out.add(c.swing << 40 | c.monsoon << 20 | s.waters << 4 | s.look)
+    out.add(two(s.pit, s.lookShare << 16 | s.sand << 8 | s.flow))
+    out.add((s.biome + 1) << 40 | (s.bed + 1) << 32 | (s.bed2 + 1) << 24 | (s.also + 1) << 16 | s.bed2Share << 8 | s.alsoShare)
+  }
+  private fun low32(v : int) : int { return v << 32 >> 32 }
+  private fun topOf(v : int) : int { return v == least32 ? noWater : v }
+  private fun read(list : view List<int>, at : int) : Surface {
+    val s = Surface()
+    val a = list[at]
+    s.height = a >> 32
+    s.water = topOf(low32(a))
+    val b = list[at + 1]
+    s.plain = topOf(b >> 32)
+    s.flood = low32(b)
+    val c = list[at + 2]
+    val d = list[at + 3]
+    s.climate = Climate(c >> 40, c >> 20 & 0xfffff, c & 0xfffff, d >> 40, d >> 20 & 0xfffff)
+    s.waters = d >> 4 & 15
+    s.look = d & 15
+    val e = list[at + 4]
+    s.pit = e >> 32
+    s.lookShare = e >> 16 & 255
+    s.sand = e >> 8 & 255
+    s.flow = e & 255
+    val f = list[at + 5]
+    s.biome = (f >> 40) - 1
+    s.bed = (f >> 32 & 255) - 1
+    s.bed2 = (f >> 24 & 255) - 1
+    s.also = (f >> 16 & 255) - 1
+    s.bed2Share = f >> 8 & 255
+    s.alsoShare = f & 255
+    return s
+  }
+}

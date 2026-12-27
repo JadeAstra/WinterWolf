@@ -1,0 +1,58 @@
+// Who makes which piece of the ground, and what the makers (land_maker.ww) tell each other, for land_ground.ww.
+//
+// What takes a maker longest is working out how the ground is at the points of its grids, and pieces that lie by each other, or
+// over each other, or are one a little coarser than the other, have most of those in common. So each maker has a square of the
+// ground of its own as long as there is something to make there, and is told what points the others have worked out.
+import Jade.*
+
+// How many levels coarser than a piece the square of ground is that is one maker's.
+private val squareUp = 2
+// How far down the list of what is to be made it is looked for.
+private val lookedAt = 1000
+// How much news is kept for a maker that is asked for nothing: about as much as all the ground about one place is.
+private val newsMost = 3000
+
+// Which squares of the ground a piece lies in: of its own level, and those so many levels coarser. (Out from the world's middle:
+// what lies over or under another is in the same.)
+class GroundSquares(val level : int, x : int, y : int, z : int, radius : float) {
+  private val names = run {
+    val side = 32.0 * (1 << level)
+    val (mx, my, mz) = Triple((x + 0.5) * side, (y + 0.5) * side, (z + 0.5) * side)
+    val (ax, ay, az) = Triple(Math.abs(mx), Math.abs(my), Math.abs(mz))
+    val most = Math.max(ax, Math.max(ay, az))
+    val face = most == ax ? (mx < 0.0 ? 1 : 0) : (most == ay ? (my < 0.0 ? 3 : 2) : (mz < 0.0 ? 5 : 4))
+    val u = (face < 2 ? my : mx) / most
+    val v = (face < 4 ? mz : my) / most
+    List(squareUp * 2 + 1) { up ->
+      val each = side * (1 << up) / radius
+      face << 58 ^ (level + up) << 53 ^ (Math.floor(u / each).toInt() & 0x3ffffff) << 26 ^ (Math.floor(v / each).toInt() & 0x3ffffff)
+    }
+  }
+  // Whether it is in the square of who made `last`: of about the same level, and in the same place.
+  fun isBy(last : GroundSquares) : bool {
+    val up = last.level + squareUp - level
+    return up >= 0 and up <= squareUp * 2 and names[up] == last.names[squareUp]
+  }
+}
+
+class GroundMaker(val worker : Worker) {
+  var last : GroundSquares? = null
+  // What the others have found out that it has not been told of: the latest, where it has not been asked for anything for long.
+  val news : List<any?> = []
+  fun hears(told : any?) {
+    if (news.size >= newsMost) { news.removeRange(0, newsMost / 2) }
+    news.add(told)
+  }
+}
+
+// Which of those to be made, the nearest first, a maker is to make: one in its square, or the first where no other is.
+fun pieceFor(m : GroundMaker, all : view List<GroundMaker>, many : int, squares : (int) -> GroundSquares) : int {
+  val far = Math.min(many, lookedAt)
+  val last = m.last
+  if (last != null) { for (i in 0..<far) { if (squares(i).isBy(last!!)) { return i } } }
+  for (i in 0..<far) {
+    val its = squares(i)
+    if (all.none { it != m and it.last != null and its.isBy(it.last!!) }) { return i }
+  }
+  return 0
+}

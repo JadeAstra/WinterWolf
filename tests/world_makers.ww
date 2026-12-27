@@ -1,0 +1,104 @@
+// from source only: it reads the tables the examples have
+// A piece of a world's ground is the same whatever its maker made before it, and whichever of its points another maker worked
+// out and told (examples/world/PointsTold.ww): so that pieces made by several makers meet, and are what they were before.
+import "../examples/world/WorldMath.ww".*
+import "../examples/world/Tables.ww".*
+import "../examples/world/GroundBase.ww".*
+import "../examples/world/Ground.ww".*
+import "../examples/world/WaterMap.ww".*
+import "../examples/world/Things.ww".*
+import "../examples/world/Drawn.ww".*
+import "../examples/world/Chunk.ww".*
+import "../examples/world/Mesher.ww".*
+import "../examples/world/PointsTold.ww".*
+
+// What is told of a point comes back as it was, whatever is in it; one with too large a number in it is not told.
+fun told() {
+  val here = PointsTold()
+  val there = PointsTold()
+  fun some(n : int) : Surface {
+    val s = Surface()
+    s.height = n * -70001
+    s.biome = n % 9 - 1
+    s.climate = Climate(n * 1000, 65536 - n, n, 65536, n * 3)
+    if (n % 3 != 0) { s.holds(-n * 256, n % 6) }
+    if (n % 4 == 0) { s.plain = n * 999 - 30000 }
+    s.looks(n % 12, n * 4)
+    s.pit = -n * 77
+    if (n % 5 != 0) { s.flood = n * 300 - 9000 }
+    s.bed = n % 7 - 1
+    s.bed2 = n % 8 - 1
+    s.bed2Share = 255 - n
+    s.flow = n
+    s.also = n % 2 == 0 ? -1 : 56
+    s.alsoShare = n * 2
+    s.sand = 255 - n * 3
+    return s
+  }
+  fun text(s : Surface?) : string => s == null ? "none" : "${s.height} ${s.biome} ${s.climate} ${s.water} ${s.waters} ${s.plain} ${s.look} ${s.lookShare} ${s.pit} ${s.flood} ${s.bed} ${s.bed2} ${s.bed2Share} ${s.flow} ${s.also} ${s.alsoShare} ${s.sand}"
+  println(here.handOver() == null)              // expect: true
+  val block = 5 << 48 | 9000 << 24 | 77
+  for (k in [63, 0, 5, 62, 31]) { here.tell(14, block, k, some(k)) }
+  here.tell(0, block, 5, some(6))
+  val large = some(7)
+  large.height = 1 << 40
+  here.tell(3, block, 7, large)
+  val first = here.handOver()!!
+  for (k in [1, 5]) { here.tell(14, block, k, some(k + 1)) }
+  val second = here.handOver()!!
+  println("${here.handOver() == null} ${there.find(14, block, 63) == null}")        // expect: true true
+  there.hear(first)
+  println([63, 0, 5, 62, 31].all { text(there.find(14, block, it)) == text(some(it)) })                 // expect: true
+  println("${there.find(14, block, 1) == null} ${there.find(3, block, 7) == null} ${text(there.find(0, block, 5)) == text(some(6))}")   // expect: true true true
+  there.hear(second)
+  // (The one told last, and those told before besides.)
+  println("${text(there.find(14, block, 5)) == text(some(6))} ${text(there.find(14, block, 1)) == text(some(2))} ${text(there.find(14, block, 63)) == text(some(63))}")   // expect: true true true
+}
+told()
+
+// (Where a collection comes at every safe point (GC stress) no ground is made: it takes minutes then.)
+val quick = Program.environment["WW_TEST_QUICK"] != null
+val wrong : List<string> = []
+fun right(what : string, itIs : bool) { if (!itIs) { wrong.add(what) } }
+fun sum(m : ChunkMesh) : string {
+  var all = 1469598103934665603
+  for (l in [m.positions, m.normals, m.colors, m.soils, m.grass, m.coarse, m.cracks, m.water]) { for (v in l) { all = (all ^ (v * 1000000.0).toInt()) &* 1099511628211 } }
+  for (i in m.indices) { all = (all ^ i) &* 1099511628211 }
+  return "${m.cracks.size} $all"
+}
+fun pieces() {
+  val here = FilePath(Process.currentCommand().last()).parent ?: FilePath(".")
+  val tables = tablesIn(here.resolve("../examples/resources/world").text)
+  val recipe = Recipe(19088743, 6371000 * metre, tables.ground("temperate"), 17067)
+  val g = Ground(tables, recipe)
+  val map = numbersOf(g.waterMap!!)
+  fun maker(of : Ground, others : PointsTold?) : Mesher {
+    val paints = GroundPaints(Things(of))
+    paints.others = others
+    val m = Mesher(paints)
+    m.grassTo = 6
+    return m
+  }
+  // A coarse piece, some of whose caves are closed where a coarser one is by it, and a finer one that lies along it.
+  val (coarse, fine) = Pair(Chunk(1, 5337, -64167, 75923), Chunk(0, 10676, -128333, 151848))
+  val aroundCoarse = List(27) { it == 24 or it == 25 ? 2 : 1 }
+  val aroundFine = [1, 0, 0, 1, 0, 0, 1, 1, 1, 1, 0, 0, 1, 0, 0, 2, 1, 1, 1, 0, 0, 1, 0, 0, 2, 1, 1]
+  val fineAlone = sum(maker(g, null).mesh(fine, aroundFine))
+  val both = maker(g, null)
+  val coarseFirst = sum(both.mesh(coarse, aroundCoarse))
+  right("a fine piece after a coarse one", sum(both.mesh(fine, aroundFine)) == fineAlone)
+  // Two makers, each on a ground of its own as those on other cores are: the second told what the first found out.
+  val (a, b) = Pair(PointsTold(), PointsTold())
+  val coarseTold = sum(maker(g, a).mesh(coarse, aroundCoarse))
+  val list = a.handOver()!!
+  b.hear(list)
+  val other = maker(Ground(tables, recipe, map), b)
+  right("a piece whose points are told", coarseTold == coarseFirst)
+  right("a piece of points heard of", sum(other.mesh(coarse, aroundCoarse)) == coarseFirst)
+  right("nothing more to work out for it", b.handOver() == null)
+  right("a fine piece by it", sum(other.mesh(fine, aroundFine)) == fineAlone)
+  right("whose own points are new", b.handOver() != null)
+}
+if (!quick) { pieces() }
+for (what in wrong) { println(what) }
+println("wrong: ${wrong.size}")   // expect: wrong: 0

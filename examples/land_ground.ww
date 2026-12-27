@@ -16,6 +16,7 @@ import world.Packed.*
 import meadow_field.*
 import land_look.*
 import land_hidden.*
+import land_makers.*
 import land_room.*
 import land_things.*
 
@@ -159,6 +160,11 @@ class LandPiece(val id : int, val level : int, val x : int, val y : int, val z :
   val waits : List<LandPiece> = []       // those that take its place
   val side : float
     get() => 32.0 * (1 << level)
+  private var squares : GroundSquares? = null
+  fun squaresOn(radius : float) : GroundSquares {
+    if (squares == null) { squares = GroundSquares(level, x, y, z, radius) }
+    return squares!!
+  }
   // Which place it is in, of those so many levels coarser.
   fun placeAt(up : int) : int => ((level + up) << 57) ^ (((x >> up) & 0x7ffff) << 38) ^ (((y >> up) & 0x7ffff) << 19) ^ ((z >> up) & 0x7ffff)
 }
@@ -168,16 +174,10 @@ val piecesMost = 16384
 val turnedMost = 0.2
 val pieceAsked = 31 * 4
 
-// A worker that makes pieces, and near what the last one was: what it has worked out of the ground there it need not again.
-private class Maker {
-  var worker : Worker? = null
-  var last : LandPiece? = null
-}
-
 // `at`: the place told as 0, 0 (its way from the world's middle), as high as the world is round. `detail`: a piece is drawn as finer ones
 // where the eye is nearer than so many times its side, if it is in the picture; out of it, down to `roughly` times (land_maker.ww). Under 2 it is
 // too little for the pieces to become coarser as one goes: where they meet it shows. `cores`: on how many it is made (each takes some
-// 300 MB while it works; 0: eight, or a third of what there is). `cornersFirst`: for how many corners the card has room before it
+// 500 MB while it works; 0: eight, or a third of what there is). `cornersFirst`: for how many corners the card has room before it
 // makes more.
 class LandGround : FieldGround {
   val recipe : Recipe
@@ -211,7 +211,8 @@ class LandGround : FieldGround {
   private val room = Room(piecesMost)
 
   private val planner : Worker
-  private val idle : List<Maker> = []
+  private val makers : List<GroundMaker> = []
+  private val idle : List<GroundMaker> = []
   private var planning = false
   private var planned : view List<float>? = null       // where the eye was, how high up it was, and the way it looked
   private var held : Bytes? = null                     // a plan found out before the one ahead of it was made
@@ -280,16 +281,21 @@ class LandGround : FieldGround {
     waterLook["drops"] = sheets.corners
   }
   private fun addMaker(map : view List<int>) {
-    val m = Maker()
-    m.worker = started(map, { made ->
-      idle.add(m)
-      val b = made as Bytes
-      if (b.int32(0) < 0) { things.came(b) } else { came(b) }
-      hand()
-    })
+    val m = GroundMaker(started(map, null))
+    m.worker.onMessage = { made ->
+      if (made is Bytes) {
+        idle.add(m)
+        if (made.int32(0) < 0) { things.came(made) } else { came(made) }
+        hand()
+      } else {
+        // (What it found out of the ground, for the others.)
+        for (o in makers) { if (o != m) { o.hears(made) } }
+      }
+    }
+    makers.add(m)
     idle.add(m)
   }
-  private fun started(map : view List<int>?, then : (any?) -> unit) : Worker {
+  private fun started(map : view List<int>?, then : ((any?) -> unit)?) : Worker {
     val w = Worker("land_maker.ww", isDaemon = true)
     w.onMessage = then
     w.post({"what": "world", "tables": tables.texts, "recipe": [recipe.seed, recipe.radius, recipe.ground, recipe.tilt], "on": on.numbers, "map": map, "folder": folder})
@@ -410,32 +416,21 @@ class LandGround : FieldGround {
   private fun hand() {
     while (!queue.isEmpty() and !idle.isEmpty()) {
       val m = idle.removeAt(idle.size - 1)
-      // The nearest to the eye, or one near those it made before.
-      var at = 0
-      val last = m.last
-      if (last != null) {
-        val block = last!!.placeAt(2)
-        for (i in 0..<Math.min(queue.size, 400)) {
-          if (Math.abs(queue[i].level - last!!.level) <= 2 and queue[i].placeAt(last!!.level + 2 - queue[i].level) == block) {
-            at = i
-            break
-          }
-        }
-      }
-      val p = queue.removeAt(at)
+      val p = queue.removeAt(pieceFor(m, makers, queue.size) { queue[it].squaresOn(recipe.radius / 256.0) })
       if (p.isMade or p.asking) {
         idle.add(m)
         continue
       }
       p.asking = true
-      m.last = p
-      m.worker!!.post({"what": "piece", "piece": p.asked, "clusters": clusterSize, "folder": folder})
+      m.last = p.squaresOn(recipe.radius / 256.0)
+      m.worker.post({"what": "piece", "piece": p.asked, "clusters": clusterSize, "folder": folder, "heard": m.news})
+      m.news.clear()
     }
     // What lies and grows on it once the ground is there.
     while (queue.isEmpty() and !idle.isEmpty()) {
       val wanted = things.next(folder)
       if (wanted == null) { return }
-      idle.removeAt(idle.size - 1).worker!!.post(wanted!!)
+      idle.removeAt(idle.size - 1).worker.post(wanted!!)
     }
   }
   private fun came(made : Bytes) {

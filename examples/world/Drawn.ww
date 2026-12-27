@@ -13,6 +13,7 @@ import Ground.*
 import Caves.*
 import Things.*
 import Colours.*
+import PointsTold.*
 
 value Place(val x : float, val y : float, val z : float) {
   op +(o : Place) : Place { return Place(x + o.x, y + o.y, z + o.z) }
@@ -34,7 +35,10 @@ private value Closed(val low : Place, val high : Place)
 private val nowhere = -1.0e30
 private val blockBits = 3
 private val blockSide = 1 << blockBits
-private val blocksMost = 300      // (kept of each level, and as many of those before: a block with all its points is about 20 KB)
+// (Of each level, and as many of those before: a block with all its points is about 20 KB. Fewer where what is let go need not be
+// worked out again, as it was told to others: PointsTold.ww.)
+private val blocksMost = 300
+private val blocksMostTold = 100
 
 // The surface at a point of a level's grid.
 class Node {
@@ -79,11 +83,16 @@ class Node {
 // A square of a grid's points, those asked for so far.
 private class Block(val key : int) {
   val nodes = List<Node?>(blockSide * blockSide) { null }
+  // Which of them the piece now being made has asked for, and which piece that is (`Drawn.turn`).
+  var asked = 0
+  var turn = 0
 }
 
 // Each biome's colours and soils, worked out once for a ground.
 class GroundPaints(val of : Things) {
   val g = of.g
+  // What other makers of this ground have told of its points, and are told by this one (null: it is made alone).
+  var others : PointsTold? = null
   private val biomes = g.tables.biomes
   val colors = biomes.map { colorOf(it.color) }
   // The earth under its grass (where nothing grows there is none: its own colour), and its grass's own colour.
@@ -182,14 +191,16 @@ class Drawn(val look : GroundPaints, val level : int) {
       near[at] = b
     }
     val k = ((j & (blockSide - 1)) << blockBits) | (i & (blockSide - 1))
+    if (b.turn != turn) {
+      b.turn = turn
+      b.asked = 0
+    }
+    b.asked = b.asked | (1 << k)
     val had = b.nodes[k]
     if (had != null) { return had }
     val n = Node()
     b.nodes[k] = n
-    if (i <= across and j <= across) {
-      workOut(n, face, i, j)
-      if (boundKeys[at] == key) { checked(n, at) }
-    }
+    if (i <= across and j <= across) { workOut(n, b, k, face, i, j) }
     return n
   }
   private fun block(key : int) : Block {
@@ -208,10 +219,12 @@ class Drawn(val look : GroundPaints, val level : int) {
   // ── Which of them a piece needs ─────────────────────────────────────
   // How low and high the ground and its water may be in a block of the grid, from the same block of a coarser one's (its cells
   // four times as big, so a sixteenth as many points): a piece asks no finer points of a block that it says the piece's
-  // corners are all well over or well under. `missed`: a point asked was found lower or higher than that allowed.
+  // corners are all well over or well under.
   private var by : Drawn? = null
   private var sure = 0.0
-  var missed = false
+  private var turn = 0                              // how many pieces were made so
+  private val asked : List<int> = []                // where in the lists below those blocks are that this piece asked about
+  private val turns = List(256) { 0 }               // and which piece asked about each last
   private val boundKeys = List(256) { -1 }
   private val lows = List(256) { 0.0 }
   private val highs = List(256) { 0.0 }
@@ -223,7 +236,11 @@ class Drawn(val look : GroundPaints, val level : int) {
       perCell = coarser.across.toFloat() / across
     }
     sure = spare
-    missed = false
+    turn += 1
+    asked.clear()
+    // (The points at hand are this piece's too only once it asks for them.)
+    cellFace = -1
+    foundX = 1.0e300
   }
   private fun bound(at : int, key : int, face : int, bi : int, bj : int) {
     val from = by!!
@@ -240,14 +257,19 @@ class Drawn(val look : GroundPaints, val level : int) {
     boundKeys[at] = key
     lows[at] = low
     highs[at] = high
-    // (Where its points are known already.)
-    val had = known[key] ?: before[key]
-    if (had != null) {
-      for (n in had!!.nodes) { if (n != null) { checked(n, at) } }
-    }
   }
-  private fun checked(n : Node, at : int) {
-    if (n.height < lows[at] - sure or n.height > highs[at] + sure or (n.wet and n.water > highs[at] + sure)) { missed = true }
+  // Whether a point this piece asked for lies lower or higher than what it was told of its block. (Only those: were it to go by
+  // what was asked for by the pieces made before it, it would come out otherwise after others.)
+  fun missed() : bool {
+    for (at in asked) {
+      val b = known[boundKeys[at]] ?: before[boundKeys[at]]
+      if (b == null or b!!.turn != turn) { continue }
+      for (k in 0..<blockSide * blockSide) {
+        val n = (b!!.asked >>> k & 1) != 0 ? b!!.nodes[k] : null
+        if (n != null and (n!!.height < lows[at] - sure or n!!.height > highs[at] + sure or (n!!.wet and n!!.water > highs[at] + sure))) { return true }
+      }
+    }
+    return false
   }
   // Whether a place `r` from the middle is surely in the air (-1), surely in the rock (1), or to be asked (0).
   fun surely(p : Place, r : float) : int {
@@ -276,19 +298,23 @@ class Drawn(val look : GroundPaints, val level : int) {
     val key = (on << 48) | (bi << 24) | bj
     val at = ((bj & 15) << 4) | (bi & 15)
     if (boundKeys[at] != key) { bound(at, key, on, bi, bj) }
+    if (turns[at] != turn) {
+      turns[at] = turn
+      asked.add(at)
+    }
     if (r > radius + highs[at] + sure) { return -1 }
     return r < radius + lows[at] - sure - (caves ? caveDepth : 0.0) ? 1 : 0
   }
 
   private fun keep(key : int, block : Block) {
-    if (known.size >= blocksMost) {
+    if (known.size >= (look.others == null ? blocksMost : blocksMostTold)) {
       before = known
       known = {:}
     }
     known[key] = block
   }
 
-  private fun workOut(n : Node, face : int, i : int, j : int) {
+  private fun workOut(n : Node, square : Block, k : int, face : int, i : int, j : int) {
     val main = (face & 1) != 0 ? -1.0 : 1.0
     val u = -1.0 + 2.0 * i / across
     val v = -1.0 + 2.0 * j / across
@@ -296,7 +322,10 @@ class Drawn(val look : GroundPaints, val level : int) {
     val d = axis == 0 ? Place(main, u, v) : (axis == 1 ? Place(v, main, u) : Place(u, v, main))
     val l = d.far()
     val at = Place(d.x / l * radius, d.y / l * radius, d.z / l * radius).point()
-    val s = g.surface(at, metres(cell))
+    val others = look.others
+    val heard = others?.find(level, square.key, k)
+    val s = heard ?: g.surface(at, metres(cell))
+    if (others != null and heard == null) { others!!.tell(level, square.key, k, s) }
     // (Small craters: too small for cells this big, painted instead.)
     if (cell >= 4.0) {
       s.height -= s.pit
