@@ -849,6 +849,9 @@ class Suite(val options : Options) {
     }
     // Windows the tests open show without taking the focus from the window the user is in.
     val environment : Map<string, string?> = {"WW_CACHE": cache.text, "WW_QUIET_WINDOWS": "1", "FF_MUTE": "1", "WW_SANDBOX_DESKTOP": "0"}
+    // What an address sanitizer's build still holds as it ends is no fault: Linux's looks for that too, Windows' does not, and
+    // ww ends without giving its native code back (2026-12-27: every test failed). Nothing reads this in another build.
+    if (Program.environment["ASAN_OPTIONS"] == null) { environment["ASAN_OPTIONS"] = "detect_leaks=0" }
     // The setting asked for, and none of the others, whatever this program was started with.
     for (s in Setting.entries) {
       val v = settingVariable(s)
@@ -1224,7 +1227,8 @@ class Suite(val options : Options) {
     val examples = wwFiles(FilePath(t, "../examples"))
     sources.addAll(examples.filter { !it.name.startsWith("bounce_worker") and !it.readText().contains("import Frostfang") })
     val folders = t.list().filter { it.isDirectory() and it.name !in ["check", "testing", "shell", "runner"] }
-    val partOf : Map<string, string> = {:}    // each file's name, and its part
+    val partOf : Map<string, string> = {:}    // each file's name in its part, and the part
+    val partAt : List<string> = []            // each source's part
     val parts : List<string> = []
     val linesOf : Map<string, int> = {:}
     for (k in 0 ..< sources.size) {
@@ -1232,8 +1236,12 @@ class Suite(val options : Options) {
       val folder = FilePath(program, part)
       folder.mkdir()
       val text = sources[k].readText()
-      sources[k].copyTo(FilePath(folder, sources[k].name))
-      partOf[sources[k].name] = part
+      // An example with a test's name under another: the checker names a file without its folder, and the wrong one of the two
+      // was left out (2026-12-27: ruff_cut.ww, the test not to go with formula_stats.ww, both in examples as they are imported).
+      val name = sources[k].name in partOf.keys ? "examples_${sources[k].name}" : sources[k].name
+      sources[k].copyTo(FilePath(folder, name))
+      partOf[name] = part
+      partAt.add(part)
       for (f in folders) {
         if (text.contains("import ${f.name}") or text.contains("\"${f.name}")) { copyNamed(f, FilePath(folder, f.name), text) }
       }
@@ -1319,7 +1327,7 @@ class Suite(val options : Options) {
       }
     }
     for (k in 0 ..< sources.size) {
-      if (partOf[sources[k].name]!! in parts) { countBesides(sources[k], true) }
+      if (partAt[k] in parts) { countBesides(sources[k], true) }
     }
     val leftOut = dropped.isEmpty() ? "" : " (${dropped.size} left out that do not go with the rest: " +
                   dropped.map { p -> partOf.keys.firstOrNull { partOf[it] == p } ?: p }.join(", ") + ")"

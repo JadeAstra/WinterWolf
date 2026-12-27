@@ -1382,15 +1382,22 @@ fun linuxToolchain(kind : string) : Toolchain | string {
 
 // Linux's script (steps.sh): the release's build, or another kind's.
 fun linuxScript(kind : string, src : FilePath, out : FilePath) : string {
+  // The address sanitizer's room for a function's variables a part of its frame, not taken as it runs: Clang 21 cannot do that in
+  // the functions of vm.cpp that are called with preserve_none ("Stack realignment in presence of dynamic allocas", 2026-12-27).
+  // Nor are they kept on the heap to find a use after the function's return, as in the Windows build.
+  val flags = when (kind) {
+    "address" -> "'-DCMAKE_CXX_FLAGS=-fsanitize=address -gline-tables-only -fsanitize-address-use-after-return=never -mllvm -asan-stack-dynamic-alloca=0'"
+    "thread" -> "'-DCMAKE_CXX_FLAGS=-fsanitize=thread -gline-tables-only'"
+    else -> ""
+  }
   val with = when (kind) {
     "arm64" -> "'-DCMAKE_TOOLCHAIN_FILE=${src.text}/cmake/aarch64-linux.cmake'"
-    "address", "thread" -> "-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ '-DCMAKE_CXX_FLAGS=-fsanitize=$kind -gline-tables-only'"
-    else -> "-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++"
+    else -> "-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ $flags"
   }
   return "exec 2>&1\n" +
     (kind == "arm64" ? "export QEMU_LD_PREFIX=/usr/aarch64-linux-gnu\n" : "") +
     "[ -f '${out.text}/CMakeCache.txt' ] || cmake -S '${src.text}' -B '${out.text}' -G Ninja -DCMAKE_BUILD_TYPE=Release $with -DWW_ATTACH_PRELUDE=ON || exit 92\n" +
-    "cmake -S '${src.text}' -B '${out.text}' -DWW_BUILD_JOBS=0 >/dev/null || exit 92\n" +
+    "cmake -S '${src.text}' -B '${out.text}' $flags -DWW_BUILD_JOBS=0 >/dev/null || exit 92\n" +
     "cmake --build '${out.text}' || exit 93\n"
 }
 
