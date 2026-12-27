@@ -1980,12 +1980,7 @@ int testFilesCommand(const std::vector<std::string>& given) {
         vm.load(session.program);
         vm.liveSession = &session;  // Compiler.compile, as in a run from source
         // A worker a test starts loads its own copy of the program from these bytes, as in a run.
-        Program& program = session.program;
-        vm.programImage = [&program] {
-            std::ostringstream image(std::ios::binary);
-            writeProgram(program, image);
-            return image.str();
-        };
+        vm.programImage = [image = std::make_shared<ProgramImage>(vm)](int entry) { return image->of(entry); };
         TestRun run(vm, session, checker, path);
         try {
             run.run(entry);

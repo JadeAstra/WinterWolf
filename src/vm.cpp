@@ -1266,7 +1266,8 @@ Value VM::runModuleNested(int index) {
     if (index == 0) return Value::null();
     // Checked: __runHere takes the number from the program, which may call it itself (the
     // sandbox plan, part 2).
-    if (index < 0 || static_cast<size_t>(index) >= program_->modules.size() || static_cast<size_t>(index) >= loaded_.size())
+    if (index < 0 || static_cast<size_t>(index) >= program_->modules.size() || static_cast<size_t>(index) >= loaded_.size() ||
+        program_->modules[static_cast<size_t>(index)] == nullptr)  // (null: its compile was refused)
         throw runtimeError(Thrown::IllegalArgumentException, "no module " + std::to_string(index));
     loaded_[static_cast<size_t>(index)] = true;
     const FunctionProto* proto = program_->modules[static_cast<size_t>(index)];

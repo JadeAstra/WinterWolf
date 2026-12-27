@@ -1213,12 +1213,13 @@ void ownMain(std::shared_ptr<ScriptHost> host, std::shared_ptr<ScriptRun> run, s
     Program* program = new Program;
     std::shared_ptr<const CompiledScript> compiled = run->compiled;
     vm->host = std::move(files);  // in the sandbox of the code that started it, if any
-    vm->programImage = [compiled] { return compiled->image; };
     std::string failure;
     bool waiting = false;
     try {
-        readProgram(*program, *vm, compiled->image, true);
+        const std::shared_ptr<const std::string> bytes(compiled, &compiled->image);  // (not copied: its bodies are read from them later)
+        readProgram(*program, *vm, bytes, true);
         vm->load(*program);
+        vm->programImage = [image = std::make_shared<ProgramImage>(*vm, bytes)](int entry) { return image->of(entry); };
         vm->runModule(0);  // the standard library's top level, before the script's: not counted in its limits
         vm->jobStarted();  // it waits for calls until it is stopped
         waiting = true;

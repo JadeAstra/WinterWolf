@@ -27,6 +27,7 @@ struct WorkerLink {
     int64_t id = 0;
     bool daemon = false;
     bool ended = false;
+    bool stopAsked = false;          // terminate() before it was up: it ends without running its script
     std::string path;                // of its script, as the program wrote it
     // The host the parent started it under, which the parent's onMessage and onError run with
     // (the sandbox plan, part 2).
@@ -668,20 +669,23 @@ void workerMain(std::shared_ptr<WorkerLink> link, std::shared_ptr<const std::str
     vm->host = std::move(host);  // in the sandbox of the code that started it, if any (M6.6.2)
     vm->workerLink = link;
     vm->onThreadError = onThreadError;
-    vm->programImage = [image] { return *image; };
 
     std::string failure;
     try {
-        readProgram(*program, *vm, *image, true);
+        readProgram(*program, *vm, image, true);
         vm->load(*program);
+        vm->programImage = [kept = std::make_shared<ProgramImage>(*vm, image)](int entry) { return kept->of(entry); };
         {
             std::lock_guard<std::mutex> hold(link->mutex);
+            if (link->stopAsked) throw WorkerStop{};
             link->worker = vm;
             for (std::shared_ptr<Message>& message : link->early)
                 vm->postNative([message](VM& vm) { deliverToWorker(vm, message->data); });
             link->early.clear();
         }
         vm->jobStarted();  // it waits for messages until it closes or is terminated
+        if (entry >= 0 && static_cast<size_t>(entry) >= program->modules.size())
+            throw std::runtime_error("its script is not in the program it was given");
         if (entry >= 0) vm->runModule(entry);
         else vm->runStdFunction(function);  // one of the standard library's own (Worker("std:__name"))
         vm->runEventLoop(true);
@@ -783,8 +787,8 @@ void registerWorkers(VM& vm) {
         vm.workerStarted();
         if (!link->daemon) vm.jobStarted();  // the program waits for a worker that is not a daemon
 
-        auto image = std::make_shared<const std::string>(vm.programImage());
         const int entry = library ? -1 : workerModule(spec);
+        auto image = vm.programImage(entry);
         std::thread(workerMain, link, image, entry, library ? spec.substr(1) : std::string(), vm.scriptArgs, vm.onThreadError, vm.currentHostShared()).detach();
         return Value::integer(link->id);
     });
@@ -811,6 +815,7 @@ void registerWorkers(VM& vm) {
         if (link == nullptr) return Value::null();
         std::lock_guard<std::mutex> hold(link->mutex);
         if (link->worker != nullptr) link->worker->requestStop();
+        else link->stopAsked = true;
         return Value::null();
     });
 

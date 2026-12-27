@@ -5,7 +5,7 @@ cmake_minimum_required(VERSION 3.20)
 # M9 and M10 together (plans/M10-plan.html) are 0.10.0.
 # Between milestones each minor build counts up after it (the user, 2026-11-17): 0.9.5001, 0.9.5002... and after 0.10.0:
 # 0.10.00001, 0.10.00002...
-project(WinterWolf VERSION 0.10.00042 LANGUAGES CXX)
+project(WinterWolf VERSION 0.10.00043 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

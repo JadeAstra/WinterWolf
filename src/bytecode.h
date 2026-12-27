@@ -8,6 +8,7 @@
 #include <iosfwd>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <unordered_set>
@@ -1587,12 +1588,38 @@ const char* opName(Op op);
 // Bytecode files. readProgram verifies everything it loads and throws std::runtime_error
 // on a malformed file.
 void writeProgram(const Program& program, std::ostream& out);
+// Its first `modules` modules and `globals` globals alone, of a program that more was compiled into since it had those.
+void writeProgram(const Program& program, std::ostream& out, size_t modules, size_t globals);
 // `trusted` as for verifyFunction: a program kept in the cache, or a worker's image, both made by
 // this ww; a bytecode file or a built program's own is checked whole as it is read.
 void readProgram(Program& program, VM& vm, const std::string& data, bool trusted = false);
 // The same for an image the functions read later may go on pointing into (a trusted one's).
 void readProgram(Program& program, VM& vm, std::shared_ptr<const std::string> data, bool trusted);
 bool looksLikeBytecode(const std::string& data);
+
+// A program's bytes for its workers, each of which loads a copy of its own from them: written as the first is started, and kept.
+// (To write them holds up who starts the worker: 40 to 80 ms for a program with the standard library, Jade and Frostfang in it.)
+// A worker whose script was in the program as it started is given it as it started, whatever was compiled into it since: such a
+// worker can compile code of its own, as the sources the program carries are what it was compiled from. One whose script came
+// with code compiled later (Compiler.compile) is given the program the VM runs now, written again when more was compiled: a kept
+// or built program's first such compile puts another in the place of the one it started with (compileProgramAgain).
+class ProgramImage {
+public:
+    // Made once the VM has loaded its program. `loadedFrom`: the bytes that was read from, if it was (a worker's own).
+    explicit ProgramImage(VM& vm, std::shared_ptr<const std::string> loadedFrom = nullptr);
+    // For a worker whose script is module `entry`; -1 for one of the standard library's own.
+    std::shared_ptr<const std::string> of(int entry);
+
+private:
+    VM& vm_;
+    std::mutex mutex_;
+    const Program& started_;  // run from source, what is compiled later is added to it: its first modules and globals are written
+    const size_t startedModules_, startedGlobals_;
+    std::shared_ptr<const std::string> startedBytes_;
+    std::shared_ptr<const std::string> nowBytes_;
+    std::vector<FunctionProto*> nowModules_;  // those in nowBytes_: whatever is compiled adds one
+    size_t nowGlobals_ = 0;
+};
 
 // ---- A part of a program kept by itself (D145) ----
 //

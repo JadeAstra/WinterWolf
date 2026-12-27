@@ -1338,8 +1338,9 @@ public:
     // it runs at the same time as this one, on another core. The two share nothing and
     // exchange messages, which are copied.
 
-    // The program as bytes, for a worker to load its own copy from. Set by whoever loaded it.
-    std::function<std::string()> programImage;
+    // The program as bytes, for a worker to load its own copy from. Set by whoever loaded it. Asked for
+    // with the module its script is, -1 for one of the standard library's own (ProgramImage).
+    std::function<std::shared_ptr<const std::string>(int entry)> programImage;
     // In a worker: the link to the program that started it.
     std::shared_ptr<WorkerLink> workerLink;
     // In a worker: the object its messages are delivered to (Worker.parent).

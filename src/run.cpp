@@ -166,11 +166,7 @@ int runProgram(VM& vm, Program& program, int entry) {
     vm.onThreadError = reportThreadError;
     vm.onUnaskedError = reportUnaskedError;
     // A worker has a VM of its own, and loads its own copy of the program from these bytes.
-    vm.programImage = [&program] {
-        std::ostringstream image(std::ios::binary);
-        writeProgram(program, image);
-        return image.str();
-    };
+    vm.programImage = [image = std::make_shared<ProgramImage>(vm)](int entry) { return image->of(entry); };
     vm.onThreadExit = [](int code) {
         profile::finish();  // ww --profile: written before the process ends here
         std::cout.flush();

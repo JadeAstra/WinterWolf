@@ -2338,16 +2338,22 @@ void verifyModule(FunctionProto& module, const Program& program, bool trusted) {
     verifyTree(module, program, false, trusted);
 }
 
-void writeProgram(const Program& program, std::ostream& out) {
+void writeProgram(const Program& program, std::ostream& out) { writeProgram(program, out, program.modules.size(), program.globalNames.size()); }
+
+void writeProgram(const Program& program, std::ostream& out, size_t modules, size_t globals) {
     Writer w{out};
     out.write(kMagic, sizeof kMagic);
     w.u8(kFormatVersion);
 
-    w.u32(static_cast<uint32_t>(program.globalNames.size()));
-    for (const std::string& name : program.globalNames) w.str(name);
+    w.u32(static_cast<uint32_t>(globals));
+    for (size_t i = 0; i < globals; i++) w.str(program.globalNames[i]);
 
-    w.u32(static_cast<uint32_t>(program.modules.size()));
-    for (const FunctionProto* module : program.modules) w.proto(*module);
+    w.u32(static_cast<uint32_t>(modules));
+    // (A module whose compile was refused as the program ran is null and keeps its number: written as one that does nothing.)
+    FunctionProto refused;
+    refused.code = {static_cast<uint8_t>(Op::Null), static_cast<uint8_t>(Op::Return)};
+    refused.lines.assign(2, 0);
+    for (size_t i = 0; i < modules; i++) w.proto(program.modules[i] != nullptr ? *program.modules[i] : refused);
     w.u32(static_cast<uint32_t>(program.entry));
 
     w.u32(static_cast<uint32_t>(program.compiledFrom.size()));
@@ -2364,6 +2370,30 @@ void writeProgram(const Program& program, std::ostream& out) {
         w.str(resource.name);
         w.str(resource.data);
     }
+}
+
+ProgramImage::ProgramImage(VM& vm, std::shared_ptr<const std::string> loadedFrom)
+    : vm_(vm), started_(*vm.currentProgram()), startedModules_(started_.modules.size()), startedGlobals_(started_.globalNames.size()),
+      startedBytes_(std::move(loadedFrom)) {}
+
+std::shared_ptr<const std::string> ProgramImage::of(int entry) {
+    std::lock_guard<std::mutex> hold(mutex_);
+    const auto written = [](const Program& program, size_t modules, size_t globals) {
+        std::ostringstream image(std::ios::binary);
+        writeProgram(program, image, modules, globals);
+        return std::make_shared<const std::string>(std::move(image).str());
+    };
+    if (entry < 0 || static_cast<size_t>(entry) < startedModules_) {
+        if (startedBytes_ == nullptr) startedBytes_ = written(started_, startedModules_, startedGlobals_);
+        return startedBytes_;
+    }
+    const Program& now = *vm_.currentProgram();
+    if (nowBytes_ == nullptr || nowModules_ != now.modules || nowGlobals_ != now.globalNames.size()) {
+        nowBytes_ = written(now, now.modules.size(), now.globalNames.size());
+        nowModules_ = now.modules;
+        nowGlobals_ = now.globalNames.size();
+    }
+    return nowBytes_;
 }
 
 bool looksLikeBytecode(const std::string& data) {
