@@ -330,6 +330,7 @@ val freeServersLock = Lock()
 // waits until it is up (the poll below brings it up, every 15 s).
 var downStartable : Set<string> = setOf()
 var freeServers : List<string> = []
+var windowsServers : List<string> = []   // those answering on Windows, running something or not
 
 // Whether a run asked for this computer may go to a test server instead: not a hold, not one
 // asked to stay (--here), and nothing in it a server's run would not have: a --remote of its own,
@@ -426,14 +427,32 @@ fun pump() {
     val outside = outsideRun()
     val free = freeServersLock.useKey { freeServers.toList() }
     val looking = lookingHere.get()
+    // A build for a server, none named: in line at one as soon as it is asked for, the one with the fewest before it.
+    // (It waited for a server free with nobody in line there, and every later run that named one went first: 2 hours
+    // and a half, 2026-12-26.)
+    val builders = freeServersLock.useKey { windowsServers.filter { !isPaused(it) }.toList() }
+    for (e in entries) {
+      if (e.state != "queued" or !needsServer(e) or builders.isEmpty()) { continue }
+      fun before(p : string) : int => entries.count { it.where == p and (it.active or it.state == "queued") }
+      val inOrder = order.filter { it in builders } + builders.filter { it !in order }
+      val least = inOrder.map { before(it) }.min()!!
+      val to = inOrder.firstOrNull { before(it) == least and it in free } ?: inOrder.first { before(it) == least }
+      e.where = to
+      e.arguments = ["--remote", to] + e.arguments
+      e.movedFrom = "no server named"
+      e.why = ""
+      val note = "the build goes to $to" + (least == 0 ? "" : ", $least before it there")
+      e.tell?.invoke({"note": note})
+      say("run ${e.id}: $note")
+      dirty = true
+    }
     for (e in entries) {
       if (looking and e.state == "queued" and e.where == "here") { continue }
-      if (e.state == "queued" and movable(e)) {
+      if (e.state == "queued" and movable(e) and !needsServer(e)) {
         val hereBusy = "here" in busy or outside != null or isPaused("here")
         var to : string? = null
         for (p in order + free.filter { it !in order }) {
           if (p == "here") {
-            if (needsServer(e)) { continue }
             if (!hereBusy) { break }
           } else if (p in free and p !in busy and !isPaused(p) and !entries.any { q -> q.where == p and q.state == "queued" }) {
             to = p
@@ -444,8 +463,7 @@ fun pump() {
           e.where = to!!
           e.arguments = ["--remote", to!!] + e.arguments
           e.movedFrom = hereBusy ? "this computer busy" : "the hub's order"
-          val note = needsServer(e) ? "the build goes to $to, which is free" :
-                     (hereBusy ? "this computer is busy: the run goes to $to, which is free"
+          val note = (hereBusy ? "this computer is busy: the run goes to $to, which is free"
                                : "the run goes to $to, free and before this computer in the hub's order") + " (--here keeps a run here)"
           e.why = ""
           e.tell?.invoke({"note": note})
@@ -455,7 +473,7 @@ fun pump() {
       }
       if (e.state != "queued") { continue }
       if (needsServer(e)) {
-        val why = "waiting for a Windows test server that is free"
+        val why = "waiting for a Windows test server that answers"
         if (e.why != why) {
           e.why = why
           e.tell?.invoke({"note": why})
@@ -1172,6 +1190,7 @@ thread(daemon = true) {
   }
   while (true) {
     val found : List<string> = []
+    val windows : List<string> = []
     val down : Set<string> = setOf()
     var servers : Map<string, RemoteServer> = {:}
     try { servers = pairedServers(clientState) } catch (e : IOException) { tell("(all)", "those paired with not read: ${e.message}") }
@@ -1180,7 +1199,10 @@ thread(daemon = true) {
       try {
         val s = serverStatus(servers[name]!!, clientKeys, 10.seconds)
         val runs = ((s["runs"] as List<any?>?) ?: []).size
-        if (s["system"] == "windows" and runs == 0) { found.add(name) }
+        if (s["system"] == "windows") {
+          windows.add(name)
+          if (runs == 0) { found.add(name) }
+        }
         tell(name, s["system"] != "windows" ? "answers (${s["system"]}: runs go there only when asked)" : runs == 0 ? "free" : "running")
       } catch (e : Exception) {
         tell(name, "not answering: ${e.message}")
@@ -1208,9 +1230,11 @@ thread(daemon = true) {
     val changed = freeServersLock.useKey {
       val was = freeServers
       val wasDown = downStartable
+      val wasWindows = windowsServers
       freeServers = found
+      windowsServers = windows
       downStartable = down
-      was != found or wasDown != down
+      was != found or wasDown != down or wasWindows != windows
     }
     if (changed) { pump() }
     Thread.sleep(15.seconds)

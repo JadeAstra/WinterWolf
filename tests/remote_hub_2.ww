@@ -131,6 +131,30 @@ if (!ordered.error.contains("before this computer")) { println("the hub said:\n$
 if (ordered.exitCode != 0) { println("the ordered run said:\n${ordered.output}\n${ordered.error}") }   // why, where it failed
 println(run(["--hub", "order", "off"]).exitCode, status().contains("first free of: this computer"))   // expect: 0 true
 
+// A build for a server, none named, takes its place in line there as it is asked for: a run asked for after it that names
+// the server waits for both (2026-12-26: such a build waited until nobody was in line anywhere, 2 hours and a half). The
+// checkout here has nothing to build: it fails as soon as it is begun.
+release.deleteIfExists()
+val holder = start(["--console", "--only", "slower.ww", "--ways", "script", "--remote", "spare"] + (stressed ? ["--time-limit", "1100"] : []))
+println(waitFor { status().contains("spare: run ") })   // expect: true
+val build = start(["--build", FilePath(dir, "made.exe").text])
+val buildSaid = build.error.readLine() ?: ""
+println(buildSaid.contains("the build goes to spare, 1 before it there"))   // expect: true
+if (!buildSaid.contains("goes to spare")) { println(buildSaid, status()) }   // why, where it was not
+val afterBuild = start(["--console", "--only", "hello.ww", "--ways", "script", "--remote", "spare"])
+val readingAfter = thread { afterBuild.output.readText() }
+val readingBuild = thread { build.output.readText() + build.error.readText() }
+var behindBoth = false
+while (true) {
+  val line = afterBuild.error.readLine() ?: break
+  if (line!!.contains("waiting: 2 before it on spare")) { behindBoth = true }
+  if (line!!.contains("waiting: ")) { release.writeText("") }
+}
+release.writeText("")
+println(behindBoth, holder.waitFor(), build.waitFor() != 0, afterBuild.waitFor())   // expect: true 0 true 0
+readingAfter.get()
+readingBuild.get()
+
 // Two servers on this computer are one machine, which runs one test run at a time, as WSL's and ARM64's are: a run for the
 // second waits for the one on the first (2026-12-25: it was begun, and refused there). Here the same server by two names.
 val pairedFile = dir.walk().first { it.name == "servers.json" and it.readText().contains("\"spare\"") }
