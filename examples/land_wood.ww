@@ -6,6 +6,7 @@
 // trunk one stands before has ninety-six sides, a far twig is a flat strip. Each goes over by itself, where it is not seen to: a tree
 // never changes as a whole.
 import Frostfang.*
+import ruff_shade.*
 import land_look.*
 import land_hidden.*
 import land_plants.*
@@ -47,7 +48,7 @@ private fun chooseWood(common : string) : string => common + spaceNoise + lightP
     if (abs(p.y) - p.w > r * sqrt(scene.lens.y * scene.lens.y + 1.0)) return;
     float grown = grownAt(s, k.flags & 3, far) * yearOf(s, k, high, season).z;
     if (grown <= 0.0) return;
-    float size = high * grown / (max(far - r, 0.05) * scene.lens.z);
+    float size = high * grown / pixelAt(max(far - r, 0.05));
     // (They lie by the size from which on they are drawn: how many are.)
     int low = 0, top = h.many;
     while (low < top) {
@@ -128,14 +129,14 @@ private fun growWood(common : string) : string => common + spaceNoise + lightPar
     // (One size for all of a strand, so that its lengths meet.)
     vec3 v = strand.ball.xyz * across;
     vec3 at = (s.x.xyz * v.x + s.y.xyz * v.y + s.z.xyz * v.z) * grown;
-    float size = high / (max(length(foot + at) - strand.ball.w * high, 0.05) * scene.lens.z);
+    float size = high / pixelAt(max(length(foot + at) - strand.ball.w * high, 0.05));
     if (size <= one.from || size > one.to) return;
     Ring a = rings[h.rings + one.a], b = rings[h.rings + one.b];
     v = (a.at + b.at) * 0.5 * across;
     at = (s.x.xyz * v.x + s.y.xyz * v.y + s.z.xyz * v.z) * grown;
     float roots = max(float(a.more >> 16), float(b.more >> 16)) / 65535.0;
     float thick = max(a.thick, b.thick);
-    float r = (length(b.at - a.at) * 0.5 + thick * (1.0 + roots)) * high * 1.1 + 0.4 * scene.lens.z * length(foot);
+    float r = (length(b.at - a.at) * 0.5 + thick * (1.0 + roots)) * high * 1.1 + 0.4 * pixelAt(length(foot));
     at = foot + blown(s, k, foot, at, at, s.y.xyz / tall, tall, true, false);
     vec4 p = scene.view * vec4(at, 1);
     if (p.w < -r) return;
@@ -182,12 +183,12 @@ class LandWood(common : string, private val hidden : Hidden) {
   private var strands = Buffer3D(strandBytes)
   private val choose = Compute3D(chooseWood(common))
   private val grow = Compute3D(growWood(common))
-  private val look = Program3D(plantLook(common, ofWood = true))
+  private val look = TwoLooks(plantLook(common, ofWood = true))
   private val told : Map<int, Bytes> = {:}
   private var changed = false
 
   fun give(things : Buffer3D, looks : Buffer3D) {
-    for (p in [choose, grow, look] as List<CardProgram>) {
+    for (p in [choose, grow] as List<CardProgram> + look.both) {
       p["things"] = things
       p["looks"] = looks
       p["heads"] = heads
@@ -200,7 +201,7 @@ class LandWood(common : string, private val hidden : Hidden) {
     grow["late"] = late
     look["lengths"] = lengths
   }
-  fun set(scene : Buffer3D) { for (p in [choose, grow, look] as List<CardProgram>) { p["scene"] = scene } }
+  fun set(scene : Buffer3D, shades : Buffer3D) { for (p in [choose, grow] as List<CardProgram> + look.both) { inScene(p, scene, shades) } }
   // The wood of one shape.
   fun came(shape : int, of : Bytes) {
     told[shape] = of
@@ -228,7 +229,7 @@ class LandWood(common : string, private val hidden : Hidden) {
     }
     heads.write(0, of)
     choose["pieces"] = pieces
-    for (p in [grow, look] as List<CardProgram>) {
+    for (p in [grow] as List<CardProgram> + look.both) {
       p["rings"] = rings
       p["pieces"] = pieces
       p["strands"] = strands
@@ -244,7 +245,7 @@ class LandWood(common : string, private val hidden : Hidden) {
     for (n in 0..<sidesOf.size * 2) { args.putInt32(n * 16, sidesOf[n % sidesOf.size] * 6) }
     drawn.write(0, args)
     choose["all"] = top
-    for (p in [choose, grow, look] as List<CardProgram>) { p["season"] = season }
+    for (p in [choose, grow] as List<CardProgram> + look.both) { p["season"] = season }
     look["cooling"] = isSpring ? 0.0 : 1.0
     hidden.before(grow)
     grow["again"] = 0
@@ -264,7 +265,7 @@ class LandWood(common : string, private val hidden : Hidden) {
     for (n in sidesOf.size - 1 downTo 0) {
       look["listAt"] = begins[n]
       look["sides"] = sidesOf[n]
-      frame.trianglesFrom(look, drawn, (turn * sidesOf.size + n) * 16)
+      frame.trianglesFrom(look.now, drawn, (turn * sidesOf.size + n) * 16)
     }
   }
   fun draw(frame : Frame3D) { if (!told.isEmpty()) { GraphicsCard3D.timed("wood") { drawList(frame, 0) } } }

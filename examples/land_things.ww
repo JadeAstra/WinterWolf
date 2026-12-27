@@ -5,6 +5,7 @@
 // the wood of trees it makes itself (land_leaves.ww, land_wood.ww).
 import Jade.*
 import Frostfang.*
+import ruff_shade.*
 import world.Things.*
 import world.Batches.*
 import world.Plants.*
@@ -18,6 +19,7 @@ import land_stones.*
 import land_plants.*
 import land_leaves.*
 import land_wood.*
+import land_falls.*
 import meadow_field.*
 
 // ---- What the workers make ----
@@ -39,16 +41,23 @@ fun thingsOf(of : Things, on : Local, asked : Bytes) : Bytes {
   val b = batchThings(of, Tile(asked.int32(0), asked.int32(4), asked.int32(8), asked.int32(12)))
   val heads : List<int> = []
   val all : List<Bytes> = []
+  // (Nothing that grows does so where a stream falls.)
+  var reach = 0.0
+  for (g in b.groups) { for (n in 0..<g.count) { reach = Math.max(reach, Math.max(Math.abs(g.data[n * thingParts + 3]), Math.max(Math.abs(g.data[n * thingParts + 7]), Math.abs(g.data[n * thingParts + 11])))) } }
+  val falls = FallsBy(of.g, b.origin, reach * 1.75 + 8.0, b.groups.any { it.count > 0 and isPlant(of.g.tables.things[it.kind].shape) })
   for (g in b.groups) {
     val k = of.g.tables.things[g.kind]
     val named = stoneNames.indexOf(k.shape)
     if (named < 0 and !isPlant(k.shape) or g.count == 0) { continue }
     val id = named >= 0 ? named * 16 + k.tier * 4 + g.shape : stoneLooks + g.kind * looksEach + g.colour * 3 + g.shape
     val out = Bytes(g.count * thingBytes)
+    var many = 0
     for (n in 0..<g.count) {
-      val (from, to) = Pair(n * thingParts, n * thingBytes)
+      val (from, to) = Pair(n * thingParts, many * thingBytes)
       fun part(i : int) : float => g.data[from + i].toFloat()
       fun column(i : int) : Place => Place(part(i), part(4 + i), part(8 + i))
+      if (named < 0 and !falls.none and falls.take(b.origin + column(3), 0.3 + Math.min(1.2, column(0).far() * 0.3))) { continue }
+      many += 1
       val at = on.into(b.origin + column(3))
       for ((i, w) in [at.x, at.y, at.z].withIndex()) {
         val c = on.turned(column(i))
@@ -59,8 +68,9 @@ fun thingsOf(of : Things, on : Local, asked : Bytes) : Bytes {
       out.putFloat32(to + 64, part(16)).putFloat32(to + 68, part(17)).putFloat32(to + 72, part(19))
       out.putInt32(to + 76, id)
     }
-    heads.addAll([id, g.count])
-    all.add(out)
+    if (many == 0) { continue }
+    heads.addAll([id, many])
+    all.add(out[0..<many * thingBytes])
   }
   val head = Bytes(8 + heads.size * 4)
   for ((n, v) in heads.withIndex()) { head.putInt32(8 + n * 4, v) }
@@ -104,7 +114,7 @@ private fun chooseThings(common : string) : string => common + thingLook + hidde
     if (p.w < -r) return;
     if (abs(p.x) - p.w > r * sqrt(scene.lens.x * scene.lens.x + 1.0)) return;
     if (abs(p.y) - p.w > r * sqrt(scene.lens.y * scene.lens.y + 1.0)) return;
-    float pixels = r / (max(far - r, 0.05) * scene.lens.z);
+    float pixels = r / pixelAt(max(far - r, 0.05));
     if (pixels < 0.7) return;
     if (hiddenBall(at, r * (stone ? 1.0 : 0.85))) {
       if (again == 0) {
@@ -117,7 +127,7 @@ private fun chooseThings(common : string) : string => common + thingLook + hidde
     if (stone) {
       if (grownAt(s, (s.shape >> 2) & 3, far) <= 0.0) return;
       // (The coarsest that is right to within half a pixel.)
-      float size = max(high, aside) / (max(far - r, 0.05) * scene.lens.z);
+      float size = max(high, aside) / pixelAt(max(far - r, 0.05));
       vec4 off = looks[s.shape].glow;
       int level = size * off.x < 0.5 ? 0 : size * off.y < 0.5 ? 1 : size * off.z < 0.5 ? 2 : size * off.w < 0.5 || ((s.shape >> 2) & 3) < 2 ? 3 : 4;
       tell(one, stoneShape(s.shape, level), false);
@@ -177,10 +187,10 @@ class LandThings(common : string, private val hidden : Hidden) {
     writeonly buffer uint to[];
     void work() { to[item.x] = from[item.x]; }
   """)
-  private val stoneProgram = Program3D(stoneLook(common))
-  private val plantProgram = Program3D(plantLook(common, false))
+  private val stoneProgram = TwoLooks(stoneLook(common))
+  private val plantProgram = TwoLooks(plantLook(common, false))
   // (Dotted, for those going over from one shape into the next: a program that leaves out pixels has the hidden ones coloured too.)
-  private val goingOver = Program3D(plantLook(common, true))
+  private val goingOver = TwoLooks(plantLook(common, true))
   val leaves = LandLeaves(common, hidden)
   val wood = LandWood(common, hidden)
   private val places = Room(most)
@@ -196,23 +206,26 @@ class LandThings(common : string, private val hidden : Hidden) {
   private var coming = 1                            // (shapes asked for or to be, not here yet)
   private var top = 0
   private var changed = false
+  // How often what stands there has become another.
+  var changes = 0
+    private set
   private var reshaped = false
 
   init {
     things.write(0, Bytes(most * thingBytes).fill(255))
     choose["begins"] = begins
     choose["counts"] = counts
-    for (p in [choose, stoneProgram, plantProgram, goingOver] as List<CardProgram>) { p["things"] = things }
+    for (p in [choose] as List<CardProgram> + stoneProgram.both + plantProgram.both + goingOver.both) { p["things"] = things }
     choose["looks"] = looks
     plantProgram["looks"] = looks
     goingOver["looks"] = looks
     leaves.give(things, looks)
     wood.give(things, looks)
   }
-  fun set(scene : Buffer3D) {
-    for (p in [choose, stoneProgram, plantProgram, goingOver] as List<CardProgram>) { p["scene"] = scene }
-    leaves.set(scene)
-    wood.set(scene)
+  fun set(scene : Buffer3D, shades : Buffer3D) {
+    for (p in [choose] as List<CardProgram> + stoneProgram.both + plantProgram.both + goingOver.both) { inScene(p, scene, shades) }
+    leaves.set(scene, shades)
+    wood.set(scene, shades)
   }
   // How many tiles are still to be made, and how many there are.
   val missing : int
@@ -253,6 +266,7 @@ class LandThings(common : string, private val hidden : Hidden) {
     shapes.sortBy { -it.dots.size }
     reshaped = true
     changed = true
+    changes += 1
   }
   private fun cameTiles(b : Bytes) {
     val kept : Set<int> = Set()
@@ -272,6 +286,7 @@ class LandThings(common : string, private val hidden : Hidden) {
       places.give(t.at, t.many)
       for ((shape, n) in t.shapes) { each[shape] -= n }
       changed = true
+      changes += 1
     }
   }
   private fun cameThings(b : Bytes) {
@@ -298,6 +313,7 @@ class LandThings(common : string, private val hidden : Hidden) {
     things.write(at * thingBytes, b[from..<b.size])
     top = Math.max(top, at + many)
     changed = true
+    changes += 1
   }
   // Where each shape's seen are told, and its corners.
   private fun arrange() {
@@ -337,10 +353,11 @@ class LandThings(common : string, private val hidden : Hidden) {
       seen = Buffer3D(at * 20)
     }
     listed = at
-    for (p in [choose, stoneProgram, plantProgram, goingOver] as List<CardProgram>) { p["seen"] = seen }
+    for (p in [choose] as List<CardProgram> + stoneProgram.both + plantProgram.both + goingOver.both) { p["seen"] = seen }
   }
 
-  fun find(season : float, isSpring : bool) {
+  // `leaf`: how many pixels a leaf covers at least.
+  fun find(season : float, isSpring : bool, leaf : float = 12.0) {
     if (top == 0 or shapes.isEmpty()) { return }
     if (changed) { arrange() }
     counts.write(0, none)
@@ -354,7 +371,7 @@ class LandThings(common : string, private val hidden : Hidden) {
     hidden.before(choose)
     choose.run((top + 63) / 64)
     wood.find(top, season, isSpring)
-    leaves.find(top, season, isSpring)
+    leaves.find(top, season, isSpring, leaf)
   }
   // `season`: 1 at midsummer, -1 at midwinter; and whether it is spring and not autumn between.
   fun draw(frame : Frame3D, season : float, isSpring : bool) {
@@ -383,13 +400,13 @@ class LandThings(common : string, private val hidden : Hidden) {
   private fun drawList(frame : Frame3D, season : float, isSpring : bool, again : bool) {
     for (p in [stoneProgram, plantProgram, goingOver]) { p["season"] = season }
     for (p in [plantProgram, goingOver]) { p["cooling"] = isSpring ? 0.0 : 1.0 }
-    fun each(p : Program3D, what : (ShapeCorners) -> bool) {
+    fun each(p : TwoLooks, what : (ShapeCorners) -> bool) {
       for (s in drawn) {
         if (!what(s)) { continue }
         p["listAt"] = s.list + (again ? listed : 0) + (p == goingOver ? listed * 2 : 0)
         p["dotAt"] = s.first
         if (p != stoneProgram) { p["detail"] = s.which % 3 }
-        frame.trianglesFrom(p, again ? countsAgain : counts, (p == goingOver ? s.which + shapesMost : s.which) * 16)
+        frame.trianglesFrom(p.now, again ? countsAgain : counts, (p == goingOver ? s.which + shapesMost : s.which) * 16)
       }
     }
     GraphicsCard3D.timed("stones") { each(stoneProgram) { isStoneShape(it.which) } }

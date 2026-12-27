@@ -4,6 +4,7 @@
 // A shape of millions of triangles is so drawn with some ten thousands close by, and with a few far off. Where that changes
 // it is off by less than a pixel, before and after: nothing is dotted over, or turned slowly from one into the next.
 import Frostfang.*
+import ruff_shade.*
 import land_hidden.*
 import land_look.*
 import ruff_cut.*
@@ -19,8 +20,8 @@ private val modelParts = """
     return vec4(m.x.xyz * ball.x + m.y.xyz * ball.y + m.z.xyz * ball.z + vec3(m.x.w, m.y.w, m.z.w) - scene.eye.xyz, ball.w * m.size);
   }
   // How many pixels something is off that is told by a ball: at the nearest of it, and at the farthest.
-  float pixels(vec4 ball, float error) { return error / (max(length(ball.xyz) - ball.w, scene.lens.w) * scene.lens.z); }
-  float leastPixels(vec4 ball, float error) { return error / ((length(ball.xyz) + ball.w) * scene.lens.z); }
+  float pixels(vec4 ball, float error) { return error / pixelAt(max(length(ball.xyz) - ball.w, scene.lens.w)); }
+  float leastPixels(vec4 ball, float error) { return error / pixelAt(length(ball.xyz) + ball.w); }
   bool outside(vec4 ball) {
     vec4 p = scene.view * vec4(ball.xyz, 1);
     if (p.w < -ball.w) return true;
@@ -166,7 +167,7 @@ private fun modelLook(common : string) : string => common + lightParts + wayPart
     vec3 albedo = litColor(clamp(color.rgb, 0.0, 1.0)) * (0.72 + 0.5 * worn + 0.2 * grain);
     albedo = mix(albedo, vec3(0.085, 0.05, 0.03), smoothstep(0.62, 0.8, worn) * 0.6);
     float gloss = 0.35 * (1.0 - smoothstep(0.45, 0.7, worn));
-    float lit = sunny(scene.eye.xz + from.xz);
+    float lit = sunny(scene.eye.xz + from.xz) * unshaded(from, n);
     vec3 sunlight = vec3(1.0, 0.92, 0.76) * 3.4 * lit;
     vec3 sky = vec3(0.42, 0.55, 0.78) * 0.75;
     vec3 ground = vec3(0.10, 0.14, 0.04) * (0.4 + 0.6 * lit);
@@ -225,6 +226,9 @@ class RuffModels(common : string, private val hidden : Hidden) {
   private val shapes : List<Held> = []
   private val all : List<Model> = []
   private var changed = false
+  // How often what stands there has become another.
+  var changes = 0
+    private set
   private var jobsMany = 0
   private var models = Buffer3D(modelBytes)
   private var jobs = Buffer3D(8)
@@ -244,7 +248,7 @@ class RuffModels(common : string, private val hidden : Hidden) {
   private val drawnAgain = Buffer3D(20)
   private val chooseThose = Compute3D(chooseChunks(common))
   private val choose = Compute3D(chooseClusters(common))
-  private val look = Program3D(modelLook(common))
+  private val look = TwoLooks(modelLook(common))
   // By how many pixels what is drawn may be off the shape as it is. (As it was found while it was cut.)
   var askew = 1.0
   // Each cluster in a colour of its own, to see them by.
@@ -259,7 +263,7 @@ class RuffModels(common : string, private val hidden : Hidden) {
     choose["most"] = clustersMost
     look["seen"] = seen
   }
-  fun set(scene : Buffer3D) { for (p in [chooseThose, choose, look] as List<CardProgram>) { p["scene"] = scene } }
+  fun set(scene : Buffer3D, shades : Buffer3D) { for (p in [chooseThose, choose] as List<CardProgram> + look.both) { inScene(p, scene, shades) } }
   // Takes a shape; its number, for those that are to stand somewhere. (All of it is on the card then: the program need not keep it.)
   fun add(shape : CutShape) : int {
     // (Each counts from its own beginning: here from that of them all.)
@@ -270,11 +274,13 @@ class RuffModels(common : string, private val hidden : Hidden) {
     val h = chunks.put(moved(shape.chunks, cutChunkBytes, 40, k)) / cutChunkBytes
     shapes.add(Held(h, many, shape.whole))
     changed = true
+    changes += 1
     return shapes.size - 1
   }
   fun put(model : Model) {
     all.add(model)
     changed = true
+    changes += 1
   }
 
   private fun arrange() {
@@ -297,10 +303,10 @@ class RuffModels(common : string, private val hidden : Hidden) {
     for ((i, v) in work.withIndex()) { asked.putInt32(i * 4, v) }
     jobs = Buffer3D.of(asked)
     jobsMany = work.size / 2
-    for (p in [chooseThose, choose, look] as List<CardProgram>) { p["models"] = models }
+    for (p in [chooseThose, choose] as List<CardProgram> + look.both) { p["models"] = models }
     chooseThose["jobs"] = jobs
     for (p in [chooseThose, choose]) { p["chunks"] = chunks.buffer }
-    for (p in [choose, look] as List<CardProgram>) { p["clusters"] = clusters.buffer }
+    for (p in [choose] as List<CardProgram> + look.both) { p["clusters"] = clusters.buffer }
     look["triangles"] = triangles.buffer
     look["corners"] = corners.buffer
   }
@@ -338,7 +344,7 @@ class RuffModels(common : string, private val hidden : Hidden) {
   fun draw(frame : Frame3D) {
     if (all.isEmpty()) { return }
     look["seenFrom"] = 0
-    GraphicsCard3D.timed("models") { frame.trianglesFrom(look, drawnFirst) }
+    GraphicsCard3D.timed("models") { frame.trianglesFrom(look.now, drawnFirst) }
   }
   // Those that were hidden before, and may not be now.
   fun drawAgain(frame : Frame3D) {
@@ -361,7 +367,7 @@ class RuffModels(common : string, private val hidden : Hidden) {
       choose["lateCounts"] = chunkCounts        // (nor here)
       choose.runFrom(lateClusterCounts)
       look["seenFrom"] = clustersMost
-      frame.trianglesFrom(look, drawnAgain)
+      frame.trianglesFrom(look.now, drawnAgain)
     }
   }
   // How many of each the last picture had: chunks, those left out, clusters left out; clusters drawn, first and again. Waits for the card.

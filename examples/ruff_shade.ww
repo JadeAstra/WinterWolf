@@ -1,0 +1,203 @@
+// The sun's shadows of all that stands in a picture, the third step of Ruff: what the sun sees is drawn into squares about the eye,
+// each four times as wide as the one before, and a place whose light has something before it in its square is in the shade.
+//
+// The squares are kept: one is drawn anew when the eye has gone some way from its middle, a sixteenth of it a picture.
+import Frostfang.*
+
+val shadeLevels = 4
+val shadeWide = 2048                  // places each way in a square
+val shadeFirst = 32.0                 // how far the finest reaches (metres)
+private val shadeDeep = 6000.0        // how far toward the sun and away from it there may be anything
+private val headFloats = 64
+private val partsEach = 4             // a square is drawn in so many parts each way, one a picture
+
+// For every program that asks what the sun sees; what it is given is `shades`.
+val shadeParts = """
+  readonly buffer float shades[];     // how many squares there are; from 4 on which way is right, down there; then each one's middle, how far it reaches, and whether it is drawn
+  // How much of the sun comes past what stands before a place, told from the eye; `up` is off its surface, one metre long.
+  float unshaded(vec3 at, vec3 up) {
+    int squares = int(shades[0]);
+    vec3 right = vec3(shades[4], shades[5], shades[6]), down = vec3(shades[8], shades[9], shades[10]);
+    for (int l = 0; l < squares; l++) {
+      int h = 16 + l * 8;
+      float about = shades[h + 3];
+      if (shades[h + 4] == 0.0) continue;
+      vec3 q = at + (scene.eye.xyz - vec3(shades[h], shades[h + 1], shades[h + 2]));
+      float grain = about * ${2.0 / shadeWide};
+      q += up * (grain * 1.5) + scene.sun.xyz * grain;
+      vec2 on = vec2(dot(q, right), dot(q, down)) / about;
+      if (max(abs(on.x), abs(on.y)) > 0.98) continue;
+      float near = 0.5 + dot(q, scene.sun.xyz) * ${0.5 / shadeDeep};
+      vec2 p = (on * 0.5 + 0.5) * $shadeWide.0 - 0.5;
+      ivec2 i = ivec2(floor(p));
+      vec2 t = p - vec2(i);
+      int from = $headFloats + (int(shades[h + 5]) * $shadeWide + i.y) * $shadeWide + i.x;
+      vec4 open = vec4(shades[from] > near ? 0.0 : 1.0, shades[from + 1] > near ? 0.0 : 1.0, shades[from + $shadeWide] > near ? 0.0 : 1.0, shades[from + $shadeWide + 1] > near ? 0.0 : 1.0);
+      // (Some of it comes through leaves, and off what is lit.)
+      return mix(0.12, 1.0, mix(mix(open.x, open.y, t.x), mix(open.z, open.w, t.x), t.y));
+    }
+    return 1.0;
+  }
+"""
+// For a ground without any.
+fun noShades() : Buffer3D => Buffer3D(headFloats * 4)
+
+// A program that draws, and one that puts the same corners down without a colour, for what the sun sees: told alike. shade() is the last
+// of its functions.
+class TwoLooks(source : string) {
+  private val full = Program3D(source)
+  private val bare = Program3D(source[0..<source.lastIndexOf("  vec4 shade()")] + "  vec4 shade() { return vec4(0); }\n")
+  val both : List<CardProgram> = [full, bare]
+  op []=(name : string, value : any?) {
+    full[name] = value
+    bare[name] = value
+  }
+  // The one to draw with now.
+  val now : Program3D
+    get() => sunSees ? bare : full
+}
+private var sunSees = false
+
+// Gives a program the scene it is drawn in, and what the sun sees if it asks for that.
+fun inScene(p : CardProgram, scene : Buffer3D, shades : Buffer3D) {
+  p["scene"] = scene
+  if (p.buffers.contains("shades")) { p["shades"] = shades }
+}
+
+// `slot`: where among the squares' places it lies.
+private class Square(val about : float, var slot : int) {
+  var at = [0.0, 0.0, 0.0]
+  var drawnAt = -1                    // how many had been drawn before it
+  var isStale = true
+}
+// One that is being drawn, part by part.
+private class Drawing(val square : Square, val at : List<float>, val right : List<float>, val down : List<float>) {
+  var part = 0
+}
+private fun dot(a : List<float>, b : List<float>) : float => a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+class Shades {
+  // (With room for one more: a square is drawn there, and takes the place of the one before when it is done.)
+  val shades = Buffer3D((headFloats + (shadeLevels + 1) * shadeWide * shadeWide) * 4)
+  // The scene as the sun sees it: for the programs while a part is drawn.
+  private var scene : Buffer3D? = null
+  private val partWide = shadeWide / partsEach
+  private val near = Buffer3D(partWide * partWide * 4)
+  private val picture = View3D(partWide, partWide)
+  private val keep = Compute3D("""
+    layout(local_size_x = 64) in;
+    readonly buffer float near[];
+    writeonly buffer float shades[];
+    uniform int to;
+    uniform int wide;
+    void work() { shades[to + int(item.y) * $shadeWide + int(item.x)] = near[int(item.y) * wide + int(item.x)]; }
+  """)
+  private val squares : List<Square> = List(shadeLevels) { Square(shadeFirst * Math.pow(4.0, it).toFloat(), it) }
+  private var spare = shadeLevels
+  private var drawing : Drawing? = null
+  private var turn = 0
+  private var head = Bytes(headFloats * 4)
+  // Whether there are shadows: without, all is in the sun, and none are drawn.
+  var isOn = true
+    set(value) {
+      field = value
+      shades.write(0, value ? head : Bytes(headFloats * 4))
+    }
+
+  init {
+    shades.write(0, head)
+    keep["near"] = near
+    keep["shades"] = shades
+    keep["wide"] = partWide
+  }
+  // All are drawn anew, one after the other: what stands there is another.
+  fun forget() { for (s in squares) { s.isStale = true } }
+  // Whether one is being drawn or to be.
+  val isBusy : bool
+    get() => drawing != null or squares.any { it.isStale }
+
+  // Which is to be drawn next, `at` being under the eye and `over` how high that is above it; null where none needs to be.
+  private fun next(at : List<float>, over : float) : Square? {
+    fun off(s : Square) : float => List(3) { at[it] - s.at[it] }.maxOf { Math.abs(it) } / s.about
+    // (From high up nothing is near enough for the finest ones.)
+    val those = squares.filter { it.about > over * 0.8 or it == squares[^1] }
+    // (One that has gone stale before all, that drawn longest ago first; then the one the eye is farthest out of.)
+    val s = those.filter { it.isStale }.minByOrNull { it.drawnAt } ?: those.maxBy { off(it) }
+    return s.isStale or off(s) > 0.12 ? s : null
+  }
+  private fun begin(s : Square, eye : List<float>, sun : List<float>) : Drawing {
+    val side = Math.sqrt(sun[0] * sun[0] + sun[2] * sun[2])
+    val right = side < 0.001 ? [1.0, 0.0, 0.0] : [sun[2] / side, 0.0, -sun[0] / side]
+    val down = [sun[1] * right[2] - sun[2] * right[1], sun[2] * right[0] - sun[0] * right[2], sun[0] * right[1] - sun[1] * right[0]]
+    // (Its middle on whole places of it, so that the same edges fall on the same ones each time.)
+    val grain = 2.0 * s.about / shadeWide
+    val (r, d, u) = Triple(Math.round(dot(eye, right) / grain) * grain, Math.round(dot(eye, down) / grain) * grain, dot(eye, sun))
+    s.isStale = false
+    return Drawing(s, List(3) { right[it] * r + down[it] * d + sun[it] * u }, right, down)
+  }
+
+  // Draws a part of the square that needs it most, if one does. `told` is the scene of the picture to come, whose parts are at `at`;
+  // `ground` is how high the ground is under the eye. `find` finds what is in a scene (and how many places
+  // a leaf is to cover at least: a tree is seen through many times by the sun, and fewer do), `draw` draws it.
+  fun draw(told : Bytes, at : (string) -> int, ground : float, find : (Buffer3D, float) -> unit, draw : (Frame3D) -> unit) : bool {
+    if (!isOn) { return false }
+    fun three(name : string) : List<float> => List(3) { told.float32(at(name) + it * 4) }
+    val (eye, sun) = Pair(three("eye"), three("sun"))
+    if (drawing == null) {
+      val under = [eye[0], ground, eye[2]]
+      val s = next(under, eye[1] - ground)
+      if (s == null) { return false }
+      drawing = begin(s!!, under, sun)
+    }
+    val d = drawing!!
+    val about = d.square.about
+    val half = about / partsEach
+    val (column, row) = Pair(d.part % partsEach, d.part / partsEach)
+
+    val now = told[0..<told.size]
+    fun put(name : string, values : List<float>) { for (n in 0..<values.size) { now.putFloat32(at(name) + n * 4, values[n]) } }
+    val from = List(3) { eye[it] - d.at[it] }
+    val by = 0.5 / shadeDeep
+    val view : List<float> = []
+    for (n in 0..2) { view.addAll([d.right[n], d.down[n], sun[n] * by * half, 0.0]) }
+    view.addAll([dot(from, d.right) - (column * 2 + 1 - partsEach) * half, dot(from, d.down) - (row * 2 + 1 - partsEach) * half, (0.5 + dot(from, sun) * by) * half, half])
+    put("view", view)
+    put("lens", [0.0, 0.0, 0.0, 0.0])
+    put("sun", [sun[0], sun[1], sun[2], 2.0 * about / shadeWide])
+    put("size", [partWide.toFloat(), partWide.toFloat()])
+    // (As it stands when there is no wind: the next time it is drawn the shadows are where they were.)
+    now.putFloat32(at("wind") + 8, 0.0)
+    if (scene == null) { scene = Buffer3D(now.size) }
+    scene!!.write(0, now)
+    GraphicsCard3D.timed("sun finds") { find(scene!!, d.square == squares[0] ? 16.0 : 36.0) }
+    picture.draw(Color.black) { frame ->
+      GraphicsCard3D.timed("sun draws") {
+        sunSees = true
+        try { draw(frame) } finally { sunSees = false }
+        frame.depth(near)
+      }
+    }
+    keep["to"] = headFloats + ((spare * shadeWide) + row * partWide) * shadeWide + column * partWide
+    keep.run(partWide / 64, partWide)
+    d.part += 1
+    if (d.part < partsEach * partsEach) { return true }
+
+    // All of it is there: it takes the old one's place.
+    drawing = null
+    val s = d.square
+    s.at = d.at
+    s.drawnAt = turn
+    turn += 1
+    val was = s.slot
+    s.slot = spare
+    spare = was
+    head = Bytes(headFloats * 4).putFloat32(0, shadeLevels.toFloat())
+    for (n in 0..2) { head.putFloat32(16 + n * 4, d.right[n]).putFloat32(32 + n * 4, d.down[n]) }
+    for ((l, q) in squares.withIndex()) {
+      for (n in 0..2) { head.putFloat32(64 + l * 32 + n * 4, q.at[n]) }
+      head.putFloat32(76 + l * 32, q.about).putFloat32(80 + l * 32, q.drawnAt >= 0 ? 1.0 : 0.0).putFloat32(84 + l * 32, q.slot.toFloat())
+    }
+    shades.write(0, head)
+    return true
+  }
+}

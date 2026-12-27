@@ -8,6 +8,7 @@
 // For what grows on it, and for who walks on it, the card also has it from above, in squares of places about the eye.
 import Jade.*
 import Frostfang.*
+import ruff_shade.*
 import world.WorldMath.*
 import world.Tables.*
 import world.GroundBase.*
@@ -19,6 +20,7 @@ import land_hidden.*
 import land_makers.*
 import land_room.*
 import land_things.*
+import land_falls.*
 import ruff_models.*
 
 val clusterSize = 64
@@ -59,13 +61,13 @@ class Pool(val cornerSize : int, cornersFirst : int, val slotsMost : int, val pi
     choose["late"] = late
     choose["most"] = slotsMost
   }
-  fun give(to : Program3D) {
+  fun give(to : CardProgram) {
     to["pieces"] = pieces
     to["slots"] = slots
     to["indices"] = indices
     to["seen"] = seen
   }
-  fun set(scene : Buffer3D) { choose["scene"] = scene }
+  fun set(scene : Buffer3D, shades : Buffer3D) { inScene(choose, scene, shades) }
   // Where its corners and its clusters went; -1 where there is no room.
   fun put(piece : int, of : Bytes, triangles : Bytes, clusters : Bytes) : List<int> {
     val (nc, ns) = Pair(of.size / cornerSize, clusters.size / 32)
@@ -155,6 +157,7 @@ class LandPiece(val id : int, val level : int, val x : int, val y : int, val z :
   var index = -1
   var ground : view List<int> = [0, 0, 0, 0]
   var water : view List<int> = [0, 0, 0, 0]
+  var falls : view List<float> = []       // its waterfalls' middles (land_falls.ww)
   var surface = 0                 // how many of its clusters are not its skirt's
   var low : view List<float> = [0.0, 0.0, 0.0]
   val takes : List<LandPiece> = []       // those shown whose place it takes
@@ -174,6 +177,8 @@ val piecesMost = 16384
 // How far one may turn (radians) before it is found out anew which pieces there are to be.
 val turnedMost = 0.2
 val pieceAsked = 31 * 4
+// The coarsest pieces whose waterfalls have spray.
+val sprayLevel = 4
 
 // `at`: the place told as 0, 0 (its way from the world's middle), as high as the world is round. `detail`: a piece is drawn as finer ones
 // where the eye is nearer than so many times its side, if it is in the picture; out of it, down to `roughly` times (land_maker.ww). Under 2 it is
@@ -198,13 +203,19 @@ class LandGround : FieldGround {
   private val pieces = Buffer3D(piecesMost * 32)
   private val land : Pool
   private val sheets : Pool
-  private val landLook : Program3D
+  private val landLook : TwoLooks
   private val waterLook : Program3D
   val things : LandThings
+  // The spray of its waterfalls.
+  val falls : LandFalls
+  private var fallsChanged = false
   val hidden : Hidden
   // Shapes that stand on it, cut into clusters: made when they are first asked for.
   fun models() : RuffModels {
-    if (those == null) { those = RuffModels(plainParts, hidden) }
+    if (those == null) {
+      those = RuffModels(plainParts, hidden)
+      if (sceneOf != null) { those!!.set(sceneOf!!, shades) }
+    }
     return those!!
   }
   private var those : RuffModels? = null
@@ -255,12 +266,13 @@ class LandGround : FieldGround {
       all
     }
     sheets = Pool(waterBytes, cornersFirst / 10, 24000, pieces, plain, hidden)
-    landLook = Program3D(landShade(plain, clusterSize))
+    landLook = TwoLooks(landShade(plain, clusterSize))
     waterLook = Program3D(waterShade(plain, clusterSize), hides = false)
     things = LandThings(plain, hidden)
+    falls = LandFalls(plain)
     stamp = Compute3D(stampWork(plain, clusterSize))
     wipe["all"] = mapHigh
-    land.give(landLook)
+    for (p in landLook.both) { land.give(p) }
     sheets.give(waterLook)
     for ((name, buffer) in [Pair("pieces", pieces), Pair("slots", land.slots), Pair("indices", land.indices), Pair("mapAt", mapAt), Pair("mapHigh", mapHigh), Pair("mapLook", mapLook)]) { stamp[name] = buffer }
     giveCorners()
@@ -480,13 +492,17 @@ class LandGround : FieldGround {
       return m[(at - size)..<at]
     }
     p.ground = land.put(p.index, part(much[1]), part(much[2] / 32 * clusterSize * 6), part(much[2]))
-    p.water = sheets.put(p.index, part(much[3]), part(much[4] / 32 * clusterSize * 6), part(much[4]))
+    val water = part(much[3])
+    p.falls = p.level > sprayLevel ? [] : fallsIn(water, waterBytes, p.low)
+    if (!p.falls.isEmpty()) { fallsChanged = true }
+    p.water = sheets.put(p.index, water, part(much[4] / 32 * clusterSize * 6), part(much[4]))
     if (p.ground[0] < 0 or p.water[0] < 0) { throw IllegalStateException("more ground than there is room for on the card: ask for less detail") }
     giveCorners()
     p.surface = much[0]
     pieces.write(p.index * 32, Bytes(32).putFloat32(0, p.low[0]).putFloat32(4, p.low[1]).putFloat32(8, p.low[2]).putFloat32(12, p.side)
         .putFloat32(16, shown.isEmpty() ? -100.0 : now).putInt32(20, p.ground[0]).putInt32(24, p.water[0]))
     changed = true
+    shadows.forget()
   }
   private fun hide(p : LandPiece) {
     p.shown = false
@@ -496,11 +512,13 @@ class LandGround : FieldGround {
     shown.remove(p)
     known.remove(p.id)
     if (p.index < 0) { return }
+    if (!p.falls.isEmpty()) { fallsChanged = true }
     land.remove(p.ground)
     sheets.remove(p.water)
     room.give(p.index, 1)
     p.index = -1
     changed = true
+    shadows.forget()
   }
 
   // ---- From above ----
@@ -590,44 +608,77 @@ class LandGround : FieldGround {
 
   // ---- A picture ----
 
-  override fun ready(eye : Camera3D, scene : Buffer3D, v : View3D, time : float) {
+  // What the sun sees of it.
+  val shadows = Shades()
+  override val shades : Buffer3D
+    get() => shadows.shades
+  private fun seeIn(scene : Buffer3D) {
+    if (sceneOf == scene) { return }
+    sceneOf = scene
+    for (p in [waterLook, stamp] as List<CardProgram> + landLook.both) { inScene(p, scene, shades) }
+    land.set(scene, shades)
+    sheets.set(scene, shades)
+    things.set(scene, shades)
+    hidden.set(scene, shades)
+    falls.set(scene, shades)
+    those?.set(scene, shades)
+  }
+  private var stood = 0
+  private fun shadow(eye : Camera3D, told : Bytes) {
+    val stand = things.changes + (those?.changes ?: 0)
+    if (stand != stood) { shadows.forget() }
+    stood = stand
+    val on = hidden.isOn
+    hidden.isOn = false
+    shadows.draw(told, { stamp.offsetOf("scene", it) }, heightAt(eye.x, eye.z), { scene, leaf ->
+      seeIn(scene)
+      land.find()
+      things.find(season, isSpring, leaf)
+      those?.find()
+    }, { frame ->
+      those?.draw(frame)
+      things.draw(frame, season, isSpring)
+      land.draw(frame, landLook.now, true)
+    })
+    hidden.isOn = on
+  }
+  override fun ready(eye : Camera3D, scene : Buffer3D, told : Bytes, v : View3D, time : float) {
     now = time
-    if (sceneOf != scene) {
-      sceneOf = scene
-      for (p in [landLook, waterLook, stamp] as List<CardProgram>) { p["scene"] = scene }
-      land.set(scene)
-      sheets.set(scene)
-      things.set(scene)
-      hidden.set(scene)
-    }
+    seeIn(scene)
     ask(eye, v)
     mapped(eye)
     landLook["detail"] = detail
     landLook["season"] = season
     landLook["woodsFrom"] = woodsFrom
+    shadow(eye, told)
+    seeIn(scene)
+    if (fallsChanged) {
+      falls.put(feetOf(shown.flatMap { it.falls }, 0.5 * (1 << sprayLevel)), eye.x, eye.z)
+      fallsChanged = false
+    }
     hidden.begin(eye, v)
     land.find()
     things.find(season, isSpring)
-    if (those != null) {
-      those!!.set(scene)
-      those!!.find()
-    }
+    those?.find()
   }
   override fun draw(frame : Frame3D) {
     // (The trees first: what is behind them is not coloured, and the ground takes the longest to.)
     those?.draw(frame)
     things.draw(frame, season, isSpring)
-    GraphicsCard3D.timed("land") { land.draw(frame, landLook, true) }
+    GraphicsCard3D.timed("land") { land.draw(frame, landLook.now, true) }
     hidden.look(frame)
     sheets.find(true)
     those?.drawAgain(frame)
     things.drawAgain(frame, season, isSpring)
-    GraphicsCard3D.timed("land again") { land.drawAgain(frame, landLook) }
+    GraphicsCard3D.timed("land again") { land.drawAgain(frame, landLook.now) }
     hidden.end(frame)
   }
   override val depths : Buffer3D?
     get() => hidden.depths
-  override fun after(frame : Frame3D) { GraphicsCard3D.timed("water") { sheets.draw(frame, waterLook, false) } }
+  override fun after(frame : Frame3D) { GraphicsCard3D.timed("water") {
+      sheets.draw(frame, waterLook, false)
+      falls.draw(frame)
+    } }
 
   // What the last picture had: pieces, and clusters in the picture by how far. Waits for the card.
   fun drawn() : string => "${shown.count { it.index >= 0 }} pieces, ${land.slotRoom.size - land.slotRoom.free} clusters and ${land.cornerRoom.size - land.cornerRoom.free} corners, ${land.drawn()} in the picture, ${things.told()}"

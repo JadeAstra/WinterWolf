@@ -6,6 +6,7 @@
 // close by, and farther off fewer, each as much larger as makes up for the others, so that it stays as thick. Every leaf has
 // its turn, spread over the whole crown, and shrinks to nothing before it goes: there is no step from one shape to another.
 import Frostfang.*
+import ruff_shade.*
 import land_look.*
 import land_hidden.*
 import land_plants.*
@@ -118,7 +119,7 @@ private fun chooseCrowns(common : string) : string => common + spaceNoise + ligh
     if (abs(p.y) - p.w > r * sqrt(scene.lens.y * scene.lens.y + 1.0)) return;
     float grown = grownAt(s, k.flags & 3, far) * yearOf(s, k, high, season).z;
     if (grown <= 0.0) return;
-    float pixel = max(far - high * 0.3, 0.3) * scene.lens.z;
+    float pixel = pixelAt(max(far - high * 0.3, 0.3));
     float wanted = c.area * high * high * grown * grown / (pixel * pixel * finest);
     float every = float(c.sprays) * c.each;
     float leaves = clamp(wanted, 1.0, every);
@@ -363,7 +364,7 @@ private fun growLeaves(common : string) : string => common + spaceNoise + lightP
     vec3 at = foot + blew - way * ((kind == 0 ? 0.5 : 0.0) * reaches);
     if (twig) {
       // (Never thinner than a pixel, but then fewer.)
-      float pixel = far * scene.lens.z;
+      float pixel = pixelAt(far);
       broad = (kind == 0 ? 0.006 * reach : (kind == 1 ? 0.006 : 0.012) * aside2) * grown;
       float widest = max(broad, 0.6 * pixel);
       if (fract(r.w * 7.7) > max(broad / widest, 0.15)) return;
@@ -383,7 +384,7 @@ private fun growLeaves(common : string) : string => common + spaceNoise + lightP
     }
     // (Of one whose middle is hidden, whether anything along its two sides is not: every other pixel or so.)
     if (peeks) {
-      int steps = clamp(int(reaches / (2 * length(at) * scene.lens.z)), 2, 12);
+      int steps = clamp(int(reaches / (2 * pixelAt(length(at)))), 2, 12);
       bool sees = false;
       for (int n = 0; n <= steps && !sees; n++) {
         float t = float(n) / float(steps);
@@ -404,9 +405,9 @@ private fun growLeaves(common : string) : string => common + spaceNoise + lightP
     float cover = when.x * (twig ? 0.4 * r.z : smoothstep(0.0, 0.25, dot(whole, up) * 0.9 - fract(r.z * 11.3)) * 0.93 + 0.05);
     albedo = mix(mix(vec3(dot(albedo, vec3(0.3, 0.6, 0.1))), albedo, 0.85) * 0.52, vec3(0.86, 0.89, 0.93), cover);
     float glows = k.glow.w * (1.0 - cover);
-    float lit = b.lit;
+    float lit = b.lit * unshaded(mid + scene.sun.xyz * (0.05 + 0.5 * broadest), vec3(0));
     uint also = uint(clamp(twig ? 1.0 : cover, 0.0, 1.0) * 15.0 + 0.5) | uint(clamp(glows * 5.0, 0.0, 15.0) + 0.5) << 4;
-    bool close = reaches > 26.0 * length(at) * scene.lens.z;
+    bool close = reaches > 26.0 * pixelAt(length(at));
     vec3 through = twig ? vec3(0) : albedo * (kind == 1 ? vec3(0.25, 0.3, 0.15) : vec3(0.5, 0.55, 0.2)) * (1.0 - cover);
     if (!close) {
       // (Its light is worked out here, once for all of it.)
@@ -532,12 +533,10 @@ class LandLeaves(common : string, private val hidden : Hidden) {
   private val choose = Compute3D(chooseCrowns(common))
   private val grow = Compute3D(growSprays(common))
   private val leave = Compute3D(growLeaves(common))
-  private val closeLook = Program3D(leafLook(common))
-  private val look = Program3D(farLook(common))
+  private val closeLook = TwoLooks(leafLook(common))
+  private val look = TwoLooks(farLook(common))
   private val told : Map<int, Bytes> = {:}
   private var changed = false
-  // How many pixels a leaf covers at least: fewer and larger ones where they would be smaller.
-  var finest = 12.0
 
   fun give(things : Buffer3D, looks : Buffer3D) {
     for (p in [choose, grow, leave]) {
@@ -562,7 +561,7 @@ class LandLeaves(common : string, private val hidden : Hidden) {
     closeLook["leaves"] = leaves
     closeLook["fine"] = 1
   }
-  fun set(scene : Buffer3D) { for (p in [choose, grow, leave, closeLook, look] as List<CardProgram>) { p["scene"] = scene } }
+  fun set(scene : Buffer3D, shades : Buffer3D) { for (p in [choose, grow, leave] as List<CardProgram> + closeLook.both + look.both) { inScene(p, scene, shades) } }
   // The sprays of one shape.
   fun came(shape : int, of : Bytes) {
     told[shape] = of
@@ -603,7 +602,8 @@ class LandLeaves(common : string, private val hidden : Hidden) {
     for (p in [grow, leave] as List<CardProgram>) { p["sprays"] = sprays }
   }
   // Finds those of the first `top` things, and grows the leaves that were to be seen in the last picture.
-  fun find(top : int, season : float, isSpring : bool) {
+  // `leaf`: how many pixels a leaf covers at least: fewer and larger ones where they would be smaller.
+  fun find(top : int, season : float, isSpring : bool, leaf : float) {
     if (changed) { arrange() }
     if (told.isEmpty()) { return }
     val none = Bytes(16).putInt32(0, 64).putInt32(8, 1)
@@ -612,7 +612,7 @@ class LandLeaves(common : string, private val hidden : Hidden) {
     choose["all"] = top
     choose["season"] = season
     grow["season"] = season
-    choose["finest"] = finest
+    choose["finest"] = leaf
     leave["season"] = season
     leave["cooling"] = isSpring ? 0.0 : 1.0
     GraphicsCard3D.timed("crowns") { choose.run((top + 63) / 64) }
@@ -638,7 +638,7 @@ class LandLeaves(common : string, private val hidden : Hidden) {
     for (far in 0..1) {
       val p = far == 0 ? closeLook : look
       p["listAt"] = list * (closeMost + farMost) + far * closeMost
-      frame.trianglesFrom(p, drawn, list * 32 + far * 16)
+      frame.trianglesFrom(p.now, drawn, list * 32 + far * 16)
     }
   }
   fun draw(frame : Frame3D) { if (!told.isEmpty()) { GraphicsCard3D.timed("leaves") { drawList(frame, 0) } } }

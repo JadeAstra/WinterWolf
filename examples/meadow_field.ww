@@ -15,6 +15,7 @@
 // nothing before it goes.
 import Jade.*
 import Frostfang.*
+import ruff_shade.*
 
 // Whether this is that the card has no buffer as large as asked for: some, those worked out by the processor among them, stop at
 // 128 MB, and examples/land.ww takes more for its leaves, and for its ground where there is much of it.
@@ -54,12 +55,15 @@ fun sharedBy(ground : string, haze : int = 7500) : string {
     vec4 within;        // where in that cell (metres), a cell's side, how high the eye is over the ground
     vec4 lens;          // how much wide and high are made larger, what is one pixel at a metre, how near anything is seen
     vec4 thin;          // from how far blades are widened, from how far they are fewer besides, the farthest, how high grass is
-    vec4 sun;           // toward it
+    vec4 sun;           // toward it; and how large a pixel is at the least (metres): the sun's are alike however far off (ruff_shade.ww)
     vec4 wind;          // its way (x, z), how hard, how gusty
     vec4 size;          // the picture's pixels, how wide a blade is, and whether what is not seen is grown as well
     vec4 trod[16];      // where the grass was trodden: x and z from the eye, how far about, how much
   };
   readonly buffer Scene scene;
+
+  // How large a pixel is there.
+  float pixelAt(float far) { return max(far * scene.lens.z, scene.sun.w); }
 
   uint mixed(uint n) { n ^= n >> 16; n *= 0x7feb352du; n ^= n >> 15; n *= 0x846ca68bu; return n ^ (n >> 16); }
   uint two(uint a, uint b) { return mixed(a * 0x9e3779b9u + mixed(b + 0x3c6ef372u)); }
@@ -98,6 +102,7 @@ fun sharedBy(ground : string, haze : int = 7500) : string {
     c = c * (2.51 * c + 0.03) / (c * (2.43 * c + 0.59) + 0.14);
     return vec4(pow(clamp(c, 0.0, 1.0), vec3(1.0 / 2.2)), 1.0);
   }
+""" + shadeParts + """
   // What the clouds leave of the sun on the field: their shadows, which go over it with the wind.
   float sunny(vec2 p) {
     vec2 q = p - scene.wind.xy * scene.eye.w * 9.0;
@@ -359,7 +364,7 @@ fun bladeLook(grass : string, corners : string, count : int, which : int) : stri
     vec3 at = b.at + p + side * c.y * halved;
     place = ${away ? "b.at + tip * 0.5" : "at"};
     tint = of.rgb * of.rgb;
-    felt = vec4(of.a, sunny(scene.eye.xz + b.at.xz), far, exp2(-given(farOf(b.at.xz))));
+    felt = vec4(of.a, sunny(scene.eye.xz + b.at.xz) * unshaded(b.at + vec3(0, 0.15, 0), vec3(0)), far, exp2(-given(farOf(b.at.xz))));
     upward = t;
     return scene.view * vec4(at, 1);
   }
@@ -509,10 +514,14 @@ abstract class FieldGround {
   // How far off the haze is thick.
   val haze : int
     get() => 7500
+  // What the sun sees (ruff_shade.ww).
+  val shades : Buffer3D
+    get() => bare
+  private val bare = noShades()
   // Gives a program that has `source` in it the buffers it needs.
   fun give(to : CardProgram) { }
   // Before a picture is drawn; the ground, first of all; and what is over it, last.
-  fun ready(eye : Camera3D, scene : Buffer3D, v : View3D, time : float) { }
+  fun ready(eye : Camera3D, scene : Buffer3D, told : Bytes, v : View3D, time : float) { }
   abstract fun draw(frame : Frame3D)
   // How near each pixel is once it is drawn (Frame3D.depth), where it was looked at already; null: it was not.
   val depths : Buffer3D?
@@ -524,7 +533,7 @@ class Hills : FieldGround {
   override val source : string
     get() => hillsSource
   override fun heightAt(x : float, z : float) : float => groundAt(x, z)
-  override fun ready(eye : Camera3D, scene : Buffer3D, v : View3D, time : float) { land["scene"] = scene }
+  override fun ready(eye : Camera3D, scene : Buffer3D, told : Bytes, v : View3D, time : float) { inScene(land, scene, shades) }
   override fun draw(frame : Frame3D) { frame.triangles(land, 6, instances = levels * squares * squares) }
 }
 
@@ -575,6 +584,7 @@ class Meadow {
     scene = Buffer3D(told.size)
     for (p in [choose, grow, closeLook, nearLook, awayLook, sky] as List<CardProgram>) {
       p["scene"] = scene
+      if (p.buffers.contains("shades")) { p["shades"] = ground.shades }
       ground.give(p)
     }
     choose["patches"] = patches
@@ -642,7 +652,7 @@ class Meadow {
       told.putFloat32(choose.offsetOf("scene", "trod") + n * 16 + 12, much < 0.004 ? 0.0 : much)
     }
     scene.write(0, told)
-    ground.ready(camera, scene, v, time)
+    ground.ready(camera, scene, told, v, time)
     counts.write(0, Bytes(16).putInt32(4, 1).putInt32(8, 1))
     drawn.write(0, Bytes(72).putInt32(4, 1).putInt32(28, 1).putInt32(52, 1))
     v.draw(Color.black) { frame ->
