@@ -32,6 +32,7 @@ private class Heights {
   var pass = 0
 }
 private value Patch(val level : int, val face : int, val i : int, val j : int)
+private val patchBytes = 28
 
 // How low and high the ground (and its water) is, patch by patch, each asked for once and kept: so the chunks of air over it
 // and of rock under it are known for that without being made.
@@ -39,6 +40,29 @@ class HeightRanges(val g : Ground) {
   private val known : Map<Patch, Heights> = {:}
   private val R = g.R / 256.0
   var asked = 0        // (how many places)
+
+  // All that is known, as bytes, for `take` to have the next time: how many places were asked, then 28 bytes a patch.
+  fun toBytes() : Bytes {
+    val out = Bytes(8 + known.size * patchBytes).putInt64(0, asked)
+    var at = 8
+    for ((p, h) in known) {
+      out.putInt32(at, p.level << 8 | p.face << 4 | h.pass).putInt32(at + 4, p.i).putInt32(at + 8, p.j).putFloat64(at + 12, h.low).putFloat64(at + 20, h.high)
+      at += patchBytes
+    }
+    return out
+  }
+  fun take(from : Bytes) {
+    if (from.size < 8 or (from.size - 8) % patchBytes != 0) { return }
+    asked = from.int64(0)
+    for (at in 8..<from.size step patchBytes) {
+      val what = from.int32(at)
+      val h = Heights()
+      h.pass = what & 15
+      h.low = from.float64(at + 12)
+      h.high = from.float64(at + 20)
+      known[Patch(what >> 8, what >> 4 & 15, from.int32(at + 4), from.int32(at + 8))] = h
+    }
+  }
 
   // A patch: a square of a cube's face (out from the middle; past its edges it goes on), about two chunks of its level wide,
   // asked at 9 by 9 places, or at every other or every fourth of them where that is enough to know.

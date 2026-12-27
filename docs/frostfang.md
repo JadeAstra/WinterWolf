@@ -272,7 +272,8 @@ place on a planet as large as the Earth, all of it worked out from a number by `
 Workers make the ground in pieces, finer the nearer they are (`land_maker.ww`), and `land_ground.ww`
 puts them on the card, which finds those in the picture. What is in the picture is made
 first and finest, what is behind one coarser. The first start takes some minutes to make it all (and
-some 5 GB of memory); it is kept for the next. `bench/land.ww` times it.
+some 5 GB of memory); it is kept for the next, with the world's map of rain and rivers and how high the
+ground is, so that there is land after half a second then. `bench/land.ww` times it.
 
 Vulkan and OpenGL share the picture on the card and wait for one another there, so that nothing is
 copied. Where the card's driver cannot do that, each picture goes through memory:

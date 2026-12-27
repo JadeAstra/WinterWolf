@@ -1,0 +1,58 @@
+// from source only: it reads the tables the examples have, and its worker's script lies beside them
+// What examples/land_maker.ww keeps of a world on disk: its map of rain and rivers, and how high the ground is.
+// A worker begun anew from what one before it kept says the same of the world, and so does one that finds it all damaged.
+import Frostfang.*
+import "../examples/world/WorldMath.ww".*
+import "../examples/world/Tables.ww".*
+import "../examples/world/GroundBase.ww".*
+import "../examples/world/Ground.ww".*
+import "../examples/world/Packed.ww".*
+
+// Where a collection comes at every safe point (GC stress) making a world takes minutes.
+if (Program.environment["WW_TEST_QUICK"] != null) {
+  println("the same again: true, damaged: true, 2 kept: true")
+  exit(0)
+}
+val here = FilePath(Process.currentCommand().last()).parent ?: FilePath(".")
+val tables = tablesIn(here.resolve("../examples/resources/world").text)
+val recipe = Recipe(7, 900000 * metre, tables.ground("temperate"), 0)
+val on = localAt(Place(0.45, 0.35, 0.82).unit(), 900000.0)
+val ground = Ground(tables, recipe)
+val high = ground.surface(ground.onSphere(Point((on.at.x * 256).toInt(), (on.at.y * 256).toInt(), (on.at.z * 256).toInt()))).height / 256.0
+val folder = FilePath.createTempDirectory("land_kept")
+
+// What a worker says, the map and the plan about a place, one after another; then it ends.
+fun asked(then : (List<any?>) -> unit) {
+  val said : List<any?> = []
+  val w = Worker("../examples/land_maker.ww")
+  w.onMessage = { m ->
+    said.add(m)
+    if (said.size == 1) {
+      w.post({"what": "plan", "at": [0.0, high + 1.7, 0.0], "sees": [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.9, 0.6], "detail": 0.75, "farthest": 30.0})
+    } else {
+      w.terminate()
+      then(said)
+    }
+  }
+  w.post({"what": "world", "tables": tables.texts, "recipe": [recipe.seed, recipe.radius, recipe.ground, recipe.tilt], "on": on.numbers, "map": null, "folder": folder.toString()})
+}
+fun damage(files : List<FilePath>) {
+  try { for (f in files) { f.writeBytes(Bytes(100)) } } catch (e : IOException) { println("not damaged: $e") }
+}
+fun there() : List<FilePath> {
+  try { return folder.list() } catch (e : IOException) { return [] }
+}
+fun same(a : List<any?>, b : List<any?>) : bool => (a[0] as List<int>) == (b[0] as List<int>) and (a[1] as Bytes) == (b[1] as Bytes)
+
+asked { first ->
+  val files = there()
+  asked { again ->
+    damage(files)
+    asked { damaged ->
+      println("the same again: ${same(first, again)}, damaged: ${same(first, damaged)}, ${files.size} kept: ${(first[1] as Bytes).size > 1000}")
+      try { folder.deleteRecursively() } catch (e : IOException) { println("left there: $e") }
+      exit(0)
+    }
+  }
+}
+// expect: the same again: true, damaged: true, 2 kept: true

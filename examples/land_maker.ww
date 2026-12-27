@@ -15,9 +15,26 @@ import world.Mesher.*
 import world.Packed.*
 import land_stones.*
 
-class Maker(tables : Tables, recipe : Recipe, val on : Local, map : view List<int>?) {
-  // What a kept piece is of, besides the piece: another number here, and none kept before is taken for what is made now.
-  private val which = "1 ${recipe.seed} ${recipe.radius} ${recipe.ground} ${recipe.tilt} ${on.numbers}".toBytes()
+// What is kept of a world is named after it: another number here, and none kept before is taken for what is made now.
+fun worldName(recipe : Recipe) : string => "1 ${recipe.seed} ${recipe.radius} ${recipe.ground} ${recipe.tilt}"
+fun keptFile(folder : string, name : Bytes) : FilePath => FilePath(folder, Sha256.hash(name).toHex()[0..<24])
+// What was kept there; null where nothing was, or nothing one can read.
+fun readKept(file : FilePath) : Bytes? {
+  try { return file.exists() ? file.readBytes().inflate() : null } catch (e : IOException | DataFormatException) { return null }
+}
+fun keep(file : FilePath, all : Bytes) {
+  try { file.writeBytes(all.deflate(1), whole = true) } catch (e : IOException) { }
+}
+fun wholes(b : Bytes) : List<int> => List(b.size / 8) { b.int64(it * 8) }
+fun bytesOf(numbers : view List<int>) : Bytes {
+  val out = Bytes(numbers.size * 8)
+  for (i in 0..<numbers.size) { out.putInt64(i * 8, numbers[i]) }
+  return out
+}
+
+// `folder`: where the heights it plans by are kept; null: nowhere.
+class Maker(tables : Tables, val recipe : Recipe, val on : Local, map : view List<int>?, val folder : string?) {
+  private val which = "${worldName(recipe)} ${on.numbers}".toBytes()
   val g = Ground(tables, recipe, map)
   private var laid : Things? = null
   private fun of() : Things {
@@ -26,6 +43,7 @@ class Maker(tables : Tables, recipe : Recipe, val on : Local, map : view List<in
   }
   private var mesher : Mesher? = null
   private var ranges : HeightRanges? = null
+  private var askedKept = 0       // how many places had been asked for those heights that are kept
 
   // The pieces about a place (metres in the local frame), as fine as `detail` says in the picture and coarser out of it: four
   // numbers each and the 27 levels about it. `sees`: the way looked, across it, and how far it reaches sideways and up. Those in
@@ -33,11 +51,25 @@ class Maker(tables : Tables, recipe : Recipe, val on : Local, map : view List<in
   // (The pieces drawn as finer ones last time stay so when one looks away, unless they are very many.)
   private var finer : Set<int> = Set()
   fun plan(x : float, y : float, z : float, sees : view List<float>, detail : float, farthest : float) : Bytes {
-    if (ranges == null) { ranges = HeightRanges(g) }
+    val heightsFile = folder == null ? null : keptFile(folder!!, "heights ${worldName(recipe)}".toBytes())
+    if (ranges == null) {
+      ranges = HeightRanges(g)
+      val had = heightsFile == null ? null : readKept(heightsFile!!)
+      if (had != null) { ranges!!.take(had!!) }
+      askedKept = ranges!!.asked
+    }
     val eye = on.out(Place(x, y, z))
     fun way(at : int) : Place => on.out(Place(sees[at], sees[at + 1], sees[at + 2])) - on.at
     val look = Look(eye, detail, way(0), way(3), sees[6], sees[7])
+    val began = Instant.now().epochNanoseconds
     val list = chunksAbout(g, look, finer, ranges)
+    // (Finding out how high the ground is takes nearly all of the time. Not kept again for every few steps one goes: when a tenth
+    // more is known, or finding out a little took long, where what lies about it was not known either.)
+    val isLong = Instant.now().epochNanoseconds - began > 300000000
+    if (heightsFile != null and ranges!!.asked > askedKept + (isLong ? 0 : askedKept / 10)) {
+      askedKept = ranges!!.asked
+      keep(heightsFile!!, ranges!!.toBytes())
+    }
     finer = Set()
     for (c in list.size > 2500 ? [] : list) {
       var up = Chunk(c.level + 1, c.x >> 1, c.y >> 1, c.z >> 1)
@@ -65,10 +97,11 @@ class Maker(tables : Tables, recipe : Recipe, val on : Local, map : view List<in
   // What was made of `asked` before, or is now.
   private fun kept(asked : Bytes, folder : string?, make : () -> Bytes) : Bytes {
     if (folder == null) { return make() }
-    val file = FilePath(folder!!, Sha256.hash(asked + which).toHex()[0..<24])
-    try { if (file.exists()) { return file.readBytes().inflate() } } catch (e : IOException | DataFormatException) { }
+    val file = keptFile(folder!!, asked + which)
+    val had = readKept(file)
+    if (had != null) { return had!! }
     val made = make()
-    try { file.writeBytes(made.deflate(1), whole = true) } catch (e : IOException) { }
+    keep(file, made)
     return made
   }
   fun shapes() : Bytes => stoneShapes(of())
@@ -104,11 +137,18 @@ Worker.parent!!.onMessage = { said ->
   val what = m["what"]
   if (what == "world") {
     val r = m["recipe"] as List<int>
-    maker = Maker(Tables(m["tables"] as Map<string, string>), Recipe(r[0], r[1], r[2], r[3]), localOf(m["on"] as List<float>), m["map"] as List<int>?)
-    // (The first is told no map, and tells the one it made: it is all the others need.)
-    if (m["map"] == null) {
+    val recipe = Recipe(r[0], r[1], r[2], r[3])
+    val folder = m["folder"] as string?
+    val told = m["map"] as List<int>?
+    // (The first is told no map, and tells the one it made, or was kept: it is all the others need.)
+    val file = told != null or folder == null ? null : keptFile(folder!!, "map ${worldName(recipe)}".toBytes())
+    val had = file == null ? null : readKept(file!!)
+    maker = Maker(Tables(m["tables"] as Map<string, string>), recipe, localOf(m["on"] as List<float>), told ?: (had == null ? null : wholes(had!!)), folder)
+    if (told == null) {
       val made = maker!!.g.waterMap
-      Worker.parent!!.post((made == null ? [] : numbersOf(made!!)).frozen())
+      val numbers = made == null ? [] : numbersOf(made!!)
+      if (file != null and had == null and made != null) { keep(file!!, bytesOf(numbers)) }
+      Worker.parent!!.post(numbers.frozen())
     }
   } else if (what == "plan") {
     val at = m["at"] as List<float>
