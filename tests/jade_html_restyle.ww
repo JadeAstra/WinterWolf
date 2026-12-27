@@ -1,0 +1,321 @@
+// needs windows: it opens windows
+// A page styled by another sheet where it stands (HtmlView.styleBy), as a window of another width reads one whose @media
+// holds then or no more: each time as the page made anew is, with only what the rules reach done again. And the same of a
+// document's page (DocView.stylePageBy) and of prose.
+import Jade.*
+
+// Quick (WW_TEST_QUICK=1, under GC stress, where the whole of it takes many minutes): fewer pages.
+val quick = Program.environment["WW_TEST_QUICK"] == "1"
+
+class Dice(var s : int) {
+  fun nextInt(n : int) : int {
+    s = (s * 1103515245 + 12345) % 2147483648
+    return (s / 65536) % n
+  }
+}
+val rnd = Dice(7919)
+fun <T> of(all : view List<T>) : T => all[rnd.nextInt(all.size)]
+fun drawn(v : HtmlView, w : int) : string => Component(v).record(w, 900).map { "$it" }.join("\n")
+val round = [CssElement("html"), CssElement("body"), CssElement("main", "m", ["wrap"])]
+
+// ---- Any rules, on any page ----
+val bits = ["<i></i>", "<b class='x'>bold</b>", "<p class='y'>some words <code>here</code></p>", "<ol class='x'><li>one</li><li class='y'>two</li></ol>", "<div class='z' style='float:right'>fl</div>", "words ",
+            "<div class='x' style='display:flex'><i class='y'></i><p>in it</p></div>", "<table class='z'><tr><td>a</td><td class='x'>b c</td></tr></table>", "<a class='y' href='#q'>link</a>",
+            "<div class='z' style='position:absolute;top:3px'>abs</div>", "<div class='wrap' style='display:grid;grid-template-columns:auto 1fr'><i></i><b></b></div>", "<div class='y'><div class='x'>in <span class='z'>two</span></div></div>",
+            "<nav id='n'><h2>List</h2><a href='#a'>one</a></nav>", "<div class='x' style='padding:inherit'>its room</div>"]
+val rules = [".x{padding:7px}", ".y{margin:9px}", ".x{color:#080;font-size:20px}", ".y{display:none}", ".z{display:block}", "nav{display:none}", "#n{width:120px;background:#eee}", ".wrap{grid-template-columns:1fr}",
+             "td{padding:9px}", "table{border:2px solid #000;border-collapse:collapse}", ".x::before{content:'>'}", ".y::after{content:'<'}", ".x:hover{color:red}", "a:hover{background:#ff0}", ".z{float:left}", ".z{position:relative;top:4px}",
+             ".y .x{padding:3px;color:#00f}", "li:first-child{font-weight:bold}", "p{line-height:30px}", ".x{overflow:hidden;border-radius:4px}", "h2{font-size:12px}", "code{letter-spacing:2px;border:1px solid #999}", ".x{display:flex}",
+             ".y{--room:12px}", ".x{margin:var(--room,2px)}", ".z{display:table}", "i{display:inline-block;width:40px;height:10px}", ".x{text-align:center}", "nav a{padding:inherit}", "html{scroll-padding-top:50px}", "body{background:#fed}",
+             "main{padding:5px}", ".y{color:red}", ".x{padding:7px}", "[href]{color:#a0a}", "p + *{margin:4px}", ".y{text-decoration:underline}", ".x::before{content:'>>>'}", "tr{background:#def}"]
+{
+  var pages = 0
+  var done = 0
+  var wrong = 0
+  for (p in 0 ..< (quick ? 6 : 250)) {
+    val body = (1 .. 3 + rnd.nextInt(6)).map { of(bits) }.join("")
+    fun some(n : int) : string => (0 ..< rnd.nextInt(n)).map { of(rules) }.join(" ")
+    val css = "body{margin:0;font:14px sans-serif} ${some(5)} @media (max-width:600px){ ${some(5)} } ${some(4)} @media (min-width:601px){ ${some(5)} } @media (min-width:400px){ ${some(3)} }"
+    val isPage = p % 3 == 0
+    val html = isPage ? "<body>$body</body>" : "<div class='${of(["", "x", "y z"])}'>$body</div>"
+    fun sheet(w : int) : StyleSheet => Css.parse(css, width = w)
+    var root = Html.parse(html)
+    // One of three pages is prose's: words with no element round them.
+    if (p % 3 == 1) {
+      val bare = HtmlElement(Html.fragment)
+      for (c in root.children.toList()) { bare.children.add(c) }
+      root = bare
+    }
+    val v = HtmlView(root, sheet(800), false, 800, null, isPage ? [] : round)
+    if (rnd.nextInt(5) > 0) { drawn(v, 500) }
+    pages += 1
+    for (k in 1 .. 5) {
+      val at = of([800, 500, 300, 640])
+      // Of one that cannot be, nothing is done.
+      if (v.styleBy(sheet(at), at)) { done += 1 } else { v.show(root, sheet(at), false, at, null, isPage ? [] : round) }
+      if (rnd.nextInt(3) == 0) { continue }                     // twice with no layout between
+      if (rnd.nextInt(3) == 0) {
+        val e = of(root.elements().filter { it.tag != Html.fragment }.toList())
+        if (rnd.nextInt(2) == 0) { e.attributes["class"] = of(["x", "y", "z", "x y"]) } else { e.children.add(HtmlText(" more")) }
+        v.changed(e)
+      }
+      val w = of([500, 340])
+      val fresh = HtmlView(root, sheet(at), false, at, null, isPage ? [] : round)
+      if (drawn(v, w) != drawn(fresh, w)) {
+        wrong += 1
+        if (wrong < 4) { println("OTHER", p, k, at, css, Html.write(root)) }
+      }
+    }
+  }
+  println(pages == (quick ? 6 : 250), done > pages * 3, wrong)    // expect: true true 0
+}
+
+// ---- What is done again, and what cannot be ----
+// Whether the sheet for a narrow window was taken where the page stands.
+fun taken(css : string, html : string = "<div class=a><p class=b>words</p></div>", ancestors : view List<CssElement> = []) : bool {
+  val v = HtmlView(Html.parse(html), Css.parse(css, width = 800), false, 800, null, ancestors)
+  v.heightForWidth(300)
+  val before = drawn(v, 300)
+  val was = v.styleBy(Css.parse(css, width = 500), 500)
+  if (!was and drawn(v, 300) != before) { println("not left as it was: $css") }
+  return was
+}
+val narrow = "@media (max-width: 600px)"
+println("the same", taken("p { color: red }"), taken("$narrow { p { color: red } }"), taken("p { color: red } $narrow { .none { color: blue } } p { margin: 0 }"))
+// expect: the same true true true
+println("the page's own", taken("$narrow { html { scroll-padding-top: 5px } }"), taken("$narrow { body { background: red } }"), taken("$narrow { html { font-size: 20px } }"),
+        taken("$narrow { body { color: red } }"), taken("$narrow { :root { --a: 5px } }"))
+// expect: the page's own true true false false false
+println("round it", taken("$narrow { .wrap { margin: 5px } }", "<p>a</p>", round), taken("$narrow { .wrap { color: red } }", "<p>a</p>", round), taken("$narrow { .wrap { margin: 5px } } p { margin: inherit }", "<p>a</p>", round))
+// expect: round it true false false
+println("counted", taken("$narrow { p { counter-increment: n } }"), taken("p { counter-increment: n } $narrow { p { margin: 0 } }"))
+// expect: counted false true
+println("by the width", taken("p { width: 50vw }"), taken("p { width: 50vh } $narrow { p { margin: 0 } }"))
+// expect: by the width false true
+{
+  // Rules that stand in another order, or in another number of the same, are another sheet.
+  fun changed(a : string, b : string) : bool {
+    val v = HtmlView(Html.parse("<p>words</p>"), Css.parse(a))
+    v.heightForWidth(300)
+    return v.styleBy(Css.parse(b))
+  }
+  println("order", changed("p { margin: 0 } a { color: red }", "a { color: red } p { margin: 0 }"), changed("p { margin: 0 }", "p { margin: 0 } b { color: red }"))
+  // expect: order false true
+}
+{
+  // What the rules do not reach is not laid out again: a picture in it is not asked for its size.
+  var asked = 0
+  class Pictures : InlineObjects {
+    override fun size(tag : string) : Size? {
+      asked += 1
+      return Size(20, 10)
+    }
+    override fun paint(canvas : Canvas, tag : string, x : int, y : int, w : int, h : int) { }
+  }
+  val css = "body { margin: 0 } p { margin: 0 } .a { padding: 1px } $narrow { .a { padding: 9px } .b { padding: 5px } }"
+  val v = HtmlView(Html.parse("<body><div class=a><p>${"<img src=x>".repeat(20)}</p><p class=b>words</p></div></body>"), Css.parse(css, width = 800), false, 800)
+  v.inlineObjects = Pictures()
+  val h = v.heightForWidth(302)
+  val first = asked
+  asked = 0
+  v.styleBy(Css.parse(css, width = 500), 500)
+  println("asked", first > 0, v.heightForWidth(318) - h, asked)    // expect: asked true 26 0
+}
+
+// ---- Each thing the rules may say, there and back ----
+// A page drawn at 800, styled for `widths` in turn, looks each time as one made for that: "taken" where it was so where it
+// stands, "anew" where not, "OTHER" where it looks otherwise.
+fun over(css : string, html : string, ancestors : view List<CssElement> = [], widths : view List<int> = [500, 800], isOften : bool = true,
+         meanwhile : (HtmlView, HtmlElement) -> unit = { v, e -> }) : string {
+  val root = Html.parse(html)
+  val v = HtmlView(root, Css.parse(css, width = 800), false, 800, null, ancestors)
+  fun looks(w : int, at : int) : bool => drawn(v, w) == drawn(HtmlView(root, Css.parse(css, width = at), false, at, null, ancestors), w)
+  drawn(v, 300)
+  var said = "taken"
+  var had = 800
+  for (at in widths) {
+    val was = v.styleBy(Css.parse(css, width = at), at)
+    if (!was) { said = "anew" } else { had = at }
+    if (isOften or at == widths.last()) {
+      if (!looks(300, had)) { return "OTHER at $at" }
+      // What was not taken left all as it was, also for what changes after that.
+      meanwhile(v, root)
+      v.changed(root)
+      if (!looks(300, had)) { return "OTHER after $at" }
+    }
+  }
+  return said
+}
+val plain = "<div class=a><p class=b>words</p><p>more</p></div>"
+val box = "<div class=a><p class=b>words</p><p style='padding:inherit'>more</p></div>"
+println("any element", over("$narrow { * { margin: 5px } }", "<div><p>words</p></div>"), over("$narrow { [class] { margin: 5px } }", box), over("$narrow { :first-child { margin: 5px } }", box))
+// expect: any element taken taken taken
+println("in rem", over("body { font-size: 14px } p { margin: 1rem } $narrow { html { font-size: 30px } }", plain))
+// expect: in rem anew
+println("inherit", over("$narrow { .a { padding: 9px } }", box), over("p { margin: inherit } $narrow { .a { margin: 9px } }", plain), over("$narrow { .wrap { padding: 9px } }", "<p style='padding: inherit'>a</p>", round))
+// expect: inherit taken taken anew
+// Only where what is taken is what changes: a page that says box-sizing: inherit, or padding: inherit somewhere, is styled where it stands.
+println("another inherited", over("html { box-sizing: border-box } * { box-sizing: inherit } $narrow { html { scroll-padding-top: 9px } .a { padding: 9px } }", "<body>$plain</body>"),
+        over("$narrow { html { scroll-padding-top: 9px } .a { margin: 9px } }", "<body>$box</body>"), over("p { padding-left: inherit } $narrow { .wrap { padding: 9px } }", "<p>a</p>", round),
+        over("p { padding: inherit } $narrow { .wrap { padding-left: 9px } }", "<p>a</p>", round), over("$narrow { html { padding: 9px } }", "<body style='padding: inherit'>a</body>"))
+// expect: another inherited taken taken anew anew anew
+println("round it", over("$narrow { html { scroll-padding-top: 9px } }", "<p style='padding: inherit'>a</p>", round))
+// expect: round it taken
+{
+  // Prose's words, which no element is round: what each paragraph takes is of what is round them all.
+  val bare = HtmlElement(Html.fragment)
+  bare.children.addAll(Html.parse("<div><p style='padding: inherit'>a</p></div>").children)
+  val v = HtmlView(bare, Css.parse("$narrow { .wrap { padding: 9px } }", width = 800), false, 800, null, round)
+  drawn(v, 300)
+  println("no element round", v.styleBy(Css.parse("$narrow { .wrap { padding: 9px } }", width = 500), 500))      // expect: no element round false
+}
+println("numbers", ["<body><p>a</p></body>", "<div><p>a</p></div>", "<p>a</p>"].map { over("@media (min-width: 601px) { p { color: red } body { margin: 3px } div { margin: 4px } } $narrow { p { margin: 20px } body { margin: 7px } div { margin: 8px } }", it) })
+// expect: numbers ["taken", "taken", "taken"]
+println("before", over(".a::before { content: '1' } $narrow { .a::before { content: '22' } }", plain), over("$narrow { .a::after { content: '3' } }", box))
+// expect: before taken taken
+println("rows round a table", over("table { margin: 3px } $narrow { tr { padding: 9px; color: red } tbody { background: red } td { width: 90px } }", "<table border=1><tbody><tr><td>a</td><td>b</td></tr><tr><td>c</td></tr></tbody></table>"))
+// expect: rows round a table taken
+println("a table", ["tr { display: none }", "td { padding: 9px }", "table { padding: 9px }", "tr { background: red }", "td { border: 3px solid red }", "table { border-spacing: 9px }", ".c { display: table-cell; padding: 4px }"].map {
+  over("table { border-collapse: collapse } $narrow { $it }", "<div><table cellpadding=3><tr><td>a</td><td>b c</td></tr><tr><td>d</td></tr></table><span class=c>e</span><span class=c>f</span></div>") })
+// expect: a table ["taken", "taken", "taken", "taken", "taken", "taken", "taken"]
+println("the page's ground", over("$narrow { html { background: red } }", "<body><p>a</p></body>"), over("$narrow { body { background: red } }", "<body><p>a</p></body>"), over("$narrow { body { color: red } }", "<body><p>a</p></body>"))
+// expect: the page's ground taken taken anew
+println("no layout between", over("$narrow { .a { padding: 9px } } @media (max-width: 400px) { .b { color: red } }", plain, widths = [500, 300], isOften = false))
+// expect: no layout between taken
+// What changes after that is styled for the window as it is by then.
+println("by the width then", over("$narrow { p { margin: 0 } }", box, widths = [500], meanwhile = { v, root ->
+  val e = root.elements("p")[0]
+  e.attributes["style"] = "width: 20vw; background: red"
+  v.changed(e)
+}))
+// expect: by the width then taken
+{
+  // The pointer on it, before and after.
+  val css = "$narrow { a:hover { color: red } }"
+  val root = Html.parse("<div><a href=x>words</a></div>")
+  val v = HtmlView(root, Css.parse(css, width = 800), false, 800)
+  val c = Component(v)
+  val out : List<bool> = []
+  for (at in [500, 800, 500]) {
+    v.styleBy(Css.parse(css, width = at), at)
+    c.record(300, 100)
+    v.onEvent(Event.Hover(200, 90))
+    c.record(300, 100)
+    v.onEvent(Event.Hover(10, 9))
+    out.add((c.record(300, 100).first { it is DrawOp.Text } as DrawOp.Text).color == Color(255, 0, 0))
+  }
+  println("pointed at", out)                                    // expect: pointed at [true, false, true]
+}
+
+// ---- A document's page, and prose ----
+val opener = HiddenWindowOpener()
+Jade.windowOpener = opener
+val sheetOf = { w : int ->
+  Css.parse("body { margin: 0 } .wrap { display: grid; grid-template-columns: 200px 1fr } nav { height: 60px } p { margin: 8px 0 } .box { padding: 3px } " +
+            "@media (max-width: 600px) { html { scroll-padding-top: 9px } .wrap { grid-template-columns: 1fr } nav { display: none } main { padding: 20px } p { margin: 2px 0 } .box p { color: #c00 } h2 { font-size: 30px } }", width = w)
+}
+val words = "The page is long and its words are many, so that they fill three or four lines of the window however wide it is made. "
+class Paper {
+  var w : int
+  val items : List<DocItem> = []
+  val boxes : List<HtmlView> = []
+  val view : DocView
+  val scroll : Scroll
+  val host : WindowHost
+  fun init(wide : int) {
+    w = wide
+    val sheet = sheetOf(w)
+    val body = Html.parse("<body><div class=wrap><nav>list</nav><main></main></div></body>")
+    val main = body.elements("main")[0]
+    val round = [CssElement("html"), CssElement("body", parent = CssElement("html"))]
+    for (i in 0 ..< (quick ? 4 : 40)) {
+      items.add(DocItem(ProseView("<h2>Part $i</h2><p>$words$words</p><p>$words</p>", sheet)))
+      val box = HtmlView(Html.parse("<div class=box><p>box $i: $words</p></div>"), sheet, false, w, null, round)
+      boxes.add(box)
+      items.add(DocItem(Component(box), "<div></div>"))
+      items.last().ownsBox = true
+    }
+    for (it in items) {
+      it.element = HtmlElement("div")
+      main.children.add(it.element!!)
+    }
+    view = DocView(items)
+    view.page = DocPage(body, sheet, [CssElement("html")], w)
+    scroll = Scroll(Component(view))
+    Window(Component(scroll), "Doc", w, quick ? 150 : 400, exitOnClose = false).show()
+    host = opener.opened.last() as WindowHost
+    host.frame()
+  }
+  // The window made `now` wide, and all of it styled for that.
+  fun cross(now : int) : bool {
+    w = now
+    host.native.setSize(now, quick ? 150 : 400)
+    host.frame()
+    val sheet = sheetOf(now)
+    var all = view.stylePageBy(sheet, now)
+    for (b in boxes) { if (!b.styleBy(sheet, now)) { all = false } }
+    for (it in items) { it.prose?.styleBy(sheet) }
+    host.frame()
+    return all
+  }
+  suspend fun settled() : string {
+    delay(400.milliseconds)
+    val till = clock() + 300
+    var had = ""
+    while (clock() < till) {
+      host.frame()
+      val now = items.map { "${it.bounds}" }.join(" ")
+      if (now == had) { break }
+      had = now
+      delay(250.milliseconds)
+    }
+    return had + scroll.child.record(scroll.child.bounds.width, scroll.child.bounds.height).map { "$it" }.join("\n")
+  }
+}
+task {
+  val d = Paper(800)
+  println("one page", d.cross(500))                              // expect: one page true
+  val first = d.settled()
+  println(first == Paper(500).settled())                           // expect: true
+  // What is at the window's top stays there, both ways; and what was seen comes back.
+  val at = d.items.size / 2 + 1
+  for (w in [800, 500, 800]) {
+    d.scroll.scrollTo(d.items[at].bounds.y)
+    d.host.frame()
+    val was = d.items[at].bounds.y
+    if (!d.cross(w)) { println("made anew at $w") }
+    println("at the top", d.items[at].bounds.y - d.scroll.scrollY, d.items[at].bounds.y != was)
+    d.settled()
+    println(d.items[at].bounds.y - d.scroll.scrollY)
+  }
+  // expect: at the top 0 true
+  // expect: 0
+  // expect: at the top 0 true
+  // expect: 0
+  // expect: at the top 0 true
+  // expect: 0
+  println(d.settled() == Paper(800).settled())                     // expect: true
+  // Made anew afterwards it is of the sheet it was styled by.
+  d.cross(500)
+  d.view.page = d.view.page
+  println(d.settled() == first)                                  // expect: true
+  println("no page of the program's", DocView([DocItem(ProseView("<p>a</p>"))]).stylePageBy(sheetOf(500), 500))      // expect: no page of the program's false
+
+  // Prose by itself: as it is made with that sheet, its caret where it was.
+  for (css in ["p { margin: 0 } $narrow { p { margin: 9px } h1 { color: red } }", "$narrow { body { color: red } }"]) {
+    val prose = "<h1>A title</h1><p>$words</p>"
+    val v = ProseView(prose, Css.parse(css, width = 800))
+    Component(v).record(400, 300)
+    v.select(3, 7)
+    v.styleBy(Css.parse(css, width = 500))
+    val now = Component(v).record(400, 300).map { "$it" }
+    val chosen = v.selectedText()
+    v.select(0, 0)
+    val fresh = ProseView(prose, Css.parse(css, width = 500))
+    fresh.select(3, 7)
+    println("prose", chosen, now == Component(fresh).record(400, 300).map { "$it" })
+  }
+  // expect: prose itle true
+  // expect: prose itle true
+  exit(0)
+}

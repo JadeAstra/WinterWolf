@@ -241,7 +241,10 @@ class CssRule {
   // The names in `style` that are !important.
   val important : view Set<string>
   internal val order : int
-  internal fun init(selectors : view List<CssSelector>, declarations : CssDeclarations, order : int) {
+  // Its text, by which it is known in another sheet.
+  internal val said : string
+  internal fun init(selectors : view List<CssSelector>, declarations : CssDeclarations, order : int, said : string) {
+    this.said = said
     this.selectors = selectors
     this.style = declarations.style
     this.important = declarations.important
@@ -300,6 +303,7 @@ class StyleSheet {
     counts = rules.any { rule -> rule.style.keys.any { it.startsWith("counter-") } }
     heedsPlace = rules.any { rule -> rule.selectors.any { it.heedsPlace() } }
     aimed = rules.flatMap { rule -> rule.selectors.flatMap { it.parts.filter { p -> p.target } } }.toList()
+    taken = rules.flatMap { rule -> rule.style.entries.filter { it.value.contains("inherit") and !Css.isInherited(it.key) }.map { it.key } }.toSet()
     aimsWide = rules.any { rule -> rule.selectors.any { it.asksTargetWide() } }
     root = seeds
     root = computed(CssElement("html"), seeds).filter { it.key.startsWith("--") }
@@ -318,6 +322,47 @@ class StyleSheet {
     for (w in widths) { if (w.holds(a?.toFloat()) != w.holds(b?.toFloat())) { return false } }
     return true
   }
+
+  // The rules that one of the two has and the other not, as a sheet of their own: what is styled by neither of them looks
+  // as it did. Null where the others stand in another order, or a rule counts, which tells on all that comes after it.
+  internal fun changesFrom(old : StyleSheet) : StyleSheet? {
+    if (!(comparedTo === old)) {
+      comparedTo = old
+      compared = compare(old)
+    }
+    return compared
+  }
+  private var comparedTo : StyleSheet? = null
+  private var compared : StyleSheet? = null
+  private fun compare(old : StyleSheet) : StyleSheet? {
+    val many : Map<string, int> = {:}
+    for (r in rules) { many[r.said] = (many[r.said] ?: 0) + 1 }
+    for (r in old.rules) { many[r.said] = (many[r.said] ?: 0) - 1 }
+    fun isOther(r : CssRule) : bool => many[r.said] != 0
+    if (rules.filter { !isOther(it) }.map { it.said } != old.rules.filter { !isOther(it) }.map { it.said }) { return null }
+    val other = rules.filter(isOther) + old.rules.filter(isOther)
+    if (other.any { r -> r.style.keys.any { it.startsWith("counter-") } }) { return null }
+    return StyleSheet(other, {:}, [])
+  }
+  // Whether a rule could hold for an element, by its tag, its id and its classes alone.
+  internal fun couldHold(tag : string, id : string?, classes : string?) : bool =>
+    others.isNotEmpty() or byTag[tag.lower()] != null or (id != null and byId[id] != null) or
+      (classes != null and byClass.isNotEmpty() and classes!!.split(Css.gaps).any { byClass[it] != null })
+  // Whether one does, or would with the pointer on it, or does for what is put before or after it.
+  internal fun holdsFor(e : CssElement) : bool {
+    val was = e.hovered
+    var any = false
+    for (on in [false, true]) {
+      e.hovered = on
+      any = any or [null, "before", "after"].any { rulesOf(e, it).isNotEmpty() }
+    }
+    e.hovered = was
+    return any
+  }
+  // What rules take from what an element is in though it is not handed down by itself: "padding: inherit".
+  private val taken : view Set<string>
+  // Whether one of these properties is taken so, or a part of one, or what one is a part of.
+  internal fun takes(names : view List<string>) : bool => taken.isNotEmpty() and names.any { n -> taken.any { n.startsWith(it) or it.startsWith(n) } }
 
   // What an element's style comes to: its value for each property any rule gives it or, of those
   // that are handed down (Css.isInherited), its parent's, which `parent` is. `inline` is what its
@@ -424,6 +469,8 @@ object Css {
     reader.read(bare(css), 0)
     return StyleSheet(reader.rules, variables, reader.widths)
   }
+
+  internal val gaps = Regex("\\s+")
 
   // Whether a media query holds: what @media (...) asks, of a window `width` px wide.
   fun holds(query : string, dark : bool = false, width : Number? = null) : bool => CssReader(dark, width?.toFloat()).holds(query)
@@ -710,7 +757,7 @@ private class CssReader(val dark : bool, val width : float?) {
       val selector = CssSelectorReader(one.trim(), false).read()
       if (selector != null) { selectors.add(selector) }
     }
-    if (selectors.isNotEmpty()) { rules.add(CssRule(selectors, Css.read(body), rules.size)) }
+    if (selectors.isNotEmpty()) { rules.add(CssRule(selectors, Css.read(body), rules.size, header + "{" + body)) }
   }
 
   // Whether a screen meets one of the queries: `not` or `only`, a kind (all and screen are met) and

@@ -467,8 +467,10 @@ enum HtmlChange { words, children, all }
 
 internal class HtmlLayout {
   var root : HtmlElement
-  val sheet : StyleSheet
-  val viewportWidth : int?
+  var sheet : StyleSheet
+    private set
+  var viewportWidth : int?
+    private set
   var viewportHeight : int? = null
     set(value) {
       if (value == field) { return }
@@ -477,6 +479,8 @@ internal class HtmlLayout {
     }
   // Whether something has been said by the window's height (50vh), so that styles are made again when that changes.
   private var saysHeight = false
+  // The same of its width (10vw), and whether a style="" takes from what it is in what is not handed down.
+  private var saysWidth = false
   var targetId : string?
     private set
   val ancestors : view List<CssElement>
@@ -486,11 +490,11 @@ internal class HtmlLayout {
 
   private val htmlElem : CssElement
   private var bodyElem : CssElement
-  private val htmlStyle : HtmlStyle
+  private var htmlStyle : HtmlStyle
   private var bodyStyle : HtmlStyle
   private var rootElem : CssElement? = null
   private val rootParent : CssElement
-  private val rootParentStyle : HtmlStyle
+  private var rootParentStyle : HtmlStyle
   private val styleCache : Map<HtmlElement, HtmlStyle> = {:}
   private val hoverCache : Map<HtmlElement, HtmlStyle> = {:}
   private val elemMemo : Map<HtmlElement, CssElement> = {:}
@@ -562,18 +566,16 @@ internal class HtmlLayout {
     // the page's, so body.dark nav holds in a box as on the page.
     val h = ancestors.firstOrNull { it.tag == "html" }
     htmlElem = h == null ? CssElement("html") : CssElement("html", h.id, h.classes, null, h.attributes)
-    val html = expanded(sheet.computed(htmlElem))
-    val said = html["font-size"]
+    val said = expanded(sheet.computed(htmlElem))["font-size"]
     rootPx = said == null ? 16.0 : CssValues.fontSize(said, 16, 16)
-    html["font-size"] = "${said == null ? htmlDefaultPx : CssValues.fontSize(said, htmlDefaultPx, 16)}px"
-    htmlStyle = HtmlStyle(html)
+    htmlStyle = styleOfHtml()
     val b = ancestors.firstOrNull { it.tag == "body" }
     if (root.tag == "body") {
       bodyElem = CssElement("body", root.id, root.classes(), htmlElem, root.attributes)
     } else if (b != null) {
       bodyElem = CssElement("body", b.id, b.classes, htmlElem, b.attributes)
     } else { bodyElem = CssElement("body", parent = htmlElem) }
-    bodyStyle = finish(expanded(sheet.computed(bodyElem, html)), htmlStyle)
+    bodyStyle = styleRound(bodyElem, htmlStyle)
     // Then the others round it, outermost first: its root matches and inherits through them.
     var elem = bodyElem
     var st = bodyStyle
@@ -581,12 +583,21 @@ internal class HtmlLayout {
       if (a.tag == "html" or a.tag == "body") { continue }
       val e = CssElement(a.tag, a.id, a.classes, elem, a.attributes, a.index, a.siblings, a.previous)
       e.target = a.id != null and a.id == targetId
-      st = finish(expanded(sheet.computed(e, st.props, null, null, htmlUa[a.tag] ?: noDefaults)), st)
+      st = styleRound(e, st)
       elem = e
     }
     rootParent = elem
     rootParentStyle = st
   }
+  private fun styleOfHtml() : HtmlStyle {
+    val m = expanded(sheet.computed(htmlElem))
+    val said = m["font-size"]
+    m["font-size"] = "${said == null ? htmlDefaultPx : CssValues.fontSize(said, htmlDefaultPx, 16)}px"
+    return HtmlStyle(m)
+  }
+  // The style of the page's <body>, or of another element round what is laid out, in one of style `parent`.
+  private fun styleRound(e : CssElement, parent : HtmlStyle) : HtmlStyle =>
+    finish(expanded(sheet.computed(e, parent.props, null, null, e === bodyElem ? noDefaults : htmlUa[e.tag] ?: noDefaults)), parent)
 
   // ---- Styles ----
 
@@ -635,7 +646,8 @@ internal class HtmlLayout {
       }
       defaults = more
     }
-    return finish(expanded(sheet.computedOf(rules, parent.props, el.attributes["style"], defaults)), parent)
+    val own = el.attributes["style"]
+    return finish(expanded(sheet.computedOf(rules, parent.props, own, defaults)), parent)
   }
 
   // `font` and `list-style` spread into their parts, where a part written beside them does not win.
@@ -757,7 +769,7 @@ internal class HtmlLayout {
         rootElem = null
         if (root.tag == "body") {
           bodyElem = CssElement("body", root.id, root.classes(), htmlElem, root.attributes)
-          bodyStyle = finish(expanded(sheet.computed(bodyElem, htmlStyle.props)), htmlStyle)
+          bodyStyle = styleRound(bodyElem, htmlStyle)
         }
       }
     }
@@ -783,6 +795,106 @@ internal class HtmlLayout {
     }
     return true
   }
+  // Styled by another sheet from now on, as a window of another width has it whose @media holds now or no more. Only what
+  // the rules that differ hold for is styled again, and what is in it only where it takes something of that from it: true
+  // where anything was. Null, with nothing done, where that is not enough: the sheets have not the same rules otherwise, or
+  // one of them counts, or changes what the page's <html>, its <body> or another element round it hands down to all of it.
+  fun restyle(to : StyleSheet, width : int?) : bool? {
+    if (to === sheet and width == viewportWidth) { return false }
+    val change = to.changesFrom(sheet)
+    if (change == null or (saysWidth and width != viewportWidth)) { return null }
+    val was = sheet
+    sheet = to
+    val isRoundOther = restyledRound(change!!)
+    if (isRoundOther == null) {
+      sheet = was
+      return null
+    }
+    viewportWidth = width
+    // What is styled alike is known by the rules' numbers, which are others now.
+    for (st in [htmlStyle, bodyStyle, rootParentStyle]) { st.kind.within.clear() }
+    for (m in [styleCache, hoverCache]) { for (st in m.values) { st.kind.within.clear() } }
+    if (root.tag == Html.fragment) { return restyledIn(root, elemOfRoot(), rootParentStyle, change!!) or isRoundOther!! }
+    val had = root.tag == "body" ? bodyElem : elemOfRoot()
+    return restyled(root, had, root.tag == "body" ? htmlStyle : rootParentStyle, change!!) or isRoundOther!!
+  }
+  // The page's <html>, its <body> and what else is round the root as `change` has them; whether any is another. Null, with
+  // nothing done, where one hands down something else.
+  private fun restyledRound(change : StyleSheet) : bool? {
+    val round : List<CssElement> = []
+    var e : CssElement? = rootParent
+    while (e != null) {
+      round.add(e!!)
+      e = e!!.parent
+    }
+    if (!(bodyElem in round)) { round.add(0, bodyElem) }
+    if (!round.any { change.holdsFor(it) }) { return false }
+    val html = styleOfHtml()
+    val body = styleRound(bodyElem, html)
+    var st = body
+    for (a in round.reversed()) { if (!(a === bodyElem or a === htmlElem)) { st = styleRound(a, st) } }
+    if (!handsDown(html, htmlStyle) or !handsDown(body, bodyStyle) or !handsDown(st, rootParentStyle)) { return null }
+    if (root.tag == "body" ? isTaken([root], html, htmlStyle) : isTaken([root], st, rootParentStyle)) { return null }
+    htmlStyle = html
+    bodyStyle = body
+    rootParentStyle = st
+    return true
+  }
+  // Whether one of `nodes` takes what differs in the two styles of what it is in, though that is not handed down by itself:
+  // by a rule for whatever element, or by its own style="".
+  private fun isTaken(nodes : view List<HtmlNode>, a : HtmlStyle, b : HtmlStyle) : bool {
+    val others = (a.props.keys + b.props.keys).filter { !Css.isInherited(it) and a[it] != b[it] }.toList()
+    return others.isNotEmpty() and (sheet.takes(others) or inherits(nodes))
+  }
+  private fun inherits(nodes : view List<HtmlNode>) : bool => nodes.any { n ->
+    n is HtmlElement and ((n as HtmlElement).tag == Html.fragment ? inherits((n as HtmlElement).children) : ((n as HtmlElement).attributes["style"] ?: "").contains("inherit"))
+  }
+  private fun handsDown(a : HtmlStyle, b : HtmlStyle) : bool => (a.props.keys + b.props.keys).all { !Css.isInherited(it) or a[it] == b[it] }
+  // `el` and what is in it; whether any of it was styled again.
+  private fun restyled(el : HtmlElement, ce : CssElement, parent : HtmlStyle, change : StyleSheet) : bool {
+    val had = styleCache[el]
+    if (had == null) { return false }                       // never seen, nor was anything in it
+    var st = had!!
+    var any = false
+    if (change.couldHold(el.tag, el.id, el.attributes["class"]) and change.holdsFor(ce)) {
+      any = true
+      val now = computeStyle(el, ce, parent, false)
+      dropFrom(el)
+      if (!isAlone(now, st) or isTaken(el.children, now, st)) {
+        // A table's cells take from it, and a table made round rows from those.
+        var top = el
+        while (HtmlTable.heeds(top.tag) and top.tag != "table" and parents[top] != null) { top = parents[top]!! }
+        forget(top)
+        dropFrom(top)
+        return true
+      }
+      forgetOwn(el)
+      styleCache[el] = now
+      st = now
+    }
+    if (restyledIn(el, ce, st, change)) { any = true }
+    return any
+  }
+  private fun restyledIn(el : HtmlElement, ce : CssElement, st : HtmlStyle, change : StyleSheet) : bool {
+    var any = false
+    for (c in el.children) {
+      if (!(c is HtmlElement)) { continue }
+      val e = c as HtmlElement
+      if (e.tag == Html.fragment) {
+        if (restyledIn(e, ce, st, change)) { any = true }
+        continue
+      }
+      val its = elemMemo[e]
+      if (its != null and restyled(e, its!!, st, change)) { any = true }
+    }
+    return any
+  }
+  // Whether two styles differ in nothing but what is the box's own: how wide it is, the room in and round it, its columns
+  // and what is drawn behind it.
+  private fun isAlone(a : HtmlStyle, b : HtmlStyle) : bool {
+    if ((a["display"] ?: "").startsWith("table")) { return false }
+    return (a.props.keys + b.props.keys).all { name -> a[name] == b[name] or ownParts.any { name.startsWith(it) } }
+  }
   private fun enlist(el : HtmlElement) {
     for (c in el.children) {
       parents[c] = el
@@ -791,9 +903,14 @@ internal class HtmlLayout {
   }
   // `el` and all in it as if never seen.
   private fun forget(el : HtmlElement) {
+    forgetOwn(el)
+    elemMemo.remove(el)
+    for (c in el.children) { if (c is HtmlElement) { forget(c as HtmlElement) } }
+  }
+  // The style of `el` and what was made of it, but not of the elements in it.
+  private fun forgetOwn(el : HtmlElement) {
     styleCache.remove(el)
     hoverCache.remove(el)
-    elemMemo.remove(el)
     links.remove(el)
     stood.remove(el)
     table.forget(el)
@@ -816,7 +933,7 @@ internal class HtmlLayout {
     }
     drop(el)
     for (c in el.children) {
-      if (c is HtmlElement) { forget(c as HtmlElement) } else if (c is HtmlText) {
+      if (c is HtmlText) {
         val item = anons.remove(c as HtmlText)
         if (item != null) {
           drop(item!!.el)
@@ -846,6 +963,7 @@ internal class HtmlLayout {
   // The font size made px, and a line height in em, %, ex or pt made px, as CSS computes them.
   private fun finish(m : Map<string, string>, parent : HtmlStyle) : HtmlStyle {
     if (!saysHeight) { saysHeight = m.values.any { v -> v.contains("vh") or v.contains("vm") } }
+    if (!saysWidth) { saysWidth = m.values.any { v -> v.contains("vw") or v.contains("vm") } }
     val said = m["font-size"]
     // One said by the window's size, or to be worked out, is a length like any other; else it may be a word.
     val byWindow = said != null and (said!!.contains("v") or said!!.contains("("))
@@ -3223,6 +3341,8 @@ private val otherSpaces = Regex("[\\x00-\\x1f\\x85\\u1680\\u2000-\\u200a\\u2028\
 
 // The attributes that say nothing of a style but through the rules that ask for them; and an <a>'s href.
 private val plainAttributes = setOf("id", "class", "href", "title", "name", "target", "rel", "lang", "start", "value", "colspan", "rowspan", "src", "alt", "contenteditable")
+// Properties that say how a box itself is and nothing of what is in it, by how they begin.
+private val ownParts = ["margin", "padding", "width", "min-width", "max-width", "grid-template", "gap", "column-gap", "row-gap", "background", "border", "box-shadow"]
 private val keepers = setOf("pre", "pre-wrap", "break-spaces")
 private val breakRun = HtmlRun("\n", 0, HtmlVoice(Font(Font.sansSerif, 13), Color.black, isBreak = true))
 private val noDefaults : view Map<string, string> = {:}

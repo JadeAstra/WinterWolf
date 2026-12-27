@@ -697,7 +697,10 @@ hand. `onElementClick` is told the element of every click first, and stops the l
 holds for, and `view.aim(id)` makes it another, laying out again only what that changes (false where a rule reaches
 further than the target and what is in it, by `+`, `~`, `:not()` or `:is()`: the view is then to be made
 anew, by `show`; `DocView.aim` is the same for a page of blocks); `ancestors` the elements round the view in its page, which its root matches and takes its style
-through. A view can be given a tree already read and a sheet already read, `HtmlView(tree, sheet)`, as the
+through. `view.styleBy(sheet, viewportWidth)` takes another sheet where the page stands, its own as a window of
+another width reads it: only what the rules that differ hold for is styled and laid out again. It is false, with nothing
+done, where a page made anew is needed (`show`): the rest of the rules are not the same, a rule that differs counts or
+changes what `<html>` or `<body>` hands down (a color, a font), or a length is said by the window's width (`10vw`). A view can be given a tree already read and a sheet already read, `HtmlView(tree, sheet)`, as the
 views of one page share theirs, and a tree whose root is an `Html.fragment` lays its children out as if
 in what is round it. `topOf(id, width)` is where an element begins, and `rectOf(element, width)` where
 its box is; `seenAt(element, width)` is where it is seen, with what is round it scrolled, `roomIn` the room within its
@@ -935,6 +938,9 @@ element: the margins of its first and last children go through it to the page, a
 - **Another element for one item**, where the page stays as it is round it: `view.put(old, new)` puts it in the other's
   place, and `setItems` then gives the items again, that one with its new `element`. All else stays laid out, where another
   `DocPage` would be laid out whole. False where the page does not have the old one.
+- **Another style sheet**: `stylePageBy(sheet, viewportWidth)` styles the page as `HtmlView.styleBy` does, and what is at
+  the window's top stays there; its blocks take the sheet by `HtmlView.styleBy` and `ProseView.styleBy`. `onViewportWidth`
+  tells the width, and `sheet.sameAt(old, new)` whether an `@media` asks for another sheet at all.
 - **Told of**: `onChange` after every change; or `onTyped` where it was by typing, with `onTypingEnd` when that run ends;
   `onActivate` when another item is worked in; `onScroll` and `onViewportWidth`.
 - **Blocks on the clipboard** are the program's: `onBlockCopy`, `onBlockCut` and `onBlockPaste` say whether it took them.
