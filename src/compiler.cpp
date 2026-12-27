@@ -5287,6 +5287,10 @@ private:
 
     // val (a, b) = value: the value is worked out once, then each name gets its part.
     void compileDestructuring(const VarStmt& s) {
+        if (session_.checker != nullptr && session_.checker->takenApartPlainly(s)) {
+            compileParts(s, s.init->kind == ExprKind::List ? static_cast<const ListExpr&>(*s.init).items : static_cast<const CallExpr&>(*s.init).args);
+            return;
+        }
         compileExpr(*s.init);
         line_ = s.line;
         if (isGlobalScope()) {
@@ -5306,6 +5310,41 @@ private:
         declareParts(s.pattern, whole, s.isVal, s);
         if (session_.checker != nullptr && session_.checker->keepsPlace(s))
             for (size_t i = before; i < fs_->locals.size(); i++) emit(Op::KeepLocal, fs_->locals[i].slot);
+    }
+
+    // val (a, b) = Pair(x, y), its parts plain (Checker::takenApartPlainly, 0.10.00038): x and y worked out in turn, each where its name's value
+    // is to be, and named once all are, so that y may read a variable around called a. No object made: 35 times faster in a loop that does
+    // little else, which native code then takes.
+    void compileParts(const VarStmt& s, const std::vector<ExprPtr>& parts) {
+        if (isGlobalScope()) {
+            for (const ExprPtr& part : parts) compileExpr(*part);
+            line_ = s.line;
+            std::vector<int> globals;
+            for (const std::string& name : s.pattern) globals.push_back(name == "_" ? -1 : declareGlobal(name, s.isVal, s));
+            for (size_t i = parts.size(); i-- > 0;) {
+                if (i < globals.size() && globals[i] >= 0) emit(Op::DefineGlobal, globals[i]);
+                else emit(Op::Pop);
+            }
+            return;
+        }
+        std::vector<int> at;
+        for (const ExprPtr& part : parts) {
+            compileExpr(*part);
+            at.push_back(addLocal("(a part)", s.isVal, s, true));
+        }
+        line_ = s.line;
+        for (size_t i = 0; i < s.pattern.size(); i++) {
+            if (s.pattern[i] == "_") continue;
+            for (size_t j = fs_->locals.size(); j-- > 0;) {
+                const Local& other = fs_->locals[j];
+                if (other.owner != fs_->owner) continue;
+                if (other.depth >= 0 && other.depth < fs_->scopeDepth) break;
+                if (other.name == s.pattern[i]) throw error(s, "variable '" + other.name + "' is already declared in this scope");
+            }
+            Local& local = fs_->locals[static_cast<size_t>(at[i])];
+            local.name = s.pattern[i];
+            fs_->debugNamed(local);
+        }
     }
 
     // Declares a local for each name of a pattern, from the parts of the local `whole`.
@@ -8893,13 +8932,21 @@ private:
             emitExternalResult(e);
             return true;
         }
-        if (!member && !(side == ClassSide::None ? namesFromReceiver() : mayBeMember(side))) return false;
+        // (One of an extension function of the class's own type, in a method of a class that has nothing else its members may come from: taken
+        // for a global, which the program said it had none of as it ran. 0.10.00038, found by the Hub.)
+        const bool onThis = !member && side == ClassSide::Instance && directThis() && session_.checker != nullptr && session_.checker->callsOwnReceiver(e);
+        if (!member && !onThis && !(side == ClassSide::None ? namesFromReceiver() : mayBeMember(side))) return false;
 
         // A public method of an extension function's own receiver, as the checker found: called on it, as
         // `this.name(...)` (2026-12-04: toww's `read32(r)` in `fun Regs.readL`, INVOKE_IMPLICIT, which native code
         // leaves to the VM).
-        if (implicitSlots_.empty() && frame_ == nullptr && fs_->isExtension && session_.checker != nullptr && session_.checker->callsOwnReceiver(e)) {
-            emitGet("this", callee);
+        // (And one of a class's superclass, or an extension function of its own type, in a method: `relief(q, read, true)` in
+        // `class Ground : GroundBase`, which each call left its native code for. WW_OWN_CALLS_IMPLICIT=1: as before.)
+        static const bool ownImplicit = std::getenv("WW_OWN_CALLS_IMPLICIT") != nullptr;
+        const bool inMethod = !ownImplicit && !member && side == ClassSide::Instance && directThis();
+        if (((implicitSlots_.empty() && frame_ == nullptr && fs_->isExtension) || inMethod) && session_.checker != nullptr && session_.checker->callsOwnReceiver(e)) {
+            if (inMethod) emitThisValue();
+            else emitGet("this", callee);
             compileArgs(e.args);
             emitCallPrelude(e, argc + 1);
             line_ = e.line;
@@ -8939,6 +8986,12 @@ private:
             compileExpr(*member.object);
             line_ = member.line;
             emit(Op::GetProp, memberName(member, calledName(e, member.name)));
+        } else if (e.callee->kind == ExprKind::Name && directThis() && classSide() == ClassSide::Instance && session_.checker != nullptr &&
+                   session_.checker->callsOwnReceiver(e) && class_->members.count(static_cast<const NameExpr&>(*e.callee).name) == 0) {
+            // (An extension function of the class's own type, or its superclass's, in a method: `this.name(by = 3)`, as compileMethodCall has it.)
+            emitThisValue();
+            line_ = e.callee->line;
+            emit(Op::GetProp, stringConstant(calledName(e, static_cast<const NameExpr&>(*e.callee).name)));
         } else {
             compileCallee(e);
         }

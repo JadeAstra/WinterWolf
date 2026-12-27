@@ -1008,6 +1008,11 @@ struct FunctionProto {
     mutable uint8_t staticFunction = 0;  // (read and written as one atomic byte, several cores declaring and assigning)
     // Whether its whole region was made again once in place of being dropped for leaving too often (VM::pushLeftFrames).
     uint8_t nativeDropRemade = 0;
+    // The places (instructions) whose misses have brought a region of its to their limit, each once: a region is made again for each new one, as
+    // what the VM has seen there since is known then (VM::missedAnew). Under nativeStates.
+    std::vector<uint32_t> nativeMissedAt;
+    // Those that brought one made since to it again: the VM's from then on, that instruction alone, what is around it native code's still.
+    std::vector<uint32_t> nativeMissedTwice;
     // And how many times more as it left at one of its own loops, which it was made without (0.10.00002): at most three.
     uint8_t nativeLoopRemade = 0;
     // How many times its whole region was made again as it left at a call of a function that had come to have code since (VM::outOfDate,
@@ -1445,6 +1450,8 @@ struct NativeSeen {
     std::unordered_map<uint32_t, uint64_t> runs;
     uint64_t rounds = 0;
     std::vector<uint32_t> taken;  // FunctionProto::nativeTaken as it was
+    std::vector<uint32_t> missedOnce;  // FunctionProto::nativeMissedAt, the places that brought a region to its limit of misses
+    std::vector<uint32_t> missedTwice;  // and those of them that did so again
     std::vector<Value> roots;  // marked by the VM as its own while the making may read them
     // The places' caches (FunctionProto::caches) as they were, which the making reads in place of
     // the caches themselves (B84, toww's SoundTest, 2026-11-20): the VM fills them as it runs on

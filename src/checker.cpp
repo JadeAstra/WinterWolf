@@ -4369,6 +4369,10 @@ struct Checker::Impl {
         if (!v.pattern.empty()) {
             checkParts(value, v);
             std::vector<Type> parts = partsOf(value, v.pattern.size());
+            if (silent == 0) {
+                if (apartPlainly(v, value, parts)) plainlyApart.insert(&v);
+                else plainlyApart.erase(&v);
+            }
             for (size_t i = 0; i < v.pattern.size(); i++) {
                 declareLocal(v.pattern[i], parts[i], v.isVal);
                 if (!global && valueClass(parts[i]) && silent == 0) keptStores.insert(&v);
@@ -6193,7 +6197,15 @@ struct Checker::Impl {
                 const auto& l = static_cast<const ListExpr&>(e);
                 if (l.items.empty()) return literalTypes[&e] = openListOf(unknownType());
                 Type item = expr(*l.items[0]);
-                for (size_t i = 1; i < l.items.size(); i++) item = common(item, expr(*l.items[i]));
+                const std::string first = argText(item);
+                bool alikeAll = plainPart(item);
+                for (size_t i = 1; i < l.items.size(); i++) {
+                    const Type t = expr(*l.items[i]);
+                    alikeAll = alikeAll && argText(t) == first;
+                    item = common(item, t);
+                }
+                if (alikeAll) alikeLists.insert(&e);
+                else alikeLists.erase(&e);
                 if (item.kind == Type::Null) item = unknownType();
                 return literalTypes[&e] = openListOf(item);
             }
@@ -6750,6 +6762,13 @@ struct Checker::Impl {
     // has nothing by the name (Checker::readsClassPastReceiver).
     std::unordered_set<const Node*> classReadsPastReceiver;
     std::unordered_set<const Node*> ownReceiverCalls;  // Checker::callsOwnReceiver
+    // `call`, a bare name's, is of these functions of the object the code runs on: noted, where each is public.
+    void noteOwnReceiverCall(const std::vector<FuncInfo*>& of, const Node& call) {
+        if (of.empty() || silent != 0) return;
+        for (const FuncInfo* m : of)
+            if (m->decl == nullptr || m->decl->access != kAccessWordNone) return;
+        ownReceiverCalls.insert(&call);
+    }
     // Calls of a type's name (Checker::aliasCall), and the uses of the type each stands for.
     std::unordered_map<const CallExpr*, Checker::AliasCall> aliasCalls;
     std::unordered_map<const CallExpr*, std::unique_ptr<TypeAnnotation>> aliasCallUses;
@@ -7921,6 +7940,30 @@ struct Checker::Impl {
             default:
                 return true;
         }
+    }
+
+    // `val (a, b) = Pair(x, y)`, or `= [x, y]`, its object made of the parts and nothing else of it kept: the parts are as good as plain
+    // variables (0.10.00038). Not where a part may be a value, which the object holds a copy of, nor where a list's items are of several types or a call
+    // says its own types: those are made as they were.
+    static bool plainPart(const Type& t) {
+        if (t.kind == Type::Char || t.kind == Type::Byte) return true;
+        return !mayHoldValue(t) && t.kind != Type::Function && t.kind != Type::Unit && t.kind != Type::Null && t.kind != Type::Nothing && t.kind != Type::TypeValue;
+    }
+    std::unordered_set<const Expr*> alikeLists;  // list literals whose items are all of one type, plain parts
+    std::unordered_set<const Node*> madeOfParts;  // calls of std's own Pair and Triple (not a function of the program's so called, nor a type's name for one, which may have a condition)
+    std::unordered_set<const Node*> plainlyApart;
+    bool apartPlainly(const VarStmt& v, const Type& value, const std::vector<Type>& parts) const {
+        if (value.nullable || v.init == nullptr) return false;
+        if (v.init->kind == ExprKind::List) return alikeLists.count(v.init.get()) != 0 && static_cast<const ListExpr&>(*v.init).items.size() >= v.pattern.size();
+        if (v.init->kind != ExprKind::Call || madeOfParts.count(v.init.get()) == 0 || value.kind != Type::Class || value.cls == nullptr) return false;
+        const auto& c = static_cast<const CallExpr&>(*v.init);
+        if (c.callee->kind != ExprKind::Name || static_cast<const NameExpr&>(*c.callee).name != value.cls->name) return false;
+        if (c.namedCount != 0 || c.hasSpread || c.trailingLambda || !c.typeArgs.empty() || c.args.size() != (value.cls->name == "Pair" ? 2u : 3u) || v.pattern.size() > c.args.size())
+            return false;
+        if (value.args.size() != c.args.size()) return false;
+        for (const Type& t : value.args)
+            if (!plainPart(t)) return false;
+        return parts.size() == v.pattern.size();
     }
 
     // The statement being checked gives a variable that may hold a value its value: an item read
@@ -9930,6 +9973,7 @@ struct Checker::Impl {
         for (const std::string& p : k->typeParams) t.args.push_back(env.count(p) ? env[p] : unknownType());
         if (!k->typeParams.empty() && k->decl != nullptr && !k->isInterface) noteTypeArguments(k->typeParams, env, at);
         if (k->isValue && k->typeParams.empty()) constructedValues[&at] = k;
+        if (given == nullptr && k->unit != nullptr && k->unit->prelude && (k->name == "Pair" || k->name == "Triple")) madeOfParts.insert(&at);
         return t;
     }
 
@@ -12775,14 +12819,12 @@ struct Checker::Impl {
                         if (mem.found() && hiddenHere(mem)) mem = Member{};
                         // (An extension function's own receiver's, each public: Checker::callsOwnReceiver, 2026-12-04, toww's
                         // `read32(r)` in `fun Regs.readL`, INVOKE_IMPLICIT, which native code leaves to the VM.)
-                        if (x == ctx && !x->isLambda && !mem.methods.empty() && silent == 0) {
-                            bool open = true;
-                            for (const FuncInfo* m : mem.methods) open = open && m->decl != nullptr && m->decl->access == kAccessWordNone;
-                            if (open) ownReceiverCalls.insert(&c);
-                        }
+                        if (x == ctx && !x->isLambda) noteOwnReceiverCall(mem.methods, c);
                         if (!mem.methods.empty()) return callFunctions(mem.methods, c, n, mem.env, nullptr, &mem.methodEnvs);
                         if (mem.field || mem.getter) return callValue(subst(mem.field ? fieldType(mem.field) : resultOf(mem.getter), mem.env), c, n);
                         std::vector<FuncInfo*> ext = findExtensions(r, n);
+                        // (Or another extension function of it: land.ww's `volcanoesNear(q, 0)` in `fun GroundBase.volcanoes`.)
+                        if (x == ctx && !x->isLambda) noteOwnReceiverCall(ext, c);
                         if (!ext.empty()) return callFunctions(ext, c, n, {}, &r);
                         if (!membersKnown(r)) {
                             for (const ExprPtr& a : c.args) expr(*a);
@@ -12811,10 +12853,14 @@ struct Checker::Impl {
                     Type self = selfType(ctx->cls);
                     Member mem = lookupMember(self, n, true);
                     noteKeyMember(mem, n);
+                    // (A public method of its superclass's, which the compiler does not know: called on `this`. In a lambda too, for where its body is
+                    // put in place, `xs.map { doubled() }`: the compiler asks whether `this` is at hand.)
+                    noteOwnReceiverCall(mem.methods, c);
                     if (!mem.methods.empty()) return callFunctions(mem.methods, c, n, mem.env, nullptr, &mem.methodEnvs);
                     if (mem.field || mem.getter)
                         return callValue(subst(mem.field ? fieldType(mem.field) : resultOf(mem.getter), mem.env), c, n);
                     std::vector<FuncInfo*> ext = findExtensions(self, n);
+                    if (findGlobal(*unit, n) == nullptr) noteOwnReceiverCall(ext, c);
                     if (!ext.empty() && findGlobal(*unit, n) == nullptr) return callFunctions(ext, c, n, {}, &self);
                 }
                 for (ClassInfo* k = ctx->cls; k != nullptr; k = k->outer) {
@@ -15100,6 +15146,7 @@ bool Checker::leftOperator(const Node& binary) const { return impl_->leftOperato
 
 bool Checker::isValuePlace(const Expr& e) const { return impl_->valuePlaces.count(&e) != 0; }
 bool Checker::placeLocal(const VarStmt& v) const { return impl_->placeLocals.count(&v) != 0; }
+bool Checker::takenApartPlainly(const Node& var) const { return impl_->plainlyApart.count(&var) != 0; }
 bool Checker::keepsPlace(const Node& store) const { return impl_->keptStores.count(&store) != 0; }
 bool Checker::copiesPlaceRead(const Node& read) const {
     auto found = impl_->placeReads.find(&read);

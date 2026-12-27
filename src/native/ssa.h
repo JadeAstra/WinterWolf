@@ -300,6 +300,8 @@ struct Region {
     // Of a whole function's: each way to a return goes on into a loop left to its own region (0.10.00002): called by its callers, never put
     // in place, as only a frame of its own can go on into that one (step link).
     bool onIntoLoops = false;
+    // Whether it reads a variable its function captures: put in place, only of the very function it was described for.
+    bool readsCaptured = false;
 };
 
 // The graph made of a region (ssa.cpp), checked, and listed.

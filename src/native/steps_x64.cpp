@@ -3253,6 +3253,87 @@ STEP(wrbw) {
     else e.store(m, v);
     return true;
 }
+// Slot ww_slot2 = item ix of the list in slot ww_slot, of a list kept as values, here: its sixteen bytes copied; a packed list's by the
+// C++ step. (land.ww's `near.forms[i]`, a C++ call at each.) WW_ITEMS_CALLED=1: all by it.
+bool itemsCalled() {
+    static const bool called = std::getenv("WW_ITEMS_CALLED") != nullptr;
+    return called;
+}
+bool listValue(Encoder& e, const Step& st, const EmitPlace& p, const Index& ix) {
+    if (itemsCalled() || (ix.isK && ix.k > INT32_MAX / 16)) {
+        callStep(e, st, p);
+        return true;
+    }
+    const int slow = e.label();
+    readableList(e, st, p, local(slow), local(slow));
+    e.load(kScratch2, at(kScratch, Lay::kListPack));
+    e.test(kScratch2, kScratch2);
+    e.jump(NE, local(slow));
+    e.load(kScratch2, at(kScratch, Lay::kListItems + 8));
+    e.aluLoad(Enc::Sub, kScratch2, at(kScratch, Lay::kListItems));
+    e.shiftImm(Enc::Shr, kScratch2, 4);
+    indexUnderReg(e, kScratch2, ix);
+    e.load(kScratch, at(kScratch, Lay::kListItems));
+    if (ix.isK) {
+        e.loadupd(xmm(14), at(kScratch, static_cast<int32_t>(ix.k < 0 ? 0 : ix.k * 16)));
+    } else {
+        e.mov(kScratch2, ix.r);
+        e.shiftImm(Enc::Shl, kScratch2, 4);
+        e.alu(Enc::Add, kScratch, kScratch2);
+        e.loadupd(xmm(14), at(kScratch));
+    }
+    e.storeupd(slotAt(st.slot2), xmm(14));
+    slowPart(e, slow, st, p);
+    return true;
+}
+STEP(idxv) { return listValue(e, st, p, byReg(I(st, 0))); }
+STEP(idxvk) { return listValue(e, st, p, byK(st.ki)); }
+// The value in slot ww_slot checked to be of the class in slot ww_slot2, here where it is a value of it in a frame's place, in a box or in
+// the slot itself, or an object of the very class; anything else (null, a list's item, a subclass's object) by the C++ step.
+STEP(fitst) {
+    if (itemsCalled()) {
+        callStep(e, st, p);
+        return true;
+    }
+    const int slow = e.label(), notRef = e.label(), small = e.label(), same = e.label();
+    e.cmpByteImm(slotAt(st.slot2), Lay::kKindObj);
+    e.jump(NE, local(slow));
+    e.load(kScratch2, slotAt(st.slot));
+    e.aluImm(Enc::Cmp, kScratch2, Lay::kKindRef);  // (none deep, its index 0)
+    e.jump(NE, local(notRef));
+    e.load(kScratch, slotAt(st.slot, 8));
+    e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypePlaces);
+    e.jump(NE, local(slow));
+    e.bind(same);
+    e.load(kScratch2, at(kScratch, Lay::kPlaceClass));
+    e.aluLoad(Enc::Cmp, kScratch2, slotAt(st.slot2, 8));
+    e.jump(NE, local(slow));
+    e.jump(next());
+    e.bind(notRef);
+    e.cmpByteImm(slotAt(st.slot), Lay::kKindSmall);
+    e.jump(E, local(small));
+    e.cmpByteImm(slotAt(st.slot), Lay::kKindObj);
+    e.jump(NE, local(slow));
+    e.load(kScratch, slotAt(st.slot, 8));
+    e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeValue);
+    e.jump(E, local(same));
+    e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeInstance);
+    e.jump(NE, local(slow));
+    e.load(kScratch2, at(kScratch, Lay::kInstClass));
+    e.aluLoad(Enc::Cmp, kScratch2, slotAt(st.slot2, 8));
+    e.jump(NE, local(slow));
+    e.jump(next());
+    e.bind(small);
+    e.shiftImm(Enc::Shr, kScratch2, 32);
+    e.test(kScratch2, kScratch2);
+    e.jump(E, local(slow));
+    e.load(kScratch, slotAt(st.slot2, 8));
+    e.load32(kScratch, at(kScratch, Lay::kClassSmallId));
+    e.alu(Enc::Cmp, kScratch2, kScratch);
+    e.jump(NE, local(slow));
+    slowPart(e, slow, st, p);
+    return true;
+}
 STEP(idxw) { return listWhole(e, st, p, byReg(I(st, 1))); }
 STEP(idxwk) { return listWhole(e, st, p, byK(st.ki)); }
 // Whole number item ic = ia: into a packed list of ints, none null, its core's own and not frozen,
@@ -3910,8 +3991,9 @@ STEP(packb) {
 // ww_slot2 >> 32), (ww_slot2 & 0xFFFFFFFF) bytes into it, here; or of an item of a list of the
 // class ww_ki's values, a Ref none deep to it, of this core or shared and not the band lent to it,
 // its items never null, here too (2026-12-07: `p.x` in `step` of `for (p in ps) { p.step(...) }`,
-// a C++ call at each read before); in a box, a place, the band or a list that may hold null, by
-// the C++ step. (WW_VALUE_FIELDS_CALLED=1: list items by the C++ step, as before.)
+// a C++ call at each read before); in a box or a frame's place, here too (land.ww's Points, twenty-four bytes each, a C++
+// call at each read, a twentieth of the time its ground took to make); the band or a list that may hold null, by
+// the C++ step. (WW_VALUE_FIELDS_CALLED=1: list items by the C++ step, as before; WW_VALUE_PLACES_CALLED=1: boxes and places.)
 // For valueField and setValueField: where the list in kScratch is the band lent to this core in a parallel section, on
 // to `inBand` if the item's index in slot st.slot is one of the band's (RegionShared::bandFrom, bandTo), else to
 // `outside`; any other list on after this. (kScratch kept, kScratch2 and xmm15 used.)
@@ -3972,12 +4054,14 @@ bool valueField(Encoder& e, const Step& st, const EmitPlace& p) {
         callStep(e, st, p);
         return true;
     }
+    static const bool placesCalled = std::getenv("WW_VALUE_PLACES_CALLED") != nullptr;
+    const int notRef = placesCalled ? called : e.label(), notList = placesCalled ? called : e.label();
     e.load32(kScratch, slotAt(st.slot));
     e.aluImm(Enc::Cmp, kScratch, Lay::kKindRef);
-    e.jump(NE, local(called));
+    e.jump(NE, local(notRef));
     e.load(kScratch, slotAt(st.slot, 8));
     e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeList);
-    e.jump(NE, local(called));
+    e.jump(NE, local(notList));
     bandItem(e, st, p, called, shared);
     e.loadByte(kScratch2, at(kScratch, Lay::kObjCore));
     e.test(kScratch2, kScratch2);
@@ -4004,6 +4088,31 @@ bool valueField(Encoder& e, const Step& st, const EmitPlace& p) {
     e.movqFromXmm(kScratch, xmm(15));
     e.aluLoad(Enc::Add, kScratch2, at(kScratch, Lay::kPackBlock));
     loadField(at(kScratch2, static_cast<int32_t>(offset)));
+    if (!placesCalled) {
+        // (Its class and its bytes, a place's or a box's: boxedBytes in steps.cpp.)
+        auto ofClass = [&](int data) {
+            e.movImm64(kScratch2, st.ki);
+            e.aluLoad(Enc::Cmp, kScratch2, at(kScratch, Lay::kPlaceClass));
+            e.jump(NE, local(called));
+            loadField(at(kScratch, data + static_cast<int32_t>(offset)));
+        };
+        e.jump(next());
+        e.bind(notList);
+        e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypePlaces);
+        e.jump(NE, local(called));
+        e.load32(kScratch2, slotAt(st.slot, 4));
+        e.test(kScratch2, kScratch2);
+        e.jump(NE, local(called));
+        ofClass(Lay::kPlaceData);
+        e.jump(next());
+        e.bind(notRef);
+        e.cmpByteImm(slotAt(st.slot), Lay::kKindObj);
+        e.jump(NE, local(called));
+        e.load(kScratch, slotAt(st.slot, 8));
+        e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeValue);
+        e.jump(NE, local(called));
+        ofClass(Lay::kValueData);
+    }
     slowPart(e, called, st, p);
     return true;
 }
@@ -4017,7 +4126,7 @@ STEP(valps) { return valueField<4, true, true>(e, st, p); }  // (a float32 field
 // A field of an item of a list of the class ww_ki's values set (setvpf, setvpi, setvpb: RSetProp's, regions.cpp), the
 // value in its register: the item a Ref none deep to it, the list this core's (not shared, the band or frozen) and its
 // items never null, here (2026-12-07: `x += dx` in `step` of `for (p in ps) { p.step(...) }`, a C++ call at each write
-// before); a frame's place, the band or a list that may hold null by the C++ step. (WW_VALUE_FIELDS_CALLED=1: all by it.)
+// before), or a Ref to a frame's place; the band or a list that may hold null by the C++ step. (WW_VALUE_FIELDS_CALLED=1: all by it.)
 template <int width, bool isFloat>
 bool setValueField(Encoder& e, const Step& st, const EmitPlace& p) {
     const int called = e.label();
@@ -4031,8 +4140,10 @@ bool setValueField(Encoder& e, const Step& st, const EmitPlace& p) {
     e.aluImm(Enc::Cmp, kScratch, Lay::kKindRef);
     e.jump(NE, local(called));
     e.load(kScratch, slotAt(st.slot, 8));
+    static const bool placesCalled = std::getenv("WW_VALUE_PLACES_CALLED") != nullptr;
+    const int notList = placesCalled ? called : e.label();
     e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeList);
-    e.jump(NE, local(called));
+    e.jump(NE, local(notList));
     e.cmpByteImm(at(kScratch, Lay::kObjFrozen), 0);
     e.jump(NE, local(called));
     const int own = e.label();
@@ -4059,11 +4170,26 @@ bool setValueField(Encoder& e, const Step& st, const EmitPlace& p) {
     e.imul(kScratch2, kScratch);
     e.movqFromXmm(kScratch, xmm(15));
     e.aluLoad(Enc::Add, kScratch2, at(kScratch, Lay::kPackBlock));
-    const Mem m = at(kScratch2, static_cast<int32_t>(offset));
-    if (isFloat && width == 4) storeFloat32(e, m, Fn(st, 0));
-    else if (isFloat) storeF(e, m, Fn(st, 0));
-    else if (width == 8) e.store(m, I(st, 0));
-    else e.storeByte(m, I(st, 0));
+    auto storeField = [&](const Mem& m) {
+        if (isFloat && width == 4) storeFloat32(e, m, Fn(st, 0));
+        else if (isFloat) storeF(e, m, Fn(st, 0));
+        else if (width == 8) e.store(m, I(st, 0));
+        else e.storeByte(m, I(st, 0));
+    };
+    storeField(at(kScratch2, static_cast<int32_t>(offset)));
+    if (!placesCalled) {
+        e.jump(next());
+        e.bind(notList);
+        e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypePlaces);
+        e.jump(NE, local(called));
+        e.load32(kScratch2, slotAt(st.slot, 4));
+        e.test(kScratch2, kScratch2);
+        e.jump(NE, local(called));
+        e.movImm64(kScratch2, st.ki);
+        e.aluLoad(Enc::Cmp, kScratch2, at(kScratch, Lay::kPlaceClass));
+        e.jump(NE, local(called));
+        storeField(at(kScratch, Lay::kPlaceData + static_cast<int32_t>(offset)));
+    }
     slowPart(e, called, st, p);
     return true;
 }
@@ -5511,7 +5637,7 @@ constexpr Family kFamilies[] = {
     {"copyslot", copyslot}, {"count", count}, {"ctxk", ctxk}, {"ctxlf", ctxlf}, {"ctxli", ctxli}, {"ctxsf", ctxsf}, {"ctxsi", ctxsi},
     {"cvtfi", cvtfi}, {"cvtif", cvtif}, {"deci", deci}, {"divf", divf}, {"divfk", divfk}, {"divfkr", divfkr}, {"divi", divi}, {"divik", divik},
     {"dstb", dstb}, {"dstf", dstf}, {"dsti", dsti}, {"dstm", dstm}, {"dstn", dstn}, {"dstq", dstq}, {"dsts", dsts}, {"eitherf", eitherf}, {"eqchk", eqchk}, {"eqff", eqff},
-    {"eqfk", eqfk}, {"eqii", eqii}, {"eqik", eqik}, {"fitsv", fitsv}, {"floori", floori}, {"geff", geff}, {"gefk", gefk}, {"geii", geii},
+    {"eqfk", eqfk}, {"eqii", eqii}, {"eqik", eqik}, {"fitst", fitst}, {"fitsv", fitsv}, {"floori", floori}, {"geff", geff}, {"gefk", gefk}, {"geii", geii},
     {"geik", geik}, {"getg", getg}, {"getpf", getpf}, {"getpi", getpi}, {"getpv", getpv}, {"getuv", getuv}, {"gtff", gtff}, {"gtfk", gtfk},
     {"gtii", gtii}, {"gtik", gtik}, {"hashstr", hashstr}, {"hchkall", hchkall}, {"hchkat", hchkat}, {"hgetpf", hgetpf}, {"hgetpi", hgetpi}, {"hgetpv", hgetpv},
     {"hidxbool", hidxbool}, {"hidxf", hidxf}, {"hidxfk", hidxfk}, {"hidxn16s", hidxn16s}, {"hidxn16u", hidxn16u}, {"hidxn32f", hidxn32f},
@@ -5523,7 +5649,7 @@ constexpr Family kFamilies[] = {
     {"hsetf", hsetf}, {"hsetn32f", hsetn32f}, {"hsetnb16s", hsetnb16s}, {"hsetnb16u", hsetnb16u}, {"hsetnb32s", hsetnb32s}, {"hsetnb32u", hsetnb32u},
     {"hsetni16s", hsetni16s}, {"hsetni16u", hsetni16u}, {"hsetni32s", hsetni32s}, {"hsetni32u", hsetni32u}, {"hseto32", hseto32}, {"hsetof", hsetof}, {"hsetos", hsetos}, {"hsetow", hsetow}, {"hsetsm", hsetsm}, {"hsetv2", hsetv2},
     {"hsetv4", hsetv4}, {"hsetwb", hsetwb}, {"hsetwi", hsetwi}, {"hsizew", hsizew}, {"hstsm", hstsm}, {"hvalpb", hvalpb}, {"hvalpf", hvalpf}, {"hvalph", hvalph},
-    {"hvalpi", hvalpi}, {"hvalps", hvalps}, {"hvalpw", hvalpw}, {"idxf", idxf}, {"idxfk", idxfk}, {"idxv2", idxv2}, {"idxv4", idxv4}, {"idxw", idxw}, {"idxwk", idxwk}, {"inci", inci},
+    {"hvalpi", hvalpi}, {"hvalps", hvalps}, {"hvalpw", hvalpw}, {"idxf", idxf}, {"idxfk", idxfk}, {"idxv", idxv}, {"idxv2", idxv2}, {"idxv4", idxv4}, {"idxvk", idxvk}, {"idxw", idxw}, {"idxwk", idxwk}, {"inci", inci},
     {"inl", inl}, {"inroom", inroom}, {"isent", isent}, {"iskind", iskind}, {"isnull", isnull}, {"iterf", iterf}, {"iteri", iteri}, {"iterv", iterv}, {"jeqff", jeqff}, {"jeqfk", jeqfk},
     {"jeqii", jeqii}, {"jeqik", jeqik}, {"jfalse", jfalse}, {"jgeff", jgeff}, {"jgefk", jgefk}, {"jgeii", jgeii}, {"jgtff", jgtff}, {"jgtfk", jgtfk}, {"jleff", jleff}, {"jlefk", jlefk}, {"jltff", jltff}, {"jltfk", jltfk}, {"jneii", jneii},
     {"jneqff", jneqff}, {"jneqfk", jneqfk}, {"jneqii", jneqii}, {"jneqik", jneqik}, {"jngeff", jngeff}, {"jngefk", jngefk}, {"jngeii", jngeii},

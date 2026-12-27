@@ -324,6 +324,8 @@ public:
     // statement changing the variable inside it.
     bool placeLocal(const VarStmt& v) const;
     bool keepsPlace(const Node& store) const;
+    // `val (a, b) = Pair(x, y)` or `= [x, y]` whose names may be given x and y themselves, no object made (0.10.00038).
+    bool takenApartPlainly(const Node& var) const;
     bool copiesPlaceRead(const Node& read) const;
     // A place that is a list's item handed over where it is, which a change goes through to: a
     // for loop's item over a list, or the lambda's of a list's forEach (D167). Any other variable

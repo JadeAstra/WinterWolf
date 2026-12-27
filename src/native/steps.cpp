@@ -92,6 +92,8 @@ struct Shared {  // native.h's RegionShared
     bool (*callNative)(void* vm, const void* call, void* base) noexcept;
     bool (*writeField)(void* vm, const void* made, const void* field, const void* cls, const void* value) noexcept;
     bool (*setInline)(void* vm, const void* obj, const void* cache, const void* given) noexcept;
+    int (*iterNext)(void* vm, const void* slot, void* out, int64_t ref) noexcept;
+    bool (*readInline)(void* vm, const void* obj, const void* cache, void* out) noexcept;
     bool (*readPath)(void* vm, const void* obj, const void* cache, void* out) noexcept;
     void (*writeInline)(void* vm, const void* obj, const void* field, const void* value) noexcept;
     bool (*iterInit)(void* vm, void* slot) noexcept;
@@ -723,6 +725,13 @@ STENCIL(cmpstr) {
 }
 // Two values of kinds not known as the region was made, in slots ww_slot and ww_slot2 (0.9.50371: Font's `size == other.size`, each an
 // int or a float; Jade's `sentColor != color`): the flag = whether they are equal, as the VM's == tells; what it must tell itself, the VM's.
+STENCIL(eqbb) {
+    const Slot& a = (*slotAt(base));
+    const Slot& b = (*slot2At(base));
+    if (a.kind != kKindBool || b.kind != kKindBool) EXIT;
+    i9 = (a.i != 0) == (b.i != 0);
+    NEXT;
+}
 STENCIL(eqv) {
     const int same = ctx->shared->sameNow(ctx->vm, &(*slotAt(base)), &(*slot2At(base)));
     if (same < 0) EXIT;
@@ -1782,6 +1791,10 @@ STENCIL(setinl) {
 }
 // R_GET_PATH (0.9.50277): the field of a value kept inside the object (or a Ref) in slot ww_slot read into slot ww_slot2, as the VM's quick
 // way reads it (RegionShared::readPath; ww_ki the place's cache); where the VM is to read it, its.
+STENCIL(getinl) {
+    if (!ctx->shared->readInline(ctx->vm, &(*slotAt(base)), reinterpret_cast<const void*>(ww_ki), &(*slot2At(base)))) EXIT;
+    NEXT;
+}
 STENCIL(getpath) {
     if (!ctx->shared->readPath(ctx->vm, &(*slotAt(base)), reinterpret_cast<const void*>(ww_ki), &(*slot2At(base)))) EXIT;
     NEXT;
@@ -2615,6 +2628,10 @@ STENCIL(isplace) {
 STENCIL(fitot) {
     const Slot& v = *slotAt(base);
     if (v.kind == kKindNull && (ww_ki & 0x80) != 0) NEXT;
+    if (ww_ret >= 0x100) {  // (an int, a float or a bool: its kind there)
+        if (v.kind != static_cast<uint8_t>(ww_ret - 0x100)) EXIT;
+        NEXT;
+    }
     if (v.kind != kKindObj || v.p[kObjType] != static_cast<uint8_t>(ww_ret)) EXIT;
     NEXT;
 }
@@ -3620,6 +3637,27 @@ STENCIL(iterv) {
     std::memcpy(&(*slot2At(base)), first + index, sizeof(Slot));
     const uint64_t next = index + 1;
     std::memcpy(it + kIterIndex, &next, 8);
+    NEXT;
+}
+// The next item of what the iterator in slot ww_slot goes through, whatever that is, to slot ww_slot2 (ww_ki 1: ITER_NEXT_REF, a Ref to a value
+// type's item); to the jump's target where there are no more. A list kept as values here, any other by the VM's code (RegionShared::iterNext).
+STENCIL(iternext) {
+    const uint8_t* list;
+    if (uint8_t* const it = listIterator((*slotAt(base)), list); it != nullptr && word<const uint8_t*>(list + kListPack) == nullptr) {
+        const uint64_t index = word<uint64_t>(it + kIterIndex);
+        if (index >= word<uint64_t>(it + kIterEnd)) JUMP;
+        if (const uint8_t* const stop = word<const uint8_t*>(it + kIterStop); stop != nullptr && *stop != 0) JUMP;
+        const Slot* const first = word<const Slot*>(list + kListItems);
+        const Slot* const last = word<const Slot*>(list + kListItems + 8);
+        if (index >= static_cast<uint64_t>(last - first)) JUMP;
+        std::memcpy(&(*slot2At(base)), first + index, sizeof(Slot));
+        const uint64_t next = index + 1;
+        std::memcpy(it + kIterIndex, &next, 8);
+        NEXT;
+    }
+    const int more = ctx->shared->iterNext(ctx->vm, &(*slotAt(base)), &(*slot2At(base)), ww_ki);
+    if (more < 0) EXIT;
+    if (more == 0) JUMP;
     NEXT;
 }
 // The next item of a packed list of floats (ints), none null, into fa (ia), where the list is

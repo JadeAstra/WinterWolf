@@ -1,0 +1,146 @@
+// Fields of values kept in a frame's place or in a box, items of lists of values and of lists, and the class of a value given back, all
+// done by native code itself (part 2 of land.ww's plan): each beside what the VM gives, as the kinds and the places change on the way.
+
+value P3(var x : int, var y : int, var z : int) {
+  fun plus(o : P3) : P3 => P3(x + o.x, y + o.y, z + o.z)
+}
+value Mix(var whole : int, var part : float, var yes : bool, var name : string) { }
+value Small(var a : int32, var b : float32) { }
+value F2(val v : Float4, val n : int) { }
+
+fun turn(p : P3, by : int) : P3 {
+  var q = p
+  q.x = p.y + by
+  q.y = p.z - by
+  q.z = p.x ^ by
+  return q
+}
+fun either(way : bool, a : float, b : float) : Float4 {
+  if (way) {
+    return Float4(a, b, a + b, a - b)
+  }
+  return Float4(b, a, a * b, 1.0)
+}
+fun maybe(k : int) : P3? {
+  if (k % 5 == 0) {
+    return null
+  }
+  return P3(k, k + 1, k + 2)
+}
+fun mixed(k : int) : Mix {
+  var m = Mix(k, k / 4.0, k % 3 == 0, "n")
+  if (k % 2 == 0) {
+    m.whole = m.whole * 3
+    m.part = m.part + 0.5
+    m.yes = !m.yes
+    m.name = "even"
+  }
+  return m
+}
+fun small(k : int) : Small {
+  var s = Small(k, k / 8.0)
+  s.a = s.a + 7
+  s.b = s.b * 2.0
+  return s
+}
+fun wrapped(k : int) : F2 => F2(either(k % 2 == 1, k.toFloat(), 2.0), k)
+
+fun rounds(n : int) : int {
+  var h = 17
+  var at = P3(1, 2, 3)
+  for (k in 0..<n) {
+    at = turn(at, k & 63)
+    at = at.plus(P3(k & 7, 1, -1))
+    h = (h * 31 + at.x + at.y * 3 + at.z * 7) & 0xffffff
+    at.x = at.x & 1023
+    at.y = at.y & 1023
+    at.z = at.z & 1023
+    val v = either(k % 3 == 0, (k & 15).toFloat(), 2.5)
+    h = (h + (v.x + v.y * 2.0 + v.z * 3.0 + v.w).toInt()) & 0xffffff
+    val may = maybe(k)
+    if (may != null) {
+      h = (h ^ (may.x + may.z)) & 0xffffff
+    }
+    val m = mixed(k & 255)
+    if (m.yes) {
+      h = (h + m.whole + (m.part * 4.0).toInt() + m.name.size) & 0xffffff
+    }
+    val s = small(k & 127)
+    h = (h + s.a + (s.b * 4.0).toInt()) & 0xffffff
+    val w = wrapped(k & 31)
+    h = (h + (w.v.x + w.v.w).toInt() + w.n) & 0xffffff
+  }
+  return h
+}
+println(rounds(20000))  // expect: 5095688
+
+// Items: a list of values, of lists (its item called on as an object), of mixed kinds, each past its end by the VM's own words.
+class Cell { val near : List<List<int>> = []
+  val forms : List<P3> = []
+  val any : List<any?> = [] }
+fun items(c : Cell, n : int) : int {
+  var h = 3
+  for (k in 0..<n) {
+    val near = c.near[k % c.near.size]
+    if (near.isEmpty()) {
+      h = (h * 7 + 1) & 0xffffff
+    } else {
+      h = (h * 7 + near[k % near.size]) & 0xffffff
+    }
+    val f = c.forms[k % c.forms.size]
+    h = (h + f.x - f.y + f.z) & 0xffffff
+    val a = c.any[k % c.any.size]
+    if (a is int) {
+      h = (h + a) & 0xffffff
+    } else if (a is P3) {
+      h = (h + a.z) & 0xffffff
+    } else if (a is string) {
+      h = (h + a.size) & 0xffffff
+    }
+  }
+  return h
+}
+val cell = Cell()
+for (k in 0..6) {
+  val row : List<int> = []
+  for (j in 0..<k % 4) {
+    row.add(k * 10 + j)
+  }
+  cell.near.add(row)
+  cell.forms.add(P3(k, k * k, 7 - k))
+}
+cell.any.add(4)
+cell.any.add(P3(1, 2, 3))
+cell.any.add("seven")
+cell.any.add(null)
+cell.any.add(2.5)
+println(items(cell, 20000))  // expect: 5258105
+
+fun past(l : List<any?>, i : int) : string {
+  try {
+    val v = l[i]
+    return "$v"
+  } catch (e : IndexOutOfBoundsException) {
+    return "past"
+  }
+}
+var told = 0
+for (k in 0..<6000) {
+  if (past(cell.any, k % 7 - 1) == "past") {
+    told += 1
+  }
+}
+println(told)  // expect: 1715
+println(past(cell.any, 1))  // expect: P3(x=1, y=2, z=3)
+
+// A value given back where a class of another is asked for: the VM's own error, from native code too.
+fun loose(k : int, v : any) : P3 => v as P3
+var wrong = 0
+for (k in 0..<6000) {
+  try {
+    wrong += loose(k, k % 100 == 99 ? Mix(1, 2.0, true, "x") : P3(k, 0, 0)).x & 1
+  } catch (e : Exception) {
+    wrong += 1000
+  }
+}
+println(wrong)  // expect: 62940

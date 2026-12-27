@@ -8595,7 +8595,7 @@ void VM::makeRegionsFor(FunctionProto& f, uint32_t head, size_t which, std::uniq
         return;
     }
     b->seen = seenForRegions(f, base, top);
-    if (b->seen != nullptr) b->seen->taken = f.nativeTaken;
+    if (b->seen != nullptr) b->seen->taken = f.nativeTaken, b->seen->missedOnce = f.nativeMissedAt, b->seen->missedTwice = f.nativeMissedTwice;
     if (b->seen != nullptr) b->seen->plain = std::find(f.nativePlain.begin(), f.nativePlain.end(), head) != f.nativePlain.end();
     // WW_TRACE_BUILDS: each build said as it is asked for (the function, its loop's head, or a
     // whole function's; how far the loop had got: 1 first, 3 made again; the core asking).
@@ -8660,7 +8660,7 @@ bool VM::remakeCounted(FunctionProto& f, const FunctionProto::NativeRegion& regi
     b->counted = counted;
     b->seen = seenForRegions(f, base, top);
     b->seen->rounds = round;
-    b->seen->taken = f.nativeTaken;
+    b->seen->taken = f.nativeTaken, b->seen->missedOnce = f.nativeMissedAt, b->seen->missedTwice = f.nativeMissedTwice;
     for (size_t i = 0; i < counted->at.size(); i++) b->seen->runs[counted->at[i]] = counted->ran(i);
     static const bool trace = std::getenv("WW_TRACE_BUILDS") != nullptr;
     if (trace) std::fprintf(stderr, "%.1f: build %s %p at %u, made again from %llu times round, core %p\n", sinceStart(), f.name.c_str(), static_cast<void*>(&f), head,
@@ -8889,18 +8889,56 @@ bool VM::setInlineForRegion(void* vm, const void* obj, const void* cache, const 
     const Value& o = *static_cast<const Value*>(obj);
     const Value& g = *static_cast<const Value*>(given);
     const uint64_t seen = static_cast<const std::atomic<uint64_t>*>(cache)->load(std::memory_order_relaxed);
+    if ((seen >> 63) != 0) return self.narrowWrite(o, seen, g);  // (a narrow field, G20: `n.height = ...` of a float32)
     if (!o.isObjType(ObjType::Instance) || (seen & 0x80) != 0 || (seen & 2) == 0) return false;
     ObjInstance* const instance = asInstance(o);
     if (static_cast<uint32_t>(seen >> 32) != instance->shape || instance->core != self.coreId_) return false;
-    const Value* const field = reinterpret_cast<const Value*>(reinterpret_cast<const uint8_t*>(instance) + ((seen >> 16) & 0xFFFF));
-    if (!field->isRef() || field->as.obj != instance) return false;
-    const ObjClass::InlineField* const inside = instance->cls->inlineFieldAt(field->refOffset);
-    if (inside == nullptr) return false;
+    Value* const field = reinterpret_cast<Value*>(reinterpret_cast<uint8_t*>(instance) + ((seen >> 16) & 0xFFFF));
+    // (Its first value, where the slot holds nothing yet: `var climate = Climate()` in the fields of a Surface being made, a miss for each one
+    // made, and its class's region dropped after 256. WW_FIRST_INLINE_VM=1: the VM's, as before.)
+    static const bool firstVm = std::getenv("WW_FIRST_INLINE_VM") != nullptr;
+    const bool first = !firstVm && field->kind == ValueKind::Undefined;
+    if (!first && (!field->isRef() || field->as.obj != instance)) return false;
+    const ObjClass::InlineField* inside = nullptr;
+    if (first) {
+        for (const ObjClass::InlineField& inl : instance->cls->inlineFields)
+            if (inl.declared < instance->cls->declared.size() && instance->cls->declared[inl.declared].slot == field - instance->fields()) inside = &inl;
+        if (inside == nullptr || inside->typeSlot != 0) return false;
+    } else {
+        inside = instance->cls->inlineFieldAt(field->refOffset);
+        if (inside == nullptr) return false;
+    }
     const uint8_t* const from = g.isObjType(ObjType::Value) && asValue(g)->cls == inside->cls ? asValue(g)->data()
                                 : g.isRef() && refClass(g) == inside->cls             ? self.refQuickly(g, false)
                                                                                               : nullptr;
     if (from == nullptr) return false;
     std::memmove(instance->inlineData() + inside->offset, from, inside->size);
+    if (first) *field = Value::ref(instance, 0, static_cast<uint16_t>(inside->offset), 0);
+    return true;
+}
+
+// R_GET_PROP or GET_PROP of a value kept inside the object for a region (step getinl: `near.f.flat(q)`, `s.climate`): a copy of it, as the
+// VM gives it (fieldRead), nothing collected (attention_ asks the region to leave where one is due); any other field as it is.
+bool VM::readInlineForRegion(void* vm, const void* obj, const void* cache, void* out) noexcept {
+    VM& self = *static_cast<VM*>(vm);
+    const Value& o = *static_cast<const Value*>(obj);
+    const uint64_t seen = static_cast<const std::atomic<uint64_t>*>(cache)->load(std::memory_order_relaxed);
+    if (!o.isObjType(ObjType::Instance) || (seen & 0x80) != 0 || (seen >> 63) != 0) return false;
+    const ObjInstance* const instance = asInstance(o);
+    if (static_cast<uint32_t>(seen >> 32) != instance->shape || (instance->core != 0 && instance->core != self.coreId_)) return false;
+    const Value field = *reinterpret_cast<const Value*>(reinterpret_cast<const uint8_t*>(instance) + ((seen >> 16) & 0xFFFF));
+    if (field.kind == ValueKind::Undefined) return false;
+    if (field.isRef()) {
+        if (field.as.obj != instance) return false;
+        if (self.bytesAllocated_ > self.nextGC_) self.attention_ = true;
+        try {
+            *static_cast<Value*>(out) = self.fieldRead(field);
+        } catch (...) {
+            return false;
+        }
+        return true;
+    }
+    std::memcpy(out, static_cast<const void*>(&field), sizeof(Value));
     return true;
 }
 
@@ -8942,12 +8980,56 @@ bool VM::readPathForRegion(void* vm, const void* obj, const void* cache, void* o
 bool VM::iterInitForRegion(void* vm, void* slot) noexcept {
     VM& self = *static_cast<VM*>(vm);
     Value& v = *static_cast<Value*>(slot);
-    if (v.kind != ValueKind::Obj || self.coreId_ != 0 || self.bandIterated_ != nullptr || v.as.obj->core != 0) return false;
+    // (A set, a map or a range too, 0.10.00038, and on any core, a section's band among them, by the VM's own makeIterator, which collects
+    // nothing: sudoku's `for (cell in unit)` over a set, __parallelEach's over its band, a miss each time before and the whole function's
+    // region dropped. WW_ITER_INIT_LISTS=1: lists, strings and bytes on the first core alone, as before.)
+    static const bool listsOnly = std::getenv("WW_ITER_INIT_LISTS") != nullptr;
+    if (v.kind != ValueKind::Obj) return false;
     const ObjType type = v.as.obj->type;
-    if (type != ObjType::List && type != ObjType::String && type != ObjType::Bytes) return false;
+    if (listsOnly && (self.coreId_ != 0 || self.bandIterated_ != nullptr || v.as.obj->core != 0)) return false;
+    if (type != ObjType::List && type != ObjType::String && type != ObjType::Bytes && (listsOnly || (type != ObjType::Set && type != ObjType::Map && type != ObjType::Range))) return false;
     if (self.bytesAllocated_ > self.nextGC_) self.attention_ = true;
-    v = Value::object(self.alloc<ObjIterator>(v));
+    try {
+        v = self.makeIterator(v);
+    } catch (...) {
+        return false;  // (one of another core's, a range counted from the end: the VM's to say, nothing changed)
+    }
     return true;
+}
+
+// ITER_NEXT and ITER_NEXT_REF of any iterator but an object's (RegionShared::iterNext, step iternext), as the VM's: a list of a value
+// type's items (`for (f in forms)`, a miss each time gone into before, and its function dropped), each a copy, or a Ref where asked for.
+int VM::iterNextForRegion(void* vm, const void* slot, void* out, int64_t ref) noexcept {
+    VM& self = *static_cast<VM*>(vm);
+    const Value& v = *static_cast<const Value*>(slot);
+    if (!v.isObjType(ObjType::Iterator)) return -1;
+    ObjIterator* const it = asIterator(v);
+    if (it->source.kind != ValueKind::Obj) return -1;
+    Obj* const source = it->source.as.obj;
+    // (A section's band: its items where they are alone, as the VM gives them; a copy of one is guarded there.)
+    if (source == self.bandObject_ ? (ref == 0 || it->stop == nullptr || source->type != ObjType::List || static_cast<const ObjList*>(source)->store() != ListStore::Items)
+                                   : (source->core != 0 && source->core != self.coreId_)) return -1;
+    switch (source->type) {
+        case ObjType::List: case ObjType::Bytes: case ObjType::String: case ObjType::Range: case ObjType::Set: case ObjType::Map: break;
+        default: return -1;  // (an object's own hasNext and next)
+    }
+    if (it->stop != nullptr && it->stop->load(std::memory_order_relaxed)) return 0;
+    if (ref != 0 && source->type == ObjType::List && static_cast<const ObjList*>(source)->store() == ListStore::Items) {
+        ObjList* const list = static_cast<ObjList*>(source);
+        if (it->index >= list->size() || it->index >= it->end) return 0;
+        const size_t i = it->index++;
+        const bool none = list->pack->nullable && (list->pack->nulls[i / 64] >> (i % 64) & 1) != 0;
+        *static_cast<Value*>(out) = none ? Value::null() : Value::ref(list, static_cast<uint32_t>(i), 0, 0);
+        return 1;
+    }
+    if (self.bytesAllocated_ > self.nextGC_) self.attention_ = true;
+    const size_t index = it->index;
+    try {
+        return self.iteratorNext(it, *static_cast<Value*>(out)) ? 1 : 0;
+    } catch (...) {
+        it->index = index;
+        return -1;
+    }
 }
 
 // BUILD_LIST 0 and the TAG_COLLECTION after it in native code (0.9.50277, mklistt): an empty list typed as TAG_COLLECTION types
@@ -9730,6 +9812,22 @@ int VM::setForRegion(void* vm, const void* table, const void* key, const void* v
 }
 
 namespace {
+// Whether `place` is the first of its misses to bring a region of `f` to their limit, noted: its region is made again then, not dropped. A function
+// long and seldom gone through whole is made before many of its places have run at all, their caches empty, each a miss each time from then on;
+// made again once for all of them, as it was, the third such place left it the VM's for good, and all that call it (land.ww's surfaceOn,
+// streamsAt, growth). At most kMissedPlaces, so that it ends. Under nativeStates. WW_MISSED_ANEW=0: none, as before.
+constexpr size_t kMissedPlaces = 12;
+bool missedAnew(FunctionProto& f, uint32_t place) {
+    static const bool on = native::onUnlessZero("WW_MISSED_ANEW");
+    if (!on) return false;
+    static const bool twice = native::onUnlessZero("WW_MISSED_TWICE");
+    const bool again = std::find(f.nativeMissedAt.begin(), f.nativeMissedAt.end(), place) != f.nativeMissedAt.end();
+    std::vector<uint32_t>& to = again ? f.nativeMissedTwice : f.nativeMissedAt;
+    if ((again && !twice) || to.size() >= kMissedPlaces || std::find(to.begin(), to.end(), place) != to.end()) return false;
+    to.push_back(place);
+    if (std::getenv("WW_TRACE_BUILDS") != nullptr) std::fprintf(stderr, "%.1f: %s missed at %u, made again for it (%zu%s)\n", sinceStart(), f.name.c_str(), place, to.size(), again ? ", the VM's from now on" : "");
+    return true;
+}
 // Where `f`'s body is now described (a function too small for a region of its own, kept for its callers' regions to
 // put in place), the whole functions whose regions were made calling it before it had one (2026-12-03, toww's
 // executeOp, its build asked for just before its getter's): each made again at its next return, from the frame there,
@@ -10206,6 +10304,25 @@ void VM::pushLeftFrames(CallFrame*& frame, Value*& base, const uint8_t*& code, c
         }
     } else if (((in.out >> 48) & 1) != 0 && proto->nativeCallMisses != nullptr && ++*proto->nativeCallMisses >= kNativeMissLimit) {
         proto->nativeCalled->code = nullptr;
+        // (Another place than any before: its whole region made again at its next return, and native code's to call once it is, missedAnew.)
+        if (std::lock_guard<std::mutex> states(nativeStates);
+            proto->nativeCallHead != UINT32_MAX && proto->nativeCalls == UINT32_MAX && missedAnew(*proto, static_cast<uint32_t>(in.out))) {
+            const uint32_t* const misses = proto->nativeCallMisses;
+            proto->nativeCallMisses = nullptr;
+            if (const auto* const now = proto->regionsNow.load(std::memory_order_acquire)) {
+                for (const FunctionProto::NativeRegion& r : *now)
+                    if (r.misses == misses) {
+                        if (r.twin != nullptr) *r.twin = kNativeMissLimit;
+                        writeRunWord(this, this, *proto, r.head, ownOf(code, r.head));
+                    }
+                setLinks(*proto, *now);
+            }
+            proto->nativeCallsAgain = true;
+            proto->nativeCalls = kNativeCallsFirst;
+            const TailFn back = TailTable::nativeReturnEntry();
+            for (uint32_t at : proto->nativeReturns) writeRunWord(this, this, *proto, at, back);
+            return;
+        }
         proto->nativeCallDropped = 1;
         if (std::getenv("WW_TRACE_CALLS") != nullptr) std::fprintf(stderr, "  dropped as a callee: %s, its misses at the limit\n", proto->name.c_str());
     }
@@ -10365,6 +10482,7 @@ void traceMiss(const FunctionProto& f, uint32_t at, const Value* base, const Val
         std::string s = v.isInt() ? "int" : v.isFloat() ? "float" : v.isNull() ? "null" : v.kind == ValueKind::Obj ? "object" : "kind " + std::to_string(static_cast<int>(v.kind));
         if (v.isObjType(ObjType::Instance)) s = asInstance(v)->cls->name->utf8() + (v.as.obj->core != 0 ? " of core " + std::to_string(v.as.obj->core) : "");
         else if (v.kind == ValueKind::Obj) s += " type " + std::to_string(static_cast<int>(v.as.obj->type));
+        else if (v.isRef()) s = "ref into type " + std::to_string(static_cast<int>(v.as.obj->type)) + " [" + std::to_string(v.refIndex) + "] +" + std::to_string(v.refOffset) + " depth " + std::to_string(v.refDepth);
         return s;
     };
     std::fprintf(stderr, "miss %s %u line %d %s:", f.name.c_str(), at, f.sourceLine(f.runLines[at]), opName(op));
@@ -10374,6 +10492,19 @@ void traceMiss(const FunctionProto& f, uint32_t at, const Value* base, const Val
         const int cache = read ? o[4] | o[5] << 8 : o[2] | o[3] << 8;
         const uint64_t seen = f.caches != nullptr && cache < static_cast<int>(f.cacheCount) ? f.caches[static_cast<size_t>(cache)].load() : 0;
         std::fprintf(stderr, " object %s, cache %016llx", text(object).c_str(), static_cast<unsigned long long>(seen));
+        // (Its name, from its slow form, the GET_PROP there.)
+        int32_t slow = -1;
+        if (read) std::memcpy(&slow, o + 6, 4);
+        for (size_t p = static_cast<size_t>(slow), n = 0; slow >= 0 && n < 4 && p + kThreaded + kOpBytes + 2 <= f.run.size(); n++) {
+            const uint8_t* const g = f.run.data() + p + kThreaded;
+            if (const Op q = opAt(g); q == Op::GetProp || q == Op::GetOwn) {
+                const Value& name = f.constants[static_cast<size_t>(g[kOpBytes] | g[kOpBytes + 1] << 8)];
+                if (name.isObjType(ObjType::String)) std::fprintf(stderr, ", .%s", asString(name)->utf8().c_str());
+                break;
+            }
+            const char* text2 = nullptr;
+            p += kThreaded + runSize(f.run, p + kThreaded, text2);
+        }
         if (stack && object.isObjType(ObjType::Instance)) {
             const Value& name = f.constants[static_cast<size_t>(o[0] | o[1] << 8)];
             const ObjString* const n = asString(name);
@@ -10383,6 +10514,7 @@ void traceMiss(const FunctionProto& f, uint32_t at, const Value* base, const Val
     } else {
         for (int k = 0; k < 3; k++) std::fprintf(stderr, " slot %d %s", o[k], base + o[k] < top ? text(base[o[k]]).c_str() : "-");
         if (top > base) std::fprintf(stderr, " top %s", text(top[-1]).c_str());
+        if (top > base + 1) std::fprintf(stderr, " under it %s", text(top[-2]).c_str());
     }
     std::fprintf(stderr, "\n");
 }
@@ -10505,6 +10637,8 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
             regionShared_.callNative = &VM::callNativeForRegion;
             regionShared_.writeField = &VM::writeFieldForRegion;
             regionShared_.setInline = &VM::setInlineForRegion;
+            regionShared_.iterNext = &VM::iterNextForRegion;
+            regionShared_.readInline = &VM::readInlineForRegion;
             regionShared_.readPath = &VM::readPathForRegion;
             regionShared_.writeInline = &VM::inlineForRegion;
             regionShared_.iterInit = &VM::iterInitForRegion;
@@ -10679,13 +10813,19 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
             std::lock_guard<std::mutex> states(nativeStates);
             setLinks(*const_cast<FunctionProto*>(frame->closure->proto), *frame->closure->proto->regionsNow.load(std::memory_order_acquire));
         }
-        if (atLimit && (!behind() || classesAgain())) {
+        // (A place that brought none to its limit before, missedAnew: made again, past the first tier's behind it, which misses there too.)
+        bool anew = false;
+        if (atLimit) {
+            std::lock_guard<std::mutex> states(nativeStates);
+            anew = missedAnew(*const_cast<FunctionProto*>(frame->closure->proto), static_cast<uint32_t>(out));
+        }
+        if (atLimit && (anew || !behind() || classesAgain())) {
             std::lock_guard<std::mutex> states(nativeStates);
             FunctionProto& fp = *const_cast<FunctionProto*>(frame->closure->proto);
             const bool forClasses = ((static_cast<uint64_t>(out) >> native::kOutClassMiss) & 1) != 0;
             // (Made again for the classes met: the first tier's behind it dropped too, else found first, its calls
             // the VM's, and the new ones, which count what they run first, never gone into.)
-            if (forClasses)
+            if (forClasses || anew)
                 for (const FunctionProto::NativeRegion& r : *regions)
                     if (r.misses == region->misses && r.twin != nullptr) *r.twin = kNativeMissLimit;
             for (const FunctionProto::NativeRegion& r : *regions)
@@ -10697,7 +10837,8 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
                 if (r.misses != region->misses || !r.first) continue;
                 // A whole function's (2026-11-16): made again at its next return, from the frame
                 // there, once (nativeReturn).
-                if (r.head == fp.nativeCallHead && !fp.nativeCallsAgain && fp.nativeCalls == UINT32_MAX) {
+                if (r.head == fp.nativeCallHead && (anew || !fp.nativeCallsAgain) && fp.nativeCalls == UINT32_MAX) {
+                    if (anew && fp.nativeCallDropped == 1) fp.nativeCallDropped = 0;
                     fp.nativeCallsAgain = true;
                     fp.nativeCalls = kNativeCallsFirst;
                     const TailFn back = TailTable::nativeReturnEntry();
@@ -10705,7 +10846,7 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
                 }
                 for (size_t k = 0; k < fp.nativeHeads.size(); k++) {
                     if (fp.nativeHeads[k] != r.head) continue;
-                    bool again = fp.nativeArrivals[k] == 2 ||
+                    bool again = fp.nativeArrivals[k] == 2 || (anew && fp.nativeArrivals[k] == 4) ||
                                  (forClasses && fp.nativeArrivals[k] == 4 && k < fp.nativeClassRemakes.size() && fp.nativeClassRemakes[k] < 3);
                     // (The SSA tier's of a long loop, none of the first tier's behind it, dropped for good: the first tier's made now, 0.10.00002.)
                     if (!again && fp.nativeArrivals[k] == 4 && region->ssa && std::find(fp.nativePlain.begin(), fp.nativePlain.end(), r.head) == fp.nativePlain.end()) {

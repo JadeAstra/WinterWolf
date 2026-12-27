@@ -443,6 +443,12 @@ struct RegionShared {
     // (a box or a Ref of the field's class) copied into the object in `obj` as the VM's quick way copies it, its place's cache at `cache`;
     // false where the VM is to write it.
     bool (*setInline)(void* vm, const void* obj, const void* cache, const void* given) noexcept;
+    // ITER_NEXT or, `ref` 1, ITER_NEXT_REF of whatever the iterator in `slot` goes through (iternext: a list of a value type's items, bytes, a
+    // string): the next item into `out`, 1; none left, 0; what the VM is to do itself (a map, an object, a section's band), -1.
+    int (*iterNext)(void* vm, const void* slot, void* out, int64_t ref) noexcept;
+    // R_GET_PROP or GET_PROP of a field kept inside the object (getinl: `near.f`, a Frame of an About): a copy of the value into `out`, as the
+    // VM gives it; where the place's cache at `cache` has not seen the object's layout, or the field has no value yet, false: the VM's.
+    bool (*readInline)(void* vm, const void* obj, const void* cache, void* out) noexcept;
     // R_GET_PATH (0.9.50277, getpath: `e.insets.left`, a field of a value kept inside an object): the field read from the object or Ref in
     // `obj` into `out`, as the VM's quick way reads it by its place's cache at `cache`; false where the VM is to read it.
     bool (*readPath)(void* vm, const void* obj, const void* cache, void* out) noexcept;

@@ -136,6 +136,7 @@ Touch touches(const Step& s) {
         all.put("copyslot", 10);
         all.put("cmpstr", 11);
         all.put("eqv", 11);
+        all.put("eqbb", 11);
         all.put("numcmp", 11);
         all.put("eitherf", 11);
         all.put("cmpstrk", 12);
@@ -245,8 +246,9 @@ Touch touches(const Step& s) {
         t.writes = {slot2};
     } else if (kind == 24) {
         t.writes = {slot2};
-    } else if (kind == 25) {  // (a value's class checked; slot2 the class, never an object made here)
-        t.reads = {slot};
+    } else if (kind == 25) {  // (a value's class checked; slot2 the class: Float4 or Float2 itself may be what is made here, classItself, and
+        // was left out for this, so that the check missed at each return of a Float4)
+        t.reads = {slot, slot2};
     } else if (kind == 26) {
         t.writes = {slot2};
     } else if (kind == 27) {
@@ -1440,7 +1442,7 @@ const bool isFloat = s.stem == "getpf" || s.stem == "setpf";
             }
             return true;
         }
-        const bool onIt = t.known && t.reads.size() == 1 && st.count(t.reads[0]) != 0 && st.at(t.reads[0]) == Is;
+        const bool onIt = t.known && (t.reads.size() == 1 || s.stem == "fitst") && st.count(t.reads[0]) != 0 && st.at(t.reads[0]) == Is;
         if (!onIt) {
             out.push_back(s);
             return true;

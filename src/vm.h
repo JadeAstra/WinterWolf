@@ -1877,6 +1877,8 @@ private:
     static bool callNativeForRegion(void* vm, const void* call, void* base) noexcept;
     static bool writeFieldForRegion(void* vm, const void* made, const void* field, const void* cls, const void* value) noexcept;
     static bool setInlineForRegion(void* vm, const void* obj, const void* cache, const void* given) noexcept;
+    static int iterNextForRegion(void* vm, const void* slot, void* out, int64_t ref) noexcept;
+    static bool readInlineForRegion(void* vm, const void* obj, const void* cache, void* out) noexcept;
     static bool readPathForRegion(void* vm, const void* obj, const void* cache, void* out) noexcept;
     static void inlineForRegion(void* vm, const void* obj, const void* field, const void* value) noexcept;
     static bool iterInitForRegion(void* vm, void* slot) noexcept;
