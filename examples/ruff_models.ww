@@ -1,0 +1,372 @@
+// Draws shapes that were cut into clusters (ruff_cut.ww), as many of each as there are to be: the graphics card finds of every one
+// which clusters are fine enough where they are seen and no finer, and in the picture, and not behind anything (land_hidden.ww).
+//
+// A shape of millions of triangles is so drawn with some ten thousands close by, and with a few far off. Where that changes
+// it is off by less than a pixel, before and after: nothing is dotted over, or turned slowly from one into the next.
+import Frostfang.*
+import land_hidden.*
+import land_look.*
+import ruff_cut.*
+
+private val modelBytes = 64
+private val modelParts = """
+  struct Model { vec4 x; vec4 y; vec4 z; int from; int chunks; float size; int nothing; };   // its three axes, and in their fourths its place
+  struct Cluster { vec4 own; vec4 next; vec4 about; float error; float nextError; int first; int many; };
+  struct Chunk { vec4 about; vec4 all; float least; float most; int first; int many; };
+  struct One { uint model; uint which; };
+  // Where a ball of a model is, from the eye.
+  vec4 placed(Model m, vec4 ball) {
+    return vec4(m.x.xyz * ball.x + m.y.xyz * ball.y + m.z.xyz * ball.z + vec3(m.x.w, m.y.w, m.z.w) - scene.eye.xyz, ball.w * m.size);
+  }
+  // How many pixels something is off that is told by a ball: at the nearest of it, and at the farthest.
+  float pixels(vec4 ball, float error) { return error / (max(length(ball.xyz) - ball.w, scene.lens.w) * scene.lens.z); }
+  float leastPixels(vec4 ball, float error) { return error / ((length(ball.xyz) + ball.w) * scene.lens.z); }
+  bool outside(vec4 ball) {
+    vec4 p = scene.view * vec4(ball.xyz, 1);
+    if (p.w < -ball.w) return true;
+    if (abs(p.x) - p.w > ball.w * sqrt(scene.lens.x * scene.lens.x + 1.0)) return true;
+    return abs(p.y) - p.w > ball.w * sqrt(scene.lens.y * scene.lens.y + 1.0);
+  }
+"""
+
+// Which chunks have clusters that may be wanted. In the first turn each group of 64 is one of `jobs`; in the second they are those left out.
+private fun chooseChunks(common : string) : string => common + modelParts + hiddenParts + """
+  layout(local_size_x = 64) in;
+  readonly buffer Model models[];
+  readonly buffer Chunk chunks[];
+  readonly buffer One jobs[];
+  readonly buffer uint asked[];
+  writeonly buffer One wanted[];
+  buffer uint counts[];
+  buffer One late[];
+  buffer uint lateCounts[];
+  uniform int again;
+  uniform int all;
+  uniform float askew;
+  void work() {
+    One one;
+    if (again == 1) {
+      if (item.x >= min(asked[3], uint(late.length()))) return;
+      one = late[item.x];
+    } else {
+      if (group.x >= uint(all)) return;
+      one = jobs[group.x];
+      one.which += indexInGroup;
+      if (one.which >= uint(models[one.model].from + models[one.model].chunks)) return;
+    }
+    Model m = models[one.model];
+    Chunk c = chunks[one.which];
+    vec4 told = placed(m, c.all);
+    if (pixels(told, c.most * m.size) <= askew || leastPixels(told, c.least * m.size) > askew) return;
+    vec4 about = placed(m, c.about);
+    if (outside(about)) return;
+    if (hiddenBall(about.xyz, about.w)) {
+      if (again == 0) {
+        uint to = atomicAdd(lateCounts[3], 1u);
+        if (to < uint(late.length())) { late[to] = one; if (to % 64u == 0u) atomicAdd(lateCounts[0], 1u); }
+      }
+      return;
+    }
+    uint to = atomicAdd(counts[3], 1u);
+    if (to >= uint(wanted.length())) return;
+    wanted[to] = one;
+    atomicMax(counts[0], to % 65535u + 1u);
+    atomicMax(counts[1], to / 65535u + 1u);
+  }
+"""
+// Of those chunks each cluster that is as fine as it is to be, and to be seen.
+private fun chooseClusters(common : string) : string => common + modelParts + hiddenParts + """
+  layout(local_size_x = $chunkMost) in;
+  readonly buffer Model models[];
+  readonly buffer Chunk chunks[];
+  readonly buffer Cluster clusters[];
+  readonly buffer One wanted[];
+  readonly buffer uint asked[];
+  writeonly buffer One seen[];
+  buffer uint drawn[];
+  buffer One late[];
+  buffer uint lateCounts[];
+  uniform int again;            // 1: those of the chunks there are in the second turn; 2: those that were left out in the first
+  uniform int seenFrom;
+  uniform int most;
+  uniform float askew;
+  void work() {
+    One one;
+    uint which = group.y * 65535u + group.x;
+    if (again == 2) {
+      which = which * ${chunkMost}u + indexInGroup;
+      if (which >= min(asked[3], uint(late.length()))) return;
+      one = late[which];
+    } else {
+      if (which >= min(asked[3], uint(wanted.length()))) return;
+      one = wanted[which];
+      Chunk c = chunks[one.which];
+      if (indexInGroup >= uint(c.many)) return;
+      one.which = uint(c.first) + indexInGroup;
+    }
+    Model m = models[one.model];
+    Cluster c = clusters[one.which];
+    if (again < 2 && (pixels(placed(m, c.own), c.error * m.size) > askew || pixels(placed(m, c.next), c.nextError * m.size) <= askew)) return;
+    vec4 about = placed(m, c.about);
+    if (outside(about)) return;
+    if (hiddenBall(about.xyz, about.w)) {
+      if (again == 0) {
+        uint to = atomicAdd(lateCounts[3], 1u);
+        if (to < uint(late.length())) { late[to] = one; if (to % ${chunkMost}u == 0u) atomicAdd(lateCounts[0], 1u); }
+      }
+      return;
+    }
+    uint to = atomicAdd(drawn[4], 1u);     // (the fourth is a draw's first instance: always 0)
+    if (to >= uint(most)) return;
+    seen[uint(seenFrom) + to] = one;
+    atomicAdd(drawn[1], 1u);
+  }
+"""
+// Paint and metal, in the light there is on the field.
+private fun modelLook(common : string) : string => common + lightParts + wayParts + spaceNoise + modelParts + """
+  struct CutCorner { float x; float y; float z; uint way; uint color; uint more; };
+  readonly buffer Model models[];
+  readonly buffer Cluster clusters[];
+  readonly buffer One seen[];
+  readonly buffer uint triangles[];
+  readonly buffer CutCorner corners[];
+  uniform int seenFrom;
+  uniform int shows;            // 1: each cluster in a colour of its own
+  varying vec3 from;
+  varying vec3 on;              // the model's own place
+  varying vec3 normal;
+  varying vec4 color;           // and how bright it is by itself
+  vec4 corner() {
+    One one = seen[seenFrom + instance];
+    Model m = models[one.model];
+    Cluster c = clusters[one.which];
+    if (vertex >= c.many) return vec4(0, 0, 0, -1);
+    CutCorner k = corners[triangles[c.first + vertex]];
+    on = vec3(k.x, k.y, k.z);
+    from = m.x.xyz * on.x + m.y.xyz * on.y + m.z.xyz * on.z + vec3(m.x.w, m.y.w, m.z.w) - scene.eye.xyz;
+    on *= m.size;
+    vec3 n = wayFrom(k.way);
+    normal = m.x.xyz * n.x + m.y.xyz * n.y + m.z.xyz * n.z;
+    color = vec4(float(k.color >> 16 & 255u), float(k.color >> 8 & 255u), float(k.color & 255u), float(k.color >> 24)) / 255.0;
+    if (shows == 1) {
+      uint h = two(one.which, 3u);
+      color = vec4(part(h), part(mixed(h + 1u)), part(mixed(h + 2u)), 0.0);
+    }
+    return scene.view * vec4(from, 1);
+  }
+  vec4 shade() {
+    float far = length(from);
+    vec3 way = from / far;
+    vec3 n = normalize(normal);
+    n = dot(n, way) > 0.0 ? normalize(n - 1.01 * dot(n, way) * way) : n;
+    float px = max(length(dFdx(from)), length(dFdy(from)));
+    // Weathered: in patches, in streaks that run down it, and dull where it is rubbed.
+    float worn = px < 0.8 ? mix(noise(on, 2.0), noise(vec3(on.x, on.y * 0.12, on.z) + 9.0, 0.5), 0.5) : 0.5;
+    float grain = px < 0.05 ? noise(on, 0.0625) - 0.5 : 0.0;
+    vec3 albedo = litColor(clamp(color.rgb, 0.0, 1.0)) * (0.72 + 0.5 * worn + 0.2 * grain);
+    albedo = mix(albedo, vec3(0.085, 0.05, 0.03), smoothstep(0.62, 0.8, worn) * 0.6);
+    float gloss = 0.35 * (1.0 - smoothstep(0.45, 0.7, worn));
+    float lit = sunny(scene.eye.xz + from.xz);
+    vec3 sunlight = vec3(1.0, 0.92, 0.76) * 3.4 * lit;
+    vec3 sky = vec3(0.42, 0.55, 0.78) * 0.75;
+    vec3 ground = vec3(0.10, 0.14, 0.04) * (0.4 + 0.6 * lit);
+    vec3 light = albedo * (sunlight * 0.72 * max(dot(n, scene.sun.xyz), 0.0) + mix(ground, sky, 0.5 + 0.5 * n.y));
+    vec3 back = reflect(way, n);
+    float slant = pow(1.0 - clamp(-dot(n, way), 0.0, 1.0), 5.0);
+    // (It is no mirror: what is about it is seen in it as two colours that run into each other.)
+    light += gloss * (0.05 + 0.4 * slant) * mix(ground, sky, smoothstep(-0.4, 0.5, back.y));
+    light += gloss * sunlight * 0.5 * pow(max(dot(back, scene.sun.xyz), 0.0), 24.0);
+    light += litColor(color.rgb) * color.a * 6.0;
+    return shown(hazed(light, from));
+  }
+"""
+
+// One that stands somewhere: which shape, where, which way it looks (its x, y and z: of one length, and square to each other).
+class Model(val shape : int, val at : List<float>, val x : List<float>, val y : List<float>, val z : List<float>)
+
+// Room on the card that grows as more is put into it: `buffer` is another one then.
+private val growWork = """
+  layout(local_size_x = 64) in;
+  readonly buffer uvec4 old[];
+  writeonly buffer uvec4 larger[];
+  void work() {
+    uint n = item.y * 65536u + item.x;
+    if (n < uint(old.length())) larger[n] = old[n];
+  }
+"""
+private class Growing {
+  var buffer = Buffer3D(16)
+  var used = 0
+  // Where it went.
+  fun put(b : Bytes) : int {
+    if (used + b.size > buffer.size) {
+      val larger = Buffer3D((used + b.size + 15) / 16 * 16)
+      if (used > 0) {
+        val copy = Compute3D(growWork)
+        copy["old"] = buffer
+        copy["larger"] = larger
+        copy.run(1024, (buffer.size / 16 + 65535) / 65536)
+        copy.dispose()
+      }
+      buffer.dispose()
+      buffer = larger
+    }
+    if (b.size > 0) { buffer.write(used, b) }
+    used += b.size
+    return used - b.size
+  }
+}
+
+class RuffModels(common : string, private val hidden : Hidden) {
+  private val chunksMost = 60000           // (in a picture; and clusters, each turn)
+  private val clustersMost = 100000
+  // Of each shape: where its chunks begin, how many there are, and how many triangles it has as it was given.
+  private class Held(val from : int, val chunks : int, val triangles : int)
+  private val shapes : List<Held> = []
+  private val all : List<Model> = []
+  private var changed = false
+  private var jobsMany = 0
+  private var models = Buffer3D(modelBytes)
+  private var jobs = Buffer3D(8)
+  private val corners = Growing()
+  private val triangles = Growing()
+  private val clusters = Growing()
+  private val chunks = Growing()
+  private val wanted = Buffer3D(chunksMost * 8)
+  private val lateChunks = Buffer3D(chunksMost * 8)
+  private val lateClusters = Buffer3D(clustersMost * 8)
+  private val seen = Buffer3D(clustersMost * 2 * 8)
+  private val chunkCounts = Buffer3D(16)
+  private val chunkCountsAgain = Buffer3D(16)
+  private val lateChunkCounts = Buffer3D(16)
+  private val lateClusterCounts = Buffer3D(16)
+  private val drawnFirst = Buffer3D(20)
+  private val drawnAgain = Buffer3D(20)
+  private val chooseThose = Compute3D(chooseChunks(common))
+  private val choose = Compute3D(chooseClusters(common))
+  private val look = Program3D(modelLook(common))
+  // By how many pixels what is drawn may be off the shape as it is. (As it was found while it was cut.)
+  var askew = 1.0
+  // Each cluster in a colour of its own, to see them by.
+  var shows = false
+
+  init {
+    chooseThose["wanted"] = wanted
+    chooseThose["late"] = lateChunks
+    choose["wanted"] = wanted
+    choose["seen"] = seen
+    choose["late"] = lateClusters
+    choose["most"] = clustersMost
+    look["seen"] = seen
+  }
+  fun set(scene : Buffer3D) { for (p in [chooseThose, choose, look] as List<CardProgram>) { p["scene"] = scene } }
+  // Takes a shape; its number, for those that are to stand somewhere. (All of it is on the card then: the program need not keep it.)
+  fun add(shape : CutShape) : int {
+    // (Each counts from its own beginning: here from that of them all.)
+    val c = corners.put(shape.corners) / cutCornerBytes
+    val t = triangles.put(moved(shape.triangles, 4, 0, c)) / 4
+    val k = clusters.put(moved(shape.clusters, cutClusterBytes, 56, t)) / cutClusterBytes
+    val many = shape.chunks.size / cutChunkBytes
+    val h = chunks.put(moved(shape.chunks, cutChunkBytes, 40, k)) / cutChunkBytes
+    shapes.add(Held(h, many, shape.whole))
+    changed = true
+    return shapes.size - 1
+  }
+  fun put(model : Model) {
+    all.add(model)
+    changed = true
+  }
+
+  private fun arrange() {
+    changed = false
+    models.dispose()
+    jobs.dispose()
+    val told = Bytes(Math.max(1, all.size) * modelBytes)
+    val work : List<int> = []
+    for ((n, m) in all.withIndex()) {
+      val of = shapes[m.shape]
+      for ((i, way) in [m.x, m.y, m.z].withIndex()) {
+        for (j in 0..2) { told.putFloat32(n * modelBytes + i * 16 + j * 4, way[j]) }
+        told.putFloat32(n * modelBytes + i * 16 + 12, m.at[i])
+      }
+      told.putInt32(n * modelBytes + 48, of.from).putInt32(n * modelBytes + 52, of.chunks).putFloat32(n * modelBytes + 56, Math.sqrt(m.x.sumOf { it * it }))
+      for (i in 0..<of.chunks step 64) { work.add(n); work.add(of.from + i) }
+    }
+    models = Buffer3D.of(told)
+    val asked = Bytes(Math.max(8, work.size * 4))
+    for ((i, v) in work.withIndex()) { asked.putInt32(i * 4, v) }
+    jobs = Buffer3D.of(asked)
+    jobsMany = work.size / 2
+    for (p in [chooseThose, choose, look] as List<CardProgram>) { p["models"] = models }
+    chooseThose["jobs"] = jobs
+    for (p in [chooseThose, choose]) { p["chunks"] = chunks.buffer }
+    for (p in [choose, look] as List<CardProgram>) { p["clusters"] = clusters.buffer }
+    look["triangles"] = triangles.buffer
+    look["corners"] = corners.buffer
+  }
+  private fun moved(b : Bytes, each : int, at : int, by : int) : Bytes {
+    if (by != 0) { for (i in at..<b.size step each) { b.putInt32(i, b.int32(i) + by) } }
+    return b
+  }
+
+  // Finds what was to be seen in the last picture.
+  fun find() {
+    if (all.isEmpty()) { return }
+    if (changed) { arrange() }
+    val none = Bytes(16).putInt32(4, 1).putInt32(8, 1)
+    for (b in [chunkCounts, chunkCountsAgain, lateChunkCounts, lateClusterCounts]) { b.write(0, none) }
+    for (b in [drawnFirst, drawnAgain]) { b.write(0, Bytes(20).putInt32(0, clusterMost * 3)) }
+    chooseThose["all"] = jobsMany
+    for (p in [chooseThose, choose]) { p["askew"] = askew }
+    look["shows"] = shows ? 1 : 0
+    GraphicsCard3D.timed("models found") {
+      hidden.before(chooseThose)
+      chooseThose["again"] = 0
+      chooseThose["counts"] = chunkCounts
+      chooseThose["asked"] = chunkCountsAgain
+      chooseThose["lateCounts"] = lateChunkCounts
+      chooseThose.run(jobsMany)
+      hidden.before(choose)
+      choose["again"] = 0
+      choose["asked"] = chunkCounts
+      choose["seenFrom"] = 0
+      choose["drawn"] = drawnFirst
+      choose["lateCounts"] = lateClusterCounts
+      choose.runFrom(chunkCounts)
+    }
+  }
+  fun draw(frame : Frame3D) {
+    if (all.isEmpty()) { return }
+    look["seenFrom"] = 0
+    GraphicsCard3D.timed("models") { frame.trianglesFrom(look, drawnFirst) }
+  }
+  // Those that were hidden before, and may not be now.
+  fun drawAgain(frame : Frame3D) {
+    if (all.isEmpty()) { return }
+    GraphicsCard3D.timed("models again") {
+      hidden.here(chooseThose)
+      chooseThose["again"] = 1
+      chooseThose["counts"] = chunkCountsAgain
+      chooseThose["asked"] = lateChunkCounts
+      chooseThose["lateCounts"] = chunkCounts   // (none are told a second time)
+      chooseThose.runFrom(lateChunkCounts)
+      hidden.here(choose)
+      choose["seenFrom"] = clustersMost
+      choose["drawn"] = drawnAgain
+      choose["again"] = 1
+      choose["asked"] = chunkCountsAgain
+      choose.runFrom(chunkCountsAgain)
+      choose["again"] = 2
+      choose["asked"] = lateClusterCounts
+      choose["lateCounts"] = chunkCounts        // (nor here)
+      choose.runFrom(lateClusterCounts)
+      look["seenFrom"] = clustersMost
+      frame.trianglesFrom(look, drawnAgain)
+    }
+  }
+  // How many of each the last picture had: chunks, those left out, clusters left out; clusters drawn, first and again. Waits for the card.
+  fun found() : List<int> => [chunkCounts, lateChunkCounts, lateClusterCounts].map { it.read().uint32(12) } + [drawnFirst, drawnAgain].map { it.read().uint32(16) }
+  // How many triangles there are of all of them.
+  val triangleCount : int
+    get() => all.sumOf { shapes[it.shape].triangles }
+}

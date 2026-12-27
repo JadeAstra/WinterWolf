@@ -1,0 +1,168 @@
+// A freighter to try Ruff's clusters on (ruff_cut.ww): a hull of plates, hatches, pipes and windows, each of them solid, down to a
+// hand's breadth. 2.8 million triangles as fine as examples/ship.ww has it.
+import world.Drawn.{Place}
+import ruff_cut.*
+
+private fun chance(a : int, b : int, salt : int) : float {
+  var h = (a * 0x8da6b343 ^ b * 0xd8163841 ^ salt * 0xcb1ab31f) & 0xffffffff
+  h = (h ^ h >> 13) * 0x5bd1e995 & 0xffffffff
+  return ((h ^ h >> 15) & 0xffffff) / 16777216.0
+}
+
+// Makes a surface that is closed about itself: `round` squares about it and `along` from its one end to the other. `placeOf` says where
+// a corner of those is, from 0 to 1 each way, `raised` how far each square stands out, and `colourOf` its colour (0xAARRGGBB, the
+// upper two how it glows). Where two do not stand out alike there is a wall between them.
+class Plating(val places : List<float32> = [], val normals : List<float32> = [], val colours : List<int> = [], val triangles : List<int> = []) {
+  val mesh : CutMesh
+    get() => CutMesh(places, normals, colours, triangles)
+
+  private fun corner(p : Place, n : Place, colour : int) : int {
+    places.add(p.x); places.add(p.y); places.add(p.z)
+    normals.add(n.x); normals.add(n.y); normals.add(n.z)
+    colours.add(colour)
+    return colours.size - 1
+  }
+  fun add(round : int, along : int, placeOf : (float, float) -> Place, raised : (int, int) -> float, colourOf : (int, int) -> int) {
+    val wide = round
+    val at = List(wide * (along + 1)) { n -> placeOf(n % wide / wide.toFloat(), n / wide / along.toFloat()) }
+    fun point(i : int, j : int) : Place => at[j * wide + (i + wide) % wide]
+    val out = List(wide * (along + 1)) { n ->
+      val (i, j) = Pair(n % wide, n / wide)
+      val (a, b) = Pair(point(i + 1, j) - point(i - 1, j), point(i, Math.min(j + 1, along)) - point(i, Math.max(j - 1, 0)))
+      val c = a.cross(b)
+      // (At its ends all corners of a row are one place: they look along it.)
+      c.far() < 1e-9 ? (point(0, along) - point(0, 0)).unit() * (j == 0 ? -1.0 : 1.0) : c.unit()
+    }
+    val high = List(wide * along) { n -> raised(n % wide, n / wide) }
+    val colour = List(wide * along) { n -> colourOf(n % wide, n / wide) }
+    fun highAt(i : int, j : int) : float => high[j * wide + (i + wide) % wide]
+    fun placed(i : int, j : int, h : float) : Place { val n = j * wide + (i + wide) % wide; return at[n] + out[n] * h }
+    // The corners made so far at each place, by how far out and in what colour: up to four, one to each square about it.
+    val made : List<int> = List(wide * (along + 1) * 4) { -1 }
+    val madeHigh : List<float> = List(wide * (along + 1) * 4) { 0.0 }
+    fun top(i : int, j : int, h : float, c : int) : int {
+      val n = j * wide + (i + wide) % wide
+      for (k in n * 4..<n * 4 + 4) {
+        if (made[k] < 0) {
+          made[k] = corner(placed(i, j, h), out[n], c)
+          madeHigh[k] = h
+          return made[k]
+        }
+        if (madeHigh[k] == h and colours[made[k]] == c) { return made[k] }
+      }
+      return corner(placed(i, j, h), out[n], c)
+    }
+    fun three(a : int, b : int, c : int) {
+      triangles.add(a); triangles.add(b); triangles.add(c)
+    }
+    // The heights at a place between two others: one to each square there that stands so.
+    fun steps(i : int, j : int, low : float, high : float) : List<float> {
+      val l = [low, high]
+      for ((a, b) in [Pair(i - 1, j - 1), Pair(i, j - 1), Pair(i - 1, j), Pair(i, j)]) {
+        if (b < 0 or b >= along) { continue }
+        val h = highAt(a, b)
+        if (h > low and h < high and h !in l) { l.add(h) }
+      }
+      l.sort()
+      return l
+    }
+    // A wall over the side from one place to another, between a square and the next.
+    fun wall(i : int, j : int, k : int, l : int, here : float, there : float, c : int) {
+      val (low, high) = Pair(Math.min(here, there), Math.max(here, there))
+      val (a, b) = Pair(steps(i, j, low, high).map { placed(i, j, it) }, steps(k, l, low, high).map { placed(k, l, it) })
+      var n = (b[0] - a[0]).cross(a[a.size - 1] - a[0])
+      if (n.far() < 1e-12) { n = (b[b.size - 1] - a[a.size - 1]).cross(b[b.size - 1] - b[0]) }
+      if (n.far() < 1e-12) { return }
+      n = n.unit() * (here > there ? 1.0 : -1.0)
+      val (left, right) = Pair(a.map { corner(it, n, c) }, b.map { corner(it, n, c) })
+      var (p, q) = Pair(0, 0)
+      while (p < a.size - 1 or q < b.size - 1) {
+        // (Up the side that is less far up.)
+        val first = q == b.size - 1 or (p < a.size - 1 and p * b.size <= q * a.size)
+        val third = first ? left[p + 1] : right[q + 1]
+        if (here > there) { three(left[p], right[q], third) } else { three(right[q], left[p], third) }
+        if (first) { p += 1 } else { q += 1 }
+      }
+    }
+    for (j in 0..<along) {
+      for (i in 0..<wide) {
+        val (h, c) = Pair(highAt(i, j), colour[j * wide + i])
+        val (a, b) = Pair(top(i, j, h, c), top(i + 1, j, h, c))
+        val (d, e) = Pair(top(i, j + 1, h, c), top(i + 1, j + 1, h, c))
+        // (At an end two of them are in one place.)
+        if (j > 0 or (point(i, 0) - point(i + 1, 0)).far() > 1e-9) { three(a, b, e) }
+        if (j < along - 1 or (point(i, along) - point(i + 1, along)).far() > 1e-9) { three(a, e, d) }
+        val (next, over) = Pair(highAt(i + 1, j), j + 1 < along ? highAt(i, j + 1) : h)
+        if (next != h) { wall(i + 1, j, i + 1, j + 1, h, next, h > next ? c : colour[j * wide + (i + 1) % wide]) }
+        if (over != h) { wall(i + 1, j + 1, i, j + 1, h, over, h > over ? c : colour[(j + 1) * wide + i]) }
+      }
+    }
+  }
+}
+
+// How far a plated square stands out, and its colour: great plates in rows, seams between them, smaller ones on some, and small
+// things of all kinds on some of those.
+private class Plates(val round : int, val along : int, val salt : int, val fine : int, val colours : view List<int>) {
+  private val great = 48 * fine / 8
+  private fun plateOf(i : int, j : int) : Pair<int, int> {
+    val row = j / great
+    return Pair((i + (chance(row, 7, salt) * great).toInt()) / (great * 3 / 2), row)
+  }
+  fun raised(i : int, j : int) : float {
+    if (j < 8 or j >= along - 8) { return 0.0 }
+    val (p, row) = plateOf(i, j)
+    val (q, next) = plateOf(i + 1, j + 1)
+    var h = 0.08 * Math.floor(chance(p, row, salt + 1) * 4)
+    if (p != q or row != next or i == round - 1) { return -0.1 }
+    val (a, b) = Pair(i / 16, j / 12)
+    val kind = chance(a, b, salt + 2)
+    val busy = chance(i / 96, j / 72, salt + 3)
+    if (kind < 0.25 + 0.3 * busy) {
+      val (x, y) = Pair(i % 16, j % 12)
+      if (x > 1 and x < 14 and y > 1 and y < 10) { h += 0.1 + 0.35 * chance(a, b, salt + 4) * busy }
+    }
+    if (busy > 0.45) {
+      val (c, d) = Pair(i / 4, j / 5)
+      if (chance(c, d, salt + 5) < 0.45 * busy and i % 4 > 0 and j % 5 > 0) { h += 0.08 + 0.25 * chance(c, d, salt + 6) }
+    }
+    // Pipes, that run along it.
+    val pipe = chance(i / 24, j / 200, salt + 7)
+    if (pipe > 0.72 and i % 24 >= 10 and i % 24 < 13) { h = Math.max(h, 0.45) }
+    return h
+  }
+  fun colour(i : int, j : int) : int {
+    val (p, row) = plateOf(i, j)
+    // Rows of windows, some of them lit.
+    val deck = chance(j / 30, 3, salt + 8)
+    if (deck > 0.7 and j % 30 >= 12 and j % 30 < 16 and i % 9 < 5 and chance(i / 200, j / 30, salt + 9) > 0.4) {
+      return chance(i / 9, j / 30, salt + 10) < 0.6 ? 0xa0ffd890 : 0x00182028
+    }
+    return colours[(chance(p, row, salt + 11) * chance(p, row, salt + 12) * colours.size).toInt()]
+  }
+}
+
+// `fine`: 8 for squares of some 12 cm; half as much, and it has a quarter of the triangles.
+fun freighter(fine : int = 8) : CutMesh {
+  val on = Plating()
+  // A body with blunt corners, from its stern to its bow: `wide`, `high` and `long` metres, thinner toward its ends as `ends` say.
+  fun body(at : Place, wide : float, high : float, long : float, round : int, along : int, square : float, stern : float, bow : float, plates : Plates) {
+    on.add(round, along, { u, v ->
+      // (Its two ends are closed by the first and the last rows, drawn in to their middle.)
+      val rim = 8.0 / along
+      val t = Math.min(1.0, Math.max(0.0, (v - rim) / (1.0 - 2.0 * rim)))
+      val end = Math.min(1.0, Math.min(v, 1.0 - v) / rim)
+      val narrow = end * (t < 0.2 ? stern + (1.0 - stern) * Math.sin(t / 0.2 * Math.pi / 2) : t > 0.55 ? bow + (1.0 - bow) * Math.cos((t - 0.55) / 0.45 * Math.pi / 2) : 1.0)
+      val (c, s) = Pair(Math.cos(u * 2 * Math.pi), Math.sin(u * 2 * Math.pi))
+      val r = Math.pow(Math.pow(Math.abs(c), square) + Math.pow(Math.abs(s), square), -1.0 / square).toFloat()
+      at + Place(c * r * wide * narrow, s * r * high * narrow, (t - 0.5) * long)
+    }, { i, j -> plates.raised(i, j) }, { i, j -> plates.colour(i, j) })
+  }
+  val hull = [0x8d8a80, 0x7d7a72, 0x9a958a, 0x6f7478, 0x88604a, 0x9c3a28]
+  val dark = [0x4a4d52, 0x565a60, 0x3c4046, 0x6a5a48]
+  body(Place(0.0, 0.0, 0.0), 14.0, 9.0, 120.0, 96 * fine, 128 * fine, 5.0, 0.7, 0.25, Plates(96 * fine, 128 * fine, 1, fine, hull))
+  body(Place(0.0, 11.0, -38.0), 8.0, 6.0, 26.0, 48 * fine, 32 * fine, 6.0, 0.9, 0.7, Plates(48 * fine, 32 * fine, 2, fine, hull))
+  for (side in [-1.0, 1.0]) {
+    body(Place(side * 17.0, -1.0, -36.0), 5.0, 5.0, 46.0, 32 * fine, 48 * fine, 2.0, 0.8, 0.6, Plates(32 * fine, 48 * fine, side > 0 ? 3 : 4, fine, dark))
+  }
+  return on.mesh
+}

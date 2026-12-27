@@ -1,0 +1,143 @@
+// from source only: what it tests is one of the examples
+// Shapes cut into clusters (examples/ruff_cut.ww): a ball with bumps, a ship and a sheet. From wherever one looks the clusters
+// chosen are one whole surface, each side of a triangle on just one other's, all turned alike; none is farther off the shape than
+// is told; and the finest of them are the shape as it was given.
+import Jade.*
+import "../examples/ruff_cut.ww".*
+import "../examples/ruff_hull.ww".*
+
+val quick = Program.environment["WW_TEST_QUICK"] != null
+val wrong : List<string> = []
+fun same(what : string, got : any?, right : any?) { if ("$got" != "$right") { wrong.add("$what: $got, not $right") } }
+
+fun highOf(x : float, y : float, z : float) : float => 1.0 + 0.1 * Math.sin(x * 7) * Math.sin(y * 8 + 1) * Math.sin(z * 6 + 2)
+// A cube of squares made round; each of its six sides has corners of its own, and one of them another colour.
+fun ball(wide : int) : CutMesh {
+  val m = CutMesh([], [], [], [])
+  for (f in 0..<6) {
+    val first = m.colours.size
+    for (j in 0..wide) {
+      for (i in 0..wide) {
+        val (u, v, s) = Triple(i * 2.0 / wide - 1, j * 2.0 / wide - 1, f % 2 == 0 ? 1.0 : -1.0)
+        val (x, y, z) = f / 2 == 0 ? Triple(s, u * s, v) : f / 2 == 1 ? Triple(v, s, u * s) : Triple(u * s, v, s)
+        val l = Math.sqrt(x * x + y * y + z * z)
+        val h = highOf(x / l, y / l, z / l)
+        // (To a 65536th: so the same place is the same numbers on two sides.)
+        for (w in [x, y, z]) {
+          m.places.add(Math.round(w / l * h * 65536) / 65536.0)
+          m.normals.add(w / l)
+        }
+        m.colours.add(f == 2 ? 0xc03020 : 0x808080)
+      }
+    }
+    for (j in 0..<wide) {
+      for (i in 0..<wide) {
+        val a = first + j * (wide + 1) + i
+        for (c in [a, a + 1, a + wide + 2, a, a + wide + 2, a + wide + 1]) { m.triangles.add(c) }
+      }
+    }
+  }
+  return m
+}
+fun far(b : view List<float>, e : view List<float>) : float {
+  val (x, y, z) = Triple(b[0] - e[0], b[1] - e[1], b[2] - e[2])
+  return Math.max(Math.sqrt(x * x + y * y + z * z) - b[3], 0.001)
+}
+// How many sides of triangles are not just once there and once back.
+fun open(m : CutMesh, triangles : view List<int>) : int {
+  val placeOf = placesOf(m)
+  val sides : Map<int, int> = {:}
+  for (i in 0..<triangles.size step 3) {
+    for (k in 0..2) {
+      val (a, b) = Pair(placeOf[triangles[i + k]], placeOf[triangles[i + (k + 1) % 3]])
+      val side = Math.min(a, b) << 32 | Math.max(a, b)
+      sides[side] = (sides[side] ?: 0) + (a < b ? 1 : -1)
+    }
+  }
+  return sides.values.count { it != 0 }
+}
+fun three(m : CutMesh, triangles : view List<int>, i : int) : List<int> {
+  val l = [triangles[i], triangles[i + 1], triangles[i + 2]]
+  while (l[0] > l[1] or l[0] > l[2]) { l.add(l.removeAt(0)) }
+  return l
+}
+fun tried(name : string, m : CutMesh, eyes : List<List<float>>) : CutClusters {
+  val c = clustersOf(m)
+  same("$name as given: open sides", open(m, m.triangles), 0)
+  val finest = c.all[0..<c.levels[1]].flatMap { it.triangles }
+  same("$name: the finest are all of it", (0..<finest.size step 3).map { "${three(m, finest, it)}" }.sorted(), (0..<m.triangles.size step 3).map { "${three(m, m.triangles, it)}" }.sorted())
+  for (one in c.all) {
+    if (one.triangles.isEmpty() or one.triangles.size > clusterMost * 3) { wrong.add("$name: a cluster of ${one.triangles.size / 3}") }
+    if (one.nextError < one.error) { wrong.add("$name: off ${one.error}, and what takes its place ${one.nextError}") }
+  }
+  same("$name: ends in one", c.all.count { it.nextError > 1e29 }, 1)
+  var last = 1 << 60
+  for ((n, e) in eyes.withIndex()) {
+    val shown = c.all.filter { it.error / far(it.own, e) <= 0.004 and it.nextError / far(it.next, e) > 0.004 }.flatMap { it.triangles }
+    same("$name from $e: open sides", open(m, shown), 0)
+    if (shown.size > last or shown.isEmpty()) { wrong.add("$name from $e: ${shown.size / 3} triangles, ${last / 3} from nearer") }
+    last = shown.size
+  }
+  return c
+}
+
+val round = ball(quick ? 8 : 40)
+val c = tried("a ball", round, [[0.0, 0.0, 3.0], [0.0, 0.0, 12.0], [40.0, 0.0, 5.0], [900.0, 0.0, 0.0]])
+// How far the middles of the triangles are off the ball there is.
+var worst = 0.0
+for (one in c.all) {
+  if (one.error == 0.0) { continue }
+  for (i in 0..<one.triangles.size step 3) {
+    val at = List(3) { k -> (0..2).sumOf { round.places[one.triangles[i + it] * 3 + k] } / 3 }
+    val l = Math.sqrt(at.sumOf { it * it })
+    worst = Math.max(worst, Math.abs(l - highOf(at[0] / l, at[1] / l, at[2] / l)) / one.error)
+  }
+}
+if (Program.environment["SHOW"] != null) { println("off by $worst of what is told at most; ${c.all.size} clusters, ${c.levels.size} levels") }
+if (worst > 1.6) { wrong.add("a triangle $worst times as far off the ball as told") }
+
+if (!quick) { tried("a ship", freighter(1), [[30.0, 10.0, 0.0], [90.0, 0.0, 20.0], [0.0, 400.0, 0.0], [9000.0, 0.0, 0.0]]) }
+
+// A flat sheet of two colours: two triangles for each colour would do, and its border stays where it is.
+val sheet = CutMesh([], [], [], [])
+for (n in 0..<17 * 17 * 2) {
+  val (i, j) = Pair(n % 289 % 17, n % 289 / 17)
+  for (v in [i / 16.0, 0.0, j / 16.0]) { sheet.places.add(v) }
+  for (v in [0.0, 1.0, 0.0]) { sheet.normals.add(v) }
+  sheet.colours.add(n < 289 ? 0x2040ff : 0xffff00)
+}
+for (j in 0..<16) {
+  for (i in 0..<16) {
+    val a = j * 17 + i + (i < 5 ? 289 : 0)
+    for (k in [a, a + 17, a + 18, a, a + 18, a + 1]) { sheet.triangles.add(k) }
+  }
+}
+fun wideOf(triangles : view List<int>, colour : int) : float {
+  var sum = 0.0
+  for (i in 0..<triangles.size step 3) {
+    val (a, b, d) = Triple(triangles[i] * 3, triangles[i + 1] * 3, triangles[i + 2] * 3)
+    if (sheet.colours[a / 3] != colour) { continue }
+    val p = sheet.places
+    sum += Math.abs((p[b] - p[a]) * (p[d + 2] - p[a + 2]) - (p[b + 2] - p[a + 2]) * (p[d] - p[a])) / 2
+  }
+  return Math.round(sum * 10000) / 10000.0
+}
+val few = clustersOf(sheet).all.filter { it.error < 0.0001 }
+val last = few.minBy { it.triangles.size }!!.triangles
+if (last.size / 3 > 24) { wrong.add("a flat sheet: ${last.size / 3} triangles") }
+same("a flat sheet: how wide its colours are", [wideOf(last, 0xffff00), wideOf(last, 0x2040ff)], [0.3125, 0.6875])
+
+// Kept, and had back.
+val shape = cut(round)
+val again = cutShapeOf(shape.kept)!!
+same("kept", [again.levels, again.whole, again.corners.size, again.clusters.size, again.triangles.size], [c.levels.size, round.triangles.size / 3, round.colours.size * cutCornerBytes, c.all.size * cutClusterBytes, c.all.sumOf { it.triangles.size } * 4])
+same("kept: a corner", List(3) { again.corners.float32(cutCornerBytes * 7 + it * 4) }, List(3) { round.places[21 + it] })
+same("kept: the triangles", (0..<again.triangles.size step 4).map { again.triangles.int32(it) }, c.all.flatMap { it.triangles })
+same("kept: a chunk", [again.chunks.int32(40), again.chunks.int32(44)], [0, Math.min(chunkMost, c.levels[1])])
+same("no shape", [cutShapeOf(Bytes(3)), cutShapeOf(Bytes(400)), cutShapeOf(shape.kept[0..<900])], [null, null, null])
+same("nothing", clustersOf(CutMesh([], [], [], [])).all.size, 0)
+same("one triangle", clustersOf(CutMesh([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0], [1, 1, 1], [0, 2, 1])).all.size, 1)
+
+println("wrong: ${wrong.size}")
+for (w in wrong) { println(w) }
+// expect: wrong: 0

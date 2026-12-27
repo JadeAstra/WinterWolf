@@ -1,0 +1,572 @@
+// Any shape of triangles cut into clusters that grow coarser by themselves: what the graphics card needs to draw it as fine as
+// it is seen, some parts finer than others, with no gap where they meet (ruff_models.ww draws them).
+//
+// The shape is cut into clusters of up to 128 triangles that lie together. Some sixty-four that lie together are then made one, its
+// triangles halved with what it borders on left as it is, and cut into clusters anew; and so on with those, until one is left.
+// Each time others go together, so that what was left the last time is not the next. A cluster knows how far it is off the shape
+// as it was, and how far those that take its place are: the card draws it where the first is not seen and the second would be.
+// Those made of one group are told the same, so all of them come and go at once.
+
+// A shape to be cut: three numbers for each corner's place and three for its normal, and one for all else that is told of it
+// (its colour, 0xRRGGBB: where two differ in it the shape is kept sharp). Corners in one place with different normals are an edge.
+class CutMesh(val places : List<float32>, val normals : List<float32>, val colours : List<int>, val triangles : List<int>)
+
+val clusterMost = 128
+val chunkMost = 64
+val cutCornerBytes = 24
+val cutClusterBytes = 64
+val cutChunkBytes = 48
+private val headBytes = 44
+
+// What comes of it, as the card is given it. `triangles`: four bytes a corner. A cluster: the ball in which it is told how far off
+// it is, the ball of those that take its place, the ball about its triangles; those two errors, its first corner and how many. A
+// chunk, of up to 64 clusters: a ball about their triangles, one about the other balls, the least own error and the greatest of
+// what takes their places, its first cluster and how many.
+//
+// All of it is one run of bytes, which is how it is kept as well: `kept` is what to write into a file, and cutShapeOf has it back.
+// (A part is a copy each time it is asked for: a large shape's are a hundred million bytes, to be let go of soon.)
+class CutShape(val kept : Bytes) {
+  val levels : int
+    get() => kept.int32(4)
+  val ball : List<float>
+    get() => List(4) { kept.float32(24 + it * 4) }
+  // How many triangles it had as it was given.
+  val whole : int
+    get() => kept.int32(40)
+  val corners : Bytes
+    get() => part(0)
+  val triangles : Bytes
+    get() => part(1)
+  val clusters : Bytes
+    get() => part(2)
+  val chunks : Bytes
+    get() => part(3)
+  private fun part(n : int) : Bytes {
+    val from = headBytes + (0..<n).sumOf { kept.int32(8 + it * 4) }
+    return kept[from..<from + kept.int32(8 + n * 4)]
+  }
+}
+// Null where that is no shape kept.
+fun cutShapeOf(kept : Bytes) : CutShape? {
+  if (kept.size < headBytes or kept.int32(0) != 0x46465552) { return null }
+  val sizes = List(4) { kept.int32(8 + it * 4) }
+  return sizes.any { it < 0 } or headBytes + sizes.sum() != kept.size ? null : CutShape(kept)
+}
+
+class CutCluster(val triangles : List<int>, val about : List<float>, val own : List<float>, val error : float) {
+  var next : List<float> = about      // the ball of what takes its place, and how far off that is
+  var nextError = 1e30
+}
+
+// ---- Triangles that lie together ----
+
+// Puts `ids` in an order in which each run of up to `most` lies together, told by where they are; gives where the runs begin, the first first. `uneven`:
+// how far from the middle a cut may be, by chance, for other runs each time.
+fun runsOf(ids : List<int>, x : view List<float>, y : view List<float>, z : view List<float>, most : int, uneven : float = 0.0, seed : int = 1) : List<int> {
+  val begins : List<int> = []
+  val open = [0, ids.size]
+  var chance = seed
+  while (!open.isEmpty()) {
+    val to = open.removeLast()
+    val from = open.removeLast()
+    val n = to - from
+    if (n <= most) {
+      begins.add(from)
+      continue
+    }
+    var (x0, y0, z0) = Triple(1e30, 1e30, 1e30)
+    var (x1, y1, z1) = Triple(-1e30, -1e30, -1e30)
+    for (i in from..<to) {
+      val t = ids[i]
+      x0 = Math.min(x0, x[t]); x1 = Math.max(x1, x[t])
+      y0 = Math.min(y0, y[t]); y1 = Math.max(y1, y[t])
+      z0 = Math.min(z0, z[t]); z1 = Math.max(z1, z[t])
+    }
+    // (Full ones, but for the last: as few as there can be.)
+    val runs = (n + most - 1) / most
+    var half = (runs + 1) / 2 * most
+    if (uneven > 0.0) {
+      chance = (chance * 1103515245 + 12345) & 0x7fffffff
+      // (But none of less than half of what one may be.)
+      half = Math.max(most / 2, Math.min(n - most / 2, (n * (0.5 + uneven * ((chance >> 8) % 1000 / 500.0 - 1.0))).toInt()))
+    }
+    val (wide, high, deep) = Triple(x1 - x0, y1 - y0, z1 - z0)
+    sortOut(ids, wide >= high and wide >= deep ? x : high >= deep ? y : z, from, to - 1, from + half)
+    open.add(from + half); open.add(to)
+    open.add(from); open.add(from + half)
+  }
+  return begins
+}
+// Puts the ids so that the one at `at` is where it would be if they were sorted, the lower ones before it.
+private fun sortOut(ids : List<int>, by : view List<float>, first : int, last : int, at : int) {
+  var (from, to) = Pair(first, last)
+  while (from < to) {
+    val middle = by[ids[(from + to) / 2]]
+    var (i, j) = Pair(from, to)
+    while (i <= j) {
+      while (by[ids[i]] < middle) { i += 1 }
+      while (by[ids[j]] > middle) { j -= 1 }
+      if (i <= j) {
+        val t = ids[i]
+        ids[i] = ids[j]
+        ids[j] = t
+        i += 1
+        j -= 1
+      }
+    }
+    if (at <= j) { to = j } else if (at >= i) { from = i } else { return }
+  }
+}
+
+// ---- Fewer triangles ----
+
+// How far apart two colours are, from 0 to 1; how they glow counts as much as all the rest.
+private fun colourApart(k : int, l : int) : float {
+  if (k == l) { return 0.0 }
+  val (r, g, b, a) = [(k >> 16 & 255) - (l >> 16 & 255), (k >> 8 & 255) - (l >> 8 & 255), (k & 255) - (l & 255), (k >> 24 & 255) - (l >> 24 & 255)]
+  return Math.min(1.0, (r * r + g * g + b * b + 3 * a * a) / 65025.0)
+}
+
+// Some triangles made about `goal` or fewer by drawing corners into their neighbours, the least seen first; and how far off that is at
+// most. Three corners each; `placeOf`: which corners are in one place; `kept`: for each place 1 where it is to stay as it is.
+class Slimmed(val triangles : List<int>, val error : float)
+fun slimmed(m : CutMesh, placeOf : view List<int>, kept : (int) -> bool, triangles : view List<int>, goal : int) : Slimmed {
+  // The places of these, numbered.
+  val numbers : Map<int, int> = {:}
+  val corner = triangles.toList()
+  val at : List<int> = List(corner.size) { 0 }
+  val x : List<float> = []
+  val y : List<float> = []
+  val z : List<float> = []
+  val stays : List<bool> = []
+  for (i in 0..<corner.size) {
+    val place = placeOf[corner[i]]
+    var n = numbers[place] ?: -1
+    if (n < 0) {
+      n = x.size
+      numbers[place] = n
+      x.add(m.places[corner[i] * 3])
+      y.add(m.places[corner[i] * 3 + 1])
+      z.add(m.places[corner[i] * 3 + 2])
+      stays.add(kept(place))
+    }
+    at[i] = n
+  }
+  val many = x.size
+  // Of each place how far another is off the faces about it: ten numbers, and how much face that is.
+  val q : List<float> = List(many * 11) { 0.0 }
+  fun face(n : int, a : float, b : float, c : float, d : float, much : float) {
+    val o = n * 11
+    q[o] += much * a * a; q[o + 1] += much * a * b; q[o + 2] += much * a * c; q[o + 3] += much * a * d
+    q[o + 4] += much * b * b; q[o + 5] += much * b * c; q[o + 6] += much * b * d
+    q[o + 7] += much * c * c; q[o + 8] += much * c * d; q[o + 9] += much * d * d
+    q[o + 10] += much
+  }
+  val sides : Map<int, int> = {:}
+  val ends : List<Triple<int, int, float>> = []
+  var left = 0
+  for (t in 0..<corner.size step 3) {
+    val (a, b, c) = Triple(at[t], at[t + 1], at[t + 2])
+    if (a == b or b == c or c == a) { continue }
+    left += 1
+    val (ux, uy, uz) = Triple(x[b] - x[a], y[b] - y[a], z[b] - z[a])
+    val (vx, vy, vz) = Triple(x[c] - x[a], y[c] - y[a], z[c] - z[a])
+    val (nx, ny, nz) = Triple(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx)
+    val long = Math.sqrt(nx * nx + ny * ny + nz * nz)
+    if (long < 1e-30) { continue }
+    val d = -(nx * x[a] + ny * y[a] + nz * z[a]) / long
+    for (n in [a, b, c]) { face(n, nx / long, ny / long, nz / long, d, long * 0.5) }
+    for (e in 0..2) {
+      val (from, to) = Pair(at[t + e], at[t + (e + 1) % 3])
+      val side = from < to ? from << 24 | to : to << 24 | from
+      val had = sides[side] ?: -2
+      sides[side] = had == -2 ? t / 3 * 4 + e : -1
+      if (had < 0) { continue }
+      val other = m.colours[corner[had / 4 * 3 + had % 4]]
+      val differ = colourApart(m.colours[corner[t + e]], other)
+      if (differ > 0.0) { ends.add(Triple(t, e, differ)) }
+    }
+  }
+  // (Where the shape ends, or one colour does, its end is kept as a face would be that stands on it there.)
+  for (where in sides.values) { if (where >= 0) { ends.add(Triple(where / 4 * 3, where % 4, 1.0)) } }
+  for ((t, e, weighs) in ends) {
+    val (a, b, c) = Triple(at[t + e], at[t + (e + 1) % 3], at[t + (e + 2) % 3])
+    if (stays[a] and stays[b]) { continue }
+    val (ux, uy, uz) = Triple(x[b] - x[a], y[b] - y[a], z[b] - z[a])
+    val much = ux * ux + uy * uy + uz * uz
+    if (much < 1e-30) { continue }
+    val along = ((x[c] - x[a]) * ux + (y[c] - y[a]) * uy + (z[c] - z[a]) * uz) / much
+    val (nx, ny, nz) = Triple(x[c] - x[a] - ux * along, y[c] - y[a] - uy * along, z[c] - z[a] - uz * along)
+    val long = Math.sqrt(nx * nx + ny * ny + nz * nz)
+    if (long < 1e-30) { continue }
+    // (What two colours are alike in counts for less far off.)
+    for (n in [a, b]) {
+      face(n, nx / long, ny / long, nz / long, -(nx * x[a] + ny * y[a] + nz * z[a]) / long, much * 4.0 * weighs)
+      q[n * 11 + 10] += much * 4.0 * (1.0 - weighs)
+    }
+  }
+  // How far a place `v` is off the faces about `u` and about itself, squared.
+  fun off(u : int, v : int) : float {
+    val (a, b) = Pair(u * 11, v * 11)
+    val (px, py, pz) = Triple(x[v], y[v], z[v])
+    val e = px * (px * (q[a] + q[b]) + 2.0 * (py * (q[a + 1] + q[b + 1]) + pz * (q[a + 2] + q[b + 2]) + q[a + 3] + q[b + 3])) +
+            py * (py * (q[a + 4] + q[b + 4]) + 2.0 * (pz * (q[a + 5] + q[b + 5]) + q[a + 6] + q[b + 6])) +
+            pz * (pz * (q[a + 7] + q[b + 7]) + 2.0 * (q[a + 8] + q[b + 8])) + q[a + 9] + q[b + 9]
+    return Math.max(e, 0.0) / Math.max(q[a + 10] + q[b + 10], 1e-30)
+  }
+  // How differently two corners look: their normals, and their colours. (On what is round to a radius a side's square over
+  // it is eight times how far it is off; a tenth of its normals' difference times the side is about that.)
+  fun unlike(c : int, d : int) : float {
+    val (o, p) = Pair(c * 3, d * 3)
+    val (dx, dy, dz) = Triple(m.normals[o] - m.normals[p], m.normals[o + 1] - m.normals[p + 1], m.normals[o + 2] - m.normals[p + 2])
+    var u = 0.01 * (dx * dx + dy * dy + dz * dz)
+    if (m.colours[c] != m.colours[d]) { u += 0.05 * colourApart(m.colours[c], m.colours[d]) }
+    return u
+  }
+
+  val begins : List<int> = List(many + 1) { 0 }
+  val about : List<int> = List(corner.size) { 0 }
+  val into : List<int> = List(many) { -1 }
+  val costs : List<float> = List(many) { 1e30 }
+  val order : List<int> = []
+  val nears : List<int> = []
+  val used : List<bool> = List(many) { false }
+  val itsBegin : List<int> = List(many + 1) { 0 }      // and the corners of each
+  val its : List<int> = []
+  // The corner at a place that is most like another one.
+  fun likest(c : int, v : int) : int {
+    val first = itsBegin[v]
+    var best = its[first]
+    if (c == best or itsBegin[v + 1] - first == 1) { return best }
+    var least = unlike(c, best)
+    for (i in first + 1..<itsBegin[v + 1]) {
+      if (its[i] == c) { return c }
+      val u = unlike(c, its[i])
+      if (u < least) { least = u; best = its[i] }
+    }
+    return best
+  }
+  var worst = 0.0
+  for (pass in 0..<16) {
+    if (left <= goal) { break }
+    // Which triangles are about each place.
+    for (n in 0..many) { begins[n] = 0 }
+    for (t in 0..<corner.size step 3) {
+      if (at[t] == at[t + 1] or at[t + 1] == at[t + 2] or at[t + 2] == at[t]) { continue }
+      for (k in t..t + 2) { begins[at[k]] += 1 }
+    }
+    var sum = 0
+    for (n in 0..many) { sum += begins[n]; begins[n] = sum }
+    for (t in 0..<corner.size step 3) {
+      if (at[t] == at[t + 1] or at[t + 1] == at[t + 2] or at[t + 2] == at[t]) { continue }
+      for (k in t..t + 2) {
+        begins[at[k]] -= 1
+        about[begins[at[k]]] = t
+      }
+    }
+    // And which corners each place has.
+    its.clear()
+    for (n in 0..<many) {
+      val first = its.size
+      itsBegin[n] = first
+      for (i in begins[n]..<begins[n + 1]) {
+        val t = about[i]
+        val c = corner[at[t] == n ? t : at[t + 1] == n ? t + 1 : t + 2]
+        var had = false
+        for (k in first..<its.size) { if (its[k] == c) { had = true; break } }
+        if (!had) { its.add(c) }
+      }
+    }
+    itsBegin[many] = its.size
+    // Into which of its neighbours each is best drawn, and what that costs.
+    into.fill(-1)
+    costs.fill(1e30)
+    order.clear()
+    for (u in 0..<many) {
+      if (stays[u]) { continue }
+      nears.clear()
+      for (i in begins[u]..<begins[u + 1]) {
+        val t = about[i]
+        for (k in t..t + 2) { if (at[k] != u and !(at[k] in nears)) { nears.add(at[k]) } }
+      }
+      for (v in nears) {
+        var cost = off(u, v)
+        if (cost >= costs[u]) { continue }
+        // (And how differently it looks there: the corner of its that finds the least like it.)
+        var most = 0.0
+        for (i in itsBegin[u]..<itsBegin[u + 1]) { most = Math.max(most, unlike(its[i], likest(its[i], v))) }
+        val (dx, dy, dz) = Triple(x[u] - x[v], y[u] - y[v], z[u] - z[v])
+        cost += (dx * dx + dy * dy + dz * dz) * most
+        if (cost < costs[u]) { costs[u] = cost; into[u] = v }
+      }
+      if (into[u] >= 0) { order.add(u) }
+    }
+    if (order.isEmpty()) { break }
+    order.sortBy { costs[it] }
+    // (Not much dearer ones than are needed: after those the next pass may find cheaper.)
+    val dearest = costs[order[Math.min(order.size - 1, (left - goal) / 2)]] * 1.5 + 1e-30
+    used.fill(false)
+    var some = false
+    for (u in order) {
+      if (left <= goal or costs[u] > dearest) { break }
+      val v = into[u]
+      if (used[u] or used[v]) { continue }
+      // Whether a triangle would be turned over by it, or come to nothing.
+      var bad = false
+      for (i in begins[u]..<begins[u + 1]) {
+        val t = about[i]
+        val (a, b, c) = Triple(at[t], at[t + 1], at[t + 2])
+        if (a == v or b == v or c == v or a == b or b == c or c == a) { continue }
+        val (a1, b1, c1) = Triple(a == u ? v : a, b == u ? v : b, c == u ? v : c)
+        val (ux, uy, uz) = Triple(x[b] - x[a], y[b] - y[a], z[b] - z[a])
+        val (vx, vy, vz) = Triple(x[c] - x[a], y[c] - y[a], z[c] - z[a])
+        val (sx, sy, sz) = Triple(x[b1] - x[a1], y[b1] - y[a1], z[b1] - z[a1])
+        val (tx, ty, tz) = Triple(x[c1] - x[a1], y[c1] - y[a1], z[c1] - z[a1])
+        val (nx, ny, nz) = Triple(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx)
+        val (ox, oy, oz) = Triple(sy * tz - sz * ty, sz * tx - sx * tz, sx * ty - sy * tx)
+        val (l1, l2) = Pair(nx * nx + ny * ny + nz * nz, ox * ox + oy * oy + oz * oz)
+        if (nx * ox + ny * oy + nz * oz <= 0.25 * Math.sqrt(l1 * l2) or l2 < 1e-6 * l1) {
+          bad = true
+          break
+        }
+      }
+      if (bad) { continue }
+      for (i in begins[u]..<begins[u + 1]) {
+        val t = about[i]
+        if (at[t] == at[t + 1] or at[t + 1] == at[t + 2] or at[t + 2] == at[t]) { continue }
+        for (k in t..t + 2) {
+          if (at[k] != u) { continue }
+          corner[k] = likest(corner[k], v)
+          at[k] = v
+        }
+        if (at[t] == at[t + 1] or at[t + 1] == at[t + 2] or at[t + 2] == at[t]) { left -= 1 }
+      }
+      for (k in 0..<11) { q[v * 11 + k] += q[u * 11 + k] }
+      used[u] = true
+      used[v] = true
+      worst = Math.max(worst, costs[u])
+      some = true
+    }
+    if (!some) { break }
+  }
+  val out : List<int> = []
+  for (t in 0..<corner.size step 3) {
+    if (at[t] == at[t + 1] or at[t + 1] == at[t + 2] or at[t + 2] == at[t]) { continue }
+    out.add(corner[t]); out.add(corner[t + 1]); out.add(corner[t + 2])
+  }
+  // (That is how far off the faces about a corner it is in the middle of them all: the farthest of them is some twice that.)
+  return Slimmed(out, Math.sqrt(worst) * 2.0)
+}
+
+// ---- All of it ----
+
+// A ball about some corners; and one about other balls.
+private fun ballOf(m : CutMesh, corners : view List<int>) : List<float> {
+  var (x0, y0, z0) = Triple(1e30, 1e30, 1e30)
+  var (x1, y1, z1) = Triple(-1e30, -1e30, -1e30)
+  for (c in corners) {
+    val (x, y, z) = Triple(m.places[c * 3], m.places[c * 3 + 1], m.places[c * 3 + 2])
+    x0 = Math.min(x0, x); x1 = Math.max(x1, x)
+    y0 = Math.min(y0, y); y1 = Math.max(y1, y)
+    z0 = Math.min(z0, z); z1 = Math.max(z1, z)
+  }
+  val (mx, my, mz) = Triple((x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2)
+  var r = 0.0
+  for (c in corners) {
+    val (x, y, z) = Triple(m.places[c * 3] - mx, m.places[c * 3 + 1] - my, m.places[c * 3 + 2] - mz)
+    r = Math.max(r, x * x + y * y + z * z)
+  }
+  return [mx, my, mz, Math.sqrt(r) * 1.000001]
+}
+private fun ballAbout(balls : view List<List<float>>) : List<float> {
+  if (balls.size == 1) { return balls[0].toList() }
+  val low = List(3) { k -> balls.minOf { it[k] - it[3] } }
+  val high = List(3) { k -> balls.maxOf { it[k] + it[3] } }
+  val m = List(3) { (low[it] + high[it]) / 2 }
+  var r = 0.0
+  for (b in balls) {
+    val (x, y, z) = Triple(b[0] - m[0], b[1] - m[1], b[2] - m[2])
+    r = Math.max(r, Math.sqrt(x * x + y * y + z * z) + b[3])
+  }
+  return m + [r * 1.000001]
+}
+private fun cutUp(m : CutMesh, triangles : List<int>) : List<List<int>> {
+  val n = triangles.size / 3
+  fun middle(k : int) : List<float> => List(n) { t -> m.places[triangles[t * 3] * 3 + k] + m.places[triangles[t * 3 + 1] * 3 + k] + m.places[triangles[t * 3 + 2] * 3 + k] }
+  val ids = List(n) { it }
+  val begins = runsOf(ids, middle(0), middle(1), middle(2), clusterMost)
+  val out : List<List<int>> = []
+  for (i in 0..<begins.size) {
+    val one : List<int> = []
+    for (k in begins[i]..<(i + 1 < begins.size ? begins[i + 1] : n)) { for (c in 0..2) { one.add(triangles[ids[k] * 3 + c]) } }
+    out.add(one)
+  }
+  return out
+}
+// Which corners are in one place: the first of them.
+fun placesOf(m : CutMesh) : List<int> {
+  val first : Map<int, int> = {:}
+  val bits = Bytes(12)
+  return List(m.colours.size) { n ->
+    bits.putFloat32(0, m.places[n * 3]).putFloat32(4, m.places[n * 3 + 1]).putFloat32(8, m.places[n * 3 + 2])
+    var key = (bits.int32(0) * 0x9e3779b1 ^ bits.int32(4) * 0x85ebca77 << 7 ^ bits.int32(8) * 0xc2b2ae3d << 14) & 0xffffffffffffff
+    var found = -1
+    while (found < 0) {
+      val had = first[key]
+      if (had == null) {
+        first[key] = n
+        found = n
+      } else if (m.places[had!! * 3] == m.places[n * 3] and m.places[had!! * 3 + 1] == m.places[n * 3 + 1] and m.places[had!! * 3 + 2] == m.places[n * 3 + 2]) {
+        found = had!!
+      } else { key += 1 }
+    }
+    found
+  }
+}
+
+// What one group came to: clusters that take its clusters' places, the ball they are told by, and how far off they are; none where
+// it could not be made much less.
+private class Group(val its : List<List<int>>, val ball : List<float>, val error : float)
+private fun made(m : CutMesh, placeOf : view List<int>, whose : view List<int>, of : view List<CutCluster>) : Group {
+  val triangles = of.flatMap { it.triangles }
+  val many = triangles.size / 3
+  val less = slimmed(m, placeOf, { whose[it] == -2 }, triangles, many / 2)
+  if (less.triangles.isEmpty() or less.triangles.size / 3 > many * 0.85) { return Group([], [], 0.0) }
+  // (Each time it goes off some way of its own: together as far as the longest side of a square corner, not as both in a row.)
+  val before = of.maxOf { it.error }
+  return Group(cutUp(m, less.triangles), ballAbout(of.map { it.own }), Math.sqrt(before * before + less.error * less.error))
+}
+
+// So many at once on many cores: what they let go of is only collected between two of these.
+private fun atOnce(many : int) : List<List<int>> => (0..<many step 64).map { from -> List(Math.min(64, many - from)) { from + it } }
+
+// The clusters of a shape, the finest first; and where each level of them begins.
+class CutClusters(val all : List<CutCluster>, val levels : List<int>)
+fun clustersOf(m : CutMesh) : CutClusters {
+  val n = m.triangles.size / 3
+  if (n == 0) { return CutClusters([], []) }
+  val placeOf = placesOf(m)
+  // (First into large parts, which are then cut up on many cores.)
+  val ids = List(n) { it }
+  fun middle(k : int) : List<float> => List(n) { t -> m.places[m.triangles[t * 3] * 3 + k] + m.places[m.triangles[t * 3 + 1] * 3 + k] + m.places[m.triangles[t * 3 + 2] * 3 + k] }
+  val parts = runsOf(ids, middle(0), middle(1), middle(2), clusterMost * 128)
+  fun part(i : int) : List<int> {
+    val one : List<int> = []
+    for (k in parts[i]..<(i + 1 < parts.size ? parts[i + 1] : n)) { for (c in 0..2) { one.add(m.triangles[ids[k] * 3 + c]) } }
+    return one
+  }
+  fun cluster(of : List<int>, own : List<float>?, error : float) : CutCluster {
+    val b = ballOf(m, of)
+    return CutCluster(of, b, own ?: b, error)
+  }
+  var pool : List<CutCluster> = []
+  for (some in atOnce(parts.size)) { pool.addAll(some.parallelStream().flatMap { cutUp(m, part(it)).map { one -> cluster(one, null, 0.0) } }.toList()) }
+  val all = pool.toList()
+  val levels = [0]
+  val whose : List<int> = List(m.colours.size) { -1 }
+  var (seed, idle) = Pair(1, 0)
+  while (idle < 3 and (pool.size > 1 or pool[0].triangles.size > 48)) {
+    // Sixty-four or fewer together (few at a time leave more of their borders as they are: with sixteen there are twice to ten times as many triangles far off), cut otherwise than the last time; and which places lie in two of those.
+    seed += 1
+    val order = List(pool.size) { it }
+    val begins = runsOf(order, pool.map { it.about[0] }, pool.map { it.about[1] }, pool.map { it.about[2] }, 64, 0.15, seed)
+    val groups = List(begins.size) { g -> List((g + 1 < begins.size ? begins[g + 1] : pool.size) - begins[g]) { pool[order[begins[g] + it]] } }
+    whose.fill(-1)
+    for (g in 0..<groups.size) {
+      for (c in groups[g]) {
+        for (k in c.triangles) {
+          val p = placeOf[k]
+          if (whose[p] == -1) { whose[p] = g } else if (whose[p] != g) { whose[p] = -2 }
+        }
+      }
+    }
+    val came : List<Group> = []
+    for (some in atOnce(groups.size)) { came.addAll(some.parallelStream().map { made(m, placeOf, whose, groups[it]) }.toList()) }
+    val next : List<CutCluster> = []
+    val level = all.size
+    for (g in 0..<groups.size) {
+      if (came[g].its.isEmpty()) {
+        next.addAll(groups[g])
+        continue
+      }
+      for (c in groups[g]) {
+        c.next = came[g].ball
+        c.nextError = came[g].error
+      }
+      val its = came[g].its.map { cluster(it, came[g].ball, came[g].error) }
+      all.addAll(its)
+      next.addAll(its)
+    }
+    if (all.size > level) {
+      levels.add(level)
+      idle = 0
+    } else { idle += 1 }
+    pool = next
+  }
+  return CutClusters(all, levels)
+}
+
+// A way as the card has it: two numbers of 16 bits, folded flat on the faces of eight sides (wayFrom of land_look.ww).
+private fun folded(x : float, y : float, z : float) : int {
+  val sum = Math.max(Math.abs(x) + Math.abs(y) + Math.abs(z), 1e-12)
+  var (a, b) = Pair(x / sum, z / sum)
+  if (y < 0.0) {
+    val t = (1.0 - Math.abs(b)) * (a >= 0.0 ? 1.0 : -1.0)
+    b = (1.0 - Math.abs(a)) * (b >= 0.0 ? 1.0 : -1.0)
+    a = t
+  }
+  return (Math.floor(a * 32767.0 + 0.5).toInt() & 0xffff) | (Math.floor(b * 32767.0 + 0.5).toInt() & 0xffff) << 16
+}
+
+fun cut(m : CutMesh) : CutShape {
+  val c = clustersOf(m)
+  val corners = Bytes(m.colours.size * cutCornerBytes)
+  for (n in 0..<m.colours.size) {
+    val at = n * cutCornerBytes
+    corners.putFloat32(at, m.places[n * 3])
+    corners.putFloat32(at + 4, m.places[n * 3 + 1])
+    corners.putFloat32(at + 8, m.places[n * 3 + 2])
+    corners.putUint32(at + 12, folded(m.normals[n * 3], m.normals[n * 3 + 1], m.normals[n * 3 + 2]))
+    corners.putUint32(at + 16, m.colours[n])
+  }
+  val triangles = Bytes(c.all.sumOf { it.triangles.size } * 4)
+  val clusters = Bytes(c.all.size * cutClusterBytes)
+  val told : List<Bytes> = []
+  fun balls(to : Bytes, at : int, ball : view List<float>) { for (k in 0..3) { to.putFloat32(at + k * 4, ball[k]) } }
+  var at = 0
+  for (l in 0..<c.levels.size) {
+    val end = l + 1 < c.levels.size ? c.levels[l + 1] : c.all.size
+    for (from in c.levels[l]..<end step chunkMost) {
+      val its = c.all[from..<Math.min(from + chunkMost, end)]
+      for ((i, one) in its.withIndex()) {
+        val o = (from + i) * cutClusterBytes
+        balls(clusters, o, one.own)
+        balls(clusters, o + 16, one.next)
+        balls(clusters, o + 32, one.about)
+        clusters.putFloat32(o + 48, one.error).putFloat32(o + 52, one.nextError).putInt32(o + 56, at).putInt32(o + 60, one.triangles.size)
+        for (k in one.triangles) {
+          triangles.putInt32(at * 4, k)
+          at += 1
+        }
+      }
+      val chunk = Bytes(cutChunkBytes)
+      balls(chunk, 0, ballAbout(its.map { it.about }))
+      balls(chunk, 16, ballAbout(its.map { it.own } + its.map { it.next }))
+      chunk.putFloat32(32, its.minOf { it.error }).putFloat32(36, its.maxOf { it.nextError }).putInt32(40, from).putInt32(44, its.size)
+      told.add(chunk)
+    }
+  }
+  val chunks = Bytes(told.size * cutChunkBytes)
+  for ((n, b) in told.withIndex()) { b.copyInto(chunks, n * cutChunkBytes, 0, cutChunkBytes) }
+  val parts = [corners, triangles, clusters, chunks]
+  val ball = c.all.isEmpty() ? [0.0, 0.0, 0.0, 0.0] : ballOf(m, m.triangles)
+  val out = Bytes(headBytes + parts.sumOf { it.size })
+  out.putInt32(0, 0x46465552).putInt32(4, c.levels.size).putInt32(40, m.triangles.size / 3)
+  for (k in 0..3) { out.putInt32(8 + k * 4, parts[k].size).putFloat32(24 + k * 4, ball[k]) }
+  var to = headBytes
+  for (b in parts) {
+    b.copyInto(out, to, 0, b.size)
+    to += b.size
+  }
+  return CutShape(out)
+}
