@@ -14,6 +14,7 @@ import CubeSphere.*
 import GroundBase.*
 import Shapes.*
 import Landforms.*
+import Told.*
 
 private val nets = 4
 private val netSize = [45000 * metre, 9000 * metre, 2400 * metre, 600 * metre]
@@ -25,6 +26,17 @@ private val saltSpot = 0x5b7de913a4c1
 private val saltWay = 0x1c94fb6e73d5
 private val saltForm = 0x72e8a35d09bf
 private val gather = 4         // (how many spots up a stream its water is counted)
+// (See Landscape.begin: the landforms of the biggest net; and of each of the others those, its spots, its streams and its cells.)
+val beginSteps = 1 + (nets - 1) * 4
+// What makers tell each other of, and how far about a place it is worked out to begin with, in cells.
+private val toldSpot = 0
+private val toldWay = 1
+private val toldCell = 2
+private val toldForm = 3
+private val formsFirst = 12
+private val spotsFirst = 9
+private val waysFirst = 6
+private val cellsFirst = 5
 
 // What has been worked out, by its cell: the last so many, and as many of those before that were not asked for since.
 private class Kept<T>(val most : int) {
@@ -157,6 +169,8 @@ fun landscapeOf(g : GroundBase, streams : int) : Landscape? {
 }
 
 class Landscape(val g : GroundBase, streams : int) {
+  // What other makers of this ground have told of its landscape, and are told by this one (null: it is made alone).
+  var others : Told? = null
   private val nets4 = List(nets) { k ->
     val size = Math.max(20 * metre, Math.min(netSize[k], g.R / (k == 0 ? 14 : 60)))
     // (None bigger than its cells are here: a small body's.)
@@ -180,10 +194,157 @@ class Landscape(val g : GroundBase, streams : int) {
   private fun topOf(s : Surface) : int { return s.water != noWater and s.water > s.height and s.water >= seaOr ? s.water : seaOr }
   private val seaOr = g.seaRadius > 0 ? g.seaTop : int.minValue
 
+  // ── What several makers share ──────────────────────────────────────
+  // One that another has told of; or it is made, and the others are to be told.
+  private fun <T> shared(kind : int, k : int, c : int, from : (Numbers) -> T, numbers : (T) -> view List<int>, make : () -> T) : T {
+    val all = others
+    if (all == null) { return make() }
+    val heard = all!!.findThing(kind, k, c)
+    if (heard != null) { return from(heard!!) }
+    val made = make()
+    all!!.tellThing(kind, k, c, numbers(made))
+    return made
+  }
+  // Works out a share of what is about a place (part `part` of `of`), for all its makers to begin with: in `beginSteps` steps, each
+  // of them with what all the others found in the steps before. (As many cells about it of each net: that far off its streams show.)
+  fun begin(at : Point, step : int, part : int, of : int) {
+    val q = g.onSphere(at)
+    fun each(k : int, far : int, make : (int) -> unit) {
+      val net = nets4[k]
+      if (far * 2 >= net.n) { return }
+      val middle = net.cellAt(q)
+      var n = 0
+      for (dv in -far..far) {
+        for (du in -far..far) {
+          if (du * du + dv * dv > far * far + far) { continue }
+          if (n % of == part) { make(net.off(middle, du, dv)) }
+          n += 1
+        }
+      }
+    }
+    fun forms(k : int) { if (!nets4[k].kinds.isEmpty()) { each(k, formsFirst) { placed(k, it) } } }
+    if (step == 0) {
+      forms(0)
+      return
+    }
+    val k = 1 + (step - 1) / 4
+    val streams = runs and k >= firstStreams
+    when ((step - 1) % 4) {
+      0 -> { forms(k) }
+      1 -> { if (streams) { each(k, spotsFirst) { spot(k, it) } } }
+      2 -> { if (streams) { each(k, waysFirst) { way(k, it) } } }
+      else -> { if (streams) { each(k, cellsFirst) { cell(k, it) } } }
+    }
+  }
+  private fun numbersOf(s : LowSpot) : List<int> { return [s.at.x, s.at.y, s.at.z, s.height, s.heat, s.wet, s.rise, s.water ? 1 : 0, s.top] }
+  private fun spotFrom(n : Numbers) : LowSpot { return LowSpot(pointFrom(n), n.next(), n.next(), n.next(), n.next(), n.next() != 0, n.next()) }
+  private fun pointFrom(n : Numbers) : Point { return Point(n.next(), n.next(), n.next()) }
+  private fun addTo(out : List<int>, p : Pond) { out.addAll([p.at.x, p.at.y, p.at.z, p.r, p.top, p.deep, p.seed, p.dry ? 1 : 0]) }
+  private fun pondFrom(n : Numbers) : Pond { return Pond(pointFrom(n), n.next(), n.next(), n.next(), n.next(), n.next() != 0) }
+  private fun numbersOf(w : Way) : List<int> {
+    val out = [w.kind, w.half, w.deep, w.plain, w.reach0, w.reach1, w.points.size, w.ponds.size]
+    for (p in w.ponds) { addTo(out, p) }
+    for ((i, p) in w.points.withIndex()) {
+      out.add(p.x)
+      out.add(p.y)
+      out.add(p.z)
+      out.add(w.tops[i])
+    }
+    return out
+  }
+  private fun wayFrom(n : Numbers) : Way {
+    val w = Way(n.next(), n.next(), n.next(), n.next(), n.next(), n.next())
+    val (points, ponds) = Pair(n.next(), n.next())
+    for (i in 0..<ponds) { w.ponds.add(pondFrom(n)) }
+    for (i in 0..<points) {
+      w.points.add(pointFrom(n))
+      w.tops.add(n.next())
+    }
+    return w
+  }
+  // (Of its streams, what a cell is asked of them; its pieces, two numbers in one: they are within some cells of its middle.)
+  private fun numbersOf(c : Cell) : List<int> {
+    val out = [c.courses.size, c.pools.size, c.pieces.size, c.runs.size]
+    for (w in c.courses) { out.addAll([w.kind, w.half, w.deep, w.plain, w.reach]) }
+    for (p in c.pools) { addTo(out, p.pond) }
+    for (p in c.pieces) {
+      out.add(two(p.x0, p.y0))
+      out.add(two(p.x1, p.y1))
+      out.add(two(p.z0, p.z1))
+      out.add(two(p.r0, p.r1))
+    }
+    for (r in c.runs) {
+      out.add(two(r.first, r.last))
+      out.add(two(r.x, r.y))
+      out.add(two(r.way, r.r))
+    }
+    for (l in c.near) {
+      out.add(l.size)
+      for (i in 0..<l.size step 3) { out.add(l[i] | (i + 1 < l.size ? l[i + 1] << 20 : 0) | (i + 2 < l.size ? l[i + 2] << 40 : 0)) }
+    }
+    return out
+  }
+  private fun cellFrom(k : int, c : int, n : Numbers) : Cell {
+    val net = nets4[k]
+    val out = Cell(c, frameAt(net.middle(c, 0, 0), R), net.size * 9 / 8)
+    val (courses, pools, pieces, runs) = [n.next(), n.next(), n.next(), n.next()]
+    for (i in 0..<courses) {
+      val (kind, half, deep, plain, reach) = [n.next(), n.next(), n.next(), n.next(), n.next()]
+      out.courses.add(Way(kind, half, deep, plain, reach, reach))
+    }
+    for (i in 0..<pools) {
+      val p = pondFrom(n)
+      val at = out.f.flat(p.at)
+      out.pools.add(Pool(frameAt(p.at, R), at.x, at.y, p))
+    }
+    for (i in 0..<pieces) {
+      val from = n.next()
+      val to = n.next()
+      val z = n.next()
+      val r = n.next()
+      out.pieces.add(Piece(from >> 32, low32(from), to >> 32, low32(to), z >> 32, low32(z), r >> 32, low32(r)))
+    }
+    for (i in 0..<runs) {
+      val its = n.next()
+      val at = n.next()
+      val much = n.next()
+      out.runs.add(Run(its >> 32, low32(its), much >> 32, at >> 32, low32(at), low32(much), out.pieces[its >> 32], out.pieces[low32(its) - 1]))
+    }
+    for (i in 0..<out.near.size) {
+      val many = n.next()
+      if (many == 0) { continue }
+      val l : List<int> = []
+      var three = 0
+      for (j in 0..<many) {
+        if (j % 3 == 0) { three = n.next() }
+        l.add(three & 0xfffff)
+        three = three >> 20
+      }
+      out.near[i] = l
+    }
+    return out
+  }
+  private fun numbersOf(net : Net, f : Form?) : List<int> {
+    if (f == null) { return [-1] }
+    return [net.kinds.indexOf(f.kind), f.f.o.x, f.f.o.y, f.f.o.z, f.r, f.tall, f.base, f.sea, f.seed, f.c, f.s, f.top, f.low]
+  }
+  private fun formFrom(net : Net, n : Numbers) : Form? {
+    val kind = n.next()
+    if (kind < 0) { return null }
+    val f = Form(frameAt(pointFrom(n), R), net.kinds[kind], n.next(), n.next(), n.next(), n.next(), n.next())
+    f.c = n.next()
+    f.s = n.next()
+    f.top = n.next()
+    f.low = n.next()
+    return f
+  }
+
   private fun spot(k : int, c : int) : LowSpot {
     val net = nets4[k]
     val had = net.spots.get(c)
     if (had != null) { return had }
+    val heard = others?.findThing(toldSpot, k, c)
+    if (heard != null) { return net.spots.keep(c, spotFrom(heard!!)) }
     // (The lowest of five places in the cell: streams gather in low ground.)
     val h = hash(k, c, saltSpot)
     val ju = (h & 1023) - 512
@@ -198,6 +359,7 @@ class Landscape(val g : GroundBase, streams : int) {
       val height = water ? top : s.height
       if (best == null or height < best.height) { best = LowSpot(at, height, g.heatAt(s.climate, s.height), s.climate.wet, asked.rise, water, top) }
     }
+    if (others != null) { others!!.tellThing(toldSpot, k, c, numbersOf(best!!)) }
     return net.spots.keep(c, best!!)
   }
 
@@ -336,7 +498,7 @@ class Landscape(val g : GroundBase, streams : int) {
 
   private fun way(k : int, c : int) : Way {
     val net = nets4[k]
-    return net.ways.get(c) ?: net.ways.keep(c, makeWay(k, c))
+    return net.ways.get(c) ?: net.ways.keep(c, shared(toldWay, k, c, { wayFrom(it) }, { numbersOf(it) }) { makeWay(k, c) })
   }
 
   private fun makeWay(k : int, c : int) : Way {
@@ -558,7 +720,7 @@ class Landscape(val g : GroundBase, streams : int) {
 
   private fun cell(k : int, c : int) : Cell {
     val net = nets4[k]
-    return net.cells.get(c) ?: net.cells.keep(c, makeCell(k, c))
+    return net.cells.get(c) ?: net.cells.keep(c, shared(toldCell, k, c, { cellFrom(k, c, it) }, { numbersOf(it) }) { makeCell(k, c) })
   }
 
   private fun makeCell(k : int, c : int) : Cell {
@@ -650,7 +812,7 @@ class Landscape(val g : GroundBase, streams : int) {
   private fun placed(k : int, c : int) : Form? {
     val net = nets4[k]
     if (net.placed.has(c)) { return net.placed.get(c) }
-    return net.placed.keep(c, makePlaced(k, c))
+    return net.placed.keep(c, shared(toldForm, k, c, { formFrom(net, it) }, { numbersOf(net, it) }) { makePlaced(k, c) })
   }
 
   private fun makePlaced(k : int, c : int) : Form? {
@@ -1123,4 +1285,6 @@ class Falls(val down : List<Point>, val half : int)
 private val aboutX = [65536, 46341, 0, -46341, -65536, -46341, 0, 46341]
 // How far a sounding of a stream's ground is along it, and its water's top there.
 private class Sounding(val dot : int, val ground : int) { var top = 0 }
+private fun two(high : int, low : int) : int { return high << 32 | low & 0xffffffff }
+private fun low32(v : int) : int { return v << 32 >> 32 }
 private fun noiseAt(seed : int, p : Point, size : int) : int { return noise3(seed, p.x * noiseUnit / size, p.y * noiseUnit / size, p.z * noiseUnit / size) }

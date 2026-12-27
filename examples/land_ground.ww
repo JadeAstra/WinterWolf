@@ -232,6 +232,7 @@ class LandGround : FieldGround {
   private val planner : Worker
   private val makers : List<GroundMaker> = []
   private val idle : List<GroundMaker> = []
+  private var beginning : Beginning? = null            // (null: the world's map is not there yet)
   private var planning = false
   private var planned : view List<float>? = null       // where the eye was, how high up it was, and the way it looked
   private var held : Bytes? = null                     // a plan found out before the one ahead of it was made
@@ -289,9 +290,11 @@ class LandGround : FieldGround {
         }
       } else {
         // The world's map of its rains and rivers, made once: the others are given it.
-        val map = m as List<int>
-        for (n in 0..<many) { addMaker(map) }
-        hand()
+        val its = m as Map<string, any?>
+        for (n in 0..<many) { addMaker(its["map"] as List<int>) }
+        beginning = Beginning(makers) { hand() }
+        // (Not in a world one has been to: its pieces are kept.)
+        if (its["isKnown"] == true) { hand() } else { beginning!!.start() }
       }
     })
   }
@@ -308,6 +311,8 @@ class LandGround : FieldGround {
         idle.add(m)
         if (made.int32(0) < 0) { things.came(made) } else { came(made) }
         hand()
+      } else if (!beginning!!.isOver) {
+        beginning!!.came(m, made)
       } else {
         // (What it found out of the ground, for the others.)
         for (o in makers) { if (o != m) { o.hears(made) } }
@@ -349,7 +354,7 @@ class LandGround : FieldGround {
     get() => [detail * 0.3, detail]
 
   private fun ask(eye : Camera3D, v : View3D) {
-    if (planning) { return }
+    if (planning or beginning?.isOver != true) { return }
     val last = planned
     // (The first are few, so that there is something to stand on. The next are found out while those are made, by a worker of
     // its own, and begun once they are there: `arrangeHeld`.)
@@ -368,7 +373,8 @@ class LandGround : FieldGround {
     val sees = eye.forward + eye.right + [wide + turnedMost, high + turnedMost]
     planned = at
     if (step >= details.size - 1) { planner.post({"what": "tiles", "at": at[0..<3], "farthest": farthest}) }
-    planner.post({"what": "plan", "at": at[0..<3], "sees": sees, "detail": details[Math.min(step, details.size - 1)], "farthest": farthest})
+    planner.post({"what": "plan", "at": at[0..<3], "sees": sees, "detail": details[Math.min(step, details.size - 1)], "farthest": farthest, "heard": beginning!!.found})
+    beginning!!.found.clear()
     step += 1
   }
 
@@ -435,6 +441,7 @@ class LandGround : FieldGround {
   }
 
   private fun hand() {
+    if (beginning?.isOver != true) { return }
     while (!queue.isEmpty() and !idle.isEmpty()) {
       val m = idle.removeAt(idle.size - 1)
       val p = queue.removeAt(pieceFor(m, makers, queue.size) { queue[it].squaresOn(recipe.radius / 256.0) })

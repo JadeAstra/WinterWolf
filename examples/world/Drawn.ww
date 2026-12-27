@@ -13,7 +13,7 @@ import Ground.*
 import Caves.*
 import Things.*
 import Colours.*
-import PointsTold.*
+import Told.*
 
 value Place(val x : float, val y : float, val z : float) {
   op +(o : Place) : Place { return Place(x + o.x, y + o.y, z + o.z) }
@@ -36,7 +36,7 @@ private val nowhere = -1.0e30
 private val blockBits = 3
 private val blockSide = 1 << blockBits
 // (Of each level, and as many of those before: a block with all its points is about 20 KB. Fewer where what is let go need not be
-// worked out again, as it was told to others: PointsTold.ww.)
+// worked out again, as it was told to others: Told.ww.)
 private val blocksMost = 300
 private val blocksMostTold = 100
 
@@ -46,6 +46,8 @@ class Node {
   // four points asked for a piece one is.
   var raw : Surface? = null
   var way = Point(0, 0, 0)
+  var block = 0                    // (which point of the grid it is, as makers name it to each other)
+  var place = 0
   var height : float32 = 0.0       // metres over the radius
   var pit : float32 = 0.0          // how much of that is its small craters'
   var heat : float32 = 0.0         // 0 to 1
@@ -92,7 +94,7 @@ private class Block(val key : int) {
 class GroundPaints(val of : Things) {
   val g = of.g
   // What other makers of this ground have told of its points, and are told by this one (null: it is made alone).
-  var others : PointsTold? = null
+  var others : Told? = null
   private val biomes = g.tables.biomes
   val colors = biomes.map { colorOf(it.color) }
   // The earth under its grass (where nothing grows there is none: its own colour), and its grass's own colour.
@@ -353,6 +355,8 @@ class Drawn(val look : GroundPaints, val level : int) {
     n.damp = s.climate.wet / 65536.0
     n.raw = s
     n.way = at
+    n.block = square.key
+    n.place = k
   }
   // The rest of what the points about the place found look like.
   private fun dressed() {
@@ -365,6 +369,12 @@ class Drawn(val look : GroundPaints, val level : int) {
     val s = n.raw!!
     val at = n.way
     n.raw = null
+    val others = look.others
+    val heard = others?.findGrown(level, n.block, n.place)
+    if (heard != null) {
+      dressAs(n, heard!!)
+      return
+    }
     val blades = of.grass(at, s)
     n.grass = blades.height / 256.0
     n.cover = blades.cover / 255.0
@@ -387,6 +397,27 @@ class Drawn(val look : GroundPaints, val level : int) {
     n.smallBare = byte(far.small.bare * (1.0 - far.small.stone))
     n.bigBare = byte(far.big.bare * (1.0 - far.big.stone))
     n.dry = of.year(s).dry / 65536.0
+    if (others != null) { others!!.tellGrown(level, n.block, n.place, grownOf(n)) }
+  }
+  // What a point was dressed in, in three numbers for the other makers: each part of it is a whole number of some small share.
+  private fun grownOf(n : Node) : Grown {
+    fun whole(v : float) : int { return Math.floor(v * 255.0 + 0.5).toInt() }
+    fun colour(c : Float4) : int { return whole(c.x) << 24 | whole(c.y) << 16 | whole(c.z) << 8 | whole(c.w) }
+    return Grown(Math.floor(n.grass * 256.0 + 0.5).toInt() << 32 | whole(n.cover) << 24 | whole(n.grassDry) << 16 | whole(n.glow) << 8 | whole(n.shine),
+        colour(n.small) << 32 | colour(n.big), Math.floor(n.dry * 65536.0 + 0.5).toInt() << 16 | whole(n.smallBare) << 8 | whole(n.bigBare))
+  }
+  private fun dressAs(n : Node, g : Grown) {
+    fun share(of : int, bit : int) : float { return (of >>> bit & 255) / 255.0 }
+    n.grass = (g.first >>> 32) / 256.0
+    n.cover = share(g.first, 24)
+    n.grassDry = share(g.first, 16)
+    n.glow = share(g.first, 8)
+    n.shine = share(g.first, 0)
+    n.small = Float4(share(g.second, 56), share(g.second, 48), share(g.second, 40), share(g.second, 32))
+    n.big = Float4(share(g.second, 24), share(g.second, 16), share(g.second, 8), share(g.second, 0))
+    n.smallBare = share(g.third, 8)
+    n.bigBare = share(g.third, 0)
+    n.dry = (g.third >>> 16) / 65536.0
   }
   private fun blend(a : Cover, b : Cover, share : float) {
     val (ka, kb) = Pair(a.cover * (1.0 - share), b.cover * share)

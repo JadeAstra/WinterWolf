@@ -12,7 +12,7 @@ import world.Drawn.*
 import world.Chunk.*
 import world.ChunksAbout.*
 import world.Mesher.*
-import world.PointsTold.*
+import world.Told.*
 import world.Packed.*
 import land_stones.*
 import land_plants.*
@@ -49,8 +49,9 @@ class Maker(private val tables : Tables, val recipe : Recipe, val on : Local, ma
     return laid!!
   }
   private var mesher : Mesher? = null
-  // What the makers tell each other of the ground's points.
-  val points = PointsTold()
+  // What the makers tell each other of the ground.
+  val told = Told()
+  init { g.landscape?.others = told }
   private var ranges : HeightRanges? = null
   private var askedKept = 0       // how many places had been asked for those heights that are kept
 
@@ -113,6 +114,8 @@ class Maker(private val tables : Tables, val recipe : Recipe, val on : Local, ma
     keep(file, made)
     return made
   }
+  // A share of the streams and landforms about the frame's middle (Landscape.begin).
+  fun begin(step : int, part : int, of : int) { g.landscape?.begin(on.at.point(), step, part, of) }
   fun shapes(kind : int) : Bytes => kind < 0 ? stoneShapes(of()) : plantShapes(tables.things[kind], kind)
   fun tiles(x : float, z : float, farthest : float) : Bytes => thingTiles(of(), on, x, z, farthest)
   fun things(tile : Bytes, folder : string?) : Bytes => kept(tile, folder, "things 2") { thingsOf(of(), on, tile) }
@@ -122,7 +125,7 @@ class Maker(private val tables : Tables, val recipe : Recipe, val on : Local, ma
   private fun made(asked : Bytes, clusters : int) : Bytes {
     if (mesher == null) {
       val paints = GroundPaints(of())
-      paints.others = points
+      paints.others = told
       mesher = Mesher(paints)
       mesher!!.grassTo = 6
     }
@@ -143,6 +146,13 @@ class Maker(private val tables : Tables, val recipe : Recipe, val on : Local, ma
 }
 
 var maker : Maker? = null
+fun hear(m : view Map<string, any?>) { for (list in m["heard"] as List<any?>? ?: []) { maker!!.told.hear(list as List<int>) } }
+// What this one has found out since the last time, for the others; and for itself, as it keeps no more than what it asked for last.
+fun found() : view List<int>? {
+  val its = maker!!.told.handOver()
+  if (its != null) { maker!!.told.hear(its!!) }
+  return its
+}
 Worker.parent!!.onMessage = { said ->
   val m = said as Map<string, any?>
   val what = m["what"]
@@ -158,12 +168,19 @@ Worker.parent!!.onMessage = { said ->
     if (told == null) {
       val made = maker!!.g.waterMap
       val numbers = made == null ? [] : numbersOf(made!!)
-      if (file != null and had == null and made != null) { keep(file!!, bytesOf(numbers)) }
-      Worker.parent!!.post(numbers.frozen())
+      if (file != null and had == null) { keep(file!!, bytesOf(numbers)) }
+      Worker.parent!!.post({"map": numbers.frozen(), "isKnown": had != null})
     }
+  } else if (what == "begin") {
+    // (A share of the streams and landforms about where the world was begun, and what the others have found of them.)
+    hear(m)
+    maker!!.begin(m["step"] as int, m["part"] as int, m["of"] as int)
+    Worker.parent!!.post(found() ?: [].frozen())
   } else if (what == "plan") {
+    hear(m)
     val at = m["at"] as List<float>
     Worker.parent!!.post(maker!!.plan(at[0], at[1], at[2], m["sees"] as List<float>, m["detail"] as float, m["farthest"] as float), handOver = true)
+    maker!!.told.handOver()   // (what it found is for its own plans: no one is told)
   } else if (what == "shapes") {
     Worker.parent!!.post(maker!!.shapes(m["kind"] as int), handOver = true)
   } else if (what == "tiles") {
@@ -173,13 +190,10 @@ Worker.parent!!.onMessage = { said ->
     Worker.parent!!.post(maker!!.things(m["tile"] as Bytes, m["folder"] as string?), handOver = true)
   } else {
     // (What the others found out since this one was last asked for a piece; and then what this one did, before the piece itself.)
-    for (list in m["heard"] as List<any?>) { maker!!.points.hear(list as List<int>) }
+    hear(m)
     val made = maker!!.piece(m["piece"] as Bytes, m["clusters"] as int, m["folder"] as string?)
-    val told = maker!!.points.handOver()
-    if (told != null) {
-      maker!!.points.hear(told!!)   // (its own too: it keeps no more than those it asked for last)
-      Worker.parent!!.post(told!!)
-    }
+    val its = found()
+    if (its != null) { Worker.parent!!.post(its!!) }
     Worker.parent!!.post(made, handOver = true)
   }
 }
