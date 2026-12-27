@@ -1,0 +1,123 @@
+// Words of a page that no white space parts, though an element begins or ends between them, stay on one line of an
+// HtmlView: "<b>magic</b>, and" never leaves its comma to begin a line. Where a line may break between two characters
+// is as a browser (Chromium 156) was asked for it.
+import Jade.*
+
+val css = "body { margin: 0; font: 16px serif; line-height: 20px } p, td, th { margin: 0; padding: 0 } table { border-spacing: 0 } "
+fun view(html : string, more : string = "", width : int = 1000) : Pair<HtmlElement, HtmlView> {
+  val root = Html.parse("<body>$html</body>")
+  return root to HtmlView(root, css + more, viewportWidth = width)
+}
+fun rect(p : Pair<HtmlElement, HtmlView>, tag : string, width : int) : Rect => p.second.rectOf(p.first.elements(tag)[0], width)!!
+// How `html`'s <b> and <i> stand where the <b> would fit on the first line and the <i> not: "one", on one line (the
+// second, both), or "two".
+fun lines(html : string, more : string = "") : string {
+  val p = view("<p>word word " + html + "</p>", more)
+  val b = rect(p, "b", 1000)
+  val w = b.x + b.width + 3
+  val (b2, i2) = rect(p, "b", w) to rect(p, "i", w)
+  // Both on the second line; or the second alone there. (A baseline may stand a little lower for another font.)
+  return b2.y >= 18 and i2.y >= 18 and i2.y < 38 ? "one" : b2.y < 18 and i2.y >= 18 ? "two" : "neither: $b2 $i2"
+}
+fun parted(first : string, second : string) : bool {
+  val s = lines("<b>$first</b><i>$second</i>")
+  if (s.startsWith("neither")) { println(first, second, s) }
+  return s == "two"
+}
+
+// Each character after a word, and after a Chinese one; and before a word, a number and a Chinese one.
+val marks = ", . ! ? : ; ) ( ] [ } { ' \" \u{201C} \u{201D} \u{2018} \u{2019} - \u{2010} \u{2011} \u{2013} \u{2014} \u{2026} / \\ | % \u{B0} \$ + = * @ # _ ~ \u{B7} \u{2022} \u{D7} \u{2192} 5 b \u{2060} \u{4E2D} \u{3042} \u{3063} \u{30FC} \u{D55C} \u{3001} \u{3002} \u{300C} \u{300D} \u{FF0C} \u{1F3B2} \u{2605} \u{AB} \u{BB}".split(" ")
+fun those(what : (string) -> bool) : string => marks.filter(what).join(" ")
+println("after a word", those { parted("ab", it + "w") })
+println("after a number", those { parted("45", it + "w") })
+println("after Chinese", those { parted("a\u{4E2D}", it + "w") })
+println("before a word", those { parted("a" + it, "bw") })
+println("before a number", those { parted("a" + it, "5w") })
+println("before Chinese", those { parted("a" + it, "\u{4E2D}w") })
+// expect: after a word — 中 あ っ ー 한 「 🎲
+// expect: after a number — 中 あ っ ー 한 「 🎲
+// expect: after Chinese ( [ { — \ $ + = * @ # _ ~ · • × → 5 b 中 あ っ ー 한 「 🎲 ★
+// expect: before a word ? - ‐ – — … 中 あ っ ー 한 、 。 」 ， 🎲
+// expect: before a number ? - ‐ – — … 中 あ っ ー 한 、 。 」 ， 🎲
+// expect: before Chinese , . ! ? : ; ) ] } - ‐ – — … / | % ° = * @ # _ ~ · • × → 5 b 中 あ っ ー 한 、 。 」 ， 🎲 ★
+
+println("spaces", parted("ab ", "w"), parted("ab", " w"), parted("ab&nbsp;", "w"), parted("ab", "&nbsp;w"), parted("ab&#x200B;", "w"))
+// expect: spaces true true false false true
+println("dashes", parted("ab-", ",w"), parted("ab-", ")w"), parted("ab-", "(w"), parted("ab-", "\u{2014}w"), parted("ab\u{2014}", "\u{2014}w"))
+// expect: dashes false false true true false
+
+// What stands between: a <wbr> parts them, wherever it is; an element with nothing in it does not, nor a comment, nor
+// what is out of the line.
+println("between", lines("<b>ab</b><wbr><i>cd</i>"), lines("<b>ab<wbr></b><i>,d</i>"), lines("<b>ab</b><i><wbr>,d</i>"), lines("<b>ab</b><u></u><i>,d</i>"),
+        lines("<b>ab</b><!-- a note --><i>,d</i>"), lines("<b>ab</b><u style=\"position:absolute\">x</u><i>,d</i>"), lines("<b>ab</b><u style=\"display:none\">x</u><i>,d</i>"),
+        lines("<b>ab</b><wbr><u style=\"position:absolute\">x</u><i>,d</i>"), lines("<b>ab</b><u style=\"position:absolute\">x</u><wbr><i>,d</i>"))
+// expect: between two two two one one one one two two
+println("its edges", lines("<b>ab</b><u style=\"padding:1px\"></u><i>,d</i>"), lines("<b>ab</b> <u style=\"padding:1px\"></u><i>,d</i>"), lines("<b>ab</b><wbr><u style=\"padding:1px\"></u><i>,d</i>"))
+// expect: its edges one two two
+// Either side of a box on the line a line may break; and at a <br> it does.
+println("boxes", lines("<b>ab</b><i style=\"display:inline-block\">,d</i>"), lines("<b style=\"display:inline-block\">ab</b><i>,d</i>"), lines("<b>ab</b><br><i>,d</i>"))
+// expect: boxes two two two
+// Made text is joined as written text is.
+println("made", lines("<b>ab</b><i>cd</i>", "i::before { content: ',' } "), lines("<b>ab</b><i>cd</i>", "i::before { content: ' ' } "))
+// expect: made one two
+// Kept as written, its spaces are places to break still.
+println("kept", lines("<b style=\"white-space:pre-wrap\">ab </b><i>cd</i>"), lines("<b style=\"white-space:pre-wrap\">ab</b><i>,d</i>"))
+// expect: kept two one
+{
+  // And the space before such a text is before it, not after.
+  val kept = view("<p>word <b style=\"white-space:pre-wrap\">ab</b><i>,d</i></p>")
+  val plain = view("<p>word <b>ab</b><i>,d</i></p>")
+  println("its space", ["b", "i"].map { rect(kept, it, 1000).x == rect(plain, it, 1000).x })
+  // expect: its space [true, true]
+}
+
+{
+  // Many pieces are one: the whole of them goes down. And where they are too many for any line, they are wrapped.
+  val p = view("<p>word word <b>one</b><i>two</i><u>three</u>, after</p>")
+  val u = rect(p, "u", 1000)
+  val at = ["b", "i", "u"].map { rect(p, it, u.x + 3).y / 20 }
+  val whole = u.x + u.width - rect(p, "b", 1000).x
+  println("many", at, ["b", "i", "u"].map { rect(p, it, whole - 4).y / 20 })
+  // expect: many [1, 1, 1] [1, 1, 2]
+  // Such begin on the line that they are met on.
+  val q = view("<p>w <b>one</b><i>two</i><u>three</u>, after</p>")
+  println("too many", rect(q, "b", whole - 4).y / 20, rect(q, "u", whole - 4).y / 20, rect(q, "b", whole + 8).y / 20)
+  // expect: too many 0 1 1
+}
+{
+  // A float met among them parts them no more; and beside a float with no room for them all, they go down past it.
+  val p = view("<p>word word <b>ab</b><s>f</s><i>,d</i></p>", "s { float: left } ")
+  val b = rect(p, "b", 1000)
+  println("float", rect(p, "b", b.x + b.width + 3).y / 20, rect(p, "i", b.x + b.width + 3).y / 20)
+  val q = view("<s></s><p><b>abcd</b><i>,efgh</i></p>", "s { float: left; width: 100px; height: 40px } ")
+  val need = rect(q, "b", 1000).width + rect(q, "i", 1000).width
+  println("past", rect(q, "b", 100 + need + 2).y / 20, rect(q, "b", 100 + need - 6).y / 20, rect(q, "i", 100 + need - 6).y / 20)
+  // expect: float 1 1
+  // expect: past 0 2 2
+}
+{
+  // The least a column is wide holds them all, as do a box as wide as its words and one of a row.
+  fun wide(html : string, more : string) : int => rect(view(html, more, 10), "td", 10).width
+  val joined = wide("<table><tr><td><b>magic</b>, and</td></tr></table>", "")
+  val plain = wide("<table><tr><td><b>magic</b> , and</td></tr></table>", "")
+  val apart = wide("<table><tr><td><b>magic</b><wbr>, and</td></tr></table>", "")
+  println("table", joined > plain, plain == apart)
+  fun box(html : string, more : string) : int => rect(view("<div><p>$html</p></div>", more, 10), "p", 10).width
+  for (more in ["div { display: flex } ", "p { float: left } ", "p { display: inline-block } "]) {
+    println(box("<b>magic</b>, and", more) > box("<b>magic</b> , and", more), box("<b>magic</b><wbr>, and", more) == box("<b>magic</b> , and", more))
+  }
+  // expect: table true true
+  // expect: true true
+  // expect: true true
+  // expect: true true
+}
+{
+  // In a text that is not wrapped nothing is, and justified text takes no room in where they join.
+  val p = view("<p style=\"white-space:nowrap\">word <b>ab</b><i>,d</i></p>")
+  println("not wrapped", rect(p, "i", 10).y / 20)
+  val j = view("<p>word <b>ab</b><i>,d</i> word word word</p>", "p { text-align: justify } ")
+  val b = rect(j, "b", 120)
+  println("justified", rect(j, "i", 120).x == b.x + b.width)
+  // expect: not wrapped 0
+  // expect: justified true
+}

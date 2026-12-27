@@ -680,7 +680,12 @@ Window(Component(view), "A page", 480, 360).show()
 
 `HtmlView` lays its page out at the width it is given: blocks top to bottom, the margins between them
 collapsing as CSS has them, and the words in lines, broken where a word no longer fits, a space between
-two words as wide as the text it is written in has it, with `text-align`,
+two words as wide as the text it is written in has it. Where an element begins or ends with no space beside it is no
+place to break by itself, so `<b>magic</b>, and` keeps its comma with the word; there a line may break after a dash, a `?` or
+an ellipsis, before a long dash, beside an emoji or a character of Chinese, Japanese or Korean (never before
+what closes or after what opens), at a `<wbr>`, and either side of a picture or an inline block. The least
+width of a column or a flex item holds such joined words whole; joined ones wider than a whole line are
+wrapped where they join. Lines have `text-align`,
 `text-indent`, `line-height`, `white-space`, `letter-spacing` and `word-spacing`. Inline elements keep
 their backgrounds, borders and padding round their words; lines under, through and over text, shadows,
 emphasis marks and ruby are drawn; list items have their markers, numbered from `<ol start>` and an

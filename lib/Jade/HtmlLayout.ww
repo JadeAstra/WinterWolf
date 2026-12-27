@@ -169,6 +169,8 @@ internal class HtmlRun(val text : string, var x : int, val by : HtmlVoice, val s
     r.closes = closes
     return r
   }
+  var isJoined = false                  // no line may break between it and the one before: "magic</b>,"
+  var breaksAfter = false               // a <wbr> stands after it: one may
   var textWidth = -1                    // its characters' width, once measured
   var lead = 0                          // the room its inline boxes take before and after its text
   var trail = 0
@@ -1990,6 +1992,7 @@ internal class HtmlLayout {
       val asked = counted
       val nodes = inline.toList()
       collectRuns(nodes, ce, st, runs, HtmlSpace(), null, null, null, null, 0)
+      joinRuns(runs)
       // Kept for when they are laid in lines, in this same layout; but what counts, and what ::before and ::after say, is to be made there.
       if (counted == asked and !el.tag.startsWith("::")) { collected[nodes[0]] = HtmlCollected(nodes, st, runs) }
       inline.clear()
@@ -1999,6 +2002,7 @@ internal class HtmlLayout {
       val wordSpacing = px(CssValues.length(st["word-spacing"], u) ?: 0.0)
       var line = px(CssValues.length(st["text-indent"], u) ?: 0.0)
       var begun = false
+      var together = 0                                      // as wide as it and those it is joined to
       var toLeft = 0                                        // the floats side by side at this line
       var toRight = 0
       var deepest = 0                                       // as wide as those before one that clears them
@@ -2054,7 +2058,8 @@ internal class HtmlLayout {
         }
         line += full + (begun and r.spaceBefore ? spaceWidth(r) + wordSpacing : 0)
         begun = true
-        if (wrap) { least = Math.max(least, word) }
+        together = r.isJoined ? together + word : word
+        if (wrap) { least = Math.max(least, together) }
       }
       if (!wrap) { least = Math.max(least, line) }
       most = Math.max(most, line + Math.max(toLeft + toRight, deepest))
@@ -2451,7 +2456,10 @@ internal class HtmlLayout {
     val had = link.href == null and link.hoverColor == null and link.hoverBg == null and link.group == 0 ? collected.remove(nodes[0]) : null
     if (had != null and had!!.style === style and had!!.nodes.size == nodes.size and had!!.nodes.last() === nodes.last()) {
       runs = had!!.runs
-    } else { collectRuns(nodes, parent, style, runs, HtmlSpace(), null, link.href, link.hoverColor, link.hoverBg, link.group) }
+    } else {
+      collectRuns(nodes, parent, style, runs, HtmlSpace(), null, link.href, link.hoverColor, link.hoverBg, link.group)
+      joinRuns(runs)
+    }
     while (runs.isNotEmpty() and runs.last().isBreak) { runs.removeAt(runs.size - 1) }    // a <br> that ends a block adds no line
     if (runs.isEmpty()) { return y }
     val u = units(style)
@@ -2553,7 +2561,8 @@ internal class HtmlLayout {
       beside()
       cx = lineX
     }
-    for (r in runs) {
+    for (nth in 0 ..< runs.size) {
+      val r = runs[nth]
       if (r.isBreak) {
         endLine(true, false)
         continue
@@ -2598,9 +2607,12 @@ internal class HtmlLayout {
       if (a != null) { withLink(a!!.link) { sizeAtom(a!!, width, cbH) } }
       val w = runWidth(r)
       val space = cur.isNotEmpty() and r.spaceBefore ? spaceWidth(r) + wordSpacing : 0
-      if (wrap and cur.isNotEmpty() and cx + space + w > lineX + lineW) { endLine(false, false) } else { cx += space }
+      // What it needs is room for those joined to it too; more than a whole line has, and they are wrapped as others are.
+      val all = wrap and !r.isJoined ? w + joinedTo(runs, nth) : w
+      val need = all <= width ? all : w
+      if (wrap and cur.isNotEmpty() and cx + space + need > lineX + lineW) { endLine(false, false) } else { cx += space }
       // Beside floats with too little room for what comes next: down past them, to where there is more.
-      while (wrap and cur.isEmpty() and cx + w > lineX + lineW and lineW < width) {
+      while (wrap and cur.isEmpty() and cx + need > lineX + lineW and lineW < width) {
         val next = nextFloatBottom(flow.floats, cy)
         if (next == null) { break }
         cy = next!!
@@ -2614,6 +2626,41 @@ internal class HtmlLayout {
     if (cur.isNotEmpty()) { endLine(false, true) }
     placeFloats()
     return cy
+  }
+  // How wide those are that are joined to the one at `nth`: what stands out of the line between them is no part of it.
+  private fun joinedTo(runs : view List<HtmlRun>, nth : int) : int {
+    var wide = 0
+    var i = nth + 1
+    while (i < runs.size) {
+      val r = runs[i]
+      if (r.isJoined) { wide += runWidth(r) } else if (!isBeside(r)) { break }
+      i += 1
+    }
+    return wide
+  }
+  // Whether it is a float or a box out of the flow, which part no words.
+  private fun isBeside(r : HtmlRun) : bool => r.atom != null and r.atom!!.kind != "line" and r.atom!!.kind != "block"
+  // Marks each that no line may part from the one before it: with no white space between them, a new element
+  // is no place to break by itself.
+  private fun joinRuns(runs : view List<HtmlRun>) {
+    var begun = false                                       // whether words stand before it, which it could be joined to
+    var isOpen = false                                      // whether a <wbr> does
+    var last : char? = null
+    for (r in runs) {
+      if (isBeside(r)) {
+        isOpen = isOpen or r.breaksAfter
+        continue
+      }
+      if (r.isBreak or r.atom != null) {                    // a line may break either side of a box or a picture
+        begun = false
+        last = null
+        continue
+      }
+      if (begun and !isOpen and r.spaceBy == null) { r.isJoined = last == null or r.text == "" or !mayBreak(last!!, r.text[0]) }
+      begun = true
+      isOpen = r.breaksAfter
+      if (r.text != "") { last = r.text[r.text.size - 1] }
+    }
   }
   // Does `what` with the link a box among words is in as the one round it.
   private fun <T> withLink(l : HtmlLink, what : () -> T) : T {
@@ -2673,6 +2720,10 @@ internal class HtmlLayout {
       if (e.tag == "br") {
         runs.add(breakRun)
         space.by = null
+        continue
+      }
+      if (e.tag == "wbr") {
+        if (runs.isNotEmpty() and !runs.last().isBreak) { runs.last().breaksAfter = true }
         continue
       }
       if (e.tag == "rt" or e.tag == "rp") { continue }              // a ruby's annotation: its ruby reads it
@@ -2919,7 +2970,10 @@ internal class HtmlLayout {
           runs.add(breakRun)
           space.by = null
         }
-        if (parts[i] != "" or (isEdited(n) and (i < parts.size - 1 or isTyped(n)))) { runs.add(run(parts[i], off, null)) }
+        if (parts[i] != "" or (isEdited(n) and (i < parts.size - 1 or isTyped(n)))) {
+          runs.add(run(parts[i], off, space.by))             // the space before it is the one waiting, not one after it
+          space.by = null
+        }
         off += parts[i].size + 1
       }
       return
@@ -3146,6 +3200,24 @@ private fun pxOf(v : string?) : float? {
 }
 // Whether a line may break at `c`: white space, but not a no-break space.
 private fun breaksLine(c : char) : bool => c.isWhitespace() and c != '\u{A0}'
+// Whether a line may break between two characters with no white space between them, as browsers have it: after a dash,
+// a question mark or an ellipsis, before a long dash, and beside a character of Chinese, Japanese or Korean or an
+// emoji; but never before what closes, nor after what opens.
+private fun mayBreak(a : char, b : char) : bool {
+  if (breaksLine(a) or breaksLine(b) or a == '\u{200B}') { return true }
+  if (isGlue(a) or isGlue(b) or b in closers or a in openers) { return false }
+  if (b == '\u{2014}') { return a != b }
+  if (a in breakers) { return true }
+  return (isWide(a) or isWide(b)) and !(a in "$+\\")
+}
+private val closers = ",.!?:;)]}'\"%|/-\u{B0}\u{AB}\u{BB}\u{2010}\u{2013}\u{2018}\u{2019}\u{201C}\u{201D}\u{201E}\u{2026}\u{3001}\u{3002}\u{300D}\u{300F}\u{3011}\u{3009}\u{300B}\u{3015}\u{FF0C}\u{FF0E}\u{FF01}\u{FF1F}\u{FF1A}\u{FF1B}\u{FF09}\u{FF3D}\u{FF5D}"
+private val openers = "([{'\"\u{AB}\u{BB}\u{2018}\u{2019}\u{201C}\u{201D}\u{201E}\u{300C}\u{300E}\u{3010}\u{3008}\u{300A}\u{3014}\u{FF08}\u{FF3B}\u{FF5B}"
+private val breakers = "-?\u{2010}\u{2013}\u{2014}\u{2026}"
+// What holds to both its neighbours: the no-break space and its like, and what is part of the character before it.
+private fun isGlue(c : char) : bool => c == '\u{A0}' or c == '\u{2011}' or c == '\u{2060}' or c == '\u{200D}' or c == '\u{200B}' or (c >= '\u{300}' and c <= '\u{36F}') or (c >= '\u{FE00}' and c <= '\u{FE0F}')
+private fun isWide(c : char) : bool =>
+  c >= '\u{1100}' and (c <= '\u{115F}' or (c >= '\u{2E80}' and c <= '\u{A4CF}') or (c >= '\u{AC00}' and c <= '\u{D7A3}') or (c >= '\u{F900}' and c <= '\u{FAFF}') or
+    (c >= '\u{FF00}' and c <= '\u{FF60}') or (c >= '\u{1F000}' and c <= '\u{1FAFF}') or (c >= '\u{20000}' and c <= '\u{3FFFF}'))
 // What may be such white space other than a space: a text with none of it, as most are, is split at its spaces.
 private val otherSpaces = Regex("[\\x00-\\x1f\\x85\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]")
 
