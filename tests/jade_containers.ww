@@ -197,7 +197,78 @@ fun withoutTheBarThePaneFillsTheArea() {
   yes("no row of tabs to click ($selected)", selected.isEmpty())
 }
 withoutTheBarThePaneFillsTheArea()
-println("JadeTabsChromeTest:", checks, "checks,", failed)   // expect: JadeTabsChromeTest: 40 checks, []
+// -- More tabs than there is room for (not JadeUI's) --
+
+// aRowThatIsCut: it asks for little width, scrolls by the wheel and its arrows, keeps the tab in front in sight, and
+// lists all of them.
+fun aRowThatIsCut() {
+  val names = (1 .. 20).map { "Number $it" }
+  val jt = Tabs(names.map { it to Component(Label(it)) })
+  val comp = Component(jt)
+  jt.onClose = { }
+  val chosen = []
+  jt.onSelect = { i -> chosen.add(i) }
+  yes("it does not ask for the whole row's width (${comp.minSize()})", comp.minSize().width < 200)
+  fun titles(w : int) : List<string> => comp.record(w, 120).filter { it is DrawOp.Text }.map { it as DrawOp.Text }.filter { it.text.startsWith("Number") and it.y < 26 }.map { it.text }
+  fun isSeen(i : int, w : int = 440) : bool {
+    val b = jt.titleBounds(i)
+    return b.x >= 0 and b.x + b.width <= w
+  }
+  comp.record(4000, 120)
+  yes("with room for all it is not cut", !jt.isCut)
+  yes("and none has arrows", jt.tabAt(3999, 10) == -1 and jt.tooltipAt(3999, 10) == null and !jt.isDropdownTrigger(3999, 10))
+  comp.record(500, 120)
+  yes("it is cut at 500", jt.isCut)
+  same("its panel has the width there is", jt.tabs[0].content.bounds.width, 500)
+  same("it begins with the first", [jt.titleBounds(0).x, jt.tabAt(5, 5)], [0, 0])
+  yes("the first is seen and the last is not", isSeen(0) and !isSeen(19))
+  jt.active = 19
+  yes("the one in front is in sight", isSeen(19) and !isSeen(0))
+  same("it ends where the arrows begin", jt.titleBounds(19).x + jt.titleBounds(19).width, 440)
+  same("a point finds the tab that shows there", jt.tabAt(jt.titleBounds(18).x + 5, 5), 18)
+  // The wheel, over the row only.
+  yes("the wheel over a panel is not the row's", !comp.dispatchWheel(Event.Wheel(100, 60, -50)))
+  val x = jt.titleBounds(19).x
+  yes("the wheel over the row scrolls it", comp.dispatchWheel(Event.Wheel(100, 10, -50)))
+  same("by as much", jt.titleBounds(19).x, x + 50)
+  comp.record(500, 120)
+  same("and it stays so", jt.titleBounds(19).x, x + 50)
+  yes("to its beginning", comp.dispatchWheel(Event.Wheel(100, 10, -90000)) and jt.titleBounds(0).x == 0)
+  yes("and no further, where the wheel is another's", !comp.dispatchWheel(Event.Wheel(100, 10, -50)))
+  // The arrows, a tab at a time.
+  val cut = (0 ..< 20).toList().first { !isSeen(it) }
+  comp.click(470, 10)
+  same("the arrow after brings in the next", [isSeen(cut), isSeen(cut + 1), chosen.isEmpty()], [true, false, true])
+  val before = (0 ..< 20).toList().last { jt.titleBounds(it).x < 0 }
+  comp.click(450, 10)
+  same("the arrow before, the one before", jt.titleBounds(before).x, 0)
+  same("what they are is told", [450, 470, 490].map { jt.tooltipAt(it, 10) }, ["The tabs before", "The tabs after", "All the tabs"])
+  // The list.
+  jt.dirty = { it == 2 }
+  same("only the last opens the list", [450, 470, 490].map { jt.isDropdownTrigger(it, 10) }, [false, false, true])
+  same("the list has them all, and says which is in front", [jt.dropdownItems.size, jt.dropdownItems[2], jt.dropdownItems[3], jt.dropdownSelected], [20, "∗ Number 3", "Number 4", 19])
+  jt.dropdownChoose(9)
+  yes("one chosen in it is in front, and in sight", jt.active == 9 and isSeen(9) and chosen == [9])
+  yes("the row leaves the keyboard where it was", !comp.takesKeys())
+  // One that is partly in sight is brought in by a click on it.
+  comp.dispatchWheel(Event.Wheel(100, 10, -90000))
+  comp.click(jt.titleBounds(cut).x + 3, 10)
+  yes("a click on one that is cut brings it in", jt.active == cut and isSeen(cut))
+  // A narrower window keeps the one in front in sight.
+  comp.dispatchWheel(Event.Wheel(100, 10, -90000))
+  comp.record(300, 120)
+  yes("so does another width", isSeen(cut, 240))
+  // The × of one that is scrolled.
+  val closed = []
+  jt.onClose = { i -> closed.add(i) }
+  comp.click(jt.titleBounds(cut).x + jt.titleBounds(cut).width - 6, 10)
+  same("its × is where it shows", closed, [cut])
+  jt.reveal(0)
+  same("one is brought in without being chosen", [jt.titleBounds(0).x, jt.active], [0, cut])
+}
+aRowThatIsCut()
+
+println("JadeTabsChromeTest:", checks, "checks,", failed)   // expect: JadeTabsChromeTest: 67 checks, []
 
 // -- LayoutPassTest --
 // The layout pass alone places the whole tree, through every container. JadeUI's panels are
@@ -229,7 +300,7 @@ fun aLayoutPassPlacesSplitPanesInsideAGridCell() {
 aLayoutPassPlacesSplitPanesInsideAGridCell()
 
 // aLayoutPassPlacesDocumentBlocksInsideAGridCell: in tests/jade_doc_blocks.ww.
-println("LayoutPassTest:", checks, "checks,", failed)   // expect: LayoutPassTest: 42 checks, []
+println("LayoutPassTest:", checks, "checks,", failed)   // expect: LayoutPassTest: 69 checks, []
 
 // -- LayoutRequestTest --
 
@@ -262,7 +333,7 @@ fun switchingTheActiveTabAsksForALayout() {
   yes("choosing a tab lays its panel out", layoutsCausedBy { t.active = 1 } > 0)
 }
 switchingTheActiveTabAsksForALayout()
-println("LayoutRequestTest:", checks, "checks,", failed)   // expect: LayoutRequestTest: 45 checks, []
+println("LayoutRequestTest:", checks, "checks,", failed)   // expect: LayoutRequestTest: 72 checks, []
 
 // -- ContainerCacheTest --
 // JadeUI reads overlayDescendants, internal here. What it decides is whether a container keeps
@@ -335,7 +406,7 @@ fun aFrozenGridStaysInPlaceAndAnotherIsNotDrawnAgain() {
   }
 }
 aFrozenGridStaysInPlaceAndAnotherIsNotDrawnAgain()
-println("ContainerCacheTest:", checks, "checks,", failed)   // expect: ContainerCacheTest: 58 checks, []
+println("ContainerCacheTest:", checks, "checks,", failed)   // expect: ContainerCacheTest: 85 checks, []
 
 // -- ToolbarChromeTest --
 
@@ -461,7 +532,7 @@ twoTabsGiveTwoDifferentAnswers()
 
 // offTheStripThereIsNoHoverText
 same("no tab, no tip", strip().tooltipAt(5, 100), null)
-println("ToolbarChromeTest:", checks, "checks,", failed)   // expect: ToolbarChromeTest: 74 checks, []
+println("ToolbarChromeTest:", checks, "checks,", failed)   // expect: ToolbarChromeTest: 101 checks, []
 
 // -- FocusAfterPressTest --
 
@@ -556,7 +627,7 @@ fun theFormulaBarHoldsItOnlyWhilePointing() {
   yes("without the keyboard: let go", r.press(o, bar) === r.other)
 }
 theFormulaBarHoldsItOnlyWhilePointing()
-println("FocusAfterPressTest:", checks, "checks,", failed)   // expect: FocusAfterPressTest: 88 checks, []
+println("FocusAfterPressTest:", checks, "checks,", failed)   // expect: FocusAfterPressTest: 115 checks, []
 
 // -- WheelRoutingTest --
 // The legs needing a split or tabs; tests/jade_scroll.ww has the rest.
@@ -588,7 +659,7 @@ theWheelReachesAViewportInsideATab()
 
 // the wheel reaches a viewport inside a screen, through a whole application tree: in
 //   tests/jade_screen.ww.
-println("WheelRoutingTest:", checks, "checks,", failed)   // expect: WheelRoutingTest: 90 checks, []
+println("WheelRoutingTest:", checks, "checks,", failed)   // expect: WheelRoutingTest: 117 checks, []
 
 // -- ScrollRepaintTest --
 // it works through the nesting a real window has: in tests/jade_screen.ww; the rest is in

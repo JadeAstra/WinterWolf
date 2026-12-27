@@ -123,6 +123,63 @@ val all = Json.read<List<List<string>>>(FilePath("data/html_boxes.json").readTex
   println(wrong, checks > (quick ? 3 : 400))                    // expect: 0 true
 }
 
+// ---- Another :target, against the page made for it ----
+{
+  val aimed = [
+    ":target{background:#ff0;padding:4px}",
+    "#t1{display:none} #t1:target{display:block;position:fixed;top:0;left:0;width:90px} #t1:target b{height:30px}",
+    "div:target>p{font-size:20px} :target::before{content:\"here \"} .x:target{float:right}",
+    "p{color:#080} p:target{color:#f00} li:target{counter-increment:k 5} ol{counter-reset:k} li::before{content:counter(k)} li{counter-increment:k}",
+    "[style]:target{margin:9px} div:nth-child(2):target{border:3px solid #00f} b+i{width:50px}",
+  ]
+  var checks = 0
+  var wrong = 0
+  for (p in 0 ..< all.size) {
+    if (p % (quick ? 183 : 5) != 2) { continue }
+    val c = all[p]
+    val root = Html.parse("<body>${c[2]}</body>")
+    val els = root.elements()
+    if (els.isEmpty()) { continue }
+    for (i in 0 ..< 3) { of(els).attributes["id"] = "t$i" }
+    val css = base + c[1] + aimed[(p / 5) % aimed.size]
+    val v = HtmlView(root, css, viewportWidth = 400)
+    v.viewportHeight = 300
+    val comp = Component(v)
+    if (p % 3 != 0) { comp.record(400, 300) }
+    for (k in 0 ..< 5) {
+      val id : string? = of(["t0", "t1", "t2", "none", null])
+      if (!v.aim(id)) { wrong += 1 }
+      val same = HtmlView(root, css, viewportWidth = 400, targetId = id)
+      same.viewportHeight = 300
+      checks += 1
+      val h1 = v.heightForWidth(400)
+      val h2 = same.heightForWidth(400)
+      if (h1 != h2 or shown(v, root, 400) != shown(same, root, 400) or comp.record(400, 1200).map { "$it" }.toList() != Component(same).record(400, 1200).map { "$it" }.toList()) {
+        wrong += 1
+        if (wrong <= 3) { println("page $p (${c[0]}) sheet ${(p / 5) % aimed.size}, $id: $h1 $h2\n  ${Html.write(root)[..< Math.min(400, Html.write(root).size)]}") }
+        break
+      }
+    }
+  }
+  println(wrong, checks > (quick ? 3 : 200))                    // expect: 0 true
+  // Only the two of them are laid out again, and nothing at all for one that no rule asks of.
+  val root = Html.parse("<body><nav id=n>list</nav><div id=d>${"<p>words</p>".repeat(50)}</div></body>")
+  val v = HtmlView(root, "nav{display:none} nav:target{display:block;height:20px}")
+  val before = v.heightForWidth(400)
+  println(v.aim("n"), v.heightForWidth(400) - before, v.aim("d"), v.heightForWidth(400) - before)   // expect: true 28 true 0
+  val times = v.layouts
+  println(v.aim("nothing"), v.aim("d"), v.aim(null), v.heightForWidth(400) - before, v.layouts - times)   // expect: true true true 0 0
+  // What a rule says of more than that takes a view made anew: nothing is done.
+  for (css in ["#n:target+div{color:red}", "#n:target~div p{color:red}", "p:not(:target){color:red}", "p:is(:target,.x){color:red}"]) {
+    val w = HtmlView(root, css)
+    print(w.aim("n"), "")
+  }
+  println()                                                      // expect: false false false false
+  // One that the view is in, where a rule could be of it.
+  val round = [CssElement("section", "s", [])]
+  println(HtmlView(root, "section:target p{color:red}", ancestors = round).aim("s"), HtmlView(root, "nav:target p{color:red}", ancestors = round).aim("s"))   // expect: false true
+}
+
 // ---- A strip of a page, against the page drawn whole ----
 val looks = [
   "",

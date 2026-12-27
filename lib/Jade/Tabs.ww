@@ -3,13 +3,19 @@
 private const tabH = 26
 private const tabPad = 12
 private const closeW = 18
+private const arrowW = 20            // each of the three at the end of a row that is cut
 private const mark = "∗ "
 private const dirtyTip = "Changed since loaded"
+private const leastRow = 60          // what of a cut row is left beside its arrows at the least
+private val arrowTips = ["The tabs before", "The tabs after", "All the tabs"]
 
 // Panels behind each other with a row of tabs above to bring one to the front. A tab can be
 // closed with its × when onClose is set, and marked as changed (a blue ∗) by `dirty`. With
 // showBar off it is a deck: the panels without the row, the program choosing which shows.
-class Tabs : Content, Container, TooltipProvider {
+// A row with more tabs than there is room for scrolls, by the wheel over it and by two arrows at its
+// end, and keeps the tab in front in sight; a third arrow there opens a list of all of them. So the
+// tabs never ask for more width than the program has.
+class Tabs : Content, Container, TooltipProvider, DropdownProvider {
   override var owner : Component? = null
 
   var font : Font = defaultFont
@@ -69,6 +75,7 @@ class Tabs : Content, Container, TooltipProvider {
   // was behind at the last layout has no size yet.
   var active = 0
     set(value) {
+      if (field != value) { follows = true }
       field = value.coerceIn(0, Math.max(tabList.size - 1, 0))
       owner?.invalidate()
       Jade.requestLayout()
@@ -115,6 +122,75 @@ class Tabs : Content, Container, TooltipProvider {
     return x
   }
 
+  // ---- A row that is cut ----
+
+  // How wide the tabs are, as last laid out or painted; how much of the row is past its left end; and
+  // whether it keeps the tab in front in sight, which it does until the person scrolls it.
+  private var laidW = 0
+  private var shift = 0
+  private var follows = true
+
+  // Whether there are more tabs than there is room for.
+  val isCut : bool
+    get() => showBar and laidW > 0 and tabLeft(tabList.size) > laidW
+  // The width the tabs themselves have.
+  private fun rowW() : int => isCut ? Math.max(laidW - arrowW * 3, 0) : laidW
+  // How far the row is scrolled.
+  private fun scrolled() : int {
+    if (!isCut) {
+      shift = 0
+      return 0
+    }
+    if (follows) { shift = shownFrom(active) }
+    shift = shift.coerceIn(0, tabLeft(tabList.size) - rowW())
+    return shift
+  }
+  // How far it is scrolled with a tab wholly in sight, moved no further than that takes; the start of
+  // one wider than the row.
+  private fun shownFrom(i : int) : int {
+    if (i >= tabList.size) { return shift }
+    val left = tabLeft(i)
+    return Math.min(left, Math.max(shift, left + tabFullWidth(i) - rowW()))
+  }
+  private fun scrollRow(to : int) : bool {
+    val was = scrolled()
+    follows = false
+    shift = to
+    if (scrolled() == was) { return false }
+    hoverClose = -1
+    owner?.invalidate()
+    return true
+  }
+  // Scrolls the row as far as it takes for a tab to be in sight.
+  fun reveal(index : int) {
+    if (index < 0 or index >= tabList.size) { return }
+    scrolled()
+    scrollRow(shownFrom(index))
+  }
+  // Of the arrows at the row's end, the one at a point: 0 and 1 scroll it, 2 lists the tabs; or -1.
+  private fun arrowAt(x : int, y : int) : int =>
+    y < 0 or y >= barH() or !isCut or x < rowW() or x >= laidW ? -1 : Math.min((x - rowW()) / arrowW, 2)
+  // By the tab that is not wholly in sight at that end.
+  private fun press(arrow : int) {
+    val from = scrolled()
+    if (arrow == 0) {
+      for (i in (0 ..< tabList.size).reversed()) { if (tabLeft(i) < from) { reveal(i); return } }
+    } else if (arrow == 1) {
+      for (i in 0 ..< tabList.size) { if (tabLeft(i) + tabFullWidth(i) > from + rowW()) { reveal(i); return } }
+    }
+  }
+  // The wheel over the row.
+  override fun takeWheel(event : Event.Wheel) : bool => event.y >= 0 and event.y < barH() and isCut and scrollRow(scrolled() + event.deltaY)
+
+  // The list of all of them.
+  override val dropdownItems : view List<string>
+    get() => (0 ..< tabList.size).map { (dirty(it) ? mark : "") + tabList[it].title }.toList()
+  override val dropdownSelected : int
+    get() => active
+  override fun dropdownChoose(index : int) { choose(index) }
+  override fun isDropdownTrigger(x : int, y : int) : bool => arrowAt(x, y) == 2
+  override fun dropdownPlace() : Rect? => Rect(laidW - arrowW, 0, arrowW, barH())
+
   override fun sizes() : Sizes {
     var barW = 0
     for (i in 0 ..< tabList.size) { barW += tabFullWidth(i) }
@@ -127,13 +203,15 @@ class Tabs : Content, Container, TooltipProvider {
       ch = Math.max(ch, pref.height)
       minH = Math.max(minH, t.content.minSize().height)
     }
-    return Sizes(Size(showBar ? barW : 0, barH() + minH), Size(showBar ? Math.max(barW, cw) : cw, barH() + ch), Size(int.maxValue, int.maxValue))
+    return Sizes(Size(showBar ? Math.min(barW, arrowW * 3 + leastRow) : 0, barH() + minH), Size(showBar ? Math.max(barW, cw) : cw, barH() + ch), Size(int.maxValue, int.maxValue))
   }
 
   // ---- As a container ----
 
   // Only the panel in front is laid out, below the row of tabs.
   override fun layoutChildren(width : int, height : int) {
+    if (width != laidW) { follows = true }
+    laidW = width
     val ac = activeContent
     if (ac == null) { return }
     val ch = Math.max(height - barH(), 0)
@@ -155,6 +233,7 @@ class Tabs : Content, Container, TooltipProvider {
   // ---- Painting ----
 
   override fun paint(canvas : Canvas) {
+    laidW = canvas.width
     if (showBar) { paintBar(canvas, canvas.width) }
     val ac = activeContent
     if (ac == null) { return }
@@ -172,8 +251,39 @@ class Tabs : Content, Container, TooltipProvider {
   private fun paintBar(canvas : Canvas, w : int) {
     canvas.color = Palette.headerBg
     canvas.fillRect(0, 0, w, tabH)
+    if (isCut) {
+      val row = canvas.sub(0, 0, rowW(), tabH)
+      try { paintTabs(row, -scrolled()) } finally { row.dispose() }
+      paintArrows(canvas)
+    } else { paintTabs(canvas, 0) }
+    canvas.color = Palette.border
+    canvas.drawLine(0, tabH, w, tabH)
+  }
+  private fun paintArrows(canvas : Canvas) {
+    val from = rowW()
+    canvas.color = Palette.border
+    canvas.drawLine(from, 0, from, tabH)
+    // One that can go no further is faint.
+    val can = [scrolled() > 0, scrolled() < tabLeft(tabList.size) - from, true]
+    for (k in 0 .. 2) {
+      val cx = from + k * arrowW + arrowW / 2
+      val cy = tabH / 2
+      canvas.color = can[k] ? Palette.ink : Palette.border
+      for (d in 0 .. 1) {
+        if (k == 2) {
+          canvas.drawLine(cx - 4, cy - 2 + d, cx, cy + 2 + d)
+          canvas.drawLine(cx + 4, cy - 2 + d, cx, cy + 2 + d)
+        } else {
+          val to = k == 0 ? -2 : 2
+          canvas.drawLine(cx - to + d, cy - 4, cx + to + d, cy)
+          canvas.drawLine(cx - to + d, cy + 4, cx + to + d, cy)
+        }
+      }
+    }
+  }
+  private fun paintTabs(canvas : Canvas, from : int) {
     canvas.font = font
-    var x = 0
+    var x = from
     for (i in 0 ..< tabList.size) {
       val tw = tabFullWidth(i)
       if (i == active) {
@@ -199,8 +309,6 @@ class Tabs : Content, Container, TooltipProvider {
       canvas.drawLine(x + tw, 0, x + tw, tabH)
       x += tw
     }
-    canvas.color = Palette.border
-    canvas.drawLine(0, tabH, w, tabH)
   }
 
   // ---- Choosing ----
@@ -208,34 +316,42 @@ class Tabs : Content, Container, TooltipProvider {
   override fun onEvent(event : Event) {
     if (event is Event.Hover) {
       val i = tabAt(event.x, event.y)
-      val over = i >= 0 and onClose != null and event.x >= tabLeft(i) + tabFullWidth(i) - closeW ? i : -1
+      val over = i >= 0 and onClose != null and isOnClose(i, event.x) ? i : -1
       if (over != hoverClose) {
         hoverClose = over
         owner?.invalidate()
       }
       return
     }
-    if (event is Event.Click and event.y < barH()) {
+    if (event is Event.Click and arrowAt(event.x, event.y) >= 0) {
+      press(arrowAt(event.x, event.y))
+    } else if (event is Event.Click and event.y < barH()) {
       val i = tabAt(event.x, event.y)
       if (i >= 0) {
         val close = onClose
-        if (close != null and event.x >= tabLeft(i) + tabFullWidth(i) - closeW) {
+        if (close != null and isOnClose(i, event.x)) {
           close(i)
         } else {
-          active = i
-          onSelect?.invoke(i)
+          choose(i)
         }
       }
     }
   }
+  private fun isOnClose(i : int, x : int) : bool => x >= tabLeft(i) - scrolled() + tabFullWidth(i) - closeW
+  private fun choose(i : int) {
+    follows = true
+    active = i
+    onSelect?.invoke(i)
+  }
 
-  // Where a tab's title is in the row, from the corner of the tabs: for finding it to click it.
-  fun titleBounds(index : int) : Rect => Rect(tabLeft(index), 0, tabFullWidth(index), barH())
+  // Where a tab's title is in the row, from the corner of the tabs: for finding it to click it. One that is
+  // scrolled out of sight (`reveal` brings it in) is past an end of the row.
+  fun titleBounds(index : int) : Rect => Rect(tabLeft(index) - scrolled(), 0, tabFullWidth(index), barH())
 
   // The tab at a point in the row, or -1.
   fun tabAt(x : int, y : int) : int {
-    if (y < 0 or y >= barH()) { return -1 }
-    var left = 0
+    if (y < 0 or y >= barH() or (isCut and x >= rowW())) { return -1 }
+    var left = -scrolled()
     for (i in 0 ..< tabList.size) {
       val tw = tabFullWidth(i)
       if (x >= left and x < left + tw) { return i }
@@ -246,9 +362,11 @@ class Tabs : Content, Container, TooltipProvider {
 
   // Over a changed tab's ∗ the tip says what it means; anywhere else on a tab, what the tab is.
   override fun tooltipAt(x : int, y : int) : string? {
+    val arrow = arrowAt(x, y)
+    if (arrow >= 0) { return arrowTips[arrow] }
     val i = tabAt(x, y)
     if (i < 0) { return null }
-    val markX = tabLeft(i) + tabPad
+    val markX = tabLeft(i) - scrolled() + tabPad
     if (dirty(i) and x >= markX and x < markX + markW(i)) { return dirtyTip }
     return tabTooltip(i)
   }

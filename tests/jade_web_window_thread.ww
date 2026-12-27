@@ -1,0 +1,105 @@
+// All that a page's scripts tell, change and ask is on the window's thread (Jade.Web's RunningPage), however busy that one
+// is: the thread that waits for the page is there first then. So is what a program does in onWindow { }.
+import Jade.*
+import Jade.Web.*
+import Jade.Web.PageNetwork.*
+import Jade.Web.RunningPage.*
+import Lykos.Page.*
+
+// Under GC stress a page takes minutes to start, and a call into it more than the ten seconds it is given: longer, and less of it.
+val stressed = Program.environment["WW_GC_STRESS"] != null
+val limits = Limits(time = (stressed ? 1500 : 10).seconds, memory = 512 * 1024 * 1024)
+val seen : Map<string, int> = {:}
+val elsewhere : List<string> = []
+fun at(what : string) {
+  seen[what] = (seen[what] ?: 0) + 1
+  if (!EventLoop.isLoopThread) { elsewhere.add(what) }
+}
+class Stage : PageStage {
+  override fun changed(nodes : List<Pair<HtmlNode, HtmlChange>>) { at("changed") }
+  override fun answer(kind : string, of : HtmlElement?, more : any?) : any? {
+    at("answer")
+    return null
+  }
+  override fun frameWanted() { at("frame") }
+  override fun go(to : string) { at("go") }
+}
+class Told : PageProgram {
+  override fun said(message : PageMessage, script : HtmlElement?) {
+    at("said")
+    if (message.isUncaught) { println(message.text) }
+  }
+  override fun moved(fragment : string) { at("moved") }
+  override fun navigate(url : string) { at("navigate") }
+  override fun open(url : string, target : string) { at("open") }
+  override fun alert(message : string) { at("alert") }
+  override fun confirm(message : string) : bool {
+    at("confirm")
+    return true
+  }
+  override fun prompt(message : string, value : string) : string? {
+    at("prompt")
+    return value + "!"
+  }
+  override fun print() { at("print") }
+  override fun close() { at("close") }
+  override fun matches(media : string) : bool? {
+    at("matches")
+    return true
+  }
+}
+val html = """<!DOCTYPE html><html><body><p id="p">x</p><script>
+const p = document.getElementById('p')
+for (let i = 0; i < ${stressed ? 3 : 20}; i++) { p.textContent = 'n' + i; p.getBoundingClientRect() }
+localStorage.setItem('a', '1')
+location.hash = 'part'
+requestAnimationFrame(() => { })
+alert('a'); print(); open('other.html')
+const said = [confirm('c'), prompt('p', 'v'), matchMedia('(min-width: 1px)').matches, own.twice(4)]
+try { own.wrong() } catch (e) { said.push(e.message.split('\n')[0]) }
+console.log(said.join(' '))
+own.answer(said.join(' '))
+location.href = 'next.html'
+close()
+</script></body></html>"""
+var answered = ""
+val kept : Map<string, string> = {:}
+val page = RunningPage(html, Stage(), Told(), limits = limits, kept = kept, given = {
+  "own.twice": { n : int -> onWindow {
+    at("given")
+    2 * n
+  } },
+  "own.wrong": { -> onWindow { -> throw IllegalStateException("as it was thrown") } },
+  "own.answer": { text : string -> onWindow { answered = text } }})
+// The window's thread is busy nearly all the time.
+val busy = EventLoop.every(1.milliseconds) { __sleepHere(15) }
+fun __sleepHere(ms : int) {
+  val until = clock() + ms.toFloat() / 1000.0
+  while (clock() < until) { }
+}
+task {
+  var isReady = false
+  page.start { isReady = true }
+  var waited = 0
+  while (!isReady and waited < (stressed ? 150_000 : 3000)) {
+    delay(10.milliseconds)
+    waited += 1
+  }
+  println(isReady)
+  println(answered)
+  println(seen.keys.toList().sorted())
+  println(elsewhere)
+  println(kept)
+  busy.cancel()
+  page.stop()
+}
+// On its own thread, or another: what it gives, and what it throws.
+thread { println(onWindow { EventLoop.isLoopThread }) }
+println(onWindow { EventLoop.isLoopThread })
+// expect: true
+// expect: true
+// expect: true
+// expect: true v! true 8 as it was thrown
+// expect: ["alert", "answer", "changed", "close", "confirm", "frame", "given", "go", "matches", "moved", "navigate", "open", "print", "prompt", "said"]
+// expect: []
+// expect: {"a": "1"}

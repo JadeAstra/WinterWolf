@@ -402,7 +402,7 @@ Window(root, "Settings", 420, 220).show()
 | `slider(value) { v -> }`, `spinner(value, min, max, step) { v -> }`, `progressBar(value)` | |
 | `listBox(items, selected) { i -> }`, `comboBox(items, selected, editable) { i -> }` | |
 | `table(columns, rows, editable) { row -> }` (`onEdit` is told of a cell changed), `tree(roots) { node -> }` | |
-| `tabs("One" to a, "Two" to b)`, `split(first, second)`, `scroll(child)` | |
+| `tabs("One" to a, "Two" to b)`, `split(first, second)`, `scroll(child)` | a row of tabs too long for its width scrolls, by the wheel or two arrows at its end, keeps the tab in front in sight, and lists them all from a third arrow |
 | `barChart(values, labels)`, `lineChart(series)`, `pieChart(values)`, `treemap(root)` | |
 | `codeView(source, lang)` | a text area with code coloured: `"winterwolf"`, `"python"`, `"javascript"`, `"kotlin"`, `"snippy"`, `"css"` |
 | `largeTextView(file)`, `hexView(source, editable)` | a file of any size, as lines and as bytes |
@@ -689,7 +689,9 @@ list. A box draws its shadow, background, gradient, borders (rounded, dashed, do
 and outline. `:hover` holds for every element the pointer is in, and a link lights up whole; a click on a
 link (or on a block link's padding) calls `onLinkClick` with its `href`, and the pointer over one is a
 hand. `onElementClick` is told the element of every click first, and stops the link by giving `true`. `viewportWidth` is the width `@media` asks about, the window's; `targetId` the element `:target`
-holds for; `ancestors` the elements round the view in its page, which its root matches and takes its style
+holds for, and `view.aim(id)` makes it another, laying out again only what that changes (false where a rule reaches
+further than the target and what is in it, by `+`, `~`, `:not()` or `:is()`: the view is then to be made
+anew, by `show`; `DocView.aim` is the same for a page of blocks); `ancestors` the elements round the view in its page, which its root matches and takes its style
 through. A view can be given a tree already read and a sheet already read, `HtmlView(tree, sheet)`, as the
 views of one page share theirs, and a tree whose root is an `Html.fragment` lays its children out as if
 in what is round it. `topOf(id, width)` is where an element begins, and `rectOf(element, width)` where
@@ -807,7 +809,8 @@ view.start()
 
 `RunningPage` is the same without the view: a page's scripts and its tree (`PageTree`), for a program that shows the page its
 own way. It tells its `PageStage` what changed and asks it where things are. Its `given` are functions of the program's that
-the page's scripts may call. A `PagePointer` tells it what the pointer and the keys do, as a browser would: `move`, `press`,
+the page's scripts may call; one that reads or changes what is shown does so in `onWindow { }`, as a script's call may come on
+another thread. All that `PageStage` and `PageProgram` are told and asked is on the window's thread. A `PagePointer` tells it what the pointer and the keys do, as a browser would: `move`, `press`,
 `release`, `key`, each with the element there.
 
 Markdown is shown as the page it stands for:

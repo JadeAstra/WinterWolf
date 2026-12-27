@@ -343,22 +343,43 @@ private class PageScript(val element : HtmlElement, val number : int, val src : 
 private val moves = setOf("state", "mousemove", "pointermove", "scroll")
 private class PageCall(val kind : string?, var does : (Page?) -> unit throws Exception, var after : () -> unit)
 
-// What the page's VM reaches: its network, and what its program lets it.
+// What a script asks is served by whichever of the program's threads waits for the page, which is mostly the one its calls
+// are made on, or by the window's: here it always goes on to the window's, which may be drawing what is asked about.
+
+// Does `does` on the window's thread and gives what it gives; what it throws is thrown here. On another thread that one
+// waits for it. For what a program gives a page's scripts to call (`given`, PageImports.modules), where that reads or changes
+// what is shown.
+fun <T> onWindow(does : () -> T) : T {
+  if (EventLoop.isLoopThread) { return does() }
+  var got : T? = null
+  var wrong : RuntimeException? = null
+  val done = Countdown(1)
+  EventLoop.post {
+    try { got = does() } catch (e : RuntimeException) { wrong = e } finally { done.countDown() }
+  }
+  // (Called by a script, by way of functions that are not marked as ones that wait.)
+  val wait : suspend () -> bool = { done.await() }
+  callFunction(wait, [])
+  if (wrong != null) { throw wrong!! }
+  return got as T
+}
+
+// What the page's VM reaches: its network, and what its program lets it. All but the network on the window's thread.
 private class Reach(private val of : RunningPage) : PageHost {
   override fun fetch(request : PageRequest) : PageResponse throws IOException => of.network.fetch(request)
-  override fun navigate(url : string, replace : bool) { of.program.navigate(of.shown(url)) }
-  override fun moved(url : string) { of.moved(url.contains("#") ? UrlEncoding.decode(url.substringAfter("#")) : "") }
-  override fun history(delta : int) { of.program.history(delta) }
-  override fun alert(message : string) { of.program.alert(message) }
-  override fun confirm(message : string) : bool => of.program.confirm(message)
-  override fun prompt(message : string, value : string) : string? => of.program.prompt(message, value)
-  override fun print() { of.program.print() }
-  override fun open(url : string, target : string) { of.program.open(of.shown(url), target) }
-  override fun close() { of.program.close() }
-  override fun matches(media : string) : bool => of.holds(media)
-  override fun stored(origin : string) : Map<string, string> => of.stored()
-  override fun store(origin : string, items : view Map<string, string>) { of.store(items) }
-  override fun received(kind : string, data : any?) { of.received(kind, data) }
-  override fun asked(kind : string, data : any?) : any? => of.asked(kind, data)
-  override fun said(message : PageMessage) { of.said(message) }
+  override fun navigate(url : string, replace : bool) { onWindow { of.program.navigate(of.shown(url)) } }
+  override fun moved(url : string) { onWindow { of.moved(url.contains("#") ? UrlEncoding.decode(url.substringAfter("#")) : "") } }
+  override fun history(delta : int) { onWindow { of.program.history(delta) } }
+  override fun alert(message : string) { onWindow { of.program.alert(message) } }
+  override fun confirm(message : string) : bool => onWindow { of.program.confirm(message) }
+  override fun prompt(message : string, value : string) : string? => onWindow { of.program.prompt(message, value) }
+  override fun print() { onWindow { of.program.print() } }
+  override fun open(url : string, target : string) { onWindow { of.program.open(of.shown(url), target) } }
+  override fun close() { onWindow { of.program.close() } }
+  override fun matches(media : string) : bool => onWindow { of.holds(media) }
+  override fun stored(origin : string) : Map<string, string> => onWindow { of.stored() }
+  override fun store(origin : string, items : view Map<string, string>) { onWindow { of.store(items) } }
+  override fun received(kind : string, data : any?) { onWindow { of.received(kind, data) } }
+  override fun asked(kind : string, data : any?) : any? => onWindow { of.asked(kind, data) }
+  override fun said(message : PageMessage) { onWindow { of.said(message) } }
 }
