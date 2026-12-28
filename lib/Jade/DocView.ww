@@ -45,10 +45,10 @@ class DocView : Content, Container, FocusTarget, FocusAware, FocusHolder, TabAwa
       field = value
       layout.page.owner = value
     }
-  private val list : List<DocItem> = []
+  private var list : List<DocItem> = []
   val items : view List<DocItem>
     get() => list
-  private val layout : DocLayout
+  private var layout : DocLayout
   private var sheet : StyleSheet
 
   // `css` as text or read already, in its dark form where `dark`.
@@ -139,12 +139,14 @@ class DocView : Content, Container, FocusTarget, FocusAware, FocusHolder, TabAwa
   // ---- The page ----
 
   // The program's page that the blocks stand in, each in the place of its `element`; null for the view's own.
-  var page : DocPage? = null
+  var page : DocPage?
+    get() => itsPage
     set(value) {
-      field = value
+      itsPage = value
       layout.use(value, sheet, owner)
       changedLayout()
     }
+  private var itsPage : DocPage? = null
   // Another style sheet for the view's own page.
   fun restyle(css : string | StyleSheet, dark : bool = false) {
     sheet = css is string ? Css.parse(css as string, dark) : css as StyleSheet
@@ -204,7 +206,40 @@ class DocView : Content, Container, FocusTarget, FocusAware, FocusHolder, TabAwa
     blockSelected = false
     wire()
   }
-  private fun wire() {
+  // What `other` shows, in place of all this one does: its items on its page, laid out as they are there. So a long page can
+  // be made and laid out in turns (`InTurns`) on a view that is in no window, and is there at once when that is done; this
+  // view stays the one the program and the window know, as far scrolled as it was. The steps to undo go. Nothing is to be
+  // done with `other` after that.
+  fun take(other : DocView) {
+    if (other === this) { return }
+    clearSpan()
+    finishing?.cancel()
+    other.finishing?.cancel()
+    other.heir = this
+    list = other.list
+    layout = other.layout
+    sheet = other.sheet
+    itsPage = other.itsPage
+    other.list = []
+    other.layout = DocLayout(other.list, sheet)
+    undos.clear()
+    redos.clear()
+    active = active.coerceIn(0, Math.max(0, list.size - 1))
+    blockSelected = false
+    // Where the window's top was is of the items there were.
+    top = null
+    lastTop = null
+    lastRow = null
+    laidW = other.laidW
+    layout.page.owner = owner
+    layout.window(viewH)
+    layout.scrolledTo(scrolled)
+    wire(false)
+  }
+  // Who has its items since, and is told of them.
+  private var heir : DocView? = null
+  private fun whose() : DocView => heir == null ? this : heir!!.whose()
+  private fun wire(isOther : bool = true) {
     spanNow = null                          // its numbers were the old items'
     hoverItem = null
     for (it in list) {
@@ -215,15 +250,15 @@ class DocView : Content, Container, FocusTarget, FocusAware, FocusHolder, TabAwa
         p!!.whenChanged = { proseChanged(it) }
         p!!.locked = readOnly
         it.steps = p!!.stepsMade
-        if (inlineObjects != null) { p!!.inlineObjects = inlineObjects }
-        if (p!!.onObjectActivate == null) { p!!.onObjectActivate = { offset, tag -> onObjectActivate?.invoke(p!!, offset, tag) } }
-        if (p!!.onLinkActivate == null) { p!!.onLinkActivate = { href -> onLinkActivate?.invoke(href) } }
+        if (inlineObjects != null and (isOther or !(p!!.inlineObjects === inlineObjects))) { p!!.inlineObjects = inlineObjects }
+        if (p!!.onObjectActivate == null) { p!!.onObjectActivate = { offset, tag -> whose().onObjectActivate?.invoke(p!!, offset, tag) } }
+        if (p!!.onLinkActivate == null) { p!!.onLinkActivate = { href -> whose().onLinkActivate?.invoke(href) } }
       } else {
         val c = it.component.content
         if (c is EdgeEscape) { c.onEscape = { up -> blockLeft(it, up) } }
       }
     }
-    layout.itemsChanged()
+    if (isOther) { layout.itemsChanged() }
     owner?.attachChildren()
     changedLayout()
     followFocus()

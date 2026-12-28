@@ -15,20 +15,29 @@ object InTurns {
   // in the task of `start`, which is the only one it is called in, all of it does.
   private val rest = (pause as any?) as (() -> unit)
 
-  // The tasks that work in turns; and until when the one at work has its turn.
-  private val working : List<any?> = []
+  // The tasks that work in turns, each with what is told of its turns; and until when the one at work has its turn.
+  private val working : List<Pair<any?, ((bool) -> unit)?>> = []
   private var until = 0.0
 
   // Begins `work` and gives a Job of what it gives. Its first turn is at once. `job.cancel(interrupt = true)` ends it at its
   // next turn, by a CancellationException there.
-  fun <T> start(work : () -> T) : Job<T> => task {
+  //
+  // `turns` is told true as each turn begins and false as it ends, the first and the last too, however the work ends. By it
+  // a program has one thing for the work and another for everybody else, who then never meets what is half done:
+  //
+  //   InTurns.start(turns = { now = it ? next : shown }) { fill() }.then { shown = next; now = next }
+  fun <T> start(turns : ((bool) -> unit)? = null, work : () -> T) : Job<T> => task {
     val me = __task.current()
-    working.add(me)
+    working.add(Pair(me, turns))
     Html.meanwhile = { breathe() }
     until = clock() + turn
-    try { work() } finally {
-      working.removeAll { it === me }
+    try {
+      turns?.invoke(true)
+      work()
+    } finally {
+      working.removeAll { it.first === me }
       if (working.isEmpty()) { Html.meanwhile = null }
+      turns?.invoke(false)
     }
   }
 
@@ -37,13 +46,15 @@ object InTurns {
   fun breathe() {
     if (working.isEmpty() or clock() < until) { return }
     val me = __task.current()
-    if (me == null or !working.any { it === me }) { return }
+    val its = me == null ? null : working.firstOrNull { it.first === me }
+    if (its == null) { return }
     val scale = Jade.layoutScale                             // a window's, which may be another where its turn comes
+    its!!.second?.invoke(false)
     try { rest() } catch (e : CancellationException) { throw e } catch (e : IllegalStateException) {
       // Within something built in, a sort: soon after that.
       until = clock() + 0.0005
       return
-    }
+    } finally { its!!.second?.invoke(true) }
     Jade.layoutScale = scale
     until = clock() + turn
   }

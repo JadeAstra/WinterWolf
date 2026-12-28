@@ -56,6 +56,14 @@ half done may be met by the rest of the program, so the work should be on what n
 no window, laid out by `layout(width, height)` for the place it is to have, which is then shown at once. An error it does
 not catch is the job's; `opening.cancel(interrupt = true)` ends it where it is.
 
+Work on something that is in a window already is told of its turns, `true` as each begins and `false` as it ends, so that the
+rest of the program has the old thing until the new one is whole. `DocView.take` then shows, in place of what a view has, what
+was made and laid out on another:
+
+```ww
+InTurns.start(turns = { now = it ? next : shown }) { fill(next) }.then { view.take(next.view) }
+```
+
 `examples\widgets.ww` is a window of labels and buttons. `examples\window.ww` draws
 on a bare window and echoes the events it receives, and `examples\bounce.ww` animates
 fifty thousand balls on one.
@@ -971,7 +979,9 @@ of about 10 ms once the edge has rested for 0.15 s, and where the page is scroll
 is shown. Until then `bounds` of what is out of sight are those of the width before. A picture or a record of the page
 (`Component.record`, `paintInto`, a PDF) is always of all of it. Only what is in the window is drawn, and only what a change
 touches laid out again: in a document of 100,000 pixels, 85,000 words and 30 blocks, a letter typed is shown in 16 ms. That
-document takes up to two seconds to lay out the first time, which can be done in turns before it is shown (`InTurns`, above).
+document takes up to two seconds to lay out the first time, which can be done in turns before it is shown (`InTurns`, above):
+on a second `DocView`, whose items, page and layout `view.take(second)` then puts in place of the view's own. It is as far
+scrolled as it was; its steps to undo go, and `second` is done with.
 
 ### Windows laid out by a file
 

@@ -602,3 +602,69 @@ if (true) {
   t.isFramed = false
   println(lines())                                             // expect: 1 0
 }
+if (true) {
+  // A view that takes what another shows: at once, laid out as it was there, and as far scrolled as before.
+  class Counted : Content, HeightForWidth {
+    override var owner : Component? = null
+    var asked = 0
+    override fun sizes() : Sizes => Sizes(Size(10, 10), Size(100, 3000), Size(1000, 5000))
+    override fun heightForWidth(width : int) : int {
+      asked += 1
+      return 3000
+    }
+    override fun paint(canvas : Canvas) { }
+  }
+  val d = DocView([prose("<p>one</p>"), stub("two", 2500)])
+  val told : List<string> = []
+  d.onActivate = { told.add("active $it") }
+  d.onLinkActivate = { told.add("link $it") }
+  d.onObjectActivate = { p, offset, tag -> told.add("object $offset") }
+  val s = Scroll(Component(d))
+  val c = Component(s)
+  c.record(400, 300)
+  s.scrollTo(700)
+  c.record(400, 300)
+  type(s.child, "u")
+  val counted = Counted()
+  val body = Html.parse("<body><h1>of the page</h1><main></main></body>")
+  val other = DocView()
+  other.onLinkActivate = { told.add("the other's link") }
+  val items = [prose("<p>three <a href='#x'>four</a></p>"), DocItem(Component(counted), "<div>n</div>")]
+  for (i in items) {
+    val el = HtmlElement("div")
+    (body.children[1] as HtmlElement).children.add(el)
+    i.element = el
+  }
+  other.setItems(items)
+  other.page = DocPage(body, Css.parse("h1 { font-size: 20px }"))
+  val width = d.owner!!.bounds.width
+  Component(other).layout(width, 3000)
+  val height = other.heightForWidth(width)
+  counted.asked = 0
+  d.take(other)
+  println(texts(d), other.items.size, d.page === other.page, d.heightForWidth(width) == height)    // expect: three four [<div>n</div>] 0 true true
+  c.record(400, 300)
+  println(s.scrollY, d.scrollTop, counted.asked < 6, d.items[1].component.parent === s.child)      // expect: 700 700 true true
+  // It is the one that is told, and typed in; and what it had to undo is no more.
+  s.scrollTo(0)
+  val drawn = c.record(400, 300).filter { it is DrawOp.Text }.map { (it as DrawOp.Text).text }.join(" ")
+  println(drawn.contains("of the page"), drawn.contains("four"), drawn.contains("one"))              // expect: true true false
+  d.items[0].prose!!.onLinkActivate!!("#x")
+  d.items[0].prose!!.onObjectActivate!!(3, "<img>")
+  println(told.filter { !it.startsWith("active") })                            // expect: ["link #x", "object 3"]
+  d.setFocused(true)
+  d.enterBlock(0)
+  d.items[0].prose!!.caretTo(0)
+  type(s.child, "Zz")
+  println(texts(d))                                            // expect: Zzthree four [<div>n</div>]
+  d.undo()
+  d.undo()
+  println(texts(d))                                            // expect: three four [<div>n</div>]
+  // Another width, and other items, as ever.
+  c.record(250, 300)
+  d.setItems([prose("<p>last</p>")])
+  d.page = null
+  c.record(250, 300)
+  d.take(d)
+  println(texts(d))                                            // expect: last
+}
