@@ -1,0 +1,50 @@
+// Long work for a window, done a little at a time, so that the window can be used meanwhile: a page of a thousand
+// paragraphs that is read, made and laid out before it is shown.
+//
+//   InTurns.start { makeThePage() }.then { tabs.replace(0, it) }
+//
+// It is done on the window's own thread, as all that has to do with a window is, in turns of a few milliseconds. Between
+// two of them come the window's events and its drawing, and whatever else the program does. Where a turn may end the work
+// says so (`breathe`); Jade's laying out does, at each box. So what a turn leaves half done may be met by the program
+// meanwhile, and the work should be on what nothing else has yet: a view that is in no window.
+object InTurns {
+  // How long a turn is, and how long the window has before the next, if it has nothing to do.
+  private const turn = 0.008
+  private val pause : suspend () -> unit = { delay(1.milliseconds) }
+  // The same as a function that is not marked as one that waits: laying out is called from where nothing may wait, but
+  // in the task of `start`, which is the only one it is called in, all of it does.
+  private val rest = (pause as any?) as (() -> unit)
+
+  // The tasks that work in turns; and until when the one at work has its turn.
+  private val working : List<any?> = []
+  private var until = 0.0
+
+  // Begins `work` and gives a Job of what it gives. Its first turn is at once. `job.cancel(interrupt = true)` ends it at its
+  // next turn, by a CancellationException there.
+  fun <T> start(work : () -> T) : Job<T> => task {
+    val me = __task.current()
+    working.add(me)
+    Html.meanwhile = { breathe() }
+    until = clock() + turn
+    try { work() } finally {
+      working.removeAll { it === me }
+      if (working.isEmpty()) { Html.meanwhile = null }
+    }
+  }
+
+  // Where work that takes long may be set aside until its next turn: at each of the many things it does. It costs next to
+  // nothing, and does nothing at all where the work is not done in turns.
+  fun breathe() {
+    if (working.isEmpty() or clock() < until) { return }
+    val me = __task.current()
+    if (me == null or !working.any { it === me }) { return }
+    val scale = Jade.layoutScale                             // a window's, which may be another where its turn comes
+    try { rest() } catch (e : CancellationException) { throw e } catch (e : IllegalStateException) {
+      // Within something built in, a sort: soon after that.
+      until = clock() + 0.0005
+      return
+    }
+    Jade.layoutScale = scale
+    until = clock() + turn
+  }
+}

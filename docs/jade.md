@@ -40,6 +40,22 @@ closed: the window's events come through the same event loop as `EventLoop`'s ta
 timers (see "Doing several things at once"). Windows and drawing belong to the main thread;
 a thread or a worker hands its result over with `EventLoop.post`.
 
+**Long work for a window** that has to be done on the main thread, as making and laying out a page of a thousand
+paragraphs has, is done in turns, so that the window can be used meanwhile:
+
+```ww
+val opening = InTurns.start { makeThePage() }        // a Job of what it gives
+opening.then { tabs.replace(0, it) }
+```
+
+A turn is 8 ms. Between two of them come the window's events and its drawing, and all else the program does. A turn ends
+where the work says it may, `InTurns.breathe()`, however many calls deep, in functions that are not marked `suspend` too;
+Jade's laying out and its HTML parser say so at each element, and a program's own long loops should. Elsewhere `breathe()`
+does nothing, and costs next to nothing. In a function given to a sort the turn goes on until after it. What a turn leaves
+half done may be met by the rest of the program, so the work should be on what nothing else has yet: a component that is in
+no window, laid out by `layout(width, height)` for the place it is to have, which is then shown at once. An error it does
+not catch is the job's; `opening.cancel(interrupt = true)` ends it where it is.
+
 `examples\widgets.ww` is a window of labels and buttons. `examples\window.ww` draws
 on a bare window and echoes the events it receives, and `examples\bounce.ww` animates
 fifty thousand balls on one.
@@ -367,7 +383,8 @@ JadeUI changes these, and each old name is a compile error saying what to write:
 ## The widgets
 
 Each is made by a function that gives a `Component`, to put in a cell; what happens goes to the
-function given last.
+function given last. A `Label` takes as much room as its text; with `isCut` it may be given less, and the text is then cut
+short with "…": for a line that says something of any length, which would else make all above it wider than the window.
 
 ```ww
 import Jade.*
@@ -955,7 +972,7 @@ of about 10 ms once the edge has rested for 0.15 s, and where the page is scroll
 is shown. Until then `bounds` of what is out of sight are those of the width before. A picture or a record of the page
 (`Component.record`, `paintInto`, a PDF) is always of all of it. Only what is in the window is drawn, and only what a change
 touches laid out again: in a document of 100,000 pixels, 85,000 words and 30 blocks, a letter typed is shown in 16 ms. That
-document takes up to two seconds to lay out the first time.
+document takes up to two seconds to lay out the first time, which can be done in turns before it is shown (`InTurns`, above).
 
 ### Windows laid out by a file
 

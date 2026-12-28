@@ -1,0 +1,188 @@
+// Long work for a window done in turns (InTurns): what it gives, what goes on between its turns, how it ends; and a page
+// laid out in turns, which is as one laid out at once.
+import Jade.*
+
+//
+// The work here goes on until something was done meanwhile, not for some time: how long a turn takes is no matter.
+
+// Under the GC stress setting, where all of it takes a thousand times as long, a page need not be long to take many turns.
+val stressed = Program.environment["WW_GC_STRESS"] != null
+val long = stressed ? 4 : 40
+
+var ticks = 0
+fun busy(seconds : float) {
+  val till = clock() + seconds
+  while (clock() < till) { InTurns.breathe() }
+}
+fun goOnUntil(what : string, met : () -> bool) {
+  val till = clock() + 60
+  while (!met()) {
+    InTurns.breathe()
+    if (clock() > till) { throw IllegalStateException("never: $what") }
+  }
+}
+// Many steps deep, by way of a constructor, a function given to a list and one given to a sort.
+class Deep {
+  val made : int
+  fun init(n : int) { made = deep(n) }
+}
+var most = 0
+fun deep(n : int) : int {
+  most = Math.max(most, n)
+  if (n == 0) { return 0 }
+  // Set aside here, at 240 (in a constructor's way), 200 and 160 (in a list's) and so on.
+  if (n % 40 == 0) {
+    val now = ticks
+    goOnUntil("a tick at $n") { ticks > now }
+  }
+  // In a sort's function nothing can be set aside: the turn goes on past its end.
+  return 1 + (n % 3 == 0 ? Deep(n - 1).made : n % 3 == 1 ? [n - 1].map { deep(it) }[0] : [n - 1].sortedBy {
+    if (n == 200) { busy(0.02) }
+    it
+  }.map { deep(it) }[0])
+}
+fun page(n : int) : DocView {
+  val body = Html.parse("<body><nav><p>All of it</p></nav><main></main></body>")
+  val main = body.children[1] as HtmlElement
+  val items : List<DocItem> = []
+  for (i in 0 ..< n) {
+    val el = HtmlElement("div", {"class": "c${i % 3}"})
+    main.children.add(el)
+    val it = i % 4 == 3 ? DocItem(Component(HtmlView("<ul><li>first of $i</li><li>second <b>of</b> them</li></ul>", "li { margin: 3px }")), "") : DocItem(ProseView("<h2>Part $i</h2><p>" + "some words of a page ".repeat(i % 7 + 1) + "</p>"))
+    it.element = el
+    items.add(it)
+  }
+  // One that is not in the page at all.
+  val lost = DocItem(ProseView("<p>nowhere</p>"))
+  lost.element = HtmlElement("div")
+  items.add(lost)
+  val view = DocView()
+  view.setItems(items)
+  view.page = DocPage(body, Css.parse("body { display: grid; grid-template-columns: 90px 1fr; counter-reset: n } h2 { counter-increment: n } h2::before { content: counter(n) \". \" } .c1 { padding: 4px }"))
+  return view
+}
+fun drawn(v : DocView) : string => Component(Scroll(Component(v))).record(500, 4000).map { "$it" }.join("\n")
+
+task {
+  // The program goes on between the turns.
+  val tick = EventLoop.every(1.milliseconds) { ticks += 1 }
+  val a = InTurns.start { deep(300) }
+  println("begun at once, not done", a.isDone, most == 300)                    // expect: begun at once, not done false true
+  println(a.get(), ticks >= 7)                                                // expect: 300 true
+
+  // Outside of it nothing is set aside, though some work waits for its turn.
+  var go = false
+  val b = InTurns.start {
+    goOnUntil("go") { go }
+    "b"
+  }
+  val before = ticks
+  busy(0.03)
+  println(ticks == before, b.isDone)                                          // expect: true false
+  // Nor in a task that is not one of these.
+  var other = 0
+  task {
+    busy(0.03)
+    other = ticks
+  }
+  println(other == before)                                                    // expect: true
+  // Two at once, each in its turns.
+  var turnsOfC = 0
+  val c = InTurns.start {
+    goOnUntil("b") {
+      turnsOfC += 1
+      b.isDone
+    }
+    "c"
+  }
+  println(b.isDone, c.isDone)                                                 // expect: false false
+  go = true
+  println(b.get() + c.get(), turnsOfC > 0)                                    // expect: bc true
+
+  // What it throws is the job's; ended from outside, it ends where it was, and what it holds is let go.
+  val d = InTurns.start<int> {
+    val now = ticks
+    goOnUntil("a tick") { ticks > now }
+    throw IllegalStateException("no more")
+  }
+  try { d.get() } catch (e : ExecutionException) { println(e.cause!!.message) }    // expect: no more
+  var left = false
+  var past = false
+  var done = 0
+  val e = InTurns.start {
+    try {
+      goOnUntil("never") {
+        done += 1
+        false
+      }
+      past = true
+    } finally { left = true }
+  }
+  println(e.isDone, left)                                                     // expect: false false
+  e.cancel(interrupt = true)
+  while (!left) { delay(1.milliseconds) }
+  val doneThen = done
+  delay(30.milliseconds)
+  println(e.isCancelled, left, past, done == doneThen)                        // expect: true true false true
+
+  // A turn has room for many things, those after the first too: it is not set aside at each.
+  val asides = InTurns.start {
+    val at = ticks
+    goOnUntil("a tick") { ticks > at }
+    val from = ticks
+    for (i in 0 ..< 2000) { InTurns.breathe() }
+    ticks - from
+  }
+  println(asides.get() < 400)                                                 // expect: true
+
+  // The scale it measures by is the one it began with, whatever window was drawn meanwhile.
+  Jade.layoutScale = 2
+  val now = ticks
+  val f = InTurns.start {
+    goOnUntil("a tick") { ticks > now }
+    Jade.layoutScale
+  }
+  Jade.layoutScale = 1
+  println(f.get())                                                            // expect: 2
+  Jade.layoutScale = 1
+
+  // A page.
+  val whole = drawn(page(long))
+  val g = InTurns.start { drawn(page(long)) }
+  // What the program itself lays out meanwhile is whole there and then; and a change is there as soon as it is asked for.
+  val mine = page(long)
+  println(g.isDone, drawn(mine) == whole)                                     // expect: false true
+  val prose = mine.items[0].component.content as ProseView
+  prose.caretTo(0)
+  prose.onEvent(Event.KeyType("Zz"))
+  println(drawn(mine).contains("Zz"), g.isDone)                             // expect: true false
+  println(g.get() == whole, whole.size > long * 120)                                // expect: true true
+  println(whole.contains("nowhere"))                                          // expect: false
+  // Reading a long page is done so too.
+  val text = "<p>a <b>line</b></p>".repeat(stressed ? 100 : 20000)
+  val read = InTurns.start { Html.parse(text).children.size }
+  println(read.isDone, read.get() == text.size / 20)                          // expect: false true
+  // One that is no longer wanted is given up in the middle, and what is laid out after it is as ever.
+  var laid = false
+  val h = InTurns.start {
+    drawn(page(long))
+    laid = true
+  }
+  h.cancel(interrupt = true)
+  try { h.get() } catch (x : CancellationException) { println("given up", laid) }    // expect: given up false
+  println(drawn(page(long)) == whole)                                           // expect: true
+  tick.cancel()
+
+  // A label that may be cut: it asks for little, and says as much as there is room for.
+  val l = Label("a line that goes on and on")
+  val all = Component(l).minSize().width
+  l.isCut = true
+  val box = Component(l)
+  println(box.minSize().width, all == box.prefSize().width, all > 100)         // expect: 40 true true
+  fun said(w : int) : string => box.record(w, 20).filter { it is DrawOp.Text }.map { (it as DrawOp.Text).text }.join("|")
+  println(said(all) == l.text, said(90).endsWith("…"), said(90).size < l.text.size, l.text.startsWith(said(90).dropLast(1)))    // expect: true true true true
+  println(Component(Label(said(90))).prefSize().width <= 90)                    // expect: true
+  l.text = "ab"
+  println(box.minSize().width == box.prefSize().width)                          // expect: true
+  exit(0)
+}
