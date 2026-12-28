@@ -451,6 +451,111 @@ class Maker(val dice : Dice, val calls : bool = false, val methods : bool = fals
   }
 }
 
+// ---- A program of values of no known type (0.10.00054) ----
+//
+// As Snippy's translations are: variables of type any? that hold an int, a float, a string or null, each asked what it is before it is added to or
+// compared, a function for the rest; loops counted beside the variable they give; what is held in a list; a value kept from before a change. Four
+// wrong answers of native code showed in such code alone, the seeds of three of them in tests/native_ssa_fuzz_loose.ww.
+class LooseMaker(val dice : Dice) {
+  var made = 0
+  val names : List<string> = ["a", "b", "c", "d"]
+  var kept : List<string> = []
+  private fun fresh(of : string) : string { made += 1; return "$of$made" }
+  private fun name() : string => kept.size > 0 and dice.chance(25) ? dice.pick(kept) : dice.pick(names)
+  private fun number() : string => dice.pick(["0", "1", "2", "3", "7", "-1", "1.0", "0.5", "2.5"])
+  private fun leaf() : string => dice.chance(30) ? number() : dice.chance(6) ? dice.pick(["null", "\"x\"", "\"yz\""]) : name()
+
+  // Two names, or a name and a number, added, taken away or multiplied.
+  private fun sum(depth : int) : string {
+    val op = dice.pick(["+", "+", "-", "*"])
+    val slow = {"+": "add", "-": "sub", "*": "mul"}[op]!!
+    if (dice.chance(55)) {
+      val x = name()
+      val k = dice.pick(["1", "2", "3"])
+      return "($x is int and $x < 100000 and $x > -100000 ? $x $op $k : $x is float ? $x $op $k.0 : $slow($x, $k))"
+    }
+    if (depth > 0 and dice.chance(50)) {
+      val x = fresh("t")
+      val y = fresh("u")
+      return "run { val $x : any? = ${any(depth - 1)}; val $y : any? = ${any(depth - 1)}; $x is int and $y is int and $x < 10000 and $x > -10000 and $y < 10000 and $y > -10000 ? $x $op $y : " +
+             "$x is float and $y is float ? $x $op $y : $slow($x, $y) }"
+    }
+    return "$slow(${leaf()}, ${leaf()})"
+  }
+  fun any(depth : int) : string {
+    if (depth <= 0 or dice.chance(25)) { return leaf() }
+    if (dice.chance(12)) { return "(${bool(depth - 1)} ? ${any(depth - 1)} : ${any(depth - 1)})" }
+    if (dice.chance(14)) { return "at(l, ${any(depth - 1)})" }
+    if (dice.chance(8)) { return "(${name()} ?: ${number()})" }
+    return sum(depth)
+  }
+  fun bool(depth : int) : string {
+    val x = name()
+    if (dice.chance(40)) {
+      val k = dice.pick(["0", "1", "2", "5"])
+      val op = dice.pick(["<", ">", "<=", ">="])
+      return "($x is int ? $x $op $k : $x is float ? $x $op $k.0 : less($k, $x))"
+    }
+    if (dice.chance(20)) { return "($x == null)" }
+    if (dice.chance(25) and depth > 0) { return "(${bool(depth - 1)} ${dice.pick(["and", "or"])} ${bool(depth - 1)})" }
+    if (dice.chance(30)) { return "(n % ${dice.pick(["2", "3", "5"])} == 0)" }
+    val p = fresh("p")
+    val q = fresh("q")
+    return "run { val $p : any? = ${any(depth - 1)}; val $q : any? = ${any(depth - 1)}; $p is int and $q is int ? $p == $q : $p is float and $q is float ? $p < $q : same($p, $q) }"
+  }
+  private fun set(indent : string, depth : int) : string => "$indent${dice.pick(names)} = ${any(depth)}\n"
+  private fun loop(indent : string, room : int) : string {
+    val c = fresh("i")
+    val e = fresh("e")
+    val s = fresh("s")
+    val now = fresh("n")
+    var out = "${indent}var $c = ${dice.pick(["0", "1", "n % 3"])}\n${indent}val $e = ${dice.pick(["3", "4", "2 + n % 4"])}\n${indent}val $s = ${dice.pick(["1", "1", "1 + n % 2"])}\n"
+    out += "${indent}while ($c < $e) {\n$indent  val $now : any? = $c\n$indent  $c += $s\n"
+    if (dice.chance(85)) { out += "$indent  ${dice.pick(names)} = $now\n" }
+    val before = kept
+    kept = kept + [now]
+    out += block(indent + "  ", room - 1, 2)
+    kept = before
+    return out + "$indent}\n"
+  }
+  fun statement(indent : string, room : int) : string {
+    if (room > 0 and dice.chance(24)) { return loop(indent, room) }
+    if (room > 0 and dice.chance(24)) {
+      val first = "${indent}if (${bool(2)}) {\n${block(indent + "  ", room - 1, 1)}$indent}"
+      return dice.chance(50) ? "$first else {\n${block(indent + "  ", room - 1, 1)}$indent}\n" : "$first\n"
+    }
+    if (dice.chance(18)) { return "${indent}h = note(h, ${any(1)})\n" }
+    if (dice.chance(14)) { return "${indent}l.add(${any(1)})\n" }
+    if (dice.chance(8)) { return "${indent}put(l, ${any(1)}, ${any(1)})\n" }
+    return set(indent, 2)
+  }
+  fun block(indent : string, room : int, least : int) : string {
+    var out = ""
+    for (k in 0..<least + dice.below(3)) { out += statement(indent, room) }
+    return out
+  }
+  fun program() : string {
+    var out = "fun add(a : any?, b : any?) : any? { if (a is int and b is int) { return (a + b) % 1000 }; if (a is string or b is string) { return ((a ?: \"-\").toString() + (b ?: \"-\").toString()).take(5) }; " +
+              "if (a == null or b == null) { return a ?: b }; return of(a) + of(b) }\n" +
+              "fun sub(a : any?, b : any?) : any? { if (a is int and b is int) { return (a - b) % 1000 }; if (a is string or b is string) { return b }; if (a == null or b == null) { return null }; return of(a) - of(b) }\n" +
+              "fun mul(a : any?, b : any?) : any? { if (a is int and b is int) { return (a % 1000) * (b % 1000) % 1000 }; if (a is string or b is string) { return a }; if (a == null or b == null) { return 1 }; val f = of(a) * of(b); return f > 1000.0 or f < -1000.0 ? 1.5 : f }\n" +
+              "fun of(a : any?) : float => a is int ? a.toFloat() : a is float ? a : 0.0\n" +
+              "fun less(a : any?, b : any?) : bool => (a is string or b is string) ? (a ?: \"\").toString() < (b ?: \"\").toString() : of(a) < of(b)\n" +
+              "fun same(a : any?, b : any?) : bool => a == b\n" +
+              "fun at(l : List<any?>, k : any?) : any? { if (l.size == 0) { return null }; val i = k is int ? k : 0; return l[(i % l.size + l.size) % l.size] }\n" +
+              "fun put(l : List<any?>, k : any?, v : any?) { if (l.size > 0) { val i = k is int ? k : 1; l[(i % l.size + l.size) % l.size] = v } }\n" +
+              "fun note(h : int, v : any?) : int { val k = v is int ? v : v is float ? (v > 1.0e9 or v < -1.0e9 ? 3 : (v * 8.0).toInt()) : v is string ? v.size + 100 : v == null ? 77 : 5; return (h * 31 + k % 100003) % 1000003 }\n"
+    out += "fun work(n : int, x : any?, y : any?) : string {\n  var h = 7\n  var a : any? = x\n  var b : any? = y\n  var c : any? = ${number()}\n  var d : any? = ${dice.pick(["null", "0", "1.5", "n"])}\n  val l : List<any?> = [1, 2.5, x]\n"
+    out += block("  ", 3, 3)
+    out += loop("  ", 3)
+    out += "  for (v in [a, b, c, d]) { h = note(h, v) }\n  return \"\$h \${l.size} \${a ?: \"null\"} \${b ?: \"null\"} \${c ?: \"null\"} \${d ?: \"null\"}\"\n}\n"
+    out += "val given : List<any?> = [${number()}, ${number()}, ${dice.pick(["2", "2.0"])}, ${dice.pick(["null", "4", "0.25"])}, ${dice.pick(["\"s\"", "5", "1.0"])}]\n"
+    out += "var all = 7\nfor (n in 0..<${dice.pick(["120", "400", "1500"])}) {\n  val r = work(n, given[${dice.pick(["n % 5", "n % 3", "n < 60 ? 0 : n % 5"])}], given[${dice.pick(["n % 4", "1", "(n + 2) % 5"])}])\n" +
+           "  for (q in r) { all = (all * 31 + q.code) % 1000003 }\n  if (n % 40 == 0) { println(\"\$n \$r\") }\n}\nprintln(all)\n"
+    return out
+  }
+}
+
 // ---- Each program run six ways ----
 
 class Way(val name : string, val first : List<string>, val environment : view Map<string, string?>)
@@ -466,6 +571,11 @@ val ways = [
 // (With lanes: Float4's own methods in the VM, neither native code nor the VM's quick way for them.)
 val lanesAlone = [Way("the VM by the methods", ["--interpret"], {"WW_SSA": "0", "WW_LANES_VM": "1"})]
 
+// (Loose ones: native code made as soon as it is asked for as well, so that what it is made for is another round's.)
+val looseToo = [
+  Way("native code at once", [], {"WW_NATIVE_BACKGROUND": "0"}),
+  Way("native code early", [], {"WW_LOOP_ROUNDS": "1", "WW_NATIVE_BACKGROUND": "0"})]
+
 // What a fuzzing run found: how many programs it tried, and each one that differed (its seed, and
 // which ways), kept in `keep` where given.
 class Fuzzed(val tried : int, val differed : view List<string>)
@@ -473,18 +583,19 @@ class Fuzzed(val tried : int, val differed : view List<string>)
 // `ww` the six ways in a folder of its own. `show`: each program and what each way gave, printed.
 fun fuzz(ww : string, firstSeed : int, count : int, minutes : int = 0, keep : FilePath? = null, show : bool = false,
          environment : view Map<string, string?> = {:}, calls : bool = false, methods : bool = false, objects : bool = false, values : bool = false,
-         answers : bool = false, lanes : bool = false) : Fuzzed {
+         answers : bool = false, lanes : bool = false, loose : bool = false) : Fuzzed {
+  val each = lanes ? ways + lanesAlone : loose ? ways + looseToo : ways
   val place = FilePath.createTempDirectory("fuzz")
   val started = Instant.now()
   var tried = 0
   val differed : List<string> = []
   var seed = firstSeed
   while ((minutes > 0 and Instant.now() - started < (minutes * 60).seconds) or (minutes == 0 and tried < count)) {
-    val text = Maker(Dice(seed), calls, methods, objects, values, answers, lanes).program()
+    val text = loose ? LooseMaker(Dice(seed)).program() : Maker(Dice(seed), calls, methods, objects, values, answers, lanes).program()
     val file = FilePath(place, "case.ww")
     file.writeText(text)
     var outputs : List<string> = []
-    for (w in lanes ? ways + lanesAlone : ways) {
+    for (w in each) {
       val asked : Map<string, string?> = {:}
       for ((k, v) in environment) { asked[k] = v }
       for ((k, v) in w.environment) { asked[k] = v }
@@ -499,16 +610,16 @@ fun fuzz(ww : string, firstSeed : int, count : int, minutes : int = 0, keep : Fi
     }
     if (show) {
       println(text)
-      for (k in 0..<outputs.size) { println("== ${(ways + lanesAlone)[k].name}: ${outputs[k]}") }
+      for (k in 0..<outputs.size) { println("== ${each[k].name}: ${outputs[k]}") }
     }
     if (outputs.any { it != outputs[0] }) {
-      val which = (1..<outputs.size).filter { outputs[it] != outputs[0] }.map { (ways + lanesAlone)[it].name }.join(", ")
+      val which = (1..<outputs.size).filter { outputs[it] != outputs[0] }.map { each[it].name }.join(", ")
       differed.add("seed $seed: $which")
       println("seed $seed differs: $which")  // (as found: a long run says each at once)
       if (keep != null) {
         if (!keep!!.exists()) { keep!!.mkdir() }
         FilePath(keep!!, "fuzz-$seed.ww").writeText(text)
-        for (k in 0..<outputs.size) { FilePath(keep!!, "fuzz-$seed.${k}.txt").writeText("${(ways + lanesAlone)[k].name}:\n${outputs[k]}") }
+        for (k in 0..<outputs.size) { FilePath(keep!!, "fuzz-$seed.${k}.txt").writeText("${each[k].name}:\n${outputs[k]}") }
       }
     }
     tried += 1

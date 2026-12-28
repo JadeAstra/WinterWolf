@@ -920,7 +920,7 @@ struct FunctionProto {
     // Whether slot `slot` may be read again from run code offset `at` (an instruction's start);
     // true where that is not known. A run code instruction no stack code instruction starts at is
     // the rest of the one before it that does (a value the stack held put in its slot, then the
-    // instruction itself, 2026-11-19): what may be read there, it may.
+    // instruction itself, 2026-11-19), with an entry of its own (0.10.00054, slotsLive).
     bool slotLiveAt(uint32_t at, int slot) const {
         if (runLiveWords == 0 || runLive.size() != runLiveAt.size() * runLiveWords || slot < 0 || slot >= 64 * runLiveWords) return true;
         auto it = std::upper_bound(runLiveAt.begin(), runLiveAt.end(), at);

@@ -1707,6 +1707,46 @@ static void slotsLive(FunctionProto& f, const std::vector<int>& depths, const St
         for (size_t w = 0; w < words; w++)
             f.runLive[k * words + w] |= origin < n && !in[origin].empty() ? in[origin][w] : ~uint64_t{0};
     }
+    // Where a stack code instruction is several of the run code's, an entry of its own for those after the first (0.10.00054): there the VM may
+    // read what the instruction reads, what is read after it, some of which it may have written already, and what the run code put in slots over
+    // the stack, which the stack code knows nothing of. Taken as at the instruction's start before, a way out of native code to the second of
+    // them wrote null over what the first had given: a STORE_LOCAL's MOVE_S over its SET_TOP, `a = f(x)` then null; the constant a CONST put
+    // over the stack for an R_EQ_SS, `p == q` answered wrongly.
+    {
+        std::vector<uint32_t> starting, origins;
+        std::vector<uint64_t> read;
+        const size_t entries = f.runLiveAt.size();
+        for (size_t k = 0; k < entries;) {
+            const size_t first = k;
+            const uint32_t start = f.runLiveAt[k];
+            for (; k < entries && f.runLiveAt[k] == start; k++) {
+                starting.push_back(start);
+                origins.push_back(f.runOrigins[k]);
+                read.insert(read.end(), f.runLive.begin() + static_cast<std::ptrdiff_t>(k * words), f.runLive.begin() + static_cast<std::ptrdiff_t>((k + 1) * words));
+            }
+            const size_t end = k < entries ? f.runLiveAt[k] : f.run.size();
+            if (start + kThreaded >= f.run.size()) continue;
+            const char* name = nullptr;
+            const size_t second = start + kThreaded + runSize(f.run, start + kThreaded, name);
+            if (second >= end) continue;
+            std::vector<uint64_t> live(words, 0);
+            for (size_t j = first; j < k; j++) {
+                const uint32_t origin = f.runOrigins[j];
+                for (size_t w = 0; w < words; w++) live[w] |= f.runLive[j * words + w];
+                if (origin >= n || in[origin].empty()) continue;  // (every slot already)
+                for (uint32_t to : at[origin].next)
+                    if (!in[to].empty())
+                        for (size_t w = 0; w < words; w++) live[w] |= in[to][w];
+                for (int slot = depths[origin]; slot < slots; slot++) live[static_cast<size_t>(slot) / 64] |= uint64_t{1} << (slot % 64);
+            }
+            starting.push_back(static_cast<uint32_t>(second));
+            origins.push_back(f.runOrigins[k - 1]);
+            read.insert(read.end(), live.begin(), live.end());
+        }
+        f.runLiveAt = std::move(starting);
+        f.runOrigins = std::move(origins);
+        f.runLive = std::move(read);
+    }
     if (!debugging && !f.stepped) {  // (kept under the debugger, which finds a place's locals by it)
         f.runOrigins.clear();
         f.runOrigins.shrink_to_fit();

@@ -3681,7 +3681,7 @@ struct Region {
         int exitHere() { return exitTo(x.at, s); }
         int exitTo(uint32_t at, const State& st) {
             if (!lowering) return 0;
-            out.exits.push_back(ExitPoint{at, st, {}, {}, false, -1});  // what it writes back, worked out once the analysis is done
+            out.exits.push_back(ExitPoint{at, asWritten(st), {}, {}, false, -1});  // what it writes back, worked out once the analysis is done
             return static_cast<int>(out.exits.size()) - 1;
         }
         // A step that may leave for the VM, which then does the instruction (and the rest of the
@@ -3712,10 +3712,30 @@ struct Region {
             l.defs = defs;
             return l;
         }
+        // The slots written before a jump that may not be taken (go), and those that were copies of what they held, made copies in fact before
+        // (0.10.00054): so on every way the instruction goes on after it. Known on the jump's own way alone, the way past it copied them once
+        // more, of the number just written: `for i in range(1, n)`, which keeps the variable apart from its count, went on with the count
+        // (Snippy's `match = 1 if x[i - 1] == ...`, an index out of range). tests/native_count_kept.ww, native_copies_at_jumps.ww.
+        std::set<int> writtenBefore, copiedBefore;
+        void noteWritten(const State& had, const State& now) {
+            for (const auto& [slot, k] : now.kinds)
+                if (k.bits == kMem && slot < now.top && had.kind(slot).bits != kMem) (r.memorySlots.count(slot) != 0 && !ofAnother(had.kind(slot)) ? writtenBefore : copiedBefore).insert(slot);
+        }
+        static bool ofAnother(const K& k) { return k.src >= 0 && (k.bits & (kCopies | kWhole)) != 0; }
+        State asWritten(const State& st) const {
+            if (writtenBefore.empty() && copiedBefore.empty()) return st;
+            State t = st;
+            for (auto& [slot, k] : t.kinds) {
+                if (slot >= t.top || !ofAnother(k) || (!writtenBefore.count(k.src) && !copiedBefore.count(k.src))) continue;
+                if (copiedBefore.count(slot)) k = K{kMem};
+                else k.bits = static_cast<uint16_t>(k.bits | kInt | kFloat);  // two kinds: read by the VM
+            }
+            return t;
+        }
         void go(uint32_t target, const State& given, LOp& jumpingOp) {
             auto found = r.index.find(target);
             LOp* at = &jumpingOp;
-            State st = given;
+            State st = asWritten(given);
             // A jump that may not be taken, to where a number in a register and the slot as memory holds
             // it meet (a slot of memorySlots): the number written to its slot before the jump, as a fall
             // and a jump do (2026-12-03: keepFew's `if (kept.size == 1000)` jumping on past the VM's
@@ -3730,7 +3750,9 @@ struct Region {
                     const bool inOps = lowering && !out.ops.empty() && at >= out.ops.data() && at < out.ops.data() + out.ops.size();
                     const size_t where = inOps ? static_cast<size_t>(at - out.ops.data()) : 0;
                     const size_t before = out.ops.size();
-                    st = spilled(found->second, given);
+                    const State had = st;
+                    st = spilled(found->second, had);
+                    noteWritten(had, st);
                     if (inOps && out.ops.size() > before) {
                         std::rotate(out.ops.begin() + static_cast<std::ptrdiff_t>(where), out.ops.begin() + static_cast<std::ptrdiff_t>(before), out.ops.end());
                         at = &out.ops[where + (out.ops.size() - before)];
@@ -3834,7 +3856,7 @@ struct Region {
                 out.fallsThrough = false;
                 return;
             }
-            const State st = spilled(i + 1, given);
+            const State st = spilled(i + 1, asWritten(given));
             if (!r.outside.count(i + 1) && r.untaken(i, i + 1)) {
                 // On to an instruction the counted rounds never came to this way (part 9: the other side of a
                 // branch the only one taken): a miss, as a jump never taken is.
