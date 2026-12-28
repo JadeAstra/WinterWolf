@@ -1,0 +1,109 @@
+// What world_ground.ww and world_ground_2.ww ask of a world, and what of it was not as it was.
+import "../../examples/world/WorldMath.ww".*
+import "../../examples/world/Tables.ww".*
+import "../../examples/world/GroundBase.ww".*
+import "../../examples/world/Ground.ww".*
+import "../../examples/world/WaterMap.ww".*
+import "../../examples/world/Caves.ww".*
+import "../../examples/world/Things.ww".*
+import "../../examples/world/Colours.ww".*
+import "../../examples/world/Drawn.ww".*
+import "../../examples/world/Chunk.ww".*
+import "../../examples/world/ChunksAbout.ww".*
+import "../../examples/world/Mesher.ww".*
+import "../../examples/world/Batches.ww".*
+import "../../examples/world/Stones.ww".*
+import "../../examples/world/Weather.ww".*
+
+val wrong : List<string> = []
+fun same(what : string, got : string, right : string) { if (got != right) { wrong.add("$what: $got, not $right") } }
+
+// Where a collection comes at every safe point (GC stress) only the making of one world is tried: a single place
+// of its ground takes minutes then.
+val quick = Program.environment["WW_TEST_QUICK"] != null
+// (Where native code is left at every way out, WW_NATIVE_LEAVE, all of them take several minutes: two are tried then.)
+val few = Program.environment["WW_NATIVE_LEAVE"] != null
+val here = FilePath(Process.currentCommand().last()).parent ?: FilePath(".")
+val tables = tablesIn(here.resolve("../examples/resources/world").text)
+
+class Sum {
+  var all = 1469598103934665603
+  fun add(v : int) { all = (all ^ v) &* 1099511628211 }
+}
+fun total(l : view List<float32>) : float { return Math.round(l.sum() * 10.0) / 10.0 }
+
+fun world(ground : string, seed : int, radius : int, tilt : int, x : int, y : int, z : int, level : int, known : string, mesh : string, least : string = "") {
+  if ((quick and least == "") or (few and ground != "volcanic" and ground != "dusty")) { return }
+  val R = radius * metre
+  val g = Ground(tables, Recipe(seed, R, tables.ground(ground), tilt))
+  val of = Things(g)
+  val base = onto(x, y, z, R)
+  if (quick) {
+    same(ground, "${g.biomes.size} ${g.isDry} ${g.heightScale} ${g.volcanoBiomes}", least)
+    return
+  }
+  val line : List<any> = []
+  val places = Sum()
+  for (i in 0..<6) {
+    val h = i &* 0x9E3779B97F4A7C15
+    val q = i % 2 == 0 ? onto((h & 0xffffff) - 0x800000, ((h >> 20) & 0xffffff) - 0x800000, ((h >> 40) & 0xffffff) - 0x800000, R) :
+      onto(base.x + ((h & 0xffff) - 0x8000) * 2, base.y + (((h >> 20) & 0xffff) - 0x8000) * 2, base.z + (((h >> 40) & 0xffff) - 0x8000) * 2, R)
+    val s = g.surface(q)
+    val b = of.grass(q, s)
+    for (v in [s.height, s.water == noWater ? -1 : s.water, s.biome, s.climate.heat, s.climate.wet, s.look * 256 + s.lookShare, b.height, b.cover, g.density(q)]) { places.add(v) }
+  }
+  line.add(places.all)
+
+  val lying = Sum()
+  var many = 0
+  for (tier in 1..3) {
+    val S = thingSpacing[tier]
+    for (k in 0..<343) {
+      val t = of.inCell(tier, floorDiv(base.x, S) + k % 7 - 3, floorDiv(base.y, S) + k / 7 % 7 - 3, floorDiv(base.z, S) + k / 49 - 3)
+      if (t == null) { continue }
+      many += 1
+      for (v in [t.id, t.at.x, t.at.y, t.at.z, t.height, t.spread, t.kind, t.turn, t.moss]) { lying.add(v) }
+    }
+  }
+  line.addAll([many, lying.all])
+
+  // With its map told in numbers, as workers are given it, the ground is the same.
+  if (g.waterMap != null) {
+    val told = Ground(tables, g.recipe, numbersOf(g.waterMap!!))
+    for (i in 0..<2) {
+      val q = onto(base.x + ((i &* 7919 & 1023) - 512) * 6000, base.y + ((i &* 104729 & 1023) - 512) * 6000, base.z + ((i &* 1299709 & 1023) - 512) * 6000, R)
+      val (a, b) = Pair(g.surface(q), told.surface(q))
+      same("$ground, its map told", "${a.height} ${a.water} ${a.biome} ${a.climate.wet}", "${b.height} ${b.water} ${b.biome} ${b.climate.wet}")
+    }
+  }
+
+  val weather = WeatherMaker(of, airOf(tables, g.recipe))
+  val sky = Sum()
+  val broad = g.surface(base, 4000 * metre)
+  for (i in 0..<12) {
+    val (second, season) = Pair(1000000 + i * 7919, i * 9973 - 60000)
+    val v = weather.at(base, broad, second, season)
+    for (n in [v.cloud, v.rain, v.snow, v.thunder, v.dust, v.east, v.north, v.storm, v.rivers]) { sky.add(n) }
+    for (t in weather.storms(base, 3000000 * metre, second, season)) {
+      sky.add(t.at.x)
+      sky.add(t.wind)
+    }
+  }
+  line.add(sky.all)
+
+  val k = (1.0 + g.surface(base).height.toFloat() / R) / 256.0
+  val at = Place(base.x * k, base.y * k, base.z * k)
+  val size = 32.0 * (1 << level)
+  val key = Chunk(level, Math.floor(at.x / size).toInt(), Math.floor(at.y / size).toInt(), Math.floor(at.z / size).toInt())
+  val around = alone(key)
+  around[14] = level + 1
+  around[17] = level + 1
+  val m = Mesher(GroundPaints(of)).mesh(key, around)
+  line.addAll([m.cracks.size, m.indices.size, m.waterIndices.size])
+  val drawn = Sum()
+  val chunks = chunksAbout(g, Look(at, 2.0))
+  for (c in chunks) { for (v in [c.level, c.x, c.y, c.z]) { drawn.add(v) } }
+  line.addAll([chunks.size, drawn.all])
+  same(ground, line.join(" "), known)
+  same("$ground, the mesh", "${total(m.positions)} ${total(m.normals)} ${total(m.colors)} ${total(m.soils)} ${total(m.coarse)} ${total(m.water)}", mesh)
+}

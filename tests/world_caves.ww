@@ -1,0 +1,78 @@
+// from source only: it reads the tables the examples have
+// What stands on the floors of caves and hangs from their roofs (examples/world/Things.ww): each at the rock's edge, in the air,
+// under the ground, once; and nothing in the caves of dead worlds. (What grows on the ground: world_life.ww.)
+import Jade.*
+import "../examples/world/WorldMath.ww".*
+import "../examples/world/Tables.ww".*
+import "../examples/world/GroundBase.ww".*
+import "../examples/world/Ground.ww".*
+import "../examples/world/Caves.ww".*
+import "../examples/world/Things.ww".*
+
+// (Where a collection comes at every safe point (GC stress) none of it is tried: one world takes minutes then.)
+val quick = Program.environment["WW_TEST_QUICK"] != null
+val here = FilePath(Process.currentCommand().last()).parent ?: FilePath(".")
+val tables = tablesIn(here.resolve("../examples/resources/world").text)
+val wrong : List<string> = []
+fun right(what : string, itIs : bool) { if (!itIs and wrong.size < 20) { wrong.add(what) } }
+
+// (One world of each kind, for all its places: what is worked out for one place helps the next.)
+val grounds : Map<string, Ground> = {:}
+fun groundOf(name : string) : Ground {
+  val had = grounds[name]
+  if (had != null) { return had }
+  val g = Ground(tables, Recipe(19088743, 6371000 * metre, tables.ground(name), 17067))
+  grounds[name] = g
+  return g
+}
+fun placeAt(g : Ground, lat : float, lon : float) : Point {
+  val (p, q) = Pair(lat * Math.pi / 180, lon * Math.pi / 180)
+  return g.onSphere(pointOf(Math.cos(p) * Math.cos(q) * 6371000.0, Math.cos(p) * Math.sin(q) * 6371000.0, Math.sin(p) * 6371000.0))
+}
+
+// In caves: about a place.
+fun inCaves(name : string, lat : float, lon : float, least : int) : view List<Thing> {
+  val g = groundOf(name)
+  val of = Things(g)
+  val c = placeAt(g, lat, lon)
+  val s = g.surface(c)
+  val low = s.height - 15 * metre
+  fun at(p : Point, up : int) : Point {
+    val r = distance(p.x, p.y, p.z)
+    return Point(p.x + p.x * up / r, p.y + p.y * up / r, p.z + p.z * up / r)
+  }
+  val all : List<Thing> = []
+  for (t in of.caveTiles(at(c, low), 40 * metre)) { all.addAll(of.things(t)) }
+  right("$name $lat: only ${all.size} things in caves", all.size >= least)
+  right("$name $lat: one twice", all.map { it.id }.toSet().size == all.size)
+  for (t in all) {
+    val k = tables.things[t.kind].id
+    val r = distance(t.at.x, t.at.y, t.at.z)
+    val over = g.surface(g.onSphere(t.at))
+    fun rock(p : Point) : int => g.densityUnder(p, g.R + over.height - distance(p.x, p.y, p.z), over.height, over.sand)
+    val inward = t.hangs ? -1 : 1
+    right("$k not under the ground", g.R + over.height - r > metre)
+    right("$k not at the rock's edge: ${rock(t.at)}", Math.abs(rock(t.at)) < metre * 6 / 10)
+    right("$k not in the air: ${rock(at(t.at, inward * metre / 2))}", rock(at(t.at, inward * metre / 2)) < 0 or t.height < metre / 2)
+    right("$k hangs: ${t.hangs}", t.hangs == (tables.things[t.kind].shape == "stalactite"))
+  }
+  return all
+}
+fun shapes(of : view List<Thing>) : Set<string> => of.map { tables.things[it.kind].id }.toSet()
+
+fun life() {
+  for (name in ["barren", "dusty", "frozen", "volcanic"]) {
+    val of = Things(groundOf(name))
+    right("$name has something in its caves", of.caveTiles(Point(6370990 * metre, 0, 0), 40 * metre).isEmpty())
+  }
+  val warm = shapes(inCaves("temperate", -1.8968, -58.9402, 100))
+  right("in a warm cave: $warm", ["stalactite", "stalagmite", "stone_column", "foxfire_cap"].all { it in warm } and !("icicles" in warm) and !("great_cave_cap" in warm))
+  val cold = shapes(inCaves("temperate", -60.4231, -51.6623, 20))
+  right("in a frozen cave: $cold", cold == Set(["icicles", "ice_stalagmite"]))
+  val other = shapes(inCaves("living", 31.34142, 135.76355, 100))
+  right("in another world's cave: $other", "great_cave_cap" in other and "cave_lantern_cap" in other)
+}
+if (!quick) { life() }
+for (w in wrong) { println(w) }
+println("wrong: ${wrong.size}")
+// expect: wrong: 0
