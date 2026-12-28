@@ -102,6 +102,8 @@ private fun chooseCrowns(common : string) : string => common + spaceNoise + ligh
   uniform int all;
   uniform float season;
   uniform float finest;           // how many pixels a leaf covers at least
+  readonly buffer float sparing[];// so many times that, where there is no room for as many
+  uniform int who;
   void work() {
     if (item.x >= uint(all)) return;
     Thing s = things[item.x];
@@ -120,7 +122,7 @@ private fun chooseCrowns(common : string) : string => common + spaceNoise + ligh
     float grown = grownAt(s, k.flags & 3, far) * yearOf(s, k, high, season).z;
     if (grown <= 0.0) return;
     float pixel = pixelAt(max(far - high * 0.3, 0.3));
-    float wanted = c.area * high * high * grown * grown / (pixel * pixel * finest);
+    float wanted = c.area * high * high * grown * grown / (pixel * pixel * finest * sparing[who]);
     float every = float(c.sprays) * c.each;
     float leaves = clamp(wanted, 1.0, every);
     float widened = widenedTo(leaves, every);
@@ -131,6 +133,27 @@ private fun chooseCrowns(common : string) : string => common + spaceNoise + ligh
     if (to + need > uint(chunks.length())) return;
     for (uint n = 0u; n < need; n++) chunks[to + n] = Chunk(item.x, n * 16u, leaves, widened);
     atomicAdd(counts[1], rowsOf((to + need) * 16u) - rowsOf(to * 16u));
+  }
+"""
+
+// How sparing the next picture is to be with leaves: with more than there is room for, those told last would have none and stand
+// bare; so each has fewer and larger ones. More again little by little, once there is room to spare.
+private val spareLeaves = """
+  layout(local_size_x = 1) in;
+  readonly buffer uint chosen[];      // how many chunks of sprays there were
+  readonly buffer uint first[];       // and blocks, the first time and again; and leaves
+  readonly buffer uint second[];
+  readonly buffer uint drawn[];
+  buffer float sparing[];
+  uniform int who;                    // 0 the picture's, from 1 what the sun sees
+  uniform vec3 room;                  // for blocks, leaves close by and farther
+  uniform vec3 roomAgain;
+  uniform float chunkRoom;
+  void work() {
+    vec3 took = vec3(float(first[3]), float(drawn[3]), float(drawn[7])) / room;
+    if (who == 0) took = max(took, vec3(float(second[3]), float(drawn[11]), float(drawn[15])) / roomAgain);
+    float most = max(max(took.x, float(chosen[3]) / chunkRoom), max(took.y, took.z)), was = sparing[who];
+    sparing[who] = most > 0.92 ? was * most / 0.8 : most < 0.7 ? max(1.0, was * 0.985) : was;
   }
 """
 
@@ -508,19 +531,20 @@ private fun farLook(common : string) : string => common + lightParts + thingLook
   vec4 shade() { return vec4(color, 1); }
 """
 
-class LandLeaves(common : string, private val hidden : Hidden) {
-  private val chunksMost = 200000
-  private val blocksMost = 1000000          // (the first time; and the second)
-  private val blocksAgain = 300000
-  private val closeMost = 200000            // (each time)
-  private val farMost = 3000000
-  private val farAgain = 800000
+// `roomFor`: for how large a picture there is room, against one of 1920 by 1080.
+class LandLeaves(common : string, private val hidden : Hidden, roomFor : float = 1.0) {
+  private val chunksMost = (200000 * roomFor).toInt()
+  private val blocksMost = (1000000 * roomFor).toInt()          // (the first time; and the second)
+  private val blocksAgain = (300000 * roomFor).toInt()
+  private val closeMost = (200000 * roomFor).toInt()            // (each time)
+  private val farMost = (3000000 * roomFor).toInt()
+  private val farAgain = (800000 * roomFor).toInt()
   private val crowns = Buffer3D(looksMost * 16)
   private val chunks = Buffer3D(chunksMost * 16)
   private val blocks = Buffer3D((blocksMost + blocksAgain) * 32)
   private val leaves = Buffer3D((closeMost * 2 + farMost + farAgain) * leafBytes)
-  private val lateSprays = Buffer3D(4 * 3000000)
-  private val lateLeaves = Buffer3D(4 * 6000000)
+  private val lateSprays = Buffer3D(4 * (3000000 * roomFor).toInt())
+  private val lateLeaves = Buffer3D(4 * (6000000 * roomFor).toInt())
   // How many rows of each there are to be worked on, and how many of them: chunks, blocks, sprays and leaves to be looked at
   // again, and blocks of those sprays. And how many corners are to be drawn, close by and farther, first and again.
   private val chunkCounts = Buffer3D(16)
@@ -530,6 +554,8 @@ class LandLeaves(common : string, private val hidden : Hidden) {
   private val blockCountsAgain = Buffer3D(16)
   private val drawn = Buffer3D(64)
   private var sprays = Buffer3D(sprayBytes)
+  private val sparing = Buffer3D(16)
+  private val spare = Compute3D(spareLeaves)
   private val choose = Compute3D(chooseCrowns(common))
   private val grow = Compute3D(growSprays(common))
   private val leave = Compute3D(growLeaves(common))
@@ -537,6 +563,7 @@ class LandLeaves(common : string, private val hidden : Hidden) {
   private val look = TwoLooks(farLook(common))
   private val told : Map<int, Bytes> = {:}
   private var changed = false
+  var room = 1.0     // how much of the room for blocks and leaves it may use (less: to try what it does without enough)
 
   fun give(things : Buffer3D, looks : Buffer3D) {
     for (p in [choose, grow, leave]) {
@@ -546,6 +573,14 @@ class LandLeaves(common : string, private val hidden : Hidden) {
     choose["looks"] = looks
     choose["chunks"] = chunks
     choose["counts"] = chunkCounts
+    sparing.write(0, Bytes(16).putFloat32(0, 1.0).putFloat32(4, 1.0).putFloat32(8, 1.0).putFloat32(12, 1.0))
+    choose["sparing"] = sparing
+    spare["sparing"] = sparing
+    spare["chosen"] = chunkCounts
+    spare["chunkRoom"] = chunksMost * 1.0
+    spare["first"] = blockCounts
+    spare["second"] = blockCountsAgain
+    spare["drawn"] = drawn
     grow["looks"] = looks
     grow["chunks"] = chunks
     grow["blocks"] = blocks
@@ -606,6 +641,8 @@ class LandLeaves(common : string, private val hidden : Hidden) {
   fun find(top : int, season : float, isSpring : bool, leaf : float) {
     if (changed) { arrange() }
     if (told.isEmpty()) { return }
+    spare["room"] = [blocksMost * room, closeMost * 1.0, farMost * room]
+    spare["roomAgain"] = [blocksAgain * room, closeMost * 1.0, farAgain * room]
     val none = Bytes(16).putInt32(0, 64).putInt32(8, 1)
     for (b in [chunkCounts, blockCounts, sprayCounts, leafCounts, blockCountsAgain]) { b.write(0, none) }
     drawn.write(0, Bytes(64).putInt32(4, 1).putInt32(20, 1).putInt32(36, 1).putInt32(52, 1))
@@ -613,6 +650,9 @@ class LandLeaves(common : string, private val hidden : Hidden) {
     choose["season"] = season
     grow["season"] = season
     choose["finest"] = leaf
+    // (The sun's nearest square, its farther ones, or the picture.)
+    val who = leaf <= 12.0 ? 0 : (leaf <= 16.0 ? 1 : 2)
+    choose["who"] = who
     leave["season"] = season
     leave["cooling"] = isSpring ? 0.0 : 1.0
     GraphicsCard3D.timed("crowns") { choose.run((top + 63) / 64) }
@@ -620,7 +660,7 @@ class LandLeaves(common : string, private val hidden : Hidden) {
       p["again"] = 0
       hidden.before(p)
       p["firstBlock"] = 0
-      p["most"] = blocksMost
+      p["most"] = (blocksMost * room).toInt()
     }
     grow["asked"] = chunkCounts
     grow["counts"] = blockCounts
@@ -631,8 +671,12 @@ class LandLeaves(common : string, private val hidden : Hidden) {
     leave["keeps"] = 1
     leave["list"] = 0
     leave["listFrom"] = 0
-    leave["farMost"] = farMost
+    leave["farMost"] = (farMost * room).toInt()
     GraphicsCard3D.timed("leaves found") { leave.runFrom(blockCounts) }
+    if (who > 0) {
+      spare["who"] = who
+      spare.run(1)
+    }
   }
   private fun drawList(frame : Frame3D, list : int) {
     for (far in 0..1) {
@@ -650,7 +694,7 @@ class LandLeaves(common : string, private val hidden : Hidden) {
         p["again"] = 1
         hidden.here(p)
         p["firstBlock"] = blocksMost
-        p["most"] = blocksAgain
+        p["most"] = (blocksAgain * room).toInt()
       }
       grow["asked"] = sprayCounts
       grow["counts"] = blockCountsAgain
@@ -659,7 +703,7 @@ class LandLeaves(common : string, private val hidden : Hidden) {
       leave["keeps"] = 0
       leave["list"] = 1
       leave["listFrom"] = closeMost + farMost
-      leave["farMost"] = farAgain
+      leave["farMost"] = (farAgain * room).toInt()
       leave["asked"] = leafCounts
       leave["lateCounts"] = chunkCounts
       leave.runFrom(leafCounts)
@@ -667,6 +711,8 @@ class LandLeaves(common : string, private val hidden : Hidden) {
       leave["asked"] = blockCountsAgain
       leave.runFrom(blockCountsAgain)
       drawList(frame, 1)
+      spare["who"] = 0
+      spare.run(1)
     }
   }
   // How many of each the last picture had: chunks of sprays, blocks, sprays and leaves looked at again, blocks of those; then the
@@ -675,4 +721,6 @@ class LandLeaves(common : string, private val hidden : Hidden) {
     val c = drawn.read()
     return [chunkCounts, blockCounts, sprayCounts, leafCounts, blockCountsAgain].map { it.read().uint32(12) } + List(4) { c.uint32(it * 16 + 12) }
   }
+  // How sparing the picture is with them, for want of room: 1 where all are there.
+  fun sparingNow() : float => sparing.read().float32(0)
 }

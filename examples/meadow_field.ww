@@ -60,6 +60,7 @@ fun sharedBy(ground : string, haze : int = 7500) : string {
     vec4 wind;          // its way (x, z), how hard, how gusty
     vec4 size;          // the picture's pixels, how wide a blade is, and whether what is not seen is grown as well
     vec4 trod[16];      // where the grass was trodden: x and z from the eye, how far about, how much
+    vec4 opened;        // how far the eye has opened where it is dark: 1 in the open (eyeOpens)
   };
   readonly buffer Scene scene;
 
@@ -99,7 +100,7 @@ fun sharedBy(ground : string, haze : int = 7500) : string {
     return mix(skyAt(normalize(vec3(way.x, 0.03, way.z))), color, exp(-far / $haze.0));
   }
   vec4 shown(vec3 light) {
-    vec3 c = light * 0.92;
+    vec3 c = light * (0.92 * scene.opened.x);
     c = c * (2.51 * c + 0.03) / (c * (2.43 * c + 0.59) + 0.14);
     return vec4(pow(clamp(c, 0.0, 1.0), vec3(1.0 / 2.2)), 1.0);
   }
@@ -127,6 +128,21 @@ fun sharedBy(ground : string, haze : int = 7500) : string {
 """ + ground
 }
 val common = sharedBy(hillsSource)
+
+// An eye opens where it is dark: in a wood's shade it sees what stands there, and the open beyond is bright. By how much of the
+// sun comes to places about it, as high up as it is; no more than `most`. Written into the scene for all that is drawn.
+private val eyeOpens = common.replace("readonly buffer Scene scene;", "buffer Scene scene;") + """
+  layout(local_size_x = 1) in;
+  uniform float most;
+  void work() {
+    float open = 0.0;
+    for (int n = 0; n < 256; n++) {
+      float turn = float(n) * 2.39996, far = 20.0 * sqrt((float(n) + 0.5) / 256.0);
+      open += unshaded(vec3(cos(turn) * far, 0.0, sin(turn) * far), vec3(0));
+    }
+    scene.opened.x = mix(most, 1.0, smoothstep(0.15, 0.6, open / 256.0));
+  }
+"""
 
 // Of every grass there is. A blade lives in one of the finest cells; of each four cells a level up
 // keeps one, by chance, and so on, so that a patch of level n has as many cells as one of level 0
@@ -563,6 +579,9 @@ class Meadow {
   val nearby = Buffer3D(nearMost * 32)
   val away = Buffer3D(awayMost * 32)
   private var depths : Buffer3D? = null
+  private val opens = Compute3D(eyeOpens)
+  // Whether the picture is brighter where the eye is in the shade.
+  var eyeAdapts = true
   private val choose : Compute3D
   private val grow : Compute3D
   private val closeLook : Program3D
@@ -655,7 +674,14 @@ class Meadow {
       told.putFloat32(choose.offsetOf("scene", "trod") + n * 16 + 8, f == null ? 1.0 : f!!.about)
       told.putFloat32(choose.offsetOf("scene", "trod") + n * 16 + 12, much < 0.004 ? 0.0 : much)
     }
+    put("opened", [1.0])
     scene.write(0, told)
+    // (By the shadows there are before this picture's. Not under the ground: there is a lamp.)
+    if (eyeAdapts) {
+      inScene(opens, scene, ground.shades)
+      opens["most"] = (1.0 + 1.2 * (1.0 - (ground.heightAt(camera.x, camera.z) - camera.y) / 2.0).coerceIn(0.0, 1.0)).toFloat()
+      opens.run(1)
+    }
     ground.ready(camera, scene, told, v, time)
     counts.write(0, Bytes(16).putInt32(4, 1).putInt32(8, 1))
     drawn.write(0, Bytes(72).putInt32(4, 1).putInt32(28, 1).putInt32(52, 1))

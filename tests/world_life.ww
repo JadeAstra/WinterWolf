@@ -1,12 +1,13 @@
 // from source only: it reads the tables the examples have
 // What grows where (examples/world/Things.ww): mushrooms only where it is damp and not cold, none on dead worlds, the very large
-// ones only on worlds whose life is not the Earth's. (What stands and hangs in caves: world_caves.ww.)
+// ones only on worlds whose life is not the Earth's; each kind of land with plants of its own, low, waist-high and tall. (What stands and hangs in caves: world_caves.ww.)
 import Jade.*
 import "../examples/world/WorldMath.ww".*
 import "../examples/world/Tables.ww".*
 import "../examples/world/GroundBase.ww".*
 import "../examples/world/Ground.ww".*
 import "../examples/world/Things.ww".*
+import "../examples/world/Plants.ww".*
 
 // (Where a collection comes at every safe point (GC stress) none of it is tried: one world takes minutes then.)
 val quick = Program.environment["WW_TEST_QUICK"] != null
@@ -31,17 +32,22 @@ fun placeAt(g : Ground, lat : float, lon : float) : Point {
   return g.onSphere(pointOf(Math.cos(p) * Math.cos(q) * 6371000.0, Math.cos(p) * Math.sin(q) * 6371000.0, Math.sin(p) * 6371000.0))
 }
 
-// On the ground: a tile of each size at some places.
+// On the ground: a tile of each size at some places. How many of each mushroom, and in `plants` what else grows there.
+val plants : Set<string> = Set([])
 fun onGround(name : string, places : view List<Pair<float, float>>) : Map<string, int> {
   val g = groundOf(name)
   val of = Things(g)
   val many : Map<string, int> = {:}
+  plants.clear()
   for ((lat, lon) in places) {
     val at = placeAt(g, lat, lon)
     for (tier in 0..3) {
       for (t in of.things(of.tiles(tier, at, metre)[0])) {
         val k = tables.things[t.kind]
-        if (!(k.shape in mushrooms)) { continue }
+        if (!(k.shape in mushrooms)) {
+          if (isPlant(k.shape)) { plants.add(k.id) }
+          continue
+        }
         many[k.id] = (many[k.id] ?: 0) + 1
         // (One in twenty looked at: each asks for the ground there.)
         if (many[k.id]!! % 20 == 1) {
@@ -58,8 +64,16 @@ fun onGround(name : string, places : view List<Pair<float, float>>) : Map<string
 fun life() {
   val earthly = onGround("temperate", [Pair(-37.7213, -76.7719), Pair(-5.5789, 150.9513)])
   right("no mushrooms in the woods: $earthly", earthly.size >= 6)
+  right("little grows in the woods: $plants", plants.size >= 40)
   val dry = onGround("temperate", [Pair(31.0018, -169.2451), Pair(-34.8341, 4.9593), Pair(-75.7407, 49.4639)])
   right("mushrooms in deserts and on ice: $dry", (dry.keys.toSet() - Set(["desert_inkcap"])).isEmpty())
+  right("little grows in the deserts: $plants", plants.size >= 20 and ["needle_grass", "sagebrush", "saxaul", "hummock_grass"].all { it in plants })
+  right("plants of the wet in the deserts: $plants", ["moss", "taro", "papyrus", "bamboo", "beech", "birch"].none { it in plants })
+  // (By the table: how many kinds of plants there are to each kind of land, low, waist-high and tall.)
+  for (land in ["tundra", "taiga", "forest", "grassland", "desert", "cold_desert", "badlands", "karst", "savanna", "jungle", "swamp", "hills"]) {
+    val kinds = List(4) { tier -> tables.things.count { it.tier == tier and isPlant(it.shape) and it.where.any { w -> w == land or w.startsWith(land + ":") } } }
+    right("$land has $kinds kinds of plants", kinds[0] >= 4 and kinds[1] >= 4 and kinds[2] >= 2)
+  }
   val strange = onGround("living", [Pair(31.34142, 135.76355)])
   right("no very large ones: $strange", (strange["giant_mushroom"] ?: 0) > 0 and (strange["colossal_mushroom"] ?: 0) > 0)
   for (name in ["barren", "dusty", "frozen", "volcanic"]) {

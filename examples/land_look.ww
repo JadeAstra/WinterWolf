@@ -50,6 +50,26 @@ val spaceNoise = """
     }
     return vec3(sqrt(one), sqrt(two), id);
   }
+  // The same, and the way to the nearest, in cells.
+  vec3 cellsToward(vec3 p, float cell, out vec3 toward) {
+    vec3 q = p / cell;
+    vec3 i = floor(q);
+    vec3 f = q - i;
+    float one = 9.0, two = 9.0, id = 0.0;
+    toward = vec3(0);
+    for (int z = -1; z <= 1; z++) {
+      for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+          float h = hash3(ivec3(i) + ivec3(x, y, z));
+          vec3 d = vec3(float(x), float(y), float(z)) + fract(h * vec3(1.0, 61.7, 913.3)) - f;
+          float l = dot(d, d);
+          if (l < one) { two = one; one = l; id = fract(h * 377.7); toward = d; }
+          else if (l < two) two = l;
+        }
+      }
+    }
+    return vec3(sqrt(one), sqrt(two), id);
+  }
   vec3 wayOf(float id) { return fract(vec3(id, id * 37.13, id * 91.71) + vec3(0.0, 0.31, 0.67)) * 2.0 - 1.0; }
   // What lies strewn on a plane, stems `reach` by `thin` cells: whether there is one here, its own number, how far across it.
   vec3 strewn(vec2 p, float cell, float reach, float thin, int salt) {
@@ -266,18 +286,26 @@ fun landShade(common : string, triangles : int) : string => common + spaceNoise 
       }
       if (gravel > 0.01) {
         float o1 = smoothstep(0.06, 0.015, px), o2 = smoothstep(0.02, 0.006, px);
-        vec3 s1 = cells(p, 0.12), s2 = cells(p + 13.0, 0.04);
+        vec3 to1, to2;
+        vec3 s1 = cellsToward(p, 0.12, to1), s2 = cellsToward(p + 13.0, 0.04, to2);
         float r1 = 0.35 + 0.25 * s1.z;
         float dome1 = sqrt(max(0.0, 1.0 - s1.x * s1.x / (r1 * r1))) * step(0.5, s1.z), dome2 = sqrt(max(0.0, 1.0 - s2.x * s2.x / 0.3));
         tone += gravel * (((dome1 > 0.0 ? s1.z : s2.z) - 0.5) * 0.35 * max(o1, o2) - (1.0 - smoothstep(0.0, 0.12, s2.y - s2.x)) * 0.25 * o2 + (noise(p, 4.0) - 0.5) * 0.15);
-        close += gravel * (dome1 * 0.018 * r1 * o1 + dome2 * 0.004 * o2);
+        // (Each stone's own roundness, not what its height does from one pixel to the next: it is few pixels across, and those
+        // are told in twos.)
+        tilt -= gravel * (dome1 > 0.0 ? to1 / r1 * (0.9 * o1) * smoothstep(0.0, 0.35, dome1) : to2 * (1.1 * o2));
       }
       if (dust > 0.01) {
         float fine = (noise(p, 0.03125) - 0.5) * 0.16 * smoothstep(0.03, 0.008, px);
-        vec3 pebble = cells(p, 0.08);
-        float stones = step(0.75, pebble.z) * (1.0 - smoothstep(0.18, 0.3, pebble.x)) * smoothstep(0.03, 0.01, px);
-        tone += dust * (fine + (noise(p, 4.0) - 0.5) * 0.14 + (pebble.z - 0.85) * stones * 1.2);
-        close += dust * (stones * 0.008 + fine * 0.004);
+        vec3 to;
+        vec3 pebble = cellsToward(p, 0.08, to);
+        float stoneSize = 0.14 + 0.18 * fract(pebble.z * 53.0);
+        float shows = step(0.75, pebble.z) * smoothstep(0.03, 0.01, px), soft = clamp(px / 0.08, 0.02, 0.3);
+        float stones = shows * (1.0 - smoothstep(stoneSize - soft, stoneSize + soft, pebble.x));
+        float about = shows * (1.0 - smoothstep(stoneSize, stoneSize * 1.7 + soft, pebble.x)) - stones;
+        tilt -= dust * stones * to / stoneSize * 0.9;
+        tone += dust * (fine + (noise(p, 4.0) - 0.5) * 0.14 + (fract(pebble.z * 91.0) - 0.62) * stones * 0.5 - about * 0.22);
+        close += dust * fine * 0.004;
       }
       if (soil > 0.01) {
         float clumps = (noise(p, 0.5) - 0.5) * 0.22 * smoothstep(0.1, 0.03, px) + (noise(p, 0.125) - 0.5) * 0.1 * smoothstep(0.03, 0.01, px);
