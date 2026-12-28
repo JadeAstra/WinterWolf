@@ -505,9 +505,8 @@ picture at the width it has, up to the picture's own size.
 
 `ToolbarIcons` has icons for buttons in any colour, drawn sharp at any size: `newDoc`, `open`, `save`
 (with a cross, for what is not saved yet), `saveClean`, `table`, `image`, `math`, `script`, `chart`, `hex`
-and `toc`. `ToolbarIcons.render(markup, color, size, badge)` draws any other that is in `currentColor`,
-as those of [Lucide](https://lucide.dev), where these are from, are. (An image is so many pixels:
-ask for one of `size` times the window's scale.)
+and `toc`. `ToolbarIcons.render(markup, color, size, badge)` draws any other SVG that is in
+`currentColor`. (An image is so many pixels: ask for one of `size` times the window's scale.)
 
 ### Pictures
 

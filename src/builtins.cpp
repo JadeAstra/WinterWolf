@@ -560,6 +560,7 @@ void registerGlobals(VM& vm) {
         throw vm.scriptStop(vm.stringify(args[0]), static_cast<int>(vm.toInt(args[1], "the module")));
     });
     // In a sandbox, the name it was given ("program" unless given; the sandbox plan, part 4).
+    vm.defineNative("__licenses", 0, 0, [](VM& vm, int, Value*) -> Value { return vm.str(reinterpret_cast<const char*>(kNotices)); });
     vm.defineNative("__programName", 0, 0, [](VM& vm, int, Value*) -> Value {
         if (Host& host = vm.currentHost(); host.isSandbox()) return vm.str(static_cast<SandboxHost&>(host).programName);
         return vm.str(vm.mainFileName());

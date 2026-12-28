@@ -196,6 +196,7 @@
 {"__isClassValue", SandboxClass::Harmless, ""},
 {"__isFrozen", SandboxClass::Harmless, ""},
 {"__isOpen", SandboxClass::Harmless, ""},
+{"__licenses", SandboxClass::Harmless, "the text every ww carries"},
 {"__localOffset", SandboxClass::Inside, "the sandbox's time zone, UTC"},
 {"__lykosFrames", SandboxClass::Harmless, "the program's own source paths"},
 {"__lykosTraceText", SandboxClass::Harmless, "the program's own source paths"},

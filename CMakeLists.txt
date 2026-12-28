@@ -5,7 +5,7 @@ cmake_minimum_required(VERSION 3.20)
 # M9 and M10 together (plans/M10-plan.html) are 0.10.0.
 # Between milestones each minor build counts up after it (the user, 2026-11-17): 0.9.5001, 0.9.5002... and after 0.10.0:
 # 0.10.00001, 0.10.00002...
-project(WinterWolf VERSION 0.10.00047 LANGUAGES CXX)
+project(WinterWolf VERSION 0.10.00048 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -88,19 +88,11 @@ add_custom_command(
 # made from that data, and so does every program ww builds, so the text is in the core, which a
 # built program keeps. ww --licenses prints it.
 add_custom_command(
-  OUTPUT "${CMAKE_BINARY_DIR}/unicode_license.cpp"
-  COMMAND ${CMAKE_COMMAND} "-DOUT=${CMAKE_BINARY_DIR}/unicode_license.cpp" "-DFILE=${CMAKE_SOURCE_DIR}/LICENSE-Unicode.txt"
-          -DNAME=kUnicodeLicense -P "${CMAKE_SOURCE_DIR}/cmake/embed_text.cmake"
-  DEPENDS "${CMAKE_SOURCE_DIR}/LICENSE-Unicode.txt" "${CMAKE_SOURCE_DIR}/cmake/embed_text.cmake"
+  OUTPUT "${CMAKE_BINARY_DIR}/notices.cpp"
+  COMMAND ${CMAKE_COMMAND} "-DOUT=${CMAKE_BINARY_DIR}/notices.cpp" "-DHEAD=${CMAKE_SOURCE_DIR}/cmake/notices.txt"
+          "-DFILE=${CMAKE_SOURCE_DIR}/LICENSE-Unicode.txt" -DNAME=kNotices -P "${CMAKE_SOURCE_DIR}/cmake/embed_text.cmake"
+  DEPENDS "${CMAKE_SOURCE_DIR}/cmake/notices.txt" "${CMAKE_SOURCE_DIR}/LICENSE-Unicode.txt" "${CMAKE_SOURCE_DIR}/cmake/embed_text.cmake"
   COMMENT "Packing Unicode's licence"
-  VERBATIM)
-# And Lucide's, for the icons in lib/Jade/ToolbarIcons.ww, which goes where Jade does.
-add_custom_command(
-  OUTPUT "${CMAKE_BINARY_DIR}/lucide_license.cpp"
-  COMMAND ${CMAKE_COMMAND} "-DOUT=${CMAKE_BINARY_DIR}/lucide_license.cpp" "-DFILE=${CMAKE_SOURCE_DIR}/LICENSE-Lucide.txt"
-          -DNAME=kLucideLicense -P "${CMAKE_SOURCE_DIR}/cmake/embed_text.cmake"
-  DEPENDS "${CMAKE_SOURCE_DIR}/LICENSE-Lucide.txt" "${CMAKE_SOURCE_DIR}/cmake/embed_text.cmake"
-  COMMENT "Packing Lucide's licence"
   VERBATIM)
 
 # The executable in three parts (M6.5 part 5, D161): what every program needs to run, Jade's
@@ -126,8 +118,7 @@ add_library(ww_core OBJECT
   src/grid.cpp
   src/regex.cpp
   src/unicode.cpp
-  "${CMAKE_BINARY_DIR}/unicode_license.cpp"
-  "${CMAKE_BINARY_DIR}/lucide_license.cpp"
+  "${CMAKE_BINARY_DIR}/notices.cpp"
   src/regex_api.cpp
   src/timezone.cpp
   src/weak.cpp

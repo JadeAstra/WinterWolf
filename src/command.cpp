@@ -521,10 +521,13 @@ const HelpEntry kHelp[] = {
     {"--version", "", 0, "ww --version   (or -v)", "ww --version", "the version, and where each library comes from",
      "Says ww's version, and for each library ww.exe carries (Jade) whether a program takes it from inside ww.exe\n"
      "(\"built in\") or from a lib folder beside it, which is used in its place (see ww --help lib)."},
-    {"--licenses", "", 0, "ww --licenses", "ww --licenses", "the licences of ww and of the data and icons it carries",
+    {"--licenses", "", 0, "ww --licenses [<program>]", "ww --licenses [<program>]", "the licences of ww, or of a program it built",
      "Says ww's own licence, and prints whole the one licence of others whose data ww carries: Unicode's, for the\n"
      "tables made from its files. A program made with ww build --exe carries those tables and that text too, so it\n"
-     "may be passed on as it is, with no notice to add."},
+     "may be passed on as it is, with no file to add. What a program carries is shown by:\n"
+     "  ww --licenses <program>      read out of its file, the program not run\n"
+     "  WW_LICENSES=1                set as the program is started: it says them, and does nothing else\n"
+     "  Program.licenses             the text in the program itself, for its About window or an option of its own"},
     {"--help", "", 0, "ww --help [<command or option>]   (or -h, or help)", "ww --help [<command or option>]", "this list, or more on one command or option",
      "With nothing after it, lists every command and option, one line each. With a command or an option after it,\n"
      "says more of that one: ww --help build, ww --help --exe, ww --help settings."},
@@ -535,7 +538,8 @@ const HelpEntry kHelp[] = {
     {"--exe", "build", 1, "ww build <file> --exe", "", "a program of its own, which runs with no ww",
      "Compiles the file into a program of its own (an .exe on Windows), which runs on a machine with no ww: it carries\n"
      "the part of ww it needs, the standard library compiled, and leaves out the compiler, the libraries' sources and,\n"
-     "where the program opens no window, the window code."},
+     "where the program opens no window, the window code. The licence of the data it carries (Unicode's) is inside it:\n"
+     "ww --licenses <program> shows it, and so does the program started with WW_LICENSES=1 set."},
     {"--windowed", "build", 1, "ww build <file> --windowed", "", "a program that opens no console window (Windows)",
      "As --exe, marked as a windowed program, so that starting it opens no console window beside its own: for a\n"
      "program that imports Jade and opens a window. Its standard output goes nowhere."},
@@ -605,6 +609,8 @@ const HelpEntry kHelp[] = {
      "  WW_TIMES=1                   how long the program took to be ready to run, and its parts, on standard error\n"
      "  WW_PROFILE=<file>            where the program spends its time, written to the file, as ww --profile=<file>\n"
      "  WW_PROFILE_INTERVAL=<us>     how often --profile samples, in microseconds (1000)\n"
+     "Read by a program made with ww build --exe:\n"
+     "  WW_LICENSES=1                it says the licences of what it carries, and does nothing else (see --licenses)\n"
      "For testing ww itself: WW_GC_STRESS=1 (a collection at every safe point), WW_THREAD_STRESS=1 (threads change\n"
      "at every safe point), WW_CHECK_NATIVE_RESULTS=1 (every C++ function's result checked against its declaration),\n"
      "WW_COPY_READS=1 (every read from a list of values a copy), WW_CRASH_STACK=1 (on Windows, a crash writes the\n"
@@ -2060,13 +2066,33 @@ int dispatch(const std::vector<std::string>& given) {
     }
     if (command == "--licenses") {
         // The text itself is in the core (cmake/embed_text.cmake), so that built programs have it.
-        std::cout << (kFrostfangLinked ? "ff" : "ww") << " " WW_VERSION ", Copyright 2026 Jade: Apache License 2.0, with the Runtime Library Exception.\n\n"
-                     "It carries tables made from Unicode's data files (the Unicode Character Database, the collation and\n"
-                     "IDNA tables, and names of time zones from CLDR), and so does each program made with ww build --exe.\n"
-                     "They are under this licence:\n\n"
-                  << reinterpret_cast<const char*>(kUnicodeLicense)
-                  << "\nThe icons in Jade's ToolbarIcons are Lucide's, under this one:\n\n"
-                  << reinterpret_cast<const char*>(kLucideLicense);
+        const std::string own = reinterpret_cast<const char*>(kNotices);
+        if (args.size() == 1) {
+            std::cout << (kFrostfangLinked ? "ff" : "ww") << " " WW_VERSION ", Copyright 2026 Jade: Apache License 2.0, with the Runtime Library Exception.\n\n"
+                         "It carries what follows, and so does each program made with ww build --exe, whose notices are shown by\n"
+                         "ww --licenses <program>, or by the program itself where it is started with WW_LICENSES=1 set.\n\n"
+                      << own;
+            return 0;
+        }
+        if (args.size() != 2) {
+            std::cerr << "ww: usage: ww --licenses [<program>]\n";
+            return kExitUsage;
+        }
+        // Those of a program ww built, read out of its file, which is not run: what follows the first line of this ww's own, to the 0 after it.
+        std::string image;
+        if (!readFile(args[1], image)) {
+            std::cerr << "ww: cannot read '" << args[1] << "'\n";
+            return kExitNoInput;
+        }
+        const size_t at = image.find(own.substr(0, own.find('\n') + 1));
+        const size_t end = at == std::string::npos ? at : image.find('\0', at);
+        if (end == std::string::npos) {
+            std::cerr << "ww: " << args[1]
+                      << (bundledProgramSize(image) >= 0 ? " was made by a ww older than 0.10.00048, which cannot show a program's notices: build it again\n"
+                                                         : " is not a program made with ww build --exe\n");
+            return kExitCompileError;
+        }
+        std::cout << image.substr(at, end - at);
         return 0;
     }
     if (command == "shell") return shell();

@@ -72,7 +72,8 @@ ww doc <file>... [-o <page.html>]  a reference page of the files' declarations, 
 ww lib [<folder>] [--replace]      write the libraries ww carries (Jade) out as files, to
                                    change them; --std <folder>: the standard library's, to read
 ww --version                       the version, and where each library comes from
-ww --licenses                      ww's licence, Unicode's, whose data it carries, and Lucide's, for Jade's icons
+ww --licenses [<program>]          ww's licence, and Unicode's, whose data it carries; or those of a
+                                   program ww build --exe made
 ww --help [<command or option>]    every command and option; more on one of them
 ```
 
@@ -168,6 +169,20 @@ told apart by name. Rename the file and the process name follows.
   file, which can hold the picture in several sizes (16, 32, 48 and 256 pixels cover what
   Windows asks for). Without it the program has the plain default icon.
 - Asking for a name ending in `.exe` with `-o`, or for an icon, implies `--exe`.
+
+**Licences.** A built program carries tables made from Unicode's data, whose licence asks that its text go
+with them. The text is inside the program, so there is no file to add when it is passed on. It is shown by:
+
+- `ww --licenses app.exe`, which reads it out of the file without running the program;
+- the program itself, started with the environment variable `WW_LICENSES=1` set: it says why it
+  does not run, prints the text, says how to have it run as usual, and does nothing else. A `--windowed` program prints it in the console it was started from, or shows it in a box;
+- `Program.licenses`, the text in the program, to put in an About window or behind an option of its own:
+
+```ww
+if (Program.arguments.contains("--licenses")) { println(Program.licenses); exit(0) }
+```
+
+WinterWolf's own licence asks for no notice in a program built with it.
 
 **Data files.** A program's data files (its icons, its translations, a table it starts from) go
 in a folder named `resources` beside its main file, and the program reads them with

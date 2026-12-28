@@ -82,11 +82,10 @@ const char* partsEnd();
 bool addressInFile(const void* at);
 #endif
 bool cryptoCodePresent();  // __crypto, import Crypto's primitives
-// LICENSE-Unicode.txt's text (cmake/embed_text.cmake), ended by a 0: in the core, so that every
-// program with Unicode's data in it has Unicode's licence in it too. ww --licenses prints it.
-extern const unsigned char kUnicodeLicense[];
-// The same of LICENSE-Lucide.txt, for the icons in lib/Jade/ToolbarIcons.ww.
-extern const unsigned char kLucideLicense[];
+// cmake/notices.txt and LICENSE-Unicode.txt (cmake/embed_text.cmake), ended by a 0: in the core, so that every
+// program with Unicode's data in it has Unicode's licence in it too. Its first line is what ww --licenses <program>
+// finds it by (0.10.00048). Program.licenses, ww --licenses, and a built program started with WW_LICENSES=1.
+extern const unsigned char kNotices[];
 // Frostfang (plans/frostfang-plan.html, part F0): linked into ff.exe alone, true there and false in
 // ww.exe (src/frostfang/linked.cpp, src/frostfang_absent.cpp); and whether its part (.wwq) is in
 // this file, which it is not in ww.exe, nor in a program ff builds that names none of it.

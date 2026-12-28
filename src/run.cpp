@@ -122,6 +122,48 @@ void reportFatal(const std::string& report) {
 #endif
 }
 
+namespace {
+// A built program started with WW_LICENSES=1 says what notices it carries, and does nothing else: for whoever has
+// the program and no ww. One made with --windowed has no output of its own, so it says it in the console it was
+// started from, or in a box where there is none.
+void sayNotices() {
+    // (Why it says them and does not run comes first, and how to have it run last, where it is still on the screen.)
+#ifdef _WIN32
+    const std::wstring file = executablePath().filename().wstring();
+    const std::string name = utf8Keeping(reinterpret_cast<const char16_t*>(file.data()), file.size());
+#else
+    const std::string name = executablePath().filename().string();
+#endif
+    const std::string text = name + " was started with the environment variable WW_LICENSES set, which asks it to show the licences of\n"
+                             "what it carries and do nothing else.\n\n" +
+                             reinterpret_cast<const char*>(kNotices) + "\nTo run " + name + " as usual, start it with WW_LICENSES not set:\n"
+#ifdef _WIN32
+                             "  PowerShell:       Remove-Item Env:WW_LICENSES\n"
+                             "  Command Prompt:   set WW_LICENSES=\n"
+                             "If it was set for every program, take it out of the environment variables in Windows' settings.\n";
+#else
+                             "  unset WW_LICENSES\n"
+                             "If it is set each time you log in, take it out of the file that sets it (~/.profile, say).\n";
+#endif
+#ifdef _WIN32
+    if (GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)) == FILE_TYPE_UNKNOWN) {
+        std::wstring wide(static_cast<size_t>(MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0)), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), wide.data(), static_cast<int>(wide.size()));
+        if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+            const HANDLE console = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+            DWORD written = 0;
+            const bool said = console != INVALID_HANDLE_VALUE && WriteConsoleW(console, (L"\n" + wide).c_str(), static_cast<DWORD>(wide.size() + 1), &written, nullptr);
+            if (console != INVALID_HANDLE_VALUE) CloseHandle(console);
+            if (said) return;
+        }
+        MessageBoxW(nullptr, wide.c_str(), executablePath().stem().wstring().c_str(), MB_OK);
+        return;
+    }
+#endif
+    std::cout << text;
+}
+}  // namespace
+
 void reportUncaught(VM& vm, WwThrow& thrown) {
     std::cout.flush();
 
@@ -412,7 +454,12 @@ int startExecutable(int argc, char** argv, int (*command)(const std::vector<std:
 #endif
         std::filesystem::path self = executablePath();
         if (!self.empty() && hasBundledProgram(self)) {
-            code = runBundled(self, std::move(args));
+            if (const char* asked = std::getenv("WW_LICENSES"); asked != nullptr && *asked != '\0' && std::strcmp(asked, "0") != 0) {
+                sayNotices();
+                code = 0;
+            } else {
+                code = runBundled(self, std::move(args));
+            }
         } else if (command != nullptr) {
             code = command(args);
         } else {
