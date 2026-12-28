@@ -9840,6 +9840,13 @@ static void forgetPathsBut(const std::vector<std::string>& libraries) {
     for (auto it = facts.folders.begin(); it != facts.folders.end();) it = under(fs::path(it->first).native()) ? std::next(it) : facts.folders.erase(it);
 }
 
+// Whether a file of a folder is one of code, .ww or a page template, asked of its name as the system holds it (0.10.00055): made text first,
+// a name that is none (on Windows half a UTF-16 pair, or before the manifest gave UTF-8 anything past the code page) threw, and no
+// script beside such a file ran.
+static bool holdsCode(const fs::path& file) {
+    return file.extension() == ".ww" || (file.extension() == ".html" && file.stem().extension() == ".ww" && !file.stem().stem().empty());
+}
+
 // The .ww files directly in a folder, in name order, its page templates (.ww.html) among them.
 static std::vector<fs::path> folderFiles(const std::string& folder) {
     auto known = pathFacts().folders.find(folder);
@@ -9852,20 +9859,19 @@ static std::vector<fs::path> folderFiles(const std::string& folder) {
     if (listing != nullptr) {
         for (const auto& [folded, entry] : listing->entries) {
             const fs::path file = where / entry.first;
-            if ((file.extension() == ".ww" || isTemplatePath(file.string())) && (entry.second == 1 || (entry.second == 0 && fs::is_regular_file(file, ec))))
+            if (holdsCode(file) && (entry.second == 1 || (entry.second == 0 && fs::is_regular_file(file, ec))))
                 paths.push_back(file);
         }
     } else {
         for (const fs::directory_entry& entry : fs::directory_iterator(where, ec))
-            if (entry.is_regular_file(ec) && (entry.path().extension() == ".ww" || isTemplatePath(entry.path().string()))) paths.push_back(entry.path());
+            if (entry.is_regular_file(ec) && holdsCode(entry.path())) paths.push_back(entry.path());
     }
     // Of a folder the program carries some files of (one was imported by its name), the others are the disk's.
     if (carriedAndDisk && carriedFolder(folder) && carried->whole.count(where.lexically_normal().string()) == 0) {
         const std::unordered_set<std::string> known(carried->folders.at(where.lexically_normal().string()).begin(),
                                                     carried->folders.at(where.lexically_normal().string()).end());
         for (const fs::directory_entry& entry : fs::directory_iterator(where, ec))
-            if (known.count(entry.path().filename().string()) == 0 && entry.is_regular_file(ec) &&
-                (entry.path().extension() == ".ww" || isTemplatePath(entry.path().string())))
+            if (holdsCode(entry.path()) && known.count(entry.path().filename().string()) == 0 && entry.is_regular_file(ec))
                 paths.push_back(entry.path());
     }
     std::sort(paths.begin(), paths.end());
@@ -11052,13 +11058,14 @@ static void namedIn(const fs::path& place, const std::vector<fs::path::string_ty
             for (const auto& [folded, entry] : *entries) {
                 const fs::path at = folder / entry.first;
                 const int kind = entry.second != 0 ? entry.second : pathKind(at);
-                const std::string name = shown + fs::path(entry.first).string();
+                // (Its name as text only where it is one asked for: another may be no text, 0.10.00055, holdsCode.)
+                auto name = [&] { return shown + fs::path(entry.first).string(); };
                 if (kind == 2 && sameNameAnyCase(entry.first, parts[i])) {
-                    if (last) out.emplace_back(name + "/", fileKeyOf(at));
-                    else next.emplace_back(at, name + "/");
+                    if (last) out.emplace_back(name() + "/", fileKeyOf(at));
+                    else next.emplace_back(at, name() + "/");
                 } else if (last && kind == 1 && (sameNameAnyCase(entry.first, parts[i]) || sameNameAnyCase(entry.first, withExtension))) {
                     std::error_code ec;
-                    if (canonicalPath(at, ec) != self.get()) out.emplace_back(name, fileKeyOf(at));
+                    if (canonicalPath(at, ec) != self.get()) out.emplace_back(name(), fileKeyOf(at));
                 }
             }
         }

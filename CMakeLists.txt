@@ -5,7 +5,7 @@ cmake_minimum_required(VERSION 3.20)
 # M9 and M10 together (plans/M10-plan.html) are 0.10.0.
 # Between milestones each minor build counts up after it (the user, 2026-11-17): 0.9.5001, 0.9.5002... and after 0.10.0:
 # 0.10.00001, 0.10.00002...
-project(WinterWolf VERSION 0.10.00054 LANGUAGES CXX)
+project(WinterWolf VERSION 0.10.00055 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -491,6 +491,10 @@ if(MSVC)
     # be touched; native code's list add writes there and moves the end on (2026-11-15), which
     # the library's marks would not follow. (libstdc++ marks nothing unless asked.)
     target_compile_definitions(${part} PRIVATE _DISABLE_VECTOR_ANNOTATION _DISABLE_STRING_ANNOTATION)
+  endforeach()
+  # UTF-8 as the process's code page, in the exe's manifest (and so in every program built from it, a copy of it).
+  foreach(linked ww ff)
+    target_sources(${linked} PRIVATE cmake/ww.manifest)
   endforeach()
   # The parser and compiler recurse over nested source; give them room.
   foreach(linked ww ff)

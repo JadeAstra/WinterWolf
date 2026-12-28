@@ -12,6 +12,7 @@
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include <system_error>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -466,6 +467,14 @@ int startExecutable(int argc, char** argv, int (*command)(const std::vector<std:
             reportFatal("ww: this executable holds no program and no ww command\n");
             code = kExitUsage;
         }
+#ifdef _WIN32
+    } catch (const std::system_error& e) {
+        // A file or folder named by half a UTF-16 pair, which Windows allows and which is no text (0.10.00055).
+        const bool noText = e.code().category() == std::system_category() && e.code().value() == ERROR_NO_UNICODE_TRANSLATION;
+        reportFatal(noText ? std::string("ww: the name of a file or folder is no text (half of a UTF-16 pair alone), and ww cannot use it; name it otherwise\n")
+                           : std::string("ww: internal error: ") + e.what() + "\n");
+        code = noText ? kExitNoInput : kExitRuntimeError;
+#endif
     } catch (const std::exception& e) {
         reportFatal(std::string("ww: internal error: ") + e.what() + "\n");
         code = kExitRuntimeError;
