@@ -17,6 +17,7 @@
 
 #include "../value.h"
 #include "native.h"
+#include "flat.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -35,7 +36,7 @@ namespace ww::native::ssa {
 namespace {
 
 enum Holds : uint8_t { Is = 1, May = 2 };  // (a slot not there: holds something else)
-using State = std::map<int, Holds>;
+using State = FlatMap<int, Holds>;
 
 // What a step does with the frame's slots: those it reads, those it writes; `known` false where it may
 // touch any.
@@ -566,7 +567,7 @@ struct Making {
     std::map<uint32_t, int> cells;   // each of its arguments kept as a value, by its place: its cell (RegionContext::kept)
     std::string why;
     std::vector<State> in;
-    std::vector<bool> reached;
+    std::vector<bool> reached, again;
     // Each way from one instruction to another the object was followed along (not a way in, nor through a way
     // out of the region's own): from where (a step's jump, or -1 on past the last), to where, what held there.
     struct Way {
@@ -754,6 +755,7 @@ const bool isFloat = s.stem == "getpf" || s.stem == "setpf";
             if (first.empty()) return;
             reached[k] = true;
             in[k] = std::move(first);
+            again[k] = true;
             held.insert(to);
             changed = true;
             return;
@@ -763,16 +765,16 @@ const bool isFloat = s.stem == "getpf" || s.stem == "setpf";
             const auto was = in[k].find(slot_);
             if (was == in[k].end()) {
                 in[k][slot_] = May;
-                changed = true;
+                changed = again[k] = true;
             } else if (was->second != h && was->second != May) {
                 was->second = May;
-                changed = true;
+                changed = again[k] = true;
             }
         }
         for (auto& [slot_, h] : in[k])
             if (h == Is && st.count(slot_) == 0) {
                 h = May;
-                changed = true;
+                changed = again[k] = true;
             }
     }
     // Through a way out on to a way in of the region's own: what it writes back, then on.
@@ -827,14 +829,15 @@ const bool isFloat = s.stem == "getpf" || s.stem == "setpf";
         bool changed = false;
         std::string failed;
         held.clear();
-        for (const Maker& m : makers) held.insert(m.ins);
-        for (int round = 0; round < 256; round++) {
-            changed = false;
-            ways.clear();
-            failed.clear();
+        again.assign(r.ins.size(), false);
+        for (const Maker& m : makers) held.insert(m.ins), again[static_cast<size_t>(m.ins)] = true;
+        // (Until it settles only what something new has come to, 0.10.00058; then each once, its ways kept: they were kept anew for each
+        // instruction each time round, a tenth of the time making the world generator's code took.)
+        auto each = [&](bool keeping) {
             for (const int i : held) {  // (in order, one found on the way too)
                 Instruction& x = at(i);
-                if (!x.known) continue;
+                if (!x.known || (!keeping && !again[static_cast<size_t>(i)])) continue;
+                again[static_cast<size_t>(i)] = false;
                 const bool ok = walk(i, [&](int k, State& st) {
                     if (k >= 0) {
                         const Step& s = x.steps[static_cast<size_t>(k)];
@@ -842,7 +845,7 @@ const bool isFloat = s.stem == "getpf" || s.stem == "setpf";
                             if (e >= 0 && x.exits[static_cast<size_t>(e)].toEntry >= 0 && !through(i, e, st, changed)) return false;
                         if (s.jumpTo >= 0) {
                             meet(s.jumpTo, st, changed);
-                            ways.push_back(Way{i, k, s.jumpTo, s.pastTest, st});
+                            if (keeping) ways.push_back(Way{i, k, s.jumpTo, s.pastTest, st});
                         }
                         return true;
                     }
@@ -850,17 +853,18 @@ const bool isFloat = s.stem == "getpf" || s.stem == "setpf";
                         if (x.exits[static_cast<size_t>(x.fallExit)].toEntry >= 0) return through(i, x.fallExit, st, changed);
                     } else if (x.fallsThrough && i + 1 < static_cast<int>(r.ins.size())) {
                         meet(i + 1, st, changed);
-                        ways.push_back(Way{i, -1, i + 1, false, st});
+                        if (keeping) ways.push_back(Way{i, -1, i + 1, false, st});
                     }
                     return true;
                 });
                 // (An instruction it cannot be followed through: the others still followed, for the ways split looks at, 0.9.50277:
                 // a read where it may be, after the ways that meet there were followed, copied or made on by split.)
-                if (!ok) {
-                    if (failed.empty()) failed = why;
-                    continue;
-                }
+                if (!ok && failed.empty()) failed = why;
             }
+        };
+        for (int round = 0; round < 256; round++) {
+            changed = false;
+            each(false);
             // Settled, going along the ways that hold it: then those that come in from where it is not held (the VM's ways in, and where a
             // call it makes, or one of the region's own, comes back, too).
             if (!changed) {
@@ -873,6 +877,9 @@ const bool isFloat = s.stem == "getpf" || s.stem == "setpf";
                 }
             }
             if (!changed) {
+                ways.clear();
+                failed.clear();
+                each(true);
                 for (const int i : held)
                     for (const auto& [slot_, h] : in[static_cast<size_t>(i)])
                         if (h == May) met.insert(slot_);

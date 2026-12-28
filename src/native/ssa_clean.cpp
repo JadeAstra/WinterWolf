@@ -12,6 +12,7 @@
 // a field read of it, at each method body put in place) is left out.
 // A way in knows nothing; neither does a step whose slots are not known, nor, of fields, one that may write one.
 #include "native.h"
+#include "flat.h"
 #include "ssa.h"
 #include "ssa_graph.h"
 
@@ -21,6 +22,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <array>
+#include <bit>
 #include <map>
 #include <set>
 #include <string>
@@ -39,13 +42,13 @@ namespace {
 using FieldKey = std::tuple<int, std::string, int64_t, int64_t>;
 
 struct Facts {
-    std::map<int, int> holds;                    // slot -> its value's number
-    std::set<std::pair<int, int64_t>> classes;   // (value, the global holding the class) checked
-    std::map<FieldKey, Reg> fields;              // a field read, and the pass's register holding it
+    FlatMap<int, int> holds;                     // slot -> its value's number
+    FlatSet<std::pair<int, int64_t>> classes;  // (value, the global holding the class) checked
+    FlatMap<FieldKey, Reg> fields;               // a field read, and the pass's register holding it
     int flag = -1;                               // the slot whose bool the flag's register holds too, -1 none (0.10.00002)
-    std::map<int, uint32_t> small;               // a value kept in itself (a Color): its type's number
-    std::set<int> unset;                         // a value copied out of a list (hidxsm) whose item is still as it was then
-    std::map<int, int64_t> items;                // a Ref to an item of a list looked at once, in it (hiref): which list, until one may change
+    FlatMap<int, uint32_t> small;                // a value kept in itself (a Color): its type's number
+    FlatSet<int> unset;                          // a value copied out of a list (hidxsm) whose item is still as it was then
+    FlatMap<int, int64_t> items;                 // a Ref to an item of a list looked at once, in it (hiref): which list, until one may change
     bool operator==(const Facts& o) const { return holds == o.holds && classes == o.classes && fields == o.fields && flag == o.flag && small == o.small && items == o.items && unset == o.unset; }
 };
 
@@ -121,6 +124,8 @@ private:
     Region& r_;
     std::vector<Facts> in_;
     std::vector<bool> reached_;
+    // The instructions something new has come to since follow() last walked them: the others would give on what they gave before.
+    std::vector<bool> again_;
     std::map<std::tuple<int, int, int>, int> numbers_;  // (instruction, step, slot) -> the value it gave the slot
     std::map<std::pair<int, int>, Reg> own_;            // a field read's register of the pass's own, by its step
     int nextOwn_ = -3000000;  // (below the first tier's own registers, above part 8's)
@@ -202,26 +207,34 @@ private:
         if (!reached_[k]) {
             reached_[k] = true;
             in_[k] = st;
+            again_[k] = true;
             changed = true;
             return;
         }
+        // (What does not hold of both taken out.)
         Facts& now = in_[k];
-        Facts both;
-        both.flag = now.flag == st.flag ? now.flag : -1;
-        for (const auto& [slot, v] : now.holds)
-            if (auto o = st.holds.find(slot); o != st.holds.end() && o->second == v) both.holds[slot] = v;
-        for (const auto& c : now.classes)
-            if (st.classes.count(c) != 0) both.classes.insert(c);
-        for (const auto& [key, reg] : now.fields)
-            if (auto o = st.fields.find(key); o != st.fields.end() && o->second == reg) both.fields[key] = reg;
-        for (const auto& [v, id] : now.small)
-            if (auto o = st.small.find(v); o != st.small.end() && o->second == id) both.small[v] = id;
-        for (const int v : now.unset)
-            if (st.unset.count(v) != 0) both.unset.insert(v);
-        for (const auto& [v, list] : now.items)
-            if (auto o = st.items.find(v); o != st.items.end() && o->second == list) both.items[v] = list;
-        if (!(both == now)) {
-            now = std::move(both);
+        bool less = false;
+        if (now.flag != st.flag && now.flag != -1) now.flag = -1, less = true;
+        auto keep = [&less](auto& all, auto&& holds) {
+            for (auto it = all.begin(); it != all.end();) {
+                if (holds(*it)) ++it;
+                else it = all.erase(it), less = true;
+            }
+        };
+        auto same = [](const auto& there) {
+            return [&there](const auto& e) {
+                const auto o = there.find(e.first);
+                return o != there.end() && o->second == e.second;
+            };
+        };
+        keep(now.holds, same(st.holds));
+        keep(now.classes, [&](const auto& c) { return st.classes.count(c) != 0; });
+        keep(now.fields, same(st.fields));
+        keep(now.small, same(st.small));
+        keep(now.unset, [&](int v) { return st.unset.count(v) != 0; });
+        keep(now.items, same(st.items));
+        if (less) {
+            again_[k] = true;
             changed = true;
         }
     }
@@ -245,7 +258,8 @@ private:
                 checkedClass = s.ki;
                 checkFlag = s.defs[0];
             }
-            Facts after = st;
+            // (In place: copied for each step, they were a tenth of the time making a region took, 0.10.00058.)
+            Facts& after = st;
             transfer(after, i, k, s);
             if (s.jumpTo >= 0) jumpTo_(s.jumpTo, after);
             // On past a jump on a class check's answer, not taken: of that class.
@@ -254,7 +268,6 @@ private:
                 for (const auto& [slot, v] : after.holds) same = same || v == wasChecked;
                 if (same) after.classes.insert({wasChecked, checkedClass});
             }
-            st = std::move(after);
         }
         each(-1, st);
         if (x.fallExit < 0 && x.fallsThrough && i + 1 < static_cast<int>(r_.ins.size())) jumpTo_(i + 1, st);
@@ -303,6 +316,7 @@ private:
     bool follow() {
         in_.assign(r_.ins.size(), Facts{});
         reached_.assign(r_.ins.size(), false);
+        again_.assign(r_.ins.size(), false);
         following_ = true;
         // Every way in, and where a way out comes back and a call returns: nothing known.
         std::vector<int> starts{0};
@@ -319,7 +333,8 @@ private:
             changed_ = false;
             for (const int e : starts) meet(e, Facts{}, changed_);
             for (int i = 0; i < static_cast<int>(r_.ins.size()); i++) {
-                if (!at(i).known || !reached_[static_cast<size_t>(i)]) continue;
+                if (!at(i).known || !again_[static_cast<size_t>(i)]) continue;
+                again_[static_cast<size_t>(i)] = false;
                 walk(i, [](int, const Facts&) {});
             }
             if (!changed_) {
@@ -350,7 +365,7 @@ private:
             walk(i, [&](int k, const Facts& before) {
                 if (k < 0) return;
                 const Step& s = x.steps[static_cast<size_t>(k)];
-                Facts st = before;
+                const Facts& st = before;
                 // (A bool just stored from the flag: `a or b`, whose answer is stored on each way and loaded where they meet, 12 instructions
                 // each. WW_FLAG_AGAIN=1: loaded, as before.)
                 static const bool flagAgain = std::getenv("WW_FLAG_AGAIN") != nullptr;
@@ -892,7 +907,7 @@ namespace {
 bool registersAlone(const std::string& stem) {
     static const std::set<std::string> pure = {
         "movi",  "movf",  "setik", "setfk", "cvtif", "andi",  "ori",   "xori",  "andik", "orik",  "xorik", "shlik", "shrik", "ushrik",
-        "shli",  "shri",  "ushri", "ushr32", "waddi", "wsubi", "wmuli", "waddik", "wsubik", "wmulik", "addwi", "addwik", "mini", "maxi", "wnegi", "pickltk", "pickeqk",
+        "shli",  "shri",  "ushri", "ushr32", "waddi", "wsubi", "wmuli", "waddik", "wsubik", "wmulik", "addwi", "addwik", "mini", "maxi", "wnegi", "pickltk", "pickeqk", "pickf",
         "addf",  "subf",  "mulf",  "divf",  "addfk", "subfk", "mulfk", "divfk", "addfkr", "subfkr", "mulfkr", "divfkr", "modf", "modfk", "modfkr", "mathf", "mathff", "negf", "absf",
         "vand", "vandn", "vor", "vnot", "vfirsts", "vlasts", "v4low", "v4high", "v4of", "m4bits", "m2bits", "v4add", "v4sub", "v4mul", "v4div", "v4min", "v4max", "v4neg", "v4abs", "v4sqrt", "v4lt", "v4le", "v4eq", "v4all", "v4lane", "v4sum", "v2add", "v2sub", "v2mul", "v2div", "v2min", "v2max", "v2neg", "v2abs", "v2sqrt", "v2lt", "v2le", "v2eq", "v2all", "v2lane", "v2sum",
         "minf",  "maxf",  "sqrtf", "tof32", "ltii",  "leii",  "gtii",  "geii",  "eqii",  "ltik",  "leik",  "gtik",  "geik",  "eqik",  "ltff",
@@ -2249,11 +2264,17 @@ private:
     // registers alone: both worked out and one taken (pickltk, pickeqk, mini, maxi), where a jump is guessed by the processor, some 15 to 20
     // cycles lost each time it is wrong (0.10.00049: gradient3, 32 such choices by a hash's bits, 120 ns to 40). A way seldom gone (or nearly
     // always), as the region counted, stays a jump, which is guessed. WW_CHOICES_JUMP=1: as before. How many.
+    // (And of floats, and by a comparison of two values or of floats, 0.10.00058: the answer in the flag, a float picked by it (pickf), or the
+    // lesser or the greater of the two compared (minf, maxf) where that is what is picked, NaN and -0 as the comparison has them; and a number's
+    // size, `x < 0 ? -x : x` (absi), which leaves for the VM where -x does. WW_CHOICES_FEW=1: none of these.)
     int choose() {
         static const bool off = std::getenv("WW_CHOICES_JUMP") != nullptr;
         if (off) return 0;
         static const std::set<std::string, std::less<>> quick = {"movi", "setik", "andi", "ori", "xori", "andik", "orik", "xorik", "shlik", "shrik", "ushrik", "ushr32", "waddi", "wsubi",
                                                                  "waddik", "wsubik", "addwi", "addwik", "mini", "maxi", "wnegi", "pickltk", "pickeqk"};
+        static const std::set<std::string, std::less<>> quickFloat = {"movf", "setfk", "addf", "subf", "mulf", "addfk", "subfk", "mulfk", "addfkr", "subfkr", "mulfkr", "negf", "absf", "minf", "maxf", "pickf"};
+        static const bool few = std::getenv("WW_CHOICES_FEW") != nullptr;
+        std::vector<char> flagAfter;  // whether a value of the flag's is read past each block's end; empty: not worked out since the last change
         int chosen = 0;
         for (bool again = true; again;) {
             again = false;
@@ -2265,18 +2286,38 @@ private:
                 bool constant = false;
                 const bool onFlag = jump.step->stem == "jtrue" || jump.step->stem == "jfalse";
                 char c = onFlag ? (jump.step->stem == "jtrue" ? '!' : '=') : jump.step->stem[0] == 'j' ? saysOf(jump.step->stem, constant) : 0;
-                if (c == 0 || jump.uses.size() != (constant || onFlag ? 1u : 2u)) continue;
+                // (Of floats: what it asks, and whether it jumps where that does not hold, which is not the opposite asked, as NaN is neither.)
+                bool otherwise = false;
+                const char cf = c == 0 && !few ? saysOfFloats(jump.step->stem, constant, otherwise) : 0;
+                if ((c == 0 && cf == 0) || jump.uses.size() != (constant || onFlag ? 1u : 2u)) continue;
                 int64_t k = onFlag ? 0 : jump.step->ki;
                 // Where the two ways meet, each through a block of its own or straight there.
+                // (The node of a way that does no more than `-x` of the x compared with 0, checked: its place, or -1.)
+                auto sizeAt = [&](int b) {
+                    if (few || !constant || c == 0 || onFlag) return -1;
+                    const bool taken = b == from.jumpTo;
+                    const char is = taken ? c : otherwiseOf(c);
+                    if (!(is == '<' && (k == 0 || k == 1)) && !(is == 'l' && (k == 0 || k == -1))) return -1;
+                    int at = -1;
+                    for (const int id : g_.blocks[static_cast<size_t>(b)].nodes) {
+                        const Node& n = g_.nodes[static_cast<size_t>(id)];
+                        if (n.kind != NodeKind::Step || n.step == nullptr) return -1;
+                        if (n.step->stem == "jump" && n.exitState < 0 && n.jumpState < 0) continue;
+                        if (at >= 0 || n.step->stem != "negi" || n.exitState < 0 || n.jumpState >= 0 || n.uses.size() != 1 || n.defs.size() != 1 || same(n.uses[0]) != same(jump.uses[0])) return -1;
+                        at = id;
+                    }
+                    return at;
+                };
                 auto arm = [&](int b) {  // (where it goes on to, or -1: not one)
                     const Block& x = g_.blocks[static_cast<size_t>(b)];
                     if (x.kind != BlockKind::Code || x.preds.size() != 1 || x.succs.size() != 1 || x.nodes.size() > 4) return -1;
+                    if (sizeAt(b) >= 0) return x.succs[0];
                     int works = 0;
                     for (const int id : x.nodes) {
                         const Node& n = g_.nodes[static_cast<size_t>(id)];
                         if (n.kind == NodeKind::Step && n.step != nullptr && n.step->stem == "jump" && id == x.nodes.back() && n.exitState < 0 && n.jumpState < 0) continue;
-                        if (!plain(n) || isFlag(n.defs[0]) || (quick.count(n.step->stem) == 0 && !(n.step->proven && (n.step->stem == "addi" || n.step->stem == "subi")))) return -1;
-                        if (n.step->stem != "movi" && n.step->stem != "setik" && ++works > 2) return -1;
+                        if (!plain(n) || isFlag(n.defs[0]) || (quick.count(n.step->stem) == 0 && (few || quickFloat.count(n.step->stem) == 0) && !(n.step->proven && (n.step->stem == "addi" || n.step->stem == "subi")))) return -1;
+                        if (n.step->stem != "movi" && n.step->stem != "setik" && n.step->stem != "movf" && n.step->stem != "setfk" && ++works > 2) return -1;
                     }
                     return x.succs[0];
                 };
@@ -2291,20 +2332,24 @@ private:
                     if (to.preds[p] == byFall) fallAt = p;
                 }
                 if (jumpAt == to.preds.size() || fallAt == to.preds.size() || jumpAt == fallAt) continue;
+                const int size = sizeAt(j) >= 0 ? sizeAt(j) : sizeAt(f);
                 std::vector<int> phis;
                 bool fits = true;
                 int picks = 0;
+                bool floats = false;
                 for (const int id : to.nodes) {
                     const Node& n = g_.nodes[static_cast<size_t>(id)];
                     if (n.kind != NodeKind::Phi) break;
                     if (n.uses[jumpAt] != n.uses[fallAt]) {
                         picks++;
-                        for (const int v : {n.uses[jumpAt], n.uses[fallAt], n.defs[0]}) fits = fits && g_.values[static_cast<size_t>(v)].reg.cls == Int && !isFlag(v);
+                        const uint8_t cls = g_.values[static_cast<size_t>(n.defs[0])].reg.cls;
+                        for (const int v : {n.uses[jumpAt], n.uses[fallAt], n.defs[0]}) fits = fits && g_.values[static_cast<size_t>(v)].reg.cls == cls && !isFlag(v);
+                        floats = floats || cls == Float;
                     }
                     fits = fits && !isFlag(n.defs[0]);
                     phis.push_back(id);
                 }
-                if (!fits || picks < 1 || picks > 2) continue;
+                if (!fits || picks < 1 || picks > 2 || (few && floats)) continue;
                 // (How often each way was gone, where the region counted.)
                 auto often = [&](int b) {
                     const int i = g_.blocks[static_cast<size_t>(b)].ins;
@@ -2316,9 +2361,46 @@ private:
                     if (const double p = b == meet ? -1.0 : often(b); all > 0 && p >= 0 && (p < 0.05 * all || p > 0.95 * all)) guessed = true;
                 if (guessed) continue;
                 // The comparison as one of the two there are, whether what the jump's way gives is taken where it holds.
-                const int left = jump.uses[0], right = constant || onFlag ? -1 : jump.uses[1];
+                int left = jump.uses[0], right = constant || onFlag ? -1 : jump.uses[1];
                 bool jumps = true, equal = false;
-                if (right < 0) {
+                // (Or the answer in the flag, `jumps` where it is what makes it jump.)
+                bool byFlag = false;
+                const Step* const asked = jump.step;
+                auto least = [&](int x, int y) {  // (the lesser or the greater of the two floats compared: '<', '>', else 0)
+                    if ((cf != '<' && cf != '>') || g_.values[static_cast<size_t>(x)].reg.cls != Float) return char{0};
+                    const int yes = same(otherwise ? y : x), no = same(otherwise ? x : y), l = same(left);
+                    auto isRight = [&](int v) {
+                        if (right >= 0) return v == same(right);
+                        int64_t i = 0;
+                        double d = 0;
+                        bool isFloat = false;
+                        return this->constant(v, i, d, isFloat) && isFloat && std::bit_cast<uint64_t>(d) == std::bit_cast<uint64_t>(asked->kf);
+                    };
+                    if (yes == l && isRight(no)) return cf;
+                    if (no == l && isRight(yes)) return cf == '<' ? '>' : '<';
+                    return char{0};
+                };
+                if (size >= 0) {
+                    // The one value picked: x's size.
+                    const Node& negated = g_.nodes[static_cast<size_t>(size)];
+                    if (picks != 1) continue;
+                    for (const int id : phis) {
+                        const Node& n = g_.nodes[static_cast<size_t>(id)];
+                        const int x = n.uses[jumpAt], y = n.uses[fallAt];
+                        if (x != y && !(x == negated.defs[0] && same(y) == same(left)) && !(y == negated.defs[0] && same(x) == same(left))) fits = false;
+                    }
+                    if (!fits) continue;
+                } else if (cf != 0) {
+                    byFlag = true;
+                    jumps = !otherwise;
+                } else if (onFlag) {
+                    byFlag = floats;
+                    jumps = byFlag ? c == '!' : c == '=';
+                    equal = true;
+                } else if (floats && !few) {
+                    byFlag = true;
+                    jumps = c != '!';
+                } else if (right < 0) {
                     if (c == 'l' || c == '>') {
                         if (k == INT64_MAX) continue;
                         k++;
@@ -2333,9 +2415,28 @@ private:
                         const int x = n.uses[jumpAt], y = n.uses[fallAt];
                         if (x != y && !(same(x) == same(left) && same(y) == same(right)) && !(same(x) == same(right) && same(y) == same(left))) fits = false;
                     }
-                    if (!fits) continue;
+                    if (!fits) {
+                        if (few) continue;
+                        byFlag = true;
+                    }
                 } else {
-                    continue;
+                    if (few) continue;
+                    byFlag = true;
+                    jumps = c != '!';
+                }
+                // (The flag is one: no value of it read past here.)
+                if (byFlag && !onFlag) {
+                    bool all = true;
+                    for (const int id : phis) {
+                        const Node& n = g_.nodes[static_cast<size_t>(id)];
+                        const int x = n.uses[jumpAt], y = n.uses[fallAt];
+                        all = all && (x == y || least(x, y) != 0);
+                    }
+                    if (all) byFlag = false;
+                    if (byFlag) {
+                        if (flagAfter.empty()) flagAfter = flagsReadAfter();
+                        if (flagAfter[static_cast<size_t>(a)] != 0) continue;
+                    }
                 }
                 // What each way works out, then the choices, in the first block.
                 from.nodes.pop_back();
@@ -2344,7 +2445,7 @@ private:
                     Block& x = g_.blocks[static_cast<size_t>(b)];
                     for (const int id : x.nodes) {
                         Node& n = g_.nodes[static_cast<size_t>(id)];
-                        if (n.step->stem == "jump") continue;
+                        if (n.step->stem == "jump" || id == size) continue;
                         n.block = a;
                         from.nodes.push_back(id);
                     }
@@ -2355,6 +2456,28 @@ private:
                 // (Where no other way comes there: one block from here on, the values themselves where the phis were read.)
                 const bool alone = to.preds.size() == 2;
                 std::vector<int> picked;
+                if (byFlag && !onFlag) {
+                    static const std::map<char, std::array<const char*, 4>> asks = {{'<', {"ltii", "ltik", "ltff", "ltfk"}}, {'l', {"leii", "leik", "leff", "lefk"}},
+                                                                                    {'>', {"gtii", "gtik", "gtff", "gtfk"}}, {'g', {"geii", "geik", "geff", "gefk"}},
+                                                                                    {'=', {"eqii", "eqik", "eqff", "eqfk"}}, {'!', {"eqii", "eqik", "eqff", "eqfk"}}};
+                    const uint8_t cls = cf != 0 ? Float : Int;
+                    const Reg one{nextReg_--, cls}, two{nextReg_--, cls}, flag{r_.flagSlot, Int};
+                    const char* const stem = asks.at(cf != 0 ? cf : c)[(cf != 0 ? 2u : 0u) + (right < 0 ? 1u : 0u)];
+                    Step ask = right < 0 ? made(stem, {one}, {one}, {flag}, k) : made(stem, {one, two}, {one, two}, {flag});
+                    ask.kf = asked->kf;
+                    g_.ownSteps.push_back(std::move(ask));
+                    Node n;
+                    n.kind = NodeKind::Step;
+                    n.block = a;
+                    n.step = &g_.ownSteps.back();
+                    n.uses = right < 0 ? std::vector<int>{left} : std::vector<int>{left, right};
+                    const int node = static_cast<int>(g_.nodes.size());
+                    left = static_cast<int>(g_.values.size());
+                    g_.values.push_back(Value{flag, node});
+                    n.defs = {left};
+                    g_.nodes.push_back(std::move(n));
+                    from.nodes.push_back(node);
+                }
                 for (const int id : phis) {
                     const int x = g_.nodes[static_cast<size_t>(id)].uses[jumpAt], y = g_.nodes[static_cast<size_t>(id)].uses[fallAt];
                     if (x == y) {
@@ -2365,7 +2488,30 @@ private:
                     Node n;
                     n.kind = NodeKind::Step;
                     n.block = a;
-                    if (right >= 0) {
+                    if (const char is = least(x, y); is != 0) {
+                        const Reg one{was.slot, Float}, two{other.slot, Float};
+                        g_.ownSteps.push_back(made(is == '<' ? "minf" : "maxf", {one, two}, {one, two}, {one}));
+                        n.uses = {otherwise ? x : y, otherwise ? y : x};  // (what is picked where it does not hold, then where it does)
+                    } else if (size >= 0) {
+                        const Node& negated = g_.nodes[static_cast<size_t>(size)];
+                        Step whole = *negated.step;
+                        whole.stem = "absi";
+                        whole.named = {was};
+                        whole.uses = {was};
+                        whole.defs = {was};
+                        g_.ownSteps.push_back(std::move(whole));
+                        n.uses = {left};
+                        n.exitState = negated.exitState;
+                        n.ins = negated.ins;
+                        n.at = negated.at;
+                    } else if (byFlag && g_.values[static_cast<size_t>(x)].reg.cls == Float) {
+                        const Reg one{was.slot, Float}, two{other.slot, Float}, flag{r_.flagSlot, Int};
+                        g_.ownSteps.push_back(made("pickf", {one, two}, {one, two, flag}, {one}));
+                        n.uses = {jumps ? y : x, jumps ? x : y, left};
+                    } else if (byFlag) {
+                        g_.ownSteps.push_back(made("pickeqk", {was, other, of}, {was, other, of}, {was}, 0));
+                        n.uses = {jumps ? x : y, jumps ? y : x, left};
+                    } else if (right >= 0) {
                         const bool less = (c == '<' || c == 'l') == (same(x) == same(left));
                         g_.ownSteps.push_back(made(less ? "mini" : "maxi", {was, other}, {was, other}, {was}));
                         n.uses = {y, x};
@@ -2378,6 +2524,7 @@ private:
                     const int v = alone ? phi : static_cast<int>(g_.values.size());
                     if (alone) g_.values[static_cast<size_t>(v)].def = node;
                     else g_.values.push_back(Value{Reg(g_.values[static_cast<size_t>(phi)].reg), node});
+                    if (n.exitState >= 0) g_.states[static_cast<size_t>(n.exitState)].node = node;
                     n.defs = {v};
                     g_.nodes.push_back(std::move(n));
                     from.nodes.push_back(node);
@@ -2416,6 +2563,7 @@ private:
                 }
                 g_.copiesPropagated = true;
                 orderAgain(g_);
+                flagAfter.clear();
                 chosen++;
                 again = true;
                 break;
@@ -2423,13 +2571,73 @@ private:
         }
         return chosen > 0 ? chosen + dropUnread() : 0;
     }
+    // What a jump on floats asks (jltff, jnltfk), as saysOf; `otherwise`: it jumps where that does not hold.
+    static char saysOfFloats(const std::string& s, bool& constant, bool& otherwise) {
+        const size_t at = s.size() == 5 && s[0] == 'j' ? 1 : s.size() == 6 && s[0] == 'j' && s[1] == 'n' ? 2 : 0;
+        if (at == 0 || s[at + 2] != 'f' || (s[at + 3] != 'f' && s[at + 3] != 'k')) return 0;
+        const std::string_view op = std::string_view(s).substr(at, 2);
+        const char c = op == "lt" ? '<' : op == "le" ? 'l' : op == "gt" ? '>' : op == "ge" ? 'g' : op == "eq" ? '=' : 0;
+        if (c == 0) return 0;
+        constant = s[at + 3] == 'k';
+        otherwise = at == 2;
+        return c;
+    }
+    // Whether a value of the flag's is read past the end of each block.
+    std::vector<char> flagsReadAfter() const {
+        std::vector<char> after(g_.blocks.size(), 0);
+        std::vector<std::vector<int>> readIn(g_.values.size());  // each of the flag's values: the blocks it is read in, a phi's at the end of the one before
+        std::vector<std::pair<int, int>> ends;
+        auto read = [&](int v, int block) {
+            if (v >= 0 && isFlag(v) && block >= 0) readIn[static_cast<size_t>(v)].push_back(block);
+        };
+        for (size_t b = 0; b < g_.blocks.size(); b++)
+            for (const int id : g_.blocks[b].nodes) {
+                const Node& n = g_.nodes[static_cast<size_t>(id)];
+                for (size_t u = 0; u < n.uses.size(); u++) {
+                    if (n.uses[u] < 0 || !isFlag(n.uses[u])) continue;
+                    if (n.kind == NodeKind::Phi) ends.push_back({n.uses[u], g_.blocks[b].preds[u]});
+                    else read(n.uses[u], static_cast<int>(b));
+                }
+                for (const int state : {n.exitState, n.jumpState})
+                    if (state >= 0)
+                        for (const auto& list : g_.states[static_cast<size_t>(state)].uses)
+                            for (const int v : list) read(v, static_cast<int>(b));
+            }
+        std::vector<int> todo;
+        std::vector<char> seen;
+        auto from = [&](int v, const std::vector<int>& blocks, const std::vector<int>& endOf) {
+            const int def = g_.values[static_cast<size_t>(v)].def, made = def < 0 ? -1 : g_.nodes[static_cast<size_t>(def)].block;
+            seen.assign(g_.blocks.size(), 0);
+            auto before = [&](int b) {
+                for (const int p : g_.blocks[static_cast<size_t>(b)].preds) {
+                    after[static_cast<size_t>(p)] = 1;
+                    if (p != made && !seen[static_cast<size_t>(p)]) seen[static_cast<size_t>(p)] = 1, todo.push_back(p);
+                }
+            };
+            for (const int b : blocks)
+                if (b != made) before(b);
+            for (const int b : endOf) {
+                after[static_cast<size_t>(b)] = 1;
+                if (b != made) before(b);
+            }
+            while (!todo.empty()) {
+                const int b = todo.back();
+                todo.pop_back();
+                before(b);
+            }
+        };
+        for (size_t v = 0; v < readIn.size(); v++)
+            if (!readIn[v].empty()) from(static_cast<int>(v), readIn[v], {});
+        for (const auto& [v, b] : ends) from(v, {}, {b});
+        return after;
+    }
     // The value a value is a copy of.
     int same(int v) const {
         for (int step = 0; step < 16; step++) {
             const int def = g_.values[static_cast<size_t>(v)].def;
             if (def < 0) return v;
             const Node& n = g_.nodes[static_cast<size_t>(def)];
-            if (n.kind != NodeKind::Step || n.step == nullptr || n.step->stem != "movi" || n.uses.size() != 1) return v;
+            if (n.kind != NodeKind::Step || n.step == nullptr || (n.step->stem != "movi" && n.step->stem != "movf") || n.uses.size() != 1) return v;
             v = n.uses[0];
         }
         return v;

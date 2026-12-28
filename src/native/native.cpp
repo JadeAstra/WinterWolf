@@ -900,7 +900,7 @@ struct CheckObjects {
 // its payload alone at 48, an int value at 64, a float value at 80 (typed), the shape another's,
 // and one set once (bits the C++ step looks at).
 alignas(16) uint8_t fakeObject[128] = {};
-uint64_t cacheWords[5] = {};
+uint64_t cacheWords[8] = {};
 void resetFakeObject(int shape) {
     std::memset(fakeObject, 0, sizeof fakeObject);
     fakeObject[layout::kObjType] = layout::kTypeInstance;
@@ -918,7 +918,14 @@ void resetFakeObject(int shape) {
     cacheWords[1] = s | 64 << 16;
     cacheWords[2] = s | 80 << 16 | uint64_t{layout::kTypeIdFloat} << 8;
     cacheWords[3] = uint64_t{0x9999} << 32 | 48 << 16 | 0x80 | layout::kKindInt;
-    cacheWords[4] = s | 48 << 16 | 0x80 | 0x20 | 0x40 | layout::kKindInt | 2 << 8;
+    cacheWords[4] = s | 112 << 16 | 0x80 | 0x20 | 0x40 | layout::kKindInt | 2 << 8;
+    // (One set once that has its value; one with a bit alone, not set; and one kept as a value, set once, with none yet and with one, 0.10.00058.)
+    fakeObject[layout::kInstData + 1] = 1 << 1;
+    std::memcpy(fakeObject + 112, &payload, 8);
+    fakeObject[96] = shape % 2 == 0 ? layout::kKindUndefined : layout::kKindInt;
+    cacheWords[5] = s | 112 << 16 | 0x80 | 0x20 | 0x40 | layout::kKindInt | 9 << 8;
+    cacheWords[6] = s | 112 << 16 | 0x80 | 0x20 | layout::kKindInt | 15 << 8;
+    cacheWords[7] = s | 96 << 16 | 1 | uint64_t{layout::kTypeIdInt} << 8;
 }
 bool fieldFamily(const std::string& family) {
     return family == "getpi" || family == "getpf" || family == "getpv" || family == "setpi" || family == "setpf" || family == "setpv" || family == "setpb" || family == "lookp" || family == "lookpw";
@@ -1121,7 +1128,7 @@ std::string checkEmittedSteps(size_t* compared) {
                     }
                 }
             }
-            if (familyView == "callnat" || familyView == "mkobj" || familyView == "hchkall" || familyView == "plcat" || familyView == "plcnext" || familyView == "ncall" || familyView == "ncallv" || familyView == "inl" || familyView == "nleft" || familyView == "inroom" || familyView == "jnseen" || familyView == "jninst" || familyView == "jnval" || familyView == "objcls" || familyView == "clsis" || familyView == "leavenow" || familyView == "pusho" || familyView == "fitst" || familyView == "fitsv" || familyView == "cellv" || familyView == "cellk" || familyView == "cellc" || familyView == "vcell" || familyView == "boxc" || familyView == "slotk" || familyView == "mkobjq" || familyView == "cmpstr" || familyView == "cmpstrk" || familyView == "lookv" || familyView == "hidxv" || familyView == "hashstr") continue;  // (no C++: a call of another region, or its body put in place; tests/native_calls.ww and native_bodies.ww check them)
+            if (familyView == "callnat" || familyView == "mkobj" || familyView == "mkblank" || familyView == "hchkall" || familyView == "plcat" || familyView == "plcnext" || familyView == "ncall" || familyView == "ncallv" || familyView == "inl" || familyView == "nleft" || familyView == "inroom" || familyView == "jnseen" || familyView == "jninst" || familyView == "jnval" || familyView == "objcls" || familyView == "clsis" || familyView == "leavenow" || familyView == "pusho" || familyView == "fitst" || familyView == "fitsv" || familyView == "cellv" || familyView == "cellk" || familyView == "cellc" || familyView == "vcell" || familyView == "boxc" || familyView == "slotk" || familyView == "mkobjq" || familyView == "cmpstr" || familyView == "cmpstrk" || familyView == "lookv" || familyView == "hidxv" || familyView == "hashstr") continue;  // (no C++: a call of another region, or its body put in place; tests/native_calls.ww and native_bodies.ww check them)
             if (familyView == "dsti" || familyView == "dstb" || familyView == "dstf" || familyView == "dsts" || familyView == "dstq" || familyView == "dstm" || familyView == "dstn") continue;  // (a value mkdest checked and made: no slot of the check's holds one; tests/native_value_fields_set.ww, value_in_place.ww check them)
             const std::string family(familyView);
             if (pass == 1 && !asking.count(family)) continue;
@@ -1154,7 +1161,8 @@ std::string checkEmittedSteps(size_t* compared) {
             else if (family == "hidxv4" || family == "hidxv2" || family == "hsetv4" || family == "hsetv2" || family == "idxv4" || family == "idxv2" || family == "setv4" || family == "setv2") ks = {0, 3, 4, -1, 1 << 20};
             else if (family == "v4lane" || family == "v2lane") ks = {0, 1, 2, 3};
             else if (family == "hidxwk" || family.rfind("hidxnk", 0) == 0) ks = {0, 3, 7, 8, -1, 0x100000000ll};
-            else if (fieldFamily(family) || family.rfind("valp", 0) == 0 || family.rfind("hvalp", 0) == 0 || family.rfind("hidxp", 0) == 0) ks = {0, 1, 2, 3, 4};
+            else if (fieldFamily(family)) ks = {0, 1, 2, 3, 4, 5, 6, 7};
+            else if (family.rfind("valp", 0) == 0 || family.rfind("hvalp", 0) == 0 || family.rfind("hidxp", 0) == 0) ks = {0, 1, 2, 3, 4};
             else if (inItem) ks = {0, 1, 2, 3, 5};
             else if (smallItems) ks = {0, 1, 2, 3, 4, 5};  // (smallKinds)
             int combos = 1;
@@ -1204,7 +1212,7 @@ std::string checkEmittedSteps(size_t* compared) {
                     for (const bool seenToo : {false, true})
                     for (const int64_t k : theseKs) {
                         // (A field's read made knowing the layout the cache had seen, Step::seen, 0.10.00002.)
-                        const uint64_t seen = seenToo ? cacheWords[static_cast<size_t>(k) % 5] : 0;
+                        const uint64_t seen = seenToo ? cacheWords[static_cast<size_t>(k) % 8] : 0;
                         // (And a list's of ints of eight bytes alone, kIntsAlone: not beside a list of bytes, which `lookints` leaves none.)
                         const bool alone = seenToo && (family == "hidxw" || family == "hidxwk" || family == "hidxow" || family == "hsetwi");
                         // (And a value's field, or an item set, of a slot known to hold one kept in itself, Step::sure.)
@@ -1226,7 +1234,7 @@ std::string checkEmittedSteps(size_t* compared) {
                         const bool heldField = family == "lookwh" || family == "lookfh" || family == "lookfsh" || family == "looknsh";
                         const int64_t slot = homes ? k : held ? 2 : heldField ? kStepField : kStepSlot;
                         const bool field = fieldFamily(family);
-                        const int64_t kiField = static_cast<int64_t>(reinterpret_cast<intptr_t>(&cacheWords[static_cast<size_t>(k) % 5]));
+                        const int64_t kiField = static_cast<int64_t>(reinterpret_cast<intptr_t>(&cacheWords[static_cast<size_t>(k) % 8]));
                         const int64_t slot2 = known && family.rfind("hvalp", 0) == 0 ? (int64_t{7} << 32 | (k % 2 == 0 ? 4 : 5) << 16 | k % 4)
                                               : family.rfind("valp", 0) == 0 || family.rfind("hvalp", 0) == 0 ? (int64_t{7} << 32 | (k % 4) * 2)
                                               : family.rfind("hidxp", 0) == 0               ? (int64_t{6} << 32 | (k % 4) * 2)

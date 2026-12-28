@@ -2112,6 +2112,8 @@ private:
     // `caller` as a method is (the next call quick), where nothing of the class comes before it. Kept out of the
     // instruction's own code, which the VM's speed is sensitive to the size of (2026-12-04).
     void cacheExtension(const FunctionProto& caller, const Value& receiver, const ObjString* name, uint16_t cache, std::atomic<uint64_t>* caches);
+    uint64_t extensionWord(const Value& receiver, const ObjString* name);
+    void noteStackExtension(const FunctionProto& caller, const Value& receiver, const ObjString* name, uint32_t at);
     // SET_PROP's call of a setter noted in cache `cache` (kSeenSetter) and the class among those the place met.
     void noteSetter(const FunctionProto& caller, uint16_t cache, std::atomic<uint64_t>* caches, const ObjClass* cls);
     void noteGetter(const FunctionProto& caller, uint16_t cache, std::atomic<uint64_t>* caches, const ObjClass* cls);

@@ -1654,6 +1654,17 @@ COLD(InvokeOwn) {
         const ObjString* name = asString(consts[FAST_U16(0)]);
         if ((openName(name, instance->cls) || opAt(ip - kOpBytes) == Op::InvokeOwn) && (instance->core == 0 || instance->core == coreId_)) {
             if (const Value* method = instance->cls->methods.find(name)) QUICK_CALL(asClosure(*method), ip[2], 3)
+            // An extension function of the class (0.10.00058), the one this place came to last as R_INVOKE's cache keeps one: called at once;
+            // else noted, for the next call and for native code, this one the slow way below.
+            if (hasExtensions_) {
+                const FunctionProto& caller = *frame->closure->proto;
+                const uint32_t here = static_cast<uint32_t>(ip - code);
+                const FunctionProto::StackExtensions* const known = caller.stackExtensions.at.load(std::memory_order_acquire);
+                const uint64_t word = known != nullptr ? known->wordAt(here, name) : 0;
+                if ((word >> 48) == (0x8000u | instance->cls->callId) && instance->cls->callId != 0)
+                    QUICK_CALL(reinterpret_cast<ObjClosure*>(word & 0xFFFFFFFFFFFFull), ip[2], 3)
+                noteStackExtension(caller, sp[-ip[2] - 1], name, here);
+            }
         }
     } else if (sp[-ip[2] - 1].isSmall()) {
         // A method of a small value's type, run on the value itself (M6.6 part 5).

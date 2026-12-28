@@ -556,6 +556,95 @@ class LooseMaker(val dice : Dice) {
   }
 }
 
+// ---- A program of small functions within one another (0.10.00058; the Hub's thought after 0.10.00053) ----
+//
+// Functions of whole numbers and of floats, each calling some made before it, small enough to be put in place of their calls or, with a loop of
+// their own, not; a call's whole number made a float where it stands; a block's result within an expression, which may leave early; a value one
+// call gave read again after the next. 497 programs of the makers above missed a call's whole number read as a float (0.10.00053).
+class NestMaker(val dice : Dice) {
+  var made = 0
+  var ints = 0     // how many functions of each kind there are so far: n0.., f0..
+  var floats = 0
+  private fun fresh(of : string) : string { made += 1; return "$of$made" }
+  private fun small() : string => dice.pick(["1", "2", "3", "5", "7", "13", "31", "100", "-1", "-4"])
+  private fun part() : string => dice.pick(["0.5", "0.25", "1.0", "-1.5", "0.001", "3.0", "2.0"])
+  private fun whole(depth : int, w : List<string>, f : List<string>) : string {
+    if (depth <= 0 or dice.chance(20)) { return dice.chance(75) ? dice.pick(w) : small() }
+    val k = dice.below(100)
+    if (k < 34 and ints > 0) { return "n${dice.below(ints)}(${whole(depth - 1, w, f)}, ${whole(depth - 1, w, f)})" }
+    if (k < 46) { return "(${whole(depth - 1, w, f)} ${dice.pick(["&+", "&-", "&*", "^", "&", "|"])} ${whole(depth - 1, w, f)})" }
+    if (k < 58) { return "(${whole(depth - 1, w, f)} ${dice.pick(["%", "/"])} ${dice.pick(["3", "7", "10", "64", "1000"])})" }
+    if (k < 66) { return "(${whole(depth - 1, w, f)} ${dice.pick([">>", "<<"])} ${dice.pick(["1", "3", "7"])})" }
+    if (k < 76) { return "(${test(depth - 1, w, f)} ? ${whole(depth - 1, w, f)} : ${whole(depth - 1, w, f)})" }
+    if (k < 84) { return "cut(${float(depth - 1, w, f)})" }
+    val v = fresh("v")
+    return "run { val $v = ${whole(depth - 1, w, f)}; ${whole(depth - 1, w + [v], f)} }"
+  }
+  private fun float(depth : int, w : List<string>, f : List<string>) : string {
+    if (depth <= 0 or dice.chance(15)) { return dice.chance(55) ? dice.pick(f) : dice.chance(50) ? "(${dice.pick(w)}).toFloat()" : part() }
+    val k = dice.below(100)
+    if (k < 30 and ints > 0) { return "n${dice.below(ints)}(${whole(depth - 1, w, f)}, ${whole(depth - 1, w, f)}).toFloat()" }
+    if (k < 48 and floats > 0) { return "f${dice.below(floats)}(${whole(depth - 1, w, f)}, ${float(depth - 1, w, f)})" }
+    if (k < 74) { return "(${float(depth - 1, w, f)} ${dice.pick(["+", "-", "*", "*"])} ${float(depth - 1, w, f)})" }
+    if (k < 80) { return "(${float(depth - 1, w, f)} / ${dice.pick(["1000.0", "3.0", "0.7"])})" }
+    if (k < 88) { return "(${test(depth - 1, w, f)} ? ${float(depth - 1, w, f)} : ${float(depth - 1, w, f)})" }
+    val v = fresh("v")
+    return dice.chance(60) ? "run { val $v = ${whole(depth - 1, w, f)}; ${float(depth - 1, w + [v], f)} }" : "run { val $v = ${float(depth - 1, w, f)}; ${float(depth - 1, w, f + [v])} }"
+  }
+  private fun test(depth : int, w : List<string>, f : List<string>) : string =>
+    dice.chance(60) ? "${whole(depth, w, f)} ${dice.pick(["<", ">", "<=", ">=", "==", "!="])} ${whole(depth, w, f)}" : "${float(depth, w, f)} ${dice.pick(["<", ">"])} ${float(depth, w, f)}"
+
+  private fun wholeFunction() : string {
+    val head = "fun n$ints(a : int, b : int) : int"
+    val w = ["a", "b"]
+    val f = ["0.5"]
+    if (dice.chance(35)) {  // with a loop: a call that stays one
+      val out = "$head {\n  var t = ${whole(1, w, f)}\n  for (k in 0..<${dice.pick(["2", "3", "(a & 3)"])}) { t = ${whole(2, w + ["t", "k"], f)} }\n  return t % 100003\n}\n"
+      ints += 1
+      return out
+    }
+    if (dice.chance(35)) {
+      val out = "$head {\n  if (${test(1, w, f)}) { return ${whole(1, w, f)} }\n  val c = ${whole(1, w, f)}\n  return ${whole(2, w + ["c"], f)}\n}\n"
+      ints += 1
+      return out
+    }
+    val out = "$head => ${whole(2, w, f)}\n"
+    ints += 1
+    return out
+  }
+  private fun floatFunction() : string {
+    val head = "fun f$floats(a : int, x : float) : float"
+    val w = ["a"]
+    val f = ["x"]
+    var out = ""
+    if (dice.chance(50)) {
+      out = "$head {\n  val c = ${whole(2, w, f)}\n  val y = ${float(2, w + ["c"], f)}\n" + (dice.chance(40) ? "  if (${test(1, w + ["c"], f + ["y"])}) { return ${float(1, w, f + ["y"])} }\n" : "") +
+            "  return ${float(1, w + ["c"], f + ["y"])}\n}\n"
+    } else { out = "$head => ${float(2, w, f)}\n" }
+    floats += 1
+    return out
+  }
+  fun program() : string {
+    var out = "fun cut(x : float) : int => x > 1.0e6 or x < -1.0e6 or x != x ? 17 : x.toInt()\n"
+    out += wholeFunction()
+    for (k in 0..<3 + dice.below(4)) { out += dice.chance(50) ? wholeFunction() : floatFunction() }
+    out += floatFunction()
+    val w = ["i", "j", "s", "n"]
+    val f = ["x", "y"]
+    out += "fun work(n : int) : string {\n  var s = n\n  var x = 0.5\n  var y = 1.0\n  val l : List<float> = []\n  for (i in 0..<${dice.pick(["6", "20", "(n & 7) + 2"])}) {\n    var j = i &* 3\n"
+    for (k in 0..<2 + dice.below(4)) {
+      val at = dice.below(5)
+      if (at == 0) { out += "    s = ${whole(3, w, f)} % 1000003\n" }
+      else if (at == 1) { out += "    x = ${float(3, w, f)}\n" }
+      else if (at == 2) { out += "    if (${test(2, w, f)}) { j = ${whole(2, w, f)} % 1000 } else { y = ${float(2, w, f)} }\n" }
+      else if (at == 3) { out += "    l.add(${float(2, w, f)})\n" }
+      else { out += "    y = ${float(2, w, f)}\n    s = (s &+ j) % 1000003\n" }
+    }
+    out += "    if (x > 1.0e9 or x < -1.0e9 or x != x) { x = 0.25 }\n    if (y > 1.0e9 or y < -1.0e9 or y != y) { y = 0.75 }\n  }\n  var z = 0.0\n  for (v in l) { z = (z + v) * 0.5 }\n  return \"\$s \$x \$y \$z\"\n}\n"
+    return out + "var all = 7\nfor (n in 0..<${dice.pick(["120", "400", "1500"])}) {\n  val r = work(n)\n  for (q in r) { all = (all * 31 + q.code) % 1000003 }\n  if (n % 40 == 0) { println(\"\$n \$r\") }\n}\nprintln(all)\n"
+  }
+}
+
 // ---- Each program run six ways ----
 
 class Way(val name : string, val first : List<string>, val environment : view Map<string, string?>)
@@ -578,20 +667,199 @@ val looseToo = [
 
 // What a fuzzing run found: how many programs it tried, and each one that differed (its seed, and
 // which ways), kept in `keep` where given.
+// Functions that keep a map's or a set's part in a variable (`val ks = m.keys`), ask it, change what it is of, and read it again: in text, its
+// size, given back, gone over, in a block that keeps it, put in a list. `m.keys.contains(k)` asked of the map itself left the map in the
+// variable (found by reading, 0.10.00058); none of the makers above kept a part of a map.
+class ViewMaker(val dice : Dice) {
+  var made = 0
+  var texts = false   // whether the function made now is of a map with strings for keys
+  private fun fresh(of : string) : string { made += 1; return "$of$made" }
+  private fun number() : string => dice.pick(["k", "k", "k + 1", "n % 5", "n % 3 * 2", "h & 7", "2", "0", "m.size", "k * 2 - 1"])
+  private fun key() : string => texts ? dice.pick(["t", "t", "\"a\"", "\"b\${n % 3}\"", "\"q\""]) : number()
+  private fun part() : string => dice.pick(["m.keys", "m.keys", "m.keys", "m.values", "m"])
+  // Something asked of what `v` holds, a part of the map as `of` says.
+  private fun asked(v : string, of : string) : string => of == "m.values" ? "$v.contains(${number()})" : of == "m" ? "$v.keys.contains(${key()})" : dice.chance(20) ? "(${key()} in $v)" : "$v.contains(${key()})"
+  private fun read(v : string, indent : string) : string {
+    val each = fresh("e")
+    return indent + dice.pick([
+      "h = note(h, \"\$$v\")", "h = note(h, \"\$$v\")", "h = h * 31 + $v.size & 0xFFFFF", "h = h * 31 + $v.size & 0xFFFFF",
+      "for ($each in $v) { h = note(h, \"\$$each\") }", "kept.add($v)", "last = $v", "h = note(h, text($v))"
+    ]) + "\n"
+  }
+  private fun change(indent : string) : string => indent + dice.pick(["m[${key()}] = n % 9", "m.remove(${key()})", "h += 1", "m[${key()}] = h & 3"]) + "\n"
+  private fun step(indent : string, room : int, had : List<string>, kinds : List<string>) : string {
+    val k = dice.below(100)
+    if (had.isEmpty() or k < 24) {
+      val v = fresh("v")
+      val of = part()
+      var out = "${indent}val $v = $of\n"
+      if (dice.chance(60)) {   // (asked right after, the read and the call one after the other)
+        out += dice.chance(50) ? "${indent}if (${asked(v, of)}) { h += ${dice.below(9)} }\n" : "${indent}h = h * 2 + (${asked(v, of)} ? 1 : 0) & 0xFFFFF\n"
+      }
+      had.add(v)
+      kinds.add(of)
+      return out
+    }
+    val at = dice.below(had.size)
+    if (k < 40) { return read(had[at], indent) }
+    if (k < 52) { return change(indent) }
+    if (k < 64) { return "${indent}h = h * 2 + (${asked(had[at], kinds[at])} ? 1 : 0) & 0xFFFFF\n" }
+    if (k < 74) { return "${indent}h = h * 2 + (${asked("m.keys", "m.keys")} ? 1 : 0) & 0xFFFFF\n" }
+    if (room <= 0) { return read(had[at], indent) }
+    if (k < 90) { return "${indent}if (${asked(had[at], kinds[at])}) {\n${block(indent + "  ", room - 1, had, kinds)}$indent}\n" }
+    val i = fresh("i")
+    return "${indent}for ($i in 0..<${dice.pick(["2", "3", "n % 4"])}) {\n${block(indent + "  ", room - 1, had, kinds)}$indent}\n"
+  }
+  private fun block(indent : string, room : int, had : view List<string>, kinds : view List<string>) : string {
+    val names = had.toList()
+    val parts = kinds.toList()
+    var out = ""
+    for (k in 0..<1 + dice.below(3)) { out += step(indent, room, names, parts) }
+    return out
+  }
+  fun program() : string {
+    var out = "val kept : List<any> = []\nvar last : any = 0\nfun note(h : int, t : string) : int { var g = h; for (c in t) { g = g * 31 + c.code & 0xFFFFF }; return g }\nfun text(v : any) : string => \"<\$v>\"\n"
+    val kinds : List<bool> = []
+    for (f in 0..<1 + dice.below(3)) {
+      texts = dice.chance(35)
+      kinds.add(texts)
+      out += "fun f$f(m : Map<${texts ? "string" : "int"}, int>, n : int, ${texts ? "t : string" : "k : int"}) : int {\n  var h = n\n${texts ? "  val k = t.size\n" : ""}"
+      val names : List<string> = []
+      val parts : List<string> = []
+      for (k in 0..<2 + dice.below(4)) { out += step("  ", 2, names, parts) }
+      if (dice.chance(25)) { out += "  val late = { ${dice.pick(names)} }\n  h = note(h, \"\${late()}\")\n" }
+      out += dice.chance(60) ? "  h = note(h, \"\$${dice.pick(names)}\")\n  return h\n}\n" : "  return h * 3 + ${dice.pick(names)}.size\n}\n"
+    }
+    out += "val whole = {0: 0, 2: 1, 4: 2}\nval named = {\"a\": 1, \"b1\": 2}\nvar all = 7\n"
+    out += "for (n in 0..<${dice.pick(["300", "900", "2500"])}) {\n"
+    for (f in 0..<kinds.size) { out += "  all = all * 31 + f$f(${kinds[f] ? "named, n, n % 4 == 0 ? \"a\" : \"b\${n % 5}\"" : "whole, n, n % 7"}) & 0xFFFFFF\n" }
+    out += "  if (whole.size > 12) { whole.clear() }\n  if (kept.size > 6) { all = note(all, \"\$kept\"); kept.clear() }\n  if (n % 50 == 0) { println(\"\$n \$all \$last \$whole\") }\n}\nprintln(all)\n"
+    return out
+  }
+}
+// Classes with defaults in their headers, literals and worked out, and fields worked out in their bodies; made with some arguments left out, by
+// position or by name; functions, statics and methods of up to twelve parameters called by name, with some passed over or a lambda after; objects
+// kept in lists nothing is known of, their fields read and written after (0.10.00058's new ways, which no maker above makes).
+class MadeMaker(val dice : Dice) {
+  var made = 0
+  private val heads : List<List<string>> = []   // each class's parameters: a kind and a default ("" for none), "i=3"
+  private val bodies : List<List<string>> = []  // and its body's fields' kinds
+  private val calls : List<List<string>> = []   // each function's
+  private val lambdas : List<bool> = []
+  private fun literal(kind : string) : string => when (kind) {
+    "i" -> dice.pick(["0", "1", "7", "-3", "100000", "255"])
+    "f" -> dice.pick(["0.5", "2.0", "-1.25", "1000.0"])
+    "b" -> dice.pick(["true", "false"])
+    else -> dice.pick(["\"\"", "\"ab\"", "\"q\""])
+  }
+  private fun type(kind : string) : string => when (kind) { "i" -> "int"; "f" -> "float"; "b" -> "bool"; else -> "string" }
+  private fun kind() : string => dice.pick(["i", "i", "i", "f", "f", "b", "s"])
+  // A value of a kind, of `n` and what else is there.
+  private fun value(kind : string, depth : int = 2) : string => when (kind) {
+    "i" -> depth <= 0 or dice.chance(40) ? dice.pick(["n", "n % 7", "h % 100", "3", "n / 3"]) : "(${value("i", depth - 1)} ${dice.pick(["+", "-", "^", "&"])} ${value("i", depth - 1)})"
+    "f" -> depth <= 0 or dice.chance(40) ? dice.pick(["x", "0.5", "n * 0.25", "(h % 9).toFloat()"]) : "(${value("f", depth - 1)} ${dice.pick(["+", "-", "*"])} ${value("f", depth - 1)})"
+    "b" -> dice.pick(["n % 2 == 0", "x > 3.0", "h % 3 == 1", "true"])
+    else -> dice.pick(["\"z\"", "\"k\${n % 3}\"", "t"])
+  }
+  private fun text(kind : string, e : string) : string => when (kind) { "i" -> "h = h * 31 + $e & 0xFFFFF"; "f" -> "h = h * 31 + ($e * 8.0).toInt() & 0xFFFFF"; "b" -> "h = h * 2 + ($e ? 1 : 0) & 0xFFFFF"; else -> "h = h * 31 + $e.size & 0xFFFFF" }
+  // Parameters: those without a default first, more or fewer.
+  private fun parameters(most : int) : List<string> {
+    val out : List<string> = []
+    val plain = 1 + dice.below(3)
+    for (k in 0..<1 + dice.below(most)) { val of = kind(); out.add(k < plain ? "$of=" : dice.chance(80) ? "$of=${literal(of)}" : of == "i" ? "$of=p0 is int ? 4 : 5" : "$of=${literal(of)}") }
+    return out
+  }
+  private fun declared(of : view List<string>, kept : bool) : string {
+    var out = ""
+    for (k in 0..<of.size) {
+      val given = of[k].drop(2)
+      out += (k > 0 ? ", " : "") + (kept ? dice.pick(["val ", "var ", "var "]) : "") + "p$k : ${type(of[k].take(1))}" + (given.isEmpty() ? "" : " = $given")
+    }
+    return out
+  }
+  // What a call gives: by position to somewhere, then by name in their order, some passed over, now and then two the other way round.
+  private fun arguments(of : view List<string>) : string {
+    val out : List<string> = []
+    var named = dice.chance(30)
+    var k = 0
+    while (k < of.size) {
+      val may = !of[k].endsWith("=")
+      if (may and dice.chance(35)) { named = true; k += 1; continue }
+      if (k + 1 < of.size and named and dice.chance(10)) { out.add("p${k + 1} = ${value(of[k + 1].take(1))}"); out.add("p$k = ${value(of[k].take(1))}"); k += 2; continue }
+      if (!named and dice.chance(20)) { named = true }
+      out.add(named ? "p$k = ${value(of[k].take(1))}" : value(of[k].take(1)))
+      k += 1
+    }
+    return out.join(", ")
+  }
+  fun program() : string {
+    var out = "var h = 7\n"
+    for (c in 0..<2 + dice.below(3)) {
+      val head = parameters(5)
+      val body : List<string> = []
+      out += "class C$c(${declared(head, true)}) {\n"
+      for (b in 0..<dice.below(4)) {
+        val of = dice.pick(["i", "i", "f"])
+        val from = (0..<head.size).toList().filter { head[it].startsWith(of) }
+        body.add(of)
+        out += "  ${dice.pick(["val", "var"])} b$b = " + (from.isEmpty() ? literal(of) : of == "i" ? "p${dice.pick(from)} ${dice.pick(["* 2", "+ 1", "& 255", "- 9"])}" : "p${dice.pick(from)} ${dice.pick(["* 0.5", "+ 1.0"])}") + "\n"
+      }
+      out += dice.chance(40) ? "  fun sum(q : int, r : int = 2) : int => q * r + ${body.isEmpty() ? "1" : body[0] == "i" ? "b0" : "2"}\n}\n" : "  fun sum(q : int, r : int = 3) : int { var s = 0; for (i in 0..<r) { s += q + i }; return s }\n}\n"
+      heads.add(head)
+      bodies.add(body)
+    }
+    for (f in 0..<2 + dice.below(3)) {
+      val of = parameters(dice.pick([4, 6, 12]))
+      val late = dice.chance(25)
+      calls.add(of)
+      lambdas.add(late)
+      out += "fun g$f(${declared(of, false)}${late ? ", how : (int) -> int" : ""}) : int {\n  var h = 1\n"
+      for (k in 0..<of.size) { out += "  ${text(of[k].take(1), "p$k")}\n" }
+      out += "  return ${late ? "how(h)" : "h"}\n}\n"
+    }
+    out += "val all : List<any?> = List<any?>(${dice.pick(["4", "9"])}) { null }\n"
+    for (c in 0..<heads.size) { out += "val of$c = List<C$c?>(5) { null }\nval more$c : List<C$c> = []\n" }
+    out += "fun work(n : int, x : float, t : string) {\n"
+    for (s in 0..<4 + dice.below(5)) {
+      val k = dice.below(100)
+      val c = dice.below(heads.size)
+      made += 1
+      if (k < 60) {
+        out += "  val o$made = C$c(${arguments(heads[c])})\n"
+        val fields = heads[c].map { it.take(1) }
+        for (r in 0..<1 + dice.below(3)) {
+          val p = dice.below(fields.size)
+          out += "  ${text(fields[p], "o$made.p$p")}\n"
+        }
+        if (bodies[c].size > 0) { val b = dice.below(bodies[c].size); out += "  ${text(bodies[c][b], "o$made.b$b")}\n" }
+        out += dice.pick(["", "  all[n % all.size] = o$made\n", "  of$c[n % 5] = o$made\n", "  if (more$c.size > 20) { more$c.clear() }\n  more$c.add(o$made)\n", "  h += o$made.sum(${value("i")}${dice.pick(["", ", 4", ", r = n % 4"])}) & 0xFFF\n"])
+      } else if (k < 88) {
+        val f = dice.below(calls.size)
+        out += "  h = h * 7 + g$f(${arguments(calls[f])})${lambdas[f] ? " { it ${dice.pick(["+ 1", "* 2", "^ n"])} }" : ""} & 0xFFFFF\n"
+      } else {
+        out += "  val o$made = of$c[(n + 1) % 5]\n  if (o$made != null) { ${text(heads[c][0].take(1), "o$made.p0")} }\n"
+      }
+    }
+    out += "}\nfor (n in 0..<${dice.pick(["300", "900", "2500"])}) {\n  work(n, n * 0.5, \"t\${n % 4}\")\n  if (n % 50 == 0) { println(\"\$n \$h\") }\n}\nprintln(h)\n"
+    for (c in 0..<heads.size) { out += "for (o in more$c) { println(\"${(0..<heads[c].size).toList().map { "\${o.p$it}" }.join(" ")}${(0..<bodies[c].size).toList().map { " \${o.b$it}" }.join("")}\") }\n" }
+    return out
+  }
+}
 class Fuzzed(val tried : int, val differed : view List<string>)
 // Programs from `firstSeed` on, `count` of them (or for `minutes`, where more than 0), each run by
 // `ww` the six ways in a folder of its own. `show`: each program and what each way gave, printed.
 fun fuzz(ww : string, firstSeed : int, count : int, minutes : int = 0, keep : FilePath? = null, show : bool = false,
          environment : view Map<string, string?> = {:}, calls : bool = false, methods : bool = false, objects : bool = false, values : bool = false,
-         answers : bool = false, lanes : bool = false, loose : bool = false) : Fuzzed {
-  val each = lanes ? ways + lanesAlone : loose ? ways + looseToo : ways
+         answers : bool = false, lanes : bool = false, loose : bool = false, nested : bool = false, views : bool = false, made : bool = false) : Fuzzed {
+  val each = lanes ? ways + lanesAlone : loose or nested ? ways + looseToo : ways
+  val longest = Program.environment["WW_GC_STRESS"] != null ? 600.seconds : 60.seconds  // what one program may take
   val place = FilePath.createTempDirectory("fuzz")
   val started = Instant.now()
   var tried = 0
   val differed : List<string> = []
   var seed = firstSeed
   while ((minutes > 0 and Instant.now() - started < (minutes * 60).seconds) or (minutes == 0 and tried < count)) {
-    val text = loose ? LooseMaker(Dice(seed)).program() : Maker(Dice(seed), calls, methods, objects, values, answers, lanes).program()
+    val text = made ? MadeMaker(Dice(seed)).program() : views ? ViewMaker(Dice(seed)).program() : nested ? NestMaker(Dice(seed)).program() : loose ? LooseMaker(Dice(seed)).program() : Maker(Dice(seed), calls, methods, objects, values, answers, lanes).program()
     val file = FilePath(place, "case.ww")
     file.writeText(text)
     var outputs : List<string> = []
@@ -599,8 +867,12 @@ fun fuzz(ww : string, firstSeed : int, count : int, minutes : int = 0, keep : Fi
       val asked : Map<string, string?> = {:}
       for ((k, v) in environment) { asked[k] = v }
       for ((k, v) in w.environment) { asked[k] = v }
-      val run = Process.run([ww] + w.first + [file.text], directory = place, environment = asked)
-      outputs.add("exit ${run.exitCode}\n${run.output.replace("\r\n", "\n")}--- errors\n${run.error.replace("\r\n", "\n")}")
+      // (One that never ends differs too, and is said; it held a long run up for good, unseen, 2026-12-28. Under gc-stress the VM alone takes 50 s
+      // for seed 40013 with the machine to itself: ten minutes there.)
+      try {
+        val run = Process.run([ww] + w.first + [file.text], directory = place, environment = asked, timeout = longest)
+        outputs.add("exit ${run.exitCode}\n${run.output.replace("\r\n", "\n")}--- errors\n${run.error.replace("\r\n", "\n")}")
+      } catch (e : TimeoutException) { outputs.add("not done in $longest\n") }
     }
     // (A program that does not compile is the maker's fault: said, not counted.)
     if (outputs[0].startsWith("exit 65")) {

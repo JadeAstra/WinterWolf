@@ -15,6 +15,7 @@
 #include <optional>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -1832,7 +1833,7 @@ private:
             inlineResultWhere(*last);
             // An item of a list read where it is, given back: a copy (G15), as compileInlineReturn
             // makes. A value made here is one already.
-            if (!inPlace && !madeFresh(value)) emit(Op::OwnLocal, fs_->slotTop);
+            if (!inPlace && !madeFresh(value) && !givesNumber()) emit(Op::OwnLocal, fs_->slotTop);
             return;
         }
         if (last != nullptr && last->kind == StmtKind::Return && static_cast<const ReturnStmt&>(*last).implicit &&
@@ -1873,6 +1874,14 @@ private:
             default: return false;
         }
     }
+    // Whether the inline function whose body this is says it gives a number or a bool: never an item where it is, so nothing to copy
+    // (0.10.00058: `fun distance(...) : int` put in place, `return a < big ? root(...) : farDistance(...)`). WW_OWN_NUMBERS=1: copied, as before.
+    bool givesNumber() {
+        static const bool copied = std::getenv("WW_OWN_NUMBERS") != nullptr;
+        if (copied || frame_ == nullptr || frame_->fn == nullptr) return false;
+        const uint8_t id = resolvePlainType(frame_->fn->returnType).id();
+        return id == kTypeInt || id == kTypeFloat || id == kTypeBool;
+    }
     // An index read as a copy wherever the checker would have it read in place: the item an
     // inline function's last `return` gives back.
     const Expr* copiedIndex_ = nullptr;
@@ -1888,7 +1897,7 @@ private:
         if (inExpression) emitSettle(true);
         beginScope();
         const int result = addLocal("(inline value)", false, s, true);
-        emit(Op::OwnLocal, slotOf(result));  // an item of a list read where it is, given back: a copy (G15)
+        if (!givesNumber()) emit(Op::OwnLocal, slotOf(result));  // an item of a list read where it is, given back: a copy (G15)
         const int open = emitPendingFinally(nullptr, frame.finallyAtEntry);
         for (int i = open; i > frame.tryDepth; i--) emit(Op::TryEnd);
         emit(Op::GetLocal, slotOf(result));
@@ -7804,6 +7813,19 @@ private:
     void compileArgs(const std::vector<ExprPtr>& args) {
         for (const ExprPtr& arg : args) compileArg(*arg);
     }
+    // A call's arguments, those by name in their parameters' places where the checker found them (Checker::argumentsInPlace), how many they are then,
+    // and whether a lambda after the call is still to be given to the last parameter as the program runs.
+    const std::vector<const Expr*>* inPlace(const CallExpr& e) const { return session_.checker != nullptr ? session_.checker->argumentsInPlace(e) : nullptr; }
+    void compileArgsOf(const CallExpr& e) {
+        const std::vector<const Expr*>* const placed = inPlace(e);
+        if (placed == nullptr) return compileArgs(e.args);
+        for (const Expr* arg : *placed) compileArg(*arg);
+    }
+    int argCountOf(const CallExpr& e) const {
+        const std::vector<const Expr*>* const placed = inPlace(e);
+        return static_cast<int>(placed != nullptr ? placed->size() : e.args.size());
+    }
+    bool trailingOf(const CallExpr& e) const { return e.trailingLambda && inPlace(e) == nullptr; }
 
     // ---- What a built program keeps of its classes for reflection (D50, G42) ----
 
@@ -8206,11 +8228,11 @@ private:
                     emitByte(argc);
                     emitExternalResult(e);
                     if (toEnd >= 0) patchJump(toEnd);
-                } else if (e.namedCount > 0 || e.hasSpread ||
+                } else if (argc = argCountOf(e); inPlace(e) == nullptr && (e.namedCount > 0 || e.hasSpread ||
                            (e.trailingLambda &&
                             (e.callee->kind != ExprKind::Member ||
                              importedMember(*static_cast<const MemberExpr&>(*e.callee).object,
-                                            static_cast<const MemberExpr&>(*e.callee).name, *e.callee) != nullptr))) {
+                                            static_cast<const MemberExpr&>(*e.callee).name, *e.callee) != nullptr)))) {
                     compileNamedCall(e);
                 } else if (e.callee->kind == ExprKind::Member &&
                            importedMember(*static_cast<const MemberExpr&>(*e.callee).object,
@@ -8221,8 +8243,8 @@ private:
                     compileObjectOf(member);
                     // `object?.method(...)`: with no object the arguments are not worked out either.
                     int toEnd = member.safe ? emitJump(Op::JumpIfNull) : -1;
-                    compileArgs(e.args);
-                    const bool trailing = e.trailingLambda;
+                    compileArgsOf(e);
+                    const bool trailing = trailingOf(e);
                     emitCallPrelude(e, argc + 1);
                     line_ = member.line;
                     if (ownMember(*member.object, member.name))
@@ -8238,16 +8260,16 @@ private:
                     const auto& sup = static_cast<const SuperExpr&>(*e.callee);
                     requireSuper(sup);
                     emitGet("this", sup);
-                    compileArgs(e.args);
+                    compileArgsOf(e);
                     emitGet("super", sup);
                     emitCallPrelude(e, argc + 2);
                     line_ = sup.line;
-                    emit(e.trailingLambda ? Op::SuperInvokeTrailing : Op::SuperInvoke, ownName(calledName(e, sup.method)));
+                    emit(trailingOf(e) ? Op::SuperInvokeTrailing : Op::SuperInvoke, ownName(calledName(e, sup.method)));
                     emitByte(argc);
                     emitExternalResult(e);
                 } else {
                     compileCallee(e);
-                    compileArgs(e.args);
+                    compileArgsOf(e);
                     // A value type's header defaults left out, passed here (Color(1, 2, 3)'s alpha).
                     if (const auto* defaults = session_.checker != nullptr ? session_.checker->headerDefaults(e) : nullptr;
                         defaults != nullptr && argc + defaults->size() <= 0xFF) {
@@ -8901,14 +8923,14 @@ private:
         VarInfo info;
         if (resolveLocal(fs_, name, callee, info) != -1 || resolveUpvalue(fs_, name, callee, info) != -1) return false;
 
-        const int argc = static_cast<int>(e.args.size());
+        const int argc = argCountOf(e);
         const ClassSide side = classSide();
         const bool own = side != ClassSide::None && (class_->statics.count(name) != 0 ||
                                                      (side == ClassSide::Instance && class_->members.count(name) != 0));
         if (!own && outerStaticOwner(name) != nullptr) return false;  // called as a value
         if (side == ClassSide::Instance && class_->members.count(name) != 0 && directThis()) {
             emitThisValue();
-            compileArgs(e.args);
+            compileArgsOf(e);
             emitCallPrelude(e, argc + 1);
             line_ = e.line;
             emit(Op::InvokeOwn, ownName(calledName(e, name)));
@@ -8925,7 +8947,7 @@ private:
             static const bool nestedInvoke = std::getenv("WW_NESTED_INVOKE") != nullptr;
             if (!nestedInvoke && class_->nestedMade.count(name) != 0) return false;
             emitGet(class_->storage, callee);
-            compileArgs(e.args);
+            compileArgsOf(e);
             emitCallPrelude(e, argc + 1);
             line_ = e.line;
             emit(Op::InvokeOwn, stringConstant(name));
@@ -8948,7 +8970,7 @@ private:
         if (((implicitSlots_.empty() && frame_ == nullptr && fs_->isExtension) || inMethod) && session_.checker != nullptr && session_.checker->callsOwnReceiver(e)) {
             if (inMethod) emitThisValue();
             else emitGet("this", callee);
-            compileArgs(e.args);
+            compileArgsOf(e);
             emitCallPrelude(e, argc + 1);
             line_ = e.line;
             emit(Op::Invoke, stringConstant(calledName(e, name)));
@@ -8958,7 +8980,7 @@ private:
         }
 
         emit(Op::Null);  // where the object, or the function, is put when the call is made
-        compileArgs(e.args);
+        compileArgsOf(e);
         emitCallPrelude(e, argc + 1);
         line_ = e.line;
         emitImplicit(Op::InvokeImplicit, name);
@@ -10149,20 +10171,39 @@ std::vector<std::string> CompilerSession::dependencies(const std::vector<std::st
     return uses;
 }
 
+// Each file compiling `files` depends on, themselves too, given to `met` once; true as soon as `met` says so, no more then looked at. A file's
+// imports before the others of its folder, and each folder gone through once: gone through for each of its files, a program that compiled code
+// as it ran, every piece of it a file more in one folder, took longer for each than for the last (Snippy's exec, 90 ms after 2,000; 0.10.00058).
+bool CompilerSession::eachDependency(const std::vector<std::string>& files, const std::function<bool(const std::string&)>& met) const {
+    std::unordered_set<std::string_view> seen, folders;
+    std::vector<const std::string*> todo;
+    std::vector<const std::set<std::string>*> beside;
+    for (const std::string& file : files) todo.push_back(&file);
+    while (!todo.empty() || !beside.empty()) {
+        if (todo.empty()) {
+            for (const std::string& file : *beside.back())
+                if (seen.count(file) == 0) todo.push_back(&file);
+            beside.pop_back();
+            continue;
+        }
+        const std::string& file = *todo.back();
+        todo.pop_back();
+        if (!seen.insert(file).second) continue;
+        if (met(file)) return true;
+        if (auto uses = fileUses_.find(file); uses != fileUses_.end())
+            for (const std::string& used : uses->second) todo.push_back(&used);
+        if (auto dir = directoryOf_.find(file); dir != directoryOf_.end() && folders.insert(dir->second).second) beside.push_back(&filesByDirectory_.at(dir->second));
+    }
+    return false;
+}
+
 // Every file compiling `files` depended on, with its text's hash, in path order.
 std::vector<std::pair<std::string, uint64_t>> CompilerSession::compiledFrom(const std::vector<std::string>& files) const {
     std::set<std::string> seen;
-    std::vector<std::string> todo(files.begin(), files.end());
-    while (!todo.empty()) {
-        const std::string file = todo.back();
-        todo.pop_back();
-        if (!seen.insert(file).second) continue;
-        if (auto uses = fileUses_.find(file); uses != fileUses_.end()) todo.insert(todo.end(), uses->second.begin(), uses->second.end());
-        if (auto dir = directoryOf_.find(file); dir != directoryOf_.end()) {
-            const std::set<std::string>& siblings = filesByDirectory_.at(dir->second);
-            todo.insert(todo.end(), siblings.begin(), siblings.end());
-        }
-    }
+    eachDependency(files, [&](const std::string& file) {
+        seen.insert(file);
+        return false;
+    });
     std::vector<std::pair<std::string, uint64_t>> all;
     for (const std::string& file : seen) {
         auto hash = textHashes_.find(file);
@@ -10173,20 +10214,10 @@ std::vector<std::pair<std::string, uint64_t>> CompilerSession::compiledFrom(cons
 
 bool CompilerSession::dependsOn(const std::string& from, const std::string& to) const {
     if (from == to) return true;
-    std::set<std::string> seen;
-    std::vector<std::string> todo{from};
-    while (!todo.empty()) {
-        const std::string file = todo.back();
-        todo.pop_back();
-        if (file == to) return true;
-        if (!seen.insert(file).second) continue;
-        if (auto uses = fileUses_.find(file); uses != fileUses_.end()) todo.insert(todo.end(), uses->second.begin(), uses->second.end());
-        if (auto dir = directoryOf_.find(file); dir != directoryOf_.end()) {
-            const std::set<std::string>& siblings = filesByDirectory_.at(dir->second);
-            todo.insert(todo.end(), siblings.begin(), siblings.end());
-        }
-    }
-    return false;
+    // (Where one imports the other, or is beside it, at once.)
+    if (auto uses = fileUses_.find(from); uses != fileUses_.end() && uses->second.count(to) != 0) return true;
+    if (auto dir = directoryOf_.find(from), other = directoryOf_.find(to); dir != directoryOf_.end() && other != directoryOf_.end() && dir->second == other->second) return true;
+    return eachDependency({from}, [&](const std::string& file) { return file == to; });
 }
 
 namespace {

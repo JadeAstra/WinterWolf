@@ -386,6 +386,7 @@ private:
     std::vector<std::pair<std::string, uint64_t>> compiledFrom(const std::vector<std::string>& files) const;
     // Whether `to` is among the files compiling `from` depends on, as compiledFrom finds them.
     bool dependsOn(const std::string& from, const std::string& to) const;
+    bool eachDependency(const std::vector<std::string>& files, const std::function<bool(const std::string&)>& met) const;
     // Units compiled this time, kept once the whole program is; only within compileFile.
     struct ToKeep {
         std::string unit;

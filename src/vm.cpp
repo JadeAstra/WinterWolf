@@ -4998,12 +4998,22 @@ static bool planFieldsOf(VM& vm, const ObjClass* cls, const FunctionProto* p, bo
     out.clear();
     // (Its caches may not be made yet: a function of a kept unit has them made as it first runs.
     // Until then construct calls it, as it does where a cache has seen nothing.)
-    if (p->quickArity != p->arity || p->quickFewest != p->arity || (!isInit && p->arity != 0)) return false;
+    // (An initializer with defaults too, 0.10.00058: planned as it runs given every argument, which is when a plan is gone by (construct, and
+    // native code), each default's code passed over by its DEFAULT_ARG then. One default in a class's header, and each of its objects was made
+    // by the initializer's frame, 90 ns for 1. WW_DEFAULTS_UNPLANNED=1: as before.)
+    static const bool defaultsVm = std::getenv("WW_DEFAULTS_UNPLANNED") != nullptr;
+    if (p->quickArity != p->arity || (p->quickFewest != p->arity && (!isInit || defaultsVm)) || (!isInit && p->arity != 0)) return false;
     const std::vector<uint8_t>& c = p->code;
     auto opAtCode = [&](size_t i) { return i < c.size() ? static_cast<Op>(c[i]) : Op::Pop; };
     auto u16At = [&](size_t i) { return i + 1 < c.size() ? static_cast<int>(c[i] | (c[i + 1] << 8)) : -1; };
     std::vector<bool> taken(static_cast<size_t>(p->arity) + 1, false);
     size_t at = 0;
+    while (isInit && !defaultsVm && opAtCode(at) == Op::DefaultArg) {
+        if (at + 7 > c.size()) return false;
+        const uint32_t to = static_cast<uint32_t>(c[at + 3]) | static_cast<uint32_t>(c[at + 4]) << 8 | static_cast<uint32_t>(c[at + 5]) << 16 | static_cast<uint32_t>(c[at + 6]) << 24;
+        if (to <= at || to >= c.size()) return false;
+        at = to;
+    }
     // An initializer's arguments of value types checked first (0.9.50277: Jade's ResolvedLayout(cells, insets, hgap, vgap), made at
     // each GridPane.effective(), which native code could not make): GET_LOCAL k, GET_GLOBAL of the class, CHECK_PARAM, STORE_LOCAL k,
     // each argument's check kept with the field it gives (checkedType). WW_CHECKED_INIT_VM=1: none planned, as before.
@@ -6722,7 +6732,9 @@ void VM::noteGetter(const FunctionProto& caller, uint16_t cache, std::atomic<uin
     if (caches[cache].load(std::memory_order_relaxed) == kSeenGetter) noteCallClass(caller, cache, cls->callId);
 }
 
-void VM::cacheExtension(const FunctionProto& caller, const Value& receiver, const ObjString* name, uint16_t cache, std::atomic<uint64_t>* caches) {
+// The extension function a call of `name` on this object comes to, and the object's class, in one word as R_INVOKE's caches keep a method;
+// 0 where a cache may not keep it.
+uint64_t VM::extensionWord(const Value& receiver, const ObjString* name) {
     ObjInstance* const instance = asInstance(receiver);
     ObjClass* const cls = instance->cls;
     // (Nothing of the class comes before it as INVOKE looks: a method, a field, a getter, what an extend brought. A method
@@ -6733,17 +6745,50 @@ void VM::cacheExtension(const FunctionProto& caller, const Value& receiver, cons
         cls->extendMethod(name) != nullptr || cls->extendGetter(name) != nullptr || cls->extendField(name) != nullptr ||
         // A private member of the text: some code finds it, other code the extension (o-private-extension-order).
         ((name->restricted & 16) != 0 && cls->accessMarks.size() != 0 && privateLike(cls, name) != nullptr))
-        return;
+        return 0;
     const Value* extension = findExtension(receiver, name);
-    if (extension == nullptr || !extension->isObjType(ObjType::Closure) || asClosure(*extension)->proto->chooser) return;
+    if (extension == nullptr || !extension->isObjType(ObjType::Closure) || asClosure(*extension)->proto->chooser) return 0;
     ObjClosure* const closure = asClosure(*extension);
     const uint64_t word = reinterpret_cast<uint64_t>(closure);
-    if ((word >> 48) != 0) return;
+    if ((word >> 48) != 0) return 0;
     // (Its body never put in place: a later extension of the name drops it, extensionsChange.)
     const_cast<FunctionProto*>(closure->proto)->nativeCachedExtension = 1;
     extensionNamesCached_.insert(name->utf8());
-    noteCallClass(caller, cache, cls->callId);
-    caches[cache].store(word | (static_cast<uint64_t>(0x8000u | cls->callId) << 48), std::memory_order_relaxed);
+    return word | (static_cast<uint64_t>(0x8000u | cls->callId) << 48);
+}
+
+void VM::cacheExtension(const FunctionProto& caller, const Value& receiver, const ObjString* name, uint16_t cache, std::atomic<uint64_t>* caches) {
+    const uint64_t word = extensionWord(receiver, name);
+    if (word == 0) return;
+    noteCallClass(caller, cache, asInstance(receiver)->cls->callId);
+    caches[cache].store(word, std::memory_order_relaxed);
+}
+
+// The same for an INVOKE at `at` in the caller's `run`, which has no cache (FunctionProto::stackExtensions).
+void VM::noteStackExtension(const FunctionProto& caller, const Value& receiver, const ObjString* name, uint32_t at) {
+    static const bool unseen = std::getenv("WW_STACK_EXTENSIONS_VM") != nullptr;
+    if (unseen || coreId_ != 0) return;
+    FunctionProto::StackExtensions* all = caller.stackExtensions.at.load(std::memory_order_acquire);
+    if (all != nullptr && all->places[FunctionProto::StackExtensions::kPlaces - 1].at.load(std::memory_order_relaxed) != 0 && all->wordAt(at, name) == 0) return;
+    const uint64_t word = extensionWord(receiver, name);
+    if (word == 0) return;
+    if (all == nullptr) {
+        auto* const made = new FunctionProto::StackExtensions;
+        if (caller.stackExtensions.at.compare_exchange_strong(all, made, std::memory_order_acq_rel)) all = made;
+        else delete made;
+    }
+    for (FunctionProto::StackExtensions::Place& p : all->places) {
+        const uint32_t held = p.at.load(std::memory_order_relaxed);
+        if (held == at + 1) {
+            if (p.name.load(std::memory_order_relaxed) == name) p.word.store(word, std::memory_order_relaxed);
+            return;
+        }
+        if (held != 0) continue;
+        p.name.store(name, std::memory_order_relaxed);
+        p.word.store(word, std::memory_order_relaxed);
+        p.at.store(at + 1, std::memory_order_release);
+        return;
+    }
 }
 
 // The size of a string, list, map or bytes, read at once; else -1.
@@ -9401,7 +9446,7 @@ bool VM::callNativeForRegion(void* vm, const void* call, void* base) noexcept {
         // (Text made as the VM makes it, 0.9.50297: R_ADD's join, BUILD_STRING, RANGE's slice. No part an object but a string, so no
         // toString, no class's operator; where the VM is to make it, false, and it does, as it would have.)
         if (self.coreId_ != 0) return false;
-        Value parts[native::kNativeCallArgs];
+        Value parts[native::kStaticCallArgs];
         const Value* const constants = static_cast<const Value*>(c.constants);
         for (int k = 0; k < c.argc; k++) {
             parts[k] = (c.flags & (1 << k)) != 0 ? constants[c.x[k]] : slots[c.x[k]];
@@ -9538,7 +9583,7 @@ bool VM::callNativeForRegion(void* vm, const void* call, void* base) noexcept {
                 return false;
             }
         }
-        Value args[native::kNativeCallArgs];
+        Value args[native::kStaticCallArgs];
         const Value* const constants = static_cast<const Value*>(c.constants);
         for (int k = 0; k < c.argc; k++) {
             args[k] = (c.flags & (1 << k)) != 0 ? constants[c.x[k]] : slots[c.x[k]];
@@ -9585,7 +9630,7 @@ bool VM::callNativeForRegion(void* vm, const void* call, void* base) noexcept {
     if (!(native->leaf || native->leafPlain) || c.argc < native->minArgs || (native->maxArgs >= 0 && c.argc > native->maxArgs)) return false;
     if (self.coreId_ != 0 || self.pendingEnums_ != 0 || self.pendingTypeArgs_ != nullptr || !self.pendingDestination_.isNull()) return false;
     if (native->refusedInSandbox && self.currentHost().isSandbox()) return false;
-    Value held[native::kNativeCallArgs];
+    Value held[native::kStaticCallArgs];
     Value* const args = c.stack ? &slots[c.receiver + 1] : held;
     const Value* const constants = static_cast<const Value*>(c.constants);
     for (int k = 0; k < c.argc; k++) {
@@ -9749,7 +9794,18 @@ bool VM::addForRegion(void* vm, void* list, const void* value) {
         // (A value of the list's own value type, whatever its size, 0.10.00047: `w.points.map { out.f.flat(it) }`, a Flat of two ints, the VM's
         // add at every item of the world generator's Landscape.makeCell. pushsm adds those of 8 bytes. WW_WIDE_ADD_VM=1: the VM's.)
         static const bool wideVm = std::getenv("WW_WIDE_ADD_VM") != nullptr;
-        if (wideVm || l->pack->store != ListStore::Items) return false;
+        // (And a number or a bool to a list of its own kind, 0.10.00058: a value the region holds in memory, a captured `run : int`, taken for an
+        // object's add, was the VM's at every item for good, this being no miss. WW_ADD_NUMBERS_VM=1: as before.)
+        static const bool numbersVm = std::getenv("WW_ADD_NUMBERS_VM") != nullptr;
+        const ListStore store = l->pack->store;
+        if (!numbersVm && l->pack->itemType == nullptr && l->pack->typeSlot == 0 &&
+            ((store == ListStore::Ints && v.kind == ValueKind::Int) || (store == ListStore::Floats && v.kind == ValueKind::Float) ||
+             (store == ListStore::Bools && v.kind == ValueKind::Bool) ||
+             (store == ListStore::Narrow && (v.kind == ValueKind::Int || v.kind == ValueKind::Float) && fitsNarrow(l->pack->narrow, v)))) {
+            self.listAdd(l, v);
+            return true;
+        }
+        if (wideVm || store != ListStore::Items) return false;
         const ObjClass* const cls = v.isObjType(ObjType::Value) ? asValue(v)->cls : v.isRef() ? refClassOrNull(v) : v.isSmall() ? smallClassOf(v) : nullptr;
         if (cls == nullptr || cls != l->pack->itemClass) return false;
         self.listAdd(l, v);
@@ -9865,9 +9921,25 @@ namespace {
 // made again once for all of them, as it was, the third such place left it the VM's for good, and all that call it (land.ww's surfaceOn,
 // streamsAt, growth). At most kMissedPlaces, so that it ends. Under nativeStates. WW_MISSED_ANEW=0: none, as before.
 constexpr size_t kMissedPlaces = 12;
-bool missedAnew(FunctionProto& f, uint32_t place) {
+// (`misses`: the region's that missed. One made before the place was noted, another of the loop's or an outer loop's, still gone into while those made
+// for it are on their way, is made again too, and the place is not given to the VM for it, 0.10.00058: land.ww's growth, its `for (q in kinds[tier])`
+// noted at 3182.1 ms and the VM's at 3182.3, had no region of the SSA tier from then on. WW_MISSED_BEFORE_TWICE=1: as before.)
+bool missedAnew(FunctionProto& f, uint32_t place, const uint32_t* misses) {
     static const bool on = native::onUnlessZero("WW_MISSED_ANEW");
     if (!on) return false;
+    static const bool beforeToo = std::getenv("WW_MISSED_BEFORE_TWICE") != nullptr;
+    if (const auto* const now = f.regionsNow.load(std::memory_order_acquire); now != nullptr && !beforeToo)
+        for (const FunctionProto::NativeRegion& r : *now) {
+            if (r.misses != misses) continue;
+            const auto once = std::find(f.nativeMissedAt.begin(), f.nativeMissedAt.end(), place), two = std::find(f.nativeMissedTwice.begin(), f.nativeMissedTwice.end(), place);
+            const bool before = (once != f.nativeMissedAt.end() && once - f.nativeMissedAt.begin() >= r.knewOnce) ||
+                                (two != f.nativeMissedTwice.end() && two - f.nativeMissedTwice.begin() >= r.knewTwice);
+            if (before) {
+                if (std::getenv("WW_TRACE_BUILDS") != nullptr) std::fprintf(stderr, "%.1f: %s missed at %u, made before that was known: made again\n", sinceStart(), f.name.c_str(), place);
+                return true;
+            }
+            break;
+        }
     static const bool twice = native::onUnlessZero("WW_MISSED_TWICE");
     const bool again = std::find(f.nativeMissedAt.begin(), f.nativeMissedAt.end(), place) != f.nativeMissedAt.end();
     std::vector<uint32_t>& to = again ? f.nativeMissedTwice : f.nativeMissedAt;
@@ -10032,7 +10104,7 @@ int64_t VM::runRegions(const FunctionProto& f, const FunctionProto::NativeRegion
                 const bool toFile = std::string(asked) != "1";
                 std::FILE* to = toFile ? std::fopen(asked, "a") : stderr;
                 if (to == nullptr) return;
-                std::fprintf(to, "ssa: %llu runs by both tiers compared, %llu by each in turn, %llu not compared (the VM asked native code to stop), %llu left by the SSA tier at once, %llu gone on with by the first tier from the loop's start, %llu left by a check of its own in a round\n",
+                std::fprintf(to, "ssa: %llu runs by both tiers compared, %llu by each in turn, %llu not compared (the VM asked native code to stop), %llu left by either tier at once, %llu gone on with by the first tier from the loop's start, %llu left by a check of its own in a round\n",
                              static_cast<unsigned long long>(compared.load()), static_cast<unsigned long long>(inTurn.load()), static_cast<unsigned long long>(stopped.load()),
                              static_cast<unsigned long long>(atOnce.load()), static_cast<unsigned long long>(wentOn.load()),
                              static_cast<unsigned long long>(elsewhere.load()));
@@ -10070,6 +10142,13 @@ int64_t VM::runRegions(const FunctionProto& f, const FunctionProto::NativeRegion
     // plan parts 9.4 and 10: a list's bounds, a field read) that the first tier makes in the loop, later or never. The VM goes
     // on from there as the SSA tier asks, which is right either way: nothing to compare.)
     if (static_cast<uint32_t>(out) == at && ((static_cast<uint64_t>(out) >> 48) & 1) != 0 && std::memcmp(base, before.data(), bytes) == 0) {
+        atOnce.fetch_add(1, std::memory_order_relaxed);
+        return out;
+    }
+    // (So the first tier, a miss with its frame as it came, where the SSA tier went on: a check at the way in of a slot the loop writes before it
+    // reads it, which the SSA tier finds no use for. The frame is as the SSA tier left it. tools/fuzz/fuzz.ww --loose, 83000468, 0.10.00058.)
+    if (static_cast<uint32_t>(first) == at && static_cast<uint32_t>(out) != at && ((static_cast<uint64_t>(first) >> 48) & 1) != 0 &&
+        std::memcmp(firstSlots.data(), before.data(), bytes) == 0) {
         atOnce.fetch_add(1, std::memory_order_relaxed);
         return out;
     }
@@ -10354,7 +10433,7 @@ void VM::pushLeftFrames(CallFrame*& frame, Value*& base, const uint8_t*& code, c
         proto->nativeCalled->code = nullptr;
         // (Another place than any before: its whole region made again at its next return, and native code's to call once it is, missedAnew.)
         if (std::lock_guard<std::mutex> states(nativeStates);
-            proto->nativeCallHead != UINT32_MAX && proto->nativeCalls == UINT32_MAX && missedAnew(*proto, static_cast<uint32_t>(in.out))) {
+            proto->nativeCallHead != UINT32_MAX && proto->nativeCalls == UINT32_MAX && missedAnew(*proto, static_cast<uint32_t>(in.out), proto->nativeCallMisses)) {
             const uint32_t* const misses = proto->nativeCallMisses;
             proto->nativeCallMisses = nullptr;
             if (const auto* const now = proto->regionsNow.load(std::memory_order_acquire)) {
@@ -10868,7 +10947,7 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
         bool anew = false;
         if (atLimit) {
             std::lock_guard<std::mutex> states(nativeStates);
-            anew = missedAnew(*const_cast<FunctionProto*>(frame->closure->proto), static_cast<uint32_t>(out));
+            anew = missedAnew(*const_cast<FunctionProto*>(frame->closure->proto), static_cast<uint32_t>(out), region->misses);
         }
         if (atLimit && (anew || !behind() || classesAgain())) {
             std::lock_guard<std::mutex> states(nativeStates);
@@ -10888,7 +10967,17 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
                 if (r.misses != region->misses || !r.first) continue;
                 // A whole function's (2026-11-16): made again at its next return, from the frame
                 // there, once (nativeReturn).
-                if (r.head == fp.nativeCallHead && (anew || !fp.nativeCallsAgain) && fp.nativeCalls == UINT32_MAX) {
+                // (The SSA tier's of a long one, none of the first tier's behind it, dropped for good: the first tier's made now, as a loop's
+                // below, 0.10.00058.)
+                bool plain = false;
+                if (r.head == fp.nativeCallHead && !anew && fp.nativeCallsAgain && fp.nativeCalls == UINT32_MAX && region->ssa &&
+                    std::none_of(regions->begin(), regions->end(), [&](const auto& o) { return o.head == r.head && o.misses != r.misses && *o.misses < kNativeMissLimit; }) &&
+                    std::find(fp.nativePlain.begin(), fp.nativePlain.end(), r.head) == fp.nativePlain.end()) {
+                    fp.nativePlain.push_back(r.head);
+                    if (std::getenv("WW_TRACE_BUILDS") != nullptr) std::fprintf(stderr, "%.1f: the plain one of %s at %u wanted\n", sinceStart(), fp.name.c_str(), r.head);
+                    plain = true;
+                }
+                if (r.head == fp.nativeCallHead && (anew || plain || !fp.nativeCallsAgain) && fp.nativeCalls == UINT32_MAX) {
                     if (anew && fp.nativeCallDropped == 1) fp.nativeCallDropped = 0;
                     fp.nativeCallsAgain = true;
                     fp.nativeCalls = kNativeCallsFirst;

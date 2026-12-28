@@ -362,7 +362,8 @@ F_W(FBINK_A, divf, /)
     STENCIL(tof32_##a##_##b) { const volatile float v_ = static_cast<float>(f##b); f##a = v_; NEXT; } \
     STENCIL(sqrtf_##a##_##b) { f##a = _mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(f##b))); NEXT; } \
     STENCIL(minf_##a##_##b) { if (f##b < f##a) f##a = f##b; NEXT; }             \
-    STENCIL(maxf_##a##_##b) { if (f##b > f##a) f##a = f##b; NEXT; }
+    STENCIL(maxf_##a##_##b) { if (f##b > f##a) f##a = f##b; NEXT; }             \
+    STENCIL(pickf_##a##_##b) { if (i9 != 0) f##a = f##b; NEXT; }
 #define FUN_A(a, ...) F_B(FUN_B, a)
 F_W(FUN_A, x)
 #define FSETK(a, ...) STENCIL(setfk_##a) { f##a = ww_kf; NEXT; }

@@ -1748,6 +1748,12 @@ STEP(maxf) {
     e.fcsel(GT, F(st, 0), F(st, 1), F(st, 0));
     return true;
 }
+STEP(pickf) {
+    (void)p;
+    cmpKs(e, kFlag, 0);
+    e.fcsel(NE, F(st, 0), F(st, 1), F(st, 0));
+    return true;
+}
 STEP(setfk) { (void)p; loadFK(e, F(st, 0), st.kf); return true; }
 STEP(cvtif) { (void)p; e.scvtf(F(st, 0), I(st, 1)); return true; }
 // Out unless |fb| is less than `bound` (a NaN never is).
@@ -4100,7 +4106,7 @@ constexpr Family kFamilies[] = {
     {"minf", minf}, {"mini", mini}, {"mkobj", mkobj}, {"mkobjq", mkobjq}, {"mksm", mksm}, {"modfk", modfk}, {"modi", modi}, {"modik", modik}, {"movf", movf}, {"movi", movi}, {"mulf", mulf},
     {"mulfk", mulfk}, {"mulfkr", mulfkr}, {"muli", muli}, {"mulik", mulik}, {"mulikr", mulikr}, {"ncall", ncall}, {"ncallv", ncallv}, {"negf", negf},
     {"negi", negi}, {"nleft", nleft}, {"noflag", noflag}, {"notflag", notflag}, {"notnull", notnull}, {"nullslot", nullslot}, {"numf", numf},
-    {"objcls", objcls}, {"ori", ori}, {"orik", orik}, {"packb", packb}, {"pickeqk", pickeqk}, {"pickltk", pickltk}, {"poisonslot", poisonslot}, {"popcnti", popcnti}, {"pushf", pushf},
+    {"objcls", objcls}, {"ori", ori}, {"orik", orik}, {"packb", packb}, {"pickeqk", pickeqk}, {"pickf", pickf}, {"pickltk", pickltk}, {"poisonslot", poisonslot}, {"popcnti", popcnti}, {"pushf", pushf},
     {"pushi", pushi}, {"pusho", pusho}, {"putsm", putsm}, {"rcntae", rcntae}, {"rcntai", rcntai}, {"rcntde", rcntde}, {"rcntdi", rcntdi}, {"rdbw", rdbw}, {"ret", ret},
     {"roundi", roundi}, {"safepoint", safepoint}, {"sameobj", sameobj}, {"setf", setf}, {"setfalse", setfalse}, {"setfk", setfk}, {"setik", setik},
     {"setnull", setnull}, {"setobj", setobj}, {"setpf", setpf}, {"setpi", setpi}, {"setraw", setraw}, {"settrue", settrue}, {"setv", setv}, {"setv2", setv2},

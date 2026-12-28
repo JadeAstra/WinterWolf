@@ -5986,6 +5986,7 @@ struct Checker::Impl {
     // For a call of a C++ function with named arguments or a lambda after it: which argument
     // goes to each parameter in turn, -1 for one not given.
     std::unordered_map<const Node*, std::vector<int>> argumentOrders;
+    std::unordered_map<const Node*, std::vector<const Expr*>> argumentsPlaced;
 
     // Int constants kept as bytes where a byte goes (D19): `val b : byte = 200`.
     std::unordered_map<const Expr*, uint8_t> byteConstants;
@@ -9649,6 +9650,74 @@ struct Checker::Impl {
         }
     }
 
+    // Whether `d`, the default of a parameter of type `want`, is a literal of just that type, which a call may pass itself; an int one where a byte
+    // goes is made a byte constant (D19), as the function's own start would make it.
+    bool literalDefault(const Expr* d, const Type& want) {
+        if (d == nullptr || want.nullable || want.storage != 0) return false;
+        if (d->kind != ExprKind::Literal && !(d->kind == ExprKind::Unary && static_cast<const UnaryExpr*>(d)->operand->kind == ExprKind::Literal)) return false;
+        const ConstValue known = foldQuietly(*d);
+        if (want.kind == Type::Byte) {
+            if (known.kind == ConstValue::Byte) return true;
+            if (known.kind != ConstValue::Int || known.i < 0 || known.i > 255) return false;
+            byteConstants[d] = static_cast<uint8_t>(known.i);
+            return true;
+        }
+        return (want.kind == Type::Int && known.kind == ConstValue::Int) || (want.kind == Type::Float && known.kind == ConstValue::Float) ||
+               (want.kind == Type::Bool && known.kind == ConstValue::Bool) || (want.kind == Type::String && known.kind == ConstValue::String) ||
+               (want.kind == Type::Char && known.kind == ConstValue::Char);
+    }
+    // Whether nothing but `f` itself can answer a call of it, now or later: a function, a static, an initializer or a value type's own method. Not
+    // an extension, of a built-in type neither: one of its name made as the program runs is every call's from then on. Nor any other method: a
+    // class compiled then (Compiler.run, Script) may give its parameters other names, or add a form of it, and a call by name is that one's.
+    static bool answersAlone(const FuncInfo* f) {
+        if (f->isExtension) return false;
+        return f->owner == nullptr || f->isStatic || f->name == "init" || f->owner->isValue;
+    }
+    // A call with arguments by name, or a lambda after it, of a function of ww's own: noted as one by position (argumentsInPlace) where the arguments
+    // stand in the parameters' order, so they are worked out as written, each parameter passed over has a literal for its default, and nothing but
+    // that function can answer the call. Matched by their names as the program ran, each such call took 60 ns and more, and left its native code
+    // (0.10.00058). WW_NAMED_AS_RUN=1: as before.
+    void noteInPlace(FuncInfo* f, const Args& args, const Binding& b, const Node& at) {
+        static const bool asRun = std::getenv("WW_NAMED_AS_RUN") != nullptr;
+        // (Nor in the shell, where a function may be made anew, its parameters in another order, after what calls it.)
+        if (asRun || args.spread || unit == nullptr || unit->shell) return;
+        std::vector<const Expr*> placed;
+        const bool can = [&] {
+            if (!answersAlone(f) || f->isExternal || f->vararg >= 0 || b.failed || b.missing || !b.bundled.empty() || f->isLambda() || f->params.empty()) return false;
+            const bool header = f->decl == nullptr;
+            if (header && (f->name != "init" || f->owner == nullptr || f->owner->decl == nullptr || f->owner->decl->header.size() != f->params.size())) return false;
+            const auto literal = [&](size_t p) {
+                const Expr* const d = header ? f->owner->decl->header[p].defaultValue.get() : p < f->decl->paramDefaults.size() ? f->decl->paramDefaults[p].get() : nullptr;
+                if (!literalDefault(d, f->params[p])) return false;
+                placed.push_back(d);
+                return true;
+            };
+            // (A default of another file's only where this file's kept unit is compiled again as that file changes.)
+            const bool ours = unit != nullptr && f->unit != nullptr && (f->unit == unit || fileDependsOn(unit->fileKey, f->unit->fileKey));
+            for (size_t i = 0; i < args.exprs.size(); i++) {
+                const int p = b.paramOf[i];
+                if (p < static_cast<int>(placed.size())) return false;
+                while (static_cast<int>(placed.size()) < p)
+                    if (!ours || !literal(placed.size())) return false;
+                placed.push_back(args.exprs[i].get());
+            }
+            // (And those left out after, of an object made: as noteHeaderDefaults.)
+            if (header && ours) {
+                const size_t given = placed.size();
+                while (placed.size() < f->params.size())
+                    if (!literal(placed.size())) {
+                        placed.resize(given);
+                        break;
+                    }
+            }
+            return placed.size() <= 0xFF;
+        }();
+        if (!can) placed.clear();
+        // (Seen again, as in a body checked for each type it is used with: the same, or none.)
+        auto [had, added] = argumentsPlaced.emplace(&at, placed);
+        if (!added && had->second != placed) had->second.clear();
+    }
+
     Type callWith(FuncInfo* f, const Args& args, const std::vector<TypeAnnotation>& typeArgs, Env env,
                   const Type* receiver, const Node& at, const std::string& what, Env* envOut = nullptr) {
         resolveFunc(f);
@@ -9698,6 +9767,7 @@ struct Checker::Impl {
             }
             if (!clash) argumentOrders[&at] = std::move(order);
         }
+        if ((args.trailing || named) && silent == 0) noteInPlace(f, args, b, at);
         std::vector<Type> types(args.exprs.size());
         auto wanted = [&](size_t i) -> Type {
             const int p = b.paramOf[i];
@@ -10047,40 +10117,20 @@ struct Checker::Impl {
     }
 
     void noteHeaderDefaults(ClassInfo* k, FuncInfo* init, const Args& args, const Node& at) {
-        if (silent != 0 || !k->isValue || !k->typeParams.empty() || k->decl == nullptr || !k->headerInit || init != headerFunc(k)) return;
+        // (An object's of a class as well, 0.10.00058, native code making one itself given every argument alone; from another file only where this
+        // file's kept unit is compiled again as that one changes. WW_CLASS_DEFAULTS_VM=1: a value type's alone, as before.)
+        static const bool classVm = std::getenv("WW_CLASS_DEFAULTS_VM") != nullptr;
+        if (silent != 0 || k->decl == nullptr || !k->headerInit || init != headerFunc(k)) return;
+        if (k->isValue ? !k->typeParams.empty() : classVm || unit == nullptr || unit->shell || init->unit == nullptr || (init->unit != unit && !fileDependsOn(unit->fileKey, init->unit->fileKey))) return;
         if (args.spread || args.trailing) return;
         for (const std::string& name : args.names)
             if (!name.empty()) return;
         const auto& header = k->decl->header;
-        if (args.exprs.size() >= header.size()) return;
+        if (args.exprs.size() >= header.size() || init->params.size() != header.size()) return;
         std::vector<const Expr*> defaults;
         for (size_t i = args.exprs.size(); i < header.size(); i++) {
             const Expr* d = header[i].defaultValue.get();
-            if (d == nullptr) return;
-            const bool literal = d->kind == ExprKind::Literal ||
-                                 (d->kind == ExprKind::Unary && static_cast<const UnaryExpr*>(d)->operand->kind == ExprKind::Literal);
-            if (!literal) return;
-            // Passed as it is, so of just its field's type; an int literal where a byte goes, a
-            // byte constant (D19), as the initializer would make it.
-            auto field = k->fields.find(header[i].name);
-            if (field == k->fields.end()) return;
-            const Type want = fieldType(field->second);
-            const ConstValue known = foldQuietly(*d);
-            if (want.nullable || want.storage != 0) return;
-            if (want.kind == Type::Byte) {
-                if (known.kind == ConstValue::Byte) {
-                    // already one
-                } else if (known.kind == ConstValue::Int && known.i >= 0 && known.i <= 255) {
-                    byteConstants[d] = static_cast<uint8_t>(known.i);
-                } else {
-                    return;
-                }
-            } else {
-                const bool same = (want.kind == Type::Int && known.kind == ConstValue::Int) || (want.kind == Type::Float && known.kind == ConstValue::Float) ||
-                                  (want.kind == Type::Bool && known.kind == ConstValue::Bool) || (want.kind == Type::String && known.kind == ConstValue::String) ||
-                                  (want.kind == Type::Char && known.kind == ConstValue::Char);
-                if (!same) return;
-            }
+            if (!literalDefault(d, init->params[i])) return;
             defaults.push_back(d);
         }
         headerDefaults[&at] = std::move(defaults);
@@ -14580,6 +14630,11 @@ struct Checker::Impl {
 };
 
 Checker::Checker() : impl_(std::make_unique<Impl>()) {}
+
+const std::vector<const Expr*>* Checker::argumentsInPlace(const CallExpr& call) const {
+    auto found = impl_->argumentsPlaced.find(&call);
+    return found == impl_->argumentsPlaced.end() || found->second.empty() ? nullptr : &found->second;
+}
 
 const std::vector<int>* Checker::argumentOrder(const CallExpr& call) const {
     auto found = impl_->argumentOrders.find(&call);

@@ -1037,6 +1037,15 @@ struct FunctionProto {
         std::vector<std::pair<uint32_t, uint64_t>> ran;  // how often each of its instructions ran, by where it starts
     };
     std::vector<LoopCounted> nativeLoopsCounted;
+    // What a region of its, made, had needed: the lists whose items are read as ints and the slots written where they meet memory, each found
+    // by an analysis refused for it (regions.cpp, intLists and memorySlots; 0.10.00058). The next made of the same begins with them. By its
+    // first instruction, and whether it is the whole function's. Under regions.cpp's foundLock.
+    struct NativeFound {
+        uint32_t at;
+        bool whole;
+        std::vector<int> ints, memory;
+    };
+    std::vector<NativeFound> nativeFound;
     // The loops whose region is to be made by the first tier alone (0.10.00002, under nativeStates): the SSA tier's was dropped for good, and as a
     // long loop's had none of the first tier's behind it.
     std::vector<uint32_t> nativePlain;
@@ -1076,6 +1085,39 @@ struct FunctionProto {
         ~CallClassesHolder() { delete[] at.load(std::memory_order_relaxed); }
     };
     mutable CallClassesHolder callClasses;
+    // The extension function a call of more arguments than R_INVOKE holds came to (INVOKE, which has no cache of its own), and for which
+    // class of object (0.10.00058, VM::noteStackExtension): what a cache of R_INVOKE's keeps, by where the instruction is in `run`, its name
+    // beside it. Written by the program's thread alone; `at` last, after which name and place never change. A guess, as the caches are.
+    struct StackExtensions {
+        static constexpr int kPlaces = 8;
+        struct Place {
+            std::atomic<uint32_t> at{0};  // where, plus one; 0 for an empty place
+            std::atomic<const ObjString*> name{nullptr};
+            std::atomic<uint64_t> word{0};
+        };
+        Place places[kPlaces];
+        uint64_t wordAt(uint32_t offset, const ObjString* name) const {
+            for (const Place& p : places) {
+                const uint32_t at = p.at.load(std::memory_order_acquire);
+                if (at == 0) return 0;
+                if (at == offset + 1) return p.name.load(std::memory_order_relaxed) == name ? p.word.load(std::memory_order_relaxed) : 0;
+            }
+            return 0;
+        }
+    };
+    struct StackExtensionsHolder {
+        std::atomic<StackExtensions*> at{nullptr};
+        StackExtensionsHolder() = default;
+        StackExtensionsHolder(const StackExtensionsHolder&) = delete;
+        StackExtensionsHolder& operator=(const StackExtensionsHolder&) = delete;
+        StackExtensionsHolder(StackExtensionsHolder&& o) noexcept : at(o.at.exchange(nullptr)) {}
+        StackExtensionsHolder& operator=(StackExtensionsHolder&& o) noexcept {
+            if (this != &o) delete at.exchange(o.at.exchange(nullptr));
+            return *this;
+        }
+        ~StackExtensionsHolder() { delete at.load(std::memory_order_relaxed); }
+    };
+    mutable StackExtensionsHolder stackExtensions;
     // The function's whole region as the SSA tier took it (emitter plan part 7): put in place by a
     // caller's region at a call of it. Set as that region is made (where part 6's calls may enter
     // it), read as callers' regions are made; both under native::bodyLock (regions.cpp).
@@ -1111,6 +1153,9 @@ struct FunctionProto {
         uint32_t* twin = nullptr;
         // Made by the SSA tier (part S): the only kind a call from native code enters (part 6).
         bool ssa = false;
+        // How many of the function's places that had missed too often it was made knowing (nativeMissedAt's, and nativeMissedTwice's): one missing
+        // at a later one was made before, and says nothing of those made for it (VM::missedAnew, 0.10.00058).
+        uint8_t knewOnce = 0, knewTwice = 0;
     };
     using NativeLink = native::NativeLink;
     struct NativeLinkCell {
@@ -1469,6 +1514,13 @@ struct NativeSeen {
         uint32_t count = 0;
     };
     std::unordered_map<uint32_t, std::vector<CallClass>> callClasses;
+    // FunctionProto::stackExtensions, each with its class (kept among the roots), by where its INVOKE is.
+    struct StackExtension {
+        const ObjClass* cls = nullptr;
+        const ObjString* name = nullptr;
+        uint64_t word = 0;
+    };
+    std::unordered_map<uint32_t, StackExtension> stackExtensions;
     // Std's Float4, Mask4, Float2 and Mask2 (0.9.50408): what an operation whose name says it is of one is guessed to be called on.
     const ObjClass* several[4] = {};
     std::unordered_set<uint32_t> manyClasses;

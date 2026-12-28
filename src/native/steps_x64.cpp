@@ -2230,6 +2230,19 @@ bool floatPick(Encoder& e, const Step& st) {
 }
 STEP(minf) { (void)p; return floatPick<Enc::MinF>(e, st); }
 STEP(maxf) { (void)p; return floatPick<Enc::MaxF>(e, st); }
+// fa = the flag ? fb : fa, with no jump (0.10.00058): the bits they differ in, all or none of them.
+STEP(pickf) {
+    (void)p;
+    e.mov(kScratch, kFlag);
+    e.neg(kScratch);  // (a borrow where it is not 0)
+    e.alu(Encoder::Sbb, kScratch, kScratch);
+    e.movqToXmm(xmm(15), kScratch);
+    e.movapd(xmm(14), F(st, 0));
+    e.xorpd(xmm(14), F(st, 1));
+    e.andpd(xmm(14), xmm(15));
+    e.xorpd(F(st, 0), xmm(14));
+    return true;
+}
 STEP(setfk) {
     (void)p;
     e.loadsdK(F(st, 0), st.kf);
@@ -4313,7 +4326,12 @@ bool seenSet(Encoder& e, const Step& st, const EmitPlace& p, uint8_t kind, uint8
     if (shape == 0 || (w >> 63) != 0) return false;
     const bool payload = (w & 0x80) != 0;
     const uint8_t type = static_cast<uint8_t>(w >> 8);
-    if (payload ? (w & 0x63) != kind : (w & 3) != 0 || (type != 0 && type != typeId && !(type == 3 && kind != Lay::kKindBool))) return false;
+    // (One set once, or with a bit for whether it has a value yet, 0.10.00058: every val an initializer gives a number, C++'s at each before. Its bit
+    // asked and set here; a val that has its value, the C++ step's, which says so. WW_SET_ONCE_CALLED=1: as before.)
+    static const bool onceCalled = std::getenv("WW_SET_ONCE_CALLED") != nullptr;
+    const bool tracked = payload && (w & 0x20) != 0, once = (payload && tracked && (w & 0x40) != 0) || (!payload && (w & 1) != 0);
+    if (onceCalled && (w & (payload ? 0x60 : 1)) != 0) return false;
+    if (payload ? (w & 3) != kind || (!tracked && (w & 0x40) != 0) : (w & 2) != 0 || (type != 0 && type != typeId && !(type == 3 && kind != Lay::kKindBool))) return false;
     const int general = e.label();
     if (!st.readable && !st.one) {
         e.cmpByteImm(slotAt(st.slot), Lay::kKindObj);
@@ -4332,6 +4350,19 @@ bool seenSet(Encoder& e, const Step& st, const EmitPlace& p, uint8_t kind, uint8
         e.jump(NE, local(general));
     }
     const Mem to = at(kScratch, offset);
+    if (tracked) {
+        const Mem bits = at(kScratch, Lay::kInstData + static_cast<int32_t>(type / 8));  // (its bit's number where a value's type would be)
+        e.loadByte(kScratch2, bits);
+        if (once) {
+            e.testImm(kScratch2, 1 << (type % 8));
+            e.jump(NE, local(general));
+        }
+        e.aluImm(Enc::Or, kScratch2, 1 << (type % 8));
+        e.storeByte(bits, kScratch2);
+    } else if (once) {
+        e.cmpByteImm(to, Lay::kKindUndefined);
+        e.jump(NE, local(general));
+    }
     if (kind == Lay::kKindBool) {
         if (payload) {
             e.loadByte(kScratch2, slotAt(st.slot2, 8));
@@ -5599,6 +5630,31 @@ STEP(mkobj) {
     slowPart(e, slow, st, p);
     return true;
 }
+// An object of the class in ww_ki with its fields' constants alone, its initializer called on it next (0.10.00058: C++ at each before), where a plan
+// of it came with the call (ww_ret), as mkobjq makes one; nothing made where the stack has no room for that call. WW_BLANKS_CALLED=1: C++'s.
+STEP(mkblank) {
+    static const bool called = std::getenv("WW_BLANKS_CALLED") != nullptr;
+    const ObjectPlan* const plan = reinterpret_cast<const ObjectPlan*>(static_cast<intptr_t>(st.ret));
+    if (called || plan == nullptr || !madeInCode(*plan)) {
+        callStep(e, st, p);
+        return true;
+    }
+    const int slow = e.label();
+    e.lea(kScratch, slotAt(st.slot2));
+    e.aluLoad(Enc::Cmp, kScratch, contextAt(p, offsetof(RegionContext, stackEnd)));
+    e.jump(A, local(slow));
+    e.load(kScratch, contextAt(p, offsetof(RegionContext, shared)));
+    e.load(kScratch2, at(kScratch, static_cast<int32_t>(offsetof(RegionShared, pendingEnums))));
+    e.load32(kScratch2, at(kScratch2));
+    e.test(kScratch2, kScratch2);
+    e.jump(NE, local(slow));
+    e.load(kScratch2, at(kScratch, static_cast<int32_t>(offsetof(RegionShared, pendingTypeArgs))));
+    e.aluMemImm(Enc::Cmp, at(kScratch2), 0);
+    e.jump(NE, local(slow));
+    makeInCode(e, p, *plan, st.slot, slow);
+    slowPart(e, slow, st, p);
+    return true;
+}
 // Item I0 of the list kept as values in slot ww_slot = the value in slot ww_slot2 (0.10.00049: a C++ call at each before), as the C++ step
 // checks it, here for a list of its core's outside any parallel section; the rest the C++ step's. WW_ITEMS_CALLED=1: all by it.
 STEP(setv) {
@@ -5776,10 +5832,10 @@ constexpr Family kFamilies[] = {
     {"loopgeii", loopgeii}, {"loopgeik", loopgeik}, {"loopgtii", loopgtii}, {"loopgtik", loopgtik}, {"loopleii", loopleii}, {"loopleik", loopleik},
     {"loopltii", loopltii}, {"loopltik", loopltik}, {"loopneii", loopneii}, {"loopneik", loopneik}, {"ltff", ltff}, {"ltfk", ltfk}, {"ltii", ltii},
     {"ltik", ltik}, {"lzcnti", lzcnti}, {"m2bits", m2bits}, {"m4bits", m4bits}, {"maxf", maxf}, {"maxi", maxi}, {"minf", minf}, {"mini", mini},
-    {"mkobj", mkobj}, {"mkobjq", mkobjq}, {"mksm", mksm}, {"modfk", modfk}, {"modi", modi}, {"modik", modik}, {"movf", movf}, {"movi", movi}, {"mulf", mulf}, {"mulfk", mulfk}, {"mulfkr", mulfkr},
+    {"mkblank", mkblank}, {"mkobj", mkobj}, {"mkobjq", mkobjq}, {"mksm", mksm}, {"modfk", modfk}, {"modi", modi}, {"modik", modik}, {"movf", movf}, {"movi", movi}, {"mulf", mulf}, {"mulfk", mulfk}, {"mulfkr", mulfkr},
     {"muli", muli}, {"mulik", mulik}, {"mulikr", mulikr}, {"ncall", ncall}, {"ncallv", ncallv}, {"negf", negf}, {"negi", negi}, {"nleft", nleft},
     {"noflag", noflag}, {"notflag", notflag}, {"notnull", notnull}, {"nullslot", nullslot}, {"numf", numf}, {"objcls", objcls}, {"ori", ori},
-    {"orik", orik}, {"packb", packb}, {"pickeqk", pickeqk}, {"pickltk", pickltk}, {"plcat", plcat}, {"plcnext", plcnext}, {"poisonslot", poisonslot}, {"popcnti", popcnti}, {"pushf", pushf}, {"pushi", pushi}, {"pusho", pusho},
+    {"orik", orik}, {"packb", packb}, {"pickeqk", pickeqk}, {"pickf", pickf}, {"pickltk", pickltk}, {"plcat", plcat}, {"plcnext", plcnext}, {"poisonslot", poisonslot}, {"popcnti", popcnti}, {"pushf", pushf}, {"pushi", pushi}, {"pusho", pusho},
     {"putsm", putsm}, {"rcntae", rcntae}, {"rcntai", rcntai}, {"rcntde", rcntde}, {"rcntdi", rcntdi}, {"rdbw", rdbw}, {"ret", ret}, {"roundi", roundi},
     {"safepoint", safepoint}, {"sameobj", sameobj}, {"setf", setf}, {"setfalse", setfalse}, {"setfk", setfk}, {"setik", setik}, {"setnull", setnull},
     {"setobj", setobj}, {"setpb", setpb}, {"setpc", setpc}, {"setpf", setpf}, {"setpi", setpi}, {"setpv", setpv}, {"setraw", setraw}, {"settrue", settrue}, {"setuv", setuv}, {"setv", setv},

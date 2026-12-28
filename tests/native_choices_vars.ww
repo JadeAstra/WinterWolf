@@ -1,0 +1,140 @@
+// Choices the native code takes with no jump (ssa_clean.cpp's choose, 0.10.00050): of floats, by two values, by floats, by a bool, and a
+// number's size. Each in a loop of its own, over numbers no jump would be guessed for; a sum of what each gave, as the VM has it.
+fun mix(h : int, x : int) : int => ((h ^ x) &* 1099511628211) ^ (h >>> 29)
+// (Told apart: NaN, 0 and -0, those too large.)
+fun told(x : float) : int {
+  if (x != x) { return 77 }
+  if (x == 0.0) { return 1.0 / x > 0.0 ? 5 : 6 }
+  return x > 1e6 ? 8 : x < -1e6 ? 9 : (x * 1024.0).toInt()
+}
+fun tell(name : string, all : view List<float>) {
+  var h = 17
+  for (x in all) { h = mix(h, told(x)) }
+  println(name, h)
+}
+fun tell(name : string, all : view List<int>) {
+  var h = 17
+  for (x in all) { h = mix(h, x) }
+  println(name, h)
+}
+var seed = 12345
+fun next(most : int) : int {
+  seed = (seed * 1103515245 + 12345) & 0x7fffffff
+  return (seed >> 8) % most
+}
+val some = [0.0, -0.0, 1.0, -1.0, 0.5, 0.0 / 0.0, 1.0 / 0.0, -1.0 / 0.0, 0.25, 3.5, 1e300, -7.25]
+val whole = [0, 1, -1, 3, 4, 5, 6, -7, 1 << 40, int.maxValue, int.minValue + 1, 100]
+val n = 6000
+val a = List(n) { some[next(12)] }
+val b = List(n) { some[next(12)] }
+val c = List(n) { whole[next(12)] }
+val d = List(n) { whole[next(12)] }
+
+fun floats(a : List<float>, b : List<float>, to : List<float>, which : int) {
+  when (which) {
+    0 -> for (i in 0..<a.size) { val x = a[i]; val y = b[i]; to[i] = x < y ? x : y }
+    1 -> for (i in 0..<a.size) { val x = a[i]; val y = b[i]; to[i] = x > y ? x : y }
+    2 -> for (i in 0..<a.size) { val x = a[i]; val y = b[i]; to[i] = x < y ? y : x }
+    3 -> for (i in 0..<a.size) { val x = a[i]; val y = b[i]; to[i] = x <= y ? x : y }
+    4 -> for (i in 0..<a.size) { val x = a[i]; val y = b[i]; to[i] = x >= y ? y : x }
+    5 -> for (i in 0..<a.size) { val x = a[i]; to[i] = x < 0.0 ? 0.0 : x }
+    6 -> for (i in 0..<a.size) { val x = a[i]; to[i] = x > 1.0 ? 1.0 : x }
+    7 -> for (i in 0..<a.size) { val x = a[i]; to[i] = x > -0.0 ? x : 0.0 }
+    8 -> for (i in 0..<a.size) { val x = a[i]; val y = b[i]; to[i] = x == y ? y : 2.5 }
+    9 -> for (i in 0..<a.size) { val x = a[i]; val y = b[i]; to[i] = x != 0.5 ? y : x }
+    10 -> for (i in 0..<a.size) { val x = a[i]; val y = b[i]; to[i] = !(x < 0.5) ? y : x }
+    11 -> for (i in 0..<a.size) { val x = a[i]; val y = b[i]; to[i] = x >= 0.5 ? y * 2.0 : x - 1.0 }
+    12 -> for (i in 0..<a.size) {
+      val x = a[i]
+      val y = b[i]
+      var p = x
+      var q = 1.0
+      if (x < y) { p = y; q = 3.0 }
+      to[i] = p + q
+    }
+  }
+}
+fun ints(c : List<int>, d : List<int>, to : List<int>, which : int) {
+  when (which) {
+    0 -> for (i in 0..<c.size) { val x = c[i]; to[i] = x < 0 ? -x : x }
+    1 -> for (i in 0..<c.size) { val x = c[i]; to[i] = x >= 0 ? x : -x }
+    2 -> for (i in 0..<c.size) { val x = c[i]; to[i] = x <= 0 ? -x : x }
+    3 -> for (i in 0..<c.size) { val x = c[i]; to[i] = x > 0 ? x : -x }
+    4 -> for (i in 0..<c.size) { val x = c[i]; val y = d[i]; to[i] = y < 0 ? -x : x }
+    5 -> for (i in 0..<c.size) { val x = c[i]; to[i] = x < 0 ? x : -x }
+    6 -> for (i in 0..<c.size) { val x = c[i]; val y = d[i]; to[i] = x < y ? 7 : i }
+    7 -> for (i in 0..<c.size) { val x = c[i]; val y = d[i]; to[i] = x >= y ? i &+ 1 : y }
+    8 -> for (i in 0..<c.size) { val x = c[i]; val y = d[i]; to[i] = x == y ? 3 : x }
+    9 -> for (i in 0..<c.size) { val x = c[i]; val y = d[i]; to[i] = x != y ? i : y }
+    10 -> for (i in 0..<c.size) { val x = c[i]; val y = d[i]; to[i] = x <= y ? x : y }
+    11 -> for (i in 0..<c.size) {
+      val x = c[i]
+      val y = d[i]
+      var p = i
+      var q = 1
+      if (x > y) { p = x; q = 0 }
+      to[i] = p ^ q
+    }
+  }
+}
+// Chosen by the other kind of number, and by a bool; and one bool read on both sides of a choice (the flag is one).
+fun both(a : List<float>, c : List<int>, d : List<int>, f : List<float>, g : List<int>) {
+  for (i in 0..<a.size) {
+    val x = a[i]
+    val y = c[i]
+    f[i] = y > 3 ? x : -1.5
+    g[i] = x > 0.5 ? y : i
+  }
+  for (i in 0..<a.size) {
+    val more = d[i] > 5
+    val p = c[i] < d[i] ? a[i] : 0.25
+    val q = more ? p : 4.0
+    f[i] = more ? q : p + f[i] * 0.5
+    g[i] = more ? g[i] : i
+  }
+}
+val f = List(n) { 0.0 }
+val g = List(n) { 0 }
+for (which in 0..12) {
+  for (k in 0..<3) { floats(a, b, f, which) }
+  tell("floats ${which}", f)
+}
+for (which in 0..11) {
+  for (k in 0..<3) { ints(c, d, g, which) }
+  tell("ints ${which}", g)
+}
+for (k in 0..<3) { both(a, c, d, f, g) }
+tell("both", f)
+tell("both", g)
+// The least number has no size: an error there, the ones before it done.
+c[n - 1] = int.minValue
+g[n - 2] = 0
+try { ints(c, d, g, 0) } catch (e : ArithmeticException) { println("too large", g[n - 2] == (c[n - 2] < 0 ? -c[n - 2] : c[n - 2])) }
+// expect: floats 0 -7830703103413342039
+// expect: floats 1 4799625571898769868
+// expect: floats 2 -5163457014895749338
+// expect: floats 3 2208578191482955506
+// expect: floats 4 5884852868882193750
+// expect: floats 5 -1131885006267203083
+// expect: floats 6 8265853613184711984
+// expect: floats 7 -594779128263533927
+// expect: floats 8 -6719284163977783812
+// expect: floats 9 -1625295202162082598
+// expect: floats 10 -7461314084679309392
+// expect: floats 11 3777201603853503829
+// expect: floats 12 -1022831497297585824
+// expect: ints 0 -1868248669150415599
+// expect: ints 1 -1868248669150415599
+// expect: ints 2 -1868248669150415599
+// expect: ints 3 -1868248669150415599
+// expect: ints 4 5987552964219317486
+// expect: ints 5 -6097776213554072120
+// expect: ints 6 -603549827790893521
+// expect: ints 7 -2109932021024648778
+// expect: ints 8 -1734795839425350495
+// expect: ints 9 -6099348011451152301
+// expect: ints 10 8352424820788919394
+// expect: ints 11 -1749570333878099921
+// expect: both 4174761476567428979
+// expect: both 1439378594813582557
+// expect: too large true

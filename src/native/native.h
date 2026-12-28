@@ -585,8 +585,10 @@ struct ObjectPlan {
     uint16_t nextAt = 0, coreAt = 0;  // (where the object's own words for its list and its core are)
 };
 // The most arguments a call native code makes may give (2026-12-04: eight, toww's `flags.setArith(...)` six; four before).
-// CallInfo::flags and ::nullable hold a bit for each.
-constexpr int kNativeCallArgs = 8;
+// CallInfo::flags and ::nullable hold a bit for each. (Sixteen, 0.10.00058: `Landscape.surfaceOn`'s call of twelve, the VM's at every corner.)
+constexpr int kNativeCallArgs = 16;
+// And one through a call's table (CallTableEntry, kept to 72 bytes) or of a C++ function (NativeStaticCall::x).
+constexpr int kTableCallArgs = 8, kStaticCallArgs = 8;
 // A call a region makes itself (emitter plan part 6): regions.cpp makes it at an RCall of a
 // function the region saw, steps_x64.cpp's ncall writes it. Kept as long as the region's code is.
 // (Its first 64 bytes read by the shared way into a call as it runs, Shared::Method: a line of their own.)
@@ -618,7 +620,7 @@ struct alignas(64) CallInfo {
     // top is to be, and the caller goes on with its stack one deeper (0.9.50277: jade_controls's ListBox.onEvent, `selected -= 1`, its
     // setter left at `owner?.invalidate()`, then `onSelect(selected)` called on that result, an int).
     bool dropsResult = false;
-    uint8_t flags = 0;                    // bit k - 1: argument k a constant
+    uint16_t flags = 0;                   // bit k - 1: argument k a constant
     uint8_t x[kNativeCallArgs] = {};      // each argument's slot, or its constant's number
     uint8_t kinds[kNativeCallArgs] = {};  // the kind each argument in a slot must be (its parameter's check), 0 for any
     const void* constants = nullptr;      // the caller's constants, where an argument is one
@@ -641,7 +643,7 @@ struct alignas(64) CallInfo {
     // null for any; bit k - 1 of `nullable`: argument k may be null too. Else the call the VM's. (Read as the
     // call's code is emitted, never by native code.)
     const void* classes[kNativeCallArgs] = {};
-    uint8_t nullable = 0;
+    uint16_t nullable = 0;
     // For a parameter of a built-in type kept in an object (CHECK_LOCAL of a String, List, Map, Range or Bytes,
     // 2026-12-03: toww's `bus.matches(addr, bytes)`): the ObjType its argument must be, plus one; 0 for any. Null
     // too where `nullable` says. (Read as `classes`.)
@@ -654,7 +656,7 @@ struct alignas(64) CallInfo {
     // For a parameter of a value type kept in a box or a place (0.9.50277: owned_calls's `keep(b : Box)`, given `Box(i, i + 1)`
     // made in a frame's place): bit k set where `classes[k]` is such a type's class, its argument a Ref, none deep, to a frame's
     // place of the class, or a box of it (no instance, which the check of a class's asks for); anything else the VM's call.
-    uint8_t valueArgs = 0;
+    uint16_t valueArgs = 0;
     // Of a table call (ncallv), what a class met after the region was made needs to be given a place of the table
     // while the program runs (fillCallTable, 2026-12-06): the method's name (an ObjString), the kind every callee's
     // result is to be of where the code after the call takes it so (0: any), and the function whose parameters of a
@@ -692,6 +694,7 @@ struct alignas(64) CallInfo {
     // made first (step mkblank, VM::blankForRegion) in the callee's slot 0, as VM::construct makes it; where it returns, the object no
     // longer being made (its RETURN_INIT's work, which the callee's return leaves out). Null for any other call. (x86-64 alone.)
     const void* makes = nullptr;
+    const ObjectPlan* blank = nullptr;  // (that object as it is made, its fields' constants given, 0.10.00058: made in the code; null: by RegionShared::makeBlank)
 };
 // Set by the VM where a program assigns over a static function or a static holding one (`A.f = { 2 }`, VM::assignStatic): every call of a
 // static through its class the VM's from then on (CallInfo::staticOf), as native code checks the class alone. Never cleared.
@@ -722,7 +725,7 @@ struct CallTableEntry {
     const void* upvalues = nullptr;
     int64_t context = 0;           // the callee's context, in slots from its frame's first
     int64_t end = 0;               // the slots its frame takes, its context with them
-    uint8_t kinds[kNativeCallArgs] = {};  // each argument's kind its parameter's check takes, 0 for any
+    uint8_t kinds[kTableCallArgs] = {};   // each argument's kind its parameter's check takes, 0 for any
 };
 static_assert(sizeof(CallTableEntry) == 72, "a call's table's place: 72 bytes");
 // A way out's bit: the VM does the instruction it goes to, which a step here could not, so that it is never gone on from into another region

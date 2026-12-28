@@ -169,6 +169,9 @@ public:
     // For a call of a C++ function with named arguments or a lambda after it: the argument
     // each parameter takes in turn (-1 for one not given, passed as null); null otherwise.
     const std::vector<int>* argumentOrder(const CallExpr& call) const;
+    // The arguments of a call of a function of ww's own, given by name or with a lambda after the call, in its parameters' order, a literal default
+    // for one passed over: the call is one by position then (0.10.00058). Null where the names are matched as the program runs.
+    const std::vector<const Expr*>* argumentsInPlace(const CallExpr& call) const;
 
     // For a call of a name with several forms (overloads, D56): the declaration of the form it
     // means, where that could be told; null otherwise, and the form is chosen when it runs.
