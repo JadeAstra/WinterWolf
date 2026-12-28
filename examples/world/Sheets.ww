@@ -41,7 +41,7 @@ class Sheets(val g : Ground, val f : Drawn, val out : ChunkMesh, val around : vi
     laySheet()
   }
 
-  private fun put(p : Place, deep : float, kind : float) {
+  private fun put(p : Place, deep : float, kind : float, lies : float = 0.5) {
     out.water.add(p.x - base.x)
     out.water.add(p.y - base.y)
     out.water.add(p.z - base.z)
@@ -53,7 +53,7 @@ class Sheets(val g : Ground, val f : Drawn, val out : ChunkMesh, val around : vi
     out.water.add(f.sheetIce)
     out.water.add(f.sheetWinter)
     out.water.add(f.sheetSwing)
-    out.water.add(-1.0)
+    out.water.add(lies)
   }
   private fun joined(corners : List<int>) { for (v in corners) { out.waterIndices.add(v) } }
 
@@ -170,7 +170,6 @@ class Sheets(val g : Ground, val f : Drawn, val out : ChunkMesh, val around : vi
 
     for (j in past - on..<past + chunkCells + on) {
       for (i in past - on..<past + chunkCells + on) {
-        if ((outside(i) != 0 or outside(j) != 0) and !onPast(i, j)) { continue }
         val at = j * gridSide + i
         val q = [grid[at], grid[at + 1], grid[at + gridSide + 1], grid[at + gridSide]]
         var all = true
@@ -183,7 +182,10 @@ class Sheets(val g : Ground, val f : Drawn, val out : ChunkMesh, val around : vi
         }
         // (A cell over into the chunks over and under it: where one of them is of a coarser level its steps aren't these, and
         // between them the bed would show through in rows of dots.)
-        if (!all or !some or mid < part(base, axis) - c or mid >= part(base, axis) + size + c or fallsThere(q)) { continue }
+        if (!all or !some) { continue }
+        val over = mid < part(base, axis) ? -1 : (mid >= part(base, axis) + size ? 1 : 0)
+        if ((outside(i) != 0 or outside(j) != 0) and !isPainted(outside(i), outside(j), over)) { continue }
+        if (mid < part(base, axis) - c or mid >= part(base, axis) + size + c or fallsThere(q)) { continue }
         val v = q.map { putPoint(it) }
         joined(side < 0.0 ? [v[0], v[1], v[2], v[0], v[2], v[3]] : [v[0], v[2], v[1], v[0], v[3], v[2]])
       }
@@ -312,24 +314,25 @@ class Sheets(val g : Ground, val f : Drawn, val out : ChunkMesh, val around : vi
   // (On past a side whose neighbour's water is painted on it, its own mesh starting half a cell of its in, and a little under
   // that.)
   private fun outside(i : int) : int { return i < past ? -1 : (i >= past + chunkCells ? 1 : 0) }
-  private fun onPast(i : int, j : int) : bool {
-    val si = outside(i)
-    val sj = outside(j)
-    for (up in -1..1) {
-      val dx = axis == 0 ? up : (axis == 1 ? sj : si)
-      val dy = axis == 0 ? si : (axis == 1 ? up : sj)
-      val dz = axis == 0 ? sj : (axis == 1 ? si : up)
-      val other = around[(dx + 1) + 3 * (dy + 1) + 9 * (dz + 1)]
-      if (other > clearLevel and other > out.of.level) { return true }
-    }
-    return false
+  private fun isPainted(si : int, sj : int, up : int) : bool {
+    val dx = axis == 0 ? up : (axis == 1 ? sj : si)
+    val dy = axis == 0 ? si : (axis == 1 ? up : sj)
+    val dz = axis == 0 ? sj : (axis == 1 ? si : up)
+    val other = around[(dx + 1) + 3 * (dy + 1) + 9 * (dz + 1)]
+    return other > clearLevel and other > out.of.level
+  }
+  // How far up its chunk a point is (0 to 1): what is past that isn't drawn, the chunk over it or under it drawing it, or that
+  // water would be there twice, twice as dark. (All of it where that one's is painted.)
+  private fun liesAt(p : Place) : float {
+    val up = (part(p, axis) - part(base, axis)) / size
+    return up > 0.5 ? (isPainted(0, 0, 1) ? Math.min(up, 1.0) : up) : (isPainted(0, 0, -1) ? Math.max(up, 0.0) : up)
   }
   private fun putPoint(q : SheetPoint) : int {
     if (q.index < 0) {
       q.index = out.water.size / waterParts
       f.sheetLook(q.at, q.top, q.open, q.murk)
       if (q.i < past or q.i > past + chunkCells or q.j < past or q.j > past + chunkCells) { q.at = q.at - placed(0.0, 0.0, side * 0.15) }
-      put(q.at, q.top - q.ground, q.open ? 1.0 : -q.murk)
+      put(q.at, q.top - q.ground, q.open ? 1.0 : -q.murk, liesAt(q.at))
     }
     return q.index
   }

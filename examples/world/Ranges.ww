@@ -19,6 +19,7 @@ private val apart = 4                        // (the plates and the outline are 
 private val asked = fine / apart + 1
 private val saltWarp = 0x4c1f83a7
 private val saltPath = 0x5d20e9b3
+private val saltCoast = 0x3b71c6d5
 // How a valley falls: its ground's push times this many metres of its length, over 4.3 km times the root of the square km it drains.
 private val fallsBy = 4300
 private val climbsBy = 30                    // (from a river to its divide, on the whole: a kilometre up for every so many, a km of push)
@@ -30,12 +31,17 @@ private val stepV = [0, 0, 1, -1, 1, -1, 1, -1]
 // How much of the valleys there is where the plates push the land up so much (out of one): none under 200 m, all from 700.
 fun carvedShare(uplift : int) : int { return smooth((uplift - 200 * metre) * one / (500 * metre)) }
 
+// Coasts. In an ice age the sea stands this much lower, and the rivers cut their valleys down to it; then it comes back into them.
+private val lowSea = 110 * metre
+private val coastPush = one * 120 / 100       // (the land there worn as if pushed up as high as it is over the low sea, times this)
+private val crest = 65 * metre                 // (no ridge of a coast is this much over the land there was)
+
 // How much higher (or lower) a place is than its plates' swell, and how fast that climbs (metres a metre, out of one).
 value Carved(val by : int = 0, val x : int = 0, val y : int = 0, val z : int = 0)
 val notCarved = Carved()
 
 // A cell of the coarse map in this grid: whose each cell is, and the plates' push and the outline there.
-private class Patch(val owner : List<int>, val up : List<int>, val outline : List<int>)
+private class Patch(val owner : List<int>, val up : List<int>, val outline : List<int>, val coast : List<int>, val push : List<int>)
 
 // The ground a river owns, worn down: the coarse cells it may have some in, and how high each of theirs is (one after another).
 private class Worn(val cells : List<int>, val high : List<int32>)
@@ -50,12 +56,37 @@ class Ranges(val g : GroundBase, val m : WaterMap) {
   private val across = 2 * g.R / n
   private val riverFrom : Map<int, River> = {:}
   private val pushes : Map<int, List<int>> = {:}   // the plates' push in a coarse cell, every few cells
+  private val shores : Map<int, Pair<List<int>, List<int>>> = {:}
   private val patches : Map<int, Patch> = {:}
   private val worn : Map<int, Worn> = {:}      // by its river's cell
   private val tiles : Map<int, view List<int>?> = {:}  // by the coarse cell: how much each of its cells is over the swell
   private var lastTile = -1
   private var last : view List<int>? = null
   init { for (r in m.rivers) { riverFrom[r.from] = r } }
+  private val sea = g.seaRadius > 0 ? g.seaRadius - g.R : int.minValue / 2
+  private val low = sea - scaled(lowSea)
+  private val shoreTop = scaled(60 * metre)
+  private val shoreFades = Math.max(1, scaled(160 * metre))
+  private val bared = Math.max(1, scaled(40 * metre))
+  private val mouths = Math.max(1, scaled(100 * metre))
+  private val crests = Math.max(1, scaled(crest))
+  private fun scaled(high : int) : int { return high * g.heightScale / one }
+  private val rock = Field(g.recipe.seed ^ saltCoast, g.R / 9, 3)
+
+  // How much of a coast's land a place is, its outline as high as that (out of one): all of it from the low sea to 60 m over the
+  // sea, none 220 m over it, nor two cells of the coarse map inland.
+  fun coastAt(q : Point, outline : int) : int { return isShore(outline) ? coastOf(outline, m.sample(q).inland) : 0 }
+  private fun isShore(outline : int) : bool { return g.seaRadius > 0 and outline > low and outline < sea + shoreTop + shoreFades }
+  // The same of a place known to be so many cells of the coarse map inland.
+  fun coastOf(outline : int, inland : int) : int {
+    if (!isShore(outline) or inland >= 2 * one) { return 0 }
+    val over = one - smooth(clamp((outline - sea - shoreTop) * one / shoreFades, 0, one))
+    val near = one - smooth(clamp(inland - one, 0, one))
+    // (Its hills left out little by little, not at a line across the sea's floor.)
+    return over * near / one * smooth(clamp((outline - low) * one / bared, 0, one)) / one
+  }
+  // How much its valleys and headlands show: hard rock's all, a low sandy coast's a quarter.
+  private fun rugged(q : Point) : int { return clamp(one * 65 / 100 + rock.fineShare(q) / fineUp * 16 / 10, one * 3 / 10, one) }
 
   private fun pointAt(face : int, u : int, v : int) : Point {
     val f = faces[face]
@@ -91,6 +122,19 @@ class Ranges(val g : GroundBase, val m : WaterMap) {
     pushes[c] = made
     return made
   }
+  // Its outline every few cells, and how much of a coast's each of those is.
+  private fun shoreIn(c : int) : Pair<List<int>, List<int>> {
+    val had = shores[c]
+    if (had != null) { return had }
+    val u0 = c % m.n * fine
+    val v0 = c / m.n % m.n * fine
+    val ups = pushIn(c)
+    val points = List(asked * asked) { pointAt(c / (m.n * m.n), u0 + it % asked * apart, v0 + it / asked * apart) }
+    val outs = points.map { g.relief(it, g.climateAt(it), false).base }
+    val made = Pair(outs, List(asked * asked) { coastAt(points[it], outs[it] + Math.max(0, ups[it])) })
+    shores[c] = made
+    return made
+  }
   private fun patch(c : int) : Patch {
     val had = patches[c]
     if (had != null) { return had }
@@ -99,10 +143,7 @@ class Ranges(val g : GroundBase, val m : WaterMap) {
     val v0 = c / m.n % m.n * fine
     // The plates and the outline, every few cells, and read between.
     val ups = pushIn(c)
-    val outs = List(asked * asked) {
-      val q = pointAt(face, u0 + it % asked * apart, v0 + it / asked * apart)
-      g.relief(q, g.climateAt(q), false).base
-    }
+    val (outs, coasts) = shoreIn(c)
     fun between(l : List<int>, i : int, j : int) : int {
       val at = j / apart * asked + i / apart
       val fi = i % apart
@@ -110,12 +151,14 @@ class Ranges(val g : GroundBase, val m : WaterMap) {
       return ((l[at] * (apart - fi) + l[at + 1] * fi) * (apart - fj) + (l[at + asked] * (apart - fi) + l[at + asked + 1] * fi) * fj) / (apart * apart)
     }
     val up = List(fineCells) { between(ups, it % fine, it / fine) }
+    val coast = List(fineCells) { between(coasts, it % fine, it / fine) }
     val outline = List(fineCells) { between(outs, it % fine, it / fine) }
+    // How hard it is worn against: the plates' push, or a coast's height over the low sea.
+    val pushed = List(fineCells) { Math.max(Math.max(0, up[it]), Math.max(0, outline[it] + Math.max(0, up[it]) - low) * coast[it] / one * coastPush / one) }
     // Whose: the river's (or a sea cell's own) from which the ground would have risen the least by there, or the ground would
     // meet the next one's in a cliff: a low river wears its divide back until both sides of it are as high. By a distance that
     // wavers, so the ridges between do too.
     val near = about(c)
-    val sea = g.seaRadius > 0 ? g.seaRadius - g.R : 0
     val rivers = near.map { riverOf(it) }
     // (No course is farther from the straight way than this.)
     val swings = rivers.map { it == null ? 0 : it!!.loop + Math.abs(it!!.bow) + it!!.sway + metre }
@@ -126,15 +169,15 @@ class Ranges(val g : GroundBase, val m : WaterMap) {
       var its = c
       for (i in 0..<near.size) {
         val r = rivers[i]
-        val push = Math.max(0, up[k])
+        val push = pushed[k]
         if (r != null) {
           // (Too far off to be nearest, whichever way it bends.)
           val least = Math.max(0, straightFrom(r!!, q) - swings[i]) * 3 / 4
-          if (Math.min(r!!.levelA, r!!.levelB) + least / 50 + least / 1000 * push / (metre * climbsBy) > best) { continue }
+          if (coastLevel(Math.min(r!!.levelA, r!!.levelB), coast[k]) + least / 50 + least / 1000 * push / (metre * climbsBy) > best) { continue }
         }
         val away = r == null ? Away(distance(q.x - spots[i].x, q.y - spots[i].y, q.z - spots[i].z), sea) : awayFrom(r!!, q)
         val far = away.far * (4 * one + gradientAt(saltWarp ^ near[i], q, 24000 * metre)) / (4 * one)
-        val d = away.level + far / 50 + far / 1000 * push / (metre * climbsBy)
+        val d = coastLevel(away.level, coast[k]) + far / 50 + far / 1000 * push / (metre * climbsBy)
         if (d < best or (d == best and near[i] < its)) {
           best = d
           its = near[i]
@@ -142,7 +185,7 @@ class Ranges(val g : GroundBase, val m : WaterMap) {
       }
       its
     }
-    val made = Patch(owner, up, outline)
+    val made = Patch(owner, up, outline, coast, pushed)
     patches[c] = made
     return made
   }
@@ -184,13 +227,21 @@ class Ranges(val g : GroundBase, val m : WaterMap) {
     return onto(r.a.x + abX * along / L + sideX * off / long, r.a.y + abY * along / L + sideY * off / long, r.a.z + abZ * along / L + sideZ * off / long, g.R)
   }
 
+  // How high a river's floor is at a coast: down to the low sea, all of it where the river comes to the sea.
+  private fun coastLevel(level : int, coast : int) : int {
+    return coast == 0 ? level : level - (sea - low) * coast / one * (one - smooth(clamp((level - sea) * one / mouths, 0, one))) / one
+  }
+
   // The ground a river owns, worn down by it.
   private fun wornBy(c : int) : Worn {
     val had = worn[c]
     if (had != null) { return had }
     val ids : List<int> = []
     val up : List<int> = []
+    val swells : List<int> = []
     val outline : List<int> = []
+    val coast : List<int> = []
+    val points : List<Point> = []
     val cells = about(c)
     val index = List<int32>(cells.size * fineCells) { -1 }
     // (Where a cell of this grid is in that: none, where it is in none of those.)
@@ -211,7 +262,10 @@ class Ranges(val g : GroundBase, val m : WaterMap) {
         index[slot * fineCells + k] = ids.size
         places.add(slot * fineCells + k)
         ids.add(id)
-        up.add(Math.max(0, its.up[k]))
+        up.add(its.push[k])
+        swells.add(Math.max(0, its.up[k]))
+        coast.add(its.coast[k])
+        points.add(pointAt(face, u0 + k % fine, v0 + k / fine))
         outline.add(its.outline[k])
       }
     }
@@ -256,24 +310,34 @@ class Ranges(val g : GroundBase, val m : WaterMap) {
         if (place < 0) { continue }
         val at = index[place]
         if (at < 0) { continue }
-        val level = r!!.evenAt(along)
+        val level = coastLevel(r!!.evenAt(along), coast[at])
         if (!ends[at] or level < height[at]) { height[at] = level }
         ends[at] = true
       }
+      // (A big slow river's floor is its whole floodplain, some kilometres wide: riversAt.)
+      val plain = r!!.width / 2 + r!!.width * (one + 4 * r!!.flat) / one
+      if (plain > across / 2) {
+        for (i in 0..<count) {
+          if (ends[i] or straightFrom(r!!, points[i]) > plain + r!!.loop + Math.abs(r!!.bow) + r!!.sway) { continue }
+          val away = awayFrom(r!!, points[i])
+          if (away.far > plain) { continue }
+          height[i] = coastLevel(away.level, coast[i])
+          ends[i] = true
+        }
+      }
     }
-    val sea = g.seaRadius > 0 ? g.seaRadius - g.R : unset
     var lowest = 0
     for (i in 0..<count) {
-      val swell = outline[i] + up[i]
-      if (swell < outline[lowest] + up[lowest]) { lowest = i }
-      if (!ends[i] and swell < sea) {
+      val swell = outline[i] + swells[i]
+      if (swell < outline[lowest] + swells[lowest]) { lowest = i }
+      if (!ends[i] and swell < (coast[i] > 0 ? low + metre : sea)) {
         ends[i] = true
         height[i] = swell
       }
     }
     if (!ends.contains(true)) {
       ends[lowest] = true
-      height[lowest] = outline[lowest] + up[lowest]
+      height[lowest] = outline[lowest] + swells[lowest]
     }
     // Its valleys, first: outward from the water by ways of chance lengths, so they branch.
     val down = List(count) { -1 }
@@ -303,7 +367,7 @@ class Ranges(val g : GroundBase, val m : WaterMap) {
       }
     }
     // (Cut off from its water by the distance's wavering: left as the plates made it.)
-    for (i in 0..<count) { if (far[i] == int.maxValue) { height[i] = outline[i] + up[i] } }
+    for (i in 0..<count) { if (far[i] == int.maxValue) { height[i] = outline[i] + swells[i] } }
     val across1 = across / metre
     val across2 = across1 * 1414 / 1000
     val drains = List(count) { 1 }
@@ -337,7 +401,7 @@ class Ranges(val g : GroundBase, val m : WaterMap) {
         val long = slant ? across2 : across1
         val gathers = Math.max(1, across1 * across1 / 1000 * drains[i])   // (thousandths of a square km)
         val rise = up[i] * long / fallsBy * 256 / Math.max(1, root(gathers * 65536 / 1000))
-        height[i] = height[d] + clamp(rise, 1, long * metre * steepest / 100) + Math.max(0, outline[i] - outline[d])
+        height[i] = height[d] + clamp(rise, 1, long * metre * steepest / 100) + Math.max(0, outline[i] - outline[d]) * (one - coast[i]) / one
       }
     }
     for (i in 0..<count) { out.high[places[i]] = height[i] }
@@ -349,15 +413,21 @@ class Ranges(val g : GroundBase, val m : WaterMap) {
     if (c == lastTile) { return last }
     if (!tiles.keys.contains(c)) {
       var made : view List<int>? = null
-      if (pushIn(c).max() > 200 * metre) {
+      if (pushIn(c).max() > 200 * metre or shoreIn(c).second.max() > 0) {
         val p = patch(c)
+        val u0 = c % m.n * fine
+        val v0 = c / m.n % m.n * fine
         made = List(fineCells) { k ->
           val share = carvedShare(p.up[k])
+          val shore = p.coast[k] == 0 ? 0 : p.coast[k] * rugged(pointAt(c / (m.n * m.n), u0 + k % fine, v0 + k / fine)) / one
           var by = 0
-          if (share > 0) {
+          if (share > 0 or shore > 0) {
             val its = wornBy(p.owner[k])
             val high = its.high[its.cells.indexOf(c) * fineCells + k]
-            by = (Math.min(high - p.outline[k], tallest) - p.up[k]) * share / one
+            by = Math.min(high - p.outline[k], tallest) - p.up[k]
+            // (A coast's valleys are cut out of the land there was: its ridges stand hardly over that.)
+            val less = by <= 0 ? by : by * crests / (by + crests)
+            by = by * share / one + less * Math.max(0, shore - share) / one
           }
           by
         }

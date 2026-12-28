@@ -1,0 +1,100 @@
+// from source only: it reads the tables the examples have
+// Coasts whose rivers cut their valleys while the sea stood lower (examples/world/Ranges.ww): bays and headlands where the shore
+// was nearly straight, about as much land as before, no steps in it, the same whichever part is asked for first; and the sea
+// near by (Sheets.ww): each piece's own, and its bed told how much water is over it.
+import "../examples/world/WorldMath.ww".*
+import "../examples/world/Tables.ww".*
+import "../examples/world/GroundBase.ww".*
+import "../examples/world/Ground.ww".*
+import "../examples/world/WaterMap.ww".*
+import "../examples/world/Ranges.ww".*
+import "../examples/world/Things.ww".*
+import "../examples/world/Colours.ww".*
+import "../examples/world/Drawn.ww".*
+import "../examples/world/Chunk.ww".*
+import "../examples/world/Mesher.ww".*
+
+// (Where a collection comes at every safe point (GC stress) nothing that needs a world is tried: one takes minutes then.)
+val quick = Program.environment["WW_TEST_QUICK"] != null
+val wrong : List<string> = []
+fun right(what : string, itIs : bool) { if (!itIs) { wrong.add(what) } }
+fun coasts() {
+  val here = FilePath(Process.currentCommand().last()).parent ?: FilePath(".")
+  val tables = tablesIn(here.resolve("../examples/resources/world").text)
+  val g = Ground(tables, Recipe(19088743, 6371000 * metre, tables.ground("temperate"), 17067))
+  val m = g.waterMap!!
+  val sea = g.seaTop
+  var ends = 0
+  var cut = 0
+  // Squares of coast 240 km across, every 3 km: about a latitude and a longitude.
+  val n = 80
+  for ((lat, lon) in [Pair(42.4, 145.43), Pair(-26.3, -69.3), Pair(-59.86, 169.67)]) {
+    val (a, o) = Pair(lat * Math.pi / 180, lon * Math.pi / 180)
+    fun place(east : float, north : float) : Point {
+      fun of(v : float) : int { return (v * g.R).toInt() }
+      val (e, u) = Pair(east / 6371000.0, north / 6371000.0)
+      return onto(of(Math.cos(a) * Math.cos(o) - e * Math.sin(o) - u * Math.sin(a) * Math.cos(o)), of(Math.cos(a) * Math.sin(o) + e * Math.cos(o) - u * Math.sin(a) * Math.sin(o)), of(Math.sin(a) + u * Math.cos(a)), g.R)
+    }
+    fun at(k : int) : Point => place((k % n - n / 2) * 3000.0, (k / n - n / 2) * 3000.0)
+    val first = Ranges(g, m)
+    val by = List(n * n) { first.at(at(it)).by }
+    val second = Ranges(g, mapFrom(numbersOf(m)))
+    right("the same from its other end", (n * n - 1 downTo 0).step(7).all { second.at(at(it)).by == by[it] })
+    // Its land and its shore, without the valleys and with them.
+    val before = List(n * n) {
+      val q = at(it)
+      val c = g.climateAt(q)
+      g.relief(q, c, false).base + c.uplift
+    }
+    val after = List(n * n) { before[it] + by[it] }
+    fun land(l : List<int>) : int { return l.count { it >= sea } * 100 / (n * n) }
+    fun shore(l : List<int>) : int {
+      return (0..<n * n).count { (it % n < n - 1 and (l[it] < sea) != (l[it + 1] < sea)) or (it < n * n - n and (l[it] < sea) != (l[it + n] < sea)) }
+    }
+    right("land: ${land(before)} in a hundred, then ${land(after)}", Math.abs(land(before) - land(after)) <= 6)
+    right("shore: ${shore(before)}, then ${shore(after)}", shore(after) * 10 > shore(before) * 14)
+    // No ridge of it stands high over the land there was, or one river's ground would meet another's in a step.
+    val ridges = (0..<n * n).filter { g.climateAt(at(it)).uplift < 100 * metre }.map { by[it] }.max() / metre
+    right("a ridge $ridges m over the land there was", ridges < 80)
+    // Nor a step where the coast's part of it ends, or the ranges' begins: a metre on the ground is as high.
+    fun part(e : float, u : float) : int {
+      val q = place(e, u)
+      val c = g.climateAt(q)
+      return (first.coastAt(q, g.relief(q, c, false).base + Math.max(0, c.uplift)) > 0 ? 1 : 0) + (c.uplift > 180 * metre ? 2 : 0)
+    }
+    for (row in 0..<n) {
+      for (i in 0..<n - 1) {
+        val u = (row - n / 2) * 3000.0
+        var x = (i - n / 2) * 3000.0
+        var y = x + 3000.0
+        val was = part(x, u)
+        if (was == part(y, u)) { continue }
+        while (y - x > 1.0) { if (part((x + y) / 2, u) == was) { x = (x + y) / 2 } else { y = (x + y) / 2 } }
+        ends += 1
+        val up = Math.abs(g.surfaceOn(place(x, u), pools = false).height - g.surfaceOn(place(y, u), pools = false).height)
+        if (up > metre / 4) { cut += 1 }
+      }
+    }
+  }
+  right("where it ends, $cut steps of $ends", ends > 60 and cut * 20 <= ends)
+
+  // A piece of the sea 14 m deep: over all of it water, told which part is the piece's; and its bed told how deep it is.
+  val (a, o) = Pair(-59.979 * Math.pi / 180, 171.185 * Math.pi / 180)
+  val r = g.seaRadius / 256.0 - 0.5
+  val p = Place(Math.cos(a) * Math.cos(o) * r, Math.cos(a) * Math.sin(o) * r, Math.sin(a) * r)
+  val mesher = Mesher(GroundPaints(Things(g)))
+  val size = Chunk(3, 0, 0, 0).size()
+  val of = Chunk(3, Math.floor(p.x / size).toInt(), Math.floor(p.y / size).toInt(), Math.floor(p.z / size).toInt())
+  val made = mesher.mesh(of, List(27) { 3 })
+  val drops = made.water.size / waterParts
+  right("water: ${made.waterIndices.size / 3} triangles", made.waterIndices.size > 300)
+  right("its height in its piece", (0..<drops).all { made.water[it * waterParts + 11] > -0.1 and made.water[it * waterParts + 11] < 1.1 })
+  if (drops == 0) { return }
+  val deepest = (0..<drops).map { made.water[it * waterParts + 3].toFloat() }.max()
+  val told = (0..<made.soils.size / soilParts).filter { made.soils[it * soilParts + soilGravel] < 0.0 }.map { made.soils[it * soilParts + soilLitter].toFloat() }.max() * lightDown
+  right("its bed told: $told m, under $deepest", deepest > 10.0 and Math.abs(told - deepest) < 3.0)
+}
+if (!quick) { coasts() }
+for (one in wrong) { println(one) }
+println("wrong: ${wrong.size}")
+// expect: wrong: 0

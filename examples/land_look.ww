@@ -1,5 +1,6 @@
 // How a world's ground looks close by and far off, for the graphics card: what land_ground.ww draws its pieces with.
 import world.Packed.*
+import world.Chunk.{lightDown}
 import land_hidden.*
 
 // Chance numbers on a lattice in space, the same again every 1024 m.
@@ -335,6 +336,8 @@ fun landShade(common : string, triangles : int) : string => common + spaceNoise 
       vec3 whole = sward(albedo, n, way, gust, lit) * (0.88 + 0.24 * speckled(world, far, 13u));
       light = mix(light, mix(mix(low, whole, smoothstep(18.0, 160.0, far)), light, woods), grass * (1.0 - snowed));
     }
+    // (Under water: what light comes down to it, the red gone first. The sheet over it takes the way up.)
+    if (kinds.w < 0.0) light *= exp(-vec3(0.20, 0.06, 0.042) * 1.6 * $lightDown * other.z * smoothstep(0.0, 0.1, -kinds.w));
     if (wet > 0.0) {
       float ruffled = noise(place + vec3(scene.wind.x, 0, scene.wind.y) * scene.eye.w, 4.0) * 0.6 + noise(place - vec3(scene.wind.x, 0, scene.wind.y) * scene.eye.w * 0.7, 1.0) * 0.4;
       vec3 flatly = normalize(vec3(0, 1, 0) + vec3(dFdx(ruffled), 0, dFdy(ruffled)) * 0.4 * smoothstep(1.5, 0.2, px));
@@ -375,6 +378,7 @@ fun waterShade(common : string, triangles : int) : string => common + spaceNoise
   varying vec3 place;
   varying vec4 kind;
   varying float lies;         // how deep, under 0 where the ground is over it: that hides it
+  varying float inside;       // how far up its piece (0 to 1; past that it is the next one's)
   vec4 corner() {
     uint slot = seen[listAt + instance];
     Piece p = pieces[slots[slot].piece];
@@ -385,9 +389,11 @@ fun waterShade(common : string, triangles : int) : string => common + spaceNoise
     place = mod(p.low, 1024.0) + d.at.xyz;
     kind = d.kind;
     lies = d.at.w;
+    inside = d.more.w;
     return scene.view * vec4(from, 1);
   }
   vec4 shade() {
+    if (inside < 0.0 || inside > 1.0) discard;
     float far = length(from), deep = max(lies, 0.0);
     vec3 way = from / far;
     float px = max(length(dFdx(from)), length(dFdy(from)));
@@ -415,7 +421,7 @@ fun waterShade(common : string, triangles : int) : string => common + spaceNoise
     vec3 left = exp(-fades * through * 1.6);
     float hidesBed = 1.0 - dot(left, vec3(0.3, 0.45, 0.25));
     vec3 sky = vec3(0.42, 0.55, 0.78) * 0.75;
-    vec3 body = linear(kind.yzw) * (vec3(1.0, 0.92, 0.76) * 3.4 * lit * 0.5 * scene.sun.y + sky);
+    vec3 body = linear(kind.yzw) * mix(0.85, 0.5, clamp(deep / 8.0, 0.0, 1.0)) * (vec3(1.0, 0.92, 0.76) * 3.4 * lit * 0.5 * scene.sun.y + sky);
     float across = pow(1.0 - clamp(dot(n, -way), 0.0, 1.0), 5.0);
     float edge = smoothstep(-0.6, 0.03, lies);
     float alpha = clamp(max(hidesBed, 0.04 + 0.9 * across), 0.0, 1.0) * edge;
