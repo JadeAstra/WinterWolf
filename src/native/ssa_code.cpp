@@ -322,7 +322,7 @@ std::vector<std::pair<uint32_t, void*>> emit(const Graph& g, const Code& c, std:
     static const bool shortList = std::getenv("WW_BASE_SHORT") != nullptr;
     static const std::unordered_set<std::string_view> passes{
         "addi", "subi", "muli", "addik", "subik", "mulik", "waddi", "wsubi", "wmuli", "waddik", "wsubik", "wmulik", "addwi", "addwik", "inci", "deci", "negi", "divik", "modik", "andi", "ori",
-        "xori", "andik", "orik", "xorik", "shlik", "shrik", "ushrik", "mini", "maxi", "setik", "setfk", "addf", "subf", "mulf", "divf", "addfk", "subfk", "mulfk", "divfk", "negf", "absf", "sqrtf",
+        "xori", "andik", "orik", "xorik", "shlik", "shrik", "ushrik", "mini", "maxi", "wnegi", "pickltk", "pickeqk", "setik", "setfk", "addf", "subf", "mulf", "divf", "addfk", "subfk", "mulfk", "divfk", "negf", "absf", "sqrtf",
         "minf", "maxf", "itof", "eqik", "eqii", "eqfk", "eqff", "notflag", "loadflag", "jfalse", "jtrue", "jltii", "jleii", "jgtii", "jgeii", "jeqii", "jneii", "jltik", "jleik", "jgtik", "jgeik", "jeqik",
         "jneik", "jnltii", "jnleii", "jngtii", "jngeii", "jneqii", "jnneii", "jnltik", "jnleik", "jngtik", "jngeik", "jneqik", "jnneik", "jltff", "jleff", "jgtff", "jgeff", "jeqff", "jneff", "jltfk",
         "jlefk", "jgtfk", "jgefk", "jeqfk", "jnefk", "jnltff", "jnleff", "jngtff", "jngeff", "jneqff", "jnneff", "jnltfk", "jnlefk", "jngtfk", "jngefk", "jneqfk", "jnnefk", "storei", "storef", "loadi",

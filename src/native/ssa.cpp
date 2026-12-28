@@ -56,6 +56,12 @@ public:
         g_ = new Graph;
         g_->region = &r;
     }
+    Builder(const Region& r, Graph& made) : r_(r), g_(&made) {
+        for (Block& b : g_->blocks) b.order = b.idom = -1;
+        reach();
+        dominators();
+        dominatorWalk();
+    }
     ~Builder() { delete g_; }
     Graph* take() {
         Graph* g = g_;
@@ -755,6 +761,11 @@ GraphPtr build(const Region& r, std::string& why) {
         why = e.what();
         return nullptr;
     }
+}
+
+void orderAgain(Graph& g) {
+    Builder b(*g.region, g);
+    b.take();
 }
 
 std::string check(const Graph& g) {

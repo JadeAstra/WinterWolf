@@ -11010,7 +11010,12 @@ struct Checker::Impl {
         for (bool given : b.given)
             if (!given) return;
         if (b.failed || b.missing || d.body.empty()) return;
-        int budget = 32;
+        // (32 until 0.10.00048: a noise's two helpers, of 34 and 41 parts, were calls, and a call is 10 ns where the work in them is 2: 225 ns a
+        // noise, now 30. 64 was no faster, and took a second longer to make the world generator's native code, 4.8 s for 3.8.
+        // WW_SMALL_PARTS=32: as before, with a cache of its own, WW_CACHE=<folder>.)
+        static const char* const partsAsked = std::getenv("WW_SMALL_PARTS");
+        static const int parts = partsAsked != nullptr ? std::atoi(partsAsked) : 48;
+        int budget = parts;
         // `=> value` (one return), or a few plain statements whose returns each give a value.
         const bool expression = d.body.size() == 1 && d.body[0]->kind == StmtKind::Return;
         std::vector<const ReturnStmt*> returns;

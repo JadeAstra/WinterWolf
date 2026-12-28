@@ -146,6 +146,8 @@ struct Code {
 // Repeated work done once, constants worked out and steps nothing reads left out (emitter plan part 9.3,
 // ssa_clean.cpp): how many nodes left out. WW_CLEAN=0: none.
 int cleanGraph(Graph& g);
+// The graph's blocks put in order again, and which dominate which, after some were left out (0.10.00049).
+void orderAgain(Graph& g);
 
 // The graph's values given registers, and its code laid out with them: "" where done, or why
 // not. Copies are put into the graph where a step changes a value in place that is wanted after.

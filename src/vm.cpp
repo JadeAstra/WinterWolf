@@ -10674,6 +10674,7 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
             regionShared_.fieldSet = &native::Guarded<&VM::fieldSetForRegion, 0>::call;
             regionShared_.valueInside = &VM::valueInsideForRegion;
             regionShared_.sameNow = &VM::sameForRegion;
+            regionShared_.pendingTypeArgs = reinterpret_cast<const void* const*>(&pendingTypeArgs_);
             regionShared_.fitsType = &native::Guarded<&VM::fitsTypeForRegion, false>::call;
             regionShared_.tryBegin = &native::Guarded<&VM::tryBeginForRegion, false>::call;
             regionShared_.tryEnd = &native::Guarded<&VM::tryEndForRegion, false>::call;

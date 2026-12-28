@@ -2615,6 +2615,10 @@ struct Region {
         // (The class of an object a call made there, callValues, is no value type's: its fields are read as any object's, 0.10.00047:
         // `Growth().big`, the VM's at every call. WW_MADE_AS_VALUE=1: as before.)
         static const bool madeAsValue = std::getenv("WW_MADE_AS_VALUE") != nullptr;
+        // (Nor has a slot the region set to null one, whatever was there as it was made, 0.10.00049: `if (a.raw != null)` compared as two values
+        // of one type, a miss wherever `raw` was null, the whole function made again for each such place. WW_NULL_AS_SEEN=1: as before.)
+        static const bool nullAsSeen = std::getenv("WW_NULL_AS_SEEN") != nullptr;
+        if (const Fact* known = factOf(s, slot); known != nullptr && known->isNull && !nullAsSeen) return nullptr;
         if (const Fact* known = factOf(s, slot); known != nullptr && known->value != nullptr && (madeAsValue || known->value->isValue)) return known->value;
         const Value* at = frameAt(slot);
         if (at == nullptr) return nullptr;
@@ -16711,13 +16715,13 @@ void makeRegionsTimed(FunctionProto& f, const NativeSeen& seen, uint32_t head, s
         // it has, gone into from this one's code and back into it where that loop ends, and only the rest counts against the limit, twice
         // as long. Drift's moveRaiders, one loop over the raiders of 800 instructions with three short ones in it: only the first `continue`'s
         // way round had a region, 5 instructions, and each raider's step was the VM's. WW_LONG_LOOPS_VM=1: none, as before.
-        // (A whole function's twice as many, 0.10.00047: past them the rest of it was the VM's at every call, however it was called. The world
+        // (A whole function's half as many again, 0.10.00047: past them the rest of it was the VM's at every call, however it was called. The world
         // generator's Ground.surfaceOn, Drawn.color and Things.growth, each past 600, were a third of all the VM ran of it.)
         static const auto mostAsked = [](const char* name, int most) {  // (WW_REGION_MOST=n, WW_FUNCTION_MOST=n: how many instructions one may have)
             const char* asked = std::getenv(name);
             return asked == nullptr ? most : std::max(std::atoi(asked), 16);
         };
-        static const int loopMost = mostAsked("WW_REGION_MOST", 600), functionMost = mostAsked("WW_FUNCTION_MOST", 1200);
+        static const int loopMost = mostAsked("WW_REGION_MOST", 600), functionMost = mostAsked("WW_FUNCTION_MOST", 900);  // (1200 in 0.10.00047: the world generator as fast with 900, Drift 2% faster, 0.10.00049)
         const int most = head == f.nativeCallHead ? functionMost : loopMost;
         static const bool longLoopsVm = std::getenv("WW_LONG_LOOPS_VM") != nullptr;
         int apart = 0;  // the instructions in loops left out

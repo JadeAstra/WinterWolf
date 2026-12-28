@@ -107,6 +107,7 @@ struct Shared {  // native.h's RegionShared
     uint64_t (*fieldSet)(void* vm, const void* object, const void* name, void* cache) noexcept;
     const uint8_t* (*valueInside)(void* vm, const void* value, const void* cls) noexcept;
     int (*sameNow)(void* vm, const void* a, const void* b) noexcept;
+    const void* const* pendingTypeArgs;  // (0.10.00049: read by the emitted mkobj alone)
 };
 struct Ctx {  // native.h's RegionContext, its words typed as the steps read them
     const volatile uint8_t* attention;
@@ -480,6 +481,14 @@ I_A(IMOV_A, x)
         i##a = z;                                                               \
         NEXT;                                                                   \
     }
+// A choice of two values by a comparison, with no jump for the processor to guess (0.10.00049; ssa_clean.cpp's choose): ia = ic < K ? ib : ia, and
+// ic == K.
+#define IPICK_C(c, a, b)                                                        \
+    STENCIL(pickltk_##a##_##b##_##c) { if (i##c < ww_ki) i##a = i##b; NEXT; }   \
+    STENCIL(pickeqk_##a##_##b##_##c) { if (i##c == ww_ki) i##a = i##b; NEXT; }
+#define IPICK_B(b, a) I_C(IPICK_C, a, b)
+#define IPICK_A(a, ...) I_B(IPICK_B, a)
+I_A(IPICK_A, x)
 #define IBIN_B(b, a, name, builtin) I_C(IBIN_C, a, b, name, builtin)
 #define IBIN_A(a, name, builtin) I_B(IBIN_B, a, name, builtin)
 I_A(IBIN_A, addi, addOverflow)
@@ -551,6 +560,8 @@ I_A(IINC, x)
         i##a = -i##b;                                                           \
         NEXT;                                                                   \
     }                                                                           \
+    /* (One known not to be the least there is, 0.10.00049.)                 */ \
+    STENCIL(wnegi_##a##_##b) { i##a = static_cast<int64_t>(0 - static_cast<uint64_t>(i##b)); NEXT; } \
     STENCIL(mini_##a##_##b) { if (i##b < i##a) i##a = i##b; NEXT; }             \
     STENCIL(maxi_##a##_##b) { if (i##b > i##a) i##a = i##b; NEXT; }             \
     STENCIL(divik_##a##_##b) { i##a = i##b / ww_ki; NEXT; }                   \

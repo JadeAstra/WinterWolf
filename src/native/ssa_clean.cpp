@@ -892,7 +892,7 @@ namespace {
 bool registersAlone(const std::string& stem) {
     static const std::set<std::string> pure = {
         "movi",  "movf",  "setik", "setfk", "cvtif", "andi",  "ori",   "xori",  "andik", "orik",  "xorik", "shlik", "shrik", "ushrik",
-        "shli",  "shri",  "ushri", "ushr32", "waddi", "wsubi", "wmuli", "waddik", "wsubik", "wmulik", "addwi", "addwik", "mini", "maxi",
+        "shli",  "shri",  "ushri", "ushr32", "waddi", "wsubi", "wmuli", "waddik", "wsubik", "wmulik", "addwi", "addwik", "mini", "maxi", "wnegi", "pickltk", "pickeqk",
         "addf",  "subf",  "mulf",  "divf",  "addfk", "subfk", "mulfk", "divfk", "addfkr", "subfkr", "mulfkr", "divfkr", "modf", "modfk", "modfkr", "mathf", "mathff", "negf", "absf",
         "vand", "vandn", "vor", "vnot", "vfirsts", "vlasts", "v4low", "v4high", "v4of", "m4bits", "m2bits", "v4add", "v4sub", "v4mul", "v4div", "v4min", "v4max", "v4neg", "v4abs", "v4sqrt", "v4lt", "v4le", "v4eq", "v4all", "v4lane", "v4sum", "v2add", "v2sub", "v2mul", "v2div", "v2min", "v2max", "v2neg", "v2abs", "v2sqrt", "v2lt", "v2le", "v2eq", "v2all", "v2lane", "v2sum",
         "minf",  "maxf",  "sqrtf", "tof32", "ltii",  "leii",  "gtii",  "geii",  "eqii",  "ltik",  "leik",  "gtik",  "geik",  "eqik",  "ltff",
@@ -912,6 +912,7 @@ public:
         left += checkRows();
         left += dropAsked();
         if (const int fit = uncheckFitting(); fit > 0) left += fit + dropUnread();  // (an addition kept only for its check)
+        left += choose();
         return left;
     }
 
@@ -989,7 +990,7 @@ private:
     static Range fitting(Wide lo, Wide hi) { return lo < kLeast || hi > kMostInt ? kAny : Range{static_cast<int64_t>(lo), static_cast<int64_t>(hi)}; }
     static int64_t within(Wide x) { return static_cast<int64_t>(std::clamp<Wide>(x, kLeast, kMostInt)); }
     static constexpr Range kAny{kLeast, kMostInt};
-    enum class Does : uint8_t { Other, Constant, Copy, Mask, UnsignedRight, Right, Divide, Rest, Size, Part, Item16, Item16u, Item32, Item32u, Few, AddK, SubK, MulK, Add, Sub, Mul, Up, Down, Least, Most };
+    enum class Does : uint8_t { Other, Constant, Copy, Mask, UnsignedRight, Right, Divide, Rest, Neg, Size, Part, Item16, Item16u, Item32, Item32u, Few, AddK, SubK, MulK, Add, Sub, Mul, Up, Down, Least, Most };
     struct Fact {  // a value beside another (or a constant), from a place on
         int block = -1;
         size_t pos = 0;  // (after this node of it; 0: from its start)
@@ -1000,7 +1001,7 @@ private:
     static Does doesOf(const std::string& s) {
         static const std::unordered_map<std::string_view, Does> all = {
             {"setik", Does::Constant}, {"movi", Does::Copy}, {"andik", Does::Mask}, {"ushrik", Does::UnsignedRight}, {"shrik", Does::Right}, {"divik", Does::Divide},
-            {"modik", Does::Rest}, {"sizew", Does::Size}, {"hsizew", Does::Size}, {"valpb", Does::Part}, {"hvalpb", Does::Part}, {"hidxpb", Does::Part}, {"hidxn16s", Does::Item16}, {"hidxnk16s", Does::Item16}, {"hidxn16u", Does::Item16u},
+            {"modik", Does::Rest}, {"negi", Does::Neg}, {"wnegi", Does::Neg}, {"sizew", Does::Size}, {"hsizew", Does::Size}, {"valpb", Does::Part}, {"hvalpb", Does::Part}, {"hidxpb", Does::Part}, {"hidxn16s", Does::Item16}, {"hidxnk16s", Does::Item16}, {"hidxn16u", Does::Item16u},
             {"hidxnk16u", Does::Item16u}, {"hidxn32s", Does::Item32}, {"hidxnk32s", Does::Item32}, {"hidxo32", Does::Item32}, {"hidxn32u", Does::Item32u},
             {"hidxnk32u", Does::Item32u}, {"lzcnti", Does::Few}, {"tzcnti", Does::Few}, {"popcnti", Does::Few}, {"addik", Does::AddK}, {"waddik", Does::AddK},
             {"addwik", Does::AddK}, {"subik", Does::SubK}, {"wsubik", Does::SubK}, {"mulik", Does::MulK}, {"wmulik", Does::MulK}, {"addi", Does::Add}, {"waddi", Does::Add},
@@ -1059,7 +1060,7 @@ private:
                     const Does d = doesOf(n.step->stem);
                     if (d == Does::Other || (d == Does::Part && !parts) || (!whole && (d == Does::Divide || d == Does::Rest || (d >= Does::Part && d <= Does::Few) || d >= Does::Add || n.step->stem == "addwik"))) continue;
                     items.push_back({nodes[k], k, d});
-                    if (n.exitState >= 0 && (d == Does::AddK || d == Does::SubK || d == Does::MulK || (d >= Does::Add && d <= Does::Up))) toWin++;
+                    if (n.exitState >= 0 && (d == Does::Neg || d == Does::AddK || d == Does::SubK || d == Does::MulK || (d >= Does::Add && d <= Does::Up))) toWin++;
                 }
             }
         }
@@ -1153,6 +1154,7 @@ private:
             if (d == Does::Right) return k >= 0 && k < 64 ? Range{a.lo >> k, a.hi >> k} : kAny;
             if (d == Does::Divide) return k > 0 ? Range{a.lo < 0 ? (a.lo + 1) / k - 1 : a.lo / k, a.hi / k} : kAny;  // (however it rounds)
             if (d == Does::Rest) return k > 0 ? Range{a.lo >= 0 ? 0 : 1 - k, a.lo >= 0 ? std::min(k - 1, a.hi) : k - 1} : kAny;
+            if (d == Does::Neg) return a.lo > kLeast ? Range{-a.hi, -a.lo} : kAny;
             if (n.uses.size() != 2) return kAny;
             const Range c = read(n.uses[1], n.block, it.pos);
             if (c.none()) return c;
@@ -1214,9 +1216,16 @@ private:
         for (const Item& it : items) {
             Node& n = g_.nodes[static_cast<size_t>(it.id)];
             const Does d = it.does;
-            if (n.kind != NodeKind::Step || n.exitState < 0 || !(d == Does::AddK || d == Does::SubK || d == Does::MulK || (d >= Does::Add && d <= Does::Up))) continue;
+            if (n.kind != NodeKind::Step || n.exitState < 0 || !(d == Does::Neg || d == Does::AddK || d == Does::SubK || d == Does::MulK || (d >= Does::Add && d <= Does::Up))) continue;
             bool fits = false;
-            if (worked(n, d, it.pos, fits); !fits) continue;
+            if (d == Does::Neg) {
+                if (n.uses.size() != 1) continue;
+                const Range of = read(n.uses[0], n.block, it.pos);
+                fits = !of.none() && of.lo > kLeast;
+            } else {
+                worked(n, d, it.pos, fits);
+            }
+            if (!fits) continue;
             Step w = *n.step;
             if (d == Does::Up) {  // (in place, one register named: two, as the others)
                 if (w.defs.size() != 1) continue;
@@ -2234,6 +2243,196 @@ private:
         for (Block& blk : g_.blocks) std::erase_if(blk.nodes, [&](int id) { return gone[static_cast<size_t>(id)] != 0; });
         g_.copiesPropagated = true;
         return left;
+    }
+
+    // A choice of one value or another by a comparison (? :, an if that gives a variable another value), each way to it a few quick steps of
+    // registers alone: both worked out and one taken (pickltk, pickeqk, mini, maxi), where a jump is guessed by the processor, some 15 to 20
+    // cycles lost each time it is wrong (0.10.00049: gradient3, 32 such choices by a hash's bits, 120 ns to 40). A way seldom gone (or nearly
+    // always), as the region counted, stays a jump, which is guessed. WW_CHOICES_JUMP=1: as before. How many.
+    int choose() {
+        static const bool off = std::getenv("WW_CHOICES_JUMP") != nullptr;
+        if (off) return 0;
+        static const std::set<std::string, std::less<>> quick = {"movi", "setik", "andi", "ori", "xori", "andik", "orik", "xorik", "shlik", "shrik", "ushrik", "ushr32", "waddi", "wsubi",
+                                                                 "waddik", "wsubik", "addwi", "addwik", "mini", "maxi", "wnegi", "pickltk", "pickeqk"};
+        int chosen = 0;
+        for (bool again = true; again;) {
+            again = false;
+            for (const int a : g_.rpo) {
+                Block& from = g_.blocks[static_cast<size_t>(a)];
+                if (from.order < 0 || from.nodes.empty() || from.succs.size() != 2 || from.jumpTo < 0 || from.fallTo < 0 || from.jumpTo == from.fallTo) continue;
+                const Node& jump = g_.nodes[static_cast<size_t>(from.nodes.back())];
+                if (jump.kind != NodeKind::Step || jump.step == nullptr || jump.step->jumpTo < 0 || jump.exitState >= 0 || jump.jumpState >= 0 || !jump.defs.empty()) continue;
+                bool constant = false;
+                const bool onFlag = jump.step->stem == "jtrue" || jump.step->stem == "jfalse";
+                char c = onFlag ? (jump.step->stem == "jtrue" ? '!' : '=') : jump.step->stem[0] == 'j' ? saysOf(jump.step->stem, constant) : 0;
+                if (c == 0 || jump.uses.size() != (constant || onFlag ? 1u : 2u)) continue;
+                int64_t k = onFlag ? 0 : jump.step->ki;
+                // Where the two ways meet, each through a block of its own or straight there.
+                auto arm = [&](int b) {  // (where it goes on to, or -1: not one)
+                    const Block& x = g_.blocks[static_cast<size_t>(b)];
+                    if (x.kind != BlockKind::Code || x.preds.size() != 1 || x.succs.size() != 1 || x.nodes.size() > 4) return -1;
+                    int works = 0;
+                    for (const int id : x.nodes) {
+                        const Node& n = g_.nodes[static_cast<size_t>(id)];
+                        if (n.kind == NodeKind::Step && n.step != nullptr && n.step->stem == "jump" && id == x.nodes.back() && n.exitState < 0 && n.jumpState < 0) continue;
+                        if (!plain(n) || isFlag(n.defs[0]) || (quick.count(n.step->stem) == 0 && !(n.step->proven && (n.step->stem == "addi" || n.step->stem == "subi")))) return -1;
+                        if (n.step->stem != "movi" && n.step->stem != "setik" && ++works > 2) return -1;
+                    }
+                    return x.succs[0];
+                };
+                const int j = from.jumpTo, f = from.fallTo, jOn = arm(j), fOn = arm(f);
+                const int meet = jOn >= 0 && (jOn == fOn || jOn == f) ? jOn : fOn == j ? j : -1;
+                if (meet < 0 || meet == a || g_.blocks[static_cast<size_t>(meet)].kind != BlockKind::Code) continue;
+                Block& to = g_.blocks[static_cast<size_t>(meet)];
+                const int byJump = j == meet ? a : j, byFall = f == meet ? a : f;
+                size_t jumpAt = to.preds.size(), fallAt = to.preds.size();
+                for (size_t p = 0; p < to.preds.size(); p++) {
+                    if (to.preds[p] == byJump) jumpAt = p;
+                    if (to.preds[p] == byFall) fallAt = p;
+                }
+                if (jumpAt == to.preds.size() || fallAt == to.preds.size() || jumpAt == fallAt) continue;
+                std::vector<int> phis;
+                bool fits = true;
+                int picks = 0;
+                for (const int id : to.nodes) {
+                    const Node& n = g_.nodes[static_cast<size_t>(id)];
+                    if (n.kind != NodeKind::Phi) break;
+                    if (n.uses[jumpAt] != n.uses[fallAt]) {
+                        picks++;
+                        for (const int v : {n.uses[jumpAt], n.uses[fallAt], n.defs[0]}) fits = fits && g_.values[static_cast<size_t>(v)].reg.cls == Int && !isFlag(v);
+                    }
+                    fits = fits && !isFlag(n.defs[0]);
+                    phis.push_back(id);
+                }
+                if (!fits || picks < 1 || picks > 2) continue;
+                // (How often each way was gone, where the region counted.)
+                auto often = [&](int b) {
+                    const int i = g_.blocks[static_cast<size_t>(b)].ins;
+                    return i >= 0 && static_cast<size_t>(i) < r_.perRound.size() ? r_.perRound[static_cast<size_t>(i)] : -1.0;
+                };
+                const double all = from.ins >= 0 ? often(a) : -1.0;
+                bool guessed = false;
+                for (const int b : {j, f})
+                    if (const double p = b == meet ? -1.0 : often(b); all > 0 && p >= 0 && (p < 0.05 * all || p > 0.95 * all)) guessed = true;
+                if (guessed) continue;
+                // The comparison as one of the two there are, whether what the jump's way gives is taken where it holds.
+                const int left = jump.uses[0], right = constant || onFlag ? -1 : jump.uses[1];
+                bool jumps = true, equal = false;
+                if (right < 0) {
+                    if (c == 'l' || c == '>') {
+                        if (k == INT64_MAX) continue;
+                        k++;
+                        c = c == 'l' ? '<' : 'g';
+                    }
+                    jumps = c == '<' || c == '=';
+                    equal = c == '=' || c == '!';
+                } else if (c != '=' && c != '!') {
+                    // (Of two values, the lesser or the greater of them alone.)
+                    for (const int id : phis) {
+                        const Node& n = g_.nodes[static_cast<size_t>(id)];
+                        const int x = n.uses[jumpAt], y = n.uses[fallAt];
+                        if (x != y && !(same(x) == same(left) && same(y) == same(right)) && !(same(x) == same(right) && same(y) == same(left))) fits = false;
+                    }
+                    if (!fits) continue;
+                } else {
+                    continue;
+                }
+                // What each way works out, then the choices, in the first block.
+                from.nodes.pop_back();
+                for (const int b : {j, f}) {
+                    if (b == meet) continue;
+                    Block& x = g_.blocks[static_cast<size_t>(b)];
+                    for (const int id : x.nodes) {
+                        Node& n = g_.nodes[static_cast<size_t>(id)];
+                        if (n.step->stem == "jump") continue;
+                        n.block = a;
+                        from.nodes.push_back(id);
+                    }
+                    x.nodes.clear();
+                    x.preds.clear();
+                    x.succs.clear();
+                }
+                // (Where no other way comes there: one block from here on, the values themselves where the phis were read.)
+                const bool alone = to.preds.size() == 2;
+                std::vector<int> picked;
+                for (const int id : phis) {
+                    const int x = g_.nodes[static_cast<size_t>(id)].uses[jumpAt], y = g_.nodes[static_cast<size_t>(id)].uses[fallAt];
+                    if (x == y) {
+                        picked.push_back(x);
+                        continue;
+                    }
+                    const Reg was = ownReg(), other = ownReg(), of = ownReg();
+                    Node n;
+                    n.kind = NodeKind::Step;
+                    n.block = a;
+                    if (right >= 0) {
+                        const bool less = (c == '<' || c == 'l') == (same(x) == same(left));
+                        g_.ownSteps.push_back(made(less ? "mini" : "maxi", {was, other}, {was, other}, {was}));
+                        n.uses = {y, x};
+                    } else {
+                        g_.ownSteps.push_back(made(equal ? "pickeqk" : "pickltk", {was, other, of}, {was, other, of}, {was}, k));
+                        n.uses = {jumps ? y : x, jumps ? x : y, left};
+                    }
+                    n.step = &g_.ownSteps.back();
+                    const int node = static_cast<int>(g_.nodes.size()), phi = g_.nodes[static_cast<size_t>(id)].defs[0];
+                    const int v = alone ? phi : static_cast<int>(g_.values.size());
+                    if (alone) g_.values[static_cast<size_t>(v)].def = node;
+                    else g_.values.push_back(Value{Reg(g_.values[static_cast<size_t>(phi)].reg), node});
+                    n.defs = {v};
+                    g_.nodes.push_back(std::move(n));
+                    from.nodes.push_back(node);
+                    picked.push_back(v);
+                }
+                if (alone) {
+                    for (size_t p = 0; p < phis.size(); p++) {
+                        const int was = g_.nodes[static_cast<size_t>(phis[p])].defs[0], is = picked[p];
+                        if (was == is) continue;
+                        for (Node& n : g_.nodes) std::replace(n.uses.begin(), n.uses.end(), was, is);
+                        for (FrameState& fs : g_.states)
+                            for (auto& list : fs.uses) std::replace(list.begin(), list.end(), was, is);
+                    }
+                    for (size_t p = phis.size(); p < to.nodes.size(); p++) {
+                        g_.nodes[static_cast<size_t>(to.nodes[p])].block = a;
+                        from.nodes.push_back(to.nodes[p]);
+                    }
+                    from.succs = to.succs;
+                    from.jumpTo = to.jumpTo;
+                    from.fallTo = to.fallTo;
+                    for (const int s : to.succs) std::replace(g_.blocks[static_cast<size_t>(s)].preds.begin(), g_.blocks[static_cast<size_t>(s)].preds.end(), meet, a);
+                    to.nodes.clear();
+                    to.preds.clear();
+                    to.succs.clear();
+                } else {
+                    for (size_t p = 0; p < phis.size(); p++) {
+                        Node& n = g_.nodes[static_cast<size_t>(phis[p])];
+                        n.uses[jumpAt] = picked[p];
+                        n.uses.erase(n.uses.begin() + static_cast<std::ptrdiff_t>(fallAt));
+                    }
+                    to.preds[jumpAt] = a;
+                    to.preds.erase(to.preds.begin() + static_cast<std::ptrdiff_t>(fallAt));
+                    from.succs = {meet};
+                    from.jumpTo = -1;
+                    from.fallTo = meet;
+                }
+                g_.copiesPropagated = true;
+                orderAgain(g_);
+                chosen++;
+                again = true;
+                break;
+            }
+        }
+        return chosen > 0 ? chosen + dropUnread() : 0;
+    }
+    // The value a value is a copy of.
+    int same(int v) const {
+        for (int step = 0; step < 16; step++) {
+            const int def = g_.values[static_cast<size_t>(v)].def;
+            if (def < 0) return v;
+            const Node& n = g_.nodes[static_cast<size_t>(def)];
+            if (n.kind != NodeKind::Step || n.step == nullptr || n.step->stem != "movi" || n.uses.size() != 1) return v;
+            v = n.uses[0];
+        }
+        return v;
     }
 
     // A jump on a comparison's answer, of its own block and read by nothing else, turned round or not (`a != b`): one jump on the comparison

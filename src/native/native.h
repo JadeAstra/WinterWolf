@@ -491,6 +491,8 @@ struct RegionShared {
     // Whether two values are equal as the VM's == tells (0.9.50371, step eqv): 1 or 0, or -1 where the VM is to tell (a class's own ==, a
     // list, a value in a place).
     int (*sameNow)(void* vm, const void* a, const void* b) noexcept;
+    // Where the VM keeps the type arguments the next call is given (step mkobj, 0.10.00049: null as an object is made in the code).
+    const void* const* pendingTypeArgs;
 };
 // What step callnat calls (RegionShared::callNative): kept as long as the region's code is.
 struct NativeStaticCall {

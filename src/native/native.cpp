@@ -1094,7 +1094,7 @@ std::string checkEmittedSteps(size_t* compared) {
     static const char* const withK[] = {"setik", "addwik", "addik", "addikr", "subik", "subikr", "mulik", "mulikr", "divik", "modik", "andik", "orik",
                                         "xorik", "shlik", "shrik", "ushrik", "waddik", "wsubik", "wmulik", "jnltik", "jnleik", "jngtik", "jngeik", "jneqik",
                                         "jeqik", "ltik", "leik", "gtik", "geik", "eqik", "homesi", "homeli", "loopltik", "loopleik",
-                                        "loopgtik", "loopgeik", "loopeqik", "loopneik"};
+                                        "loopgtik", "loopgeik", "loopeqik", "loopneik", "pickltk", "pickeqk"};
     const std::vector<std::pair<Value, Value>> slotKinds = stepSlotKinds();
     size_t cases = 0;
     // Each family as this processor has it, then again as WW_CPU=baseline has it where its emitted
@@ -1121,7 +1121,7 @@ std::string checkEmittedSteps(size_t* compared) {
                     }
                 }
             }
-            if (familyView == "callnat" || familyView == "hchkall" || familyView == "plcat" || familyView == "plcnext" || familyView == "ncall" || familyView == "ncallv" || familyView == "inl" || familyView == "nleft" || familyView == "inroom" || familyView == "jnseen" || familyView == "jninst" || familyView == "jnval" || familyView == "objcls" || familyView == "clsis" || familyView == "leavenow" || familyView == "pusho" || familyView == "fitst" || familyView == "fitsv" || familyView == "cellv" || familyView == "cellk" || familyView == "cellc" || familyView == "vcell" || familyView == "boxc" || familyView == "slotk" || familyView == "mkobjq" || familyView == "cmpstr" || familyView == "cmpstrk" || familyView == "lookv" || familyView == "hidxv" || familyView == "hashstr") continue;  // (no C++: a call of another region, or its body put in place; tests/native_calls.ww and native_bodies.ww check them)
+            if (familyView == "callnat" || familyView == "mkobj" || familyView == "hchkall" || familyView == "plcat" || familyView == "plcnext" || familyView == "ncall" || familyView == "ncallv" || familyView == "inl" || familyView == "nleft" || familyView == "inroom" || familyView == "jnseen" || familyView == "jninst" || familyView == "jnval" || familyView == "objcls" || familyView == "clsis" || familyView == "leavenow" || familyView == "pusho" || familyView == "fitst" || familyView == "fitsv" || familyView == "cellv" || familyView == "cellk" || familyView == "cellc" || familyView == "vcell" || familyView == "boxc" || familyView == "slotk" || familyView == "mkobjq" || familyView == "cmpstr" || familyView == "cmpstrk" || familyView == "lookv" || familyView == "hidxv" || familyView == "hashstr") continue;  // (no C++: a call of another region, or its body put in place; tests/native_calls.ww and native_bodies.ww check them)
             if (familyView == "dsti" || familyView == "dstb" || familyView == "dstf" || familyView == "dsts" || familyView == "dstq" || familyView == "dstm" || familyView == "dstn") continue;  // (a value mkdest checked and made: no slot of the check's holds one; tests/native_value_fields_set.ww, value_in_place.ww check them)
             const std::string family(familyView);
             if (pass == 1 && !asking.count(family)) continue;
