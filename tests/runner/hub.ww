@@ -331,6 +331,12 @@ val freeServersLock = Lock()
 var downStartable : Set<string> = setOf()
 var freeServers : List<string> = []
 var windowsServers : List<string> = []   // those answering on Windows, running something or not
+// The same of Linux, for runs that bring a ww for it too (--ww-linux; the user, 2026-12-28: "if tests are waiting on
+// intel and amd, can they be run on ubuntu?"). Only those the hub's order names are gone to: others may be slow or far.
+var freeLinux : List<string> = []
+var linuxServers : List<string> = []
+// A test's: servers taken for Linux's, though they run here.
+val linuxForTest = (Program.environment["WW_TEST_HUB_LINUX"] ?: "").split(",")
 
 // Whether a run asked for this computer may go to a test server instead: not a hold, not one
 // asked to stay (--here), and nothing in it a server's run would not have: a --remote of its own,
@@ -409,6 +415,15 @@ fun movable(e : Entry) : bool =>
   e.where == "here" and !e.quiet and e.environment.keys.all { it in hubTestVariables } and
   !e.arguments.any { it in ["--here", "--remote", "--snapshot", "--no-hold", "--build-with"] }
 
+fun valueOf(e : Entry, option : string) : string? {
+  val at = e.arguments.indexOf(option)
+  return at < 0 or at + 1 >= e.arguments.size ? null : e.arguments[at + 1]
+}
+// Whether a run may go to a Linux server as well: it brings a ww for one, and has checks that run there.
+fun goesToLinux(e : Entry) : bool =>
+  valueOf(e, "--ww-linux") != null and !e.quiet and !isBuild(e) and valueOf(e, "--ways") != "program" and
+  e.environment.keys.all { it in hubTestVariables } and !e.arguments.any { it in ["--here", "--snapshot", "--no-hold"] }
+
 // Each computer's next entry started where nothing holds it; a run that may move sent to the first
 // free place in the hub's order (this computer, where the order does not name it, after those it
 // names; servers it does not name after all). Called after any change.
@@ -426,6 +441,8 @@ fun pump() {
     }
     val outside = outsideRun()
     val free = freeServersLock.useKey { freeServers.toList() }
+    val linuxFree = freeServersLock.useKey { freeLinux.toList() }
+    fun nobodyAt(p : string) : bool => p !in busy and !isPaused(p) and entries.none { it.where == p and it.state == "queued" }
     val looking = lookingHere.get()
     // A build for a server, none named: in line at one as soon as it is asked for, the one with the fewest before it.
     // (It waited for a server free with nobody in line there, and every later run that named one went first: 2 hours
@@ -454,7 +471,7 @@ fun pump() {
         for (p in order + free.filter { it !in order }) {
           if (p == "here") {
             if (!hereBusy) { break }
-          } else if (p in free and p !in busy and !isPaused(p) and !entries.any { q -> q.where == p and q.state == "queued" }) {
+          } else if ((p in free or (p in linuxFree and goesToLinux(e))) and nobodyAt(p)) {
             to = p
             break
           }
@@ -480,6 +497,22 @@ fun pump() {
           dirty = true
         }
         continue
+      }
+      // One for a server that is not to be had now, with a ww for Linux too: to a Linux server with nobody in line.
+      if (goesToLinux(e) and e.where != "here" and (e.where in busy or isPaused(e.where))) {
+        val to = order.firstOrNull { it != e.where and it in linuxFree and nobodyAt(it) }
+        if (to != null) {
+          val why = "${e.where} ${isPaused(e.where) ? "paused" : "busy"}"
+          val at = e.arguments.indexOf("--remote")
+          e.arguments = e.arguments.take(at + 1) + [to!!] + e.arguments.drop(at + 2)
+          e.where = to!!
+          e.movedFrom = why
+          e.why = ""
+          val note = "$why: the run goes to $to, which is free, with its ww for Linux"
+          e.tell?.invoke({"note": note})
+          say("run ${e.id}: $note")
+          dirty = true
+        }
       }
       if (e.where in busy) { continue }
       val coming = freeServersLock.useKey { e.where in downStartable }
@@ -596,12 +629,20 @@ fun childArguments(e : Entry) : List<string> {
   val a = e.arguments
   // A build's own command last, as given, after what is added here.
   val command = "--build-with" in a ? a.drop(a.indexOf("--build-with")) : []
+  // On a Linux server its ww for Linux is the one tested, where the other is Windows' (one for ARM64 stays).
+  val forLinux = valueOf(e, "--ww-linux")
+  val swaps = forLinux != null and freeServersLock.useKey { e.where in linuxServers } and programSystem(FilePath(valueOf(e, "--ww") ?: e.ww)) == "windows"
+  if (swaps) { out.addAll(["--ww", forLinux!!]) }
   while (j < a.size - command.size) {
     val x = a[j]
     val value = j + 1 < a.size ? a[j + 1] : ""
     when (x) {
       "--run", "--console", "--here" -> { }
-      "--close-after" -> j += 1
+      "--close-after", "--ww-linux" -> j += 1
+      "--ww" -> {
+        if (!swaps) { out.addAll([x, value]) }
+        j += 1
+      }
       "--report" -> {
         e.report = FilePath(value)
         j += 1
@@ -868,8 +909,9 @@ fun hubStatusText() : string {
   val tmp = hubTmpFolder()
   if (tmp != null) { lines.add("temporary files of runs here: $tmp") }
   val free = freeServersLock.useKey { freeServers.toList() }
-  lines.add("test servers free: " + (free.isEmpty() ? "none" : free.join(", ")))
-  lines.add("a run that may move goes to the first free of: ${hubOrder().map { it == "here" ? "this computer" : it }.join(", ")}" +
+  val (linux, linuxFree) = freeServersLock.useKey { Pair(linuxServers.toList(), freeLinux.toList()) }
+  lines.add("test servers free: " + (free.isEmpty() ? "none" : free.join(", ")) + (linuxFree.isEmpty() ? "" : "; Linux: ${linuxFree.join(", ")}"))
+  lines.add("a run that may move goes to the first free of: ${hubOrder().map { it == "here" ? "this computer" : it in linux ? "$it (with --ww-linux)" : it }.join(", ")}" +
             (free.any { it !in hubOrder() } ? ", then the other servers" : ""))
   lines.addAll(memoryLines())
   return lines.join("\n")
@@ -1178,7 +1220,7 @@ thread(daemon = true) {
   }
 }
 
-// The paired Windows test servers asked how they are, every 15 s: those running nothing are free.
+// The paired test servers asked how they are, every 15 s: those running nothing are free.
 // What each answered, or why it did not, logged as it changes.
 thread(daemon = true) {
   val heard : Map<string, string> = {:}
@@ -1191,6 +1233,8 @@ thread(daemon = true) {
   while (true) {
     val found : List<string> = []
     val windows : List<string> = []
+    val linux : List<string> = []
+    val foundLinux : List<string> = []
     val down : Set<string> = setOf()
     var servers : Map<string, RemoteServer> = {:}
     try { servers = pairedServers(clientState) } catch (e : IOException) { tell("(all)", "those paired with not read: ${e.message}") }
@@ -1199,13 +1243,15 @@ thread(daemon = true) {
       try {
         val s = serverStatus(servers[name]!!, clientKeys, 10.seconds)
         val runs = ((s["runs"] as List<any?>?) ?: []).size
-        if (s["system"] == "windows") {
-          windows.add(name)
-          if (runs == 0) { found.add(name) }
+        val isLinux = s["system"] == "linux" or name in linuxForTest
+        if (isLinux or s["system"] == "windows") {
+          (isLinux ? linux : windows).add(name)
+          if (runs == 0) { (isLinux ? foundLinux : found).add(name) }
         }
-        tell(name, s["system"] != "windows" ? "answers (${s["system"]}: runs go there only when asked)" : runs == 0 ? "free" : "running")
+        tell(name, (runs == 0 ? "free" : "running") + (isLinux ? " (Linux: runs go there when asked, or, where the hub's order names it, with --ww-linux)" : ""))
       } catch (e : Exception) {
         tell(name, "not answering: ${e.message}")
+        if (name in linuxServers) { linux.add(name) }   // (what system it has is still known)
         // One the hub can bring up (a start command: WSL's servers), with a run of the hub's
         // waiting or going there: brought up, from the hub, which no run's end takes with it (a
         // runner the hub starts is in a job ended with it, and a wsl.exe it started went too; the
@@ -1231,10 +1277,13 @@ thread(daemon = true) {
       val was = freeServers
       val wasDown = downStartable
       val wasWindows = windowsServers
+      val wasLinux = Pair(linuxServers, freeLinux)
       freeServers = found
       windowsServers = windows
+      linuxServers = linux
+      freeLinux = foundLinux
       downStartable = down
-      was != found or wasDown != down or wasWindows != windows
+      was != found or wasDown != down or wasWindows != windows or wasLinux != Pair(linux, foundLinux)
     }
     if (changed) { pump() }
     Thread.sleep(15.seconds)

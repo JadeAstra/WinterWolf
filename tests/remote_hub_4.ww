@@ -1,0 +1,137 @@
+// Runs that bring a ww for Linux too go to a Linux server where the one named is busy (run.ww --ww-linux; the user,
+// 2026-12-28: "if tests are waiting on intel and amd, can they be run on ubuntu?"): only with it, only where the hub's
+// order names that server, and with that ww tested there. A hub of its own, as in remote_hub_2.ww; the server is one on
+// this computer that the hub is told to take for Linux's (WW_TEST_HUB_LINUX).
+// from source only: it starts the runner next to this file
+// windows only: the hub is this computer's window, on Windows
+import "runner/hublink".*
+
+val ww = Process.currentCommand()[0]
+val tests = FilePath(Process.currentCommand()[1]).absolute.parent!!
+val dir = FilePath.createTempDirectory("ww-hub")
+
+// A small checkout: the runner and a check that passes. (The line of what it prints is written in two pieces, so that this
+// file is not read as having it.)
+val expects = "// exp" + "ect: "
+val repo = FilePath(dir, "repo")
+FilePath(repo, "tests/runner").mkdir()
+for (f in FilePath(tests, "runner").list()) {
+  if (f.name.endsWith(".ww")) { f.copyTo(FilePath(repo, "tests/runner/${f.name}")) }
+}
+FilePath(repo, "tests/hello.ww").writeText("println(\"hello\")   ${expects}hello\n")
+val runner = FilePath(repo, "tests/runner/run.ww").text
+
+// Not one the system gives out (from 49152 on Windows, 32768 on Linux): between its choosing and its use, and while
+// nobody holds it, any program beside this one may be given that, and the hub takes the one run at a time's port, held
+// by another, for a run outside it (a full suite on the AMD computer, 2026-12-25: "this computer is busy").
+fun freePort() : int {
+  while (true) {
+    val p = Math.randomInt(20000, 32000)
+    try {
+      ServerSocket(p, bindAddress = IpAddress.loopback).close()
+      return p
+    } catch (e : IOException) { }
+  }
+}
+val hubAt = freePort()
+val environment : Map<string, string?> = {"LOCALAPPDATA": dir.text, "WW_TEST_HUB": null, "WW_TEST_HUB_PORT": "$hubAt",
+                                          "WW_TEST_RUN_PORT": "${freePort()}", "WW_TEST_HUB_HIDDEN": "1", "WW_TEST_HUB_LINUX": "lin"}
+// None of the WW_ variables of a runner this runs under (they would keep each run on this computer).
+for (k in Program.environment.names) {
+  if (k.upper().startsWith("WW_") and k !in environment.keys) { environment[k] = null }
+}
+// Under GC stress the server takes the run's 13 files, ww.exe one of them, in a minute alone and in five
+// beside others (2026-12-24, the AMD computer, one core busy all the while).
+val stressed = Program.environment["WW_GC_STRESS"] != null
+val patience = stressed ? 900.seconds : 180.seconds
+fun run(arguments : List<string>) : ProcessResult =>
+  Process.run([ww, runner] + arguments, directory = dir, environment = environment, timeout = patience)
+fun start(arguments : List<string>) : Process =>
+  Process([ww, runner] + arguments, directory = dir, environment = environment, limits = ProcessLimits(processes = 64))
+fun status() : string => run(["--hub"]).output
+fun hubUp() : bool => listensHere(hubAt)
+suspend fun waitFor(what : () -> bool) : bool {
+  val until = clock() + 60.0
+  while (clock() < until) {
+    if (what()) { return true }
+    Thread.sleep(200.milliseconds)
+  }
+  return false
+}
+
+fun log() : string => FilePath(dir, "WinterWolf/test-hub/hub.log").readText()
+
+println(run(["--hub", "on"]).exitCode, hubUp())   // expect: 0 true
+val server = Process([ww, FilePath(tests, "runner/server.ww").text, "--state", FilePath(dir, "server").text, "--port", "0", "--pair-port", "0",
+                      "--console", "--local"], directory = dir, environment = {"WW_TEST_RUN_PORT": "${freePort()}"}, limits = ProcessLimits(processes = 64))
+fun after(line : string, mark : string, until : string) : string {
+  val from = line.indexOf(mark) + mark.size
+  val to = line.indexOf(until, from)
+  return line[from..<(to < 0 ? line.size : to)]
+}
+var serverPort = 0
+var pairPort = 0
+var code = ""
+while (code == "") {
+  val line = server.output.readLine() ?: break
+  if (line!!.contains("listening on port ")) { serverPort = after(line!!, "listening on port ", " ").toInt() }
+  if (line!!.contains("pairing code: ")) {
+    code = after(line!!, "pairing code: ", " ")
+    pairPort = after(line!!, "(on port ", ",").toInt()
+  }
+}
+thread(daemon = true) { while (server.output.readLine() != null) { } }
+println(run(["--pair", code, "--address", "127.0.0.1:$serverPort", "--pair-port", "$pairPort", "--name", "lin"]).exitCode)   // expect: 0
+// Another by name, where nothing listens and nothing is to: held quiet, it is busy. (Its address is not one the hub knows
+// for this computer's, or the two would be one machine to it.)
+val pairedFile = dir.walk().first { it.name == "servers.json" and it.readText().contains("\"lin\"") }
+val paired = (Json.read(pairedFile.readText()) as Map<string, any?>).toMap()
+val win = (paired["lin"] as Map<string, any?>).toMap()
+win["address"] = "127.0.0.2"
+paired["win"] = win
+pairedFile.writeText(Json.write(paired, indent = 2))
+val seen = waitFor { status().contains("; Linux: lin") }
+println(seen)   // expect: true
+if (!seen) { println(status(), log()) }   // why, where it was not
+println(run(["--remote", "win", "--quiet", "10m", "a timing"]).exitCode)   // expect: 0
+
+val forLinux = FilePath(dir, "linux/ww.exe")
+forLinux.parent!!.mkdir()
+FilePath(ww).copyTo(forLinux)
+val hello = ["--console", "--only", "hello.ww", "--ways", "script"]
+
+// The order does not name it: the run waits, as does one without --ww-linux once it does.
+fun waits(arguments : List<string>) : bool {
+  val p = start(hello + arguments)
+  val first = p.error.readLine() ?: ""
+  p.kill()
+  if (!first.contains("waiting: win is held quiet")) { println("it said: $first") }
+  return first.contains("waiting: win is held quiet")
+}
+println(waits(["--remote", "win", "--ww-linux", forLinux.text]))   // expect: true
+println(run(["--hub", "order", "lin"]).exitCode, status().contains("first free of: lin (with --ww-linux), this computer"))   // expect: 0 true
+println(waits(["--remote", "win"]))   // expect: true
+println(waits(["--remote", "win", "--ww-linux", forLinux.text, "--here"]))   // expect: true
+
+// Named in it: there, with its ww.
+val moved = run(hello + ["--remote", "win", "--ww-linux", forLinux.text])
+val said = moved.error.contains("win busy: the run goes to lin, which is free, with its ww for Linux")
+println(moved.exitCode, moved.output.trim().lines().last(), said)   // expect: 0 1 passed, 0 failed true
+if (moved.exitCode != 0 or !said) { println("the moved run said:\n${moved.output}\n${moved.error}\n${log()}") }
+val started = log().lines().filter { it.contains("starts on lin") }
+println(started.size, started.last().contains("--ww ${forLinux.absolute.text}"), started.last().contains("--ww-linux"))   // expect: 1 true false
+
+// With no server named: there before this computer, as the order says, and without --ww-linux here, though it is free.
+println(waitFor { status().contains("; Linux: lin") })   // expect: true
+val unnamed = run(hello + ["--ww", ww, "--ww-linux", forLinux.text])
+println(unnamed.exitCode, unnamed.error.contains("the run goes to lin, free and before this computer in the hub's order"))   // expect: 0 true
+println(log().lines().last { it.contains("starts on lin") }.contains("--ww ${forLinux.absolute.text}"))   // expect: true
+println(waitFor { status().contains("; Linux: lin") })   // expect: true
+val stays = run(hello)
+println(stays.exitCode, stays.error.contains("the run goes to"))   // expect: 0 false
+server.kill()
+
+// Turned off: it ends.
+println(run(["--remote", "win", "--quiet", "off"]).exitCode)   // expect: 0
+println(run(["--hub", "off"]).exitCode, waitFor { !hubUp() })   // expect: 0 true
+try { dir.deleteRecursively() } catch (e : IOException) { }   // the hub's ww may be a moment ending
