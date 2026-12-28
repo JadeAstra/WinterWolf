@@ -18,9 +18,12 @@
 // selection, typing, undo, the clipboard, an input method. Typing changes the page's texts and never its
 // elements: a paragraph emptied stays one, and the caret goes past the edge of a block without joining it to
 // the next. `onEdit` is told the page's HTML after each change; a link is still followed when clicked.
+//
+// Its fields (<input>, <textarea>, <select>) and buttons are used as in a browser (HtmlFields), and `onField` is told of each
+// change, whose element valueOf and isTicked then answer for. They leave the page's elements as they are.
 
 class HtmlView : Content, HeightForWidth, CursorProvider, TextEditable, TextComposer, TypesInPlace, EdgeEscape, OverlayContent, ContextMenuProvider,
-                 ScrollAware, WheelTarget {
+                 ScrollAware, WheelTarget, FocusTarget, FocusAware, TabAware, DropdownProvider {
   override var owner : Component? = null
   // Told the href of a link clicked: the host goes to an #anchor or opens the page.
   var onLinkClick : (string) -> unit = { href -> }
@@ -56,6 +59,9 @@ class HtmlView : Content, HeightForWidth, CursorProvider, TextEditable, TextComp
     engine = HtmlLayout(tree, sheet, viewportWidth, targetId, ancestors, counterStart)
     painter = HtmlPainter(engine)
     editing = HtmlEditing(this, engine)
+    fields = HtmlFields(this)
+    engine.pictures = fields
+    engine.live = fields.isNow
   }
 
   // Shows `root` styled by `css` from now on, in this view's place: another tree or the same, another sheet, or the same
@@ -67,6 +73,7 @@ class HtmlView : Content, HeightForWidth, CursorProvider, TextEditable, TextComp
     engine = HtmlLayout(root, sheet, viewportWidth, targetId, ancestors, counterStart)
     engine.viewportHeight = was.viewportHeight
     engine.pictures = was.pictures
+    engine.live = fields.isNow
     for ((e, y) in was.rolledTo) { engine.rolledTo[e] = y }
     val by = painter
     painter = HtmlPainter(engine)
@@ -86,7 +93,7 @@ class HtmlView : Content, HeightForWidth, CursorProvider, TextEditable, TextComp
   var inlineObjects : InlineObjects? = null
     set(value) {
       field = value
-      engine.pictures = value == null ? null : ViewPictures(value!!)
+      fields.others = value == null ? null : ViewPictures(value!!)
       relayout()
     }
 
@@ -182,9 +189,10 @@ class HtmlView : Content, HeightForWidth, CursorProvider, TextEditable, TextComp
 
   // The words of the page as they are edited: its texts one after another, a line break between those of
   // two blocks and a tab between a table's cells. Their caret and selection are the page's.
+  // While a text box of it has the keyboard, that one's.
   override val model : SharedTextModel
-    get() => editing.model
-  override view fun takesText() : bool => editable
+    get() => fields.words?.model ?: editing.model
+  override view fun takesText() : bool => fields.words != null or (editable and fields.active == null)
   override val takesTyping : bool
     get() => editable
   override view fun hasOverlay() : bool => editable
@@ -196,13 +204,95 @@ class HtmlView : Content, HeightForWidth, CursorProvider, TextEditable, TextComp
   fun selectedText() : string => editing.selectedText()
 
   override fun enterFromEdge(fromTop : bool) {
-    model.moveCaret(fromTop ? 0 : model.length)
+    fields.focus(null)
+    editing.model.moveCaret(fromTop ? 0 : editing.model.length)
     reveal()
   }
-  override fun composedIn() : SharedTextModel? => editable and model.length > 0 ? model : null
-  override fun caretPlace() : Rect? => editing.words.caretAt(model.composePlace)
-  override fun paintOverlay(canvas : Canvas) { if (editable) { editing.words.paint(canvas, model) } }
-  override fun contextMenu() : List<MenuItem> => editable ? editing.menu() : []
+  override fun composedIn() : SharedTextModel? {
+    val into = fields.words
+    if (into != null) { return into!!.canWrite() ? into!!.model : null }
+    return editable and fields.active == null and editing.model.length > 0 ? editing.model : null
+  }
+  override fun caretPlace() : Rect? {
+    val into = fields.words
+    if (into == null) { return editing.words.caretAt(editing.model.composePlace) }
+    val at = into!!.caretPlace()
+    val r = at == null ? null : insideOf(into!!.element)
+    return r == null ? null : Rect(r!!.x + at!!.x, r!!.y + at!!.y, at!!.width, at!!.height)
+  }
+  override fun paintOverlay(canvas : Canvas) { if (editable) { editing.words.paint(canvas, editing.model) } }
+  override fun contextMenu() : List<MenuItem> => fields.menu() ?: (editable ? editing.menu() : [])
+
+  // ---- Its fields ----
+
+  private var fields : HtmlFields
+  // Told of a field the user changed, "input" with each change and "change" when it is done with: a box ticked, a choice
+  // made, a slider let go of, a text box left or Enter pressed in it.
+  var onField : ((HtmlElement, string) -> unit)? = null
+  // Told of a button pressed, by the pointer or a key, and of the field or button that has the keyboard now, null for none.
+  var onFieldPress : ((HtmlElement) -> unit)? = null
+  var onFieldFocus : ((HtmlElement?) -> unit)? = null
+  // What a field holds, as a form sends it; null for what is no field.
+  fun valueOf(field : HtmlElement) : string? => fields.of(field)?.value()
+  // Shows another value in it; onField is not told.
+  fun setValue(field : HtmlElement, value : string) {
+    fields.of(field)?.setValue(value)
+    fields.changed(field)
+  }
+  // Whether a box or a radio button is ticked, and ticks it; onField is not told.
+  fun isTicked(field : HtmlElement) : bool => (fields.of(field) as? HtmlTick)?.ticked == true
+  fun tick(field : HtmlElement, on : bool = true) { (fields.of(field) as? HtmlTick)?.tick(on) }
+  // The options chosen in a list, and chooses others; onField is not told.
+  fun chosenIn(list : HtmlElement) : List<HtmlElement> => (fields.of(list) as? HtmlChoices)?.chosen() ?: []
+  fun choose(list : HtmlElement, options : view List<HtmlElement>) { (fields.of(list) as? HtmlChoices)?.choose(options) }
+  // Every field of a form as the page has it.
+  fun resetFields(form : HtmlElement) { fields.reset(form) }
+  // The field or button that has the page's keyboard.
+  var focusedField : HtmlElement?
+    get() => fields.active
+    set(value) { fields.focus(value) }
+
+  override view fun takesFocus() : bool => editable or fields.isAny
+  override fun setFocused(focused : bool) { fields.keyboard(focused) }
+  override fun acceptsTab() : bool => acceptsTab(false)
+  // From words that are edited Tab goes on to the next widget, as from any text.
+  override fun acceptsTab(back : bool) : bool => (fields.active != null or !editable) and fields.next(back) != null
+  override fun tabbedInto(back : bool) {
+    fields.focus(null)
+    val to = fields.next(back)
+    if (to != null) {
+      fields.focus(to, true)
+      reveal()
+    }
+  }
+  override val dropdownItems : view List<string>
+    get() => fields.rows
+  override val dropdownSelected : int
+    get() => fields.chosenRow
+  override fun dropdownChoose(index : int) { fields.choose(index) }
+  override fun isDropdownTrigger(x : int, y : int) : bool => fields.opens(x, y)
+  override fun dropdownPlace() : Rect? => fields.openedPlace()
+
+  // Where an element's box is seen, and what is within its borders and padding; null for one that has none.
+  internal fun boxOf(element : HtmlElement) : Rect? {
+    laid()
+    return lastBoxOf(element)
+  }
+  // The same as it was last laid out.
+  internal fun lastBoxOf(element : HtmlElement) : Rect? {
+    val i = boxes.indexOfFirst { it.element === element }
+    if (i < 0) { return null }
+    val by = painter.shifts
+    return Rect(boxes[i].x, boxes[i].y + (by == null or by!!.size <= i ? 0 : by!![i]), boxes[i].w, boxes[i].h)
+  }
+  internal fun insideOf(element : HtmlElement) : Rect? {
+    val r = boxOf(element)
+    if (r == null) { return null }
+    val st = engine.knownStyle(element)
+    if (st == null) { return r }
+    val f = engine.frameOf(st!!, engine.units(st!!), r!!.width)
+    return Rect(r!!.x + f.left, r!!.y + f.top, Math.max(0, r!!.width - f.left - f.right), Math.max(0, r!!.height - f.top - f.bottom))
+  }
 
   // Its root is a <div> that was not in the HTML it was given.
   private val wrapped : bool
@@ -229,8 +319,11 @@ class HtmlView : Content, HeightForWidth, CursorProvider, TextEditable, TextComp
   override fun consumeReveal() : Range? {
     if (!revealing) { return null }
     revealing = false
+    val on = fields.active
+    val its = on == null ? null : boxOf(on!!)
+    if (its != null) { return its!!.y .. its!!.y + its!!.height }
     rollToCaret()
-    val at = editable ? editing.words.caretAt(model.caret) : null
+    val at = editable ? editing.words.caretAt(editing.model.caret) : null
     return at == null ? null : at!!.y .. at!!.y + at!!.height
   }
 
@@ -564,6 +657,7 @@ class HtmlView : Content, HeightForWidth, CursorProvider, TextEditable, TextComp
   }
   override fun wheel(event : view Event.Wheel) : bool {
     laid()
+    if (fields.wheel(event)) { return true }
     val b = rollingAt(event.x, event.y, event.deltaY)
     if (b != null) { roll(b!!, b!!.rolled + event.deltaY) }
     return b != null
@@ -591,12 +685,12 @@ class HtmlView : Content, HeightForWidth, CursorProvider, TextEditable, TextComp
   }
   // Scrolls those the caret is in so that it shows.
   private fun rollToCaret() {
-    val row = editable ? editing.words.boxAt(model.caret) : -1
+    val row = editable and fields.active == null ? editing.words.boxAt(editing.model.caret) : -1
     if (!rolls or row < 0) { return }
     for (i in (0 .. row).reversed()) {
       val b = boxes[i]
       if (b.most == 0 or i + b.hides <= row) { continue }
-      val at = editing.words.caretAt(model.caret)!!
+      val at = editing.words.caretAt(editing.model.caret)!!
       val f = b.frame!!
       val top = b.y + f.borderTop + shiftOf(i)
       val end = b.y + b.h - f.borderBottom + shiftOf(i)
@@ -683,11 +777,11 @@ class HtmlView : Content, HeightForWidth, CursorProvider, TextEditable, TextComp
     return null
   }
 
-  override fun cursorAt(x : int, y : int) : CursorKind => rollingAt(x, y, 0) != null ? CursorKind.default : linkAt(x, y) != null ? CursorKind.hand : editable ? CursorKind.text : CursorKind.default
+  override fun cursorAt(x : int, y : int) : CursorKind => rollingAt(x, y, 0) != null ? CursorKind.default : fields.cursorAt(x, y) ?: (linkAt(x, y) != null ? CursorKind.hand : editable ? CursorKind.text : CursorKind.default)
 
   override fun onEvent(event : Event) {
     if (event is Event.Hover) { hoverSource(event) } else if (source != null and source!!.takes(event) { closeSource() }) { return }
-    if (bar(event)) { return }
+    if (bar(event) or fields.takes(event)) { return }
     if (event is Event.Hover) {
       painter.hoverX = event.x
       painter.hoverY = event.y

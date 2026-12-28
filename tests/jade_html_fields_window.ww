@@ -1,0 +1,115 @@
+// The fields of a page in a window: which text has the caret, Tab from what is before the page through its fields to what
+// is after it, a list that opens, an input method, and a page that has nothing to fill in.
+// needs windows: it opens a hidden one and paints
+
+import Jade.*
+
+Jade.windowOpener = HiddenWindowOpener()
+val none = Modifiers.none
+val root = Html.parse("<p>Words <input id=a value=one> <input id=b value=two></p><p><select id=s><option>Hawk<option>Orca</select> <input id=t type=checkbox></p><textarea id=w rows=2></textarea>")
+val view = HtmlView(root, "")
+val page = Component(view)
+val plain = Component(HtmlView("<p>only <a href=x>words</a></p>", ""))
+val first = textField("before")
+val last = textField("after")
+val w = Window(grid {
+  row { cell(first) }
+  row { cell(plain) }
+  row { cell(page) }
+  row { cell(last) }
+}, "t", 500, 400)
+w.show()
+val h = w.handle as WindowHost
+val told : List<string> = []
+view.onField = { e, what -> told.add("$what ${e.id} ${view.valueOf(e)}") }
+
+fun of(id : string) : HtmlElement => root.elements().first { it.id == id }
+fun pressAt(x : int, y : int) {
+  h.send(RawInput.PointerDown(x, y, PointerButton.left, none, 1))
+  h.send(RawInput.PointerUp(x, y, PointerButton.left, none))
+  h.frame()
+}
+fun press(c : Component, x : int = 8, y : int = 8) { pressAt(c.windowPosition().x + x, c.windowPosition().y + y) }
+fun pressIn(id : string, x : int = 5) {
+  val r = view.rectOf(of(id), page.bounds.width)!!
+  press(page, r.x + x, r.y + 8)
+}
+fun key(k : KeyCode, shift : bool = false) {
+  h.send(RawInput.KeyDown(k, Modifiers.ofBits(shift ? 1 : 0), false, null))
+  h.send(RawInput.KeyUp(k, Modifiers.ofBits(0), null))
+  h.frame()
+}
+fun type(s : string) {
+  h.send(RawInput.Text(s))
+  h.frame()
+}
+fun modelOf(c : Component) : SharedTextModel => (c.content as TextField).model
+// What has the keyboard: a field of the page, or one of the two outside it.
+fun where() : string => modelOf(first).focused ? "first" : modelOf(last).focused ? "last" : view.focusedField?.id ?: "none"
+
+// ---- The caret ----
+press(first)
+key(KeyCode.home)
+type("1")
+println(where(), modelOf(first).text)                               // expect: first 1before
+pressIn("a")
+println(where(), modelOf(first).focused, view.model.focused, view.model.text)       // expect: a false true one
+type("2")
+val inA = view.model
+pressIn("b")
+println(where(), inA.focused, view.model.focused, view.model === inA)               // expect: b false true false
+type("3")
+println(view.valueOf(of("a")), view.valueOf(of("b")), modelOf(first).text)          // expect: 2one 3two 1before
+println(told.join(", "))                                            // expect: input a 2one, change a 2one, input b 3two
+// A page with nothing to fill in leaves the keyboard where it is.
+press(plain)
+println(where(), view.model.focused)                                // expect: b true
+// Beside every field no text has it; the page still does, for Tab.
+press(page, page.bounds.width - 5, 5)
+println(where(), modelOf(first).focused)                            // expect: none false
+key(KeyCode.tab)
+println(where(), view.model.focused)                                // expect: a true
+
+// ---- Tab ----
+press(first)
+val seen : List<string> = []
+for (i in 0 ..< 7) {
+  key(KeyCode.tab)
+  seen.add(where())
+}
+println(seen.join(" "))                                             // expect: a b s t w last first
+seen.clear()
+for (i in 0 ..< 7) {
+  key(KeyCode.tab, true)
+  seen.add(where())
+}
+println(seen.join(" "))                                             // expect: last w t s b a first
+
+// ---- A list ----
+val r = view.rectOf(of("s"), page.bounds.width)!!
+pressIn("s")
+println(h.screen.hasPopup(), where())                               // expect: true s
+val at = page.windowPosition()
+pressAt(at.x + r.x + 12, at.y + r.y + r.height + 34)
+println(h.screen.hasPopup(), view.valueOf(of("s")))                 // expect: false Orca
+
+// ---- An input method ----
+pressIn("b", 60)
+h.send(RawInput.Compose("に"))
+println(view.valueOf(of("b")), view.model.composing != null)        // expect: 3twoに true
+h.send(RawInput.Text("日"))
+h.send(RawInput.Compose(""))
+println(view.valueOf(of("b")))                                      // expect: 3two日
+
+// ---- The window loses the keyboard ----
+// The field keeps it for when the window has it again: "change" waits until the field is left.
+told.clear()
+h.send(RawInput.Focus(false))
+h.frame()
+println(told.size, where())                                         // expect: 0 b
+h.send(RawInput.Focus(true))
+type("!")
+println(view.valueOf(of("b")), view.model.focused)                  // expect: 3two日! true
+press(first)
+println(told.join(", "))                                            // expect: input b 3two日!, change b 3two日!
+w.close()

@@ -1,0 +1,1230 @@
+// The fields of a page of HTML (HtmlView): what is typed in, ticked and chosen from. The page lays each out where its
+// element stands, as big and in the colours its style says, and gives it the pointer and the keys. A text box and a text
+// area are Jade's own (TextField, TextArea) without their frames, which are the page's; the rest are drawn here.
+//
+// What a browser does by itself is done here: a label presses the field it is of, radio buttons of one name take turns, Tab
+// goes from field to field, a button of type "reset" puts its form back. A field shows its element's starting value (value,
+// checked, selected, the words of a text area) until something else is put in it, and nothing here ever writes to the page's
+// elements: who shows the page is told (HtmlView.onField) and does with it what it will.
+
+// The field of an element, or what stands for one on the keyboard's way: a button of the page.
+internal class HtmlFields(private val view : HtmlView) : HtmlPictures {
+  // What draws the page's pictures, where something does.
+  var others : HtmlPictures? = null
+  private val known : Map<HtmlElement, HtmlField> = {:}
+  private var room = 64                      // so many known, and those no longer in the page are let go of
+
+  // What has the page's keyboard: a field, or a button; whether it came to it by a key, and whether the view has it at all.
+  var active : HtmlElement? = null
+    private set
+  private var byKey = false
+  private var hasKeyboard = false
+  // What the pointer holds pressed.
+  private var held : HtmlElement? = null
+
+  // Whether the page's fields are its own to show: not where another view lays them out.
+  private val isOn : bool
+    get() => view.engine.pictures === this
+
+  fun of(el : HtmlElement) : HtmlField? {
+    if (!(el.tag in fieldTags) or !isOn) { return null }
+    val had = known[el]
+    if (had != null and had.kind == HtmlFields.kindOf(el)) {
+      had.follow()
+      return had
+    }
+    val made = HtmlFields.make(this, el)
+    if (made == null) { return null }
+    if (known.size >= room) { tidy() }
+    known[el] = made!!
+    made!!.follow()
+    return made
+  }
+  private fun tidy() {
+    val here = all().toSet()
+    for (e in known.keys.toList()) { if (!(e in here)) { known.remove(e) } }
+    room = Math.max(64, known.size * 2)
+  }
+  // Whether an element is still in the page.
+  private fun isHere(el : HtmlElement) : bool {
+    var e = el
+    while (e !== view.engine.root) {
+      val round = view.engine.around(e)
+      if (round == null or round!!.children.none { it === e }) { return false }
+      e = round!!
+    }
+    return true
+  }
+
+  // ---- For the layout ----
+
+  override fun sizeOf(el : HtmlElement) : Size? => sizeAs(el, null)
+  override fun sizeAs(el : HtmlElement, st : HtmlStyle?) : Size? {
+    if (!(el.tag in fieldTags)) {
+      if (el.tag == "button") { hasButton = true }
+      return others?.sizeOf(el)
+    }
+    val f = of(el)
+    if (f == null) { return null }
+    if (st != null) { f!!.font = view.engine.lookOf(st!!).font }
+    return f!!.size()
+  }
+  override fun isField(el : HtmlElement) : bool => of(el) != null
+  override fun baselineIn(el : HtmlElement, st : HtmlStyle, h : int) : int? => of(el)?.baseline(h)
+  override fun blockOf(el : HtmlElement) : HtmlPlaced? => el.tag in fieldTags ? null : others?.blockOf(el)
+  override fun isOff(el : HtmlElement) : bool => isDisabled(el)
+  override fun kindOf(el : HtmlElement) : string? => isDisabled(el) ? HtmlFields.kindOf(el) + " off" : HtmlFields.kindOf(el)
+  override fun defaultsOf(el : HtmlElement) : view Map<string, string>? {
+    val kind = HtmlFields.kindOf(el)
+    val plain = HtmlFields.defaults[kind] ?: HtmlFields.defaults["text"]!!
+    if (!isDisabled(el) or kind in ["checkbox", "radio", "range", "hidden"]) { return plain }
+    return plain.toMap() + (kind == "button" ? offButton : {"color": "#6d6d6d", "background-color": "#f4f4f4", "border": "1px solid #c5c5c5"})
+  }
+
+  // A box to tick has no border, background or padding of the page's, unless its look is to be all the page's own.
+  override fun settle(el : HtmlElement, style : Map<string, string>) {
+    if (!(HtmlFields.kindOf(el) in ["checkbox", "radio"]) or HtmlFields.isBare(style)) { return }
+    for (name in style.keys.toList()) { if (["border", "padding", "background"].any { name.startsWith(it) }) { style.remove(name) } }
+  }
+
+  // ---- What there is in the page ----
+
+  // The elements of the page in their order, and what one is in.
+  private fun all() : List<HtmlElement> => [view.engine.root] + view.engine.root.elements()
+  fun around(el : HtmlElement, tag : string) : HtmlElement? {
+    var e = view.engine.around(el)
+    while (e != null and e!!.tag != tag) { e = view.engine.around(e!!) }
+    return e
+  }
+  fun formOf(el : HtmlElement) : HtmlElement? {
+    val named = el.attributes["form"]
+    return named == null ? around(el, "form") : all().firstOrNull { it.tag == "form" and it.id == named }
+  }
+  private fun isPart(el : HtmlElement) : bool => el.tag in fieldTags or el.tag == "button"
+  // Said by itself, or by a <fieldset> it is in, but for what is in that one's <legend>.
+  fun isDisabled(el : HtmlElement) : bool {
+    if ("disabled" in el.attributes.keys) { return true }
+    if (!isPart(el)) { return false }
+    var inLegend = false
+    var e = view.engine.around(el)
+    while (e != null) {
+      if (e!!.tag == "legend") { inLegend = true }
+      if (e!!.tag == "fieldset") {
+        if ("disabled" in e!!.attributes.keys and !inLegend) { return true }
+        inLegend = false
+      }
+      e = view.engine.around(e!!)
+    }
+    return false
+  }
+  // The radio buttons that take turns with this one, itself among them.
+  fun alike(el : HtmlElement) : List<HtmlElement> {
+    val name = el.attributes["name"] ?: ""
+    if (name == "") { return [el] }
+    val form = formOf(el)
+    return all().filter { HtmlFields.kindOf(it) == "radio" and it.attributes["name"] == name and formOf(it) === form }.toList()
+  }
+  // The field or the button that a label is of: the one it names, else the first in it.
+  private fun labelled(label : HtmlElement) : HtmlElement? {
+    val named = label.attributes["for"]
+    val from = named == null ? label.elements() : all().filter { it.id == named }.toList()
+    return from.firstOrNull { isPart(it) and HtmlFields.kindOf(it) != "hidden" }
+  }
+
+  // ---- :checked and the rest ----
+
+  fun isNow(element : HtmlElement, state : string) : bool {
+    if (state == "focus") { return hasKeyboard and element === active }
+    if (state == "focus-visible") { return hasKeyboard and element === active and showsRing(element) }
+    if (state == "checked") {
+      return element.tag == "option" ? isChosen(element) : (of(element) as? HtmlTick)?.ticked == true
+    }
+    if (state == "indeterminate") { return false }
+    val isField = element.tag in fieldTags
+    if (state == "disabled") { return (isPart(element) or element.tag in ["option", "optgroup", "fieldset"]) and isDisabled(element) }
+    if (state == "enabled") { return (isPart(element) or element.tag in ["option", "optgroup", "fieldset"]) and !isDisabled(element) }
+    if (state == "required") { return isField and "required" in element.attributes.keys }
+    if (state == "optional") { return isField and !("required" in element.attributes.keys) }
+    val words = of(element) as? HtmlWordsField
+    if (state == "read-write") { return words != null and words!!.canWrite() }
+    if (state == "read-only") { return words == null or !words!!.canWrite() }
+    if (state == "placeholder-shown") { return words != null and words!!.showsHint() }
+    return false
+  }
+  private fun isChosen(option : HtmlElement) : bool {
+    val list = around(option, "select")
+    val f = list == null ? null : of(list!!) as? HtmlChoices
+    return f != null and f!!.isChosen(option)
+  }
+  // What is in a field, or whether it is ticked, is other than it was: it is drawn again, and what the rules say of that.
+  fun changed(el : HtmlElement) {
+    if (view.engine.sheet.heedsState) {
+      view.changed(el, HtmlChange.all)
+      if (el.tag == "select") { for (o in el.elements("option")) { view.changed(o, HtmlChange.all) } }
+    } else { redraw(el) }
+  }
+  // Where it was last laid out: this never lays out the page, as it is asked for while that is done too.
+  fun redraw(el : HtmlElement) {
+    val r = view.lastBoxOf(el)
+    if (r == null) { view.owner?.invalidate() } else { view.owner?.invalidate(Rect(r!!.x - 24, r!!.y - 24, r!!.width + 48, r!!.height + 48)) }
+  }
+  // Tells the page's program what the user did to a field: "input" as it is done, "change" once it is.
+  fun tell(el : HtmlElement, what : string) { view.onField?.invoke(el, what) }
+
+  // ---- The keyboard ----
+
+  val inUse : HtmlField?
+    get() => active == null or !isOn ? null : known[active!!]
+  // The text that is typed in now.
+  val words : HtmlWordsField?
+    get() => inUse as? HtmlWordsField
+
+  fun focus(el : HtmlElement?, key : bool = false) {
+    val was = active
+    if (was === el) {
+      byKey = byKey and key
+      return
+    }
+    if (was != null) {
+      of(was!!)?.left()
+      active = null
+    }
+    active = el
+    byKey = key
+    if (el != null) { of(el!!)?.entered(key) }
+    for (e in [was, el]) { if (e != null) { changed(e!!) } }
+    view.onFieldFocus?.invoke(el)
+  }
+  // The view got the keyboard, or lost it: what is active is kept, for when it comes back.
+  fun keyboard(on : bool) {
+    if (hasKeyboard == on) { return }
+    hasKeyboard = on
+    if (active == null) { return }
+    if (!on) { inUse?.left() } else { inUse?.entered(byKey) }
+    changed(active!!)
+  }
+  // The next that Tab goes to, null where it is the last.
+  fun next(back : bool) : HtmlElement? {
+    if (!isOn) { return null }
+    view.laidNow()
+    val shown = view.shownBoxes().map { it.element }.toSet()
+    var stops = all().filter { isPart(it) and it in shown and indexOf(it) >= 0 and !isDisabled(it) }.toList()
+    // Those with a tabindex above 0 come first, by that; of radio buttons that take turns only the one that is on.
+    stops = stops.filter { it === active or HtmlFields.kindOf(it) != "radio" or isTurn(it) }.toList()
+    val first = stops.filter { indexOf(it) > 0 }.sortedBy { indexOf(it) }.toList()
+    stops = first + stops.filter { indexOf(it) == 0 }.toList()
+    if (stops.isEmpty()) { return null }
+    if (active == null) { return back ? stops.last() : stops.first() }
+    val i = stops.indexOfFirst { it === active }
+    if (i < 0) { return stops.first() }
+    return stops.getOrNull(back ? i - 1 : i + 1)
+  }
+  private fun indexOf(el : HtmlElement) : int => el.attributes["tabindex"]?.trim()?.toIntOrNull() ?: 0
+  private fun isTurn(el : HtmlElement) : bool {
+    val group = alike(el).filter { !isDisabled(it) }.toList()
+    if (active != null and group.any { it === active }) { return false }
+    val on = group.firstOrNull { (of(it) as? HtmlTick)?.ticked == true }
+    return el === (on ?: group.firstOrNull())
+  }
+  // Whether there was any in the page as it was laid out: without one it takes no keyboard.
+  val isAny : bool
+    get() => isOn and (hasButton or known.isNotEmpty())
+  private var hasButton = false
+
+  // ---- What the pointer and the keys do ----
+
+  // Whether an event is for a field: then the page does nothing with it.
+  fun takes(event : Event) : bool {
+    if (!isOn) { return false }
+    if (active != null and !isHere(active!!)) { active = null }
+    if (event is Event.Click) { return press(event) }
+    if (event is Event.Drag) {
+      if (held == null) { return false }
+      give(held!!, event)
+      return true
+    }
+    if (event is Event.Release) { return release(event) }
+    if (event is Event.Context) {
+      val el = partAt(event.x, event.y)
+      val f = el == null ? null : of(el!!) as? HtmlWordsField
+      if (f == null or isDisabled(el!!)) {
+        if (!event.drag) { focus(null) }
+        return false
+      }
+      if (!event.drag) { focus(el) }
+      give(el!!, event)
+      return true
+    }
+    if (event is Event.KeyPress and event.key == Key.tab and (active != null or !view.editable)) {
+      val to = next(event.shift)
+      if (to != null) {
+        focus(to, true)
+        view.reveal()
+      }
+      return to != null or active != null
+    }
+    if (active == null) { return false }
+    if (event is Event.KeyPress or event is Event.KeyType or event is Event.Shortcut) {
+      byKey = true
+      val el = active!!
+      if (el.tag == "button") { if (HtmlFields.presses(event)) { act(el) } } else { inUse?.key(event) }
+      return true
+    }
+    return false
+  }
+  // The field, the button or the label at (x, y), unless a link stands in it there.
+  private fun partAt(x : int, y : int) : HtmlElement? {
+    var e = view.elementAt(x, y)
+    while (e != null and !(isPart(e!!) or e!!.tag == "label" or (e!!.tag == "a" and e!!.attributes["href"] != null))) { e = view.engine.around(e!!) }
+    return e == null or e!!.tag == "a" ? null : e
+  }
+  // Where words are edited a button's and a label's are among them.
+  private fun isWords(el : HtmlElement) : bool => view.editable and !(el.tag in fieldTags)
+  private fun press(event : Event.Click) : bool {
+    val el = partAt(event.x, event.y)
+    held = null
+    if (el == null or isWords(el!!)) {
+      focus(null)
+      return false
+    }
+    val told = view.onElementClick
+    if (told != null and told!!(view.elementAt(event.x, event.y)!!)) { return true }
+    if (isDisabled(el!!)) { return true }
+    held = el
+    if (el!!.tag != "label") {
+      focus(el)
+      give(el!!, event)
+    }
+    return true
+  }
+  private fun release(event : Event.Release) : bool {
+    val el = held
+    if (el == null) { return false }
+    held = null
+    give(el!!, event)
+    if (partAt(event.x, event.y) === el) { act(el!!) }
+    return true
+  }
+  // An event with its place in the field.
+  private fun give(el : HtmlElement, event : Event) {
+    val f = of(el)
+    val r = f == null ? null : view.insideOf(el)
+    if (r == null) { return }
+    f!!.pointer(event is Event.Click ? event.copy(x = event.x - r!!.x, y = event.y - r!!.y)
+                : event is Event.Drag ? event.copy(x = event.x - r!!.x, y = event.y - r!!.y)
+                : event is Event.Release ? event.copy(x = event.x - r!!.x, y = event.y - r!!.y)
+                : event is Event.Context ? event.copy(x = event.x - r!!.x, y = event.y - r!!.y) : event, r!!)
+  }
+  // What a click does to it: by the pointer, by Space or Enter, by its label.
+  fun act(el : HtmlElement) {
+    if (isDisabled(el)) { return }
+    if (el.tag == "label") {
+      val to = labelled(el)
+      if (to == null or isDisabled(to!!)) { return }
+      focus(to)
+      act(to!!)
+      return
+    }
+    val f = of(el)
+    if (f is HtmlTick) { f.click() }
+    val type = (el.attributes["type"] ?: (el.tag == "button" ? "submit" : "")).trim().lower()
+    if (el.tag == "button" or f is HtmlPush) {
+      val form = formOf(el)
+      if (type == "reset" and form != null) { reset(form!!) }
+      view.onFieldPress?.invoke(el)
+    }
+  }
+  // Every field of a form as it was when the page was opened.
+  fun reset(form : HtmlElement) {
+    for (e in all()) {
+      if (e.tag in fieldTags and formOf(e) === form) {
+        of(e)?.reset()
+        changed(e)
+      }
+    }
+  }
+
+  fun wheel(event : view Event.Wheel) : bool {
+    if (!isOn) { return false }
+    val el = partAt(event.x, event.y)
+    val f = el == null ? null : of(el!!)
+    val r = f == null ? null : view.insideOf(el!!)
+    if (r == null or !f!!.wheel(event.copy(x = event.x - r!!.x, y = event.y - r!!.y), r!!)) { return false }
+    redraw(el!!)
+    return true
+  }
+  fun cursorAt(x : int, y : int) : CursorKind? {
+    if (!isOn) { return null }
+    val el = partAt(x, y)
+    if (el == null or isWords(el!!)) { return null }
+    return of(el!!) is HtmlWordsField and !isDisabled(el!!) ? CursorKind.text : CursorKind.default
+  }
+  fun menu() : List<MenuItem>? => words?.menu()
+
+  // ---- A list that opens under its field ----
+
+  private var opened : HtmlChoices? = null
+  // Its rows, and which of them is the chosen one, as it was opened.
+  var rows : view List<string> = []
+    private set
+  var chosenRow = -1
+    private set
+  fun opens(x : int, y : int) : bool {
+    opened = null
+    if (!isOn) { return false }
+    val el = partAt(x, y)
+    val f = el == null ? null : of(el!!) as? HtmlChoices
+    if (f == null or f!!.isOpen or isDisabled(el!!) or f!!.rows().isEmpty()) { return false }
+    opened = f
+    rows = f!!.rows().map { it.shown }.toList()
+    chosenRow = f!!.rows().indexOfFirst { it.option != null and f!!.isChosen(it.option!!) }
+    focus(el)
+    return true
+  }
+  fun choose(row : int) {
+    val f = opened
+    val one = f?.rows()?.getOrNull(row)?.option
+    if (one != null and !isDisabled(one!!)) { f!!.pick(one!!) }
+  }
+  fun openedPlace() : Rect? {
+    val el = opened?.element
+    return el == null ? null : view.boxOf(el!!)
+  }
+
+  // ---- Drawing ----
+
+  override fun paint(canvas : Canvas, el : HtmlElement, x : int, y : int, w : int, h : int) {
+    val f = el.tag in fieldTags ? of(el) : null
+    if (f == null) {
+      if (!(el.tag in fieldTags)) { others?.paint(canvas, el, x, y, w, h) }
+      return
+    }
+    val st = view.engine.knownStyle(el)
+    if (st == null or w <= 0 or h <= 0) { return }
+    val look = view.engine.lookOf(st!!)
+    f!!.font = look.font
+    f!!.ink = look.color
+    f!!.accent = view.engine.colorOf(st!!["accent-color"]) ?: Color(0, 0x75, 0xFF)
+    f!!.isOff = isDisabled(el)
+    f!!.isBare = HtmlFields.isBare(st!!.props)
+    f!!.paint(canvas, x, y, w, h)
+  }
+  fun hintColor(el : HtmlElement) : Color {
+    val st = view.engine.hintStyle(el)
+    return (st == null ? null : view.engine.colorOf(st!!["color"])) ?: Color(0x75, 0x75, 0x75)
+  }
+  private fun showsRing(el : HtmlElement) : bool => byKey or of(el) is HtmlWordsField
+  // The ring round what has the keyboard, where the page's rules say nothing of an outline.
+  override fun paintOver(canvas : Canvas, el : HtmlElement, x : int, y : int, w : int, h : int) {
+    if (el !== active or !hasKeyboard or !showsRing(el)) { return }
+    val st = view.engine.knownStyle(el)
+    if (st != null and st!!.props.keys.any { it == "outline" or it == "outline-style" }) { return }
+    canvas.color = Color(0x10, 0x67, 0xD8)
+    canvas.drawRoundRect(x - 1, y - 1, w + 1, h + 1, 4, 4)
+    canvas.drawRoundRect(x, y, w - 1, h - 1, 3, 3)
+  }
+
+  static {
+    // The kinds there are: text, password, number, lines, checkbox, radio, range, choice, button, color, hidden.
+    fun kindOf(el : HtmlElement) : string {
+      if (el.tag == "textarea") { return "lines" }
+      if (el.tag == "select") { return "choice" }
+      if (el.tag != "input") { return "" }
+      val type = (el.attributes["type"] ?: "text").trim().lower()
+      if (type in ["password", "number", "checkbox", "radio", "range", "hidden", "color"]) { return type }
+      return type in ["submit", "reset", "button", "image", "file"] ? "button" : "text"
+    }
+    fun make(fields : HtmlFields, el : HtmlElement) : HtmlField? {
+      val kind = kindOf(el)
+      if (kind == "" or kind == "hidden") { return null }
+      return kind == "lines" ? HtmlAreaField(fields, el) : kind == "choice" ? HtmlChoices(fields, el) : kind == "checkbox" or kind == "radio" ? HtmlTick(fields, el)
+             : kind == "range" ? HtmlRange(fields, el) : kind == "button" or kind == "color" ? HtmlPush(fields, el) : HtmlLineField(fields, el)
+    }
+    // appearance: none, by which the page draws the field itself.
+    fun isBare(style : view Map<string, string>) : bool => (style["appearance"] ?: style["-webkit-appearance"])?.trim() == "none"
+    fun presses(event : Event) : bool => event is Event.KeyPress and event.key == Key.enter or event is Event.KeyType and event.text == " "
+
+    private val letters : view Map<string, string> = {"font-family": "sans-serif", "font-size": "13.333px", "font-weight": "normal", "font-style": "normal", "line-height": "normal",
+      "letter-spacing": "normal", "text-transform": "none", "text-indent": "0", "text-align": "start", "text-shadow": "none", "color": "#000000"}
+    val defaults : view Map<string, view Map<string, string>> = {
+      "text": letters.toMap() + {"padding": "1px 2px", "border": "1px solid #767676", "background-color": "#ffffff"},
+      "lines": letters.toMap() + {"font-family": "monospace", "padding": "2px", "border": "1px solid #767676", "background-color": "#ffffff"},
+      "choice": letters.toMap() + {"border": "1px solid #767676", "border-radius": "3px", "box-sizing": "border-box", "background-color": "#ffffff"},
+      "button": letters.toMap() + {"padding": "1px 6px", "border": "1px solid #767676", "border-radius": "3px", "box-sizing": "border-box", "background-color": "#efefef"},
+      "color": {"padding": "3px", "border": "1px solid #767676", "border-radius": "3px", "box-sizing": "border-box", "background-color": "#efefef"},
+      "checkbox": {"margin": "3px 3px 3px 4px", "box-sizing": "border-box"},
+      "radio": {"margin": "3px 3px 0 5px", "box-sizing": "border-box"},
+      "range": {"margin": "2px"},
+      "hidden": {"display": "none"}
+    }
+  }
+}
+
+// ---- One field ----
+
+internal abstract class HtmlField {
+  val fields : HtmlFields
+  val element : HtmlElement
+  val kind : string
+  // How the page's style has it, given to it before it is measured and drawn.
+  var font : Font = defaultFont
+  var ink : Color = Color.black
+  var accent : Color = Color.black
+  var isOff = false
+  var isBare = false
+
+  fun init(fields : HtmlFields, element : HtmlElement) {
+    this.fields = fields
+    this.element = element
+    kind = HtmlFields.kindOf(element)
+  }
+
+  // Takes the element's starting value where that is another now and nothing was put in.
+  abstract fun follow()
+  // As it was when the page was opened.
+  abstract fun reset()
+  // What it holds, as a form sends it; put in by the program, nobody is told.
+  abstract fun value() : string
+  abstract fun setValue(value : string)
+
+  // The size of its content where the page says none, and how far down its words stand.
+  abstract fun size() : Size
+  fun baseline(h : int) : int? {
+    val fm = metrics(font)
+    return (h - fm.height) / 2 + fm.ascent
+  }
+  // Drawn in its content's box.
+  abstract fun paint(canvas : Canvas, x : int, y : int, w : int, h : int)
+
+  // The pointer, its place from the corner of the content's box, which is at `place` in the view.
+  fun pointer(event : Event, place : Rect) {}
+  fun key(event : Event) {}
+  fun wheel(event : Event.Wheel, place : Rect) : bool => false
+  // The keyboard came to it, and went.
+  fun entered(byKey : bool) {}
+  fun left() {}
+
+  protected fun told(what : string) { fields.tell(element, what) }
+  protected fun number(name : string) : float? => element.attributes[name]?.trim()?.toFloatOrNull()
+}
+
+// ---- What is typed in ----
+
+internal abstract class HtmlWordsField : HtmlField {
+  val model = SharedTextModel()
+  // What the element says it starts as, when that was last looked at; whether something else was put in since.
+  protected var from : string? = null
+  protected var isOther = false
+  private var atEntry = ""
+  private var quiet = false
+  private var hinted = false
+
+  fun init(fields : HtmlFields, element : HtmlElement) {
+    super.init(fields, element)
+    model.addViewListener { if (!quiet) { fields.redraw(element) } }
+    model.addListener {
+      if (!quiet) {
+        isOther = true
+        if (fields.words === this) {
+          told("input")
+          if (hinted != showsHint()) { fields.changed(element) }        // :placeholder-shown
+        }
+      }
+      hinted = showsHint()
+    }
+  }
+  protected abstract fun start() : string
+  // The component that edits it, and the one of that which the text is in: made when it is first drawn or used.
+  protected abstract fun make() : Pair<Component, Component>
+  private var both : Pair<Component, Component>? = null
+  private fun parts() : Pair<Component, Component> {
+    val had = both
+    if (had != null) { return had }
+    val made = make()
+    both = made
+    return made
+  }
+
+  fun canWrite() : bool => !fields.isDisabled(element) and !("readonly" in element.attributes.keys)
+  fun showsHint() : bool => model.length == 0 and (element.attributes["placeholder"] ?: "") != ""
+
+  protected fun put(text : string) {
+    quiet = true
+    model.setText(text)
+    model.forgetSteps()
+    quiet = false
+  }
+  override fun follow() {
+    val limit = element.attributes["maxlength"]?.trim()?.toIntOrNull()
+    model.limit = limit == null or limit!! < 0 ? null : limit
+    val now = start()
+    if (now == from) { return }
+    from = now
+    if (!isOther) { put(now) }
+  }
+  override fun reset() {
+    isOther = false
+    from = start()
+    put(from!!)
+  }
+  override fun value() : string => model.text
+  override fun setValue(value : string) {
+    isOther = true
+    if (value != model.text) { put(value) }
+    atEntry = model.text
+  }
+
+  override fun entered(byKey : bool) {
+    atEntry = model.text
+    if (byKey and kind != "lines") { model.selectAll() }
+  }
+  override fun left() { settle() }
+  // Tells of a change once it is done with.
+  protected fun settle() {
+    if (model.text == atEntry) { return }
+    atEntry = model.text
+    told("change")
+  }
+
+  // What was pressed in it, which has the drag that follows too.
+  private var held : CapturedTarget? = null
+  protected var place = Rect(0, 0, 0, 0)
+  // How far its component reaches past the content's box: its own padding, which the page's stands for.
+  protected abstract val edge : int
+  override fun pointer(event : Event, place : Rect) {
+    lay(place.width, place.height)
+    if (event is Event.Click) {
+      held = parts().first.componentPathAt(event.x + edge, event.y + edge)
+      held?.component?.dispatch(event.copy(x = event.x + edge - held!!.offsetX, y = event.y + edge - held!!.offsetY))
+    } else if (event is Event.Drag) {
+      held?.component?.dispatch(event.copy(x = event.x + edge - held!!.offsetX, y = event.y + edge - held!!.offsetY))
+    } else if (event is Event.Release) {
+      held?.component?.dispatch(event.copy(x = event.x + edge - held!!.offsetX, y = event.y + edge - held!!.offsetY))
+      held = null
+    } else if (event is Event.Context) {
+      val at = parts().first.componentPathAt(event.x + edge, event.y + edge)
+      at?.component?.dispatch(event.copy(x = event.x + edge - at!!.offsetX, y = event.y + edge - at!!.offsetY))
+    }
+    fields.redraw(element)
+  }
+  override fun key(event : Event) {
+    val editor = parts().second
+    if (event is Event.KeyType) {
+      if (canWrite()) { editor.dispatch(event) }
+    } else if (event is Event.KeyPress) {
+      if (event.key == Key.escape or (event.key in [Key.backspace, Key.delete] and !canWrite())) { return }
+      if (event.key == Key.enter and kind != "lines") {
+        settle()
+        return
+      }
+      if (event.key == Key.enter and !canWrite()) { return }
+      editor.dispatch(event)
+    } else if (event is Event.Shortcut) {
+      val c = event.command
+      if (c == EditCommand.paste or c == EditCommand.pasteSeparate) {
+        val got = canWrite() ? Jade.clipboard.paste()?.text : null
+        if (got != null and got != "") { model.insert(plain(got!!)) }          // its words alone: a field has no colours or pictures
+      } else if (c in [EditCommand.copy, EditCommand.selectAll] or (canWrite() and c in [EditCommand.cut, EditCommand.undo, EditCommand.redo])) { editor.dispatch(event) }
+    }
+    fields.redraw(element)
+  }
+  protected abstract fun plain(text : string) : string
+  fun menu() : List<MenuItem> {
+    val writes = canWrite()
+    val copies = model.hasSelection and kind != "password"
+    fun item(name : string, command : EditCommand, on : bool) : MenuItem => MenuItem(name, on) { key(Event.Shortcut(command)) }
+    return [item("Undo", EditCommand.undo, writes and model.canUndo), item("Redo", EditCommand.redo, writes and model.canRedo), item("Cut", EditCommand.cut, writes and copies),
+            item("Copy", EditCommand.copy, copies), item("Paste", EditCommand.paste, writes and (Jade.clipboard.paste()?.text ?: "") != ""),
+            item("Select All", EditCommand.selectAll, model.length > 0)]
+  }
+
+  // Its component laid out for a content's box of this size.
+  protected fun lay(w : int, h : int) {
+    val shown = parts().first
+    dress()
+    shown.layout(w + edge * 2, h + edge * 2)
+  }
+  protected abstract fun dress()
+  // Where the caret is in the content's box.
+  fun caretPlace() : Rect? {
+    val (shown, editor) = parts()
+    val c = editor.content
+    val at = c is TextComposer ? c.caretPlace() : null
+    if (at == null) { return null }
+    val from = shown.windowPosition()
+    val to = editor.windowPosition()
+    return Rect(at!!.x + to.x - from.x - edge, at!!.y + to.y - from.y - edge, at!!.width, at!!.height)
+  }
+  override fun paint(canvas : Canvas, x : int, y : int, w : int, h : int) {
+    lay(w, h)
+    val into = canvas.clipped(x, y, w, h).sub(x - edge, y - edge, w + edge * 2, h + edge * 2)
+    try { parts().first.paintInto(into) } finally { into.dispose() }
+    if (!showsHint()) { return }
+    val hint = fields.hintColor(element)
+    val c = canvas.clipped(x, y, w, h)
+    val fm = metrics(font)
+    c.font = font
+    c.color = hint
+    var at = y + (kind == "lines" ? fm.ascent : (h - fm.height) / 2 + fm.ascent)
+    for (line in element.attributes["placeholder"]!!.split("\n")) {
+      c.drawString(line, x, at)
+      at += fm.height
+      if (kind != "lines") { break }
+    }
+  }
+}
+private val clear = Color(0, 0, 0, 0)
+
+// A line of text, a password or a number.
+internal class HtmlLineField : HtmlWordsField {
+  private var box : TextField? = null
+  override val edge : int
+    get() => 4                               // TextField's own padding
+
+  fun init(fields : HtmlFields, element : HtmlElement) {
+    super.init(fields, element)
+  }
+  override fun make() : Pair<Component, Component> {
+    val made = TextField(model)
+    if (kind == "password") { made.mask = '\u{2022}' }
+    box = made
+    val shown = Component(made)
+    shown.background = clear
+    return shown to shown
+  }
+  override fun start() : string => plain(element.attributes["value"] ?: "")
+  override fun plain(text : string) : string => text.replace("\r", "").replace("\n", kind == "number" ? "" : " ")
+  // A number that is none is as good as nothing.
+  override fun value() : string => kind == "number" and model.text.trim().toFloatOrNull() == null ? "" : model.text
+
+  override fun size() : Size {
+    val fm = metrics(font)
+    val many = element.attributes["size"]?.trim()?.toIntOrNull() ?: 0
+    return Size(fm.charWidth('0') * (many > 0 ? many : 20) + (kind == "number" ? arrows : 0), fm.height + 1)
+  }
+  override fun dress() {
+    if (box!!.font != font) { box!!.font = font }
+    box!!.caretColor = ink
+    box!!.owner!!.foreground = ink
+  }
+  private var isStepping = false
+  override fun paint(canvas : Canvas, x : int, y : int, w : int, h : int) {
+    if (kind != "number") {
+      super.paint(canvas, x, y, w, h)
+      return
+    }
+    super.paint(canvas, x, y, Math.max(0, w - arrows), h)
+    if (!canWrite()) { return }
+    canvas.color = Color(0x50, 0x50, 0x50)
+    val cx = x + w - arrows / 2
+    val cy = y + h / 2
+    canvas.fillPolygon([cx - 3, cx + 4, cx], [cy - 2, cy - 2, cy - 6])
+    canvas.fillPolygon([cx - 3, cx + 4, cx], [cy + 2, cy + 2, cy + 6])
+  }
+  override fun pointer(event : Event, place : Rect) {
+    if (kind == "number" and event is Event.Click and event.x >= place.width - arrows) {
+      isStepping = true
+      if (canWrite()) { step(event.y < place.height / 2 ? 1 : -1) }
+      return
+    }
+    if (isStepping) {
+      if (event is Event.Release) { isStepping = false }
+      return
+    }
+    super.pointer(event, Rect(place.x, place.y, kind == "number" ? Math.max(0, place.width - arrows) : place.width, place.height))
+  }
+  override fun key(event : Event) {
+    if (kind == "number") {
+      if (event is Event.KeyPress and (event.key == Key.up or event.key == Key.down)) {
+        if (canWrite()) { step(event.key == Key.up ? 1 : -1) }
+        return
+      }
+      if (event is Event.KeyType) {
+        val kept = event.text.filter { it.isDigit() or it in "+-.eE" }
+        if (kept != "") { super.key(Event.KeyType(kept)) }
+        return
+      }
+    }
+    super.key(event)
+  }
+  // One step up or down, onto the steps there are from its least.
+  private fun step(by : int) {
+    val steps = HtmlSteps(number("min"), number("max"), number("step"), element.attributes["min"], element.attributes["step"], element.attributes["value"])
+    val was = model.text
+    model.setText(steps.write(steps.next(was.trim().toFloatOrNull() ?: 0.0, by)))
+    if (model.text != was) { settle() }
+  }
+}
+private const arrows = 14                    // the room for a number's two
+
+// The values a number or a slider can have: from `least` to `most`, a whole number of `by` from its base.
+internal class HtmlSteps {
+  val least : float?
+  val most : float?
+  val by : float
+  private val base : float
+  private val digits : int
+
+  fun init(least : float?, most : float?, by : float?, leastSaid : string?, bySaid : string?, startSaid : string?) {
+    this.least = least
+    this.most = most
+    this.by = by == null or by!! <= 0 ? 1.0 : by!!
+    base = least ?: startSaid?.trim()?.toFloatOrNull() ?: 0.0
+    fun after(s : string?) : int => s == null or !s!!.contains(".") ? 0 : s!!.trim().substringAfter(".").size
+    digits = Math.min(10, Math.max(after(leastSaid), Math.max(after(bySaid), least == null ? after(startSaid) : 0)))
+  }
+  fun held(v : float) : float {
+    var to = v
+    if (most != null and to > most!!) { to = most!! }
+    if (least != null and to < least!!) { to = least!! }
+    return to
+  }
+  // The nearest there is.
+  fun nearest(v : float) : float {
+    var n = Math.floor((held(v) - base) / by + 0.5)
+    if (most != null and base + n * by > most!! + by * 0.000001) { n -= 1 }
+    if (least != null and base + n * by < least!! - by * 0.000001) { n += 1 }
+    return base + n * by
+  }
+  fun next(v : float, by : int) : float {
+    val at = (v - base) / this.by
+    val near = Math.floor(at + 0.5)
+    val isOn = Math.abs(at - near) < 0.000001
+    val n = isOn ? near + by : by > 0 ? Math.floor(at) + 1 : Math.floor(at)
+    val to = base + n * this.by
+    if ((most != null and to > most!! + this.by * 0.000001) or (least != null and to < least!! - this.by * 0.000001)) { return nearest(v) }
+    return to
+  }
+  // As short as it can be said, without what the counting left behind its last digit.
+  fun write(v : float) : string {
+    var many = 1.0
+    for (i in 0 ..< digits) { many *= 10 }
+    val whole = Math.floor(Math.abs(v) * many + 0.5)
+    val front = Math.floor(whole / many)
+    val rest = whole - front * many
+    var s = "${front.toInt()}"
+    if (rest > 0) { s += "." + "${rest.toInt()}".padStart(digits, '0').trimEnd('0') }
+    return v < 0 and whole > 0 ? "-$s" : s
+  }
+}
+
+// Many lines.
+internal class HtmlAreaField : HtmlWordsField {
+  private var area : TextArea? = null
+  override val edge : int
+    get() => 4                               // TextArea's own padding
+
+  fun init(fields : HtmlFields, element : HtmlElement) {
+    super.init(fields, element)
+  }
+  override fun make() : Pair<Component, Component> {
+    val made = TextArea(model)
+    made.isFramed = false
+    made.backgroundOverride = clear
+    area = made
+    val editor = Component(made)
+    return Component(Scroll(editor)) to editor
+  }
+  // The first line break is the source's own.
+  override fun start() : string => element.children.filter { it is HtmlText }.map { (it as HtmlText).text }.join("").replace("\r\n", "\n").removePrefix("\n")
+  override fun plain(text : string) : string => text.replace("\r\n", "\n").replace('\r', '\n')
+  override fun entered(byKey : bool) {
+    super.entered(byKey)
+    if (byKey and !isSeen) { model.moveCaret(0) }
+    isSeen = true
+  }
+  private var isSeen = false
+  override fun size() : Size {
+    val fm = metrics(font)
+    val wide = element.attributes["cols"]?.trim()?.toIntOrNull() ?: 0
+    val high = element.attributes["rows"]?.trim()?.toIntOrNull() ?: 0
+    return Size(fm.charWidth('0') * (wide > 0 ? wide : 20) + 15, fm.height * (high > 0 ? high : 2))
+  }
+  override fun baseline(h : int) : int? => null
+  override fun dress() {
+    val area = this.area!!
+    if (area.font != font) { area.font = font }
+    area.wrap = (element.attributes["wrap"] ?: "").lower() != "off"
+    area.foregroundOverride = ink
+    area.readOnly = !canWrite()
+  }
+  override fun wheel(event : Event.Wheel, place : Rect) : bool {
+    lay(place.width, place.height)
+    return area!!.owner!!.parent!!.dispatchWheel(event.copy(x = event.x + edge, y = event.y + edge))
+  }
+}
+
+// ---- What is ticked ----
+
+internal class HtmlTick : HtmlField {
+  // Null while it is as its element says.
+  private var said : bool? = null
+  val ticked : bool
+    get() => said ?: ("checked" in element.attributes.keys)
+
+  fun init(fields : HtmlFields, element : HtmlElement) { super.init(fields, element) }
+
+  override fun follow() {}
+  override fun reset() { said = null }
+  override fun value() : string => element.attributes["value"] ?: "on"
+  override fun setValue(value : string) {}
+  fun tick(on : bool) {
+    if (on and kind == "radio") {
+      for (e in fields.alike(element)) {
+        if (e === element) { continue }
+        val other = fields.of(e) as? HtmlTick
+        if (other != null and other!!.ticked) {
+          other!!.said = false
+          fields.changed(e)
+        }
+      }
+    }
+    said = on
+    fields.changed(element)
+  }
+  fun click() {
+    if (kind == "radio" and ticked) { return }
+    tick(!ticked)
+    told("input")
+    told("change")
+  }
+  override fun key(event : Event) {
+    if (event is Event.KeyType and event.text == " ") { fields.act(element) }
+    if (kind != "radio" or !(event is Event.KeyPress)) { return }
+    val by = event.key == Key.down or event.key == Key.right ? 1 : event.key == Key.up or event.key == Key.left ? -1 : 0
+    val group = fields.alike(element).filter { !fields.isDisabled(it) }.toList()
+    if (by == 0 or group.size < 2) { return }
+    val to = group[(group.indexOfFirst { it === element } + by + group.size) % group.size]
+    fields.focus(to, true)
+    fields.act(to)
+  }
+
+  override fun size() : Size => Size(13, 13)
+  override fun baseline(h : int) : int? => h - 2
+  override fun paint(canvas : Canvas, x : int, y : int, w : int, h : int) {
+    if (isBare) { return }
+    val on = ticked
+    val edge = isOff ? Color(0xC5, 0xC5, 0xC5) : on ? accent : Color(0x76, 0x76, 0x76)
+    val inside = !on or kind == "radio" ? (isOff ? Color(0xF4, 0xF4, 0xF4) : Color.white) : edge
+    val s = Math.min(w, h)
+    val bx = x + (w - s) / 2
+    val by = y + (h - s) / 2
+    if (kind == "radio") {
+      canvas.color = edge
+      canvas.fillOval(bx, by, s, s)
+      canvas.color = inside
+      canvas.fillOval(bx + 1, by + 1, s - 2, s - 2)
+      if (on) {
+        val gap = Math.max(2, s / 4)
+        canvas.color = edge
+        canvas.fillOval(bx + gap, by + gap, s - gap * 2, s - gap * 2)
+      }
+      return
+    }
+    canvas.color = edge
+    canvas.fillRoundRect(bx, by, s, s, 4, 4)
+    canvas.color = inside
+    canvas.fillRoundRect(bx + 1, by + 1, s - 2, s - 2, 2, 2)
+    if (!on) { return }
+    canvas.color = Color.white
+    for (d in 0 .. 1) {
+      canvas.drawLine(bx + s * 3 / 13, by + s * 6 / 13 + d, bx + s * 5 / 13, by + s * 8 / 13 + d)
+      canvas.drawLine(bx + s * 5 / 13, by + s * 8 / 13 + d, bx + s * 9 / 13, by + s * 3 / 13 + d)
+    }
+  }
+}
+
+// ---- A slider ----
+
+internal class HtmlRange : HtmlField {
+  private var said : float? = null
+  private var atPress = ""
+
+  fun init(fields : HtmlFields, element : HtmlElement) { super.init(fields, element) }
+
+  private fun steps() : HtmlSteps {
+    val least = number("min") ?: 0.0
+    return HtmlSteps(least, Math.max(least, number("max") ?: 100.0), number("step"), element.attributes["min"] ?: "0", element.attributes["step"], null)
+  }
+  private fun now(s : HtmlSteps) : float => s.nearest(said ?: number("value") ?: (s.least!! + s.most!!) / 2)
+  override fun follow() {}
+  override fun reset() { said = null }
+  override fun value() : string {
+    val s = steps()
+    return s.write(now(s))
+  }
+  override fun setValue(value : string) { said = value.trim().toFloatOrNull() ?: (steps().least!! + steps().most!!) / 2 }
+
+  private fun put(v : float) {
+    val was = value()
+    val s = steps()
+    said = s.nearest(v)
+    if (value() == was) { return }
+    told("input")
+    fields.changed(element)
+  }
+  override fun pointer(event : Event, place : Rect) {
+    val s = steps()
+    if (event is Event.Click) { atPress = value() }
+    val x = event is Event.Click ? event.x : event is Event.Drag ? event.x : null
+    if (x != null) { put(s.least!! + (s.most!! - s.least!!) * (x!! - thumb / 2) / Math.max(1, place.width - thumb)) }
+    if (event is Event.Release and value() != atPress) { told("change") }
+  }
+  override fun key(event : Event) {
+    if (!(event is Event.KeyPress)) { return }
+    val s = steps()
+    val at = now(s)
+    val k = event.key
+    val page = Math.max(s.by, (s.most!! - s.least!!) / 10)
+    val to = k == Key.right or k == Key.up ? s.next(at, 1) : k == Key.left or k == Key.down ? s.next(at, -1) : k == Key.home ? s.least!! : k == Key.end ? s.most!!
+             : k == Key.pageUp ? at + page : k == Key.pageDown ? at - page : null
+    if (to == null) { return }
+    val was = value()
+    put(to!!)
+    if (value() != was) { told("change") }
+  }
+
+  override fun size() : Size => Size(129, 16)
+  override fun baseline(h : int) : int? => null
+  override fun paint(canvas : Canvas, x : int, y : int, w : int, h : int) {
+    val s = steps()
+    val part = s.most!! > s.least!! ? (now(s) - s.least!!) / (s.most!! - s.least!!) : 0.0
+    val t = Math.min(thumb, h)
+    val at = x + Math.round(part * Math.max(0, w - t)).toInt()
+    val top = y + (h - 6) / 2
+    val on = isOff ? Color(0xC5, 0xC5, 0xC5) : accent
+    canvas.color = Color(0xB2, 0xB2, 0xB2)
+    canvas.fillRoundRect(x, top, w, 6, 6, 6)
+    canvas.color = Color(0xEF, 0xEF, 0xEF)
+    canvas.fillRoundRect(x + 1, top + 1, w - 2, 4, 4, 4)
+    canvas.color = on
+    canvas.fillRoundRect(x, top, at - x + t / 2, 6, 6, 6)
+    canvas.fillOval(at, y + (h - t) / 2, t, t)
+  }
+}
+private const thumb = 16
+
+// ---- What is chosen from ----
+
+// A row of a list: an option, or the name of a group of them.
+internal class HtmlChoice(val shown : string, val option : HtmlElement?)
+
+internal class HtmlChoices : HtmlField {
+  // Those chosen by hand or by the program; null while they are as their elements say.
+  private var picked : Set<HtmlElement>? = null
+  private var top = 0                        // the first row that shows, of one that is open
+
+  fun init(fields : HtmlFields, element : HtmlElement) { super.init(fields, element) }
+
+  private val isMany : bool
+    get() => "multiple" in element.attributes.keys
+  // Whether its rows stand in the page, and do not open under it.
+  val isOpen : bool
+    get() => isMany or (element.attributes["size"]?.trim()?.toIntOrNull() ?: 0) > 1
+
+  fun options() : List<HtmlElement> => element.elements("option")
+  static {
+    fun wordsOf(option : HtmlElement) : string => option.attributes["label"] ?: option.texts().map { it.text }.join("").split(Html.spaces).filter { it != "" }.join(" ")
+    fun valueOf(option : HtmlElement) : string => option.attributes["value"] ?: option.texts().map { it.text }.join("").split(Html.spaces).filter { it != "" }.join(" ")
+  }
+  fun rows() : List<HtmlChoice> {
+    val out : List<HtmlChoice> = []
+    fun walk(e : HtmlElement, isIn : bool) {
+      for (c in e.children) {
+        if (!(c is HtmlElement)) { continue }
+        val it = c as HtmlElement
+        if (it.tag == "option") { out.add(HtmlChoice((isIn ? "    " : "") + HtmlChoices.wordsOf(it), it)) }
+        else if (it.tag == "optgroup") {
+          out.add(HtmlChoice(it.attributes["label"] ?: "", null))
+          walk(it, true)
+        }
+      }
+    }
+    walk(element, false)
+    return out
+  }
+  fun chosen() : List<HtmlElement> {
+    val all = options()
+    val by = picked
+    val on = all.filter { by == null ? "selected" in it.attributes.keys : it in by!! }.toList()
+    if (isMany) { return on }
+    if (on.isNotEmpty()) { return [on.last()] }
+    // A list that opens always shows one: the first there is to choose.
+    val first = isOpen or (by != null and by!!.isEmpty()) ? null : all.firstOrNull { !fields.isDisabled(it) }
+    return first == null ? [] : [first!!]
+  }
+  fun isChosen(option : HtmlElement) : bool => chosen().any { it === option }
+
+  override fun follow() {}
+  override fun reset() { picked = null }
+  override fun value() : string {
+    val on = chosen().firstOrNull()
+    return on == null ? "" : HtmlChoices.valueOf(on!!)
+  }
+  override fun setValue(value : string) {
+    val one = options().firstOrNull { HtmlChoices.valueOf(it) == value }
+    choose(one == null ? [] : [one!!])
+  }
+  fun choose(these : view List<HtmlElement>) {
+    picked = these.toSet()
+    fields.changed(element)
+  }
+  // By the user.
+  fun pick(option : HtmlElement) { put([option]) }
+  private fun put(these : view List<HtmlElement>) {
+    val was = chosen()
+    if (was.size == these.size and was.all { w -> these.any { it === w } }) { return }
+    choose(these)
+    told("input")
+    told("change")
+  }
+
+  private fun rowHeight() : int => metrics(font).height + 2
+  private fun seenRows() : int {
+    val said = element.attributes["size"]?.trim()?.toIntOrNull() ?: 0
+    return said > 0 ? said : 4
+  }
+  override fun size() : Size {
+    val fm = metrics(font)
+    var w = 0
+    for (r in rows()) { w = Math.max(w, fm.stringWidth(r.shown)) }
+    return isOpen ? Size(w + 4 + 15, rowHeight() * seenRows()) : Size(w + 4 + chevron, fm.height + 2)
+  }
+  override fun baseline(h : int) : int? => isOpen ? null : super.baseline(h)
+
+  override fun paint(canvas : Canvas, x : int, y : int, w : int, h : int) {
+    val fm = metrics(font)
+    val c = canvas.clipped(x, y, w, h)
+    c.font = font
+    if (!isOpen) {
+      val on = chosen().firstOrNull()
+      c.color = ink
+      if (on != null) { c.drawString(elide(HtmlChoices.wordsOf(on!!), font, Math.max(0, w - 4 - chevron)), x + 4, y + (h - fm.height) / 2 + fm.ascent) }
+      if (isBare) { return }
+      val cx = x + w - chevron / 2
+      val cy = y + h / 2
+      for (d in 0 .. 1) {
+        c.drawLine(cx - 4, cy - 2 + d, cx, cy + 2 + d)
+        c.drawLine(cx + 4, cy - 2 + d, cx, cy + 2 + d)
+      }
+      return
+    }
+    val all = rows()
+    val high = rowHeight()
+    top = top.coerceIn(0, Math.max(0, all.size - Math.max(1, h / high)))
+    val on = chosen()
+    for (i in top ..< Math.min(all.size, top + h / high + 1)) {
+      val r = all[i]
+      val at = y + (i - top) * high
+      val isOn = r.option != null and on.any { it === r.option }
+      if (isOn) {
+        c.color = Color(0xCE, 0xDD, 0xF6)
+        c.fillRect(x, at, w, high)
+      }
+      c.color = r.option != null and fields.isDisabled(r.option!!) ? Color(0x8F, 0x8F, 0x8F) : isOn ? Color.black : ink
+      c.font = r.option == null ? Font(font.family, font.size, bold = true) : font
+      c.drawString(r.shown, x + 2, at + 1 + fm.ascent)
+    }
+    if (all.size * high > h) {
+      val track = Math.max(12, h * h / (all.size * high))
+      c.color = Color(0xB5, 0xB5, 0xB5)
+      c.fillRoundRect(x + w - 8, y + (h - track) * top / Math.max(1, all.size - h / high), 6, track, 6, 6)
+    }
+  }
+  override fun wheel(event : Event.Wheel, place : Rect) : bool {
+    if (!isOpen) { return false }
+    val was = top
+    top = (top + (event.deltaY < 0 ? -2 : 2)).coerceIn(0, Math.max(0, rows().size - Math.max(1, place.height / rowHeight())))
+    return top != was
+  }
+
+  // The row a choice of several begins at.
+  private var anchor : HtmlElement? = null
+  override fun pointer(event : Event, place : Rect) {
+    if (!isOpen) { return }
+    val y = event is Event.Click ? event.y : event is Event.Drag ? event.y : null
+    if (y == null) { return }
+    val one = rows().getOrNull(top + Math.max(0, y!!) / rowHeight())?.option
+    if (one == null or fields.isDisabled(one!!)) { return }
+    val isMore = isMany and (event is Event.Drag or (event is Event.Click and event.shift))
+    if (isMore and anchor != null) { put(between(anchor!!, one!!)) }
+    else if (isMany and event is Event.Click and event.ctrl) {
+      anchor = one
+      put(isChosen(one!!) ? chosen().filter { it !== one }.toList() : chosen() + [one!!])
+    } else {
+      anchor = one
+      put([one!!])
+    }
+  }
+  private fun between(a : HtmlElement, b : HtmlElement) : List<HtmlElement> {
+    val all = options()
+    val i = all.indexOfFirst { it === a }
+    val j = all.indexOfFirst { it === b }
+    return all[Math.min(i, j) .. Math.max(i, j)].filter { !fields.isDisabled(it) }.toList()
+  }
+  override fun key(event : Event) {
+    val all = options().filter { !fields.isDisabled(it) }.toList()
+    if (all.isEmpty()) { return }
+    val at = all.indexOfFirst { isChosen(it) }
+    if (event is Event.KeyType) {
+      // The next whose words begin so.
+      val s = event.text.lower()
+      for (k in 1 .. all.size) {
+        val o = all[(at + k + all.size) % all.size]
+        if (HtmlChoices.wordsOf(o).lower().startsWith(s)) {
+          show(o)
+          return
+        }
+      }
+    } else if (event is Event.KeyPress) {
+      val k = event.key
+      val to = k == Key.down or k == Key.right ? at + 1 : k == Key.up or k == Key.left ? at - 1 : k == Key.home ? 0 : k == Key.end ? all.size - 1 : null
+      if (to != null) { show(all[to!!.coerceIn(0, all.size - 1)]) }
+    }
+  }
+  private fun show(option : HtmlElement) {
+    anchor = option
+    put([option])
+    val row = rows().indexOfFirst { it.option === option }
+    val many = seenRows()
+    top = row < top ? row : row >= top + many ? row - many + 1 : top
+  }
+}
+private const chevron = 18
+
+// ---- What is pressed ----
+
+// <input type="button">, "submit", "reset", "image" and "file", and "color", which shows its color.
+internal class HtmlPush : HtmlField {
+  private var said : string? = null
+
+  fun init(fields : HtmlFields, element : HtmlElement) { super.init(fields, element) }
+
+  private fun words() : string {
+    val type = (element.attributes["type"] ?: "").trim().lower()
+    if (type == "file") { return "Choose File" }
+    if (type == "image") { return element.attributes["alt"] ?: "Submit" }
+    return element.attributes["value"] ?: (type == "submit" ? "Submit" : type == "reset" ? "Reset" : "")
+  }
+  override fun follow() {}
+  override fun reset() { said = null }
+  override fun value() : string => said ?: element.attributes["value"] ?: (kind == "color" ? "#000000" : "")
+  override fun setValue(value : string) { said = value }
+  override fun key(event : Event) { if (HtmlFields.presses(event)) { fields.act(element) } }
+
+  override fun size() : Size => kind == "color" ? Size(42, 19) : Size(metrics(font).stringWidth(words()), metrics(font).height + 2)
+  override fun baseline(h : int) : int? => kind == "color" ? null : super.baseline(h)
+  override fun paint(canvas : Canvas, x : int, y : int, w : int, h : int) {
+    if (kind == "color") {
+      canvas.color = DocTheme.color(value()) ?: Color.black
+      canvas.fillRect(x, y, w, h)
+      return
+    }
+    val fm = metrics(font)
+    val s = words()
+    val c = canvas.clipped(x, y, w, h)
+    c.font = font
+    c.color = ink
+    c.drawString(s, x + (w - fm.stringWidth(s)) / 2, y + (h - fm.height) / 2 + fm.ascent)
+  }
+}

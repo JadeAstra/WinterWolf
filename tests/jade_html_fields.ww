@@ -1,0 +1,360 @@
+// The fields of a page (HtmlFields, in an HtmlView): text boxes, boxes to tick, sliders, lists and buttons, used by the
+// pointer and by the keys as in a browser, with no script.
+
+import Jade.*
+
+// A page of `html` shown `w` wide, and what its fields told.
+class Shown(html : string, css : string = "", private val w : int = 600) {
+  val root = Html.parse(html)
+  val view = HtmlView(root, css)
+  val c = Component(view)
+  val told : List<string> = []
+  init {
+    view.onField = { e, what -> told.add("$what ${e.id} ${view.valueOf(e)}") }
+    view.setFocused(true)
+    draw()
+  }
+  fun of(id : string) : HtmlElement => ([root] + root.elements()).first { it.id == id }
+  fun draw() : List<DrawOp> => c.record(w, 400)
+  fun at(id : string) : Rect => view.rectOf(of(id), w)!!
+  fun value(id : string) : string? => view.valueOf(of(id))
+  fun ticked(ids : string) : string => ids.split(" ").filter { view.isTicked(of(it)) }.join(" ")
+  // A click in it, from its left edge, in its middle where no `x` is said.
+  fun click(id : string, x : int? = null, y : int? = null, shift : bool = false, ctrl : bool = false) {
+    draw()
+    val r = at(id)
+    val px = r.x + (x ?: r.width / 2)
+    val py = r.y + (y ?: r.height / 2)
+    c.dispatch(Event.Click(px, py, 1, shift, ctrl))
+    c.dispatch(Event.Release(px, py))
+  }
+  fun type(s : string) { c.dispatch(Event.KeyType(s)) }
+  fun key(k : Key, shift : bool = false) { c.dispatch(Event.KeyPress(k, shift)) }
+  fun edit(e : EditCommand) { c.dispatch(Event.Shortcut(e)) }
+  fun news() : string {
+    val s = told.join(", ")
+    told.clear()
+    return s
+  }
+  fun words() : string => draw().filter { it is DrawOp.Text }.map { (it as DrawOp.Text).text }.filter { it != "" }.join("|")
+  fun colorOf(word : string) : Color => (draw().first { it is DrawOp.Text and (it as DrawOp.Text).text == word } as DrawOp.Text).color
+}
+
+// ---- Where they stand ----
+{
+  val s = Shown("<p>Name <input id=a value=Fox> then <input id=b type=checkbox> <select id=c><option>One<option>Twenty</select> end</p><p id=next>next</p>")
+  // All on one line, the words of the text box on the line's own.
+  println(["a", "b", "c"].all { s.at(it).y + s.at(it).height <= s.at("next").y }, s.at("a").x < s.at("b").x, s.at("b").x < s.at("c").x)    // expect: true true true
+  println(s.words())                                                // expect: Name|then|end|Fox|One|next
+  val ys = s.draw().filter { it is DrawOp.Text }.map { it as DrawOp.Text }.filter { it.text in ["Name", "then", "end"] }.map { it.y }.toSet()
+  println(ys.size, s.at("b").width, s.at("b").height)               // expect: 1 13 13
+}
+// As wide as the page says, and its own height still.
+{
+  val s = Shown("<input id=a><input id=b size=5><input id=h type=hidden value=x>", "#a { width: 300px }")
+  println(s.at("a").width, s.at("a").height == s.at("b").height, s.at("b").width < 80, s.view.rectOf(s.of("h"), 600))    // expect: 306 true true null
+}
+
+// ---- A line of text ----
+{
+  val s = Shown("<input id=a value=Fox><input id=b><p>words</p>")
+  val was = Html.write(s.root)
+  s.click("a", 60)
+  println(s.view.focusedField?.id, s.view.takesText(), s.news() == "")      // expect: a true true
+  s.type("es")
+  println(s.value("a"), s.news())                                   // expect: Foxes input a Foxes
+  s.key(Key.backspace)
+  s.key(Key.enter)
+  println(s.news())                                                 // expect: input a Foxe, change a Foxe
+  s.key(Key.enter)
+  println(s.news() == "")                                           // expect: true
+  s.type("d")
+  s.key(Key.escape)                                                 // which is no way back
+  s.click("b")
+  println(s.value("a"), s.news())                                   // expect: Foxed input a Foxed, change a Foxed
+  s.c.click(300, 300)
+  println(s.view.focusedField, s.view.takesText(), Html.write(s.root) == was)     // expect: null false true
+}
+// Of so many letters, only read, and disabled.
+{
+  val s = Shown("<input id=a maxlength=5 value=abc><input id=b readonly value=stays><input id=c disabled value=off><fieldset disabled><legend><input id=d></legend><input id=e></fieldset>")
+  s.click("a", 100)
+  s.type("defg")
+  println(s.value("a"))                                             // expect: abcde
+  s.edit(EditCommand.selectAll)
+  s.type("123456789")
+  println(s.value("a"))                                             // expect: 12345
+  s.news()
+  s.click("b", 100)
+  s.type("x")
+  s.key(Key.backspace)
+  s.key(Key.delete)
+  s.edit(EditCommand.cut)
+  println(s.value("b"), s.view.focusedField?.id, s.news())          // expect: stays b change a 12345
+  s.click("c")
+  s.type("x")
+  println(s.value("c"), s.value("b"), s.view.focusedField?.id)      // expect: off stays b
+  s.click("e")
+  println(s.view.focusedField?.id)                                  // expect: b
+  s.click("d")
+  println(s.view.focusedField?.id)                                  // expect: d
+}
+// The clipboard, undo and the menu; its words alone come in, on one line.
+{
+  Jade.clipboard = MemoryClipboard()
+  val s = Shown("<input id=a value='one two'><input id=p type=password value=secret>")
+  s.click("a", 5)
+  s.edit(EditCommand.selectAll)
+  s.edit(EditCommand.copy)
+  println(Jade.clipboard.paste()?.text)                             // expect: one two
+  s.edit(EditCommand.cut)
+  println(s.value("a") == "", s.view.contextMenu().filter { it.enabled }.map { it.label }.join(", "))     // expect: true Undo, Paste
+  s.edit(EditCommand.undo)
+  println(s.value("a"))                                             // expect: one two
+  Jade.clipboard.copy(StyledText("up\ndown", []))
+  s.edit(EditCommand.selectAll)
+  s.edit(EditCommand.paste)
+  println(s.value("a"))                                             // expect: up down
+  // A password shows dots, and is not copied.
+  println(s.words())                                                // expect: up down|••••••
+  s.click("p")
+  s.edit(EditCommand.selectAll)
+  s.edit(EditCommand.copy)
+  s.edit(EditCommand.cut)
+  println(Jade.clipboard.paste()?.text == "up\ndown", s.value("p"))         // expect: true secret
+}
+// The hint in an empty one.
+{
+  val s = Shown("<input id=a placeholder='your name'>", "input::placeholder { color: #ff0000 } input:placeholder-shown { width: 50px }")
+  println(s.words(), s.colorOf("your name") == Color(255, 0, 0), s.at("a").width)     // expect: your name true 56
+  s.click("a")
+  s.type("x")
+  println(s.words(), s.at("a").width > 100)                         // expect: x true
+}
+
+// ---- A number ----
+{
+  val s = Shown("<input id=a type=number value=3 min=1 max=5><input id=b type=number step=0.1 value=0.2><input id=c type=number min=1 max=10 step=4>")
+  s.click("a", 5)
+  s.key(Key.up)
+  println(s.news())                                                 // expect: input a 4, change a 4
+  for (i in 0 ..< 4) { s.key(Key.up) }
+  println(s.value("a"))                                             // expect: 5
+  for (i in 0 ..< 9) { s.key(Key.down) }
+  println(s.value("a"))                                             // expect: 1
+  // Its two arrows.
+  val w = s.at("a").width
+  s.click("a", w - 8, 5)
+  s.click("a", w - 8, 5)
+  s.click("a", w - 8, 17)
+  println(s.value("a"))                                             // expect: 2
+  s.edit(EditCommand.selectAll)
+  s.type("a")
+  s.type("-")
+  println(s.value("a") == "", s.words())                            // expect: true -|0.2
+  s.click("b", 5)
+  s.key(Key.up)
+  s.key(Key.up)
+  println(s.value("b"))                                             // expect: 0.4
+  for (i in 0 ..< 6) { s.key(Key.down) }
+  println(s.value("b"))                                             // expect: -0.2
+  s.click("c", 5)
+  val seen = [Key.up, Key.up, Key.up, Key.up, Key.down].map {
+    s.key(it)
+    s.value("c")
+  }.toList()
+  println(seen.join(" "))                                           // expect: 1 5 9 9 5
+}
+
+// ---- What is ticked ----
+{
+  val s = Shown("<input id=a type=checkbox checked><label id=l>Box <input id=b type=checkbox></label><label id=m for=a>first</label><label id=n for=nobody>none</label>",
+                "input:checked + label { color: #00ff00 }")
+  println(s.ticked("a b"), s.colorOf("Box") == Color(0, 255, 0))    // expect: a true
+  s.click("a")
+  println(s.ticked("a b") == "", s.news(), s.colorOf("Box") == Color(0, 255, 0))      // expect: true input a on, change a on false
+  s.click("l", 5)
+  s.click("m", 5)
+  println(s.ticked("a b"), s.view.focusedField?.id)                 // expect: a b a
+  s.type(" ")
+  println(s.ticked("a b"))                                          // expect: b
+  s.news()
+  s.click("n", 3)
+  println(s.news() == "", s.ticked("a b"))                          // expect: true b
+  // Let go of elsewhere, it is not ticked.
+  val r = s.at("a")
+  s.c.dispatch(Event.Click(r.x + 5, r.y + 5))
+  s.c.dispatch(Event.Release(r.x + 300, r.y + 200))
+  println(s.ticked("a b"))                                          // expect: b
+}
+// Radio buttons of one name in one form take turns.
+{
+  val s = Shown("<form><input id=a type=radio name=x value=1 checked><input id=b type=radio name=x value=2><input id=o type=radio name=x disabled><input id=c type=radio name=y checked></form><input id=d type=radio name=x checked>")
+  s.click("b")
+  println(s.ticked("a b c d"), s.news())                            // expect: b c d input b 2, change b 2
+  s.click("b")
+  println(s.ticked("a b c d"), s.news() == "")                      // expect: b c d true
+  s.key(Key.down)
+  println(s.ticked("a b c d"), s.view.focusedField?.id)             // expect: a c d a
+  s.key(Key.left)
+  println(s.ticked("a b c d"), s.view.focusedField?.id)             // expect: b c d b
+}
+
+// ---- A slider ----
+{
+  val s = Shown("<input id=a type=range max=0.5 step=0.05 value=0.1 style='width: 116px'><input id=b type=range min=10 max=20>")
+  println(s.value("a"), s.value("b"))                               // expect: 0.1 15
+  val r = s.at("a")
+  s.c.dispatch(Event.Click(r.x + 58, r.y + 8))
+  s.c.dispatch(Event.Drag(r.x + 59, r.y + 8))
+  s.c.dispatch(Event.Drag(r.x + 90, r.y + 40))
+  println(s.news())                                                 // expect: input a 0.25, input a 0.4
+  s.c.dispatch(Event.Drag(r.x + 500, r.y + 8))
+  s.c.dispatch(Event.Release(r.x + 500, r.y + 8))
+  println(s.news())                                                 // expect: input a 0.5, change a 0.5
+  s.key(Key.left)
+  println(s.news())                                                 // expect: input a 0.45, change a 0.45
+  s.key(Key.home)
+  s.key(Key.left)
+  println(s.news())                                                 // expect: input a 0, change a 0
+  s.key(Key.pageUp)
+  println(s.value("a"))                                             // expect: 0.05
+}
+
+// ---- A list that opens ----
+{
+  val s = Shown("<select id=a><option>Hawk</option><optgroup label=Sea><option value=o>Orca</option><option disabled>Eel</option></optgroup><option>Boar</option></select>")
+  println(s.value("a"), s.words())                                  // expect: Hawk Hawk
+  val r = s.at("a")
+  println(s.view.isDropdownTrigger(r.x + 200, r.y + 5), s.view.isDropdownTrigger(r.x + 5, r.y + 5), s.view.focusedField?.id)   // expect: false true a
+  println(s.view.dropdownItems.join("/"), s.view.dropdownSelected, s.view.dropdownPlace() == r)      // expect: Hawk/Sea/    Orca/    Eel/Boar 0 true
+  s.view.dropdownChoose(1)                                          // a group's name
+  s.view.dropdownChoose(3)                                          // disabled
+  println(s.value("a"), s.news() == "")                             // expect: Hawk true
+  s.view.dropdownChoose(2)
+  println(s.news(), s.words())                                      // expect: input a o, change a o Orca
+  s.key(Key.down)
+  println(s.value("a"))                                             // expect: Boar
+  s.type("h")
+  println(s.value("a"), s.view.chosenIn(s.of("a")).size)            // expect: Hawk 1
+}
+// One whose rows stand in the page, and one of which several can be chosen.
+{
+  val opts = (1 .. 9).map { "<option>r$it</option>" }.join("")
+  val s = Shown("<select id=a size=3>$opts</select><select id=b multiple size=5>$opts</select>")
+  println(s.value("a") == "", s.words().startsWith("r1|r2|r3"))     // expect: true true
+  val row = s.at("b").height / 5
+  s.click("a", 5, row + 6)
+  println(s.news())                                                 // expect: input a r2, change a r2
+  val r = s.at("a")
+  println(s.c.dispatchWheel(Event.Wheel(r.x + 5, r.y + 5, 40)), s.words().startsWith("r3|r4|r5"))      // expect: true true
+  fun chosen() : string => s.view.chosenIn(s.of("b")).map { it.texts()[0].text }.join(" ")
+  s.click("b", 5, row + 6)
+  s.click("b", 5, row * 3 + 6, shift = true)
+  print(chosen(), "")
+  s.click("b", 5, row * 2 + 6, ctrl = true)
+  println(chosen())                                                 // expect: r2 r3 r4 r2 r4
+}
+
+// ---- Many lines ----
+{
+  val s = Shown("<textarea id=a rows=3>\none\ntwo</textarea><textarea id=b rows=2 readonly>l1\nl2\nl3\nl4\nl5</textarea>")
+  println(s.value("a") == "one\ntwo", s.words().startsWith("one|two"))      // expect: true true
+  s.click("a", 100, 8)
+  s.key(Key.enter)
+  s.type("x")
+  println(s.value("a")!!.replace("\n", "/"), s.news().size > 0)     // expect: one/x/two true
+  s.key(Key.down)
+  s.type("y")
+  println(s.value("a")!!.replace("\n", "/"))                        // expect: one/x/tywo
+  s.news()
+  val r = s.at("b")
+  println(s.c.dispatchWheel(Event.Wheel(r.x + 5, r.y + 5, 40)), s.c.dispatchWheel(Event.Wheel(r.x + 5, r.y + 5, -90)), s.c.dispatchWheel(Event.Wheel(r.x + 5, r.y + 5, -90)))    // expect: true true false
+}
+
+// ---- Tab ----
+{
+  val s = Shown("<input id=a><input id=x disabled><input id=r1 type=radio name=g><input id=r2 type=radio name=g checked><button id=b>Go</button><input id=no tabindex=-1><input id=c tabindex=2><a href=x>link</a><input id=gone style='display: none'>")
+  s.view.tabbedInto(false)
+  val seen = [s.view.focusedField?.id]
+  while (s.view.acceptsTab(false)) {
+    s.key(Key.tab)
+    seen.add(s.view.focusedField?.id)
+  }
+  println(seen.join(" "))                                           // expect: c a r2 b
+  s.key(Key.tab, true)
+  println(s.view.focusedField?.id, s.view.acceptsTab(true))         // expect: r2 true
+  s.view.tabbedInto(true)
+  println(s.view.focusedField?.id)                                  // expect: b
+  s.c.click(400, 300)                                               // none has it: the first is next
+  println(s.view.focusedField, s.view.acceptsTab(false))            // expect: null true
+  s.key(Key.tab)
+  println(s.view.focusedField?.id)                                  // expect: c
+}
+
+// ---- Buttons ----
+{
+  val s = Shown("<form><input id=a value=one><input id=t type=checkbox><select id=s><option>x<option>y</select><textarea id=w>w</textarea><input id=r type=range value=30><button id=back type=reset>Back</button><input id=b type=button value=Press></form><input id=out value=out>")
+  val pressed : List<string> = []
+  s.view.onFieldPress = { pressed.add(it.id!!) }
+  for ((id, v) in {"a": "two", "s": "y", "w": "ww", "r": "70", "out": "in"}) { s.view.setValue(s.of(id), v) }
+  s.view.tick(s.of("t"))
+  println(["a", "s", "w", "r", "out"].map { s.value(it) }.join(" "), s.ticked("t"), s.news() == "")      // expect: two y ww 70 in t true
+  s.click("back")
+  println(["a", "s", "w", "r", "out"].map { s.value(it) }.join(" "), s.ticked("t") == "", pressed)      // expect: one x w 30 in true ["back"]
+  s.click("b")
+  s.type(" ")
+  s.key(Key.enter)
+  println(pressed.size, s.words().contains("Press"))                // expect: 4 true
+}
+
+// ---- The page's rules ----
+{
+  val s = Shown("<input id=a><input id=b disabled><input id=c type=checkbox><button id=d>x</button>",
+                "input:focus { width: 200px } input:disabled { width: 77px } #c { border: 5px solid red; padding: 9px } button:enabled { width: 60px } input:not(:focus):enabled { height: 40px }")
+  println(s.at("a").width < 190, s.at("a").height, s.at("b").width, s.at("c").width, s.at("d").width)      // expect: true 44 83 13 60
+  s.click("a")
+  s.draw()
+  println(s.at("a").width, s.at("a").height < 40)                   // expect: 206 true
+  s.view.setFocused(false)
+  s.draw()
+  println(s.at("a").width < 190)                                    // expect: true
+}
+
+// ---- The page's elements, changed under them ----
+{
+  val s = Shown("<input id=a value=one><input id=b value=one><textarea id=t>one</textarea>")
+  s.click("b", 80)
+  s.type("!")
+  for (id in ["a", "b"]) {
+    s.of(id).attributes["value"] = "two"
+    s.view.changed(s.of(id))
+  }
+  (s.of("t").children[0] as HtmlText).text = "two"
+  s.view.changed(s.of("t"), HtmlChange.children)
+  s.draw()
+  println(s.value("a"), s.value("b"), s.value("t"))                 // expect: two one! two
+  // One taken out of the page has the keyboard no more.
+  s.root.children.remove(s.of("b"))
+  s.view.changed(s.root, HtmlChange.children)
+  s.draw()
+  s.type("x")
+  println(s.view.focusedField, s.words())                           // expect: null two|two
+}
+
+// ---- Among words that are edited ----
+{
+  val s = Shown("<p id=p>Some words <input id=a value=in></p>")
+  s.view.editable = true
+  s.draw()
+  s.click("a", 40)
+  s.type("side")
+  println(s.value("a"), Html.write(s.of("p")).contains("Some words "))      // expect: inside true
+  s.click("p", 2, 8)
+  s.type("X")
+  println(s.value("a"), s.view.focusedField, s.of("p").texts()[0].text)     // expect: inside null XSome words 
+  s.click("a", 2)
+  s.key(Key.right)
+  s.type("-")
+  println(s.value("a"), s.of("p").texts()[0].text)                  // expect: i-nside XSome words 
+}

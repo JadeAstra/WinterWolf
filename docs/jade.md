@@ -156,7 +156,7 @@ other button), `KeyPress`, `KeyType` and `Shortcut`, with positions from the wid
 corner. A content that changes says so with `owner.invalidate()`, or `invalidateLayout()`
 if its size may have changed too. A component keeps a picture of itself and is not painted
 again until it is invalidated.
-Being a `FocusTarget` makes it take the keyboard, a `CursorProvider` gives it its own
+Being a `FocusTarget` makes it take the keyboard (while its `takesFocus()` says so), a `CursorProvider` gives it its own
 pointer, and there are a few more such interfaces in `lib\Jade\Types.ww`.
 
 **Input methods.** Chinese, Japanese, Korean and other text made of several keys to a character
@@ -783,6 +783,26 @@ with no words in it can't be typed in.
 item, a cell) as its HTML, in a box over it. With `onSourceEdit` set as well a click on that box makes it a small
 editor: Enter or a click elsewhere hands the element and its new HTML to `onSourceEdit`, for the program to put in
 its page, and Escape does not. `elementAt(x, y)` is the element at a point.
+
+**Its fields.** `<input>`, `<textarea>`, `<select>` and `<button>` are used as in a browser: typed in, ticked, dragged, chosen
+from. A label presses the field it is of, radio buttons of one name take turns, Tab goes from field to field and out at the
+last, a button of type `reset` puts its form back, a disabled field or button is dimmed, and `disabled`, `readonly`,
+`maxlength`, `min`, `max`, `step` and `placeholder` hold. The page's rules style them, `:checked`, `:disabled`, `:enabled`, `:focus`, `:required`, `:read-only`,
+`:placeholder-shown` and `::placeholder` among those.
+
+```ww
+view.onField = { field, what -> println(what, field.id, view.valueOf(field)) }
+```
+
+`onField` is told of what the user does: `"input"` with each change, `"change"` once it is done with (a slider let go of, a
+text box left or Enter pressed in it). `valueOf(field)` is what it holds, `isTicked(field)` whether it is ticked and
+`chosenIn(list)` the options chosen; `setValue`, `tick` and `choose` put something in, and `onField` is not told of that.
+`onFieldPress` is told of a button pressed. **The page's elements stay as they are:** what is typed is in the view, and a program
+that wants it in the page writes it there. A field nothing was put in follows its element's starting value.
+
+Not as a browser: dates, times and the like are plain text boxes, a color shows and has nothing to pick another with, a
+`file` button does nothing yet, a slider's own parts can't be styled, `:invalid` and `:indeterminate` hold for nothing, and
+a form is sent nowhere.
 
 A box with `overflow: auto` or `scroll` that is lower than what is in it scrolls up and down, by the wheel and by a bar of its
 own; `scrollTo(element, y)` scrolls it and `scrollOf(element)` says how far it is.

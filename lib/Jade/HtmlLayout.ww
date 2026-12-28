@@ -74,6 +74,21 @@ internal interface HtmlPictures {
   // How big the picture `el` stands for is; null for an element that is none.
   fun sizeOf(el : HtmlElement) : Size?
   fun paint(canvas : Canvas, el : HtmlElement, x : int, y : int, w : int, h : int)
+  // The same of one styled as `st`, as whose size a field's goes by its font.
+  fun sizeAs(el : HtmlElement, st : HtmlStyle?) : Size? => sizeOf(el)
+  // Whether it is a field: as wide as it is said to be with its own height, where a picture keeps its shape.
+  fun isField(el : HtmlElement) : bool => false
+  // How far down its words stand in a field `h` high, null for one that has none.
+  fun baselineIn(el : HtmlElement, st : HtmlStyle, h : int) : int? => null
+  // Whether it can't be used, a button too.
+  fun isOff(el : HtmlElement) : bool => false
+  // What its defaults go by, for a field; and what a browser gives one of that kind before the page's rules. Null for what is none.
+  fun kindOf(el : HtmlElement) : string? => null
+  fun defaultsOf(el : HtmlElement) : view Map<string, string>? => null
+  // Takes out of a field's style what a browser passes over in it.
+  fun settle(el : HtmlElement, style : Map<string, string>) {}
+  // Drawn over the box of any element: the ring round what has the keyboard.
+  fun paintOver(canvas : Canvas, el : HtmlElement, x : int, y : int, w : int, h : int) {}
   // What stands in the page for `el`, where that is a block with a height of its own at each width (a document's
   // table or drawing) and not a picture; null for any other.
   fun blockOf(el : HtmlElement) : HtmlPlaced? => null
@@ -616,9 +631,14 @@ internal class HtmlLayout {
     ce.hovered = hovered
     val rules = sheet.rulesOf(ce)
     ce.hovered = false
-    if (HtmlTable.heeds(ce.tag) or el.tag == "font" or !el.attributes.keys.all { it in plainAttributes }) { return madeStyle(el, ce, parent, rules) }
+    // A field's defaults go by its kind, and nothing else its attributes say.
+    val field = el.tag in fieldTags ? pictures?.kindOf(el) : isOffButton(el) ? "off" : null
+    if (HtmlTable.heeds(ce.tag) or el.tag == "font" or (field == null ? !el.attributes.keys.all { it in plainAttributes } : "style" in el.attributes.keys or "hidden" in el.attributes.keys)) {
+      return madeStyle(el, ce, parent, rules)
+    }
     // Its style is its parent's, its tag's and the rules' alone: that of any other of which those are the same.
-    val key = rules.isEmpty() ? (el.attributes["href"] != null ? el.tag + " href" : el.tag) : "${el.tag}${el.attributes["href"] != null ? " href" : ""} ${rules.map { it.order }.join(" ")}"
+    val its = field == null ? el.tag : "${el.tag} $field"
+    val key = rules.isEmpty() ? (el.attributes["href"] != null ? its + " href" : its) : "${its}${el.attributes["href"] != null ? " href" : ""} ${rules.map { it.order }.join(" ")}"
     val had = parent.kind.within[key]
     val like = had ?: madeStyle(el, ce, parent, rules)
     if (had == null) { parent.kind.within[key] = like }
@@ -632,8 +652,11 @@ internal class HtmlLayout {
     own.boxRead = true
     return own
   }
+  private fun isOffButton(el : HtmlElement) : bool => el.tag == "button" and pictures?.isOff(el) == true
   private fun madeStyle(el : HtmlElement, ce : CssElement, parent : HtmlStyle, rules : view List<CssRule>) : HtmlStyle {
     var defaults : view Map<string, string> = HtmlTable.hints(ce, htmlUa[el.tag] ?: noDefaults)
+    val ofField = el.tag in fieldTags ? pictures?.defaultsOf(el) : null
+    if (ofField != null) { defaults = ofField } else if (isOffButton(el)) { defaults = defaults.toMap() + offButton }
     if ("hidden" in el.attributes.keys) { defaults = defaults.toMap() + ("display" to "none") }
     val fontColor = el.tag == "font" ? el.attributes["color"] : null
     if ((el.tag == "a" and el.attributes["href"] != null) or fontColor != null) {
@@ -647,7 +670,9 @@ internal class HtmlLayout {
       defaults = more
     }
     val own = el.attributes["style"]
-    return finish(expanded(sheet.computedOf(rules, parent.props, own, defaults)), parent)
+    val made = expanded(sheet.computedOf(rules, parent.props, own, defaults))
+    if (ofField != null) { pictures!!.settle(el, made) }
+    return finish(made, parent)
   }
 
   // `font` and `list-style` spread into their parts, where a part written beside them does not win.
@@ -698,12 +723,28 @@ internal class HtmlLayout {
 
   // Its pictures, where something draws them; without, an <img> is an empty box.
   var pictures : HtmlPictures? = null
-  fun pictureOf(el : HtmlElement) : Size? => pictures?.sizeOf(el)
+  fun pictureOf(el : HtmlElement, st : HtmlStyle? = null) : Size? => pictures?.sizeAs(el, st)
+  fun isField(el : HtmlElement) : bool => el.tag in fieldTags and pictures?.isField(el) == true
+  // Who knows how the page's fields are, for the rules that ask.
+  var live : ((HtmlElement, string) -> bool)? = null
+  private fun stateOf(el : HtmlElement) : ((string) -> bool)? {
+    val ask = live
+    return ask == null or !sheet.heedsState ? null : { name -> ask!!(el, name) }
+  }
+  // How the hint in an empty field is written, by its ::placeholder rules.
+  fun hintStyle(el : HtmlElement) : HtmlStyle? {
+    val st = styleCache[el]
+    val ce = el === root ? elemOfRoot() : elemMemo[el]
+    if (st == null) { return null }
+    val rules = ce == null or !sheet.hasPseudo ? [] : sheet.rulesOf(ce!!, "placeholder")
+    return finish(expanded(sheet.computedOf(rules, st!!.props, null, {"color": "#757575"})), st!!)
+  }
   fun placedOf(el : HtmlElement) : HtmlPlaced? => pictures?.blockOf(el)
   // Whether the root is as wide as the page is laid out, its margins and width being those of what it stands in.
   var filled = false
   // How wide a picture is by its style, a % of `of`, and its own size: the content of its box.
-  private fun pictureWidth(st : HtmlStyle, own : Size, cbH : int?) : int {
+  private fun pictureWidth(st : HtmlStyle, own : Size, cbH : int?, isField : bool = false) : int {
+    if (isField) { return own.width }
     val u = units(st)
     val f = frameOf(st, u, 0)
     val more = st["box-sizing"]?.trim() == "border-box" ? f.top + f.bottom : 0
@@ -734,7 +775,7 @@ internal class HtmlLayout {
   // Tells that `node` is not as it was laid out: what of it and round it is to be laid out again, and
   // styled again, is forgotten, and all else kept.
   fun changed(node : HtmlNode, what : HtmlChange) {
-    if (parents.isEmpty()) { return }                       // never laid out
+    if (parents.isEmpty() and styleCache.isEmpty()) { return }      // never laid out
     plans.clear()
     if (!(node is HtmlElement)) {
       val item = node is HtmlText ? anons[node as HtmlText] : null
@@ -802,7 +843,7 @@ internal class HtmlLayout {
   fun restyle(to : StyleSheet, width : int?) : bool? {
     if (to === sheet and width == viewportWidth) { return false }
     val change = to.changesFrom(sheet)
-    if (change == null or (saysWidth and width != viewportWidth)) { return null }
+    if (change == null or (saysWidth and width != viewportWidth) or (to.heedsState and !sheet.heedsState)) { return null }
     val was = sheet
     sheet = to
     val isRoundOther = restyledRound(change!!)
@@ -1026,6 +1067,7 @@ internal class HtmlLayout {
       if (e == null or !(e!!.parent === parent)) {
         e = CssElement(s.tag, s.id, s.classes(), parent, s.attributes, i + 1, siblings.size, prev)
         e!!.target = s.id != null and s.id == targetId
+        e!!.state = stateOf(s)
         elemMemo[s] = e!!
       }
       if (s === n) { own = e }
@@ -1034,6 +1076,7 @@ internal class HtmlLayout {
     if (own != null) { return own!! }
     val e = CssElement(n.tag, n.id, n.classes(), parent, n.attributes, 0, siblings.size, null)
     e.target = n.id != null and n.id == targetId
+    e.state = stateOf(n)
     elemMemo[n] = e
     return e
   }
@@ -1212,8 +1255,9 @@ internal class HtmlLayout {
     val vFrame = f.top + f.bottom
     fun outerW(v : float) : int => px(borderBox ? v : v + hFrame)
     fun outerH(v : float) : int => px(borderBox ? v : v + vFrame)
-    val picture = pictures == null ? null : pictureOf(el)
+    val picture = pictures == null ? null : pictureOf(el, st)
     val placed = pictures == null ? null : placedOf(el)
+    val asField = picture != null and isField(el)
     var w = 0
     if (fixedW != null) {
       w = isTable ? Math.max(fixedW!!, contentWidths(el, ce, st).first + hFrame) : fixedW!!
@@ -1226,7 +1270,7 @@ internal class HtmlLayout {
       } else if (said == null and (st["width"] ?: "").trim().lower() in byContent) {
         w = fitted(HtmlItem(el, ce, st), cbW - ml - mr, cbW)!!
       } else if (said == null and picture != null) {
-        w = Math.min(pictureWidth(st, picture!!, cbH) + hFrame, cbW - ml - mr)
+        w = Math.min(pictureWidth(st, picture!!, cbH, asField) + hFrame, cbW - ml - mr)
       } else { w = said == null ? cbW - ml - mr : outerW(said!!) }
       val most = CssValues.length(st["max-width"], u, cbW)
       if (most != null) { w = Math.min(w, outerW(most!!)) }
@@ -1252,7 +1296,7 @@ internal class HtmlLayout {
       if (said != null) { specH = Math.max(0, outerH(said!!) - vFrame) }
     }
     // A picture keeps its shape where no height is said.
-    if (specH == null and picture != null) { specH = picture!!.width <= 0 ? picture!!.height : px(contentW * picture!!.height / picture!!.width.toFloat()) }
+    if (specH == null and picture != null) { specH = asField or picture!!.width <= 0 ? picture!!.height : px(contentW * picture!!.height / picture!!.width.toFloat()) }
     val saidLeast = CssValues.length(st["min-height"], u, cbH)
     var leastH = saidLeast == null ? 0 : Math.max(0, outerH(saidLeast!!) - vFrame)
     val ratio = ratioOf(st)
@@ -2039,10 +2083,11 @@ internal class HtmlLayout {
     if (el.tag.startsWith("::")) { fill(el) }
     st.isBlock = true
     val d = displayOf(el, st)
-    val picture = pictures == null ? null : pictureOf(el)
+    val picture = pictures == null ? null : pictureOf(el, st)
     val placed = pictures == null ? null : placedOf(el)
+    val asField = picture != null and isField(el)
     val made = placed != null ? widthsOfPlaced(placed!!, st)
-               : picture != null ? pictureWidth(st, picture!!, null) to pictureWidth(st, picture!!, null)
+               : picture != null ? pictureWidth(st, picture!!, null, asField) to pictureWidth(st, picture!!, null, asField)
                : d == "flex" or d == "inline-flex" ? flex.widths(el, ce, st)
                : d == "grid" or d == "inline-grid" ? grid.widths(el, ce, st)
                : d == "table" or d == "inline-table" ? table.widths(el, ce, st)
@@ -2079,6 +2124,7 @@ internal class HtmlLayout {
     if (rootElem == null) {
       rootElem = CssElement(root.tag, root.id, root.classes(), rootParent, root.attributes)
       rootElem!!.target = root.id != null and root.id == targetId
+      rootElem!!.state = stateOf(root)
     }
     return rootElem!!
   }
@@ -2553,7 +2599,9 @@ internal class HtmlLayout {
     a.height = p.h + px(m.top) + px(m.bottom)
     // It sits on the line by its last line of words, as CSS has it; one with none or that hides what
     // is past it, by its bottom margin's edge.
-    val own = clips(st) ? null : p.baselineOf(true)
+    val f = isField(a.item.el) ? frameOf(st, units(st), room) : null
+    val inField = f == null ? null : pictures!!.baselineIn(a.item.el, st, p.h - f!!.top - f!!.bottom)
+    val own = inField != null ? inField!! + f!!.top : clips(st) ? null : p.baselineOf(true)
     a.baseline = own == null ? a.height : own!! + px(m.top)
     val va = st["vertical-align"]?.trim()?.lower() ?: "baseline"
     if (va == "top" or va == "bottom") {
@@ -2858,7 +2906,7 @@ internal class HtmlLayout {
       if (kind != "") {
         val f = lookOf(parentStyle).font
         // A picture on the line is a word of the text it stands in, where that has a character for it.
-        val word = drawn and kind == "line" and !e.children.isEmpty() and e.children[0] is HtmlText ? e.children[0] as HtmlText : null
+        val word = drawn and kind == "line" and !(e.tag in fieldTags) and !e.children.isEmpty() and e.children[0] is HtmlText ? e.children[0] as HtmlText : null
         runs.add(HtmlRun(word?.text ?: "", 0, HtmlVoice(f, htmlDefaultInk, word, deco = kind == "line" ? deco : null), spaceBy = kind == "line" ? space.by : null,
                          atom = HtmlAtom(HtmlItem(e, ce, st), parentStyle, kind, HtmlLink(href, hoverColor, hoverBg, group))))
         if (kind == "line" or kind == "block") { space.by = null }
@@ -3356,7 +3404,8 @@ private val inlineTags = setOf("a", "span", "code", "b", "i", "em", "strong", "f
 // What each tag is laid out as where nothing says; any other as a block.
 private val tagDisplays : Map<string, string> = {"li": "list-item", "table": "table", "tr": "table-row", "td": "table-cell", "th": "table-cell",
   "thead": "table-header-group", "tbody": "table-row-group", "tfoot": "table-footer-group", "caption": "table-caption", "col": "table-column",
-  "colgroup": "table-column-group", "head": "none", "script": "none", "style": "none", "button": "inline-block", "template": "none", "title": "none", "meta": "none", "link": "none"}
+  "colgroup": "table-column-group", "head": "none", "script": "none", "style": "none", "button": "inline-block", "input": "inline-block", "select": "inline-block", "textarea": "inline-block",
+  "option": "none", "optgroup": "none", "datalist": "none", "template": "none", "title": "none", "meta": "none", "link": "none"}
 private val blockLevel = setOf("block", "flex", "grid", "list-item", "table", "flow-root", "table-caption")
 private val tableParts = setOf("table-row", "table-cell", "table-row-group", "table-header-group", "table-footer-group", "table-column", "table-column-group")
 private val sideNames = ["top", "right", "bottom", "left"]
@@ -3364,6 +3413,10 @@ private val byContent = setOf("min-content", "max-content", "fit-content", "-web
 private const madeTable = "#table"
 // Inline elements that show something though nothing is in them.
 private val replaced = setOf("img", "input", "textarea", "select", "canvas", "video", "audio", "iframe", "object", "embed", "svg")
+// What can be filled in: HtmlFields.
+internal val fieldTags = setOf("input", "textarea", "select")
+// A button that is disabled, beside what it looks like otherwise.
+internal val offButton : view Map<string, string> = {"color": "#8f8f8f", "border": "1px solid #c5c5c5"}
 // Boxes laid out as one thing on a line.
 private val atomic = setOf("inline-block", "inline-flex", "inline-grid", "inline-table", "inline-flow-root")
 private val positions = setOf("relative", "absolute", "fixed", "sticky")

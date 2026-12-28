@@ -57,6 +57,8 @@ class CssElement : CssSubject {
   val index : int
   val siblings : int
   val attributes : view Map<string, string>
+  // Says how a field it is of is now (:checked, :focus), where a view shows it.
+  internal var state : ((string) -> bool)? = null
   // The pointer is over it (:hover); the page's address names it (:target).
   var hovered = false
   var target = false
@@ -85,7 +87,12 @@ class CssElement : CssSubject {
   override fun getPrevious() : CssSubject? => previous
   override view fun getIndex() : int => index
   override view fun getSiblings() : int => siblings
-  override view fun isNow(name : string) : bool => name == "hover" ? hovered : name == "target" and target
+  override view fun isNow(name : string) : bool {
+    if (name == "hover") { return hovered }
+    if (name == "target") { return target }
+    val ask = state
+    return ask != null and ask(name)
+  }
   override view fun attribute(name : string) : string? {
     val own = attributes[name]
     if (own != null) { return own }
@@ -181,7 +188,7 @@ private class CssPart(val joined : char) {
 
 class CssSelector {
   internal val parts : view List<CssPart>
-  // "before" or "after", for one that styles what is put there.
+  // "before" or "after", for one that styles what is put there, or "placeholder", for the hint in an empty field.
   val pseudo : string?
   // How much it says: a million for an id, a thousand for a class, an attribute or a :condition,
   // one for a tag. The rule of the heaviest wins.
@@ -194,6 +201,9 @@ class CssSelector {
   // Whether it asks where an element stands among its siblings: :first-child and its kind, + and ~.
   internal view fun heedsPlace() : bool => parts.any { p -> p.places.isNotEmpty() or p.joined == '+' or p.joined == '~' or p.not.any { it.heedsPlace() } or
                                                             p.any.any { list -> list.any { it.heedsPlace() } } }
+  // Whether it asks for a :state of a field.
+  internal view fun asksState() : bool =>
+    parts.any { p -> p.states.isNotEmpty() or p.not.any { it.asksState() } or p.any.any { list -> list.any { it.asksState() } } }
   // Whether it asks for the :target at all, and whether in a way that reaches past the target and what is in it: of
   // what comes after it, or in a :not() or an :is().
   internal view fun asksTarget() : bool => parts.any { it.target } or asksTargetInside()
@@ -269,6 +279,8 @@ class StyleSheet {
   // Whether a rule asks where an element stands among its siblings, so that one put in or taken out
   // changes how those beside it look.
   val heedsPlace : bool
+  // Whether a rule asks how a field is: ticked, disabled, with the keyboard.
+  internal val heedsState : bool
   // What asks for the :target; whether any of it reaches further than the target and what is in it.
   private val aimed : view List<CssPart>
   internal val aimsWide : bool
@@ -302,6 +314,7 @@ class StyleSheet {
     hasPseudo = pseudo
     counts = rules.any { rule -> rule.style.keys.any { it.startsWith("counter-") } }
     heedsPlace = rules.any { rule -> rule.selectors.any { it.heedsPlace() } }
+    heedsState = rules.any { rule -> rule.selectors.any { it.asksState() } }
     aimed = rules.flatMap { rule -> rule.selectors.flatMap { it.parts.filter { p -> p.target } } }.toList()
     taken = rules.flatMap { rule -> rule.style.entries.filter { it.value.contains("inherit") and !Css.isInherited(it.key) }.map { it.key } }.toSet()
     aimsWide = rules.any { rule -> rule.selectors.any { it.asksTargetWide() } }
@@ -354,7 +367,7 @@ class StyleSheet {
     var any = false
     for (on in [false, true]) {
       e.hovered = on
-      any = any or [null, "before", "after"].any { rulesOf(e, it).isNotEmpty() }
+      any = any or [null, "before", "after", "placeholder"].any { rulesOf(e, it).isNotEmpty() }
     }
     e.hovered = was
     return any
@@ -511,7 +524,10 @@ object Css {
   // A list of selectors, as querySelector takes it. IllegalArgumentException says what in it is
   // none; a sheet's rule with such a one is passed over.
   fun selectors(text : string) : List<CssSelector> => split(text, ',').map { CssSelectorReader(it.trim(), true).read()!! }
-  // The :states of an element that only a page's live document knows, and that a style sheet's rules are left out for.
+  // The :states that a style sheet's rules may ask for: those of a page's fields.
+  internal val fieldStates = setOf("checked", "disabled", "enabled", "focus", "focus-visible", "indeterminate", "required", "optional", "read-only", "read-write",
+                                   "placeholder-shown")
+  // All there are; a style sheet's rules are left out for the others, which only a page's live document knows.
   internal val states = setOf("empty", "checked", "disabled", "enabled", "scope", "focus", "focus-within", "focus-visible", "active", "indeterminate",
                               "required", "optional", "read-only", "read-write", "default", "placeholder-shown", "defined", "visited")
 
@@ -848,7 +864,7 @@ private class CssSelectorReader(val s : string, val strict : bool, val depth : i
           val double = i + 1 < s.size and s[i + 1] == ':'
           i += double ? 2 : 1
           val what = name().lower()
-          if (what == "before" or what == "after") {
+          if (what == "before" or what == "after" or (double and what == "placeholder")) {
             pseudo = what
           } else if (double ? !bad("::$what is not known here") : !colon(part, what)) { return null }
         } else if (!condition(part)) { return null }
@@ -933,7 +949,7 @@ private class CssSelectorReader(val s : string, val strict : bool, val depth : i
       else if (what == "first-of-type") { part.places.add(CssPlace(0, 1, false, true)) }
       else if (strict and what == "last-of-type") { part.places.add(CssPlace(0, 1, true, true)) }
       else if (strict and what == "only-of-type") { part.places.addAll([CssPlace(0, 1, false, true), CssPlace(0, 1, true, true)]) }
-      else if (strict and what in Css.states) { part.states.add(what) }
+      else if (what in (strict ? Css.states : Css.fieldStates)) { part.states.add(what) }
       else if (what == "link" or what == "any-link") { part.attributes.add(CssAttribute("href", null, "", false)) }
       else { return bad(":$what is not known here") }
       return true
