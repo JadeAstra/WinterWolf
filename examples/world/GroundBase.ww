@@ -63,6 +63,7 @@ class Surface {
   var height = 0            // over the radius, 1/256 m
   var biome = -1            // the one weighing most (in the tables')
   var climate = Climate()
+  var bare = 0              // its height without its pools, its landforms and its streams (where they are asked for)
   var water = noWater       // a river's or lake's top over the radius, where it is over the ground
   var waters = dryLand      // and what water
   var plain = noWater       // the water of the river whose floodplain it is on, or the lake it is by
@@ -330,6 +331,9 @@ abstract class GroundBase(val tables : Tables, val recipe : Recipe) {
   val hotSpots : List<Volcano> = []
   // What was worked out of late, once it is all made (`keeping`: making it, several cores ask at once).
   var keeping = false
+  // Lists a question writes and is done with, used again by the next.
+  private val platesNear = List(256) { 0 }
+  private val biomesFar = List(64) { 0 }
   val middles = List<Middles?>(256) { null }
   val hotNear = List<HotNear?>(64) { null }
   // Its coarse map (null: no water to run, or too small), its land rising inland in broad swells where it has one.
@@ -473,7 +477,11 @@ abstract class GroundBase(val tables : Tables, val recipe : Recipe) {
 
   // A place's heat where it is: its climate's (at the sea's level) less as it is higher, all of it by its snow line.
   // And the same on down past a climate's least: what a high place's year swings about.
-  fun heatAt(c : Climate, height : int) : int { return snowLine <= 0 ? c.heat : clamp(c.heat - Math.max(0, height) * one / snowLine, 0, one) }
+  fun heatUp(heat : int, height : int) : int { return snowLine <= 0 ? heat : clamp(heat - Math.max(0, height) * one / snowLine, 0, one) }
+  fun heatAt(c : Climate, height : int) : int {
+    val heat = c.heat
+    return snowLine <= 0 ? heat : clamp(heat - Math.max(0, height) * one / snowLine, 0, one)
+  }
   fun coldAt(c : Climate, height : int) : int { return snowLine <= 0 ? c.heat : Math.max(c.heat - Math.max(0, height) * one / snowLine, -one) }
 
   // The climate at a place on the sphere. Heat by latitude (the spin axis z: 1 to the tropics, 0 by 80 degrees north
@@ -529,7 +537,7 @@ abstract class GroundBase(val tables : Tables, val recipe : Recipe) {
     val uz = shareOfWay(q.z) + warpZ.fineAt(q) * (way / 2) / fineNoiseScale
     // How near each plate is (the way's dot with its point, and its size): the nearest three.
     val n = plates.size
-    val near = List(n) { 0 }
+    val near = keeping ? platesNear : List(n) { 0 }   // (each written before it is read)
     var top0 = 0
     var top1 = 0
     var best0 = int.minValue
@@ -642,7 +650,7 @@ abstract class GroundBase(val tables : Tables, val recipe : Recipe) {
   // never a place no biome reaches).
   fun relief(q : Point, c : ClimateRead, hills : bool) : Relief {
     val count = Math.min(biomes.size, 64)
-    val far = List(count) { 0 }
+    val far = keeping ? biomesFar : List(count) { 0 }   // (the same)
     val heat = c.heat
     val wet = c.wet
     val land = c.land
@@ -717,13 +725,13 @@ abstract class GroundBase(val tables : Tables, val recipe : Recipe) {
   private val choices = List(4) { k -> biomes.filter { !((k & 1) != 0 and it.height < 0 and it.hot < 0 and it.wet < 0) and !((k & 2) == 0 and it.ridged) } }
   // The biome whose climate is nearest. (dry: not a sea's floor's, whatever raised it; peaks: its ground is ridged,
   // so may be mountains.)
-  fun nearestBiome(c : Climate, dry : bool = false, peaks : bool = true) : int {
-    val heat = c.heat
-    val wet = c.wet
-    val land = c.land
+  fun nearestBiome(c : Climate, dry : bool = false, peaks : bool = true) : int { return biomeOf(c.heat, c.wet, c.land, dry, peaks) }
+  fun biomeOf(heat : int, wet : int, land : int, dry : bool, peaks : bool) : int {
     var nearest = int.maxValue
     var best = -1
-    for (b in choices[(dry ? 1 : 0) + (peaks ? 2 : 0)]) {
+    val among = choices[(dry ? 1 : 0) + (peaks ? 2 : 0)]
+    for (k in 0..<among.size) {
+      val b = among[k]
       val dh = b.hot < 0 ? 0 : heat - b.hot
       val dw = b.wet < 0 ? 0 : wet - b.wet
       val dl = b.land < 0 ? 0 : land - b.land

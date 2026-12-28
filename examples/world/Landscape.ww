@@ -129,10 +129,10 @@ private class Net(val index : int, val R : int, val kinds : List<Landform>) {
   fun idOf(c : FaceCell) : int { return (c.face * n + c.v) * n + c.u }
   fun cellOf(id : int) : FaceCell { return FaceCell(id / (n * n), id % n, id / n % n) }
   // The cell a place is in.
-  fun cellAt(q : Point) : FaceCell {
-    val f = facePlace(q)
-    return FaceCell(f.face, clamp(floorDiv((f.a + f.m) * n, 2 * f.m), 0, n - 1), clamp(floorDiv((f.b + f.m) * n, 2 * f.m), 0, n - 1))
-  }
+  fun idAt(q : Point) : int { return cellIndex(q, n) }
+  fun cellAt(q : Point) : FaceCell { return cellOf(idAt(q)) }
+  // Where it is kept, of those asked for last.
+  fun slotOf(id : int) : int { return (id / n % n & 3) * 4 + (id % n & 3) }
   // The cell so many off, straight on across a cube's edge.
   fun off(c : FaceCell, du : int, dv : int) : int {
     val u = c.u + du
@@ -918,9 +918,8 @@ class Landscape(val g : GroundBase, streams : int) {
   // What is about a place, on one of the nets.
   private fun aboutAt(k : int, q : Point) : About {
     val net = nets4[k]
-    val c = net.cellAt(q)
-    val id = net.idOf(c)
-    val slot = (c.v & 3) * 4 + (c.u & 3)
+    val id = net.idAt(q)
+    val slot = net.slotOf(id)
     val held = net.heldAbouts[slot]
     if (held != null and held.id == id) { return held }
     val made = about(k, id)
@@ -929,9 +928,8 @@ class Landscape(val g : GroundBase, streams : int) {
   }
   private fun cellAt(k : int, q : Point) : Cell {
     val net = nets4[k]
-    val c = net.cellAt(q)
-    val id = net.idOf(c)
-    val slot = (c.v & 3) * 4 + (c.u & 3)
+    val id = net.idAt(q)
+    val slot = net.slotOf(id)
     val held = net.heldCells[slot]
     if (held != null and held.id == id) { return held }
     val made = cell(k, id)   // (which may ask for others, coarser)
@@ -963,11 +961,13 @@ class Landscape(val g : GroundBase, streams : int) {
     return wetter
   }
 
+  private val shoresKept = Shores()
   private fun formsAt(k : int, q : Point, across : int, s : Surface) : int {
     val near = aboutAt(k, q)
     if (near.forms.isEmpty()) { return 0 }
     val under = s.height < seaOr or (s.water != noWater and s.water > s.height)
-    val p = near.f.flat(q)
+    val x = near.f.eastOf(q)
+    val y = near.f.northOf(q)
     // (Where patterns meet, only the one it is further into, less how far it is into the next: two over each other would
     // be a third, cross-hatched.)
     var most = 0
@@ -977,10 +977,10 @@ class Landscape(val g : GroundBase, streams : int) {
     for (i in 0..<near.forms.size) {
       val it = near.forms[i]
       val form = it.form
-      if (Math.abs(p.x - it.x) >= form.r or Math.abs(p.y - it.y) >= form.r) { continue }
+      if (Math.abs(x - it.x) >= form.r or Math.abs(y - it.y) >= form.r) { continue }
       any = true
       if (!isPattern(form.shape)) { continue }
-      val o = one - length(p.x - it.x, p.y - it.y) * one / form.r
+      val o = one - length(x - it.x, y - it.y) * one / form.r
       if (o > most) {
         next = most
         most = o
@@ -990,14 +990,14 @@ class Landscape(val g : GroundBase, streams : int) {
       }
     }
     if (!any) { return 0 }
-    val shores = Shores()
+    val shores = g.keeping ? shoresKept.cleared() : Shores()
     val bare = s.height
     val look = s.look
     val lookShare = s.lookShare
     for (i in 0..<near.forms.size) {
       val it = near.forms[i]
       val form = it.form
-      if (Math.abs(p.x - it.x) >= form.r or Math.abs(p.y - it.y) >= form.r or (under and !form.under)) { continue }
+      if (Math.abs(x - it.x) >= form.r or Math.abs(y - it.y) >= form.r or (under and !form.under)) { continue }
       val pattern = isPattern(form.shape)
       if (!pattern or i == first) { shapeAt(form, q, across, pattern ? next : 0, s, shores) }
     }
@@ -1018,20 +1018,21 @@ class Landscape(val g : GroundBase, streams : int) {
     var wetter = 0
     val cell = cellAt(k, q)
     if (cell.runs.isEmpty() and cell.pools.isEmpty()) { return 0 }
-    val here = cell.f.flat(q)
-    val x = here.x
-    val y = here.y
+    val x = cell.f.eastOf(q)
+    val y = cell.f.northOf(q)
     var inPond = false
-    for (pool in cell.pools) {
+    for (i in 0..<cell.pools.size) {
+      val pool = cell.pools[i]
       val p = pool.pond
       if (Math.abs(x - pool.x) >= 2 * p.r or Math.abs(y - pool.y) >= 2 * p.r) { continue }
-      val by = pool.f.flat(q)
+      val bx = pool.f.eastOf(q)
+      val by = pool.f.northOf(q)
       // (Longer than it is wide, lying its own way.)
       val turn = p.seed & 0xffff
       val co = sine(turn + 16384)
       val si = sine(turn)
-      val px = (by.x * co + by.y * si) / one
-      val py = (by.y * co - by.x * si) / one * (one + ((p.seed >> 16) & 0xff) * one / 300) / one
+      val px = (bx * co + by * si) / one
+      val py = (by * co - bx * si) / one * (one + ((p.seed >> 16) & 0xff) * one / 300) / one
       val d0 = length(px, py)
       if (d0 >= 2 * p.r) { continue }
       // (Its shore in and out, in bays a half and a seventh of it across; each turned from the last, so none of it

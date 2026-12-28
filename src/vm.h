@@ -1906,6 +1906,10 @@ private:
     bool remakeCounted(FunctionProto& f, const FunctionProto::NativeRegion& region, const Value* base, const Value* top);
     // A region's code run on the frame at `base` from way in `at` (WW_SSA=compare: by both tiers, compared).
     int64_t runRegions(const FunctionProto& f, const FunctionProto::NativeRegion& region, const std::vector<FunctionProto::NativeRegion>& regions, uint32_t at, Value* base, int64_t contextSlot);
+    // Native code left as a collection is due, not for a guess gone wrong (0.10.00044): the leaving counted as no miss, which past 256 drops a
+    // region for good. (One that leaves as another core than the first runs it is counted: it would leave at each of its rounds there, and text
+    // made on four cores took 15% longer.)
+    bool notAMiss_ = false;
     // Calls from native code to native code (emitter plan part 6): the frames callees left in, kept by
     // the ncall step (native::NativeLeft, kNativeCallLevels + 1 of them, three words each), and how
     // many; pushLeftFrames pushes them, the outermost first, and the VM goes on in the innermost.

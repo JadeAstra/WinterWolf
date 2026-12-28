@@ -8762,7 +8762,10 @@ void* VM::boxForRegion(void* vm, const void* cls) {
     // leave at its next safe point where a collection is due, as objectForRegion makes an object.)
     const bool leaving = (reinterpret_cast<uintptr_t>(cls) & 1) != 0;
     if (self.bytesAllocated_ > self.nextGC_) {
-        if (!leaving) return nullptr;
+        if (!leaving) {
+            self.notAMiss_ = true;
+            return nullptr;
+        }
         self.attention_ = true;
     }
     return self.newValue(const_cast<ObjClass*>(reinterpret_cast<const ObjClass*>(reinterpret_cast<uintptr_t>(cls) & ~uintptr_t{1})));
@@ -9033,11 +9036,19 @@ int VM::iterNextForRegion(void* vm, const void* slot, void* out, int64_t ref) no
     }
 }
 
+// Whether native code makes lists on the first core alone (WW_CORE_LISTS_VM=1), as before 0.10.00044: a list made on another core left its
+// region for the VM, a miss each time, and the 256th dropped the region for every core (JadeGate's Ground.tectonics, `List(n) { 0 }`, now and
+// then the VM's for good after the map was made on several).
+static bool listsOnFirstCore() {
+    static const bool vm = std::getenv("WW_CORE_LISTS_VM") != nullptr;
+    return vm;
+}
+
 // BUILD_LIST 0 and the TAG_COLLECTION after it in native code (0.9.50277, mklistt): an empty list typed as TAG_COLLECTION types
-// it, the type the place's cache kept (nothing collected, as iterInitForRegion). Another core's: false, the VM's.
+// it, the type the place's cache kept (nothing collected, as iterInitForRegion). On any core, as the VM's (0.10.00044).
 bool VM::listForRegion(void* vm, void* slot, const void* type) noexcept {
     VM& self = *static_cast<VM*>(vm);
-    if (self.coreId_ != 0) return false;
+    if (self.coreId_ != 0 && listsOnFirstCore()) return false;
     ObjTypeInfo* const t = static_cast<ObjTypeInfo*>(const_cast<void*>(type));
     if (self.bytesAllocated_ > self.nextGC_) self.attention_ = true;
     ObjList* const list = self.alloc<ObjList>();
@@ -9052,7 +9063,7 @@ bool VM::listForRegion(void* vm, void* slot, const void* type) noexcept {
 // may be the first item's). Made whether a collection is due or not (attention set: the VM collects where the region leaves).
 bool VM::listOfForRegion(void* vm, void* slot, const void* type, const void* items, int64_t count) noexcept {
     VM& self = *static_cast<VM*>(vm);
-    if (self.coreId_ != 0 || count < 0 || count > 16) return false;
+    if ((self.coreId_ != 0 && listsOnFirstCore()) || count < 0 || count > 16) return false;
     Value given[16];
     std::memcpy(static_cast<void*>(given), items, static_cast<size_t>(count) * sizeof(Value));
     try {
@@ -9214,6 +9225,15 @@ bool VM::writeFieldForRegion(void* vm, const void* made, const void* field, cons
         uint8_t* const bytes = m.isObjType(ObjType::Value) ? asValue(m)->data() : m.isRef() ? self.refAt(m, true) : nullptr;
         if (bytes == nullptr) return false;
         const ValueField& f = *static_cast<const ValueField*>(field);
+        // (WW_WRITE_FIELD_REFUSED=n, for tests: each nth refused, whose way out no program meets otherwise.)
+        static const int refused = std::getenv("WW_WRITE_FIELD_REFUSED") == nullptr ? 0 : std::atoi(std::getenv("WW_WRITE_FIELD_REFUSED"));
+        if (refused != 0) [[unlikely]] {
+            static std::atomic<int> asked{0};
+            if (++asked % refused == 0) return false;
+        }
+        // (A value kept in place or a small one, for a part that may be null, is put in a box by writeValueField: nothing is collected as one is
+        // made, and the VM collects where it next may, as boxForRegion.)
+        if (self.bytesAllocated_ > self.nextGC_) self.attention_ = true;
         self.writeValueField(bytes + f.offset, f, static_cast<const ObjClass*>(cls), v);
     } catch (...) {
         return false;
@@ -9729,7 +9749,10 @@ bool VM::addForRegion(void* vm, void* list, const void* value) {
 // steps keep no list's block address).
 bool VM::roomForRegion(void* vm, const void* list) {
     VM& self = *static_cast<VM*>(vm);
-    if (self.bytesAllocated_ > self.nextGC_) return false;
+    if (self.bytesAllocated_ > self.nextGC_) {
+        self.notAMiss_ = true;
+        return false;
+    }
     ObjList* const l = const_cast<ObjList*>(static_cast<const ObjList*>(list));
     if (!l->packed()) return false;
     const size_t want = l->pack->count * 2 > 8 ? l->pack->count * 2 : 8;
@@ -9788,7 +9811,11 @@ int VM::setForRegion(void* vm, const void* table, const void* key, const void* v
     VM& self = *static_cast<VM*>(vm);
     Obj* const o = const_cast<Obj*>(static_cast<const Obj*>(table));
     const Value& k = *static_cast<const Value*>(key);
-    if (!plainKeyForRegion(k) || o->core != self.coreId_ || o->frozen != 0 || self.bytesAllocated_ > self.nextGC_) return -1;
+    if (!plainKeyForRegion(k) || o->core != self.coreId_ || o->frozen != 0) return -1;
+    if (self.bytesAllocated_ > self.nextGC_) {
+        self.notAMiss_ = true;
+        return -1;
+    }
     ValueMap* m = nullptr;
     const bool isMap = o->type == ObjType::Map;
     if (isMap) {
@@ -10698,7 +10725,9 @@ WW_TAIL_FN int VM::nativeEnter(WW_TAIL_PARAMS) {
         // (ww --profile's samples see native code running; a VM run inside it, from C++ it called, says so itself.)
         const uint8_t whereWas = where_.load(std::memory_order_relaxed);
         where_.store(static_cast<uint8_t>(Where::Native), std::memory_order_relaxed);
-        const int64_t out = runRegions(*frame->closure->proto, *region, *regions, at, base, contextSlot);
+        int64_t out = runRegions(*frame->closure->proto, *region, *regions, at, base, contextSlot);
+        // (Left as a collection is due, no guess gone wrong: notAMiss_. Its bit for a miss taken off.)
+        if (std::exchange(notAMiss_, false)) out &= ~(int64_t{1} << 48);
         where_.store(whereWas, std::memory_order_relaxed);
         if (const FunctionProto& f = *frame->closure->proto; f.nativeCallDropped != 0 && at == f.nativeCallHead) [[unlikely]]
             judgeDropped(const_cast<FunctionProto&>(f), ((static_cast<uint64_t>(out) >> native::kOutReturns) & 1) != 0);

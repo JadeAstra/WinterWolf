@@ -250,17 +250,18 @@ private fun fitShare(v : int, least : int, most : int) : float {
 // (In at `least`, all there an edge further on; and the same out by `most`.)
 private fun within(x : int, least : int, most : int, edge : int) : int { return clamp(Math.min(x - least, most - x) * one / Math.max(1, edge), 0, one) }
 
+// How near to 0 a side from `a` on, `size` long, comes, and how far from it.
+private fun nearestOf(a : float, size : float) : float { return a > 0.0 ? a : (a + size < 0.0 ? a + size : 0.0) }
+private fun farthestOf(a : float, size : float) : float { return Math.max(Math.abs(a), Math.abs(a + size)) }
 // Whether a cell's box can reach the shell about the sphere of radius R (`shell` either side, give or take a cell: a quick
 // test before the exact one).
 private fun nearShell(x : float, y : float, z : float, size : float, R : float, shell : float) : bool {
-  fun nearest(a : float) : float { return a > 0.0 ? a : (a + size < 0.0 ? a + size : 0.0) }
-  fun farthest(a : float) : float { return Math.max(Math.abs(a), Math.abs(a + size)) }
-  val nx = nearest(x)
-  val ny = nearest(y)
-  val nz = nearest(z)
-  val fx = farthest(x)
-  val fy = farthest(y)
-  val fz = farthest(z)
+  val nx = nearestOf(x, size)
+  val ny = nearestOf(y, size)
+  val nz = nearestOf(z, size)
+  val fx = farthestOf(x, size)
+  val fy = farthestOf(y, size)
+  val fz = farthestOf(z, size)
   return Math.sqrt(nx * nx + ny * ny + nz * nz) <= R + shell + size and Math.sqrt(fx * fx + fy * fy + fz * fz) >= R - shell - size
 }
 
@@ -289,6 +290,7 @@ class Things(val g : Ground) {
   private val solids = kinds.map { its -> its.any { it.solid } }
   private val unders = kinds.map { its -> its.any { it.under } }
 
+  fun kindsOf(tier : int) : List<Kind> { return kinds[tier] }
   fun has(tier : int) : bool { return tier >= 0 and tier < thingTiers and !kinds[tier].isEmpty() }
 
   // ── A place's year, its snow and its trees' line ──────────────────
@@ -496,7 +498,8 @@ class Things(val g : Ground) {
         }
         // (One place for a thing in each 0.6 of a cell's square: the shell they are in is that much of a cell thick.)
         val places = 0.6 / (S * S) / Math.max(total, 1.0)
-        for ((i, q) in of.withIndex()) {
+        for (i in 0..<of.size) {
+          val q = of[i]
           val a = places * chance[i] * q.shades
           if (q.stone) {
             rock += a
@@ -556,30 +559,8 @@ class Things(val g : Ground) {
     val heat = g.heatAt(s.climate, level)
     val at = Asked(this, c, s, made, wet, deep, heat, wet ? waterRules(c, depth, salt, s, heat) : noRules)
     // Each kind's chance here; the cell holds one of them, or none.
-    val weights : List<int> = []
-    val which : List<Kind> = []
-    var total = 0
-    for (q in kinds[tier]) {
-      if (which.size >= 128) { break }
-      val w = at.chance(q, tier)
-      if (w > 0) {
-        weights.add(w)
-        which.add(q)
-        total += w
-      }
-    }
-    if (which.isEmpty()) { return null }
     val own = mix(h ^ thingSalt)
-    val pick = (own & 0xffff) * Math.max(total, one) / 65536
-    var sum = 0
-    var chosen : Kind? = null
-    for ((k, w) in weights.withIndex()) {
-      sum += w
-      if (pick < sum) {
-        chosen = which[k]
-        break
-      }
-    }
+    val chosen = at.pick(tier, own & 0xffff)
     if (chosen == null) { return null }
     val q = chosen
     // Its size (more small than big), its spread and its solid part. (A tree near the tree line is small, bent low by wind
@@ -699,7 +680,7 @@ private class Asked(val of : Things, val c : Point, val s : Surface, val made : 
   var slope = 0
   var steep = 0    // the slope whichever way it falls
   var cliff = 0    // the highest ground within 10 m over it (a cliff above: scree at its foot)
-  private var measured = false
+  private var measured = 0        // 0: neither; 1: how steep it is; 2: how high the ground about it too
   private var snowy = -1
   private var its : Year? = null
   private val known = List(thingRules.size) { -1 }
@@ -713,10 +694,48 @@ private class Asked(val of : Things, val c : Point, val s : Surface, val made : 
     return y
   }
 
-  // How steep it is: six more heights.
-  fun measure() {
-    if (measured) { return }
-    measured = true
+  // Which kind the cell holds, if any: `drawn` (0 to 65,535) falls to one of them by their chances there, or past them all.
+  //
+  // How steep it is takes two more heights and what stands over it four, each as much work as the place itself; so nothing is
+  // measured before it is known that it decides. Until then a chance is the most it can be, and `unsure` says so.
+  fun pick(tier : int, drawn : int) : Kind? {
+    val weights : List<int> = []
+    val which : List<Kind> = []
+    while (true) {
+      weights.clear()
+      which.clear()
+      var total = 0
+      var sure = 0          // the chances of those before the first that is not sure
+      var allSure = true
+      for (q in of.kindsOf(tier)) {
+        if (which.size >= 128) { break }
+        val w = chance(q, tier)
+        if (w <= 0) { continue }
+        if (unsure) { allSure = false }
+        weights.add(w)
+        which.add(q)
+        total += w
+        if (allSure) { sure += w }
+      }
+      if (which.isEmpty()) { return null }
+      // (Where they come to no more than one, it is `drawn` that is looked for, whatever they come to.)
+      if (!allSure and (total > one or (drawn < total and drawn >= sure))) {
+        measure()
+        continue
+      }
+      val at = drawn * Math.max(total, one) / 65536
+      var sum = 0
+      for (k in 0..<weights.size) {
+        sum += weights[k]
+        if (at < sum) { return which[k] }
+      }
+      return null
+    }
+  }
+
+  // How steep it is, and the second time how high the ground about it.
+  private fun measure() {
+    measured += 1
     val el = distance(c.x, c.y, 0)
     fun east(d : int) : Point { return el > 0 ? Point(-c.y * d / el, c.x * d / el, 0) : Point(d, 0, 0) }
     fun north(d : int) : Point {
@@ -726,20 +745,24 @@ private class Asked(val of : Things, val c : Point, val s : Surface, val made : 
     }
     // (On a landform or by a stream, the ground about it with those on it too: measured against the ground without
     // them, a hill's flat top would be a cliff, and nothing grow on it.)
-    val shaped = g.surfaceOn(g.onSphere(c), pools = false).height != top
+    val shaped = g.pitting > 0 ? g.surfaceOn(g.onSphere(c), pools = false).height != top : s.bare != top
     fun at(o : Point, k : int) : int { return g.surfaceOn(g.onSphere(Point(c.x + o.x * k, c.y + o.y * k, c.z + o.z * k)), pools = shaped).height - top }
-    val near = metre * 3 / 2
-    val e = at(east(near), 1)
-    val n = at(north(near), 1)
-    slope = Math.max(Math.abs(e), Math.abs(n)) * one / near
-    steep = root(e * e + n * n) * one / near
+    if (measured == 1) {
+      val near = metre * 3 / 2
+      val e = at(east(near), 1)
+      val n = at(north(near), 1)
+      slope = Math.max(Math.abs(e), Math.abs(n)) * one / near
+      steep = root(e * e + n * n) * one / near
+      return
+    }
     val e2 = east(10 * metre)
     val n2 = north(10 * metre)
     cliff = Math.max(Math.max(at(e2, 1), at(e2, -1)), Math.max(at(n2, 1), at(n2, -1)))
   }
 
   private fun shows(look : int) : int { return s.look == look ? s.lookShare * one / 255 : 0 }
-  fun rule(k : int) : int {
+  // (Under 0: not known before more is measured.)
+  private fun rule(k : int) : int {
     if (known[k] < 0) { known[k] = ruled(k) }
     return known[k]
   }
@@ -747,22 +770,15 @@ private class Asked(val of : Things, val c : Point, val s : Surface, val made : 
     if (k >= ruleReef) { return wet ? water[k] : 0 }
     return when (k) {
       ruleScree -> {   // (what fell off the slope over it)
-        measure()
-        steep <= loose ? clamp((cliff - 6 * metre) * one / (2 * metre), 0, one) : 0
+        if (measured == 0) { -1 } else if (steep > loose) { 0 } else { measured == 1 ? -1 : clamp((cliff - 6 * metre) * one / (2 * metre), 0, one) }
       }
-      ruleRocky -> {
-        measure()
-        slope >= one * 4 / 10 and slope <= one * 13 / 10 ? one : 0
-      }
+      ruleRocky -> measured == 0 ? -1 : (slope >= one * 4 / 10 and slope <= one * 13 / 10 ? one : 0)
       ruleCold -> heat < one * 18 / 100 and s.look != lookIce and !wet ? one : 0
       ruleGravel -> shows(lookSand)
       ruleBasalt -> shows(lookBasalt)
       ruleEjecta -> shows(lookEjecta)
       rulePavement -> heat > one / 2 and s.climate.wet < one / 5 and Math.abs(made.dunes) < metre and s.look == lookNone ? one : 0
-      ruleShore -> {
-        if (dry <= 4 * metre) { measure() }
-        dry <= 4 * metre and slope >= one / 5 ? one : 0
-      }
+      ruleShore -> dry > 4 * metre ? 0 : (measured == 0 ? -1 : (slope >= one / 5 ? one : 0))
       ruleGreen -> shows(lookGreen)
       // (A hot dry place's green: dry before its pool wet it, by up to half.)
       ruleOasis -> s.climate.heat > one / 2 and s.climate.wet - s.lookShare * (one / 2) / 255 < one * 3 / 10 ? shows(lookGreen) : 0
@@ -770,20 +786,29 @@ private class Asked(val of : Things, val c : Point, val s : Surface, val made : 
       else -> {
         // (Sand by the sea, up to 2 m over it; its tide line, where the waves leave what they carry.)
         val by = !wet and of.water and dry <= 2 * metre and heat > one * 15 / 100
-        if (by) { measure() }
-        by and slope < one / 4 and (k == ruleBeach or (dry > metre / 4 and dry < metre * 8 / 10)) ? one : 0
+        if (!by or !(k == ruleBeach or (dry > metre / 4 and dry < metre * 8 / 10))) { 0 } else if (measured == 0) { -1 } else { slope < one / 4 ? one : 0 }
       }
     }
   }
 
-  // How likely a kind is there.
-  fun chance(q : Kind, tier : int) : int {
+  // How likely a kind is there; the most it can be where that is still `unsure`.
+  private var unsure = false
+  private fun chance(q : Kind, tier : int) : int {
+    unsure = false
     if (deep ? !q.under : (wet and !q.under and q.rules[ruleShallows] == 0)) { return 0 }
     val here = s.biome < 0 ? -1 : q.inBiome[s.biome]
     if (here == 0) { return 0 }
     var m = here > 0 and !deep ? here : 0
+    var most = 0
     for (k in 0..<q.rules.size) {
-      if (q.rules[k] > 0) { m = Math.max(m, q.rules[k] * rule(k) / one) }
+      if (q.rules[k] > 0) {
+        val r = rule(k)
+        if (r >= 0) { m = Math.max(m, q.rules[k] * r / one) } else { most = Math.max(most, q.rules[k]) }
+      }
+    }
+    if (most > m) {
+      m = most
+      unsure = true
     }
     if (m <= 0 or (q.plant and (s.look == lookIce or !of.lives))) { return 0 }
     if (q.plant and !deep) {
@@ -793,7 +818,10 @@ private class Asked(val of : Things, val c : Point, val s : Surface, val made : 
     // (Little of the land's own grows on a beach, but for its trees; and stones lie buried in a sand sea, not a beach's
     // shells.)
     val shores = q.rules[ruleBeach] != 0 or q.rules[ruleTide] != 0
-    if (q.plant and !wet and tier < 2 and !shores and dry <= 2 * metre) { m -= m * rule(ruleBeach) / one * 15 / 16 }
+    if (q.plant and !wet and tier < 2 and !shores and dry <= 2 * metre) {
+      val r = rule(ruleBeach)
+      if (r >= 0) { m -= m * r / one * 15 / 16 } else { unsure = true }
+    }
     m = m * fit(heat, q.heatLeast, q.heatMost) / one
     if (!q.plant and !wet and s.sand > 0 and !shores) { m -= m * s.sand / 255 * 98 / 100 }
     if (q.plant and lookBares(s.look)) { m -= m * s.lookShare / 255 * 97 / 100 }   // (in its cracks)
@@ -809,7 +837,10 @@ private class Asked(val of : Things, val c : Point, val s : Surface, val made : 
     if (q.patch > 0 and m > 0) { m = m * clamp((of.patchNoise(q, c) - noiseScale * 15 / 100) * 4 * one / (noiseScale * 30 / 100), 0, 4 * one) / one }
     if (m <= 0) { return 0 }
     // (Nothing grows on a cliff; no loose rock on a slope it would roll down; logs only on gentle ground, lying flat.)
-    measure()
+    if (measured == 0) {
+      unsure = true
+      return m * q.density / one
+    }
     if (!q.plant ? steep > loose : slope > (q.shape != shapeLog ? one : one * 35 / 100)) { return 0 }
     return m * q.density / one
   }

@@ -2169,6 +2169,13 @@ struct Region {
         if (k < 0) return false;
         return !isCall(ins[static_cast<size_t>(k)].op) || wideMade.count(k) != 0;
     }
+    // A part of a value that the VM's code writes (dstv, RegionShared::writeField), read from memory: another value, and (0.10.00044) a bool, a
+    // string, a list or an object. A value with one such was the VM's to make: JadeGate's `MapSample(.., saltLake)`, eight ints and a bool,
+    // left for at each place asked of the map. WW_MIXED_PARTS_VM=1: only another value's, as before.
+    static bool writtenPart(const ValueField& f) {
+        static const bool mixedVm = std::getenv("WW_MIXED_PARTS_VM") != nullptr;
+        return (f.kind == ValueField::Nested && !nestedValuesVm()) || (!mixedVm && (f.kind == ValueField::Bool || f.kind == ValueField::Object));
+    }
     const ObjClass* boxedClass(const ObjClass* cls, int argc, int i, int& place) const {
         place = -1;
         for (int back = i - 1; back >= 0 && back >= i - 64; back--) {
@@ -2192,8 +2199,7 @@ struct Region {
         for (int k = 0; k < argc; k++) {
             const ValueField* field = headerFieldOf(cls, layout, k);
             if (field == nullptr || !(field->kind == ValueField::Int || field->kind == ValueField::Float ||
-                                      byteOrFloat32(*field) || int32Field(*field) ||
-                                      (field->kind == ValueField::Nested && !nestedValuesVm())))  // (0.9.50277: dstv)
+                                      byteOrFloat32(*field) || int32Field(*field) || writtenPart(*field)))  // (0.9.50277: dstv)
                 return nullptr;
         }
         return cls;
@@ -2616,7 +2622,7 @@ struct Region {
     static bool byteOrFloat32(const ValueField& f) { return (f.kind == ValueField::Narrow && f.narrow == Narrow::Byte) || float32Field(f); }
     // The step of `family` ("valp", "idxp", ..) for a field: its bytes, a byte's, an int's, a float's or a float32's.
     static std::string fieldStep(const char* family, const ValueField& f) {
-        return std::string(family) + (f.kind == ValueField::Float ? "f" : float32Field(f) ? "s" : f.kind == ValueField::Narrow ? "b" : "i");
+        return std::string(family) + (f.kind == ValueField::Float ? "f" : float32Field(f) ? "s" : f.kind == ValueField::Narrow || f.kind == ValueField::Bool ? "b" : "i");
     }
     // The field a GetProp (whose cache is `cache`) reads of a value of the type `cls`, where the
     // cache saw that type: a byte, an int, a float or a float32; null for any other.
@@ -4087,6 +4093,17 @@ struct Region {
             c.s.kinds[slot] = K{kMem};
             return slot;
         }
+        // (A whole number read from a list or bytes, 0.10.00044: `at[k] in nears`, the ship cutter's, left for the VM at each. Stored as its list or
+        // bytes say it is, storew. WW_WHOLE_TO_MEMORY_VM=1: the VM's, as before.)
+        static const bool wholeVm = std::getenv("WW_WHOLE_TO_MEMORY_VM") != nullptr;
+        if (!wholeVm && k.bits == kWhole && k.src >= 0 && k.src != slot) {
+            const Reg r = c.read(slot, CI, false);
+            LOp& l = c.op("storew", {r}, {r});
+            l.slot = slot;
+            l.slot2 = k.src;
+            c.s.kinds[slot] = K{kMem};
+            return slot;
+        }
         if (k.bits == kBool && c.s.flag == slot) {
             c.op("storeb").slot = slot;
             c.s.kinds[slot] = K{kMem};
@@ -4402,7 +4419,11 @@ struct Region {
             // A field of another value type (0.9.50277: jade_layout's `Sizes(pref, pref, Size(...))` in Label.sizes, which left there at
             // every call from native code): its value read where it is (a Ref to a place, a box), in memory, and copied in by the VM's
             // code (dstv, RegionShared::writeField), which checks its class.
-            if (field->kind == ValueField::Nested) {
+            if (writtenPart(*field)) {
+                if (isConstant && field->kind == ValueField::Bool && constant(xk).isBool()) {
+                    parts.push_back(Part{field, Reg{}, true, Value::integer(constant(xk).as.b ? 1 : 0)});
+                    continue;
+                }
                 const int at = isConstant ? -1 : memorySlot(c, xk);
                 if (at < 0) island();
                 // (dstv's way out puts back the class; where the result's slot is another, one of the arguments, the VM's.)
@@ -4472,7 +4493,7 @@ struct Region {
             return;
         }
         for (const Part& p : parts) {
-            if (p.field->kind == ValueField::Nested) {
+            if (p.slot >= 0) {
                 LOp& l = c.op("dstv");
                 l.slot = a;
                 l.slot2 = p.slot;
@@ -4531,6 +4552,27 @@ struct Region {
         int64_t ki = 0;
         uint64_t at = 0;
     };
+    // One number of a value kept inside an object, by the path its place's cache keeps (R_GET_PATH, `e.insets.left`; VM::resolvePath's
+    // word): what the step reading it checks and reads, as insideField's. `at` 0 where the region knows no such object.
+    InsideField insidePath(const State& s, int obj, uint64_t word) const {
+        InsideField r;
+        const Value* const known = knownValue(s, obj);
+        if (wideValuesVm() || known == nullptr || !known->isObjType(ObjType::Instance)) return r;
+        const auto found = seen->instances.find(known->as.obj);
+        if (found == seen->instances.end()) return r;
+        const NativeSeen::Instance& inst = found->second;
+        const uint64_t slotAt = ((word >> 3) & 0x1FFF) * 8;
+        if (static_cast<uint32_t>(word >> 32) != inst.shape || slotAt < sizeof(ObjInstance) || slotAt + sizeof(Value) > inst.bytes.size()) return r;
+        Value field;
+        std::memcpy(static_cast<void*>(&field), inst.bytes.data() + slotAt, sizeof(Value));
+        if (!field.isRef() || field.as.obj != known->as.obj || field.refDepth != 0) return r;
+        uint64_t laid = 0;
+        std::memcpy(&laid, inst.bytes.data() + native::layout::kInstConstructing, 8);
+        const uint64_t captures = (laid >> 16) & 0xFFFF, typed = (laid >> 32) & 1;
+        r.ki = static_cast<int64_t>((laid & ~uint64_t{0xFFFF}) | slotAt);
+        r.at = static_cast<uint64_t>(inst.shape) << 32 | (inst.bytes.size() + (captures + typed) * sizeof(Value) + ((word >> 16) & 0xFFFF));
+        return r;
+    }
     InsideField insideField(const State& s, int obj, int cache) const {
         InsideField r;
         const uint64_t cached = cacheSeen(cache);
@@ -6313,7 +6355,10 @@ struct Region {
                 // and changed round for the call): which slot each copies, changed round.
                 // (Or an int or a float in its register: moved to the other slot's.)
                 auto copyOnly = [](const K& k) { return k.bits != 0 && (k.bits & ~kCopies) == 0 && k.src >= 0; };
-                auto number = [](const K& k) { return k.bits == kInt || k.bits == kFloat; };
+                // (0.10.00044: or read as a whole number, an int or a byte, from a list or bytes: `at[k] in nears`.)
+                auto number = [&](const K& k) {
+                    return k.bits == kFloat || (k.bits != 0 && (k.bits & ~(kInt | kByte | kWhole)) == 0 && k.src != top - 1 && k.src != top - 2);
+                };
                 const K under = top >= 2 ? s.kind(top - 2) : K{}, over = top >= 2 ? s.kind(top - 1) : K{};
                 if (top >= 2 && (copyOnly(under) || number(under)) && (copyOnly(over) || number(over)) && !(number(under) && number(over))) {
                     if (number(under)) {
@@ -7985,6 +8030,37 @@ struct Region {
                 if (getPathVm()) island();
                 const int a = u8(x, 0);
                 const int obj = c.objectSlot(u8(x, 1));
+                // (An int or a float, and what holds it known, 0.10.00044: read where it is by the steps one field of a value is read by
+                // (valp*, inlp*), into a register, with no call. `o.x`, `east.x` in Frame.flat of examples/world, nine calls of readPath each
+                // time, and its body never put in place for them. WW_PATHS_CALLED=1: by getpath, as before.)
+                static const bool pathsCalled = std::getenv("WW_PATHS_CALLED") != nullptr;
+                if (const uint64_t word = cacheSeen(u16(x, 4)); !pathsCalled && word >= (uint64_t{1} << 32) && ((word >> 1) & 3) < 2) {
+                    const bool isFloat = ((word >> 1) & 3) == 1;
+                    const Reg dst{a, isFloat ? CF : CI};
+                    LOp* read = nullptr;
+                    if ((word & 1) == 0) {
+                        const uint32_t shape = static_cast<uint32_t>(word >> 32);
+                        const ObjClass* vcls = valueClass(s, obj);
+                        if (vcls == nullptr || vcls->shape != shape) vcls = shapeValueClass(u16(x, 4));
+                        if (vcls != nullptr && vcls->shape == shape) {
+                            read = &c.op(isFloat ? "valpf" : "valpi", {dst}, {}, {dst});
+                            read->slot2 = static_cast<int64_t>((static_cast<uint64_t>(vcls->smallId) << 32) | ((word >> 16) & 0xFFFF));
+                            read->ki = static_cast<int64_t>(reinterpret_cast<intptr_t>(vcls));
+                        }
+                    } else if (const InsideField in = insidePath(s, obj, word); in.at != 0) {
+                        read = &c.op(isFloat ? "inlpf" : "inlpi", {dst}, {}, {dst});
+                        read->slot2 = static_cast<int64_t>(in.at);
+                        read->ki = in.ki;
+                    }
+                    if (read != nullptr) {
+                        read->slot = obj;
+                        c.leaves(*read);
+                        c.write(a, K{static_cast<uint16_t>(isFloat ? kFloat : kInt)});
+                        s.top = u8(x, 2);
+                        c.fall(s);
+                        return;
+                    }
+                }
                 c.writeMemoryLater(a);
                 LOp& l = c.op("getpath");
                 l.slot = obj;
@@ -15785,6 +15861,8 @@ std::vector<std::pair<uint32_t, void*>> make(Region& r, std::vector<std::string>
                 Step& st = add(r.name(l));
                 st.slot = l.slot;
                 st.slot2 = l.slot2;
+                st.ki = l.ki;
+                st.ret = l.ret;
             }
             loads(a, r, e.toEntry, names, leaveAt(e.toEntry), false);
         }
@@ -15801,6 +15879,9 @@ std::vector<std::pair<uint32_t, void*>> make(Region& r, std::vector<std::string>
             if (names != nullptr) names->back() += "@" + std::to_string(l.slot) + (l.slot2 ? ":" + std::to_string(l.slot2) : std::string());
             st.slot = l.slot;
             st.slot2 = l.slot2;
+            // (Its other words too: dstv's way out puts back the class by `ret`, null here till 0.10.00044, and the VM then called nothing.)
+            st.ki = l.ki;
+            st.ret = l.ret;
         }
         if (o.exit->toEntry >= 0) {
             loads(a, r, o.exit->toEntry, names, leaveAt(o.exit->toEntry), false);

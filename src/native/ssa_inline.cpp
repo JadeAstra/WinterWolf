@@ -64,6 +64,7 @@ const std::set<std::string, std::less<>>& frameSlots() {
         // (WW_SSA_VALP_OFF=1: the valp steps not known, as before 2026-12-08.)
         if (std::getenv("WW_SSA_VALP_OFF") == nullptr) s.insert({"valpb", "valpi", "valph", "valpw", "valpf", "valps", "valpq", "valpm", "valpn"});
         s.insert({"idxv4", "idxv2", "setv4", "setv2"});
+        s.insert("getpath");  // (0.10.00044: a number in a value kept inside an object, into its slot2, by its cache's address, as getpv)
         s.insert({"inlpi", "inlpb", "inlpf", "inlps", "inlsi", "inlsb", "inlsf", "inlss"});
         // (0.9.50371: a list's size, a class checked, a number of either kind and two values compared, each reading its slots alone; and
         // constants written. Drift's `fun held() : int => boosts.size`, too small for code of its own and never put in place, the VM's
@@ -163,7 +164,7 @@ struct Renamer {
         regs(s.defs);
         if (frame) {
             if (s.slot >= 0) s.slot = slot(s.slot);
-            if ((readsSlot2(s.stem) || s.stem == "getpv" || s.stem == "mapgetv") && s.slot2 >= 0) s.slot2 = slot(s.slot2);
+            if ((readsSlot2(s.stem) || s.stem == "getpv" || s.stem == "getpath" || s.stem == "mapgetv") && s.slot2 >= 0) s.slot2 = slot(s.slot2);
             if (s.stem == "mapgetv") s.ki = slot(s.ki);  // (its key's slot)
         }
         return true;
@@ -176,7 +177,7 @@ bool writesParams(const Region& body, int n) {
     auto writes = [&](const Step& s) {
         for (const Reg& g : s.defs)
             if (g.slot >= 0 && g.slot < n) return true;
-        if (s.stem == "getpv" || s.stem == "mapgetv") return s.slot2 >= 0 && s.slot2 < n;  // (a field read into slot2: 2026-12-03, a getter's `op.code`)
+        if (s.stem == "getpv" || s.stem == "getpath" || s.stem == "mapgetv") return s.slot2 >= 0 && s.slot2 < n;  // (a field read into slot2: 2026-12-03, a getter's `op.code`)
         if (valueStep(s.stem)) return writesSlot2(s.stem) && s.slot2 >= 0 && s.slot2 < n;  // (a value's field written: the value's, no slot)
         return frameSlots().count(s.stem) != 0 && !readsSlotOnly(s.stem) && s.slot >= 0 && s.slot < n;
     };

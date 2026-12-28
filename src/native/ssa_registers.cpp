@@ -657,6 +657,14 @@ private:
     // The part of `id` from p on kept in its cell till just before its next use that wants a
     // register, which goes back to be given one.
     void evict(int id, int p) {
+        // (Not live at p, only again further on: its part from there given a register of its own when the scan
+        // comes to it, as any other. Kept in its cell from here, a part that starts where the value is made
+        // had no place before that to be loaded at, and the whole region was refused: 0.10.00044, `relief` in
+        // examples/world, some values loaded again at each way in.)
+        if (iv_[static_cast<size_t>(id)].start() < p && !iv_[static_cast<size_t>(id)].covers(p)) {
+            queue(split(id, p));
+            return;
+        }
         int child = id;
         if (iv_[static_cast<size_t>(id)].start() < p) {
             // As early after its last use that wants a register as is best (before a loop it is
