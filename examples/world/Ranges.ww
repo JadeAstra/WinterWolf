@@ -1,0 +1,441 @@
+// Mountain ranges worn down by their rivers. The plates push land up in a smooth swell; here the rivers of the coarse map
+// (WaterMap.ww) cut it: each stretch of river owns the ground nearest to it, side valleys grow from it into that ground, the
+// more water a valley gathers the gentler it falls (the stream power law: Braun and Willett 2013, Steer 2021), and where two
+// rivers' grounds meet there is a ridge. So a range has a main divide, long valleys down both its sides, and spurs between them,
+// and all of it runs down to the sea.
+//
+// Worked out on a grid of about 2.3 km, 32 cells to one of the coarse map's. What a river owns needs only the coarse map and the
+// plates, never what another river made of its own: so any part of it can be made alone, in any order, on any machine, the same.
+// Ground.ww adds the crests and ravines that are finer (crests, told which way these valleys' sides fall).
+import WorldMath.*
+import CubeSphere.*
+import GroundBase.*
+import WaterMap.*
+
+val fineShift = 5
+private val fine = 1 << fineShift            // (cells of this grid along one of the coarse map's)
+private val fineCells = fine * fine
+private val apart = 4                        // (the plates and the outline are asked every so many of them, and read between)
+private val asked = fine / apart + 1
+private val saltWarp = 0x4c1f83a7
+private val saltPath = 0x5d20e9b3
+// How a valley falls: its ground's push times this many metres of its length, over 4.3 km times the root of the square km it drains.
+private val fallsBy = 4300
+private val climbsBy = 30                    // (from a river to its divide, on the whole: a kilometre up for every so many, a km of push)
+private val steepest = 60                    // (hundredths: no side steeper, before the crests)
+private val rounds = 5                       // (how often the water finds its way anew over what it has cut)
+private val stepU = [1, -1, 0, 0, 1, 1, -1, -1]
+private val stepV = [0, 0, 1, -1, 1, -1, 1, -1]
+
+// How much of the valleys there is where the plates push the land up so much (out of one): none under 200 m, all from 700.
+fun carvedShare(uplift : int) : int { return smooth((uplift - 200 * metre) * one / (500 * metre)) }
+
+// How much higher (or lower) a place is than its plates' swell, and how fast that climbs (metres a metre, out of one).
+value Carved(val by : int = 0, val x : int = 0, val y : int = 0, val z : int = 0)
+val notCarved = Carved()
+
+// A cell of the coarse map in this grid: whose each cell is, and the plates' push and the outline there.
+private class Patch(val owner : List<int>, val up : List<int>, val outline : List<int>)
+
+// The ground a river owns, worn down: the coarse cells it may have some in, and how high each of theirs is (one after another).
+private class Worn(val cells : List<int>, val high : List<int32>)
+
+private value Away(val far : int, val level : int)
+
+class Ranges(val g : GroundBase, val m : WaterMap) {
+  private val n = m.n * fine
+  private val grid = CellGrid(n)
+  private val sphere = CubeSphere(m.n)
+  // (How wide a cell is, about: a face's middle's, its corners' a little over half.)
+  private val across = 2 * g.R / n
+  private val riverFrom : Map<int, River> = {:}
+  private val pushes : Map<int, List<int>> = {:}   // the plates' push in a coarse cell, every few cells
+  private val patches : Map<int, Patch> = {:}
+  private val worn : Map<int, Worn> = {:}      // by its river's cell
+  private val tiles : Map<int, view List<int>?> = {:}  // by the coarse cell: how much each of its cells is over the swell
+  private var lastTile = -1
+  private var last : view List<int>? = null
+  init { for (r in m.rivers) { riverFrom[r.from] = r } }
+
+  private fun pointAt(face : int, u : int, v : int) : Point {
+    val f = faces[face]
+    val at = f.normal * n + f.right * (2 * u + 1 - n) + f.up * (2 * v + 1 - n)
+    return onto(at.x, at.y, at.z, g.R)
+  }
+  // A coarse cell's river, or the way its water would run (null: a sea's cell, or a dry basin's floor).
+  private fun riverOf(c : int) : River? {
+    val had = riverFrom[c]
+    if (had != null) { return had }
+    val d = m.down[c]
+    if (d < 0) { return null }
+    val made = bentRiver(g, m, c, d, m.filled[c], Math.min(m.filled[c], m.filled[d]))
+    riverFrom[c] = made
+    return made
+  }
+  // The coarse cells about one (itself first).
+  private fun about(c : int) : List<int> {
+    val all = [c]
+    for (k in 0..<8) {
+      val o = m.next[c * 8 + k]
+      if (o >= 0 and !all.contains(o)) { all.add(o) }
+    }
+    return all
+  }
+
+  private fun pushIn(c : int) : List<int> {
+    val had = pushes[c]
+    if (had != null) { return had }
+    val u0 = c % m.n * fine
+    val v0 = c / m.n % m.n * fine
+    val made = List(asked * asked) { g.climateAt(pointAt(c / (m.n * m.n), u0 + it % asked * apart, v0 + it / asked * apart)).uplift }
+    pushes[c] = made
+    return made
+  }
+  private fun patch(c : int) : Patch {
+    val had = patches[c]
+    if (had != null) { return had }
+    val face = c / (m.n * m.n)
+    val u0 = c % m.n * fine
+    val v0 = c / m.n % m.n * fine
+    // The plates and the outline, every few cells, and read between.
+    val ups = pushIn(c)
+    val outs = List(asked * asked) {
+      val q = pointAt(face, u0 + it % asked * apart, v0 + it / asked * apart)
+      g.relief(q, g.climateAt(q), false).base
+    }
+    fun between(l : List<int>, i : int, j : int) : int {
+      val at = j / apart * asked + i / apart
+      val fi = i % apart
+      val fj = j % apart
+      return ((l[at] * (apart - fi) + l[at + 1] * fi) * (apart - fj) + (l[at + asked] * (apart - fi) + l[at + asked + 1] * fi) * fj) / (apart * apart)
+    }
+    val up = List(fineCells) { between(ups, it % fine, it / fine) }
+    val outline = List(fineCells) { between(outs, it % fine, it / fine) }
+    // Whose: the river's (or a sea cell's own) from which the ground would have risen the least by there, or the ground would
+    // meet the next one's in a cliff: a low river wears its divide back until both sides of it are as high. By a distance that
+    // wavers, so the ridges between do too.
+    val near = about(c)
+    val sea = g.seaRadius > 0 ? g.seaRadius - g.R : 0
+    val rivers = near.map { riverOf(it) }
+    // (No course is farther from the straight way than this.)
+    val swings = rivers.map { it == null ? 0 : it!!.loop + Math.abs(it!!.bow) + it!!.sway + metre }
+    val spots = near.map { spotOf(g, m, it) }
+    val owner = List(fineCells) { k ->
+      val q = pointAt(face, u0 + k % fine, v0 + k / fine)
+      var best = int.maxValue
+      var its = c
+      for (i in 0..<near.size) {
+        val r = rivers[i]
+        val push = Math.max(0, up[k])
+        if (r != null) {
+          // (Too far off to be nearest, whichever way it bends.)
+          val least = Math.max(0, straightFrom(r!!, q) - swings[i]) * 3 / 4
+          if (Math.min(r!!.levelA, r!!.levelB) + least / 50 + least / 1000 * push / (metre * climbsBy) > best) { continue }
+        }
+        val away = r == null ? Away(distance(q.x - spots[i].x, q.y - spots[i].y, q.z - spots[i].z), sea) : awayFrom(r!!, q)
+        val far = away.far * (4 * one + gradientAt(saltWarp ^ near[i], q, 24000 * metre)) / (4 * one)
+        val d = away.level + far / 50 + far / 1000 * push / (metre * climbsBy)
+        if (d < best or (d == best and near[i] < its)) {
+          best = d
+          its = near[i]
+        }
+      }
+      its
+    }
+    val made = Patch(owner, up, outline)
+    patches[c] = made
+    return made
+  }
+
+  // How far a place is from the straight way between a river's ends.
+  private fun straightFrom(r : River, q : Point) : int {
+    val L = r.length
+    val abX = r.b.x - r.a.x
+    val abY = r.b.y - r.a.y
+    val abZ = r.b.z - r.a.z
+    val along = clamp(((q.x - r.a.x) * abX + (q.y - r.a.y) * abY + (q.z - r.a.z) * abZ) / L, 0, L)
+    return distance(q.x - r.a.x - abX * along / L, q.y - r.a.y - abY * along / L, q.z - r.a.z - abZ * along / L)
+  }
+  // How far a place is from a river's course, and how high the river is by there.
+  private fun awayFrom(r : River, q : Point) : Away {
+    val L = r.length
+    val abX = r.b.x - r.a.x
+    val abY = r.b.y - r.a.y
+    val abZ = r.b.z - r.a.z
+    val along = ((q.x - r.a.x) * abX + (q.y - r.a.y) * abY + (q.z - r.a.z) * abZ) / L
+    if (along <= 0) { return Away(distance(q.x - r.a.x, q.y - r.a.y, q.z - r.a.z), r.levelA) }
+    if (along >= L) { return Away(distance(q.x - r.b.x, q.y - r.b.y, q.z - r.b.z), r.levelB) }
+    val at = onCourse(r, along)
+    return Away(distance(q.x - at.x, q.y - at.y, q.z - at.z), r.evenAt(along))
+  }
+  private fun onCourse(r : River, along : int) : Point {
+    val L = r.length
+    val abX = r.b.x - r.a.x
+    val abY = r.b.y - r.a.y
+    val abZ = r.b.z - r.a.z
+    val upX = r.a.x * (1 << 20) / g.R
+    val upY = r.a.y * (1 << 20) / g.R
+    val upZ = r.a.z * (1 << 20) / g.R
+    val sideX = (abY * upZ - abZ * upY) >> 20
+    val sideY = (abZ * upX - abX * upZ) >> 20
+    val sideZ = (abX * upY - abY * upX) >> 20
+    val long = Math.max(1, distance(sideX, sideY, sideZ))
+    val off = r.course(along).off
+    return onto(r.a.x + abX * along / L + sideX * off / long, r.a.y + abY * along / L + sideY * off / long, r.a.z + abZ * along / L + sideZ * off / long, g.R)
+  }
+
+  // The ground a river owns, worn down by it.
+  private fun wornBy(c : int) : Worn {
+    val had = worn[c]
+    if (had != null) { return had }
+    val ids : List<int> = []
+    val up : List<int> = []
+    val outline : List<int> = []
+    val cells = about(c)
+    val index = List<int32>(cells.size * fineCells) { -1 }
+    // (Where a cell of this grid is in that: none, where it is in none of those.)
+    fun placeOf(id : int) : int {
+      val v = id / n % n
+      val at = cells.indexOf(m.index(id / (n * n), id % n >> fineShift, v >> fineShift))
+      return at < 0 ? -1 : at * fineCells + (v & (fine - 1)) * fine + (id % n & (fine - 1))
+    }
+    val places : List<int> = []
+    for ((slot, p) in cells.withIndex()) {
+      val its = patch(p)
+      val face = p / (m.n * m.n)
+      val u0 = p % m.n * fine
+      val v0 = p / m.n % m.n * fine
+      for (k in 0..<fineCells) {
+        if (its.owner[k] != c) { continue }
+        val id = grid.index(face, u0 + k % fine, v0 + k / fine)
+        index[slot * fineCells + k] = ids.size
+        places.add(slot * fineCells + k)
+        ids.add(id)
+        up.add(Math.max(0, its.up[k]))
+        outline.add(its.outline[k])
+      }
+    }
+    val count = ids.size
+    val out = Worn(cells, List<int32>(count == 0 ? 0 : index.size) { 0 })
+    worn[c] = out
+    if (count == 0) { return out }
+    // Each one's neighbours, and the chance of the way to each (the same from both its ends).
+    val salt = (g.recipe.seed << 32) ^ saltPath
+    val next = List(count * 8) { -1 }
+    val chances = List(count * 8) { 0 }
+    for (i in 0..<count) {
+      val face = ids[i] / (n * n)
+      val u = ids[i] % n
+      val v = ids[i] / n % n
+      for (k in 0..<8) {
+        val fu = (u & (fine - 1)) + stepU[k]
+        val fv = (v & (fine - 1)) + stepV[k]
+        var at = -1
+        if (fu >= 0 and fv >= 0 and fu < fine and fv < fine) {
+          at = places[i] + stepV[k] * fine + stepU[k]
+        } else {
+          val o = grid.cellNear(face, u + stepU[k], v + stepV[k], false)
+          if (o >= 0) { at = placeOf(o) }
+        }
+        val j = at < 0 ? -1 : index[at]
+        if (j < 0) { continue }
+        next[i * 8 + k] = j
+        chances[i * 8 + k] = mix(salt ^ mix(Math.min(ids[i], ids[j])) ^ Math.max(ids[i], ids[j])) & 0xffff
+      }
+    }
+    // Where its water ends: the river itself, at the river's height, and the sea's floor as it is.
+    val unset = int.minValue
+    val height = List(count) { unset }
+    val ends = List(count) { false }
+    val r = riverOf(c)
+    if (r != null) {
+      val steps = Math.max(2, 3 * r!!.length / across)
+      for (s in 0..steps) {
+        val along = r!!.length * s / steps
+        val place = placeOf(grid.cellOf(onCourse(r!!, along)))
+        if (place < 0) { continue }
+        val at = index[place]
+        if (at < 0) { continue }
+        val level = r!!.evenAt(along)
+        if (!ends[at] or level < height[at]) { height[at] = level }
+        ends[at] = true
+      }
+    }
+    val sea = g.seaRadius > 0 ? g.seaRadius - g.R : unset
+    var lowest = 0
+    for (i in 0..<count) {
+      val swell = outline[i] + up[i]
+      if (swell < outline[lowest] + up[lowest]) { lowest = i }
+      if (!ends[i] and swell < sea) {
+        ends[i] = true
+        height[i] = swell
+      }
+    }
+    if (!ends.contains(true)) {
+      ends[lowest] = true
+      height[lowest] = outline[lowest] + up[lowest]
+    }
+    // Its valleys, first: outward from the water by ways of chance lengths, so they branch.
+    val down = List(count) { -1 }
+    val order : List<int> = []
+    val open = Pile()
+    val far = List(count) { int.maxValue }
+    for (i in 0..<count) {
+      if (ends[i]) {
+        far[i] = 0
+        open.put(i)
+      }
+    }
+    while (!open.items.isEmpty()) {
+      val taken = open.take()
+      val i = taken & 0xfffff
+      if (taken >> 20 > far[i]) { continue }
+      order.add(i)
+      for (k in 0..<8) {
+        val j = next[i * 8 + k]
+        if (j < 0 or ends[j]) { continue }
+        val way = far[i] + (k < 4 ? 1000 : 1414) * (one / 3 + chances[i * 8 + k]) / one
+        if (way < far[j]) {
+          far[j] = way
+          down[j] = i
+          open.put(way << 20 | j)
+        }
+      }
+    }
+    // (Cut off from its water by the distance's wavering: left as the plates made it.)
+    for (i in 0..<count) { if (far[i] == int.maxValue) { height[i] = outline[i] + up[i] } }
+    val across1 = across / metre
+    val across2 = across1 * 1414 / 1000
+    val drains = List(count) { 1 }
+    for (round in 0..<rounds) {
+      if (round > 0) {
+        // The water runs the steepest way over what it has cut, by some chance.
+        for (i in order) {
+          if (ends[i]) { continue }
+          var best = 0
+          for (k in 0..<8) {
+            val j = next[i * 8 + k]
+            if (j < 0 or height[j] == unset) { continue }
+            val falls = (height[i] - height[j]) * (k < 4 ? 1414 : 1000) / 1000 * (one / 2 + chances[i * 8 + k]) / one
+            if (falls > best) {
+              best = falls
+              down[i] = j
+            }
+          }
+        }
+        order.sortBy { height[it] }
+        for (i in 0..<count) { drains[i] = 1 }
+      }
+      for (at in order.size - 1 downTo 0) {
+        val i = order[at]
+        if (down[i] >= 0) { drains[down[i]] += drains[i] }
+      }
+      for (i in order) {
+        val d = down[i]
+        if (d < 0) { continue }
+        val slant = ids[i] / n != ids[d] / n and ids[i] % n != ids[d] % n
+        val long = slant ? across2 : across1
+        val gathers = Math.max(1, across1 * across1 / 1000 * drains[i])   // (thousandths of a square km)
+        val rise = up[i] * long / fallsBy * 256 / Math.max(1, root(gathers * 65536 / 1000))
+        height[i] = height[d] + clamp(rise, 1, long * metre * steepest / 100) + Math.max(0, outline[i] - outline[d])
+      }
+    }
+    for (i in 0..<count) { out.high[places[i]] = height[i] }
+    return out
+  }
+
+  // How much each cell of a coarse one is over the plates' swell (null: nowhere).
+  private fun tile(c : int) : view List<int>? {
+    if (c == lastTile) { return last }
+    if (!tiles.keys.contains(c)) {
+      var made : view List<int>? = null
+      if (pushIn(c).max() > 200 * metre) {
+        val p = patch(c)
+        made = List(fineCells) { k ->
+          val share = carvedShare(p.up[k])
+          var by = 0
+          if (share > 0) {
+            val its = wornBy(p.owner[k])
+            val high = its.high[its.cells.indexOf(c) * fineCells + k]
+            by = (Math.min(high - p.outline[k], tallest) - p.up[k]) * share / one
+          }
+          by
+        }
+      }
+      tiles[c] = made
+    }
+    lastTile = c
+    last = tiles[c]
+    return last
+  }
+  private val tallest = metres(5500.0) * g.heightScale / one
+
+  // At a place: a smooth curve through the cells about it (a cubic B-spline), and its slope along the ground.
+  fun at(q : Point) : Carved {
+    val f = facePlace(q)
+    val fu = floorDiv((f.a + f.m) * n * one, 2 * f.m) - one / 2
+    val fv = floorDiv((f.b + f.m) * n * one, 2 * f.m) - one / 2
+    val iu = floorDiv(fu, one)
+    val iv = floorDiv(fv, one)
+    val tu = fu - iu * one
+    val tv = fv - iv * one
+    var by = 0
+    var du = 0
+    var dv = 0
+    for (j in 0..<4) {
+      val v = iv + j - 1
+      var row = 0
+      var slope = 0
+      for (i in 0..<4) {
+        val u = iu + i - 1
+        val inside = u >= 0 and v >= 0 and u < n and v < n
+        val c = inside ? grid.index(f.face, u, v) : grid.cellNear(f.face, u, v, true)
+        val cu = c % n
+        val cv = c / n % n
+        val its = tile(m.index(c / (n * n), cu >> fineShift, cv >> fineShift))
+        if (its == null) { continue }
+        val h = its!![(cv & (fine - 1)) * fine + (cu & (fine - 1))]
+        row += h * weight(i, tu)
+        slope += h * climb(i, tu)
+      }
+      by += row / one * weight(j, tv)
+      du += slope / one * weight(j, tv)
+      dv += row / one * climb(j, tv)
+    }
+    by /= one
+    if (du == 0 and dv == 0) { return by == 0 ? notCarved : Carved(by) }
+    // (From a climb a cell each way to one along the ground: the ways themselves are not square to each other nor a cell long.)
+    val a = f.a * one / f.m
+    val b = f.b * one / f.m
+    val face = faces[f.face]
+    val whole = one + (a * a + b * b) / one     // (the square of how far out the cube is there)
+    val far = root(whole * one)
+    val A = du * n / 2 / g.R                    // (a climb for each one of a and b, over the radius: out of one, times one)
+    val B = dv * n / 2 / g.R
+    val along = (A * a + B * b) / one
+    // The gradient in space of a height that depends on the way alone: right * A + up * B - outward * (A * a + B * b), times far.
+    val x = (face.right.x * A + face.up.x * B - face.normal.x * along) * far / one
+    val y = (face.right.y * A + face.up.y * B - face.normal.y * along) * far / one
+    val z = (face.right.z * A + face.up.z * B - face.normal.z * along) * far / one
+    return Carved(by, x, y, z)
+  }
+  // The B-spline's four weights, and how fast each changes, `t` of the way from the second to the third.
+  private fun weight(i : int, t : int) : int {
+    val s = one - t
+    return when (i) {
+      0 -> s * s / one * s / one / 6
+      1 -> (4 * one - 6 * (t * t / one) + 3 * (t * t / one * t / one)) / 6
+      2 -> (4 * one - 6 * (s * s / one) + 3 * (s * s / one * s / one)) / 6
+      else -> t * t / one * t / one / 6
+    }
+  }
+  private fun climb(i : int, t : int) : int {
+    val s = one - t
+    return when (i) {
+      0 -> -(s * s / one) / 2
+      1 -> (3 * (t * t / one) - 4 * t) / 2
+      2 -> (4 * s - 3 * (s * s / one)) / 2
+      else -> t * t / one / 2
+    }
+  }
+}

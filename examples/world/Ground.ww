@@ -18,6 +18,7 @@ import GroundBase.*
 import Shapes.*
 import WaterMap.*
 import Landscape.*
+import Ranges.*
 
 // (How far each size of the patches where biomes meet moves how wet it is.)
 private val patchy = one * 12 / 1000
@@ -27,11 +28,14 @@ class Ground(tables : Tables, recipe : Recipe, map : view List<int>? = null) : G
   // Its coarse map (null: no water to run, or too small) and its landscape (null: nothing on it).
   var waterMap : WaterMap? = null
   var landscape : Landscape? = null
+  // Its ranges, worn down by its rivers (null: it has no plates, or no rivers).
+  var ranges : Ranges? = null
 
   init {
     if (!isDry) {
       makeHotSpots()   // (before the map: its rivers run off them)
       if (hasMap) { waterMap = map == null ? makeMap(this) : mapFrom(map!!) }
+      if (waterMap != null and !plates.isEmpty()) { ranges = Ranges(this, waterMap!!) }
       keeping = true
       landscape = landscapeOf(this, kind.streams == "none" ? 0 : (hasMap ? 1 : (kind.streams == "dry" ? 2 : 0)))
     }
@@ -71,7 +75,21 @@ class Ground(tables : Tables, recipe : Recipe, map : view List<int>? = null) : G
     var uplift = read.uplift
     var ridges = rel.ridges
     var rises = rel.rises
-    if (uplift > 300 * metre) {
+    val worn = ranges
+    if (worn != null and uplift > 180 * metre) {
+      // (What the plates pushed up is worn down by its rivers: a range's divides, valleys and spurs; and on their sides the
+      // ravines, running down them, higher where the land's pushed up more.)
+      val share = carvedShare(uplift)
+      val high = Math.min(uplift * 45 / 100, 900 * metre) * heightScale / one
+      // (Asked every so far, for ground hundreds of km off: its swell as it is, which is as high as the worn range is on the
+      // whole; each point would have a cell of the coarse map worn down for itself alone.)
+      val c = across > 12000 * metre ? notCarved : worn!!.at(q)
+      val lean = rangeAcross * one / Math.max(metre, high * 17 / 10)
+      uplift += c.by + high * share / one * (crests(rangeField, q, mulShift(c.x, lean, 16), mulShift(c.y, lean, 16), mulShift(c.z, lean, 16), one * 35 / 100) * 17 / 10 - noiseScale * 6 / 10) / noiseScale
+      val more = Math.max(0, rel.weights * share / one - ridges)
+      ridges += more
+      rises += more * Math.min(read.uplift, 2000 * metre)
+    } else if (worn == null and uplift > 300 * metre) {
       // (What the plates pushed up is worn as it rises: a range is peaks and valleys, not a swell; its biomes' hills
       // are on them.)
       val range = Math.min(one, (uplift - 300 * metre) * one / (900 * metre))
@@ -82,7 +100,7 @@ class Ground(tables : Tables, recipe : Recipe, map : view List<int>? = null) : G
     }
     if (meets != null) {
       meets.rise = rel.weights > 0 ? rises / rel.weights : 0
-      meets.uplift = uplift
+      meets.uplift = worn == null ? uplift : read.uplift
       meets.volcanic = plates.isEmpty() ? 0 : tectonics(q).volcanic
     }
     s.height = rel.height + uplift

@@ -6,6 +6,7 @@ import WorldMath.*
 import CubeSphere.*
 import GroundBase.*
 import Shapes.*
+import Ranges.*
 
 // What a cell of the map is.
 val cellLand = 0
@@ -108,7 +109,29 @@ value MapSample(val wet : int = 0, val silt : int = 0, val salt : int = 0, val i
   val monsoon : int = 0, val lake : int = noWater, val lakeShare : int = 0, val saltLake : bool = false)
 val noMap = MapSample()
 
-class WaterMap(val n : int) {
+// A cube sphere's cells by number, n along a face's side.
+class CellGrid(val n : int) {
+  fun index(face : int, u : int, v : int) : int { return (face * n + v) * n + u }
+  // A cell on a face, u or v a step off it: the cell there, across the seam (both off, at a cube's corner: the nearest
+  // on the face, or none).
+  fun cellNear(face : int, u : int, v : int, corners : bool) : int {
+    val uOff = u < 0 or u >= n
+    val vOff = v < 0 or v >= n
+    if (!uOff and !vOff) { return index(face, u, v) }
+    if (uOff and vOff) { return corners ? index(face, clamp(u, 0, n - 1), clamp(v, 0, n - 1)) : -1 }
+    val c = CubeSphere(n).normalised(FaceCell(face, u, v))
+    return index(c.face, c.u, c.v)
+  }
+  // The cell a way from the middle is in.
+  fun cellOf(way : Point) : int {
+    val f = facePlace(way)
+    val u = clamp(floorDiv((f.a + f.m) * n, 2 * f.m), 0, n - 1)
+    val v = clamp(floorDiv((f.b + f.m) * n, 2 * f.m), 0, n - 1)
+    return index(f.face, u, v)
+  }
+}
+
+class WaterMap(n : int) : CellGrid(n) {
   val cells = 6 * n * n
   // Each cell's middle on the world's sphere, and the spot its river runs through: its middle, moved a little.
   var centre : List<Point> = []
@@ -133,25 +156,6 @@ class WaterMap(val n : int) {
   val lakes : List<Lake> = []
   val rivers : List<River> = []
   val nearby = List(cells) { noRivers }   // the rivers near each cell
-
-  fun index(face : int, u : int, v : int) : int { return (face * n + v) * n + u }
-  // A cell on a face, u or v a step off it: the cell there, across the seam (both off, at a cube's corner: the nearest
-  // on the face, or none).
-  fun cellNear(face : int, u : int, v : int, corners : bool) : int {
-    val uOff = u < 0 or u >= n
-    val vOff = v < 0 or v >= n
-    if (!uOff and !vOff) { return index(face, u, v) }
-    if (uOff and vOff) { return corners ? index(face, clamp(u, 0, n - 1), clamp(v, 0, n - 1)) : -1 }
-    val c = CubeSphere(n).normalised(FaceCell(face, u, v))
-    return index(c.face, c.u, c.v)
-  }
-  // The cell a way from the middle is in.
-  fun cellOf(way : Point) : int {
-    val f = facePlace(way)
-    val u = clamp(floorDiv((f.a + f.m) * n, 2 * f.m), 0, n - 1)
-    val v = clamp(floorDiv((f.b + f.m) * n, 2 * f.m), 0, n - 1)
-    return index(f.face, u, v)
-  }
 
   // The map at a place: the four cells' middles about it, its place among them in 1/65,536 of a cell, finer than a step
   // on the ground.
@@ -205,7 +209,7 @@ private val noRivers : List<int> = []
 // second or two, and some hundreds of megabytes while it is made).
 fun numbersOf(m : WaterMap) : List<int> {
   val out : List<int> = [m.n, m.rivers.size]
-  for (l in [m.wet, m.silt, m.kinds, m.lakeTop, m.inland, m.swing, m.monsoon, m.next]) { out.addAll(l) }
+  for (l in [m.wet, m.silt, m.kinds, m.lakeTop, m.inland, m.swing, m.monsoon, m.down, m.filled, m.next]) { out.addAll(l) }
   for (r in m.rivers) {
     out.addAll([r.from, r.to, r.a.x, r.a.y, r.a.z, r.b.x, r.b.y, r.b.z, r.levelA, r.levelB, r.flow, r.width, r.loop, r.bow, r.wander, r.phase, r.kind,
       r.fall, r.fallShare, r.cut])
@@ -221,7 +225,7 @@ fun numbersOf(m : WaterMap) : List<int> {
 fun mapFrom(numbers : view List<int>) : WaterMap {
   val m = WaterMap(numbers[0])
   var at = 2
-  for (l in [m.wet, m.silt, m.kinds, m.lakeTop, m.inland, m.swing, m.monsoon]) {
+  for (l in [m.wet, m.silt, m.kinds, m.lakeTop, m.inland, m.swing, m.monsoon, m.down, m.filled]) {
     for (c in 0..<m.cells) { l[c] = numbers[at + c] }
     at += m.cells
   }
@@ -250,12 +254,12 @@ fun mapFrom(numbers : view List<int>) : WaterMap {
     m.nearby[c] = List(many) { next() }
   }
   // (What only its making needs is not there: asking for it is a mistake, not a nought.)
-  for (l in [m.upwind, m.filled, m.rain, m.down, m.flow, m.lake]) { l.clear() }
+  for (l in [m.upwind, m.rain, m.flow, m.lake]) { l.clear() }
   return m
 }
 
 // A pile of numbers, the least always first out.
-private class Pile {
+class Pile {
   val items : List<int> = []
   fun put(n : int) {
     var i = items.size
@@ -289,6 +293,7 @@ private class Pile {
 }
 
 private val saltSpots = 0x7a3c5e91
+private val valleyFallsBy = 5000
 private val saltLoops = 0x2f61d0b7
 private val saltKinds = 0x6e19a7c3
 private val stepU = [1, -1, 0, 0, 1, 1, -1, -1]
@@ -297,29 +302,33 @@ private val stepV = [0, 0, 1, -1, 1, -1, 1, -1]
 // What one cell's climate and outline are, before any wind blows.
 private value CellMade(val centre : Point, val spot : Point, val height : int, val climate : ClimateRead)
 
+// Where a cell's river runs through it: its middle moved up to 0.3 of a cell along each of its face's axes, from the seed.
+fun spotOf(g : GroundBase, m : WaterMap, c : int) : Point {
+  val n = m.n
+  val face = c / (n * n)
+  val h = mix((g.recipe.seed << 32) ^ saltSpots ^ c)
+  val j1 = (h & 1023) * 1200 / 1023 - 600
+  val j2 = ((h >> 10) & 1023) * 1200 / 1023 - 600
+  val moved = CubeSphere(n).middle(FaceCell(face, c % n, c / n % n)) * 1000 + faces[face].right * j1 + faces[face].up * j2
+  return onto(moved.x, moved.y, moved.z, g.R)
+}
+
 fun makeMap(g : GroundBase) : WaterMap {
   val R = g.R
   // About 75 km a cell at most (a face's middle; its corners' a little over half), 24 to 128 cells a face's side.
   val m = WaterMap(clamp(R / (37500 * metre), 24, 128))
   val n = m.n
   val cells = m.cells
-  val seed = g.recipe.seed
   val seaH = g.seaRadius > 0 ? g.seaRadius - R : int.minValue / 4
   val sphere = CubeSphere(n)
-  // Each cell's middle and spot (its middle moved up to 0.3 of a cell along each of its face's axes, from the seed), and
-  // what the ground is like there: its outline (the biomes' heights by its climate, without their hills), its heat and
+  // Each cell's middle and spot (spotOf), and what the ground is like there: its outline (the biomes' heights by its climate, without their hills), its heat and
   // the wet's parts. (Each cell alone, so the same however many cores make them.)
   val made = (0..<cells).parallelStream().map { c ->
     val face = c / (n * n)
-    val basis = faces[face]
     val t = sphere.middle(FaceCell(face, c % n, c / n % n))
-    val h = mix((seed << 32) ^ saltSpots ^ c)
-    val j1 = (h & 1023) * 1200 / 1023 - 600
-    val j2 = ((h >> 10) & 1023) * 1200 / 1023 - 600
-    val moved = t * 1000 + basis.right * j1 + basis.up * j2
     val q = onto(t.x, t.y, t.z, R)
     val climate = g.climateAt(q)
-    CellMade(q, onto(moved.x, moved.y, moved.z, R), g.relief(q, climate, false).base + climate.uplift, climate)
+    CellMade(q, spotOf(g, m, c), g.relief(q, climate, false).base + climate.uplift, climate)
   }.toList()
   m.centre = made.map { it.centre }
   m.spot = made.map { it.spot }
@@ -335,8 +344,10 @@ fun makeMap(g : GroundBase) : WaterMap {
   blowWinds(g, m, made.map { it.climate }, land, seaH)
   findSeasons(g, m)
   runRain(m, land, seaH)
+  val uplifts = made.map { it.climate.uplift }
+  if (wearRanges(g, m, uplifts, seaH)) { runRain(m, land, seaH) }
   findLakes(m)
-  cutRivers(g, m, seaH)
+  cutRivers(g, m, uplifts, seaH)
   return m
 }
 
@@ -518,6 +529,7 @@ private fun runRain(m : WaterMap, land : List<int>, seaH : int) {
   // (The lowest first, and of those as low the first cell: each a height and a cell in one number.)
   val open = Pile()
   val seen = List(m.cells) { false }
+  m.order.clear()
   fun put(c : int) { open.put(m.filled[c] * (1 << 20) + c) }
   for (c in 0..<m.cells) {
     if (m.kinds[c] == cellSea) {
@@ -548,6 +560,38 @@ private fun runRain(m : WaterMap, land : List<int>, seaH : int) {
       put(j)
     }
   }
+}
+
+// The ranges' valleys cut down along where their rain runs (Ranges.ww has the finer of it): each cell's floor over the one its
+// water runs to by its push, less the more water comes through it (the stream power law), so a range's rivers rise gently far
+// into it and are steep at their heads. True if there was any range.
+private fun wearRanges(g : GroundBase, m : WaterMap, uplifts : List<int>, seaH : int) : bool {
+  val water = List(m.cells) { 0 }
+  for (at in m.order.size - 1 downTo 0) {
+    val c = m.order[at]
+    water[c] += Math.max(one / 8, m.rain[c])
+    if (m.down[c] >= 0) { water[m.down[c]] += water[c] }
+  }
+  val was = m.height
+  val floor = was.toList()
+  var any = false
+  for (c in m.order) {
+    val push = uplifts[c]
+    val share = carvedShare(push)
+    val d = m.down[c]
+    if (share == 0 or d < 0) { continue }
+    any = true
+    val long = distance(m.spot[c].x - m.spot[d].x, m.spot[c].y - m.spot[d].y, m.spot[c].z - m.spot[d].z)
+    // (5 km of it, times the root of the square km of a wet coast's rain that come through it, is what its push rises in.)
+    val side = 2 * g.R / m.n / metre / 1000
+    val gathers = Math.max(1, side * side * water[c] / one)
+    val rise = push * (long / metre) / valleyFallsBy * 256 / root(gathers * 65536)
+    val base = was[c] - push
+    val low = Math.max(seaH + 10 * metre, Math.max(floor[d], seaH) + rise + Math.max(0, base - (was[d] - Math.max(0, uplifts[d]))))
+    floor[c] = was[c] + (Math.min(low, was[c]) - was[c]) * share / one
+  }
+  m.height = floor
+  return any
 }
 
 private fun findLakes(m : WaterMap) {
@@ -615,9 +659,20 @@ private fun findLakes(m : WaterMap) {
   }
 }
 
+// The way from a cell's spot to the next's, bent: once along it, and wandering a few times, a twentieth of its length to either
+// side, so its bends are not all at the map's cells.
+fun bentRiver(g : GroundBase, m : WaterMap, c : int, d : int, levelA : int, levelB : int, flow : int = 1) : River {
+  val rv = River(c, d, spotOf(g, m, c), spotOf(g, m, d), levelA, levelB, flow)
+  val h = mix((g.recipe.seed << 32) ^ saltLoops ^ c)
+  rv.bow = ((h & 2047) - 1024) * (rv.length / 8) / 1024
+  rv.phase = (h >> 16) & 0xffff
+  rv.wander = rv.length * (2 + (h >>> 32) % 3) / 7
+  return rv
+}
+
 // Rivers: where enough has gathered (ten wet coasts' cells' rain), from a cell on land, or a lake's outlet, to the next
 // down its way, its water from one's level to the other's (the sea's, a lake's top, a dry bed's ground).
-private fun cutRivers(g : GroundBase, m : WaterMap, seaH : int) {
+private fun cutRivers(g : GroundBase, m : WaterMap, uplifts : List<int>, seaH : int) {
   val cells = m.cells
   fun levelOf(c : int) : int {
     val k = m.kinds[c]
@@ -628,7 +683,8 @@ private fun cutRivers(g : GroundBase, m : WaterMap, seaH : int) {
   // the ground at the cell's spot (its hills and landforms, a metre under), never under the level where it runs to
   // (worked out from the sea up).
   val water = List(cells) { levelOf(it) }
-  val sources = (0..<cells).filter { m.down[it] >= 0 and m.flow[it] >= 10 * one and m.kinds[it] == cellLand }
+  // (In a range the ground is worn down to its rivers: they are where the map has them.)
+  val sources = (0..<cells).filter { m.down[it] >= 0 and m.flow[it] >= 10 * one and m.kinds[it] == cellLand and carvedShare(uplifts[it]) == 0 }
   val found = sources.parallelStream().map { g.surfaceOn(m.spot[it], pools = false).height + m.silt[it] }.toList()
   val ground = List(cells) { int.maxValue }
   for (i in 0..<sources.size) { ground[sources[i]] = found[i] }
@@ -647,13 +703,7 @@ private fun cutRivers(g : GroundBase, m : WaterMap, seaH : int) {
     val k = m.kinds[c]
     val outlet = k == cellLake and m.lakes[m.lake[c]].outlet == c
     if (d < 0 or m.flow[c] < 10 * one or !(k == cellLand or outlet)) { continue }
-    val rv = River(c, d, m.spot[c], m.spot[d], water[c], Math.min(water[c], water[d]), m.flow[c])
-    val h = mix((g.recipe.seed << 32) ^ saltLoops ^ c)
-    rv.bow = ((h & 2047) - 1024) * (rv.length / 8) / 1024
-    rv.phase = (h >> 16) & 0xffff
-    // (And wandering a few times along it, a twentieth of its length to either side, so its bends are not all at the
-    // map's cells.)
-    rv.wander = rv.length * (2 + (h >>> 32) % 3) / 7
+    val rv = bentRiver(g, m, c, d, water[c], Math.min(water[c], water[d]), m.flow[c])
     // Its kind: a glacier where it is as cold as the snow line (its valley's ice, three times as wide); a fjord where a
     // cold valley meets the sea; a gorge through dry high land; a delta at a big slow river's mouth; an oxbow lake by
     // half the rivers looping on a flat; braided where it is cold or dry and not flat (much gravel, little water); a

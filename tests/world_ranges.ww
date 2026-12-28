@@ -1,0 +1,98 @@
+// from source only: it reads the tables the examples have
+// Mountain ranges worn down by their rivers (examples/world/Ranges.ww): the same whichever part is asked for first and whoever
+// is told the world's map, running down to their rivers with hardly a hollow, in one piece from cell to cell, and climbing
+// the way they say they do.
+import "../examples/world/WorldMath.ww".*
+import "../examples/world/Tables.ww".*
+import "../examples/world/GroundBase.ww".*
+import "../examples/world/Ground.ww".*
+import "../examples/world/WaterMap.ww".*
+import "../examples/world/Ranges.ww".*
+
+// (Where a collection comes at every safe point (GC stress) only what needs no world is tried: one takes minutes then.)
+val quick = Program.environment["WW_TEST_QUICK"] != null
+println("${carvedShare(0)} ${carvedShare(200 * metre)} ${carvedShare(450 * metre)} ${carvedShare(3000 * metre)}")   // expect: 0 0 32768 65536
+
+val wrong : List<string> = []
+fun right(what : string, itIs : bool) { if (!itIs) { wrong.add(what) } }
+fun ranges() {
+  val here = FilePath(Process.currentCommand().last()).parent ?: FilePath(".")
+  val tables = tablesIn(here.resolve("../examples/resources/world").text)
+  val recipe = Recipe(19088743, 6371000 * metre, tables.ground("temperate"), 17067)
+  val g = Ground(tables, recipe)
+  val m = g.waterMap!!
+  // A square of a range by the equator, 160 km across, every 2 km.
+  val n = 80
+  val middle = onto(2425000, -5870000, 525000, g.R)
+  val east = onto(5870000, 2425000, 0, one)
+  val north = onto(-200000, 484000, 6349000, one)
+  fun place(i : int, j : int) : Point {
+    val x = (i - n / 2) * 2000 * metre / one
+    val y = (j - n / 2) * 2000 * metre / one
+    return onto(middle.x + east.x * x + north.x * y, middle.y + east.y * x + north.y * y, middle.z + east.z * x + north.z * y, g.R)
+  }
+  val first = Ranges(g, m)
+  val by = List(n * n) { first.at(place(it % n, it / n)) }
+  right("a range is there", by.map { Math.abs(it.by) }.max() > 1000 * metre)
+  // The other way about, by one that was told the map.
+  val second = Ranges(g, mapFrom(numbersOf(m)))
+  right("the same from its other end", (n * n - 1 downTo 0).step(7).all { second.at(place(it % n, it / n)) == by[it] })
+  // Its valleys all run out: filled up from the square's edges, hardly any of it stands under water.
+  val high = List(n * n) { k ->
+    val q = place(k % n, k / n)
+    val c = g.climateAt(q)
+    g.relief(q, c, false).base + c.uplift + by[k].by
+  }
+  val full = List(n * n) { int.maxValue }
+  val open = Pile()
+  for (k in 0..<n * n) {
+    if (k % n == 0 or k % n == n - 1 or k < n or k >= n * n - n) {
+      full[k] = high[k]
+      open.put((high[k] + (1 << 40)) << 16 | k)
+    }
+  }
+  while (!open.items.isEmpty()) {
+    val k = open.take() & 0xffff
+    for (o in [-n - 1, -n, -n + 1, -1, 1, n - 1, n, n + 1]) {
+      val j = k + o
+      if (j < 0 or j >= n * n or Math.abs(j % n - k % n) > 1 or full[j] != int.maxValue) { continue }
+      full[j] = Math.max(high[j], full[k])
+      open.put((full[j] + (1 << 40)) << 16 | j)
+    }
+  }
+  val hollow = (0..<n * n).count { full[it] - high[it] > 20 * metre } * 1000 / (n * n)
+  right("its valleys run out: $hollow in a thousand do not", hollow < 40)
+  // Along the ground it climbs as fast as it says, and has no walls: 40 m either side of a place.
+  var off = 0
+  var steepest = 0
+  for (k in 0..<n * n) {
+    val q = place(k % n, k / n)
+    val c = by[k]
+    for (way in [east, north]) {
+      val step = 40 * metre
+      fun beside(s : int) : int { return first.at(onto(q.x + way.x * s / one, q.y + way.y * s / one, q.z + way.z * s / one, g.R)).by }
+      val climbs = (beside(step) - beside(-step)) * one / (2 * step)
+      val says = (c.x * way.x + c.y * way.y + c.z * way.z) / one
+      off = Math.max(off, Math.abs(climbs - says))
+      steepest = Math.max(steepest, Math.abs(climbs))
+    }
+  }
+  right("it climbs as it says: ${off * 1000 / one} thousandths off", off < one / 100)
+  right("no walls: ${steepest * 100 / one} in a hundred", steepest < one)
+  // No river of a range stands over the ground it runs through.
+  var over = 0
+  var looked = 0
+  for (r in m.rivers) {
+    if (carvedShare(g.climateAt(r.a).uplift) < one) { continue }
+    looked += 1
+    if (looked > 40) { break }
+    val s = g.surfaceOn(r.a, pools = false)
+    if (s.water != noWater and s.water - s.height > r.depth + 60 * metre) { over += 1 }
+  }
+  right("rivers in ranges: $looked", looked > 4)
+  right("$over of them stand over their ground", over == 0)
+}
+if (!quick) { ranges() }
+for (one in wrong) { println(one) }
+println("wrong: ${wrong.size}")
+// expect: wrong: 0
