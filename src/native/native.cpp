@@ -1142,7 +1142,7 @@ std::string checkEmittedSteps(size_t* compared) {
             const bool inItem = family == "hldsm" || family == "hstsm";  // (of no size but those a register is moved by: ssa_clean.cpp asks)
             static const int64_t smallKinds[6][2] = {{4, 4}, {8, 8}, {1, 1}, {2, 2}, {3, 3}, {6, 4}};
             std::vector<int64_t> ks{0};
-            if (family == "getuv") ks = {0, 1, 2, 3};  // (checkUpvalues' four)
+            if (family == "getuv" || family == "setuv") ks = {0, 1, 2, 3};  // (checkUpvalues' four)
             else if (family == "rdbw" || family == "wrbw") ks = {2, 4, 8, 2 | 16, 4 | 16};  // (each reader: its width, and signed)
             else if (family == "divik" || family == "modik") ks.assign(std::begin(divisors), std::end(divisors));
             else if (family == "shlik" || family == "shrik" || family == "ushrik") ks.assign(std::begin(shifts), std::end(shifts));

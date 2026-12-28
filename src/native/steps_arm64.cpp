@@ -3174,6 +3174,12 @@ STEP(slotk) {
     return true;
 }
 STEP(boxc) {
+    if (st.ret == 1) {  // (a bool's one byte: ObjectPlan::Argument::asByte)
+        e.loadByte(kScratch2, ctxAt(e, p, offsetof(RegionContext, kept) + static_cast<size_t>(st.slot2) * 16 + 8, 1));
+        e.load(kScratch, slotAt(e, st.slot, 8, 8));
+        e.storeByte(placeAt(e, kScratch, Lay::kValueData + st.ki, 1), kScratch2);
+        return true;
+    }
     e.loadQ(kF2, keptCell(e, p, st.slot2));
     e.load(kScratch, slotAt(e, st.slot, 8, 8));
     e.storeQ(placeAt(e, kScratch, Lay::kValueData + st.ki, 16), kF2);
@@ -3197,6 +3203,11 @@ STEP(fitsv) {
         e.loadByte(kScratch2, at(kScratch, Lay::kObjType));
         cmpK(e, kScratch2, Lay::kTypeString);
         e.jump(EQ, next());
+    } else if (a.quick == 4) {
+        kindOf(e, kScratch, st.slot);
+        cmpK(e, kScratch, Lay::kKindBool);
+        e.jump(EQ, next());
+        e.jump(exit());
     }
     e.bind(slow);
     callStep(e, st, p);

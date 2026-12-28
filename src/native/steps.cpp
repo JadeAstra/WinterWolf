@@ -2599,6 +2599,16 @@ STENCIL(getuv) {
     std::memcpy(&(*slot2At(base)), word<const Slot*>(cell + kUpvalueLocation), sizeof(Slot));
     NEXT;
 }
+// The variable the function captures as its upvalue ww_ki = slot ww_slot, as the VM's SET_UPVALUE writes it (0.10.00047): not one of the
+// code around a parallel section, nor a place (Ref), which is copied as it is kept.
+STENCIL(setuv) {
+    const uint8_t* cell = ctx->upvalues[ww_ki];
+    if (cell[kObjCore] != ctxCore(base)) EXIT;
+    const Slot& v = (*slotAt(base));
+    if (v.kind == kKindRef) EXIT;
+    std::memcpy(const_cast<Slot*>(word<const Slot*>(cell + kUpvalueLocation)), &v, sizeof(Slot));
+    NEXT;
+}
 // The flag register = whether slot ww_slot holds an object of exactly the class global ww_ki
 // holds (JumpIfNotClass: a method put in place behind the check, 2026-11-13).
 STENCIL(clsflag) {
@@ -3372,7 +3382,7 @@ STENCIL(setpb) {
 }
 // A field of a class's type written whole (2026-12-03, toww's `prevOp = op`), which the VM checks each time (no
 // quick way): ww_ki the layout of the object the region saw (bits 32 up) and the field's place in it (bits 16 to
-// 31); ww_ret the field's class, bit 0 set where it may be null. Slot ww_slot's object of that layout, this core's;
+// 31); ww_ret the field's class, bit 0 set where it may be null, bit 1 a val. Slot ww_slot's object of that layout, this core's;
 // slot ww_slot2's value null where the type allows it, else an object of that class or of one whose parent it is
 // (toww's `Instruction`, an enum class whose objects are its cases'; one further down the VM's). Anything else the
 // VM's.
@@ -3383,7 +3393,7 @@ STENCIL(setpc) {
         o.p[kObjCore] != ctxCore(base))
         EXIT;
     const Slot& v = *slot2At(base);
-    const int64_t type = ww_ret & ~int64_t{1};
+    const int64_t type = ww_ret & ~int64_t{3};
     if (v.kind == kKindNull) {
         if ((ww_ret & 1) == 0) EXIT;
     } else if (const uint32_t small = static_cast<uint32_t>(seen & 0xFFFF); small != 0) {
@@ -3400,7 +3410,9 @@ STENCIL(setpc) {
         const uint8_t* const cls = word<const uint8_t*>(v.p + kInstClass);
         if (reinterpret_cast<int64_t>(cls) != type && word<int64_t>(cls + kClassSuper) != type) EXIT;
     }
-    std::memcpy(const_cast<uint8_t*>(o.p) + ((seen >> 16) & 0xFFFF), &v, sizeof(Slot));
+    uint8_t* const to = const_cast<uint8_t*>(o.p) + ((seen >> 16) & 0xFFFF);
+    if ((ww_ret & 2) != 0 && to[0] != kKindUndefined) EXIT;  // (a val: its first value alone)
+    std::memcpy(to, &v, sizeof(Slot));
     NEXT;
 }
 // ia = the size of the list or bytes in slot ww_slot, as `size` gives it (a while loop's

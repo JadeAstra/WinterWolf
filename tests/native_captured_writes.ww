@@ -1,0 +1,101 @@
+// A local function or a lambda that gives a variable of the function around it another value (0.10.00047: `cover += much`), in native code: of
+// an int, a float, a bool, a string, a list, a value; the function around it reads and writes them too between the calls, one function in
+// another, one that calls itself, one kept after its maker returned, two that share a variable, a variable of each round, and an error on the
+// way. Every answer is what `ww --interpret` gives (the runner runs it both ways).
+fun sums(n : int) : string {
+  var sum = 0
+  var part = 0.5
+  var last = "none"
+  var on = false
+  fun add(k : int, w : float) {
+    sum += k
+    part += w * k
+    if (k % 7 == 0) { last = "seven of $k"; on = !on }
+  }
+  for (k in 0..<n) {
+    sum = sum ^ 3
+    add(k, 0.25)
+    if (sum % 5 == 0) { sum += 1 }
+    part = part * 0.5
+    add(sum % 11, part > 10.0 ? 0.0 : 0.125)
+  }
+  return "$sum $part $last $on"
+}
+println(sums(3000))   // expect: 4513968 749.5 seven of 2996 true
+println(sums(3001))   // expect: 4516979 749.75 seven of 2996 true
+
+// One in another, the variable two functions out; and one that calls itself.
+fun nested(n : int) : int {
+  var total = 0
+  var deepest = 0
+  fun outer(k : int) {
+    fun inner(j : int) { total += j; if (j > deepest) { deepest = j } }
+    inner(k)
+    inner(k * 2 % 1000)
+    total -= 1
+  }
+  fun down(k : int) { if (k > 0) { total += 1; down(k - 1) } }
+  for (k in 0..<n) { outer(k); down(k % 6) }
+  return total * 1000 + deepest
+}
+println(nested(4000))   // expect: 9999999999
+
+// Kept after what made it returned; two sharing one variable.
+class Pair(val up : () -> int, val at : () -> int)
+fun counter(by : int) : Pair {
+  var n = by
+  return Pair({ n += by; n }, { n * 10 })
+}
+val a = counter(1)
+val b = counter(5)
+var seen = 0
+for (i in 0..<5000) { seen += a.up() + b.at(); if (i % 3 == 0) { seen -= b.up() } }
+println("$seen ${a.at()} ${b.at()}")   // expect: 214172775 50010 83400
+
+// A variable of each round its own.
+val made : List<() -> int> = []
+for (i in 0..<2000) { var mine = i; val next = { mine += 3; mine }; next(); next(); made.add(next) }
+var all = 0
+for (f in made) { all += f() }
+println(all)   // expect: 2017000
+
+// A list, a value of a value type, null or an object, a Float4.
+value Way(val x : int, val y : float)
+class Node(val n : int, val next : Node?)
+fun kinds(n : int) : string {
+  var way = Way(0, 0.5)
+  var top : Node? = null
+  var list = [1]
+  var four = Float4.zero
+  val ways = List(8) { Way(it, it * 0.5) }
+  fun turn(k : int) {
+    way = ways[k & 7]
+    four = four + Float4.of(1, k & 3, 0.5, 0)
+    if (k % 100 == 0) { list = [k, list.size] }
+    top = k % 50 == 0 ? null : Node(k, top)
+  }
+  var sum = 0.0
+  for (k in 0..<n) { turn(k); sum += way.y + way.x + list[0]; ways[k & 7] = Way(way.x + 1, way.y) }
+  var many = 0
+  var at = top
+  while (at != null) { many += at.n; at = at.next }
+  return "$sum $way $list $many ${four.x} ${four.y} ${four.z}"
+}
+println(kinds(4000))   // expect: 8819000.0 Way(x=506, y=3.5) [3900, 2] 194775 4000.0 6000.0 2000.0
+
+// An error on the way: what was given before it stays.
+fun thrown(n : int) : string {
+  var got = 0
+  var caught = 0
+  val xs = [1, 2, 3]
+  fun one(k : int) { got += 1; got += xs[k]; got += 100 }
+  for (k in 0..<n) { try { one(k % 4) } catch (e : IndexOutOfBoundsException) { caught += 1 } }
+  return "$got $caught"
+}
+println(thrown(4000))   // expect: 310000 1000
+
+// Not one a parallel section's cores share.
+var refused = 0
+var shared = 0
+try { (0..<4000).toList().parallelStream().forEach { k -> if (k == 3999) { shared = k } } } catch (e : Exception) { refused += 1 }
+println("$refused $shared")   // expect: 1 0

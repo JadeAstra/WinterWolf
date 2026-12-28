@@ -6898,8 +6898,9 @@ private:
             emit(Op::SetOwn, ownName(storedName(f)));
             emit(Op::Pop);
         }
-        emit(Op::Null);
-        emit(Op::Return);
+        // (As an initializer ends, 0.10.00047: a class with no init has it called as one, ObjClass::fieldsOnly.)
+        emit(Op::GetLocal, 0);
+        emit(Op::ReturnInit);
         finish(state);
         fs_ = state.enclosing;
 

@@ -1707,7 +1707,7 @@ void FunctionProto::noteLibrary() {
 namespace {
 
 const char kMagic[4] = {'A', 'S', 'T', 'R'};
-const uint8_t kFormatVersion = 40;  // 40: which constants name a worker's script (FunctionProto::workerNames, 2026-12-23); 39: a stepped function's upvalues by name (FunctionProto::stepUpvalues, 2026-12-21); 38: a stepped function's locals and its unit's globals (FunctionProto::stepped, 2026-12-18); 37: the data files `ww build` packs (Program::resources, 2026-12-10); 36: a function's result type (FunctionProto::resultType, 2026-12-04); 35: a program's sources for Compiler.compile (2026-11-21); 34: private names (2026-11-20); 33: JumpIfNotClass (2026-11-13)
+const uint8_t kFormatVersion = 41;  // 41: a fields' function ends as an initializer does (ObjClass::fieldsOnly, 2026-12-28); 40: which constants name a worker's script (FunctionProto::workerNames, 2026-12-23); 39: a stepped function's upvalues by name (FunctionProto::stepUpvalues, 2026-12-21); 38: a stepped function's locals and its unit's globals (FunctionProto::stepped, 2026-12-18); 37: the data files `ww build` packs (Program::resources, 2026-12-10); 36: a function's result type (FunctionProto::resultType, 2026-12-04); 35: a program's sources for Compiler.compile (2026-11-21); 34: private names (2026-11-20); 33: JumpIfNotClass (2026-11-13)
 const int kMaxProtoNesting = 200;
 
 enum ConstantTag : uint8_t { TagInt = 0, TagFloat = 1, TagString = 2, TagChar = 3, TagByte = 4, TagPrivateName = 5 };

@@ -897,8 +897,13 @@ private:
     void giveCells() {
         const size_t nw = children_.size();
         cellOf_.assign(nw, -1);
+        // (A cell is a web's only where the web is live, 0.10.00047: its ranges, not all from its first place to its last, as before. Code
+        // seldom run is laid out last, so that what it reads seemed live through all the code between, and GroundBase.riversAt's loop
+        // of the world generator wanted more cells than there are. WW_CELLS_THROUGHOUT=1: as before.)
+        static const bool throughout = std::getenv("WW_CELLS_THROUGHOUT") != nullptr;
         struct Extent {
             int from, to, web;
+            std::vector<Range> live;
         };
         std::vector<Extent> want;
         for (size_t w = 0; w < nw; w++) {
@@ -909,23 +914,42 @@ private:
                 from = std::min(from, iv_[static_cast<size_t>(k)].start());
                 to = std::max(to, iv_[static_cast<size_t>(k)].end());
             }
-            if (any) want.push_back(Extent{from, to, static_cast<int>(w)});
+            if (!any) continue;
+            std::vector<Range> live;
+            if (throughout) {
+                live.push_back(Range{from, to});
+            } else {
+                for (int k : children_[w]) live.insert(live.end(), iv_[static_cast<size_t>(k)].ranges.begin(), iv_[static_cast<size_t>(k)].ranges.end());
+                std::sort(live.begin(), live.end(), [](const Range& a, const Range& b) { return a.from < b.from; });
+            }
+            want.push_back(Extent{from, to, static_cast<int>(w), std::move(live)});
         }
         std::sort(want.begin(), want.end(), [](const Extent& a, const Extent& b) { return a.from < b.from; });
-        std::vector<int> freeAt;  // by cell: where it is free from
+        std::vector<std::vector<Range>> taken;  // by cell: where it is some web's, in order
+        auto free = [](const std::vector<Range>& cell, const std::vector<Range>& live) {
+            size_t i = 0;
+            for (const Range& r : live) {
+                while (i < cell.size() && cell[i].to < r.from) i++;
+                if (i < cell.size() && cell[i].from <= r.to) return false;
+            }
+            return true;
+        };
         for (const Extent& e : want) {
             int cell = -1;
-            for (size_t c = 0; c < freeAt.size() && cell < 0; c++)
-                if (freeAt[c] < e.from) cell = static_cast<int>(c);
+            for (size_t c = 0; c < taken.size() && cell < 0; c++)
+                if (free(taken[c], e.live)) cell = static_cast<int>(c);
             if (cell < 0) {
-                if (static_cast<int>(freeAt.size()) >= kSwapCell) refuse("more values kept in cells than there are cells");
-                freeAt.push_back(0);
-                cell = static_cast<int>(freeAt.size()) - 1;
+                if (static_cast<int>(taken.size()) >= kSwapCell) refuse("more values kept in cells than there are cells");
+                taken.emplace_back();
+                cell = static_cast<int>(taken.size()) - 1;
             }
-            freeAt[static_cast<size_t>(cell)] = e.to;
+            std::vector<Range>& its = taken[static_cast<size_t>(cell)];
+            const auto middle = static_cast<std::ptrdiff_t>(its.size());
+            its.insert(its.end(), e.live.begin(), e.live.end());
+            std::inplace_merge(its.begin(), its.begin() + middle, its.end(), [](const Range& a, const Range& b) { return a.from < b.from; });
             cellOf_[static_cast<size_t>(e.web)] = cell;
         }
-        cells_ = static_cast<int>(freeAt.size());
+        cells_ = static_cast<int>(taken.size());
     }
 
     // ---- The code ----

@@ -3790,6 +3790,23 @@ STEP(getuv) {
     e.storeupd(slotAt(st.slot2), xmm(14));
     return true;
 }
+// The variable captured as upvalue ww_ki = slot ww_slot (as steps.cpp's setuv, 0.10.00047): two halves, as the slot was most often written.
+STEP(setuv) {
+    if (st.ki < 0 || st.ki > INT32_MAX / 8 - 1) throw std::runtime_error("native code: a captured variable too far for an instruction to reach");
+    e.load(kScratch, contextAt(p, offsetof(RegionContext, upvalues)));
+    e.load(kScratch, at(kScratch, static_cast<int32_t>(st.ki * 8)));
+    e.loadByte(kScratch2, at(kScratch, Lay::kObjCore));
+    e.aluLoad(Enc::Cmp, kScratch2, contextAt(p, offsetof(RegionContext, core)));
+    e.jump(NE, exit());
+    e.cmpByteImm(slotAt(st.slot), Lay::kKindRef);
+    e.jump(E, exit());
+    e.load(kScratch, at(kScratch, Lay::kUpvalueLocation));
+    e.load(kScratch2, slotAt(st.slot));
+    e.store(at(kScratch, 0), kScratch2);
+    e.load(kScratch2, slotAt(st.slot, 8));
+    e.store(at(kScratch, 8), kScratch2);
+    return true;
+}
 // `x is int` and its kin (as steps.cpp's iskind): the flag set where slot st.slot's value is of type st.ki.
 STEP(iskind) {
     const int64_t type = st.ki & 0x7F;
@@ -3885,6 +3902,11 @@ STEP(slotk) {
 }
 STEP(boxc) {
     e.load(kScratch, slotAt(st.slot, 8));
+    if (st.ret == 1) {  // (a bool's one byte: ObjectPlan::Argument::asByte)
+        e.loadByte(kScratch2, contextAt(p, offsetof(RegionContext, kept) + static_cast<size_t>(st.slot2) * 16 + 8));
+        e.storeByte(at(kScratch, static_cast<int32_t>(Lay::kValueData + st.ki)), kScratch2);
+        return true;
+    }
     e.loadupd(xmm(14), keptCell(p, st.slot2));
     e.storeupd(at(kScratch, static_cast<int32_t>(Lay::kValueData + st.ki)), xmm(14));
     return true;
@@ -3908,6 +3930,10 @@ STEP(fitsv) {
         e.load(kScratch, slotAt(st.slot, 8));
         e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeString);
         e.jump(E, next());
+    } else if (a.quick == 4) {
+        e.cmpByteImm(slotAt(st.slot), Lay::kKindBool);
+        e.jump(E, next());
+        e.jump(exit());
     }
     e.bind(slow);
     callStep(e, st, p);
@@ -4453,7 +4479,7 @@ STEP(setpc) {
         e.load(kScratch, slotAt(st.slot2, 8));
         e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeValue);
         e.jump(NE, exit());
-        e.movImm64(kScratch2, st.ret & ~int64_t{1});
+        e.movImm64(kScratch2, st.ret & ~int64_t{3});
         e.aluLoad(Enc::Cmp, kScratch2, at(kScratch, Lay::kPlaceClass));
         e.jump(NE, exit());
     } else {
@@ -4462,7 +4488,7 @@ STEP(setpc) {
         e.load(kScratch, slotAt(st.slot2, 8));
         e.cmpByteImm(at(kScratch, Lay::kObjType), Lay::kTypeInstance);
         e.jump(NE, exit());
-        e.movImm64(kScratch2, st.ret & ~int64_t{1});
+        e.movImm64(kScratch2, st.ret & ~int64_t{3});
         e.aluLoad(Enc::Cmp, kScratch2, at(kScratch, Lay::kInstClass));
         e.jump(E, local(fine));
         e.load(kScratch, at(kScratch, Lay::kInstClass));  // (or its parent's)
@@ -4478,6 +4504,10 @@ STEP(setpc) {
     e.loadByte(kScratch2, at(kScratch, Lay::kObjCore));
     e.aluLoad(Enc::Cmp, kScratch2, contextAt(p, offsetof(RegionContext, core)));
     e.jump(NE, exit());
+    if ((st.ret & 2) != 0) {  // (a val: its first value alone)
+        e.cmpByteImm(at(kScratch, static_cast<int32_t>((seen >> 16) & 0xFFFF)), Lay::kKindUndefined);
+        e.jump(NE, exit());
+    }
     e.loadupd(xmm(14), slotAt(st.slot2));
     e.storeupd(at(kScratch, static_cast<int32_t>((seen >> 16) & 0xFFFF)), xmm(14));
     return true;
@@ -5667,7 +5697,7 @@ constexpr Family kFamilies[] = {
     {"orik", orik}, {"packb", packb}, {"plcat", plcat}, {"plcnext", plcnext}, {"poisonslot", poisonslot}, {"popcnti", popcnti}, {"pushf", pushf}, {"pushi", pushi}, {"pusho", pusho},
     {"putsm", putsm}, {"rcntae", rcntae}, {"rcntai", rcntai}, {"rcntde", rcntde}, {"rcntdi", rcntdi}, {"rdbw", rdbw}, {"ret", ret}, {"roundi", roundi},
     {"safepoint", safepoint}, {"sameobj", sameobj}, {"setf", setf}, {"setfalse", setfalse}, {"setfk", setfk}, {"setik", setik}, {"setnull", setnull},
-    {"setobj", setobj}, {"setpb", setpb}, {"setpc", setpc}, {"setpf", setpf}, {"setpi", setpi}, {"setpv", setpv}, {"setraw", setraw}, {"settrue", settrue},
+    {"setobj", setobj}, {"setpb", setpb}, {"setpc", setpc}, {"setpf", setpf}, {"setpi", setpi}, {"setpv", setpv}, {"setraw", setraw}, {"settrue", settrue}, {"setuv", setuv},
     {"setv2", setv2}, {"setv4", setv4}, {"setvpb", setvpb}, {"setvpf", setvpf}, {"setvpi", setvpi}, {"setvps", setvps}, {"setwb", setwb}, {"setwi", setwi}, {"shli", shli},
     {"shlik", shlik}, {"shri", shri}, {"shrik", shrik}, {"sizew", sizew}, {"slotk", slotk}, {"sqrtf", sqrtf}, {"storeb", storeb},
     {"storeby", storeby}, {"storef", storef}, {"storei", storei}, {"storew", storew}, {"subf", subf}, {"subfk", subfk}, {"subfkr", subfkr},

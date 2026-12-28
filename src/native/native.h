@@ -562,8 +562,9 @@ struct ObjectPlan {
         const void* declared = nullptr;
         int cell = -1;
         // The check fitsv makes in the code itself, the rest by the VM (fitsField): 0 none; 1 any value (null, a
-        // bool, a number, an object); 2 a string; 3 a string or null.
+        // bool, a number, an object); 2 a string; 3 a string or null; 4 a bool.
         uint8_t quick = 0;
+        bool asByte = false;  // (a bool's payload, `declared` its FieldDecl: one byte, 0.10.00047)
         // Or a value of a value type kept inside the object (0.9.50277: an ObjClass::InlineField, `declared` its FieldDecl): checked by fitsv
         // (as CHECK_PARAM checks it where the initializer does, checkType and checkClass), its bytes copied in after mkobj by boxiv, and
         // the field's slot, `offset` bytes from the object's start, given a Ref to them.

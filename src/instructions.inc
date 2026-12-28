@@ -1920,7 +1920,7 @@ CASE(TailLoop) {
 
 CASE(ReturnInit) {
     // The object is made once its own class's initializer has returned.
-    if (base[0].isObjType(ObjType::Instance) && asInstance(base[0])->cls->init == frame->closure)
+    if (base[0].isObjType(ObjType::Instance) && asInstance(base[0])->cls->madeBy() == frame->closure)
         asInstance(base[0])->constructing = false;
     else if (base[0].isObjType(ObjType::Value) && asValue(base[0])->cls->init == frame->closure) {
         ObjValue* box = asValue(base[0]);

@@ -54,7 +54,7 @@ bool writesNoField(const Step& s) {
     // (Nor changes a list: an item added makes `while (rows.size < n) { rows.add(0.0) }` another size each time round, 0.9.50408.)
     if (s.stem.rfind("push", 0) == 0 || s.stem.rfind("hpush", 0) == 0) return false;
     if (s.stem == "callnat" && reinterpret_cast<const native::NativeStaticCall*>(static_cast<intptr_t>(s.ret))->shortens) return false;  // (0.10.00002)
-    static const std::set<std::string> writing = {"setpi", "setpf", "setpv", "setpb", "setpc", "hsetpi", "hsetpf", "putp", "boxi", "boxf", "boxc", "boxiv",
+    static const std::set<std::string> writing = {"setpi", "setpf", "setpv", "setpb", "setpc", "setuv", "hsetpi", "hsetpf", "putp", "boxi", "boxf", "boxc", "boxiv",
                                                   "mkobj", "mkobjat", "mkobjq", "pusho", "boxb", "mkbox", "mkvalat", "plcat", "plcmk", "setplacev",
                                                   "boxq", "boxm", "boxn", "dstq", "dstm", "dstn", "itmsq", "itmsm", "itmsn", "mkdest", "dsti", "dstf", "dstb", "dsts", "boxs", "setitem", "itmsi", "itmsb", "itmsf", "itmss", "setplaceref", "inlsi", "inlsb", "inlsf", "inlss"};
     return writing.count(s.stem) == 0;

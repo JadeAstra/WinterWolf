@@ -1498,11 +1498,11 @@ size_t runSize(const std::vector<uint8_t>& run, size_t at, const char*& name) {
     return kOpBytes + operandBytes(o);
 }
 
-// WW_DUMP_RUN=name: the run code made for each function of that name, to standard error, for
+// WW_DUMP_RUN=name: the run code made for each function of that name (*: of every function), to standard error, for
 // looking at what the translator does.
 void dump(const FunctionProto& f) {
     static const char* const wanted = std::getenv("WW_DUMP_RUN");
-    if (wanted == nullptr || f.name != wanted) return;
+    if (wanted == nullptr || (f.name != wanted && std::strcmp(wanted, "*") != 0)) return;
     std::fprintf(stderr, "== %s: %zu bytes of stack code, %zu of run code\n", f.name.c_str(), f.code.size(), f.run.size());
     for (size_t at = 0; at + kThreaded < f.run.size();) {
         const char* name = "?";

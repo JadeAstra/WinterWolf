@@ -1495,6 +1495,11 @@ struct ObjClass final : Obj {
     // any other class. `paired`: a Float4's mask's class, and a mask's numbers'.
     uint8_t several = 0;
     ObjClass* paired = nullptr;
+    // Its fields' function, where there is one alone and no init (0.10.00047): called as its initializer is, in a frame of its own, by the VM
+    // and by native code, which could call neither it nor what made the object: `class Growth { val small = Cover() }`. Set as the class is
+    // finished (VM::seeHeaderInit); null with WW_FIELDS_ONLY_VM=1, as before.
+    ObjClosure* fieldsOnly = nullptr;
+    ObjClosure* madeBy() const { return init != nullptr ? init : fieldsOnly; }  // what is called on a new object, its arguments given
 };
 
 // A type as the program has it when it runs (M6.6 part 1): what a list or a map was made to

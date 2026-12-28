@@ -4962,8 +4962,15 @@ bool VM::construct(ObjClass* cls, int argc, bool packed, const Value* captures, 
         planHeaderLater(cls);
     // Declared fields get their initial values before the initializer runs: here, with no call,
     // where the fields' function only gives them constants and each fits (objects plan part 4).
-    if (!(cls->fieldsPlanSeen() && fieldsFromPlan(instance, cls->fieldInits[0]->proto, cls->fieldsPlan, nullptr)))
+    if (!(cls->fieldsPlanSeen() && fieldsFromPlan(instance, cls->fieldInits[0]->proto, cls->fieldsPlan, nullptr))) {
+        // (Its fields' function its initializer: a frame of its own, as for one, not a run of the VM within this one.)
+        if (cls->fieldsOnly != nullptr && argc == 0 && pendingEnums_ == 0) {
+            callClosure(cls->fieldsOnly, 0, packed);
+            return true;
+        }
         for (size_t i = 0; i < cls->fieldInits.size(); i++) callWithReceiver(Value::object(instance), cls->fieldInits[i]);
+        instance->constructing = true;  // (as RETURN_INIT leaves it no longer, where its fields' function is all there is)
+    }
     // An initializer that only gives fields its arguments and constants: given here, with no
     // frame for it, where each fits.
     if (cls->initPlanSeen() && !packed && pendingEnums_ == 0 && argc == cls->init->proto->arity && fieldsFromPlan(instance, cls->init->proto, cls->initPlan, sp_ - argc)) {
@@ -4983,8 +4990,8 @@ bool VM::construct(ObjClass* cls, int argc, bool packed, const Value* captures, 
 // Field values given with no frame (objects plan part 4, 2026-11-20). A function that gives a new
 // object's fields their values, as the compiler makes it, is a run of GET_LOCAL 0, a value,
 // SET_OWN, POP for each field, the value an argument (GET_LOCAL k) or a constant (CONST, TRUE,
-// FALSE, NULL); an initializer ends GET_LOCAL 0, RETURN_INIT and takes each argument once, a
-// fields' function ends NULL, RETURN and takes none. Such a function's work is done by construct
+// FALSE, NULL); both end GET_LOCAL 0, RETURN_INIT, an initializer takes each argument once,
+// a fields' function none. Such a function's work is done by construct
 // itself, through the caches of those SET_OWNs; any other code in it (a default, an init block,
 // a value worked out, a check) and it is called as before. False, nothing planned, where not.
 static bool planFieldsOf(VM& vm, const ObjClass* cls, const FunctionProto* p, bool isInit, std::vector<ObjClass::PlannedField>& out) {
@@ -5020,10 +5027,9 @@ static bool planFieldsOf(VM& vm, const ObjClass* cls, const FunctionProto* p, bo
         at += 13;
     }
     for (;;) {
-        if (!isInit && opAtCode(at) == Op::Null && opAtCode(at + 1) == Op::Return && at + 2 == c.size()) break;
         if (opAtCode(at) != Op::GetLocal || u16At(at + 1) != 0) return false;
         at += 3;
-        if (isInit && opAtCode(at) == Op::ReturnInit && at + 1 == c.size()) break;
+        if (opAtCode(at) == Op::ReturnInit && at + 1 == c.size()) break;
         ObjClass::PlannedField planned;
         const Op valueOp = opAtCode(at);
         if (valueOp == Op::GetLocal) {
@@ -5075,7 +5081,10 @@ void VM::seeHeaderInit(ObjClass* cls) {
     cls->initPlan.clear();
     cls->fieldsPlan.clear();
     cls->planLater = false;
+    cls->fieldsOnly = nullptr;
     if (cls->isValue || cls->isInterface || cls->isAbstract) return;
+    static const bool fieldsOnlyVm = std::getenv("WW_FIELDS_ONLY_VM") != nullptr;
+    if (!fieldsOnlyVm && cls->init == nullptr && cls->fieldInits.size() == 1 && !cls->enumSealed && !cls->anyRequired) cls->fieldsOnly = cls->fieldInits[0];
     // A function read without its body (a kept unit's, the standard library's from its cache: every Jade class, 0.9.50277) has
     // no code to plan from yet: planned as its first object is made (planHeaderLater), the bodies read then. Before, none was
     // ever planned, each object made through the initializer's frame, and native code making none of them itself.
@@ -9187,12 +9196,13 @@ bool VM::blankForRegion(void* vm, const void* klass, void* slot) noexcept {
     if (self.coreId_ != 0 || self.pendingTypeArgs_ != nullptr || self.pendingEnums_ != 0 || cls->staticInit != nullptr || cls->nextEntry != nullptr ||
         cls->planLater || cls->isAbstract || cls->isInterface || cls->enumSealed || cls->isValue ||
         (cls->fieldTypesMaker != nullptr && cls->patternsState.load(std::memory_order_acquire) != 2) || !cls->fieldsLaid.load(std::memory_order_acquire) ||
-        !cls->inlineLaid.load(std::memory_order_acquire) || (!cls->fieldInits.empty() && !cls->fieldsPlanned))
+        !cls->inlineLaid.load(std::memory_order_acquire) || (!cls->fieldInits.empty() && !cls->fieldsPlanned && cls->fieldsOnly == nullptr))
         return false;
     if (self.bytesAllocated_ > self.nextGC_) self.attention_ = true;  // (made, the region asked to leave at its next safe point)
     ObjInstance* const instance = self.newInstance(cls);
     instance->constructing = true;
-    if (!cls->fieldInits.empty() && !self.fieldsFromPlan(instance, cls->fieldInits[0]->proto, cls->fieldsPlan, nullptr)) return false;
+    // (Its fields' function what the region calls on it, 0.10.00047: ObjClass::fieldsOnly.)
+    if (cls->init != nullptr && !cls->fieldInits.empty() && !self.fieldsFromPlan(instance, cls->fieldInits[0]->proto, cls->fieldsPlan, nullptr)) return false;
     out = Value::object(instance);
     return true;
 }
@@ -9734,7 +9744,17 @@ bool VM::addForRegion(void* vm, void* list, const void* value) {
     // (On a core of a parallel section too, to a list of its own, as the VM's add there, guardWrite: 2026-12-08, a
     // parallel stream's map through __parallelMap, `made.add(...)` the VM's at every item. WW_ADD_CORE0_ONLY=1: as before.)
     static const bool core0Only = std::getenv("WW_ADD_CORE0_ONLY") != nullptr;
-    if ((core0Only && self.coreId_ != 0) || self.pendingEnums_ != 0 || l->core != self.coreId_ || l->frozen != 0 || l->packed()) return false;
+    if ((core0Only && self.coreId_ != 0) || self.pendingEnums_ != 0 || l->core != self.coreId_ || l->frozen != 0) return false;
+    if (l->packed()) {
+        // (A value of the list's own value type, whatever its size, 0.10.00047: `w.points.map { out.f.flat(it) }`, a Flat of two ints, the VM's
+        // add at every item of the world generator's Landscape.makeCell. pushsm adds those of 8 bytes. WW_WIDE_ADD_VM=1: the VM's.)
+        static const bool wideVm = std::getenv("WW_WIDE_ADD_VM") != nullptr;
+        if (wideVm || l->pack->store != ListStore::Items) return false;
+        const ObjClass* const cls = v.isObjType(ObjType::Value) ? asValue(v)->cls : v.isRef() ? refClassOrNull(v) : v.isSmall() ? smallClassOf(v) : nullptr;
+        if (cls == nullptr || cls != l->pack->itemClass) return false;
+        self.listAdd(l, v);
+        return true;
+    }
     if (v.kind == ValueKind::Ref || v.kind == ValueKind::Small || v.kind == ValueKind::Undefined || v.kind == ValueKind::EnumName) return false;
     // (listAdd's for a list of 16-byte values and an item no Ref, which own() gives as it is: put at the end, counted.)
     l->values().push_back(v);
