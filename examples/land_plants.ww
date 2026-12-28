@@ -9,14 +9,14 @@ import land_strands.*
 // How a shape gives to the wind (JadeGate's), 1 most plants; one that is not here stands still.
 private val gives : Map<string, float> = {"tree": 1.0, "willow": 1.5, "cypress": 0.8, "baobab": 0.35, "bottle_tree": 0.6, "tree_fern": 1.2, "canopy": 0.9, "conifer": 0.8,
   "acacia": 0.8, "palm": 1.5, "dead_tree": 0.45, "snag": 0.3, "bush": 0.9, "shrub": 0.7, "bloom_bush": 0.9, "fern": 1.2, "big_leaf": 1.2, "reeds": 1.4, "flowers": 1.2,
-  "spike": 1.1, "cup": 1.1, "bell": 1.1, "big_head": 0.9, "cushion": 0.35, "rosette": 0.6, "thistle": 0.8, "weed": 1.1, "cactus": 0.08}
+  "spike": 1.1, "cup": 1.1, "bell": 1.1, "big_head": 0.9, "cushion": 0.35, "rosette": 0.6, "thistle": 0.8, "weed": 1.1, "cactus": 0.08, "giant_mushroom": 0.1}
 
 // Every shape of a kind, in each of its colours, as the card has them: 32 bytes a corner.
 fun plantShapes(k : ThingKind, kind : int) : Bytes {
   val told = Shapes()
   val colours = k.color2.split("|")
   val glows = k.glow > 0
-  val bloomed = ["flowers", "spike", "cup", "bell", "big_head", "cushion", "thistle", "rosette", "bloom_bush"].contains(k.shape)
+  val bloomed = ["flowers", "spike", "cup", "bell", "big_head", "cushion", "thistle", "rosette", "bloom_bush", "toadstool", "parasol", "tuft", "puffball", "giant_mushroom"].contains(k.shape)
   val simpler = isSimplified(k.shape)
   for (c in 0..<colours.size) {
     val glow = hueOf(bloomed and colours[c] != "" ? colours[c] : k.color)
@@ -149,7 +149,7 @@ val plantParts = """
 // (After JadeGate's ground_thing.gdshader and wind.gdshaderinc: what is cut out of a shape's flat pieces, its seasons, its wind.)
 // `dotted`: for one going over from one shape into the next, drawn in both, each in some of its pixels. `ofWood`: for lengths of
 // wood, whose corners the card makes (land_wood.ww).
-fun plantLook(common : string, dotted : bool = false, ofWood : bool = false) : string => common + spaceNoise + lightParts + wayParts + thingLook + plantParts + """
+fun plantLook(common : string, dotted : bool = false, ofWood : bool = false) : string => common + spaceNoise + lightParts + caveParts + wayParts + thingLook + plantParts + """
   struct Dot { vec3 at; uint way; uint color; uint on; uint cut; uint nothing; };
   readonly buffer Thing things[];
   readonly buffer Look looks[];
@@ -174,6 +174,7 @@ fun plantLook(common : string, dotted : bool = false, ofWood : bool = false) : s
   flat varying vec3 upWay;
   flat varying vec2 trade;      // how far it has come in, and gone
   flat varying int flags;
+  flat varying float dark;      // in a cave
 
   vec2 halves(uint n, float ones) { return vec2(float(int(n << 16) >> 16), float(int(n) >> 16)) / ones; }
   vec4 corner() {
@@ -217,6 +218,7 @@ fun plantLook(common : string, dotted : bool = false, ofWood : bool = false) : s
     glow = k.glow;
     upWay = up;
     flags = k.flags;
+    dark = clamp(s.more.x - 10.0, 0.0, 1.0);
     ${ofWood ? "at += sway;" : "at = blown(s, k, foot, at, at, up, tall, detail > 0, detail > 0 && color.a > 0.35);"}
     from = foot + at;
     // (A leaf that has fallen, or a bush's dark inside with no leaves about it.)
@@ -414,6 +416,15 @@ fun plantLook(common : string, dotted : bool = false, ofWood : bool = false) : s
         vec3 slope = sign(det) * (dot(slopeOn, skinX) * r1 + dot(slopeOn, skinY) * r2) / abs(det);
         n = normalize(n - slope * min(1.0, 1.5 / max(length(slope), 1e-4)));
       }
+    } else if (c.a > 0.62 && c.a < 0.7) {
+      // A large mushroom's stem and skin: fibres that run up it, stained and worn in patches.
+      vec3 q = spot + own * 19.0;
+      float close = falls(0.02, 0.12, blur);
+      float fibre = mix(vnoise(q * vec3(9.0, 0.7, 9.0)), 0.5, smoothstep(0.03, 0.14, blur)), fine = mix(vnoise(q * vec3(38.0, 2.6, 38.0)), 0.5, smoothstep(0.008, 0.035, blur));
+      float stain = vnoise(q * vec3(0.9, 0.45, 0.9)) * 0.6 + vnoise(q * 2.7 + 11.0) * 0.4;
+      albedo *= (0.62 + 0.76 * stain) * (0.74 + 0.36 * fibre + 0.24 * fine);
+      albedo = mix(albedo, albedo * vec3(0.52, 0.46, 0.36), smoothstep(0.58, 0.78, vnoise(q * vec3(1.7, 0.6, 1.7) + 31.0)) * 0.7);
+      n = normalize(wn - (vec3(vnoise(q * vec3(9.0, 0.7, 9.0) + 3.0), 0.5, vnoise(q * vec3(9.0, 0.7, 9.0) + 41.0)) - 0.5) * 0.55 * close);
     } else if (leafy > 0.5) {
       vec3 q = spot + own * 19.0;
       float needle = mix(vnoise(q * vec3(22.0, 6.0, 22.0)), 0.5, smoothstep(0.015, 0.06, blur));
@@ -435,8 +446,9 @@ fun plantLook(common : string, dotted : bool = false, ofWood : bool = false) : s
     vec3 ground = vec3(0.22, 0.24, 0.12) * (0.4 + 0.6 * lit);
     float toward = max(dot(n, scene.sun.xyz), 0.0);
     vec3 light = sunlight * 0.72 * (albedo * toward + through * (1.0 - toward)) + (albedo + through * 0.5) * mix(ground, sky, 0.5 + 0.5 * n.y) * 1.4;
-    // (Its glow in its leaves, shaded as they are; hardly any in its bark.)
-    float glows = broad ? clamp(dot(albedo, vec3(0.333)) / max(before, 1e-3) * dot(c.rgb, vec3(0.8)), 0.05, 1.3) : bark ? 0.06 : 1.0;
+    light = darkened(light, albedo, n, from, dark);
+    // (Its glow in its leaves, shaded as they are; hardly any in its bark, or a mushroom's stem.)
+    float glows = broad ? clamp(dot(albedo, vec3(0.333)) / max(before, 1e-3) * dot(c.rgb, vec3(0.8)), 0.05, 1.3) : bark || (c.a > 0.62 && c.a < 0.7) ? 0.06 : 0.4 + 0.6 * smoothstep(-0.6, 1.0, dot(n, upWay) * 0.6 - dot(n, normalize(from)) * 0.4);
     light += pow(glow.rgb, vec3(2.2)) * glow.w * glows * (1.0 - cover);
     return shown(hazed(light, from));
   }

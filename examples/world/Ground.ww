@@ -82,10 +82,12 @@ class Ground(tables : Tables, recipe : Recipe, map : view List<int>? = null) : G
     val world = waterMap
     val m = world == null ? noMap : world.sample(q)
     val coast = near ? worn!!.coastOf(rel.base + Math.max(0, uplift), m.inland) : 0
+    // (And a plain's, seen from not so far.)
+    val plain = near and across <= 5000 * metre ? worn!!.plainOf(rel.base + Math.max(0, uplift), uplift, coast, m, s.climate.heat) : 0
     var carved = notCarved
     if (near) {
       // (All of it in the ranges and on the coasts, and nowhere cut off short.)
-      val all = clamp(Math.max(coast * 8, (uplift - 100 * metre) * one / (80 * metre)), 0, one)
+      val all = clamp(Math.max(Math.max(coast, plain) * 8, (uplift - 100 * metre) * one / (80 * metre)), 0, one)
       if (all > 0) {
         carved = worn!!.at(q)
         uplift += carved.by * all / one
@@ -140,7 +142,8 @@ class Ground(tables : Tables, recipe : Recipe, map : view List<int>? = null) : G
     // near to (fun over realism: real plains are flatter).
     if (rel.weights > 0) {
       // (Less where its ravines have shaped it already.)
-      val amount = (3 * metre + rises / rel.weights / 10 * (4 * rel.weights - 3 * Math.min(ridges, rel.weights)) / (4 * rel.weights)) * (one - Math.min(flatShare, one) * 9 / 10) / one
+      // (And on a plain, where its rivers have.)
+      val amount = (3 * metre + rises / rel.weights / 10 * (one - plain * 65 / 100) / one * (4 * rel.weights - 3 * Math.min(ridges, rel.weights)) / (4 * rel.weights)) * (one - Math.min(flatShare, one) * 9 / 10) / one
       val plain = ridges < rel.weights ? clamp(2 * detailField.at(q), -noiseScale, noiseScale) : 0
       val ridged = ridges > 0 ? clamp(noiseScale - 5 * Math.abs(detailField.at(q)) / 2, -noiseScale, noiseScale) : 0
       val shape = (plain * (rel.weights - ridges) + ridged * ridges) / rel.weights
@@ -211,9 +214,12 @@ class Ground(tables : Tables, recipe : Recipe, map : view List<int>? = null) : G
       val outline = rel.base + uplift + m.silt
       s.height += m.silt
       var wet = m.wet
+      var salty = 0
       var damp = 0 // (damp: by its small streams: what grows there, not another biome)
-      if (m.salt > 0) {
-        s.height = outline + (s.height - outline) * (one - m.salt * 9 / 10) / one
+      // (A salt flat's edge wanders as a lake's shore does.)
+      salty = m.salt <= 0 or m.salt >= one ? m.salt : clamp(m.salt + shoreField.fineShare(q) / fineUp * (m.salt * (one - m.salt) / one) * 16 / 10 / one, 0, one)
+      if (salty > 0) {
+        s.height = outline + (s.height - outline) * (one - salty * 9 / 10) / one
       }
       val marsh = swampBiome >= 0 and m.salt == 0 and outline >= seaTop ? marshAt(q, s, m, rel, outline) : 0
       val lakeShare = m.lake != noWater ? lakeAt(q, s, m) : 0
@@ -240,7 +246,7 @@ class Ground(tables : Tables, recipe : Recipe, map : view List<int>? = null) : G
         val land = landscape
         if (land != null and nets > 0) { damp = land.at(q, nets, across, s, made, meets, marsh) }
       }
-      covered(q, s, m, wet, damp, marsh, across, peaks, outline, cut, pools)
+      covered(q, s, m, wet, damp, marsh, salty, across, peaks, outline, cut, pools)
     } else {
       if (seaRadius > 0 and R + s.height >= seaRadius) { s.biome = nearestBiome(s.climate, true, peaks) }
       s.bare = s.height
@@ -289,7 +295,7 @@ class Ground(tables : Tables, recipe : Recipe, map : view List<int>? = null) : G
   }
 
   // What grows there: how wet it is, its biome, and a swamp's water. (`cut`: how far a river has cut into it.)
-  private fun covered(q : Point, s : Surface, m : MapSample, rained : int, damp : int, marsh : int, across : int, peaks : bool, outline : int, cut : int, pools : bool) {
+  private fun covered(q : Point, s : Surface, m : MapSample, rained : int, damp : int, marsh : int, salty : int, across : int, peaks : bool, outline : int, cut : int, pools : bool) {
     // (The map's cells are tens of km across, read in straight lines between: how wet it is wanders some hundred
     // metres, so a wood's edge does too.)
     var wet = rained + edgeField.at(q) * one * 7 / 100 / noiseScale
@@ -312,8 +318,11 @@ class Ground(tables : Tables, recipe : Recipe, map : view List<int>? = null) : G
     val overSea = seaRadius > 0 and R + s.height >= seaRadius
     // (Its biome as cold as it is up there: mountains' tops tundra and ice.)
     val up = heatUp(heat, s.height)
-    val hereHeat = up + tongue / 3
-    s.biome = m.salt > one / 2 and saltBiome >= 0 and s.water == noWater ? saltBiome : biomeOf(hereHeat, s.climate.wet, inland, overSea, peaks)
+    // (And ice where its summers are cold too: far inland they are warm enough to thaw it, however cold the year, and it is tundra.)
+    val summers = Math.max(0, s.climate.swing / 2 - one / 5) * 7 / 10
+    val cold = coldAt(s.climate, s.height)
+    val hereHeat = tongue / 3 + (cold < one * 14 / 100 ? clamp(cold + summers, 0, one * 14 / 100) : up)
+    s.biome = salty > one / 2 and saltBiome >= 0 and s.water == noWater and hereHeat > one * 12 / 100 ? saltBiome : biomeOf(hereHeat, s.climate.wet, inland, overSea, peaks)
     if (untold > 0 and s.biome >= 0 and s.biome != saltBiome) { mottled(s, wetWas, tongue, untold, up, inland, overSea, peaks) }
     // (A swamp, or a delta's green flats where it's wet.)
     if (swampBiome >= 0 and s.water == noWater and m.salt == 0 and s.height >= seaTop and hereHeat > one / 4 and

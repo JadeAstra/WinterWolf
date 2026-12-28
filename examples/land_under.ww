@@ -1,0 +1,224 @@
+// What is over, under and beside one in a cave: the ground's own triangles about a place, of the finest pieces, kept as they come.
+// (Out in the open the map from above says how high it is; under a roof only these know.)
+import Jade.*
+import world.Packed.*
+
+// How large the squares are that a piece's triangles are found by.
+private val square = 2.0
+
+private class Kept(val low : view List<float>, val side : float, val corners : Bytes, val triangles : Bytes, val many : int) {
+  // Which triangles are over each square, found out when one first comes near.
+  private var squares : Map<int, List<int>>? = null
+  fun over(i : int, j : int) : view List<int>? {
+    if (squares == null) {
+      val all : Map<int, List<int>> = {:}
+      for (n in 0..<many) {
+        val (a, b, c) = Triple(corner(n, 0), corner(n, 1), corner(n, 2))
+        if (a == b or b == c or a == c) { continue }
+        val (ax, bx, cx) = Triple(corners.float32(a), corners.float32(b), corners.float32(c))
+        val (az, bz, cz) = Triple(corners.float32(a + 8), corners.float32(b + 8), corners.float32(c + 8))
+        for (x in Math.floor(Math.min(ax, Math.min(bx, cx)) / square).toInt()..Math.floor(Math.max(ax, Math.max(bx, cx)) / square).toInt()) {
+          for (z in Math.floor(Math.min(az, Math.min(bz, cz)) / square).toInt()..Math.floor(Math.max(az, Math.max(bz, cz)) / square).toInt()) {
+            all.getOrPut(x * 65536 + z) { [] }.add(n)
+          }
+        }
+      }
+      squares = all
+    }
+    return squares!![i * 65536 + j]
+  }
+  fun corner(n : int, k : int) : int => triangles.uint16(n * 6 + k * 2) * cornerBytes
+}
+
+// How far about one it is known, beside one and over and under.
+private val wide = 1.0
+private val tall = 12.0
+
+class Underfoot {
+  private val pieces : Map<int, Kept> = {:}
+  // Those about the place last asked for, nine numbers each.
+  private val about : List<float> = []
+  private var atX = 1e30
+  private var atY = 0.0
+  private var atZ = 0.0
+
+  // `clusters`: how many of its clusters of `each` triangles are its surface, not its skirt.
+  fun put(id : int, low : view List<float>, side : float, corners : Bytes, triangles : Bytes, clusters : int, each : int) {
+    pieces[id] = Kept(low, side, corners, triangles, clusters * each)
+    atX = 1e30
+  }
+  fun remove(id : int) { if (pieces.remove(id) != null) { atX = 1e30 } }
+
+  private fun gather(x : float, y : float, z : float) {
+    if (Math.abs(x - atX) < 0.5 and Math.abs(z - atZ) < 0.5 and Math.abs(y - atY) < 2.0) { return }
+    atX = x
+    atY = y
+    atZ = z
+    about.clear()
+    for (p in pieces.values) {
+      // (A piece lies askew in this frame.)
+      val r = p.side * 1.7321
+      val (px, py, pz) = Triple(x - p.low[0], y - p.low[1], z - p.low[2])
+      if (Math.abs(px) > r + wide or Math.abs(py) > r + tall or Math.abs(pz) > r + wide) { continue }
+      val (i0, j0) = Pair(Math.floor((px - wide) / square).toInt(), Math.floor((pz - wide) / square).toInt())
+      val (i1, j1) = Pair(Math.floor((px + wide) / square).toInt(), Math.floor((pz + wide) / square).toInt())
+      for (i in i0..i1) { for (j in j0..j1) {
+        val list = p.over(i, j)
+        if (list == null) { continue }
+        for (n in list!!) {
+          val (a, b, c) = Triple(p.corner(n, 0), p.corner(n, 1), p.corner(n, 2))
+          val (ax, bx, cx) = Triple(p.corners.float32(a) - px, p.corners.float32(b) - px, p.corners.float32(c) - px)
+          val (left, right) = Pair(Math.min(ax, Math.min(bx, cx)), Math.max(ax, Math.max(bx, cx)))
+          if (left > wide or right < -wide) { continue }
+          val (az, bz, cz) = Triple(p.corners.float32(a + 8) - pz, p.corners.float32(b + 8) - pz, p.corners.float32(c + 8) - pz)
+          val (back, front) = Pair(Math.min(az, Math.min(bz, cz)), Math.max(az, Math.max(bz, cz)))
+          if (back > wide or front < -wide) { continue }
+          // (Once, though it is over more squares than one: from the first of them that is looked at.)
+          if (Math.max(i0, Math.floor((left + px) / square).toInt()) != i or Math.max(j0, Math.floor((back + pz) / square).toInt()) != j) { continue }
+          val (ay, by, cy) = Triple(p.corners.float32(a + 4) - py, p.corners.float32(b + 4) - py, p.corners.float32(c + 4) - py)
+          if (Math.min(ay, Math.min(by, cy)) > tall or Math.max(ay, Math.max(by, cy)) < -tall) { continue }
+          about.addAll([ax + x, ay + y, az + z, bx + x, by + y, bz + z, cx + x, cy + y, cz + z])
+        }
+      } }
+    }
+  }
+
+  // The nearest of the ground straight under a place (`way` -1) or over it (1). Null: none is known, or the place is in the
+  // rock: what is seen from there is the back of it.
+  fun straight(x : float, y : float, z : float, way : float) : float? {
+    gather(x, y, z)
+    var best = 1e30
+    var isFront = false
+    for (i in 0..<about.size step 9) {
+      val (ux, uz) = Pair(about[i] - x, about[i + 2] - z)
+      val (vx, vz) = Pair(about[i + 3] - x, about[i + 5] - z)
+      val (wx, wz) = Pair(about[i + 6] - x, about[i + 8] - z)
+      val area = (wx - ux) * (vz - uz) - (vx - ux) * (wz - uz)
+      if (Math.abs(area) < 1e-9) { continue }
+      val kb = (uz * (wx - ux) - ux * (wz - uz)) * -1.0 / area
+      val kc = (ux * (vz - uz) - uz * (vx - ux)) * -1.0 / area
+      if (kb < 0.0 or kc < 0.0 or kb + kc > 1.0) { continue }
+      val far = (about[i + 1] + (about[i + 4] - about[i + 1]) * kb + (about[i + 7] - about[i + 1]) * kc - y) * way
+      if (far < 0.0 or far >= best) { continue }
+      best = far
+      isFront = area * way > 0.0      // (what faces up has less than none from above)
+    }
+    return isFront ? y + best * way : null
+  }
+
+  // How far a ball that is in the ground's surface is to be moved to be out of it, level: x and z.
+  fun apart(x : float, y : float, z : float, r : float) : Pair<float, float> {
+    gather(x, y, z)
+    var (px, pz) = Pair(x, z)
+    for (i in 0..<about.size step 9) {
+      if (Math.min(about[i + 1], Math.min(about[i + 4], about[i + 7])) > y + r or Math.max(about[i + 1], Math.max(about[i + 4], about[i + 7])) < y - r) { continue }
+      val (dx, dy, dz) = nearestOn(i, px, y, pz)
+      val far = Math.sqrt(dx * dx + dy * dy + dz * dz)
+      if (far >= r or far < 1e-6) { continue }
+      val level = Math.sqrt(dx * dx + dz * dz)
+      if (level < 0.35 * far) { continue }     // (a floor, or a roof)
+      px -= dx / level * (r - far)
+      pz -= dz / level * (r - far)
+    }
+    return Pair(px - x, pz - z)
+  }
+  // From a place to the nearest of a triangle.
+  private fun nearestOn(i : int, x : float, y : float, z : float) : Triple<float, float, float> {
+    val (ax, ay, az) = Triple(about[i] - x, about[i + 1] - y, about[i + 2] - z)
+    val (ex, ey, ez) = Triple(about[i + 3] - x - ax, about[i + 4] - y - ay, about[i + 5] - z - az)
+    val (fx, fy, fz) = Triple(about[i + 6] - x - ax, about[i + 7] - y - ay, about[i + 8] - z - az)
+    val (ee, ef, ff) = Triple(ex * ex + ey * ey + ez * ez, ex * fx + ey * fy + ez * fz, fx * fx + fy * fy + fz * fz)
+    val (ea, fa) = Pair(-(ex * ax + ey * ay + ez * az), -(fx * ax + fy * ay + fz * az))
+    val whole = ee * ff - ef * ef
+    var (s, t) = Pair(0.0, 0.0)
+    if (whole > 1e-12) {
+      s = (ea * ff - fa * ef) / whole
+      t = (fa * ee - ea * ef) / whole
+    }
+    if (whole <= 1e-12 or s < 0.0 or t < 0.0 or s + t > 1.0) {
+      // On one of its sides, then.
+      var best = 1e30
+      fun side(s0 : float, t0 : float, s1 : float, t1 : float) {
+        val (qx, qy, qz) = Triple(ax + ex * s0 + fx * t0, ay + ey * s0 + fy * t0, az + ez * s0 + fz * t0)
+        val (gx, gy, gz) = Triple(ex * (s1 - s0) + fx * (t1 - t0), ey * (s1 - s0) + fy * (t1 - t0), ez * (s1 - s0) + fz * (t1 - t0))
+        val k = (-(qx * gx + qy * gy + qz * gz) / Math.max(1e-12, gx * gx + gy * gy + gz * gz)).coerceIn(0.0, 1.0)
+        val (hx, hy, hz) = Triple(qx + gx * k, qy + gy * k, qz + gz * k)
+        val far = hx * hx + hy * hy + hz * hz
+        if (far < best) {
+          best = far
+          s = s0 + (s1 - s0) * k
+          t = t0 + (t1 - t0) * k
+        }
+      }
+      side(0.0, 0.0, 1.0, 0.0)
+      side(0.0, 0.0, 0.0, 1.0)
+      side(1.0, 0.0, 0.0, 1.0)
+    }
+    return Triple(ax + ex * s + fx * t, ay + ey * s + fy * t, az + ez * s + fz * t)
+  }
+}
+
+// One who walks or flies over a ground and in its caves: where their feet are, and whether there is a roof over them.
+class Standing(private val under : Underfoot?, private val heightAt : (float, float) -> float) {
+  var x = 0.0
+  var z = 0.0
+  var feet = 0.0
+  var isUnder = false
+  // How much lower than `eyes` one must hold one's head there.
+  var stoops = 0.0
+  // Goes so far with one's eyes `over` one's feet (more than `eyes`: flying). Returns how far over them they are then.
+  fun go(dx : float, dz : float, over : float, eyes : float) : float {
+    val (toX, toZ) = Pair(x + dx, z + dz)
+    val top = heightAt(toX, toZ)
+    val flies = over > eyes + 0.01
+    // (From where one looks down for the floor: the hips, or one's eyes in the air.)
+    val from = feet + (flies ? over : 0.9)
+    if (under == null or top == 0.0 or top <= from + 0.3) {
+      // In the open; what is over a shaft or a cliff's foot too.
+      x = toX
+      z = toZ
+      val eye = feet + over
+      val fell = isUnder and flies
+      feet = top
+      isUnder = false
+      stoops = 0.0
+      return fell ? Math.max(eyes, eye - top) : over
+    }
+    // Something is over that place: a roof with room under it, or a slope.
+    var (px, pz) = Pair(toX, toZ)
+    if (isUnder) {
+      // (One's head goes under what is low, one's body does not go through it.)
+      for (at in [feet + 0.6, feet + (flies ? over : 1.0)]) {
+        val off = under!!.apart(px, at, pz, 0.35)
+        px += off.first
+        pz += off.second
+      }
+    }
+    val floor = under!!.straight(px, from, pz, -1.0)
+    val roof = under!!.straight(px, from, pz, 1.0)
+    if (floor == null or roof == null or roof!! - floor!! < 1.1 or (!flies and feet - floor!! > 2.0)) {
+      // (In a cave there is no way on, nor down a drop one could not climb again; out in the open it is only a steep slope to go up.)
+      if (!isUnder) {
+        x = toX
+        z = toZ
+        feet = top
+      }
+      return over
+    }
+    val eye = feet + over
+    x = px
+    z = pz
+    feet = floor!!
+    isUnder = true
+    var room = roof!! - floor!! - 0.25
+    if (!flies) {
+      // (Bowed before one is there.)
+      for (k in 0..<4) {
+        val near = under!!.straight(px + [0.45, -0.45, 0.0, 0.0][k], from, pz + [0.0, 0.0, 0.45, -0.45][k], 1.0)
+        if (near != null) { room = Math.min(room, Math.max(near!! - floor!! - 0.25, 0.8)) }
+      }
+    }
+    stoops = flies ? 0.0 : Math.max(0.0, eyes - room)
+    return flies ? Math.max(Math.min(eyes, room), Math.min(eye - floor!!, room)) : over
+  }
+}

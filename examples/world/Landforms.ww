@@ -75,7 +75,8 @@ val nearRange = 2
 val nearRift = 4
 val nearShore = 8
 val nearWater = 16
-private val nearNames = ["volcano", "range", "rift", "shore", "water"]
+val nearTilted = 32     // where the plates have pushed the land up a little: its layers of rock lie slanting
+private val nearNames = ["volcano", "range", "rift", "shore", "water", "tilted"]
 
 // From one number to another.
 value Range(val least : int, val most : int) { fun has(v : int) : bool { return v >= least and v <= most } }
@@ -132,6 +133,7 @@ class Form(val f : Frame, val kind : Landform, val r : int, val tall : int, val 
   var s = 0
   var top = base    // (a fan's or a cirque's head, and its foot)
   var low = 0
+  var holds = true    // whether water stands in it: none does for long under a dry sky
 }
 
 // How much of each of a coast's shapes is asked for at a place, and how tall (they run on from cell to cell, so all
@@ -158,23 +160,35 @@ private fun wave(seed : int, x : int, y : int, wide : int) : int {
   // (Turned a little, and through the lattice's middle, where it is never 0 all along.)
   return clamp(gradient3(seed & 0xffffffff, (x * 12 + y * 5) * noiseUnit / (size * 13), (y * 12 - x * 5) * noiseUnit / (size * 13) + noiseUnit * 37 / 100, noiseUnit * 45 / 100) * 15 / 10, -one, one)
 }
+// The same at a place on the world: it has no seams anywhere.
+fun waveOn(seed : int, q : Point, wide : int) : int {
+  val size = Math.max(1, wide)
+  return clamp(gradient3(seed & 0xffffffff, floorDiv(q.x * noiseUnit, size), floorDiv(q.y * noiseUnit, size), floorDiv(q.z * noiseUnit, size)) * 15 / 10, -one, one)
+}
+// Whether a pattern is told by such alone: then all of its kind are one, the world over.
+fun isSeamless(shape : int) : bool => shape == shapeBlades or shape == shapeGullies
 private fun cellHash(seed : int, i : int, j : int) : int { return mix(mix((seed << 20) ^ i) ^ j) }
 
 // What a landform does at a place q. (`other`: how far into the next pattern the place is too, out of one; `across`:
 // how far apart the places asked for are.)
-fun shapeAt(form : Form, q : Point, across : int, other : int, s : Surface, shores : Shores) {
+//
+// Patterns of one kind side by side are one (`within` 0 or more: how far inside them all a place is, out of one): `form` is told
+// for all of them then, with the frame, the turn and the seed they share, and `tall` and `base` are what they come to there.
+fun shapeAt(form : Form, q : Point, across : int, other : int, s : Surface, shores : Shores, within : int = -1, tall : int = 0, base : int = 0) {
   val px = form.f.eastOf(q)
   val py = form.f.northOf(q)
   val far = length(px, py)
   val r = form.r
-  if (far >= r) { return }
+  if (far >= r and within < 0) { return }
   val shape = form.shape
   // (Its outline in and out, never past its round. Long ones taper to their own ends: cut off by a ragged outline, a
   // channel would end in a cliff.)
-  val n = clamp(wave(form.seed, px, py, r * 2 / 3) + wave(form.seed + 1, px, py, r / 5) / 3 + wave(form.seed + 2, px, py, r / 16) / 10, -one, one)
+  val onWorld = within >= 0 and isSeamless(shape)
+  val n = onWorld ? clamp(waveOn(form.seed, q, r * 2 / 3) + waveOn(form.seed + 1, q, r / 5) / 3 + waveOn(form.seed + 2, q, r / 16) / 10, -one, one)
+    : clamp(wave(form.seed, px, py, r * 2 / 3) + wave(form.seed + 1, px, py, r / 5) / 3 + wave(form.seed + 2, px, py, r / 16) / 10, -one, one)
   val tapers = shape == shapeRidge or shape == shapeCut or shape == shapeDikes or shape == shapeArc or shape == shapeFan or shape == shapeArch
   val d = tapers ? far : far + far * (n + one) / one * Math.max(form.ragged, isPattern(shape) ? one * 6 / 10 : 0) / (2 * one)
-  var into = d * one / r
+  var into = within < 0 ? d * one / r : (one - within) + (one - within) * (n + one) / one * Math.max(form.ragged, one * 6 / 10) / (2 * one)
   val blurred = (shape == shapeSteps ? form.tall * 2 : form.grain) < across * 2   // (its pattern smaller than the grid asking)
   if (other > 0 and !blurred) { into = Math.max(into, one - (one - into - other) * 3) }   // (up to where it meets the next)
   if (into >= one) { return }
@@ -192,7 +206,9 @@ fun shapeAt(form : Form, q : Point, across : int, other : int, s : Surface, shor
   // (A pattern's: all of it but by its edge. Blurred, only its colour is seen, which runs on into the next's: no
   // seams.)
   val fade = smooth((blurred ? o + other : o) * 3)
-  val at = Shaping(form, s, px, py, d, into, n, fade, blurred, across)
+  // (What it is high, blurred: none at its edge, or there would be a step.)
+  val rise = blurred and other > 0 ? smooth((o - other) * 2) : fade
+  val at = Shaping(form, s, px, py, d, into, n, fade, blurred, across, within < 0 ? form.tall : tall, within < 0 ? form.base : base, rise)
   when (shape) {
     shapeRaised -> at.raised()
     shapeCone -> at.cone()
@@ -203,7 +219,7 @@ fun shapeAt(form : Form, q : Point, across : int, other : int, s : Surface, shor
     shapeArc -> at.arc()
     shapeRows -> at.rows()
     shapeMounds -> at.mounds()
-    shapeBlades, shapeGullies -> at.blades()
+    shapeBlades, shapeGullies -> at.blades(onWorld ? q : null)
     shapeHexes -> at.hexes()
     shapeSteps -> at.steps()
     shapePolygons -> at.polygons()
@@ -218,12 +234,11 @@ fun shapeAt(form : Form, q : Point, across : int, other : int, s : Surface, shor
 // A landform at a place on it: px and py from its middle, x and y turned its way; `into` 0 at its middle, one at its
 // edge, `o` the other way about; n the noise of its outline.
 private class Shaping(val form : Form, val s : Surface, val px : int, val py : int, val d : int, val into : int, val n : int,
-  val fade : int, val blurred : bool, val across : int) {
+  val fade : int, val blurred : bool, val across : int, val H : int, val base : int, val rise : int) {
   val x = (px * form.c + py * form.s) / one
   val y = (py * form.c - px * form.s) / one
   val o = one - into
   val r = form.r
-  val H = form.tall
   val g = form.grain
   val before = s.height
 
@@ -284,7 +299,7 @@ private class Shaping(val form : Form, val s : Surface, val px : int, val py : i
       if (xi > one * 75 / 100) {
         s.height = Math.max(s.height, Math.min(before + high, form.base + v))
       }
-      if (form.fill > 0 and form.base > form.sea) {
+      if (form.fill > 0 and form.holds and form.base > form.sea) {
         pooled(form.base - H + H * form.fill / one)
       }
     } else {
@@ -294,12 +309,18 @@ private class Shaping(val form : Form, val s : Surface, val px : int, val py : i
     colored(upToOne(o * 3))
   }
 
-  // Rings of ridges, grain apart.
+  // Rings of ridges, about grain apart: a dome's hard layers, worn flat. (Each its own height, closer together outward, broken
+  // through where streams once ran.)
   fun rings() {
     if (!blurred) {
-      val c = sine(d * one / g + 16384) / 2 + one / 2
-      s.height += H * c / one * smooth(o * 3) / one * (one * 7 / 10 + n * 3 / 10) / one
-      colored(c * fade / one)
+      val out = d + wave(form.seed + 3, px, py, r / 2) * g / one * 45 / 100
+      val at = Math.max(0, out) * (one + Math.max(0, out) * 6 / 10 * one / r) / g
+      val ring = at / one
+      val c = sine(at + 16384) / 2 + one / 2
+      val whole = (one * 45 / 100 + (cellHash(form.seed, ring, 9) & 0xffff) * 55 / 100) * upToOne(one * 75 / 100 + wave(form.seed + 50 + ring, px, py, r * 35 / 100) * 13 / 10) / one
+      val up = c * whole / one
+      s.height += H * up / one * smooth(o * 3) / one
+      colored(up * fade / one)
     }
   }
 
@@ -357,7 +378,7 @@ private class Shaping(val form : Form, val s : Surface, val px : int, val py : i
     val k = floorDiv(p, g)
     val t = (p - k * g) * one / g
     if (blurred) {
-      s.height += H * 3 / 10 * fade / one
+      s.height += H * 3 / 10 * rise / one
       return
     }
     val lee = clamp(form.edge / 2, one / 20, one / 2)
@@ -373,9 +394,9 @@ private class Shaping(val form : Form, val s : Surface, val px : int, val py : i
   fun mounds() {
     val longer = one + form.rim
     val gx = g * longer / one
-    val tall = H + (form.fill > 0 ? Math.max(0, form.sea - form.base) : 0)
+    val tall = H + (form.fill > 0 ? Math.max(0, form.sea - base) : 0)
     if (blurred) {
-      s.height += tall / 4 * fade / one
+      s.height += tall / 4 * rise / one
       colored(form.edge < one ? fade * 28 / 100 : fade) // (as much of it as they cover)
       return
     }
@@ -434,14 +455,14 @@ private class Shaping(val form : Form, val s : Surface, val px : int, val py : i
   }
 
   // Blades: sharp ridges every way; gullies: ditches every way, branching.
-  fun blades() {
+  fun blades(q : Point?) {
     if (blurred) {
-      s.height += (form.shape == shapeBlades ? H / 3 : -H / 4) * fade / one
+      s.height += (form.shape == shapeBlades ? H / 3 : -H / 4) * rise / one
       colored(fade)
       return
     }
-    val a = Math.abs(wave(form.seed + 7, px, py, g))
-    val b = Math.abs(wave(form.seed + 8, px, py, g * 2 / 5))
+    val a = Math.abs(q != null ? waveOn(form.seed + 7, q, g) : wave(form.seed + 7, px, py, g))
+    val b = Math.abs(q != null ? waveOn(form.seed + 8, q, g * 2 / 5) : wave(form.seed + 8, px, py, g * 2 / 5))
     val sharp = Math.max(0, one - a * (form.shape == shapeBlades ? 5 : 4))
     val finer = Math.max(0, one - b * 4)
     if (form.shape == shapeBlades) {
@@ -612,7 +633,7 @@ private class Shaping(val form : Form, val s : Surface, val px : int, val py : i
   fun fan() {
     val ax = x + r * 8 / 10
     val da = length(ax, y)
-    val whole = r * 16 / 10
+    val whole = r * 15 / 10 + n * r / 10 / one   // (its foot in lobes)
     if (ax <= 0 or da >= whole) { return }
     val aside = Math.abs(y) * one / Math.max(1, da)
     val e = upToOne((one * 78 / 100 + n * 12 / 100 - aside) * 2)

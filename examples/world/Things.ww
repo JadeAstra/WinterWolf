@@ -6,6 +6,7 @@ import WorldMath.*
 import Tables.*
 import GroundBase.*
 import Ground.*
+import Caves.*
 
 // Things are set out on a lattice in space about the sphere, a tier's cells this far apart (1.5, 4, 10 and 40 m), each
 // holding one at most; a tile is 32 of a tier's cells each way.
@@ -13,6 +14,12 @@ val thingTiers = 4
 val thingSpacing = [384, 1024, 2560, 10240]
 val tileCells = 32
 private val thingSalt = 0x3b9e17c5
+// What is in caves is set out in cubes of its own, wherever under the ground: a tile of them is so many cells each way.
+val caveTier = 4
+private val caveCell = 2 * metre
+private val caveTile = 16
+private val deepest = 60 * metre         // (none lower under the ground: caves are drawn to about there)
+private val highest = 9 * metre          // (nor in halls higher than about this)
 
 // ── Where a thing may be ───────────────────────────────────────────
 val ruleScree = 0
@@ -37,8 +44,14 @@ val ruleAbyss = 17
 val ruleLakebed = 18
 val rulePond = 19
 val ruleSwamp = 20
+// (Under the ground: a cave's roof and its floor; and the floor on a world whose life is not the Earth's. A biome named with one of
+// them is the ground's over the cave.)
+val ruleCaveRoof = 21
+val ruleCaveFloor = 22
+val ruleStrangeCave = 23
 val thingRules = ["@scree", "@rocky", "@cold", "@gravel", "@basalt", "@ejecta", "@pavement", "@shore", "@green", "@oasis", "@shallows",
-  "@beach", "@tideline", "@reef", "@kelp", "@seagrass", "@seabed", "@abyss", "@lakebed", "@pond", "@swampwater"]
+  "@beach", "@tideline", "@reef", "@kelp", "@seagrass", "@seabed", "@abyss", "@lakebed", "@pond", "@swampwater",
+  "@cave_roof", "@cave_floor", "@strange_cave"]
 
 // ── Shapes ─────────────────────────────────────────────────────────
 // How far each spreads, as a share of its height (in a hundred: the least, and how much more by chance), and its solid
@@ -56,15 +69,24 @@ val thingShapes = [
   ThingShape("starfish", 420, 120, 0), ThingShape("sand_dollar", 330, 80, 0), ThingShape("coral_branch", 75, 30, 0), ThingShape("coral_dome", 95, 30, 0),
   ThingShape("coral_table", 150, 60, 0), ThingShape("sea_fan", 55, 15, 0), ThingShape("tube_sponge", 42, 15, 0), ThingShape("anemone", 80, 30, 0),
   ThingShape("urchin", 100, 20, 0), ThingShape("kelp", 9, 4, 0), ThingShape("sea_grass", 200, 60, 0), ThingShape("lily_pad", 900, 300, 0), ThingShape("wrack", 600, 250, 0),
-  ThingShape("willow", 46, 12, 22), ThingShape("cypress", 20, 8, 26), ThingShape("baobab", 40, 12, 8), ThingShape("bottle_tree", 27, 7, 11), ThingShape("tree_fern", 45, 15, 26)]
+  ThingShape("willow", 46, 12, 22), ThingShape("cypress", 20, 8, 26), ThingShape("baobab", 40, 12, 8), ThingShape("bottle_tree", 27, 7, 11), ThingShape("tree_fern", 45, 15, 26),
+  // (Mushrooms.)
+  ThingShape("toadstool", 130, 40, 0), ThingShape("spotted_cap", 130, 40, 0), ThingShape("parasol", 110, 40, 0), ThingShape("bolete", 130, 40, 0), ThingShape("funnel", 150, 50, 0),
+  ThingShape("ink_cap", 80, 30, 0), ThingShape("puffball", 200, 60, 0), ThingShape("tuft", 110, 40, 0), ThingShape("brackets", 75, 30, 0), ThingShape("giant_mushroom", 45, 20, 15),
+  // (What drips make in caves.)
+  ThingShape("stalactite", 28, 14, 0), ThingShape("stalagmite", 40, 20, 0), ThingShape("stone_column", 22, 10, 0)]
 val firstPlant = 5
 val shapeLog = 26
 val shapeLily = 45     // (floats on the water)
 private val shapeWillow = 47
-private val treeShapes = [5, 6, 29, 30]   // (a tree, a conifer, a snag, a canopy; and all from a willow on)
+private val shapeToadstool = 52
+private val shapeStalactite = 62
+private val shapeStalagmite = 63
+private val shapeColumn = 64
+private val treeShapes = [5, 6, 29, 30]   // (a tree, a conifer, a snag, a canopy; and all from a willow to a tree fern)
 private val crowns = ["tree", "willow", "cypress", "baobab", "bottle_tree", "canopy", "conifer", "acacia", "bush", "shrub", "bloom_bush", "cushion"]
-private val woods = ["dead_tree", "snag", "log", "stump", "sticks"]
-private val heads = ["flowers", "spike", "cup", "bell", "big_head", "cushion"]
+private val woods = ["dead_tree", "snag", "log", "stump", "sticks", "brackets"]
+private val heads = ["flowers", "spike", "cup", "bell", "big_head", "cushion", "toadstool", "spotted_cap", "parasol", "bolete", "funnel", "ink_cap", "puffball", "tuft", "giant_mushroom"]
 
 // Trees need a summer: none where its warmest month's heat is under this (about 10 degrees), whatever the rest of its
 // year.
@@ -122,6 +144,7 @@ class Thing {
   var dry = 0
   var moss = 0            // what grows on stone and wood there, 0 to 255
   var lichen = 0
+  var hangs = false       // from a cave's roof: its foot is up there
 }
 
 // A kind of thing, its numbers made whole.
@@ -143,7 +166,7 @@ private class Kind(val id : int, val row : ThingKind, biomes : List<string>, bio
   val rules = List(thingRules.size) { 0 }
   val inBiome = List(biomes.size) { -1 }
   var any = false
-  val tree = treeShapes.contains(shape) or shape >= shapeWillow
+  val tree = treeShapes.contains(shape) or (shape >= shapeWillow and shape < shapeToadstool)
   val stands = (plant and shape < shapeLog) or shape >= shapeWillow
   // Seen from far off: how much of the ground one covers, of the average size (square metres).
   var shades = 0.0
@@ -183,8 +206,8 @@ private class Kind(val id : int, val row : ThingKind, biomes : List<string>, bio
     val z = thingShapes[shape]
     val s = row.shape
     val wide = (low.toFloat() + (high - low).toFloat() / 3.0) / 256.0 * (z.spread + z.more / 2).toFloat() / 100.0
-    val full = crowns.contains(s) ? 0.75 : (!plant ? 0.8 : (s == "log" ? 0.12 : (woods.contains(s) ? 0.1 : (s == "palm" or s == "tree_fern" ? 0.45
-      : (s == "cactus" ? 0.5 : (s == "sea_grass" ? 0.85 : 0.35))))))
+    val full = crowns.contains(s) ? 0.75 : (!plant ? 0.8 : (s == "log" ? 0.12 : (woods.contains(s) ? 0.1 : (s == "giant_mushroom" ? 0.7 : (s == "palm" or s == "tree_fern" ? 0.45
+      : (s == "cactus" ? 0.5 : (s == "sea_grass" ? 0.85 : 0.35)))))))
     shades = Math.pi * wide * wide * full
     // (Its leaves' colour; flowers': their colours' average, about half of what is seen.)
     val leaf = hexParts(row.color)
@@ -274,6 +297,8 @@ class Things(val g : Ground) {
   private val names = g.tables.biomes.map { it.id }
   private val mine = (0..<names.size).filter { g.tables.biomes[it].grounds.contains(g.kind.id) }
   private val kinds : List<List<Kind>> = [[], [], [], []]
+  private val inCaves : List<Kind> = []
+  private var isStrange = false        // (its life is not the Earth's)
   private val grasses = g.tables.biomes.map { GrassKind(it) }
   // Whether anything grows on it, the land's own.
   var lives = false
@@ -283,9 +308,16 @@ class Things(val g : Ground) {
       if (row.tier < 0 or row.tier >= thingTiers) { continue }
       val q = Kind(k, row, names, mine)
       if (!q.any or q.density <= 0) { continue }
+      if ((ruleCaveRoof..ruleStrangeCave).any { q.rules[it] > 0 }) {
+        inCaves.add(q)
+        continue
+      }
       kinds[row.tier].add(q)
       lives = lives or (q.plant and q.inBiome.any { it >= 0 })
     }
+    // (What grows by a rule alone, on gravel or by a pond, does so only where anything does.)
+    if (!lives) { for (list in kinds) { list.removeAll { it.plant } } }
+    isStrange = lives and mine.any { b -> g.tables.biomes[b].grounds.size == 1 }
   }
   private val solids = kinds.map { its -> its.any { it.solid } }
   private val unders = kinds.map { its -> its.any { it.under } }
@@ -606,10 +638,152 @@ class Things(val g : Ground) {
     return out
   }
 
+  // ── In caves ───────────────────────────────────────────────────────
+  private fun height(q : Kind, drawn : int) : int { return q.low + (q.high - q.low) * (drawn * drawn / 65536) / 65536 }
+  // How likely a kind is on a cave's roof or its floor there, under such ground.
+  private fun caveChance(q : Kind, roof : bool, c : Point, s : Surface, heat : int, wet : int) : int {
+    var m = roof ? q.rules[ruleCaveRoof] : Math.max(q.rules[ruleCaveFloor], isStrange ? q.rules[ruleStrangeCave] : 0)
+    if (m <= 0) { return 0 }
+    val here = s.biome < 0 ? -1 : q.inBiome[s.biome]
+    if (here == 0) { return 0 }
+    m = Math.max(m, here) * fit(heat, q.heatLeast, q.heatMost) / one
+    m = m * fit(wet, q.wetLeast, q.wetMost) / one
+    if (q.patch > 0 and m > 0) { m = m * clamp((patchNoise(q, c) - noiseScale * 15 / 100) * 4 * one / (noiseScale * 30 / 100), 0, 4 * one) / one }
+    return m * q.density / one
+  }
+  // What hangs and stands in a cave about a cell of the lattice: from its place up to the roof and down to the floor. Drips make
+  // stone where the ground over it is wet (most of it under limestone's), and ice where the year is frozen: from the roof, and
+  // often under that from the floor, joined where the roof is low. And what grows in the dark, where it is damp and not cold.
+  private fun inCave(ix : int, iy : int, iz : int, out : List<Thing>) {
+    val h = idOf(caveTier, ix, iy, iz)
+    val p = Point(ix * caveCell + ((h >> 16) & 0xffff) * caveCell / 65536, iy * caveCell + ((h >> 32) & 0xffff) * caveCell / 65536, iz * caveCell + ((h >> 48) & 0xffff) * caveCell / 65536)
+    // (Whether there is a cave at all, first: that asks two noises and nothing of the ground over it.)
+    if (g.cave(p, 12 * metre) < metre / 2) { return }
+    val r = distance(p.x, p.y, p.z)
+    val c = g.onSphere(p, r)
+    val s = g.surfaceOn(c)
+    val ground = R + s.height
+    if (ground - r < 3 * metre or ground - r > deepest or (g.seaRadius > 0 and s.height < g.seaTop) or s.sand > 127) { return }
+    fun rockAt(q : Point, high : int) : int { return g.densityUnder(q, ground - high, s.height, s.sand) }
+    fun at(high : int) : Point { return Point(p.x + p.x * (high - r) / r, p.y + p.y * (high - r) / r, p.z + p.z * (high - r) / r) }
+    if (rockAt(p, r) > -metre / 4) { return }
+    // (Rock's edge: by steps as long as it is far, and then between the last two.)
+    fun edge(way : int) : int {
+      var had = r
+      var air = rockAt(p, r)
+      while (Math.abs(had - r) < highest) {
+        val next = had + way * clamp(-air * 3 / 4, metre / 5, metre)
+        val there = rockAt(at(next), next)
+        if (there >= 0) {
+          var (free, solid) = Pair(had, next)
+          for (n in 0..3) {
+            val half = (free + solid) / 2
+            if (rockAt(at(half), half) >= 0) { solid = half } else { free = half }
+          }
+          return solid
+        }
+        had = next
+        air = there
+      }
+      return 0
+    }
+    val roof = edge(1)
+    val floor = edge(-1)
+    if (roof == 0 or floor == 0 or ground - roof < 3 * metre / 2 or (g.seaRadius > 0 and floor < g.seaRadius + metre / 4)) { return }
+    val gap = roof - floor
+    // (Not on a wall.)
+    val el = Math.max(1, distance(c.x, c.y, 0))
+    val aside = metre * 6 / 10
+    val east = Point(-c.y * aside / el, c.x * aside / el, 0)
+    val e = Point(east.x, east.y, east.z)
+    val n = Point(-c.z * e.y / R, c.z * e.x / R, (c.x * e.y - c.y * e.x) / R)
+    fun level(high : int, most : int) : bool {
+      val q = at(high)
+      return Math.abs(rockAt(Point(q.x + e.x, q.y + e.y, q.z + e.z), high)) < most and Math.abs(rockAt(Point(q.x + n.x, q.y + n.y, q.z + n.z), high)) < most
+    }
+    val own = mix(h ^ thingSalt)
+    val heat = g.heatAt(s.climate, s.height)
+    val wet = s.climate.wet
+    fun drawn(roofs : bool, much : int) : Kind? {
+      var sum = 0
+      for (q in inCaves) {
+        val m = caveChance(q, roofs, c, s, heat, wet)
+        // (A column where the roof is low enough, as tall as that.)
+        if (m <= 0 or (q.shape == shapeColumn and (gap < q.low or gap > q.high))) { continue }
+        sum += m
+        if (much < sum) { return q }
+      }
+      return null
+    }
+    var least = ground - floor
+    for (k in 0..<4) {
+      val far = (k % 2 == 0 ? 25 : -25)
+      val o = k < 2 ? e : n
+      least = Math.min(least, R + g.surfaceOn(g.onSphere(Point(c.x + o.x * far / 3, c.y + o.y * far / 3, c.z + o.z * far / 3)), pools = false, across = metre).height - floor)
+    }
+    fun put(q : Kind, high : int, tall : int, bits : int) {
+      val z = thingShapes[q.shape]
+      val t = Thing()
+      t.id = h ^ q.id
+      t.kind = q.id
+      t.biome = s.biome
+      t.height = tall
+      t.spread = tall * (z.spread + ((bits >> 8) & 0xff) * z.more / 256) / 100
+      t.turn = (bits >> 16) & 0xffff
+      t.tint = (bits >> 32) & 0xff
+      t.variety = (bits >> 40) & 0xff
+      t.hangs = q.rules[ruleCaveRoof] > 0
+      // (No winter in there; how dark it is, told past where any winter is: as Drawn.gloom.)
+      t.snowMargin = 10 * one + clamp((least - metre) / 8 * 256, 0, one)
+      t.halfSwing = 0
+      t.at = at(high)
+      out.add(t)
+    }
+    var dripped = false
+    if (level(roof, metre * 5 / 10)) {
+      val q = drawn(true, own & 0xffff)
+      if (q != null) {
+        put(q!!, roof, Math.min(height(q!!, (own >> 16) & 0xffff), gap * 45 / 100), own >>> 8)
+        dripped = true
+      }
+    }
+    if (!level(floor, metre * 4 / 10)) { return }
+    val next = mix(own ^ 0x51ed27)
+    var q = drawn(false, next & 0xffff)
+    // (Two in three times what hangs has something under it, of the same water.)
+    if (dripped and q == null and ((next >> 50) & 3) != 0) { q = inCaves.firstOrNull { it.shape == shapeStalagmite and caveChance(it, false, c, s, heat, wet) > 0 } }
+    if (q == null) { return }
+    val most = q!!.shape == shapeColumn ? gap + metre / 5 : gap * (q!!.shape == shapeStalagmite ? 40 : 65) / 100
+    put(q!!, floor, q!!.shape == shapeColumn ? most : Math.min(height(q!!, (next >> 16) & 0xffff), most), next >>> 8)
+  }
+  // The tiles of caves within `reach` of an eye, wherever it is (not its place on the sphere): none that is all over the ground.
+  fun caveTiles(eye : Point, reach : int) : List<Tile> {
+    val out : List<Tile> = []
+    if (inCaves.isEmpty() or !lives or !water or g.caveShare <= 0) { return out }
+    val T = caveCell * caveTile
+    fun gap(p : int, i : int) : int { return Math.max(0, Math.max(i * T - p, p - (i + 1) * T)) }
+    for (i in floorDiv(eye.x - reach, T)..floorDiv(eye.x + reach, T)) {
+      for (j in floorDiv(eye.y - reach, T)..floorDiv(eye.y + reach, T)) {
+        for (k in floorDiv(eye.z - reach, T)..floorDiv(eye.z + reach, T)) {
+          if (distance(gap(eye.x, i), gap(eye.y, j), gap(eye.z, k)) > reach) { continue }
+          val m = Point(i * T + T / 2, j * T + T / 2, k * T + T / 2)
+          val r = distance(m.x, m.y, m.z)
+          val under = R + g.surfaceOn(g.onSphere(m, r), pools = false, across = 8 * metre).height - r
+          if (under > -T and under < deepest + T) { out.add(Tile(caveTier, i, j, k)) }
+        }
+      }
+    }
+    return out
+  }
+
   // ── Where to look ──────────────────────────────────────────────────
   // A tile's things.
   fun things(t : Tile) : List<Thing> {
     val out : List<Thing> = []
+    if (t.tier == caveTier) {
+      for (ix in t.x * caveTile..<(t.x + 1) * caveTile) { for (iy in t.y * caveTile..<(t.y + 1) * caveTile) { for (iz in t.z * caveTile..<(t.z + 1) * caveTile) { inCave(ix, iy, iz, out) } } }
+      return out
+    }
     if (!has(t.tier)) { return out }
     val S = thingSpacing[t.tier].toFloat()
     for (ix in t.x * tileCells..<(t.x + 1) * tileCells) {

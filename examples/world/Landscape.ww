@@ -105,7 +105,9 @@ private class Cell(val id : int, val f : Frame, val size : int) {
 private val noRuns : List<int> = []
 
 // The landforms that reach a cell, each with its middle in the cell's frame.
-private class FormNear(val form : Form, val x : int, val y : int)
+// `r`: how far from there it reaches. `all`: what it shares with those of its kind about it, where it is a pattern (null: it is
+// not, or nothing); the same one for all of them.
+private class FormNear(val form : Form, val x : int, val y : int, val r : int, val all : Form?)
 private class About(val id : int, val f : Frame, val forms : List<FormNear>, val arches : bool)
 
 // A net of cells: how big they are, how many along a face's side, what lies on them.
@@ -122,6 +124,7 @@ private class Net(val index : int, val R : int, val kinds : List<Landform>) {
   val cells = Kept<Cell>(40)
   val placed = Kept<Form?>(1200)
   val abouts = Kept<About>(150)
+  val fields = Kept<Form>(100)
   // (The cells asked for last: the next question's most likely in one of them.)
   val heldCells = List<Cell?>(16) { null }
   val heldAbouts = List<About?>(16) { null }
@@ -455,7 +458,7 @@ class Landscape(val g : GroundBase, streams : int) {
   }
 
   // Where the land is lowest between two places, by halves: the middle moved aside to the lowest of five, and again in
-  // each half.
+  // each half. Where the ground does not say, it wanders: each half leans aside a way of its own.
   private fun findWay(k : int, a : Point, b : Point, deep : int, out : List<Point>) {
     if (deep <= 0) {
       out.add(b)
@@ -468,12 +471,13 @@ class Landscape(val g : GroundBase, streams : int) {
     val dx = fb.x - fa.x
     val dy = fb.y - fa.y
     val l = Math.max(1, length(dx, dy))
+    val lean = ((mix(g.recipe.seed ^ mix(m.x ^ mix(m.y ^ mix(m.z)))) & 0xffff) - one / 2) * 4 / 9 * l / one
     var best = m
     var low = 0
     for (i in 0..<(deep > 1 ? 5 : 3)) {
       val s = (i == 0 ? 0 : (i == 1 ? 1 : (i == 2 ? -1 : (i == 3 ? 2 : -2)))) * l / 9
       val at = i == 0 ? m : f.round(-dy * s / l, dx * s / l, R)
-      val h = before(k, at).height + Math.abs(s) / 60   // (not aside for nothing)
+      val h = before(k, at).height + Math.abs(s - lean) / 60   // (not aside for nothing)
       if (i == 0 or h < low) {
         low = h
         best = at
@@ -514,7 +518,7 @@ class Landscape(val g : GroundBase, streams : int) {
       val many = root(all.cells * one * one)
       val dry = !wet or all.run < all.cells * one * 22 / 100
       val r = net.size * (40 + ((h >> 8) & 0xff) * 60 / 256) / 1000 * Math.min(many, 3 * one) / one * (dry ? 3 : 2) / 2
-      val p = Pond(me.at, r, here.kind != noStream ? here.top + here.cut : me.height - metre * 6 / 10, dry ? 0 : 2 * metre + r / 30, (h >> 20) & 0xffffffff, dry)
+      val p = Pond(me.at, r, here.kind != noStream ? here.top + here.cut : me.height - metre * 6 / 10, dry ? 0 : 2 * metre + Math.min(r / 30, 12 * metre + r / 150), (h >> 20) & 0xffffffff, dry)
       if ((dry or all.run >= one * 6 / 10) and fits(k, p, 4 * metre)) { none.ponds.add(p) }
       return none
     }
@@ -828,9 +832,9 @@ class Landscape(val g : GroundBase, streams : int) {
       val h = mix(h0 ^ mix(kind.salt))
       var chance = kind.chance
       if (kind.patch > 0) {
-        // (In patches: all of them there, none elsewhere.)
+        // (In patches: a pattern all over one, of what stands alone one in two or so of the places there; none elsewhere.)
         val n = noiseAt((kind.salt & 0xffffffff) ^ g.recipe.seed, at, kind.patch)
-        chance = clamp((n * one / noiseScale - (one * 55 / 100 - kind.chance * 11 / 10)) * 6, 0, one)
+        chance = clamp((n * one / noiseScale - (one * 55 / 100 - kind.chance * 11 / 10)) * 6, 0, isPattern(kind.shape) ? one : one * 45 / 100)
       }
       if ((h & 0xffff) >= chance) { continue }
       fun between(of : Range, bit : int) : int {
@@ -846,6 +850,9 @@ class Landscape(val g : GroundBase, streams : int) {
       // (What needs no more looking about first.)
       if (!kind.heat.has(heat) or !kind.wet.has(here.climate.wet) or !kind.over.has(here.height - (g.seaRadius > 0 ? sea : 0))) { continue }
       if ((kind.near & nearRange) != 0 and asked.uplift < 350 * metre) { continue }
+      if ((kind.near & nearTilted) != 0 and asked.uplift < 60 * metre) { continue }
+      // (What was heaped up where a stream runs turned it aside, or was carried off.)
+      if ((kind.shape == shapeRaised or kind.shape == shapeCone) and asked.off < r * 3 / 4) { continue }
       if ((kind.near & nearRift) != 0 and asked.uplift > -120 * metre) { continue }
       if (!kind.biomes.isEmpty() and !kind.biomes.contains(here.biome)) { continue }
       if ((kind.near & nearVolcano) != 0 and asked.volcanic < one * 4 / 100 and g.volcanoesNear(at, 25000 * metre).isEmpty()) { continue }
@@ -869,6 +876,7 @@ class Landscape(val g : GroundBase, streams : int) {
       if (!kind.steep.has((high - low) * one / (2 * far))) { continue }
       if ((kind.near & nearShore) != 0 and (wets == 0 or wets == 8)) { continue }
       val form = Form(f, kind, r, between(kind.tall, 28), here.height, sea, mix(h) >>> 32)
+      form.holds = kind.shape != shapeBowl or (kind.near & nearVolcano) != 0 or here.climate.wet >= one * 28 / 100 or here.height < sea
       // (Turned its own way, or downhill.)
       val steepest = length(gx, gy)
       if (kind.aim and steepest > 0) {
@@ -908,11 +916,33 @@ class Landscape(val g : GroundBase, streams : int) {
         val form = placed(k, net.off(face, du, dv))
         if (form == null or forms.any { it.form.f.o == form.f.o }) { continue }   // (a cell come to two ways, by a cube's corner)
         val at = f.flat(form.f.o)
-        val most = net.size * 9 / 16 + form.r
-        if (Math.abs(at.x) <= most and Math.abs(at.y) <= most) { forms.add(FormNear(form, at.x, at.y)) }
+        val all = k > 0 and isPattern(form.shape) ? fieldOf(k, form) : null
+        // (Those that are one reach into each other.)
+        val r = all == null ? form.r : Math.min(form.r * 14 / 10, net.size)
+        val most = net.size * 9 / 16 + r
+        if (Math.abs(at.x) <= most and Math.abs(at.y) <= most) { forms.add(FormNear(form, at.x, at.y, r, all)) }
       }
     }
     return About(c, f, forms, forms.any { it.form.shape == shapeArch })
+  }
+
+  // What the patterns of a kind share over a cell of a much coarser net, or all over the world: their frame, their seed, which
+  // way they lie.
+  private fun fieldOf(k : int, form : Form) : Form {
+    val kind = form.kind
+    val over = nets4[Math.max(0, k - 2)]
+    val id = isSeamless(kind.shape) ? 0 : over.idAt(form.f.o)
+    val h = mix(hash(k, id, saltForm) ^ mix(kind.salt))
+    val key = h & 0xffffffffffff
+    val had = nets4[k].fields.get(key)
+    if (had != null) { return had }
+    val at = over.middle(id, 0, 0)
+    val all = Form(frameAt(at, R), kind, nets4[k].size / 2, form.tall, form.base, form.sea, mix(h) >>> 32)
+    var turn = (h >> 40) & 0xffff
+    if (kind.patch > 0) { turn = noiseAt((kind.salt >>> 32) ^ g.recipe.seed, at, kind.patch * 3) * one / noiseScale }
+    all.c = sine(turn + 16384)
+    all.s = sine(turn)
+    return nets4[k].fields.keep(key, all)
   }
 
   // What is about a place, on one of the nets.
@@ -969,24 +999,47 @@ class Landscape(val g : GroundBase, streams : int) {
     val x = near.f.eastOf(q)
     val y = near.f.northOf(q)
     // (Where patterns meet, only the one it is further into, less how far it is into the next: two over each other would
-    // be a third, cross-hatched.)
+    // be a third, cross-hatched. Those that are one count together.)
     var most = 0
     var next = 0
     var first = -1
+    var tall = 0
+    var base = 0
     var any = false
     for (i in 0..<near.forms.size) {
       val it = near.forms[i]
       val form = it.form
-      if (Math.abs(x - it.x) >= form.r or Math.abs(y - it.y) >= form.r) { continue }
+      if (Math.abs(x - it.x) >= it.r or Math.abs(y - it.y) >= it.r) { continue }
       any = true
       if (!isPattern(form.shape)) { continue }
-      val o = one - length(x - it.x, y - it.y) * one / form.r
-      if (o > most) {
+      val o = one - length(x - it.x, y - it.y) * one / it.r
+      if (o <= 0) { continue }
+      var sum = o
+      var high = o * (form.tall >> 4)
+      var low = o * (form.base >> 4)
+      val all = it.all
+      if (all != null) {
+        if (first >= 0 and near.forms[first].all == all) { continue }
+        for (j in 0..<near.forms.size) {
+          val its = near.forms[j]
+          if (j == i or its.all != all) { continue }
+          val more = one - length(x - its.x, y - its.y) * one / its.r
+          if (more <= 0) { continue }
+          sum += more
+          high += more * (its.form.tall >> 4)
+          low += more * (its.form.base >> 4)
+        }
+      }
+      // (Where two meet, their border wanders.)
+      val into = clamp(all == null ? sum : sum + (waveOn(all.seed + 21, q, 260 * metre) * 2 + waveOn(all.seed + 22, q, 50 * metre)) / 14 * clamp(sum * 4, 0, one) / one, 0, one)
+      if (into > most) {
         next = most
-        most = o
+        most = into
         first = i
-      } else {
-        next = Math.max(next, o)
+        tall = high / sum * 16
+        base = low / sum * 16
+      } else if (all == null or first < 0 or near.forms[first].all != all) {
+        next = Math.max(next, into)
       }
     }
     if (!any) { return 0 }
@@ -997,9 +1050,11 @@ class Landscape(val g : GroundBase, streams : int) {
     for (i in 0..<near.forms.size) {
       val it = near.forms[i]
       val form = it.form
-      if (Math.abs(x - it.x) >= form.r or Math.abs(y - it.y) >= form.r or (under and !form.under)) { continue }
-      val pattern = isPattern(form.shape)
-      if (!pattern or i == first) { shapeAt(form, q, across, pattern ? next : 0, s, shores) }
+      if (Math.abs(x - it.x) >= it.r or Math.abs(y - it.y) >= it.r or (under and !form.under)) { continue }
+      if (!isPattern(form.shape)) { shapeAt(form, q, across, 0, s, shores) } else if (i == first) {
+        val all = it.all
+        if (all == null) { shapeAt(form, q, across, next, s, shores) } else { shapeAt(all, q, across, next, s, shores, most, tall, base) }
+      }
     }
     if (s.sand > 0) {
       // (Deep sand buries all but what stands high over it.)
@@ -1043,10 +1098,11 @@ class Landscape(val g : GroundBase, streams : int) {
       val into = d * one / Math.max(1, p.r)
       if (p.dry) {
         // (A pan: flat, bare, pale; its sides the ground's.)
-        if (into < one * 14 / 10) {
-          val w = smooth((one * 14 / 10 - into) * 5 / 2)
-          s.height += (p.top - s.height) * w / one
-          s.looks(lookClay, w * 215 / one)
+        if (into < one * 15 / 10) {
+          s.height += (p.top - s.height) * smooth((one * 15 / 10 - into) * 5 / 4) / one
+          // (Its clay in tongues and patches, thinner to its edge.)
+          val torn = into + (shore(px, py, p.r / 9) * 5 + shore(py, px, p.r / 27) * 3) * (one / noiseScale) / 10
+          s.looks(lookClay, smooth((one * 13 / 10 - torn) * 14 / 10) * 190 / one)
         }
       } else if (into < one) {
         inPond = true

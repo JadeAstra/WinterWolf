@@ -1,0 +1,71 @@
+// from source only: it reads the tables the examples have
+// A world's climates and what they cover (examples/world): woods where rain stays in the ground, deserts where the sun takes it,
+// ice where it is cold all year and nowhere salt; each kind of land there is somewhere, and none of them most of it.
+import "../examples/world/WorldMath.ww".*
+import "../examples/world/Tables.ww".*
+import "../examples/world/GroundBase.ww".*
+import "../examples/world/Ground.ww".*
+
+// (Where a collection comes at every safe point (GC stress) nothing that needs a world is tried: one takes minutes then.)
+val quick = Program.environment["WW_TEST_QUICK"] != null
+val wrong : List<string> = []
+fun right(what : string, itIs : bool) { if (!itIs) { wrong.add(what) } }
+fun biomes() {
+  val here = FilePath(Process.currentCommand().last()).parent ?: FilePath(".")
+  val tables = tablesIn(here.resolve("../examples/resources/world").text)
+
+  val R = 6371000 * metre
+  val g = Ground(tables, Recipe(19088743, R, tables.ground("temperate"), 17067))
+  val sea = g.seaRadius - R
+  val names = tables.biomes.map { it.id }
+
+  // Points of a spiral over the world, the land of them: how far from the equator, and what covers it. (Asked for so far apart that
+  // no range is worn down for a point alone.)
+  val all : Map<string, int> = {:}
+  val zones : List<Map<string, int>> = []
+  for (k in 0..<9) { zones.add({:}) }
+  var land = 0
+  val count = 6000
+  for (i in 0..<count) {
+    val z = 1.0 - 2.0 * (i + 0.5) / count
+    val o = i * 2.399963229728653 % (2.0 * Math.pi)
+    val r = Math.sqrt(1.0 - z * z)
+    val s = g.surface(pointOf(r * Math.cos(o) * 6371000.0, r * Math.sin(o) * 6371000.0, z * 6371000.0), across = 20000 * metre)
+    if (s.height < sea or s.water != noWater) { continue }
+    land += 1
+    val name = names[s.biome]
+    val zone = zones[Math.min(8, (Math.asin(Math.abs(z)) * 18.0 / Math.pi).toInt())]
+    zone[name] = (zone[name] ?: 0) + 1
+    all[name] = (all[name] ?: 0) + 1
+  }
+  fun share(from : int, to : int, kinds : List<string>) : float {
+    var some = 0
+    var every = 0
+    for (k in from / 10..<to / 10) {
+      every += zones[k].values.sum()
+      some += kinds.sumOf { zones[k][it] ?: 0 }
+    }
+    return some * 100.0 / Math.max(1, every)
+  }
+  right("a quarter of it is land", land > count / 6 and land < count / 3)
+  right("no kind of land is a third of it: $all", all.values.max() * 3 < land)
+  for (name in ["ice_sheet", "tundra", "taiga", "forest", "grassland", "desert", "cold_desert", "savanna", "jungle", "swamp", "karst", "badlands"]) { right("there is $name", (all[name] ?: 0) > 0) }
+  val woods = ["taiga", "forest", "jungle", "swamp", "karst"]
+  val deserts = ["desert", "cold_desert", "badlands", "salt_flat"]
+  right("by the equator, no desert nor ice: ${zones[0]}", share(0, 10, ["cold_desert", "ice_sheet", "tundra"]) < 5.0 and share(0, 10, woods) > 35.0)
+  right("deserts about 30 degrees: ${zones[2]} ${zones[3]}", share(20, 40, deserts) > 30.0 and share(20, 40, deserts) < 65.0)
+  right("woods more than a third from 40 to 60: ${zones[4]} ${zones[5]}", share(40, 60, woods) > 35.0 and share(40, 60, deserts) < 12.0)
+  right("tundra and ice from 60 to 70: ${zones[6]}", share(60, 70, ["tundra", "ice_sheet"]) > 70.0 and share(60, 70, ["tundra"]) > 25.0)
+  right("ice at the poles: ${zones[7]} ${zones[8]}", share(70, 90, ["ice_sheet"]) > 60.0 and share(70, 90, deserts) == 0.0)
+
+  // So much rain wets cold ground more than warm, never less than it wets hot ground; and what is frozen all year is never dry.
+  for (rain in 0..10) { for (heat in 0..<20) {
+    val (a, b) = Pair(g.moistAt(rain * one / 10, heat * one / 20), g.moistAt(rain * one / 10, (heat + 1) * one / 20))
+    if (a < b or b < rain * one / 10 or a > one) { right("so much rain, colder, is wetter", false) }
+  } }
+  right("frozen ground is not dry", g.moistAt(0, 0) >= one / 2 and g.moistAt(0, one / 2) == 0)
+}
+if (!quick) { biomes() }
+for (w in wrong) { println(w) }
+println("wrong: ${wrong.size}")
+// expect: wrong: 0
