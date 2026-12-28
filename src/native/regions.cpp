@@ -6769,7 +6769,7 @@ struct Region {
                 if (first < 0 || closureHas(first, top, c.i)) island();
                 for (const auto& [y, k] : s.kinds)
                     if (y < first && (k.bits & (kCopies | kWhole)) != 0 && k.src >= first && k.src < top) island();
-                if (count > 0) move(c, top - 1, first);
+                if (count > 0) move(c, top - 1, first, first + 1);
                 s.top = first + 1;
                 c.fall(s);
                 return;
@@ -8700,8 +8700,8 @@ struct Region {
     }
 
     // A move of a slot, or its push: what it holds goes with it, and what the region knows of it
-    // (a Fact).
-    void move(Ctx& c, int from, int to) {
+    // (a Fact). `after`: the stack's top after the instruction, where it lowers it.
+    void move(Ctx& c, int from, int to, int after = -1) {
         const Fact* known = factOf(c.s, from);
         int16_t fact = known != nullptr ? static_cast<int16_t>(known - facts.data()) : static_cast<int16_t>(-1);
         // A value of a value type as entered, as the frame has it: the copy known as one too (its
@@ -8713,14 +8713,19 @@ struct Region {
                 v.value = cls;
                 fact = intern(v);
             }
-        moveSlot(c, from, to);
+        moveSlot(c, from, to, after);
         if (fact >= 0) c.s.kinds[to].fact = fact;
     }
-    void moveSlot(Ctx& c, int from, int to) {
+    // (How it is read next is looked for from the top the instruction leaves, 0.10.00053: from the one before it a block's result, moved
+    // down by POP_UNDER, was no longer on top, `noise(q).toFloat() / 10.0` in a body put in place was read past its toFloat() as the float the
+    // division takes, sure and so unchecked, and an int's bits were divided. tests/native_block_result.ww. WW_MOVED_TOP_BEFORE=1: as before.)
+    void moveSlot(Ctx& c, int from, int to, int after = -1) {
+        static const bool topBefore = std::getenv("WW_MOVED_TOP_BEFORE") != nullptr;
+        const int top = to >= c.s.top ? to + 1 : after >= 0 && !topBefore ? after : c.s.top;
         const K k = c.s.kind(from);
         if (inMemory(k)) {
             // Written in memory: a copy, read there; or, read next as a number, loaded and checked.
-            int cls = useClass(c.i, to, to >= c.s.top ? to + 1 : c.s.top);
+            int cls = useClass(c.i, to, top);
             if (cls < 0) {
                 // Pushed for the SET_INDEX right after to set (`cells.cells[i] = color` in a body
                 // put in place, its argument pushed): a copy of the slot, read there, and made in
@@ -8743,7 +8748,7 @@ struct Region {
             // read and write the slot elsewhere (a guess): checked in memory to be one (an int,
             // not a byte), so that it is one here as it is once the region has written the slot.
             // (Not the slot's hints: where slots are shared, they may be another variable's.)
-            const int cls = useClass(c.i, to, to >= c.s.top ? to + 1 : c.s.top);
+            const int cls = useClass(c.i, to, top);
             const bool sure = cls >= 0;
             if (cls < 0) {
                 // Pushed (a list for its item to be set, say): a copy of the slot as entered,

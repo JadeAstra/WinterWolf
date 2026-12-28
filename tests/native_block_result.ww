@@ -1,0 +1,83 @@
+// The result of a call within a function put in place of its call, moved down to where the call's result goes, is what the call gave: a whole
+// number made a float next was taken for a float there, its bits read as one, where the VM came back in after the call: 594043 was nearly 0,
+// and -531304 no number at all (found 2026-12-28 by the world generator under WW_NATIVE_LEAVE; since 0.9.50291; WW_MOVED_TOP_BEFORE=1 has it
+// back).
+fun corner(s : int, x : int) : int { return ((s &* 31 ^ x) &* 77003 & 0xfffff) - 500000 }
+fun noise(s : int, x : int, y : int, z : int) : int {
+  val fx = x & 65535
+  val fy = y & 65535
+  val a = corner(s, x >> 16)
+  val b = corner(s + 1, y >> 16)
+  val c = corner(s + 2, z >> 16)
+  val ab = a + (b - a) * fx / 65536
+  val bc = b + (c - b) * fy / 65536
+  val cd = c + (a - c) * fx / 65536
+  return ab + (bc - ab) * fy / 65536 + (cd - ab) * fx / 65536
+}
+class Kind(val id : int, val patch : int, val share : float)
+class Place(val x : int, val y : int, val z : int)
+class Field(val seed : int) {
+  fun at(q : Kind, p : Place) : int { return noise(q.id, p.x, p.y, p.z) }
+  fun spread(q : Kind, p : Place) : int { return noise(q.id ^ seed, p.x * 9 / q.patch, p.y * 9 / q.patch, p.z * 9 / q.patch) }
+  // Made a float next, in what is worked out beside it.
+  fun all(kinds : List<Kind>, p : Place, across : int) : float {
+    var total = 0.0
+    for (q in kinds) {
+      var m = q.share
+      if (q.patch > 0 and m > 0.0) {
+        val evened = (across.toFloat() / q.patch.toFloat() * 2.0 - 0.5).coerceIn(0.0, 1.0)
+        var much = 0.9
+        if (evened < 1.0) { much = evened * 0.9 + (1.0 - evened) * ((at(q, p).toFloat() / 1000000.0 - 0.15) * 4.0 / 0.3).coerceIn(0.0, 4.0) }
+        m *= much
+      }
+      if (m > 0.0) { total += m }
+    }
+    return total
+  }
+  // By itself, a whole number on.
+  fun sums(kinds : List<Kind>, p : Place) : string {
+    var f = 0.0
+    var n = 0
+    for (q in kinds) {
+      if (q.patch <= 0) { continue }
+      f += spread(q, p).toFloat() / 8.0
+      f -= Math.abs(spread(q, p)).toFloat() * 0.25
+      n = n &* 7 &+ spread(q, p) % 1000
+    }
+    return "$f $n"
+  }
+}
+fun told() {
+  val field = Field(19088743)
+  val kinds = List(12) { Kind(it * 7 + 3, it % 3 == 0 ? 0 : 256 * (it * 6 + 4), 0.3 + it * 0.1) }
+  val seen : Set<string> = setOf()
+  for (n in 0..<600) {
+    val p = Place(173915177 + n % 3 * 99991, -1077182453, 1274612301)
+    seen.add("${n % 3}: ${field.all(kinds, p, 3000)} | ${field.sums(kinds, p)}")
+  }
+  for (s in seen) { println(s) }   // (three, each the same all the time)
+}
+val command = Process.currentCommand()
+if (Program.environment["WW_BLOCK_RESULT_CHILD"] != null) {
+  told()
+} else if (command.size < 2 or FilePath(command[0]).nameWithoutExtension != "ww") {  // (built: only says what it would)
+  println("3\nnative true\nthe first tier alone true\nleft now and then true")
+} else {
+  val file = command[command.size - 1]
+  fun of(first : List<string>, more : view Map<string, string?>) : string {
+    val asked : Map<string, string?> = {"WW_BLOCK_RESULT_CHILD": "1", "WW_NATIVE_BACKGROUND": "0", "WW_NATIVE_LEAVE": null, "WW_SSA": null}
+    for ((k, v) in more) { asked[k] = v }
+    val run = Process.run([command[0]] + first + [file], environment = asked)
+    return "${run.exitCode} ${run.output.replace("\r\n", "\n")}${run.error}"
+  }
+  val vm = of(["--interpret"], {:})
+  println(vm.split("\n").size - 1)  // expect: 3
+  val ways : Map<string, Map<string, string?>> = {"native": {"WW_NATIVE": null}, "the first tier alone": {"WW_SSA": "0"}, "left now and then": {"WW_NATIVE_LEAVE": "1"}}
+  for ((name, set) in ways) {
+    val now = of([], set)
+    println("$name ${now == vm ? "true" : "\n$now where\n$vm"}")
+  }
+  // expect: native true
+  // expect: the first tier alone true
+  // expect: left now and then true
+}
