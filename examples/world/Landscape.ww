@@ -329,7 +329,7 @@ class Landscape(val g : GroundBase, streams : int) {
   }
   private fun numbersOf(net : Net, f : Form?) : List<int> {
     if (f == null) { return [-1] }
-    return [net.kinds.indexOf(f.kind), f.f.o.x, f.f.o.y, f.f.o.z, f.r, f.tall, f.base, f.sea, f.seed, f.c, f.s, f.top, f.low]
+    return [net.kinds.indexOf(f.kind), f.f.o.x, f.f.o.y, f.f.o.z, f.r, f.tall, f.base, f.sea, f.seed, f.c, f.s, f.top, f.low, f.holds ? 1 : 0]
   }
   private fun formFrom(net : Net, n : Numbers) : Form? {
     val kind = n.next()
@@ -339,6 +339,7 @@ class Landscape(val g : GroundBase, streams : int) {
     f.s = n.next()
     f.top = n.next()
     f.low = n.next()
+    f.holds = n.next() != 0
     return f
   }
 
@@ -819,6 +820,9 @@ class Landscape(val g : GroundBase, streams : int) {
     return net.placed.keep(c, shared(toldForm, k, c, { formFrom(net, it) }, { numbersOf(net, it) }) { makePlaced(k, c) })
   }
 
+  // The landform whose middle is in the same cell of a net as a place is, if there is one.
+  fun formBy(net : int, q : Point) : Form? => placed(net, nets4[net].idAt(q))
+
   private fun makePlaced(k : int, c : int) : Form? {
     val net = nets4[k]
     val sea = g.seaTop
@@ -876,7 +880,7 @@ class Landscape(val g : GroundBase, streams : int) {
       if (!kind.steep.has((high - low) * one / (2 * far))) { continue }
       if ((kind.near & nearShore) != 0 and (wets == 0 or wets == 8)) { continue }
       val form = Form(f, kind, r, between(kind.tall, 28), here.height, sea, mix(h) >>> 32)
-      form.holds = kind.shape != shapeBowl or (kind.near & nearVolcano) != 0 or here.climate.wet >= one * 28 / 100 or here.height < sea
+      form.holds = kind.shape != shapeBowl or kind.filled == lavaWater or (kind.near & nearVolcano) != 0 or here.climate.wet >= one * 28 / 100 or here.height < sea
       // (Turned its own way, or downhill.)
       val steepest = length(gx, gy)
       if (kind.aim and steepest > 0) {
@@ -937,12 +941,28 @@ class Landscape(val g : GroundBase, streams : int) {
     val had = nets4[k].fields.get(key)
     if (had != null) { return had }
     val at = over.middle(id, 0, 0)
-    val all = Form(frameAt(at, R), kind, nets4[k].size / 2, form.tall, form.base, form.sea, mix(h) >>> 32)
+    // (How tall and how high up they are is each one's own.)
+    val all = Form(frameAt(at, R), kind, nets4[k].size / 2, 0, 0, form.sea, mix(h) >>> 32)
     var turn = (h >> 40) & 0xffff
     if (kind.patch > 0) { turn = noiseAt((kind.salt >>> 32) ^ g.recipe.seed, at, kind.patch * 3) * one / noiseScale }
     all.c = sine(turn + 16384)
     all.s = sine(turn)
     return nets4[k].fields.keep(key, all)
+  }
+
+  // How high the land is that those of a pattern lie on, at a place among them (noWater: not well inside them).
+  private fun baseOf(k : int, all : Form, q : Point) : int {
+    val near = aboutAt(k, q)
+    val (x, y) = Pair(near.f.eastOf(q), near.f.northOf(q))
+    var (sum, low) = Pair(0, 0)
+    for (it in near.forms) {
+      if (it.all != all) { continue }
+      val much = one - length(x - it.x, y - it.y) * one / it.r
+      if (much <= 0) { continue }
+      sum += much
+      low += much * (it.form.base >> 4)
+    }
+    return sum < one * 65 / 100 ? noWater : low / sum * 16
   }
 
   // What is about a place, on one of the nets.
@@ -1050,10 +1070,15 @@ class Landscape(val g : GroundBase, streams : int) {
     for (i in 0..<near.forms.size) {
       val it = near.forms[i]
       val form = it.form
-      if (Math.abs(x - it.x) >= it.r or Math.abs(y - it.y) >= it.r or (under and !form.under)) { continue }
+      if (Math.abs(x - it.x) >= it.r or Math.abs(y - it.y) >= it.r) { continue }
+      // (Pools even out the land about them: that goes for a cut across it too, full of lava or not.)
+      if (under and !form.under and !(s.cut > 0 and form.shape == shapePools)) { continue }
       if (!isPattern(form.shape)) { shapeAt(form, q, across, 0, s, shores) } else if (i == first) {
         val all = it.all
-        if (all == null) { shapeAt(form, q, across, next, s, shores) } else { shapeAt(all, q, across, next, s, shores, most, tall, base) }
+        if (all == null) { shapeAt(form, q, across, next, s, shores) } else { 
+          val level : ((int, int) -> int)? = all.shape == shapePools ? { u, v -> baseOf(k, all, all.f.round(u, v, R)) } : null
+          shapeAt(all, q, across, next, s, shores, most, tall, base, level)
+        }
       }
     }
     if (s.sand > 0) {

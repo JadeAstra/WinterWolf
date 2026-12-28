@@ -1,0 +1,64 @@
+// The sky over a world and the light under it, by what its air is (examples/world/Colours.ww): for a meadow's (meadow_field.ww).
+import world.WorldMath.*
+import world.Tables.*
+import world.GroundBase.*
+import world.Colours.*
+import meadow_field.*
+
+private fun light(c : Float4) : Float4 {
+  fun lit(v : float) : float => Math.pow(v, 2.2).toFloat()
+  return Float4.of(lit(c.x), lit(c.y), lit(c.z), 0)
+}
+private fun parts(c : Float4) : List<float> => [Math.max(0.0, c.x), Math.max(0.0, c.y), Math.max(0.0, c.z)]
+private fun grown(c : Float4) : float => c.x * 0.3 + c.y * 0.59 + c.z * 0.11
+
+fun skyOf(tables : Tables, recipe : Recipe) : Sky {
+  val kind = tables.grounds[recipe.ground]
+  val air = airOf(tables, recipe)
+  val thick = air.thickness / 65536.0
+  val (hazy, dusty) = Pair(air.haze / 65536.0, air.dust / 65536.0)
+  val white = Float4.of(1, 1, 1, 0)
+  // How bright its ground is: an eye opens where it is black. (Where some of it is white as snow it closes, as it comes there.)
+  val bright = tables.biomes.filter { it.grounds.contains(kind.id) }.map { grown(light(colorOf(it.color))) }.sorted()
+  val middle = bright.size == 0 ? 0.2 : bright[bright.size / 2]
+  // (What its ground gives back of the light, against what green land does.)
+  val own = tables.biomes.filter { it.grounds.contains(kind.id) }.map { light(colorOf(it.color)) }
+  val ground = parts(own.fold(Float4.zero) { sum, c -> sum + c } * (1.1 / Math.max(1, own.size)) * Float4.of(1 / 0.30, 1 / 0.31, 1 / 0.17, 0))
+  val eye = kind.sea == "lava" and middle < 0.05 ? 1.9 : 1.0
+  val shut = 0.6
+  val snow = air.snow == waterSnow and hazy < 0.01 and dusty < 0.01 ? [0.86, 0.89, 0.93] : parts(light(snowColorOf(tables, recipe)))
+  if (thick < 0.001) {
+    // No air: black, its stars out by day, the sun white and hard, and hardly any light where it does not come.
+    return Sky([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [1.08, 1.03, 0.97], [0.05, 0.052, 0.058], [0.0, 0.0, 0.0], 1.0, 0.0, [0.0, 0.0, 0.0], 0.0, 0.9, eye, shut, 0.0, ground, snow)
+  }
+  val earthly = kind.sea == "water" and hazy < 0.01 and dusty < 0.01
+  if (earthly) { return Sky(shut = middle > 0.4 ? shut : 1.0) }
+  // Its foot as its air is, paler; overhead deeper: blue where clean air scatters the sun's light, alike all over in dust and haze.
+  val dim = Math.min(1.0, hazy + dusty * 1.2)
+  // (Over molten seas: sooty, and lit red from under.)
+  val sooty = kind.sea == "lava"
+  val low = light(air.sky) * (sooty ? Float4.of(0.85, 0.5, 0.3, 0) : white * 0.95)
+  val deep = Float4.of(0.163, 0.317, 0.636, 0) * (1.0 - dim) + Float4.of(0.62, 0.58, 0.52, 0) * dim
+  val high = low * deep * (sooty ? Float4.of(0.6, 0.75, 1.0, 0) : white)
+  val clear = Math.min(1.0, thick)
+  // The sun through it: yellower the more air there is, and of its haze's colour, less of it the hazier.
+  val tint = light(hazy > dusty ? air.hazeColor : air.dustColor)
+  val tinted = tint * (1.0 / Math.max(0.05, Math.max(tint.x, Math.max(tint.y, tint.z))))
+  var sun = white * (1.0 - clear) + Float4.of(1.0, 0.92, 0.76, 0) * clear
+  val much = Math.min(0.85, hazy * 0.9 + dusty * 0.35)
+  sun = sun * (white * (1.0 - much) + tinted * much) * (1.0 - 0.72 * hazy * Math.min(1.0, thick))
+  // What comes from the whole sky: more of it the more is scattered.
+  val all = (low * 0.55 + high * 0.45) * (1.15 + 0.9 * dim)
+  // Its clouds: of water where there is any, thin ones in thin air, all of the sky in the thickest.
+  val thickest = clearOf((thick - 2.0) / 20.0)
+  val clouds = kind.sea == "water" or sooty ? 1.0 : thickest > 0.0 ? 0.5 : Math.min(0.9, 0.12 + thick * 1.2) * (1.0 - hazy * 0.8)
+  val whites = white * (0.98 * Math.max(0.25, Math.sqrt(clear)))
+  val cloud = (sooty ? Float4.of(0.42, 0.3, 0.24, 0) : white) * (whites * (1.0 - Math.min(1.0, dim * 1.1)) + (light(air.sky) * 1.25) * Math.min(1.0, dim * 1.1))
+  // (About the sun its dusk's colour: blue in dust.)
+  val dusky = Math.min(1.0, dim * 1.2)
+  val glow = (Float4.of(1.0, 0.75, 0.45, 0) * (1.0 - dusky) + light(air.dusk) * (dusky * 1.6)) * (0.35 + 0.65 * clear)
+  val stars = grown(high) < 0.02 ? 0.25 : 0.0
+  return Sky(parts(low), parts(high), parts(sun), parts(all), parts(glow), clearOf(1.0 - hazy * 1.25), clouds, parts(cloud), thickest * 0.3, stars, eye, shut,
+    Math.min(5.0, Math.min(1.0, thick) + hazy * 2.6 + dusty * 1.1), ground, snow)
+}
+private fun clearOf(v : float) : float => Math.min(1.0, Math.max(0.0, v))

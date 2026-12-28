@@ -22,6 +22,7 @@ import land_room.*
 import land_things.*
 import land_falls.*
 import land_under.*
+import land_sky.*
 import ruff_models.*
 
 val clusterSize = 64
@@ -225,6 +226,7 @@ class LandGround : FieldGround {
   private val wipe = Compute3D("layout(local_size_x = 64) in; writeonly buffer uint all[]; void work() { all[item.x] = 0u; }")
   private val mapHigh = Buffer3D(mapLevels * mapWide * mapWide * 4)
   private val mapLook = Buffer3D(mapLevels * mapWide * mapWide * 8)
+  private val mapBright = Buffer3D(mapLevels * 8)
   private val mapAt = Buffer3D(mapLevels * 16)
   private var jobs = Buffer3D(65536 * 4)
   private var sceneOf : Buffer3D? = null
@@ -258,7 +260,8 @@ class LandGround : FieldGround {
     this.recipe = recipe
     this.detail = detail
     on = localAt(way, recipe.radius / 256.0)
-    val plain = sharedBy("", haze)
+    itsSky = skyOf(tables, recipe)
+    val plain = sharedBy("", haze, sky)
     plainParts = plain
     hidden = Hidden(plain)
     land = Pool(cornerBytes, cornersFirst, 200000, pieces, plain, hidden)
@@ -276,7 +279,7 @@ class LandGround : FieldGround {
     wipe["all"] = mapHigh
     for (p in landLook.both) { land.give(p) }
     sheets.give(waterLook)
-    for ((name, buffer) in [Pair("pieces", pieces), Pair("slots", land.slots), Pair("indices", land.indices), Pair("mapAt", mapAt), Pair("mapHigh", mapHigh), Pair("mapLook", mapLook)]) { stamp[name] = buffer }
+    for ((name, buffer) in [Pair("pieces", pieces), Pair("slots", land.slots), Pair("indices", land.indices), Pair("mapAt", mapAt), Pair("mapHigh", mapHigh), Pair("mapLook", mapLook), Pair("mapBright", mapBright)]) { stamp[name] = buffer }
     giveCorners()
 
     val many = cores > 0 ? cores : Math.max(1, Math.min(8, System.processors / 3))
@@ -335,10 +338,14 @@ class LandGround : FieldGround {
     get() => 1.3
   override val haze : int
     get() => 22000
+  override val sky : Sky
+    get() => itsSky
+  private val itsSky : Sky
   override fun give(to : CardProgram) {
     to["mapAt"] = mapAt
     if (to.buffers.contains("mapHigh")) { to["mapHigh"] = mapHigh }
     if (to.buffers.contains("mapLook")) { to["mapLook"] = mapLook }
+    if (to.buffers.contains("mapBright")) { to["mapBright"] = mapBright }
   }
 
   // ---- Which pieces there are ----
@@ -594,7 +601,9 @@ class LandGround : FieldGround {
     if (told.size == 0) { return }
     jobs.write(0, told)
     wipe.run(mapHigh.size / 4 / 64)
+    mapBright.write(0, Bytes(mapLevels * 8))
     stamp["jobs"] = jobs
+    stamp["season"] = season
     stamp["look"] = 0
     stamp.run(many)
     stamp["look"] = 1

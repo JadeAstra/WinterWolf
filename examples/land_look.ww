@@ -134,7 +134,7 @@ val seasonParts = """
   float seasonNow(vec2 w) { return w.x + w.y * season; }
 """
 
-fun landShade(common : string, triangles : int) : string => common + spaceNoise + pieceParts + waterBack + seasonParts + """
+fun landShade(common : string, triangles : int) : string => common + spaceNoise + pieceParts + waterBack + moltenLook + seasonParts + """
   readonly buffer Piece pieces[];
   readonly buffer Slot slots[];
   readonly buffer Corner corners[];
@@ -337,12 +337,14 @@ fun landShade(common : string, triangles : int) : string => common + spaceNoise 
     }
     // Snow of the season, its edge ragged.
     float ragged = 0.0;
-    if (abs(now + 0.02) < 0.036 && px < 0.9) {
-      ragged = (noise(place, 2.0) - 0.5) * 0.02 * (1.0 - smoothstep(0.4, 0.9, px));
-      if (px < 0.14) ragged += (noise(place, 0.25) - 0.5) * 0.008 * (1.0 - smoothstep(0.06, 0.14, px));
+    if (abs(now + 0.02) < 0.066) {
+      // (In drifts and bare stretches first, where a whole plain is as cold as that.)
+      ragged = ((noise(place, 64.0) - 0.5) * 0.05 + (noise(place, 16.0) - 0.5) * 0.03) * (1.0 - smoothstep(4.0, 16.0, px));
+      if (px < 0.9) ragged += (noise(place, 2.0) - 0.5) * 0.012 * (1.0 - smoothstep(0.4, 0.9, px));
+      if (px < 0.14) ragged += (noise(place, 0.25) - 0.5) * 0.005 * (1.0 - smoothstep(0.06, 0.14, px));
     }
     float snowed = land ? clamp((-now + ragged) / 0.04, 0.0, 1.0) * (1.0 - smoothstep(0.05, 0.3, -kinds.w)) : 0.0;
-    albedo = mix(albedo, vec3(0.86, 0.89, 0.93), snowed);
+    albedo = mix(albedo, snowColor, snowed);
     bump *= 1.0 - snowed;
     tilt *= 1.0 - snowed;
 
@@ -357,14 +359,14 @@ fun landShade(common : string, triangles : int) : string => common + spaceNoise 
     n = normalize(n + tilt - n * dot(tilt, n));
 
     float lit = sunny(world) * unshaded(from, n);
-    vec3 sunlight = vec3(1.0, 0.92, 0.76) * 3.4 * lit;
-    vec3 sky = vec3(0.42, 0.55, 0.78) * 0.75;
+    vec3 sunlight = sunColor * 3.4 * lit;
+    vec3 sky = skyLight * 0.75;
     float toward = max(dot(n, scene.sun.xyz), 0.0);
     // (Wet where waves run up.)
     float washed = land ? smoothstep(0.3, 0.05, kinds.w) * (1.0 - smoothstep(0.4, 1.2, px)) : 0.0;
     albedo *= 1.0 - 0.42 * washed;
     // (What the sunlit ground about it gives back, green as that is: what hangs over has little else.)
-    vec3 back = vec3(0.30, 0.31, 0.17) * (0.35 + 0.65 * lit) * (1.0 - n.y);
+    vec3 back = vec3(0.30, 0.31, 0.17) * groundTint * (0.35 + 0.65 * lit) * (1.0 - n.y);
     vec3 light = albedo * (sunlight * 0.72 * toward + sky * (0.6 + 0.4 * n.y) + back);
     float woods = land ? big.a * smoothstep(woodsFrom, woodsFrom * 1.7, far) : 0.0;
     if (grass * (1.0 - snowed) * (1.0 - woods) > 0.004) {
@@ -383,12 +385,63 @@ fun landShade(common : string, triangles : int) : string => common + spaceNoise 
       light = mix(light, wetly(water, flatly, way, lit), wet);
     }
     if (molten > 0.0) {
-      float seam = 1.0 - smoothstep(0.02, 0.08, abs(noise(place, 8.0) - 0.5));
-      light = mix(light, vec3(0.02) + vec3(1.0, 0.3, 0.04) * 3.0 * seam, molten);
+      light = mix(light, moltenAt(place, sqrt(length(dFdx(from)) * length(dFdy(from))), scene.eye.w, sunlight * scene.sun.y * 0.4 + sky * 0.5), molten);
     }
     // (Only the finest pieces have caves.)
     if (side < 65.0) light = darkened(light, albedo, n, from, clamp(color.a / 0.45, 0.0, 1.0) * (1.0 - molten));
     return shown(hazed(light, from));
+  }
+"""
+
+// Molten rock: plates of dark crust that drift, the seams between them glowing, brighter where they have just come apart; and
+// here and there a stretch still open. (What is finer than a pixel is told by how much of it glows.)
+val moltenLook = """
+  // The plates of a plane, `cell` across: how far the nearest seam is, and the plate's own number.
+  vec2 plates(vec2 p, float cell) {
+    vec2 q = p / cell, i = floor(q), f = q - i;
+    vec2 mine = vec2(0);
+    float least = 9.0, id = 0.0, seam = 9.0;
+    for (int pass = 0; pass < 2; pass++) {
+      for (int k = 0; k < 9; k++) {
+        vec2 step = vec2(float(k % 3 - 1), float(k / 3 - 1));
+        float h = hash3(wrapped(ivec3(int(i.x + step.x), 7, int(i.y + step.y)), cell));
+        vec2 d = step + 0.1 + 0.8 * fract(h * vec2(61.7, 913.3)) - f;
+        if (pass == 0) {
+          if (dot(d, d) < least) { least = dot(d, d); mine = d; id = h; }
+        } else if (dot(d - mine, d - mine) > 0.0001) {
+          seam = min(seam, dot(0.5 * (mine + d), normalize(d - mine)));
+        }
+      }
+    }
+    return vec2(seam * cell, id);
+  }
+  // (Dark red, orange, yellow: as it is hotter.)
+  vec3 glowOf(float heat) { return vec3(3.6, 0.36, 0.02) * heat * heat + vec3(3.0, 1.5, 0.22) * pow(heat, 5.0); }
+  vec3 moltenAt(vec3 place, float px, float time, vec3 falls) {
+    vec3 p = vec3(place.x, 0.0, place.z) + vec3(time * 0.05, 0.0, time * 0.02);
+    vec3 bent = p + (vec3(noise(p, 16.0), 0.5, noise(p + 5.0, 16.0)) - 0.5) * 9.0 + (vec3(noise(p, 4.0), 0.5, noise(p + 5.0, 4.0)) - 0.5) * 2.2;
+    float hot = smoothstep(0.42, 0.8, noise(p + 40.0, 64.0) * 0.6 + noise(p + 90.0, 16.0) * 0.4);
+    float heat = 0.0, tone = 0.5, rises = 0.0;
+    vec3 finer = vec3(0);
+    // Great plates, and small ones broken from them.
+    for (int k = 0; k < 2; k++) {
+      float size = k == 0 ? 8.0 : 2.0;
+      vec2 c = plates(bent.xz, size);
+      float off = c.x;
+      float wide = (k == 0 ? 0.12 + 1.1 * hot * hot : 0.02 + 0.22 * hot * hot) * (0.35 + 1.3 * noise(p + 7.0, size * 0.5));
+      float seen = smoothstep(size * 0.3, size * 0.04, px);
+      float seam = exp(-max(off - wide * 0.5, 0.0) / (wide * 0.5 + 0.03)) * min(1.0, 1.4 * wide / max(px, 0.001));
+      heat = max(heat, (k == 0 ? 1.0 : 0.62) * seam * seen);
+      finer += glowOf(k == 0 ? 0.95 : 0.6) * min(1.1 * (wide + 0.04) / size, 0.6) * (1.0 - seen);
+      tone += (c.y - 0.5) * (k == 0 ? 0.5 : 0.35) * seen;
+      rises += smoothstep(0.0, 0.8, off) * seen;
+    }
+    float open = smoothstep(0.66, 0.74, noise(p + 140.0, 32.0) * 0.55 + noise(bent + 60.0, 8.0) * 0.45);
+    heat = max(heat, open * (0.55 + 0.6 * noise(bent * vec3(1.0, 1.0, 0.35), 1.0)));
+    float rough = (noise(p, 0.5) - 0.5) * smoothstep(0.25, 0.06, px) + (noise(p, 0.125) - 0.5) * smoothstep(0.06, 0.015, px);
+    vec3 crust = vec3(0.030, 0.026, 0.024) * (0.6 + 0.9 * tone + rough * 0.9 + 0.15 * rises) * (falls * 1.6 + 0.3);
+    heat = clamp(heat * (1.0 + rough * 0.4), 0.0, 1.6);
+    return crust * (1.0 - min(heat, 1.0)) + glowOf(heat) + finer * (1.0 - min(heat, 1.0));
   }
 """
 
@@ -401,7 +454,7 @@ val waterBack = """
     float across = 1.0 - clamp(dot(n, -way), 0.0, 1.0);
     float mirrored = 0.02 + 0.9 * pow(across, 5.0);
     float glint = pow(max(dot(back, scene.sun.xyz), 0.0), 400.0);
-    return mix(below, skyAt(back), mirrored) + vec3(1.0, 0.92, 0.76) * 12.0 * glint * lit;
+    return mix(below, skyAt(back), mirrored) + sunColor * 12.0 * glint * lit;
   }
 """
 
@@ -460,8 +513,8 @@ fun waterShade(common : string, triangles : int) : string => common + spaceNoise
     float through = deep / max(0.15, abs(way.y)) * 0.5 + deep * 0.5;
     vec3 left = exp(-fades * through * 1.6);
     float hidesBed = 1.0 - dot(left, vec3(0.3, 0.45, 0.25));
-    vec3 sky = vec3(0.42, 0.55, 0.78) * 0.75;
-    vec3 body = linear(kind.yzw) * mix(0.85, 0.5, clamp(deep / 8.0, 0.0, 1.0)) * (vec3(1.0, 0.92, 0.76) * 3.4 * lit * 0.5 * scene.sun.y + sky);
+    vec3 sky = skyLight * 0.75;
+    vec3 body = linear(kind.yzw) * mix(0.85, 0.5, clamp(deep / 8.0, 0.0, 1.0)) * (sunColor * 3.4 * lit * 0.5 * scene.sun.y + sky);
     float across = pow(1.0 - clamp(dot(n, -way), 0.0, 1.0), 5.0);
     float edge = smoothstep(-0.6, 0.03, lies);
     float alpha = clamp(max(hidesBed, 0.04 + 0.9 * across), 0.0, 1.0) * edge;
@@ -484,7 +537,7 @@ fun waterShade(common : string, triangles : int) : string => common + spaceNoise
       strands = mix(strands, smoothstep(0.05, 1.0, kind.x - 2.0) * mix(0.45, 1.0, along), smoothstep(0.3, 1.0, px));
       // (Broken water is lit through and through: from all sides, not only the sun's.)
       vec3 faces = normalize(lies + vec3(0.0, 0.6, 0.0));
-      vec3 sunlight = vec3(1.0, 0.92, 0.76) * 3.4 * lit;
+      vec3 sunlight = sunColor * 3.4 * lit;
       vec3 whites = vec3(0.60, 0.67, 0.71) * mix(0.3, 1.2, white) * (sunlight * 0.72 * (0.25 + 0.75 * max(dot(faces, scene.sun.xyz), 0.0)) * 0.6 + sky);
       // (Between the white it is water still, but on end: it has the dark behind it, not the sky, in it.)
       light = mix(light, whites, max(foam, sheer));
@@ -587,6 +640,11 @@ val mapSource = lightParts + mapParts + """
   float tallAt(vec2 p) { return mapped(p, 1).x * 2.0 / scene.thin.w; }
   vec3 tintAt(vec2 p) { return litColor(mapped(p, 0).rgb); }
   float coverAt(vec2 p) { return mapped(p, 0).w; }
+  readonly buffer uint mapBright[];     // of each level: what all its places give back, and how many they are
+  float brightAbout(float wide) {
+    int l = clamp(int(log2(max(wide, 1.0) / float($mapFinest * $mapWide / 2.0)) + 0.99), 0, $mapLevels - 1);
+    return float(mapBright[l * 2]) / 255.0 / float(max(mapBright[l * 2 + 1], 1u));
+  }
   void fieldAt(vec2 p, out float high, out float tall, out float cover) {
     ivec2 a;
     vec2 t;
@@ -605,7 +663,7 @@ val mapSource = lightParts + mapParts + """
 """
 
 // Puts triangles in the squares: twice, first how high the highest is at each place, and then what it looks like.
-fun stampWork(common : string, triangles : int) : string => common + pieceParts + mapParts + """
+fun stampWork(common : string, triangles : int) : string => common + pieceParts + mapParts + seasonParts + """
   layout(local_size_x = 64) in;
   readonly buffer Piece pieces[];
   readonly buffer Slot slots[];
@@ -614,6 +672,7 @@ fun stampWork(common : string, triangles : int) : string => common + pieceParts 
   readonly buffer uint jobs[];          // a cluster, and in the upper 8 bits a level
   buffer uint mapHigh[];
   writeonly buffer uvec2 mapLook[];
+  buffer uint mapBright[];
   uniform int look;
   Corner cornerOf(int first, uint n) {
     uint two = indices[n >> 1];
@@ -650,6 +709,12 @@ fun stampWork(common : string, triangles : int) : string => common + pieceParts 
         vec4 tallness = unpackUnorm4x8(a.bares) * ka + unpackUnorm4x8(b.bares) * kb + unpackUnorm4x8(c.bares) * kc;
         // (How tall is that of its grass where there is any, though a corner has none.)
         mapLook[to] = uvec2(packUnorm4x8(vec4(color.rgb, tallness.w)), packUnorm4x8(vec4(min(1.0, tallness.z), more.xyz)));
+        // (With the season's snow on it, one place in sixteen.)
+        if ((x & 3) != 0 || (y & 3) != 0) continue;
+        float snowed = clamp(-seasonNow(vec2(a.margin, a.swing)) / 0.04, 0.0, 1.0);
+        float gives = mix(dot(linear(color.rgb), vec3(0.3, 0.59, 0.11)), 0.88, snowed);
+        atomicAdd(mapBright[level * 2], uint(gives * 255.0 + 0.5));
+        atomicAdd(mapBright[level * 2 + 1], 1u);
       }
     }
   }

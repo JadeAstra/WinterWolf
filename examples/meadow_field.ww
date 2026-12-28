@@ -40,15 +40,44 @@ val hillsSource = """
     return mix(green, vec3(0.30, 0.265, 0.085), smoothstep(0.45, 0.85, dry) * 0.75);
   }
   float coverAt(vec2 p) { return 1.0; }
+  float brightAbout(float wide) { return 0.12; }
   void fieldAt(vec2 p, out float high, out float tall, out float cover) { high = ground(p); tall = tallAt(p); cover = coverAt(p); }
 """
 
+// The sky over it, and the light that comes from it and from the sun: a fine day's on the Earth, but for what is told
+// otherwise. (Its colours as light: red, green and blue, not as they are shown.)
+class Sky(
+  val low : view List<float> = [0.46, 0.63, 0.88],          // at its foot, and overhead
+  val high : view List<float> = [0.075, 0.20, 0.56],
+  val sun : view List<float> = [1.0, 0.92, 0.76],           // the sun's light on the ground, and the sky's
+  val light : view List<float> = [0.42, 0.55, 0.78],
+  val glow : view List<float> = [1.0, 0.75, 0.45],          // about the sun
+  val disc : float = 1.0,                                   // how much of the sun itself is seen
+  val clouds : float = 1.0,                                 // how thick its clouds are, and their colour
+  val cloud : view List<float> = [1.0, 0.98, 0.95],
+  val cover : float = 0.0,                                  // how much more of it than on that day they cover: 0.3 all of it
+  val stars : float = 0.0,                                  // how bright its stars are by day
+  val eye : float = 1.0,                                    // how far an eye opens under it
+  val shut : float = 1.0,                                   // and how far one closes where all about it is as white as snow
+  val hazy : float = 1.0,                                   // how much sooner than on the Earth a colour is lost in the haze
+  val ground : view List<float> = [1.0, 1.0, 1.0],          // what the lit ground gives back, beside green land's
+  val snow : view List<float> = [0.86, 0.89, 0.93],         // its snow's colour: ice, or some frozen gas stained by its air
+) {
+  private fun colour(of : view List<float>) : string => "vec3(${of.map { it.toFloat().toString() }.join(", ")})"
+  val source : string
+    get() => """
+  const vec3 skyLow = ${colour(low)}, skyHigh = ${colour(high)}, sunColor = ${colour(sun)}, skyLight = ${colour(light)};
+  const vec3 sunGlow = ${colour(glow)}, cloudColor = ${colour(cloud)}, groundTint = ${colour(ground)}, snowColor = ${colour(snow)};
+  const float sunDisc = $disc, cloudy = $clouds, cloudCover = $cover, starry = $stars, eyeOpen = $eye, eyeShut = $shut, hazier = $hazy;
+"""
+}
+
 // What every program here shares: the scene, chance, light and haze, and the ground it is given: ground() is how high it
-// is, tallAt() how tall its grass, as a share of its most, tintAt() its colour, coverAt() how much of it there is; and
+// is, tallAt() how tall its grass, as a share of its most, tintAt() its colour, coverAt() how much of it there is, brightAbout() how much light the land about the eye gives back; and
 // fieldAt() all of these but its colour at once. Places
 // are told from the eye, but for the ground's own, which are the world's. In `haze` metres most of a colour is lost in it.
-fun sharedBy(ground : string, haze : int = 7500) : string {
-  return """
+fun sharedBy(ground : string, haze : int = 7500, sky : Sky = Sky()) : string {
+  return sky.source + """
   struct Scene {
     mat4 view;          // from the eye
     vec4 eye;           // the world's x, y and z, and seconds
@@ -90,17 +119,17 @@ fun sharedBy(ground : string, haze : int = 7500) : string {
 
   vec3 skyAt(vec3 way) {
     float up = max(way.y, 0.0);
-    vec3 blue = mix(vec3(0.46, 0.63, 0.88), vec3(0.075, 0.20, 0.56), pow(up, 0.45));
+    vec3 blue = mix(skyLow, skyHigh, pow(up, 0.45));
     float sun = max(dot(way, scene.sun.xyz), 0.0);
-    return blue + vec3(1.0, 0.75, 0.45) * (0.16 * pow(sun, 6.0) + 0.35 * pow(sun, 90.0));
+    return blue + sunGlow * (0.16 * pow(sun, 6.0) + 0.35 * pow(sun, 90.0));
   }
   vec3 hazed(vec3 color, vec3 from) {
     float far = length(from);
     vec3 way = from / max(far, 0.001);
-    return mix(skyAt(normalize(vec3(way.x, 0.03, way.z))), color, exp(-far / $haze.0));
+    return mix(skyAt(normalize(vec3(way.x, 0.03, way.z))), color, exp(-far * hazier / $haze.0));
   }
   vec4 shown(vec3 light) {
-    vec3 c = light * (0.92 * scene.opened.x);
+    vec3 c = light * (0.92 * eyeOpen * scene.opened.x);
     c = c * (2.51 * c + 0.03) / (c * (2.43 * c + 0.59) + 0.14);
     return vec4(pow(clamp(c, 0.0, 1.0), vec3(1.0 / 2.2)), 1.0);
   }
@@ -109,7 +138,7 @@ fun sharedBy(ground : string, haze : int = 7500) : string {
   float sunny(vec2 p) {
     vec2 q = p - scene.wind.xy * scene.eye.w * 9.0;
     float f = smoothed(q / 330.0, 30u) * 0.62 + smoothed(q / 120.0, 31u) * 0.27 + smoothed(q / 47.0, 32u) * 0.11;
-    return 1.0 - 0.62 * smoothstep(0.50, 0.66, f);
+    return 1.0 - 0.62 * min(cloudy, 1.0) * smoothstep(0.50, 0.66, f + cloudCover);
   }
   // A chance number of the ground as large as is seen from there, no larger and no smaller: two sizes, one going over into the other.
   float speckled(vec2 world, float far, uint seed) {
@@ -121,8 +150,8 @@ fun sharedBy(ground : string, haze : int = 7500) : string {
   vec3 sward(vec3 tint, vec3 up, vec3 way, float gust, float lit) {
     float toward = max(dot(up, scene.sun.xyz), 0.0);
     float through = pow(max(dot(way, scene.sun.xyz), 0.0), 3.0);
-    vec3 sunlight = vec3(1.0, 0.92, 0.76) * 3.4 * lit;
-    vec3 sky = vec3(0.42, 0.55, 0.78) * 0.75;
+    vec3 sunlight = sunColor * 3.4 * lit;
+    vec3 sky = skyLight * 0.75;
     return tint * (sunlight * (0.72 * toward + 0.55 * through * vec3(1.0, 1.1, 0.5)) + sky) * (0.9 + 0.35 * gust);
   }
 """ + ground
@@ -130,10 +159,11 @@ fun sharedBy(ground : string, haze : int = 7500) : string {
 val common = sharedBy(hillsSource)
 
 // An eye opens where it is dark: in a wood's shade it sees what stands there, and the open beyond is bright. By how much of the
-// sun comes to places about it, as high up as it is; no more than `most`. Written into the scene for all that is drawn.
-private val eyeOpens = common.replace("readonly buffer Scene scene;", "buffer Scene scene;") + """
+// sun comes to places about it, as high up as it is; no more than `most`. And it closes where the ground about it is white (its
+// sky's `shut`), `wide` metres about. Written into the scene for all that is drawn.
+private fun eyeOpens(common : string) : string => common.replace("readonly buffer Scene scene;", "buffer Scene scene;") + """
   layout(local_size_x = 1) in;
-  uniform float most;
+  uniform float most, wide;
   void work() {
     float open = 0.0;
     for (int n = 0; n < 256; n++) {
@@ -141,6 +171,9 @@ private val eyeOpens = common.replace("readonly buffer Scene scene;", "buffer Sc
       open += unshaded(vec3(cos(turn) * far, 0.0, sin(turn) * far), vec3(0));
     }
     scene.opened.x = mix(most, 1.0, smoothstep(0.15, 0.6, open / 256.0));
+    if (eyeShut < 1.0) {
+      scene.opened.x *= mix(1.0, eyeShut, smoothstep(0.35, 0.75, brightAbout(wide)));
+    }
   }
 """
 
@@ -398,8 +431,8 @@ fun bladeLook(grass : string, corners : string, count : int, which : int) : stri
     float through = pow(max(dot(way, scene.sun.xyz), 0.0), 3.0);
     vec3 halfway = normalize(scene.sun.xyz - way);
     float gloss = pow(abs(dot(n, halfway)), 30.0) * 0.12 * t * felt.w;
-    vec3 sunlight = vec3(1.0, 0.92, 0.76) * 3.4 * felt.y;
-    vec3 sky = vec3(0.42, 0.55, 0.78) * 0.75;
+    vec3 sunlight = sunColor * 3.4 * felt.y;
+    vec3 sky = skyLight * 0.75;
     vec3 near = tint * (sunlight * (0.85 * toward + 0.75 * through * t * vec3(1.0, 1.1, 0.5)) + sky) * deep * (0.9 + 0.35 * felt.x) + sunlight * gloss * deep;
     vec3 whole = sward(tint, vec3(0, 1, 0), way, felt.x, felt.y) * mix(1.0 - 0.3 * felt.w, 1.0 + 0.15 * felt.w, t);
     return shown(hazed(mix(near, whole, smoothstep(30.0, 220.0, felt.z)), place));
@@ -456,7 +489,7 @@ val landLook = common + """
     // Seen from above, near, it is what is between the blades: dead stems, earth, dark. Farther off, the grass.
     vec3 between = mix(vec3(0.085, 0.068, 0.036), tint * 0.8, 0.45) * (0.65 + 0.7 * smoothed(world * 23.0, 12u));
     float lit = sunny(world);
-    vec3 low = between * (vec3(1.0, 0.92, 0.76) * 0.75 * lit * max(dot(up, scene.sun.xyz), 0.0) + vec3(0.42, 0.55, 0.78) * 0.32);
+    vec3 low = between * (sunColor * 0.75 * lit * max(dot(up, scene.sun.xyz), 0.0) + skyLight * 0.32);
     float speck = 0.88 + 0.24 * speckled(world, far, 13u);
     vec3 whole = sward(tint, up, way, gust, lit) * speck;
     return shown(hazed(mix(low, whole, smoothstep(18.0, 160.0, far)), place));
@@ -472,14 +505,25 @@ fun skyLook(common : string) : string => common + """
     vec3 ahead = vec3(scene.view[0].w, scene.view[1].w, scene.view[2].w);
     vec3 way = normalize(ahead + right * on.x / scene.lens.x + down * on.y / scene.lens.y);
     vec3 c = skyAt(way);
-    if (way.y > 0.01) {
+    // (Its stars, where nothing in the sky is brighter: each in a cell of its own of the cube about one.)
+    if (starry > 0.0) {
+      vec3 q = way / max(abs(way.x), max(abs(way.y), abs(way.z))) * 90.0;
+      vec3 place = floor(q);
+      uint of = two(two(uint(int(place.x)), uint(int(place.y))), uint(int(place.z)));
+      vec3 at = place + 0.2 + 0.6 * vec3(part(of), part(mixed(of + 1u)), part(mixed(of + 2u)));
+      float bright = part(mixed(of + 3u));
+      float off = length(cross(at / length(at), way)) / max(scene.lens.z, 1e-5);
+      c += starry * step(0.86, bright) * pow((bright - 0.86) / 0.14, 5.0) * exp(-off * off * 0.7) * mix(vec3(1.0, 0.82, 0.66), vec3(0.74, 0.84, 1.0), part(mixed(of + 4u))) * smoothstep(-0.02, 0.03, way.y);
+    }
+    if (way.y > 0.01 && cloudy > 0.0) {
       vec2 p = way.xz / (way.y + 0.12) * 2.2 + scene.wind.xy * scene.eye.w * 0.004;
       float f = smoothed(p, 20u) * 0.5 + smoothed(p * 2.1 + 5.0, 21u) * 0.26 + smoothed(p * 4.3, 22u) * 0.14 + smoothed(p * 8.9, 23u) * 0.10;
-      float cloud = smoothstep(0.52, 0.78, f) * smoothstep(0.01, 0.16, way.y);
+      f += cloudCover;
+      float cloud = min(cloudy, 1.15) * smoothstep(0.52, 0.78, f) * smoothstep(0.01, 0.16, way.y);
       float lit = 0.75 + 0.5 * pow(max(dot(way, scene.sun.xyz), 0.0), 4.0) - 0.35 * smoothstep(0.66, 0.95, f);
-      c = mix(c, vec3(1.0, 0.98, 0.95) * lit, cloud * 0.85);
+      c = mix(c, cloudColor * lit, cloud * 0.85);
     }
-    c += vec3(9.0, 7.6, 5.2) * smoothstep(0.99996, 0.99999, dot(way, scene.sun.xyz));
+    c += vec3(9.0, 7.6, 5.2) * sunDisc * smoothstep(0.99996, 0.99999, dot(way, scene.sun.xyz));
     return shown(c);
   }
 """
@@ -534,6 +578,8 @@ abstract class FieldGround {
   // How far off the haze is thick.
   val haze : int
     get() => 7500
+  val sky : Sky
+    get() => Sky()
   // What the sun sees (ruff_shade.ww).
   val shades : Buffer3D
     get() => bare
@@ -579,7 +625,7 @@ class Meadow {
   val nearby = Buffer3D(nearMost * 32)
   val away = Buffer3D(awayMost * 32)
   private var depths : Buffer3D? = null
-  private val opens = Compute3D(eyeOpens)
+  private val opens : Compute3D
   // Whether the picture is brighter where the eye is in the shade.
   var eyeAdapts = true
   private val choose : Compute3D
@@ -595,8 +641,10 @@ class Meadow {
 
   fun init(ground : FieldGround = Hills()) {
     this.ground = ground
-    val shared = sharedBy(ground.source, ground.haze)
+    val shared = sharedBy(ground.source, ground.haze, ground.sky)
     val grass = grassOn(shared)
+    opens = Compute3D(eyeOpens(shared))
+    ground.give(opens)
     choose = Compute3D(chooseWork(grass))
     grow = Compute3D(growWork(grass))
     closeLook = Program3D(bladeLook(grass, stripOf([0.0, 0.2, 0.4, 0.575, 0.75, 0.9, 1.0]), 33, closest))
@@ -680,6 +728,7 @@ class Meadow {
     if (eyeAdapts) {
       inScene(opens, scene, ground.shades)
       opens["most"] = (1.0 + 1.2 * (1.0 - (ground.heightAt(camera.x, camera.z) - camera.y) / 2.0).coerceIn(0.0, 1.0)).toFloat()
+      if (ground.sky.shut < 1.0) { opens["wide"] = (40.0 + Math.min(1000.0, over * 1.5)).toFloat() }
       opens.run(1)
     }
     ground.ready(camera, scene, told, v, time)
