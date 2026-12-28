@@ -144,6 +144,7 @@ struct Card {
     uint32_t family = 0;
     VkPhysicalDeviceMemoryProperties memory{};
     VkPhysicalDeviceLimits limits{};
+    VkFlags oneDepth = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;  // how a pixel's many depths become one
     std::map<uint32_t, Layout> layouts;  // by how many buffers
     VkCommandPool pool = nullptr;
     std::array<VkCommandBuffer, kFramesAhead> commands{};
@@ -427,6 +428,9 @@ bool start(Card& c, const JadesCard& jades, std::string& error) {
     for (VkPhysicalDevice device : devices) {
         VkPhysicalDeviceIDProperties id{};
         id.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+        VkPhysicalDeviceDepthStencilResolveProperties resolves{};
+        resolves.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES;
+        id.pNext = &resolves;
         VkPhysicalDeviceProperties2 about{};
         about.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
         about.pNext = &id;
@@ -452,6 +456,11 @@ bool start(Card& c, const JadesCard& jades, std::string& error) {
         c.name = about.properties.deviceName;
         c.version = about.properties.apiVersion;
         c.limits = about.properties.limits;
+        // (The least near of a pixel's samples, so that who asks what is hidden is told of nothing that shows in some of them;
+        // the first of them is the one way every card has.)
+        const char* const depth = std::getenv("FF_3D_DEPTH");
+        const bool first = depth != nullptr && std::strcmp(depth, "first") == 0;
+        c.oneDepth = !first && (resolves.supportedDepthResolveModes & VK_RESOLVE_MODE_MIN_BIT) != 0 ? VK_RESOLVE_MODE_MIN_BIT : VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
     }
     if (best < 0) {
         error = devices.empty() ? "drawing in 3D needs a graphics card with Vulkan, and there is none here" : "drawing in 3D needs a graphics card with Vulkan 1.3, and none here has it";
@@ -968,7 +977,7 @@ void drawOn(Card& c, const Space& s, const float* color, Together together = Tog
         colors.resolveImageView = s.view;
         colors.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     } else if (together == Together::Depths) {
-        depths.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;  // the one way every card has
+        depths.resolveMode = c.oneDepth;
         depths.resolveImageView = s.depth.view;
         depths.resolveImageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     }
@@ -1389,7 +1398,7 @@ void registerFrostfangSpace(VM& vm, ObjClass* lib) {
     };
 
     // spaceCard(): the card 3D is drawn with: its name, the Vulkan it has, and why pictures are copied
-    // to OpenGL, null where they are shared.
+    // to OpenGL, null where they are shared; and whether depth() gives the least near of a pixel's samples.
     def("spaceCard", 0, 0, [](VM& vm, int, Value*) -> Value {
         const Card& c = cardOf(vm);
         ObjList* list = newList(vm);
@@ -1397,6 +1406,7 @@ void registerFrostfangSpace(VM& vm, ObjClass* lib) {
         list->values().push_back(vm.str(c.name));
         list->values().push_back(vm.str(std::to_string(c.version >> 22 & 0x7F) + "." + std::to_string(c.version >> 12 & 0x3FF) + "." + std::to_string(c.version & 0xFFF)));
         list->values().push_back(c.sharing ? Value::null() : vm.str(c.whyNot));
+        list->values().push_back(Value::boolean(c.oneDepth == VK_RESOLVE_MODE_MIN_BIT));
         return Value::object(list);
     });
     // spaceMake(width, height, samples): a picture of so many pixels to draw in 3D, clear: a Surface's

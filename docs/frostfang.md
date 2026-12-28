@@ -255,7 +255,9 @@ who looks. `camera.matrix(view.aspect)` is the `mat4` a `corner()` multiplies it
 
 **What the card works out itself.** Within `draw`, programs may work and buffers be written between
 triangles, in the order told; only `read` may not. `frame.depth(buffer)` puts how near each pixel is in a buffer,
-a float each. `frame.trianglesFrom(program, counts, at)` and `compute.runFrom(counts, at)` take how many
+a float each: of a pixel's many samples the least near, so that nothing behind it shows
+(on a card without that the first of them: `GraphicsCard3D.leastDepths` says which, and `FF_3D_DEPTH=first`
+asks for the first). `frame.trianglesFrom(program, counts, at)` and `compute.runFrom(counts, at)` take how many
 corners and times, or groups, from a buffer: so the card finds what is to be seen, leaves out what is behind
 something, and draws the rest, and the program never hears how many there were.
 `trianglesFrom` reads four uints: the corners, the times, and two that must be 0. What they say is not checked, as

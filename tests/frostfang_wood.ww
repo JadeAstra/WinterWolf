@@ -1,0 +1,92 @@
+// needs windows: it draws on the graphics card, into pictures off the screen
+// from source only: it reads the tables the examples have, and its workers' script lies beside them
+// A dense wood of examples/land.ww: what is hidden is left out there, and no leaf that shows, neither where one has stood nor
+// in the first picture after one has turned about.
+import Jade.*
+import Frostfang.*
+import "../examples/world/WorldMath.ww".*
+import "../examples/world/Tables.ww".*
+import "../examples/world/GroundBase.ww".*
+import "../examples/world/Ground.ww".*
+import "../examples/meadow_field.ww".*
+import "../examples/land_ground.ww".*
+import "../examples/land_shapes.ww".*
+
+val wrong : List<string> = []
+fun finish() {
+  println("wrong: ${wrong.size}")
+  for (w in wrong) { println(w) }
+  exit(0)
+}
+// Where a collection comes at every safe point (GC stress) making its programs alone takes minutes; and where native code is
+// left at every way out each piece takes five times as long.
+if (Program.environment["WW_TEST_QUICK"] != null or Program.environment["WW_NATIVE_LEAVE"] != null) { finish() }
+
+val here = FilePath(Process.currentCommand().last()).parent ?: FilePath(".")
+val tables = tablesIn(here.resolve("../examples/resources/world").text)
+val recipe = Recipe(7, 900000 * metre, tables.ground("temperate"), 0)
+// (Passed over where the card has no buffer as large as the leaves take, as Linux's software Vulkan.)
+fun landHere() : LandGround {
+  try {
+    return LandGround(tables, recipe, Place(0.38282, -0.92017, 0.08213), 2.5, 2)
+  } catch (e : IllegalArgumentException) {
+    if (!isTooLarge(e)) { throw e }
+    finish()
+    throw e
+  }
+}
+val ground = landHere()
+ground.farthest = 15.0
+val field = Meadow(ground)
+val generator = Ground(tables, recipe)
+val high = {
+  val at = ground.on.out(Place(0.0, 0.0, 0.0)).unit() * (900000.0 * 256)
+  generator.surface(generator.onSphere(Point(at.x.toInt(), at.y.toInt(), at.z.toInt()))).height / 256.0
+}()
+val view = View3D(480, 270, samples = 4)
+
+fun changed(a : Image, b : Image) : int => (0..<270).sumOf { y -> (0..<480).count { x ->
+  val (p, q) = Pair(a[x, y], b[x, y])
+  Math.max(Math.abs(p.red - q.red), Math.max(Math.abs(p.green - q.green), Math.abs(p.blue - q.blue))) > 24
+} }
+fun looks(name : string) {
+  field.draw(view, 5.0)
+  val seen = view.toImage()
+  val some = ground.things.leaves.found()
+  ground.hidden.isOn = false
+  field.draw(view, 5.0)
+  val all = view.toImage()
+  val every = ground.things.leaves.found()
+  ground.hidden.isOn = true
+  field.draw(view, 5.0)
+  val (n, of) = Pair(changed(seen, all), every.drop(5).sum())
+  if (Program.environment["SHOW"] != null) { println("$name: $n changed, ${some.drop(5).sum()} leaves of $of") }
+  // (Of 129,600: some hundred single dots, where a leaf shows between two of the places asked about. Where the card tells of one
+  // of a pixel's samples only, GraphicsCard3D.leastDepths, it is some 4,500.)
+  if (n > (GraphicsCard3D.leastDepths ? 400 : 8000)) { wrong.add("$name: $n pixels not as with what is hidden drawn too") }
+  if (of < 100000) { wrong.add("$name: only $of leaves, which is no wood") }
+  if (name == "in a wood" and some.drop(5).sum() * 4 > of * 3) { wrong.add("$name: ${some.drop(5).sum()} leaves of $of drawn, though many are hidden") }
+}
+var after = 0
+val began = Native.nanoTime()
+fun picture() {
+  val c = field.camera
+  c.yaw = 0.6
+  c.pitch = -0.05
+  c.near = 0.08
+  c.y = high + 3.0
+  field.draw(view, 5.0)
+  after = ground.missing == 0 and !ground.isPlanning and !ground.shadows.isBusy ? after + 1 : 0
+  if (after == 40) {
+    looks("in a wood")
+    c.yaw = 2.2
+    looks("turned about")
+    finish()
+  } else if (Native.nanoTime() - began > 100000000000) {
+    wrong.add("still ${ground.missing} of ${ground.total} to be made after 100 s")
+    finish()
+  }
+  EventLoop.after(5.milliseconds) { picture() }
+}
+picture()
+// expect: wrong: 0
