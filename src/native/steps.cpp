@@ -2498,6 +2498,20 @@ STENCIL(pushv) {
     storeSlot(base, static_cast<int64_t>((what >> 24) & 0xFFFF), kKindBool, 1);
     NEXT;
 }
+// Whether the VM's add of one item to this list leaves its items where they are, or may move them (roomMayBeMade), 0.10.00051: a list read
+// under one name and added to under another (`sum += a[i].x; b.add(w)`, a and b one list), grown by pusho, left the reads the block it had
+// outgrown: wrong numbers, of a value type's items (since 0.10.00047) as of objects.
+INLINE bool mayBeAddedTo(Frame base, const uint8_t* list) {
+    const uint8_t* const pack = word<const uint8_t*>(list + kListPack);
+    const uint8_t* const block = pack != nullptr ? pack + kPackBlock : list + kListItems;
+    const uint64_t first = word<uint64_t>(block), end = word<uint64_t>(block + 8), room = word<uint64_t>(block + 16);
+    if (first == 0 || ww_ret == 1) return true;
+    if (room - end >= (pack != nullptr ? word<uint32_t>(pack + kPackWidth) : sizeof(Slot))) return true;
+    if (ww_ret != 2) return false;
+    for (int k = 0; k < kRegionLists; k++)
+        if (ctx->lists[4 * k] == first) return false;
+    return true;
+}
 // The value in slot (ww_slot2 & 0xFFFFFF) added to the list in slot ww_slot, one that keeps its items as values
 // (emitter plan part 8: `kept.add(p)`, p an object), as the VM's add (ctx->addToList); true to slot
 // (ww_slot2 >> 24 & 0xFFFF). Anything else the VM's.
@@ -2505,7 +2519,7 @@ STENCIL(pusho) {
     const Slot& s = (*slotAt(base));
     if (s.kind != kKindObj || s.p[kObjType] != kTypeList) EXIT;
     const uint64_t what = static_cast<uint64_t>(ww_slot2);
-    if (!ctx->shared->addToList(ctx->vm, const_cast<uint8_t*>(s.p), &base[what & 0xFFFFFF])) JUMP;  // (the VM's add, no miss)
+    if (!mayBeAddedTo(base, s.p) || !ctx->shared->addToList(ctx->vm, const_cast<uint8_t*>(s.p), &base[what & 0xFFFFFF])) JUMP;  // (the VM's add, no miss)
     storeSlot(base, static_cast<int64_t>((what >> 24) & 0xFFFF), kKindBool, 1);
     NEXT;
 }
