@@ -205,6 +205,7 @@ fun landShade(common : string, triangles : int) : string => common + spaceNoise 
     vec4 kinds = kindsHere, other = clamp(otherHere, 0.0, 1.0);
     float rock = max(kinds.x, 0.0), sand = max(kinds.y, 0.0) * (1.0 - smoothstep(0.0, 0.3, -kinds.z)), dust = max(kinds.z, 0.0);
     float gravel = other.x, grass = other.y;
+    float wood = kinds.z > -0.5 ? clamp(-kinds.y, 0.0, 1.0) : 0.0;
     // Water, where pieces are too coarse to be seen into: its edge where they are half and half.
     float wide = clamp(4.0 * fwidth(kinds.z), 0.16, 1.0);
     float wet = clamp((-kinds.z - 0.5) / wide + 0.5, 0.0, 1.0);
@@ -217,7 +218,7 @@ fun landShade(common : string, triangles : int) : string => common + spaceNoise 
     // Near, its earth: under grass the green is its blades'.
     vec3 soilColor = linear(earth.rgb);
     vec3 green = albedo;
-    float bare = earth.a * (1.0 - grass) * (1.0 - smoothstep(60.0, 200.0, far));
+    float bare = earth.a * (1.0 - wood) * (1.0 - grass) * (1.0 - smoothstep(60.0, 200.0, far));
     float matted = smoothstep(0.3, 0.75, grass);
     if (matted > 0.01 && far < 60.0) {
       float seen = 1.0 - smoothstep(0.008, 0.03, px);
@@ -234,7 +235,7 @@ fun landShade(common : string, triangles : int) : string => common + spaceNoise 
     }
     float under = grass * earth.a * (1.0 - smoothstep(18.0, 160.0, far));
     albedo = mix(albedo, linear(earth.rgb), bare);
-    float soil = clamp(1.0 - rock - sand - dust - gravel, 0.0, 1.0);
+    float soil = clamp(1.0 - rock - sand - dust - gravel - wood, 0.0, 1.0);
 
     // From any height: patches a few pixels to some tens across, in low swells.
     float bump = 0.0;
@@ -315,6 +316,33 @@ fun landShade(common : string, triangles : int) : string => common + spaceNoise 
       albedo *= clamp(1.0 + tone * near, 0.3, 1.8);
       bump += close * near;
       tilt *= near;
+    }
+
+    // Bark: ridges that run along it, the furrows between them dark, moss on its tops. (The noise is drawn out along the way it
+    // runs: told in places along it, it would be torn where that turns.)
+    if (wood > 0.01) {
+      vec3 t = earth.rgb * 2.0 - 1.0;
+      t /= max(length(t), 0.05);
+      float o0 = 1.0 - smoothstep(0.35, 1.2, px), o1 = 1.0 - smoothstep(0.1, 0.35, px), o2 = 1.0 - smoothstep(0.025, 0.08, px);
+      float great = 0.0, plates = 0.0, fine = 0.0, weights = 0.0;
+      for (int k = -5; k <= 5; k++) {
+        float along = float(k), w = 1.0 - along * along / 36.0;
+        weights += w;
+        if (o0 > 0.0) great += w * noise(place + t * along * 1.9, 2.0);
+        if (o1 > 0.0) plates += w * noise(place + 11.0 + t * along * 0.47, 0.5);
+        if (o2 > 0.0) fine += w * noise(place + 23.0 + t * along * 0.115, 0.125);
+      }
+      // (Its furrows are where a noise drawn out so is low: long, and none closed to a ring as the lines where it is at its middle.)
+      great = mix(0.6, smoothstep(0.40, 0.58, great / weights), o0);
+      plates = mix(0.7, smoothstep(0.41, 0.52, plates / weights + (great - 0.6) * 0.05), o1);
+      fine = mix(0.5, smoothstep(0.40, 0.60, fine / weights), o2);
+      vec3 bark = albedo * mix(vec3(0.52, 0.46, 0.42), vec3(1.2), plates) * (0.62 + 0.55 * great) * (0.76 + 0.48 * fine);
+      bark = mix(bark, vec3(dot(bark, vec3(0.333))) * 1.1, 0.5 * smoothstep(0.35, 0.75, noise(place + 31.0, 4.0)));
+      float mossy = smoothstep(0.25, 0.75, n.y + (noise(place + 57.0, 2.0) - 0.5) * 1.1 + (noise(place + 71.0, 0.5) - 0.5) * 0.5 * o1 - 0.12 * (1.0 - plates));
+      float tuft = mix(0.5, noise(place, 0.125), o2);
+      bark = mix(bark, vec3(0.075, 0.125, 0.03) * (0.5 + 0.6 * tuft + 0.5 * noise(place + 91.0, 1.0)), 0.85 * mossy);
+      albedo = mix(albedo, bark, wood);
+      bump += wood * (great * 0.32 + (plates * 0.11 + fine * 0.016) * (1.0 - 0.6 * mossy));
     }
 
     // Its woods, bushes and flowers from far off: a tint, a wood's canopy lumpy with its crowns.
@@ -678,6 +706,10 @@ fun stampWork(common : string, triangles : int) : string => common + pieceParts 
     uint two = indices[n >> 1];
     return corners[first + int((n & 1u) == 0u ? two & 0xffffu : two >> 16)];
   }
+  bool arched(Corner c) {
+    vec4 kinds = unpackSnorm4x8(c.kinds);
+    return kinds.y < -0.4 && kinds.z > -0.25 && unpackUnorm4x8(c.more).z > 0.9;
+  }
   void work() {
     uint job = jobs[item.x / uint($triangles)];
     uint slot = job & 0xffffffu;
@@ -685,6 +717,8 @@ fun stampWork(common : string, triangles : int) : string => common + pieceParts 
     Piece p = pieces[slots[slot].piece];
     uint n = (slot * uint($triangles) + item.x % uint($triangles)) * 3u;
     Corner a = cornerOf(p.firstCorner, n), b = cornerOf(p.firstCorner, n + 1u), c = cornerOf(p.firstCorner, n + 2u);
+    // (An arch of roots is over the ground, not the ground: grass grows under it, and one walks there.)
+    if (arched(a) && arched(b) && arched(c)) return;
     float each = $mapFinest * float(1 << level);
     vec2 zero = vec2(mapAt[level].xy) * each - p.low.xz;
     vec2 u = (a.at.xz - zero) / each, v = (b.at.xz - zero) / each, w = (c.at.xz - zero) / each;

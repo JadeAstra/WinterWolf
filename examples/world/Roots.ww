@@ -1,0 +1,160 @@
+// An arch of great roots, in a living world's woods: a thick one from the ground to the ground again, thinner ones winding
+// about it, each with its own feet, and a few hung from it down to the ground. All of it from its size and its seed.
+//
+// Places are told along it, across it and up, from its middle and the line between the ground at its two ends (1/256 m).
+import WorldMath.*
+
+private val far = int.minValue / 4
+private fun square(v : int) : int { return v * v }
+
+// One root from foot to foot: half an ellipse, `a` half its span and `b` high from `sunk` under the ground; its feet to one
+// side of the middle line or the other, and `turns` times about it between (65536 is once).
+private class Strand(val a : int, val b : int, val sunk : int, val w : int, val from : int, val to : int, val sway : int, val turns : int, val phase : int) {
+  // How far aside it is there.
+  fun aside(x : int) : int {
+    val t = clamp((x + a) * one / (2 * a), 0, one)
+    return from + (to - from) * smooth(t) / one + sway * sine(phase + turns * t / one) / one * (4 * t * (one - t) / one) / one
+  }
+  // How thick it is so high up: its feet spread.
+  fun thick(high : int, tall : int) : int {
+    val low = clamp(one - high * one * 9 / (tall * 2), 0, one)
+    return w + w * (low * low / one) / one
+  }
+}
+// One that hangs: from the great one's middle down into the ground.
+private class Hung(val x0 : int, val y0 : int, val z0 : int, val x1 : int, val y1 : int, val w : int)
+
+class Roots(r : int, val tall : int, val seed : int, private val foot0 : int, private val foot1 : int) {
+  private val strands : List<Strand> = []
+  private val hung : List<Hung> = []
+  val a = Math.min(clamp(r * 72 / 100, tall * 7 / 10, tall * 15 / 10), r * 78 / 100)
+  val thickest = clamp(tall * 11 / 100, 5 * metre / 2, 7 * metre)
+  // How far to either side of the middle line any of it is.
+  val wide = a * 28 / 100 + thickest * 4
+
+  init {
+    var h = mix(seed ^ 0x700f5)
+    // (The next of its numbers, from `least` to `most`.)
+    fun next(least : int, most : int) : int {
+      h = mix(h)
+      return least + (most - least) * (h >>> 40 & 0xffff) / one
+    }
+    val sunk = tall / 10
+    val aside = a * 28 / 100
+    strands.add(Strand(a, tall + sunk - thickest, sunk, thickest, next(-aside, aside) / 3, next(-aside, aside) / 3, thickest / 2, next(one / 3, one), next(0, one)))
+    for (n in 0..<4 + (seed & 1)) {
+      val w = thickest * next(30, 62) / 100
+      val high = tall * next(62, 98) / 100
+      strands.add(Strand(a * next(72, 106) / 100, high + sunk - w, sunk, w, next(-aside, aside), next(-aside, aside), thickest * next(90, 170) / 100, next(one * 7 / 10, one * 19 / 10), next(0, one)))
+    }
+    val great = strands[0]
+    for (n in 0..<2 + (seed >> 1 & 3)) {
+      val x = a * next(-62, 62) / 100
+      val lean = tall / 7
+      hung.add(Hung(x, great.aside(x), arc(great, x), x + next(-lean, lean), great.aside(x) + next(-lean, lean), thickest * next(26, 42) / 100))
+    }
+  }
+  // The middle of a strand's height there (far under the ground: past its ends).
+  private fun arc(s : Strand, x : int) : int {
+    val t = x * one / s.a
+    return Math.abs(t) >= one ? far : s.b * root(one * one - t * t) / one - s.sunk
+  }
+  // The line between its feet.
+  fun line(x : int) : int { return foot0 + (foot1 - foot0) * clamp((x + a) * one / (2 * a), 0, one) / one }
+  // The ground is `under` it by the middle there: whether it is near at all.
+  fun isNear(x : int, y : int) : bool { return Math.abs(y) < wide and Math.abs(x) < a * 11 / 10 + 2 * thickest }
+
+  // How high its top is there (far under the ground where there is none of it).
+  fun top(x : int, y : int) : int {
+    var best = far
+    if (!isNear(x, y)) { return best }
+    for (s in strands) {
+      val off = Math.abs(y - s.aside(x))
+      val w = s.thick(Math.max(0, arc(s, x)), tall)
+      if (off >= w) { continue }
+      val more = root(w * w - off * off)
+      val t = x * one / (s.a + more)
+      if (Math.abs(t) < one) { best = Math.max(best, (s.b + more) * root(one * one - t * t) / one - s.sunk) }
+    }
+    return best
+  }
+
+  // How far into one of them a place is (under 0: out of them all). `least`: the thinnest that is told apart (a grid's
+  // cells are too big for less): what is thinner is as thick as that, or left out.
+  fun into(x : int, y : int, z : int, least : int = 0) : int {
+    if (!isNear(x, y)) { return far }
+    var best = far
+    val soft = metre * 3 / 2
+    var gnarled = false
+    var knots = 0
+    fun join(to : int, w : int) {
+      var v = to
+      if (v > -2 * metre and v < 2 * metre and least < 2 * metre) {
+        if (!gnarled) {
+          gnarled = true
+          knots = gradient3(seed & 0xffffffff, x * 40, y * 57, z * 57) / 6 + gradient3(seed >> 1 & 0xffffffff, x * 100, y * 150, z * 150) / 16
+        }
+        v += knots * w / one
+      }
+      // (Grown together where they touch.)
+      val near = soft - Math.abs(best - v)
+      best = Math.max(best, v) + (near > 0 ? near * near / (4 * soft) : 0)
+    }
+    for (s in strands) {
+      if (s.w * 5 < least * 2) { continue }
+      val d = offArc(s, x, z)
+      join(Math.max(least, s.thick(z, tall)) - length(d, y - s.aside(x)), s.w)
+    }
+    for (p in hung) {
+      if (p.w * 5 < least * 2 or z > p.z0 + 2 * p.w) { continue }
+      val t = clamp((p.z0 - z) * one / Math.max(metre, p.z0), 0, one * 12 / 10)
+      val u = Math.abs(2 * t - one)
+      val w = p.w + p.w * (u * u / one) / one * 3 / 4
+      val d = length(x - p.x0 - (p.x1 - p.x0) * t / one, y - p.y0 - (p.y1 - p.y0) * t / one)
+      join(Math.max(least, w) - (z > p.z0 ? length(d, z - p.z0) : d), p.w)
+    }
+    return best
+  }
+  // How far a place is outside a strand's line, in the plane that it stands in.
+  private fun offArc(s : Strand, x : int, z : int) : int {
+    val up = z + s.sunk
+    if (up < 0) { return Math.abs(x) - s.a }
+    val u = x * one / s.a
+    val v = up * one / s.b
+    val k = length(u, v)
+    val steep = length(u * metre / s.a, v * metre / s.b)
+    return steep == 0 or k < one / 8 ? -Math.min(s.a, s.b) : mulShift(k - one, k, 16) * metre / steep
+  }
+
+  // Which way the bark runs at a place on it: along the nearest of them (along the arch, across it, up; out of one).
+  fun way(x : int, y : int, z : int) : Point {
+    var best = far
+    var out = Point(one, 0, 0)
+    for (s in strands) {
+      val into = s.thick(z, tall) - length(offArc(s, x, z), y - s.aside(x))
+      if (into <= best) { continue }
+      best = into
+      // (Level at its top, up and down at its feet.)
+      val along = Math.max(0, z + s.sunk) * one / s.b
+      val down = -x * one / s.a
+      val flat = Math.max(one / 64, along * s.a / one)
+      val rise = down * s.b / one
+      val k = length(flat, rise)
+      val step = 2 * metre
+      val turn = (s.aside(x + step) - s.aside(x - step)) * one / (2 * step)
+      out = Point(flat * one / k, turn * flat / k, rise * one / k)
+    }
+    for (p in hung) {
+      if (z > p.z0) { continue }
+      val t = clamp((p.z0 - z) * one / Math.max(metre, p.z0), 0, one)
+      val into = p.w - length(x - p.x0 - (p.x1 - p.x0) * t / one, y - p.y0 - (p.y1 - p.y0) * t / one)
+      if (into > best) {
+        best = into
+        out = Point(0, 0, one)
+      }
+    }
+    return out
+  }
+  // A place in the middle of the great one, and one in its opening (for who wants to know that they are there).
+  fun middleAt(x : int) : Point { return Point(x, strands[0].aside(x), arc(strands[0], x)) }
+}

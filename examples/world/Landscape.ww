@@ -14,6 +14,7 @@ import CubeSphere.*
 import GroundBase.*
 import Shapes.*
 import Landforms.*
+import Roots.*
 import Told.*
 
 private val nets = 4
@@ -1037,10 +1038,35 @@ class Landscape(val g : GroundBase, streams : int) {
     val y = near.f.northOf(q)
     for (it in near.forms) {
       val form = it.form
-      if (form.spans and Math.abs(x - it.x) < it.r and Math.abs(y - it.y) < it.r and isClear(form)) { shapeAt(form, q, metre, 0, s, archShores) }
+      if (!form.spans or Math.abs(x - it.x) >= it.r or Math.abs(y - it.y) >= it.r or !isClear(form)) { continue }
+      if (form.isRoots) {
+        val along = form.alongOf(q)
+        val top = form.roots!!.line(along) + form.roots!!.top(along, form.acrossOf(q))
+        if (top > s.height) {
+          s.roots += top - s.height
+          s.height = top
+        }
+      } else { shapeAt(form, q, metre, 0, s, archShores) }
     }
   }
   private val archShores = Shores()
+  // Whether there are arches of roots on this ground at all.
+  val hasRoots = nets4.any { net -> net.kinds.any { it.shape == shapeArch and it.look == lookWood } }
+  // The arch of roots that a place is in or under or by, if there is one.
+  fun rootsAbout(q : Point) : Form? {
+    for (k in nets - 2..<nets) {
+      if (nets4[k].kinds.isEmpty()) { continue }
+      val near = aboutAt(k, q)
+      if (!near.arches) { continue }
+      val x = near.f.eastOf(q)
+      val y = near.f.northOf(q)
+      for (it in near.forms) {
+        if (!it.form.isRoots or Math.abs(x - it.x) >= it.r or Math.abs(y - it.y) >= it.r or !isClear(it.form)) { continue }
+        if (it.form.roots!!.isNear(it.form.alongOf(q), it.form.acrossOf(q))) { return it.form }
+      }
+    }
+    return null
+  }
   private var looking = false   // (at the ground an arch would stand on, without one)
   // Whether an arch has dry ground all along, no stream through it.
   private fun isClear(form : Form) : bool {
@@ -1055,6 +1081,11 @@ class Landscape(val g : GroundBase, streams : int) {
         val s = g.surfaceOn(form.f.round(form.c * x / one, form.s * x / one, R), across = metre, meets = meets)
         dry = meets.off > form.grain and s.height >= seaOr and (s.water == noWater or s.water <= s.height)
         x += step
+      }
+      if (dry and form.isRoots) {
+        fun foot(x : int) : int { return g.surfaceOn(form.f.round(form.c * x / one, form.s * x / one, R)).height }
+        val a = Roots(form.r, form.tall, form.seed, 0, 0).a
+        form.roots = Roots(form.r, form.tall, form.seed, foot(-a), foot(a))
       }
       looking = false
       form.clear = dry ? 1 : 2
@@ -1383,7 +1414,8 @@ class Landscape(val g : GroundBase, streams : int) {
   }
 
   // How far into an arch's opening a place is (far under 0: into none). (`height`: how high the ground is there, the arch's own.)
-  fun hollow(p : Point, height : int) : int {
+  // (`bare`: that is the ground without the roots over it, and they are not asked about.)
+  fun hollow(p : Point, height : int, bare : bool = false) : int {
     var hollow = int.minValue / 4
     val r = distance(p.x, p.y, p.z)
     val q = g.onSphere(p, r)
@@ -1395,6 +1427,14 @@ class Landscape(val g : GroundBase, streams : int) {
       for (it in near.forms) {
         if (it.form.shape == shapeArch and Math.abs(at.x - it.x) < it.form.r * 2 and Math.abs(at.y - it.y) < it.form.r * 2) {
           var ground = height
+          if (it.form.isRoots) {
+            if (bare or Math.abs(at.x - it.x) >= it.r or Math.abs(at.y - it.y) >= it.r or !isClear(it.form)) { continue }
+            looking = true
+            ground = g.surfaceOn(q).height
+            looking = false
+            hollow = Math.max(hollow, Math.min(-it.form.intoRoots(q, r - R), r - R - ground))
+            continue
+          }
           if (it.form.spans) {
             if (Math.abs(at.x - it.x) >= it.r or Math.abs(at.y - it.y) >= it.r or !isClear(it.form)) { continue }
             val rise = Surface()

@@ -1,0 +1,127 @@
+// from source only: it reads the tables the examples have
+// Arches of great roots, in a living world's woods (examples/world/Roots.ww): round, open under them, on the ground as its streams
+// have left it, the same for every maker, at each level that they are drawn at, and nothing growing on them.
+import "../examples/world/WorldMath.ww".*
+import "../examples/world/Tables.ww".*
+import "../examples/world/GroundBase.ww".*
+import "../examples/world/Ground.ww".*
+import "../examples/world/Landforms.ww".*
+import "../examples/world/Landscape.ww".*
+import "../examples/world/Roots.ww".*
+import "../examples/world/Caves.ww".*
+import "../examples/world/Things.ww".*
+import "../examples/world/Drawn.ww".*
+import "../examples/world/Told.ww".*
+
+// (Where a collection comes at every safe point (GC stress) only their shapes are tried: a world takes minutes then.)
+val quick = Program.environment["WW_TEST_QUICK"] != null
+val here = FilePath(Process.currentCommand().last()).parent ?: FilePath(".")
+val wrong : List<string> = []
+fun right(what : string, itIs : bool) { if (!itIs and wrong.size < 20) { wrong.add(what) } }
+
+// The shapes alone: as tall as told, thick right through, open to walk under, joined to the ground at both ends.
+fun shapes() {
+  for (n in 0..<(quick ? 3 : 60)) {
+    val h = mix(n * 7919 + 5)
+    val (r, tall) = Pair((90 + (h & 0xffff) * 150 / 65536) * metre, (24 + (h >>> 16 & 0xffff) * 38 / 65536) * metre)
+    val z = Roots(r, tall, h >>> 32, 100 * metre, 104 * metre)
+    var most = 0
+    var (open, asked) = Pair(0, 0)
+    for (i in -9..9) {
+      val at = z.middleAt(z.a * i / 10)
+      most = Math.max(most, z.top(at.x, at.y))
+      right("$n: hollow at $i: ${z.into(at.x, at.y, at.z)}", z.into(at.x, at.y, at.z) > z.thickest / 2)
+      right("$n: no air over it at $i", z.into(at.x, at.y, z.top(at.x, at.y) + 3 * metre) < 0)
+      // (Its top as it is told from above, and where its wood ends: but for its knots the same.)
+      right("$n: its top is another at $i", z.into(at.x, at.y, z.top(at.x, at.y) - 2 * metre) > 0)
+      right("$n: its bark runs no way", Math.abs(root(square(z.way(at.x, at.y, at.z).x) + square(z.way(at.x, at.y, at.z).z)) - one) < one / 20)
+      if (Math.abs(i) <= 5) { for (y in -4..4) { asked += 1; if (z.into(at.x, y * 2 * metre, 2 * metre) < 0) { open += 1 } } }
+    }
+    right("$n: $most high for $tall", Math.abs(most - tall) < tall / 8)
+    right("$n: open at $open of $asked", open * 10 > asked * 7)
+    right("$n: not down to the ground", z.into(-z.a, z.middleAt(-z.a + 1).y, 0) > 0 and z.into(z.a, z.middleAt(z.a - 1).y, 0) > 0)
+    right("$n: wood out past it", z.into(0, z.wide + metre, tall / 2) < -metre and z.into(z.a * 2, 0, metre) < -metre)
+    right("$n: its line", z.line(-z.a) == 100 * metre and z.line(z.a) == 104 * metre and z.line(0) == 102 * metre)
+  }
+}
+fun square(v : int) : int => v * v
+
+// One in a world.
+fun standing() {
+  val tables = tablesIn(here.resolve("../examples/resources/world").text)
+  val recipe = Recipe(19088743, 6371000 * metre, tables.ground("living"), 17067)
+  val (g, other) = Pair(Ground(tables, recipe), Ground(tables, recipe))
+  val (lat, lon) = Pair(-45.591639779326634 * Math.pi / 180, -83.38158648120935 * Math.pi / 180)
+  val middle = g.onSphere(pointOf(Math.cos(lat) * Math.cos(lon) * 6371000.0, Math.cos(lat) * Math.sin(lon) * 6371000.0, Math.sin(lat) * 6371000.0))
+  val land = g.landscape!!
+  val form = land.rootsAbout(middle)
+  if (form == null) {
+    right("none at its place", false)
+    return
+  }
+  val z = form!!.roots!!
+  fun at(x : int, y : int) : Point => form!!.f.round((form!!.c * x - form!!.s * y) / one, (form!!.s * x + form!!.c * y) / one, g.R)
+  fun over(q : Point, high : int) : Point => Point(q.x + q.x * high / g.R, q.y + q.y * high / g.R, q.z + q.z * high / g.R)
+  // The ground under it as if there were none, by the points' own height and by the field; the same asked of the other first.
+  val points = List(200) { at((it % 20 - 10) * z.a / 9, (it / 20 - 5) * 5 * metre) }
+  val theirs = List(200) { other.surface(points[199 - it]) }
+  var (under, high, solid) = Triple(0, 0, 0)
+  for ((n, q) in points.withIndex()) {
+    val s = g.surface(q)
+    val bare = g.surfaceOn(q, nets = finest - 1)
+    right("$n: its ground is ${s.height - s.roots} for ${bare.height}", Math.abs(s.height - s.roots - bare.height) < metre / 4 and s.roots >= 0)   // (but for its smallest streams)
+    right("$n: another for who asks from its other end", theirs[199 - n].height == s.height and theirs[199 - n].roots == s.roots)
+    if (s.roots > 8 * metre) {
+      if (g.density(over(q, bare.height + 3 * metre)) < 0) { under += 1 }
+      high += 1
+      if (g.density(over(q, s.height - 2 * metre)) > 0) { solid += 1 }
+    }
+    // (A cave's mouth here and there: as where no roots are over it.)
+    val deep = 3 * metre / 2
+    val down = over(q, s.height - s.roots - deep)
+    val (d, alone) = Pair(g.density(down), g.densityUnder(down, deep, s.height - s.roots, s.sand, true))
+    right("$n: no ground: $d for $alone", d > alone - metre / 4)
+  }
+  right("open at $under places of $high", under * 2 > high and high > 20)
+  right("wood under its top at $solid of $high", solid * 10 > high * 8)   // (its sides are steep)
+  // Drawn: its great root's middle in it and air over the ground beneath, as coarse as it is drawn, and wood where it is; farther none.
+  val paints = GroundPaints(Things(g))
+  val x = z.a / 5
+  val top = z.middleAt(x)
+  val q = at(x, top.y)
+  val low = g.surfaceOn(q, nets = finest - 1).height
+  fun place(high : int) : Place { val p = over(q, high); return Place(p.x / 256.0, p.y / 256.0, p.z / 256.0) }
+  for (level in 0..rootsTo + 1) {
+    val f = Drawn(paints, level)
+    val inIt = f.density(place(z.line(x) + top.z))
+    right("level $level: $inIt in it", level <= rootsTo ? inIt > 1.0 : inIt < -20.0)
+    right("level $level: its ground is ${f.ground(place(0))} for ${low / 256.0}", Math.abs(f.ground(place(0)) - low / 256.0) < 1.5 * (1 << level))
+    if (level > 2) { continue }
+    val up = place(g.R).unit()
+    f.color(place(z.line(x) + z.top(x, top.y)), up)
+    right("level $level: its top is no wood", f.onWood and f.soil[soilSand] < -0.4 and f.soil[soilGrass] < 0.1)
+    f.color(place(low), up)
+    right("level $level: the ground under it is wood", !f.onWood and f.soil[soilSand] >= 0.0)
+  }
+  // Told to another maker as it was.
+  val (from, to) = Pair(Told(), Told())
+  val s = g.surface(q)
+  from.tell(0, 5, 3, s)
+  to.hear(from.handOver()!!)
+  val heard = to.find(0, 5, 3)
+  right("told as another", heard != null and heard!!.roots == s.roots and heard!!.height == s.height and heard!!.biome == s.biome and s.roots > 0)
+  // Nothing stands on it.
+  val of = Things(g)
+  for (t in of.tiles(1, middle, 60 * metre)) {
+    for (one in of.things(t)) {
+      val p = g.onSphere(one.at)
+      right("something stands on it", g.surface(p).roots == 0)
+    }
+  }
+}
+
+shapes()
+if (!quick) { standing() }
+for (w in wrong) { println(w) }
+println("wrong: ${wrong.size}")
+// expect: wrong: 0
