@@ -1,15 +1,13 @@
 // from source only: it reads the tables the examples have
 // The landforms of worlds unlike the Earth (examples/resources/world/landforms.csv): each where it is, and seen in the ground;
-// hollows full of lava where the seas are; pools each as high as the land about it; and the ground the same whichever place is
-// asked for first, and where another maker told of its landforms.
+// hollows full of lava where the seas are; arches with their openings. (world_others_2.ww: their pools, warmth and things.)
 import "../examples/world/WorldMath.ww".*
 import "../examples/world/Tables.ww".*
 import "../examples/world/GroundBase.ww".*
 import "../examples/world/Ground.ww".*
 import "../examples/world/Landforms.ww".*
 import "../examples/world/Landscape.ww".*
-import "../examples/world/Told.ww".*
-import "../examples/world/Things.ww".*
+import "../examples/world/Caves.ww".*
 
 // (Where a collection comes at every safe point (GC stress) none of it is tried: one world takes minutes then.)
 val quick = Program.environment["WW_TEST_QUICK"] != null
@@ -32,7 +30,6 @@ fun placeAt(g : Ground, lat : float, lon : float, east : float = 0.0, north : fl
   val (p, q) = Pair(lat * Math.pi / 180 + north / 6371000.0, lon * Math.pi / 180 + east / 6371000.0 / Math.cos(lat * Math.pi / 180))
   return g.onSphere(pointOf(Math.cos(p) * Math.cos(q) * 6371000.0, Math.cos(p) * Math.sin(q) * 6371000.0, Math.sin(p) * 6371000.0))
 }
-fun text(s : Surface) : string => "${s.height} ${s.biome} ${s.water} ${s.waters} ${s.look} ${s.lookShare} ${s.pit}"
 
 // Each names shapes, looks and worlds there are, and every kind of world has some of its own.
 fun known() {
@@ -80,6 +77,10 @@ val places = [
   ["frozen", "ice_geyser", "28.4862", "148.44259"],
   ["hazy", "labyrinth", "64.3749", "-144.34304"],
   ["hazy", "tholin_dome", "-29.70999", "-37.19539"],
+  ["living", "root_arch", "-47.13922", "61.46226"],
+  ["gilded", "gold_arch", "-54.41795", "55.43989"],
+  ["living", "green_towers", "-39.38745", "-71.52988"],
+  ["living", "great_roots", "30.56129", "140.99023"],
 ]
 // Each where it was, and what the ground is by it: how much it goes up and down, and what of it is under lava or water.
 fun landforms() {
@@ -93,95 +94,31 @@ fun landforms() {
       continue
     }
     val r = form!!.r / 256.0
-    val all = List(33 * 33) { g.surface(placeAt(g, a, o, (it % 33 - 16) * r / 15, (it / 33 - 16) * r / 15), across = 2 * metre) }
+    val by = Math.min(r / 15, 150.0)   // (a great one's middle: all the land across it takes most of a minute)
+    val all = List(33 * 33) { g.surface(placeAt(g, a, o, (it % 33 - 16) * by, (it / 33 - 16) * by), across = 2 * metre) }
     if (form!!.kind.look > 0) { right("$world $id is not seen in the ground", all.any { it.look == form!!.kind.look }) }
+    if (form!!.spans) { right("$world $id is worn down or has no opening", isArch(g, form!!)) }
     val wet = all.filter { it.water != noWater and it.water > it.height }
     if (tables.grounds[tables.ground(world)].sea == "lava") { right("$world $id holds other than lava", wet.all { it.waters == lavaWater }) }
     if (id in ["lava_pools", "lava_pit"] and form!!.base > g.seaTop) { right("$world $id holds no lava", !wet.isEmpty()) }
   }
 }
 
-// Of patterns' pools, each is level, and stands no higher than its banks.
-fun pools() {
-  for ((world, lat, lon) in [Triple("volcanic", 66.88796, -135.80709), Triple("lava", 17.22478, -154.60747)]) {
-    val g = groundOf(world)
-    var (over, edges) = Pair(0, 0)
-    for (line in -6..6) {
-      var last : Surface? = null
-      for (i in -250..250) {
-        val s = g.surface(placeAt(g, lat, lon, i * 2.0, line * 60.0), across = 2 * metre)
-        val l = last
-        last = s
-        if (l == null) { continue }
-        fun wet(of : Surface) : bool => of.water != noWater and of.water > of.height
-        if (wet(s) == wet(l!!)) { continue }
-        edges += 1
-        val (w, dry) = wet(s) ? Pair(s.water, l!!.height) : Pair(l!!.water, s.height)
-        if (w - dry > metre) { over += 1 }
-      }
-    }
-    right("$world: only $edges banks", edges > 20)
-    right("$world: lava stands over $over banks of $edges", over * 25 <= edges)
+// An arch, beside streams' valleys too: as high as it is told over the ground its streams have left, air in its middle at a third
+// of that, rock over the opening and beside it.
+fun isArch(g : Ground, f : Form) : bool {
+  fun rock(along : int, up : int) : int {
+    val q = f.f.round(f.c * along / one, f.s * along / one, g.R)
+    val land = g.surfaceOn(q, nets = finest - 1).height   // (without its arches)
+    val r = land + f.tall * up / 100
+    return g.densityUnder(Point(q.x + q.x * r / g.R, q.y + q.y * r / g.R, q.z + q.z * r / g.R), g.surface(q).height - r, g.surface(q).height)
   }
-}
-
-// The same whichever is asked for first, and by one that was told of the landforms.
-fun told() {
-  for ((world, lat, lon) in [Triple("dusty", 66.88796, -135.80709), Triple("volcanic", 66.88796, -135.80709), Triple("barren", -26.41651, 35.57524)]) {
-    val (alone, first, second) = [Ground(tables, recipeOf(world)), Ground(tables, recipeOf(world)), Ground(tables, recipeOf(world))]
-    val (from, to) = Pair(Told(), Told())
-    first.landscape!!.others = from
-    second.landscape!!.others = to
-    val middle = placeAt(alone, lat, lon)
-    for (step in 0..<beginSteps) { first.landscape!!.begin(middle, step, 0, 1) }
-    to.hear(from.handOver()!!)
-    val at = List(400) { placeAt(alone, lat, lon, ((it * 7919) % 20011 - 10000) * 1.0, ((it * 104729) % 20011 - 10000) * 1.0) }
-    val its = at.map { text(alone.surface(it)) }
-    right("$world told is another", at.map { text(second.surface(it)) } == its)
-    // (From the other end.)
-    val back = Ground(tables, recipeOf(world))
-    val turned = List(400) { text(back.surface(at[399 - it])) }
-    right("$world from its other end is another", List(400) { turned[399 - it] } == its)
-  }
-}
-
-// No snow by lava, on frozen ground too: about pools of it at the volcanic world's pole warm ground, and none further off.
-fun warmth() {
-  val g = groundOf("volcanic")
-  var (by, off) = Pair(0, 0)
-  for (i in -400..400) {
-    val s = g.surface(placeAt(g, 75.02503, 169.53105, i * 4.0, 0.0), across = 4 * metre)
-    if (s.water != noWater and s.water > s.height) { right("lava is not warm: ${s.warm}", s.warm > 200) } else if (s.warm > 200) { by += 1 } else if (s.warm == 0) { off += 1 }
-  }
-  right("$by warm, $off cold by lava", by > 20 and off > 200)
-}
-
-// What stands there: crystals of sulphur, spikes of ice, shards of iron and the rest.
-fun things() {
-  val rows = [
-    "volcanic -60.6601 -43.7201 sulphur_crystal", "frozen -63.9432 -91.8457 ice_spike", "iron -63.9432 -91.8457 iron_shard",
-    "hazy -63.9432 -91.8457 round_ice ice_cobble", "carbon -63.9432 -91.8457 diamond",
-  ]
-  for (row in rows) {
-    val words = row.split(" ")
-    val g = groundOf(words[0])
-    val of = Things(g)
-    val found : Set<string> = Set()
-    for ((tier, reach) in [30, 80, 400].withIndex()) {
-      for (t in of.tiles(tier, placeAt(g, words[1].toFloat(), words[2].toFloat()), reach * metre)) { for (one in of.things(t)) { found.add(tables.things[one.kind].id) } }
-    }
-    for (k in words[3..<words.size]) { right("no $k on ${words[0]}: $found", k in found) }
-  }
+  val middle = (f.seed & 0xff) * f.tall / 1024
+  return rock(middle, 5) < 0 and rock(middle, 30) < 0 and rock(middle, 78) > 0 and rock(middle + f.tall * 6 / 10, 30) > 0 and rock(middle, 150) < 0
 }
 
 known()
-if (!quick) {
-  landforms()
-  pools()
-  told()
-  warmth()
-  things()
-}
+if (!quick) { landforms() }
 for (w in wrong) { println(w) }
 println("wrong: ${wrong.size}")
 // expect: wrong: 0

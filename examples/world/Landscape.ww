@@ -108,6 +108,19 @@ private val noRuns : List<int> = []
 // `r`: how far from there it reaches. `all`: what it shares with those of its kind about it, where it is a pattern (null: it is
 // not, or nothing); the same one for all of them.
 private class FormNear(val form : Form, val x : int, val y : int, val r : int, val all : Form?)
+// What patternAt() finds: which of the forms, how far into it and into the next, how tall and how high it is there.
+private class PatternFound {
+  var first = -1
+  var most = 0
+  var next = 0
+  var tall = 0
+  var base = 0
+}
+private class FieldLevels(private val of : Landscape) : Levels {
+  var k = 0
+  var all : Form? = null
+  override fun levelAt(x : int, y : int) : int => of.baseOf(k, all!!, all!!.f.round(x, y, of.g.R))
+}
 private class About(val id : int, val f : Frame, val forms : List<FormNear>, val arches : bool)
 
 // A net of cells: how big they are, how many along a face's side, what lies on them.
@@ -951,7 +964,7 @@ class Landscape(val g : GroundBase, streams : int) {
   }
 
   // How high the land is that those of a pattern lie on, at a place among them (noWater: not well inside them).
-  private fun baseOf(k : int, all : Form, q : Point) : int {
+  internal fun baseOf(k : int, all : Form, q : Point) : int {
     val near = aboutAt(k, q)
     val (x, y) = Pair(near.f.eastOf(q), near.f.northOf(q))
     var (sum, low) = Pair(0, 0)
@@ -1004,6 +1017,11 @@ class Landscape(val g : GroundBase, streams : int) {
       if (s.height < sea or (s.water != noWater and s.water > s.height and meets == null)) { continue }
       wetter += streamsAt(k, q, across, s, meets, sinks)
     }
+    if (most >= 2 * nets and !looking) {
+      for (k in nets - 2..<nets) {
+        if (across * 8 <= nets4[k].size and !nets4[k].kinds.isEmpty()) { archesAt(k, q, s) }
+      }
+    }
     if (s.height > before and s.water != noWater and s.water <= s.height and s.waters <= lakeWater) {
       s.holds(noWater, dryLand)   // (a landform has risen out of it)
     }
@@ -1011,13 +1029,43 @@ class Landscape(val g : GroundBase, streams : int) {
     return wetter
   }
 
-  private val shoresKept = Shores()
-  private fun formsAt(k : int, q : Point, across : int, s : Surface) : int {
+  // The arches that stand on land, last of all: the streams run as if there were none, or their valleys would wear them down.
+  private fun archesAt(k : int, q : Point, s : Surface) {
     val near = aboutAt(k, q)
-    if (near.forms.isEmpty()) { return 0 }
-    val under = s.height < seaOr or (s.water != noWater and s.water > s.height)
+    if (!near.arches or s.height < seaOr or (s.water != noWater and s.water > s.height)) { return }
     val x = near.f.eastOf(q)
     val y = near.f.northOf(q)
+    for (it in near.forms) {
+      val form = it.form
+      if (form.spans and Math.abs(x - it.x) < it.r and Math.abs(y - it.y) < it.r and isClear(form)) { shapeAt(form, q, metre, 0, s, archShores) }
+    }
+  }
+  private val archShores = Shores()
+  private var looking = false   // (at the ground an arch would stand on, without one)
+  // Whether an arch has dry ground all along, no stream through it.
+  private fun isClear(form : Form) : bool {
+    if (form.clear == 0) {
+      looking = true
+      var dry = true
+      val step = Math.max(metre * 4, form.grain / 2)
+      val far = form.r * 8 / 10
+      var x = -far
+      while (dry and x <= far) {
+        val meets = Meets()
+        val s = g.surfaceOn(form.f.round(form.c * x / one, form.s * x / one, R), across = metre, meets = meets)
+        dry = meets.off > form.grain and s.height >= seaOr and (s.water == noWater or s.water <= s.height)
+        x += step
+      }
+      looking = false
+      form.clear = dry ? 1 : 2
+    }
+    return form.clear == 1
+  }
+
+  private val shoresKept = Shores()
+  // Which of the patterns about is the one at a place, and how far into it that is: told in `pattern`. Which landforms there are, a bit for
+  // each of the first 62; the 63rd where there are any after those.
+  private fun patternAt(near : About, q : Point) : int {
     // (Where patterns meet, only the one it is further into, less how far it is into the next: two over each other would
     // be a third, cross-hatched. Those that are one count together.)
     var most = 0
@@ -1025,12 +1073,14 @@ class Landscape(val g : GroundBase, streams : int) {
     var first = -1
     var tall = 0
     var base = 0
-    var any = false
+    var here = 0
+    val x = near.f.eastOf(q)
+    val y = near.f.northOf(q)
     for (i in 0..<near.forms.size) {
       val it = near.forms[i]
       val form = it.form
       if (Math.abs(x - it.x) >= it.r or Math.abs(y - it.y) >= it.r) { continue }
-      any = true
+      here |= 1 << Math.min(i, 62)
       if (!isPattern(form.shape)) { continue }
       val o = one - length(x - it.x, y - it.y) * one / it.r
       if (o <= 0) { continue }
@@ -1062,22 +1112,47 @@ class Landscape(val g : GroundBase, streams : int) {
         next = Math.max(next, into)
       }
     }
-    if (!any) { return 0 }
+    pattern.first = first
+    pattern.most = most
+    pattern.next = next
+    pattern.tall = tall
+    pattern.base = base
+    return here
+  }
+  private val pattern = PatternFound()
+  private val fieldLevels = FieldLevels(this)
+
+  private fun formsAt(k : int, q : Point, across : int, s : Surface) : int {
+    val near = aboutAt(k, q)
+    if (near.forms.isEmpty()) { return 0 }
+    val here = patternAt(near, q)
+    if (here == 0) { return 0 }
+    val (first, most, next) = Triple(pattern.first, pattern.most, pattern.next)
+    val (tall, base) = Pair(pattern.tall, pattern.base)
+    val under = s.height < seaOr or (s.water != noWater and s.water > s.height)
+    val x = near.f.eastOf(q)
+    val y = near.f.northOf(q)
     val shores = g.keeping ? shoresKept.cleared() : Shores()
     val bare = s.height
     val look = s.look
     val lookShare = s.lookShare
     for (i in 0..<near.forms.size) {
+      if ((here >>> Math.min(i, 62)) & 1 == 0) {
+        if (here >>> Math.min(i, 62) == 0) { break }
+        continue
+      }
       val it = near.forms[i]
       val form = it.form
-      if (Math.abs(x - it.x) >= it.r or Math.abs(y - it.y) >= it.r) { continue }
+      if (i >= 62 and (Math.abs(x - it.x) >= it.r or Math.abs(y - it.y) >= it.r)) { continue }
       // (Pools even out the land about them: that goes for a cut across it too, full of lava or not.)
-      if (under and !form.under and !(s.cut > 0 and form.shape == shapePools)) { continue }
+      if (under and !form.under and !(s.cut > 0 and form.shape == shapePools) or form.spans) { continue }
       if (!isPattern(form.shape)) { shapeAt(form, q, across, 0, s, shores) } else if (i == first) {
         val all = it.all
         if (all == null) { shapeAt(form, q, across, next, s, shores) } else { 
-          val level : ((int, int) -> int)? = all.shape == shapePools ? { u, v -> baseOf(k, all, all.f.round(u, v, R)) } : null
-          shapeAt(all, q, across, next, s, shores, most, tall, base, level)
+          // (An object that is kept, not a function made for each place: this is asked for every one there is.)
+          fieldLevels.k = k
+          fieldLevels.all = all
+          shapeAt(all, q, across, next, s, shores, most, tall, base, fieldLevels)
         }
       }
     }
@@ -1307,8 +1382,8 @@ class Landscape(val g : GroundBase, streams : int) {
     return wetter + greener
   }
 
-  // How far into an arch's opening a place is (far under 0: into none).
-  fun hollow(p : Point) : int {
+  // How far into an arch's opening a place is (far under 0: into none). (`height`: how high the ground is there, the arch's own.)
+  fun hollow(p : Point, height : int) : int {
     var hollow = int.minValue / 4
     val r = distance(p.x, p.y, p.z)
     val q = g.onSphere(p, r)
@@ -1319,7 +1394,14 @@ class Landscape(val g : GroundBase, streams : int) {
       val at = near.f.flat(q)
       for (it in near.forms) {
         if (it.form.shape == shapeArch and Math.abs(at.x - it.x) < it.form.r * 2 and Math.abs(at.y - it.y) < it.form.r * 2) {
-          hollow = Math.max(hollow, holeAt(it.form, q, r - R))
+          var ground = height
+          if (it.form.spans) {
+            if (Math.abs(at.x - it.x) >= it.r or Math.abs(at.y - it.y) >= it.r or !isClear(it.form)) { continue }
+            val rise = Surface()
+            shapeAt(it.form, q, metre, 0, rise, archShores)
+            ground -= rise.height
+          }
+          hollow = Math.max(hollow, holeAt(it.form, q, r - R, ground))
         }
       }
     }

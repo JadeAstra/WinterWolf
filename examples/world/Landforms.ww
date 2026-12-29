@@ -136,6 +136,9 @@ class Form(val f : Frame, val kind : Landform, val r : int, val tall : int, val 
   var top = base    // (a fan's or a cirque's head, and its foot)
   var low = 0
   var holds = true    // whether water stands in it: none does for long under a dry sky
+  // An arch on land is set on the ground as its streams have left it; its opening is measured from there.
+  val spans = shape == shapeArch and fill == 0
+  internal var clear = 0   // whether nothing runs where it would stand: 1 yes, 2 no, 0 not looked yet
 }
 
 // How much of each of a coast's shapes is asked for at a place, and how tall (they run on from cell to cell, so all
@@ -171,13 +174,16 @@ fun waveOn(seed : int, q : Point, wide : int) : int {
 fun isSeamless(shape : int) : bool => shape == shapeBlades or shape == shapeGullies
 private fun cellHash(seed : int, i : int, j : int) : int { return mix(mix((seed << 20) ^ i) ^ j) }
 
+// How high the land is that a field of a pattern's lies on, at a place in its frame (noWater: too near its edge for a pool's middle).
+interface Levels { fun levelAt(x : int, y : int) : int }
+
 // What a landform does at a place q. (`other`: how far into the next pattern the place is too, out of one; `across`:
 // how far apart the places asked for are.)
 //
 // Patterns of one kind side by side are one (`within` 0 or more: how far inside them all a place is, out of one): `form` is told
 // for all of them then, with the frame, the turn and the seed they share, and `tall` and `base` are what they come to there;
-// `level`: what the base comes to at another place in the frame (noWater: too near their edge for a pool's middle).
-fun shapeAt(form : Form, q : Point, across : int, other : int, s : Surface, shores : Shores, within : int = -1, tall : int = 0, base : int = 0, level : ((int, int) -> int)? = null) {
+// `levels`: what the base comes to at another place in the frame.
+fun shapeAt(form : Form, q : Point, across : int, other : int, s : Surface, shores : Shores, within : int = -1, tall : int = 0, base : int = 0, levels : Levels? = null) {
   val px = form.f.eastOf(q)
   val py = form.f.northOf(q)
   val far = length(px, py)
@@ -187,7 +193,8 @@ fun shapeAt(form : Form, q : Point, across : int, other : int, s : Surface, shor
   // (Its outline in and out, never past its round. Long ones taper to their own ends: cut off by a ragged outline, a
   // channel would end in a cliff.)
   val onWorld = within >= 0 and isSeamless(shape)
-  val n = onWorld ? clamp(waveOn(form.seed, q, r * 2 / 3) + waveOn(form.seed + 1, q, r / 5) / 3 + waveOn(form.seed + 2, q, r / 16) / 10, -one, one)
+  // (Deep in a field of a pattern's there is none of it to be told, and no pattern asks for it: three noises less.)
+  val n = within == one ? 0 : onWorld ? clamp(waveOn(form.seed, q, r * 2 / 3) + waveOn(form.seed + 1, q, r / 5) / 3 + waveOn(form.seed + 2, q, r / 16) / 10, -one, one)
     : clamp(wave(form.seed, px, py, r * 2 / 3) + wave(form.seed + 1, px, py, r / 5) / 3 + wave(form.seed + 2, px, py, r / 16) / 10, -one, one)
   val tapers = shape == shapeRidge or shape == shapeCut or shape == shapeDikes or shape == shapeArc or shape == shapeFan or shape == shapeArch
   val d = tapers ? far : far + far * (n + one) / one * Math.max(form.ragged, isPattern(shape) ? one * 6 / 10 : 0) / (2 * one)
@@ -226,13 +233,16 @@ fun shapeAt(form : Form, q : Point, across : int, other : int, s : Surface, shor
     shapeHexes -> at.hexes()
     shapeSteps -> at.steps()
     shapePolygons -> at.polygons()
-    shapePools -> at.pools(level)
+    shapePools -> at.pools(levels)
     shapeSlide -> at.slide()
     shapeCirque -> at.cirque()
     shapeFan -> at.fan()
     else -> at.arch()
   }
 }
+
+// Over how far what is filled thins out toward a cut.
+private val brinkWide = 14 * metre
 
 // A landform at a place on it: px and py from its middle, x and y turned its way; `into` 0 at its middle, one at its
 // edge, `o` the other way about; n the noise of its outline.
@@ -338,7 +348,9 @@ private class Shaping(val form : Form, val s : Surface, val px : int, val py : i
     val e = Math.abs(y - bend)
     val molten = form.shape == shapeCut and form.fill > 0 and form.kind.filled == lavaWater
     if (molten) { s.warms((half * 5 / 2 - e) * one / half * taper / one) }
-    if (blurred or taper <= 0 or e >= half) { return }
+    if (blurred or taper <= 0) { return }
+    if (form.shape == shapeCut) { s.brink = Math.max(s.brink, clamp((half + brinkWide - e) * one / brinkWide, 0, one) * upToOne(taper * 4) / one) }
+    if (e >= half) { return }
     val t = form.edge >= one ? one - e * e / half * one / half : smooth((half - e) * one / half * one / form.edge)
     val uneven = one - (form.shape == shapeCut ? form.ragged / 4 : form.ragged) * (one + wave(form.seed + 5, x, 0, g * 14)) / one / 2
     val by = H * taper / one * t / one * uneven / one
@@ -566,7 +578,7 @@ private class Shaping(val form : Form, val s : Surface, val px : int, val py : i
   }
 
   // Pools, grain apart, each as high as the land at its own middle.
-  fun pools(level : ((int, int) -> int)?) {
+  fun pools(levels : Levels?) {
     // (The land there evened out; what is cut into it goes down with it, and the lava in that.)
     val land = s.height + s.cut
     val by = (base + (land - base) / 8 - land) * smooth(o * 3) / one
@@ -605,8 +617,8 @@ private class Shaping(val form : Form, val s : Surface, val px : int, val py : i
     }
     var high = base
     val molten = form.fill > 0 and form.kind.filled == lavaWater
-    if (its < (molten ? one * 5 / 2 : one * 3 / 2) and level != null) {
-      high = level((mx * form.c - my * form.s) / one, (mx * form.s + my * form.c) / one)
+    if (its < (molten ? one * 5 / 2 : one * 3 / 2) and levels != null) {
+      high = levels.levelAt((mx * form.c - my * form.s) / one, (mx * form.s + my * form.c) / one)
       if (high == noWater) {
         if (near == its) { near = int.maxValue }
         its = int.maxValue
@@ -619,7 +631,8 @@ private class Shaping(val form : Form, val s : Surface, val px : int, val py : i
     if (its < one * 3 / 2) {
       if (its < one) {
         s.height = high - metre / 4 - H * (one - its / 256 * its / 256) / one
-        if (form.fill > 0) { pooled(high - metre / 5) }
+        // (Thinner toward a cut, and none in it: standing as high up to its wall, it would hang over it.)
+        if (form.fill > 0) { pooled(high - metre / 5 - (H + metre) * s.brink / one) }
       } else {
         // (Its bank: the land about it goes over into its level, by the edge of its square at the latest.)
         val (u, v) = Pair(x - floorDiv(x, g) * g, y - floorDiv(y, g) * g)
@@ -788,8 +801,8 @@ fun shoreAt(shores : Shores, q : Point, sea : int, s : Surface) : int {
   return wet
 }
 
-// How far into an arch's opening a place `height` over the radius is.
-fun holeAt(form : Form, q : Point, height : int) : int {
+// How far into an arch's opening a place `height` over the radius is. (`ground`: how high the land is that the arch stands on there.)
+fun holeAt(form : Form, q : Point, height : int, ground : int = form.base) : int {
   val p = form.f.flat(q)
   val px = p.x
   val py = p.y
@@ -800,6 +813,7 @@ fun holeAt(form : Form, q : Point, height : int) : int {
   val base = form.fill > 0 ? Math.max(form.base, form.sea) : form.base
   val H = form.tall
   val ex = x - (form.seed & 0xff) * H / 1024
-  val ez = height - base - H * 30 / 100
-  return H * 34 / 100 - length(ex, ez * 85 / 100)
+  val ez = height - (form.spans ? ground : base) - H * 30 / 100
+  val hole = H * 34 / 100 - length(ex, ez * 85 / 100)
+  return form.spans ? Math.min(hole, height - ground) : hole
 }
