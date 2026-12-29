@@ -15,6 +15,7 @@ import Things.*
 import Colours.*
 import Told.*
 import Landforms.*
+import Roots.*
 
 value Place(val x : float, val y : float, val z : float) {
   op +(o : Place) : Place { return Place(x + o.x, y + o.y, z + o.z) }
@@ -80,7 +81,7 @@ class Node {
   var bigBare : float32 = 0.0
   var hard : float32 = 0.0         // how much of it is a rock island's own rock, its sides too (under 0: sand or ice, no rock showing through)
   var warm : float32 = 0.0         // how much lava near by warms it
-  var roots : float32 = 0.0        // how much of its height is an arch of roots over it; and which arch is about it
+  var over : float32 = 0.0         // how much of its height is an arch over it; and which arch is about it
   var arch : Form? = null
   var sand : float32 = 0.0         // how much of a sand sea it is in
   var swing : float32 = 0.0        // its seasons' swing, how wet its climate, how much of its year is dry
@@ -143,8 +144,8 @@ val farOverWater = 2.0
 // (Under 0 on land its sand says that it is wood, and how much of it; its earth's colour is the way that its bark runs then,
 // each part from 0 to 1 for -1 to 1.)
 val woodColor = Float4.of(0.42, 0.33, 0.24, 0)
-// The coarsest level that arches of roots are drawn at: farther off they are lost among the trees.
-val rootsTo = 4
+// The coarsest level that arches are drawn at as what they are: farther off they are what the ground's height has of them.
+val archesTo = 4
 
 // How fast light fades in water (a metre: red, green, blue): a clear sea's (red gone in some 5 m, blue seen by for 40), a
 // lake's or a river's; and more, by how much of a swamp's it is.
@@ -183,9 +184,10 @@ class Drawn(val look : GroundPaints, val level : int) {
   private val freezes = g.kind.sea == "water" or g.kind.sea == "none"
   private val snowLine = Math.max(0.0, g.kind.snowLine) * g.heightScale / 65536.0
   private val strata = kept(g.kind.strata)
-  private val hasRoots = g.landscape?.hasRoots == true
+  private val hasArches = g.landscape?.hasArches == true
+  private val archesHere = hasArches and level <= archesTo
   // The thinnest root that is told apart: under that a cell's corners would miss it here and there.
-  private val leastRoot = metres(cell * 0.7)
+  private val leastArch = metres(cell * 0.7)
   private val airless = g.kind.airThickness <= 0.0
   private val lavaBiome = g.lavaAt >= 0 ? g.biomes[g.lavaAt].id : -1
 
@@ -266,8 +268,8 @@ class Drawn(val look : GroundPaints, val level : int) {
     for (j in Math.max(0, Math.floor(bj * side).toInt() - 1)..Math.min(from.across, Math.ceil((bj + 1) * side).toInt() + 1)) {
       for (i in Math.max(0, Math.floor(bi * side).toInt() - 1)..Math.min(from.across, Math.ceil((bi + 1) * side).toInt() + 1)) {
         val n = from.node(face, i, j)
-        low = Math.min(low, n.height.toFloat() - n.roots)
-        high = Math.max(high, n.arch != null ? n.height - n.roots + n.arch!!.tall / 256.0 + 8.0 : n.wet ? Math.max(n.height.toFloat(), n.water.toFloat()) : n.height.toFloat())
+        low = Math.min(low, n.height.toFloat() - n.over)
+        high = Math.max(high, n.arch != null ? n.height - n.over + n.arch!!.tall / 256.0 + 8.0 : n.wet ? Math.max(n.height.toFloat(), n.water.toFloat()) : n.height.toFloat())
       }
     }
     boundKeys[at] = key
@@ -349,8 +351,8 @@ class Drawn(val look : GroundPaints, val level : int) {
     }
     n.pit = s.pit / 256.0
     n.height = s.height / 256.0
-    n.roots = s.roots / 256.0
-    if (hasRoots) { n.arch = g.landscape!!.rootsAbout(at) }
+    n.over = s.over / 256.0
+    if (hasArches) { n.arch = g.landscape!!.archAbout(at) }
     n.heat = s.climate.heat / 65536.0
     n.biome = s.biome
     n.flood = s.flood == noFlood ? 0.0 : (s.flood / 256.0).coerceIn(-4000.0, 4000.0)
@@ -530,28 +532,29 @@ class Drawn(val look : GroundPaints, val level : int) {
     if (!find(p)) { return node(0, across / 2, across / 2).height }
     return mixed(a.height, b.height, c.height, d.height)
   }
-  // An arch of roots about the place found; how much of the ground's height there is its, and the ground's without it.
+  // An arch about the place found; how much of the ground's height there is its, and the ground's without it.
   private fun archHere() : Form? { return middle ? null : a.arch ?: b.arch ?: c.arch ?: d.arch }
   fun ground(p : Place) : float {
     val h = height(p)
-    return hasRoots and archHere() != null ? h - mixed(a.roots, b.roots, c.roots, d.roots) : h
+    return archesHere and archHere() != null ? h - mixed(a.over, b.over, c.over, d.over) : h
   }
-  // How far into its roots a place is (metres; far under 0 where there are none).
-  private fun intoRoots(p : Place, r : float) : float {
-    val arch = level <= rootsTo and hasRoots and find(p) ? archHere() : null
+  // How far into it a place is (metres; far under 0 where there are none).
+  private fun intoArch(p : Place, r : float) : float {
+    val arch = archesHere and find(p) ? archHere() : null
     if (arch == null) { return nowhere }
-    return arch!!.intoRoots(g.onSphere(p.point()), metres(r - radius), level == 0 ? 0 : leastRoot) / 256.0
+    return arch!!.intoArch(g.onSphere(p.point()), metres(r - radius), level == 0 ? 0 : leastArch) / 256.0
   }
-  // Whether the surface there is a root's (0 to 1), and which way its bark runs.
-  private fun woodAt(p : Place, r : float, h : float) : float {
-    val into = intoRoots(p, r)
+  // Whether the surface there is an arch's (0 to 1); and which way its bark runs.
+  private fun archAt(p : Place, r : float, h : float) : float {
+    val into = intoArch(p, r)
     return into < -1.0e29 ? 0.0 : kept(0.5 + (into - (radius + h - r)) / (0.6 * cell))
   }
   private fun barkAt(p : Place) : Place {
     val arch = archHere()!!
     val q = g.onSphere(p.point())
     val x = arch.alongOf(q)
-    val w = arch.roots!!.way(x, arch.acrossOf(q), metres(p.far() - radius) - arch.roots!!.line(x))
+    val roots = arch.arch as Roots
+    val w = roots.way(x, arch.acrossOf(q), metres(p.far() - radius) - roots.line(x))
     val (e, n) = Pair((w.x * arch.c - w.y * arch.s) / 65536.0, (w.x * arch.s + w.y * arch.c) / 65536.0)
     fun part(east : int, north : int) : float { return (east * e + north * n) / frameUnit }
     val up = p * (w.z / p.far())
@@ -567,9 +570,9 @@ class Drawn(val look : GroundPaints, val level : int) {
   // How much of its height there is its small craters' (metres).
   fun pit(p : Place) : float { return g.pitting <= 0 or cell >= 4.0 or !find(p) ? 0.0 : mixed(a.pit, b.pit, c.pit, d.pit) }
 
-  // How far under water the ground's top is there (metres; under 0 out of it).
+  // How far under water the ground's top is there (metres; under 0 out of it); of an arch, as `color` just found it, the place itself.
   fun sunk(p : Place) : float {
-    val h = height(p)
+    val h = onArch ? p.far() - radius : ground(p)
     return Math.max(sea > 0.0 ? sea - radius - h : nowhere, riverTop() - h)
   }
   // How much of the ground about a place is water, three cells each way (0 to 1): what it comes to where it is seen so low
@@ -661,13 +664,13 @@ class Drawn(val look : GroundPaints, val level : int) {
     var out = depth
     if (caves and depth > 0.0 and depth < caveDepth) {
       val sand = (kept(mixed(a.sand, b.sand, c.sand, d.sand)) * 255.0).toInt()
-      out = g.densityUnder(p.point(), metres(depth), metres(h), sand, hasRoots and archHere() != null) / 256.0
+      out = g.densityUnder(p.point(), metres(depth), metres(h), sand, hasArches and archHere() != null) / 256.0
       for (box in closed) {
         val off = Math.max(0.0, Math.max(Math.max(Math.max(box.low.x - p.x, p.x - box.high.x), Math.max(box.low.y - p.y, p.y - box.high.y)), Math.max(box.low.z - p.z, p.z - box.high.z)))
         out = Math.max(out, Math.min(depth, 1.6 * cell - off))
       }
     }
-    if (hasRoots) { out = Math.max(out, intoRoots(p, r)) }
+    if (archesHere) { out = Math.max(out, intoArch(p, r)) }
     wetHere = false
     topHere = 0.0
     if (!clear and sea > 0.0 and sea - r > out) {
@@ -815,14 +818,14 @@ class Drawn(val look : GroundPaints, val level : int) {
   var grassDry = 0.0
   var grassGlow = 0.0
   var grassShine = 0.0
-  var onWood = false          // whether it is an arch's
+  var onArch = false          // whether it is an arch's
   fun color(p : Place, normal : Place) : Float4 {
     grassTall = 0.0
     grassCover = 0.0
     grassDry = 0.0
     grassGlow = 0.0
     grassShine = 0.0
-    onWood = false
+    onArch = false
     for (k in 0..<soilParts) { soil[k] = 0.0 }
     soil[soilWinter] = 10.0   // (no snow: water's ice is its own)
     density(p)
@@ -945,9 +948,6 @@ class Drawn(val look : GroundPaints, val level : int) {
     // Where grass grows, from afar the ground's its grass's colour (up close it is the earth under it, the green its
     // blades').
     land = between(land, grassColor, cover)
-    // Wood, over all that: great roots along the ground, and an arch's.
-    val arched = woodAt(p, r, h)
-    val wood = Math.max(arched, lying(a) * ka + lying(b) * kb + lying(c) * kc + lying(d) * kd)
     // Down a cave's mouth too far off to be cut out, where it goes deep: dark (a shallow one's as light as the ground, as it
     // is near to).
     var deep = 0.0
@@ -958,6 +958,24 @@ class Drawn(val look : GroundPaints, val level : int) {
     out = between(out, stone, bare)
     out = between(out, look.shore, shore)
     out = between(out, stone, Math.max(rock, worn)) * (shade * (1.0 - 0.6 * deep))
+    // An arch of stone over all that: rock, in the ground's layers, or what it is of. (Gravel and rock both: `arched` in land_look.ww.)
+    val onIt = archesHere ? archAt(p, r, h) : 0.0
+    onArch = onIt > 0.5
+    val ofWood = onIt > 0.0 and archHere()!!.isRoots
+    if (onIt > 0.0 and !ofWood) {
+      val its = archHere()!!
+      val from = colorAt(its.biome)
+      val rock = layered(from, its.biome >= 0 ? look.earths[its.biome] : from, 0.0, r - radius + 6.0 * patch + 20.0 * wobble)
+      val own = its.kind.look == lookRock ? rock : between(rock, lookColor(its.kind.look, from), its.kind.share / 255.0)
+      out = between(out, own * shade, onIt)
+      grassCover *= 1.0 - onIt
+      for (k in 0..<soilParts) { if (k != soilWinter) { soil[k] = soil[k] * (1.0 - onIt) } }
+      soil[soilRock] = soil[soilRock] + onIt
+      soil[soilGravel] = soil[soilGravel] + onIt
+    }
+    // Wood, over all that: great roots along the ground, and an arch's.
+    val arched = ofWood ? onIt : 0.0
+    val wood = Math.max(arched, lying(a) * ka + lying(b) * kb + lying(c) * kc + lying(d) * kd)
     if (wood > 0.0) {
       out = between(out, woodColor * shade, wood)
       grassCover *= 1.0 - wood
@@ -971,8 +989,7 @@ class Drawn(val look : GroundPaints, val level : int) {
         putColor(soilEarth, Float4(bark.x * 0.5 + 0.5, bark.y * 0.5 + 0.5, bark.z * 0.5 + 0.5, 0.0))
       }
     }
-    onWood = arched > 0.5
-    if (onWood) { soil[soilLitter] = 1.0 }   // (an arch's, not a root that is the ground: `arched` in land_look.ww)
+    if (arched > 0.5) { soil[soilLitter] = 1.0 }   // (an arch's, not a root that is the ground: `arched` in land_look.ww)
     out = between(out, look.snow * (1.0 + 0.05 * patch + 0.03 * grain), snow)
     return Float4.max(Float4.zero, Float4.min(Float4.one, out))
   }

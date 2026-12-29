@@ -1,0 +1,94 @@
+// Arches that stand on the ground: what one is told by, and the ones of stone (those of roots: Roots.ww). An arch is no part of
+// the ground's height: the ground goes on under it, and it is a solid of its own, the same from near by and from afar.
+//
+// Places are told along it, across it and up, from its middle and the line between the ground at its two ends (1/256 m).
+import WorldMath.*
+
+interface Span {
+  // Half its length, and how high its line is over the radius there.
+  val a : int
+  fun line(x : int) : int
+  // Whether a place is near it at all; how high its top is there (far under the ground where there is none of it).
+  fun isNear(x : int, y : int) : bool
+  fun top(x : int, y : int) : int
+  // How far into it a place is (under 0: out of it). `least`: the thinnest that is told apart (a grid's cells are too big for less).
+  fun into(x : int, y : int, z : int, least : int = 0) : int
+}
+val farOut = int.minValue / 4
+
+// About how far a place is outside an ellipse about 0, `a` half its width and `b` half its height.
+fun offEllipse(x : int, z : int, a : int, b : int) : int {
+  val u = x * one / a
+  val v = z * one / b
+  val k = length(u, v)
+  val steep = length(u * metre / a, v * metre / b)
+  return steep == 0 or k < one / 8 ? -Math.min(a, b) : mulShift(k - one, k, 16) * metre / steep
+}
+// The greater of two, `soft` round where they meet.
+private fun greater(v : int, w : int, soft : int) : int {
+  val near = soft - Math.abs(v - w)
+  return Math.max(v, w) + (near > 0 ? near * near / (4 * soft) : 0)
+}
+
+// One of rock or of gold: a fin the weather has worn through. Its back is round and thinner than its feet, its opening wider
+// than high, flared to both sides and down to the ground; a long one has a second, smaller one at times.
+class StoneArch(r : int, val tall : int, val seed : int, private val grain : int, private val foot0 : int, private val foot1 : int) : Span {
+  override val a = Math.min(clamp(r * 78 / 100, tall * 11 / 10, tall * 22 / 10), r * 78 / 100)
+  private val half = grain / 2
+  // Its openings: the middle of each, half its width, and how high it is.
+  val openings : List<Opening> = []
+
+  init {
+    val h = mix(seed ^ 0x570e)
+    fun of(shift : int, least : int, most : int) : int { return least + (most - least) * (h >>> shift & 0xffff) / one }
+    val wide = Math.min(tall * of(0, 52, 74) / 100, a * 54 / 100)
+    val at = a * of(16, -12, 12) / 100
+    // (What is over it is some 9 m thick at least, or a lump less would be a gap in it.)
+    openings.add(Opening(at, wide, Math.min(tall * of(32, 64, 76) / 100, tall - 9 * metre)))
+    if (a > tall * 16 / 10 and (h >>> 48 & 1) == 0) { openings.add(Opening(at > 0 ? at - wide - a * 23 / 100 : at + wide + a * 23 / 100, a * 12 / 100, tall * 30 / 100)) }
+  }
+  override fun line(x : int) : int { return foot0 + (foot1 - foot0) * clamp((x + a) * one / (2 * a), 0, one) / one }
+  override fun isNear(x : int, y : int) : bool { return Math.abs(y) < grain * 2 and Math.abs(x) < a + grain }
+  // How far to one side of the line its middle is: no wall is straight.
+  private fun aside(x : int) : int { return half * sine((seed & 0xffff) + x * one / (3 * a)) / one / 2 }
+  // Half its thickness so high up.
+  private fun thick(z : int) : int {
+    val low = clamp(one - z * one * 4 / tall, 0, one)
+    return half * (100 - 34 * clamp(z, 0, tall) / tall + 40 * (low * low / one) / one) / 100
+  }
+
+  override fun top(x : int, y : int) : int {
+    if (Math.abs(x) >= a) { return farOut }
+    val off = Math.abs(y - aside(x))
+    if (off >= half) { return farOut }
+    val t = x * one / a
+    return Math.min(tall * root(one * one - t * t) / one, off * 100 <= half * 66 ? tall : tall * (one - off * one / half) / one * 100 / 34)
+  }
+
+  override fun into(x : int, y : int, z : int, least : int) : int {
+    if (!isNear(x, y)) { return farOut }
+    val up = Math.max(z, 0)
+    val wall = Math.max(least, thick(up))
+    val off = Math.abs(y - aside(x))
+    // (What is over its opening is thicker for coarse cells, half of that above and half below. Under a cell and a tenth it may
+    // break; under a cell and three quarters a cell may hold both its sides, and one point for the two is a notch: that much
+    // only where the arch is tall enough not to look another.)
+    val thin = tall - openings[0].high
+    val more = Math.max(Math.max(0, least * 16 / 10 - thin), Math.min(least * 25 / 10 - thin, tall / 3)) / 2
+    var out = greater(offEllipse(x, up, a, tall + more), off - wall, 4 * metre)
+    // (Wider at both its mouths than between them.)
+    val flare = one + mulShift(Math.min(off, wall) * one / wall, Math.min(off, wall) * one / wall, 16) * 3 / 10
+    for (o in openings) {
+      val high = o.high - more
+      if (high * 5 < least * 4 or o.wide < least) { continue }
+      out = greater(out, -offEllipse(x - o.at, up, o.wide * flare / one, high * flare / one), 5 * metre / 2)
+    }
+    if (out > -3 * metre and out < 3 * metre and least < 3 * metre) {
+      // (Lumps, knobs, and ledges where one layer is harder than the next.)
+      val lumps = gradient3(seed & 0xffffffff, x * 18, y * 18, z * 22) * 14 / 10 + gradient3(seed >> 1 & 0xffffffff, x * 61, y * 61, z * 75) * 6 / 10
+      out += (lumps + gradient3(seed >> 2 & 0xffffffff, x * 3, y * 3, z * 105) * 7 / 10) * metre / one
+    }
+    return -out
+  }
+}
+class Opening(val at : int, val wide : int, val high : int)

@@ -1,0 +1,126 @@
+// from source only: it reads the tables the examples have
+// Arches of rock and of gold (examples/world/Landforms.ww): open from afar as from near by, the rock over and beside the
+// opening there, at each level that they are drawn at as what they are.
+import "../examples/world/WorldMath.ww".*
+import "../examples/world/Tables.ww".*
+import "../examples/world/GroundBase.ww".*
+import "../examples/world/Ground.ww".*
+import "../examples/world/Landforms.ww".*
+import "../examples/world/Landscape.ww".*
+import "../examples/world/Arches.ww".*
+import "../examples/world/Things.ww".*
+import "../examples/world/Drawn.ww".*
+import "../examples/world/Chunk.ww".*
+import "../examples/world/Mesher.ww".*
+
+// (Where a collection comes at every safe point (GC stress) none of it is tried: a world takes minutes then.)
+val quick = Program.environment["WW_TEST_QUICK"] != null
+val here = FilePath(Process.currentCommand().last()).parent ?: FilePath(".")
+val wrong : List<string> = []
+fun right(what : string, itIs : bool) { if (!itIs and wrong.size < 20) { wrong.add(what) } }
+
+fun arches(tables : Tables, world : string, lat : float, lon : float) {
+  val g = Ground(tables, Recipe(19088743, 6371000 * metre, tables.ground(world), 17067))
+  val (p, q) = Pair(lat * Math.pi / 180, lon * Math.pi / 180)
+  val middle = g.onSphere(pointOf(Math.cos(p) * Math.cos(q) * 6371000.0, Math.cos(p) * Math.sin(q) * 6371000.0, Math.sin(p) * 6371000.0))
+  val form = g.landscape!!.archAbout(middle)
+  if (form == null) {
+    right("$world: none at its place", false)
+    return
+  }
+  val f = form!!
+  val paints = GroundPaints(Things(g))
+  val arch = f.arch as StoneArch
+  val gap = arch.openings[0]
+  // (A place so far along it from its opening, across it, and so many hundredths of its height over the ground.)
+  fun at(along : int, across : int, up : int) : Place {
+    val (x, y) = Pair(gap.at + along, across)
+    val o = f.f.round((f.c * x - f.s * y) / one, (f.s * x + f.c * y) / one, g.R)
+    val high = arch.line(x) + f.tall * up / 100
+    return Place((o.x + o.x * high / g.R) / 256.0, (o.y + o.y * high / g.R) / 256.0, (o.z + o.z * high / g.R) / 256.0)
+  }
+  for (level in 0..archesTo) {
+    val d = Drawn(paints, level)
+    fun asked(what : string, p : Place, rock : bool) {
+      val into = d.density(p)
+      right("$world, level $level: $what is $into", rock ? into > 0.25 : into < -0.5)
+    }
+    asked("its opening", at(0, 0, 25), false)
+    asked("over its opening", at(0, 0, (gap.high * 100 / f.tall + 100) / 2 - 3), true)
+    asked("beside its opening", at((gap.at > 0 ? -1 : 1) * (gap.wide + arch.a) / 2, 0, 20), true)
+    asked("the air over it", at(0, 0, 150), false)
+    asked("the air before it", at(0, 3 * f.grain, 25), false)
+    asked("the ground under it", at(0, 0, -25), true)
+  }
+  // From afar its crown has no notch: no cell so big that it holds both its sides, and one point for the two between them.
+  if (f.tall > 40 * metre) {
+    val far = Drawn(paints, archesTo)
+    val crown = at(0, 0, (gap.high * 100 / f.tall + 100) / 2)
+    val piece = Chunk(archesTo, 0, 0, 0)
+    val c = Chunk(archesTo, Math.floor(crown.x / piece.size()).toInt(), Math.floor(crown.y / piece.size()).toInt(), Math.floor(crown.z / piece.size()).toInt())
+    val made = Mesher(paints).mesh(c, alone(c))
+    var (points, most) = Pair(0, 0.0)
+    for (i in 0..<made.surfaceVertices) {
+      val p = c.low() + Place(made.positions[i * 3], made.positions[i * 3 + 1], made.positions[i * 3 + 2])
+      if ((p - crown).far() > 32.0) { continue }
+      points += 1
+      most = Math.max(most, Math.abs(far.density(p)))
+    }
+    right("$world: of $points points of its crown one is $most m off it", points > 10 and most < 4.0)
+  }
+  // It is of one rock, though what it stands on is not: beach at one end and the sea's bed at the other.
+  val d = Drawn(paints, 1)
+  val shades : List<float> = []
+  for (k in -8..8) {
+    val p = at(arch.a * k / 10 - gap.at, 0, 45)
+    if (d.density(p) < 0.0) { continue }
+    shades.add(d.color(p, eastOf(p.unit())).x)
+    right("$world: it is no rock at $k", d.onArch)
+    // (Its sides too, down to a few metres over the sea: they are as wet as they are deep, whatever lies under them.)
+    for (y in -12..12) {
+      val face = at(arch.a * k / 10 - gap.at, y * metre, 10)
+      if (d.density(face) < 0.0 or d.density(face) > 2.0) { continue }
+      d.color(face, eastOf(face.unit()))
+      right("$world: it is under water at $k, $y", !d.onArch or d.sunk(face) < 0.0)
+    }
+  }
+  right("$world: its shades are $shades", shades.size > 5 and shades.max()!! - shades.min()!! < 0.16)
+}
+
+// Whatever its size, it is one piece: all along its opening there is rock over it, and none in it.
+fun inOnePiece() {
+  for (seed in 1..60) {
+    val r = (42 + seed * 37 % 128) * metre
+    val tall = (20 + seed * 23 % 33) * metre
+    val arch = StoneArch(r, tall, mix(seed), (14 + seed % 2) * metre, 0, seed % 9 * metre)
+    for (o in arch.openings) {
+      for (least in [0, 3 * metre, 11 * metre]) {
+        // (The second opening of a small one is too small for coarse cells.)
+        if (o.wide < 2 * least) { continue }
+        for (k in -4..4) {
+          val x = o.at + o.wide * k / 5
+          var (thick, high) = Pair(int.minValue, 0)
+          for (z in o.high / 2..<tall + 6 * metre step metre / 2) {
+            val into = List(9) { arch.into(x, (it - 4) * 2 * metre, z, least) }.max()!!
+            thick = Math.max(thick, into)
+            if (into > 0) { high += metre / 2 }
+          }
+          right("$seed: ${r / metre} m, ${tall / metre} m high: ${thick / 256.0} m of rock over its opening, $k", thick > metre and high > least * 11 / 10)
+        }
+        right("$seed: ${r / metre} m, ${tall / metre} m high: its opening is closed", arch.into(o.at, 0, o.high / 3, least) < -metre)
+      }
+    }
+  }
+}
+
+if (!quick) {
+  inOnePiece()
+  val tables = tablesIn(here.resolve("../examples/resources/world").text)
+  arches(tables, "gilded", -54.38414654771857, 55.318164215467625)
+  arches(tables, "temperate", -31.903232415540188, 5.440491935208181)
+  // (In the sea.)
+  arches(tables, "temperate", -42.77756246406535, -147.63881170167278)
+}
+for (w in wrong) { println(w) }
+println("wrong: ${wrong.size}")
+// expect: wrong: 0
